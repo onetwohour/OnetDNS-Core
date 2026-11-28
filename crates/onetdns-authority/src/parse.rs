@@ -11,21 +11,35 @@ use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
 use crate::{Zone, MAX_ZONE_RECORDS};
 
+/// Fails when there is no SOA or more than one, or as `parse_records` does. Exactly one SOA: with
+/// two, the zone's serial is undefined and transfers and updates disagree.
+pub fn parse_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
+    let records = parse_records(text, default_origin)?;
+    let (soa_owner, soa_ttl, soa_rec) = {
+        let mut soas = records.iter().filter_map(|record| match &record.rdata {
+            RData::Soa(soa) => Some((record.name.clone(), record.ttl, soa.as_ref().clone())),
+            _ => None,
+        });
+        let soa: (Name, u32, Soa) = soas.next().ok_or("The zone has no SOA".to_string())?;
+        if soas.next().is_some() {
+            return Err("A zone must have exactly one apex SOA".to_string());
+        }
+        soa
+    };
+    Zone::from_flat_records(soa_owner, soa_rec, soa_ttl, records)
+}
+
 /// Reads line by line with carried state: directives change the origin and default TTL, and a line
 /// starting with whitespace inherits the previous owner. Class and TTL may come in either order, so
 /// they are taken off the front until the type appears. A leading BOM is dropped; `default_origin`
 /// applies when the file has no directive.
 ///
-/// Fails when there is no SOA or more than one, when the record count exceeds the limit, or when a
-/// line is malformed. Exactly one SOA: with two, the zone's serial is undefined and transfers and
-/// updates disagree.
-pub fn parse_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
+/// Fails when the record count exceeds the zone limit or when a line is malformed.
+pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut origin = Name::from_str(default_origin).map_err(|_| "Invalid origin".to_string())?;
     let mut default_ttl: u32 = 3600;
     let mut last_owner: Option<Name> = Some(origin.clone());
-    let mut soa: Option<(Name, u32, Soa)> = None;
-    let mut soa_count = 0usize;
     let estimated_records = text
         .lines()
         .filter(|line| {
@@ -86,13 +100,6 @@ pub fn parse_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
         let rtype = toks[i].clone();
         i += 1;
         let rdata = parse_rdata(&rtype, &toks[i..], &origin)?;
-        if let RData::Soa(s) = &rdata {
-            soa_count += 1;
-            if soa_count > 1 {
-                return Err("A zone must have exactly one apex SOA".to_string());
-            }
-            soa = Some((owner.clone(), ttl, s.as_ref().clone()));
-        }
         if records.len() >= MAX_ZONE_RECORDS {
             return Err(format!(
                 "The zone has more records than allowed ({MAX_ZONE_RECORDS})"
@@ -101,9 +108,7 @@ pub fn parse_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
         records.push(Record::new(owner.clone(), ttl, rdata));
         Ok(())
     })?;
-
-    let (soa_owner, soa_ttl, soa_rec) = soa.ok_or("The zone has no SOA".to_string())?;
-    Zone::from_flat_records(soa_owner, soa_rec, soa_ttl, records)
+    Ok(records)
 }
 
 /// RFC 8976 allows nothing shorter; a shorter value proves nothing about zone integrity.

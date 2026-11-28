@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use onetdns_proto::{DnsClass, Message, Name, ProtoError, RData, Record, RecordType, Soa, Writer};
 
-pub use parse::parse_zone;
+pub use parse::{parse_records, parse_zone};
 
 pub mod source;
 pub use source::{DirZoneSource, FileZoneSource, MemoryZoneSource, ZoneSource};

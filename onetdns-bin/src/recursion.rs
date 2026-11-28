@@ -239,34 +239,64 @@ pub(crate) fn forward_trust_anchors(
     }
 }
 
-/// Startup fails when they cannot be read.
+/// The file holds the state RFC 5011 updates save, or root DS and DNSKEY records in zone file
+/// format. Startup fails when they cannot be read.
 pub(crate) fn load_configured_trust_anchors(
     path: &std::path::Path,
 ) -> BoxResult<Vec<onetdns_dnssec::Ds>> {
+    use onetdns_dnssec::anchor::AnchorManager;
     let text = read_text_limited(path, LOCAL_STATE_MAX_BYTES).with_context(|| {
         format!(
-            "Could not read the DNSSEC trust anchor state file '{}'",
+            "Could not read the DNSSEC trust anchor file '{}'",
             path.display()
         )
     })?;
-    let manager = onetdns_dnssec::anchor::AnchorManager::deserialize(&text).ok_or_else(|| {
-        crate::anyhow!(
-            "DNSSEC trust anchor state file '{}' is malformed",
+    let anchors = if AnchorManager::is_state(&text) {
+        AnchorManager::deserialize(&text)
+            .ok_or_else(|| "The saved state is malformed".to_string())
+            .and_then(|manager| {
+                if manager.zone.is_root() {
+                    Ok(manager.active_ds())
+                } else {
+                    Err("Only a root zone anchor is supported".to_string())
+                }
+            })
+    } else {
+        record_anchors(&text)
+    }
+    .map_err(|reason| {
+        crate::anyhow!(format!(
+            "Could not use the DNSSEC trust anchor file '{}': {reason}",
             path.display()
-        )
+        ))
     })?;
-    if !manager.zone.is_root() {
+    if anchors.is_empty() {
         return Err(crate::anyhow!(
-            "DNSSEC trust anchor state file '{}' supports only the root zone anchor",
+            "DNSSEC trust anchor file '{}' has no root key this server can validate with",
             path.display()
         ));
     }
-    let anchors = manager.active_ds();
-    if anchors.is_empty() {
-        return Err(crate::anyhow!(
-            "DNSSEC trust anchor state file '{}' has no active key",
-            path.display()
-        ));
+    Ok(anchors)
+}
+
+/// DNSKEY records become SHA-256 DS records. Revoked keys, keys that are not zone keys and
+/// unsupported algorithms or digests are left out; records of other types are ignored.
+fn record_anchors(text: &str) -> Result<Vec<onetdns_dnssec::Ds>, String> {
+    use onetdns_dnssec::{Dnskey, Ds};
+    let root = onetdns_proto::Name::root();
+    let mut anchors = Vec::new();
+    for record in onetdns_authority::parse_records(text, ".")? {
+        let anchor = match record.rtype {
+            onetdns_proto::RecordType::DS => Ds::from_record(&record),
+            onetdns_proto::RecordType::DNSKEY => Dnskey::from_record(&record)
+                .filter(|key| key.is_zone_key() && !key.is_revoked())
+                .and_then(|key| Ds::from_dnskey(&key, &root, 2)),
+            _ => continue,
+        };
+        if !record.name.is_root() {
+            return Err("Only a root zone anchor is supported".to_string());
+        }
+        anchors.extend(anchor.filter(onetdns_dnssec::ds_is_supported));
     }
     Ok(anchors)
 }
@@ -311,7 +341,8 @@ pub(crate) fn spawn_rfc5011(
                     let (keys, sigs) = extract_dnskey_rrset(&records, &root);
                     if mgr.keys.is_empty() {
 
-                        let anchors_ds = onetdns_dnssec::root_trust_anchors();
+                        // The anchors validation uses: the configured ones, or the built-in.
+                        let anchors_ds = anchors.load();
                         let bootstrap: Vec<onetdns_dnssec::Dnskey> = keys
                             .iter()
                             .filter_map(onetdns_dnssec::Dnskey::from_record)
@@ -332,7 +363,10 @@ pub(crate) fn spawn_rfc5011(
                         }
                     }
 
-                    if let Err(e) = crate::atomic_write(&anchor_file, mgr.serialize().as_bytes()) {
+                    // An empty state would replace the configured anchors, and the next start fails.
+                    if mgr.keys.is_empty() {
+                        onetdns_core::warn!(event = "dnssec.rfc5011_no_matching_key", "No fetched root DNSKEY matches the trust anchors, so RFC 5011 has no key to track; retrying next cycle");
+                    } else if let Err(e) = crate::atomic_write(&anchor_file, mgr.serialize().as_bytes()) {
 
                         mgr = previous_mgr;
                         onetdns_core::warn!(event = "dnssec.rfc5011_save_failed", error = %e, "Could not save RFC 5011 trust anchor state; reverted the in-memory change too");
@@ -383,6 +417,73 @@ mod tests {
 
         std::fs::write(&path, "damaged anchor state").expect("damage anchor state");
         assert!(load_configured_trust_anchors(&path).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn trust_anchor_file_takes_root_ds_and_dnskey_records() {
+        use onetdns_dnssec::{tsig::b64_encode, Ds};
+        let root = onetdns_proto::Name::root();
+        let path = std::env::temp_dir().join(format!(
+            "onetdns-record-anchor-test-{}.txt",
+            std::process::id()
+        ));
+        let load = |text: String| {
+            std::fs::write(&path, text).expect("write anchor file");
+            load_configured_trust_anchors(&path)
+        };
+        let ds_line = |owner: &str, ds: &Ds| {
+            format!(
+                "{owner} IN DS {} {} {} {}\n",
+                ds.key_tag,
+                ds.algorithm,
+                ds.digest_type,
+                crate::update::hex(&ds.digest).to_uppercase()
+            )
+        };
+
+        let builtin = onetdns_dnssec::root_trust_anchors();
+        let text: String = builtin.iter().map(|ds| ds_line(".", ds)).collect();
+        assert_eq!(
+            load(format!("; root anchors\n$TTL 86400\n{text}")).expect("DS 앵커"),
+            builtin
+        );
+
+        let key = onetdns_dnssec::sign::ZoneSigner::generate(root.clone(), [75; 32]).dnskey();
+        let dnskey_line = |flags: u16| {
+            format!(
+                ".\t172800\tIN\tDNSKEY\t{flags} {} {} {} ;{{id = {}}} ;;state=2\n",
+                key.protocol,
+                key.algorithm,
+                b64_encode(&key.public_key),
+                key.key_tag()
+            )
+        };
+        assert_eq!(
+            load(format!(
+                ";;id: . 1\n{}{}. IN A 192.0.2.1\n",
+                dnskey_line(key.flags),
+                dnskey_line(key.flags | 0x0080)
+            ))
+            .expect("DNSKEY 앵커"),
+            vec![Ds::from_dnskey(&key, &root, 2).expect("DS")],
+            "폐기된 키와 다른 형식의 레코드는 빠져야 합니다"
+        );
+
+        assert!(
+            load(ds_line("child.example.", &builtin[0])).is_err(),
+            "루트가 아닌 앵커"
+        );
+        let sha1 = Ds {
+            digest_type: 1,
+            digest: vec![0; 20],
+            ..builtin[0].clone()
+        };
+        assert!(
+            load(ds_line(".", &sha1)).is_err(),
+            "쓸 수 있는 키가 없는 파일"
+        );
+        assert!(load(String::new()).is_err(), "빈 파일");
         let _ = std::fs::remove_file(path);
     }
 

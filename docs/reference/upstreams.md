@@ -659,7 +659,7 @@ Follows the standard key-rollover procedure to update the trust anchor automatic
 dnssec_anchor_file = "/etc/OnetDNS/root.key"
 ```
 
-File the DNSSEC root trust anchor is read from at startup. With automatic root trust anchor updates on, updated anchors are saved to this file too.
+File the DNSSEC root trust anchor is read from at startup: root DS or DNSKEY records in zone file format, or the state automatic updates save. With automatic root trust anchor updates on, updated anchors are saved to this file in that state format, replacing the records.
 
 ### `dnssec_roll_interval_secs`
 

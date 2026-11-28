@@ -13,6 +13,8 @@ use crate::{validate_rrset_in_zone, Dnskey, Ds, Rrsig};
 /// RFC 5011 recommends 30 days.
 pub const DEFAULT_HOLD_DOWN_SECS: u64 = 30 * 86_400;
 
+const STATE_HEADER: &str = "ONETDNS-ANCHOR";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyState {
     /// Trusted; only these keys go into `active_ds`.
@@ -197,7 +199,7 @@ impl AnchorManager {
             self.zone.to_ascii_lower()
         };
         let mut out = format!(
-            "ONETDNS-ANCHOR\nzone {zone}\nhold_down {}\n",
+            "{STATE_HEADER}\nzone {zone}\nhold_down {}\n",
             self.hold_down_secs
         );
         for k in &self.keys {
@@ -218,6 +220,11 @@ impl AnchorManager {
         out
     }
 
+    /// Whether `text` claims the format `serialize` writes, sound or not.
+    pub fn is_state(text: &str) -> bool {
+        text.lines().next() == Some(STATE_HEADER)
+    }
+
     /// Strict: any mismatch in header, line order, field count, state name or `since` rejects the
     /// whole file, as does a duplicate key, since there would be no telling which state is real.
     /// The file sits on disk and is not trusted input: reading half and defaulting the rest would
@@ -225,7 +232,7 @@ impl AnchorManager {
     /// initial anchors.
     pub fn deserialize(text: &str) -> Option<AnchorManager> {
         let mut lines = text.lines();
-        if lines.next()? != "ONETDNS-ANCHOR" {
+        if lines.next()? != STATE_HEADER {
             return None;
         }
         let zone_line: Vec<_> = lines.next()?.split_whitespace().collect();
