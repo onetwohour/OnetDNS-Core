@@ -1218,6 +1218,7 @@ pub fn load_parts_with_subscriptions(
         extra_block,
         extra_allow,
         None,
+        &|| false,
         |_| Ok(()),
     )
 }
@@ -1225,7 +1226,9 @@ pub fn load_parts_with_subscriptions(
 /// Like [`load_parts_with_subscriptions`], but a list file whose rules `store` already holds is
 /// not parsed again. `tail` then adds rules after every list and user rule, where `$badfilter`
 /// does not reach them; the domain sets it sees hold only the user rules. The domain sets come
-/// back frozen.
+/// back frozen. `stop` is asked before each list and each set is built; once it answers true the
+/// build fails with [`std::io::ErrorKind::Interrupted`].
+#[allow(clippy::too_many_arguments)]
 pub fn load_parts_with_store(
     blocklists: &[impl AsRef<Path>],
     allowlists: &[impl AsRef<Path>],
@@ -1233,22 +1236,26 @@ pub fn load_parts_with_store(
     extra_block: &[&str],
     extra_allow: &[&str],
     mut store: Option<&mut dyn ParsedListStore>,
+    stop: &dyn Fn() -> bool,
     tail: impl FnOnce(&mut EngineParts) -> std::io::Result<()>,
 ) -> std::io::Result<EngineParts> {
     let mut lists = Vec::new();
     for path in blocklists {
+        checkpoint(stop)?;
         let path = path.as_ref();
         let rules = SubscriptionRules::File(path);
         let list = load_list(&rules, false, "blocklist", &mut store)?;
         lists.push((path.display().to_string(), false, list));
     }
     for path in allowlists {
+        checkpoint(stop)?;
         let path = path.as_ref();
         let rules = SubscriptionRules::File(path);
         let list = load_list(&rules, true, "allowlist", &mut store)?;
         lists.push((path.display().to_string(), true, list));
     }
     for subscription in subscriptions {
+        checkpoint(stop)?;
         let list = load_list(
             &subscription.rules,
             false,
@@ -1257,7 +1264,17 @@ pub fn load_parts_with_store(
         )?;
         lists.push((subscription.name.to_string(), false, list));
     }
-    combine(lists, extra_block, extra_allow, tail)
+    combine(lists, extra_block, extra_allow, stop, tail)
+}
+
+fn checkpoint(stop: &dyn Fn() -> bool) -> std::io::Result<()> {
+    if stop() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "The filter build was stopped",
+        ));
+    }
+    Ok(())
 }
 
 /// Keeps parsed lists between builds. `rules` digests a list's trimmed rule lines and whether they
@@ -1390,6 +1407,7 @@ fn combine(
     lists: Vec<(String, bool, ParsedList)>,
     extra_block: &[&str],
     extra_allow: &[&str],
+    stop: &dyn Fn() -> bool,
     tail: impl FnOnce(&mut EngineParts) -> std::io::Result<()>,
 ) -> std::io::Result<EngineParts> {
     let mut acc = Accum::new();
@@ -1441,6 +1459,7 @@ fn combine(
 
     // The sets still in `parts` hold the user rules and the tail, which rank after every list.
     for kind in Kind::ALL {
+        checkpoint(stop)?;
         let slot = Slot::Plain(kind);
         let runs = match slots.iter().position(|(known, _)| *known == slot) {
             Some(index) => slots.remove(index).1,
@@ -1448,6 +1467,7 @@ fn combine(
         };
         build_set(plain_set(&mut parts, kind), runs, &slot, &cancelled);
     }
+    checkpoint(stop)?;
     let (mut typed, mut typed_except) = (Vec::new(), Vec::new());
     let (mut typed_allow, mut typed_allow_except) = (Vec::new(), Vec::new());
     for (slot, runs) in slots {
@@ -2974,6 +2994,7 @@ ok.example.com CNAME rpz-passthru.
             EXTRA_BLOCK,
             EXTRA_ALLOW,
             store,
+            &|| false,
             tail,
         )
         .unwrap()
@@ -3192,6 +3213,7 @@ ok.example.com CNAME rpz-passthru.
             &[],
             &[],
             Some(&mut store),
+            &|| false,
             |_| Ok(()),
         )
         .unwrap();
@@ -3205,10 +3227,58 @@ ok.example.com CNAME rpz-passthru.
             &[],
             &[],
             Some(&mut store),
+            &|| false,
             |_| Ok(()),
         )
         .unwrap();
         assert_eq!(store.hits, 1);
+    }
+
+    #[test]
+    /// The build that stopped it reads those lists from the store instead of parsing them again.
+    fn a_stopped_build_fails_and_keeps_the_lists_it_parsed() {
+        let files = ListFiles::new("stopped");
+        let mut store = MemoryStore::default();
+        let lists = [
+            files.write("first.txt", "||first.example^\n"),
+            files.write("second.txt", "||second.example^\n"),
+        ];
+        let no_lists = &[] as &[std::path::PathBuf];
+        let asked = std::cell::Cell::new(0);
+        let after_first_list = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let error = load_parts_with_store(
+            &lists,
+            no_lists,
+            &[],
+            &[],
+            &[],
+            Some(&mut store),
+            &after_first_list,
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(
+            store.saves, 1,
+            "멈추기 전에 파싱한 목록이 저장되지 않았습니다"
+        );
+
+        let parts = load_parts_with_store(
+            &lists,
+            no_lists,
+            &[],
+            &[],
+            &[],
+            Some(&mut store),
+            &|| false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(store.hits, 1, "멈춘 빌드가 파싱한 목록을 다시 파싱했습니다");
+        assert_eq!(parts.block.len(), 2);
     }
 
     #[test]

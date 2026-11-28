@@ -3,7 +3,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
@@ -121,6 +121,99 @@ impl DeferredRebuild {
     }
 }
 
+#[derive(Default)]
+struct BuildQueue {
+    running: bool,
+    /// Configuration changes waiting for the turn. They go before rebuilds, and a running rebuild
+    /// stops for them.
+    changes_waiting: usize,
+    /// Rebuild requests so far. A build reflects every request made before it started.
+    requests: u64,
+    /// The requests the installed engine reflects.
+    covered: u64,
+}
+
+/// Runs one filter build at a time, so a build that started earlier cannot replace a newer engine.
+/// A rebuild stops at its next checkpoint once a newer request or a configuration change waits:
+/// that build reads newer inputs, and its engine would replace this one anyway.
+#[derive(Default)]
+pub(crate) struct FilterBuilds {
+    queue: Mutex<BuildQueue>,
+    free: Condvar,
+}
+
+/// The right to build. Dropping it lets the next build run.
+pub(crate) struct BuildTurn<'a> {
+    builds: &'a FilterBuilds,
+    /// The requests made before this build started.
+    reflects: u64,
+}
+
+impl FilterBuilds {
+    fn request(&self) -> u64 {
+        let mut queue = self.queue.lock_recover();
+        queue.requests += 1;
+        queue.requests
+    }
+
+    /// `None` once an installed engine reflects `request`.
+    fn rebuild_turn(&self, request: u64) -> Option<BuildTurn<'_>> {
+        let mut queue = self.queue.lock_recover();
+        while queue.running || queue.changes_waiting > 0 {
+            queue = self
+                .free
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if queue.covered >= request {
+            return None;
+        }
+        queue.running = true;
+        Some(BuildTurn {
+            builds: self,
+            reflects: queue.requests,
+        })
+    }
+
+    /// For a configuration change, which goes ahead of waiting rebuilds and stops a running one.
+    pub(crate) fn change_turn(&self) -> BuildTurn<'_> {
+        let mut queue = self.queue.lock_recover();
+        queue.changes_waiting += 1;
+        while queue.running {
+            queue = self
+                .free
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        queue.changes_waiting -= 1;
+        queue.running = true;
+        BuildTurn {
+            builds: self,
+            reflects: queue.requests,
+        }
+    }
+}
+
+impl BuildTurn<'_> {
+    fn superseded(&self) -> bool {
+        let queue = self.builds.queue.lock_recover();
+        queue.requests > self.reflects || queue.changes_waiting > 0
+    }
+
+    /// Records that the engine this turn built is the one running.
+    pub(crate) fn installed(&self) {
+        let mut queue = self.builds.queue.lock_recover();
+        queue.covered = queue.covered.max(self.reflects);
+    }
+}
+
+impl Drop for BuildTurn<'_> {
+    fn drop(&mut self) {
+        self.builds.queue.lock_recover().running = false;
+        self.builds.free.notify_all();
+    }
+}
+
 /// The filter engine and its inputs. Every field is a shared handle, so clones see one state.
 #[derive(Clone)]
 pub(crate) struct FilterState {
@@ -147,8 +240,7 @@ pub(crate) struct FilterState {
     pub(crate) list_generation: Arc<AtomicU64>,
     /// Lets one job at a time change the downloaded lists.
     pub(crate) list_refresh_lock: Arc<Mutex<()>>,
-    /// Held for a whole build, so a build that started earlier cannot replace a newer engine.
-    pub(crate) build_lock: Arc<Mutex<()>>,
+    pub(crate) builds: Arc<FilterBuilds>,
     pub(crate) rebuild: FilterRebuild,
     pub(crate) deferred_rebuild: Arc<DeferredRebuild>,
     pub(crate) refresh_url_lists: ListRefresh,
@@ -199,9 +291,9 @@ impl FilterState {
             Arc::new(Mutex::new(cfg.blocked_services.clone()));
 
         let sub_meta: Arc<Mutex<Vec<SubMeta>>> = Arc::new(Mutex::new(vec![]));
-        let build_lock = Arc::new(Mutex::new(()));
+        let builds = Arc::new(FilterBuilds::default());
         let rebuild: FilterRebuild = {
-            let build_lock = build_lock.clone();
+            let builds = builds.clone();
             let filter = filter.clone();
             let runtime_cfg = runtime_cfg.clone();
             let service_set = service_set.clone();
@@ -212,35 +304,49 @@ impl FilterState {
             let compiled_filter_cache = compiled_filter_cache.clone();
             let subscription_cache_dir = blocklist_cache_dir.clone();
             Arc::new(move || -> Result<(usize, usize), String> {
-                let _build = build_lock.lock_recover();
-                let current = runtime_cfg.load();
-                let subscriptions = sub_meta.lock_recover().clone();
-                let (overlay_block, overlay_allow) = {
-                    let overlay = overlay.lock_recover();
-                    (overlay.0.clone(), overlay.1.clone())
-                };
-                let blocked_services = service_set.lock_recover().clone();
-                let refused_domains = refused_domains.lock_recover().clone();
-                let rpz_texts_snapshot = rpz_texts.lock_recover().clone();
-                let engine = build_filter_engine_for_config(
-                    &current,
-                    &FilterBuildInputs {
-                        blocked_services: &blocked_services,
-                        subscriptions: &subscriptions,
-                        overlay_block: &overlay_block,
-                        overlay_allow: &overlay_allow,
-                        refused_domains: &refused_domains,
-                        rpz_texts: &rpz_texts_snapshot,
-                        compiled_filter_cache: compiled_filter_cache.as_deref(),
-                        subscription_cache_dir: subscription_cache_dir.as_deref(),
-                    },
-                )?;
-                if let Some(dir) = subscription_cache_dir.as_deref() {
-                    release_subscription_lines(&sub_meta, dir);
+                let request = builds.request();
+                loop {
+                    let Some(turn) = builds.rebuild_turn(request) else {
+                        let engine = filter.load();
+                        return Ok((engine.block_count(), engine.allow_count()));
+                    };
+                    let current = runtime_cfg.load();
+                    let subscriptions = sub_meta.lock_recover().clone();
+                    let (overlay_block, overlay_allow) = {
+                        let overlay = overlay.lock_recover();
+                        (overlay.0.clone(), overlay.1.clone())
+                    };
+                    let blocked_services = service_set.lock_recover().clone();
+                    let refused_domains = refused_domains.lock_recover().clone();
+                    let rpz_texts_snapshot = rpz_texts.lock_recover().clone();
+                    let built = build_filter_engine_for_config(
+                        &current,
+                        &FilterBuildInputs {
+                            blocked_services: &blocked_services,
+                            subscriptions: &subscriptions,
+                            overlay_block: &overlay_block,
+                            overlay_allow: &overlay_allow,
+                            refused_domains: &refused_domains,
+                            rpz_texts: &rpz_texts_snapshot,
+                            compiled_filter_cache: compiled_filter_cache.as_deref(),
+                            subscription_cache_dir: subscription_cache_dir.as_deref(),
+                            stop: &|| turn.superseded(),
+                        },
+                    );
+                    let engine = match built {
+                        Ok(engine) => engine,
+                        // The newer build decides; if it installs nothing, this one runs again.
+                        Err(_) if turn.superseded() => continue,
+                        Err(error) => return Err(error),
+                    };
+                    if let Some(dir) = subscription_cache_dir.as_deref() {
+                        release_subscription_lines(&sub_meta, dir);
+                    }
+                    let counts = (engine.block_count(), engine.allow_count());
+                    filter.store(Arc::new(engine));
+                    turn.installed();
+                    return Ok(counts);
                 }
-                let counts = (engine.block_count(), engine.allow_count());
-                filter.store(Arc::new(engine));
-                Ok(counts)
             })
         };
 
@@ -404,7 +510,7 @@ impl FilterState {
             list_refresh_secs,
             list_generation,
             list_refresh_lock,
-            build_lock,
+            builds,
             rebuild,
             deferred_rebuild,
             refresh_url_lists,
@@ -826,5 +932,90 @@ mod tests {
         });
         stop_and_join(&stop, threads);
         cleanup.shutdown_and_join();
+    }
+
+    /// Runs a configuration change on another thread while `turn` builds, and returns once the
+    /// change is done. `install` says whether the change installs its engine.
+    fn change_during(builds: &FilterBuilds, turn: BuildTurn<'_>, install: bool) {
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| {
+                let turn = builds.change_turn();
+                if install {
+                    turn.installed();
+                }
+            });
+            wait_for(
+                "설정 변경이 기다리는데 도는 재구성이 멈추라는 신호를 받지 못했습니다",
+                || turn.superseded(),
+            );
+            drop(turn);
+            change.join().unwrap();
+        });
+    }
+
+    #[test]
+    /// The change reads newer inputs, so the rebuild it stopped has nothing left to do.
+    fn a_configuration_change_stops_a_running_rebuild_and_stands_in_for_it() {
+        let builds = FilterBuilds::default();
+        let request = builds.request();
+        let turn = builds.rebuild_turn(request).unwrap();
+        change_during(&builds, turn, true);
+        assert!(
+            builds.rebuild_turn(request).is_none(),
+            "설정 변경이 반영한 요청을 다시 빌드합니다"
+        );
+    }
+
+    #[test]
+    fn a_rebuild_stopped_for_a_change_that_installed_nothing_runs_again() {
+        let builds = FilterBuilds::default();
+        let request = builds.request();
+        let turn = builds.rebuild_turn(request).unwrap();
+        change_during(&builds, turn, false);
+        assert!(
+            builds.rebuild_turn(request).is_some(),
+            "엔진을 바꾸지 못한 설정 변경에 밀린 재구성이 다시 돌지 않습니다"
+        );
+    }
+
+    #[test]
+    /// The rebuild that starts again reflects both requests, so the older one no longer stops it.
+    fn a_newer_request_stops_the_running_rebuild_and_one_build_covers_both() {
+        let builds = FilterBuilds::default();
+        let first = builds.request();
+        let turn = builds.rebuild_turn(first).unwrap();
+        assert!(!turn.superseded());
+        let second = builds.request();
+        assert!(
+            turn.superseded(),
+            "새 요청이 들어왔는데 도는 재구성이 멈추지 않습니다"
+        );
+        drop(turn);
+
+        let turn = builds.rebuild_turn(first).unwrap();
+        assert!(
+            !turn.superseded(),
+            "두 요청을 모두 반영하는 빌드가 다시 멈춥니다"
+        );
+        turn.installed();
+        drop(turn);
+        assert!(
+            builds.rebuild_turn(second).is_none(),
+            "이미 반영한 요청을 다시 빌드합니다"
+        );
+    }
+
+    #[test]
+    /// The change read its inputs before the request, so it cannot stand in for it.
+    fn a_request_made_while_a_change_builds_still_builds_after_it() {
+        let builds = FilterBuilds::default();
+        let change = builds.change_turn();
+        let request = builds.request();
+        change.installed();
+        drop(change);
+        assert!(
+            builds.rebuild_turn(request).is_some(),
+            "설정 변경 도중에 들어온 요청을 건너뜁니다"
+        );
     }
 }

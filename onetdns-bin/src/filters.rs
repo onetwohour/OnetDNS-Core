@@ -161,6 +161,8 @@ pub(crate) struct FilterBuildInputs<'a> {
     pub(crate) rpz_texts: &'a [String],
     pub(crate) compiled_filter_cache: Option<&'a std::path::Path>,
     pub(crate) subscription_cache_dir: Option<&'a std::path::Path>,
+    /// Asked between lists and sets; true abandons the build.
+    pub(crate) stop: &'a dyn Fn() -> bool,
 }
 
 /// Inside a `service_schedule` window only the service rules are lifted; blocklists and user
@@ -269,6 +271,7 @@ pub(crate) fn build_filter_engine_for_config(
             parsed_lists
                 .as_mut()
                 .map(|store| store as &mut dyn onetdns_filter::ParsedListStore),
+            input.stop,
             |parts| {
                 merge_config_filters(
                     parts,
@@ -1660,6 +1663,7 @@ mod tests {
             rpz_texts: &[],
             compiled_filter_cache: Some(&cache),
             subscription_cache_dir: None,
+            stop: &|| false,
         };
         let entries = || {
             let mut entries: Vec<(PathBuf, Vec<u8>)> =
@@ -1859,6 +1863,7 @@ mod tests {
             rpz_texts: &[],
             compiled_filter_cache: None,
             subscription_cache_dir: None,
+            stop: &|| false,
         };
         assert!(build_filter_engine_for_config(&config, &input).is_err());
 
@@ -1884,6 +1889,7 @@ mod tests {
             rpz_texts: &[],
             compiled_filter_cache: None,
             subscription_cache_dir: None,
+            stop: &|| false,
         };
         let mut config = Config::default();
         let blocking = build_filter_engine_for_config(&config, &input)

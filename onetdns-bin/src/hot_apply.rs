@@ -216,8 +216,8 @@ impl HotApplyDeps {
             && !changed
                 .iter()
                 .any(|key| matches!(key.as_str(), "blocklists" | "allowlists"));
-        let _filter_build = (groups.contains(&ApplyGroup::Filter) && !defer_filter)
-            .then(|| self.filters.build_lock.lock_recover());
+        let filter_build = (groups.contains(&ApplyGroup::Filter) && !defer_filter)
+            .then(|| self.filters.builds.change_turn());
 
         // hot-apply:begin
         let Some(prepared) = self.prepare(&previous_cfg, next, &groups, defer_filter)? else {
@@ -227,6 +227,9 @@ impl HotApplyDeps {
         let effects = self.run_effects(&previous_cfg, next, &groups, &mut prepared)?;
         self.commit(next, &groups, &changed, *prepared, effects);
         // hot-apply:end
+        if let Some(turn) = &filter_build {
+            turn.installed();
+        }
 
         // A dashboard address or storage file can appear or vanish here, and without a new
         // generation the startup decision would otherwise stay.
@@ -356,6 +359,7 @@ impl HotApplyDeps {
                     rpz_texts: &rpz_texts_snapshot,
                     compiled_filter_cache: compiled_filter_cache.as_deref(),
                     subscription_cache_dir: subscription_cache_dir.as_deref(),
+                    stop: &|| false,
                 },
             )?)
         } else {
