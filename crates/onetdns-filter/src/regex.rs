@@ -462,14 +462,8 @@ impl<'a> Parser<'a> {
                         ranges.extend(complement_ranges(&SPACE_RANGES));
                         Ok(None)
                     }
-                    b'n' => Ok(Some(b'\n')),
-                    b't' => Ok(Some(b'\t')),
-                    b'r' => Ok(Some(b'\r')),
-                    b'f' => Ok(Some(0x0C)),
-                    b'v' => Ok(Some(0x0B)),
-                    b'0' => Ok(Some(0)),
                     b'b' => Ok(Some(0x08)),
-                    other => Ok(Some(other)),
+                    other => self.escaped_byte(other).map(Some),
                 }
             }
             Some(c) => Ok(Some(c)),
@@ -490,14 +484,39 @@ impl<'a> Parser<'a> {
             b'S' => class_from(&SPACE_RANGES, true),
             b'b' => Ast::WordBoundary(true),
             b'B' => Ast::WordBoundary(false),
-            b'n' => Ast::Literal(b'\n'),
-            b't' => Ast::Literal(b'\t'),
-            b'r' => Ast::Literal(b'\r'),
-            b'f' => Ast::Literal(0x0C),
-            b'v' => Ast::Literal(0x0B),
-            b'0' => Ast::Literal(0),
+            other => {
+                let byte = self.escaped_byte(other)?;
+                Ast::Literal(self.fold(byte))
+            }
+        })
+    }
 
-            other => Ast::Literal(self.fold(other)),
+    /// The byte an escape stands for. A letter or digit this engine does not implement is an
+    /// error: other engines give it a meaning, so matching the letter itself would match other names.
+    fn escaped_byte(&mut self, e: u8) -> Result<u8, Error> {
+        Ok(match e {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'f' => 0x0C,
+            b'v' => 0x0B,
+            b'0' => 0,
+            b'x' => {
+                let mut value = 0u8;
+                for _ in 0..2 {
+                    let digit = self
+                        .bump()
+                        .and_then(|c| char::from(c).to_digit(16))
+                        .ok_or_else(|| Error("\\x needs two hex digits".into()))?;
+                    value = value * 16 + digit as u8;
+                }
+                value
+            }
+            b'1'..=b'9' => return Err(Error("Backreferences are not supported".into())),
+            other if other.is_ascii_alphanumeric() => {
+                return Err(Error(format!("Unsupported escape \\{}", char::from(other))))
+            }
+            other => other,
         })
     }
 
@@ -1103,6 +1122,21 @@ mod tests {
         assert!(Regex::new("*nostart").is_err());
         assert!(Regex::new("a{2,1}").is_err());
         assert!(Regex::new("extra)paren").is_err());
+    }
+
+    #[test]
+    fn escapes_this_engine_lacks_are_rejected_not_read_as_letters() {
+        for pattern in [
+            r"(a)\1", r"\Aads", r"ads\z", r"\p{L}", r"\k<a>", r"[\1]", r"\x4", r"\xzz",
+        ] {
+            assert!(
+                Regex::new(pattern).is_err(),
+                "{pattern} 를 글자로 읽으면 다른 이름과 맞습니다"
+            );
+        }
+        assert!(m(r"^\x61ds\.", "ads.example.com"));
+        assert!(m(r"[\x30-\x39]", "a1.example.com"));
+        assert!(m(r"^a\-b\/c\_d$", "a-b/c_d"));
     }
 
     #[test]
