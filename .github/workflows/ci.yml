@@ -476,6 +476,11 @@ jobs:
         run: |
           cargo test -p onetdns-forward --release -- --ignored --nocapture \
             doh_live_cloudflare doh3_live_cloudflare doq_live_adguard
+      - name: Config matrix against public upstreams, checked with kdig
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y knot-dnsutils
+          cargo test -p onetdns --test live_matrix -- --ignored --nocapture live_matrix_external
 
   # Single stable status check for branch protection. Keep the external live-interop
   # job out of this gate because it is intentionally non-blocking and only runs on
