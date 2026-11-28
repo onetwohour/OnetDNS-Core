@@ -110,6 +110,9 @@ fn blocking_worker<H: Handler>(
     single_worker(sock, handler, shutdown, batch_size, leave);
 }
 
+#[cfg(not(target_os = "linux"))]
+const RECV_ERROR_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// Checks the shutdown flag and `leave` after every receive. Unix wakes up on the receive timeout;
 /// Windows wakes on the datagram the server sends at shutdown.
 #[cfg(not(target_os = "linux"))]
@@ -131,6 +134,14 @@ fn single_worker<H: Handler>(
 
             Err(error) => {
                 record_recv_error(&error);
+                // An ICMP report about an earlier answer ends with that call; any other error may
+                // repeat on every call, as on a socket closed under the loop, so pause first.
+                if !matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+                ) {
+                    std::thread::sleep(RECV_ERROR_PAUSE);
+                }
                 continue;
             }
         };
