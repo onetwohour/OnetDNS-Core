@@ -464,7 +464,29 @@ pub(super) fn adopt(named: &str) -> BoxResult<Stream> {
     Ok(UnixStream::from(owned))
 }
 
-/// Waits until the predecessor closes `link`, which it does after leaving the console.
+/// Stops this worker once the supervisor is gone. The supervisor holds its end of the channel for
+/// the worker's whole life, across its own exec too, so the end of the stream means it died without
+/// stopping the worker, which would otherwise keep the ports a restarted service needs. Windows
+/// keeps the worker in a job object instead.
+pub(super) fn watch_supervisor(channel: &Stream) -> BoxResult<()> {
+    let closed = until_released(channel)?;
+    std::thread::Builder::new()
+        .name("supervisor-watch".to_string())
+        .spawn(move || {
+            if closed(&std::sync::atomic::AtomicBool::new(false)) {
+                onetdns_core::error!(
+                    event = "supervisor.lost",
+                    "The supervisor ended without stopping the DNS service process; shutting down"
+                );
+                crate::request_shutdown();
+            }
+        })
+        .with_context(|| "Could not watch the channel to the supervisor")?;
+    Ok(())
+}
+
+/// Waits until the other end closes `link`: the predecessor does after leaving the console, the
+/// supervisor when it dies.
 #[cfg(target_os = "linux")]
 pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     let link = link
@@ -488,9 +510,10 @@ pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     }))
 }
 
-/// Waits until the predecessor closes `link`, which it does after leaving the console. The handoff
-/// goes on over the same link meanwhile, so readable data must not end the wait: an edge-triggered
-/// read filter wakes on each change, and only its end-of-file flag counts.
+/// Waits until the other end closes `link`: the predecessor does after leaving the console, the
+/// supervisor when it dies. Messages go on over the same link meanwhile, so readable data must not
+/// end the wait: an edge-triggered read filter wakes on each change, and only its end-of-file flag
+/// counts.
 #[cfg(target_os = "macos")]
 pub(super) fn until_released(link: &Stream) -> BoxResult<crate::tui::Wait> {
     let link = link

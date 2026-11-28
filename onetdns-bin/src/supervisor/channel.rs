@@ -134,6 +134,11 @@ fn channel() -> std::io::Result<&'static Mutex<Stream>> {
     })
 }
 
+#[cfg(unix)]
+pub(super) fn watch_supervisor() -> BoxResult<()> {
+    sys::watch_supervisor(&channel()?.lock_recover())
+}
+
 /// Tells the supervisor this process is ready.
 pub(super) fn ready() -> std::io::Result<()> {
     wire::send(&channel()?.lock_recover(), &Frame::new(READY))

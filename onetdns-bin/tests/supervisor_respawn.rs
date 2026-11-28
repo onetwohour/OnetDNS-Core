@@ -550,6 +550,32 @@ fn child_restarts_from_the_running_image_after_the_binary_is_replaced() {
 
 #[cfg(target_os = "linux")]
 #[test]
+/// Left running, the worker would keep the ports the restarted service needs.
+fn the_worker_ends_when_its_supervisor_is_killed() {
+    let scratch = ScratchDir::create();
+    let dir = &scratch.0;
+    let program = install_copy(dir);
+    let config = write_config(dir, free_port());
+
+    let mut server = Server::supervised(dir, program, &config);
+    let worker = server.wait_for("server.ready", None);
+    server.children.push(worker);
+    server.process.kill().expect("감독자를 끝내지 못했습니다");
+    let _ = server.process.wait();
+
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    while server.runs_ours(worker) {
+        assert!(
+            Instant::now() < deadline,
+            "감독자가 끝난 뒤에도 작업 프로세스가 남았습니다\n{}",
+            server.log_text()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn supervised_trial_that_becomes_ready_is_committed() {
     let scratch = ScratchDir::create();
     let dir = &scratch.0;

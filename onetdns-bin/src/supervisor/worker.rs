@@ -54,6 +54,11 @@ pub fn join(links: &Arc<Links>) -> BoxResult<Joined> {
                 onetdns_core::error!(event = "supervisor.ready_signal_failed", %error, "Could not send the service ready signal; aborting startup");
                 std::process::exit(1);
             }
+            // Not before: privileges can be dropped only while this process has one thread.
+            #[cfg(unix)]
+            if let Err(error) = channel::watch_supervisor() {
+                onetdns_core::error!(event = "supervisor.watch_failed", %error, "Could not watch the supervisor; this process keeps running if the supervisor dies");
+            }
         })),
         console,
     })
