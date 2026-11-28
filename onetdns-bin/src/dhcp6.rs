@@ -1483,12 +1483,13 @@ pub fn handle(
             }
             REQUEST => {
                 let Some(offered) = pool.offered_address(client_id, ia.iaid, now) else {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_BINDING));
+                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_ADDRS_AVAIL));
                     continue;
                 };
-                if !ia.contains_address(offered) || !pool.commit_offer(client_id, ia.iaid, offered)
-                {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_BINDING));
+                // Addresses in a Request are hints, and a client may send none.
+                let hinted = ia.first_address().is_none() || ia.contains_address(offered);
+                if !hinted || !pool.commit_offer(client_id, ia.iaid, offered) {
+                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_ADDRS_AVAIL));
                     continue;
                 }
                 changed = true;
@@ -2241,7 +2242,7 @@ mod tests {
         let bad_request_reply = handle(&bad_request, &mut pool, &c).unwrap();
         assert_eq!(
             ia_status(bad_request_reply.option(OPT_IA_NA).unwrap()),
-            Some(STATUS_NO_BINDING)
+            Some(STATUS_NO_ADDRS_AVAIL)
         );
         assert_eq!(pool.active(), 0);
 
@@ -2473,9 +2474,37 @@ mod tests {
         let reply = handle(&request, &mut pool, &c).unwrap();
         assert_eq!(
             ia_status(reply.option(OPT_IA_NA).unwrap()),
-            Some(STATUS_NO_BINDING)
+            Some(STATUS_NO_ADDRS_AVAIL)
         );
         assert_eq!(pool.active(), 0);
+    }
+
+    #[test]
+    /// busybox udhcpc6 sends its Request with the IAID alone.
+    fn a_request_without_an_address_hint_commits_the_offer() {
+        let c = cfg();
+        let mut pool = Lease6Pool::new(&c);
+        let duid = b"no-hint";
+        let advertised = handle(&solicit(duid, [0, 0, 0, 3]), &mut pool, &c).unwrap();
+        let address = Ipv6Addr::from(
+            <[u8; 16]>::try_from(&advertised.option(OPT_IA_NA).unwrap()[16..32]).unwrap(),
+        );
+        let request = Dhcp6Message {
+            msg_type: REQUEST,
+            txid: [1, 2, 3],
+            options: vec![
+                (OPT_CLIENT_ID, duid.to_vec()),
+                (OPT_IA_NA, vec![0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0]),
+                (OPT_SERVER_ID, c.server_duid.clone()),
+            ],
+        };
+
+        let reply = handle(&request, &mut pool, &c).unwrap();
+        let committed = Ipv6Addr::from(
+            <[u8; 16]>::try_from(&reply.option(OPT_IA_NA).unwrap()[16..32]).unwrap(),
+        );
+        assert_eq!(committed, address);
+        assert_eq!(pool.active(), 1);
     }
 
     #[test]
