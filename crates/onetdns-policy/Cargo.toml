@@ -10,6 +10,7 @@ onetdns-core.workspace = true
 onetdns-proto.workspace = true
 
 [dev-dependencies]
+wast = "251"
 wat = "1"
 
 [lints]

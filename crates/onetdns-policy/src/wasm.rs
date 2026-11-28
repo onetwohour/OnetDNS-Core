@@ -2,7 +2,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::wasmrt::{Instance, InstanceState, Module, ValType, Value};
 use crate::{Action, PolicyError, PolicyInput, ResponseInput, ResponseVerdict};
@@ -88,7 +88,7 @@ pub struct PluginMetricsSnapshot {
 /// One WASM policy plugin. The module is parsed once and instantiated per call; instance states are
 /// pooled, so calls do not allocate memory afresh.
 pub struct WasmPolicy {
-    module: Module,
+    module: Arc<Module>,
     /// Shown in logs and the dashboard.
     name: String,
     fail_mode: FailureMode,
@@ -105,7 +105,7 @@ impl WasmPolicy {
     ///
     /// on_response is optional: checked when present, otherwise the response hook is off.
     pub fn from_wasm(bytes: &[u8]) -> Result<Self, PolicyError> {
-        let module = Module::parse(bytes).map_err(PolicyError::Wasm)?;
+        let module = Arc::new(Module::parse(bytes).map_err(|e| PolicyError::Wasm(e.to_string()))?);
         if !module.has_memory_export("memory") {
             return Err(PolicyError::Wasm(
                 "memory export is missing or invalid".into(),

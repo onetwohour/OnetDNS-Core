@@ -42,6 +42,8 @@ const DEV_ALLOWED: &[&str] = &[
     "rcgen",
     // Turns WASM text into binary.
     "wat",
+    // Reads the official WebAssembly spec test scripts.
+    "wast",
 ];
 
 fn manifests() -> Vec<PathBuf> {

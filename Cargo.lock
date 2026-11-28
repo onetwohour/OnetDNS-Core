@@ -1095,6 +1095,7 @@ version = "0.1.7"
 dependencies = [
  "onetdns-core",
  "onetdns-proto",
+ "wast",
  "wat",
 ]
 

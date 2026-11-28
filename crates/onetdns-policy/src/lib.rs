@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 mod rules;
 mod wasm;
-mod wasmrt;
+pub mod wasmrt;
 
 pub use rules::{Rule, RuleEngine, TimeWindow};
 pub use wasm::{FailureMode, PluginMetricsSnapshot, WasmPolicy};

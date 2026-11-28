@@ -189,6 +189,30 @@ jobs:
         env:
           ONETDNS_SWEEP_ITERS: "1000000"
 
+  # The policy plugin interpreter against the official WebAssembly 3.0 core test scripts: every
+  # top-level .wast file of WebAssembly/testsuite at a pinned commit. Move the pin on purpose,
+  # after reading what the new scripts test.
+  wasm-spec:
+    name: WebAssembly 3.0 spec tests
+    runs-on: ubuntu-latest
+    env:
+      TESTSUITE_COMMIT: 4f4d692897d0fafc4cdd1c2c79f87e33f7cd12ba
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch WebAssembly/testsuite
+        run: |
+          git init -q "$RUNNER_TEMP/testsuite"
+          git -C "$RUNNER_TEMP/testsuite" fetch -q --depth 1 https://github.com/WebAssembly/testsuite.git "$TESTSUITE_COMMIT"
+          git -C "$RUNNER_TEMP/testsuite" checkout -q FETCH_HEAD
+      - name: Run the scripts
+        run: cargo test -p onetdns-policy --release --test spec -- --nocapture
+        env:
+          ONETDNS_WASM_TESTSUITE: ${{ runner.temp }}/testsuite
+          # Release for speed, but an arithmetic overflow in the interpreter must still panic.
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+
   # Differential test of the TLS first-message parsers against rustls. It is a separate
   # workspace so rustls never enters the shipped dependency graph. It fails when the TLS
   # server answers a ClientHello that rustls still rejects after the extensions this stack
