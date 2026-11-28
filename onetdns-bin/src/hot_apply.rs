@@ -55,6 +55,14 @@ impl<'a> Undo<'a> {
     }
 }
 
+pub(crate) fn anonymize_prefixes(cfg: &Config) -> Option<onetdns_control::AnonymizePrefixes> {
+    cfg.anonymize_client_ip
+        .then_some(onetdns_control::AnonymizePrefixes {
+            v4: cfg.anonymize_client_ip_v4_prefix,
+            v6: cfg.anonymize_client_ip_v6_prefix,
+        })
+}
+
 /// An empty path turns that storage off.
 pub(crate) fn persist_opts(cfg: &Config) -> onetdns_control::PersistOpts {
     onetdns_control::PersistOpts {
@@ -748,7 +756,7 @@ impl HotApplyDeps {
         if groups.contains(&ApplyGroup::QueryLog) {
             recorder.reconfigure(
                 next.querylog,
-                next.anonymize_client_ip,
+                anonymize_prefixes(next),
                 next.querylog_ignored.clone(),
                 next.querylog_capacity(),
                 next.querylog_retention_secs,

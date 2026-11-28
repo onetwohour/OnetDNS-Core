@@ -168,7 +168,8 @@ impl FromStr for IpNet {
     }
 }
 
-fn mask_addr(addr: IpAddr, prefix: u8) -> IpAddr {
+/// `addr` with every bit after the first `prefix` cleared.
+pub fn mask_addr(addr: IpAddr, prefix: u8) -> IpAddr {
     match addr {
         IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(u32::from(v4) & v4_mask(prefix))),
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & v6_mask(prefix))),

@@ -46,6 +46,8 @@ Top-level keys are indexed alphabetically below.
 [`allow_rules`](filtering.md#allow_rules)
 [`allowlists`](filtering.md#allowlists)
 [`anonymize_client_ip`](administration.md#anonymize_client_ip)
+[`anonymize_client_ip_v4_prefix`](administration.md#anonymize_client_ip_v4_prefix)
+[`anonymize_client_ip_v6_prefix`](administration.md#anonymize_client_ip_v6_prefix)
 
 ### B
 

@@ -2108,6 +2108,7 @@ Object.assign(I18N.en, {
   "인증서 발급 완료: ": "Certificate issued: ",
   "최대 부정 응답 TTL": "Maximum negative-response TTL",
   "클라이언트 차단 해제": "Unblock client",
+  "익명화된 주소": "Address is anonymized",
   "사전 갱신 시작 시점": "Prefetch TTL threshold",
   " q/s  ·  차단 ": " q/s  ·  blocked ",
   "ANY 타입 질의 차단": "Block ANY-type queries",
@@ -2398,6 +2399,7 @@ Object.assign(I18N.ja, {
   "인증서 발급 완료: ": "証明書発行完了: ",
   "최대 부정 응답 TTL": "否定応答 TTL の上限",
   "클라이언트 차단 해제": "クライアント遮断を解除",
+  "익명화된 주소": "匿名化されたアドレス",
   "사전 갱신 시작 시점": "プリフェッチ TTL しきい値",
   " q/s  ·  차단 ": " q/s  ·  遮断 ",
   "ANY 타입 질의 차단": "ANY タイプのクエリを遮断",
@@ -3893,6 +3895,7 @@ Object.assign(I18N.zh, {
   "인증서 발급 완료: ":"证书已签发：",
   "최대 부정 응답 TTL":"最大否定响应 TTL",
   "클라이언트 차단 해제":"取消拦截客户端",
+  "익명화된 주소":"地址已匿名化",
   "사전 갱신 시작 시점":"预先刷新开始时机",
   " q/s  ·  차단 ":" q/s  ·  拦截 ",
   "ANY 타입 질의 차단":"拦截 ANY 类型查询",
@@ -7656,7 +7659,10 @@ class Component extends DCLogic {
           R('span',{style:{fontFamily:mono,fontSize:12.5,color:'var(--fg2)'}},d.rcode))),
       R('div',{className:'od-actions'},
         actBtn(da.label, da.lift?'var(--ok)':'var(--block)', this.runDomainAction(d.qname, d.decision)),
-        actBtn(this.t(cBlocked?'클라이언트 차단 해제':'클라이언트 차단'), cBlocked?'var(--ok)':'var(--warn)', this.toggleBlockClient(d.client)))
+        // An anonymized address names no client, so a rule on it would block nobody.
+        this.state.security.anonymize
+          ? R('button',{className:'od-btn',disabled:true,title:this.t('익명화된 주소')},this.t('클라이언트 차단'))
+          : actBtn(this.t(cBlocked?'클라이언트 차단 해제':'클라이언트 차단'), cBlocked?'var(--ok)':'var(--warn)', this.toggleBlockClient(d.client)))
     );
     const stages=R('div',{},sec(this.t('상세')),
       ...d.stages.map((st,i)=>row(i,

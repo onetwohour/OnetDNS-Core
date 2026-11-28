@@ -1179,7 +1179,7 @@ impl ServeShared {
             );
             recorder.reconfigure(
                 cfg.querylog,
-                cfg.anonymize_client_ip,
+                hot_apply::anonymize_prefixes(cfg),
                 cfg.querylog_ignored.clone(),
                 cfg.querylog_capacity(),
                 cfg.querylog_retention_secs,
@@ -1203,7 +1203,7 @@ impl ServeShared {
             cfg.querylog_retention_secs,
             onetdns_control::RecorderOpts {
                 querylog: cfg.querylog,
-                anonymize: cfg.anonymize_client_ip,
+                anonymize: hot_apply::anonymize_prefixes(cfg),
                 ignored: cfg.querylog_ignored.clone(),
                 stats_retention_secs: cfg.stats_retention_secs,
             },

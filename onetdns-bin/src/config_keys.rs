@@ -852,6 +852,18 @@ static KEYS: &[KeySpec] = &[
     key!(querylog_size, Hot(QueryLog), Shared, Lanes::OPEN),
     key!(querylog_retention_secs, Hot(QueryLog), Shared, Lanes::OPEN,),
     key!(anonymize_client_ip, Hot(QueryLog), Shared, Lanes::OPEN),
+    key!(
+        anonymize_client_ip_v4_prefix,
+        Hot(QueryLog),
+        Shared,
+        Lanes::OPEN
+    ),
+    key!(
+        anonymize_client_ip_v6_prefix,
+        Hot(QueryLog),
+        Shared,
+        Lanes::OPEN
+    ),
     key!(querylog_ignored, Hot(QueryLog), Shared, Lanes::OPEN),
     key!(stats_retention_secs, Hot(QueryLog), Shared, Lanes::OPEN),
     key!(querylog_file, Hot(Persistence), Node, Lanes::OPEN),

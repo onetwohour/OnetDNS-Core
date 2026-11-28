@@ -213,7 +213,33 @@ Removes query-log entries older than this age from memory.
 anonymize_client_ip = false
 ```
 
-Masks part of each client address before writing it to the query log.
+Clears the tail of client addresses in the query log and statistics, keeping the leading bits set by `anonymize_client_ip_v4_prefix` and `anonymize_client_ip_v6_prefix`. Server log lines keep whole addresses.
+
+### `anonymize_client_ip_v4_prefix`
+
+**Type:** integer
+**Default:** `24`
+
+**TOML:**
+
+```toml
+anonymize_client_ip_v4_prefix = 24
+```
+
+Leading bits of an IPv4 address kept when `anonymize_client_ip` is on, from 0 to 31.
+
+### `anonymize_client_ip_v6_prefix`
+
+**Type:** integer
+**Default:** `48`
+
+**TOML:**
+
+```toml
+anonymize_client_ip_v6_prefix = 48
+```
+
+Leading bits of an IPv6 address kept when `anonymize_client_ip` is on, from 0 to 64.
 
 ### `querylog_ignored`
 
@@ -223,7 +249,7 @@ Masks part of each client address before writing it to the query log.
 **TOML:**
 
 ```toml
-querylog_ignored = ["192.168.1.50/32"]
+querylog_ignored = ["example.com"]
 ```
 
 Queries for these domains and descendants are omitted from the query log.

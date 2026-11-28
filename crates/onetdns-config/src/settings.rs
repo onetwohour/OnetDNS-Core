@@ -969,6 +969,10 @@ pub struct Config {
 
     pub anonymize_client_ip: bool,
 
+    pub anonymize_client_ip_v4_prefix: u8,
+
+    pub anonymize_client_ip_v6_prefix: u8,
+
     pub querylog_ignored: Vec<String>,
 
     pub stats_retention_secs: u64,
@@ -1266,6 +1270,8 @@ impl Default for Config {
             querylog_size: 200,
             querylog_retention_secs: 0,
             anonymize_client_ip: false,
+            anonymize_client_ip_v4_prefix: 24,
+            anonymize_client_ip_v6_prefix: 48,
             querylog_ignored: vec![],
             stats_retention_secs: 0,
             querylog_file: None,
@@ -1765,6 +1771,24 @@ impl Config {
     /// Refuses only values that are wrong in themselves; settings that will not work under current
     /// conditions go to `soft`.
     fn check(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
+        for (key, value, max) in [
+            (
+                "anonymize_client_ip_v4_prefix",
+                self.anonymize_client_ip_v4_prefix,
+                31,
+            ),
+            (
+                "anonymize_client_ip_v6_prefix",
+                self.anonymize_client_ip_v6_prefix,
+                64,
+            ),
+        ] {
+            if value > max {
+                return Err(ConfigError::Invalid(format!(
+                    "Set `{key}` to a value from 0 to {max}"
+                )));
+            }
+        }
         if matches!(self.backend, BackendKind::Forward | BackendKind::Split)
             && self.upstreams.is_empty()
             && self.upstream_urls.is_empty()
@@ -3317,6 +3341,14 @@ impl Config {
             self.querylog_retention_secs.to_string(),
         );
         kv("anonymize_client_ip", self.anonymize_client_ip.to_string());
+        kv(
+            "anonymize_client_ip_v4_prefix",
+            self.anonymize_client_ip_v4_prefix.to_string(),
+        );
+        kv(
+            "anonymize_client_ip_v6_prefix",
+            self.anonymize_client_ip_v6_prefix.to_string(),
+        );
         kv("querylog_ignored", sarr(&self.querylog_ignored));
         kv(
             "stats_retention_secs",
@@ -4011,6 +4043,8 @@ fn strict_check(root: &Value) -> Result<(), ConfigError> {
         "cname_limit",
         "dname_limit",
         "ns_recursion_limit",
+        "anonymize_client_ip_v4_prefix",
+        "anonymize_client_ip_v6_prefix",
     ] {
         check_int_range::<u8>(root, key)?;
     }
@@ -5822,6 +5856,8 @@ const KNOWN_KEYS: &[&str] = &[
     "querylog_size",
     "querylog_retention_secs",
     "anonymize_client_ip",
+    "anonymize_client_ip_v4_prefix",
+    "anonymize_client_ip_v6_prefix",
     "querylog_ignored",
     "stats_retention_secs",
     "querylog_file",
@@ -6346,6 +6382,12 @@ pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
     c.querylog_size = gusize(root, "querylog_size", d.querylog_size);
     c.querylog_retention_secs = gu64(root, "querylog_retention_secs", d.querylog_retention_secs);
     c.anonymize_client_ip = gbool(root, "anonymize_client_ip", d.anonymize_client_ip);
+    c.anonymize_client_ip_v4_prefix = gi64(root, "anonymize_client_ip_v4_prefix")
+        .map(|i| i as u8)
+        .unwrap_or(d.anonymize_client_ip_v4_prefix);
+    c.anonymize_client_ip_v6_prefix = gi64(root, "anonymize_client_ip_v6_prefix")
+        .map(|i| i as u8)
+        .unwrap_or(d.anonymize_client_ip_v6_prefix);
     c.querylog_ignored = gstrvec(root, "querylog_ignored");
     c.stats_retention_secs = gu64(root, "stats_retention_secs", d.stats_retention_secs);
     c.querylog_file = gstr(root, "querylog_file").map(PathBuf::from);
@@ -7553,6 +7595,35 @@ answer = \"target.example\"
         let cfg = Config::from_toml_str("querylog_size = 0\n").unwrap();
         assert_eq!(cfg.querylog_capacity(), 1);
         assert!(Config::default().advisories().is_empty());
+    }
+
+    #[test]
+    fn anonymize_prefixes_stay_in_range() {
+        let cfg = Config::default();
+        assert_eq!(
+            (
+                cfg.anonymize_client_ip_v4_prefix,
+                cfg.anonymize_client_ip_v6_prefix
+            ),
+            (24, 48)
+        );
+        for (toml, ok) in [
+            (
+                "anonymize_client_ip_v4_prefix = 31\nanonymize_client_ip_v6_prefix = 64\n",
+                true,
+            ),
+            (
+                "anonymize_client_ip_v4_prefix = 0\nanonymize_client_ip_v6_prefix = 0\n",
+                true,
+            ),
+            ("anonymize_client_ip_v4_prefix = 32\n", false),
+            ("anonymize_client_ip_v6_prefix = 65\n", false),
+            ("anonymize_client_ip_v4_prefix = 256\n", false),
+            ("anonymize_client_ip_v4_prefix = -1\n", false),
+        ] {
+            let result = Config::from_toml_str(toml).and_then(|cfg| cfg.validate());
+            assert_eq!(result.is_ok(), ok, "{toml}");
+        }
     }
 
     #[test]

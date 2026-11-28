@@ -13,7 +13,7 @@ pub use api::{
 };
 pub use dnstap::{DnstapProtocol, DnstapWriter};
 pub use metrics::{
-    channel, Action, EventDiag, Metrics, MetricsSnapshot, PersistOpts, QueryEvent, Recorder,
-    RecorderOpts, RequestTimer, Stats, TopLists,
+    channel, Action, AnonymizePrefixes, EventDiag, Metrics, MetricsSnapshot, PersistOpts,
+    QueryEvent, Recorder, RecorderOpts, RequestTimer, Stats, TopLists,
 };
 pub use password::{hash_password, verify_password, PasswordError};

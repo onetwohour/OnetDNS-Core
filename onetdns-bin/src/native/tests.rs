@@ -630,7 +630,7 @@ fn wire_cache_hits_are_timed_from_the_datagram_arrival() {
         3600,
         onetdns_control::RecorderOpts {
             querylog: true,
-            anonymize: false,
+            anonymize: None,
             ignored: vec![],
             stats_retention_secs: 3600,
         },
@@ -3452,7 +3452,7 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         0,
         onetdns_control::RecorderOpts {
             querylog: true,
-            anonymize: false,
+            anonymize: None,
             ignored: Vec::new(),
             stats_retention_secs: 0,
         },
@@ -4089,7 +4089,7 @@ fn filter_block_records_the_subscription_list() {
         3600,
         onetdns_control::RecorderOpts {
             querylog: true,
-            anonymize: false,
+            anonymize: None,
             ignored: vec![],
             stats_retention_secs: 3600,
         },
@@ -4617,7 +4617,7 @@ fn querylog_recorder() -> (onetdns_control::Recorder, onetdns_control::Stats) {
         3600,
         onetdns_control::RecorderOpts {
             querylog: true,
-            anonymize: false,
+            anonymize: None,
             ignored: vec![],
             stats_retention_secs: 3600,
         },
@@ -5281,7 +5281,7 @@ fn parity_server_recording(
         3600,
         onetdns_control::RecorderOpts {
             querylog: true,
-            anonymize: false,
+            anonymize: None,
             ignored: vec![],
             stats_retention_secs: 3600,
         },
@@ -6614,7 +6614,7 @@ fn wire_lane_block_answers_match_the_normal_path() {
             3600,
             onetdns_control::RecorderOpts {
                 querylog: true,
-                anonymize: false,
+                anonymize: None,
                 ignored: vec![],
                 stats_retention_secs: 3600,
             },

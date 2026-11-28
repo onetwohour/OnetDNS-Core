@@ -10,9 +10,9 @@ use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -646,7 +646,6 @@ pub struct QueryEvent {
 #[derive(Debug)]
 /// The minimum a top-list update needs.
 struct StatEvent {
-    /// Already anonymized when configured.
     client: IpAddr,
     name: Option<Name>,
     /// Selects the blocked top list.
@@ -672,6 +671,8 @@ enum CollectorEvent {
     Export(mpsc::SyncSender<Vec<u8>>),
     /// Counts everything still queued, then adds a predecessor's state.
     Merge(Box<crate::persist::CarriedStats>, mpsc::SyncSender<()>),
+    /// Masks the clients already recorded and rewrites the files.
+    Anonymize(AnonymizePrefixes),
 }
 
 impl QueryEvent {
@@ -752,7 +753,8 @@ impl PersistOpts {
 pub struct RecorderOpts {
     pub querylog: bool,
 
-    pub anonymize: bool,
+    /// `None` keeps whole addresses.
+    pub anonymize: Option<AnonymizePrefixes>,
 
     pub ignored: Vec<String>,
 
@@ -763,7 +765,7 @@ impl Default for RecorderOpts {
     fn default() -> Self {
         Self {
             querylog: true,
-            anonymize: false,
+            anonymize: None,
             ignored: vec![],
             stats_retention_secs: 0,
         }
@@ -799,7 +801,8 @@ pub struct Recorder {
     /// A live update that adds a management address must set it true. Some update paths do not
     /// rebuild the generation, so they must set it again in place.
     collecting: Arc<AtomicBool>,
-    anonymize: Arc<AtomicBool>,
+    /// The collector applies it to every event it takes in.
+    anonymize: Arc<AnonymizeState>,
     /// Lowercase, without a trailing dot.
     ignored: Arc<RwLock<Vec<Box<str>>>>,
 
@@ -858,14 +861,17 @@ impl Recorder {
     pub fn reconfigure(
         &self,
         querylog: bool,
-        anonymize: bool,
+        anonymize: Option<AnonymizePrefixes>,
         ignored: Vec<String>,
         log_cap: usize,
         retention_secs: u64,
         stats_retention_secs: u64,
     ) {
         self.querylog.store(querylog, Ordering::Release);
-        self.anonymize.store(anonymize, Ordering::Release);
+        let previous = self.anonymize.swap(anonymize);
+        if let Some(prefixes) = anonymize.filter(|_| previous != anonymize) {
+            let _ = self.log_tx.send(CollectorEvent::Anonymize(prefixes));
+        }
         let ignored_active = !ignored.is_empty();
         *self
             .ignored
@@ -1033,16 +1039,11 @@ impl Recorder {
 
         // The address goes by value; stringifying it where it is used avoids the worker allocating
         // and the collector freeing.
-        let client_s = if self.anonymize.load(Ordering::Acquire) {
-            anonymize_ip(client)
-        } else {
-            client
-        };
         if !do_log {
             // Top lists look only at name, client, and action. A whole QueryEvent would write,
             // move, and drop eight empty Strings and log-only fields through the slot.
             let ev = StatEvent {
-                client: client_s,
+                client,
                 name: name.cloned(),
                 action,
             };
@@ -1075,7 +1076,7 @@ impl Recorder {
         let ev = QueryEvent {
             id: 0,
             ts_ms: now_ms(),
-            client: client_s,
+            client,
             name: name.cloned(),
             qtype: qtype.map(|t| t.name().to_string()).unwrap_or_default(),
             transport: transport.name(),
@@ -1230,18 +1231,65 @@ fn suffix_matches(name: &str, d: &str) -> bool {
             && name.as_bytes()[name.len() - d.len() - 1] == b'.')
 }
 
-/// Masks the host part, so stats stay useful without identifying a person.
-fn anonymize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], 0))
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
+/// Leading bits kept of each client address when anonymizing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnonymizePrefixes {
+    pub v4: u8,
+    pub v6: u8,
+}
+
+impl AnonymizePrefixes {
+    pub fn mask(self, ip: IpAddr) -> IpAddr {
+        let ip = ip.to_canonical();
+        let prefix = if ip.is_ipv4() { self.v4 } else { self.v6 };
+        onetdns_core::ipnet::mask_addr(ip, prefix)
     }
+}
+
+/// One atomic, so a reader never mixes an old and a new setting.
+struct AnonymizeState(AtomicU32);
+
+impl AnonymizeState {
+    fn new(prefixes: Option<AnonymizePrefixes>) -> Self {
+        Self(AtomicU32::new(Self::encode(prefixes)))
+    }
+
+    fn load(&self) -> Option<AnonymizePrefixes> {
+        Self::decode(self.0.load(Ordering::Acquire))
+    }
+
+    /// Returns the previous setting.
+    fn swap(&self, prefixes: Option<AnonymizePrefixes>) -> Option<AnonymizePrefixes> {
+        Self::decode(self.0.swap(Self::encode(prefixes), Ordering::AcqRel))
+    }
+
+    fn encode(prefixes: Option<AnonymizePrefixes>) -> u32 {
+        prefixes.map_or(0, |p| (1 << 16) | (u32::from(p.v4) << 8) | u32::from(p.v6))
+    }
+
+    fn decode(bits: u32) -> Option<AnonymizePrefixes> {
+        (bits >> 16 != 0).then_some(AnonymizePrefixes {
+            v4: (bits >> 8) as u8,
+            v6: bits as u8,
+        })
+    }
+}
+
+fn mask_recorded(
+    prefixes: AnonymizePrefixes,
+    recent: &Mutex<VecDeque<QueryEvent>>,
+    top: &Mutex<TopCounters>,
+) {
+    for event in recent.lock_recover().iter_mut() {
+        event.client = prefixes.mask(event.client);
+    }
+    let mut top = top.lock_recover();
+    for (client, count) in std::mem::take(&mut top.clients) {
+        let merged = top.clients.entry(prefixes.mask(client)).or_insert(0);
+        *merged = merged.saturating_add(count);
+    }
+    // Rebuilt from the map on the next eviction.
+    top.clients_heap.clear();
 }
 
 fn add_saturating(counter: &AtomicU64, value: u64) {
@@ -1918,6 +1966,7 @@ pub fn channel(
     persist: PersistOpts,
 ) -> (Recorder, Stats) {
     let (tx, rx) = mpsc::sync_channel::<CollectorEvent>(queue.max(1));
+    let anonymize = Arc::new(AnonymizeState::new(opts.anonymize));
     let stat_slots: Arc<Vec<Mutex<StatSlot>>> = Arc::new(
         (0..STAT_SLOTS)
             .map(|_| Mutex::new(StatSlot::default()))
@@ -2065,6 +2114,7 @@ pub fn channel(
     let log_cap_t = log_cap_state.clone();
 
     let persist_state_t = persist_state.clone();
+    let anonymize_t = anonymize.clone();
 
     let collector_stop = stop.clone();
     let collector_slots = stat_slots.clone();
@@ -2074,12 +2124,16 @@ pub fn channel(
         .spawn(move || {
             let mut last_flush = Instant::now();
             let mut dirty = false;
+            let mut flush_now = false;
             let mut persist_warnings = PersistWarnings::default();
 
             // Also the slot drain period. Too long and slots overflow, turning stats into a sample:
             // total slot capacity must exceed the queries arriving in this time.
             let poll_interval = Duration::from_millis(20);
             let process = |mut ev: QueryEvent| {
+                if let Some(prefixes) = anonymize_t.load() {
+                    ev.client = prefixes.mask(ev.client);
+                }
                 if ev.log {
                     ev.id = next_event_id.get();
                     next_event_id.set(next_event_id.get().saturating_add(1));
@@ -2104,10 +2158,11 @@ pub fn channel(
                         continue;
                     }
                     seen = true;
+                    let anonymize = anonymize_t.load();
                     let mut top = top_c.lock_recover();
                     for ev in batch {
                         process_stat_values_locked(
-                            &ev.client,
+                            &anonymize.map_or(ev.client, |prefixes| prefixes.mask(ev.client)),
                             ev.name.as_ref(),
                             matches!(ev.action, Action::Blocked),
                             &mut top,
@@ -2172,8 +2227,17 @@ pub fn channel(
                             &retention_t,
                             &log_cap_t,
                         );
+                        if let Some(prefixes) = anonymize_t.load() {
+                            mask_recorded(prefixes, &buf, &top_c);
+                        }
                         dirty = true;
                         let _ = reply.send(());
+                    }
+                    Ok(CollectorEvent::Anonymize(prefixes)) => {
+                        mask_recorded(prefixes, &buf, &top_c);
+                        dirty = true;
+                        // Whole addresses must not stay on disk until the next period.
+                        flush_now = true;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -2217,11 +2281,15 @@ pub fn channel(
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
                 let flush_interval = Duration::from_secs(persist.flush_secs.max(1));
-                if persist.enabled() && dirty && last_flush.elapsed() >= flush_interval {
+                if persist.enabled()
+                    && dirty
+                    && (flush_now || last_flush.elapsed() >= flush_interval)
+                {
                     flush_persist(&persist, &metrics_t, &top_c, &buf, &mut persist_warnings);
                     last_flush = Instant::now();
                     dirty = false;
                 }
+                flush_now = false;
             }
         }) {
         Ok(thread) => Some(thread),
@@ -2230,6 +2298,10 @@ pub fn channel(
             None
         }
     };
+    // Files saved while whole addresses were kept.
+    if let Some(prefixes) = opts.anonymize {
+        let _ = tx.send(CollectorEvent::Anonymize(prefixes));
+    }
     let runtime = Arc::new(RecorderRuntime {
         stop,
         sampler: Mutex::new(sampler),
@@ -2244,7 +2316,7 @@ pub fn channel(
             stat_collector_idle,
             querylog: Arc::new(AtomicBool::new(opts.querylog)),
             collecting: Arc::new(AtomicBool::new(true)),
-            anonymize: Arc::new(AtomicBool::new(opts.anonymize)),
+            anonymize,
             ignored_active: Arc::new(AtomicBool::new(!opts.ignored.is_empty())),
             ignored: Arc::new(RwLock::new(normalize_ignored(opts.ignored))),
             log_cap: log_cap_state.clone(),
@@ -2273,6 +2345,7 @@ pub(crate) fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn ask(recorder: &Recorder, name: &str, action: Action, log: bool) {
         recorder.record(
@@ -2923,7 +2996,14 @@ mod tests {
         assert_eq!(recorder.metrics().snapshot().total, 3);
         assert_eq!(stats.recent(8).len(), 3);
 
-        recorder.reconfigure(false, true, vec!["x".into()], 16, 120, 600);
+        recorder.reconfigure(
+            false,
+            Some(AnonymizePrefixes { v4: 24, v6: 48 }),
+            vec!["x".into()],
+            16,
+            120,
+            600,
+        );
 
         assert_eq!(
             recorder.metrics().snapshot().total,
@@ -2963,7 +3043,7 @@ mod tests {
                 });
             }
         }
-        recorder.reconfigure(true, false, Vec::new(), 2, 0, 0);
+        recorder.reconfigure(true, None, Vec::new(), 2, 0, 0);
         let recent = stats.recent(8);
         assert_eq!(recent.len(), 2);
         assert_eq!(
@@ -3158,15 +3238,93 @@ mod tests {
     }
 
     #[test]
-    fn anonymize_masks_host() {
-        assert_eq!(
-            anonymize_ip("203.0.113.45".parse().unwrap()).to_string(),
-            "203.0.113.0"
+    fn anonymizing_keeps_the_configured_leading_bits() {
+        let mask = |v4, v6, ip: &str| {
+            AnonymizePrefixes { v4, v6 }
+                .mask(ip.parse().unwrap())
+                .to_string()
+        };
+        assert_eq!(mask(24, 48, "203.0.113.45"), "203.0.113.0");
+        assert_eq!(mask(16, 48, "203.0.113.45"), "203.0.0.0");
+        assert_eq!(mask(24, 48, "2001:db8:1:2:3:4:5:6"), "2001:db8:1::");
+        assert_eq!(mask(24, 64, "2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+        assert_eq!(mask(24, 48, "::ffff:203.0.113.45"), "203.0.113.0");
+        assert_eq!(mask(0, 0, "203.0.113.45"), "0.0.0.0");
+        for setting in [
+            None,
+            Some(AnonymizePrefixes { v4: 0, v6: 0 }),
+            Some(AnonymizePrefixes { v4: 31, v6: 64 }),
+        ] {
+            assert_eq!(AnonymizeState::new(setting).load(), setting);
+        }
+    }
+
+    #[test]
+    /// Turning anonymization on masks what was recorded before as well as what comes after.
+    fn anonymizing_masks_recorded_clients_too() {
+        let (recorder, stats) =
+            channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+        ask(&recorder, "before.example", Action::Resolved, true);
+        ask(&recorder, "stat-only.example", Action::Resolved, false);
+        recorder.reconfigure(
+            true,
+            Some(AnonymizePrefixes { v4: 16, v6: 48 }),
+            vec![],
+            100,
+            0,
+            0,
         );
-        assert_eq!(
-            anonymize_ip("2001:db8:1:2:3:4:5:6".parse().unwrap()).to_string(),
-            "2001:db8:1:2::"
-        );
+        ask(&recorder, "after.example", Action::Resolved, true);
+        // Answered after the collector has handled everything sent before.
+        recorder.export_state().unwrap();
+        let clients: Vec<String> = stats
+            .recent
+            .lock_recover()
+            .iter()
+            .map(|event| event.client.to_string())
+            .collect();
+        assert_eq!(clients, ["192.0.0.0", "192.0.0.0"]);
+        assert_eq!(stats.top(10).clients, [("192.0.0.0".to_string(), 3)]);
+    }
+
+    #[test]
+    /// Started with anonymization on, the recorder masks what it loads from files and what a
+    /// predecessor hands over, and rewrites the files.
+    fn an_anonymizing_recorder_masks_loaded_and_carried_clients() {
+        let dir = std::env::temp_dir().join(format!(
+            "onetdns-anonymize-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let persist = PersistOpts {
+            querylog_file: Some(dir.join("querylog.jsonl")),
+            stats_file: Some(dir.join("stats.json")),
+            flush_secs: 3_600,
+        };
+        let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), persist.clone());
+        ask(&old, "saved.example", Action::Resolved, true);
+        let carried = old.export_state().unwrap();
+        old_stats.flush_persisted().unwrap();
+        drop((old, old_stats));
+
+        let opts = RecorderOpts {
+            anonymize: Some(AnonymizePrefixes { v4: 24, v6: 48 }),
+            ..RecorderOpts::default()
+        };
+        let (new, stats) = channel(64, 100, 0, opts, persist.clone());
+        new.merge_state(&carried).unwrap();
+        for event in stats.recent.lock_recover().iter() {
+            assert_eq!(event.client.to_string(), "192.0.2.0");
+        }
+        assert_eq!(stats.top(10).clients, [("192.0.2.0".to_string(), 2)]);
+        for file in [&persist.querylog_file, &persist.stats_file] {
+            let text = std::fs::read_to_string(file.as_ref().unwrap()).unwrap();
+            assert!(!text.contains("192.0.2.1"), "{text}");
+            assert!(text.contains("192.0.2.0"), "{text}");
+        }
+        drop((new, stats));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3555,7 +3713,7 @@ mod tests {
         record(&ignored);
         assert_eq!(total(), 1);
 
-        rec.reconfigure(true, false, vec!["ignored.test".to_string()], 100, 0, 0);
+        rec.reconfigure(true, None, vec!["ignored.test".to_string()], 100, 0, 0);
         record(&ignored);
         assert_eq!(total(), 1, "무시 도메인은 카운트되지 않음");
 
@@ -3699,7 +3857,7 @@ mod tests {
         let (rec, stats) = channel(8, 32, 0, RecorderOpts::default(), PersistOpts::default());
         assert_eq!(stats.log_cap.load(Ordering::Acquire), 32);
 
-        rec.reconfigure(true, false, Vec::new(), 512, 0, 0);
+        rec.reconfigure(true, None, Vec::new(), 512, 0, 0);
         assert_eq!(stats.log_cap.load(Ordering::Acquire), 512);
     }
 
