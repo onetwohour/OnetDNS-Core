@@ -40,7 +40,7 @@ pub(crate) fn native_tls_material(
             format!("Could not read the TLS certificate or private key: {error}")
         });
     }
-    Err("There is no TLS certificate for the encrypted DNS listening addresses".to_string())
+    Err("There is no TLS certificate for the encrypted DNS listening addresses; set tls_cert and tls_key, or tls_self_signed_host".to_string())
 }
 
 /// Next to the config file. Stamps and Apple profiles pin this certificate, so it must outlive a

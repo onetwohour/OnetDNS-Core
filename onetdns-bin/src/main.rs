@@ -2480,6 +2480,10 @@ fn runtime_preflight(cfg: &Config) -> Result<(), String> {
     if let Some(path) = &cfg.tls_client_ca {
         load_client_ca(path)?;
     }
+    // The self-signed certificate is made at startup, so only a configured one can be missing.
+    if cfg.tls_enabled() && cfg.tls_self_signed_host.is_none() {
+        tls_material::native_tls_material(cfg, None)?;
+    }
     let services = cfg.blocked_services.iter().chain(
         cfg.clients
             .iter()
