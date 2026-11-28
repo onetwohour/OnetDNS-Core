@@ -3578,7 +3578,7 @@ fn first_bind_conflict(addrs: &[(SocketAddr, &str)]) -> Option<String> {
             if overlap {
                 if a_ip == b_ip {
                     return Some(format!(
-                        "DNS listening address conflict: {la}={a} and {lb}={b} are the same address"
+                        "Listening address conflict: {la}={a} and {lb}={b} are the same address"
                     ));
                 }
                 let a_covers_b =
@@ -3589,7 +3589,7 @@ fn first_bind_conflict(addrs: &[(SocketAddr, &str)]) -> Option<String> {
                     ((b, lb), (a, la))
                 };
                 return Some(format!(
-                    "DNS listening address conflict: {wide_label}={wide} already covers {narrow_label}={narrow}; keep only one of them"
+                    "Listening address conflict: {wide_label}={wide} already covers {narrow_label}={narrow}; keep only one of them"
                 ));
             }
         }
