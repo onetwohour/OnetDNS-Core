@@ -12,6 +12,7 @@
 
 mod hostile;
 mod pairwise;
+mod random;
 mod values;
 
 use std::collections::HashMap;
@@ -1802,40 +1803,12 @@ fn plan(external: bool, fixtures: &Path, secrets: &Secrets) -> Matrix {
     // Keys with more values first: their pairs are the hardest to fit.
     let mut order: Vec<usize> = (0..params.len()).collect();
     order.sort_by_key(|&k| (std::cmp::Reverse(sizes[k]), k));
-    let mut check = |row: &pairwise::Row| -> Result<(), String> {
-        let text = render(&params, row, &mut |name| {
-            validation_env_var(name, fixtures, secrets)
-        });
-        Config::from_toml_str(&text)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    };
-    // The server's own check: what validation allows but startup would refuse.
-    let check_file = fixtures.join("check.toml");
+    let mut check = |row: &pairwise::Row| validate_row(&params, row, fixtures, secrets);
     let mut confirmed: HashMap<pairwise::Row, Result<(), String>> = HashMap::new();
     let mut confirm = |row: &pairwise::Row| -> Result<(), String> {
         confirmed
             .entry(row.clone())
-            .or_insert_with(|| {
-                let text = render(&params, row, &mut |name| {
-                    validation_env_var(name, fixtures, secrets)
-                });
-                std::fs::write(&check_file, text).unwrap();
-                let output = Command::new(PROGRAM)
-                    .args(["--cli", "check", "--config"])
-                    .arg(&check_file)
-                    .env("ONETDNS_LOG", "error")
-                    .stdin(Stdio::null())
-                    .output()
-                    .expect("check 명령을 실행하지 못했습니다");
-                if output.status.success() {
-                    Ok(())
-                } else {
-                    // The last line is the error the command returns.
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    Err(stderr.trim().lines().last().unwrap_or("").to_string())
-                }
-            })
+            .or_insert_with(|| server_check(&params, row, fixtures, secrets))
             .clone()
     };
     let named = |reason: &str| named_keys(&params, reason);
@@ -1844,6 +1817,76 @@ fn plan(external: bool, fixtures: &Path, secrets: &Secrets) -> Matrix {
         params,
         rows: planned.rows,
         infeasible: planned.infeasible,
+    }
+}
+
+fn validate_row(
+    params: &[Param],
+    row: &[u8],
+    fixtures: &Path,
+    secrets: &Secrets,
+) -> Result<(), String> {
+    let text = render(params, row, &mut |name| {
+        validation_env_var(name, fixtures, secrets)
+    });
+    Config::from_toml_str(&text)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// The server's own check: what validation allows but startup would refuse.
+fn server_check(
+    params: &[Param],
+    row: &[u8],
+    fixtures: &Path,
+    secrets: &Secrets,
+) -> Result<(), String> {
+    let text = render(params, row, &mut |name| {
+        validation_env_var(name, fixtures, secrets)
+    });
+    let check_file = fixtures.join("check.toml");
+    std::fs::write(&check_file, text).unwrap();
+    let output = Command::new(PROGRAM)
+        .args(["--cli", "check", "--config"])
+        .arg(&check_file)
+        .env("ONETDNS_LOG", "error")
+        .stdin(Stdio::null())
+        .output()
+        .expect("check 명령을 실행하지 못했습니다");
+    if output.status.success() {
+        Ok(())
+    } else {
+        // The last line is the error the command returns.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(stderr.trim().lines().last().unwrap_or("").to_string())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Local,
+    External,
+    /// `rows` rows drawn from `seed`.
+    Random {
+        seed: u64,
+        rows: usize,
+    },
+}
+
+fn random_plan(fixtures: &Path, secrets: &Secrets, seed: u64, count: usize) -> Matrix {
+    let mut params = params(false);
+    let mut rng = random::Rng::new(seed);
+    let rows = random::plan(
+        &mut params,
+        count,
+        &mut rng,
+        &mut |params, row| validate_row(params, row, fixtures, secrets),
+        &mut |params, row| server_check(params, row, fixtures, secrets),
+    );
+    Matrix {
+        params,
+        rows,
+        infeasible: Vec::new(),
     }
 }
 
@@ -1869,11 +1912,26 @@ fn scratch_root(label: &str) -> PathBuf {
     root
 }
 
-fn run_matrix(external: bool) {
-    let root = scratch_root(if external { "external" } else { "local" });
+fn run_matrix(mode: Mode) {
+    let external = matches!(mode, Mode::External);
+    let root = scratch_root(match mode {
+        Mode::Local => "local",
+        Mode::External => "external",
+        Mode::Random { .. } => "random",
+    });
     let fixtures = Fixtures::create(&root);
     let secrets = Secrets::new();
-    let matrix = plan(external, &fixtures.dir, &secrets);
+    let listed: Vec<usize> = params(external).iter().map(|p| p.values.len()).collect();
+    let (matrix, mut traffic_rng) = match mode {
+        Mode::Random { seed, rows } => {
+            eprintln!("live matrix: 무작위 시드 {seed} (ONETDNS_LIVE_SEED 로 다시 돌립니다)");
+            (
+                random_plan(&fixtures.dir, &secrets, seed, rows),
+                Some(random::Rng::new(!seed)),
+            )
+        }
+        _ => (plan(external, &fixtures.dir, &secrets), None),
+    };
     eprintln!(
         "live matrix: 키 {} 개, 행 {} 개, 성립하지 않는 쌍 {} 개",
         matrix.params.len(),
@@ -1939,6 +1997,8 @@ fn run_matrix(external: bool) {
         external,
     };
     let mut failures: Vec<String> = Vec::new();
+    // Probe results of random rows, for a person to judge.
+    let mut notes: Vec<String> = Vec::new();
     for (index, row) in matrix.rows.iter().enumerate() {
         if only.as_ref().is_some_and(|only| !only.contains(&index)) {
             continue;
@@ -1956,7 +2016,21 @@ fn run_matrix(external: bool) {
         match server.wait_ready(&current.cfg) {
             Err(error) => row_failures.push(format!("시작: {error}")),
             Ok(_) => {
-                row_failures.extend(probe.run(&current, &dir));
+                let probed = probe.run(&current, &dir);
+                match traffic_rng.as_mut() {
+                    // A drawn config may answer a probe differently for a valid reason.
+                    Some(rng) => {
+                        notes.extend(probed.into_iter().map(|n| format!("행 {index:03}: {n}")));
+                        let traffic = random::traffic(&current.cfg, rng);
+                        eprintln!(
+                            "행 {index:03}: 무작위 질의 {} 개 중 {} 개 응답; {}",
+                            traffic.sent,
+                            traffic.answered,
+                            random::describe(&matrix.params, &listed, row)
+                        );
+                    }
+                    None => row_failures.extend(probed),
+                }
                 // Into the next row, the first for the last one.
                 let next_index = (index + 1) % matrix.rows.len();
                 if let Some(port) = control_port(&current) {
@@ -1982,11 +2056,17 @@ fn run_matrix(external: bool) {
                                 Ok(())
                             };
                             match ready {
-                                Ok(()) => row_failures.extend(
-                                    probe.run(&next, &dir).into_iter().map(|failure| {
-                                        format!("행 {next_index} 로 다시 읽은 뒤 {failure}")
-                                    }),
-                                ),
+                                Ok(()) => {
+                                    let probed =
+                                        probe.run(&next, &dir).into_iter().map(|failure| {
+                                            format!("행 {next_index} 로 다시 읽은 뒤 {failure}")
+                                        });
+                                    if traffic_rng.is_some() {
+                                        notes.extend(probed.map(|n| format!("행 {index:03}: {n}")));
+                                    } else {
+                                        row_failures.extend(probed);
+                                    }
+                                }
                                 Err(error) => row_failures
                                     .push(format!("행 {next_index} 로 다시 읽기: {error}")),
                             }
@@ -2069,6 +2149,12 @@ fn run_matrix(external: bool) {
         }
     }
     stop.store(true, Ordering::Relaxed);
+    if !notes.is_empty() {
+        eprintln!("탐침이 기대와 다른 무작위 행 결과 {} 개:", notes.len());
+        for note in &notes {
+            eprintln!("  {note:.400}");
+        }
+    }
     assert!(
         failures.is_empty(),
         "실패한 행 {} 개\n\n{}",
@@ -2114,11 +2200,30 @@ fn every_key_has_live_values_or_a_reason() {
 
 #[test]
 fn live_matrix_local() {
-    run_matrix(false);
+    run_matrix(Mode::Local);
 }
 
 #[test]
 #[ignore = "public upstreams and relays; see docs/development/verification.md"]
 fn live_matrix_external() {
-    run_matrix(true);
+    run_matrix(Mode::External);
+}
+
+#[test]
+#[ignore = "random configs and traffic; see docs/development/verification.md"]
+fn live_matrix_random() {
+    let seed = std::env::var("ONETDNS_LIVE_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+        });
+    let rows = std::env::var("ONETDNS_LIVE_RANDOM_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(12);
+    run_matrix(Mode::Random { seed, rows });
 }
