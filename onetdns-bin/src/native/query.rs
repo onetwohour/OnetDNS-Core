@@ -380,10 +380,12 @@ impl NativeServer {
                     }
                 },
                 None if f.cookies.strict && scope.client.transport == Transport::Do53Udp => {
-                    return ControlFlow::Break(Some(finalize(
-                        error_resp(request, ResponseCode::BadCookie),
-                        Some(base_edns(request, f.edns_buffer)),
-                    )));
+                    // BADCOOKIE would hand a client that sent no cookie nothing to send back. TC
+                    // sends it to TCP, where its address is not forged.
+                    let mut truncated = error_resp(request, ResponseCode::NoError);
+                    truncated.header.truncated = true;
+                    let edns = request.opt().map(|_| base_edns(request, f.edns_buffer));
+                    return ControlFlow::Break(Some(finalize(truncated, edns)));
                 }
                 None => {}
             }
@@ -1359,8 +1361,32 @@ mod tests {
         update_features(&server, |features| features.cookies.strict = true);
         let strict = server
             .handle(&plain, &ctx())
+            .expect("strict 쿠키 없는 질의 응답");
+        assert!(
+            strict.header.truncated && strict.opt().is_none(),
+            "OPT 없는 질의에는 OPT 없이 TC 로 답해 TCP 로 보냅니다"
+        );
+        let mut edns_only = q("cookie-wire.example");
+        edns_only
+            .additionals
+            .push(Edns::default().try_to_record().unwrap());
+        let strict = server
+            .handle(&edns_only, &ctx())
+            .expect("strict 쿠키 없는 EDNS 질의 응답");
+        assert!(
+            strict.header.truncated && strict.opt().is_some(),
+            "쿠키 없는 EDNS 질의에도 TC 로 답하되 OPT 는 싣습니다"
+        );
+        let strict = server
+            .handle(&cookie_request, &ctx())
             .expect("strict BADCOOKIE 응답");
         assert_eq!(strict.header.rcode, ResponseCode::BadCookie.0);
+        let returned = read_cookie(&strict).expect("BADCOOKIE 에 실은 서버 쿠키");
+        assert_eq!(
+            returned.len(),
+            24,
+            "클라이언트는 받은 서버 쿠키로 다시 묻습니다"
+        );
     }
 
     #[test]
