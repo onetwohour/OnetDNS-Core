@@ -869,7 +869,8 @@ fn decode_function(
             0x10 => instrs.push(Instr::Call(s.u32()?)),
             0x11 => {
                 let t = s.u32()?;
-                if s.byte()? != 0 {
+                // A LEB128 index: compilers that know reference types write 0 in several bytes.
+                if s.u32()? != 0 {
                     return Err("WASM call_indirect table index must be 0".into());
                 }
                 instrs.push(Instr::CallIndirect(t));
@@ -2062,6 +2063,22 @@ mod tests {
             run_eval(wat, &[Value::I32(0)]).unwrap(),
             vec![Value::I32(11)]
         );
+    }
+
+    #[test]
+    /// Compilers that know reference types write the table index as a two-byte LEB128 zero.
+    fn call_indirect_reads_the_table_index_as_leb128() {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend_from_slice(&[1, 5, 1, 0x60, 0, 1, 0x7f]);
+        wasm.extend_from_slice(&[3, 3, 2, 0, 0]);
+        wasm.extend_from_slice(&[4, 4, 1, 0x70, 0, 1]);
+        wasm.extend_from_slice(&[7, 5, 1, 1, b'f', 0, 1]);
+        wasm.extend_from_slice(&[9, 7, 1, 0, 0x41, 0, 0x0b, 1, 0]);
+        wasm.extend_from_slice(&[10, 15, 2, 4, 0, 0x41, 7, 0x0b]);
+        wasm.extend_from_slice(&[8, 0, 0x41, 0, 0x11, 0, 0x80, 0, 0x0b]);
+        let m = Module::parse(&wasm).expect("두 바이트 테이블 번호도 0 입니다");
+        let mut inst = Instance::instantiate(&m, 10_000, 1024 * 1024).unwrap();
+        assert_eq!(inst.call_export("f", vec![]).unwrap(), vec![Value::I32(7)]);
     }
 
     #[test]
