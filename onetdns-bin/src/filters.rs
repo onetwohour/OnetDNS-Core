@@ -702,9 +702,9 @@ const HOST_RESOLVER_CACHE_TTL_MAX_SECS: u64 = 300;
 const HOST_RESOLVER_FAILURE_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Resolves the host names in the server's own HTTP requests (blocklists, update checks, ACME,
-/// cluster peers) the way the server resolves queries, without its filters: through the
-/// upstreams when forwarding, from the root when recursing, by name when split. `bootstrap`
-/// only finds the upstreams themselves.
+/// cluster peers, relay targets while `bootstrap` is empty) the way the server resolves
+/// queries, without its filters: through the upstreams when forwarding, from the root when
+/// recursing, by name when split.
 pub(crate) fn blocklist_host_resolver(cfg: &Config) -> http::HostResolver {
     let source = match cfg.backend {
         BackendKind::Forward => "The upstream DNS servers",

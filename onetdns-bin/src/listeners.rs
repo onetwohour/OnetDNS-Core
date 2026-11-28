@@ -137,7 +137,7 @@ fn load_or_create_ohttp_gateway(
 fn open_oblivious(
     cfg: &Config,
     config_path: Option<&std::path::Path>,
-    runtime_cfg: &Arc<onetdns_core::ArcSwap<Config>>,
+    lookup: &crate::odoh::TargetLookup,
 ) -> Result<Option<Arc<ObliviousDoh>>, String> {
     let target = if cfg.odoh_target {
         Some(load_or_create_odoh_target(config_path)?)
@@ -152,14 +152,14 @@ fn open_oblivious(
     let proxy = (!cfg.odoh_proxy_targets.is_empty()).then(|| {
         OdohProxy::new(
             &cfg.odoh_proxy_targets,
-            runtime_cfg.clone(),
+            lookup.clone(),
             onetdns_forward::odoh::Relay::default(),
         )
     });
     let ohttp_relays = (!cfg.ohttp_relays.is_empty()).then(|| {
         OhttpRelays::new(
             &cfg.ohttp_relays,
-            runtime_cfg.clone(),
+            lookup.clone(),
             onetdns_forward::odoh::Relay::default(),
         )
     });
@@ -760,7 +760,7 @@ pub(crate) fn reconcile_listeners(
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     config_path: Option<&std::path::Path>,
-    runtime_cfg: &Arc<onetdns_core::ArcSwap<Config>>,
+    lookup: &crate::odoh::TargetLookup,
 ) -> Result<(), String> {
     let available_cpus = std::thread::available_parallelism()
         .map(|count| count.get())
@@ -854,7 +854,7 @@ pub(crate) fn reconcile_listeners(
         shutdown,
         registry,
         config_path,
-        runtime_cfg,
+        lookup,
     )
 }
 
@@ -920,7 +920,7 @@ fn reconcile_encrypted(
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
     registry: &Arc<Mutex<Vec<(&'static str, String, String)>>>,
     config_path: Option<&std::path::Path>,
-    runtime_cfg: &Arc<onetdns_core::ArcSwap<Config>>,
+    lookup: &crate::odoh::TargetLookup,
 ) -> Result<(), String> {
     const NEED_TLS: &str = "Encrypted DNS needs queries to be forwarded to upstream servers or resolved recursively, plus an ECDSA P-256 or ML-DSA-44 certificate and private key";
     let self_signed_file = crate::tls_material::self_signed_file(config_path);
@@ -1011,7 +1011,7 @@ fn reconcile_encrypted(
             })
         };
         let oblivious = if opening {
-            open_oblivious(cfg, config_path, runtime_cfg)?
+            open_oblivious(cfg, config_path, lookup)?
         } else {
             None
         };
@@ -1450,7 +1450,7 @@ pub(crate) mod tests {
                 &self.shutdown,
                 &Arc::new(Mutex::new(Vec::new())),
                 None,
-                &Arc::new(onetdns_core::ArcSwap::from_pointee(cfg.clone())),
+                &crate::odoh::TargetLookup::fixed(cfg.clone()),
             )
             .expect("수신 주소 열기");
             self.set.drop_unclaimed();
@@ -1952,7 +1952,7 @@ pub(crate) mod tests {
                 &generation.shutdown,
                 &Arc::new(Mutex::new(Vec::new())),
                 Some(&config_path),
-                &Arc::new(onetdns_core::ArcSwap::from_pointee(cfg.clone())),
+                &crate::odoh::TargetLookup::fixed(cfg.clone()),
             )
         };
         reconcile(&plain).expect("DoH 리스너 열기");

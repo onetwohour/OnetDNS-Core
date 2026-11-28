@@ -879,9 +879,7 @@ mod tests {
                     target: None,
                     proxy: Some(crate::odoh::OdohProxy::new(
                         std::slice::from_ref(&listed),
-                        Arc::new(onetdns_core::ArcSwap::from_pointee(
-                            onetdns_config::Config::default(),
-                        )),
+                        crate::odoh::TargetLookup::fixed(onetdns_config::Config::default()),
                         Relay::with_trust(trust.clone()),
                     )),
                     gateway: None,
@@ -1041,9 +1039,7 @@ mod tests {
                     gateway: None,
                     ohttp_relays: Some(OhttpRelays::new(
                         &resources,
-                        Arc::new(onetdns_core::ArcSwap::from_pointee(
-                            onetdns_config::Config::default(),
-                        )),
+                        crate::odoh::TargetLookup::fixed(onetdns_config::Config::default()),
                         Relay::with_trust(trust.clone()),
                     )),
                 })),

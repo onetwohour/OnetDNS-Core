@@ -23,8 +23,8 @@ use crate::upstream::{parse_upstream_url, split_authority, BOOTSTRAP_TIMEOUT};
 /// key does not reopen the DoH listener.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A target address from the bootstrap servers is kept at least this long, whatever its TTL, and
-/// a failed lookup keeps the old address this long before trying again.
+/// A target address is kept at least this long, whatever its TTL, and a failed lookup keeps the
+/// old address this long before trying again.
 const MIN_TARGET_ADDR_LIFETIME: Duration = Duration::from_secs(60);
 
 /// What a DoH listener serves of Oblivious DoH and Oblivious HTTP.
@@ -59,15 +59,14 @@ pub(crate) struct OdohProxy {
 }
 
 impl OdohProxy {
-    /// `targets` are URLs config validation accepted. Hostnames are looked up through the running
-    /// config's `bootstrap` on first use.
-    pub(crate) fn new(targets: &[String], runtime_cfg: Arc<ArcSwap<Config>>, relay: Relay) -> Self {
+    /// `targets` are URLs config validation accepted. Hostnames are looked up on first use.
+    pub(crate) fn new(targets: &[String], lookup: TargetLookup, relay: Relay) -> Self {
         Self {
             targets: targets
                 .iter()
                 .filter_map(|url| Destination::new(url))
                 .collect(),
-            forwarder: Forwarder { runtime_cfg, relay },
+            forwarder: Forwarder { lookup, relay },
         }
     }
 
@@ -121,10 +120,19 @@ impl Destination {
     }
 }
 
+/// How a relay finds a target or gateway given by hostname: through `bootstrap`, or while that is
+/// empty, the way this server resolves names itself.
+#[derive(Clone)]
+pub(crate) struct TargetLookup {
+    /// The running config, read at each lookup, so a reload changing `bootstrap` alone needs no
+    /// new listener.
+    pub(crate) runtime_cfg: Arc<ArcSwap<Config>>,
+    pub(crate) resolver: crate::http::HostResolver,
+}
+
 /// Sends what an ODoH proxy or OHTTP relay passes on. Connections are shared by every client.
 pub(crate) struct Forwarder {
-    /// The running config. Its `bootstrap` changes without reopening the DoH listener.
-    pub(crate) runtime_cfg: Arc<ArcSwap<Config>>,
+    pub(crate) lookup: TargetLookup,
     pub(crate) relay: Relay,
 }
 
@@ -176,15 +184,21 @@ impl Forwarder {
                 return Some(addr);
             }
         }
-        let resolved = onetdns_forward::resolve_via_bootstrap(
-            &to.host,
-            &self.runtime_cfg.load().bootstrap,
-            BOOTSTRAP_TIMEOUT,
-        )
-        .map(|(ip, ttl)| {
-            let lifetime = Duration::from_secs(ttl.into()).max(MIN_TARGET_ADDR_LIFETIME);
-            (SocketAddr::new(ip, to.port), lifetime)
-        });
+        let cfg = self.lookup.runtime_cfg.load();
+        let resolved = if cfg.bootstrap.is_empty() {
+            (self.lookup.resolver)(&to.host, BOOTSTRAP_TIMEOUT)
+                .ok()
+                .and_then(|addresses| addresses.first().copied())
+                .map(|ip| (ip, MIN_TARGET_ADDR_LIFETIME))
+        } else {
+            onetdns_forward::resolve_via_bootstrap(&to.host, &cfg.bootstrap, BOOTSTRAP_TIMEOUT).map(
+                |(ip, ttl)| {
+                    let lifetime = Duration::from_secs(ttl.into()).max(MIN_TARGET_ADDR_LIFETIME);
+                    (ip, lifetime)
+                },
+            )
+        }
+        .map(|(ip, lifetime)| (SocketAddr::new(ip, to.port), lifetime));
         let (addr, lifetime) = match (resolved, cached) {
             (Some(fresh), _) => fresh,
             (None, stale) => {
@@ -192,7 +206,7 @@ impl Forwarder {
                     protocol,
                     "target_lookup",
                     None,
-                    format_args!("{} through the bootstrap servers", to.host),
+                    format_args!("Could not look up {}", to.host),
                 );
                 (stale?.0, MIN_TARGET_ADDR_LIFETIME)
             }
@@ -311,6 +325,17 @@ pub(crate) fn refused_unless_query(dns: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
+impl TargetLookup {
+    /// `cfg` as the running config, with no resolution of its own.
+    pub(crate) fn fixed(cfg: Config) -> Self {
+        Self {
+            runtime_cfg: Arc::new(ArcSwap::from_pointee(cfg)),
+            resolver: Arc::new(|host: &str, _| Err(format!("No lookup for {host} in tests"))),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -343,12 +368,12 @@ mod tests {
     }
 
     fn proxy(targets: &[&str]) -> OdohProxy {
+        proxy_looking_up(targets, TargetLookup::fixed(Config::default()))
+    }
+
+    fn proxy_looking_up(targets: &[&str], lookup: TargetLookup) -> OdohProxy {
         let targets: Vec<String> = targets.iter().map(|target| target.to_string()).collect();
-        OdohProxy::new(
-            &targets,
-            Arc::new(ArcSwap::from_pointee(Config::default())),
-            Relay::default(),
-        )
+        OdohProxy::new(&targets, lookup, Relay::default())
     }
 
     #[test]
@@ -388,8 +413,9 @@ mod tests {
     }
 
     #[test]
-    /// An address literal needs no bootstrap servers; a hostname without them has no address.
-    fn proxy_target_addresses_come_from_the_url_or_the_bootstrap_servers() {
+    /// An address literal needs no lookup. Without `bootstrap`, a hostname goes to this server's
+    /// own resolution, and one it cannot resolve has no address.
+    fn proxy_target_addresses_come_from_the_url_or_a_lookup() {
         let proxy = proxy(&["https://192.0.2.1:8443/q", "https://odoh.example/q"]);
         let literal = proxy.find("192.0.2.1:8443", "/q").unwrap();
         assert_eq!(
@@ -405,6 +431,21 @@ mod tests {
                 error: "dns_error"
             }
         ));
+
+        let resolver: crate::http::HostResolver = Arc::new(|host: &str, _| {
+            assert_eq!(host, "odoh.example");
+            Ok(vec![IpAddr::from([192, 0, 2, 9])])
+        });
+        let lookup = TargetLookup {
+            resolver,
+            ..TargetLookup::fixed(Config::default())
+        };
+        let resolved = proxy_looking_up(&["https://odoh.example/q"], lookup);
+        let named = resolved.find("odoh.example", "/q").unwrap();
+        assert_eq!(
+            resolved.forwarder.address(named, "odoh"),
+            Some("192.0.2.9:443".parse().unwrap())
+        );
     }
 
     #[test]

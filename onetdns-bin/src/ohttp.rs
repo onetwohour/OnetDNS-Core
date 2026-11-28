@@ -3,10 +3,7 @@
 //! the responses. The relay resources pass clients' requests to the gateway each one names.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 
-use onetdns_config::Config;
-use onetdns_core::ArcSwap;
 use onetdns_forward::odoh::Relay;
 use onetdns_forward::ohttp::{GatewayError, GatewayKey};
 use onetdns_http2::{
@@ -14,7 +11,7 @@ use onetdns_http2::{
 };
 
 use crate::native::RelayAdmission;
-use crate::odoh::{admitted, refused_unless_query, Destination, Forwarder};
+use crate::odoh::{admitted, refused_unless_query, Destination, Forwarder, TargetLookup};
 use crate::transport_observe;
 
 /// The relay resources of a DoH listener, each passing requests to its one gateway.
@@ -24,11 +21,11 @@ pub(crate) struct OhttpRelays {
 }
 
 impl OhttpRelays {
-    /// `resources` are ones config validation accepted. Gateway hostnames are looked up through
-    /// the running config's `bootstrap` on first use.
+    /// `resources` are ones config validation accepted. Gateway hostnames are looked up on first
+    /// use.
     pub(crate) fn new(
         resources: &[onetdns_config::OhttpRelay],
-        runtime_cfg: Arc<ArcSwap<Config>>,
+        lookup: TargetLookup,
         relay: Relay,
     ) -> Self {
         let resources = resources
@@ -39,7 +36,7 @@ impl OhttpRelays {
             .collect();
         Self {
             resources,
-            forwarder: Forwarder { runtime_cfg, relay },
+            forwarder: Forwarder { lookup, relay },
         }
     }
 
