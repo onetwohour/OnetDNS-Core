@@ -2911,7 +2911,8 @@ ok.example.com CNAME rpz-passthru.
 
     impl ParsedListStore for MemoryStore {
         fn load(&mut self, rules: &[u8; 32]) -> Option<ParsedList> {
-            let list = crate::cache::decode_parsed_list(self.files.get(rules)?, *rules).ok()?;
+            let mut file = std::io::Cursor::new(self.files.get(rules)?);
+            let list = crate::cache::read_parsed_list(&mut file, *rules).ok()?;
             self.hits += 1;
             Some(list)
         }

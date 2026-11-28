@@ -178,7 +178,9 @@ impl DomainSet {
         self.suffix_compact.encode_chunks(output)
     }
 
-    pub fn decode_compact(input: &mut &[u8]) -> Result<Self, &'static str> {
+    pub(crate) fn decode_compact(
+        input: &mut impl crate::compact::DecodeInput,
+    ) -> Result<Self, &'static str> {
         let exact_compact = CompactDomainMap::decode_from(input)?;
         let suffix_compact = CompactDomainMap::decode_from(input)?;
         let entry_count = exact_compact

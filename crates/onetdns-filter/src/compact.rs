@@ -499,11 +499,7 @@ fn staging_reduces_peak(sorted: &SortedDomains, total_bytes: usize) -> bool {
         sample.insert_reversed(domain.as_bytes());
     }
     sample.complete();
-    let (states, labels, targets, outputs, _) = sample.finish_completed();
-    let sample_bytes = states.len() * size_of::<PackedState>()
-        + labels.len()
-        + targets.len() * size_of::<u32>()
-        + outputs.len() * size_of::<u32>();
+    let sample_bytes = sample.footprint();
     staging_beats_direct(
         sample_bytes as u64,
         SAMPLE_ENTRIES as u64,
@@ -588,51 +584,54 @@ impl CompactDomainMap {
     /// add is only a pass-through, yet it would cost a header and an edge record for one byte of
     /// information. Each such run is stored once after the leading edge's label, and several edges
     /// can point at the same run.
-    fn lay_out(
-        states: &[PackedState],
-        edge_labels: &[u8],
-        edge_targets: &[u32],
-        edge_outputs: &[u32],
-    ) -> (Box<[u8]>, Box<[u8]>) {
-        // The root is never folded; folding it would lose the start.
+    fn lay_out(packed: Packed) -> (Box<[u8]>, Box<[u8]>) {
+        let Packed {
+            states,
+            labels,
+            targets,
+            counts,
+        } = packed;
+        // The root is never folded; folding it would lose the start. A first edge adds only its
+        // state's terminal flag to the rank, so a non-terminal state with one edge adds nothing.
         let passthrough = |index: usize| -> bool {
-            if index == 0 {
-                return false;
-            }
-            let state = states[index];
-            state.edge_count() == 1
-                && !state.terminal()
-                && edge_outputs[state.first_edge as usize] == 0
+            index != 0 && states[index].edge_count() == 1 && !states[index].terminal()
         };
 
         // A state where folding stopped at the length limit must stay: removing it as a
         // pass-through would leave that edge with no target. So where folding stops is settled
-        // first, and positions come after.
+        // first, and positions come after. Where it stops depends on the order states are walked
+        // in, so the order stays fixed: highest first, each new stop right after the state that
+        // made it.
         let mut keep: Vec<bool> = (0..states.len()).map(|index| !passthrough(index)).collect();
-        let mut pending: Vec<usize> = (0..states.len()).filter(|index| keep[*index]).collect();
-        while let Some(index) = pending.pop() {
-            let state = states[index];
-            let first = state.first_edge as usize;
-            for edge in first..first + state.edge_count() {
-                let mut walk = edge_targets[edge] as usize;
-                let mut length = 0usize;
-                while !keep[walk] && length < MAX_EDGE_TAIL {
-                    length += 1;
-                    walk = edge_targets[states[walk].first_edge as usize] as usize;
-                }
-                if !keep[walk] {
-                    keep[walk] = true;
-                    pending.push(walk);
+        let mut stops = Vec::new();
+        for start in (0..states.len()).rev().filter(|index| !passthrough(*index)) {
+            stops.push(start);
+            while let Some(index) = stops.pop() {
+                let state = states[index];
+                let first = state.first_edge as usize;
+                for edge in first..first + state.edge_count() {
+                    let mut walk = targets[edge] as usize;
+                    let mut length = 0usize;
+                    while !keep[walk] && length < MAX_EDGE_TAIL {
+                        length += 1;
+                        walk = targets[states[walk].first_edge as usize] as usize;
+                    }
+                    if !keep[walk] {
+                        keep[walk] = true;
+                        stops.push(walk);
+                    }
                 }
             }
         }
 
-        // Blocks follow in state order, so every position is known before any block is written.
-        let mut block_at = vec![NONE; states.len()];
+        // A kept state's slot is where its block starts; a folded state's is where the tail
+        // entering it starts, once written. No index needs both. Blocks follow in state order, so
+        // every block position is known before any block is written.
+        let mut slot = vec![NONE; states.len()];
         let mut size = 0usize;
         for index in 0..states.len() {
             if keep[index] {
-                block_at[index] = size as u32;
+                slot[index] = size as u32;
                 size += STATE_HEADER_BYTES + states[index].edge_count() * (1 + EDGE_RECORD_BYTES);
             }
         }
@@ -641,7 +640,6 @@ impl CompactDomainMap {
         let mut blocks = Vec::with_capacity(size);
         // Position 0 is left empty so it cannot collide with the none marker.
         let mut tail_bytes = vec![0u8];
-        let mut tail_at = vec![NONE; states.len()];
         for index in 0..states.len() {
             if !keep[index] {
                 continue;
@@ -651,34 +649,36 @@ impl CompactDomainMap {
             let end = first + state.edge_count();
             let terminal = if state.terminal() { HEADER_TERMINAL } else { 0 };
             blocks.extend_from_slice(&(state.edge_count() as u16 | terminal).to_le_bytes());
-            blocks.extend_from_slice(&edge_labels[first..end]);
+            blocks.extend_from_slice(&labels[first..end]);
+            let mut output = u32::from(state.terminal());
             for edge in first..end {
-                let entry = edge_targets[edge] as usize;
+                let entry = targets[edge] as usize;
                 let mut walk = entry;
                 let mut length = 0usize;
                 while !keep[walk] && length < MAX_EDGE_TAIL {
                     length += 1;
-                    walk = edge_targets[states[walk].first_edge as usize] as usize;
+                    walk = targets[states[walk].first_edge as usize] as usize;
                 }
                 let tail = if length == 0 {
                     0
-                } else if tail_at[entry] != NONE {
-                    tail_at[entry]
+                } else if slot[entry] != NONE {
+                    slot[entry]
                 } else {
                     let at = tail_bytes.len() as u32;
-                    tail_at[entry] = at;
+                    slot[entry] = at;
                     tail_bytes.push(length as u8);
                     let mut cursor = entry;
                     for _ in 0..length {
                         let only = states[cursor].first_edge as usize;
-                        tail_bytes.push(edge_labels[only]);
-                        cursor = edge_targets[only] as usize;
+                        tail_bytes.push(labels[only]);
+                        cursor = targets[only] as usize;
                     }
                     at
                 };
-                blocks.extend_from_slice(&block_at[walk].to_le_bytes());
-                blocks.extend_from_slice(&edge_outputs[edge].to_le_bytes());
+                blocks.extend_from_slice(&slot[walk].to_le_bytes());
+                blocks.extend_from_slice(&output.to_le_bytes());
                 blocks.extend_from_slice(&tail.to_le_bytes());
+                output += counts[entry];
             }
         }
         debug_assert_eq!(blocks.len(), size);
@@ -774,19 +774,13 @@ impl CompactDomainMap {
     }
 
     fn from_builder(builder: DawgBuilder, sources: SourceTable) -> Self {
-        let (states, edge_labels, edge_targets, edge_outputs, root_terms) =
-            builder.finish_completed();
+        let packed = builder.pack();
         assert_eq!(
-            root_terms,
+            packed.counts.first().copied().unwrap_or(0),
             sources.len() as u32,
             "Validated compact filter item count changed while packing"
         );
-        let (blocks, tail_bytes) =
-            Self::lay_out(&states, &edge_labels, &edge_targets, &edge_outputs);
-        drop(states);
-        drop(edge_labels);
-        drop(edge_targets);
-        drop(edge_outputs);
+        let (blocks, tail_bytes) = Self::lay_out(packed);
         Self {
             states: blocks,
             tail_bytes,
@@ -935,7 +929,7 @@ impl CompactDomainMap {
     /// Validates the whole structure after reading: block bounds, edge targets, cycles,
     /// reachability, and partial ranks. Using it with any of these wrong would send the verdict
     /// path into an infinite loop or a wrong read.
-    pub(crate) fn decode_from(input: &mut &[u8]) -> Result<Self, &'static str> {
+    pub(crate) fn decode_from(input: &mut impl DecodeInput) -> Result<Self, &'static str> {
         let states_len = read_u32(input)? as usize;
         let entries_len = read_u32(input)? as usize;
         let tail_len = read_u32(input)? as usize;
@@ -958,20 +952,13 @@ impl CompactDomainMap {
         let encoded_len = MAP_HEADER_BYTES
             .checked_add(body_len)
             .ok_or("Could not compute compact domain map size")?;
-        if encoded_len > MAX_ENCODED_MAP_BYTES || body_len > input.len() {
+        if encoded_len > MAX_ENCODED_MAP_BYTES || body_len > input.remaining() {
             return Err("Invalid compact map serialized length");
         }
 
-        let states = copy_bytes(
-            input,
-            states_len,
-            "Out of memory storing compact filter states",
-        )?;
-        let tail_bytes = copy_bytes(
-            input,
-            tail_len,
-            "Out of memory storing compact filter tail bytes",
-        )?;
+        let states = input.take_vec(states_len, "Out of memory storing compact filter states")?;
+        let tail_bytes =
+            input.take_vec(tail_len, "Out of memory storing compact filter tail bytes")?;
         let sources = decode_source_table(
             input,
             entries_len,
@@ -1260,19 +1247,46 @@ fn blocks_fit(name_bytes: usize) -> bool {
         .is_some_and(|bytes| bytes <= u32::MAX as usize)
 }
 
-fn read_u32(input: &mut &[u8]) -> Result<u32, &'static str> {
-    let bytes = take_bytes(input, 4)?;
+/// What the cache decoders read from: bytes in memory, or a cache file read as it goes.
+pub(crate) trait DecodeInput {
+    /// The next `len` bytes, valid until the next read.
+    fn take(&mut self, len: usize) -> Result<&[u8], &'static str>;
+
+    /// The next `len` bytes in a buffer of their own; a file reads them straight into it.
+    fn take_vec(&mut self, len: usize, error: &'static str) -> Result<Vec<u8>, &'static str>;
+
+    fn remaining(&self) -> usize;
+}
+
+impl<'a> DecodeInput for &'a [u8] {
+    fn take(&mut self, len: usize) -> Result<&[u8], &'static str> {
+        let input: &'a [u8] = self;
+        let (head, tail) = input
+            .split_at_checked(len)
+            .ok_or("Compact map data is truncated")?;
+        *self = tail;
+        Ok(head)
+    }
+
+    fn take_vec(&mut self, len: usize, error: &'static str) -> Result<Vec<u8>, &'static str> {
+        let source = self.take(len)?;
+        let mut bytes = reserved_vec(len, error)?;
+        bytes.extend_from_slice(source);
+        Ok(bytes)
+    }
+
+    fn remaining(&self) -> usize {
+        self.len()
+    }
+}
+
+fn read_u32(input: &mut impl DecodeInput) -> Result<u32, &'static str> {
+    let bytes = input.take(4)?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn read_u8(input: &mut &[u8]) -> Result<u8, &'static str> {
-    Ok(take_bytes(input, 1)?[0])
-}
-
-fn take_bytes<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8], &'static str> {
-    let bytes = input.get(..len).ok_or("Compact map data is truncated")?;
-    *input = &input[len..];
-    Ok(bytes)
+fn read_u8(input: &mut impl DecodeInput) -> Result<u8, &'static str> {
+    Ok(input.take(1)?[0])
 }
 
 /// Fails past the limit.
@@ -1288,15 +1302,8 @@ fn filled_vec<T: Clone>(len: usize, value: T, error: &'static str) -> Result<Vec
     Ok(values)
 }
 
-fn copy_bytes(input: &mut &[u8], len: usize, error: &'static str) -> Result<Vec<u8>, &'static str> {
-    let source = take_bytes(input, len)?;
-    let mut bytes = reserved_vec(len, error)?;
-    bytes.extend_from_slice(source);
-    Ok(bytes)
-}
-
 fn read_u32_vec(
-    input: &mut &[u8],
+    input: &mut impl DecodeInput,
     len: usize,
     error: &'static str,
 ) -> Result<Vec<u32>, &'static str> {
@@ -1309,7 +1316,7 @@ fn read_u32_vec(
 
 /// Rejects unknown or nonminimal representations.
 fn decode_source_table(
-    input: &mut &[u8],
+    input: &mut impl DecodeInput,
     len: usize,
     kind: u8,
     error: &'static str,
@@ -1320,7 +1327,7 @@ fn decode_source_table(
             len: len as u32,
         }),
         SOURCE_U8 => {
-            let values = copy_bytes(input, len, error)?;
+            let values = input.take_vec(len, error)?;
             if values.windows(2).all(|pair| pair[0] == pair[1]) {
                 return Err("Source array is not in minimal-width uniform form");
             }
@@ -1332,7 +1339,7 @@ fn decode_source_table(
             let mut uniform = true;
             let mut needs_u16 = false;
             for _ in 0..len {
-                let bytes = take_bytes(input, 2)?;
+                let bytes = input.take(2)?;
                 let value = u16::from_le_bytes([bytes[0], bytes[1]]);
                 uniform &= first.is_none_or(|candidate| candidate == value);
                 first.get_or_insert(value);
@@ -1441,33 +1448,65 @@ impl EdgeArena {
     }
 }
 
-#[derive(Debug)]
+/// `head` is the first edge cell, [`HEAD_NONE`] for none, with the terminal flag in the top bit.
+/// Cells stay below that bit: [`blocks_fit`] keeps the edges under it.
+#[derive(Debug, Clone, Copy)]
 struct BuildState {
-    terminal: bool,
-
-    edge_head: u32,
-    /// Next state of the same shape in the register.
+    head: u32,
+    /// Next state of the same shape in the register, [`FREED`] once merged away. While packing,
+    /// the state's breadth-first number.
     register_next: u32,
 }
 
 /// Pins the build state size; it scales load memory.
-const _: () = assert!(size_of::<Option<BuildState>>() == 12);
+const _: () = assert!(size_of::<BuildState>() == 8);
+
+const HEAD_NONE: u32 = !TERMINAL_BIT;
+const FREED: u32 = NONE - 1;
 
 impl BuildState {
     fn new() -> Self {
         Self {
-            terminal: false,
-            edge_head: NONE,
+            head: HEAD_NONE,
             register_next: NONE,
         }
     }
+
+    fn edge_head(self) -> u32 {
+        match self.head & !TERMINAL_BIT {
+            HEAD_NONE => NONE,
+            cell => cell,
+        }
+    }
+
+    fn set_edge_head(&mut self, cell: u32) {
+        debug_assert!(cell < HEAD_NONE);
+        self.head = (self.head & TERMINAL_BIT) | cell;
+    }
+
+    fn terminal(self) -> bool {
+        self.head & TERMINAL_BIT != 0
+    }
+
+    fn set_terminal(&mut self) {
+        self.head |= TERMINAL_BIT;
+    }
+}
+
+/// The automaton in breadth-first order: state `i` owns edges `first_edge..first_edge + count` of
+/// `labels` and `targets`, and reaches `counts[i]` names.
+struct Packed {
+    states: Vec<PackedState>,
+    labels: Vec<u8>,
+    targets: Vec<u32>,
+    counts: Vec<u32>,
 }
 
 /// Builds a minimal acyclic automaton. Sorted input is inserted in order and the settled tail is
 /// minimized right away; minimizing after inserting everything would need far more memory in
 /// between.
 struct DawgBuilder {
-    states: Vec<Option<BuildState>>,
+    states: Vec<BuildState>,
     free: Vec<u32>,
     edges: EdgeArena,
 
@@ -1481,7 +1520,7 @@ struct DawgBuilder {
 impl DawgBuilder {
     fn new() -> Self {
         Self {
-            states: vec![Some(BuildState::new())],
+            states: vec![BuildState::new()],
             free: Vec::new(),
             edges: EdgeArena::new(),
             buckets: vec![NONE; 1024],
@@ -1504,13 +1543,13 @@ impl DawgBuilder {
         for &label in domain.iter().rev().skip(common) {
             let child = self.new_state();
             let parent = self.path[self.path.len() - 1];
-            let head = self.state(parent).edge_head;
+            let head = self.state(parent).edge_head();
             let cell = self.edges.alloc(label, child, head);
-            self.state_mut(parent).edge_head = cell;
+            self.state_mut(parent).set_edge_head(cell);
             self.path.push(child);
         }
         let terminal = self.path[self.path.len() - 1];
-        self.state_mut(terminal).terminal = true;
+        self.state_mut(terminal).set_terminal();
 
         self.previous.clear();
         self.previous.extend(domain.iter().rev().copied());
@@ -1527,7 +1566,7 @@ impl DawgBuilder {
     fn contains_reversed(&self, domain: &[u8]) -> bool {
         let mut state_id = 0u32;
         for label in domain.iter().rev() {
-            let mut cursor = self.state(state_id).edge_head;
+            let mut cursor = self.state(state_id).edge_head();
             let mut found = None;
             while cursor != NONE {
                 let cell = cursor as usize;
@@ -1542,11 +1581,13 @@ impl DawgBuilder {
             };
             state_id = next;
         }
-        self.state(state_id).terminal
+        self.state(state_id).terminal()
     }
 
-    fn finish_completed(self) -> (Box<[PackedState]>, Box<[u8]>, Box<[u32]>, Box<[u32]>, u32) {
-        self.pack(0)
+    /// Bytes the builder holds, counting reusable slots.
+    fn footprint(&self) -> usize {
+        self.states.len() * size_of::<BuildState>()
+            + self.edges.label.len() * (size_of::<u8>() + 2 * size_of::<u32>())
     }
 
     /// Settles the states past the common prefix and merges equal ones.
@@ -1556,7 +1597,7 @@ impl DawgBuilder {
             let canonical = self.register_state(child);
             let parent = self.path[self.path.len() - 1];
 
-            let head = self.state(parent).edge_head;
+            let head = self.state(parent).edge_head();
             if head != NONE {
                 debug_assert_eq!(self.edges.target[head as usize], child);
                 self.edges.target[head as usize] = canonical;
@@ -1570,9 +1611,9 @@ impl DawgBuilder {
         let mut candidate = self.buckets[(hash & self.bucket_mask()) as usize];
         while candidate != NONE {
             if self.states_equal(state_id, candidate) {
-                let head = self.state(state_id).edge_head;
+                let head = self.state(state_id).edge_head();
                 self.edges.release(head);
-                self.states[state_id as usize] = None;
+                self.states[state_id as usize].register_next = FREED;
                 self.free.push(state_id);
                 return candidate;
             }
@@ -1614,34 +1655,40 @@ impl DawgBuilder {
     fn new_state(&mut self) -> u32 {
         let state = BuildState::new();
         if let Some(id) = self.free.pop() {
-            self.states[id as usize] = Some(state);
+            self.states[id as usize] = state;
             id
         } else {
             let id = self.states.len() as u32;
-            self.states.push(Some(state));
+            self.states.push(state);
             id
         }
     }
 
-    fn state(&self, id: u32) -> &BuildState {
-        self.states[id as usize]
-            .as_ref()
-            .expect("Active compact filter state must exist")
+    fn state(&self, id: u32) -> BuildState {
+        let state = self.states[id as usize];
+        assert!(
+            state.register_next != FREED,
+            "Active compact filter state must exist"
+        );
+        state
     }
 
     fn state_mut(&mut self, id: u32) -> &mut BuildState {
-        self.states[id as usize]
-            .as_mut()
-            .expect("Active compact filter state must exist")
+        let state = &mut self.states[id as usize];
+        assert!(
+            state.register_next != FREED,
+            "Active compact filter state must exist"
+        );
+        state
     }
 
     /// Same language: compares edges and the terminal flag.
     fn states_equal(&self, left: u32, right: u32) -> bool {
-        if self.state(left).terminal != self.state(right).terminal {
+        if self.state(left).terminal() != self.state(right).terminal() {
             return false;
         }
-        let mut left = self.state(left).edge_head;
-        let mut right = self.state(right).edge_head;
+        let mut left = self.state(left).edge_head();
+        let mut right = self.state(right).edge_head();
         while left != NONE && right != NONE {
             let (left_cell, right_cell) = (left as usize, right as usize);
             if self.edges.label[left_cell] != self.edges.label[right_cell]
@@ -1657,9 +1704,9 @@ impl DawgBuilder {
 
     fn state_hash(&self, id: u32) -> u64 {
         let mut hash = 0xcbf29ce484222325u64;
-        hash ^= u64::from(self.state(id).terminal);
+        hash ^= u64::from(self.state(id).terminal());
         hash = hash.wrapping_mul(0x100000001b3);
-        let mut cursor = self.state(id).edge_head;
+        let mut cursor = self.state(id).edge_head();
         while cursor != NONE {
             let cell = cursor as usize;
             hash ^= self.edges.label[cell] as u64;
@@ -1673,9 +1720,10 @@ impl DawgBuilder {
         hash
     }
 
+    #[cfg(test)]
     fn collect_edges(&self, state_id: u32, out: &mut Vec<u32>) {
         out.clear();
-        let mut cursor = self.state(state_id).edge_head;
+        let mut cursor = self.state(state_id).edge_head();
         while cursor != NONE {
             out.push(cursor);
             cursor = self.edges.next[cursor as usize];
@@ -1683,77 +1731,104 @@ impl DawgBuilder {
         out.reverse();
     }
 
+    /// Numbers the states breadth-first, then lets the builder's states go before copying the edges
+    /// into that order, so the copy never overlaps the whole builder.
     #[cold]
     #[inline(never)]
-    fn pack(self, root: u32) -> (Box<[PackedState]>, Box<[u8]>, Box<[u32]>, Box<[u32]>, u32) {
-        let live_states = self.states.len().saturating_sub(self.free.len());
-        let mut remap = vec![NONE; self.states.len()];
-        let mut chain = Vec::new();
-        let mut states = vec![PackedState::new(0, 0, false); live_states];
-        let mut edge_labels = Vec::with_capacity(self.edges.live);
-        let mut edge_targets = Vec::with_capacity(self.edges.live);
+    fn pack(self) -> Packed {
+        let Self {
+            mut states,
+            free,
+            edges,
+            ..
+        } = self;
+        let EdgeArena {
+            label: labels,
+            target: mut targets,
+            next: mut destination,
+            free: free_cells,
+            live: live_edges,
+        } = edges;
+        // A free cell has no place in the output.
+        let mut cursor = free_cells;
+        while cursor != NONE {
+            let following = destination[cursor as usize];
+            destination[cursor as usize] = NONE;
+            cursor = following;
+        }
+        for state in states
+            .iter_mut()
+            .filter(|state| state.register_next != FREED)
+        {
+            state.register_next = NONE;
+        }
+        let live_states = states.len() - free.len();
+        drop(free);
 
-        states[0].first_edge = root;
-        remap[root as usize] = 0;
-        let mut next_state = 1u32;
+        // Until a state is visited, its slot holds the builder id, so the queue needs no array.
+        let mut packed = Vec::with_capacity(live_states);
+        packed.push(PackedState::new(0, 0, false));
+        states[0].register_next = 0;
+        let mut chain = Vec::new();
+        let mut placed = 0u32;
         let mut cursor = 0usize;
-        while cursor < next_state as usize {
-            let state_id = states[cursor].first_edge;
-            self.collect_edges(state_id, &mut chain);
-            states[cursor] = PackedState::new(
-                edge_labels.len() as u32,
-                chain.len(),
-                self.state(state_id).terminal,
-            );
-            for &cell in &chain {
-                let target = self.edges.target[cell as usize];
-                if remap[target as usize] == NONE {
-                    remap[target as usize] = next_state;
-                    states[next_state as usize].first_edge = target;
-                    next_state += 1;
-                }
-                edge_labels.push(self.edges.label[cell as usize]);
-                edge_targets.push(remap[target as usize]);
+        while cursor < packed.len() {
+            let state = states[packed[cursor].first_edge as usize];
+            chain.clear();
+            let mut cell = state.edge_head();
+            while cell != NONE {
+                chain.push(cell);
+                cell = destination[cell as usize];
             }
+            // Edges were added in label order and are linked newest first.
+            chain.reverse();
+            let first = placed;
+            for &cell in &chain {
+                let target = targets[cell as usize] as usize;
+                let mut number = states[target].register_next;
+                if number == NONE {
+                    number = packed.len() as u32;
+                    states[target].register_next = number;
+                    packed.push(PackedState::new(target as u32, 0, false));
+                }
+                targets[cell as usize] = number;
+                destination[cell as usize] = placed;
+                placed += 1;
+            }
+            packed[cursor] = PackedState::new(first, chain.len(), state.terminal());
             cursor += 1;
         }
-        states.truncate(next_state as usize);
-        debug_assert_eq!(states.len(), live_states);
-        debug_assert_eq!(edge_labels.len(), self.edges.live);
-        drop(chain);
-        drop(self);
+        debug_assert_eq!(packed.len(), live_states);
+        debug_assert_eq!(placed as usize, live_edges);
+        drop(states);
 
-        let counts = if states.is_empty() {
-            Vec::new()
-        } else {
-            term_counts(remap, &states, &edge_targets)
-        };
-        let mut edge_outputs = Vec::with_capacity(edge_targets.len());
-        for state in &states {
-            let first = state.first_edge as usize;
-            let end = first + state.edge_count();
-            let mut output = u32::from(state.terminal());
-            for &target in &edge_targets[first..end] {
-                edge_outputs.push(output);
-                output += counts[target as usize];
+        let mut placed_labels = vec![0u8; live_edges];
+        let mut placed_targets = vec![0u32; live_edges];
+        for (cell, &to) in destination.iter().enumerate() {
+            if to != NONE {
+                placed_labels[to as usize] = labels[cell];
+                placed_targets[to as usize] = targets[cell];
             }
         }
-        let root_terms = counts.first().copied().unwrap_or(0);
-        (
-            states.into_boxed_slice(),
-            edge_labels.into_boxed_slice(),
-            edge_targets.into_boxed_slice(),
-            edge_outputs.into_boxed_slice(),
-            root_terms,
-        )
+        drop((labels, targets, destination));
+
+        let counts = term_counts(&packed, &placed_targets);
+        Packed {
+            states: packed,
+            labels: placed_labels,
+            targets: placed_targets,
+            counts,
+        }
     }
 }
 
 /// Counts the words reachable from each state. Summing the counts of the branches passed over
 /// during a walk gives the position in sorted order.
-fn term_counts(mut counts: Vec<u32>, states: &[PackedState], edge_targets: &[u32]) -> Vec<u32> {
-    counts.truncate(states.len());
-    counts.fill(NONE);
+fn term_counts(states: &[PackedState], edge_targets: &[u32]) -> Vec<u32> {
+    let mut counts = vec![NONE; states.len()];
+    if states.is_empty() {
+        return counts;
+    }
     let mut stack = vec![(0usize, false)];
     while let Some((state_index, expanded)) = stack.pop() {
         if counts[state_index] != NONE {
@@ -1829,13 +1904,13 @@ mod tests {
         let live = builder
             .states
             .iter()
-            .filter(|state| state.is_some())
+            .filter(|state| state.register_next != FREED)
             .count();
         let mut edges_total = 0usize;
         let mut hist = [0usize; 6];
         let mut chain = Vec::new();
         for id in 0..slots as u32 {
-            if builder.states[id as usize].is_none() {
+            if builder.states[id as usize].register_next == FREED {
                 continue;
             }
             builder.collect_edges(id, &mut chain);
@@ -1860,7 +1935,7 @@ mod tests {
         println!(
             "PROBE arena_cells={arena_cells} arena_bytes={} state_struct_bytes={} register_buckets={}",
             arena_cells * 9,
-            slots * std::mem::size_of::<Option<BuildState>>(),
+            slots * std::mem::size_of::<BuildState>(),
             builder.buckets.len(),
         );
     }

@@ -510,26 +510,6 @@ fn fingerprint_file(digest: &mut Sha256, path: &std::path::Path, skip_cache_head
     }
 }
 
-/// `None` when the file is missing, unreadable, or over the cache size limit.
-fn read_cache_file(path: &std::path::Path) -> Option<Vec<u8>> {
-    use std::io::Read;
-
-    let len = std::fs::metadata(path).ok()?.len();
-    if len > onetdns_filter::MAX_CACHE_BYTES as u64 {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len as usize).ok()?;
-    let mut file = std::fs::File::open(path)
-        .ok()?
-        .take(onetdns_filter::MAX_CACHE_BYTES as u64 + 1);
-    file.read_to_end(&mut bytes).ok()?;
-    if bytes.len() > onetdns_filter::MAX_CACHE_BYTES {
-        return None;
-    }
-    Some(bytes)
-}
-
 fn load_compiled_filter_cache(
     path: &std::path::Path,
     fingerprint: [u8; 32],
@@ -539,8 +519,8 @@ fn load_compiled_filter_cache(
         onetdns_core::warn!(event = "filter.cache_evicted_oversize", path = %path.display(), "Deleted the compiled filter cache because it exceeded the size limit");
         return None;
     }
-    let bytes = read_cache_file(path)?;
-    match onetdns_filter::decode_engine_cache(&bytes, fingerprint) {
+    let mut file = std::fs::File::open(path).ok()?;
+    match onetdns_filter::read_engine_cache(&mut file, fingerprint) {
         Ok(parts) => Some(parts),
         Err(error) => {
             onetdns_core::debug!(event = "filter.cache_unusable", path = %path.display(), %error, "Compiled filter cache is unusable; reprocessing the source rules");
@@ -620,8 +600,8 @@ impl onetdns_filter::ParsedListStore for ParsedListDir {
     fn load(&mut self, rules: &[u8; 32]) -> Option<onetdns_filter::ParsedList> {
         let key = Self::key(rules);
         let path = self.entry_path(&key);
-        let bytes = read_cache_file(&path)?;
-        match onetdns_filter::decode_parsed_list(&bytes, key) {
+        let mut file = std::fs::File::open(&path).ok()?;
+        match onetdns_filter::read_parsed_list(&mut file, key) {
             Ok(list) => Some(list),
             Err(error) => {
                 onetdns_core::debug!(event = "filter.parsed_list_unusable", path = %path.display(), %error, "Stored parsed list is unusable; parsing the list again");
@@ -1134,16 +1114,20 @@ fn save_blocklist_cache_text(
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("Could not create the blocklist cache directory: {e}"))?;
     let path = dir.join(blocklist_cache_key(url));
-    let mut body = format!("{BLOCKLIST_URL_LINE}{url}\n{UPDATED_LINE}{updated_unix}\n");
-    validators.write_header(&mut body);
-    body.reserve(text.len() + 1);
-    for line in text.lines() {
-        body.push_str(line);
-        body.push('\n');
-    }
-
-    atomic_write(&path, body.as_bytes())
-        .map_err(|e| format!("Could not save the blocklist cache ({url}): {e}"))
+    let mut header = format!("{BLOCKLIST_URL_LINE}{url}\n{UPDATED_LINE}{updated_unix}\n");
+    validators.write_header(&mut header);
+    // Streamed: a list can be tens of megabytes, and a second copy of it would double the peak.
+    atomic_write_with(&path, false, |file| {
+        use std::io::Write;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(header.as_bytes())?;
+        for line in text.lines() {
+            out.write_all(line.as_bytes())?;
+            out.write_all(b"\n")?;
+        }
+        out.flush()
+    })
+    .map_err(|e| format!("Could not save the blocklist cache ({url}): {e}"))
 }
 
 /// Lets the server start with the last lists when downloads fail.

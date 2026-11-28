@@ -17,8 +17,8 @@ pub mod safesearch;
 pub mod services;
 
 pub use cache::{
-    decode_engine_cache, decode_parsed_list, encode_engine_cache, write_engine_cache,
-    write_parsed_list, CacheError, CacheWriteError, MAX_CACHE_BYTES,
+    decode_engine_cache, encode_engine_cache, read_engine_cache, read_parsed_list,
+    write_engine_cache, write_parsed_list, CacheError, CacheWriteError, MAX_CACHE_BYTES,
 };
 pub use engine::{
     normalize_name, normalize_str, BlockEngine, ClientPolicy, DomainSet, EngineParts,

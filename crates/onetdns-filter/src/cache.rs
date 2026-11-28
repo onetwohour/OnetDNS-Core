@@ -7,12 +7,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
 use onetdns_core::{BlockResponse, FilterVerdict, RewriteTarget};
 use onetdns_proto::{Name, RData, Reader as DnsReader, RecordType, Writer as DnsWriter};
 use sha2::{Digest, Sha256};
 
+use crate::compact::DecodeInput;
 use crate::engine::{
     ClientCond, ClientRule, DomainSet, EngineParts, FilterLoadReport, LocalZoneAction,
     LocalZoneSet, RewriteException, RewriteSet, RewriteValue, RpzIpRule, RpzNameRule, StaticZone,
@@ -64,47 +65,156 @@ fn unseal<'a>(
     layout: &str,
     expected_fingerprint: [u8; 32],
 ) -> Result<&'a [u8], CacheError> {
-    if encoded.len() < HEADER_BYTES || encoded.len() > MAX_CACHE_BYTES {
+    let digest = check_header(encoded, encoded.len(), magic, layout, expected_fingerprint)?;
+    let payload = &encoded[HEADER_BYTES..];
+    let actual_digest: [u8; 32] = Sha256::digest(payload).into();
+    if digest != actual_digest {
+        return Err(CacheError::new(
+            "Compiled filter cache integrity check failed",
+        ));
+    }
+    Ok(payload)
+}
+
+/// Checks a header against what the caller expects and against the file's length, and returns the
+/// payload hash it declares.
+fn check_header(
+    header: &[u8],
+    total_len: usize,
+    magic: &[u8; 8],
+    layout: &str,
+    expected_fingerprint: [u8; 32],
+) -> Result<[u8; 32], CacheError> {
+    if !(HEADER_BYTES..=MAX_CACHE_BYTES).contains(&total_len) || header.len() < HEADER_BYTES {
         return Err(CacheError::new(
             "Compiled filter cache file size is invalid",
         ));
     }
-    if encoded.get(..8) != Some(magic.as_slice()) {
+    if header.get(..8) != Some(magic.as_slice()) {
         return Err(CacheError::new(
             "Compiled filter cache file magic does not match",
         ));
     }
-    if encoded[8..12] != tag_of(layout) {
+    if header[8..12] != tag_of(layout) {
         return Err(CacheError::new(
             "Compiled filter cache layout differs from the current layout",
         ));
     }
-    if encoded[12..44] != expected_fingerprint {
+    if header[12..44] != expected_fingerprint {
         return Err(CacheError::new(
             "Compiled filter cache input fingerprint does not match",
         ));
     }
     let payload_len = u64::from_le_bytes(
-        encoded[44..52]
+        header[44..52]
             .try_into()
             .map_err(|_| CacheError::new("Invalid compiled filter cache header"))?,
     );
     let payload_len = usize::try_from(payload_len).map_err(|_| {
         CacheError::new("Compiled filter cache declares a data size that cannot be handled")
     })?;
-    if HEADER_BYTES.checked_add(payload_len) != Some(encoded.len()) {
+    if HEADER_BYTES.checked_add(payload_len) != Some(total_len) {
         return Err(CacheError::new(
             "Compiled filter cache data length does not match the file size",
         ));
     }
-    let payload = &encoded[HEADER_BYTES..];
-    let actual_digest: [u8; 32] = Sha256::digest(payload).into();
-    if encoded[52..84] != actual_digest {
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&header[52..HEADER_BYTES]);
+    Ok(digest)
+}
+
+const READ_FAILED: &str = "Could not read the compiled filter cache";
+
+/// Checks the header, hashes the payload in a first pass over `file`, and returns to the payload's
+/// start, so the payload is decoded only once it is known to be intact.
+fn open_sealed<'f, R: Read + Seek>(
+    file: &'f mut R,
+    magic: &[u8; 8],
+    layout: &str,
+    expected_fingerprint: [u8; 32],
+) -> Result<FileInput<BufReader<&'f mut R>>, CacheError> {
+    let io = |_| CacheError::new(READ_FAILED);
+    let total = file.seek(SeekFrom::End(0)).map_err(io)?;
+    let total = usize::try_from(total).unwrap_or(usize::MAX);
+    file.seek(SeekFrom::Start(0)).map_err(io)?;
+    let mut header = Vec::with_capacity(HEADER_BYTES);
+    (&mut *file)
+        .take(HEADER_BYTES as u64)
+        .read_to_end(&mut header)
+        .map_err(io)?;
+    let digest = check_header(&header, total, magic, layout, expected_fingerprint)?;
+
+    let payload_len = total - HEADER_BYTES;
+    let mut hasher = Sha256::new();
+    let mut chunk = vec![0u8; STREAM_BUFFER_BYTES];
+    let mut left = payload_len;
+    while left > 0 {
+        let len = left.min(chunk.len());
+        file.read_exact(&mut chunk[..len]).map_err(io)?;
+        hasher.update(&chunk[..len]);
+        left -= len;
+    }
+    let actual_digest: [u8; 32] = hasher.finalize().into();
+    if digest != actual_digest {
         return Err(CacheError::new(
             "Compiled filter cache integrity check failed",
         ));
     }
-    Ok(payload)
+    file.seek(SeekFrom::Start(HEADER_BYTES as u64))
+        .map_err(io)?;
+    Ok(FileInput {
+        reader: BufReader::with_capacity(STREAM_BUFFER_BYTES, file),
+        buffer: Vec::new(),
+        remaining: payload_len,
+    })
+}
+
+/// A payload read as it is decoded. Small fields pass through one reused buffer; large arrays are
+/// read straight into their own.
+struct FileInput<R> {
+    reader: R,
+    buffer: Vec<u8>,
+    remaining: usize,
+}
+
+impl<R: Read> FileInput<R> {
+    fn advance(&mut self, len: usize) -> Result<(), &'static str> {
+        self.remaining = self
+            .remaining
+            .checked_sub(len)
+            .ok_or("Compact map data is truncated")?;
+        Ok(())
+    }
+}
+
+impl<R: Read> DecodeInput for FileInput<R> {
+    fn take(&mut self, len: usize) -> Result<&[u8], &'static str> {
+        self.advance(len)?;
+        self.buffer.clear();
+        self.buffer
+            .try_reserve(len)
+            .map_err(|_| "Out of memory reading the compiled filter cache")?;
+        self.buffer.resize(len, 0);
+        self.reader
+            .read_exact(&mut self.buffer)
+            .map_err(|_| READ_FAILED)?;
+        Ok(&self.buffer)
+    }
+
+    fn take_vec(&mut self, len: usize, error: &'static str) -> Result<Vec<u8>, &'static str> {
+        self.advance(len)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| error)?;
+        bytes.resize(len, 0);
+        self.reader
+            .read_exact(&mut bytes)
+            .map_err(|_| READ_FAILED)?;
+        Ok(bytes)
+    }
+
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
 }
 
 /// Magic, layout tag, fingerprint, length, and hash.
@@ -241,13 +351,15 @@ pub fn write_parsed_list(
     Ok(())
 }
 
-/// Checked like [`decode_engine_cache`]. The names must also come in the order the automaton is
-/// built in, each once, so a sealed file with bad content is still rejected rather than built.
-pub fn decode_parsed_list(encoded: &[u8], key: [u8; 32]) -> Result<ParsedList, CacheError> {
-    let payload = unseal(encoded, LIST_MAGIC, LIST_LAYOUT, key)?;
-    let mut decoder = Decoder::new(payload);
+/// Read like [`read_engine_cache`]. The names must also come in the order the automaton is built
+/// in, each once, so a sealed file with bad content is still rejected rather than built.
+pub fn read_parsed_list(
+    file: &mut (impl Read + Seek),
+    key: [u8; 32],
+) -> Result<ParsedList, CacheError> {
+    let mut decoder = Decoder::new(open_sealed(file, LIST_MAGIC, LIST_LAYOUT, key)?);
     let list = decode_list_payload(&mut decoder)?;
-    if !decoder.input.is_empty() {
+    if decoder.input.remaining() != 0 {
         return Err(CacheError::new(
             "Unexpected trailing data in compiled filter cache",
         ));
@@ -365,9 +477,27 @@ pub fn decode_engine_cache(
     expected_fingerprint: [u8; 32],
 ) -> Result<EngineParts, CacheError> {
     let payload = unseal(encoded, MAGIC, LAYOUT, expected_fingerprint)?;
-    let mut decoder = Decoder::new(payload);
+    finish_parts(Decoder::new(payload))
+}
+
+/// [`decode_engine_cache`] for a file, which is read as it goes instead of all at once: the payload
+/// hash is checked in a first pass, and each large array is then read straight into its own buffer.
+/// Holding the whole file next to what is decoded from it would add its size to the peak.
+pub fn read_engine_cache(
+    file: &mut (impl Read + Seek),
+    expected_fingerprint: [u8; 32],
+) -> Result<EngineParts, CacheError> {
+    finish_parts(Decoder::new(open_sealed(
+        file,
+        MAGIC,
+        LAYOUT,
+        expected_fingerprint,
+    )?))
+}
+
+fn finish_parts(mut decoder: Decoder<impl DecodeInput>) -> Result<EngineParts, CacheError> {
     let parts = decode_parts(&mut decoder)?;
-    if !decoder.input.is_empty() {
+    if decoder.input.remaining() != 0 {
         return Err(CacheError::new(
             "Unexpected trailing data in compiled filter cache",
         ));
@@ -455,23 +585,21 @@ impl<'a> Encoder<'a> {
 }
 
 /// Every read is bounds-checked.
-struct Decoder<'a> {
-    input: &'a [u8],
+struct Decoder<I> {
+    input: I,
 }
 
-impl<'a> Decoder<'a> {
-    fn new(input: &'a [u8]) -> Self {
+impl<I: DecodeInput> Decoder<I> {
+    fn new(input: I) -> Self {
         Self { input }
     }
 
     /// Fails when too short.
-    fn take(&mut self, count: usize) -> Result<&'a [u8], CacheError> {
-        let (head, tail) = self
-            .input
-            .split_at_checked(count)
-            .ok_or_else(|| CacheError::new("Compiled filter cache is truncated"))?;
-        self.input = tail;
-        Ok(head)
+    fn take(&mut self, count: usize) -> Result<&[u8], CacheError> {
+        if count > self.input.remaining() {
+            return Err(CacheError::new("Compiled filter cache is truncated"));
+        }
+        self.input.take(count).map_err(CacheError::new)
     }
 
     fn u8(&mut self) -> Result<u8, CacheError> {
@@ -506,7 +634,7 @@ impl<'a> Decoder<'a> {
         Ok(value)
     }
 
-    fn blob(&mut self, max: usize) -> Result<&'a [u8], CacheError> {
+    fn blob(&mut self, max: usize) -> Result<&[u8], CacheError> {
         let len = self.len(max)?;
         self.take(len)
     }
@@ -678,7 +806,7 @@ fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Cac
     encode_strings(w, &parts.sources)
 }
 
-fn decode_parts(r: &mut Decoder<'_>) -> Result<EngineParts, CacheError> {
+fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheError> {
     let block = decode_domain_set(r)?;
     let allow = decode_domain_set(r)?;
     let block_important = decode_domain_set(r)?;
@@ -796,7 +924,7 @@ fn encode_parsed_list(w: &mut Encoder<'_>, list: &ParsedList) -> Result<(), Cach
     Ok(())
 }
 
-fn decode_list_payload(r: &mut Decoder<'_>) -> Result<ParsedList, CacheError> {
+fn decode_list_payload(r: &mut Decoder<impl DecodeInput>) -> Result<ParsedList, CacheError> {
     let report = decode_report(r)?;
     let other_lines = decode_strings(r)?;
     let set_count = r.len(MAX_ITEMS)?;
@@ -848,7 +976,7 @@ fn encode_slot(w: &mut Encoder<'_>, slot: &Slot) -> Result<(), CacheError> {
     Ok(())
 }
 
-fn decode_slot(r: &mut Decoder<'_>) -> Result<Slot, CacheError> {
+fn decode_slot(r: &mut Decoder<impl DecodeInput>) -> Result<Slot, CacheError> {
     let tag = r.u8()?;
     if let Some(kind) = Kind::ALL.get(usize::from(tag)) {
         return Ok(Slot::Plain(*kind));
@@ -903,7 +1031,10 @@ fn encode_names(w: &mut Encoder<'_>, run: &KeyRun, budget: &mut usize) -> Result
     Ok(())
 }
 
-fn decode_names(r: &mut Decoder<'_>, budget: &mut usize) -> Result<KeyRun, CacheError> {
+fn decode_names(
+    r: &mut Decoder<impl DecodeInput>,
+    budget: &mut usize,
+) -> Result<KeyRun, CacheError> {
     let count = r.len(u32::MAX as usize)?;
     let bytes = r.len(u32::MAX as usize)?;
     *budget = budget
@@ -911,7 +1042,7 @@ fn decode_names(r: &mut Decoder<'_>, budget: &mut usize) -> Result<KeyRun, Cache
         .ok_or(CacheError::new("Compiled filter cache is too large"))?;
     // Every name takes at least two bytes, so a count the input cannot hold is rejected before
     // anything is reserved for it.
-    if count > r.input.len() / 2 {
+    if count > r.input.remaining() / 2 {
         return Err(CacheError::new("Compiled filter cache is truncated"));
     }
     let mut names: Vec<u8> = Vec::new();
@@ -972,9 +1103,9 @@ fn encode_vec<T>(
     Ok(())
 }
 
-fn decode_vec<T>(
-    r: &mut Decoder<'_>,
-    mut decode: impl FnMut(&mut Decoder<'_>) -> Result<T, CacheError>,
+fn decode_vec<I: DecodeInput, T>(
+    r: &mut Decoder<I>,
+    mut decode: impl FnMut(&mut Decoder<I>) -> Result<T, CacheError>,
 ) -> Result<Vec<T>, CacheError> {
     let count = r.len(MAX_ITEMS)?;
     let mut values = Vec::new();
@@ -987,7 +1118,7 @@ fn decode_vec<T>(
     Ok(values)
 }
 
-fn decode_domain_set(r: &mut Decoder<'_>) -> Result<DomainSet, CacheError> {
+fn decode_domain_set(r: &mut Decoder<impl DecodeInput>) -> Result<DomainSet, CacheError> {
     DomainSet::decode_compact(&mut r.input).map_err(CacheError::new)
 }
 
@@ -995,7 +1126,7 @@ fn encode_strings(w: &mut Encoder<'_>, values: &[String]) -> Result<(), CacheErr
     encode_vec(w, values, |w, value| w.string(value))
 }
 
-fn decode_strings(r: &mut Decoder<'_>) -> Result<Vec<String>, CacheError> {
+fn decode_strings(r: &mut Decoder<impl DecodeInput>) -> Result<Vec<String>, CacheError> {
     decode_vec(r, |r| r.string())
 }
 
@@ -1007,7 +1138,7 @@ fn encode_record_types(w: &mut Encoder<'_>, types: &[RecordType]) -> Result<(), 
     Ok(())
 }
 
-fn decode_record_types(r: &mut Decoder<'_>) -> Result<Vec<RecordType>, CacheError> {
+fn decode_record_types(r: &mut Decoder<impl DecodeInput>) -> Result<Vec<RecordType>, CacheError> {
     decode_vec(r, |r| Ok(RecordType(r.u16()?)))
 }
 
@@ -1038,7 +1169,7 @@ fn encode_rewrite_value(w: &mut Encoder<'_>, value: &RewriteValue) -> Result<(),
     Ok(())
 }
 
-fn decode_rewrite_value(r: &mut Decoder<'_>) -> Result<RewriteValue, CacheError> {
+fn decode_rewrite_value(r: &mut Decoder<impl DecodeInput>) -> Result<RewriteValue, CacheError> {
     Ok(match r.u8()? {
         0 => RewriteValue::NxDomain,
         1 => RewriteValue::Refused,
@@ -1067,7 +1198,7 @@ fn encode_rewrite_map(
     Ok(())
 }
 
-fn decode_rewrite_set(r: &mut Decoder<'_>) -> Result<RewriteSet, CacheError> {
+fn decode_rewrite_set(r: &mut Decoder<impl DecodeInput>) -> Result<RewriteSet, CacheError> {
     let exact = decode_rewrite_map(r)?;
     let suffix = decode_rewrite_map(r)?;
     let entries: Vec<(Box<str>, Vec<RewriteTarget>)> = decode_vec(r, |r| {
@@ -1094,7 +1225,9 @@ fn decode_rewrite_set(r: &mut Decoder<'_>) -> Result<RewriteSet, CacheError> {
     })
 }
 
-fn decode_rewrite_map(r: &mut Decoder<'_>) -> Result<HashMap<Box<str>, RewriteTarget>, CacheError> {
+fn decode_rewrite_map(
+    r: &mut Decoder<impl DecodeInput>,
+) -> Result<HashMap<Box<str>, RewriteTarget>, CacheError> {
     let entries: Vec<(Box<str>, RewriteTarget)> = decode_vec(r, |r| {
         Ok((r.string()?.into_boxed_str(), decode_rewrite_target(r)?))
     })?;
@@ -1138,7 +1271,7 @@ fn encode_local_zones(w: &mut Encoder<'_>, set: &LocalZoneSet) -> Result<(), Cac
     Ok(())
 }
 
-fn decode_local_zones(r: &mut Decoder<'_>) -> Result<LocalZoneSet, CacheError> {
+fn decode_local_zones(r: &mut Decoder<impl DecodeInput>) -> Result<LocalZoneSet, CacheError> {
     let entries = decode_vec(r, |r| {
         let zone = r.string()?;
         let action = match r.u8()? {
@@ -1197,7 +1330,7 @@ fn encode_client_rule(w: &mut Encoder<'_>, rule: &ClientRule) -> Result<(), Cach
     encode_strings(w, &rule.denyallow)
 }
 
-fn decode_client_rule(r: &mut Decoder<'_>) -> Result<ClientRule, CacheError> {
+fn decode_client_rule(r: &mut Decoder<impl DecodeInput>) -> Result<ClientRule, CacheError> {
     let domain = r.string()?;
     let regex = decode_option(r, |r| r.string())?;
     let allow = r.boolean()?;
@@ -1239,7 +1372,7 @@ fn encode_rpz_ip(w: &mut Encoder<'_>, rule: &RpzIpRule) -> Result<(), CacheError
     encode_verdict(w, &rule.verdict)
 }
 
-fn decode_rpz_ip(r: &mut Decoder<'_>) -> Result<RpzIpRule, CacheError> {
+fn decode_rpz_ip(r: &mut Decoder<impl DecodeInput>) -> Result<RpzIpRule, CacheError> {
     let net = r
         .string()?
         .parse()
@@ -1271,7 +1404,7 @@ fn encode_report(w: &mut Encoder<'_>, report: &FilterLoadReport) -> Result<(), C
     Ok(())
 }
 
-fn decode_report(r: &mut Decoder<'_>) -> Result<FilterLoadReport, CacheError> {
+fn decode_report(r: &mut Decoder<impl DecodeInput>) -> Result<FilterLoadReport, CacheError> {
     let rules_total = r.u64()?;
     let rules_skipped = r.u64()?;
     let invalid_regex = r.u64()?;
@@ -1311,7 +1444,7 @@ fn encode_verdict(w: &mut Encoder<'_>, verdict: &FilterVerdict) -> Result<(), Ca
     Ok(())
 }
 
-fn decode_verdict(r: &mut Decoder<'_>) -> Result<FilterVerdict, CacheError> {
+fn decode_verdict(r: &mut Decoder<impl DecodeInput>) -> Result<FilterVerdict, CacheError> {
     match r.u8()? {
         0 => Ok(FilterVerdict::Allow),
         1 => Ok(FilterVerdict::Block(decode_block_response(r)?)),
@@ -1343,7 +1476,7 @@ fn encode_block_response(w: &mut Encoder<'_>, response: &BlockResponse) {
     }
 }
 
-fn decode_block_response(r: &mut Decoder<'_>) -> Result<BlockResponse, CacheError> {
+fn decode_block_response(r: &mut Decoder<impl DecodeInput>) -> Result<BlockResponse, CacheError> {
     match r.u8()? {
         0 => Ok(BlockResponse::NxDomain),
         1 => Ok(BlockResponse::ZeroIp),
@@ -1389,7 +1522,7 @@ fn encode_rewrite_target(w: &mut Encoder<'_>, target: &RewriteTarget) -> Result<
     }
 }
 
-fn decode_rewrite_target(r: &mut Decoder<'_>) -> Result<RewriteTarget, CacheError> {
+fn decode_rewrite_target(r: &mut Decoder<impl DecodeInput>) -> Result<RewriteTarget, CacheError> {
     match r.u8()? {
         0 => Ok(RewriteTarget::Records(decode_vec(r, decode_rdata)?)),
         1 => Ok(RewriteTarget::Cname(decode_name(r)?)),
@@ -1410,7 +1543,7 @@ fn encode_name(w: &mut Encoder<'_>, name: &Name) -> Result<(), CacheError> {
     w.blob(&wire.buf, 255)
 }
 
-fn decode_name(r: &mut Decoder<'_>) -> Result<Name, CacheError> {
+fn decode_name(r: &mut Decoder<impl DecodeInput>) -> Result<Name, CacheError> {
     let bytes = r.blob(255)?;
     let mut wire = DnsReader::new(bytes);
     let name = Name::parse(&mut wire)
@@ -1435,7 +1568,7 @@ fn encode_rdata(w: &mut Encoder<'_>, rdata: &RData) -> Result<(), CacheError> {
     w.blob(&wire.buf, u16::MAX as usize)
 }
 
-fn decode_rdata(r: &mut Decoder<'_>) -> Result<RData, CacheError> {
+fn decode_rdata(r: &mut Decoder<impl DecodeInput>) -> Result<RData, CacheError> {
     let rtype = RecordType(r.u16()?);
     let bytes = r.blob(u16::MAX as usize)?;
     let mut wire = DnsReader::new(bytes);
@@ -1467,9 +1600,9 @@ fn encode_option<T>(
     }
 }
 
-fn decode_option<T>(
-    r: &mut Decoder<'_>,
-    decode: impl FnOnce(&mut Decoder<'_>) -> Result<T, CacheError>,
+fn decode_option<I: DecodeInput, T>(
+    r: &mut Decoder<I>,
+    decode: impl FnOnce(&mut Decoder<I>) -> Result<T, CacheError>,
 ) -> Result<Option<T>, CacheError> {
     match r.u8()? {
         0 => Ok(None),
@@ -1689,6 +1822,45 @@ mod tests {
             damaged[index] ^= 0x5a;
             assert!(decode_engine_cache(&damaged, fingerprint).is_err());
         }
+    }
+
+    #[test]
+    /// The server reads the cache file as it goes, so that reader must accept and reject exactly what
+    /// the in-memory one does.
+    fn engine_cache_file_reader_restores_and_rejects_like_the_slice_decoder() {
+        let read = |bytes: &[u8], fingerprint| {
+            read_engine_cache(&mut std::io::Cursor::new(bytes), fingerprint)
+        };
+        let mut parts = EngineParts::default();
+        parts.block.add_suffix_src("blocked.example", 0);
+        parts.allow.add_exact_src("ok.blocked.example", 1);
+        parts.regex_allow.push("^safe\\.".into());
+        parts.sources = vec!["block.txt".into(), "allow.txt".into()];
+        let fingerprint = [3; 32];
+        let encoded = encode_engine_cache(&mut parts, fingerprint).unwrap();
+        for name in ["ads.blocked.example", "ok.blocked.example", "safe.example"] {
+            assert_eq!(
+                verdict(read(&encoded, fingerprint).unwrap(), name, RecordType::A),
+                verdict(
+                    decode_engine_cache(&encoded, fingerprint).unwrap(),
+                    name,
+                    RecordType::A
+                ),
+                "파일로 읽은 캐시의 판정이 메모리에서 읽은 판정과 다릅니다: {name}"
+            );
+        }
+        assert!(read(&encoded, [4; 32]).is_err());
+        for end in 0..encoded.len() {
+            assert!(read(&encoded[..end], fingerprint).is_err());
+        }
+        for index in 0..encoded.len() {
+            let mut damaged = encoded.clone();
+            damaged[index] ^= 0x5a;
+            assert!(read(&damaged, fingerprint).is_err());
+        }
+        let mut longer = encoded.clone();
+        longer.push(0);
+        assert!(read(&longer, fingerprint).is_err());
     }
 
     #[test]
@@ -1997,6 +2169,10 @@ mod tests {
         file.into_inner()
     }
 
+    fn decode_list(encoded: &[u8], key: [u8; 32]) -> Result<ParsedList, CacheError> {
+        read_parsed_list(&mut std::io::Cursor::new(encoded), key)
+    }
+
     fn describe_list(list: &ParsedList) -> String {
         let sets: Vec<String> = list
             .sets
@@ -2030,7 +2206,7 @@ mod tests {
         assert!(list.sets.len() >= 4);
         assert_eq!(list.other_lines.len(), 2);
         let encoded = encode_list(&list, [7; 32]);
-        let restored = decode_parsed_list(&encoded, [7; 32]).unwrap();
+        let restored = decode_list(&encoded, [7; 32]).unwrap();
         assert!(matches!(restored.sets[0].1.suffix, KeyRun::Stored { .. }));
         assert_eq!(describe_list(&restored), describe_list(&list));
     }
@@ -2038,17 +2214,17 @@ mod tests {
     #[test]
     fn parsed_list_rejects_wrong_key_truncation_and_every_single_byte_corruption() {
         let encoded = encode_list(&parsed(PARSED_RULES), [7; 32]);
-        assert!(decode_parsed_list(&encoded, [8; 32]).is_err());
+        assert!(decode_list(&encoded, [8; 32]).is_err());
         let mut engine_magic = encoded.clone();
         engine_magic[..8].copy_from_slice(MAGIC);
-        assert!(decode_parsed_list(&engine_magic, [7; 32]).is_err());
+        assert!(decode_list(&engine_magic, [7; 32]).is_err());
         for end in 0..encoded.len() {
-            assert!(decode_parsed_list(&encoded[..end], [7; 32]).is_err());
+            assert!(decode_list(&encoded[..end], [7; 32]).is_err());
         }
         for index in 0..encoded.len() {
             let mut damaged = encoded.clone();
             damaged[index] ^= 0x5a;
-            assert!(decode_parsed_list(&damaged, [7; 32]).is_err());
+            assert!(decode_list(&damaged, [7; 32]).is_err());
         }
     }
 
@@ -2070,7 +2246,7 @@ mod tests {
             offsets,
         };
         let encoded = encode_list(&list, [1; 32]);
-        assert!(decode_parsed_list(&encoded, [1; 32]).is_err());
+        assert!(decode_list(&encoded, [1; 32]).is_err());
     }
 
     #[test]
@@ -2106,7 +2282,7 @@ mod tests {
                 8 => body.insert(index, (next() & 0xff) as u8),
                 _ => body.truncate(index),
             }
-            if let Ok(restored) = decode_parsed_list(&reseal(&body), key) {
+            if let Ok(restored) = decode_list(&reseal(&body), key) {
                 accepted += 1;
                 for (_, set) in &restored.sets {
                     for run in [&set.exact, &set.suffix] {
