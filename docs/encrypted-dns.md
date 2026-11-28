@@ -161,7 +161,7 @@ A relay sends packets wherever a stranger asks, so it is limited:
 - Only packets that look like DNSCrypt are passed on: an encrypted query, or a certificate lookup for a name starting with `2.dnscrypt`.
 - The target port must be in `dnscrypt_relay_ports` (default `[443]`).
 - The target must be a public address and not one of this server's own listeners. Loopback, private, link-local and documentation addresses are refused, including IPv4 ones written inside IPv6. To relay to such an address anyway, for a DNSCrypt server on your LAN for example, list its network in `dnscrypt_relay_allow_targets`.
-- An answer is returned only if it comes from the target, answers the query that was passed on, and is no larger than it. Anything refused gets no answer.
+- An answer is returned only if it comes from the target, looks like an answer to the query that was passed on (an encrypted answer, or the certificates that lookup asked for), and is no larger than the query, also when the query arrived over TCP. A client fetching certificates through the relay therefore pads its lookup. Anything refused gets no answer.
 
 The relay always talks to the server over UDP, also for queries that arrived over TCP. With relaying on, **Client setup** shows a relay stamp (`sdns://` of type `0x81`) next to the DNSCrypt stamp; clients put it in their anonymized route.
 

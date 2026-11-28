@@ -12,16 +12,11 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::udp::RecvWait;
 
-use crate::{read_qname, CLIENT_MAGIC_LEN, CLIENT_NONCE_LEN, PUBKEY_LEN, RESOLVER_MAGIC};
+use crate::{read_qname, CLIENT_MAGIC_LEN, RESOLVER_MAGIC};
 
 /// Eight 0xff bytes and two zeros, which no client magic or DNS query starts with. An IPv6 or
 /// IPv4-mapped address and a big-endian port follow.
 pub const ANON_MAGIC: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00];
-
-const NONCE_AT: usize = CLIENT_MAGIC_LEN + PUBKEY_LEN;
-
-/// Header, MAC and one 64-byte block of padded plaintext.
-const MIN_QUERY: usize = NONCE_AT + CLIENT_NONCE_LEN + 16 + 64;
 
 /// The largest packet the protocol allows.
 pub const MAX_PACKET: usize = 4096;
@@ -31,6 +26,9 @@ pub const MAX_ANONYMIZED: usize = ANON_MAGIC.len() + 16 + 2 + MAX_PACKET;
 
 /// Resolver magic, nonce, MAC and a DNS header with one byte of padding.
 const MIN_RESPONSE: usize = RESOLVER_MAGIC.len() + 24 + 16 + 12 + 1;
+
+/// No answer fits a shorter query.
+const MIN_QUERY: usize = MIN_RESPONSE;
 
 /// Clients give up on a server after about this long.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -166,12 +164,9 @@ impl Forward {
 
     fn answered_by(&self, response: &[u8]) -> bool {
         match &self.kind {
-            Kind::Query => {
-                let nonce = &self.packet[NONCE_AT..NONCE_AT + CLIENT_NONCE_LEN];
-                response.len() >= MIN_RESPONSE
-                    && response.starts_with(&RESOLVER_MAGIC)
-                    && response[RESOLVER_MAGIC.len()..].starts_with(nonce)
-            }
+            // The client nonce sits after a key-exchange field whose size depends on the
+            // encryption system, so only the client checks it.
+            Kind::Query => response.len() >= MIN_RESPONSE && response.starts_with(&RESOLVER_MAGIC),
             Kind::Certificate { question } => {
                 response.len() >= 12
                     && response[..2] == self.packet[..2]
@@ -283,7 +278,9 @@ mod tests {
         answer[2] |= 0x80;
         assert!(relay.accept(&wrap(target, &answer)).is_none(), "응답");
         assert!(
-            relay.accept(&wrap(target, &sealed[..100])).is_none(),
+            relay
+                .accept(&wrap(target, &sealed[..MIN_QUERY - 1]))
+                .is_none(),
             "짧음"
         );
         assert!(relay.accept(&wrap(target, &vec![7; 4097])).is_none(), "김");
@@ -335,9 +332,9 @@ mod tests {
     }
 
     #[test]
-    /// The answer to the relayed query comes back; one to another nonce or one larger than the
-    /// query does not, even with the right magic and nonce.
-    fn only_an_answer_to_the_relayed_query_no_larger_than_it_comes_back() {
+    /// A sealed answer no larger than the query comes back; one without resolver magic, one too
+    /// short to be sealed or one larger than the query does not.
+    fn only_a_sealed_answer_no_larger_than_the_query_comes_back() {
         let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
         let (session, sealed, nonce) = sealed_query(&provider);
         let server_provider = provider.clone();
@@ -355,11 +352,12 @@ mod tests {
                 &|_src| true,
             )
             .unwrap();
-            let mut stray = real.clone();
-            stray[RESOLVER_MAGIC.len()] ^= 1;
+            let mut unsealed = real.clone();
+            unsealed[0] ^= 1;
+            let short = real[..MIN_RESPONSE - 1].to_vec();
             let mut big = real.clone();
             big.resize(packet.len() + 1, 0);
-            vec![stray, big, real]
+            vec![unsealed, short, big, real]
         });
         let forward = open_relay().accept(&wrap(addr, &sealed)).unwrap();
         let answer = forward.exchange().expect("서버 응답");
@@ -368,6 +366,40 @@ mod tests {
             .open(&answer, &nonce)
             .expect("릴레이가 다른 응답을 넘겼습니다");
         assert_eq!(&plain[..2], &[0x00, 0x07]);
+    }
+
+    #[test]
+    /// What precedes the client nonce depends on the encryption system: an X25519 key, an X-Wing
+    /// ciphertext or a resumption ticket. The answer comes back for each.
+    fn answers_come_back_whatever_precedes_the_nonce() {
+        // Each query here ends with its nonce, a MAC and 64 bytes of sealed query.
+        const SEALED: usize = 16 + 64;
+        let nonce_len = crate::CLIENT_NONCE_LEN;
+        let (addr, _server) = fake_server(move |packet| {
+            let nonce_at = packet.len() - SEALED - nonce_len;
+            let mut answer = RESOLVER_MAGIC.to_vec();
+            answer.extend_from_slice(&packet[nonce_at..nonce_at + nonce_len]);
+            answer.resize(MIN_RESPONSE + 32, 7);
+            vec![answer]
+        });
+        let ticket = [0x3c; 130];
+        let resumed = [
+            &b"PQResume"[..],
+            &(ticket.len() as u16).to_be_bytes(),
+            &ticket,
+        ]
+        .concat();
+        for prefix in [
+            [&b"x25519cm"[..], &[0x11; 32]].concat(),
+            [&b"xwingcm!"[..], &[0x5a; 1120]].concat(),
+            resumed,
+        ] {
+            let mut query = prefix;
+            query.extend_from_slice(&[0x42; crate::CLIENT_NONCE_LEN]);
+            query.resize(query.len() + SEALED, 0x99);
+            let forward = open_relay().accept(&wrap(addr, &query)).unwrap();
+            assert!(forward.exchange().is_some(), "{}바이트 질의", query.len());
+        }
     }
 
     #[test]
