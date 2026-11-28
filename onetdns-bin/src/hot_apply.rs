@@ -362,10 +362,12 @@ impl HotApplyDeps {
         };
 
         // No slot means no listener uses the certificate yet; opening one later builds it from the
-        // config of that time.
+        // config of that time. A config that stops serving TLS may drop the certificate too, and
+        // leaves the slots unused.
         let slots = tls_slots.lock_recover().clone();
+        let serves_tls = next.tls_enabled() || next.control_listen_https.is_some();
         let tls = match slots {
-            Some(slots) if groups.contains(&ApplyGroup::Tls) => {
+            Some(slots) if groups.contains(&ApplyGroup::Tls) && serves_tls => {
                 Some((TlsSlots::prepare(next, self_signed_tls.as_deref())?, slots))
             }
             _ => None,
