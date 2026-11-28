@@ -29,9 +29,11 @@ impl Default for NotifyRetryPolicy {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
+/// By address rather than list position: a reload replaces the list while notifications are
+/// still outstanding, and config validation keeps addresses unique.
 struct NotifyJobKey {
     origin: Vec<u8>,
-    target: usize,
+    target: std::net::SocketAddr,
 }
 
 struct NotifyJob {
@@ -74,11 +76,11 @@ impl NotifySender {
         };
         let origin_key = origin.canonical_key();
         let mut pending = queue.pending.lock_recover();
-        for target in 0..self.targets.load().len() {
+        for target in self.targets.load().iter() {
             pending.insert(
                 NotifyJobKey {
                     origin: origin_key.clone(),
-                    target,
+                    target: target.address,
                 },
                 NotifyJob {
                     origin: origin.clone(),
@@ -147,6 +149,13 @@ fn notify_wire(
         .map_err(|error| error.to_string())
 }
 
+fn find_target(
+    targets: &[NotifyRuntimeTarget],
+    address: std::net::SocketAddr,
+) -> Option<&NotifyRuntimeTarget> {
+    targets.iter().find(|target| target.address == address)
+}
+
 fn outstanding_notify(
     origin: onetdns_proto::Name,
     serial: u32,
@@ -175,12 +184,12 @@ fn valid_notify_ack(
     targets: &[NotifyRuntimeTarget],
 ) -> bool {
     use onetdns_proto::{DnsClass, Message, RecordType};
-    let Some(target) = targets.get(key.target) else {
-        return false;
-    };
-    if source != target.address {
+    if source != key.target {
         return false;
     }
+    let Some(target) = find_target(targets, key.target) else {
+        return false;
+    };
     let message = if let Some(tsig_key) = &target.tsig_key {
         let Some(request_mac) = outstanding.request_mac.as_deref() else {
             return false;
@@ -233,7 +242,7 @@ fn receive_notify_acks(
         });
         if let Some(job_key) = matched {
             if let Some(done) = active.remove(&job_key) {
-                let target = targets[job_key.target].address;
+                let target = job_key.target;
                 onetdns_core::info!(event = "authority.notify_acknowledged", zone = %done.origin.to_ascii_lower(), serial = done.serial, %target, transmissions = done.transmissions, "DNS NOTIFY acknowledged");
             }
         }
@@ -263,7 +272,7 @@ fn notify_round(
         receive_notify_acks(socket, active, targets);
     }
     for (job_key, job) in pending {
-        let Some(target) = targets.get(job_key.target) else {
+        let Some(target) = find_target(targets, job_key.target) else {
             continue;
         };
         if let Some(outstanding) = active.get_mut(&job_key) {
@@ -284,6 +293,8 @@ fn notify_round(
 
     let now = std::time::Instant::now();
     let mut timed_out = Vec::new();
+    // Targets a reload removed are no longer notified.
+    active.retain(|job_key, _| find_target(targets, job_key.target).is_some());
     for (job_key, outstanding) in active.iter_mut() {
         if now < outstanding.next_send {
             continue;
@@ -292,8 +303,8 @@ fn notify_round(
             timed_out.push(job_key.clone());
             continue;
         }
-        let target = &targets[job_key.target];
-        let socket = if target.address.is_ipv4() {
+        let address = job_key.target;
+        let socket = if address.is_ipv4() {
             sockets[0]
         } else {
             sockets[1]
@@ -302,11 +313,11 @@ fn notify_round(
             timed_out.push(job_key.clone());
             continue;
         };
-        match socket.send_to(&outstanding.wire, target.address) {
+        match socket.send_to(&outstanding.wire, address) {
             Ok(length) if length == outstanding.wire.len() => {
                 outstanding.transmissions += 1;
                 outstanding.next_send = now + retry_delay(policy, outstanding.transmissions);
-                onetdns_core::info!(event = "authority.notify_sent", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %target.address, transmission = outstanding.transmissions, "Sent DNS NOTIFY");
+                onetdns_core::info!(event = "authority.notify_sent", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %address, transmission = outstanding.transmissions, "Sent DNS NOTIFY");
             }
             Ok(_) => {
                 outstanding.next_send = now + Duration::from_millis(10);
@@ -317,13 +328,13 @@ fn notify_round(
             Err(error) => {
                 outstanding.transmissions += 1;
                 outstanding.next_send = now + retry_delay(policy, outstanding.transmissions);
-                onetdns_core::warn!(event = "authority.notify_send_failed", zone = %outstanding.origin.to_ascii_lower(), target = %target.address, transmission = outstanding.transmissions, %error, "Failed to send DNS NOTIFY");
+                onetdns_core::warn!(event = "authority.notify_send_failed", zone = %outstanding.origin.to_ascii_lower(), target = %address, transmission = outstanding.transmissions, %error, "Failed to send DNS NOTIFY");
             }
         }
     }
     for job_key in timed_out {
         if let Some(expired) = active.remove(&job_key) {
-            onetdns_core::warn!(event = "authority.notify_timeout", zone = %expired.origin.to_ascii_lower(), serial = expired.serial, target = %targets[job_key.target].address, transmissions = expired.transmissions, "DNS NOTIFY expired without an ACK");
+            onetdns_core::warn!(event = "authority.notify_timeout", zone = %expired.origin.to_ascii_lower(), serial = expired.serial, target = %job_key.target, transmissions = expired.transmissions, "DNS NOTIFY expired without an ACK");
         }
     }
 }
@@ -364,7 +375,6 @@ fn spawn_notify_worker(
             use std::sync::atomic::Ordering;
             let mut active = std::collections::HashMap::<NotifyJobKey, OutstandingNotify>::new();
             while !shutdown.load(Ordering::Relaxed) {
-                // One list for the whole round; a swap midway would misalign the indexes.
                 let targets = targets.load();
                 let pending = std::mem::take(&mut *queue.pending.lock_recover());
                 notify_round(
@@ -606,6 +616,40 @@ mod tests {
     }
 
     #[test]
+    fn a_target_removed_while_its_notification_is_outstanding_is_dropped() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = onetdns_core::udp::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let removed = NotifyRuntimeTarget {
+            address: receiver.local_addr().unwrap(),
+            tsig_key: None,
+        };
+        let origin = onetdns_proto::Name::from_str("removed.test").unwrap();
+        let outstanding = outstanding_notify(origin.clone(), 1, &removed, Duration::ZERO).unwrap();
+        let key = NotifyJobKey {
+            origin: origin.canonical_key(),
+            target: removed.address,
+        };
+        let mut active = std::collections::HashMap::from([(key, outstanding)]);
+        notify_round(
+            &mut active,
+            std::collections::HashMap::new(),
+            &[],
+            [Some(&socket), None],
+            NotifyRetryPolicy::default(),
+        );
+        assert!(active.is_empty(), "목록에서 빠진 대상의 알림이 남았습니다");
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut wire = [0u8; 512];
+        assert!(
+            receiver.recv_from(&mut wire).is_err(),
+            "목록에서 빠진 대상에 알림을 보냈습니다"
+        );
+    }
+
+    #[test]
     /// A worker that wakes late sees the resend time and the ack in the same round; choosing
     /// resends before collecting acks would send the same notification to a target that already
     /// answered.
@@ -639,7 +683,7 @@ mod tests {
 
         let key = NotifyJobKey {
             origin: origin.canonical_key(),
-            target: 0,
+            target: targets[0].address,
         };
         let mut active = std::collections::HashMap::from([(key, outstanding)]);
         notify_round(
