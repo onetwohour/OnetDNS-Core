@@ -153,6 +153,32 @@ struct Effects {
     chain: Option<PreparedChain>,
 }
 
+/// Lookups made while preparing a config leave from its `query_source`, as they do at startup;
+/// the running source comes back unless the config commits.
+struct QuerySourceTrial(Option<(Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>)>);
+
+impl QuerySourceTrial {
+    fn start(previous: &Config, next: &Config, groups: &[ApplyGroup]) -> Self {
+        if !groups.contains(&ApplyGroup::QuerySource) {
+            return Self(None);
+        }
+        onetdns_forward::set_query_source(next.query_source, next.query_source_v6);
+        Self(Some((previous.query_source, previous.query_source_v6)))
+    }
+
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for QuerySourceTrial {
+    fn drop(&mut self) {
+        if let Some((v4, v6)) = self.0.take() {
+            onetdns_forward::set_query_source(v4, v6);
+        }
+    }
+}
+
 /// Groups that need the query handler state. Cluster is one because the DNS Cookie server
 /// secret derives from the cluster secret.
 fn needs_native_state(groups: &[ApplyGroup]) -> bool {
@@ -218,6 +244,7 @@ impl HotApplyDeps {
                 .any(|key| matches!(key.as_str(), "blocklists" | "allowlists"));
         let filter_build = (groups.contains(&ApplyGroup::Filter) && !defer_filter)
             .then(|| self.filters.builds.change_turn());
+        let source = QuerySourceTrial::start(&previous_cfg, next, &groups);
 
         // hot-apply:begin
         let Some(prepared) = self.prepare(&previous_cfg, next, &groups, defer_filter)? else {
@@ -230,6 +257,7 @@ impl HotApplyDeps {
         if let Some(turn) = &filter_build {
             turn.installed();
         }
+        source.keep();
 
         // A dashboard address or storage file can appear or vanish here, and without a new
         // generation the startup decision would otherwise stay.
@@ -772,9 +800,6 @@ impl HotApplyDeps {
         }
         if groups.contains(&ApplyGroup::Log) {
             onetdns_core::log::set_level_str(next.log_level.as_deref().unwrap_or("info"));
-        }
-        if groups.contains(&ApplyGroup::QuerySource) {
-            onetdns_forward::set_query_source(next.query_source, next.query_source_v6);
         }
         if groups.contains(&ApplyGroup::Revocation) {
             install_revocation_policy(next, revocation_resolver_slot);
