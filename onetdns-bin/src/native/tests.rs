@@ -4201,6 +4201,37 @@ fn query_policy_block_uses_blocked_response_ttl() {
 }
 
 #[test]
+fn query_policy_block_answers_with_the_configured_block_response() {
+    let rules = onetdns_policy::RuleEngine::new(vec![onetdns_policy::Rule::new(
+        onetdns_policy::Action::Block,
+    )
+    .with_suffixes(&["policy-block.test".to_string()])]);
+    let s = server("").with_policy(Arc::new(GatedSwap::from_pointee(
+        onetdns_policy::PolicyEngine::new(rules, vec![]),
+    )));
+    s.filter.store(Arc::new(onetdns_filter::build_from_str(
+        "",
+        "",
+        BlockResponse::ZeroIp,
+    )));
+    let response = s.handle(&q("policy-block.test"), &ctx()).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NoError.0);
+    assert!(
+        matches!(response.answers[..], [ref only] if only.rdata == ApRData::A(Ipv4Addr::UNSPECIFIED)),
+        "zero_ip 이면 정책 차단도 0.0.0.0 으로 답해야 합니다: {:?}",
+        response.answers
+    );
+
+    s.filter.store(Arc::new(onetdns_filter::build_from_str(
+        "",
+        "",
+        BlockResponse::Refused,
+    )));
+    let response = s.handle(&q("policy-block.test"), &ctx()).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::Refused.0);
+}
+
+#[test]
 /// A full ANY answer invites amplification. RFC 8482 lists only three ways to not answer and
 /// otherwise requires the standard algorithm, so a synthesized HINFO is the specified form, not a
 /// refusal.
@@ -4826,6 +4857,18 @@ fn response_hook_verdict_blocks_final_answer() {
         .and_then(|e| e.ede())
         .map(|(code, _)| code);
     assert_eq!(ede, Some(onetdns_proto::ede_code::FILTERED));
+
+    s.filter.store(Arc::new(onetdns_filter::build_from_str(
+        "",
+        "",
+        BlockResponse::ZeroIp,
+    )));
+    let resp = s.handle(&q("hooked2.example."), &ctx()).expect("응답");
+    assert!(
+        matches!(resp.answers[..], [ref only] if only.rdata == ApRData::A(Ipv4Addr::UNSPECIFIED)),
+        "zero_ip 이면 응답 정책 차단도 0.0.0.0 으로 답해야 합니다: {:?}",
+        resp.answers
+    );
 }
 
 #[test]

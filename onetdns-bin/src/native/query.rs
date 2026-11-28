@@ -519,20 +519,16 @@ impl NativeServer {
                     onetdns_policy::Action::Continue => {}
                     onetdns_policy::Action::Allow => policy_allow = true,
                     onetdns_policy::Action::Block => {
+                        let br = self.filter.load().default_block();
                         self.rec_rc(
                             &scope.client,
                             Action::Blocked,
                             Some(qname),
                             Some(qtype),
-                            ResponseCode::NXDomain,
+                            block_rcode(&br, qtype),
                         );
                         return ControlFlow::Break(scope.reply(
-                            policy_negative_resp(
-                                request,
-                                qname,
-                                ResponseCode::NXDomain,
-                                scope.block_ttl,
-                            ),
+                            block_resp(request, qname, qtype, br, scope.block_ttl),
                             Some((onetdns_proto::ede_code::BLOCKED, "blocked by policy")),
                         ));
                     }
@@ -1021,20 +1017,16 @@ impl NativeServer {
                 match policy.evaluate_response(&rin) {
                     onetdns_policy::ResponseVerdict::Pass => {}
                     onetdns_policy::ResponseVerdict::Block => {
+                        let br = self.filter.load().default_block();
                         self.rec_rc(
                             &scope.client,
                             Action::Blocked,
                             Some(qname),
                             Some(qtype),
-                            ResponseCode::NXDomain,
+                            block_rcode(&br, qtype),
                         );
                         return ControlFlow::Break(scope.reply(
-                            policy_negative_resp(
-                                request,
-                                qname,
-                                ResponseCode::NXDomain,
-                                scope.block_ttl,
-                            ),
+                            block_resp(request, qname, qtype, br, scope.block_ttl),
                             Some((
                                 onetdns_proto::ede_code::FILTERED,
                                 "blocked by response policy",

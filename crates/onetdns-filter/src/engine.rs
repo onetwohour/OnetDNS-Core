@@ -1567,6 +1567,11 @@ impl BlockEngine {
         Self::new(EngineParts::default(), default_block)
     }
 
+    /// The configured `block_response`, for blocks that do not come from a rule.
+    pub fn default_block(&self) -> BlockResponse {
+        self.default_block
+    }
+
     pub fn block_count(&self) -> usize {
         self.parts.block.len()
             + self.parts.block_important.len()
