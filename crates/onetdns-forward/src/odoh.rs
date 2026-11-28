@@ -441,11 +441,14 @@ impl Relay {
         let key = (addr, server_name.to_string());
         let mut retried = false;
         loop {
-            let pooled = {
-                let mut idle = self.idle.lock_recover();
-                let found = idle.iter().position(|(have, _)| *have == key);
-                found.map(|index| idle.swap_remove(index).1)
-            };
+            // The retry connects anew: the other idle connections sat as long and may be as dead.
+            let pooled = (!retried)
+                .then(|| {
+                    let mut idle = self.idle.lock_recover();
+                    let found = idle.iter().position(|(have, _)| *have == key);
+                    found.map(|index| idle.swap_remove(index).1)
+                })
+                .flatten();
             let reused = pooled.is_some();
             let mut conn = match pooled {
                 Some(conn) => conn,
@@ -1158,6 +1161,46 @@ pub(crate) mod tests {
                 5,
                 "the second ODoH message went on the pooled connection, then on a new one"
             );
+        }
+
+        #[test]
+        /// Idle connections to one target sit idle together and are closed together. The retry
+        /// after a dead one must not take the next dead one from the pool.
+        fn the_retry_after_a_dead_pooled_connection_connects_anew() {
+            let (addr, trust, requests) = serve_answering_once();
+            let relay = Relay::with_trust(trust.clone());
+            for _ in 0..2 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let Ok(conn) =
+                    doh::connect_h2(&Endpoint::Direct(addr), "dns.test", deadline, &trust, None)
+                else {
+                    panic!("테스트 서버에 연결하지 못했습니다");
+                };
+                relay
+                    .idle
+                    .lock_recover()
+                    .push(((addr, "dns.test".to_string()), conn));
+            }
+            let send = || {
+                relay.send(
+                    addr,
+                    "dns.test",
+                    "/dns-query",
+                    b"abc",
+                    ObliviousMedia::Odoh,
+                    Duration::from_secs(5),
+                )
+            };
+            let answered = Ok(Relayed::Message(b"cba".to_vec()));
+            // Each pooled connection answers once, so after these two both are dead.
+            assert_eq!(send(), answered);
+            assert_eq!(send(), answered);
+            assert_eq!(
+                send(),
+                answered,
+                "두 번째 죽은 연결이 아니라 새 연결로 보내야 합니다"
+            );
+            assert_eq!(requests.load(Ordering::Relaxed), 4);
         }
 
         #[test]
