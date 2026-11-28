@@ -521,6 +521,7 @@ jobs:
       - release-targets
       - supply-chain
       - parser-panic-sweep
+      - wasm-spec
       - tls-diff
       - interop
     runs-on: ubuntu-latest
