@@ -274,6 +274,110 @@ const WASM_SEED: &[u8] = &[
     0x72, 0x79, 0x02, 0x00, 0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2A, 0x0B,
 ];
 
+/// Every WebAssembly 3.0 feature group a policy module can use, so mutations reach their decoders.
+const WASM3_SEED: &str = r#"(module
+  (type $pt (struct (field (mut i32)) (field i64)))
+  (type $arr (array (mut i8)))
+  (type $fn (func (param i32) (result i32)))
+  (rec (type $node (sub (struct (field (ref null $node)) (field i32)))))
+  (tag $e (param i32))
+  (memory $m 1 2)
+  (memory $wide i64 1)
+  (table $t 4 funcref)
+  (global $g (mut i32) (i32.const 7))
+  (elem (table $t) (i32.const 0) func $sq $fact)
+  (data (memory $m) (i32.const 0) "seed data for the policy sweep")
+  (func $sq (type $fn) (i32.mul (local.get 0) (local.get 0)))
+  (func $fact (type $fn) (return_call $acc (local.get 0) (i32.const 1)))
+  (func $acc (param i32 i32) (result i32)
+    (if (result i32) (i32.le_s (local.get 0) (i32.const 1))
+      (then (local.get 1))
+      (else (return_call $acc (i32.sub (local.get 0) (i32.const 1)) (i32.mul (local.get 0) (local.get 1))))))
+  (func (export "simd") (param i32) (result i32)
+    (i32x4.extract_lane 0 (i32x4.add (v128.load (local.get 0))
+      (i8x16.swizzle (v128.const i32x4 1 2 3 4) (i8x16.splat (local.get 0))))))
+  (func (export "gc") (param i32) (result i32)
+    (local $p (ref $pt)) (local $a (ref $arr))
+    (local.set $p (struct.new $pt (local.get 0) (i64.const 9)))
+    (struct.set $pt 0 (local.get $p) (i32.add (struct.get $pt 0 (local.get $p)) (global.get $g)))
+    (local.set $a (array.new $arr (i32.const 3) (i32.const 16)))
+    (array.fill $arr (local.get $a) (i32.const 2) (local.get 0) (i32.const 4))
+    (i32.add (i31.get_s (ref.i31 (struct.get $pt 0 (local.get $p))))
+      (array.get_u $arr (local.get $a) (i32.const 5))))
+  (func (export "list") (param i32) (result i32)
+    (local $n (ref null $node)) (local $s i32)
+    (block $done (loop $l
+      (br_if $done (i32.eqz (local.get 0)))
+      (local.set $n (struct.new $node (local.get $n) (local.get 0)))
+      (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+      (br $l)))
+    (block $end (loop $walk
+      (local.set $s (i32.add (local.get $s) (struct.get $node 1 (br_on_null $end (local.get $n)))))
+      (local.set $n (struct.get $node 0 (ref.as_non_null (local.get $n))))
+      (br $walk)))
+    (local.get $s))
+  (func (export "throw") (param i32) (result i32)
+    (block $h (result i32)
+      (try_table (result i32) (catch $e $h)
+        (if (i32.gt_u (local.get 0) (i32.const 3)) (then (throw $e (local.get 0))))
+        (call_indirect $t (type $fn) (local.get 0) (i32.and (local.get 0) (i32.const 1))))))
+  (func (export "wide") (param i64) (result i64)
+    (i64.store $wide (i64.const 8) (local.get 0))
+    (drop (memory.grow $wide (i64.const 1)))
+    (i64.add (i64.load $wide (i64.const 8)) (memory.size $wide)))
+  (func (export "mix") (param i32 f64) (result i32 f64)
+    (block $a (block $b (br_table $a $b (local.get 0))))
+    (i32.trunc_sat_f64_s (local.get 1))
+    (f64.add (f64.sqrt (local.get 1)) (f64.convert_i32_s (local.get 0)))))"#;
+
+/// Calls every export of a module that still validates after mutation: the interpreter must not
+/// panic on valid code either.
+fn run_wasm_exports(bytes: &[u8]) {
+    use onetdns_policy::wasmrt::{Extern, Limits, Module, Store, ValType, Value};
+    let Ok(module) = Module::parse(bytes) else {
+        return;
+    };
+    if !module.imports().is_empty() {
+        return;
+    }
+    let module = std::sync::Arc::new(module);
+    let mut store = Store::new(Limits {
+        fuel: 2_000,
+        memory_bytes: 1 << 20,
+        table_elems: 1_024,
+        gc_bytes: 1 << 20,
+        call_depth: 100,
+        stack_slots: 4_096,
+    });
+    let Ok(inst) = store.instantiate(&module, &[]) else {
+        return;
+    };
+    for export in module.exports() {
+        let Some((params, _)) = module.func_export_signature(&export.name) else {
+            continue;
+        };
+        if params.iter().any(|t| matches!(t, ValType::Ref(_))) {
+            continue;
+        }
+        let Some(Extern::Func(f)) = store.export(inst, &export.name) else {
+            continue;
+        };
+        for n in [0u8, 3] {
+            let args: Vec<Value> = params
+                .iter()
+                .map(|t| match t {
+                    ValType::I32 => Value::I32(n.into()),
+                    ValType::I64 => Value::I64(n.into()),
+                    ValType::F32 => Value::F32(f32::from(n).to_bits()),
+                    ValType::F64 => Value::F64(f64::from(n).to_bits()),
+                    _ => Value::V128(n.into()),
+                })
+                .collect();
+            let _ = store.invoke(f, &args);
+        }
+    }
+}
+
 const RPZ_SEED: &str = "$ORIGIN rpz.example.\n@ SOA ns1.rpz.example. a.rpz.example. 1 2 3 4 5\nbad.example CNAME .\nnodata.example CNAME *.\npassthru.example CNAME rpz-passthru.\n32.1.0.0.127.rpz-client-ip CNAME .\n24.0.0.0.10.rpz-ip CNAME .\nrewrite.example A 127.0.0.1\n";
 
 #[test]
@@ -299,6 +403,11 @@ fn parsers_never_panic_on_malformed_input() {
     let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
     let mut rec = Rec { fails: Vec::new() };
     let (q_seed, r_seed) = (dns_query_seed(), dns_response_seed());
+    let wasm3_seed = wat::parse_str(WASM3_SEED).unwrap();
+    assert!(
+        onetdns_policy::wasmrt::Module::parse(&wasm3_seed).is_ok(),
+        "WASM 3.0 시드가 유효해야 변이가 깊은 경로까지 닿습니다"
+    );
     let provider =
         onetdns_dnscrypt::Provider::with_signing_seed(&[7u8; 32], "2.dnscrypt-cert.test", 86_400);
 
@@ -485,15 +594,23 @@ fn parsers_never_panic_on_malformed_input() {
             });
         }
 
-        let wasm = if i % 3 == 0 {
-            rng.rand_bytes()
-        } else {
-            havoc(&mut rng, WASM_SEED)
+        let wasm = match i % 3 {
+            0 => rng.rand_bytes(),
+            1 => havoc(&mut rng, WASM_SEED),
+            _ if rng.below(2) == 0 => havoc(&mut rng, &wasm3_seed),
+            // One byte changed in place keeps every length intact, so more mutants validate and run.
+            _ => {
+                let mut b = wasm3_seed.clone();
+                let at = rng.below(b.len());
+                b[at] = rng.byte();
+                b
+            }
         };
         {
             let ww = &wasm;
             rec.run("wasm", ww, || {
                 let _ = onetdns_policy::WasmPolicy::from_wasm(ww);
+                run_wasm_exports(ww);
             });
         }
 
