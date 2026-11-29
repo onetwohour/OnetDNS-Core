@@ -190,27 +190,32 @@ fn report_number(report: &str, key: &str) -> u64 {
 
 fn check_regex_verdicts(dns: u16, during: &str) {
     let mut slowest = Duration::ZERO;
-    let mut expect = |name: &str, qtype: RecordType, want: &str| {
+    let expect = |name: &str, qtype: RecordType, want: &str| {
         let (seen, took) = ask(dns, name, qtype);
-        slowest = slowest.max(took);
         assert_eq!(seen, want, "{during}: {name} {qtype:?} 의 답이 다릅니다");
+        took
     };
     // No rule matches these, however long a backtracking engine would search.
-    expect(&long_label('a'), RecordType::A, "192.0.2.30");
-    expect(&long_label('x'), RecordType::A, "192.0.2.31");
-    // `^(q|qq)+\.probe\.test$` matches; a backtracking engine also tries every split of the label.
-    expect(&long_label('q'), RecordType::A, "0.0.0.0");
-    // One alternative out of 3000.
-    expect("alt2999.probe.test", RecordType::A, "0.0.0.0");
-    expect("alt3001.probe.test", RecordType::A, "192.0.2.23");
-    // Outside the zone, an unblocked name reaches the closed upstream.
+    for (name, want) in [
+        (long_label('a'), "192.0.2.30"),
+        (long_label('x'), "192.0.2.31"),
+        // `^(q|qq)+\.probe\.test$` matches; a backtracking engine also tries every split.
+        (long_label('q'), "0.0.0.0"),
+        // One alternative out of 3000.
+        ("alt2999.probe.test".into(), "0.0.0.0"),
+        ("alt3001.probe.test".into(), "192.0.2.23"),
+        // A rejected rule blocks nothing.
+        ("a.probe.test".into(), "192.0.2.1"),
+    ] {
+        slowest = slowest.max(expect(&name, RecordType::A, want));
+    }
     // `$dnstype=AAAA` on a regex blocks that type only.
+    slowest = slowest.max(expect("mod-1.other.test", RecordType::AAAA, "::"));
+    // An unblocked name outside the zone reaches the closed upstream, so it waits for the failed
+    // connection and is not timed.
     expect("mod-1.other.test", RecordType::A, "rcode 2");
-    expect("mod-1.other.test", RecordType::AAAA, "::");
     // A regex allow rule beats a name block rule.
     expect("ok-zone.other.test", RecordType::A, "rcode 2");
-    // A rejected rule blocks nothing.
-    expect("a.probe.test", RecordType::A, "192.0.2.1");
     // A linear engine answers these in milliseconds; a backtracking one would not answer at all.
     assert!(
         slowest < Duration::from_secs(1),
