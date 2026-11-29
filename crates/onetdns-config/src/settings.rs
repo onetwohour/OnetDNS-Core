@@ -1805,6 +1805,9 @@ impl Config {
         {
             soft.push("`local_a`, `local_aaaa`, `split_recurse`, and `split_forward` work only with the split backend; set `backend = \"split\"` or remove those settings".into(),);
         }
+        if self.cookies.is_strict() && self.do_udp && !self.do_tcp && !self.listen.is_empty() {
+            soft.push("`cookies = \"strict\"` sends UDP queries without a cookie to TCP, but `do_tcp` is off, so clients that send no cookie get no answer on `listen`; turn on `do_tcp` or set `cookies = \"lenient\"`".into());
+        }
         match (self.run_as_user.as_deref(), self.run_as_group.as_deref()) {
             (None, Some(_)) => {
                 soft.push("`run_as_group` also needs `run_as_user`".into());
@@ -6467,6 +6470,26 @@ mod tests {
                 .cookies,
             CookieMode::Strict
         );
+    }
+
+    #[test]
+    fn strict_cookies_without_tcp_are_flagged() {
+        let flagged = |toml: &str| {
+            Config::from_toml_str(toml)
+                .unwrap()
+                .advisories()
+                .iter()
+                .any(|warning| warning.contains("`cookies = \"strict\"`"))
+        };
+        let listen = "listen = [\"127.0.0.1:15353\"]\ncookies = \"strict\"\n";
+        assert!(flagged(&format!("{listen}do_tcp = false\n")));
+        assert!(!flagged(listen));
+        assert!(!flagged(&format!(
+            "{listen}do_tcp = false\ndo_udp = false\n"
+        )));
+        assert!(!flagged(
+            "listen = []\ncookies = \"strict\"\ndo_tcp = false\n"
+        ));
     }
 
     #[test]
