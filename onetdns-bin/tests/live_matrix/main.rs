@@ -16,7 +16,7 @@ mod random;
 mod values;
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -476,7 +476,6 @@ impl Server {
         }
         tcp.extend(cfg.control_listen);
         let udp = cfg.listen.first().filter(|_| cfg.do_udp).copied();
-        // QUIC resends its first packet, but a plain UDP or TFTP probe is sent once.
         let tftp = cfg.tftp_enable.then_some(cfg.tftp_listen);
         let deadline = Instant::now() + READY_TIMEOUT;
         while Instant::now() < deadline {
@@ -487,9 +486,14 @@ impl Server {
                 .iter()
                 .all(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok());
             let udp_up = udp.is_none_or(|addr| {
-                udp_exchange(addr, &query(1, "ready.probe.test", RecordType::A)).is_ok()
+                udp_bound(
+                    addr,
+                    &query(1, "ready.probe.test", RecordType::A)
+                        .try_encode()
+                        .unwrap(),
+                )
             });
-            if tcp_up && udp_up && tftp.is_none_or(tftp_answers) {
+            if tcp_up && udp_up && tftp.is_none_or(|addr| udp_bound(addr, &[0, 9])) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -1127,8 +1131,8 @@ impl Probe<'_> {
         let strict = cfg.cookies == onetdns_config::CookieMode::Strict;
         let turned_away = |addr: &SocketAddr, udp: bool| {
             (!udp || strict)
-                && cfg.proxy_protocol_ports.contains(&addr.port())
-                && !proxy_trusted(cfg, addr)
+                && (cfg.proxy_protocol_ports.contains(&addr.port()) && !proxy_trusted(cfg, addr)
+                    || !cfg.do_tcp)
         };
         // The probe sends no client ID, so only acl_allow can list it.
         let unlisted = |addr: &SocketAddr| {
@@ -1164,7 +1168,7 @@ impl Probe<'_> {
                 record(
                     label,
                     if turned_away(addr, udp) && !acl_first {
-                        expect_refused(result, "신뢰하지 않는 PROXY 송신자에게 답했습니다")
+                        expect_refused(result, "TCP 로 다시 물을 수 없는 질의에 답했습니다")
                     } else {
                         judge(addr, true, result, &|answer| check_probe(expect, answer))
                     },
@@ -1472,10 +1476,11 @@ fn kdig_expect(cfg: &Config, addr: &SocketAddr, udp: bool, tls: bool, answers: b
         Some(_) => return Kdig::NoAddress,
         None => {}
     }
-    // Strict cookies send a cookieless UDP query to TCP, which on these ports needs a PROXY header.
+    // Strict cookies send a cookieless UDP query to TCP, which on these ports needs a PROXY header
+    // or is not served.
     if udp
         && cfg.cookies == onetdns_config::CookieMode::Strict
-        && cfg.proxy_protocol_ports.contains(&addr.port())
+        && (cfg.proxy_protocol_ports.contains(&addr.port()) || !cfg.do_tcp)
     {
         return Kdig::NoAddress;
     }
@@ -1625,16 +1630,22 @@ fn control_port(row: &RowConfig) -> Option<u16> {
 
 /// Reads one file by TFTP (RFC 1350), octet mode.
 /// An unknown opcode, which a listening server answers with an error and no transfer.
-fn tftp_answers(server: SocketAddr) -> bool {
-    let Ok(socket) = UdpSocket::bind((probe_source(&server), 0)) else {
+/// Whether a socket holds `addr`. A closed loopback port refuses at once; a row's ACL or rate
+/// limit may leave the probe unanswered, so silence counts as bound.
+fn udp_bound(addr: SocketAddr, packet: &[u8]) -> bool {
+    let Ok(socket) = UdpSocket::bind((probe_source(&addr), 0)) else {
         return false;
     };
-    let mut reply = [0u8; 64];
+    let mut reply = [0u8; 512];
     socket
         .set_read_timeout(Some(Duration::from_millis(200)))
         .is_ok()
-        && socket.send_to(&[0, 9], server).is_ok()
-        && socket.recv_from(&mut reply).is_ok()
+        && socket.connect(addr).is_ok()
+        && socket.send(packet).is_ok()
+        && match socket.recv(&mut reply) {
+            Ok(_) => true,
+            Err(error) => matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
 }
 
 fn tftp_read(server: SocketAddr, file: &str) -> Result<Vec<u8>, String> {
@@ -1726,7 +1737,16 @@ fn http(
 /// Errors the server logs that only mean a peer the matrix leaves down is down.
 fn unexpected_lines(log: &str) -> Vec<String> {
     log.lines()
-        .filter(|line| line.contains("panicked") || line.contains("RUST_BACKTRACE"))
+        .filter(|line| {
+            [
+                "panicked",
+                "RUST_BACKTRACE",
+                "fatal runtime error",
+                "supervisor.child_restarted",
+            ]
+            .iter()
+            .any(|mark| line.contains(mark))
+        })
         .map(str::to_string)
         .collect()
 }
@@ -2012,6 +2032,7 @@ fn run_matrix(mode: Mode) {
         let started = Instant::now();
         let upstream_log_start = upstream.server.log_lines();
         let mut row_failures = Vec::new();
+        let mut row_notes = Vec::new();
         let mut reloaded = None;
         match server.wait_ready(&current.cfg) {
             Err(error) => row_failures.push(format!("시작: {error}")),
@@ -2020,7 +2041,7 @@ fn run_matrix(mode: Mode) {
                 match traffic_rng.as_mut() {
                     // A drawn config may answer a probe differently for a valid reason.
                     Some(rng) => {
-                        notes.extend(probed.into_iter().map(|n| format!("행 {index:03}: {n}")));
+                        row_notes.extend(probed);
                         let traffic = random::traffic(&current.cfg, rng);
                         eprintln!(
                             "행 {index:03}: 무작위 질의 {} 개 중 {} 개 응답; {}",
@@ -2062,7 +2083,7 @@ fn run_matrix(mode: Mode) {
                                             format!("행 {next_index} 로 다시 읽은 뒤 {failure}")
                                         });
                                     if traffic_rng.is_some() {
-                                        notes.extend(probed.map(|n| format!("행 {index:03}: {n}")));
+                                        row_notes.extend(probed);
                                     } else {
                                         row_failures.extend(probed);
                                     }
@@ -2102,7 +2123,15 @@ fn run_matrix(mode: Mode) {
         for failure in &row_failures {
             eprintln!("  {failure}");
         }
-        if !row_failures.is_empty() {
+        for note in &row_notes {
+            eprintln!("  탐침: {note}");
+        }
+        let reported = if row_failures.is_empty() {
+            &row_notes
+        } else {
+            &row_failures
+        };
+        if !reported.is_empty() {
             let log = server.log_text();
             let tail: Vec<&str> = log.lines().rev().take(40).collect();
             let shown = |line: &str| {
@@ -2133,10 +2162,10 @@ fn run_matrix(mode: Mode) {
                     )
                 })
                 .unwrap_or_default();
-            failures.push(format!(
+            let report = format!(
                 "행 {index:03} ({}):\n  {}\n  --- 설정 ---\n{}{changes}\n  --- 기록 끝 ---\n{}\n  --- 이 행 동안의 상류 서버 기록 ---\n{}",
                 dir.display(),
-                row_failures.join("\n  "),
+                reported.join("\n  "),
                 current
                     .text
                     .lines()
@@ -2145,15 +2174,21 @@ fn run_matrix(mode: Mode) {
                     .join("\n"),
                 tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
                 upstream.server.log_after(upstream_log_start, 40)
-            ));
+            );
+            if row_failures.is_empty() {
+                notes.push(report);
+            } else {
+                failures.push(report);
+            }
         }
     }
     stop.store(true, Ordering::Relaxed);
     if !notes.is_empty() {
-        eprintln!("탐침이 기대와 다른 무작위 행 결과 {} 개:", notes.len());
-        for note in &notes {
-            eprintln!("  {note:.400}");
-        }
+        eprintln!(
+            "탐침이 기대와 다르게 받은 무작위 행 {} 개:\n\n{}",
+            notes.len(),
+            notes.join("\n\n")
+        );
     }
     assert!(
         failures.is_empty(),
