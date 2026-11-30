@@ -64,6 +64,52 @@ impl<T> Sharded<T> {
     }
 }
 
+/// How many stored keys hash to each counter. A key whose counter is zero is certainly absent, so a
+/// lookup skips the lock or map behind it. The counters are written only as keys come and go.
+pub(crate) struct KeyCounts {
+    counters: Box<[AtomicU32]>,
+    hash_keys: [u64; 2],
+}
+
+impl KeyCounts {
+    /// `len` is rounded up to a power of two.
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            counters: (0..len.max(1).next_power_of_two())
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+            hash_keys: crate::wirecache::random_shard_hash_keys(),
+        }
+    }
+
+    fn counter(&self, key: &[u8]) -> &AtomicU32 {
+        let hash = crate::wirecache::shard_hash(key, self.hash_keys);
+        &self.counters[hash as usize & (self.counters.len() - 1)]
+    }
+
+    pub(crate) fn may_hold(&self, key: &[u8]) -> bool {
+        self.counter(key).load(Ordering::Relaxed) != 0
+    }
+
+    /// Before the key can be found, so a reader that sees zero never misses a key stored earlier.
+    pub(crate) fn add(&self, key: &[u8]) {
+        self.counter(key).fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// After the key is gone.
+    pub(crate) fn remove(&self, key: &[u8]) {
+        self.counter(key).fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> u32 {
+        self.counters
+            .iter()
+            .map(|counter| counter.load(Ordering::Relaxed))
+            .sum()
+    }
+}
+
 /// Capacity per shard of a `ReadMostly` while it has fewer than the maximum.
 const READ_MOSTLY_PER_SHARD: usize = 256;
 
@@ -79,8 +125,8 @@ const BRANCH: usize = 1 << BRANCH_BITS;
 /// The trie is made deep enough that a leaf holds about this many entries.
 const LEAF_ENTRIES: usize = 8;
 
-/// Keeps the trie's hash bits below the upper half, which picks the presence counter.
-const MAX_DEPTH: u32 = (32 - READ_MOSTLY_SHARD_BITS) / BRANCH_BITS;
+/// Keeps the trie's hash bits within the 64 a hash has.
+const MAX_DEPTH: u32 = (64 - READ_MOSTLY_SHARD_BITS) / BRANCH_BITS;
 
 /// A map read on every query and written rarely. Reads take no lock and write no shared memory.
 /// Each shard is a trie that a write copies only along the path to its key, so a write costs the
@@ -89,8 +135,7 @@ pub(crate) struct ReadMostly<V> {
     shards: Box<[ArcSwap<Option<Node<V>>>]>,
     /// Levels from a shard's root down to its leaves.
     depth: u32,
-    /// How many keys hash to each counter.
-    present: Box<[AtomicU32]>,
+    present: KeyCounts,
     hash_keys: [u64; 2],
 }
 
@@ -216,50 +261,43 @@ impl<V> ReadMostly<V> {
         while depth < MAX_DEPTH && BRANCH.pow(depth).saturating_mul(LEAF_ENTRIES) < per_shard {
             depth += 1;
         }
-        let present = capacity.saturating_mul(8).next_power_of_two().min(1 << 20);
         Self {
             shards: (0..shards).map(|_| ArcSwap::from_pointee(None)).collect(),
             depth,
-            present: (0..present).map(|_| AtomicU32::new(0)).collect(),
+            present: KeyCounts::new(capacity.saturating_mul(8).min(1 << 20)),
             hash_keys: crate::wirecache::random_shard_hash_keys(),
         }
     }
 
-    fn place(&self, key: &[u8]) -> (u64, &ArcSwap<Option<Node<V>>>, &AtomicU32) {
+    fn place(&self, key: &[u8]) -> (u64, &ArcSwap<Option<Node<V>>>) {
         let hash = crate::wirecache::shard_hash(key, self.hash_keys);
-        (
-            hash,
-            &self.shards[hash as usize & (self.shards.len() - 1)],
-            &self.present[(hash >> 32) as usize & (self.present.len() - 1)],
-        )
+        (hash, &self.shards[hash as usize & (self.shards.len() - 1)])
     }
 
     pub(crate) fn with<R>(&self, key: &[u8], read: impl FnOnce(&V) -> R) -> Option<R> {
-        let (hash, shard, present) = self.place(key);
-        if present.load(Ordering::Relaxed) == 0 {
+        if !self.present.may_hold(key) {
             return None;
         }
+        let (hash, shard) = self.place(key);
         let root = shard.load();
         root.as_ref()?.get(hash, key).map(|value| read(value))
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Option<Arc<V>> {
-        let (hash, shard, present) = self.place(key);
-        if present.load(Ordering::Relaxed) == 0 {
+        if !self.present.may_hold(key) {
             return None;
         }
+        let (hash, shard) = self.place(key);
         let root = shard.load();
         root.as_ref()?.get(hash, key).cloned()
     }
 
-    /// The counter goes up before the entry is visible and down after it is gone, so a reader that
-    /// finds the counter at zero never misses an entry that was there before it looked.
     pub(crate) fn insert(&self, key: &[u8], value: Arc<V>) {
-        let (hash, shard, present) = self.place(key);
+        let (hash, shard) = self.place(key);
         shard.update(|root| {
             let (root, added) = Node::inserted(root.as_ref(), 0, self.depth, hash, key, value);
             if added {
-                present.fetch_add(1, Ordering::Relaxed);
+                self.present.add(key);
             }
             Some(root)
         });
@@ -269,7 +307,7 @@ impl<V> ReadMostly<V> {
         if self.with(key, |_| ()).is_none() {
             return;
         }
-        let (hash, shard, present) = self.place(key);
+        let (hash, shard) = self.place(key);
         let mut removed = false;
         shard.update(
             |root| match root.as_ref().and_then(|node| node.removed(0, hash, key)) {
@@ -281,7 +319,7 @@ impl<V> ReadMostly<V> {
             },
         );
         if removed {
-            present.fetch_sub(1, Ordering::Relaxed);
+            self.present.remove(key);
         }
     }
 
@@ -308,6 +346,7 @@ mod tests {
         assert_eq!(map.get(b"c"), None);
         let counted = || {
             map.present
+                .counters
                 .iter()
                 .map(|counter| counter.load(Ordering::Relaxed))
                 .sum::<u32>()
@@ -369,6 +408,7 @@ mod tests {
         );
         assert!(map
             .present
+            .counters
             .iter()
             .all(|counter| counter.load(Ordering::Relaxed) == 0));
     }

@@ -52,7 +52,7 @@ pub use rng::{
     try_random_array,
 };
 pub use secret::{SecretBytes, SecretString};
-pub use swap::{ArcSwap, Snapshot};
+pub use swap::{thread_slot, ArcSwap, Snapshot};
 
 /// Size classes of the thread-local allocator. A request is rounded up to one of these so that
 /// freed blocks of the same class can be reused.

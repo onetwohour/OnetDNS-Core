@@ -30,7 +30,7 @@ pub(crate) use answer::{
 pub(crate) use key::{
     CacheKey, FailureKey, FlightKey, NormalizedRequestKey, MAX_CACHED_REQUEST_WIRE,
 };
-pub(crate) use sharded::{ReadMostly, Sharded};
+pub(crate) use sharded::{KeyCounts, ReadMostly, Sharded};
 pub(crate) use ttl::{cache_dnssec_ttl_cap, dnssec_ttl_cap};
 
 /// A resolution in flight, with the result its followers wait for.

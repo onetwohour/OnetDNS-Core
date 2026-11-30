@@ -2,7 +2,7 @@
 //! constantly and replaced rarely, such as blocklists, zones, and config.
 
 use std::ops::Deref;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::MutexExt;
@@ -10,18 +10,21 @@ use crate::MutexExt;
 /// The value is replaced under an RwLock, but readers do not take it: each thread loads through a
 /// slot of its own holding a per-thread Arc of the current value, so a load writes only that
 /// thread's cache lines. Cloning the shared Arc from every core would bounce its count between them.
-/// A snapshot taken stays valid after replacement.
+/// A slot is used only while its generation is current, so once any thread has seen a new value,
+/// no thread is served the old one. A snapshot taken stays valid after replacement.
 ///
 /// Every lock path recovers from poisoning; if one request's panic made this state unreachable for
 /// good, the server would stop.
 pub struct ArcSwap<T: ?Sized> {
     current: RwLock<Arc<T>>,
+    /// Raised under the write lock with each replacement.
+    generation: AtomicU64,
     slots: OnceLock<Box<[Slot<T>]>>,
 }
 
 /// Padded so two threads' slots never share a cache line.
 #[repr(align(128))]
-struct Slot<T: ?Sized>(Mutex<Option<Arc<Arc<T>>>>);
+struct Slot<T: ?Sized>(Mutex<Option<(u64, Arc<Arc<T>>)>>);
 
 /// A loaded value. Cloning or dropping it writes only the loading thread's count.
 pub struct Snapshot<T: ?Sized>(Arc<Arc<T>>);
@@ -59,7 +62,9 @@ impl<T: ?Sized + std::fmt::Debug> std::fmt::Debug for Snapshot<T> {
     }
 }
 
-fn thread_slot(len: usize) -> usize {
+/// This thread's index among `len` slots, a power of two. Threads are numbered as they first ask, so
+/// up to `len` threads get slots of their own.
+pub fn thread_slot(len: usize) -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
         static INDEX: usize = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -77,6 +82,7 @@ impl<T: ?Sized> ArcSwap<T> {
     pub fn new(arc: Arc<T>) -> Self {
         Self {
             current: RwLock::new(arc),
+            generation: AtomicU64::new(0),
             slots: OnceLock::new(),
         }
     }
@@ -95,11 +101,24 @@ impl<T: ?Sized> ArcSwap<T> {
     pub fn load(&self) -> Snapshot<T> {
         let slots = self.slots();
         let mut slot = slots[thread_slot(slots.len())].0.lock_recover();
-        if let Some(local) = &*slot {
-            return Snapshot(Arc::clone(local));
+        let generation = self.generation.load(Ordering::Acquire);
+        if let Some((seen, local)) = &*slot {
+            if *seen == generation {
+                return Snapshot(Arc::clone(local));
+            }
         }
-        let local = Arc::new(self.load_full());
-        *slot = Some(Arc::clone(&local));
+        let (generation, value) = {
+            let current = self
+                .current
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                self.generation.load(Ordering::Relaxed),
+                Arc::clone(&current),
+            )
+        };
+        let local = Arc::new(value);
+        *slot = Some((generation, Arc::clone(&local)));
         Snapshot(local)
     }
 
@@ -115,13 +134,15 @@ impl<T: ?Sized> ArcSwap<T> {
 
     /// Snapshots already taken are untouched; every load after this returns sees `val`.
     pub fn store(&self, val: Arc<T>) {
-        let old = std::mem::replace(
-            &mut *self
+        let old = {
+            let mut current = self
                 .current
                 .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            val,
-        );
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let old = std::mem::replace(&mut *current, val);
+            self.generation.fetch_add(1, Ordering::Release);
+            old
+        };
         self.forget_loaded();
         drop(old);
     }
@@ -139,14 +160,16 @@ impl<T: ?Sized> ArcSwap<T> {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let next = Arc::new(update(guard.as_ref()));
-            std::mem::replace(&mut *guard, next)
+            let old = std::mem::replace(&mut *guard, next);
+            self.generation.fetch_add(1, Ordering::Release);
+            old
         };
         self.forget_loaded();
         drop(old);
     }
 
-    /// Runs after the value is replaced. A load that read the old value holds its slot until it
-    /// has stored it, so clearing each slot under its lock leaves none holding the old value.
+    /// Frees the old value: a load that read it holds its slot until it has stored it, so clearing
+    /// each slot under its lock leaves none holding it.
     fn forget_loaded(&self) {
         for slot in self.slots() {
             let stale = slot.0.lock_recover().take();
@@ -202,6 +225,21 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_slot_a_store_has_not_cleared_yet_is_not_served() {
+        let value = ArcSwap::from_pointee(1u32);
+        let old = value.load();
+        value.store(Arc::new(2));
+        // A store clears the slots one at a time; this one is put back as if not reached yet.
+        let slots = value.slots();
+        *slots[thread_slot(slots.len())].0.lock_recover() = Some((0, Arc::clone(&old.0)));
+        assert_eq!(
+            *value.load(),
+            2,
+            "다른 스레드가 새 값을 본 뒤에는 아직 비워지지 않은 슬롯의 이전 값을 내면 안 됩니다"
+        );
     }
 
     #[test]

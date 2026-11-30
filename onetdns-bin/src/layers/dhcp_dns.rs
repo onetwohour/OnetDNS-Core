@@ -131,11 +131,17 @@ impl DhcpDnsLayer {
             LeaseQuestion::Host(host) => {
                 let mut buf = [0u8; 255];
                 let key = hostname_key(host, &mut buf)?;
+                if !self.names.may_hold_name(key) {
+                    return None;
+                }
                 let (ip, expiry) = self.names.read().address(key, now)?;
                 let ttl = self.lease_ttl(expiry, now)?;
                 (q.qtype == RecordType::A).then(|| Record::new(q.name.clone(), ttl, RData::A(ip)))
             }
             LeaseQuestion::Reverse(ip) => {
+                if !self.names.may_hold_address(ip) {
+                    return None;
+                }
                 let (host, expiry) = {
                     let names = self.names.read();
                     let (host, expiry) = names.hostname(ip)?;

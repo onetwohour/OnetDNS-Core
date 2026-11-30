@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::cache::KeyCounts;
 
 /// The DHCP magic cookie, which starts the options.
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
@@ -499,31 +502,41 @@ impl<T: PartialEq> NameMap<T> {
         self.0.get(key).map_or(&[], Holders::as_slice)
     }
 
-    fn add(&mut self, name: &str, holder: T) {
+    /// Whether the name had no holder before.
+    fn add(&mut self, name: &str, holder: T) -> bool {
         let mut buf = [0u8; MAX_HOSTNAME];
         let Some(key) = hostname_key(name.as_bytes(), &mut buf) else {
-            return;
+            return false;
         };
         match self.0.get_mut(key) {
-            Some(held) => *held = std::mem::replace(held, Holders::Many(Vec::new())).with(holder),
+            Some(held) => {
+                *held = std::mem::replace(held, Holders::Many(Vec::new())).with(holder);
+                false
+            }
             None => {
                 self.0.insert(Box::from(key), Holders::One(holder));
+                true
             }
         }
     }
 
-    fn remove(&mut self, name: &str, holder: &T) {
+    /// Whether the name is left with no holder.
+    fn remove(&mut self, name: &str, holder: &T) -> bool {
         let mut buf = [0u8; MAX_HOSTNAME];
         let Some(key) = hostname_key(name.as_bytes(), &mut buf) else {
-            return;
+            return false;
         };
         let Some(held) = self.0.get_mut(key) else {
-            return;
+            return false;
         };
         match std::mem::replace(held, Holders::Many(Vec::new())).without(holder) {
-            Some(rest) => *held = rest,
+            Some(rest) => {
+                *held = rest;
+                false
+            }
             None => {
                 self.0.remove(key);
+                true
             }
         }
     }
@@ -537,11 +550,25 @@ impl<T> Default for NameMap<T> {
 
 /// Lease hostnames by name and by address. Expired leases stay until the pool removes them, so
 /// readers check the expiry.
-#[derive(Default)]
 pub struct LeaseNames {
     by_name: NameMap<u32>,
     /// Hostname as the client sent it, and the lease expiry.
     by_ip: HashMap<u32, (Box<str>, u64)>,
+    /// Name and address keys present in the maps, readable without the lock.
+    present: Arc<KeyCounts>,
+}
+
+/// Unlike a `hostname_key`, starts with a zero byte, so the two never share a key.
+fn address_key(ip: u32) -> [u8; 5] {
+    let [a, b, c, d] = ip.to_be_bytes();
+    [0, a, b, c, d]
+}
+
+fn count_name(present: &KeyCounts, name: &str, count: fn(&KeyCounts, &[u8])) {
+    let mut buf = [0u8; MAX_HOSTNAME];
+    if let Some(key) = hostname_key(name.as_bytes(), &mut buf) {
+        count(present, key);
+    }
 }
 
 impl LeaseNames {
@@ -575,16 +602,24 @@ impl LeaseNames {
 
     fn learn(&mut self, lease: &Lease) {
         if let Some(name) = &lease.hostname {
-            self.by_name.add(name, lease.ip);
-            self.by_ip
-                .insert(lease.ip, (Box::from(name.as_str()), lease.expiry));
+            if self.by_name.add(name, lease.ip) {
+                count_name(&self.present, name, KeyCounts::add);
+            }
+            let held = (Box::from(name.as_str()), lease.expiry);
+            if self.by_ip.insert(lease.ip, held).is_none() {
+                self.present.add(&address_key(lease.ip));
+            }
         }
     }
 
     fn forget(&mut self, lease: &Lease) {
         if let Some(name) = &lease.hostname {
-            self.by_name.remove(name, &lease.ip);
-            self.by_ip.remove(&lease.ip);
+            if self.by_name.remove(name, &lease.ip) {
+                count_name(&self.present, name, KeyCounts::remove);
+            }
+            if self.by_ip.remove(&lease.ip).is_some() {
+                self.present.remove(&address_key(lease.ip));
+            }
         }
     }
 
@@ -608,18 +643,48 @@ impl LeaseNames {
 }
 
 /// Shared by the pool, which writes it, and the DNS layer, which reads it without the pool lock.
-#[derive(Clone, Default)]
-pub struct LeaseNameIndex(std::sync::Arc<std::sync::RwLock<LeaseNames>>);
+#[derive(Clone)]
+pub struct LeaseNameIndex {
+    names: Arc<std::sync::RwLock<LeaseNames>>,
+    present: Arc<KeyCounts>,
+}
+
+/// Counters for the keys; more leases than this only make lookups take the lock more often.
+const LEASE_KEY_COUNTERS: usize = 1 << 14;
+
+impl Default for LeaseNameIndex {
+    fn default() -> Self {
+        let present = Arc::new(KeyCounts::new(LEASE_KEY_COUNTERS));
+        Self {
+            names: Arc::new(std::sync::RwLock::new(LeaseNames {
+                by_name: NameMap::default(),
+                by_ip: HashMap::new(),
+                present: Arc::clone(&present),
+            })),
+            present,
+        }
+    }
+}
 
 impl LeaseNameIndex {
+    /// Every IPv4 PTR query asks this, so an address nobody leases is answered without the lock.
+    pub fn may_hold_address(&self, ip: Ipv4Addr) -> bool {
+        self.present.may_hold(&address_key(u32::from(ip)))
+    }
+
+    /// `key` is a `hostname_key`.
+    pub fn may_hold_name(&self, key: &[u8]) -> bool {
+        self.present.may_hold(key)
+    }
+
     pub fn read(&self) -> std::sync::RwLockReadGuard<'_, LeaseNames> {
-        self.0
+        self.names
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, LeaseNames> {
-        self.0
+        self.names
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -2384,6 +2449,49 @@ mod tests {
             ));
             assert_eq!(name_of(&pool, &identity_for(2)), None, "{name}");
         }
+    }
+
+    #[test]
+    fn the_name_index_counts_its_keys_so_lookups_for_others_skip_the_lock() {
+        let index = LeaseNameIndex::default();
+        let lease = |ip: u32, expiry: u64, name: &str| Lease {
+            mac: [0; 6],
+            ip,
+            expiry,
+            hostname: Some(name.into()),
+        };
+        let (tv, tv_again, other_tv) = (lease(10, 1, "TV"), lease(10, 2, "TV"), lease(11, 1, "tv"));
+        index.write().learn(&tv);
+        index.write().learn(&other_tv);
+        assert!(index.may_hold_name(b"tv"));
+        assert!(index.may_hold_address(Ipv4Addr::from(10)));
+        assert_eq!(
+            index.present.total(),
+            3,
+            "이름 하나와 주소 둘을 세야 합니다"
+        );
+
+        index.write().replace(Some(&tv), &tv_again);
+        assert_eq!(
+            index.present.total(),
+            3,
+            "만료 시각만 바뀌면 세는 수가 같아야 합니다"
+        );
+        index.write().forget(&tv_again);
+        assert!(
+            index.may_hold_name(b"tv"),
+            "다른 임대가 같은 이름을 들고 있으면 이름은 남아야 합니다"
+        );
+        assert_eq!(index.present.total(), 2);
+        index.write().replace(Some(&other_tv), &lease(11, 1, "pc"));
+        assert!(index.may_hold_name(b"pc"));
+        assert_eq!(index.present.total(), 2);
+        index.write().forget(&lease(11, 1, "pc"));
+        assert_eq!(
+            index.present.total(),
+            0,
+            "임대가 모두 사라지면 카운터도 모두 0이어야 합니다"
+        );
     }
 
     #[test]
