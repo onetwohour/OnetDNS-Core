@@ -933,7 +933,11 @@ impl<S: QuicService> Listener<S> {
         transport.original_destination_connection_id = Some(original_dcid);
         transport.retry_source_connection_id = Some(local_cid.clone());
         transport.stateless_reset_token = Some(self.reset_key.token(&local_cid));
-        let conn = Connection::new_server(self.tls.load(), local_cid.clone(), transport);
+        let conn = Connection::new_server(
+            self.tls.load().as_arc().clone(),
+            local_cid.clone(),
+            transport,
+        );
         self.table.insert(
             dcid,
             local_cid.clone(),

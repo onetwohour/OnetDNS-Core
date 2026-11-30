@@ -1,64 +1,88 @@
 //! Per-name query rate limit.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use onetdns_core::MutexExt;
 use onetdns_proto::{Message, Name, ResponseCode};
 
 use super::{answer_message, now_secs, outcome_to_option};
 use crate::native::{ResolveOutcome, Resolver};
 
+/// Fixed, so a flood of new names costs no memory and no name is refused for lack of room.
+const COUNTERS: usize = 1 << 18;
+
 /// Random-subdomain floods share the end of the name, so queries are counted by that suffix. Cache
 /// hits count too; otherwise a cached name could be flooded without limit.
+///
+/// Each name counts in two counters chosen by a keyed hash and is limited only when both are over,
+/// so a name is limited by mistake only if both its counters are shared with flooded names.
 pub struct NameRateLimitLayer {
     inner: Arc<dyn Resolver>,
     per_sec: u32,
     /// How many labels from the end form the key.
     labels: usize,
-    buckets: Mutex<NameRateBuckets>,
-    /// Most names counted in one second; new names past it are refused.
-    cap: usize,
-}
-
-#[derive(Default)]
-struct NameRateBuckets {
-    window: u64,
-    counts: HashMap<Vec<u8>, u32>,
+    /// The second in the high half, the count in that second in the low half.
+    counters: Box<[AtomicU64]>,
+    hasher: RandomState,
 }
 
 impl NameRateLimitLayer {
     pub fn new(inner: Arc<dyn Resolver>, per_sec: u32, labels: usize) -> Self {
         NameRateLimitLayer {
             inner,
-            per_sec: per_sec.max(1),
+            // Room above the limit for the adds of threads racing past it, so a count never
+            // carries into the second.
+            per_sec: per_sec.clamp(1, u32::MAX >> 1),
             labels: labels.max(1),
-            buckets: Mutex::new(NameRateBuckets::default()),
-            cap: 200_000,
+            counters: (0..COUNTERS).map(|_| AtomicU64::new(0)).collect(),
+            hasher: RandomState::new(),
         }
-    }
-
-    fn key(&self, name: &Name) -> Vec<u8> {
-        let mut key = [0u8; 255];
-        name.canonical_suffix_key_into(self.labels, &mut key)
-            .unwrap_or_default()
-            .to_vec()
     }
 
     fn allow(&self, name: &Name) -> bool {
-        let now = now_secs();
-        let key = self.key(name);
-        let mut b = self.buckets.lock_recover();
-        if b.window != now {
-            b.window = now;
-            b.counts.clear();
+        self.allow_in(name, now_secs() & u64::from(u32::MAX))
+    }
+
+    fn allow_in(&self, name: &Name, second: u64) -> bool {
+        let mut key = [0u8; 255];
+        let key = name
+            .canonical_suffix_key_into(self.labels, &mut key)
+            .unwrap_or_default();
+        let hash = self.hasher.hash_one(key);
+        let first = hash as usize & (COUNTERS - 1);
+        let mut second_counter = (hash >> 32) as usize & (COUNTERS - 1);
+        if second_counter == first {
+            second_counter ^= 1;
         }
-        if b.counts.len() >= self.cap && !b.counts.contains_key(&key) {
-            return false;
+        let first = self.count(&self.counters[first], second);
+        let second = self.count(&self.counters[second_counter], second);
+        first || second
+    }
+
+    /// Whether the counter is still within the limit. One already over it is only read, so a
+    /// flooded name stops writing a line every core shares; within a second, counting is a single
+    /// add that never retries.
+    fn count(&self, counter: &AtomicU64, second: u64) -> bool {
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current >> 32 == second {
+                if current as u32 >= self.per_sec {
+                    return false;
+                }
+                return (counter.fetch_add(1, Ordering::Relaxed) as u32) < self.per_sec;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                second << 32 | 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
         }
-        let count = b.counts.entry(key).or_default();
-        *count = count.saturating_add(1);
-        *count <= self.per_sec
     }
 }
 
@@ -86,7 +110,6 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
-    use onetdns_core::MutexExt;
     use onetdns_proto::{Name, RecordType, ResponseCode};
 
     use crate::native::Resolver;
@@ -151,18 +174,26 @@ mod tests {
     }
 
     #[test]
-    fn name_ratelimit_full_window_rejects_new_keys_without_dropping_existing_keys() {
-        let inner = Mock::new(1, ResponseCode::NoError.0);
-        let mut layer = NameRateLimitLayer::new(inner, 2, 2);
-        layer.cap = 2;
-        let a = Name::from_str("a.example").unwrap();
-        let b = Name::from_str("b.example").unwrap();
-        let c = Name::from_str("c.example").unwrap();
-
-        assert!(layer.allow(&a));
-        assert!(layer.allow(&b));
-        assert!(!layer.allow(&c), "포화된 현재 구간의 새 키는 즉시 거부");
-        assert!(layer.allow(&a), "이미 추적 중인 키의 남은 예산은 유지");
-        assert_eq!(layer.buckets.lock_recover().counts.len(), 2);
+    fn a_flooded_name_stops_writing_its_counters_and_recovers_next_second() {
+        let layer = NameRateLimitLayer::new(Mock::new(1, ResponseCode::NoError.0), 2, 2);
+        let name = Name::from_str("x.flood.example").unwrap();
+        let allowed = (0..10).filter(|_| layer.allow_in(&name, 7)).count();
+        assert_eq!(allowed, 2, "한도만큼만 허용해야 합니다");
+        let used: Vec<u64> = layer
+            .counters
+            .iter()
+            .map(|counter| counter.load(Ordering::Relaxed))
+            .filter(|value| *value != 0)
+            .collect();
+        assert_eq!(
+            used,
+            vec![7 << 32 | 2; 2],
+            "한도를 넘은 뒤에는 카운터에 더 쓰지 않아야 합니다"
+        );
+        assert!(layer.allow_in(&name, 8), "다음 초에는 다시 허용해야 합니다");
+        assert!(
+            layer.allow_in(&Name::from_str("other.example").unwrap(), 7),
+            "다른 이름은 제한에 걸리지 않아야 합니다"
+        );
     }
 }

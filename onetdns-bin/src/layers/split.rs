@@ -5,8 +5,8 @@ use std::sync::Arc;
 use onetdns_proto::{Message, Name};
 
 use super::configured_name_key;
-use super::suffix_map::{SuffixMap, SuffixMapError};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use onetdns_proto::suffix_map::{SuffixMap, SuffixMapError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {

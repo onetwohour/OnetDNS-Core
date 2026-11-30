@@ -9,9 +9,9 @@ use std::time::Instant;
 
 use onetdns_proto::{Message, RData};
 
-use super::suffix_map::{SuffixMap, SPREAD};
 use super::{configured_name_key, outcome_to_option};
 use crate::native::{ResolveOutcome, Resolver};
+use onetdns_proto::suffix_map::{SuffixMap, SPREAD};
 
 /// The configured names and every name under them.
 pub(crate) struct TrackedDomains(SuffixMap<()>);

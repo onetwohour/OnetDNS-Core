@@ -28,17 +28,19 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use onetdns_proto::Message;
 use onetdns_proto::{Name, RData, RecordType, ResponseCode};
 pub use onetdns_tls::TrustStore;
 
+type QuerySource = (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>);
+
 /// Source addresses for upstream sockets, from config.
-static QUERY_SRC: RwLock<(Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>)> =
-    RwLock::new((None, None));
+static QUERY_SRC: std::sync::LazyLock<onetdns_core::ArcSwap<QuerySource>> =
+    std::sync::LazyLock::new(|| onetdns_core::ArcSwap::from_pointee((None, None)));
 
 /// Single-flight key: destination server, transport, and normalized query wire, with the
 /// transaction ID cleared and, when configured, the question name's case folded. Otherwise the same
@@ -328,9 +330,7 @@ fn acquire_authority_flight(
 
 /// Pins the route on multihomed hosts.
 pub fn set_query_source(v4: Option<std::net::Ipv4Addr>, v6: Option<std::net::Ipv6Addr>) {
-    *QUERY_SRC
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = (v4, v6);
+    QUERY_SRC.store(Arc::new((v4, v6)));
 }
 
 /// Matches the destination's family; port 0.
@@ -347,9 +347,7 @@ fn pick_bind(
 }
 
 pub fn outgoing_bind(upstream: SocketAddr) -> SocketAddr {
-    let (v4, v6) = *QUERY_SRC
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (v4, v6) = *QUERY_SRC.load();
     pick_bind(upstream, v4, v6)
 }
 
@@ -867,26 +865,45 @@ impl std::fmt::Display for ForwardError {
 
 impl std::error::Error for ForwardError {}
 
-#[derive(Debug, Clone, Copy)]
+/// Every finished exchange writes it and every ranked query reads it, so it is atomics; a lock
+/// would serialize all workers on each upstream.
+#[derive(Default)]
 struct UpstreamStat {
-    /// Weighted toward recent samples, so a slowed upstream drops in rank at once.
-    ewma_ms: f64,
-    /// Consecutive; reset on success.
-    failures: u32,
-    samples: u64,
-
-    ok: u64,
-    fail: u64,
+    /// Bits of an f64, weighted toward recent samples, so a slowed upstream drops in rank at once.
+    ewma_ms: AtomicU64,
+    /// Lowered by each success, raised by each failure.
+    failures: AtomicU32,
+    samples: AtomicU64,
+    ok: AtomicU64,
+    fail: AtomicU64,
 }
 
-impl Default for UpstreamStat {
-    fn default() -> Self {
-        Self {
-            ewma_ms: 0.0,
-            failures: 0,
-            samples: 0,
-            ok: 0,
-            fail: 0,
+/// Upstreams ranked without allocating; past this many, the ranking goes on the heap.
+const RANKED_ON_STACK: usize = 16;
+
+fn saturating_add(counter: &AtomicU64, n: u64) {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        Some(value.saturating_add(n))
+    });
+}
+
+impl UpstreamStat {
+    fn ewma_ms(&self) -> f64 {
+        f64::from_bits(self.ewma_ms.load(Ordering::Relaxed))
+    }
+
+    fn set_ewma_ms(&self, ms: f64) {
+        self.ewma_ms.store(ms.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Lower ranks first. An upstream with no samples yet goes before every measured one, in
+    /// rotating order, so each gets measured.
+    fn rank(&self, index: usize, upstreams: usize, probe_start: usize) -> f64 {
+        if self.samples.load(Ordering::Relaxed) == 0 {
+            ((index + upstreams - probe_start % upstreams) % upstreams) as f64
+        } else {
+            let failures = self.failures.load(Ordering::Relaxed).min(100);
+            10_000.0 + self.ewma_ms() + f64::from(failures) * 250.0
         }
     }
 }
@@ -905,7 +922,7 @@ pub struct UpstreamStatReport {
 #[derive(Clone)]
 pub struct ForwardStats {
     labels: Vec<String>,
-    stats: Arc<Vec<Mutex<UpstreamStat>>>,
+    stats: Arc<Vec<UpstreamStat>>,
 }
 
 impl ForwardStats {
@@ -916,12 +933,14 @@ impl ForwardStats {
             let Some(r) = reports.iter().find(|r| &r.label == label) else {
                 continue;
             };
-            let mut s = stat.lock().unwrap_or_else(|error| error.into_inner());
-            if s.samples == 0 {
-                s.ewma_ms = r.ewma_ms;
-                s.samples = r.queries;
-                s.ok = r.ok;
-                s.fail = r.fail;
+            if stat
+                .samples
+                .compare_exchange(0, r.queries, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                stat.set_ewma_ms(r.ewma_ms);
+                stat.ok.store(r.ok, Ordering::Relaxed);
+                stat.fail.store(r.fail, Ordering::Relaxed);
             }
         }
     }
@@ -933,13 +952,12 @@ impl ForwardStats {
             let Some(r) = reports.iter().find(|r| &r.label == label) else {
                 continue;
             };
-            let mut s = stat.lock().unwrap_or_else(|error| error.into_inner());
-            if s.samples == 0 {
-                s.ewma_ms = r.ewma_ms;
+            if stat.samples.load(Ordering::Relaxed) == 0 {
+                stat.set_ewma_ms(r.ewma_ms);
             }
-            s.samples = s.samples.saturating_add(r.queries);
-            s.ok = s.ok.saturating_add(r.ok);
-            s.fail = s.fail.saturating_add(r.fail);
+            saturating_add(&stat.samples, r.queries);
+            saturating_add(&stat.ok, r.ok);
+            saturating_add(&stat.fail, r.fail);
         }
     }
 
@@ -947,15 +965,12 @@ impl ForwardStats {
         self.labels
             .iter()
             .zip(self.stats.iter())
-            .map(|(label, stat)| {
-                let s = *stat.lock().unwrap_or_else(|error| error.into_inner());
-                UpstreamStatReport {
-                    label: label.clone(),
-                    queries: s.samples,
-                    ok: s.ok,
-                    fail: s.fail,
-                    ewma_ms: s.ewma_ms,
-                }
+            .map(|(label, stat)| UpstreamStatReport {
+                label: label.clone(),
+                queries: stat.samples.load(Ordering::Relaxed),
+                ok: stat.ok.load(Ordering::Relaxed),
+                fail: stat.fail.load(Ordering::Relaxed),
+                ewma_ms: stat.ewma_ms(),
             })
             .collect()
     }
@@ -973,7 +988,7 @@ pub struct Forwarder {
     parallel_limit: usize,
 
     trust: Option<Arc<TrustStore>>,
-    stats: Arc<Vec<Mutex<UpstreamStat>>>,
+    stats: Arc<Vec<UpstreamStat>>,
 }
 
 impl Forwarder {
@@ -985,7 +1000,7 @@ impl Forwarder {
     pub fn with_upstreams(upstreams: Vec<Upstream>, timeout: Duration) -> Self {
         let stats = Arc::new(
             (0..upstreams.len())
-                .map(|_| Mutex::new(UpstreamStat::default()))
+                .map(|_| UpstreamStat::default())
                 .collect::<Vec<_>>(),
         );
         Self {
@@ -1069,35 +1084,36 @@ impl Forwarder {
         wire_id: u16,
         deadline: Instant,
     ) -> Result<Message, ForwardError> {
-        let probe_start = self.rr.fetch_add(1, Ordering::Relaxed);
-        let snapshot: Vec<UpstreamStat> = self
+        let n = self.upstreams.len();
+        // The shared counter is written only while some upstream still lacks samples.
+        let probe_start = if self
             .stats
             .iter()
-            .map(|stat| *stat.lock().unwrap_or_else(|error| error.into_inner()))
-            .collect();
-        let mut order: Vec<usize> = (0..self.upstreams.len()).collect();
-        order.sort_by(|&a, &b| {
-            let sa = snapshot[a];
-            let sb = snapshot[b];
-
-            let score = |s: UpstreamStat, idx: usize| {
-                if s.samples == 0 {
-                    ((idx + self.upstreams.len() - (probe_start % self.upstreams.len()))
-                        % self.upstreams.len()) as f64
-                } else {
-                    10_000.0 + s.ewma_ms + f64::from(s.failures.min(100)) * 250.0
-                }
-            };
-            score(sa, a)
-                .partial_cmp(&score(sb, b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+            .any(|stat| stat.samples.load(Ordering::Relaxed) == 0)
+        {
+            self.rr.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let mut on_stack = [(0.0, 0); RANKED_ON_STACK];
+        let mut on_heap = Vec::new();
+        let order = if n <= RANKED_ON_STACK {
+            &mut on_stack[..n]
+        } else {
+            on_heap.resize(n, (0.0, 0));
+            &mut on_heap[..]
+        };
+        for (index, (rank, slot)) in order.iter_mut().enumerate() {
+            *rank = self.stats[index].rank(index, n, probe_start);
+            *slot = index;
+        }
+        order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
         let mut last = ForwardError::Timeout;
         let mut best: Option<(RespClass, Message)> = None;
         let trust = self.trust();
         let total = order.len();
-        for (position, idx) in order.into_iter().enumerate() {
+        for (position, &(_, idx)) in order.iter().enumerate() {
             let Some(remaining) = attempt_timeout(deadline, total - position) else {
                 break;
             };
@@ -1138,22 +1154,32 @@ impl Forwarder {
     /// Only final answers count as success. Counting referrals or empty answers would keep an
     /// upstream that cannot answer at the top.
     fn record_upstream_result(&self, index: usize, elapsed: Duration, success: bool) {
-        let mut stat = self.stats[index]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let stat = &self.stats[index];
         let ms = elapsed.as_secs_f64() * 1_000.0;
-        stat.ewma_ms = if stat.samples == 0 {
-            ms
-        } else {
-            stat.ewma_ms * 0.8 + ms * 0.2
-        };
-        stat.samples = stat.samples.saturating_add(1);
+        let first = stat.samples.fetch_add(1, Ordering::Relaxed) == 0;
+        let _ = stat
+            .ewma_ms
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+                let average = if first {
+                    ms
+                } else {
+                    f64::from_bits(bits) * 0.8 + ms * 0.2
+                };
+                Some(average.to_bits())
+            });
+        let _ = stat
+            .failures
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |failures| {
+                Some(if success {
+                    failures.saturating_sub(1)
+                } else {
+                    failures.saturating_add(1)
+                })
+            });
         if success {
-            stat.failures = stat.failures.saturating_sub(1);
-            stat.ok = stat.ok.saturating_add(1);
+            stat.ok.fetch_add(1, Ordering::Relaxed);
         } else {
-            stat.failures = stat.failures.saturating_add(1);
-            stat.fail = stat.fail.saturating_add(1);
+            stat.fail.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -4337,18 +4363,14 @@ mod tests {
             .resolve(&query("statistics-failover.example.com"))
             .unwrap();
         assert_eq!(response.header.rcode, ResponseCode::NoError.0);
-        let failing_stat = *forwarder.stats[0]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let healthy_stat = *forwarder.stats[1]
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let (failing_stat, healthy_stat) = (&forwarder.stats[0], &forwarder.stats[1]);
         assert_eq!(
-            failing_stat.failures, 1,
+            failing_stat.failures.load(Ordering::Relaxed),
+            1,
             "SERVFAIL은 성공으로 집계하면 안 됨"
         );
-        assert_eq!(healthy_stat.failures, 0);
-        assert!(healthy_stat.samples >= 1);
+        assert_eq!(healthy_stat.failures.load(Ordering::Relaxed), 0);
+        assert!(healthy_stat.samples.load(Ordering::Relaxed) >= 1);
     }
 
     #[test]

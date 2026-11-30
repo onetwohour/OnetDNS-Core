@@ -1933,7 +1933,7 @@ impl Recursor {
     fn cached_chain_trust(&self, chain: &[ZoneStep]) -> Option<ZoneTrust> {
         let leaf = chain.last()?;
         let anchors = self.trust_anchors.load();
-        self.validated_keys_cached(&leaf.zone.canonical_key(), &anchors)
+        self.validated_keys_cached(&leaf.zone.canonical_key(), anchors.as_arc())
     }
 
     #[cfg(unix)]
@@ -2007,11 +2007,15 @@ impl Recursor {
         validate: bool,
     ) -> Option<WalkStart> {
         let (zone, servers) = self.deepest_cached_delegation(qname, qtype)?;
-        let trust = if validate && self.validating() {
-            Some(self.validated_key_entry(&zone.canonical_key(), &self.trust_anchors.load())?)
-        } else {
-            None
-        };
+        let trust =
+            if validate && self.validating() {
+                Some(self.validated_key_entry(
+                    &zone.canonical_key(),
+                    self.trust_anchors.load().as_arc(),
+                )?)
+            } else {
+                None
+            };
         Some(WalkStart {
             zone,
             servers,
@@ -2051,8 +2055,10 @@ impl Recursor {
                 .remaining_secs(cache_now_millis())
                 .unwrap_or(0)
         });
-        let anchors =
-            start.map_or_else(|| self.trust_anchors.load(), |start| start.anchors.clone());
+        let anchors = start.map_or_else(
+            || self.trust_anchors.load_full(),
+            |start| start.anchors.clone(),
+        );
         let start_keys = match start.map(|start| &start.trust) {
             None => None,
             Some(ZoneTrust::Secure(keys)) => Some(keys.clone()),
@@ -4543,7 +4549,7 @@ mod tests {
     fn bench_validated_key_cache_hit() {
         let rec = Recursor::new(vec![], Duration::from_secs(1));
         let zone_key = name_key("bench.example");
-        let anchors = rec.trust_anchors.load();
+        let anchors = rec.trust_anchors.load_full();
         let keys: Vec<onetdns_dnssec::Dnskey> = (0..2)
             .map(|seed| onetdns_dnssec::Dnskey {
                 flags: 257,
@@ -4792,7 +4798,7 @@ mod tests {
         assert!(rec.dnskey_cached(&key2).is_none());
         assert_eq!(rec.dnskey_cache.lock_recover().len(), 2);
 
-        let anchors = rec.trust_anchors.load();
+        let anchors = rec.trust_anchors.load_full();
         let validated1 = name_key("validated1.test");
         let validated2 = name_key("validated2.test");
         rec.validated_keys_store(
@@ -6080,7 +6086,7 @@ mod tests {
         let qname = Name::from_str("host.test").unwrap();
         let anchor = onetdns_dnssec::Ds::from_dnskey(&key, &apex, 2).unwrap();
         let rec = Recursor::new(vec![], Duration::from_secs(1)).with_trust_anchors(vec![anchor]);
-        let anchors = rec.trust_anchors.load();
+        let anchors = rec.trust_anchors.load_full();
         rec.validated_keys_store(
             apex.canonical_key(),
             ZoneTrust::Secure(Arc::from(vec![key.clone()])),
@@ -8733,7 +8739,7 @@ mod tests {
             matches!(
                 rec.validated_keys_cached(
                     &insecure_zone.canonical_key(),
-                    &rec.trust_anchors.load()
+                    rec.trust_anchors.load().as_arc()
                 ),
                 Some(ZoneTrust::Insecure)
             ),

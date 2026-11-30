@@ -8,7 +8,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
 /// Odd, and spreads the low bits of a product into its high bits, where slot indexes come from.
-pub(super) const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
+pub const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Value index of a suffix that is not itself configured.
 const PATH: u32 = u32::MAX;
@@ -17,13 +17,13 @@ const PATH: u32 = u32::MAX;
 const MAX_KEY_BYTES: usize = 1 << 24;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum SuffixMapError {
+pub enum SuffixMapError {
     /// Index of a key given twice.
     Duplicate(usize),
     TooLarge,
 }
 
-pub(super) struct SuffixMap<V> {
+pub struct SuffixMap<V> {
     /// Open addressing; a power of two long and at most half full. No two slots share a hash.
     slots: Box<[Slot]>,
     /// Shifts a hash down to a slot index.
@@ -47,7 +47,7 @@ struct Slot {
 
 impl<V> SuffixMap<V> {
     /// Keys are canonical wire names.
-    pub(super) fn new(entries: Vec<(Vec<u8>, V)>) -> Result<Self, SuffixMapError> {
+    pub fn new(entries: Vec<(Vec<u8>, V)>) -> Result<Self, SuffixMapError> {
         let (names, values): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         let keys = names.concat().into_boxed_slice();
         // Every key is at least one byte, so this also keeps value indexes below PATH.
@@ -134,7 +134,7 @@ impl<V> SuffixMap<V> {
 
     /// The value of the longest configured suffix of `qname`, which is uncompressed wire in any
     /// case.
-    pub(super) fn longest(&self, qname: &[u8]) -> Option<&V> {
+    pub fn longest(&self, qname: &[u8]) -> Option<&V> {
         let mut found = self.root;
         let named = walk_suffixes(qname, self.seed, |hash, _, suffix| {
             match self.find(hash, suffix) {
@@ -150,7 +150,7 @@ impl<V> SuffixMap<V> {
     }
 
     /// Whether any suffix of `qname` is configured. Stops at the shortest.
-    pub(super) fn any(&self, qname: &[u8]) -> bool {
+    pub fn any(&self, qname: &[u8]) -> bool {
         if self.root != PATH {
             return true;
         }
@@ -274,7 +274,7 @@ fn lower_word(word: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onetdns_proto::Name;
+    use crate::Name;
 
     fn key(name: &str) -> Vec<u8> {
         Name::from_str(name).unwrap().canonical_key()

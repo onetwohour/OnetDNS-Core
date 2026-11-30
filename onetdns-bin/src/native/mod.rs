@@ -9,7 +9,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use onetdns_control::Recorder;
@@ -251,7 +251,7 @@ impl NativeFeatureSwap {
         }
     }
 
-    pub fn load(&self) -> Arc<NativeFeatures> {
+    pub fn load(&self) -> onetdns_core::Snapshot<NativeFeatures> {
         #[cfg(test)]
         self.test_loads.fetch_add(1, Ordering::Relaxed);
         self.swap.load()
@@ -449,29 +449,23 @@ impl Resolver for UnbuiltForward {
 /// Swaps one resolver on reload without rebuilding the chain. Queries already holding the slot
 /// finish on the previous one.
 pub struct ResolverSlot {
-    inner: Arc<RwLock<Arc<dyn Resolver>>>,
+    inner: Arc<ArcSwap<dyn Resolver>>,
 }
 
 impl ResolverSlot {
     pub fn new(resolver: Arc<dyn Resolver>) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(resolver)),
+            inner: Arc::new(ArcSwap::new(resolver)),
         }
     }
 
-    pub fn load(&self) -> Arc<dyn Resolver> {
-        self.inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    pub fn load(&self) -> onetdns_core::Snapshot<dyn Resolver> {
+        self.inner.load()
     }
 
     /// The next query uses the new one.
     pub fn replace(&self, resolver: Arc<dyn Resolver>) {
-        *self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = resolver;
+        self.inner.store(resolver);
     }
 }
 
@@ -804,7 +798,7 @@ impl<T: GatePresence> GatedSwap<T> {
         }
     }
 
-    pub fn load(&self) -> Arc<T> {
+    pub fn load(&self) -> onetdns_core::Snapshot<T> {
         self.swap.load()
     }
 

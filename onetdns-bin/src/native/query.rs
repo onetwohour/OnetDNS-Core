@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use onetdns_control::Action;
@@ -437,7 +436,7 @@ impl NativeServer {
         ctx: &RequestCtx,
         f: &NativeFeatures,
         policy: &onetdns_policy::PolicyEngine,
-    ) -> Stage<Arc<BlockEngine>> {
+    ) -> Stage<onetdns_core::Snapshot<BlockEngine>> {
         let request = scope.request;
         let qname = &scope.qname;
         let qtype = scope.qtype;

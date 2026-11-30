@@ -250,7 +250,7 @@ pub(crate) fn update_features(server: &NativeServer, update: impl FnOnce(&mut Na
 }
 
 pub(crate) fn shared_filter(filter: ArcSwap<BlockEngine>) -> Arc<SharedFilter> {
-    Arc::new(SharedFilter::new(filter.load()))
+    Arc::new(SharedFilter::new(filter.load_full()))
 }
 
 #[test]
@@ -1783,7 +1783,7 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
     );
 
     let filter = server.filter.load();
-    let filter_tag = server.features.load().wire_tag(&filter);
+    let filter_tag = server.features.load().wire_tag(filter.as_arc());
     let (wire_entry, _) = response_cache
         .wire_get(scanned.key(), filter_tag, std::time::Instant::now())
         .expect("응답 LRU의 wire 항목");

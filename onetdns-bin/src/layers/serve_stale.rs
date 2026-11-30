@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 use onetdns_core::{LruMap, MutexExt};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
-use super::{cap_message_ttls, outcome_to_option, retarget_message, semantic_request_key};
+use super::{cap_message_ttls, outcome_to_option, retarget_message};
+use crate::cache::{FlightKey, NormalizedRequestKey, Sharded};
 use crate::native::{ResolveOutcome, Resolver};
 
+/// Cloned out of the store per query, so the response is shared rather than copied under the lock.
 #[derive(Clone)]
 struct StaleEntry {
-    response: Message,
+    response: Arc<Message>,
     inserted: Instant,
     /// Served as a normal fresh answer until then.
     fresh_until: Instant,
@@ -21,8 +23,9 @@ struct StaleEntry {
     original_ttl: Duration,
 }
 
-type StaleKey = Vec<u8>;
-type StaleStore = Arc<Mutex<LruMap<StaleKey, StaleEntry>>>;
+/// Keyed like the response cache below it.
+type StaleKey = FlightKey;
+type StaleStore = Arc<Sharded<LruMap<StaleKey, StaleEntry>>>;
 /// Cap on refreshes in flight; also the queue length.
 const MAX_STALE_REFRESHES: usize = 32;
 type StaleRefreshJob = Box<dyn FnOnce() + Send + 'static>;
@@ -147,7 +150,7 @@ impl ServeStaleLayer {
         let cap = cap.max(1);
         ServeStaleLayer {
             inner,
-            store: Arc::new(Mutex::new(LruMap::new(cap))),
+            store: Arc::new(Sharded::new(cap, LruMap::new)),
             max_stale,
             min_ttl,
             max_ttl,
@@ -226,10 +229,10 @@ impl ServeStaleLayer {
         let now = Instant::now();
         let fresh_until = now + Duration::from_secs(u64::from(ttl));
         let stale_until = fresh_until + max_stale;
-        store.lock_recover().put(
+        store.lock(key.as_slice()).put(
             key,
             StaleEntry {
-                response: stored,
+                response: Arc::new(stored),
                 inserted: now,
                 fresh_until,
                 stale_until,
@@ -251,9 +254,9 @@ impl ServeStaleLayer {
     }
 
     /// Removes the entry once its stale window has passed too.
-    fn cached(&self, key: &StaleKey) -> Option<StaleEntry> {
+    fn cached(&self, key: &[u8]) -> Option<StaleEntry> {
         let now = Instant::now();
-        let mut store = self.store.lock_recover();
+        let mut store = self.store.lock(key);
         let entry = store.get_mut(key)?;
         if entry.stale_until <= now {
             store.pop(key);
@@ -267,7 +270,7 @@ impl ServeStaleLayer {
         let elapsed = Instant::now()
             .saturating_duration_since(entry.inserted)
             .as_secs();
-        let mut response = retarget_message(entry.response.clone(), request);
+        let mut response = retarget_message(Message::clone(&entry.response), request);
         age_fresh_records(&mut response.answers, elapsed);
         age_fresh_records(&mut response.authorities, elapsed);
         age_fresh_records(&mut response.additionals, elapsed);
@@ -277,7 +280,7 @@ impl ServeStaleLayer {
     /// Puts the configured short TTL on it; with the original TTL, clients would hold the old
     /// answer longer.
     fn build_stale(&self, request: &Message, entry: &StaleEntry) -> Message {
-        let mut response = retarget_message(entry.response.clone(), request);
+        let mut response = retarget_message(Message::clone(&entry.response), request);
 
         response.header.authentic_data = false;
         let now = Instant::now();
@@ -324,11 +327,11 @@ impl ServeStaleLayer {
         response
     }
 
-    fn extend_stale_if_configured(&self, key: &StaleKey) {
+    fn extend_stale_if_configured(&self, key: &[u8]) {
         if !self.ttl_reset {
             return;
         }
-        if let Some(entry) = self.store.lock_recover().get_mut(key) {
+        if let Some(entry) = self.store.lock(key).get_mut(key) {
             entry.stale_until = Instant::now() + self.max_stale;
         }
     }
@@ -477,28 +480,30 @@ impl Resolver for ServeStaleLayer {
     }
 
     fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        let Some(key) = semantic_request_key(request) else {
+        let Some(key) = NormalizedRequestKey::from_request(request) else {
             return self.inner.resolve_outcome(request);
         };
         let now = Instant::now();
-        let cached = self.cached(&key);
+        let cached = self.cached(key.as_slice());
 
         if let Some(entry) = &cached {
             if entry.fresh_until > now {
                 return ResolveOutcome::Response(self.build_fresh(request, entry));
             }
             if self.stale_first && entry.stale_until > now {
-                self.spawn_refresh(request.clone(), key.clone());
+                self.spawn_refresh(request.clone(), key.into_owned());
                 return ResolveOutcome::Response(self.build_stale(request, entry));
             }
         }
+        // Past a fresh hit, the answer is stored or a refresh started, and either keeps the key.
+        let key = key.into_owned();
 
         if let (Some(entry), Some(timeout)) = (&cached, self.client_timeout) {
             if entry.stale_until > now {
                 match self.resolve_with_timeout(request, &key, timeout) {
                     Some(Some(answer)) => return ResolveOutcome::Response(answer),
                     Some(None) | None => {
-                        self.extend_stale_if_configured(&key);
+                        self.extend_stale_if_configured(key.as_slice());
                         return ResolveOutcome::Response(self.build_stale(request, entry));
                     }
                 }
@@ -508,7 +513,7 @@ impl Resolver for ServeStaleLayer {
         match self.inner.resolve_outcome(request) {
             ResolveOutcome::Response(answer) if answer.header.rcode == ResponseCode::ServFail.0 => {
                 if let Some(entry) = cached.filter(|entry| entry.stale_until > Instant::now()) {
-                    self.extend_stale_if_configured(&key);
+                    self.extend_stale_if_configured(key.as_slice());
                     ResolveOutcome::Response(self.build_stale(request, &entry))
                 } else {
                     ResolveOutcome::Response(answer)
@@ -521,7 +526,7 @@ impl Resolver for ServeStaleLayer {
 
             failure => match cached.filter(|entry| entry.stale_until > Instant::now()) {
                 Some(entry) => {
-                    self.extend_stale_if_configured(&key);
+                    self.extend_stale_if_configured(key.as_slice());
                     ResolveOutcome::Response(self.build_stale(request, &entry))
                 }
                 None => failure,
@@ -542,7 +547,16 @@ mod tests {
     use onetdns_core::MutexExt;
     use onetdns_proto::{ede_code, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
-    use crate::layers::{answer_message, semantic_request_key, MAX_SEMANTIC_KEY_WIRE};
+    use crate::cache::MAX_CACHED_REQUEST_WIRE;
+    use crate::layers::answer_message;
+
+    fn key(request: &Message) -> FlightKey {
+        FlightKey::from_request(request).unwrap()
+    }
+
+    fn stored(layer: &ServeStaleLayer) -> usize {
+        layer.store.each().map(|store| store.len()).sum()
+    }
     use crate::native::Resolver;
 
     /// Answers once, then fails.
@@ -617,7 +631,7 @@ mod tests {
         );
         let request = query("stale.example", RecordType::A);
         let entry = StaleEntry {
-            response: answer_message(
+            response: Arc::new(answer_message(
                 1,
                 Name::from_str("stale.example").unwrap(),
                 RecordType::A,
@@ -626,7 +640,7 @@ mod tests {
                     300,
                     RData::A(Ipv4Addr::new(192, 0, 2, 1)),
                 )],
-            ),
+            )),
             inserted: Instant::now(),
             fresh_until: Instant::now(),
             stale_until: Instant::now() + Duration::from_secs(60),
@@ -787,7 +801,7 @@ mod tests {
             false,
         );
         let request = query("drop-stale.test", RecordType::A);
-        let key = semantic_request_key(&request).unwrap();
+        let key = key(&request);
         layer.spawn_refresh(request, key);
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
@@ -819,19 +833,22 @@ mod tests {
         let a = query("a.test", RecordType::A);
         let b = query("b.test", RecordType::A);
         let c = query("c.test", RecordType::A);
-        let a_key = semantic_request_key(&a).unwrap();
-        let b_key = semantic_request_key(&b).unwrap();
-        let c_key = semantic_request_key(&c).unwrap();
+        let a_key = key(&a);
+        let b_key = key(&b);
+        let c_key = key(&c);
 
         layer.resolve(&a).unwrap();
         layer.resolve(&b).unwrap();
         layer.resolve(&a).unwrap();
         layer.resolve(&c).unwrap();
 
-        assert!(layer.cached(&a_key).is_some());
-        assert!(layer.cached(&b_key).is_none(), "가장 오래 안 쓴 b가 퇴출");
-        assert!(layer.cached(&c_key).is_some());
-        assert_eq!(layer.store.lock_recover().len(), 2);
+        assert!(layer.cached(a_key.as_slice()).is_some());
+        assert!(
+            layer.cached(b_key.as_slice()).is_none(),
+            "가장 오래 안 쓴 b가 퇴출"
+        );
+        assert!(layer.cached(c_key.as_slice()).is_some());
+        assert_eq!(stored(&layer), 2);
     }
 
     #[test]
@@ -848,7 +865,7 @@ mod tests {
             false,
         );
         let request = query("bounded.example", RecordType::A);
-        let key = semantic_request_key(&request).unwrap();
+        let key = key(&request);
         let answer = answer_message(
             1,
             Name::from_str("bounded.example").unwrap(),
@@ -862,7 +879,7 @@ mod tests {
 
         layer.store_answer(&request, key.clone(), &answer);
 
-        let mut store = layer.store.lock_recover();
+        let mut store = layer.store.lock(key.as_slice());
         let entry = store.get(&key).expect("serve-stale 캐시 저장");
         assert_eq!(entry.original_ttl, Duration::from_secs(5));
         assert_eq!(entry.response.answers[0].ttl, 5);
@@ -883,7 +900,7 @@ mod tests {
             false,
         );
         let request = query("signed.example", RecordType::A);
-        let key = semantic_request_key(&request).unwrap();
+        let key = key(&request);
         let answer = Record::new(
             Name::from_str("signed.example").unwrap(),
             3600,
@@ -894,14 +911,14 @@ mod tests {
 
         layer.store_answer(&request, key.clone(), &response);
         assert!(
-            layer.store.lock_recover().is_empty(),
+            stored(&layer) == 0,
             "RRSIG 없는 AD 응답은 stale/fresh 캐시에 넣지 않음"
         );
 
         let signature = rrsig_record_with_lifetime(&response.answers[0], 5);
         response.answers.push(signature);
         layer.store_answer(&request, key.clone(), &response);
-        let entry = layer.cached(&key).expect("서명 응답 저장");
+        let entry = layer.cached(key.as_slice()).expect("서명 응답 저장");
         assert!(entry.original_ttl <= Duration::from_secs(5));
         assert!(
             entry.response.answers.iter().all(|record| record.ttl <= 5),
@@ -909,9 +926,9 @@ mod tests {
         );
 
         response.header.authentic_data = false;
-        layer.store.lock_recover().clear();
+        layer.store.lock(key.as_slice()).clear();
         layer.store_answer(&request, key.clone(), &response);
-        let entry = layer.cached(&key).expect("AD=0 서명 응답 저장");
+        let entry = layer.cached(key.as_slice()).expect("AD=0 서명 응답 저장");
         assert!(entry.original_ttl <= Duration::from_secs(5));
         assert!(
             entry.response.answers.iter().all(|record| record.ttl <= 5),
@@ -958,7 +975,7 @@ mod tests {
         layer.resolve(&request).unwrap();
         layer.resolve(&request).unwrap();
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
-        assert!(layer.store.lock_recover().is_empty());
+        assert_eq!(stored(&layer), 0);
     }
 
     #[test]
@@ -994,17 +1011,25 @@ mod tests {
             false,
         );
         let request = query("victim.example", RecordType::A);
-        let key = semantic_request_key(&request).unwrap();
+        let key = key(&request);
         layer.resolve(&request).unwrap();
 
-        layer.store.lock_recover().get_mut(&key).unwrap().inserted =
-            Instant::now() - Duration::from_secs(2);
+        layer
+            .store
+            .lock(key.as_slice())
+            .get_mut(&key)
+            .unwrap()
+            .inserted = Instant::now() - Duration::from_secs(2);
         let aged = layer.resolve(&request).unwrap();
         assert_eq!(aged.additionals[0].ttl, 3);
         assert!(aged.answers[0].ttl <= 98);
 
-        layer.store.lock_recover().get_mut(&key).unwrap().inserted =
-            Instant::now() - Duration::from_secs(6);
+        layer
+            .store
+            .lock(key.as_slice())
+            .get_mut(&key)
+            .unwrap()
+            .inserted = Instant::now() - Duration::from_secs(6);
         let expired = layer.resolve(&request).unwrap();
         assert!(expired.additionals.is_empty());
         assert!(expired.answers[0].ttl <= 94);
@@ -1040,7 +1065,7 @@ mod tests {
             RData::A(Ipv4Addr::new(192, 0, 2, 53)),
         ));
         let entry = StaleEntry {
-            response,
+            response: Arc::new(response),
             inserted: Instant::now(),
             fresh_until: Instant::now(),
             stale_until: Instant::now() + Duration::from_secs(60),
@@ -1091,7 +1116,7 @@ mod tests {
             RData::A(Ipv4Addr::new(192, 0, 2, 53)),
         ));
         let entry = StaleEntry {
-            response,
+            response: Arc::new(response),
             inserted: Instant::now(),
             fresh_until: Instant::now(),
             stale_until: Instant::now() + Duration::from_secs(60),
@@ -1170,17 +1195,20 @@ mod tests {
             false,
         );
         let mut request = query("large.example", RecordType::A);
+        let mut option = 65_001u16.to_be_bytes().to_vec();
+        option.extend_from_slice(&(MAX_CACHED_REQUEST_WIRE as u16).to_be_bytes());
+        option.resize(4 + MAX_CACHED_REQUEST_WIRE, 0);
         request.additionals.push(Record::new(
             Name::root(),
             0,
-            RData::Unknown(65_000, vec![0; MAX_SEMANTIC_KEY_WIRE + 1]),
+            RData::Unknown(RecordType::OPT.0, option),
         ));
 
-        assert!(semantic_request_key(&request).is_none());
+        assert!(NormalizedRequestKey::from_request(&request).is_none());
         assert!(layer.resolve(&request).is_some());
         assert!(layer.resolve(&request).is_some());
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
-        assert!(layer.store.lock_recover().is_empty());
+        assert_eq!(stored(&layer), 0);
     }
 
     #[test]
@@ -1200,10 +1228,10 @@ mod tests {
         let mut request = query("envelope.example", RecordType::A);
         request.authorities.push(soa_record("example"));
 
-        assert!(semantic_request_key(&request).is_none());
+        assert!(NormalizedRequestKey::from_request(&request).is_none());
         assert!(layer.resolve(&request).is_some());
         assert!(layer.resolve(&request).is_some());
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
-        assert!(layer.store.lock_recover().is_empty());
+        assert_eq!(stored(&layer), 0);
     }
 }

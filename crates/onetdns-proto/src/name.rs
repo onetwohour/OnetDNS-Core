@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{hash_map::RandomState, HashMap};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use crate::wire::{Reader, Writer};
 use crate::ProtoError;
@@ -23,9 +23,6 @@ const MAX_NAME_LEN: usize = 255;
 /// capacity left by one pathological message would tie up that memory for the worker's lifetime, so
 /// everything is dropped past this.
 const MAX_RETAINED_NAME_ENTRIES: usize = 64;
-
-/// Every root Name shares this, so the root never allocates.
-static ROOT_WIRE: LazyLock<Arc<[u8]>> = LazyLock::new(|| Arc::from([0u8]));
 
 /// Walks labels from either end without copying. `front` and `back` are byte offsets into the wire.
 /// Labels are length-prefixed, so stepping back one label means scanning from the front again,
@@ -136,10 +133,11 @@ impl Default for Name {
 }
 
 impl Name {
-    /// Shares the global wire, so it does not allocate.
+    /// Allocates instead of sharing one global root: every EDNS message has a root owner, and a
+    /// shared one would have every core write its reference count.
     pub fn root() -> Self {
         Self {
-            wire: Arc::clone(&ROOT_WIRE),
+            wire: Arc::from([0u8]),
         }
     }
 
@@ -833,17 +831,19 @@ mod tests {
     }
 
     #[test]
-    fn parsed_root_names_share_the_global_storage() {
+    fn root_names_from_different_messages_share_no_storage() {
         let mut compressed_reader = Reader::new(&[0]);
         let compressed = Name::parse(&mut compressed_reader).unwrap();
-        assert!(Arc::ptr_eq(&compressed.wire, &ROOT_WIRE));
-
         let mut uncompressed_reader = Reader::new(&[0]);
         let uncompressed = Name::parse_uncompressed(&mut uncompressed_reader).unwrap();
-        assert!(Arc::ptr_eq(&uncompressed.wire, &ROOT_WIRE));
-
         let borrowed = Name::from_uncompressed_wire(&[0]).unwrap();
-        assert!(Arc::ptr_eq(&borrowed.wire, &ROOT_WIRE));
+        assert!(compressed.is_root() && uncompressed.is_root() && borrowed.is_root());
+        assert!(
+            !Arc::ptr_eq(&compressed.wire, &uncompressed.wire)
+                && !Arc::ptr_eq(&uncompressed.wire, &borrowed.wire)
+                && !Arc::ptr_eq(&borrowed.wire, &Name::root().wire),
+            "루트 이름이 저장 공간을 공유하면 모든 코어가 참조 카운트 하나에 씁니다"
+        );
     }
 
     #[test]

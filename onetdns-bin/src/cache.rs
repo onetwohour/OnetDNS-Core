@@ -20,6 +20,7 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 mod answer;
 mod key;
+mod sharded;
 mod ttl;
 
 pub(crate) use answer::{
@@ -29,6 +30,7 @@ pub(crate) use answer::{
 pub(crate) use key::{
     CacheKey, FailureKey, FlightKey, NormalizedRequestKey, MAX_CACHED_REQUEST_WIRE,
 };
+pub(crate) use sharded::{ReadMostly, Sharded};
 pub(crate) use ttl::{cache_dnssec_ttl_cap, dnssec_ttl_cap};
 
 /// A resolution in flight, with the result its followers wait for.
@@ -45,11 +47,18 @@ struct ClientFlight {
     leader_thread: std::thread::ThreadId,
 }
 
+/// One shard of the queries in flight.
+struct Flights {
+    /// This shard's part of `MAX_CLIENT_FLIGHTS`.
+    cap: usize,
+    map: HashMap<FlightKey, Arc<ClientFlight>>,
+}
+
 /// Wakes the followers even when the leader returns without a result.
 struct FlightLeaderGuard<'a> {
     key: FlightKey,
     flight: Arc<ClientFlight>,
-    flights: &'a Mutex<HashMap<FlightKey, Arc<ClientFlight>>>,
+    flights: &'a Sharded<Flights>,
     finished: bool,
 }
 
@@ -57,7 +66,7 @@ impl FlightLeaderGuard<'_> {
     /// Publishes the result and removes the flight from the table.
     fn finish(&mut self, result: Result<Message, ResolveFailure>) {
         self.flight.complete(result);
-        self.flights.lock_recover().remove(&self.key);
+        self.flights.lock(self.key.as_slice()).map.remove(&self.key);
         self.finished = true;
     }
 }
@@ -67,7 +76,7 @@ impl Drop for FlightLeaderGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.flight.complete(Err(ResolveFailure::Permanent(None)));
-            self.flights.lock_recover().remove(&self.key);
+            self.flights.lock(self.key.as_slice()).map.remove(&self.key);
         }
     }
 }
@@ -243,7 +252,7 @@ pub(crate) struct CacheEpoch(u64);
 /// Sharded response cache plus recent failures.
 pub struct NativeCache {
     shards: Vec<Mutex<LruMap<CacheKey, Entry>>>,
-    failures: Mutex<LruMap<FailureKey, FailureEntry>>,
+    failures: Sharded<LruMap<FailureKey, FailureEntry>>,
     /// Bumped on every clear. `clear` bumps it before emptying anything, and stores recheck it
     /// under the target lock, so an answer from a resolution started before a clear does not
     /// survive it.
@@ -281,7 +290,7 @@ impl NativeCache {
             .collect();
         Self {
             shards,
-            failures: Mutex::new(LruMap::new(capacity.clamp(64, 4096))),
+            failures: Sharded::new(capacity.clamp(64, 4096), LruMap::new),
             epoch: AtomicU64::new(0),
             mask: nshards - 1,
             hash_keys: crate::wirecache::random_shard_hash_keys(),
@@ -550,7 +559,7 @@ impl NativeCache {
     }
 
     fn failure_hit(&self, key: &[u8]) -> Option<u16> {
-        let mut failures = self.failures.lock_recover();
+        let mut failures = self.failures.lock(key);
         match failures.get(key).copied() {
             Some(entry) if Instant::now() < entry.expiry => Some(ResponseCode::ServFail.0),
             Some(_) => None,
@@ -564,7 +573,7 @@ impl NativeCache {
     /// `epoch` is taken before the failed resolution started.
     fn remember_failure(&self, epoch: CacheEpoch, key: FailureKey) {
         let now = Instant::now();
-        let mut failures = self.failures.lock_recover();
+        let mut failures = self.failures.lock(key.as_slice());
         if !self.is_current(epoch) {
             return;
         }
@@ -588,7 +597,7 @@ impl NativeCache {
     }
 
     fn forget_failure(&self, key: &[u8]) {
-        self.failures.lock_recover().pop(key);
+        self.failures.lock(key).pop(key);
     }
 
     #[allow(dead_code)]
@@ -607,9 +616,10 @@ impl NativeCache {
             n += g.len();
             g.clear();
         }
-        let mut failures = self.failures.lock_recover();
-        n += failures.len();
-        failures.clear();
+        for mut failures in self.failures.each() {
+            n += failures.len();
+            failures.clear();
+        }
         n
     }
 
@@ -625,7 +635,7 @@ pub struct CacheLayer {
     cache: Arc<NativeCache>,
     positive_enabled: bool,
     recorder: Option<onetdns_control::Recorder>,
-    flights: Mutex<HashMap<FlightKey, Arc<ClientFlight>>>,
+    flights: Sharded<Flights>,
 }
 
 impl CacheLayer {
@@ -646,7 +656,10 @@ impl CacheLayer {
             )),
             positive_enabled: true,
             recorder: None,
-            flights: Mutex::new(HashMap::new()),
+            flights: Sharded::new(MAX_CLIENT_FLIGHTS, |cap| Flights {
+                cap,
+                map: HashMap::new(),
+            }),
         }
     }
 
@@ -953,18 +966,18 @@ impl Resolver for CacheLayer {
 
         let flight_key = request_key.into_owned();
         let acquired = {
-            let mut flights = self.flights.lock_recover();
-            if let Some(existing) = flights.get(&flight_key) {
+            let mut flights = self.flights.lock(flight_key.as_slice());
+            if let Some(existing) = flights.map.get(&flight_key) {
                 if existing.leader_thread == std::thread::current().id() {
                     None
                 } else {
                     Some((existing.clone(), false))
                 }
-            } else if flights.len() >= MAX_CLIENT_FLIGHTS {
+            } else if flights.map.len() >= flights.cap {
                 None
             } else {
                 let flight = Arc::new(ClientFlight::new());
-                flights.insert(flight_key.clone(), flight.clone());
+                flights.map.insert(flight_key.clone(), flight.clone());
                 Some((flight, true))
             }
         };
@@ -1838,7 +1851,8 @@ mod tests {
         let leader_flight = Arc::new(ClientFlight::new());
         layer
             .flights
-            .lock_recover()
+            .lock(key.as_slice())
+            .map
             .insert(key, leader_flight.clone());
 
         let response = layer.resolve(&request).expect("bypassed resolution");
@@ -1875,7 +1889,7 @@ mod tests {
         ));
         assert!(layer.resolve(&oversized).is_some());
         assert_eq!(layer.cache.len(), 0);
-        assert!(layer.flights.lock_recover().is_empty());
+        assert!(layer.flights.each().all(|flights| flights.map.is_empty()));
 
         let mut malformed =
             Message::query(2, Name::from_str("bad.example").unwrap(), RecordType::A);
@@ -2000,7 +2014,7 @@ mod tests {
         assert!(layer.resolve(&request).is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(layer.cache.len(), 0);
-        assert!(layer.flights.lock_recover().is_empty());
+        assert!(layer.flights.each().all(|flights| flights.map.is_empty()));
     }
 
     #[test]
@@ -2018,13 +2032,14 @@ mod tests {
             60,
         )
         .with_positive_cache(false);
-        {
-            let mut flights = layer.flights.lock_recover();
-            for index in 0..MAX_CLIENT_FLIGHTS {
-                flights.insert(
+        let mut index = 0usize;
+        for mut flights in layer.flights.each() {
+            while flights.map.len() < flights.cap {
+                flights.map.insert(
                     FlightKey::from_normalized_bytes(Box::new(index.to_be_bytes())),
                     Arc::new(ClientFlight::new()),
                 );
+                index += 1;
             }
         }
 
@@ -2035,7 +2050,14 @@ mod tests {
         );
         assert!(layer.resolve(&request).is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(layer.flights.lock_recover().len(), MAX_CLIENT_FLIGHTS);
+        assert_eq!(
+            layer
+                .flights
+                .each()
+                .map(|flights| flights.map.len())
+                .sum::<usize>(),
+            MAX_CLIENT_FLIGHTS
+        );
     }
 
     #[test]
@@ -2153,7 +2175,7 @@ mod tests {
 
         cache.remember_failure(cache.epoch(), key.clone());
         {
-            let mut failures = cache.failures.lock_recover();
+            let mut failures = cache.failures.lock(key.as_slice());
             let entry = failures.get_mut(&key).unwrap();
             assert_eq!(entry.attempts, 1);
             entry.expiry = Instant::now() - Duration::from_secs(1);
@@ -2161,7 +2183,7 @@ mod tests {
         assert_eq!(cache.failure_hit(key.as_slice()), None);
 
         cache.remember_failure(cache.epoch(), key.clone());
-        let mut failures = cache.failures.lock_recover();
+        let mut failures = cache.failures.lock(key.as_slice());
         let entry = failures.get_mut(&key).unwrap();
         assert_eq!(entry.attempts, 2);
         assert!(entry.expiry > Instant::now() + FAILURE_CACHE_BASE_TTL);

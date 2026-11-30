@@ -22,7 +22,6 @@ mod prefetch;
 mod serve_stale;
 mod split;
 mod stub;
-mod suffix_map;
 #[cfg(test)]
 mod test_support;
 
@@ -47,60 +46,34 @@ pub use serve_stale::ServeStaleLayer;
 pub use split::{Route, SplitResolver};
 pub use stub::StubLayer;
 
-use onetdns_proto::{DnsClass, Edns, Message, Name, Question, Record, RecordType};
+use onetdns_proto::{DnsClass, Message, Name, Question, Record, RecordType};
 
 use crate::native::ResolveOutcome;
 
-const MAX_SEMANTIC_KEY_WIRE: usize = 4_096;
+/// The canonical wire name followed by the class. The tail from any label start is the key of that
+/// ancestor in the same class, so a walk up the name fills the buffer once.
+fn name_class_key<'a>(name: &Name, class: DnsClass, buf: &'a mut [u8; 257]) -> Option<&'a [u8]> {
+    let len = name.canonical_key_into(&mut buf[..255])?.len();
+    buf[len..len + 2].copy_from_slice(&class.0.to_be_bytes());
+    Some(&buf[..len + 2])
+}
+
+/// Where each suffix of a wire name starts, the name itself first and the root last.
+fn suffix_starts(wire: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let mut next = Some(0);
+    std::iter::from_fn(move || {
+        let start = next?;
+        let len = *wire.get(start)?;
+        next = (len != 0).then(|| start + 1 + usize::from(len));
+        Some(start)
+    })
+}
 
 /// None when malformed.
 fn configured_name_key(name: &str) -> Option<Vec<u8>> {
     Name::from_str(name.trim())
         .ok()
         .map(|name| name.canonical_key())
-}
-
-/// Request bytes with what does not change the response removed: the ID, name case, and empty
-/// padding, so equivalent queries share a key. None for an uncacheable shape or when too long.
-fn semantic_request_key(request: &Message) -> Option<Vec<u8>> {
-    if request.header.response
-        || request.header.opcode != 0
-        || request.header.authoritative
-        || request.header.truncated
-        || request.header.recursion_available
-        || request.header.rcode != 0
-        || request.questions.len() != 1
-        || !request.answers.is_empty()
-        || !request.authorities.is_empty()
-        || request
-            .additionals
-            .iter()
-            .any(|record| record.rtype != RecordType::OPT)
-    {
-        return None;
-    }
-    let mut normalized = request.clone();
-    normalized.header.id = 0;
-    for question in &mut normalized.questions {
-        let labels = question
-            .name
-            .labels()
-            .iter()
-            .map(|label| label.iter().map(u8::to_ascii_lowercase).collect())
-            .collect();
-        question.name = Name::from_labels(labels).ok()?;
-    }
-    for record in &mut normalized.additionals {
-        if record.rtype == RecordType::OPT {
-            if let Some(mut edns) = Edns::from_record(record) {
-                edns.options
-                    .retain(|(code, _)| *code != onetdns_proto::EDNS_PADDING);
-                *record = edns.try_to_record().ok()?;
-            }
-        }
-    }
-    let wire = normalized.try_encode().ok()?;
-    (wire.len() <= MAX_SEMANTIC_KEY_WIRE).then_some(wire)
 }
 
 /// Without the ID and question echoed back, the client would not recognize its answer.

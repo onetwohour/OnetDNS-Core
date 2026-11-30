@@ -101,7 +101,7 @@ fn build_update_policy(cfg: &Config) -> Result<Vec<native::UpdateRule>, String> 
 
 /// Swappable access control that answers cheaply whether it blocks nothing.
 pub(crate) struct DynamicAccessControl {
-    inner: std::sync::RwLock<Arc<dyn AccessControl>>,
+    inner: onetdns_core::ArcSwap<dyn AccessControl>,
     /// Kept apart so answering needs no lock.
     trivially_allow: std::sync::atomic::AtomicBool,
 }
@@ -110,7 +110,7 @@ impl DynamicAccessControl {
     pub(crate) fn new(inner: Arc<dyn AccessControl>) -> Self {
         let trivially_allow = inner.is_trivially_allow();
         Self {
-            inner: std::sync::RwLock::new(inner),
+            inner: onetdns_core::ArcSwap::new(inner),
             trivially_allow: std::sync::atomic::AtomicBool::new(trivially_allow),
         }
     }
@@ -122,10 +122,7 @@ impl DynamicAccessControl {
             self.trivially_allow
                 .store(false, std::sync::atomic::Ordering::Release);
         }
-        *self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
+        self.inner.store(next);
         if trivially_allow {
             self.trivially_allow
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -135,10 +132,7 @@ impl DynamicAccessControl {
 
 impl AccessControl for DynamicAccessControl {
     fn check(&self, client: &onetdns_core::ClientInfo) -> onetdns_core::AclDecision {
-        self.inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .check(client)
+        self.inner.load().check(client)
     }
 
     /// Transports call this per packet and per connection, so with no rules it answers without
@@ -147,10 +141,7 @@ impl AccessControl for DynamicAccessControl {
         if self.is_trivially_allow() {
             return None;
         }
-        self.inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drops(ip)
+        self.inner.load().drops(ip)
     }
 
     /// Fast paths skip the check on its word.
@@ -162,7 +153,7 @@ impl AccessControl for DynamicAccessControl {
 
 /// Swappable rate limiting.
 pub(crate) struct DynamicRateLimiter {
-    inner: std::sync::RwLock<Vec<Arc<dyn RateLimiter>>>,
+    inner: onetdns_core::ArcSwap<Vec<Arc<dyn RateLimiter>>>,
     /// Kept apart so answering needs no lock.
     active: std::sync::atomic::AtomicUsize,
 }
@@ -216,7 +207,7 @@ impl DynamicRateLimiter {
     pub(crate) fn new(inner: Vec<Arc<dyn RateLimiter>>) -> Self {
         let active = inner.len();
         Self {
-            inner: std::sync::RwLock::new(inner),
+            inner: onetdns_core::ArcSwap::from_pointee(inner),
             active: std::sync::atomic::AtomicUsize::new(active),
         }
     }
@@ -227,11 +218,7 @@ impl DynamicRateLimiter {
             self.active
                 .store(active, std::sync::atomic::Ordering::Release);
         }
-        let mut inner = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *inner = next;
+        self.inner.store(Arc::new(next));
         if active == 0 {
             self.active.store(0, std::sync::atomic::Ordering::Release);
         }
@@ -247,11 +234,9 @@ impl RateLimiter for DynamicRateLimiter {
         if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return onetdns_core::RateDecision::Permit;
         }
-        let guard = self
+        if self
             .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard
+            .load()
             .iter()
             .any(|limiter| limiter.check(client) == onetdns_core::RateDecision::Throttle)
         {

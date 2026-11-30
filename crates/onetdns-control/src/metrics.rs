@@ -6,7 +6,6 @@
 //! This path must never block query handling: waiting on a full channel turns metric collection
 //! into an outage.
 
-use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
@@ -16,7 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use onetdns_core::{json, MutexExt, Transport};
+use onetdns_core::{json, ArcSwap, MutexExt, Transport};
+use onetdns_proto::suffix_map::SuffixMap;
 use onetdns_proto::{Name, RecordType};
 use std::sync::mpsc;
 
@@ -803,10 +803,9 @@ pub struct Recorder {
     collecting: Arc<AtomicBool>,
     /// The collector applies it to every event it takes in.
     anonymize: Arc<AnonymizeState>,
-    /// Lowercase, without a trailing dot.
-    ignored: Arc<RwLock<Vec<Box<str>>>>,
+    ignored: Arc<ArcSwap<IgnoredNames>>,
 
-    /// Whether the ignore list is non-empty; when empty, the lock is not even taken.
+    /// Whether the ignore list is non-empty; when empty, the list is not even loaded.
     ignored_active: Arc<AtomicBool>,
     log_cap: Arc<AtomicUsize>,
     retention_ms: Arc<AtomicU64>,
@@ -873,10 +872,7 @@ impl Recorder {
             let _ = self.log_tx.send(CollectorEvent::Anonymize(prefixes));
         }
         let ignored_active = !ignored.is_empty();
-        *self
-            .ignored
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = normalize_ignored(ignored);
+        self.ignored.store(Arc::new(IgnoredNames::new(&ignored)));
 
         self.ignored_active.store(ignored_active, Ordering::Release);
         self.log_cap.store(log_cap.max(1), Ordering::Release);
@@ -1155,22 +1151,10 @@ impl Recorder {
         self.metrics.latency_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Runs per query, so the name is normalized once into a stack buffer and compared against an
-    /// already normalized list. An empty list skips the lock. A missing name never matches.
+    /// A missing name never matches.
     fn is_ignored(&self, name: Option<&Name>) -> bool {
-        if !self.ignored_active.load(Ordering::Acquire) {
-            return false;
-        }
-        let Some(name) = name else {
-            return false;
-        };
-        let mut buf = [0u8; MAX_IGNORE_NAME];
-        let normalized = normalize_into(name, &mut buf);
-        self.ignored
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .any(|d| suffix_matches(&normalized, d))
+        self.ignored_active.load(Ordering::Acquire)
+            && name.is_some_and(|name| self.ignored.load().matches(name))
     }
 
     pub fn record_cache(&self, hit: bool) {
@@ -1181,54 +1165,52 @@ impl Recorder {
     }
 }
 
-/// The labels always sum to less than the wire length limit.
-const MAX_IGNORE_NAME: usize = 256;
-
-/// Normalizes the ignore list once, since it is configuration and does not change per query;
-/// otherwise each query would build a string per entry. Returns lowercase entries without a
-/// trailing dot; an empty entry matches only the root and is kept.
-fn normalize_ignored(list: Vec<String>) -> Vec<Box<str>> {
-    list.into_iter()
-        .map(|d| {
-            d.trim()
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-                .into_boxed_str()
-        })
-        .collect()
+/// The query log ignore list, matched in one walk over the name however long the list is. An
+/// empty entry matches only the root; any other entry matches that name and every name under it.
+struct IgnoredNames {
+    root: bool,
+    /// None when the list was too large to index; nothing is ignored then.
+    names: Option<SuffixMap<()>>,
 }
 
-/// Writes the name in lowercase dotted form into a stack buffer, so the per-query path does not
-/// allocate. Dots go only between labels, so there is no trailing dot. The buffer always suffices
-/// for the name length limit; if not, the result is allocated. Non-UTF-8 labels convert lossily to
-/// replacement characters.
-fn normalize_into<'a>(name: &Name, buf: &'a mut [u8; MAX_IGNORE_NAME]) -> Cow<'a, str> {
-    let mut len = 0usize;
-    for (index, label) in name.labels().enumerate() {
-        if index != 0 {
-            if len >= buf.len() {
-                return Cow::Owned(name.to_ascii_lower());
+impl IgnoredNames {
+    fn new(list: &[String]) -> Self {
+        let mut root = false;
+        let mut keys = Vec::with_capacity(list.len());
+        for entry in list {
+            let entry = entry.trim().trim_end_matches('.');
+            if entry.is_empty() {
+                root = true;
+            } else if let Ok(name) = Name::from_str(entry) {
+                keys.push((name.canonical_key(), ()));
+            } else {
+                onetdns_core::warn!(
+                    event = "querylog.ignore_invalid",
+                    entry = %entry,
+                    "Query log ignore entry is not a DNS name and never matches"
+                );
             }
-            buf[len] = b'.';
-            len += 1;
         }
-        for &byte in label {
-            if len >= buf.len() {
-                return Cow::Owned(name.to_ascii_lower());
-            }
-            buf[len] = byte.to_ascii_lowercase();
-            len += 1;
+        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        keys.dedup_by(|a, b| a.0 == b.0);
+        let names = SuffixMap::new(keys).ok();
+        if names.is_none() {
+            onetdns_core::warn!(
+                event = "querylog.ignore_too_large",
+                "Query log ignore list is too large; no names are ignored"
+            );
         }
+        Self { root, names }
     }
-    String::from_utf8_lossy(&buf[..len])
-}
 
-/// Matches only at label boundaries. `name` comes from normalize_into, `d` from normalize_ignored.
-fn suffix_matches(name: &str, d: &str) -> bool {
-    name == d
-        || (name.len() > d.len()
-            && name.ends_with(d)
-            && name.as_bytes()[name.len() - d.len() - 1] == b'.')
+    fn matches(&self, name: &Name) -> bool {
+        if name.is_root() {
+            return self.root;
+        }
+        self.names
+            .as_ref()
+            .is_some_and(|names| names.any(name.as_uncompressed_wire()))
+    }
 }
 
 /// Leading bits kept of each client address when anonymizing.
@@ -2318,7 +2300,7 @@ pub fn channel(
             collecting: Arc::new(AtomicBool::new(true)),
             anonymize,
             ignored_active: Arc::new(AtomicBool::new(!opts.ignored.is_empty())),
-            ignored: Arc::new(RwLock::new(normalize_ignored(opts.ignored))),
+            ignored: Arc::new(ArcSwap::from_pointee(IgnoredNames::new(&opts.ignored))),
             log_cap: log_cap_state.clone(),
             retention_ms,
             recent: recent.clone(),
@@ -3588,12 +3570,7 @@ mod tests {
     #[test]
     fn ignored_domain_suffix_match() {
         let matches = |name: &str, d: &str| {
-            let name = Name::from_str(name).unwrap();
-            let mut buf = [0u8; MAX_IGNORE_NAME];
-            let normalized = normalize_into(&name, &mut buf);
-            normalize_ignored(vec![d.to_string()])
-                .iter()
-                .any(|entry| suffix_matches(&normalized, entry))
+            IgnoredNames::new(&[d.to_string()]).matches(&Name::from_str(name).unwrap())
         };
         assert!(matches("a.b.tracking.test.", "tracking.test"));
         assert!(matches("tracking.test", "tracking.test"));
@@ -3602,30 +3579,10 @@ mod tests {
             matches("A.B.Tracking.TEST", " Tracking.Test. "),
             "목록 항목의 대소문자·끝점·여백은 미리 정규화되어 판정을 바꾸지 않아야 합니다"
         );
-    }
-
-    #[test]
-    fn ignored_name_normalization_does_not_allocate() {
-        let mut buf = [0u8; MAX_IGNORE_NAME];
-        let name = Name::from_str("a.b.tracking.test").unwrap();
-        let normalized = normalize_into(&name, &mut buf);
-        assert_eq!(normalized, "a.b.tracking.test");
+        assert!(matches(".", ""), "빈 항목은 루트와 일치해야 합니다");
         assert!(
-            matches!(normalized, Cow::Borrowed(_)),
-            "정규화 결과는 스택 버퍼를 빌려야 합니다"
-        );
-
-        let longest = Name::from_labels(vec![
-            vec![b'a'; 63],
-            vec![b'b'; 63],
-            vec![b'c'; 63],
-            vec![b'd'; 61],
-        ])
-        .expect("길이 상한에 닿는 이름");
-        let mut buf = [0u8; MAX_IGNORE_NAME];
-        assert!(
-            matches!(normalize_into(&longest, &mut buf), Cow::Borrowed(_)),
-            "이름 길이 상한에서도 버퍼가 모자라면 안 됩니다"
+            !matches("tracking.test", ""),
+            "빈 항목은 루트에만 일치해야 합니다"
         );
     }
 

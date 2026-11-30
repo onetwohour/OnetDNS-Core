@@ -1,59 +1,157 @@
 //! Shared snapshots replaced whole and atomically: the hot-reload path for state that is read
 //! constantly and replaced rarely, such as blocklists, zones, and config.
 
-use std::sync::{Arc, RwLock};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-/// Not lock-free despite the name: an RwLock, where reading clones the Arc as a snapshot and
-/// releases the lock, so long query handling never blocks an update. A snapshot taken stays valid
-/// after replacement.
+use crate::MutexExt;
+
+/// The value is replaced under an RwLock, but readers do not take it: each thread loads through a
+/// slot of its own holding a per-thread Arc of the current value, so a load writes only that
+/// thread's cache lines. Cloning the shared Arc from every core would bounce its count between them.
+/// A snapshot taken stays valid after replacement.
 ///
 /// Every lock path recovers from poisoning; if one request's panic made this state unreachable for
 /// good, the server would stop.
-pub struct ArcSwap<T> {
-    inner: RwLock<Arc<T>>,
+pub struct ArcSwap<T: ?Sized> {
+    current: RwLock<Arc<T>>,
+    slots: OnceLock<Box<[Slot<T>]>>,
+}
+
+/// Padded so two threads' slots never share a cache line.
+#[repr(align(128))]
+struct Slot<T: ?Sized>(Mutex<Option<Arc<Arc<T>>>>);
+
+/// A loaded value. Cloning or dropping it writes only the loading thread's count.
+pub struct Snapshot<T: ?Sized>(Arc<Arc<T>>);
+
+impl<T: ?Sized> Deref for Snapshot<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: ?Sized> Clone for Snapshot<T> {
+    fn clone(&self) -> Self {
+        Snapshot(Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> From<Arc<T>> for Snapshot<T> {
+    fn from(value: Arc<T>) -> Self {
+        Snapshot(Arc::new(value))
+    }
+}
+
+impl<T: ?Sized> Snapshot<T> {
+    /// The shared value, for keeping beyond this query or comparing identity.
+    pub fn as_arc(&self) -> &Arc<T> {
+        &self.0
+    }
+}
+
+impl<T: ?Sized + std::fmt::Debug> std::fmt::Debug for Snapshot<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+fn thread_slot(len: usize) -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static INDEX: usize = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+    INDEX.with(|index| *index) & (len - 1)
 }
 
 impl<T> ArcSwap<T> {
     pub fn from_pointee(val: T) -> Self {
-        Self {
-            inner: RwLock::new(Arc::new(val)),
-        }
+        Self::new(Arc::new(val))
     }
+}
 
+impl<T: ?Sized> ArcSwap<T> {
     pub fn new(arc: Arc<T>) -> Self {
         Self {
-            inner: RwLock::new(arc),
+            current: RwLock::new(arc),
+            slots: OnceLock::new(),
         }
     }
 
-    /// The returned Arc stays valid regardless of later stores, so one query sees consistent state
-    /// throughout.
-    pub fn load(&self) -> Arc<T> {
-        let guard = self
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(&guard)
+    /// Allocated on first use, so a holder never loaded costs nothing per thread.
+    fn slots(&self) -> &[Slot<T>] {
+        self.slots.get_or_init(|| {
+            let threads = std::thread::available_parallelism().map_or(1, usize::from);
+            (0..(threads * 4).next_power_of_two().min(256))
+                .map(|_| Slot(Mutex::new(None)))
+                .collect()
+        })
     }
 
-    /// Snapshots already taken are untouched.
+    /// The snapshot stays the same for the whole query even if the value is replaced meanwhile.
+    pub fn load(&self) -> Snapshot<T> {
+        let slots = self.slots();
+        let mut slot = slots[thread_slot(slots.len())].0.lock_recover();
+        if let Some(local) = &*slot {
+            return Snapshot(Arc::clone(local));
+        }
+        let local = Arc::new(self.load_full());
+        *slot = Some(Arc::clone(&local));
+        Snapshot(local)
+    }
+
+    /// The shared Arc itself. Every call writes its count, so keep this off per-query paths.
+    pub fn load_full(&self) -> Arc<T> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Snapshots already taken are untouched; every load after this returns sees `val`.
     pub fn store(&self, val: Arc<T>) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = val;
+        let old = std::mem::replace(
+            &mut *self
+                .current
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            val,
+        );
+        self.forget_loaded();
+        drop(old);
     }
 
     /// Builds the new value from the current one under the write lock, so concurrent updates
     /// serialize; load then store would let two updates overwrite each other. Locking the same
     /// holder inside the closure deadlocks.
-    pub fn update(&self, update: impl FnOnce(&T) -> T) {
-        let mut guard = self
-            .inner
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Arc::new(update(guard.as_ref()));
+    pub fn update(&self, update: impl FnOnce(&T) -> T)
+    where
+        T: Sized,
+    {
+        let old = {
+            let mut guard = self
+                .current
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = Arc::new(update(guard.as_ref()));
+            std::mem::replace(&mut *guard, next)
+        };
+        self.forget_loaded();
+        drop(old);
+    }
+
+    /// Runs after the value is replaced. A load that read the old value holds its slot until it
+    /// has stored it, so clearing each slot under its lock leaves none holding the old value.
+    fn forget_loaded(&self) {
+        for slot in self.slots() {
+            let stale = slot.0.lock_recover().take();
+            drop(stale);
+        }
     }
 }
 
@@ -72,6 +170,57 @@ mod tests {
         s.store(Arc::new(30));
         assert_eq!(*a, 20);
         assert_eq!(*s.load(), 30);
+    }
+
+    #[test]
+    fn every_thread_sees_a_store_at_once() {
+        let value = Arc::new(ArcSwap::from_pointee(0usize));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let value = value.clone();
+                std::thread::spawn(move || {
+                    assert_eq!(*value.load(), 0);
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        value.store(Arc::new(1));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let value = value.clone();
+                std::thread::spawn(move || {
+                    assert_eq!(
+                        *value.load(),
+                        1,
+                        "교체한 뒤에는 어느 스레드도 이전 값을 읽으면 안 됩니다"
+                    );
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_replaced_value_is_freed_once_no_snapshot_holds_it() {
+        let first = Arc::new(1u32);
+        let value = ArcSwap::new(first.clone());
+        let held = value.load();
+        value.store(Arc::new(2));
+        assert_eq!(
+            Arc::strong_count(&first),
+            2,
+            "들고 있는 스냅샷이 이전 값을 붙잡습니다"
+        );
+        drop(held);
+        assert_eq!(
+            Arc::strong_count(&first),
+            1,
+            "슬롯이 교체된 값을 붙잡고 있으면 안 됩니다"
+        );
     }
 
     #[test]

@@ -229,7 +229,7 @@ impl Handler for NativeServer {
         // Lane answers are stored under this cache generation without rechecking conditions. If the
         // feature set changed before the generation was taken, an answer chosen under the old
         // conditions would carry the post-flush generation.
-        if !Arc::ptr_eq(&f, &self.features.load()) {
+        if !Arc::ptr_eq(f.as_arc(), self.features.load().as_arc()) {
             return R::Fallback;
         }
         if self.safe_search.load(Ordering::Relaxed) {
@@ -401,7 +401,7 @@ impl Handler for NativeServer {
                             client,
                             submitted: now,
                             epoch,
-                            features: f,
+                            features: f.as_arc().clone(),
                         },
                     );
                     R::Submitted
@@ -570,7 +570,7 @@ impl NativeServer {
         }
 
         let filter = self.filter.load();
-        let filter_tag = f.wire_tag(&filter);
+        let filter_tag = f.wire_tag(filter.as_arc());
 
         let trivial = filter.is_trivially_allow();
 

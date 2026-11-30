@@ -1,15 +1,16 @@
 //! RFC 8020: answers names below an NXDOMAIN name with a synthesized NXDOMAIN.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::{LruMap, MutexExt};
+use onetdns_core::LruMap;
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
-    answer_message, is_zone_ancestor, now_secs, nsec3_has_optout, outcome_to_option,
-    retarget_message, with_dnssec_records,
+    answer_message, is_zone_ancestor, name_class_key, now_secs, nsec3_has_optout,
+    outcome_to_option, retarget_message, suffix_starts, with_dnssec_records,
 };
+use crate::cache::{ReadMostly, Sharded};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 #[derive(Clone)]
@@ -19,13 +20,16 @@ struct BelowNxEntry {
     proof: Arc<[Record]>,
 }
 
-type BelowNxKey = (Vec<u8>, u16);
-
 /// When a name does not exist, no name below it can, so one confirmed NXDOMAIN answers every query
 /// below it without asking upstream.
 pub struct BelowNxdomainLayer {
     inner: Arc<dyn Resolver>,
-    nx: Mutex<LruMap<BelowNxKey, BelowNxEntry>>,
+    /// Keyed by `name_class_key`. Read for every ancestor of every query, so reads take no lock;
+    /// an expired entry is skipped there and replaced or evicted by a later write.
+    nx: ReadMostly<BelowNxEntry>,
+    /// The stored keys, least recently written first, for evicting when full. A key's writes
+    /// to `nx` happen under its shard here.
+    written: Sharded<LruMap<Box<[u8]>, ()>>,
     neg_min_ttl: u32,
     neg_max_ttl: u32,
 }
@@ -34,29 +38,31 @@ const MAX_BELOW_NX_PROOF_RECORDS: usize = 16;
 
 impl BelowNxdomainLayer {
     pub fn new(inner: Arc<dyn Resolver>, cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
+        let cap = cap.max(1);
         BelowNxdomainLayer {
             inner,
-            nx: Mutex::new(LruMap::new(cap.max(1))),
+            nx: ReadMostly::new(cap),
+            written: Sharded::new(cap, LruMap::new),
             neg_min_ttl,
             neg_max_ttl,
         }
     }
 
-    fn cache_key(name: &Name, qclass: DnsClass) -> BelowNxKey {
-        (name.canonical_key(), qclass.0)
-    }
-
+    /// The nearest ancestor below the root with an NXDOMAIN on record.
     fn ancestor_nx(&self, qname: &Name, qclass: DnsClass) -> Option<BelowNxEntry> {
+        let mut key = [0u8; 257];
+        let key = name_class_key(qname, qclass, &mut key)?;
         let now = Instant::now();
-        let mut nx = self.nx.lock_recover();
-        for labels in (1..qname.num_labels()).rev() {
-            let candidate = Self::cache_key(&qname.suffix(labels), qclass);
-            match nx.get_mut(&candidate) {
-                Some(entry) if entry.expiry > now => return Some(entry.clone()),
-                Some(_) => {
-                    nx.pop(&candidate);
-                }
-                None => {}
+        for start in suffix_starts(key).skip(1) {
+            let ancestor = &key[start..];
+            if ancestor[0] == 0 {
+                break;
+            }
+            let found = self.nx.with(ancestor, |entry| {
+                (entry.expiry > now).then(|| entry.clone())
+            });
+            if let Some(entry) = found.flatten() {
+                return Some(entry);
             }
         }
         None
@@ -223,15 +229,22 @@ impl BelowNxdomainLayer {
                 for record in &mut proof {
                     record.ttl = ttl;
                 }
-                let now = Instant::now();
-                let mut nx = self.nx.lock_recover();
-                nx.put(
-                    Self::cache_key(&denied_name, qclass),
-                    BelowNxEntry {
-                        expiry: now + Duration::from_secs(u64::from(ttl)),
-                        proof: proof.into(),
-                    },
-                );
+                let mut key = [0u8; 257];
+                let Some(key) = name_class_key(&denied_name, qclass, &mut key) else {
+                    return;
+                };
+                let entry = BelowNxEntry {
+                    expiry: Instant::now() + Duration::from_secs(u64::from(ttl)),
+                    proof: proof.into(),
+                };
+                let mut written = self.written.lock(key);
+                if !written.contains_key(key) && written.len() >= written.cap() {
+                    if let Some((evicted, ())) = written.pop_lru() {
+                        self.nx.remove(&evicted);
+                    }
+                }
+                written.put(key.into(), ());
+                self.nx.insert(key, Arc::new(entry));
             }
         }
     }
@@ -245,7 +258,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use onetdns_core::MutexExt;
     use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
     use crate::layers::answer_message;
@@ -256,12 +268,14 @@ mod tests {
         let layer = BelowNxdomainLayer::new(Mock::new(1, ResponseCode::NoError.0), 16, 0, 86_400);
         let first = Name::from_labels(vec![vec![0xff]]).unwrap();
         let second = Name::from_labels(vec![vec![0xfe]]).unwrap();
-        layer.nx.lock_recover().put(
-            BelowNxdomainLayer::cache_key(&first, DnsClass::IN),
-            BelowNxEntry {
+        let mut key = [0u8; 257];
+        let key = name_class_key(&first, DnsClass::IN, &mut key).unwrap();
+        layer.nx.insert(
+            key,
+            Arc::new(BelowNxEntry {
                 expiry: Instant::now() + Duration::from_secs(60),
                 proof: Arc::from(vec![soa_record("example")]),
-            },
+            }),
         );
 
         let first_child = Name::from_labels(vec![b"child".to_vec(), vec![0xff]]).unwrap();
@@ -495,13 +509,10 @@ mod tests {
         let layer = BelowNxdomainLayer::new(Arc::new(ShortNx), 16, 5, 5);
         layer.resolve(&query("gone.example", RecordType::A));
 
-        let mut cache = layer.nx.lock_recover();
-        let entry = cache
-            .get(&BelowNxdomainLayer::cache_key(
-                &Name::from_str("gone.example").unwrap(),
-                DnsClass::IN,
-            ))
-            .expect("below-NXDOMAIN 저장");
+        let gone = Name::from_str("gone.example").unwrap();
+        let mut key = [0u8; 257];
+        let key = name_class_key(&gone, DnsClass::IN, &mut key).unwrap();
+        let entry = layer.nx.get(key).expect("below-NXDOMAIN 저장");
         assert_eq!(
             entry
                 .proof
@@ -545,7 +556,7 @@ mod tests {
         layer.resolve(&query("child.gone.example", RecordType::AAAA));
 
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
-        assert!(layer.nx.lock_recover().is_empty());
+        assert_eq!(layer.nx.len(), 0);
     }
 
     #[test]

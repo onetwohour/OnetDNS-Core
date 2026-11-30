@@ -346,7 +346,7 @@ impl TlsSlots {
         self_signed_file: Option<&std::path::Path>,
     ) -> Result<onetdns_control::CertificateSource, String> {
         let slots = Self::get_or_build(handle, cfg, self_signed_file, TicketKeys::default)?;
-        Ok(Arc::new(move || Some(slots.control.load())))
+        Ok(Arc::new(move || Some(slots.control.load_full())))
     }
 
     /// Reloads certificates whose contents changed under the same path. Renewal tools overwrite the

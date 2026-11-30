@@ -104,6 +104,11 @@ impl<K: Hash + Eq, V> LruMap<K, V> {
         self.len
     }
 
+    /// Past this, `put` evicts the least recently used entry.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

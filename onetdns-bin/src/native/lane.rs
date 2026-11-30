@@ -367,7 +367,7 @@ impl NativeServer {
                         cl.epoch,
                         scanned.key(),
                         &w.buf,
-                        f.wire_tag(&filter),
+                        f.wire_tag(filter.as_arc()),
                         String::new(),
                         std::time::Instant::now(),
                     );

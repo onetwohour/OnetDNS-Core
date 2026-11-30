@@ -442,7 +442,7 @@ impl HotApplyDeps {
             let (seen, store) = {
                 let _journals = zone_journal.lock_recover();
                 (
-                    zone_store.load(),
+                    zone_store.load_full(),
                     build_zone_store(next, &settings.tsig_keys, &settings.zone_signers)?,
                 )
             };
@@ -592,7 +592,7 @@ impl HotApplyDeps {
         let native = native_hot_state.lock_recover().clone();
         {
             let mut journals = zone_journal.lock_recover();
-            let store = if Arc::ptr_eq(&zone_store.load(), &seen) {
+            let store = if Arc::ptr_eq(zone_store.load().as_arc(), &seen) {
                 store
             } else {
                 undo.check(build_zone_store(
@@ -601,9 +601,9 @@ impl HotApplyDeps {
                     &settings.zone_signers,
                 ))?
             };
-            let old_store = zone_store.load();
-            let old_signers = zone_signers.load();
-            let old_authority = native.as_ref().map(|state| state.authority.load());
+            let old_store = zone_store.load_full();
+            let old_signers = zone_signers.load_full();
+            let old_authority = native.as_ref().map(|state| state.authority.load_full());
             let authority_slot = native.as_ref().map(|state| state.authority.clone());
             undo.push(|| {
                 let mut journals = zone_journal.lock_recover();

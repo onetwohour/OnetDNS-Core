@@ -1,6 +1,7 @@
 //! RFC 8198: synthesizes negative answers from cached NSEC and NSEC3 proofs.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -8,9 +9,10 @@ use onetdns_core::{LruMap, MutexExt};
 use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
-    answer_message, is_zone_ancestor, now_secs, nsec3_has_optout, outcome_to_option,
-    retarget_message, with_dnssec_records,
+    answer_message, is_zone_ancestor, name_class_key, now_secs, nsec3_has_optout,
+    outcome_to_option, retarget_message, suffix_starts, with_dnssec_records,
 };
+use crate::cache::ReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 /// Owner, type, and RDATA.
@@ -24,6 +26,7 @@ fn rec_key(record: &Record) -> RecKey {
 
 /// Denial proofs collected from one zone, with sorted indexes for binary search; without them,
 /// finding one proof would scan the whole zone.
+#[derive(Clone)]
 struct NsecZoneEntry {
     /// Each with its expiry.
     records: HashMap<RecKey, (Record, Instant)>,
@@ -91,9 +94,13 @@ impl NsecZoneEntry {
         self.soa = soa;
     }
 
-    /// TTL set to the time left until expiry.
+    /// TTL set to the time left until expiry; None once expired. Reads leave expired records in
+    /// place, and the next write to the zone drops them.
     fn aged_record(&self, key: &RecKey, now: Instant) -> Option<Record> {
         let (record, expiry) = self.records.get(key)?;
+        if *expiry <= now {
+            return None;
+        }
         let mut record = record.clone();
         record.ttl = expiry.saturating_duration_since(now).as_secs() as u32;
         Some(record)
@@ -255,12 +262,62 @@ fn wildcard_name(encloser: &Name) -> Option<Name> {
     Name::from_labels(labels).ok()
 }
 
-type NsecZoneKey = (Vec<u8>, u16);
+/// A stored zone. Never changed in place: a write builds a new one, so queries read it without a
+/// lock.
+struct NsecZone {
+    entry: NsecZoneEntry,
+    /// Set by queries that use the zone, so eviction gives it a second chance.
+    used: AtomicBool,
+}
 
+impl NsecZone {
+    /// The rcode, the SOA with the denial proofs, and their signatures.
+    fn synthesize(
+        &self,
+        qname: &Name,
+        qtype: RecordType,
+        now: Instant,
+    ) -> Option<(u16, Vec<Record>, Vec<Record>)> {
+        if !self.used.load(Ordering::Relaxed) {
+            self.used.store(true, Ordering::Relaxed);
+        }
+        let zone = &self.entry;
+        let (nsecs, nsec3s) = zone.denial_candidates(qname, now);
+        let soa = zone.aged_record(zone.soa.as_ref()?, now)?;
+        let (rcode, denial) = onetdns_dnssec::nsec_name_nonexistent_proof(&nsecs, qname)
+            .map(|proof| (ResponseCode::NXDomain.0, proof))
+            .or_else(|| {
+                onetdns_dnssec::nsec_nodata_proof(&nsecs, qname, qtype.0)
+                    .map(|proof| (ResponseCode::NoError.0, proof))
+            })
+            .or_else(|| {
+                onetdns_dnssec::nsec3_nodata_proof(&nsec3s, qname, qtype.0)
+                    .map(|proof| (ResponseCode::NoError.0, proof))
+            })
+            .or_else(|| {
+                let (proof, relies_on_opt_out) =
+                    onetdns_dnssec::nsec3_name_nonexistent_proof_status(&nsec3s, qname)?;
+                (!relies_on_opt_out).then_some((ResponseCode::NXDomain.0, proof))
+            })?;
+        let mut proof = Vec::with_capacity(1 + denial.len());
+        proof.push(soa);
+        proof.extend(denial);
+        let mut signatures = Vec::with_capacity(proof.len());
+        for covered in &proof {
+            let mut covered_signatures = zone.signatures_for(covered, now);
+            if covered_signatures.is_empty() {
+                return None;
+            }
+            signatures.append(&mut covered_signatures);
+        }
+        Some((rcode, proof, signatures))
+    }
+}
+
+/// Written only with the store lock held.
 struct NsecStore {
-    /// Evicted a whole zone at a time when full.
-    zones: LruMap<NsecZoneKey, NsecZoneEntry>,
-    /// Counted separately to enforce the cap.
+    /// Record count of each zone, least recently written first; a whole zone is evicted at a time.
+    order: LruMap<Box<[u8]>, usize>,
     records: usize,
 }
 
@@ -270,6 +327,8 @@ struct NsecStore {
 /// exist" someone planted.
 pub struct AggressiveNsecLayer {
     inner: Arc<dyn Resolver>,
+    /// Keyed by `name_class_key` of the zone apex.
+    zones: ReadMostly<NsecZone>,
     store: Mutex<NsecStore>,
 
     /// Total records.
@@ -285,8 +344,9 @@ impl AggressiveNsecLayer {
         let cap = cap.max(1);
         Self {
             inner,
+            zones: ReadMostly::new(cap),
             store: Mutex::new(NsecStore {
-                zones: LruMap::new(cap),
+                order: LruMap::new(cap),
                 records: 0,
             }),
             cap,
@@ -430,7 +490,10 @@ impl AggressiveNsecLayer {
         {
             return;
         }
-        let zone_name = (soa_record.name.canonical_key(), qclass.0);
+        let mut zone_name = [0u8; 257];
+        let Some(zone_name) = name_class_key(&soa_record.name, qclass, &mut zone_name) else {
+            return;
+        };
         let now = Instant::now();
         let replaced_rrsets: HashSet<(Vec<u8>, u16)> = eligible
             .iter()
@@ -443,11 +506,13 @@ impl AggressiveNsecLayer {
             .map(|record| (record.name.canonical_key(), record.rtype.0))
             .collect();
         let mut store = self.store.lock_recover();
-        let mut zone = store
+        let mut zone = self
             .zones
-            .pop(&zone_name)
-            .unwrap_or_else(NsecZoneEntry::new);
-        store.records = store.records.saturating_sub(zone.records.len());
+            .get(zone_name)
+            .map_or_else(NsecZoneEntry::new, |zone| zone.entry.clone());
+        if let Some(stored) = store.order.pop(zone_name) {
+            store.records = store.records.saturating_sub(stored);
+        }
         zone.records.retain(|_, (_, expiry)| *expiry > now);
         if let Some(parameters) = nsec3_parameters {
             let rollover = zone.records.values().any(|(record, _)| {
@@ -479,17 +544,37 @@ impl AggressiveNsecLayer {
             zone.records.insert(rec_key(&record), (record, expiry));
         }
         if zone.records.len() > self.per_zone {
+            self.zones.remove(zone_name);
             return;
         }
         zone.rebuild_indexes();
+        let mut second_chances = store.order.len();
         while store.records.saturating_add(zone.records.len()) > self.cap {
-            let Some((_, evicted)) = store.zones.pop_lru() else {
+            let Some((evicted, size)) = store.order.pop_lru() else {
+                self.zones.remove(zone_name);
                 return;
             };
-            store.records = store.records.saturating_sub(evicted.records.len());
+            let used = self
+                .zones
+                .with(&evicted, |zone| zone.used.swap(false, Ordering::Relaxed))
+                .unwrap_or(false);
+            if used && second_chances > 0 {
+                second_chances -= 1;
+                store.order.put(evicted, size);
+                continue;
+            }
+            store.records = store.records.saturating_sub(size);
+            self.zones.remove(&evicted);
         }
         store.records += zone.records.len();
-        store.zones.put(zone_name, zone);
+        store.order.put(zone_name.into(), zone.records.len());
+        self.zones.insert(
+            zone_name,
+            Arc::new(NsecZone {
+                entry: zone,
+                used: AtomicBool::new(false),
+            }),
+        );
     }
 
     /// None without a covering proof.
@@ -498,51 +583,13 @@ impl AggressiveNsecLayer {
         let qname = &question.name;
         let qtype = question.qtype;
         let now = Instant::now();
-        let mut store = self.store.lock_recover();
-        let (zone_key, removed) = (0..=qname.num_labels()).rev().find_map(|labels| {
-            let key = (qname.suffix(labels).canonical_key(), question.qclass.0);
-            if let Some(zone) = store.zones.get_mut(&key) {
-                let before = zone.records.len();
-                zone.records.retain(|_, (_, expiry)| *expiry > now);
-                if zone.records.len() != before {
-                    zone.rebuild_indexes();
-                }
-                Some((key, before - zone.records.len()))
-            } else {
-                None
-            }
-        })?;
-        store.records = store.records.saturating_sub(removed);
-        let zone = store.zones.get_mut(&zone_key)?;
-        let (nsecs, nsec3s) = zone.denial_candidates(qname, now);
-        let soa = zone.aged_record(zone.soa.as_ref()?, now)?;
-        let (rcode, denial) = onetdns_dnssec::nsec_name_nonexistent_proof(&nsecs, qname)
-            .map(|proof| (ResponseCode::NXDomain.0, proof))
-            .or_else(|| {
-                onetdns_dnssec::nsec_nodata_proof(&nsecs, qname, qtype.0)
-                    .map(|proof| (ResponseCode::NoError.0, proof))
-            })
-            .or_else(|| {
-                onetdns_dnssec::nsec3_nodata_proof(&nsec3s, qname, qtype.0)
-                    .map(|proof| (ResponseCode::NoError.0, proof))
-            })
-            .or_else(|| {
-                let (proof, relies_on_opt_out) =
-                    onetdns_dnssec::nsec3_name_nonexistent_proof_status(&nsec3s, qname)?;
-                (!relies_on_opt_out).then_some((ResponseCode::NXDomain.0, proof))
-            })?;
-        let mut proof = Vec::with_capacity(1 + denial.len());
-        proof.push(soa);
-        proof.extend(denial);
-        let mut signatures = Vec::with_capacity(proof.len());
-        for covered in &proof {
-            let mut covered_signatures = zone.signatures_for(covered, now);
-            if covered_signatures.is_empty() {
-                return None;
-            }
-            signatures.append(&mut covered_signatures);
-        }
-        drop(store);
+        let mut key = [0u8; 257];
+        let key = name_class_key(qname, question.qclass, &mut key)?;
+        // The longest stored zone answers or nothing does; a shorter one is not tried.
+        let (rcode, mut proof, signatures) = suffix_starts(key).find_map(|start| {
+            self.zones
+                .with(&key[start..], |zone| zone.synthesize(qname, qtype, now))
+        })??;
         let dnssec_ok = request
             .opt()
             .and_then(Edns::from_record)
@@ -597,6 +644,13 @@ mod tests {
 
     use crate::layers::answer_message;
     use crate::native::Resolver;
+
+    fn zone_key(zone: &str) -> Vec<u8> {
+        let mut key = [0u8; 257];
+        name_class_key(&Name::from_str(zone).unwrap(), DnsClass::IN, &mut key)
+            .unwrap()
+            .to_vec()
+    }
 
     fn nsec3_nodata_record(name: &str, zone: &str, salt: &[u8]) -> Record {
         let qname = Name::from_str(name).unwrap();
@@ -871,7 +925,7 @@ mod tests {
 
         let store = layer.store.lock_recover();
         assert_eq!(store.records, 0);
-        assert!(store.zones.is_empty());
+        assert_eq!(layer.zones.len(), 0);
     }
 
     #[test]
@@ -897,22 +951,13 @@ mod tests {
         layer.maybe_cache(&response("first.test"));
         layer.maybe_cache(&response("second.test"));
 
-        let mut store = layer.store.lock_recover();
+        let store = layer.store.lock_recover();
         assert_eq!(store.records, 6);
-        assert_eq!(store.zones.len(), 1);
-        assert!(store
+        assert_eq!(layer.zones.len(), 1);
+        assert!(layer.zones.get(zone_key("first.test").as_slice()).is_none());
+        assert!(layer
             .zones
-            .get(&(
-                Name::from_str("first.test").unwrap().canonical_key(),
-                DnsClass::IN.0,
-            ))
-            .is_none());
-        assert!(store
-            .zones
-            .get(&(
-                Name::from_str("second.test").unwrap().canonical_key(),
-                DnsClass::IN.0,
-            ))
+            .get(zone_key("second.test").as_slice())
             .is_some());
     }
 
@@ -1146,16 +1191,11 @@ mod tests {
         layer.maybe_cache(&response("c.example.com"));
         layer.maybe_cache(&response("d.example.com"));
 
-        let mut store = layer.store.lock_recover();
-        let zone = store
-            .zones
-            .get(&(
-                Name::from_str("example.com").unwrap().canonical_key(),
-                DnsClass::IN.0,
-            ))
-            .unwrap();
+        let store = layer.store.lock_recover();
+        let zone = layer.zones.get(zone_key("example.com").as_slice()).unwrap();
         let owner = Name::from_str("a.example.com").unwrap();
         let cached: Vec<&Record> = zone
+            .entry
             .records
             .values()
             .map(|(record, _)| record)
@@ -1281,15 +1321,10 @@ mod tests {
         layer.maybe_cache(&response(&[1]));
 
         {
-            let mut store = layer.store.lock_recover();
-            let zone = store
-                .zones
-                .get(&(
-                    Name::from_str("example").unwrap().canonical_key(),
-                    DnsClass::IN.0,
-                ))
-                .unwrap();
+            let store = layer.store.lock_recover();
+            let zone = layer.zones.get(zone_key("example").as_slice()).unwrap();
             let nsec3: Vec<onetdns_dnssec::Nsec3> = zone
+                .entry
                 .records
                 .values()
                 .filter_map(|(record, _)| onetdns_dnssec::Nsec3::from_record(record))

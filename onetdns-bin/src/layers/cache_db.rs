@@ -10,19 +10,19 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
-use onetdns_core::{ArcSwap, SecretString};
+use onetdns_core::{ArcSwap, SecretString, Snapshot};
 use onetdns_dnssec::Ds;
 use onetdns_proto::{Message, RecordType, ResponseCode};
 use sha2::Sha256;
 
-use super::{cap_message_ttls, outcome_to_option, semantic_request_key};
+use super::{cap_message_ttls, outcome_to_option};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 use crate::redis::RedisClient;
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Bump the version when the key derivation or the value format changes.
-const KEY_PREFIX: &str = "onetdns:v4:";
+const KEY_PREFIX: &str = "onetdns:v5:";
 /// 128 bits.
 const NAMESPACE_HEX: usize = 32;
 const MAC_LEN: usize = 32;
@@ -78,12 +78,14 @@ impl Namespace {
             && handles
                 .iter()
                 .zip(&self.anchors)
-                .all(|(handle, anchors)| Arc::ptr_eq(&handle.load(), anchors))
+                .all(|(handle, anchors)| Arc::ptr_eq(handle.load().as_arc(), anchors))
     }
 
     fn key(&self, request: &Message) -> Option<Vec<u8>> {
-        let mut key = self.prefix.clone();
-        key.extend_from_slice(&semantic_request_key(request)?);
+        let request = crate::cache::NormalizedRequestKey::from_request(request)?;
+        let mut key = Vec::with_capacity(self.prefix.len() + request.as_slice().len());
+        key.extend_from_slice(&self.prefix);
+        key.extend_from_slice(request.as_slice());
         Some(key)
     }
 }
@@ -101,7 +103,7 @@ fn derive_namespace(
     context: &str,
     handles: &[Arc<ArcSwap<Vec<Ds>>>],
 ) -> Namespace {
-    let anchors: Vec<Arc<Vec<Ds>>> = handles.iter().map(|handle| handle.load()).collect();
+    let anchors: Vec<Arc<Vec<Ds>>> = handles.iter().map(|handle| handle.load_full()).collect();
     let mut mac = keyed.clone();
     mac.update(NAMESPACE_LABEL);
     update_field(&mut mac, context.as_bytes());
@@ -181,14 +183,14 @@ impl CacheDbLayer {
         }
     }
 
-    fn namespace(&self) -> Arc<Namespace> {
+    fn namespace(&self) -> Snapshot<Namespace> {
         let memo = self.namespace.load();
         if memo.is_current(&self.anchors) {
             return memo;
         }
         let fresh = Arc::new(derive_namespace(&self.keyed, &self.context, &self.anchors));
         self.namespace.store(fresh.clone());
-        fresh
+        fresh.into()
     }
 
     /// Covers the key, the storage time, and the response.

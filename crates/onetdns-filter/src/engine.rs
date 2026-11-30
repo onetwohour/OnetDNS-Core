@@ -2241,7 +2241,7 @@ impl SharedFilter {
         !engine.is_trivially_allow() || engine.has_rpz_ns() || engine.has_rpz_ip()
     }
 
-    pub fn load(&self) -> Arc<BlockEngine> {
+    pub fn load(&self) -> onetdns_core::Snapshot<BlockEngine> {
         self.swap.load()
     }
 

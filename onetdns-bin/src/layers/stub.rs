@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name};
 
-use super::suffix_map::{SuffixMap, SuffixMapError};
 use super::{configured_name_key, outcome_to_option};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+use onetdns_proto::suffix_map::{SuffixMap, SuffixMapError};
 
 pub struct StubLayer {
     inner: Arc<dyn Resolver>,

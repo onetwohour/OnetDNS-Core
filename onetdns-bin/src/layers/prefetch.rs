@@ -1,12 +1,13 @@
 //! Refreshes popular answers in the background before they expire.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::{LruMap, MutexExt};
+use onetdns_core::LruMap;
 use onetdns_proto::{Message, ResponseCode};
 
-use super::{outcome_to_option, semantic_request_key};
+use super::outcome_to_option;
+use crate::cache::{FlightKey, NormalizedRequestKey, Sharded};
 use crate::native::{ResolveOutcome, Resolver};
 
 /// When `pct` percent of the TTL has passed, clamped to 10–99.
@@ -62,9 +63,10 @@ const MAX_PREFETCH_REFRESH_BATCH: usize = 64;
 /// qualify; prefetching everything would load the upstreams.
 pub struct PrefetchLayer {
     inner: Arc<dyn Resolver>,
-    /// Least recently asked names are evicted when full. Refusing new names instead would let names
-    /// asked once hold their slots until expiry and keep out names that became popular meanwhile.
-    tracked: Arc<Mutex<LruMap<Vec<u8>, PrefetchEntry>>>,
+    /// Keyed like the response cache below it. Least recently asked names are evicted when full.
+    /// Refusing new names instead would let names asked once hold their slots until expiry and keep
+    /// out names that became popular meanwhile.
+    tracked: Arc<Sharded<LruMap<FlightKey, PrefetchEntry>>>,
     ttl_pct: u32,
     stop: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -84,7 +86,7 @@ impl PrefetchLayer {
     ) -> Self {
         let ttl_pct = ttl_pct.clamp(10, 99);
         let tick = tick.max(Duration::from_millis(100));
-        let tracked = Arc::new(Mutex::new(LruMap::<Vec<u8>, PrefetchEntry>::new(cap)));
+        let tracked = Arc::new(Sharded::new(cap, LruMap::<FlightKey, PrefetchEntry>::new));
         let refresh_bg = refresh;
         let tracked_bg = tracked.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -100,9 +102,8 @@ impl PrefetchLayer {
                 }
                 let now = Instant::now();
 
-                let due: Vec<(Vec<u8>, Message)> = {
-                    let mut tracked = tracked_bg.lock_recover();
-                    let mut due = Vec::new();
+                let mut due: Vec<(FlightKey, Message)> = Vec::new();
+                for mut tracked in tracked_bg.each() {
                     tracked.retain(|key, entry| {
                         if entry.refresh_at > now {
                             return true;
@@ -115,8 +116,7 @@ impl PrefetchLayer {
                         }
                         true
                     });
-                    due
-                };
+                }
                 for (key, request) in due {
                     if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
@@ -129,7 +129,7 @@ impl PrefetchLayer {
                                 .map(|record| record.ttl)
                                 .min()
                                 .unwrap_or(0);
-                            let mut tracked = tracked_bg.lock_recover();
+                            let mut tracked = tracked_bg.lock(key.as_slice());
                             if ttl == 0 {
                                 tracked.pop(&key);
                             } else if let Some(entry) = tracked.peek_mut(&key) {
@@ -140,7 +140,7 @@ impl PrefetchLayer {
                             }
                         }
                         _ => {
-                            tracked_bg.lock_recover().pop(&key);
+                            tracked_bg.lock(key.as_slice()).pop(&key);
                         }
                     }
                 }
@@ -187,16 +187,19 @@ impl Resolver for PrefetchLayer {
             && !req.questions.is_empty()
         {
             let ttl = resp.answers.iter().map(|r| r.ttl).min().unwrap_or(0);
-            let Some(key) = semantic_request_key(req) else {
+            let Some(key) = NormalizedRequestKey::from_request(req) else {
                 return ResolveOutcome::Response(resp);
             };
-            let mut tracked = self.tracked.lock_recover();
+            // Popularity is a hint, so a query skips it rather than wait for another thread.
+            let Some(mut tracked) = self.tracked.try_lock(key.as_slice()) else {
+                return ResolveOutcome::Response(resp);
+            };
             if ttl == 0 {
-                tracked.pop(&key);
+                tracked.pop(key.as_slice());
                 return ResolveOutcome::Response(resp);
             }
             let now = Instant::now();
-            match tracked.get_mut(&key) {
+            match tracked.get_mut(key.as_slice()) {
                 Some(entry) => {
                     entry.hits = entry.hits.saturating_add(1);
                     // Cache hits return the remaining TTL. Rescheduling from it for the same answer
@@ -209,7 +212,10 @@ impl Resolver for PrefetchLayer {
                 None => {
                     let mut request = req.clone();
                     request.header.id = 0;
-                    tracked.put(key, PrefetchEntry::new(now, ttl, self.ttl_pct, request));
+                    tracked.put(
+                        key.into_owned(),
+                        PrefetchEntry::new(now, ttl, self.ttl_pct, request),
+                    );
                 }
             }
         }
@@ -223,14 +229,27 @@ mod tests {
     use crate::layers::test_support::*;
     use std::net::Ipv4Addr;
     use std::sync::atomic::Ordering;
-    use std::sync::Arc;
+    use std::sync::{Arc, MutexGuard};
     use std::time::{Duration, Instant};
 
-    use onetdns_core::MutexExt;
     use onetdns_proto::{Message, RData, Record, RecordType, ResponseCode};
 
-    use crate::layers::{answer_message, semantic_request_key};
+    use crate::layers::answer_message;
     use crate::native::Resolver;
+
+    fn key(name: &str) -> FlightKey {
+        FlightKey::from_request(&query(name, RecordType::A)).unwrap()
+    }
+
+    fn tracked_len(layer: &PrefetchLayer) -> usize {
+        layer.tracked.each().map(|tracked| tracked.len()).sum()
+    }
+
+    /// Small maps have one shard, so its order is the whole map's.
+    fn whole(layer: &PrefetchLayer) -> MutexGuard<'_, LruMap<FlightKey, PrefetchEntry>> {
+        assert_eq!(layer.tracked.count(), 1);
+        layer.tracked.each().next().unwrap()
+    }
 
     fn passthrough_refresher(inner: Arc<dyn Resolver>) -> PrefetchRefresher {
         Arc::new(move |req: &Message| inner.resolve(req))
@@ -250,9 +269,9 @@ mod tests {
         );
 
         layer.resolve(&query("rare.test", RecordType::A));
-        assert_eq!(layer.tracked.lock_recover().len(), 1, "질의 직후 추적됨");
+        assert_eq!(tracked_len(&layer), 1, "질의 직후 추적됨");
         std::thread::sleep(Duration::from_millis(1300));
-        let tracked = layer.tracked.lock_recover().len();
+        let tracked = tracked_len(&layer);
         assert_eq!(
             tracked, 0,
             "인기 미달(hits<min_hits) 항목은 만기 시 추적 해제"
@@ -292,7 +311,7 @@ mod tests {
         layer.resolve(&query("zero.example", RecordType::A));
 
         assert!(
-            layer.tracked.lock_recover().is_empty(),
+            tracked_len(&layer) == 0,
             "캐시할 수 없는 TTL=0 응답을 prefetch가 추적하면 안 됨"
         );
     }
@@ -315,11 +334,11 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         {
-            let mut tracked = layer.tracked.lock_recover();
+            let mut tracked = whole(&layer);
             for index in 0..=MAX_PREFETCH_REFRESH_BATCH {
                 let request = query(&format!("due-{index}.example"), RecordType::A);
                 tracked.put(
-                    semantic_request_key(&request).unwrap(),
+                    FlightKey::from_request(&request).unwrap(),
                     PrefetchEntry {
                         refresh_at: Instant::now(),
                         expires_at: Instant::now(),
@@ -344,7 +363,7 @@ mod tests {
             MAX_PREFETCH_REFRESH_BATCH,
             "한 prefetch 주기가 캐시 전체를 한꺼번에 갱신하면 안 됨"
         );
-        assert_eq!(layer.tracked.lock_recover().len(), 1);
+        assert_eq!(tracked_len(&layer), 1);
     }
 
     #[test]
@@ -372,8 +391,8 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         let request = query("expires-now.example", RecordType::A);
-        layer.tracked.lock_recover().put(
-            semantic_request_key(&request).unwrap(),
+        whole(&layer).put(
+            FlightKey::from_request(&request).unwrap(),
             PrefetchEntry {
                 refresh_at: Instant::now(),
                 expires_at: Instant::now(),
@@ -384,7 +403,7 @@ mod tests {
 
         layer.worker.as_ref().unwrap().thread().unpark();
         for _ in 0..100 {
-            if layer.tracked.lock_recover().is_empty() {
+            if tracked_len(&layer) == 0 {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -512,16 +531,16 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
         let request = query("moved.test", RecordType::A);
-        let key = semantic_request_key(&request).unwrap();
+        let key = FlightKey::from_request(&request).unwrap();
         layer.resolve(&request);
-        let first = layer.tracked.lock_recover().peek(&key).unwrap().refresh_at;
+        let first = whole(&layer).peek(&key).unwrap().refresh_at;
 
         // After the flush, the new answer has only 10 s left; refreshing on the first schedule, at
         // 90 s, would come after it expires.
         backend.0.store(10, Ordering::SeqCst);
         layer.resolve(&request);
 
-        let tracked = layer.tracked.lock_recover();
+        let tracked = whole(&layer);
         let entry = tracked.peek(&key).unwrap();
         assert!(
             entry.refresh_at < first && entry.refresh_at <= Instant::now() + Duration::from_secs(9),
@@ -542,13 +561,12 @@ mod tests {
             90,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        let key = |name: &str| semantic_request_key(&query(name, RecordType::A)).unwrap();
 
         layer.resolve(&query("cold-1.test", RecordType::A));
         layer.resolve(&query("cold-2.test", RecordType::A));
         layer.resolve(&query("hot.test", RecordType::A));
         assert!(
-            layer.tracked.lock_recover().contains_key(&key("hot.test")),
+            whole(&layer).contains_key(&key("hot.test")),
             "꽉 찬 뒤에 묻기 시작한 이름을 받지 않습니다"
         );
 
@@ -557,7 +575,7 @@ mod tests {
         layer.resolve(&query("hot.test", RecordType::A));
         layer.resolve(&query("cold-4.test", RecordType::A));
 
-        let tracked = layer.tracked.lock_recover();
+        let tracked = whole(&layer);
         assert_eq!(
             tracked.peek(&key("hot.test")).map(|entry| entry.hits),
             Some(2),
@@ -581,8 +599,7 @@ mod tests {
             90,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        let key = |name: &str| semantic_request_key(&query(name, RecordType::A)).unwrap();
-        layer.tracked.lock_recover().put(
+        whole(&layer).put(
             key("unasked.test"),
             PrefetchEntry {
                 refresh_at: Instant::now(),
@@ -597,9 +614,7 @@ mod tests {
         // the eviction order would pass too.
         layer.worker.as_ref().unwrap().thread().unpark();
         let refreshed = || {
-            layer
-                .tracked
-                .lock_recover()
+            whole(&layer)
                 .peek(&key("unasked.test"))
                 .is_some_and(|entry| entry.refresh_at > Instant::now())
         };
@@ -615,7 +630,7 @@ mod tests {
         );
 
         layer.resolve(&query("new.test", RecordType::A));
-        let tracked = layer.tracked.lock_recover();
+        let tracked = whole(&layer);
         assert!(
             tracked.contains_key(&key("asked.test")),
             "미리 물은 이름 대신 클라이언트가 물은 이름이 밀려났습니다"
