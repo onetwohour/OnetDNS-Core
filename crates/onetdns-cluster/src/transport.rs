@@ -224,15 +224,29 @@ fn try_encode_msg(message: &Msg) -> Option<Vec<u8>> {
             candidate,
             last_log_index,
             last_log_term,
+        }
+        | Msg::PreVote {
+            term,
+            candidate,
+            last_log_index,
+            last_log_term,
         } => {
-            out.push(1);
+            out.push(if matches!(message, Msg::PreVote { .. }) {
+                7
+            } else {
+                1
+            });
             put_u64(&mut out, *term);
             put_u64(&mut out, *candidate);
             put_u64(&mut out, *last_log_index);
             put_u64(&mut out, *last_log_term);
         }
-        Msg::RequestVoteResp { term, granted } => {
-            out.push(2);
+        Msg::RequestVoteResp { term, granted } | Msg::PreVoteResp { term, granted } => {
+            out.push(if matches!(message, Msg::PreVoteResp { .. }) {
+                8
+            } else {
+                2
+            });
             put_u64(&mut out, *term);
             out.push(u8::from(*granted));
         }
@@ -325,13 +339,28 @@ pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
     let tag = *bytes.first()?;
     let mut pos = 1usize;
     let message = match tag {
-        1 => Msg::RequestVote {
-            term: get_u64(bytes, &mut pos)?,
-            candidate: get_u64(bytes, &mut pos)?,
-            last_log_index: get_u64(bytes, &mut pos)?,
-            last_log_term: get_u64(bytes, &mut pos)?,
-        },
-        2 => {
+        1 | 7 => {
+            let term = get_u64(bytes, &mut pos)?;
+            let candidate = get_u64(bytes, &mut pos)?;
+            let last_log_index = get_u64(bytes, &mut pos)?;
+            let last_log_term = get_u64(bytes, &mut pos)?;
+            if tag == 1 {
+                Msg::RequestVote {
+                    term,
+                    candidate,
+                    last_log_index,
+                    last_log_term,
+                }
+            } else {
+                Msg::PreVote {
+                    term,
+                    candidate,
+                    last_log_index,
+                    last_log_term,
+                }
+            }
+        }
+        2 | 8 => {
             let term = get_u64(bytes, &mut pos)?;
             let raw = *bytes.get(pos)?;
             pos += 1;
@@ -340,7 +369,11 @@ pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
                 1 => true,
                 _ => return None,
             };
-            Msg::RequestVoteResp { term, granted }
+            if tag == 2 {
+                Msg::RequestVoteResp { term, granted }
+            } else {
+                Msg::PreVoteResp { term, granted }
+            }
         }
         3 => {
             let term = get_u64(bytes, &mut pos)?;
@@ -1792,7 +1825,11 @@ fn handle_conn(
             return;
         };
         match &message {
-            Msg::RequestVote { candidate, .. } if *candidate != from => return,
+            Msg::RequestVote { candidate, .. } | Msg::PreVote { candidate, .. }
+                if *candidate != from =>
+            {
+                return
+            }
             Msg::AppendEntries { leader, .. } if *leader != from => return,
             _ => {}
         }
@@ -2400,6 +2437,16 @@ mod tests {
             Msg::RequestVoteResp {
                 term: 7,
                 granted: true,
+            },
+            Msg::PreVote {
+                term: 8,
+                candidate: 2,
+                last_log_index: 5,
+                last_log_term: 6,
+            },
+            Msg::PreVoteResp {
+                term: 7,
+                granted: false,
             },
             Msg::AppendEntries {
                 term: 9,

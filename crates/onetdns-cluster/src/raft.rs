@@ -84,6 +84,18 @@ pub enum Msg {
         term: u64,
         granted: bool,
     },
+    /// Asks whether an election in `term` could win, before the candidate raises its own term.
+    PreVote {
+        term: u64,
+        candidate: NodeId,
+        last_log_index: u64,
+        last_log_term: u64,
+    },
+    /// `term` is the asked term when granted, and the responder's own term when refused.
+    PreVoteResp {
+        term: u64,
+        granted: bool,
+    },
     /// Replicates the log; with no entries it is a heartbeat.
     AppendEntries {
         term: u64,
@@ -220,6 +232,8 @@ pub struct RaftNode {
     next_index: HashMap<NodeId, u64>,
     match_index: HashMap<NodeId, u64>,
     votes: HashSet<NodeId>,
+    /// The term a pre-vote round asks about, and who granted it.
+    pre_votes: Option<(u64, HashSet<NodeId>)>,
 
     /// Ticks since the leader was last heard from.
     election_elapsed: u32,
@@ -299,6 +313,7 @@ impl RaftNode {
             next_index: HashMap::new(),
             match_index: HashMap::new(),
             votes: HashSet::new(),
+            pre_votes: None,
             election_elapsed: 0,
             heartbeat_elapsed: 0,
             election_timeout: 0,
@@ -651,12 +666,48 @@ impl RaftNode {
             Role::Follower | Role::Candidate => {
                 self.election_elapsed = self.election_elapsed.saturating_add(1);
                 if self.election_elapsed >= self.election_timeout {
-                    self.start_election()
+                    self.start_pre_vote()
                 } else {
                     Vec::new()
                 }
             }
         }
+    }
+
+    /// Raises the term only once a majority says an election could win. A node cut off from the
+    /// others would otherwise raise it every timeout and unseat the leader when it comes back.
+    fn start_pre_vote(&mut self) -> Vec<Output> {
+        if self.quorum() == 1 {
+            return self.start_election();
+        }
+        let Some(term) = self.current_term.checked_add(1) else {
+            self.fail_stop("Raft term overflowed");
+            return Vec::new();
+        };
+        if let Some(leader) = self.leader_id.take() {
+            onetdns_core::info!(
+                event = "raft.leader_lost",
+                node = self.id,
+                leader = leader,
+                term = self.current_term,
+                "Lost contact with the Raft leader; checking whether an election can win"
+            );
+        }
+        self.reset_election_timeout();
+        self.pre_votes = Some((term, HashSet::from([self.id])));
+        let msg = Msg::PreVote {
+            term,
+            candidate: self.id,
+            last_log_index: self.last_index(),
+            last_log_term: self.last_log_term(),
+        };
+        self.peers
+            .iter()
+            .map(|peer| Output {
+                to: *peer,
+                msg: msg.clone(),
+            })
+            .collect()
     }
 
     /// Persists the new term and self-vote before asking: otherwise a restarted node could vote for
@@ -666,6 +717,7 @@ impl RaftNode {
             self.fail_stop("Raft term overflowed");
             return Vec::new();
         };
+        self.pre_votes = None;
         self.current_term = next_term;
         self.role = Role::Candidate;
         onetdns_core::info!(
@@ -912,14 +964,18 @@ impl RaftNode {
             return Vec::new();
         }
         if matches!(&msg, Msg::RequestVote { candidate, .. } if *candidate != from)
+            || matches!(&msg, Msg::PreVote { candidate, .. } if *candidate != from)
             || matches!(&msg, Msg::AppendEntries { leader, .. } if *leader != from)
             || matches!(&msg, Msg::InstallSnapshot { leader, .. } if *leader != from)
         {
             return Vec::new();
         }
+        // A pre-vote names a term nobody holds yet; only a refusal carries the sender's real term.
         let msg_term = match &msg {
+            Msg::PreVote { .. } | Msg::PreVoteResp { granted: true, .. } => 0,
             Msg::RequestVote { term, .. }
             | Msg::RequestVoteResp { term, .. }
+            | Msg::PreVoteResp { term, .. }
             | Msg::AppendEntries { term, .. }
             | Msg::AppendEntriesResp { term, .. }
             | Msg::InstallSnapshot { term, .. }
@@ -938,6 +994,7 @@ impl RaftNode {
             self.role = Role::Follower;
             self.voted_for = None;
             self.leader_id = None;
+            self.pre_votes = None;
             self.incoming_snapshot = None;
             self.reset_election_timeout();
             if !self.persist() {
@@ -953,6 +1010,13 @@ impl RaftNode {
                 last_log_term,
             } => self.handle_request_vote(term, candidate, last_log_index, last_log_term),
             Msg::RequestVoteResp { term, granted } => self.handle_vote_resp(from, term, granted),
+            Msg::PreVote {
+                term,
+                candidate,
+                last_log_index,
+                last_log_term,
+            } => self.handle_pre_vote(term, candidate, last_log_index, last_log_term),
+            Msg::PreVoteResp { term, granted } => self.handle_pre_vote_resp(from, term, granted),
             Msg::AppendEntries {
                 term,
                 leader,
@@ -1054,6 +1118,49 @@ impl RaftNode {
         Vec::new()
     }
 
+    /// Changes no state. Refused while this node still hears a leader, so a node that lost only
+    /// its own link to the leader cannot unseat it.
+    fn handle_pre_vote(
+        &self,
+        term: u64,
+        candidate: NodeId,
+        last_log_index: u64,
+        last_log_term: u64,
+    ) -> Vec<Output> {
+        let hears_leader = self.role == Role::Leader
+            || (self.leader_id.is_some() && self.election_elapsed < self.cfg.election_base);
+        let granted = term > self.current_term
+            && !hears_leader
+            && log_up_to_date(
+                last_log_term,
+                last_log_index,
+                self.last_log_term(),
+                self.last_index(),
+            );
+        vec![Output {
+            to: candidate,
+            msg: Msg::PreVoteResp {
+                term: if granted { term } else { self.current_term },
+                granted,
+            },
+        }]
+    }
+
+    fn handle_pre_vote_resp(&mut self, from: NodeId, term: u64, granted: bool) -> Vec<Output> {
+        let quorum = self.quorum();
+        let Some((asked, grants)) = self.pre_votes.as_mut() else {
+            return Vec::new();
+        };
+        if !granted || term != *asked || self.role == Role::Leader {
+            return Vec::new();
+        }
+        grants.insert(from);
+        if grants.len() >= quorum {
+            return self.start_election();
+        }
+        Vec::new()
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Accepts only when the previous index and term match this log; otherwise the leader steps
     /// back to find where they agree. Conflicting entries after that point are cut; only
@@ -1100,6 +1207,7 @@ impl RaftNode {
         }
         self.role = Role::Follower;
         self.leader_id = Some(leader);
+        self.pre_votes = None;
         self.reset_election_timeout();
 
         if prev_log_index > self.last_index() || self.term_at(prev_log_index) != prev_log_term {
@@ -1225,6 +1333,7 @@ impl RaftNode {
         }
         self.role = Role::Follower;
         self.leader_id = Some(leader);
+        self.pre_votes = None;
         self.reset_election_timeout();
 
         if last_included_index <= self.last_applied {
@@ -2198,6 +2307,124 @@ mod tests {
         );
     }
 
+    fn elect(cluster: &mut Cluster) -> NodeId {
+        let none = HashSet::new();
+        for _ in 0..200 {
+            cluster.step_all(&none);
+            if cluster.leader().is_some() {
+                break;
+            }
+        }
+        let leader = cluster.leader().expect("리더 선출");
+        for _ in 0..20 {
+            cluster.step_all(&none);
+        }
+        leader
+    }
+
+    #[test]
+    /// Without pre-votes the cut-off node raised its term every timeout and unseated the leader
+    /// when it came back.
+    fn an_isolated_node_rejoins_without_unseating_the_leader() {
+        let mut cluster = Cluster::new(3);
+        let leader = elect(&mut cluster);
+        let term = cluster.node(leader).term();
+        let isolated = (1..=3).find(|id| *id != leader).unwrap();
+        let rest: Vec<NodeId> = (1..=3).filter(|id| *id != isolated).collect();
+        for _ in 0..300 {
+            cluster.step_partitioned(&[vec![isolated], rest.clone()]);
+        }
+        assert_eq!(
+            cluster.node(isolated).term(),
+            term,
+            "고립된 노드가 term을 올렸다"
+        );
+
+        cluster.node_mut(leader).propose(b"after".to_vec()).unwrap();
+        let none = HashSet::new();
+        for _ in 0..100 {
+            cluster.step_all(&none);
+        }
+        assert_eq!(
+            cluster.leader(),
+            Some(leader),
+            "돌아온 노드 때문에 리더가 바뀌었다"
+        );
+        assert_eq!(
+            cluster.node(leader).term(),
+            term,
+            "돌아온 노드 때문에 term이 올랐다"
+        );
+        assert_eq!(
+            cluster.node(isolated).commit_index(),
+            cluster.node(leader).commit_index(),
+            "돌아온 노드가 커밋을 따라잡지 못했다"
+        );
+    }
+
+    #[test]
+    fn a_follower_that_hears_its_leader_refuses_pre_votes() {
+        let mut cluster = Cluster::new(3);
+        let leader = elect(&mut cluster);
+        let term = cluster.node(leader).term();
+        let follower = (1..=3).find(|id| *id != leader).unwrap();
+        let asker = (1..=3).find(|id| *id != leader && *id != follower).unwrap();
+        let request = Msg::PreVote {
+            term: term + 1,
+            candidate: asker,
+            last_log_index: cluster.node(asker).last_index(),
+            last_log_term: cluster.node(asker).last_log_term(),
+        };
+        let replies = cluster.node_mut(follower).step(asker, request);
+        assert!(
+            matches!(
+                replies.as_slice(),
+                [Output {
+                    msg: Msg::PreVoteResp { granted: false, term: replied },
+                    ..
+                }] if *replied == term
+            ),
+            "리더가 살아 있는데 사전 투표에 동의했다: {replies:?}"
+        );
+        assert_eq!(
+            cluster.node(follower).term(),
+            term,
+            "사전 투표가 term을 바꿨다"
+        );
+    }
+
+    #[test]
+    /// The node with the longer log has the lower term. It learns the higher term from the
+    /// refusal; otherwise each would refuse the other forever.
+    fn a_refused_pre_vote_passes_on_the_higher_term() {
+        let mut cluster = Cluster::new(3);
+        let entries = |count: u64| {
+            (1..=count)
+                .map(|index| LogEntry {
+                    term: 5,
+                    index,
+                    data: Vec::new(),
+                })
+                .collect::<Vec<_>>()
+        };
+        cluster.node_mut(1).current_term = 5;
+        cluster.node_mut(1).log = entries(3);
+        cluster.node_mut(2).current_term = 7;
+        cluster.node_mut(2).log = entries(2);
+        for _ in 0..300 {
+            cluster.step_partitioned(&[vec![1, 2], vec![3]]);
+            if cluster.leaders_in(&[1, 2]).len() == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            cluster.leaders_in(&[1, 2]),
+            vec![1],
+            "로그가 최신인 노드가 리더가 되어야 한다"
+        );
+        assert!(cluster.node(1).term() > 7);
+    }
+
     #[test]
     fn elects_and_replicates_in_batches() {
         let mut cluster = Cluster::new(3);
@@ -2620,18 +2847,43 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// Ticks until the node starts an election and returns its vote request.
+    /// Ticks until the node asks for pre-votes, grants one, and returns the vote request that follows.
     fn tick_until_vote_request(node: &mut RaftNode) -> Msg {
         for _ in 0..=node.election_timeout_ceiling() {
-            if let Some(output) = node
-                .tick()
-                .into_iter()
-                .find(|output| matches!(output.msg, Msg::RequestVote { .. }))
-            {
-                return output.msg;
+            for output in node.tick() {
+                if let Msg::PreVote { term, .. } = output.msg {
+                    let replies = node.step(
+                        output.to,
+                        Msg::PreVoteResp {
+                            term,
+                            granted: true,
+                        },
+                    );
+                    if let Some(request) = replies
+                        .into_iter()
+                        .find(|reply| matches!(reply.msg, Msg::RequestVote { .. }))
+                    {
+                        return request.msg;
+                    }
+                }
             }
         }
         panic!("선거 타임아웃 안에 투표 요청을 보내지 않았다");
+    }
+
+    /// Makes `node` the leader with `voter`'s pre-vote and vote.
+    fn win_election(node: &mut RaftNode, voter: NodeId) {
+        let Msg::RequestVote { term, .. } = tick_until_vote_request(node) else {
+            unreachable!();
+        };
+        node.step(
+            voter,
+            Msg::RequestVoteResp {
+                term,
+                granted: true,
+            },
+        );
+        assert!(node.is_leader(), "표를 받고도 리더가 되지 못했다");
     }
 
     #[test]
@@ -3055,18 +3307,7 @@ mod tests {
     #[test]
     fn entry_term_reveals_overwritten_proposal() {
         let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
-        for _ in 0..20 {
-            node.tick();
-        }
-
-        node.step(
-            2,
-            Msg::RequestVoteResp {
-                term: node.term(),
-                granted: true,
-            },
-        );
-        assert!(node.is_leader());
+        win_election(&mut node, 2);
         let proposal_term = node.term();
         let index = node.propose(b"mine".to_vec()).unwrap();
         assert_eq!(node.entry_term(index), proposal_term);
@@ -3129,18 +3370,8 @@ mod tests {
                 leader_commit: 0,
             },
         );
-        for _ in 0..4 {
-            node.tick();
-        }
+        win_election(&mut node, 2);
         let term = node.term();
-        node.step(
-            2,
-            Msg::RequestVoteResp {
-                term,
-                granted: true,
-            },
-        );
-        assert!(node.is_leader());
         assert_eq!(node.last_index(), 101, "새 term no-op 포함");
 
         let output = node.step(
