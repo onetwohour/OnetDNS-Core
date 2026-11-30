@@ -116,6 +116,12 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// `cap` 0 becomes 1. Panics unless cap < u32::MAX: silently truncating a bad setting would
     /// make link indexes collide with NIL and corrupt the queues.
     pub fn new(cap: usize) -> Self {
+        Self::with_hasher(cap, RandomState::new())
+    }
+
+    /// Maps built from clones of one hasher hash a key alike, so a caller that picks among them by
+    /// `hasher.hash_one(key)` can pass that hash on to the `_hashed` lookups.
+    pub fn with_hasher(cap: usize, hasher: RandomState) -> Self {
         let cap = cap.max(1);
         assert!(
             cap < NIL as usize,
@@ -126,7 +132,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
             cap,
             small_cap: (cap / 10).max(1),
             map: HashMap::with_capacity_and_hasher(reserve, BuildHasherDefault::default()),
-            hash_builder: RandomState::new(),
+            hash_builder: hasher,
             nodes: Vec::with_capacity(reserve),
             free: Vec::new(),
             small: Queue::EMPTY,
@@ -319,6 +325,27 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         let idx = self.find_index(key)?;
+        Some(&mut self.use_node(idx).val)
+    }
+
+    /// `get` with `hash_one(key)` from this map's hasher already computed. Any other value only
+    /// makes the lookup miss: it still compares the full key.
+    pub fn get_hashed<Q>(&mut self, hash: u64, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        let idx = self.find_index_with_hash(hash as Digest, key)?;
+        Some(&self.use_node(idx).val)
+    }
+
+    /// `get_mut` with the hash already computed, as for `get_hashed`.
+    pub fn get_mut_hashed<Q>(&mut self, hash: u64, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        let idx = self.find_index_with_hash(hash as Digest, key)?;
         Some(&mut self.use_node(idx).val)
     }
 
@@ -649,6 +676,27 @@ mod tests {
         );
         assert!((0..bound).all(|key| m.contains_key(&key)));
         assert_eq!(m.len(), 100);
+    }
+
+    #[test]
+    fn hashed_lookups_share_a_hasher_and_a_wrong_hash_only_misses() {
+        let hasher = RandomState::new();
+        let mut first = BoundedMap::with_hasher(4, hasher.clone());
+        let mut second = BoundedMap::with_hasher(4, hasher.clone());
+        first.put(vec![1u8, 2], 10);
+        second.put(vec![1u8, 2], 20);
+        let hash = hasher.hash_one([1u8, 2].as_slice());
+        assert_eq!(first.get_hashed(hash, [1u8, 2].as_slice()), Some(&10));
+        assert_eq!(
+            second.get_mut_hashed(hash, [1u8, 2].as_slice()),
+            Some(&mut 20)
+        );
+        assert_eq!(
+            first.get_hashed(hash ^ 1, [1u8, 2].as_slice()),
+            None,
+            "다른 해시로는 찾지 못할 뿐 다른 항목을 돌려주면 안 됩니다"
+        );
+        assert_eq!(first.len(), 1);
     }
 
     #[test]

@@ -6,7 +6,9 @@
 //! answer, and holding more makes the cache miss. A response is stored only when what was asked is
 //! actually in it, and a negative one only with the authority record that proves it.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
@@ -258,8 +260,8 @@ pub struct NativeCache {
     /// survive it.
     epoch: AtomicU64,
     mask: usize,
-    /// Per process, so chosen names cannot pile into one shard.
-    hash_keys: [u64; 2],
+    /// SipHash, shared with the shard maps: one hash picks the shard and finds the key.
+    hasher: RandomState,
     min_ttl: u32,
     max_ttl: u32,
 
@@ -285,15 +287,19 @@ impl NativeCache {
             .min(max_power);
         let base = capacity / nshards;
         let remainder = capacity % nshards;
+        let hasher = RandomState::new();
         let shards = (0..nshards)
-            .map(|index| Mutex::new(BoundedMap::new(base + usize::from(index < remainder))))
+            .map(|index| {
+                let part = base + usize::from(index < remainder);
+                Mutex::new(BoundedMap::with_hasher(part, hasher.clone()))
+            })
             .collect();
         Self {
             shards,
-            failures: Sharded::new(capacity.clamp(64, 4096), BoundedMap::new),
+            failures: Sharded::maps(capacity.clamp(64, 4096)),
             epoch: AtomicU64::new(0),
             mask: nshards - 1,
-            hash_keys: crate::wirecache::random_shard_hash_keys(),
+            hasher,
             min_ttl,
             max_ttl,
             neg_min,
@@ -331,12 +337,11 @@ impl NativeCache {
             .filter(|key| key.as_slice().len() <= MAX_CACHED_REQUEST_WIRE)
     }
 
-    fn idx(&self, key: &[u8]) -> usize {
-        if self.mask == 0 {
-            return 0;
-        }
-
-        (crate::wirecache::shard_hash(key, self.hash_keys) as usize) & self.mask
+    /// The shard and the hash its map finds the key by. The high half picks the shard; the map
+    /// keys its index by the low half.
+    fn place(&self, key: &[u8]) -> (&Mutex<BoundedMap<CacheKey, Entry>>, u64) {
+        let hash = self.hasher.hash_one(key);
+        (&self.shards[(hash >> 32) as usize & self.mask], hash)
     }
 
     #[cfg(test)]
@@ -351,9 +356,9 @@ impl NativeCache {
 
     /// Ages TTLs by the time elapsed and drops records that ran out.
     fn get_by_key(&self, key: &[u8]) -> Option<(u16, Vec<Record>, Vec<Record>, Vec<Record>, bool)> {
-        let idx = self.idx(key);
-        let mut shard = self.shards[idx].lock_recover();
-        let entry = shard.get(key)?.clone();
+        let (shard, hash) = self.place(key);
+        let mut shard = shard.lock_recover();
+        let entry = shard.get_hashed(hash, key)?.clone();
         let now = Instant::now();
         let elapsed_secs = entry.elapsed_secs(now);
         if entry.is_expired_at(elapsed_secs) {
@@ -551,16 +556,16 @@ impl NativeCache {
             inserted: now,
             lifetime_secs: ttl,
         };
-        let idx = self.idx(key.as_slice());
-        let mut shard = self.shards[idx].lock_recover();
+        let mut shard = self.place(key.as_slice()).0.lock_recover();
         if self.is_current(epoch) {
             shard.put(key.clone(), Entry::Structured(Arc::new(entry)));
         }
     }
 
     fn failure_hit(&self, key: &[u8]) -> Option<u16> {
-        let mut failures = self.failures.lock(key);
-        match failures.get(key).copied() {
+        let hash = self.failures.hash(key);
+        let mut failures = self.failures.lock_hashed(hash);
+        match failures.get_hashed(hash, key).copied() {
             Some(entry) if Instant::now() < entry.expiry => Some(ResponseCode::ServFail.0),
             Some(_) => None,
             None => None,
@@ -733,9 +738,9 @@ impl CacheHandle {
         filter_tag: usize,
         now: Instant,
     ) -> Option<(crate::wirecache::WireEntry, u32)> {
-        let idx = self.cache.idx(key);
-        let mut shard = self.cache.shards[idx].lock_recover();
-        let expired = match shard.get(key)? {
+        let (shard, hash) = self.cache.place(key);
+        let mut shard = shard.lock_recover();
+        let expired = match shard.get_hashed(hash, key)? {
             Entry::Wire(wire) => {
                 let elapsed_secs = wire.elapsed_secs(now);
                 if wire.is_expired_at(elapsed_secs) {
@@ -766,9 +771,9 @@ impl CacheHandle {
         key: &[u8],
         now: Instant,
     ) -> Option<WirePromotionCandidate> {
-        let idx = self.cache.idx(key);
-        let mut shard = self.cache.shards[idx].lock_recover();
-        let entry = shard.get(key)?.clone();
+        let (shard, hash) = self.cache.place(key);
+        let mut shard = shard.lock_recover();
+        let entry = shard.get_hashed(hash, key)?.clone();
         let Some(lifetime_secs) = entry.remaining_lifetime(now) else {
             shard.pop(key);
             return None;
@@ -793,12 +798,12 @@ impl CacheHandle {
         candidate: &WirePromotionCandidate,
         wire: crate::wirecache::WireEntry,
     ) -> bool {
-        let idx = self.cache.idx(key);
-        let mut shard = self.cache.shards[idx].lock_recover();
+        let (shard, hash) = self.cache.place(key);
+        let mut shard = shard.lock_recover();
         if !self.cache.is_current(epoch) {
             return false;
         }
-        let Some(current) = shard.get_mut(key) else {
+        let Some(current) = shard.get_mut_hashed(hash, key) else {
             return false;
         };
         if !current.same_allocation(&candidate.entry) {
@@ -817,10 +822,10 @@ impl CacheHandle {
         let Some(key) = NativeCache::key(request) else {
             return;
         };
-        let idx = self.cache.idx(key.as_slice());
-        let mut shard = self.cache.shards[idx].lock_recover();
+        let (shard, hash) = self.cache.place(key.as_slice());
+        let mut shard = shard.lock_recover();
         if matches!(
-            shard.get(key.as_slice()),
+            shard.get_hashed(hash, key.as_slice()),
             Some(Entry::LocalWire(_) | Entry::LocalWireMarker(_))
         ) {
             return;
@@ -832,8 +837,7 @@ impl CacheHandle {
     /// For tests.
     pub(crate) fn wire_entry_for(&self, request: &Message) -> Option<crate::wirecache::WireEntry> {
         let key = NormalizedRequestKey::from_request(request)?;
-        let idx = self.cache.idx(key.as_slice());
-        let mut shard = self.cache.shards[idx].lock_recover();
+        let mut shard = self.cache.place(key.as_slice()).0.lock_recover();
         match shard.get(key.as_slice())? {
             Entry::Wire(wire) | Entry::LocalWire(wire) => Some(wire.clone()),
             Entry::Structured(_) | Entry::LocalWireMarker(_) => None,
@@ -849,8 +853,9 @@ impl CacheHandle {
         let Some(key) = NativeCache::key(request) else {
             return false;
         };
-        let idx = self.cache.idx(key.as_slice());
-        self.cache.shards[idx]
+        self.cache
+            .place(key.as_slice())
+            .0
             .lock_recover()
             .put(key, Entry::LocalWire(wire));
         true
@@ -2391,8 +2396,7 @@ mod tests {
         );
 
         let key = NativeCache::key(&request).unwrap();
-        let index = c.idx(key.as_slice());
-        let mut shard = c.shards[index].lock_recover();
+        let mut shard = c.place(key.as_slice()).0.lock_recover();
         let Entry::Structured(entry) = shard.get_mut(&key).unwrap() else {
             panic!("직접 삽입한 응답은 구조화 항목이어야 합니다");
         };

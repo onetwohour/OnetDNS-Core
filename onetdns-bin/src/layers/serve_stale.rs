@@ -150,7 +150,7 @@ impl ServeStaleLayer {
         let cap = cap.max(1);
         ServeStaleLayer {
             inner,
-            store: Arc::new(Sharded::new(cap, BoundedMap::new)),
+            store: Arc::new(Sharded::maps(cap)),
             max_stale,
             min_ttl,
             max_ttl,
@@ -256,8 +256,9 @@ impl ServeStaleLayer {
     /// Removes the entry once its stale window has passed too.
     fn cached(&self, key: &[u8]) -> Option<StaleEntry> {
         let now = Instant::now();
-        let mut store = self.store.lock(key);
-        let entry = store.get_mut(key)?;
+        let hash = self.store.hash(key);
+        let mut store = self.store.lock_hashed(hash);
+        let entry = store.get_mut_hashed(hash, key)?;
         if entry.stale_until <= now {
             store.pop(key);
             return None;

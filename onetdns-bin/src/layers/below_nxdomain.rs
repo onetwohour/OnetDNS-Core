@@ -42,7 +42,7 @@ impl BelowNxdomainLayer {
         BelowNxdomainLayer {
             inner,
             nx: ReadMostly::new(cap),
-            written: Sharded::new(cap, BoundedMap::new),
+            written: Sharded::maps(cap),
             neg_min_ttl,
             neg_max_ttl,
         }

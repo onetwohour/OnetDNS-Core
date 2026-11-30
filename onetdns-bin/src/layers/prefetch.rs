@@ -86,10 +86,7 @@ impl PrefetchLayer {
     ) -> Self {
         let ttl_pct = ttl_pct.clamp(10, 99);
         let tick = tick.max(Duration::from_millis(100));
-        let tracked = Arc::new(Sharded::new(
-            cap,
-            BoundedMap::<FlightKey, PrefetchEntry>::new,
-        ));
+        let tracked = Arc::new(Sharded::<BoundedMap<FlightKey, PrefetchEntry>>::maps(cap));
         let refresh_bg = refresh;
         let tracked_bg = tracked.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -136,8 +133,7 @@ impl PrefetchLayer {
                             if ttl == 0 {
                                 tracked.pop(&key);
                             } else if let Some(entry) = tracked.peek_mut(&key) {
-                                // A prefetch is not a client query, so it does not bump the
-                                // eviction order.
+                                // A prefetch is not a client query, so it does not count as a use.
                                 entry.schedule(Instant::now(), ttl, ttl_pct);
                                 entry.hits = 0;
                             }
@@ -194,7 +190,8 @@ impl Resolver for PrefetchLayer {
                 return ResolveOutcome::Response(resp);
             };
             // Popularity is a hint, so a query skips it rather than wait for another thread.
-            let Some(mut tracked) = self.tracked.try_lock(key.as_slice()) else {
+            let hash = self.tracked.hash(key.as_slice());
+            let Some(mut tracked) = self.tracked.try_lock_hashed(hash) else {
                 return ResolveOutcome::Response(resp);
             };
             if ttl == 0 {
@@ -202,7 +199,7 @@ impl Resolver for PrefetchLayer {
                 return ResolveOutcome::Response(resp);
             }
             let now = Instant::now();
-            match tracked.get_mut(key.as_slice()) {
+            match tracked.get_mut_hashed(hash, key.as_slice()) {
                 Some(entry) => {
                     entry.hits = entry.hits.saturating_add(1);
                     // Cache hits return the remaining TTL. Rescheduling from it for the same answer

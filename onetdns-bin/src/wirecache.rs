@@ -678,40 +678,6 @@ fn walk_response(wire: &[u8]) -> Option<(Vec<(u32, u32)>, u32)> {
     Some((ttl_offsets, min_ttl))
 }
 
-/// Must differ per process; fixed keys would let chosen names pile into one shard and contend on
-/// its lock.
-pub(crate) fn random_shard_hash_keys() -> [u64; 2] {
-    let seed = onetdns_core::random_array::<16>();
-    [
-        u64::from_le_bytes(seed[..8].try_into().expect("Fixed seed length")),
-        u64::from_le_bytes(seed[8..].try_into().expect("Fixed seed length")),
-    ]
-}
-
-pub(crate) fn shard_hash(key: &[u8], keys: [u64; 2]) -> u64 {
-    const M: u64 = 0x9ddf_ea08_eb38_2d69;
-    let mut hash = M.wrapping_mul((key.len() as u64).wrapping_add(1) ^ keys[0]);
-    let mut chunks = key.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
-        hash = (hash ^ word).wrapping_mul(M);
-        hash ^= keys[1];
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut tail = 0u64;
-        for &byte in rem {
-            tail = (tail << 8) | u64::from(byte);
-        }
-        hash = (hash ^ tail).wrapping_mul(M);
-    }
-
-    hash ^= keys[1].rotate_left(17);
-    hash ^= hash >> 29;
-    hash = hash.wrapping_mul(M);
-    hash ^ (hash >> 32)
-}
-
 /// Stops after a compression pointer.
 fn skip_name(wire: &[u8], mut pos: usize) -> Option<usize> {
     loop {
@@ -1219,87 +1185,5 @@ mod tests {
             }
             let _ = factory.prepare(&b, 1, String::new(), now, u32::MAX);
         }
-    }
-
-    #[test]
-    fn shard_selector_distributes_evenly() {
-        let nshards = 16usize;
-        let hash_keys = random_shard_hash_keys();
-        let mut counts = vec![0usize; nshards];
-        let n = 40_000usize;
-        for i in 0..n {
-            let name = format!("host{i}.zone{}.example{}.com", i % 251, i % 97);
-            let wire = query_wire(&name, RecordType::A, i % 2 == 0);
-            let scanned = scan_query(&wire).expect("정규 질의");
-            counts[(shard_hash(scanned.key(), hash_keys) as usize) & (nshards - 1)] += 1;
-        }
-        let avg = n / nshards;
-        for (shard, &count) in counts.iter().enumerate() {
-            assert!(
-                count > avg / 2 && count < avg * 2,
-                "샤드 {shard} 편중: {count} (평균 {avg}): 분배 회귀"
-            );
-        }
-    }
-
-    #[test]
-    /// Identical keys would let someone pile names into one shard.
-    fn shard_selector_changes_with_process_secret() {
-        let first = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
-        let second = [0x1357_9bdf_2468_ace0, 0x0eca_8642_fdb9_7531];
-        let mut changed = 0usize;
-        for i in 0..1024 {
-            let key = format!("host{i}.zone{}.example", i % 97);
-            if shard_hash(key.as_bytes(), first) & 15 != shard_hash(key.as_bytes(), second) & 15 {
-                changed += 1;
-            }
-        }
-        assert!(
-            changed > 512,
-            "프로세스 비밀이 바뀌어도 샤드 배치가 충분히 달라지지 않았습니다: {changed}"
-        );
-    }
-
-    #[test]
-    #[ignore = "마이크로벤치: cargo test -p onetdns --release -- --ignored --nocapture"]
-    fn bench_shard_hash() {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        let wire = query_wire("www.example.com", RecordType::A, true);
-        let key = scan_query(&wire).unwrap().key().to_vec();
-        let hash_keys = [0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210];
-        let iters = 20_000_000u128;
-        let mut sink = 0u64;
-
-        let t = Instant::now();
-        for _ in 0..iters {
-            let mut hasher = DefaultHasher::new();
-            black_box(key.as_slice()).hash(&mut hasher);
-            sink = sink.wrapping_add(hasher.finish());
-        }
-        let sip_hash = t.elapsed().as_nanos() as f64 / iters as f64;
-
-        let t = Instant::now();
-        for _ in 0..iters {
-            let mut hasher = DefaultHasher::new();
-            hasher.write(black_box(key.as_slice()));
-            sink = sink.wrapping_add(hasher.finish());
-        }
-        let sip_write = t.elapsed().as_nanos() as f64 / iters as f64;
-
-        let t = Instant::now();
-        for _ in 0..iters {
-            sink = sink.wrapping_add(shard_hash(black_box(key.as_slice()), hash_keys));
-        }
-        let word = t.elapsed().as_nanos() as f64 / iters as f64;
-
-        println!(
-            "shard hash over {}B key: siphash(.hash)={sip_hash:.2}ns siphash(.write)={sip_write:.2}ns word-mul={word:.2}ns saved={:.2}ns/get (sink={sink})",
-            key.len(),
-            sip_hash - word,
-        );
     }
 }
