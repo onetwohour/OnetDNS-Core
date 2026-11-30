@@ -28,7 +28,7 @@ fn wire_dhcp_lease_secs(value: u64) -> Result<u32, String> {
     Ok(value)
 }
 
-fn build_dhcp_config(cfg: &Config) -> Result<dhcp::DhcpConfig, String> {
+pub(crate) fn build_dhcp_config(cfg: &Config) -> Result<dhcp::DhcpConfig, String> {
     use std::net::Ipv4Addr;
     let p = |o: &Option<String>, name: &str| -> Result<Ipv4Addr, String> {
         o.as_deref()
@@ -501,6 +501,7 @@ pub(crate) fn apply_static_add(
     let ip: std::net::Ipv4Addr = ip_s.parse().map_err(|_| "ip is malformed")?;
     pool.lock_recover()
         .add_reservation(identity, u32::from(ip), hostname)?;
+    dhcp::save_unlocked(pool);
     Ok(format!(
         "{{\"added\":true,\"identity\":{},\"ip\":\"{ip}\"}}",
         onetdns_core::json::escape(identity_s)
@@ -711,22 +712,20 @@ pub(crate) fn apply_lease_sync(
         pending.push((identity, mac, ip, expiry, hostname));
     }
 
-    let mut pool = pool.lock_recover();
-    pool.validate_synced_batch(
+    let mut locked = pool.lock_recover();
+    locked.validate_synced_batch(
         pending
             .iter()
             .map(|(identity, _, ip, expiry, _)| (identity.clone(), *ip, *expiry)),
     )?;
     let mut changed = 0usize;
     for (identity, mac, ip, expiry, hostname) in pending {
-        if pool.insert(&identity, mac, ip, expiry, hostname) {
+        if locked.insert(&identity, mac, ip, expiry, hostname) {
             changed += 1;
         }
     }
-
-    if changed > 0 {
-        pool.save();
-    }
+    drop(locked);
+    dhcp::save_unlocked(pool);
     Ok(format!("{{\"synced\":{changed}}}"))
 }
 
@@ -943,6 +942,7 @@ pub(crate) fn reconcile_edge_services(
                 let pool = match existing {
                     Some(pool) => {
                         pool.lock_recover().reconfigure(&dc)?;
+                        dhcp::save_unlocked(&pool);
                         pool
                     }
                     None => {
@@ -986,6 +986,7 @@ pub(crate) fn reconcile_edge_services(
                 let pool = match existing {
                     Some(pool) => {
                         pool.lock_recover().reconfigure(&dc);
+                        dhcp6::save_unlocked(&pool);
                         pool
                     }
                     None => Arc::new(Mutex::new(dhcp6::Lease6Pool::new(&dc))),

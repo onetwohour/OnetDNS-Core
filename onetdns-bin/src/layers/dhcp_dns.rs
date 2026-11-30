@@ -1,103 +1,161 @@
 //! Answers forward and reverse names from the DHCP lease pool.
 
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
-use onetdns_core::MutexExt;
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, outcome_to_option};
+use crate::dhcp::{hostname_key, LeaseNameIndex};
 use crate::native::{ResolveOutcome, Resolver};
+
+/// A question lease data can answer.
+enum LeaseQuestion<'a> {
+    /// A or AAAA for a name one label under the local domain; holds that label.
+    Host(&'a [u8]),
+    /// PTR for an IPv4 reverse name.
+    Reverse(Ipv4Addr),
+}
+
+/// The one rule for which questions the lease layer takes. Both names are uncompressed wire in any
+/// case.
+fn lease_question<'a>(qname: &'a [u8], qtype: u16, domain: &[u8]) -> Option<LeaseQuestion<'a>> {
+    match RecordType(qtype) {
+        RecordType::A | RecordType::AAAA => {
+            let len = usize::from(*qname.first()?);
+            let (label, rest) = qname.get(1..)?.split_at_checked(len)?;
+            (len != 0 && rest.eq_ignore_ascii_case(domain)).then_some(LeaseQuestion::Host(label))
+        }
+        RecordType::PTR => ipv4_reverse(qname).map(LeaseQuestion::Reverse),
+        _ => None,
+    }
+}
+
+/// `d.c.b.a.in-addr.arpa` with decimal labels and no leading zeros.
+fn ipv4_reverse(qname: &[u8]) -> Option<Ipv4Addr> {
+    const SUFFIX: &[u8] = b"\x07in-addr\x04arpa\x00";
+    let mut octets = [0u8; 4];
+    let mut rest = qname;
+    for octet in octets.iter_mut().rev() {
+        let (&len, tail) = rest.split_first()?;
+        let (digits, tail) = tail.split_at_checked(usize::from(len))?;
+        let canonical = matches!(digits, [b'0'] | [b'1'..=b'9', ..]);
+        if !canonical || digits.len() > 3 || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let value = digits
+            .iter()
+            .fold(0u16, |value, digit| value * 10 + u16::from(digit - b'0'));
+        *octet = u8::try_from(value).ok()?;
+        rest = tail;
+    }
+    rest.eq_ignore_ascii_case(SUFFIX)
+        .then(|| Ipv4Addr::from(octets))
+}
+
+fn local_domain(domain: &str) -> Option<Name> {
+    Name::from_str(domain.trim().trim_end_matches('.'))
+        .ok()
+        .filter(|name| !name.is_root())
+}
+
+/// The questions the fast paths leave to this layer. Leases only hold addresses in the served
+/// subnet, so reverse names outside it stay on the fast paths.
+#[derive(Clone)]
+pub(crate) struct LeaseNameScope {
+    domain: Name,
+    network: u32,
+    mask: u32,
+}
+
+impl LeaseNameScope {
+    /// None when the domain is empty or the root.
+    pub(crate) fn new(domain: &str, server_ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Self> {
+        let mask = u32::from(mask);
+        Some(Self {
+            domain: local_domain(domain)?,
+            network: u32::from(server_ip) & mask,
+            mask,
+        })
+    }
+
+    /// `qname` is uncompressed wire in any case.
+    pub(crate) fn takes(&self, qname: &[u8], qtype: u16) -> bool {
+        match lease_question(qname, qtype, self.domain.as_uncompressed_wire()) {
+            Some(LeaseQuestion::Host(_)) => true,
+            Some(LeaseQuestion::Reverse(ip)) => u32::from(ip) & self.mask == self.network,
+            None => false,
+        }
+    }
+}
 
 pub struct DhcpDnsLayer {
     inner: Arc<dyn Resolver>,
-    pool: Arc<Mutex<crate::dhcp::LeasePool>>,
+    names: LeaseNameIndex,
     /// None disables name answers.
     domain: Option<Name>,
     /// Cap on answer TTLs.
-    local_ttl: Arc<std::sync::atomic::AtomicU32>,
+    local_ttl: Arc<AtomicU32>,
 }
 
 impl DhcpDnsLayer {
     pub fn new(
         inner: Arc<dyn Resolver>,
-        pool: Arc<Mutex<crate::dhcp::LeasePool>>,
+        names: LeaseNameIndex,
         domain: &str,
-        local_ttl: Arc<std::sync::atomic::AtomicU32>,
+        local_ttl: Arc<AtomicU32>,
     ) -> Self {
         DhcpDnsLayer {
             inner,
-            pool,
-            domain: Name::from_str(domain.trim().trim_end_matches('.'))
-                .ok()
-                .filter(|name| !name.is_root()),
+            names,
+            domain: local_domain(domain),
             local_ttl,
         }
     }
 
-    /// Never longer than the lease.
-    fn lease_ttl(&self, expiry_unix: u64) -> Option<u32> {
-        let remaining = expiry_unix
-            .saturating_sub(crate::unix_now())
-            .min(u64::from(u32::MAX)) as u32;
-        (remaining > 0).then(|| {
-            self.local_ttl
-                .load(std::sync::atomic::Ordering::Acquire)
-                .min(remaining)
-        })
+    /// Never longer than the lease; None once it expired.
+    fn lease_ttl(&self, expiry_unix: u64, now: u64) -> Option<u32> {
+        let remaining = expiry_unix.saturating_sub(now).min(u64::from(u32::MAX)) as u32;
+        (remaining > 0).then(|| self.local_ttl.load(Ordering::Acquire).min(remaining))
     }
 
-    fn forward_lookup(&self, name: &Name) -> Option<(Ipv4Addr, u32)> {
-        let domain = self.domain.as_ref()?;
-        if name.num_labels() != domain.num_labels() + 1 || !name.ends_with_ignore_case(domain) {
-            return None;
-        }
-        let host = name.labels().first()?;
-        let pool = self.pool.lock_recover();
-        pool.snapshot().into_iter().find_map(|l| {
-            l.hostname
-                .as_deref()
-                .filter(|h| h.as_bytes().eq_ignore_ascii_case(host))
-                .and_then(|_| self.lease_ttl(l.expiry_unix).map(|ttl| (l.ip, ttl)))
-        })
+    fn answer(&self, req: &Message, domain: &Name) -> Option<Message> {
+        let q = req.questions.first()?;
+        let now = crate::unix_now();
+        let record = match lease_question(
+            q.name.as_uncompressed_wire(),
+            q.qtype.0,
+            domain.as_uncompressed_wire(),
+        )? {
+            LeaseQuestion::Host(host) => {
+                let mut buf = [0u8; 255];
+                let key = hostname_key(host, &mut buf)?;
+                let (ip, expiry) = self.names.read().address(key, now)?;
+                let ttl = self.lease_ttl(expiry, now)?;
+                (q.qtype == RecordType::A).then(|| Record::new(q.name.clone(), ttl, RData::A(ip)))
+            }
+            LeaseQuestion::Reverse(ip) => {
+                let (host, expiry) = {
+                    let names = self.names.read();
+                    let (host, expiry) = names.hostname(ip)?;
+                    (host.as_bytes().to_vec(), expiry)
+                };
+                let ttl = self.lease_ttl(expiry, now)?;
+                let mut labels = Vec::with_capacity(domain.num_labels() + 1);
+                labels.push(host);
+                labels.extend(domain.labels().map(<[u8]>::to_vec));
+                let target = Name::from_labels(labels).ok()?;
+                Some(Record::new(q.name.clone(), ttl, RData::Ptr(target)))
+            }
+        };
+        Some(answer_message(
+            req.header.id,
+            q.name.clone(),
+            q.qtype,
+            record.into_iter().collect(),
+        ))
     }
-
-    fn reverse_lookup(&self, name: &Name) -> Option<(Name, u32)> {
-        let domain = self.domain.as_ref()?;
-        let ip = ptr_to_ipv4(name)?;
-        let pool = self.pool.lock_recover();
-        let lease = pool
-            .snapshot()
-            .into_iter()
-            .find(|l| l.ip == ip)
-            .filter(|lease| lease.hostname.is_some())?;
-        let ttl = self.lease_ttl(lease.expiry_unix)?;
-        let mut labels = Vec::with_capacity(domain.labels().len() + 1);
-        labels.push(lease.hostname?.into_bytes());
-        labels.extend(domain.labels().map(<[u8]>::to_vec));
-        Some((Name::from_labels(labels).ok()?, ttl))
-    }
-}
-
-fn ptr_to_ipv4(name: &Name) -> Option<Ipv4Addr> {
-    let mut labels = name.labels();
-    if labels.len() != 6 {
-        return None;
-    }
-    let labels = [
-        labels.next()?,
-        labels.next()?,
-        labels.next()?,
-        labels.next()?,
-        labels.next()?,
-        labels.next()?,
-    ];
-    let lab = |i: usize| std::str::from_utf8(labels[i]).ok();
-    if !lab(4)?.eq_ignore_ascii_case("in-addr") || !lab(5)?.eq_ignore_ascii_case("arpa") {
-        return None;
-    }
-    let oct = |i: usize| -> Option<u8> { lab(i)?.parse().ok() };
-    Some(Ipv4Addr::new(oct(3)?, oct(2)?, oct(1)?, oct(0)?))
 }
 
 impl Resolver for DhcpDnsLayer {
@@ -106,38 +164,12 @@ impl Resolver for DhcpDnsLayer {
     }
 
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if let Some(q) = req.questions.first() {
-            match q.qtype {
-                RecordType::A => {
-                    if let Some((ip, ttl)) = self.forward_lookup(&q.name) {
-                        return ResolveOutcome::Response(answer_message(
-                            req.header.id,
-                            q.name.clone(),
-                            q.qtype,
-                            vec![Record::new(q.name.clone(), ttl, RData::A(ip))],
-                        ));
-                    }
-                }
-                RecordType::AAAA if self.forward_lookup(&q.name).is_some() => {
-                    return ResolveOutcome::Response(answer_message(
-                        req.header.id,
-                        q.name.clone(),
-                        q.qtype,
-                        vec![],
-                    ));
-                }
-                RecordType::PTR => {
-                    if let Some((target, ttl)) = self.reverse_lookup(&q.name) {
-                        return ResolveOutcome::Response(answer_message(
-                            req.header.id,
-                            q.name.clone(),
-                            q.qtype,
-                            vec![Record::new(q.name.clone(), ttl, RData::Ptr(target))],
-                        ));
-                    }
-                }
-                _ => {}
-            }
+        if let Some(answer) = self
+            .domain
+            .as_ref()
+            .and_then(|domain| self.answer(req, domain))
+        {
+            return ResolveOutcome::Response(answer);
         }
         self.inner.resolve_outcome(req)
     }
@@ -149,7 +181,7 @@ mod tests {
     use crate::layers::test_support::*;
     use std::net::Ipv4Addr;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use onetdns_proto::{Message, Name, RData, RecordType};
 
@@ -188,12 +220,11 @@ mod tests {
             u32::from(Ipv4Addr::new(192, 168, 1, 124)),
             Some("�".to_string()),
         );
-        let pool = Arc::new(Mutex::new(pool));
         let inner = Mock::new(9, 0);
         let local_ttl = Arc::new(AtomicU32::new(17));
         let layer = DhcpDnsLayer::new(
             inner.clone() as Arc<dyn Resolver>,
-            pool,
+            pool.names(),
             "lan",
             local_ttl.clone(),
         );
@@ -261,10 +292,98 @@ mod tests {
         let before = inner.calls.load(Ordering::SeqCst);
         let _ = layer.resolve(&query("other.lan", RecordType::A));
         let _ = layer.resolve(&query("example.com", RecordType::A));
+        let _ = layer.resolve(&query("deep.myhost.lan", RecordType::A));
+        let _ = layer.resolve(&query("myhost.lan", RecordType::MX));
+        let _ = layer.resolve(&query("123.1.168.192.in-addr.arpa", RecordType::A));
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            before + 5,
+            "임대가 답하지 않는 이름과 타입은 다음 계층으로 넘깁니다"
+        );
+
+        local_ttl.store(60, Ordering::Release);
+        let late_mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01];
+        pool.commit(
+            &ClientIdentity::Hardware(late_mac),
+            late_mac,
+            u32::from(Ipv4Addr::new(192, 168, 1, 150)),
+            Some("Late".to_string()),
+        );
+        let late = layer.resolve(&query("late.lan", RecordType::A)).unwrap();
+        assert_eq!(
+            first_a(&late),
+            Ipv4Addr::new(192, 168, 1, 150),
+            "계층을 만든 뒤에 확정한 임대도 바로 답해야 합니다"
+        );
+        pool.release(
+            &ClientIdentity::Hardware(first_mac),
+            u32::from(Ipv4Addr::new(192, 168, 1, 123)),
+        );
+        let before = inner.calls.load(Ordering::SeqCst);
+        let _ = layer.resolve(&query("myhost.lan", RecordType::A));
+        let _ = layer.resolve(&query("123.1.168.192.in-addr.arpa", RecordType::PTR));
         assert_eq!(
             inner.calls.load(Ordering::SeqCst),
             before + 2,
-            "미지 이름은 위임"
+            "반납한 임대의 이름과 역방향 이름은 더 답하지 않아야 합니다"
         );
+    }
+
+    #[test]
+    fn fast_paths_leave_exactly_the_lease_questions_to_the_layer() {
+        let scope = LeaseNameScope::new(
+            "Lan.",
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+        )
+        .unwrap();
+        let wire = |name: &str| {
+            Name::from_str(name)
+                .unwrap()
+                .as_uncompressed_wire()
+                .to_vec()
+        };
+        let takes = |name: &str, qtype: RecordType| scope.takes(&wire(name), qtype.0);
+
+        assert!(takes("printer.lan", RecordType::A));
+        assert!(takes("PRINTER.LAN", RecordType::AAAA));
+        assert!(takes("7.1.168.192.in-addr.arpa", RecordType::PTR));
+        assert!(takes("0.1.168.192.IN-ADDR.ARPA", RecordType::PTR));
+
+        for (name, qtype, why) in [
+            ("printer.lan", RecordType::HTTPS, "임대가 답하지 않는 타입"),
+            ("lan", RecordType::A, "도메인 자체"),
+            ("a.printer.lan", RecordType::A, "한 단계 아래가 아닌 이름"),
+            ("printer.xlan", RecordType::A, "다른 도메인"),
+            ("printer.example", RecordType::A, "무관한 이름"),
+            ("7.1.168.10.in-addr.arpa", RecordType::PTR, "서브넷 밖 주소"),
+            ("07.1.168.192.in-addr.arpa", RecordType::PTR, "앞자리 0"),
+            (
+                "256.1.168.192.in-addr.arpa",
+                RecordType::PTR,
+                "255를 넘는 옥텟",
+            ),
+            (
+                "1.168.192.in-addr.arpa",
+                RecordType::PTR,
+                "옥텟이 모자란 이름",
+            ),
+            (
+                "5.7.1.168.192.in-addr.arpa",
+                RecordType::PTR,
+                "옥텟이 넘치는 이름",
+            ),
+            (
+                "+7.1.168.192.in-addr.arpa",
+                RecordType::PTR,
+                "숫자가 아닌 레이블",
+            ),
+        ] {
+            assert!(
+                !takes(name, qtype),
+                "{why}({name})는 빠른 경로에 남아야 합니다"
+            );
+        }
+        assert!(LeaseNameScope::new(".", Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST).is_none());
     }
 }

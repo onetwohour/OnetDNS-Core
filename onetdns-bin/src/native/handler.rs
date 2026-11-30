@@ -271,6 +271,12 @@ impl Handler for NativeServer {
         if f.ddr_enabled && ddr_owner(&request.questions[0].name) {
             return R::Fallback;
         }
+        if f.chain_only(
+            request.questions[0].name.as_uncompressed_wire(),
+            request.questions[0].qtype.0,
+        ) {
+            return R::Fallback;
+        }
         let qtype = request.questions[0].qtype;
         if qtype == ApRt(251) || qtype == ApRt(252) {
             return R::Fallback;
@@ -559,6 +565,9 @@ impl NativeServer {
         let Some(scanned) = crate::wirecache::scan_query(packet) else {
             return Wire::Fallback;
         };
+        if f.chain_only(scanned.qname, scanned.qtype) {
+            return Wire::Fallback;
+        }
 
         let filter = self.filter.load();
         let filter_tag = f.wire_tag(&filter);

@@ -188,6 +188,10 @@ pub struct NativeFeatures {
 
     /// When on, `_dns.resolver.arpa` skips the fast paths so the DDR layer answers it.
     pub ddr_enabled: bool,
+    /// Questions the DHCP lease layer answers skip the fast paths; None without that layer.
+    pub(crate) lease_names: Option<crate::layers::LeaseNameScope>,
+    /// Names whose answers fill ipsets skip the fast paths; None without that layer.
+    pub(crate) ipset_names: Option<Arc<crate::layers::TrackedDomains>>,
 
     /// Cache and recursive resolver of the current chain generation.
     pub(crate) lane_runtime: Option<Arc<LaneRuntime>>,
@@ -198,6 +202,18 @@ pub struct NativeFeatures {
 }
 
 impl NativeFeatures {
+    /// Questions a layer must see even when a fast path has an answer: a stored answer would hide a
+    /// lease that came later, or skip filling an ipset. `qname` is uncompressed wire in any case.
+    pub(crate) fn chain_only(&self, qname: &[u8], qtype: u16) -> bool {
+        self.lease_names
+            .as_ref()
+            .is_some_and(|scope| scope.takes(qname, qtype))
+            || self
+                .ipset_names
+                .as_ref()
+                .is_some_and(|names| names.covers(qname))
+    }
+
     /// Equal only when both the block engine and the config generation match.
     pub(crate) fn wire_tag(&self, filter: &Arc<onetdns_filter::BlockEngine>) -> usize {
         (Arc::as_ptr(filter) as usize).rotate_left(17) ^ self.wire_epoch

@@ -2247,7 +2247,6 @@ fn build_native_server(
     });
 
     let lane_facts = LaneFacts {
-        dhcp_pool: dhcp_slot.lock_recover().is_some(),
         views_present: !views.is_empty(),
         policy_present: policy_engine.present(),
     };

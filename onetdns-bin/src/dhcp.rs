@@ -388,9 +388,21 @@ pub enum ClientIdentity {
 impl ClientIdentity {
     /// Lossless form shared by the state files, HA and the management API.
     pub fn to_text(&self) -> String {
+        let mut text = String::new();
+        self.push_text(&mut text);
+        text
+    }
+
+    fn push_text(&self, out: &mut String) {
         match self {
-            Self::Hardware(mac) => format!("mac:{}", mac_hex(mac)),
-            Self::Opaque(value) => format!("id:{}", bytes_hex(value)),
+            Self::Hardware(mac) => {
+                out.push_str("mac:");
+                push_hex(out, mac);
+            }
+            Self::Opaque(value) => {
+                out.push_str("id:");
+                push_hex(out, value);
+            }
         }
     }
 
@@ -420,6 +432,270 @@ struct Lease {
     ip: u32,
     expiry: u64,
     hostname: Option<String>,
+}
+
+/// Longest hostname `valid_hostname` accepts.
+const MAX_HOSTNAME: usize = 255;
+
+/// ASCII-lowercases `name` into `buf`; None when it is longer than any stored hostname.
+pub(crate) fn hostname_key<'a>(name: &[u8], buf: &'a mut [u8; MAX_HOSTNAME]) -> Option<&'a [u8]> {
+    let key = buf.get_mut(..name.len())?;
+    for (out, byte) in key.iter_mut().zip(name) {
+        *out = byte.to_ascii_lowercase();
+    }
+    Some(key)
+}
+
+/// Normally one holder per name, but a loaded file, HA sync or static assignments can give
+/// several clients the same name.
+enum Holders<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T: PartialEq> Holders<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(holder) => std::slice::from_ref(holder),
+            Self::Many(holders) => holders,
+        }
+    }
+
+    fn with(self, holder: T) -> Self {
+        match self {
+            Self::One(first) if first == holder => Self::One(first),
+            Self::One(first) => Self::Many(vec![first, holder]),
+            Self::Many(mut all) => {
+                if !all.contains(&holder) {
+                    all.push(holder);
+                }
+                Self::Many(all)
+            }
+        }
+    }
+
+    /// None when nobody is left.
+    fn without(self, holder: &T) -> Option<Self> {
+        match self {
+            Self::One(first) if first == *holder => None,
+            one @ Self::One(_) => Some(one),
+            Self::Many(mut all) => {
+                all.retain(|held| held != holder);
+                match all.len() {
+                    0 => None,
+                    1 => all.pop().map(Self::One),
+                    _ => Some(Self::Many(all)),
+                }
+            }
+        }
+    }
+}
+
+/// Name to holders, keyed by `hostname_key`.
+struct NameMap<T>(HashMap<Box<[u8]>, Holders<T>>);
+
+impl<T: PartialEq> NameMap<T> {
+    fn holders(&self, key: &[u8]) -> &[T] {
+        self.0.get(key).map_or(&[], Holders::as_slice)
+    }
+
+    fn add(&mut self, name: &str, holder: T) {
+        let mut buf = [0u8; MAX_HOSTNAME];
+        let Some(key) = hostname_key(name.as_bytes(), &mut buf) else {
+            return;
+        };
+        match self.0.get_mut(key) {
+            Some(held) => *held = std::mem::replace(held, Holders::Many(Vec::new())).with(holder),
+            None => {
+                self.0.insert(Box::from(key), Holders::One(holder));
+            }
+        }
+    }
+
+    fn remove(&mut self, name: &str, holder: &T) {
+        let mut buf = [0u8; MAX_HOSTNAME];
+        let Some(key) = hostname_key(name.as_bytes(), &mut buf) else {
+            return;
+        };
+        let Some(held) = self.0.get_mut(key) else {
+            return;
+        };
+        match std::mem::replace(held, Holders::Many(Vec::new())).without(holder) {
+            Some(rest) => *held = rest,
+            None => {
+                self.0.remove(key);
+            }
+        }
+    }
+}
+
+impl<T> Default for NameMap<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+/// Lease hostnames by name and by address. Expired leases stay until the pool removes them, so
+/// readers check the expiry.
+#[derive(Default)]
+pub struct LeaseNames {
+    by_name: NameMap<u32>,
+    /// Hostname as the client sent it, and the lease expiry.
+    by_ip: HashMap<u32, (Box<str>, u64)>,
+}
+
+impl LeaseNames {
+    /// The lowest address whose lease holds `key` and is live at `now`, with its expiry. `key` is
+    /// a `hostname_key`.
+    pub fn address(&self, key: &[u8], now: u64) -> Option<(Ipv4Addr, u64)> {
+        self.by_name
+            .holders(key)
+            .iter()
+            .filter_map(|ip| {
+                let (_, expiry) = self.by_ip.get(ip)?;
+                (*expiry > now).then_some((*ip, *expiry))
+            })
+            .min()
+            .map(|(ip, expiry)| (Ipv4Addr::from(ip), expiry))
+    }
+
+    /// Hostname and expiry of the lease on `ip`, live or not.
+    pub fn hostname(&self, ip: Ipv4Addr) -> Option<(&str, u64)> {
+        self.by_ip
+            .get(&u32::from(ip))
+            .map(|(name, expiry)| (&**name, *expiry))
+    }
+
+    /// Whether a live lease other than the one on `own_ip` holds `key`.
+    fn held_by_other(&self, key: &[u8], own_ip: Option<u32>, now: u64) -> bool {
+        self.by_name.holders(key).iter().any(|ip| {
+            Some(*ip) != own_ip && self.by_ip.get(ip).is_some_and(|(_, expiry)| *expiry > now)
+        })
+    }
+
+    fn learn(&mut self, lease: &Lease) {
+        if let Some(name) = &lease.hostname {
+            self.by_name.add(name, lease.ip);
+            self.by_ip
+                .insert(lease.ip, (Box::from(name.as_str()), lease.expiry));
+        }
+    }
+
+    fn forget(&mut self, lease: &Lease) {
+        if let Some(name) = &lease.hostname {
+            self.by_name.remove(name, &lease.ip);
+            self.by_ip.remove(&lease.ip);
+        }
+    }
+
+    fn replace(&mut self, old: Option<&Lease>, new: &Lease) {
+        if let Some(old) = old {
+            if old.ip == new.ip && old.hostname == new.hostname {
+                if let Some((_, expiry)) = self.by_ip.get_mut(&new.ip) {
+                    *expiry = new.expiry;
+                }
+                return;
+            }
+            self.forget(old);
+        }
+        self.learn(new);
+    }
+
+    fn shrink_if_sparse(&mut self) {
+        LeasePool::shrink_map_if_sparse(&mut self.by_name.0);
+        LeasePool::shrink_map_if_sparse(&mut self.by_ip);
+    }
+}
+
+/// Shared by the pool, which writes it, and the DNS layer, which reads it without the pool lock.
+#[derive(Clone, Default)]
+pub struct LeaseNameIndex(std::sync::Arc<std::sync::RwLock<LeaseNames>>);
+
+impl LeaseNameIndex {
+    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, LeaseNames> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, LeaseNames> {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Writes pending lease changes without holding the pool lock during the write.
+pub fn save_unlocked(pool: &std::sync::Mutex<LeasePool>) {
+    use onetdns_core::MutexExt;
+    let save = pool.lock_recover().take_save();
+    if let Some(save) = save {
+        write_leases(&save);
+    }
+}
+
+fn write_leases(save: &crate::atomic_file::StagedWrite) {
+    if let Err(e) = save.write() {
+        onetdns_core::warn!(event = "dhcp4.lease_save_failed", path = ?save.path(), error = %e, "Could not save DHCP leases to file");
+    }
+}
+
+/// The lease table. Changes go through these methods so the name index follows them.
+struct Leases {
+    map: HashMap<ClientIdentity, Lease>,
+    names: LeaseNameIndex,
+}
+
+impl std::ops::Deref for Leases {
+    type Target = HashMap<ClientIdentity, Lease>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl Leases {
+    fn new(map: HashMap<ClientIdentity, Lease>) -> Self {
+        let names = LeaseNameIndex::default();
+        {
+            let mut index = names.write();
+            for lease in map.values() {
+                index.learn(lease);
+            }
+        }
+        Self { map, names }
+    }
+
+    fn insert(&mut self, identity: ClientIdentity, lease: Lease) -> Option<Lease> {
+        self.names.write().replace(self.map.get(&identity), &lease);
+        self.map.insert(identity, lease)
+    }
+
+    fn remove(&mut self, identity: &ClientIdentity) -> Option<Lease> {
+        let lease = self.map.remove(identity)?;
+        self.names.write().forget(&lease);
+        Some(lease)
+    }
+
+    /// Takes the index lock once, for the removed leases only.
+    fn retain(&mut self, mut keep: impl FnMut(&ClientIdentity, &Lease) -> bool) {
+        let removed: Vec<Lease> = self
+            .map
+            .extract_if(|identity, lease| !keep(identity, lease))
+            .map(|(_, lease)| lease)
+            .collect();
+        if removed.iter().any(|lease| lease.hostname.is_some()) {
+            let mut names = self.names.write();
+            for lease in &removed {
+                names.forget(lease);
+            }
+        }
+    }
+
+    fn shrink_if_sparse(&mut self) {
+        LeasePool::shrink_map_if_sparse(&mut self.map);
+        self.names.write().shrink_if_sparse();
+    }
 }
 
 pub struct LeaseInfo {
@@ -468,8 +744,10 @@ pub struct LeasePool {
     start: u32,
     end: u32,
     lease_secs: u32,
-    leases: HashMap<ClientIdentity, Lease>,
-    persist: Option<PathBuf>,
+    leases: Leases,
+    persist: Option<std::sync::Arc<crate::atomic_file::OrderedFile>>,
+    /// Lease changes not yet taken by `take_save`.
+    unsaved: bool,
 
     /// Offered but not yet confirmed: address, transaction ID, expiry.
     offers: HashMap<ClientIdentity, (u32, u32, u64)>,
@@ -478,6 +756,7 @@ pub struct LeasePool {
     declined: HashMap<u32, u64>,
 
     reservations: HashMap<ClientIdentity, (u32, Option<String>)>,
+    reserved_names: NameMap<ClientIdentity>,
     /// References per address from leases, offers, declines and static assignments, so picking a
     /// free address does not copy the tables.
     address_use: HashMap<u32, u32>,
@@ -521,11 +800,16 @@ impl LeasePool {
             start: u32::from(cfg.range_start),
             end: u32::from(cfg.range_end),
             lease_secs: cfg.lease_secs,
-            leases,
-            persist: cfg.lease_file.clone(),
+            leases: Leases::new(leases),
+            persist: cfg
+                .lease_file
+                .clone()
+                .map(crate::atomic_file::OrderedFile::new),
+            unsaved: false,
             offers: HashMap::new(),
             declined: HashMap::new(),
             reservations,
+            reserved_names: NameMap::default(),
             address_use: HashMap::new(),
             static_persist,
             subnet_mask: u32::from(cfg.subnet_mask),
@@ -538,9 +822,10 @@ impl LeasePool {
             next_expiry: u64::MAX,
         };
         pool.revalidate_loaded_state();
-        pool.rebuild_address_use();
+        pool.rebuild_indexes();
 
         pool.save_static();
+        pool.unsaved = true;
         pool.save();
         pool
     }
@@ -560,7 +845,12 @@ impl LeasePool {
         self.start = u32::from(cfg.range_start);
         self.end = u32::from(cfg.range_end);
         self.lease_secs = cfg.lease_secs;
-        self.persist = cfg.lease_file.clone();
+        if self.persist.as_ref().map(|file| file.path()) != cfg.lease_file.as_deref() {
+            self.persist = cfg
+                .lease_file
+                .clone()
+                .map(crate::atomic_file::OrderedFile::new);
+        }
         self.subnet_mask = u32::from(cfg.subnet_mask);
         self.server_ip = u32::from(cfg.server_ip);
         self.router = u32::from(cfg.router);
@@ -568,9 +858,9 @@ impl LeasePool {
         self.exhausted = false;
         self.allocation_cursor = self.start;
         self.revalidate_loaded_state();
-        self.rebuild_address_use();
+        self.rebuild_indexes();
         self.save_static();
-        self.save();
+        self.unsaved = true;
         Ok(())
     }
 
@@ -675,7 +965,7 @@ impl LeasePool {
         }
     }
 
-    fn rebuild_address_use(&mut self) {
+    fn rebuild_indexes(&mut self) {
         let mut address_use = HashMap::with_capacity(
             self.dynamic_entries()
                 .saturating_add(self.reservations.len())
@@ -697,10 +987,15 @@ impl LeasePool {
         for ip in self.declined.keys() {
             Self::occupy_in(&mut address_use, *ip);
         }
-        for (ip, _) in self.reservations.values() {
+        let mut reserved_names = NameMap::default();
+        for (identity, (ip, hostname)) in &self.reservations {
             Self::occupy_in(&mut address_use, *ip);
+            if let Some(name) = hostname {
+                reserved_names.add(name, identity.clone());
+            }
         }
         self.address_use = address_use;
+        self.reserved_names = reserved_names;
         self.next_expiry = self
             .leases
             .values()
@@ -746,7 +1041,7 @@ impl LeasePool {
             }
         });
         self.next_expiry = next_expiry;
-        Self::shrink_map_if_sparse(&mut self.leases);
+        self.leases.shrink_if_sparse();
         Self::shrink_map_if_sparse(&mut self.offers);
         Self::shrink_map_if_sparse(&mut self.declined);
         Self::shrink_map_if_sparse(&mut self.address_use);
@@ -921,7 +1216,7 @@ impl LeasePool {
         }
         if let Some(lease) = self.leases.remove(identity) {
             Self::vacate_in(&mut self.address_use, lease.ip);
-            self.save();
+            self.unsaved = true;
         }
         if let Some((removed_ip, _, _)) = self.offers.remove(identity) {
             Self::vacate_in(&mut self.address_use, removed_ip);
@@ -1029,7 +1324,16 @@ impl LeasePool {
                 Self::vacate_in(&mut self.address_use, lease.ip);
             }
         }
-        match self.reservations.insert(identity, (ip, hostname)) {
+        let previous = self
+            .reservations
+            .insert(identity.clone(), (ip, hostname.clone()));
+        if let Some((_, Some(name))) = &previous {
+            self.reserved_names.remove(name, &identity);
+        }
+        if let Some(name) = &hostname {
+            self.reserved_names.add(name, identity);
+        }
+        match previous {
             Some((old_ip, _)) if old_ip != ip => {
                 Self::vacate_in(&mut self.address_use, old_ip);
                 Self::occupy_in(&mut self.address_use, ip);
@@ -1039,14 +1343,17 @@ impl LeasePool {
         }
         self.save_static();
         if freed {
-            Self::shrink_map_if_sparse(&mut self.leases);
-            self.save();
+            self.leases.shrink_if_sparse();
+            self.unsaved = true;
         }
         Ok(())
     }
 
     pub fn remove_reservation(&mut self, identity: &ClientIdentity) -> bool {
-        if let Some((ip, _)) = self.reservations.remove(identity) {
+        if let Some((ip, hostname)) = self.reservations.remove(identity) {
+            if let Some(name) = hostname {
+                self.reserved_names.remove(&name, identity);
+            }
             Self::vacate_in(&mut self.address_use, ip);
             Self::shrink_map_if_sparse(&mut self.reservations);
             Self::shrink_map_if_sparse(&mut self.address_use);
@@ -1075,19 +1382,23 @@ impl LeasePool {
     /// operator reserved, nor one that other hosts look up to configure a proxy or a tunnel.
     fn client_may_use(&self, identity: &ClientIdentity, name: &str, now: u64) -> bool {
         const DISCOVERY_NAMES: [&str; 2] = ["wpad", "isatap"];
-        let held_by_other = |owner: &ClientIdentity, held: Option<&str>| {
-            owner != identity && held.is_some_and(|held| held.eq_ignore_ascii_case(name))
-        };
-        !DISCOVERY_NAMES
+        if DISCOVERY_NAMES
             .iter()
             .any(|reserved| reserved.eq_ignore_ascii_case(name))
-            && !self
-                .reservations
-                .iter()
-                .any(|(owner, (_, held))| held_by_other(owner, held.as_deref()))
-            && !self.leases.iter().any(|(owner, lease)| {
-                lease.expiry > now && held_by_other(owner, lease.hostname.as_deref())
-            })
+        {
+            return false;
+        }
+        let mut buf = [0u8; MAX_HOSTNAME];
+        let Some(key) = hostname_key(name.as_bytes(), &mut buf) else {
+            return false;
+        };
+        let own_ip = self.leases.get(identity).map(|lease| lease.ip);
+        !self
+            .reserved_names
+            .holders(key)
+            .iter()
+            .any(|owner| owner != identity)
+            && !self.leases.names.read().held_by_other(key, own_ip, now)
     }
 
     pub fn commit(
@@ -1146,7 +1457,7 @@ impl LeasePool {
             _ => {}
         }
         self.next_expiry = self.next_expiry.min(expiry);
-        self.save();
+        self.unsaved = true;
         true
     }
 
@@ -1272,6 +1583,7 @@ impl LeasePool {
             _ => {}
         }
         self.next_expiry = self.next_expiry.min(expiry_unix);
+        self.unsaved = true;
         true
     }
 
@@ -1284,9 +1596,9 @@ impl LeasePool {
         {
             if let Some(lease) = self.leases.remove(identity) {
                 Self::vacate_in(&mut self.address_use, lease.ip);
-                Self::shrink_map_if_sparse(&mut self.leases);
+                self.leases.shrink_if_sparse();
                 Self::shrink_map_if_sparse(&mut self.address_use);
-                self.save();
+                self.unsaved = true;
             }
         }
     }
@@ -1294,6 +1606,11 @@ impl LeasePool {
     pub fn active(&self) -> usize {
         let now = crate::unix_now();
         self.leases.values().filter(|l| l.expiry > now).count()
+    }
+
+    /// Follows every lease change, including across `reconfigure`.
+    pub fn names(&self) -> LeaseNameIndex {
+        self.leases.names.clone()
     }
 
     /// Live leases, by address. The dashboard shows them.
@@ -1315,27 +1632,40 @@ impl LeasePool {
         out
     }
 
-    pub fn save(&self) {
-        let Some(path) = &self.persist else { return };
+    /// The lease file contents when leases changed since the last call. The caller writes it after
+    /// releasing the pool lock and before answering the clients those changes are for.
+    pub fn take_save(&mut self) -> Option<crate::atomic_file::StagedWrite> {
+        if !std::mem::take(&mut self.unsaved) {
+            return None;
+        }
+        let file = self.persist.as_ref()?;
+        Some(file.stage(self.lease_file_text()))
+    }
+
+    /// Writes pending changes while the caller holds the pool.
+    pub fn save(&mut self) {
+        if let Some(save) = self.take_save() {
+            write_leases(&save);
+        }
+    }
+
+    fn lease_file_text(&self) -> String {
+        use std::fmt::Write;
         let now = crate::unix_now();
-        let mut text = String::from(LEASE_HEADER);
+        let mut text = String::with_capacity(LEASE_HEADER.len() + self.leases.len() * 64);
+        text.push_str(LEASE_HEADER);
         for (identity, l) in self.leases.iter().filter(|(_, l)| l.expiry > now) {
-            text.push_str(&format!(
-                "{} {} {} {}",
-                identity.to_text(),
-                mac_hex(&l.mac),
-                Ipv4Addr::from(l.ip),
-                l.expiry
-            ));
+            identity.push_text(&mut text);
+            text.push(' ');
+            push_hex(&mut text, &l.mac);
+            let _ = write!(text, " {} {}", Ipv4Addr::from(l.ip), l.expiry);
             if let Some(h) = &l.hostname {
                 text.push(' ');
                 text.push_str(h);
             }
             text.push('\n');
         }
-        if let Err(e) = crate::atomic_file::atomic_write(path, text.as_bytes()) {
-            onetdns_core::warn!(event = "dhcp4.lease_save_failed", path = ?path, error = %e, "Could not save DHCP leases to file");
-        }
+        text
     }
 
     fn save_static(&self) {
@@ -1431,7 +1761,7 @@ pub fn read_reservations(
 }
 
 fn mac_hex(mac: &[u8; 6]) -> String {
-    mac.iter().map(|b| format!("{b:02x}")).collect()
+    bytes_hex(mac)
 }
 
 fn mac_from_hex(s: &str) -> Option<[u8; 6]> {
@@ -1447,13 +1777,17 @@ fn mac_from_hex(s: &str) -> Option<[u8; 6]> {
 
 /// Lossless lowercase hex.
 fn bytes_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    push_hex(&mut out, bytes);
+    out
+}
+
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     for byte in bytes {
         out.push(HEX[usize::from(byte >> 4)] as char);
         out.push(HEX[usize::from(byte & 0x0f)] as char);
     }
-    out
 }
 
 /// Even-length hex up to the option 61 size.
@@ -1876,9 +2210,36 @@ pub fn spawn_dhcp(
     std::thread::Builder::new().name("dhcp".into()).spawn(move || {
         let mut buf = vec![0u8; DHCP4_RECV_CAPACITY];
         let mut served = crate::dhcp_l2::served_interface(cfg.server_ip);
+        let mut answer = |packet: &[u8], arrival: Option<u32>| -> Option<(DhcpMessage, DhcpMessage)> {
+            let n = standard_dhcp4_datagram_len(packet.len())?;
+            let req = parse_client_request(&packet[..n])?;
+            if !from_served_link(req.giaddr, arrival, served) {
+                // Interface indexes change when an interface is recreated, so look it up
+                // once more first.
+                served = crate::dhcp_l2::served_interface(cfg.server_ip);
+                if !from_served_link(req.giaddr, arrival, served) {
+                    return None;
+                }
+            }
+            let reply = handle(&req, &mut pool.lock_recover(), &cfg)?;
+            if reply.msg_type() == Some(ACK) {
+                onetdns_core::debug!(event = "dhcp4.lease_issued", ip = %reply.yiaddr, active = pool.lock_recover().active(), "Issued a DHCP lease");
+            }
+            Some((req, reply))
+        };
+        let mut replies = Vec::new();
         while !shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-            let (n, arrival) = match crate::dhcp_l2::recv_request(&sock, wait, &mut buf) {
-                Ok(received) => received,
+            match crate::dhcp_l2::recv_request(&sock, wait, &mut buf) {
+                Ok((n, arrival)) => {
+                    replies.extend(answer(&buf[..n], arrival));
+                    // Requests that arrived meanwhile share one lease file write.
+                    for _ in 1..MAX_REQUEST_BATCH {
+                        let Ok((n, arrival)) = crate::dhcp_l2::try_recv_request(&sock, &mut buf) else {
+                            break;
+                        };
+                        replies.extend(answer(&buf[..n], arrival));
+                    }
+                }
                 Err(error) => {
                     if !matches!(
                         error.kind(),
@@ -1886,59 +2247,52 @@ pub fn spawn_dhcp(
                     ) {
                         onetdns_core::warn!(event = "dhcp4.recv_failed", %error, "Failed to receive a DHCP request");
                     }
-                    continue;
-                }
-            };
-            let Some(n) = standard_dhcp4_datagram_len(n) else {
-                continue;
-            };
-            let Some(req) = parse_client_request(&buf[..n]) else { continue };
-            if !from_served_link(req.giaddr, arrival, served) {
-                // Interface indexes change when an interface is recreated, so look it up
-                // once more first.
-                served = crate::dhcp_l2::served_interface(cfg.server_ip);
-                if !from_served_link(req.giaddr, arrival, served) {
-                    continue;
                 }
             }
-            let reply = handle(&req, &mut pool.lock_recover(), &cfg);
-            if let Some(reply) = reply {
-                if reply.msg_type() == Some(ACK) {
-                    onetdns_core::debug!(event = "dhcp4.lease_issued", ip = %reply.yiaddr, active = pool.lock_recover().active(), "Issued a DHCP lease");
-                }
-                let wire = reply.encode();
-                let target = reply_target(&req, &reply);
-                let sent = match target {
-                    ReplyTarget::Udp(destination) if destination.ip() == std::net::IpAddr::V4(Ipv4Addr::BROADCAST) => {
-                        crate::dhcp_l2::send_broadcast(&sock, cfg.server_ip, destination.port(), &wire).map(|_| true)
-                    }
-                    ReplyTarget::Udp(destination) => {
-                        sock.send_to(&wire, destination).map(|_| true)
-                    }
-                    ReplyTarget::InitialUnicast { ip, mac } => send_initial_with_fallback(
-                        || {
-                            crate::dhcp_l2::send_initial_unicast(
-                                &sock,
-                                cfg.server_ip,
-                                port,
-                                ip,
-                                mac,
-                                &wire,
-                            )
-                            .map_err(|error| {
-                                onetdns_core::warn!(event = "dhcp4.initial_unicast_fallback", ip = %ip, mac = %mac_hex(&mac), %error, "Cannot send L2 unicast to a client without an address; resending as broadcast");
-                                error
-                            })
-                        },
-                        || crate::dhcp_l2::send_broadcast(&sock, cfg.server_ip, 68, &wire),
-                    ),
-                };
-                if let Err(error) = sent {
-                    onetdns_core::warn!(event = "dhcp4.send_failed", target = ?target, mac = %mac_hex(&req.chaddr), %error, "Failed to send a DHCP reply; the device will not get an address");
-                }
+            // Also writes changes made elsewhere, such as HA sync, if their caller has not.
+            save_unlocked(&pool);
+            for (req, reply) in replies.drain(..) {
+                send_reply(&sock, &cfg, port, &req, &reply);
             }
         }
     })
+}
+
+/// Replies wait for the lease file write; a larger batch delays the first reply only by handling,
+/// which takes microseconds per request.
+pub(crate) const MAX_REQUEST_BATCH: usize = 256;
+
+fn send_reply(
+    sock: &std::net::UdpSocket,
+    cfg: &DhcpConfig,
+    port: u16,
+    req: &DhcpMessage,
+    reply: &DhcpMessage,
+) {
+    let wire = reply.encode();
+    let target = reply_target(req, reply);
+    let sent = match target {
+        ReplyTarget::Udp(destination)
+            if destination.ip() == std::net::IpAddr::V4(Ipv4Addr::BROADCAST) =>
+        {
+            crate::dhcp_l2::send_broadcast(sock, cfg.server_ip, destination.port(), &wire)
+                .map(|_| true)
+        }
+        ReplyTarget::Udp(destination) => sock.send_to(&wire, destination).map(|_| true),
+        ReplyTarget::InitialUnicast { ip, mac } => send_initial_with_fallback(
+            || {
+                crate::dhcp_l2::send_initial_unicast(sock, cfg.server_ip, port, ip, mac, &wire)
+                    .map_err(|error| {
+                        onetdns_core::warn!(event = "dhcp4.initial_unicast_fallback", ip = %ip, mac = %mac_hex(&mac), %error, "Cannot send L2 unicast to a client without an address; resending as broadcast");
+                        error
+                    })
+            },
+            || crate::dhcp_l2::send_broadcast(sock, cfg.server_ip, 68, &wire),
+        ),
+    };
+    if let Err(error) = sent {
+        onetdns_core::warn!(event = "dhcp4.send_failed", target = ?target, mac = %mac_hex(&req.chaddr), %error, "Failed to send a DHCP reply; the device will not get an address");
+    }
 }
 
 #[cfg(test)]
@@ -2032,6 +2386,55 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_name_index_follows_expiry_shared_names_and_static_assignments() {
+        let c = cfg();
+        let mut pool = LeasePool::new(&c);
+        let now = crate::unix_now();
+        let held = |ip: u32, expiry: u64| Lease {
+            mac: [0; 6],
+            ip,
+            expiry,
+            hostname: Some("tv".into()),
+        };
+        let (first, second) = (u32::from(c.range_start), u32::from(c.range_start) + 1);
+        let expired = held(first, now - 1);
+        pool.leases.insert(identity_for(1), expired);
+        assert!(pool.commit(&identity_for(2), mac_for(2), second, Some("tv".into())));
+        assert_eq!(
+            name_of(&pool, &identity_for(2)).as_deref(),
+            Some("tv"),
+            "만료된 임대는 이름을 붙잡지 않습니다"
+        );
+
+        // HA sync and a loaded file can leave two live leases with one name.
+        let shared = held(first, now + 600);
+        pool.leases.insert(identity_for(1), shared);
+        let mut key = [0u8; MAX_HOSTNAME];
+        let key = hostname_key(b"TV", &mut key).unwrap();
+        assert_eq!(
+            pool.names().read().address(key, now).map(|(ip, _)| ip),
+            Some(Ipv4Addr::from(first)),
+            "같은 이름이면 낮은 주소가 답합니다"
+        );
+        assert!(pool.commit(&identity_for(2), mac_for(2), second, None));
+        assert_eq!(
+            name_of(&pool, &identity_for(2)),
+            None,
+            "다른 클라이언트도 붙잡은 이름은 갱신으로 지킬 수 없습니다"
+        );
+
+        pool.add_reservation(identity_for(3), second + 1, Some("printer".into()))
+            .unwrap();
+        pool.add_reservation(identity_for(3), second + 1, Some("scanner".into()))
+            .unwrap();
+        assert!(pool.client_may_use(&identity_for(4), "printer", now));
+        assert!(!pool.client_may_use(&identity_for(4), "Scanner", now));
+        assert!(pool.client_may_use(&identity_for(3), "scanner", now));
+        pool.remove_reservation(&identity_for(3));
+        assert!(pool.client_may_use(&identity_for(4), "scanner", now));
+    }
+
     fn mac_for(index: usize) -> [u8; 6] {
         let bytes = (index as u64).to_be_bytes();
         [bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]
@@ -2073,7 +2476,7 @@ mod tests {
                 hostname: None,
             },
         );
-        pool.rebuild_address_use();
+        pool.rebuild_indexes();
 
         assert!(pool
             .allocate(&ClientIdentity::Hardware([6, 5, 4, 3, 2, 1]))
@@ -2112,7 +2515,7 @@ mod tests {
                 },
             );
         }
-        pool.rebuild_address_use();
+        pool.rebuild_indexes();
         assert!(pool.address_use.capacity() >= 20_000);
 
         pool.cleanup_expired(now);
@@ -2141,7 +2544,7 @@ mod tests {
                 (u32::try_from(index).unwrap(), 1, u64::MAX),
             );
         }
-        pool.rebuild_address_use();
+        pool.rebuild_indexes();
 
         assert!(!pool.hold_offer(
             &identity_for(MAX_STATE_ENTRIES),
@@ -2166,7 +2569,7 @@ mod tests {
         let c = cfg();
         let mut pool = LeasePool::new(&c);
         let lease_count = MAX_STATE_ENTRIES / 2;
-        pool.leases.reserve(lease_count);
+        pool.leases.map.reserve(lease_count);
         for index in 0..lease_count {
             let mac = mac_for(index);
             pool.leases.insert(
@@ -2190,7 +2593,7 @@ mod tests {
                 (u32::try_from(index).unwrap(), 1, u64::MAX),
             );
         }
-        pool.rebuild_address_use();
+        pool.rebuild_indexes();
 
         let mut renewal = discover(mac_for(0));
         renewal.flags = 0;
@@ -2231,7 +2634,7 @@ mod tests {
                 (u32::from(Ipv4Addr::new(10, 0, 0, 1)), None),
             );
         }
-        pool.rebuild_address_use();
+        pool.rebuild_indexes();
 
         let valid_ip = u32::from(Ipv4Addr::new(192, 168, 1, 50));
         assert!(pool
@@ -2266,7 +2669,7 @@ mod tests {
                 hostname: None,
             },
         );
-        pool.rebuild_address_use();
+        pool.rebuild_indexes();
 
         pool.decline(&identity, ip);
         assert_eq!(pool.declined.len(), MAX_STATE_ENTRIES);
@@ -2292,7 +2695,7 @@ mod tests {
                 c.router = c.server_ip;
                 c.dns = vec![c.server_ip];
                 let mut pool = LeasePool::new(&c);
-                pool.leases.reserve(preload);
+                pool.leases.map.reserve(preload);
                 let first = u32::from(c.range_start);
                 for index in 0..preload {
                     assert!(pool.commit(
@@ -2841,7 +3244,7 @@ mod tests {
                         (reserved_first + u32::try_from(index).unwrap(), None),
                     );
                 }
-                pool.rebuild_address_use();
+                pool.rebuild_indexes();
                 let target_first = first + u32::try_from(preload).unwrap();
 
                 let started = std::time::Instant::now();
@@ -3202,6 +3605,7 @@ mod tests {
             let mut pool = LeasePool::new(&c);
             let ip = pool.allocate(&identity).unwrap();
             assert!(pool.commit(&identity, mac, ip, Some("host1".to_string())));
+            pool.save();
             let snap = pool.snapshot();
             assert_eq!(snap.len(), 1);
             assert_eq!(snap[0].identity, identity);
@@ -3246,6 +3650,48 @@ mod tests {
         assert!(ClientIdentity::from_text("id:01").is_none());
         assert!(ClientIdentity::from_text("id:xyz0").is_none());
         assert!(ClientIdentity::from_text("mac:00:1a:2b:ff:cc:01").is_none());
+    }
+
+    #[test]
+    fn a_lease_write_that_lost_the_race_does_not_bring_back_older_leases() {
+        let path =
+            std::env::temp_dir().join(format!("onetdns-lease-order-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut c = cfg();
+        c.lease_file = Some(path.clone());
+        let mut pool = LeasePool::new(&c);
+        assert!(
+            pool.take_save().is_none(),
+            "바뀐 것이 없으면 쓸 것도 없습니다"
+        );
+
+        let mut req = discover(mac_for(1));
+        req.options = vec![(OPT_MSG_TYPE, vec![DISCOVER])];
+        assert_eq!(handle(&req, &mut pool, &c).unwrap().msg_type(), Some(OFFER));
+        assert!(
+            pool.take_save().is_none(),
+            "제안만으로는 임대 파일을 쓰지 않습니다"
+        );
+
+        assert!(pool.commit(&identity_for(1), mac_for(1), u32::from(c.range_start), None));
+        let older = pool.take_save().unwrap();
+        assert!(pool.commit(
+            &identity_for(2),
+            mac_for(2),
+            u32::from(c.range_start) + 1,
+            None
+        ));
+        let newer = pool.take_save().unwrap();
+        newer.write().unwrap();
+        older.write().unwrap();
+
+        let restored = LeasePool::new(&c);
+        assert_eq!(
+            restored.snapshot().len(),
+            2,
+            "늦게 끝난 옛 쓰기가 새 내용을 덮으면 안 됩니다"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -3356,7 +3802,7 @@ mod tests {
                 },
             );
         }
-        pool.rebuild_address_use();
+        pool.rebuild_indexes();
 
         assert!(pool
             .validate_synced_batch([

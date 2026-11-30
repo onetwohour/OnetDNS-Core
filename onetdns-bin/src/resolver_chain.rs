@@ -1261,7 +1261,7 @@ impl ChainLayers {
             if !plan.dhcp_local_domain.is_empty() {
                 chain = Arc::new(layers::DhcpDnsLayer::new(
                     chain,
-                    pool.clone(),
+                    pool.lock_recover().names(),
                     &plan.dhcp_local_domain,
                     local_ttl.clone(),
                 ));

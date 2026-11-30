@@ -22,6 +22,7 @@ mod prefetch;
 mod serve_stale;
 mod split;
 mod stub;
+mod suffix_map;
 #[cfg(test)]
 mod test_support;
 
@@ -32,10 +33,12 @@ pub use below_nxdomain::BelowNxdomainLayer;
 pub use cache_db::{CacheDbLayer, CacheDbScope};
 pub use ddr::{DdrEndpoint, DdrLayer};
 pub use dhcp_dns::DhcpDnsLayer;
+pub(crate) use dhcp_dns::LeaseNameScope;
 pub use dynamic_record::DynamicRecordLayer;
 pub use ecs::EcsLayer;
 pub use fallback::FallbackLayer;
 pub use ipset::IpsetLayer;
+pub(crate) use ipset::TrackedDomains;
 pub use local_address::{LocalAddressLayer, LocalAddressTable};
 pub use local_only::{LocalOnlyLayer, LocalOnlyNames};
 pub use name_rate_limit::NameRateLimitLayer;

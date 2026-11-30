@@ -70,11 +70,26 @@ pub fn recv_request(
     #[cfg(target_os = "linux")]
     {
         let _ = wait;
-        linux::recv_with_interface(socket, buf)
+        linux::recv_with_interface(socket, buf, 0)
     }
     #[cfg(not(target_os = "linux"))]
     {
         wait.recv_from(socket, buf).map(|(n, _)| (n, None))
+    }
+}
+
+/// Like `recv_request`, but fails with `WouldBlock` at once when nothing is queued.
+pub fn try_recv_request(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Option<u32>)> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::recv_with_interface(socket, buf, libc::MSG_DONTWAIT)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !onetdns_core::poll::readable(socket, std::time::Duration::ZERO)? {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        socket.recv_from(buf).map(|(n, _)| (n, None))
     }
 }
 
@@ -238,12 +253,15 @@ mod linux {
     pub(super) fn recv_with_interface(
         socket: &UdpSocket,
         buf: &mut [u8],
+        flags: libc::c_int,
     ) -> io::Result<(usize, Option<u32>)> {
         let info_len = u32::try_from(std::mem::size_of::<libc::in_pktinfo>())
             .expect("The size of in_pktinfo fits in u32");
         // SAFETY: CMSG_SPACE only computes a length.
         let space = unsafe { libc::CMSG_SPACE(info_len) } as usize;
-        let mut control = vec![0u8; space];
+        // Aligned for cmsghdr and larger than CMSG_SPACE(in_pktinfo) on every Linux ABI.
+        let mut control = [0u64; 8];
+        assert!(space <= std::mem::size_of_val(&control));
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: buf.len(),
@@ -255,7 +273,7 @@ mod linux {
         message.msg_control = control.as_mut_ptr().cast();
         message.msg_controllen = space as _;
         // SAFETY: The buffers and control data `message` points to live for the whole call.
-        let received = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) };
+        let received = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, flags) };
         let len = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;
         let mut interface = None;
         // SAFETY: Kernel-filled control data is walked only with the CMSG macros, within
@@ -304,7 +322,9 @@ mod linux {
             .expect("The size of in_pktinfo fits in u32");
         // SAFETY: CMSG_SPACE only computes a length.
         let space = unsafe { libc::CMSG_SPACE(info_len) } as usize;
-        let mut control = vec![0u8; space];
+        // Aligned for cmsghdr and larger than CMSG_SPACE(in_pktinfo) on every Linux ABI.
+        let mut control = [0u64; 8];
+        assert!(space <= std::mem::size_of_val(&control));
         let mut iov = libc::iovec {
             iov_base: payload.as_ptr().cast_mut().cast(),
             iov_len: payload.len(),

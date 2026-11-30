@@ -869,7 +869,9 @@ pub struct Lease6Pool {
     offers: IaMap,
     /// Addresses held by a lease or an offer, so a new allocation does not copy the whole table.
     used: HashSet<u128>,
-    persist: Option<PathBuf>,
+    persist: Option<std::sync::Arc<crate::atomic_file::OrderedFile>>,
+    /// Lease changes not yet taken by `take_save`.
+    unsaved: bool,
     /// Whether exhaustion was already reported, so each request does not repeat the warning.
     exhausted: bool,
     /// Where the next search for a free address starts.
@@ -904,7 +906,11 @@ impl Lease6Pool {
             leases,
             offers: IaMap::default(),
             used,
-            persist: cfg.lease_file.clone(),
+            persist: cfg
+                .lease_file
+                .clone()
+                .map(crate::atomic_file::OrderedFile::new),
+            unsaved: false,
             exhausted: false,
             allocation_cursor: start,
             next_expiry,
@@ -925,14 +931,19 @@ impl Lease6Pool {
         self.start = start;
         self.end = end;
         self.lease_secs = cfg.lease_secs;
-        self.persist = cfg.lease_file.clone();
+        if self.persist.as_ref().map(|file| file.path()) != cfg.lease_file.as_deref() {
+            self.persist = cfg
+                .lease_file
+                .clone()
+                .map(crate::atomic_file::OrderedFile::new);
+        }
         self.offers = IaMap::default();
         self.used = used;
         self.next_expiry = self.leases.next_expiry();
         self.exhausted = false;
         self.allocation_cursor = start;
         self.seek_cursor_to_available();
-        self.save();
+        self.unsaved = true;
     }
 
     #[cfg(test)]
@@ -1147,7 +1158,7 @@ impl Lease6Pool {
         self.used.insert(ip);
         self.next_expiry = self.next_expiry.min(exp);
         if persist {
-            self.save();
+            self.unsaved = true;
         }
         true
     }
@@ -1259,32 +1270,59 @@ impl Lease6Pool {
         out
     }
 
-    /// Replaced atomically, leaving out expired leases.
-    fn save(&self) {
-        let Some(path) = &self.persist else { return };
+    /// The lease file contents when leases changed since the last call. The caller writes it after
+    /// releasing the pool lock and before answering the clients those changes are for.
+    pub fn take_save(&mut self) -> Option<crate::atomic_file::StagedWrite> {
+        if !std::mem::take(&mut self.unsaved) {
+            return None;
+        }
+        let file = self.persist.as_ref()?;
+        Some(file.stage(self.lease_file_text()))
+    }
+
+    /// Leaves out expired leases.
+    fn lease_file_text(&self) -> String {
+        use std::fmt::Write;
         let now = crate::unix_now();
-        let mut text = String::from(LEASE_HEADER);
+        let mut text = String::with_capacity(LEASE_HEADER.len() + self.leases.len() * 80);
+        text.push_str(LEASE_HEADER);
         for (duid, value) in self
             .leases
             .entries()
             .filter(|(_, value)| value.expiry > now)
         {
-            text.push_str(&format!(
-                "{} {} {} {}\n",
-                hex_bytes(duid),
-                hex_bytes(&value.iaid),
-                Ipv6Addr::from(value.ip),
-                value.expiry
-            ));
+            push_hex(&mut text, duid);
+            text.push(' ');
+            push_hex(&mut text, &value.iaid);
+            let _ = writeln!(text, " {} {}", Ipv6Addr::from(value.ip), value.expiry);
         }
-        if let Err(e) = crate::atomic_file::atomic_write(path, text.as_bytes()) {
-            onetdns_core::warn!(event = "dhcp6.lease_save_failed", path = ?path, error = %e, "Could not save DHCPv6 leases to file");
+        text
+    }
+}
+
+/// Writes pending lease changes without holding the pool lock during the write.
+pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) {
+    use onetdns_core::MutexExt;
+    let save = pool.lock_recover().take_save();
+    if let Some(save) = save {
+        if let Err(e) = save.write() {
+            onetdns_core::warn!(event = "dhcp6.lease_save_failed", path = ?save.path(), error = %e, "Could not save DHCPv6 leases to file");
         }
     }
 }
 
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+}
+
 fn hex_bytes(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    let mut out = String::with_capacity(b.len().saturating_mul(2));
+    push_hex(&mut out, b);
+    out
 }
 
 fn bytes_from_hex(s: &str) -> Option<Vec<u8>> {
@@ -1525,7 +1563,7 @@ pub fn handle(
         options.push(response_ia);
     }
     if changed {
-        pool.save();
+        pool.unsaved = true;
     }
     if req.msg_type == RELEASE {
         options.push(status_option(STATUS_SUCCESS));
@@ -1630,9 +1668,40 @@ pub fn spawn_dhcp6(
         .name("dhcp6".into())
         .spawn(move || {
             let mut buf = vec![0u8; DHCP6_RECV_CAPACITY];
+            let answer = |packet: &[u8], peer: SocketAddr| -> Option<(SocketAddr, Dhcp6Message)> {
+                let n = standard_dhcp6_datagram_len(packet.len())?;
+                let req = Dhcp6Message::parse(&packet[..n])?;
+                let reply = handle(&req, &mut pool.lock_recover(), &cfg)?;
+                let issued = matches!(req.msg_type, REQUEST | RENEW)
+                    && reply.options.iter().any(|(code, data)| {
+                        *code == OPT_IA_NA
+                            && parse_ia_na(data).is_some_and(|ia| ia.first_address().is_some())
+                    });
+                if issued {
+                    onetdns_core::debug!(
+                        event = "dhcp6.lease_issued",
+                        active = pool.lock_recover().active(),
+                        "Issued a DHCPv6 lease"
+                    );
+                }
+                Some((direct_client_destination(peer), reply))
+            };
+            let mut replies = Vec::new();
             while !shutdown.load(Ordering::Relaxed) {
-                let (n, peer) = match wait.recv_from(&sock, &mut buf) {
-                    Ok(x) => x,
+                match wait.recv_from(&sock, &mut buf) {
+                    Ok((n, peer)) => {
+                        replies.extend(answer(&buf[..n], peer));
+                        // Requests that arrived meanwhile share one lease file write.
+                        for _ in 1..crate::dhcp::MAX_REQUEST_BATCH {
+                            if !onetdns_core::poll::readable(&sock, Duration::ZERO).unwrap_or(false) {
+                                break;
+                            }
+                            let Ok((n, peer)) = sock.recv_from(&mut buf) else {
+                                break;
+                            };
+                            replies.extend(answer(&buf[..n], peer));
+                        }
+                    }
                     Err(error) => {
                         if !matches!(
                             error.kind(),
@@ -1640,31 +1709,10 @@ pub fn spawn_dhcp6(
                         ) {
                             onetdns_core::warn!(event = "dhcp6.recv_failed", %error, "Failed to receive a DHCPv6 request");
                         }
-                        continue;
                     }
-                };
-                let Some(n) = standard_dhcp6_datagram_len(n) else {
-                    continue;
-                };
-                let Some(req) = Dhcp6Message::parse(&buf[..n]) else {
-                    continue;
-                };
-                let reply = handle(&req, &mut pool.lock_recover(), &cfg);
-                if let Some(reply) = reply {
-                    let issued = matches!(req.msg_type, REQUEST | RENEW)
-                        && reply.options.iter().any(|(code, data)| {
-                            *code == OPT_IA_NA
-                                && parse_ia_na(data)
-                                    .is_some_and(|ia| ia.first_address().is_some())
-                        });
-                    if issued {
-                        onetdns_core::info!(
-                            event = "dhcp6.lease_issued",
-                            active = pool.lock_recover().active(),
-                            "Issued a DHCPv6 lease"
-                        );
-                    }
-                    let destination = direct_client_destination(peer);
+                }
+                save_unlocked(&pool);
+                for (destination, reply) in replies.drain(..) {
                     if let Err(error) = sock.send_to(&reply.encode(), destination) {
                         onetdns_core::warn!(event = "dhcp6.send_failed", peer = %destination, %error, "Failed to send a DHCPv6 reply; the device will not get an address");
                     }
@@ -2140,6 +2188,38 @@ mod tests {
             Ipv6Addr::from(<[u8; 16]>::try_from(&other_ia[16..32]).unwrap()),
             address
         );
+    }
+
+    #[test]
+    fn only_a_reply_that_binds_leaves_a_lease_file_write() {
+        let path =
+            std::env::temp_dir().join(format!("onetdns-lease6-take-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut c = cfg();
+        c.lease_file = Some(path.clone());
+        let mut pool = Lease6Pool::new(&c);
+
+        let adv = handle(&solicit(b"duid-a", [1, 0, 0, 1]), &mut pool, &c).unwrap();
+        assert!(
+            pool.take_save().is_none(),
+            "광고만으로는 임대 파일을 쓰지 않습니다"
+        );
+        let ia = adv.option(OPT_IA_NA).unwrap();
+        let address = Ipv6Addr::from(<[u8; 16]>::try_from(&ia[16..32]).unwrap());
+        let mut req = solicit(b"duid-a", [1, 0, 0, 1]);
+        req.msg_type = REQUEST;
+        req.options.retain(|(code, _)| *code != OPT_IA_NA);
+        req.options
+            .push(ia_na_option([1, 0, 0, 1], 0, 0, address, 3_600));
+        req.options.push((OPT_SERVER_ID, c.server_duid.clone()));
+        assert_eq!(handle(&req, &mut pool, &c).unwrap().msg_type, REPLY);
+        pool.take_save()
+            .expect("주소를 묶은 응답 앞에는 임대 파일 쓰기가 있어야 합니다")
+            .write()
+            .unwrap();
+        assert!(pool.take_save().is_none());
+        assert_eq!(Lease6Pool::new(&c).active(), 1);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -2805,6 +2885,7 @@ mod tests {
             assert!(pool.commit(b"duid-x", [1, 2, 3, 4], first));
             let second = pool.allocate(b"duid-x", [5, 6, 7, 8]).unwrap();
             assert!(pool.commit(b"duid-x", [5, 6, 7, 8], second));
+            pool.take_save().unwrap().write().unwrap();
             let snap = pool.snapshot();
             assert_eq!(snap.len(), 2);
             assert_eq!(snap[0].duid, b"duid-x".to_vec());

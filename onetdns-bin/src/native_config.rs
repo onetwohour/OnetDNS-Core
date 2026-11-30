@@ -167,11 +167,9 @@ pub(crate) struct DynamicRateLimiter {
     active: std::sync::atomic::AtomicUsize,
 }
 
-/// Facts the fast-path gates need that the config cannot tell: whether the DHCP lease pool came up,
-/// which is known only once a generation starts, and whether views and policy rules exist, read
-/// from their live values.
+/// Facts the fast-path gates need that the config cannot tell: whether views and policy rules
+/// exist, read from their live values.
 pub(crate) struct LaneFacts {
-    pub(crate) dhcp_pool: bool,
     pub(crate) views_present: bool,
     pub(crate) policy_present: bool,
 }
@@ -711,10 +709,24 @@ pub(crate) fn build_native_features(
         ecs_in_use: cfg.ecs_mode == EcsMode::Send && cfg.ecs_custom_ip.is_some(),
         harden_large_queries: cfg.harden_large_queries,
         ddr_enabled: !cfg.ddr_name.is_empty(),
+        lease_names: lease_name_scope(cfg),
+        ipset_names: ipset_layer_active(cfg)
+            .then(|| crate::layers::TrackedDomains::new(&cfg.ipset_domains).ok())
+            .flatten()
+            .map(Arc::new),
         lane_runtime: None,
         lanes: native::LaneGates::default(),
         wire_epoch: 0,
     })
+}
+
+/// Matches the DHCP layer the chain adds: the DHCPv4 service is on and the local domain is set.
+fn lease_name_scope(cfg: &Config) -> Option<layers::LeaseNameScope> {
+    if !cfg.dhcp_enable || cfg.dhcp_local_domain.is_empty() {
+        return None;
+    }
+    let dhcp = crate::edge::build_dhcp_config(cfg).ok()?;
+    layers::LeaseNameScope::new(&cfg.dhcp_local_domain, dhcp.server_ip, dhcp.subnet_mask)
 }
 
 /// Defaults to the product name.
@@ -1157,6 +1169,82 @@ mod tests {
     }
 
     #[test]
+    fn ipset_domains_keep_the_wire_lane_and_hand_over_only_their_names() {
+        let mut cfg = Config::default();
+        cfg.cache_enabled = true;
+        cfg.cache_size = 1000;
+        cfg.min_ttl = 0;
+        cfg.ipset_name_v4 = Some("onetdns-v4".to_string());
+        cfg.ipset_domains = vec!["video.example".to_string()];
+        let facts = LaneFacts {
+            views_present: false,
+            policy_present: false,
+        };
+        assert!(
+            evaluate_lane_gates(&cfg, &facts).wire,
+            "ipset 도메인을 설정해도 다른 이름은 wire 빠른 경로를 써야 합니다"
+        );
+        let names = build_native_features(&cfg, None).unwrap().ipset_names;
+        assert_eq!(
+            names.is_some(),
+            cfg!(target_os = "linux"),
+            "ipset 계층은 리눅스에서만 만들어집니다"
+        );
+        if let Some(names) = names {
+            let wire = |name: &str| {
+                onetdns_proto::Name::from_str(name)
+                    .unwrap()
+                    .as_uncompressed_wire()
+                    .to_vec()
+            };
+            assert!(names.covers(&wire("cdn.video.example")));
+            assert!(!names.covers(&wire("video.example.org")));
+        }
+    }
+
+    #[test]
+    fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
+        let mut cfg = Config::default();
+        cfg.cache_enabled = true;
+        cfg.cache_size = 1000;
+        cfg.min_ttl = 0;
+        cfg.dhcp_enable = true;
+        cfg.dhcp_server_ip = Some("192.168.1.1".to_string());
+        cfg.dhcp_range_start = Some("192.168.1.100".to_string());
+        cfg.dhcp_range_end = Some("192.168.1.200".to_string());
+        cfg.dhcp_local_domain = "lan".to_string();
+        let facts = LaneFacts {
+            views_present: false,
+            policy_present: false,
+        };
+        assert!(
+            evaluate_lane_gates(&cfg, &facts).wire,
+            "로컬 도메인을 켜도 다른 이름은 wire 빠른 경로를 써야 합니다"
+        );
+        let wire = |name: &str| {
+            onetdns_proto::Name::from_str(name)
+                .unwrap()
+                .as_uncompressed_wire()
+                .to_vec()
+        };
+        let scope = build_native_features(&cfg, None)
+            .unwrap()
+            .lease_names
+            .expect("DHCP 이름 계층이 있으면 빠른 경로가 그 이름을 넘겨야 합니다");
+        assert!(scope.takes(&wire("printer.lan"), 1));
+        assert!(!scope.takes(&wire("printer.example"), 1));
+
+        cfg.dhcp_enable = false;
+        assert!(
+            build_native_features(&cfg, None)
+                .unwrap()
+                .lease_names
+                .is_none(),
+            "DHCP를 끄면 임대 계층이 없으므로 넘길 이름도 없습니다"
+        );
+    }
+
+    #[test]
     /// Fast paths answer on the assumption of the config they were built with. Accepting a setting
     /// that breaks that assumption hot while the lane stays open would keep serving old answers
     /// after the cache is turned off, or answer as if an enabled feature were absent.
@@ -1164,7 +1252,6 @@ mod tests {
     /// A failure here means the setting must leave the hot-reload list or join the lane conditions.
     fn hot_settings_that_break_a_lane_close_that_lane() {
         let facts = LaneFacts {
-            dhcp_pool: true,
             views_present: false,
             policy_present: false,
         };
@@ -1191,9 +1278,6 @@ mod tests {
                 c.dns64_prefix = Some("64:ff9b::/96".to_string())
             }),
             ("rrset_roundrobin", |c| c.rrset_roundrobin = true),
-            ("dhcp_local_domain", |c| {
-                c.dhcp_local_domain = "lan".to_string()
-            }),
             ("name_ratelimit_per_sec", |c| c.name_ratelimit_per_sec = 10),
             ("block_aaaa", |c| c.block_aaaa = true),
             ("domain_needed", |c| c.domain_needed = true),
@@ -1243,33 +1327,6 @@ mod tests {
             assert!(
                 !evaluate_lane_gates(&cfg, &facts).wire,
                 "{key}를 무중단으로 켜면 wire 빠른 경로가 닫혀야 합니다"
-            );
-        }
-
-        let ipset_breakers: [(&str, fn(&mut Config)); 2] = [
-            ("ipset_name_v4", |c| {
-                c.ipset_name_v4 = Some("blocked4".to_string())
-            }),
-            ("ipset_name_v6", |c| {
-                c.ipset_name_v6 = Some("blocked6".to_string())
-            }),
-        ];
-        for (key, name_it) in ipset_breakers {
-            assert!(
-                config_keys::is_hot(key),
-                "{key}가 무중단 목록에서 빠졌습니다. 테스트를 함께 고치십시오"
-            );
-            let mut cfg = base.clone();
-            name_it(&mut cfg);
-            assert!(
-                evaluate_lane_gates(&cfg, &facts).wire,
-                "{key}만 있고 ipset_domains가 비면 ipset 계층이 없으므로 wire 빠른 경로가 열려 있어야 합니다"
-            );
-            cfg.ipset_domains = vec!["ads.example".to_string()];
-            assert_eq!(
-                evaluate_lane_gates(&cfg, &facts).wire,
-                !cfg!(target_os = "linux"),
-                "{key}와 ipset_domains를 함께 켜면 ipset 계층이 서는 Linux에서만 wire 빠른 경로가 닫혀야 합니다"
             );
         }
 
@@ -1468,7 +1525,6 @@ mod tests {
         let gates = evaluate_lane_gates(
             &cfg,
             &LaneFacts {
-                dhcp_pool: false,
                 views_present: false,
                 policy_present: false,
             },
@@ -1483,7 +1539,6 @@ mod tests {
     /// The authority lane closes only for hot settings that change its answers.
     fn hot_settings_that_break_the_authority_lane_close_it() {
         let facts = LaneFacts {
-            dhcp_pool: false,
             views_present: false,
             policy_present: false,
         };

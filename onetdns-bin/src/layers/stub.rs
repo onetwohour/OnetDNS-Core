@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name};
 
+use super::suffix_map::{SuffixMap, SuffixMapError};
 use super::{configured_name_key, outcome_to_option};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 pub struct StubLayer {
     inner: Arc<dyn Resolver>,
-    stubs: Vec<(Vec<u8>, Arc<dyn Resolver>)>,
+    stubs: SuffixMap<Arc<dyn Resolver>>,
 }
 
 impl StubLayer {
@@ -18,35 +19,26 @@ impl StubLayer {
         inner: Arc<dyn Resolver>,
         stubs: Vec<(String, Arc<dyn Resolver>)>,
     ) -> Result<Self, String> {
-        let mut parsed = Vec::with_capacity(stubs.len());
+        let mut names = Vec::with_capacity(stubs.len());
+        let mut entries = Vec::with_capacity(stubs.len());
         for (suffix, backend) in stubs {
             let key = configured_name_key(&suffix)
                 .ok_or_else(|| format!("Invalid stub zone name: {suffix}"))?;
-            if parsed.iter().any(|(existing, _)| existing == &key) {
-                return Err(format!("Duplicate stub zone name: {suffix}"));
-            }
-            parsed.push((key, backend));
+            entries.push((key, backend));
+            names.push(suffix);
         }
-        Ok(StubLayer {
-            inner,
-            stubs: parsed,
-        })
+        let stubs = SuffixMap::new(entries).map_err(|error| match error {
+            SuffixMapError::Duplicate(index) => {
+                format!("Duplicate stub zone name: {}", names[index])
+            }
+            SuffixMapError::TooLarge => "Too many stub zone names".to_string(),
+        })?;
+        Ok(StubLayer { inner, stubs })
     }
 
     /// The longest suffix wins.
     fn match_stub(&self, name: &Name) -> Option<&Arc<dyn Resolver>> {
-        let mut key = [0u8; 255];
-        for labels in (0..=name.num_labels()).rev() {
-            let key = name.canonical_suffix_key_into(labels, &mut key)?;
-            if let Some((_, b)) = self
-                .stubs
-                .iter()
-                .find(|(suffix, _)| suffix.as_slice() == key)
-            {
-                return Some(b);
-            }
-        }
-        None
+        self.stubs.longest(name.as_uncompressed_wire())
     }
 }
 
@@ -96,5 +88,35 @@ mod tests {
 
         let r2 = layer.resolve(&query("example.com", RecordType::A)).unwrap();
         assert_eq!(r2.answers[0].ttl, 1);
+    }
+
+    #[test]
+    fn the_longest_stub_zone_wins_and_a_repeated_one_is_rejected() {
+        let inner = Mock::new(1, ResponseCode::NoError.0);
+        let zone = |ttl| Mock::new(ttl, ResponseCode::NoError.0) as Arc<dyn Resolver>;
+        let layer = StubLayer::new(
+            inner.clone(),
+            vec![
+                ("internal".to_string(), zone(7)),
+                ("Corp.internal".to_string(), zone(9)),
+            ],
+        )
+        .unwrap();
+        let ttl = |name| layer.resolve(&query(name, RecordType::A)).unwrap().answers[0].ttl;
+        assert_eq!(ttl("host.CORP.internal"), 9);
+        assert_eq!(ttl("other.internal"), 7);
+        assert_eq!(ttl("internal.example"), 1);
+
+        let repeated = StubLayer::new(
+            inner,
+            vec![
+                ("corp.internal".to_string(), zone(7)),
+                ("CORP.internal.".to_string(), zone(9)),
+            ],
+        );
+        assert_eq!(
+            repeated.err().as_deref(),
+            Some("Duplicate stub zone name: CORP.internal.")
+        );
     }
 }

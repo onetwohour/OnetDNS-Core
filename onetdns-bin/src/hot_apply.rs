@@ -685,7 +685,6 @@ impl HotApplyDeps {
             forward_slot,
             forward_stats,
             native_hot_state,
-            dhcp_slot,
             vendor_db,
             blocklist_resolver_slot,
             revocation_resolver_slot,
@@ -877,7 +876,6 @@ impl HotApplyDeps {
             features.lanes = evaluate_lane_gates(
                 next,
                 &LaneFacts {
-                    dhcp_pool: dhcp_slot.lock_recover().is_some(),
                     views_present: state.views.present(),
                     policy_present: state.policy.present(),
                 },

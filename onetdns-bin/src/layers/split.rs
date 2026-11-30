@@ -1,11 +1,11 @@
 //! Split backend: forwards or recurses by name suffix.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use onetdns_proto::{Message, Name};
 
 use super::configured_name_key;
+use super::suffix_map::{SuffixMap, SuffixMapError};
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,8 +19,7 @@ pub struct SplitResolver {
     /// Used when no list matches.
     recurse: Arc<dyn Resolver>,
     default: Route,
-    recurse_suffixes: HashSet<Vec<u8>>,
-    forward_suffixes: HashSet<Vec<u8>>,
+    routes: SuffixMap<Route>,
 }
 
 impl SplitResolver {
@@ -31,53 +30,46 @@ impl SplitResolver {
         recurse_suffixes: &[String],
         forward_suffixes: &[String],
     ) -> Result<Self, String> {
-        let recurse_suffixes = recurse_suffixes
-            .iter()
-            .map(|suffix| {
-                configured_name_key(suffix)
-                    .ok_or_else(|| format!("Invalid DNS name for recursive split: {suffix}"))
-            })
-            .collect::<Result<HashSet<_>, _>>()?;
-        let forward_suffixes = forward_suffixes
-            .iter()
-            .map(|suffix| {
-                configured_name_key(suffix)
-                    .ok_or_else(|| format!("Invalid DNS name for forwarding split: {suffix}"))
-            })
-            .collect::<Result<HashSet<_>, _>>()?;
-        if recurse_suffixes
-            .intersection(&forward_suffixes)
-            .next()
-            .is_some()
-        {
-            return Err(
+        let keys = |suffixes: &[String], list: &str| {
+            let mut keys = suffixes
+                .iter()
+                .map(|suffix| {
+                    configured_name_key(suffix)
+                        .ok_or_else(|| format!("Invalid DNS name for {list} split: {suffix}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            keys.sort_unstable();
+            keys.dedup();
+            Ok::<_, String>(keys)
+        };
+        let recurse_keys = keys(recurse_suffixes, "recursive")?;
+        let forward_keys = keys(forward_suffixes, "forwarding")?;
+        let entries = recurse_keys
+            .into_iter()
+            .map(|key| (key, Route::Recurse))
+            .chain(forward_keys.into_iter().map(|key| (key, Route::Forward)))
+            .collect();
+        // Each list is deduplicated, so a repeat is a name listed in both.
+        let routes = SuffixMap::new(entries).map_err(|error| match error {
+            SuffixMapError::Duplicate(_) => {
                 "The same DNS name cannot be listed for both recursive and forwarding split"
-                    .to_string(),
-            );
-        }
+                    .to_string()
+            }
+            SuffixMapError::TooLarge => "Too many DNS names for split".to_string(),
+        })?;
         Ok(SplitResolver {
             forward,
             recurse,
             default,
-            recurse_suffixes,
-            forward_suffixes,
+            routes,
         })
     }
 
     fn route_for(&self, name: &Name) -> Route {
-        let mut key = [0u8; 255];
-        for labels in (0..=name.num_labels()).rev() {
-            let Some(key) = name.canonical_suffix_key_into(labels, &mut key) else {
-                return self.default;
-            };
-            if self.recurse_suffixes.contains(key) {
-                return Route::Recurse;
-            }
-            if self.forward_suffixes.contains(key) {
-                return Route::Forward;
-            }
-        }
-        self.default
+        self.routes
+            .longest(name.as_uncompressed_wire())
+            .copied()
+            .unwrap_or(self.default)
     }
 }
 
@@ -111,6 +103,24 @@ mod tests {
     use onetdns_proto::{RData, Record, RecordType, ResponseCode};
 
     use crate::layers::local_address::{LocalAddressLayer, LocalAddressTable};
+
+    #[test]
+    fn the_longest_listed_suffix_picks_the_route() {
+        let fwd = Mock::new(3, ResponseCode::NoError.0);
+        let rec = Mock::new(4, ResponseCode::NoError.0);
+        let split = SplitResolver::new(
+            fwd,
+            rec,
+            Route::Forward,
+            &["corp.internal".to_string(), "CORP.internal.".to_string()],
+            &["public.corp.internal".to_string()],
+        )
+        .expect("한 목록 안의 반복은 오류가 아닙니다");
+        let ttl = |name| split.resolve(&query(name, RecordType::A)).unwrap().answers[0].ttl;
+        assert_eq!(ttl("db.corp.internal"), 4);
+        assert_eq!(ttl("www.Public.corp.internal"), 3);
+        assert_eq!(ttl("example.com"), 3);
+    }
 
     #[test]
     fn split_local_and_routing() {

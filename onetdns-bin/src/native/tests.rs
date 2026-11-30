@@ -5058,6 +5058,128 @@ fn reactor_lane_defers_closed_gate_and_ns_rpz_to_sync_path() {
     );
 }
 
+fn video_names() -> Arc<crate::layers::TrackedDomains> {
+    Arc::new(crate::layers::TrackedDomains::new(&["video.example".to_string()]).unwrap())
+}
+
+fn lan_lease_scope() -> crate::layers::LeaseNameScope {
+    crate::layers::LeaseNameScope::new(
+        "lan",
+        Ipv4Addr::new(192, 168, 1, 1),
+        Ipv4Addr::new(255, 255, 255, 0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
+    use onetdns_runtime::WireDisposition;
+
+    let (backend, cache) = fixed_answer_cache();
+    let server = NativeServer::new(
+        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
+            BlockResponse::NxDomain,
+        ))),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_wire_fast_path(Some((
+        crate::wirecache::WireEntryFactory::new(0, 86_400),
+        cache,
+    )));
+    let send = |name: &str, qtype: ApRt| {
+        let packet = Message::query(9, ApName::from_str(name).unwrap(), qtype)
+            .try_encode()
+            .unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.handle_udp_wire(&packet, &ctx(), &mut out, std::time::Instant::now())
+    };
+    for _ in 0..2 {
+        assert_eq!(send("printer.lan", ApRt::A), WireDisposition::Respond);
+    }
+
+    update_features(&server, |features| {
+        features.lease_names = Some(lan_lease_scope())
+    });
+    assert_eq!(
+        send("Printer.LAN", ApRt::A),
+        WireDisposition::Fallback,
+        "담아 둔 답이 있어도 임대 이름은 DHCP 계층이 답해야 합니다"
+    );
+    assert_eq!(
+        send("9.1.168.192.in-addr.arpa", ApRt::PTR),
+        WireDisposition::Fallback
+    );
+    assert_eq!(send("printer.lan", ApRt::HTTPS), WireDisposition::Respond);
+    assert_eq!(send("ok.example", ApRt::A), WireDisposition::Respond);
+
+    assert_eq!(send("cdn.video.example", ApRt::A), WireDisposition::Respond);
+    update_features(&server, |features| {
+        features.ipset_names = Some(video_names())
+    });
+    assert_eq!(
+        send("cdn.Video.example", ApRt::A),
+        WireDisposition::Fallback,
+        "담아 둔 답이 있어도 ipset을 채울 이름은 체인을 거쳐야 합니다"
+    );
+    assert_eq!(send("ok.example", ApRt::A), WireDisposition::Respond);
+}
+
+#[cfg(unix)]
+#[test]
+fn chain_only_names_skip_the_reactor_lane_and_other_names_keep_it() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(
+            vec!["127.0.0.1:5399".parse().unwrap()],
+            std::time::Duration::from_millis(50),
+        )
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
+            BlockResponse::NxDomain,
+        ))),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+    update_features(&server, |features| {
+        features.lease_names = Some(lan_lease_scope());
+        features.ipset_names = Some(video_names());
+    });
+
+    let submit = |name: &str, qtype: ApRt| {
+        let packet = Message::query(7, ApName::from_str(name).unwrap(), qtype)
+            .try_encode()
+            .unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.reactor_submit(&packet, &ctx(), &mut out, std::time::Instant::now())
+    };
+    assert_eq!(
+        submit("Printer.lan", ApRt::AAAA),
+        ReactorDisposition::Fallback
+    );
+    assert_eq!(
+        submit("9.1.168.192.in-addr.arpa", ApRt::PTR),
+        ReactorDisposition::Fallback
+    );
+    assert_eq!(
+        submit("cdn.video.example", ApRt::A),
+        ReactorDisposition::Fallback
+    );
+    assert_eq!(
+        submit("ordinary.example", ApRt::A),
+        ReactorDisposition::Submitted
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn ddr_only_preempts_its_owner_in_the_reactor_lane() {

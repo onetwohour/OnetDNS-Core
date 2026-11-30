@@ -750,12 +750,7 @@ static KEYS: &[KeySpec] = &[
     key!(dhcp_router, Hot(EdgeServices), Node, Lanes::OPEN),
     key!(dhcp_dns, Hot(EdgeServices), Node, Lanes::OPEN),
     key!(dhcp_lease_secs, Hot(EdgeServices), Node, Lanes::OPEN),
-    key!(
-        dhcp_local_domain,
-        Hot(EdgeServices),
-        Node,
-        wire(|c, f| f.dhcp_pool && !c.dhcp_local_domain.is_empty()),
-    ),
+    key!(dhcp_local_domain, Hot(EdgeServices), Node, Lanes::OPEN),
     key!(dhcp_tftp_server, Hot(EdgeServices), Node, Lanes::OPEN),
     key!(dhcp_boot_file, Hot(EdgeServices), Node, Lanes::OPEN),
     key!(tftp_enable, Hot(EdgeServices), Node, Lanes::OPEN),
@@ -783,24 +778,9 @@ static KEYS: &[KeySpec] = &[
     key!(dhcp_static_file, Hot(EdgeServices), Node, Lanes::OPEN),
     key!(dhcp6_lease_file, Hot(EdgeServices), Node, Lanes::OPEN),
     key!(mac_vendor_db, Hot(MacVendor), Node, Lanes::OPEN),
-    key!(
-        ipset_name_v4,
-        Hot(Chain),
-        Node,
-        wire(|c, _| crate::native_config::ipset_layer_active(c)),
-    ),
-    key!(
-        ipset_name_v6,
-        Hot(Chain),
-        Node,
-        wire(|c, _| crate::native_config::ipset_layer_active(c)),
-    ),
-    key!(
-        ipset_domains,
-        Hot(Chain),
-        Node,
-        wire(|c, _| crate::native_config::ipset_layer_active(c)),
-    ),
+    key!(ipset_name_v4, Hot(Chain), Node, Lanes::OPEN),
+    key!(ipset_name_v6, Hot(Chain), Node, Lanes::OPEN),
+    key!(ipset_domains, Hot(Chain), Node, Lanes::OPEN),
     key!(
         cachedb_redis_host,
         Hot(Chain),
@@ -944,10 +924,6 @@ mod tests {
                 "cache_enabled",
                 "rrset_roundrobin",
                 "name_ratelimit_per_sec",
-                "dhcp_local_domain",
-                "ipset_name_v4",
-                "ipset_name_v6",
-                "ipset_domains",
                 "dnstap_file",
             ]
         );
