@@ -203,6 +203,36 @@ fn the_dashboard_localizes_unmatched_server_errors() {
     );
 }
 
+/// People paste the TOML editor's example as is, so it and its translations must load.
+#[test]
+fn the_dashboard_toml_example_is_a_valid_config() {
+    let dashboard = read(&root().join("crates/onetdns-control/dashboard/index.html"));
+    let tag = dashboard
+        .find("data-k=\"config\"")
+        .expect("TOML 편집 칸을 찾지 못했습니다");
+    let start = tag + dashboard[tag..].find("placeholder=\"").unwrap() + "placeholder=\"".len();
+    let example =
+        dashboard[start..start + dashboard[start..].find('"').unwrap()].replace("\r\n", "\n");
+    let key = format!("\"{}\":", example.replace('\n', "\\n"));
+    let mut examples = vec![example];
+    for line in dashboard.lines().map(str::trim_start) {
+        if let Some(value) = line.strip_prefix(&key) {
+            let value = value.trim().trim_end_matches(',').trim_matches('"');
+            examples.push(value.replace("\\n", "\n"));
+        }
+    }
+    for example in &examples {
+        if let Err(error) = onetdns_config::Config::from_toml_str(example) {
+            panic!("TOML 예시가 설정으로 읽히지 않습니다: {example:?}: {error}");
+        }
+    }
+    assert_eq!(
+        examples.len(),
+        4,
+        "TOML 예시의 번역을 모두 찾지 못했습니다: {examples:?}"
+    );
+}
+
 #[test]
 fn the_parsing_helpers_behave() {
     let source = "let a = \"보임\";\n#[cfg(test)]\nmod tests {\n    let b = \"안 보임\";\n}\n";

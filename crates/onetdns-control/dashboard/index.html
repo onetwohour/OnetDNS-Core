@@ -887,7 +887,7 @@
           <div class="od-note">설정 키 하나를 리더 노드에서 모든 노드에 적용합니다. 다른 화면에서 바꾼 설정도 자동으로 모든 노드에 적용됩니다.</div>
           <div class="od-band" data-mform="" style="border-bottom:0">
             <input class="od-input od-mono" aria-label="동기화할 설정 항목" data-k="cpKey" value="{{ forms.cpKey }}" onInput="{{ onForm }}" placeholder="설정 키 (예: prefetch)" style="flex:1 1 200px">
-            <input class="od-input od-mono" aria-label="적용할 설정 값" data-k="cpVal" value="{{ forms.cpVal }}" onInput="{{ onForm }}" placeholder="값 (예: true / 16384 / a, b)" style="flex:2 1 200px">
+            <input class="od-input od-mono" aria-label="적용할 설정 값" data-k="cpVal" value="{{ forms.cpVal }}" onInput="{{ onForm }}" placeholder="값 (예: true)" style="flex:2 1 200px">
             <button onClick="{{ clusterPropose }}" disabled="{{ !clusterCanPropose }}" aria-disabled="{{ !clusterCanPropose }}" style="{{ clusterProposeStyle }}">설정 동기화 요청</button>
           </div>
         </section>
@@ -938,7 +938,7 @@
 
           <section class="od-card">
             <div class="od-head"><span class="od-title">백그라운드 작업</span></div>
-            <sc-if value="{{ jobs.length }}"><div><sc-for list="{{ jobs }}" as="j" hint-placeholder-count="4"><div class="od-tr" style="grid-template-columns:32px minmax(0,1fr) auto;gap:10px"><span class="od-mono" style="font-size:12px;color:var(--muted)">#{{ j.id }}</span><div style="min-width:0"><div class="od-label" style="font-size:13px">{{ j.kindLabel }}</div><div class="od-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ j.result }}</div></div><span style="font-size:11.5px;font-weight:600;color:{{ j.stColor }};background:{{ j.stBg }};padding:2px 8px;border-radius:4px">{{ j.stLabel }}</span></div></sc-for></div></sc-if><sc-if value="{{ !jobs.length }}"><div class="od-empty">기록된 백그라운드 작업이 없습니다.</div></sc-if>
+            <sc-if value="{{ jobs.length }}"><div style="max-height:320px;overflow-y:auto"><sc-for list="{{ jobs }}" as="j" hint-placeholder-count="4"><div class="od-tr" style="grid-template-columns:32px minmax(0,1fr) auto;gap:10px"><span class="od-mono" style="font-size:12px;color:var(--muted)">#{{ j.id }}</span><div style="min-width:0"><div class="od-label" style="font-size:13px">{{ j.kindLabel }}</div><div class="od-sub" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ j.result }}</div></div><span style="font-size:11.5px;font-weight:600;color:{{ j.stColor }};background:{{ j.stBg }};padding:2px 8px;border-radius:4px">{{ j.stLabel }}</span></div></sc-for></div></sc-if><sc-if value="{{ !jobs.length }}"><div class="od-empty">기록된 백그라운드 작업이 없습니다.</div></sc-if>
           </section>
         </div>
         <section class="od-card">
@@ -1072,8 +1072,7 @@
             <div class="od-head"><span class="od-title">TOML 직접 편집</span></div>
             <div style="padding:16px 20px">
               <textarea aria-label="TOML 설정" data-k="config" value="{{ forms.config }}" onInput="{{ onConfigText }}" placeholder="# 변경할 설정을 붙여넣으세요
-[ratelimit]
-qps = 200" class="od-input od-mono" style="width:100%;height:150px;resize:vertical;min-width:0"></textarea>
+rate_limit_per_sec = 200" class="od-input od-mono" style="width:100%;height:150px;resize:vertical;min-width:0"></textarea>
               <sc-if value="{{ configValid }}"><div style="font-size:12px;color:var(--fg2);margin-top:10px;padding:9px 12px;border-radius:4px;background:var(--surface2)">{{ configValid }}</div></sc-if>
               <sc-if value="{{ diff }}"><div style="margin-top:10px;padding:12px;border-radius:4px;background:var(--surface2);font-size:12px">
                 <div style="font-weight:700;color:var(--fg2);margin-bottom:6px">편집한 파일 내용</div>
@@ -1531,11 +1530,11 @@ Object.assign(I18N.en, {
   "example.org  ·  한 줄에 하나": "example.org · one per line",
   "호스트명 (선택)": "Hostname (optional)",
   "설정 키 (예: prefetch)": "Configuration key (for example, prefetch)",
-  "값 (예: true / 16384 / a, b)": "Value (for example, true / 16384 / a, b)",
+  "값 (예: true)": "Value (for example, true)",
   "설정 검색…": "Search settings…",
   "(미설정)": "(not configured)",
   "(변경할 때만 입력)": "(enter only when changing it)",
-  "# 변경할 설정을 붙여넣으세요\n[ratelimit]\nqps = 200": "# Paste the settings to change\n[ratelimit]\nqps = 200",
+  "# 변경할 설정을 붙여넣으세요\nrate_limit_per_sec = 200": "# Paste the settings to change\nrate_limit_per_sec = 200",
   "12자 이상": "At least 12 characters",
   "새 비밀번호 다시 입력": "Enter the new password again",
   "새 토큰 이름": "New token name",
@@ -1758,11 +1757,11 @@ Object.assign(I18N.ja, {
   "example.org  ·  한 줄에 하나": "example.org ・ 1 行に 1 件",
   "호스트명 (선택)": "ホスト名（任意）",
   "설정 키 (예: prefetch)": "設定キー（例: prefetch）",
-  "값 (예: true / 16384 / a, b)": "値（例: true / 16384 / a, b）",
+  "값 (예: true)": "値（例: true）",
   "설정 검색…": "設定を検索…",
   "(미설정)": "（未設定）",
   "(변경할 때만 입력)": "（変更時のみ入力）",
-  "# 변경할 설정을 붙여넣으세요\n[ratelimit]\nqps = 200": "# 変更する設定を貼り付けてください\n[ratelimit]\nqps = 200",
+  "# 변경할 설정을 붙여넣으세요\nrate_limit_per_sec = 200": "# 変更する設定を貼り付けてください\nrate_limit_per_sec = 200",
   "12자 이상": "12 文字以上",
   "새 비밀번호 다시 입력": "新しいパスワードを再入力",
   "새 토큰 이름": "新しいトークン名",
@@ -2535,7 +2534,7 @@ Object.assign(I18N.ja, {
 
 
 Object.assign(I18N.en, {
-  "# 변경할 설정을 붙여넣으세요 [ratelimit] qps = 200": "# Paste the settings to change [ratelimit] qps = 200",
+  "# 변경할 설정을 붙여넣으세요 rate_limit_per_sec = 200": "# Paste the settings to change rate_limit_per_sec = 200",
   "example.org · 한 줄에 하나": "example.org · one per line",
   "internal.example.com · 한 줄에 하나": "internal.example.com · one per line",
   "차단 규칙 {rule} 삭제": "Delete block rule {rule}",
@@ -2556,7 +2555,7 @@ Object.assign(I18N.en, {
   "{name} DNS를 이전 값으로 복원": "Restore the previous DNS setting for {name}"
 });
 Object.assign(I18N.ja, {
-  "# 변경할 설정을 붙여넣으세요 [ratelimit] qps = 200": "# 変更する設定を貼り付けてください [ratelimit] qps = 200",
+  "# 변경할 설정을 붙여넣으세요 rate_limit_per_sec = 200": "# 変更する設定を貼り付けてください rate_limit_per_sec = 200",
   "example.org · 한 줄에 하나": "example.org · 1 行に 1 件",
   "internal.example.com · 한 줄에 하나": "internal.example.com · 1 行に 1 件",
   "차단 규칙 {rule} 삭제": "遮断ルール {rule} を削除",
@@ -3616,11 +3615,11 @@ Object.assign(I18N.zh, {
   "example.org  ·  한 줄에 하나":"example.org · 每行一个",
   "호스트명 (선택)":"主机名（可选）",
   "설정 키 (예: prefetch)":"设置键（例如 prefetch）",
-  "값 (예: true / 16384 / a, b)":"值（例如 true / 16384 / a, b）",
+  "값 (예: true)":"值（例如 true）",
   "설정 검색…":"搜索设置…",
   "(미설정)":"（未设置）",
   "(변경할 때만 입력)":"（仅在更改时输入）",
-  "# 변경할 설정을 붙여넣으세요\n[ratelimit]\nqps = 200":"# 粘贴要更改的设置\n[ratelimit]\nqps = 200",
+  "# 변경할 설정을 붙여넣으세요\nrate_limit_per_sec = 200":"# 粘贴要更改的设置\nrate_limit_per_sec = 200",
   "12자 이상":"至少 12 个字符",
   "새 비밀번호 다시 입력":"再次输入新密码",
   "새 토큰 이름":"新令牌名称",
@@ -4027,7 +4026,7 @@ Object.assign(I18N.zh, {
   "최종 A·AAAA 응답이 이 CIDR에 포함되면 NXDOMAIN으로 차단합니다. recurse_allow_answers에 포함된 주소는 예외로 허용합니다.":"如果最终的 A/AAAA 应答位于这些 CIDR 中，则以 NXDOMAIN 拦截。recurse_allow_answers 中的地址作为例外允许。",
   "personal은 사설·로컬 CIDR만 ACL 허용 목록에 적용합니다. public은 ACL·속도 제한을 강제하지 않고 모든 소스에 열립니다 — 무제한이면 증폭 공격에 악용될 수 있습니다.":"personal 仅对 ACL 允许列表应用私有和本地 CIDR。public 不强制 ACL 和速率限制，对所有来源开放；不加限制时可能被利用进行放大攻击。",
   "주 처리 경로가 모두 실패했을 때만 원래 클라이언트 질의를 RD=1로 한 번 전달할 대체 DNS 서버입니다. 일반 DNS 오류 응답과 내부 네임서버 질의에는 사용하지 않습니다.":"仅在所有主处理路径都失败时，将原始客户端查询以 RD=1 转发一次的备用 DNS 服务器。不用于 SERVFAIL、REFUSED 等普通 DNS 错误响应，也不用于内部名称服务器查询。",
-  "# 변경할 설정을 붙여넣으세요 [ratelimit] qps = 200":"# 粘贴要更改的设置 [ratelimit] qps = 200",
+  "# 변경할 설정을 붙여넣으세요 rate_limit_per_sec = 200":"# 粘贴要更改的设置 rate_limit_per_sec = 200",
   "example.org · 한 줄에 하나":"example.org · 每行一个",
   "internal.example.com · 한 줄에 하나":"internal.example.com · 每行一个",
   "차단 규칙 {rule} 삭제":"删除拦截规则 {rule}",
