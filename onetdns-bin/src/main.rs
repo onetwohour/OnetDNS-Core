@@ -1266,6 +1266,7 @@ impl ServeShared {
         state: onetdns_control::AppState,
         tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
         self_signed_file: Option<PathBuf>,
+        dashboard: doh::DashboardSlot,
     ) -> SecondaryRestart {
         let jobs = self.control_jobs.clone();
         let http_slot = self.control_listener.clone();
@@ -1289,8 +1290,20 @@ impl ServeShared {
                 }
             }
             match next.control_listen_https {
-                None => close_control_listener(&jobs, &https_slot, ControlListener::Https),
+                None => {
+                    dashboard.publish(None);
+                    close_control_listener(&jobs, &https_slot, ControlListener::Https)
+                }
+                Some(addr) if next.shared_dashboard_addr().is_some() => share_control_listener(
+                    &jobs,
+                    &https_slot,
+                    &dashboard,
+                    addr,
+                    generation,
+                    state.clone(),
+                ),
                 Some(addr) => {
+                    dashboard.publish(None);
                     let certificate =
                         TlsSlots::control_certificate(&tls, next, self_signed_file.as_deref())?;
                     let state = state.clone();
@@ -1355,6 +1368,37 @@ fn close_control_listener(
             ),
         }
     }
+}
+
+/// Serves `control_listen_https` through the DoH listener on that address: closes the dashboard's
+/// own listener and hands this generation's server to DoH. Retiring the group retires it.
+fn share_control_listener(
+    jobs: &EdgeServices,
+    slot: &Mutex<Option<TcpListener>>,
+    dashboard: &doh::DashboardSlot,
+    addr: SocketAddr,
+    generation: u64,
+    state: onetdns_control::AppState,
+) {
+    let name = ControlListener::Https.name();
+    let key = format!("{name}|shared@{addr}#{generation}");
+    if jobs
+        .running
+        .lock_recover()
+        .iter()
+        .any(|(have, _)| have == &key)
+    {
+        return;
+    }
+    jobs.retire(name);
+    *slot.lock_recover() = None;
+    let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    dashboard.publish(Some((
+        addr,
+        Arc::new(onetdns_control::SharedWeb::new(state, retired.clone())),
+    )));
+    jobs.running.lock_recover().push((key, retired));
+    onetdns_core::info!(event = "control.started", %addr, "Serving the HTTPS dashboard and API on the DoH listener at the same address");
 }
 
 /// `serve` runs on a new thread and returns once `stop` is set and it no longer accepts.
@@ -1761,6 +1805,7 @@ pub fn serve(
         readiness.clone(),
         control_proxy,
     )?;
+    let dashboard = doh::DashboardSlot::default();
     *console_auth.lock_recover() = Some(state.auth.clone());
     let setup_auth = state.auth.clone();
     if !exclusive.deferred() {
@@ -1773,6 +1818,7 @@ pub fn serve(
                 state,
                 tls_slot_handle.clone(),
                 tls_material::self_signed_file(config_path.as_deref()),
+                dashboard.clone(),
             ),
             &cfg,
         )
@@ -1831,7 +1877,7 @@ pub fn serve(
     *native_hot_state.lock_recover() = Some(native_state);
     let _ = query_handler.set(Arc::downgrade(&native_handler));
 
-    let listeners = Arc::new(ListenerSet::default());
+    let listeners = Arc::new(ListenerSet::with_dashboard(dashboard));
     let listeners_restart: SecondaryRestart = {
         let set = listeners.clone();
         let handler = native_handler.clone();
@@ -3026,6 +3072,7 @@ fn control_proxy_policy(cfg: &Config) -> onetdns_control::ProxyPolicy {
     onetdns_control::ProxyPolicy {
         trusted: cfg.control_trusted_proxies.clone(),
         origins: cfg.control_public_origins.clone(),
+        allow: cfg.control_allow.clone(),
     }
 }
 

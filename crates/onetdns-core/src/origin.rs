@@ -1,3 +1,35 @@
+/// Paths the management server serves. An entry ending in `/` (except `/`) covers everything
+/// under it.
+pub const DASHBOARD_PATHS: &[&str] = &[
+    "/",
+    "/v1/",
+    "/.well-known/acme-challenge/",
+    "/support.js",
+    "/react.js",
+    "/react-dom.js",
+    "/favicon.ico",
+    "/healthz",
+    "/readyz",
+    "/openapi.json",
+    "/metrics",
+];
+
+/// The dashboard path `path` collides with. With `subtree`, `path` also covers everything under it,
+/// as `doh_path` does.
+pub fn dashboard_path_overlap(path: &str, subtree: bool) -> Option<&'static str> {
+    let under = |inner: &str, outer: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    DASHBOARD_PATHS.iter().copied().find(|&entry| {
+        let base = entry.strip_suffix('/').filter(|base| !base.is_empty());
+        path == entry
+            || base.is_some_and(|base| path == base || under(path, base))
+            || subtree && under(base.unwrap_or(entry), path.trim_end_matches('/'))
+    })
+}
+
 /// One HTTPS web origin, the address the management UI is served under behind a reverse proxy.
 /// Normalized to the form browsers send in Origin: lowercase scheme and host, default port 443
 /// dropped. Browsers drop the default port too, so keeping it would compare one origin as two

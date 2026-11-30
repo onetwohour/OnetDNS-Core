@@ -42,7 +42,7 @@ mod winsock;
 pub use client::{ClientInfo, Transport};
 pub use ipnet::{is_globally_routable, IpNet, NetIndex};
 pub use lrumap::LruMap;
-pub use origin::HttpsOrigin;
+pub use origin::{dashboard_path_overlap, HttpsOrigin, DASHBOARD_PATHS};
 pub use policy::{
     AccessControl, AclDecision, BlockResponse, DropReason, FilterEngine, FilterExplanation,
     FilterVerdict, MatchStage, RateDecision, RateLimiter, RewriteTarget,

@@ -526,6 +526,7 @@ static KEYS: &[KeySpec] = &[
         Node,
         Lanes::OPEN,
     ),
+    key!(control_allow, Hot(ControlTokens), Node, Lanes::OPEN),
     key!(
         control_public_origins,
         Hot(ControlTokens),

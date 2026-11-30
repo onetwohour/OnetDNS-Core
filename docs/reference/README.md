@@ -91,6 +91,7 @@ Top-level keys are indexed alphabetically below.
 [`cluster_raft_secret`](cluster.md#cluster_raft_secret)
 [`cname_limit`](upstreams.md#cname_limit)
 [`control_admin_tokens`](administration.md#control_admin_tokens)
+[`control_allow`](administration.md#control_allow)
 [`control_listen`](administration.md#control_listen)
 [`control_listen_https`](administration.md#control_listen_https)
 [`control_public_origins`](administration.md#control_public_origins)

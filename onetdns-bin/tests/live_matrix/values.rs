@@ -468,15 +468,21 @@ pub static DOMAINS: &[Domain] = &[
     ),
     // control
     d!("control_listen", [r#""127.0.0.1:{p:control}""#, UNSET]),
+    // The last value shares the DoH address when listen_doh is set.
     d!(
         "control_listen_https",
-        [UNSET, r#""127.0.0.1:{p:controls}""#]
+        [
+            UNSET,
+            r#""127.0.0.1:{p:controls}""#,
+            r#""127.0.0.1:{p:doh}""#
+        ]
     ),
     d!(
         "control_public_origins",
         [UNSET, r#"["https://live.test"]"#]
     ),
     d!("control_trusted_proxies", [UNSET, r#"["127.0.0.1/32"]"#]),
+    d!("control_allow", [UNSET, r#"["127.0.0.0/8"]"#]),
     d!("control_token", [UNSET, r#""{tok2}""#]),
     d!(
         "control_admin_tokens",

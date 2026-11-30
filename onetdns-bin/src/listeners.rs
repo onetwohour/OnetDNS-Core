@@ -506,6 +506,8 @@ pub(crate) struct ListenerSet {
     dnscrypt: Mutex<Vec<DnscryptListener>>,
     /// Open sockets that listeners take before binding their address.
     inherited: Mutex<SocketPool>,
+    /// The management server, for the DoH listener on the shared address.
+    dashboard: doh::DashboardSlot,
 }
 
 /// Listeners that no longer read their sockets. Dropping them waits until the connections they
@@ -550,6 +552,13 @@ impl Drop for DnscryptListener {
 }
 
 impl ListenerSet {
+    pub(crate) fn with_dashboard(dashboard: doh::DashboardSlot) -> Self {
+        Self {
+            dashboard,
+            ..Self::default()
+        }
+    }
+
     /// Every listener stops reading its listening sockets and closes its handles to them; returns
     /// once none reads them. Connections already accepted are served until `close_all`.
     pub(crate) fn stop_reading(&self) {
@@ -1027,6 +1036,7 @@ fn reconcile_encrypted(
                         oblivious,
                         set.encrypted_tcp_admission.clone(),
                         shutdown.clone(),
+                        Some(set.dashboard.at(addr)),
                     )
                 })
                 .map_err(|error| listener_open_error("DoH", addr, &error))

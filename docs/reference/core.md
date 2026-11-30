@@ -127,7 +127,7 @@ listen_doh = ["0.0.0.0:443"]
 # Requires appropriate TLS certificate/key configuration.
 ```
 
-IP addresses and ports that accept DoH requests.
+IP addresses and ports that accept DoH requests. One of them can also be `control_listen_https` to serve the dashboard on the same port; see [`control_listen_https`](administration.md#control_listen_https).
 
 ### `listen_doq`
 
@@ -234,7 +234,7 @@ Networks (CIDR) relayed queries may go to even though they are not public addres
 doh_path = "/dns-query"
 ```
 
-HTTP path used for DoH requests, normally /dns-query.
+HTTP path used for DoH requests, normally /dns-query. If the dashboard shares a DoH address, this path must not overlap a dashboard path.
 
 ### `odoh_target`
 

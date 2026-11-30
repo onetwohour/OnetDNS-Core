@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::frame::{self, error_code, flags, frame_type, settings, DEFAULT_MAX_FRAME};
 use crate::hpack::{self, Decoder};
 use crate::wire::{read_exact, read_frame, send_frame, strip_headers, strip_padding};
-use crate::{valid_header_field, H2Error};
+use crate::{token_byte, valid_header_field, H2Error};
 
 struct StreamState {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
@@ -14,6 +15,8 @@ struct StreamState {
     end_stream: bool,
     /// Receive window left on this stream; consumed bytes are returned with WINDOW_UPDATE.
     recv_window: i64,
+    /// Goes to the web server; set when the headers are complete.
+    web: bool,
 }
 
 impl Default for StreamState {
@@ -24,6 +27,7 @@ impl Default for StreamState {
             have_headers: false,
             end_stream: false,
             recv_window: INITIAL_WINDOW,
+            web: false,
         }
     }
 }
@@ -40,6 +44,8 @@ enum AppResponse {
     Status(&'static str),
     Dns(DohAnswer),
     Http(HttpReply),
+    /// Web server response; may exceed the response buffer limit when nothing else is queued.
+    Web(HttpReply),
     /// No answer for this request alone: HTTP/2 resets its stream and keeps the connection.
     Reset,
 }
@@ -47,7 +53,7 @@ enum AppResponse {
 /// A response that is not a DNS answer: status, fields after it, and body.
 struct HttpReply {
     status: String,
-    fields: Vec<(&'static str, String)>,
+    fields: Vec<(Cow<'static, str>, String)>,
     body: Vec<u8>,
 }
 
@@ -57,8 +63,8 @@ impl HttpReply {
         Self {
             status: "200".to_string(),
             fields: vec![
-                ("content-type", ODOH_MEDIA_TYPE.to_string()),
-                ("cache-control", "no-cache, no-store".to_string()),
+                ("content-type".into(), ODOH_MEDIA_TYPE.to_string()),
+                ("cache-control".into(), "no-cache, no-store".to_string()),
             ],
             body,
         }
@@ -67,7 +73,10 @@ impl HttpReply {
     fn odoh_configs(body: Vec<u8>) -> Self {
         Self {
             status: "200".to_string(),
-            fields: vec![("content-type", "application/octet-stream".to_string())],
+            fields: vec![(
+                "content-type".into(),
+                "application/octet-stream".to_string(),
+            )],
             body,
         }
     }
@@ -76,7 +85,7 @@ impl HttpReply {
     fn proxy_status(status: String, parameter: String) -> Self {
         Self {
             status,
-            fields: vec![("proxy-status", format!("OnetDNS; {parameter}"))],
+            fields: vec![("proxy-status".into(), format!("OnetDNS; {parameter}"))],
             body: Vec::new(),
         }
     }
@@ -86,8 +95,8 @@ impl HttpReply {
         Self {
             status: "200".to_string(),
             fields: vec![
-                ("content-type", OHTTP_RESPONSE_MEDIA_TYPE.to_string()),
-                ("cache-control", "private, no-store".to_string()),
+                ("content-type".into(), OHTTP_RESPONSE_MEDIA_TYPE.to_string()),
+                ("cache-control".into(), "private, no-store".to_string()),
             ],
             body,
         }
@@ -96,7 +105,7 @@ impl HttpReply {
     fn ohttp_keys(body: Vec<u8>) -> Self {
         Self {
             status: "200".to_string(),
-            fields: vec![("content-type", OHTTP_KEYS_MEDIA_TYPE.to_string())],
+            fields: vec![("content-type".into(), OHTTP_KEYS_MEDIA_TYPE.to_string())],
             body,
         }
     }
@@ -172,6 +181,17 @@ pub trait ObliviousHttp {
     /// An Encapsulated Request POSTed to a path `relays` accepted, passed to that resource's
     /// gateway.
     fn relay(&self, path: &[u8], encapsulated: &[u8]) -> ObliviousReply;
+}
+
+/// A web server sharing a DoH listener. It gets non-DNS requests as HTTP/1.1; its HTTP/1.1
+/// response is sent in the client's protocol.
+pub trait Web {
+    /// Request body limit; a larger body resets the stream.
+    fn max_body(&self) -> usize;
+
+    /// `request` is a complete HTTP/1.1 request with Content-Length. An empty or unparsable
+    /// response becomes 502.
+    fn answer(&self, request: Vec<u8>) -> Vec<u8>;
 }
 
 pub enum GatewayReply {
@@ -420,6 +440,53 @@ const MAX_STREAM_ID: u32 = 0x7fff_ffff;
 const DRAIN_PING: [u8; 8] = *b"draining";
 
 /// Open streams: those still receiving plus those with a response pending.
+/// Whether a request on a shared listener is DNS: `doh_path` and below, and the Oblivious paths.
+/// `/` is also the web server's, so there only `GET ?dns=` and POST application/dns-message are.
+fn serves_dns(
+    method: &[u8],
+    target: &[u8],
+    media: Option<Media>,
+    expected_path: &str,
+    ohttp: Option<&dyn ObliviousHttp>,
+) -> bool {
+    let path_only = target.split(|&b| b == b'?').next().unwrap_or(b"");
+    if path_only == b"/" {
+        return match method {
+            b"GET" => get_dns_param(target).is_some(),
+            b"POST" => media == Some(Media::Dns),
+            _ => false,
+        };
+    }
+    path_only == ODOH_CONFIGS_PATH.as_bytes()
+        || path_only == OHTTP_GATEWAY_PATH.as_bytes()
+        || ohttp.is_some_and(|ohttp| ohttp.relays(path_only))
+        || match_doh_path(path_only, expected_path).is_some()
+}
+
+/// `serves_dns` for HTTP/2 headers. No `:path` means malformed; the DoH checks reject it.
+fn h2_serves_dns(
+    headers: &[(Vec<u8>, Vec<u8>)],
+    expected_path: &str,
+    ohttp: Option<&dyn ObliviousHttp>,
+) -> bool {
+    let field = |wanted: &[u8]| {
+        headers
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.as_slice())
+    };
+    let Some(path) = field(b":path") else {
+        return true;
+    };
+    serves_dns(
+        field(b":method").unwrap_or_default(),
+        path,
+        field(b"content-type").map(Media::of),
+        expected_path,
+        ohttp,
+    )
+}
+
 fn concurrent_streams(
     streams: &HashMap<u32, StreamState>,
     pending: &HashMap<u32, PendingBody>,
@@ -464,10 +531,67 @@ pub fn serve_doh_with_deadline_reset<S, H, R>(
     stream: &mut S,
     expected_path: &str,
     handler: H,
+    reset_deadline: R,
+    draining: &AtomicBool,
+    oblivious: Option<&dyn Oblivious>,
+    ohttp: Option<&dyn ObliviousHttp>,
+) -> Result<(), H2Error>
+where
+    S: Read + Write,
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+    R: FnMut(&mut S),
+{
+    serve_h2(
+        stream,
+        expected_path,
+        handler,
+        reset_deadline,
+        draining,
+        oblivious,
+        ohttp,
+        None,
+    )
+}
+
+/// `serve_doh_with_deadline_reset`, with non-DNS requests sent to `web` on this thread.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_shared_with_deadline_reset<S, H, R>(
+    stream: &mut S,
+    expected_path: &str,
+    handler: H,
+    reset_deadline: R,
+    draining: &AtomicBool,
+    oblivious: Option<&dyn Oblivious>,
+    ohttp: Option<&dyn ObliviousHttp>,
+    web: &dyn Web,
+) -> Result<(), H2Error>
+where
+    S: Read + Write,
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+    R: FnMut(&mut S),
+{
+    serve_h2(
+        stream,
+        expected_path,
+        handler,
+        reset_deadline,
+        draining,
+        oblivious,
+        ohttp,
+        Some(web),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_h2<S, H, R>(
+    stream: &mut S,
+    expected_path: &str,
+    handler: H,
     mut reset_deadline: R,
     draining: &AtomicBool,
     oblivious: Option<&dyn Oblivious>,
     ohttp: Option<&dyn ObliviousHttp>,
+    web: Option<&dyn Web>,
 ) -> Result<(), H2Error>
 where
     S: Read + Write,
@@ -683,6 +807,7 @@ where
                         continue;
                     }
                     if let Some(st) = streams.get_mut(&h.stream_id) {
+                        st.web = web.is_some() && !h2_serves_dns(&headers, expected_path, ohttp);
                         st.headers = headers;
                         st.have_headers = true;
                     }
@@ -693,7 +818,7 @@ where
                 if h.has_flag(flags::END_HEADERS) && h.has_flag(flags::END_STREAM) {
                     if let Some(st) = streams.remove(&h.stream_id) {
                         let Some(response) =
-                            process_request(st, expected_path, &handler, oblivious, ohttp)?
+                            process_request(st, expected_path, &handler, oblivious, ohttp, web)?
                         else {
                             return Ok(());
                         };
@@ -736,6 +861,7 @@ where
                         continue;
                     }
                     if let Some(st) = streams.get_mut(&h.stream_id) {
+                        st.web = web.is_some() && !h2_serves_dns(&hdrs, expected_path, ohttp);
                         st.headers = hdrs;
                         st.have_headers = true;
                     }
@@ -747,8 +873,14 @@ where
                         .unwrap_or(false);
                     if end_stream {
                         if let Some(st) = streams.remove(&h.stream_id) {
-                            let Some(response) =
-                                process_request(st, expected_path, &handler, oblivious, ohttp)?
+                            let Some(response) = process_request(
+                                st,
+                                expected_path,
+                                &handler,
+                                oblivious,
+                                ohttp,
+                                web,
+                            )?
                             else {
                                 return Ok(());
                             };
@@ -791,8 +923,12 @@ where
                     return Err(H2Error::Protocol);
                 }
                 let data = strip_padding(&payload, h.flags)?;
-                let too_large = st.body.len().saturating_add(data.len()) > MAX_H2_BODY
-                    || buffered_requests.saturating_add(data.len()) > MAX_H2_BUFFERED_REQUESTS;
+                let web_body = web.map_or(0, Web::max_body);
+                let max_body = if st.web { web_body } else { MAX_H2_BODY };
+                // Per connection: the DNS buffer plus one web body.
+                let too_large = st.body.len().saturating_add(data.len()) > max_body
+                    || buffered_requests.saturating_add(data.len())
+                        > MAX_H2_BUFFERED_REQUESTS + web_body;
                 if !too_large {
                     st.body.extend_from_slice(data);
                 }
@@ -808,7 +944,7 @@ where
                 if h.has_flag(flags::END_STREAM) {
                     if let Some(st) = streams.remove(&h.stream_id) {
                         let Some(response) =
-                            process_request(st, expected_path, &handler, oblivious, ohttp)?
+                            process_request(st, expected_path, &handler, oblivious, ohttp, web)?
                         else {
                             return Ok(());
                         };
@@ -950,15 +1086,22 @@ pub(crate) const STATUS_UNSUPPORTED_MEDIA_TYPE: &str = "415";
 /// Sent in the Allow header of a 405.
 pub(crate) const ALLOWED_METHODS: &str = "GET, POST";
 
-/// Pseudo-headers come before regular ones, once each, and a content-length must match the body.
-/// Loosening the order or duplicate rules is a request smuggling path: a front end and this server
-/// would read the same bytes as different requests.
-///
-/// The media type is that of a POST body; a GET has none.
-fn valid_doh_request_headers(
+/// Header checks shared by DoH and web requests.
+struct RequestHead<'a> {
+    method: &'a [u8],
+    path: &'a [u8],
+    authority: &'a [u8],
+    content_length: Option<usize>,
+    content_type: Option<&'a [u8]>,
+}
+
+/// Pseudo-headers come before regular ones, once each. Loosening the order or duplicate rules is a
+/// request smuggling path: a front end and this server would read the same bytes as different
+/// requests.
+fn request_head(
     headers: &[(Vec<u8>, Vec<u8>)],
-    body_len: usize,
-) -> Result<(&[u8], &[u8], Option<Media>), &'static str> {
+    max_body: usize,
+) -> Result<RequestHead<'_>, &'static str> {
     let mut method = None;
     let mut scheme = None;
     let mut authority = None;
@@ -1010,14 +1153,14 @@ fn valid_doh_request_headers(
                 .ok()
                 .and_then(|text| text.parse::<usize>().ok())
                 .ok_or(STATUS_BAD_REQUEST)?;
-            if length > MAX_H2_BODY || content_length.replace(length).is_some() {
+            if length > max_body || content_length.replace(length).is_some() {
                 return Err(STATUS_BAD_REQUEST);
             }
         } else if name == b"content-type" {
             // A different type and a duplicated header mean different things. A duplicate is a
             // request smuggling path and stays 400; a different type is 415, so the client can fix
             // it.
-            if content_type.replace(Media::of(value)).is_some() {
+            if content_type.replace(value.as_slice()).is_some() {
                 return Err(STATUS_BAD_REQUEST);
             }
         } else if name == b"host" {
@@ -1038,12 +1181,33 @@ fn valid_doh_request_headers(
     {
         return Err(STATUS_BAD_REQUEST);
     }
+    Ok(RequestHead {
+        method,
+        path,
+        authority,
+        content_length,
+        content_type,
+    })
+}
+
+/// A content-length must match the body. The media type is that of a POST body; a GET has none.
+fn valid_doh_request_headers(
+    headers: &[(Vec<u8>, Vec<u8>)],
+    body_len: usize,
+) -> Result<(&[u8], &[u8], Option<Media>), &'static str> {
+    let RequestHead {
+        method,
+        path,
+        content_length,
+        content_type,
+        ..
+    } = request_head(headers, MAX_H2_BODY)?;
     match method {
         b"POST" => {
             if content_length.is_some_and(|length| length != body_len) {
                 return Err(STATUS_BAD_REQUEST);
             }
-            match content_type {
+            match content_type.map(Media::of) {
                 Some(Media::Other) | None => Err(STATUS_UNSUPPORTED_MEDIA_TYPE),
                 media => Ok((method, path, media)),
             }
@@ -1056,6 +1220,100 @@ fn valid_doh_request_headers(
     }
 }
 
+/// Converts an HTTP/2 request to HTTP/1.1. Cookies are joined with "; " (RFC 9113). Method and
+/// path go into the request line, so spaces and control bytes are rejected.
+fn web_request(
+    headers: &[(Vec<u8>, Vec<u8>)],
+    body: &[u8],
+    max_body: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let head = request_head(headers, max_body)?;
+    if head
+        .content_length
+        .is_some_and(|length| length != body.len())
+        || !head.method.iter().all(|&byte| token_byte(byte))
+        || !head.path.starts_with(b"/")
+        || !head.path.iter().all(u8::is_ascii_graphic)
+    {
+        return Err(STATUS_BAD_REQUEST);
+    }
+    let mut out = Vec::with_capacity(512 + body.len());
+    for part in [
+        head.method,
+        b" ",
+        head.path,
+        b" HTTP/1.1\r\nhost: ",
+        head.authority,
+    ] {
+        out.extend_from_slice(part);
+    }
+    out.extend_from_slice(b"\r\n");
+    let mut cookie = Vec::new();
+    for (name, value) in headers.iter().filter(|(name, _)| !name.starts_with(b":")) {
+        match name.as_slice() {
+            b"host" | b"content-length" | b"te" => {}
+            b"cookie" => {
+                if !cookie.is_empty() {
+                    cookie.extend_from_slice(b"; ");
+                }
+                cookie.extend_from_slice(value);
+            }
+            _ => {
+                for part in [name.as_slice(), b": ", value, b"\r\n"] {
+                    out.extend_from_slice(part);
+                }
+            }
+        }
+    }
+    if !cookie.is_empty() {
+        for part in [b"cookie: ".as_slice(), &cookie, b"\r\n"] {
+            out.extend_from_slice(part);
+        }
+    }
+    if !body.is_empty() || head.content_length.is_some() {
+        out.extend_from_slice(format!("content-length: {}\r\n", body.len()).as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+/// Converts the web server's HTTP/1.1 response for HTTP/2: drops connection-specific headers and
+/// recomputes content-length. `None` for anything else, including 1xx.
+fn web_reply(response: &[u8]) -> Option<HttpReply> {
+    let end = find_sub(response, b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&response[..end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let status = lines.next()?.strip_prefix("HTTP/1.1 ")?.get(..3)?;
+    if !status.bytes().all(|byte| byte.is_ascii_digit()) || status < "200" {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        let name = name.to_ascii_lowercase();
+        let value = value.trim_matches([' ', '\t']);
+        if !valid_header_field(name.as_bytes(), value.as_bytes()) {
+            return None;
+        }
+        match name.as_str() {
+            "content-length" => length = Some(value.parse::<usize>().ok()?),
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {}
+            _ => fields.push((Cow::Owned(name), value.to_string())),
+        }
+    }
+    let body = &response[end + 4..];
+    if length.is_some_and(|length| length != body.len()) {
+        return None;
+    }
+    Some(HttpReply {
+        status: status.to_string(),
+        fields,
+        body: body.to_vec(),
+    })
+}
+
 /// GET decodes the base64url `dns` parameter; POST uses the body as is. `None` means the handler
 /// chose not to answer.
 fn process_request<H>(
@@ -1064,12 +1322,24 @@ fn process_request<H>(
     handler: &H,
     oblivious: Option<&dyn Oblivious>,
     ohttp: Option<&dyn ObliviousHttp>,
+    web: Option<&dyn Web>,
 ) -> Result<Option<AppResponse>, H2Error>
 where
     H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
 {
     if !st.have_headers {
         return Err(H2Error::Protocol);
+    }
+    if let Some(web) = web.filter(|_| st.web) {
+        return Ok(Some(
+            match web_request(&st.headers, &st.body, web.max_body()) {
+                Ok(request) => match web_reply(&web.answer(request)) {
+                    Some(reply) => AppResponse::Web(reply),
+                    None => AppResponse::Status(STATUS_BAD_GATEWAY),
+                },
+                Err(status) => AppResponse::Status(status),
+            },
+        ));
     }
     let (method, path, media) = match valid_doh_request_headers(&st.headers, st.body.len()) {
         Ok(head) => head,
@@ -1144,15 +1414,21 @@ fn queue_response<S: Write>(
             let reply = HttpReply {
                 status: "200".to_string(),
                 fields: vec![
-                    ("content-type", "application/dns-message".to_string()),
-                    ("cache-control", format!("max-age={}", answer.max_age)),
+                    ("content-type".into(), "application/dns-message".to_string()),
+                    (
+                        "cache-control".into(),
+                        format!("max-age={}", answer.max_age),
+                    ),
                 ],
                 body: answer.body,
             };
-            return queue_reply(stream, sid, reply, pending, stream_windows);
+            return queue_reply(stream, sid, reply, false, pending, stream_windows);
         }
         AppResponse::Http(reply) => {
-            return queue_reply(stream, sid, reply, pending, stream_windows);
+            return queue_reply(stream, sid, reply, false, pending, stream_windows);
+        }
+        AppResponse::Web(reply) => {
+            return queue_reply(stream, sid, reply, true, pending, stream_windows);
         }
         AppResponse::Reset => {
             send_rst_stream(stream, sid, error_code::CANCEL)?;
@@ -1163,10 +1439,13 @@ fn queue_response<S: Write>(
     Ok(())
 }
 
+/// `alone_any_size`: a web response may exceed the buffer limit, so it is refused only when other
+/// responses are queued.
 fn queue_reply<S: Write>(
     stream: &mut S,
     sid: u32,
     reply: HttpReply,
+    alone_any_size: bool,
     pending: &mut HashMap<u32, PendingBody>,
     stream_windows: &mut HashMap<u32, i64>,
 ) -> Result<(), H2Error> {
@@ -1174,7 +1453,9 @@ fn queue_reply<S: Write>(
     let buffered_responses = pending.values().fold(0usize, |size, response| {
         size.saturating_add(response.body.len().saturating_sub(response.offset))
     });
-    if buffered_responses.saturating_add(body.len()) > MAX_H2_BUFFERED_RESPONSES {
+    if buffered_responses.saturating_add(body.len()) > MAX_H2_BUFFERED_RESPONSES
+        && !(alone_any_size && buffered_responses == 0)
+    {
         pending.remove(&sid);
         stream_windows.remove(&sid);
         return send_rst_stream(stream, sid, error_code::REFUSED_STREAM);
@@ -1185,7 +1466,7 @@ fn queue_reply<S: Write>(
         reply
             .fields
             .iter()
-            .map(|(name, value)| (*name, value.as_str())),
+            .map(|(name, value)| (name.as_ref(), value.as_str())),
     );
     fields.push(("content-length", &content_length));
     let block = hpack::encode_response(&fields);
@@ -1222,6 +1503,8 @@ pub fn match_doh_path(path_only: &[u8], expected: &str) -> Option<Option<String>
 }
 
 const MAX_H1_HEADERS: usize = 16 * 1024;
+/// Same as the management server's limit.
+const MAX_SHARED_H1_HEADERS: usize = 64 * 1024;
 
 const MAX_H1_BODY: usize = 64 * 1024;
 
@@ -1240,7 +1523,7 @@ pub fn serve_doh_h1_with_deadline_reset<S, H, R>(
     stream: &mut S,
     expected_path: &str,
     handler: H,
-    mut reset_deadline: R,
+    reset_deadline: R,
     oblivious: Option<&dyn Oblivious>,
     ohttp: Option<&dyn ObliviousHttp>,
 ) -> Result<(), H2Error>
@@ -1249,17 +1532,76 @@ where
     H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
     R: FnMut(&mut S),
 {
+    serve_h1(
+        stream,
+        expected_path,
+        handler,
+        reset_deadline,
+        oblivious,
+        ohttp,
+        None,
+    )
+}
+
+/// `serve_doh_h1_with_deadline_reset` for a shared listener. A non-DNS request is not answered;
+/// the bytes read so far are returned so the web server can take over the connection.
+pub fn serve_shared_h1_with_deadline_reset<S, H, R>(
+    stream: &mut S,
+    expected_path: &str,
+    handler: H,
+    reset_deadline: R,
+    oblivious: Option<&dyn Oblivious>,
+    ohttp: Option<&dyn ObliviousHttp>,
+) -> Result<Option<Vec<u8>>, H2Error>
+where
+    S: Read + Write,
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+    R: FnMut(&mut S),
+{
+    let mut web = None;
+    serve_h1(
+        stream,
+        expected_path,
+        handler,
+        reset_deadline,
+        oblivious,
+        ohttp,
+        Some(&mut web),
+    )?;
+    Ok(web)
+}
+
+fn serve_h1<S, H, R>(
+    stream: &mut S,
+    expected_path: &str,
+    handler: H,
+    mut reset_deadline: R,
+    oblivious: Option<&dyn Oblivious>,
+    ohttp: Option<&dyn ObliviousHttp>,
+    web: Option<&mut Option<Vec<u8>>>,
+) -> Result<(), H2Error>
+where
+    S: Read + Write,
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+    R: FnMut(&mut S),
+{
     reset_deadline(stream);
+    // Before routing, allow the web server's header limit.
+    let max_headers = if web.is_some() {
+        MAX_SHARED_H1_HEADERS
+    } else {
+        MAX_H1_HEADERS
+    };
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
     let header_end = loop {
         if let Some(pos) = find_sub(&buf, b"\r\n\r\n") {
-            if pos > MAX_H1_HEADERS {
+            if pos > max_headers {
                 return write_h1_status(stream, "431 Request Header Fields Too Large");
             }
             break pos;
         }
-        if buf.len() > MAX_H1_HEADERS {
+        if buf.len() > max_headers {
             return write_h1_status(stream, "431 Request Header Fields Too Large");
         }
         let n = stream.read(&mut tmp).map_err(|_| H2Error::Io)?;
@@ -1355,6 +1697,12 @@ where
 
     if transfer_encoding || !host_seen {
         return write_h1_status(stream, "400 Bad Request");
+    }
+    if let Some(web) = web {
+        if !serves_dns(method, target, content_type, expected_path, ohttp) {
+            *web = Some(buf);
+            return Ok(());
+        }
     }
 
     let path_only = target.split(|&b| b == b'?').next().unwrap_or(b"");
@@ -1457,7 +1805,7 @@ fn write_h1_app_response<S: Write>(stream: &mut S, response: AppResponse) -> Res
     match response {
         AppResponse::Status(status) => write_h1_status(stream, &h1_status_line(status)),
         AppResponse::Dns(answer) => write_h1_response(stream, &answer.body, answer.max_age),
-        AppResponse::Http(reply) => write_h1_reply(stream, reply),
+        AppResponse::Http(reply) | AppResponse::Web(reply) => write_h1_reply(stream, reply),
         // Every HTTP/1.1 response here closes the connection, which then carries nothing else.
         AppResponse::Reset => Ok(()),
     }
@@ -3698,5 +4046,301 @@ mod tests {
         );
         drop(client);
         server.join().unwrap();
+    }
+
+    struct FixedWeb {
+        seen: std::sync::Mutex<Vec<Vec<u8>>>,
+        response: Vec<u8>,
+    }
+
+    impl Web for FixedWeb {
+        fn max_body(&self) -> usize {
+            1 << 20
+        }
+
+        fn answer(&self, request: Vec<u8>) -> Vec<u8> {
+            self.seen.lock().unwrap().push(request);
+            self.response.clone()
+        }
+    }
+
+    fn fixed_web(response: Vec<u8>) -> std::sync::Arc<FixedWeb> {
+        std::sync::Arc::new(FixedWeb {
+            seen: std::sync::Mutex::new(Vec::new()),
+            response,
+        })
+    }
+
+    fn spawn_shared(
+        web: std::sync::Arc<FixedWeb>,
+    ) -> (
+        std::net::SocketAddr,
+        thread::JoinHandle<Result<(), H2Error>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut stream = deadline_accept(&listener);
+            serve_shared_with_deadline_reset(
+                &mut stream,
+                "/dns-query",
+                |query: &[u8], _: Option<&str>| answer(query.to_vec()),
+                |_| {},
+                &AtomicBool::new(false),
+                None,
+                None,
+                &*web,
+            )
+        });
+        (addr, server)
+    }
+
+    fn get_block(path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+        let mut fields = vec![
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "dns.test"),
+            (":path", path),
+        ];
+        fields.extend_from_slice(extra);
+        hpack::encode_response(&fields)
+    }
+
+    /// The decoded response headers of `sid`.
+    fn response_headers(
+        frames: &[(frame::FrameHeader, Vec<u8>)],
+        sid: u32,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut dec = Decoder::new(4096);
+        let mut found = Vec::new();
+        for (h, payload) in frames {
+            if h.frame_type == frame_type::HEADERS {
+                let block = dec
+                    .decode(strip_headers(payload, h.flags).unwrap())
+                    .unwrap();
+                if h.stream_id == sid {
+                    found = block;
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    /// A page goes to the web server as HTTP/1.1 with cookies joined, and its response loses the
+    /// HTTP/1.1 connection headers. DNS on the same connection still works.
+    fn a_shared_listener_passes_other_requests_to_the_web_server() {
+        let web = fixed_web(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 4\r\nConnection: close\r\n\r\npage"
+                .to_vec(),
+        );
+        let (addr, server) = spawn_shared(web.clone());
+        let mut client = h2_connect(addr);
+        let page = get_block(
+            "/",
+            &[
+                ("accept", "text/html"),
+                ("cookie", "a=1"),
+                ("cookie", "b=2"),
+            ],
+        );
+        send_frame(
+            &mut client,
+            frame_type::HEADERS,
+            flags::END_HEADERS | flags::END_STREAM,
+            1,
+            &page,
+        )
+        .unwrap();
+        let query = vec![0x12, 0x34, 0x01, 0x00];
+        open_stream(&mut client, 3, &doh_post_header_block());
+        send_frame(&mut client, frame_type::DATA, flags::END_STREAM, 3, &query).unwrap();
+        let frames = barrier(&mut client);
+
+        assert_eq!(
+            web.seen.lock().unwrap().as_slice(),
+            [b"GET / HTTP/1.1\r\nhost: dns.test\r\naccept: text/html\r\ncookie: a=1; b=2\r\n\r\n"
+                .to_vec()],
+            "웹 서버가 받은 요청이 다릅니다"
+        );
+        let headers = response_headers(&frames, 1);
+        let values = |name: &[u8]| {
+            headers
+                .iter()
+                .filter(|(have, _)| have == name)
+                .map(|(_, value)| value.as_slice())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(b":status"), [b"200".as_slice()]);
+        assert_eq!(values(b"content-type"), [b"text/html".as_slice()]);
+        assert_eq!(values(b"set-cookie"), [b"a=1".as_slice(), b"b=2"]);
+        assert_eq!(values(b"content-length"), [b"4".as_slice()]);
+        assert!(values(b"connection").is_empty(), "{headers:?}");
+        assert_eq!(answered_on(&frames, 1), b"page");
+        assert_eq!(
+            answered_on(&frames, 3),
+            query,
+            "같은 연결의 DNS 질의를 웹 서버로 보냄"
+        );
+        drop(client);
+        let _ = server.join();
+    }
+
+    #[test]
+    /// A page larger than the response buffer is sent when nothing else is queued.
+    fn a_large_page_is_sent_when_it_waits_alone() {
+        let body = vec![b'x'; MAX_H2_BUFFERED_RESPONSES * 2];
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+        response.extend_from_slice(&body);
+        let (addr, server) = spawn_shared(fixed_web(response));
+        let mut client = h2_connect(addr);
+        send_frame(
+            &mut client,
+            frame_type::HEADERS,
+            flags::END_HEADERS | flags::END_STREAM,
+            1,
+            &get_block("/react-dom.js", &[]),
+        )
+        .unwrap();
+        let frames = barrier(&mut client);
+        assert!(resets(&frames).is_empty(), "{:?}", resets(&frames));
+        assert!(response_headers(&frames, 1)
+            .iter()
+            .any(|(name, value)| name == b":status" && value == b"200"));
+        assert_eq!(answered_on(&frames, 1).len(), INITIAL_WINDOW as usize);
+        drop(client);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn only_dns_queries_at_the_root_are_kept_from_the_web_server() {
+        let dns = |method: &[u8], target: &[u8], media| {
+            serves_dns(method, target, media, "/dns-query", None)
+        };
+        assert!(!dns(b"GET", b"/", None), "첫 화면을 DNS로 받음");
+        assert!(dns(b"GET", b"/?dns=q80BAAABAAAAAAAA", None));
+        assert!(!dns(b"GET", b"/?dns=", None));
+        assert!(dns(b"POST", b"/", Some(Media::Dns)));
+        assert!(!dns(b"POST", b"/", Some(Media::Other)));
+        assert!(!dns(b"GET", b"/v1/status", None));
+        assert!(!dns(b"GET", b"/healthz", None));
+        assert!(dns(b"GET", b"/dns-query", None));
+        assert!(dns(b"POST", b"/dns-query/phone", Some(Media::Dns)));
+        assert!(dns(b"GET", ODOH_CONFIGS_PATH.as_bytes(), None));
+        assert!(dns(b"POST", OHTTP_GATEWAY_PATH.as_bytes(), None));
+    }
+
+    #[test]
+    /// `:method` and `:path` go into the request line and must not break it; HTTP/2 header rules
+    /// still apply.
+    fn web_requests_keep_the_request_line_and_header_rules() {
+        let base: [(&'static [u8], &'static [u8]); 3] = [
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"dns.test"),
+        ];
+        let with = |extra: &[(&'static [u8], &'static [u8])]| {
+            let mut fields = base.to_vec();
+            fields.extend_from_slice(extra);
+            owned_headers(&fields)
+        };
+        assert_eq!(
+            web_request(
+                &with(&[
+                    (b":path", b"/v1/login"),
+                    (b"content-type", b"application/json")
+                ]),
+                b"{}",
+                1 << 20
+            )
+            .unwrap(),
+            b"POST /v1/login HTTP/1.1\r\nhost: dns.test\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}"
+        );
+        for (fields, why) in [
+            (with(&[(b":path", b"/a b")]), "경로의 공백"),
+            (with(&[(b":path", b"v1")]), "/로 시작하지 않는 경로"),
+            (
+                with(&[(b":path", b"/"), (b"connection", b"close")]),
+                "연결 전용 헤더",
+            ),
+            (
+                with(&[(b":path", b"/"), (b"Accept", b"*/*")]),
+                "대문자 헤더 이름",
+            ),
+            (
+                with(&[(b":path", b"/"), (b"content-length", b"5")]),
+                "본문과 다른 content-length",
+            ),
+            (
+                with(&[(b":path", b"/"), (b"host", b"other.test")]),
+                ":authority와 다른 host",
+            ),
+        ] {
+            assert_eq!(
+                web_request(&fields, b"", 1 << 20).err(),
+                Some(STATUS_BAD_REQUEST),
+                "{why}"
+            );
+        }
+        assert_eq!(
+            web_request(
+                &with(&[(b":path", b"/"), (b"content-length", b"9")]),
+                b"123456789",
+                8
+            )
+            .err(),
+            Some(STATUS_BAD_REQUEST),
+            "웹 서버 한도를 넘는 본문"
+        );
+    }
+
+    #[test]
+    fn web_replies_that_cannot_pass_as_they_are_become_502() {
+        assert!(web_reply(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").is_none());
+        assert!(web_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab").is_none());
+        assert!(web_reply(b"HTTP/1.1 200 OK\r\nX-Bad: a\nb\r\n\r\n").is_none());
+        assert!(web_reply(b"").is_none());
+        let reply = web_reply(b"HTTP/1.1 404 Not Found\r\nKeep-Alive: 5\r\n\r\n").unwrap();
+        assert_eq!(reply.status, "404");
+        assert!(reply.fields.is_empty());
+    }
+
+    #[test]
+    /// HTTP/1.1 is routed by its first request; a non-DNS request is returned unanswered.
+    fn a_shared_http1_connection_goes_to_the_web_server_on_its_first_request() {
+        let serve = |request: &'static [u8]| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let mut stream = deadline_accept(&listener);
+                serve_shared_h1_with_deadline_reset(
+                    &mut stream,
+                    "/dns-query",
+                    |query: &[u8], _: Option<&str>| answer(query.to_vec()),
+                    |_| {},
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            let mut client = deadline_connect(addr);
+            client.write_all(request).unwrap();
+            let handed = server.join().unwrap();
+            let mut response = Vec::new();
+            if handed.is_none() {
+                let _ = client.read_to_end(&mut response);
+            }
+            (handed, response)
+        };
+        let page: &[u8] = b"POST /v1/login HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let (handed, _) = serve(page);
+        assert_eq!(handed.as_deref(), Some(page));
+        let (handed, response) = serve(
+            b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 2\r\n\r\nqq",
+        );
+        assert_eq!(handed, None, "DNS 질의를 웹 서버로 넘김");
+        assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
+        assert!(response.ends_with(b"qq"));
     }
 }

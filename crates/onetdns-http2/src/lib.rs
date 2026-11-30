@@ -1,7 +1,8 @@
 //! HTTP/2 for DoH, Oblivious DoH and the DoH Oblivious HTTP gateway only, not a general HTTP/2
 //! stack. Only what they use is implemented: the client sends POST with application/dns-message or
 //! application/oblivious-dns-message, and GET only for ODoH target configs. Neither side handles
-//! server push or priority.
+//! server push or priority. A listener shared with a web server forwards other requests to it as
+//! HTTP/1.1 (`server::Web`).
 
 pub mod bhttp;
 pub mod client;
@@ -16,9 +17,10 @@ pub(crate) mod wire;
 pub use client::{H2Client, ObliviousMedia};
 pub use server::{
     serve_doh, serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset,
-    DohAnswer, GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, MAX_ODOH_MESSAGE,
-    MAX_OHTTP_RESPONSE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
-    OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
+    serve_shared_h1_with_deadline_reset, serve_shared_with_deadline_reset, DohAnswer, GatewayReply,
+    Oblivious, ObliviousHttp, ObliviousReply, Web, MAX_ODOH_MESSAGE, MAX_OHTTP_RESPONSE,
+    ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE,
+    OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
 
 /// Whether a header field follows the HTTP/2 rules: a lowercase name of token characters, and a

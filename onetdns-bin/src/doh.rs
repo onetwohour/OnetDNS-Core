@@ -1,9 +1,9 @@
 //! DoH listener: DNS over HTTP/2 over TLS, with HTTP/1.1 for clients that do not negotiate h2.
 
 use std::io;
-use std::net::TcpListener;
 #[cfg(test)]
 use std::net::TcpStream;
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +23,69 @@ use crate::ohttp::OhttpConn;
 use crate::transport_observe;
 
 const DOH_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The management server, set while `control_listen_https` equals a `listen_doh` address. The DoH
+/// listener there forwards non-DNS requests to it.
+#[derive(Clone)]
+pub(crate) struct DashboardSlot(
+    Arc<onetdns_core::ArcSwap<Option<(SocketAddr, Arc<onetdns_control::SharedWeb>)>>>,
+);
+
+impl Default for DashboardSlot {
+    fn default() -> Self {
+        Self(Arc::new(onetdns_core::ArcSwap::from_pointee(None)))
+    }
+}
+
+impl DashboardSlot {
+    pub(crate) fn publish(&self, shared: Option<(SocketAddr, Arc<onetdns_control::SharedWeb>)>) {
+        self.0.store(Arc::new(shared));
+    }
+
+    /// The slot as seen by the DoH listener on `addr`.
+    pub(crate) fn at(&self, addr: SocketAddr) -> DashboardAt {
+        DashboardAt {
+            slot: self.clone(),
+            addr,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DashboardAt {
+    slot: DashboardSlot,
+    addr: SocketAddr,
+}
+
+impl DashboardAt {
+    /// Read per connection, so new connections stop reaching it once the dashboard moves.
+    fn current(&self) -> Option<Arc<onetdns_control::SharedWeb>> {
+        self.slot
+            .0
+            .load()
+            .as_ref()
+            .as_ref()
+            .filter(|(addr, _)| *addr == self.addr)
+            .map(|(_, web)| web.clone())
+    }
+}
+
+/// The management server as the web server of one HTTP/2 connection.
+struct DashboardConn<'a> {
+    web: &'a onetdns_control::SharedWeb,
+    peer: SocketAddr,
+    local: SocketAddr,
+}
+
+impl onetdns_http2::Web for DashboardConn<'_> {
+    fn max_body(&self) -> usize {
+        self.web.max_body()
+    }
+
+    fn answer(&self, request: Vec<u8>) -> Vec<u8> {
+        self.web.answer(request, self.peer, self.local)
+    }
+}
 
 /// max-age for the response. RFC 8484 caps it at the smallest answer TTL, or the SOA MINIMUM for an
 /// empty answer; 0 when there is neither. Without it, intermediate caches would guess a lifetime
@@ -48,8 +111,10 @@ fn doh_answer(response: &Message) -> Result<onetdns_http2::DohAnswer, &'static s
     })
 }
 
-/// Serves DoH on `listener`, already bound, and the oblivious services `oblivious` holds.
-pub fn serve_doh(
+/// Serves DoH on the bound `listener`, the `oblivious` services, and the management server while
+/// `dashboard` holds one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_doh(
     listener: TcpListener,
     tls: Arc<onetdns_core::ArcSwap<ServerConfig>>,
     handler: Arc<NativeServer>,
@@ -57,6 +122,7 @@ pub fn serve_doh(
     oblivious: Option<Arc<ObliviousDoh>>,
     admission: Arc<ConnectionLimiter>,
     shutdown: Arc<AtomicBool>,
+    dashboard: Option<DashboardAt>,
 ) -> io::Result<EncryptedTcpListener> {
     let path = Arc::new(path);
     let drops = handler.clone();
@@ -73,6 +139,7 @@ pub fn serve_doh(
             let handler = handler.clone();
             let path = path.clone();
             let oblivious = oblivious.clone();
+            let dashboard = dashboard.clone();
             let spawned = spawn_bounded_connection_thread("doh-connection", move || {
                 let AdmittedConnection {
                     stream,
@@ -87,6 +154,7 @@ pub fn serve_doh(
                         &handler,
                         &path,
                         oblivious.as_deref(),
+                        dashboard.as_ref(),
                         &signals,
                     )
                 });
@@ -133,9 +201,11 @@ fn serve_conn(
     handler: &NativeServer,
     path: &str,
     oblivious: Option<&ObliviousDoh>,
+    dashboard: Option<&DashboardAt>,
     signals: &ConnectionSignals,
 ) -> Result<(), &'static str> {
     let src = tcp.peer_addr().map_err(|_| "peer_addr")?;
+    let local = tcp.local_addr().map_err(|_| "local_addr")?;
     let mut tcp = signals.watch(DeadlineTcp::new(tcp, Instant::now() + DOH_IO_TIMEOUT));
     let conn = server_handshake(&mut tcp, tls).map_err(|_| "tls_handshake")?;
 
@@ -248,35 +318,74 @@ fn serve_conn(
         .as_ref()
         .map(|conn| conn as &dyn onetdns_http2::Oblivious);
 
-    match alpn.as_deref() {
-        Some(b"h2") => onetdns_http2::serve_doh_with_deadline_reset(
+    let reset = |stream: &mut TlsStream<DeadlineTcp<PrefixedTcp>>| {
+        stream
+            .inner_mut()
+            .set_deadline(Instant::now() + DOH_IO_TIMEOUT)
+    };
+    let web = dashboard.and_then(DashboardAt::current);
+    match (alpn.as_deref(), web) {
+        (Some(b"h2"), None) => onetdns_http2::serve_doh_with_deadline_reset(
             &mut stream,
             path,
             dns,
-            |stream| {
-                stream
-                    .inner_mut()
-                    .set_deadline(Instant::now() + DOH_IO_TIMEOUT)
-            },
+            reset,
             &signals.drain,
             oblivious,
             ohttp,
         )
         .map_err(|_| "http2_connection"),
-
-        _ => onetdns_http2::serve_doh_h1_with_deadline_reset(
+        (Some(b"h2"), Some(web)) => onetdns_http2::serve_shared_with_deadline_reset(
             &mut stream,
             path,
             dns,
-            |stream| {
-                stream
-                    .inner_mut()
-                    .set_deadline(Instant::now() + DOH_IO_TIMEOUT)
+            reset,
+            &signals.drain,
+            oblivious,
+            ohttp,
+            &DashboardConn {
+                web: &web,
+                peer: src,
+                local,
             },
+        )
+        .map_err(|_| "http2_connection"),
+        (_, None) => onetdns_http2::serve_doh_h1_with_deadline_reset(
+            &mut stream,
+            path,
+            dns,
+            reset,
             oblivious,
             ohttp,
         )
         .map_err(|_| "http1_connection"),
+        (_, Some(web)) => {
+            let handed = onetdns_http2::serve_shared_h1_with_deadline_reset(
+                &mut stream,
+                path,
+                dns,
+                reset,
+                oblivious,
+                ohttp,
+            )
+            .map_err(|_| "http1_connection")?;
+            if let Some(mut request) = handed {
+                let (conn, tcp, unread) = stream.into_parts();
+                request.extend_from_slice(&unread);
+                let (socket, ciphertext) = tcp.into_inner().into_parts();
+                web.serve_connection(
+                    socket,
+                    conn,
+                    &ciphertext,
+                    request,
+                    onetdns_control::HandoffSignals {
+                        drain: signals.drain.clone(),
+                        stop: signals.stop_flags(),
+                    },
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -351,6 +460,7 @@ mod tests {
             None,
             Arc::new(ConnectionLimiter::default()),
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
         let client = TcpStream::connect(listener.addr()).unwrap();
@@ -534,6 +644,7 @@ mod tests {
             None,
             Arc::new(ConnectionLimiter::default()),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
         )
         .unwrap();
 
@@ -658,6 +769,7 @@ mod tests {
             Some(odoh_target()),
             Arc::new(ConnectionLimiter::default()),
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
 
@@ -726,6 +838,7 @@ mod tests {
             })),
             Arc::new(ConnectionLimiter::default()),
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
 
@@ -866,6 +979,7 @@ mod tests {
             Some(odoh_target()),
             Arc::new(ConnectionLimiter::default()),
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
         let listed = format!("https://{}/dns-query#dns.test", target.addr());
@@ -887,6 +1001,7 @@ mod tests {
                 })),
                 Arc::new(ConnectionLimiter::default()),
                 Arc::new(AtomicBool::new(false)),
+                None,
             )
             .unwrap()
         };
@@ -1017,6 +1132,7 @@ mod tests {
             })),
             Arc::new(ConnectionLimiter::default()),
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
         let resources = [onetdns_config::OhttpRelay {
@@ -1045,6 +1161,7 @@ mod tests {
                 })),
                 Arc::new(ConnectionLimiter::default()),
                 Arc::new(AtomicBool::new(false)),
+                None,
             )
             .unwrap()
         };
@@ -1160,6 +1277,7 @@ mod tests {
             None,
             Arc::new(ConnectionLimiter::default()),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
         )
         .unwrap();
 
@@ -1192,6 +1310,7 @@ mod tests {
             None,
             Arc::new(ConnectionLimiter::default()),
             Arc::new(AtomicBool::new(false)),
+            None,
         )
         .unwrap();
         let cfg = ClientConfig {

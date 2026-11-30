@@ -77,8 +77,18 @@ impl PrefixedTcp {
         self.stream.peer_addr()
     }
 
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.stream.local_addr()
+    }
+
     pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
         self.stream.set_nonblocking(nonblocking)
+    }
+
+    /// The socket and the admission bytes not yet replayed.
+    pub(crate) fn into_parts(self) -> (TcpStream, Vec<u8>) {
+        let unread = self.prefix[self.offset..].to_vec();
+        (self.stream, unread)
     }
 }
 
@@ -472,6 +482,13 @@ impl ConnectionSignals {
             Some(shutdown) => stream.stop_on(shutdown.clone()),
             None => stream,
         }
+    }
+
+    /// Flags that end the connection immediately.
+    pub(crate) fn stop_flags(&self) -> Vec<Arc<AtomicBool>> {
+        let mut flags = vec![self.stop.clone()];
+        flags.extend(self.shutdown.clone());
+        flags
     }
 
     /// Whether the server or the listener is stopping; a connection ended by that is not counted

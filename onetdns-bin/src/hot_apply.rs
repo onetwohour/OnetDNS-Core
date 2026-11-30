@@ -126,7 +126,7 @@ struct Prepared {
     listeners: Option<SecondaryRestart>,
     raft: Option<SecondaryRestart>,
     lease_sync: Option<SecondaryRestart>,
-    /// `None` when the dashboard address is unchanged.
+    /// `None` when neither the dashboard address nor its sharing with DoH changes.
     rebind: Option<SecondaryRestart>,
     chain: Option<ChainRebuild>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
@@ -339,9 +339,11 @@ impl HotApplyDeps {
         } else {
             None
         };
-        let rebind = if groups.contains(&ApplyGroup::ControlTokens)
-            && (next.control_listen != previous.control_listen
-                || next.control_listen_https != previous.control_listen_https)
+        // Changing `listen_doh` alone can start or stop sharing.
+        let rebind = if next.shared_dashboard_addr() != previous.shared_dashboard_addr()
+            || groups.contains(&ApplyGroup::ControlTokens)
+                && (next.control_listen != previous.control_listen
+                    || next.control_listen_https != previous.control_listen_https)
         {
             Some(
                 control_rebind
@@ -526,6 +528,15 @@ impl HotApplyDeps {
             }
             None => None,
         };
+        // When sharing starts, the dashboard's own listener must close before DoH can bind the
+        // address.
+        let rebind_first = next
+            .shared_dashboard_addr()
+            .is_some_and(|addr| previous.shared_dashboard_addr() != Some(addr));
+        if let Some(rebind) = prepared.rebind.as_ref().filter(|_| rebind_first) {
+            undo.push(|| rebind(previous));
+            undo.check(rebind(next))?;
+        }
         if let Some(sync) = &prepared.listeners {
             undo.push(|| sync(previous));
             undo.check(sync(next))?;
@@ -549,7 +560,7 @@ impl HotApplyDeps {
             undo.push(|| sync(previous));
             undo.check(sync(next))?;
         }
-        if let Some(rebind) = &prepared.rebind {
+        if let Some(rebind) = prepared.rebind.as_ref().filter(|_| !rebind_first) {
             undo.push(|| rebind(previous));
             undo.check(rebind(next))?;
         }

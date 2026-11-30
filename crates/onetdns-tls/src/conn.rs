@@ -919,6 +919,13 @@ impl<S: Read + Write> TlsStream<S> {
     pub fn inner_mut(&mut self) -> &mut S {
         &mut self.inner
     }
+
+    /// Splits into the connection, the transport and decrypted bytes not yet read. Records are read
+    /// whole, so no partial ciphertext is left behind.
+    pub fn into_parts(self) -> (TlsConnection, S, Vec<u8>) {
+        let unread = self.rbuf[self.rpos..].to_vec();
+        (self.conn, self.inner, unread)
+    }
 }
 
 impl<S: Read + Write> Read for TlsStream<S> {

@@ -39,6 +39,24 @@ const MAX_REQUEST_FAILURE_COUNTS: usize = 256;
 /// How long shutdown waits for open connections.
 const CONTROL_DRAIN_GRACE_SECS: u64 = 5;
 
+/// Flags that end a connection early. `drain`: the listener stopped accepting, and a read with
+/// nothing received yet ends after DRAIN_IDLE. `stop`: reads end now. The dashboard WebSocket
+/// closes on either.
+#[derive(Clone, Default)]
+struct ConnectionEnd {
+    drain: Option<Arc<std::sync::atomic::AtomicBool>>,
+    stop: Vec<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl ConnectionEnd {
+    fn ending(&self) -> bool {
+        self.drain
+            .iter()
+            .chain(&self.stop)
+            .any(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// One TCP connection, plain or TLS, shared by the read, write and shutdown paths without
 /// duplicating the OS handle. Socket options and shutdown act on the TCP socket under the TLS layer.
 #[derive(Clone)]
@@ -49,33 +67,65 @@ struct SharedTcp {
 
 /// The socket itself, below any TLS layer.
 #[derive(Clone)]
-struct RawTcp(Arc<TcpStream>);
+enum RawTcp {
+    Socket(Arc<TcpStream>),
+    /// An HTTP/2 request relayed by DoH: reads return EOF and writes are collected.
+    Relayed(Arc<Relayed>),
+}
+
+struct Relayed {
+    peer: SocketAddr,
+    local: SocketAddr,
+    response: Mutex<Vec<u8>>,
+}
 
 impl Read for RawTcp {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut stream = &*self.0;
-        stream.read(buf)
+        match self {
+            Self::Socket(stream) => (&**stream).read(buf),
+            Self::Relayed(_) => Ok(0),
+        }
     }
 }
 
 impl Write for RawTcp {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut stream = &*self.0;
-        stream.write(buf)
+        match self {
+            Self::Socket(stream) => (&**stream).write(buf),
+            Self::Relayed(relayed) => {
+                relayed.response.lock_recover().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        let mut stream = &*self.0;
-        stream.flush()
+        match self {
+            Self::Socket(stream) => (&**stream).flush(),
+            Self::Relayed(_) => Ok(()),
+        }
     }
 }
 
 impl SharedTcp {
     fn new(stream: TcpStream) -> Self {
         Self {
-            socket: RawTcp(Arc::new(stream)),
+            socket: RawTcp::Socket(Arc::new(stream)),
             tls: None,
         }
+    }
+
+    fn relayed(peer: SocketAddr, local: SocketAddr) -> (Self, Arc<Relayed>) {
+        let relayed = Arc::new(Relayed {
+            peer,
+            local,
+            response: Mutex::new(Vec::new()),
+        });
+        let stream = Self {
+            socket: RawTcp::Relayed(relayed.clone()),
+            tls: None,
+        };
+        (stream, relayed)
     }
 
     /// Reads and writes then go through `conn`. `pending` is ciphertext read past the handshake.
@@ -91,7 +141,14 @@ impl SharedTcp {
     }
 
     fn is_tls(&self) -> bool {
-        self.tls.is_some()
+        self.tls.is_some() || matches!(self.socket, RawTcp::Relayed(_))
+    }
+
+    fn socket(&self) -> Option<&TcpStream> {
+        match &self.socket {
+            RawTcp::Socket(stream) => Some(stream),
+            RawTcp::Relayed(_) => None,
+        }
     }
 
     /// Lets the peer tell the end of a TLS response from a truncation.
@@ -102,29 +159,38 @@ impl SharedTcp {
     }
 
     fn peer_addr(&self) -> std::io::Result<SocketAddr> {
-        self.socket.0.peer_addr()
+        match &self.socket {
+            RawTcp::Socket(stream) => stream.peer_addr(),
+            RawTcp::Relayed(relayed) => Ok(relayed.peer),
+        }
     }
 
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.socket.0.local_addr()
+        match &self.socket {
+            RawTcp::Socket(stream) => stream.local_addr(),
+            RawTcp::Relayed(relayed) => Ok(relayed.local),
+        }
     }
 
     /// Applies to every path reading this socket.
     fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.socket.0.set_read_timeout(timeout)
+        self.socket()
+            .map_or(Ok(()), |stream| stream.set_read_timeout(timeout))
     }
 
     fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
-        self.socket.0.set_write_timeout(timeout)
+        self.socket()
+            .map_or(Ok(()), |stream| stream.set_write_timeout(timeout))
     }
 
     /// Non-blocking only during admission.
     fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
-        self.socket.0.set_nonblocking(nonblocking)
+        self.socket()
+            .map_or(Ok(()), |stream| stream.set_nonblocking(nonblocking))
     }
 
     fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
-        self.socket.0.shutdown(how)
+        self.socket().map_or(Ok(()), |stream| stream.shutdown(how))
     }
 }
 
@@ -372,7 +438,10 @@ mod stream_slot_tests {
         let mut shared = SharedTcp::new(client);
         let clone = shared.clone();
 
-        assert!(Arc::ptr_eq(&shared.socket.0, &clone.socket.0));
+        assert!(std::ptr::eq(
+            shared.socket().unwrap(),
+            clone.socket().unwrap()
+        ));
         shared.write_all(b"x").unwrap();
         let mut byte = [0u8; 1];
         server.read_exact(&mut byte).unwrap();
@@ -2307,18 +2376,29 @@ pub struct AppState {
 }
 
 #[derive(Default)]
-/// Serving the dashboard behind a reverse proxy. Only connections from `trusted` may use an
-/// `origins` Host, and only theirs have X-Forwarded-For read; others still need a loopback Host.
+/// Access from other machines. On the plain listener only `trusted` peers may use an `origins`
+/// Host and have X-Forwarded-For read; others need a loopback Host.
 pub struct ProxyPolicy {
     /// Addresses the reverse proxy connects from.
     pub trusted: Vec<IpNet>,
     /// HTTPS origins the proxy serves the dashboard on.
     pub origins: Vec<HttpsOrigin>,
+    /// Allowed remote clients; empty allows all.
+    pub allow: Vec<IpNet>,
 }
 
 impl ProxyPolicy {
     fn trusts(&self, ip: IpAddr) -> bool {
         self.trusted.iter().any(|net| net.contains(&ip))
+    }
+
+    /// An unknown client is allowed only when `allow` is empty.
+    fn admits(&self, client: Option<IpAddr>) -> bool {
+        self.allow.is_empty()
+            || client.is_some_and(|ip| {
+                let ip = ip.to_canonical();
+                self.allow.iter().any(|net| net.contains(&ip))
+            })
     }
 
     /// The first address from the right that is not a trusted proxy: clients can write anything on
@@ -2507,27 +2587,31 @@ fn spawn_control_connection(
                     }
                 }
             };
-            if let Err(error) = served
-            {
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::NotConnected
-                ) {
-                    onetdns_core::debug!(event = "control.connection_closed", transport = "control", peer = %peer, error = %error, "Closed dashboard connection");
-                } else {
-                    record_control_error("connection", Some(peer), error);
-                }
-            }
-        })
-    {
+            record_connection_end(peer, served);
+        }) {
         Ok(thread) => connections.push((shutdown_stream, thread)),
         Err(error) => record_control_error("thread_spawn", Some(peer), error),
+    }
+}
+
+/// Peer closes and timeouts go to the debug log; other errors are recorded.
+fn record_connection_end(peer: SocketAddr, served: std::io::Result<()>) {
+    let Err(error) = served else {
+        return;
+    };
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotConnected
+    ) {
+        onetdns_core::debug!(event = "control.connection_closed", transport = "control", peer = %peer, error = %error, "Closed dashboard connection");
+    } else {
+        record_control_error("connection", Some(peer), error);
     }
 }
 
@@ -2660,6 +2744,128 @@ pub fn serve_https_listener(
     certificate: CertificateSource,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     serve_listener_with(listener, state, shutdown, Some(certificate))
+}
+
+/// The management server on a `listen_doh` address. DoH hands it whole HTTP/1.1 connections and
+/// single HTTP/2 requests that are not DNS. It runs on the DoH connection thread and applies the
+/// HTTPS listener's rules.
+pub struct SharedWeb {
+    state: AppState,
+    /// Same connection limit as the HTTPS listener.
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    /// Set when another management server takes over; open connections then end.
+    retired: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The DoH connection's flags: `drain` when its listener stops accepting, `stop` to end now.
+pub struct HandoffSignals {
+    pub drain: Arc<std::sync::atomic::AtomicBool>,
+    pub stop: Vec<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl SharedWeb {
+    pub fn new(state: AppState, retired: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            state,
+            active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            retired,
+        }
+    }
+
+    /// Request body limit.
+    pub fn max_body(&self) -> usize {
+        MAX_REQUEST_BODY
+    }
+
+    /// Takes over an HTTP/1.1 connection after DoH's TLS handshake. `ciphertext`: bytes DoH read
+    /// but did not decrypt. `request`: plaintext DoH already read, from the start of the request.
+    pub fn serve_connection(
+        &self,
+        socket: TcpStream,
+        tls: onetdns_tls::TlsConnection,
+        ciphertext: &[u8],
+        request: Vec<u8>,
+        signals: HandoffSignals,
+    ) {
+        let Ok(peer) = socket.peer_addr() else {
+            return;
+        };
+        let timeouts = socket
+            .set_read_timeout(Some(Duration::from_secs(CONTROL_READ_TIMEOUT_SECS)))
+            .and_then(|()| {
+                socket.set_write_timeout(Some(Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS)))
+            });
+        if let Err(error) = timeouts {
+            record_control_error("socket_options", Some(peer), error);
+            return;
+        }
+        let mut stream = SharedTcp::new(socket).with_tls(tls, ciphertext);
+        let Some(_slot) = acquire_connection_slot(&self.active) else {
+            record_control_error(
+                "connection_limit",
+                Some(peer),
+                "Too many concurrent management connections",
+            );
+            let _ = write_simple(
+                stream.clone(),
+                "503 Service Unavailable",
+                "text/plain",
+                "Retry-After: 1\r\n",
+                "Too many management requests. Try again shortly",
+            );
+            stream.finish();
+            return;
+        };
+        let mut stop = signals.stop;
+        stop.push(self.retired.clone());
+        let end = ConnectionEnd {
+            drain: Some(signals.drain),
+            stop,
+        };
+        let served = handle_conn_inner(
+            stream.clone(),
+            &self.state,
+            &end,
+            Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
+            request,
+            None,
+        );
+        stream.finish();
+        record_connection_end(peer, served);
+    }
+
+    /// Answers one HTTP/2 request that DoH converted to HTTP/1.1 and returns the HTTP/1.1 response.
+    /// No WebSocket here: HTTP/2 has no Upgrade.
+    pub fn answer(&self, request: Vec<u8>, peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
+        let (stream, relayed) = SharedTcp::relayed(peer, local);
+        let served = match acquire_connection_slot(&self.active) {
+            Some(_slot) => handle_conn_inner(
+                stream,
+                &self.state,
+                &ConnectionEnd::default(),
+                Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
+                request,
+                None,
+            ),
+            None => {
+                record_control_error(
+                    "connection_limit",
+                    Some(peer),
+                    "Too many concurrent management connections",
+                );
+                write_simple(
+                    stream,
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "Retry-After: 1\r\n",
+                    "Too many management requests. Try again shortly",
+                )
+            }
+        };
+        record_connection_end(peer, served);
+        let response = std::mem::take(&mut *relayed.response.lock_recover());
+        response
+    }
 }
 
 fn serve_listener_with(
@@ -2944,6 +3150,8 @@ enum HostRejection {
     Misdirected,
     /// Origin differs from Host.
     CrossOrigin,
+    /// The client is outside `allow`.
+    NotAllowed,
 }
 
 /// Decides from Host and Origin whether to accept the request, and if so who sent it. A loopback
@@ -2954,6 +3162,10 @@ enum HostRejection {
 ///
 /// The HTTPS listener (`https`) answers only at a public origin, from any peer, and ignores
 /// X-Forwarded-For. A loopback origin there would be `https`, which no loopback check expects.
+///
+/// `allow` then filters remote clients. A request from a trusted proxy is checked by its
+/// X-Forwarded-For client even with a loopback Host; otherwise a proxy that passes the client's
+/// Host through would make it look local.
 fn control_caller(
     policy: &ProxyPolicy,
     peer: Option<SocketAddr>,
@@ -2979,6 +3191,17 @@ fn control_caller(
     } else {
         return Err(HostRejection::Misdirected);
     };
+    let forwarded =
+        !forwarded_for.trim().is_empty() && peer.is_some_and(|peer| policy.trusts(peer.ip()));
+    let client = match &route {
+        Route::Https => Some(peer.map(|peer| peer.ip())),
+        Route::Proxied { client } => Some(*client),
+        Route::Local if forwarded => Some(policy.forwarded_client(forwarded_for)),
+        Route::Local => None,
+    };
+    if client.is_some_and(|client| !policy.admits(client)) {
+        return Err(HostRejection::NotAllowed);
+    }
     Ok(Caller {
         peer,
         route,
@@ -3008,7 +3231,7 @@ fn handle_conn(stream: TcpStream, st: &AppState) -> std::io::Result<()> {
     handle_conn_inner(
         SharedTcp::new(stream),
         st,
-        None,
+        &ConnectionEnd::default(),
         Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
         Vec::new(),
         None,
@@ -3023,14 +3246,11 @@ fn handle_conn_until_shutdown(
     prefix: Vec<u8>,
     admission_bytes: Option<AdmissionBytesGuard>,
 ) -> std::io::Result<()> {
-    handle_conn_inner(
-        stream,
-        st,
-        Some(shutdown),
-        request_deadline,
-        prefix,
-        admission_bytes,
-    )
+    let end = ConnectionEnd {
+        drain: Some(shutdown),
+        stop: Vec::new(),
+    };
+    handle_conn_inner(stream, st, &end, request_deadline, prefix, admission_bytes)
 }
 
 /// Whether a `Prefer` header value contains `respond-async` (RFC 7240).
@@ -3049,7 +3269,7 @@ fn prefers_respond_async(value: &str) -> bool {
 fn handle_conn_inner(
     stream: SharedTcp,
     st: &AppState,
-    shutdown: Option<Arc<std::sync::atomic::AtomicBool>>,
+    end: &ConnectionEnd,
     request_deadline: Instant,
     prefix: Vec<u8>,
     admission_bytes: Option<AdmissionBytesGuard>,
@@ -3060,8 +3280,11 @@ fn handle_conn_inner(
         AdmittedTcp::new(stream.clone(), prefix, admission_bytes),
         request_deadline,
     );
-    if let Some(shutdown) = shutdown {
-        deadline_stream = deadline_stream.drain_on(shutdown);
+    if let Some(drain) = &end.drain {
+        deadline_stream = deadline_stream.drain_on(drain.clone());
+    }
+    for stop in &end.stop {
+        deadline_stream = deadline_stream.stop_on(stop.clone());
     }
     let mut reader = BufReader::new(deadline_stream);
 
@@ -3366,6 +3589,20 @@ fn handle_conn_inner(
                 "Cross-origin management requests are not allowed",
             );
         }
+        Err(HostRejection::NotAllowed) => {
+            record_control_error(
+                "client_not_allowed",
+                peer,
+                "Management request from a client outside control_allow",
+            );
+            return write_simple(
+                stream,
+                "403 Forbidden",
+                "text/plain",
+                "",
+                "This address may not use the management server",
+            );
+        }
     };
     caller.filter_apply = filter_apply;
     if has_transfer_encoding {
@@ -3464,6 +3701,7 @@ fn handle_conn_inner(
             &ws_protocols,
             &caller,
             st,
+            end,
         );
     }
 
@@ -3946,6 +4184,7 @@ fn handle_dashboard_websocket(
     protocols: &str,
     caller: &Caller,
     st: &AppState,
+    end: &ConnectionEnd,
 ) -> std::io::Result<()> {
     let offered = protocols
         .split(',')
@@ -4081,6 +4320,7 @@ fn handle_dashboard_websocket(
     let receiver = subscription.receiver;
     let mut closed = false;
     let mut auth_expired = false;
+    let mut going_away = false;
     while !closed {
         while let Ok(command) = reader.commands().try_recv() {
             match command {
@@ -4097,6 +4337,10 @@ fn handle_dashboard_websocket(
         }
         if st.auth.resolve(token, session).is_none() {
             auth_expired = true;
+            break;
+        }
+        if end.ending() {
+            going_away = true;
             break;
         }
 
@@ -4131,7 +4375,14 @@ fn handle_dashboard_websocket(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    let close_payload = if auth_expired { 1008u16 } else { 1000u16 }.to_be_bytes();
+    let close_code = if auth_expired {
+        1008u16
+    } else if going_away {
+        1001
+    } else {
+        1000
+    };
+    let close_payload = close_code.to_be_bytes();
     let _ = ws_write_frame(&mut stream, 0x8, &close_payload);
     Ok(())
 }
@@ -5985,6 +6236,7 @@ mod tests {
         state.proxy.store(Arc::new(ProxyPolicy {
             trusted: Vec::new(),
             origins: vec![HttpsOrigin::parse("https://admin.example.com").unwrap()],
+            allow: Vec::new(),
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6045,6 +6297,175 @@ mod tests {
 
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
+    }
+
+    #[test]
+    /// A shared DoH listener forwards only DASHBOARD_PATHS, so every routed path must be in it.
+    fn every_routed_path_is_a_dashboard_path() {
+        let source = include_str!("api.rs");
+        // LF or CRLF, depending on the checkout.
+        let production = &source[..source.find("\nmod tests {").unwrap()];
+        let mut routed = Vec::new();
+        for opener in [
+            "path == \"/",
+            "path.starts_with(\"/",
+            "path.strip_prefix(\"/",
+            "\", \"/",
+        ] {
+            for (at, _) in production.match_indices(opener) {
+                let literal = &production[at + opener.len() - 1..];
+                routed.push(&literal[..literal.find('"').unwrap()]);
+            }
+        }
+        assert!(routed.len() > 20, "라우팅 경로를 찾지 못함: {routed:?}");
+        for path in routed {
+            assert!(
+                onetdns_core::dashboard_path_overlap(path, false).is_some(),
+                "{path} 가 DASHBOARD_PATHS 에 없습니다"
+            );
+        }
+    }
+
+    /// A shared management server for admin.example.com.
+    fn shared_web() -> (Arc<SharedWeb>, Arc<std::sync::atomic::AtomicBool>) {
+        let state = test_state("adm", "ro");
+        state.proxy.store(Arc::new(ProxyPolicy {
+            trusted: Vec::new(),
+            origins: vec![HttpsOrigin::parse("https://admin.example.com").unwrap()],
+            allow: vec!["127.0.0.0/8".parse().unwrap()],
+        }));
+        let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (Arc::new(SharedWeb::new(state, retired.clone())), retired)
+    }
+
+    /// Acts as DoH: TLS handshake, read the first request bytes, hand over.
+    fn hand_over_one_connection(
+        web: Arc<SharedWeb>,
+        drain: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = test_certificate();
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = accept_before_deadline(&listener).expect("accept");
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let conn = onetdns_tls::server_handshake(&mut tcp, &config).expect("TLS 핸드셰이크");
+            let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
+            let mut first = [0u8; 4];
+            tls.read_exact(&mut first).unwrap();
+            let (conn, tcp, unread) = tls.into_parts();
+            let mut request = first.to_vec();
+            request.extend_from_slice(&unread);
+            web.serve_connection(
+                tcp,
+                conn,
+                &[],
+                request,
+                HandoffSignals {
+                    drain,
+                    stop: Vec::new(),
+                },
+            );
+        });
+        (addr, server)
+    }
+
+    #[test]
+    /// Bytes DoH already read reach the parser first; the response uses DoH's TLS session.
+    fn a_connection_doh_hands_over_is_answered_at_the_public_origin() {
+        let (web, _) = shared_web();
+        let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, server) = hand_over_one_connection(web, drain);
+        let response = https_exchange(
+            addr,
+            "GET /v1/auth HTTP/1.1\r\nHost: admin.example.com\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("\"route\":\"https\""), "{response}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    /// The WebSocket closes with 1001 when the shared server retires.
+    fn the_dashboard_stream_closes_when_the_shared_server_retires() {
+        let (web, retired) = shared_web();
+        let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (addr, server) = hand_over_one_connection(web, drain);
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let client = onetdns_tls::ClientConfig {
+            server_name: "admin.example.com".to_string(),
+            verify_name: true,
+            roots: None,
+            insecure_verifier: Some(
+                onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
+            ),
+            ..Default::default()
+        };
+        let conn = onetdns_tls::client_handshake(&mut tcp, &client).expect("TLS 핸드셰이크");
+        let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
+        tls.write_all(
+            concat!(
+                "GET /v1/dashboard/ws HTTP/1.1\r\n",
+                "Host: admin.example.com\r\n",
+                "Upgrade: websocket\r\n",
+                "Connection: Upgrade\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "Sec-WebSocket-Version: 13\r\n",
+                "Sec-WebSocket-Protocol: onetdns.v1\r\n",
+                "Authorization: Bearer adm\r\n",
+                "\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut received = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !received.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = tls.read(&mut chunk).expect("WebSocket 응답");
+            assert!(read > 0, "업그레이드 응답 전에 연결이 닫힘");
+            received.extend_from_slice(&chunk[..read]);
+        }
+        assert!(
+            received.starts_with(b"HTTP/1.1 101 "),
+            "{}",
+            String::from_utf8_lossy(&received)
+        );
+        retired.store(true, std::sync::atomic::Ordering::Release);
+        let started = Instant::now();
+        while let Ok(read @ 1..) = tls.read(&mut chunk) {
+            received.extend_from_slice(&chunk[..read]);
+        }
+        assert!(
+            received
+                .windows(4)
+                .any(|window| window == [0x88, 0x02, 0x03, 0xE9]),
+            "1001 닫기 프레임이 오지 않음"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "스트림이 늦게 닫힘"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    /// HTTP/2 requests get the HTTPS listener's checks: public origin and control_allow.
+    fn a_relayed_request_gets_the_https_listeners_answer() {
+        let (web, _) = shared_web();
+        let local: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let ask = |host: &str, peer: &str| {
+            let request = format!("GET /v1/auth HTTP/1.1\r\nhost: {host}\r\n\r\n");
+            String::from_utf8(web.answer(request.into_bytes(), peer.parse().unwrap(), local))
+                .unwrap()
+        };
+        let answered = ask("admin.example.com", "127.0.0.9:50000");
+        assert!(answered.starts_with("HTTP/1.1 200 OK"), "{answered}");
+        assert!(answered.contains("\"route\":\"https\""), "{answered}");
+        let loopback = ask("127.0.0.1:443", "127.0.0.9:50000");
+        assert!(loopback.starts_with("HTTP/1.1 421 "), "{loopback}");
+        let outside = ask("admin.example.com", "203.0.113.5:50000");
+        assert!(outside.starts_with("HTTP/1.1 403 "), "{outside}");
     }
 
     fn test_state(admin: &str, readonly: &str) -> AppState {
@@ -8732,6 +9153,7 @@ mod tests {
         ProxyPolicy {
             trusted: vec!["127.0.0.1/32".parse().unwrap()],
             origins: vec![HttpsOrigin::parse("https://admin.example.com").unwrap()],
+            allow: Vec::new(),
         }
     }
 
@@ -8950,6 +9372,86 @@ mod tests {
             "local",
             "루프백 주소를 바꿔 가며 로그인 실패 한도를 피할 수 있음"
         );
+    }
+
+    #[test]
+    fn control_allow_limits_remote_clients_only() {
+        let policy = ProxyPolicy {
+            allow: vec!["198.51.100.0/24".parse().unwrap()],
+            ..proxied_policy()
+        };
+        let host = "admin.example.com";
+        let call = |peer: &str, host: &str, forwarded_for: &str, https: bool| {
+            control_caller(
+                &policy,
+                Some(peer.parse().unwrap()),
+                8553,
+                host,
+                None,
+                forwarded_for,
+                https,
+            )
+            .err()
+        };
+        let denied = Some(HostRejection::NotAllowed);
+
+        assert_eq!(call("198.51.100.7:50000", host, "", true), None);
+        assert_eq!(call("[::ffff:198.51.100.7]:50000", host, "", true), None);
+        assert_eq!(call("203.0.113.9:50000", host, "", true), denied);
+        assert_eq!(
+            call("127.0.0.1:50000", host, "", true),
+            denied,
+            "목록에 없는 루프백이 HTTPS로 들어옴"
+        );
+
+        assert_eq!(call("127.0.0.1:40000", host, "198.51.100.7", false), None);
+        assert_eq!(call("127.0.0.1:40000", host, "203.0.113.1", false), denied);
+        assert_eq!(
+            call("127.0.0.1:40000", host, "", false),
+            denied,
+            "클라이언트를 모르는 프록시 요청을 받음"
+        );
+
+        let local = "127.0.0.1:8553";
+        assert_eq!(
+            call("127.0.0.1:40000", local, "203.0.113.1", false),
+            denied,
+            "프록시가 넘긴 루프백 Host로 목록을 피함"
+        );
+        assert_eq!(call("127.0.0.1:40000", local, "198.51.100.7", false), None);
+        assert_eq!(call("127.0.0.1:40000", local, "", false), None);
+        assert_eq!(
+            call("127.0.0.2:40000", local, "203.0.113.1", false),
+            None,
+            "프록시가 아닌 로컬 연결을 막음"
+        );
+    }
+
+    #[test]
+    fn a_client_outside_control_allow_gets_403_but_acme_still_answers() {
+        let st = test_state("adm", "ro");
+        st.proxy.store(Arc::new(ProxyPolicy {
+            allow: vec!["198.51.100.0/24".parse().unwrap()],
+            ..proxied_policy()
+        }));
+        let denied = exchange(
+            &st,
+            "GET /healthz HTTP/1.1\r\nHost: admin.example.com\r\n\
+             X-Forwarded-For: 203.0.113.1\r\n\r\n",
+        );
+        assert!(denied.starts_with("HTTP/1.1 403"), "{denied}");
+        let allowed = exchange(
+            &st,
+            "GET /healthz HTTP/1.1\r\nHost: admin.example.com\r\n\
+             X-Forwarded-For: 198.51.100.7\r\n\r\n",
+        );
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+        let acme = exchange(
+            &st,
+            "GET /.well-known/acme-challenge/token HTTP/1.1\r\nHost: a1.example\r\n\
+             X-Forwarded-For: 203.0.113.1\r\n\r\n",
+        );
+        assert!(!acme.starts_with("HTTP/1.1 403"), "{acme}");
     }
 
     #[test]

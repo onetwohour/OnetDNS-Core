@@ -673,6 +673,10 @@ pub struct Config {
     /// the client address read from X-Forwarded-For.
     pub control_trusted_proxies: Vec<IpNet>,
 
+    /// Remote clients allowed to use the management server; empty allows all. Direct
+    /// `control_listen` requests are not checked.
+    pub control_allow: Vec<IpNet>,
+
     pub control_public_origins: Vec<HttpsOrigin>,
 
     pub block_ipv4: Option<Ipv4Addr>,
@@ -1110,6 +1114,7 @@ impl Default for Config {
             control_admin_tokens: vec![],
             control_readonly_tokens: vec![],
             control_trusted_proxies: vec![],
+            control_allow: vec![],
             control_public_origins: vec![],
 
             block_ipv4: None,
@@ -2461,7 +2466,11 @@ impl Config {
         if let Some(addr) = self.control_listen {
             tcp_addrs.push((addr, "control_listen"));
         }
-        if let Some(addr) = self.control_listen_https {
+        // A shared address is opened by the DoH listener.
+        if let Some(addr) = self
+            .control_listen_https
+            .filter(|_| self.shared_dashboard_addr().is_none())
+        {
             tcp_addrs.push((addr, "control_listen_https"));
         }
         for (addr, label) in tcp_addrs.iter().chain(udp_addrs.iter()) {
@@ -2475,6 +2484,9 @@ impl Config {
             first_bind_conflict(&tcp_addrs).or_else(|| first_bind_conflict(&udp_addrs))
         {
             return Err(ConfigError::Invalid(msg));
+        }
+        if let Some(addr) = self.shared_dashboard_addr() {
+            check_shared_dashboard(self, addr)?;
         }
 
         if !self.proxy_protocol_ports.is_empty() && self.proxy_protocol_trusted.is_empty() {
@@ -2580,6 +2592,7 @@ impl Config {
         validate_control_proxy(
             &self.control_trusted_proxies,
             &self.control_public_origins,
+            &self.control_allow,
             self.control_listen_https.is_some(),
         )?;
         if self.control_listen_https.is_some() && !self.has_cert_source() {
@@ -2819,6 +2832,12 @@ impl Config {
             || !self.listen_doh.is_empty()
             || !self.listen_doq.is_empty()
             || !self.listen_doh3.is_empty()
+    }
+
+    /// `control_listen_https` when it is also a `listen_doh` address.
+    pub fn shared_dashboard_addr(&self) -> Option<SocketAddr> {
+        self.control_listen_https
+            .filter(|addr| self.listen_doh.contains(addr))
     }
 
     pub fn has_cert_source(&self) -> bool {
@@ -3330,6 +3349,7 @@ impl Config {
             "control_trusted_proxies",
             sarr(&self.control_trusted_proxies),
         );
+        kv("control_allow", sarr(&self.control_allow));
         kv("control_public_origins", sarr(&self.control_public_origins));
         kv("hide_identity", self.hide_identity.to_string());
         kv("hide_version", self.hide_version.to_string());
@@ -3957,6 +3977,7 @@ fn strict_check(root: &Value) -> Result<(), ConfigError> {
         "control_readonly_tokens",
         "control_public_origins",
         "control_trusted_proxies",
+        "control_allow",
         "dhcp6_dns",
         "dhcp_dns",
         "ra_dns",
@@ -4123,6 +4144,11 @@ fn strict_check(root: &Value) -> Result<(), ConfigError> {
         root,
         "control_trusted_proxies",
         "CIDR (for example 127.0.0.1/32)",
+    )?;
+    check_typed_array::<IpNet>(
+        root,
+        "control_allow",
+        "CIDR or address (for example 198.51.100.0/24)",
     )?;
     for value in gstrvec(root, "control_public_origins") {
         if HttpsOrigin::parse(&value).is_none() {
@@ -5332,11 +5358,41 @@ fn check_named_ip_array<T: FromStr>(
 /// The two keys go together; either alone does nothing. The control server listens only on
 /// loopback, so the proxy connects from loopback too.
 /// `https` is whether `control_listen_https` is set; it answers only at a public origin.
+/// DoH and the dashboard split a shared address by path, so their paths must not overlap.
+/// Browsers send no client certificate, so `tls_client_ca` is refused there.
+fn check_shared_dashboard(cfg: &Config, addr: SocketAddr) -> Result<(), ConfigError> {
+    if cfg.tls_client_ca.is_some() {
+        return Err(ConfigError::Invalid(format!(
+            "tls_client_ca cannot be used while control_listen_https shares {addr} with listen_doh: browsers send no client certificate. Give the dashboard its own address or remove tls_client_ca"
+        )));
+    }
+    let taken = onetdns_core::dashboard_path_overlap(&cfg.doh_path, true)
+        .map(|dashboard| ("doh_path", cfg.doh_path.as_str(), dashboard))
+        .or_else(|| {
+            cfg.ohttp_relays.iter().find_map(|relay| {
+                onetdns_core::dashboard_path_overlap(&relay.path, false)
+                    .map(|dashboard| ("ohttp_relays", relay.path.as_str(), dashboard))
+            })
+        });
+    if let Some((key, path, dashboard)) = taken {
+        return Err(ConfigError::Invalid(format!(
+            "{key} path {path:?} overlaps the dashboard path {dashboard} on {addr}, which control_listen_https shares with listen_doh; choose another path"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_control_proxy(
     proxies: &[IpNet],
     origins: &[HttpsOrigin],
+    allow: &[IpNet],
     https: bool,
 ) -> Result<(), ConfigError> {
+    if !allow.is_empty() && !https && proxies.is_empty() {
+        return Err(ConfigError::Invalid(
+            "control_allow needs control_listen_https or control_trusted_proxies".into(),
+        ));
+    }
     if origins.is_empty() && (https || !proxies.is_empty()) {
         return Err(ConfigError::Invalid(
             "Set control_public_origins to the HTTPS address the dashboard is reached at, like https://admin.example.com; control_listen_https and control_trusted_proxies answer only there".into(),
@@ -5707,6 +5763,7 @@ const KNOWN_KEYS: &[&str] = &[
     "control_admin_tokens",
     "control_readonly_tokens",
     "control_trusted_proxies",
+    "control_allow",
     "control_public_origins",
     "block_ipv4",
     "block_ipv6",
@@ -6099,6 +6156,7 @@ pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
         .map(SecretString::from)
         .collect();
     c.control_trusted_proxies = gparsevec(root, "control_trusted_proxies");
+    c.control_allow = gparsevec(root, "control_allow");
     c.control_public_origins = gstrvec(root, "control_public_origins")
         .iter()
         .filter_map(|value| HttpsOrigin::parse(value))
@@ -7217,6 +7275,75 @@ answer = \"target.example\"
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    /// Only the identical address is shared; an overlapping one is still a conflict.
+    fn the_dashboard_shares_only_an_identical_doh_address() {
+        const BASE: &str = "control_public_origins = [\"https://dns.example.com\"]\n\
+                            tls_self_signed_host = \"dns.example.com\"\n";
+        let config = |extra: &str| {
+            Config::from_toml_str(&format!("{BASE}{extra}"))
+                .and_then(|cfg| cfg.validate().map(|()| cfg))
+        };
+        let shared =
+            config("listen_doh = [\"0.0.0.0:8443\"]\ncontrol_listen_https = \"0.0.0.0:8443\"\n")
+                .expect("같은 주소를 나눠 쓰는 설정이 거부됨");
+        assert_eq!(
+            shared.shared_dashboard_addr(),
+            Some("0.0.0.0:8443".parse().unwrap())
+        );
+        let apart =
+            config("listen_doh = [\"0.0.0.0:8443\"]\ncontrol_listen_https = \"0.0.0.0:8444\"\n")
+                .unwrap();
+        assert_eq!(apart.shared_dashboard_addr(), None);
+
+        let overlap =
+            config("listen_doh = [\"127.0.0.1:8443\"]\ncontrol_listen_https = \"0.0.0.0:8443\"\n")
+                .expect_err("겹치는 주소를 받음");
+        assert!(overlap.to_string().contains("already covers"), "{overlap}");
+
+        const SHARED: &str =
+            "listen_doh = [\"0.0.0.0:8443\"]\ncontrol_listen_https = \"0.0.0.0:8443\"\n";
+        let mtls = config(&format!("{SHARED}tls_client_ca = \"ca.pem\"\n"))
+            .expect_err("공유 주소에서 클라이언트 인증서를 요구함");
+        assert!(mtls.to_string().contains("tls_client_ca"), "{mtls}");
+        for path in ["/", "/v1", "/v1/dns", "/healthz", "/.well-known"] {
+            let error = config(&format!("{SHARED}doh_path = \"{path}\"\n"))
+                .expect_err("대시보드 경로와 겹치는 doh_path를 받음");
+            assert!(error.to_string().contains("doh_path"), "{path}: {error}");
+        }
+        assert!(config(&format!("{SHARED}doh_path = \"/v1x\"\n")).is_ok());
+        let relay = config(&format!(
+            "{SHARED}[[ohttp_relays]]\npath = \"/v1/relay\"\ngateway = \"https://gw.example/gateway\"\n"
+        ))
+        .expect_err("대시보드 API 경로를 가져가는 릴레이 경로를 받음");
+        assert!(relay.to_string().contains("dashboard path /v1/"), "{relay}");
+    }
+
+    #[test]
+    fn control_allow_needs_a_remote_listener() {
+        const ALLOW: &str = "control_allow = [\"198.51.100.0/24\", \"2001:db8::7\"]\n";
+        const PROXY: &str = "control_trusted_proxies = [\"127.0.0.1/32\"]\n\
+                             control_public_origins = [\"https://admin.example.com\"]\n";
+        const HTTPS: &str = "control_listen_https = \"0.0.0.0:8554\"\n\
+                             control_public_origins = [\"https://admin.example.com:8554\"]\n\
+                             tls_self_signed_host = \"admin.example.com\"\n";
+        let valid = |text: String| Config::from_toml_str(&text).and_then(|cfg| cfg.validate());
+
+        let parsed = Config::from_toml_str(&format!("{ALLOW}{PROXY}")).unwrap();
+        assert_eq!(
+            parsed.control_allow,
+            vec![
+                "198.51.100.0/24".parse().unwrap(),
+                "2001:db8::7/128".parse().unwrap()
+            ]
+        );
+        assert!(valid(format!("{ALLOW}{PROXY}")).is_ok());
+        assert!(valid(format!("{ALLOW}{HTTPS}")).is_ok());
+        let alone = valid(ALLOW.into()).expect_err("원격 수신 주소 없이 control_allow를 받음");
+        assert!(alone.to_string().contains("control_allow"), "{alone}");
+        assert!(valid(format!("control_allow = [\"nope\"]\n{PROXY}")).is_err());
     }
 
     #[test]

@@ -41,6 +41,12 @@ control_listen_https = "0.0.0.0:8443"
 
 Address that serves the dashboard and REST API over HTTPS to other machines. It uses the same certificate as DoT and DoH. It answers only requests addressed to a public dashboard address, so set the public dashboard address too.
 
+It can also be one of the `listen_doh` addresses, so one port (such as 443) serves both. DoH gets `doh_path` and everything under it, the ODoH and OHTTP paths, and DNS queries at `/` (`GET /?dns=` or `POST` with `application/dns-message`). Everything else goes to the dashboard. On a shared address:
+
+- `tls_client_ca` cannot be set, because browsers send no client certificate.
+- `doh_path` and `ohttp_relays` paths must not overlap dashboard paths: `/`, `/v1/`, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/favicon.ico`, the `.js` files and `/.well-known/acme-challenge/`.
+- DoH rules apply first. Clients the DNS access control drops cannot reach the dashboard, and dashboard connections count against the DoH connection limit.
+
 ### `control_public_origins`
 
 **Type:** array  
@@ -66,6 +72,19 @@ control_trusted_proxies = ["127.0.0.1/32"]
 ```
 
 Local address ranges your reverse proxy connects from. Only requests from these addresses may use the public dashboard address, and only their X-Forwarded-For client address is trusted.
+
+### `control_allow`
+
+**Type:** array
+**Default:** `[]` (no limit)
+
+**TOML:**
+
+```toml
+control_allow = ["198.51.100.0/24", "2001:db8::7"]
+```
+
+Remote clients (CIDR ranges or addresses) allowed to use the dashboard and the management API. Others get 403 before the sign-in page. Requires `control_listen_https` or `control_trusted_proxies`. Requests through a trusted proxy are checked by their X-Forwarded-For client, so the proxy must set it. Not checked: direct connections to `control_listen` from this machine, and ACME HTTP-01. With `cluster_peers`, list the other nodes too; the Raft port is not affected.
 
 ### `control_token`
 
