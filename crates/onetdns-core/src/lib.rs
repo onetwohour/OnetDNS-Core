@@ -5,6 +5,8 @@
 
 /// Per-client connection limits shared by the TCP and QUIC listeners.
 pub mod admission;
+/// Bounded caches.
+pub mod bounded_map;
 pub mod client;
 pub mod fs;
 pub mod ipnet;
@@ -14,8 +16,6 @@ pub mod json;
 /// Listening sockets; the unspecified IPv6 address takes IPv4 too.
 pub mod listen;
 pub mod log;
-/// Bounded caches.
-pub mod lrumap;
 /// The HTTPS origin the dashboard is published under.
 pub mod origin;
 /// What ACLs, rate limits and blocking must guarantee.
@@ -39,9 +39,9 @@ pub mod udp;
 #[cfg(windows)]
 mod winsock;
 
+pub use bounded_map::BoundedMap;
 pub use client::{ClientInfo, Transport};
 pub use ipnet::{is_globally_routable, IpNet, NetIndex};
-pub use lrumap::LruMap;
 pub use origin::{dashboard_path_overlap, HttpsOrigin, DASHBOARD_PATHS};
 pub use policy::{
     AccessControl, AclDecision, BlockResponse, DropReason, FilterEngine, FilterExplanation,

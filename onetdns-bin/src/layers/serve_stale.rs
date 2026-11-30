@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{LruMap, MutexExt};
+use onetdns_core::{BoundedMap, MutexExt};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
 use super::{cap_message_ttls, outcome_to_option, retarget_message};
@@ -25,7 +25,7 @@ struct StaleEntry {
 
 /// Keyed like the response cache below it.
 type StaleKey = FlightKey;
-type StaleStore = Arc<Sharded<LruMap<StaleKey, StaleEntry>>>;
+type StaleStore = Arc<Sharded<BoundedMap<StaleKey, StaleEntry>>>;
 /// Cap on refreshes in flight; also the queue length.
 const MAX_STALE_REFRESHES: usize = 32;
 type StaleRefreshJob = Box<dyn FnOnce() + Send + 'static>;
@@ -150,7 +150,7 @@ impl ServeStaleLayer {
         let cap = cap.max(1);
         ServeStaleLayer {
             inner,
-            store: Arc::new(Sharded::new(cap, LruMap::new)),
+            store: Arc::new(Sharded::new(cap, BoundedMap::new)),
             max_stale,
             min_ttl,
             max_ttl,
@@ -818,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn serve_stale_store_honors_capacity_and_lru_recency() {
+    fn serve_stale_store_honors_capacity_and_keeps_used_entries() {
         let layer = ServeStaleLayer::new(
             Mock::new(1, ResponseCode::NoError.0),
             Duration::from_secs(3600),
@@ -845,7 +845,7 @@ mod tests {
         assert!(layer.cached(a_key.as_slice()).is_some());
         assert!(
             layer.cached(b_key.as_slice()).is_none(),
-            "가장 오래 안 쓴 b가 퇴출"
+            "다시 쓰이지 않은 b가 밀려나야 합니다"
         );
         assert!(layer.cached(c_key.as_slice()).is_some());
         assert_eq!(stored(&layer), 2);

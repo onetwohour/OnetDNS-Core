@@ -3,7 +3,7 @@ use std::hash::{BuildHasher, Hash};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use onetdns_core::LruMap;
+use onetdns_core::BoundedMap;
 
 /// Refilled lazily on lookup: no thread sweeps all keys, so the cost does not grow with the number
 /// of keys.
@@ -13,7 +13,7 @@ struct Bucket {
 }
 
 /// This cap is the memory defence: an attacker querying from a new source each time would grow the
-/// keys without bound, so the oldest are evicted.
+/// keys without bound, so keys seen once are evicted first.
 const CAP_PER_SHARD: usize = 4096;
 
 /// Keys hash into 16 shards to cut lock contention. Shard placement uses a random per-process seed:
@@ -22,7 +22,7 @@ const CAP_PER_SHARD: usize = 4096;
 pub struct TokenBucket<K> {
     rate: f64,
     burst: f64,
-    shards: Vec<Mutex<LruMap<K, Bucket>>>,
+    shards: Vec<Mutex<BoundedMap<K, Bucket>>>,
     mask: usize,
     hash_builder: RandomState,
 }
@@ -37,7 +37,7 @@ impl<K: Hash + Eq + Clone> TokenBucket<K> {
         let burst = burst.max(per_second) as f64;
         const NSHARDS: usize = 16;
         let shards = (0..NSHARDS)
-            .map(|_| Mutex::new(LruMap::new(CAP_PER_SHARD)))
+            .map(|_| Mutex::new(BoundedMap::new(CAP_PER_SHARD)))
             .collect();
         Some(Self {
             rate: per_second as f64,

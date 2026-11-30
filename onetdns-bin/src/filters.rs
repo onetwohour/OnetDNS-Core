@@ -862,7 +862,7 @@ fn cached_host_resolver(
     lookup: impl Fn(&str, Duration) -> Result<(Vec<IpAddr>, u32), String> + Send + Sync + 'static,
 ) -> http::HostResolver {
     let success_ttl_cap_secs = max_ttl.min(HOST_RESOLVER_CACHE_TTL_MAX_SECS);
-    let cache = Mutex::new(onetdns_core::LruMap::<
+    let cache = Mutex::new(onetdns_core::BoundedMap::<
         String,
         (std::time::Instant, Duration, Result<Vec<IpAddr>, String>),
     >::new(HOST_RESOLVER_CACHE_CAPACITY));

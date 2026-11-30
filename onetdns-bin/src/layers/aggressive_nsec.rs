@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{LruMap, MutexExt};
+use onetdns_core::{BoundedMap, MutexExt};
 use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
@@ -316,8 +316,8 @@ impl NsecZone {
 
 /// Written only with the store lock held.
 struct NsecStore {
-    /// Record count of each zone, least recently written first; a whole zone is evicted at a time.
-    order: LruMap<Box<[u8]>, usize>,
+    /// Record count of each zone; a whole zone is evicted at a time.
+    order: BoundedMap<Box<[u8]>, usize>,
     records: usize,
 }
 
@@ -346,7 +346,7 @@ impl AggressiveNsecLayer {
             inner,
             zones: ReadMostly::new(cap),
             store: Mutex::new(NsecStore {
-                order: LruMap::new(cap),
+                order: BoundedMap::new(cap),
                 records: 0,
             }),
             cap,
@@ -550,7 +550,7 @@ impl AggressiveNsecLayer {
         zone.rebuild_indexes();
         let mut second_chances = store.order.len();
         while store.records.saturating_add(zone.records.len()) > self.cap {
-            let Some((evicted, size)) = store.order.pop_lru() else {
+            let Some((evicted, size)) = store.order.evict() else {
                 self.zones.remove(zone_name);
                 return;
             };

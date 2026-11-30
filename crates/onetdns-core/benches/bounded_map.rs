@@ -6,7 +6,7 @@ use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use onetdns_core::{alloc_class_size, LruMap};
+use onetdns_core::{alloc_class_size, BoundedMap};
 
 const CAPACITY: usize = 20_000;
 const FILL: usize = 10_000;
@@ -156,7 +156,7 @@ fn main() {
     let keys: Vec<Vec<u8>> = (0..FILL).map(key).collect();
     let before_map = LIVE_BYTES.load(Ordering::Relaxed);
     let before_class = LIVE_CLASS_BYTES.load(Ordering::Relaxed);
-    let mut map = LruMap::new(CAPACITY);
+    let mut map = BoundedMap::new(CAPACITY);
     let empty_map_bytes = LIVE_BYTES.load(Ordering::Relaxed) - before_map;
     let empty_map_class_bytes = LIVE_CLASS_BYTES.load(Ordering::Relaxed) - before_class;
     let inserted = Instant::now();

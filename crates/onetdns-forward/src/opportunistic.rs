@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::LruMap;
+use onetdns_core::BoundedMap;
 use onetdns_proto::Message;
 use onetdns_tls::{client_handshake, ClientConfig, InsecureVerifier, TlsSession};
 
@@ -210,13 +210,13 @@ enum Outcome {
 
 /// Per encrypted endpoint, the RFC 9539 state reduced to what changes a decision.
 struct Memory {
-    status: LruMap<Key, Status>,
+    status: BoundedMap<Key, Status>,
 }
 
 impl Memory {
     fn new(capacity: usize) -> Self {
         Self {
-            status: LruMap::new(capacity),
+            status: BoundedMap::new(capacity),
         }
     }
 
@@ -367,9 +367,9 @@ fn unauthenticated_config(endpoint: SocketAddr, encryption: Encryption) -> Clien
 
 /// Kept apart from the upstreams' tickets: resuming skips the certificate check, and these
 /// handshakes checked none.
-fn tickets() -> &'static Mutex<LruMap<SocketAddr, Vec<TlsSession>>> {
-    static TICKETS: OnceLock<Mutex<LruMap<SocketAddr, Vec<TlsSession>>>> = OnceLock::new();
-    TICKETS.get_or_init(|| Mutex::new(LruMap::new(MAX_TICKET_SERVERS)))
+fn tickets() -> &'static Mutex<BoundedMap<SocketAddr, Vec<TlsSession>>> {
+    static TICKETS: OnceLock<Mutex<BoundedMap<SocketAddr, Vec<TlsSession>>>> = OnceLock::new();
+    TICKETS.get_or_init(|| Mutex::new(BoundedMap::new(MAX_TICKET_SERVERS)))
 }
 
 /// Each ticket is used once (RFC 9539), newest first.

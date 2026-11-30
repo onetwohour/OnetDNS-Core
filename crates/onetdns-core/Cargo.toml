@@ -25,5 +25,5 @@ name = "isolation"
 harness = false
 
 [[bench]]
-name = "lrumap"
+name = "bounded_map"
 harness = false

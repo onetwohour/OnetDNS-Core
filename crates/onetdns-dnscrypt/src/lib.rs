@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20Legacy;
 use ed25519_dalek::{Signer, SigningKey};
-use onetdns_core::LruMap;
+use onetdns_core::BoundedMap;
 use poly1305::universal_hash::KeyInit as _;
 use poly1305::Poly1305;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -52,7 +52,7 @@ pub struct Provider {
     cert: Arc<Mutex<Vec<u8>>>,
     pub provider_name: String,
 
-    shared_keys: Arc<Mutex<LruMap<[u8; 32], Zeroizing<[u8; 32]>>>>,
+    shared_keys: Arc<Mutex<BoundedMap<[u8; 32], Zeroizing<[u8; 32]>>>>,
 }
 
 /// Signs the resolver public key, client magic, serial and validity window, so only the holder of
@@ -139,7 +139,7 @@ impl Provider {
             client_magic,
             cert: Arc::new(Mutex::new(cert)),
             provider_name: provider_name.to_string(),
-            shared_keys: Arc::new(Mutex::new(LruMap::new(SHARED_KEYS))),
+            shared_keys: Arc::new(Mutex::new(BoundedMap::new(SHARED_KEYS))),
         }
     }
 

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::LruMap;
+use onetdns_core::BoundedMap;
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
@@ -27,9 +27,9 @@ pub struct BelowNxdomainLayer {
     /// Keyed by `name_class_key`. Read for every ancestor of every query, so reads take no lock;
     /// an expired entry is skipped there and replaced or evicted by a later write.
     nx: ReadMostly<BelowNxEntry>,
-    /// The stored keys, least recently written first, for evicting when full. A key's writes
+    /// The stored keys, for evicting when full. A key's writes
     /// to `nx` happen under its shard here.
-    written: Sharded<LruMap<Box<[u8]>, ()>>,
+    written: Sharded<BoundedMap<Box<[u8]>, ()>>,
     neg_min_ttl: u32,
     neg_max_ttl: u32,
 }
@@ -42,7 +42,7 @@ impl BelowNxdomainLayer {
         BelowNxdomainLayer {
             inner,
             nx: ReadMostly::new(cap),
-            written: Sharded::new(cap, LruMap::new),
+            written: Sharded::new(cap, BoundedMap::new),
             neg_min_ttl,
             neg_max_ttl,
         }
@@ -239,7 +239,7 @@ impl BelowNxdomainLayer {
                 };
                 let mut written = self.written.lock(key);
                 if !written.contains_key(key) && written.len() >= written.cap() {
-                    if let Some((evicted, ())) = written.pop_lru() {
+                    if let Some((evicted, ())) = written.evict() {
                         self.nx.remove(&evicted);
                     }
                 }

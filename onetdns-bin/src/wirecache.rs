@@ -745,7 +745,7 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<WireEntry>(),
             std::mem::size_of::<usize>(),
-            "WireEntry owner는 LRU 값을 넓히지 않는 thin pointer여야 합니다"
+            "WireEntry owner는 캐시 맵의 값을 넓히지 않는 thin pointer여야 합니다"
         );
         #[cfg(target_pointer_width = "64")]
         assert_eq!(

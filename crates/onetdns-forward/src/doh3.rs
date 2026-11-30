@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
-use onetdns_core::LruMap;
+use onetdns_core::BoundedMap;
 use onetdns_proto::Message;
 use onetdns_quic::{H3Client, H3Error, H3Response};
 use onetdns_tls::TrustStore;
@@ -32,7 +32,7 @@ struct Doh3Conn {
 
 impl Drop for Doh3Conn {
     /// Tells the server the connection is going away, whichever way it is dropped: error, timeout,
-    /// silence, LRU eviction, or thread exit. An open connection closes with no error code; a
+    /// silence, eviction, or thread exit. An open connection closes with no error code; a
     /// closed one sends only its queued close frame. The socket closes too, so there is no wait for
     /// the closing period. Without the notice, the server holds the connection until its own idle
     /// deadline.
@@ -46,8 +46,8 @@ impl Drop for Doh3Conn {
 
 thread_local! {
     /// Keyed by address, server name, path, and security policy.
-    static POOL: RefCell<LruMap<(SocketAddr, String, String, crate::TlsCacheScope), Doh3Conn>> =
-        RefCell::new(LruMap::new(MAX_POOLED_CONNECTIONS));
+    static POOL: RefCell<BoundedMap<(SocketAddr, String, String, crate::TlsCacheScope), Doh3Conn>> =
+        RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
 }
 
 /// Per thread.

@@ -53,7 +53,7 @@ pub struct ForwardValidateLayer {
     inner: Arc<dyn Resolver>,
     /// Root trust anchors; replaced by hot reload.
     anchors: Arc<onetdns_core::ArcSwap<Vec<onetdns_dnssec::Ds>>>,
-    chains: Mutex<onetdns_core::LruMap<Vec<u8>, CachedChain>>,
+    chains: Mutex<onetdns_core::BoundedMap<Vec<u8>, CachedChain>>,
     next_id: AtomicU16,
     policy: ForwardValidationPolicy,
 }
@@ -83,7 +83,7 @@ impl ForwardValidateLayer {
         ForwardValidateLayer {
             inner,
             anchors,
-            chains: Mutex::new(onetdns_core::LruMap::new(CHAIN_CACHE_ENTRIES)),
+            chains: Mutex::new(onetdns_core::BoundedMap::new(CHAIN_CACHE_ENTRIES)),
             next_id: AtomicU16::new(1),
             policy,
         }

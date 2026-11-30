@@ -9,7 +9,7 @@ use onetdns_core::{ArcSwap, MutexExt};
 /// Past this, more shards only spread the same work over more cache lines.
 const MAX_SHARDS: usize = 256;
 
-/// Fewer would make a per-shard LRU evict by accident of placement rather than by recency.
+/// Fewer would make a shard evict by accident of placement rather than by use.
 const MIN_PER_SHARD: usize = 64;
 
 pub(crate) struct Sharded<T> {
@@ -419,7 +419,7 @@ mod tests {
         assert_eq!(
             small.count(),
             1,
-            "작은 용량은 한 조각에 모아야 LRU 순서가 유지됩니다"
+            "작은 용량은 한 조각에 모아야 축출이 키의 배치에 좌우되지 않습니다"
         );
         assert_eq!(*small.lock(b"any"), MIN_PER_SHARD * 2 - 1);
 

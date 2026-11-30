@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_core::lrumap::LruMap;
+use onetdns_core::BoundedMap;
 use onetdns_core::MutexExt;
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
@@ -251,8 +251,8 @@ pub(crate) struct CacheEpoch(u64);
 
 /// Sharded response cache plus recent failures.
 pub struct NativeCache {
-    shards: Vec<Mutex<LruMap<CacheKey, Entry>>>,
-    failures: Sharded<LruMap<FailureKey, FailureEntry>>,
+    shards: Vec<Mutex<BoundedMap<CacheKey, Entry>>>,
+    failures: Sharded<BoundedMap<FailureKey, FailureEntry>>,
     /// Bumped on every clear. `clear` bumps it before emptying anything, and stores recheck it
     /// under the target lock, so an answer from a resolution started before a clear does not
     /// survive it.
@@ -286,11 +286,11 @@ impl NativeCache {
         let base = capacity / nshards;
         let remainder = capacity % nshards;
         let shards = (0..nshards)
-            .map(|index| Mutex::new(LruMap::new(base + usize::from(index < remainder))))
+            .map(|index| Mutex::new(BoundedMap::new(base + usize::from(index < remainder))))
             .collect();
         Self {
             shards,
-            failures: Sharded::new(capacity.clamp(64, 4096), LruMap::new),
+            failures: Sharded::new(capacity.clamp(64, 4096), BoundedMap::new),
             epoch: AtomicU64::new(0),
             mask: nshards - 1,
             hash_keys: crate::wirecache::random_shard_hash_keys(),
@@ -1492,7 +1492,7 @@ mod tests {
             .is_none());
         assert!(
             native.get(&request).is_none(),
-            "만료 항목은 단일 LRU에서 제거"
+            "만료 항목은 캐시 맵에서 지워야 합니다"
         );
     }
 

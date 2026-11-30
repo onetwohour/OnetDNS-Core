@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{LruMap, MutexExt};
+use onetdns_core::{BoundedMap, MutexExt};
 use onetdns_http2::{H2Error, ObliviousMedia};
 use onetdns_proto::Message;
 use onetdns_tls::hpke::{
@@ -583,9 +583,9 @@ struct CachedConfig {
 }
 
 /// Shared by every thread, so a target's keys are fetched once rather than once per thread.
-fn config_cache() -> &'static Mutex<LruMap<ConfigKey, CachedConfig>> {
-    static CONFIGS: OnceLock<Mutex<LruMap<ConfigKey, CachedConfig>>> = OnceLock::new();
-    CONFIGS.get_or_init(|| Mutex::new(LruMap::new(MAX_CACHED_CONFIGS)))
+fn config_cache() -> &'static Mutex<BoundedMap<ConfigKey, CachedConfig>> {
+    static CONFIGS: OnceLock<Mutex<BoundedMap<ConfigKey, CachedConfig>>> = OnceLock::new();
+    CONFIGS.get_or_init(|| Mutex::new(BoundedMap::new(MAX_CACHED_CONFIGS)))
 }
 
 fn random_between((low, high): (Duration, Duration)) -> Duration {

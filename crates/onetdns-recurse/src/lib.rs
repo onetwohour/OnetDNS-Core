@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{is_globally_routable, IpNet, LruMap, MutexExt};
+use onetdns_core::{is_globally_routable, BoundedMap, IpNet, MutexExt};
 use onetdns_proto::{
     ede_code, DnsClass, Edns, Header, Message, Name, Question, RData, Record, RecordType,
     ResponseCode,
@@ -177,21 +177,21 @@ pub struct Recursor {
 
     /// Failure history per server and zone, which orders the servers to ask. Timeouts and lame
     /// answers concern whether the server serves that zone, so they are kept per zone.
-    infra: std::sync::Mutex<LruMap<InfraKey, InfraStat>>,
+    infra: std::sync::Mutex<BoundedMap<InfraKey, InfraStat>>,
 
     /// Smoothed RTT per address. RTT depends on the path, not the zone; measuring per zone would
     /// treat a server known to be slow in one zone as new in its parent and ask it first.
-    rtt: std::sync::Mutex<LruMap<IpAddr, u32>>,
+    rtt: std::sync::Mutex<BoundedMap<IpAddr, u32>>,
 
     /// Saves most side queries.
-    ns_addr_cache: std::sync::Mutex<LruMap<Vec<u8>, NsAddrEntry>>,
+    ns_addr_cache: std::sync::Mutex<BoundedMap<Vec<u8>, NsAddrEntry>>,
 
     /// Saves walking down from the root again.
-    deleg_cache: std::sync::Mutex<LruMap<Vec<u8>, DelegationEntry>>,
+    deleg_cache: std::sync::Mutex<BoundedMap<Vec<u8>, DelegationEntry>>,
 
-    dnskey_cache: std::sync::Mutex<LruMap<Vec<u8>, DnskeyEntry>>,
+    dnskey_cache: std::sync::Mutex<BoundedMap<Vec<u8>, DnskeyEntry>>,
     /// Saves walking the whole chain each time.
-    validated_keys: std::sync::Mutex<LruMap<Vec<u8>, ValidatedKeyEntry>>,
+    validated_keys: std::sync::Mutex<BoundedMap<Vec<u8>, ValidatedKeyEntry>>,
 
     /// Queries finishing in the background, so one is never run twice.
     background: std::sync::Mutex<HashSet<(Vec<u8>, RecordType)>>,
@@ -781,12 +781,12 @@ impl Recursor {
             root_key_sentinel: true,
             nsec3_max_iterations: DEFAULT_NSEC3_MAX_ITERATIONS,
             recursive_cache_ttl_max: u32::MAX,
-            infra: std::sync::Mutex::new(LruMap::new(MAX_INFRA)),
-            rtt: std::sync::Mutex::new(LruMap::new(MAX_INFRA)),
-            ns_addr_cache: std::sync::Mutex::new(LruMap::new(NS_ADDR_CACHE_MAX)),
-            deleg_cache: std::sync::Mutex::new(LruMap::new(DELEGATION_CACHE_MAX)),
-            dnskey_cache: std::sync::Mutex::new(LruMap::new(DNSKEY_CACHE_MAX)),
-            validated_keys: std::sync::Mutex::new(LruMap::new(VALIDATED_KEY_CACHE_MAX)),
+            infra: std::sync::Mutex::new(BoundedMap::new(MAX_INFRA)),
+            rtt: std::sync::Mutex::new(BoundedMap::new(MAX_INFRA)),
+            ns_addr_cache: std::sync::Mutex::new(BoundedMap::new(NS_ADDR_CACHE_MAX)),
+            deleg_cache: std::sync::Mutex::new(BoundedMap::new(DELEGATION_CACHE_MAX)),
+            dnskey_cache: std::sync::Mutex::new(BoundedMap::new(DNSKEY_CACHE_MAX)),
+            validated_keys: std::sync::Mutex::new(BoundedMap::new(VALIDATED_KEY_CACHE_MAX)),
             background: std::sync::Mutex::new(HashSet::new()),
         }
     }
@@ -815,12 +815,12 @@ impl Recursor {
     pub fn with_ns_cache_max(mut self, max: usize) -> Self {
         if max > 0 {
             let max = max.min(MAX_NS_CACHE_CONFIGURED);
-            self.infra = std::sync::Mutex::new(LruMap::new(max));
-            self.rtt = std::sync::Mutex::new(LruMap::new(max));
-            self.ns_addr_cache = std::sync::Mutex::new(LruMap::new(max));
-            self.deleg_cache = std::sync::Mutex::new(LruMap::new(max));
-            self.dnskey_cache = std::sync::Mutex::new(LruMap::new(max));
-            self.validated_keys = std::sync::Mutex::new(LruMap::new(max));
+            self.infra = std::sync::Mutex::new(BoundedMap::new(max));
+            self.rtt = std::sync::Mutex::new(BoundedMap::new(max));
+            self.ns_addr_cache = std::sync::Mutex::new(BoundedMap::new(max));
+            self.deleg_cache = std::sync::Mutex::new(BoundedMap::new(max));
+            self.dnskey_cache = std::sync::Mutex::new(BoundedMap::new(max));
+            self.validated_keys = std::sync::Mutex::new(BoundedMap::new(max));
         }
         self
     }

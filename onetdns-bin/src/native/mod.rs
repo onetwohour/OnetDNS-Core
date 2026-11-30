@@ -14,8 +14,8 @@ use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::{
-    AccessControl, ArcSwap, BlockResponse, ClientInfo, FilterVerdict, IpNet, LruMap, RateLimiter,
-    RewriteTarget,
+    AccessControl, ArcSwap, BlockResponse, BoundedMap, ClientInfo, FilterVerdict, IpNet,
+    RateLimiter, RewriteTarget,
 };
 use onetdns_filter::SharedFilter;
 use onetdns_forward::Forwarder;
@@ -908,7 +908,7 @@ pub struct NativeServer {
     pub authority: Arc<ArcSwap<AuthoritySettings>>,
 
     /// Signatures already seen, so a captured request cannot be replayed.
-    tsig_replay: std::sync::Mutex<LruMap<Vec<u8>, u64>>,
+    tsig_replay: std::sync::Mutex<BoundedMap<Vec<u8>, u64>>,
 
     /// Called when a zone changes.
     pub update_notify: Option<Arc<dyn Fn(&ApName, u32) + Send + Sync>>,
@@ -1006,7 +1006,7 @@ impl NativeServer {
             )),
             xfr_store: None,
             authority: Arc::new(ArcSwap::from_pointee(AuthoritySettings::default())),
-            tsig_replay: std::sync::Mutex::new(LruMap::new(4096)),
+            tsig_replay: std::sync::Mutex::new(BoundedMap::new(4096)),
             update_notify: None,
             notify_kick: Arc::new(NotifyKick::default()),
             journal: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

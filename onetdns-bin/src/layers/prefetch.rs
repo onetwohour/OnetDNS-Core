@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::LruMap;
+use onetdns_core::BoundedMap;
 use onetdns_proto::{Message, ResponseCode};
 
 use super::outcome_to_option;
@@ -63,10 +63,10 @@ const MAX_PREFETCH_REFRESH_BATCH: usize = 64;
 /// qualify; prefetching everything would load the upstreams.
 pub struct PrefetchLayer {
     inner: Arc<dyn Resolver>,
-    /// Keyed like the response cache below it. Least recently asked names are evicted when full.
+    /// Keyed like the response cache below it. Names asked once are evicted first when full.
     /// Refusing new names instead would let names asked once hold their slots until expiry and keep
     /// out names that became popular meanwhile.
-    tracked: Arc<Sharded<LruMap<FlightKey, PrefetchEntry>>>,
+    tracked: Arc<Sharded<BoundedMap<FlightKey, PrefetchEntry>>>,
     ttl_pct: u32,
     stop: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -86,7 +86,10 @@ impl PrefetchLayer {
     ) -> Self {
         let ttl_pct = ttl_pct.clamp(10, 99);
         let tick = tick.max(Duration::from_millis(100));
-        let tracked = Arc::new(Sharded::new(cap, LruMap::<FlightKey, PrefetchEntry>::new));
+        let tracked = Arc::new(Sharded::new(
+            cap,
+            BoundedMap::<FlightKey, PrefetchEntry>::new,
+        ));
         let refresh_bg = refresh;
         let tracked_bg = tracked.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -246,7 +249,7 @@ mod tests {
     }
 
     /// Small maps have one shard, so its order is the whole map's.
-    fn whole(layer: &PrefetchLayer) -> MutexGuard<'_, LruMap<FlightKey, PrefetchEntry>> {
+    fn whole(layer: &PrefetchLayer) -> MutexGuard<'_, BoundedMap<FlightKey, PrefetchEntry>> {
         assert_eq!(layer.tracked.count(), 1);
         layer.tracked.each().next().unwrap()
     }

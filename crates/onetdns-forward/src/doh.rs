@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use onetdns_core::LruMap;
+use onetdns_core::BoundedMap;
 use onetdns_http2::{H2Client, H2Error};
 use onetdns_proto::Message;
 use onetdns_tls::{client_handshake, ClientConfig, TlsSession, TlsStream, TrustStore};
@@ -27,11 +27,11 @@ pub(crate) enum ConnectError {
 }
 
 thread_local! {
-    static POOL: RefCell<LruMap<(Endpoint, String, String, crate::TlsCacheScope), DohConn>> =
-        RefCell::new(LruMap::new(MAX_POOLED_CONNECTIONS));
+    static POOL: RefCell<BoundedMap<(Endpoint, String, String, crate::TlsCacheScope), DohConn>> =
+        RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
     /// Sessions for resuming dropped HTTP/2 connections quickly.
-    static SESSIONS: RefCell<LruMap<(Endpoint, String, crate::TlsCacheScope), TlsSession>> =
-        RefCell::new(LruMap::new(MAX_CACHED_SESSIONS));
+    static SESSIONS: RefCell<BoundedMap<(Endpoint, String, crate::TlsCacheScope), TlsSession>> =
+        RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
 }
 
 const MAX_POOLED_CONNECTIONS: usize = 256;

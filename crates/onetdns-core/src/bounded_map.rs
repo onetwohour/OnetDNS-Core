@@ -1,0 +1,919 @@
+//! Bounded map with S3-FIFO eviction, the storage behind the response cache, rate-limit counters,
+//! and the other caches sized by entry count. A hit only counts a use in its node; queues change
+//! only on insert and eviction. Nodes live in an arena (Vec) linked by 32-bit indexes instead of
+//! pointers, which halves the per-node link cost that dominates resident memory once a cache holds
+//! millions of entries.
+
+use std::borrow::Borrow;
+use std::collections::{hash_map::RandomState, HashMap};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+
+type NodeIndex = u32;
+
+/// Empty link. new keeps the capacity below this, so it never collides with an index.
+const NIL: NodeIndex = NodeIndex::MAX;
+
+type Digest = u32;
+
+/// Uses counted per entry, each worth one more round in the main queue.
+const MAX_USES: u8 = 3;
+
+/// Entries one eviction may keep before it evicts regardless, so an insert does bounded work however
+/// many entries are in use.
+const MAX_KEPT_PER_EVICTION: u32 = 16;
+
+/// Passes an already computed hash through: the seeded hasher hashes each key once, and the index
+/// map uses the result as is.
+///
+/// write_u32 multiplies by the golden-ratio constant. A raw 32-bit digest leaves the top bits zero,
+/// so the top 7 bits std's map keeps as its control byte would all be equal and collisions would
+/// pile up.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut value = 0u64;
+        for (shift, byte) in bytes.iter().take(8).enumerate() {
+            value |= u64::from(*byte) << (shift * 8);
+        }
+        self.0 = value;
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = u64::from(value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+/// Digest to the head of its collision chain.
+type HashIndex = HashMap<Digest, NodeIndex, BuildHasherDefault<IdentityHasher>>;
+
+/// prev/next link the node's queue from newer to older; hash_next links nodes with the same digest.
+/// Both chains run through the node, so collisions need no separate storage.
+struct Node<K, V> {
+    key: K,
+    val: V,
+    prev: NodeIndex,
+    next: NodeIndex,
+    hash_next: NodeIndex,
+    uses: u8,
+    main: bool,
+}
+
+/// head is the newest node and tail the oldest; both are NIL or active nodes.
+#[derive(Clone, Copy)]
+struct Queue {
+    head: NodeIndex,
+    tail: NodeIndex,
+    len: usize,
+}
+
+impl Queue {
+    const EMPTY: Self = Self {
+        head: NIL,
+        tail: NIL,
+        len: 0,
+    };
+}
+
+/// New keys enter the small queue. When it evicts, a key used since it entered moves to the main
+/// queue, and any other leaves its digest in the ghost; a key that returns while the ghost still
+/// holds its digest enters the main queue directly. The main queue keeps an entry one more round
+/// per use. Keys seen once therefore churn the small queue without pushing out the keys in use.
+///
+/// Digests are 32 bits, so collisions do happen; lookups walk the chain comparing full keys.
+/// Trusting the digest alone would let two names share one cache entry.
+///
+/// Every index in free is None in nodes.
+pub struct BoundedMap<K, V> {
+    cap: usize,
+    small_cap: usize,
+    map: HashIndex,
+    hash_builder: RandomState,
+    nodes: Vec<Option<Node<K, V>>>,
+    free: Vec<NodeIndex>,
+    small: Queue,
+    main: Queue,
+    /// Digests of keys recently evicted from the small queue, one per slot; empty until the first
+    /// such eviction. An empty slot reads as digest 0, so a key with that digest skips the small
+    /// queue.
+    ghost: Box<[Digest]>,
+}
+
+/// The configured capacity is not reserved up front, so a server with a large cache does not hold
+/// all that memory before filling it.
+const INITIAL_RESERVE: usize = 1024;
+
+impl<K: Hash + Eq, V> BoundedMap<K, V> {
+    /// `cap` 0 becomes 1. Panics unless cap < u32::MAX: silently truncating a bad setting would
+    /// make link indexes collide with NIL and corrupt the queues.
+    pub fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        assert!(
+            cap < NIL as usize,
+            "map capacity must be less than u32::MAX"
+        );
+        let reserve = cap.min(INITIAL_RESERVE);
+        Self {
+            cap,
+            small_cap: (cap / 10).max(1),
+            map: HashMap::with_capacity_and_hasher(reserve, BuildHasherDefault::default()),
+            hash_builder: RandomState::new(),
+            nodes: Vec::with_capacity(reserve),
+            free: Vec::new(),
+            small: Queue::EMPTY,
+            main: Queue::EMPTY,
+            ghost: Box::default(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.small.len + self.main.len
+    }
+
+    /// Past this, `put` evicts.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.find_index(key).is_some()
+    }
+
+    /// Does not count as a use, for stats and diagnostics where reading must not change what is
+    /// evicted.
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let idx = self.find_index(key)?;
+        Some(&self.node(idx).val)
+    }
+
+    /// Does not count as a use. Background tasks use it to edit entries; counting would keep entries
+    /// nobody asks for from being evicted.
+    pub fn peek_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let idx = self.find_index(key)?;
+        Some(&mut self.node_mut(idx).val)
+    }
+
+    /// In no particular order, and without counting as a use.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.nodes
+            .iter()
+            .flatten()
+            .map(|node| (&node.key, &node.val))
+    }
+
+    /// Keeps the arena and ghost allocations so a reload does not allocate again.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.small = Queue::EMPTY;
+        self.main = Queue::EMPTY;
+        self.ghost.fill(0);
+    }
+
+    /// Seeded, so inputs cannot be chosen to collide. Truncates the 64-bit hash to 32 bits; the
+    /// chain walk and full key comparison handle collisions.
+    #[inline]
+    fn key_hash<Q: Hash + ?Sized>(&self, key: &Q) -> Digest {
+        self.hash_builder.hash_one(key) as Digest
+    }
+
+    fn find_index<Q>(&self, key: &Q) -> Option<NodeIndex>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = self.key_hash(key);
+        self.find_index_with_hash(hash, key)
+    }
+
+    /// Takes a digest already computed, so insert and remove do not hash twice. Compares the full
+    /// key even when digests match; skipping that lets two colliding names read each other's cache
+    /// entries.
+    fn find_index_with_hash<Q>(&self, hash: Digest, key: &Q) -> Option<NodeIndex>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        let mut index = *self.map.get(&hash)?;
+        while index != NIL {
+            let node = self.node(index);
+            if <K as Borrow<Q>>::borrow(&node.key) == key {
+                return Some(index);
+            }
+            index = node.hash_next;
+        }
+        None
+    }
+
+    /// Panics on an inactive index: indexes are made only internally, so an inactive one means the
+    /// structure is already corrupt.
+    #[inline]
+    fn node(&self, idx: NodeIndex) -> &Node<K, V> {
+        self.nodes[idx as usize]
+            .as_ref()
+            .expect("Active map node must exist")
+    }
+
+    #[inline]
+    fn node_mut(&mut self, idx: NodeIndex) -> &mut Node<K, V> {
+        self.nodes[idx as usize]
+            .as_mut()
+            .expect("Active map node must exist")
+    }
+
+    fn queue_mut(&mut self, main: bool) -> &mut Queue {
+        if main {
+            &mut self.main
+        } else {
+            &mut self.small
+        }
+    }
+
+    /// Also moves its queue's head or tail when the node is at an end.
+    fn unlink(&mut self, idx: NodeIndex) {
+        let (prev, next, main) = {
+            let n = self.node(idx);
+            (n.prev, n.next, n.main)
+        };
+        if prev != NIL {
+            self.node_mut(prev).next = next;
+        } else {
+            self.queue_mut(main).head = next;
+        }
+        if next != NIL {
+            self.node_mut(next).prev = prev;
+        } else {
+            self.queue_mut(main).tail = prev;
+        }
+        self.queue_mut(main).len -= 1;
+    }
+
+    /// The node must already be unlinked.
+    fn push_head(&mut self, idx: NodeIndex, main: bool) {
+        let old_head = self.queue_mut(main).head;
+        let node = self.node_mut(idx);
+        node.prev = NIL;
+        node.next = old_head;
+        node.main = main;
+        if old_head != NIL {
+            self.node_mut(old_head).prev = idx;
+        }
+        let queue = self.queue_mut(main);
+        queue.head = idx;
+        if queue.tail == NIL {
+            queue.tail = idx;
+        }
+        queue.len += 1;
+    }
+
+    /// Writes the node only while the count can still grow, so repeated hits on a hot key leave
+    /// its cache line shared between cores.
+    fn use_node(&mut self, idx: NodeIndex) -> &mut Node<K, V> {
+        let node = self.node_mut(idx);
+        if node.uses < MAX_USES {
+            node.uses += 1;
+        }
+        node
+    }
+
+    /// Counts a use.
+    pub fn get<Q>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let idx = self.find_index(key)?;
+        Some(&self.use_node(idx).val)
+    }
+
+    /// Counts a use.
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let idx = self.find_index(key)?;
+        Some(&mut self.use_node(idx).val)
+    }
+
+    /// Inserts, or overwrites and counts a use. At capacity it evicts first; if growing the arena
+    /// then fails to allocate, it evicts once more to make room. With still no slot it returns
+    /// without inserting: a missed cache insert is not a correctness problem, but panicking under
+    /// memory pressure kills the server.
+    pub fn put(&mut self, key: K, val: V) {
+        let hash = self.key_hash(&key);
+        if let Some(idx) = self.find_index_with_hash(hash, &key) {
+            self.use_node(idx).val = val;
+            return;
+        }
+        // Before evicting, so the eviction this insert causes cannot overwrite the key's own slot.
+        let main = self.recall(hash);
+        if self.len() >= self.cap {
+            self.evict();
+        }
+
+        if self.free.is_empty() && self.try_grow_one().is_err() {
+            self.evict();
+            if self.free.is_empty() {
+                return;
+            }
+        }
+        let hash_next = self.map.get(&hash).copied().unwrap_or(NIL);
+        let node = Node {
+            key,
+            val,
+            prev: NIL,
+            next: NIL,
+            hash_next,
+            uses: 0,
+            main,
+        };
+        let idx = if let Some(i) = self.free.pop() {
+            self.nodes[i as usize] = Some(node);
+            i
+        } else {
+            let index = NodeIndex::try_from(self.nodes.len())
+                .expect("Map node index must fit the u32 range checked at construction");
+            self.nodes.push(Some(node));
+            index
+        };
+        self.map.insert(hash, idx);
+        self.push_head(idx, main);
+    }
+
+    pub fn pop<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let hash = self.key_hash(key);
+        let idx = self.find_index_with_hash(hash, key)?;
+        Some(self.remove_index(idx, hash).val)
+    }
+
+    /// Removes the entry `put` would evict next and returns it.
+    pub fn evict(&mut self) -> Option<(K, V)> {
+        let mut kept = 0;
+        loop {
+            let from_small =
+                self.small.len > 0 && (self.small.len >= self.small_cap || self.main.len == 0);
+            let tail = if from_small {
+                self.small.tail
+            } else {
+                self.main.tail
+            };
+            if tail == NIL {
+                return None;
+            }
+            if kept < MAX_KEPT_PER_EVICTION {
+                let node = self.node_mut(tail);
+                if node.uses > 0 {
+                    if !from_small {
+                        node.uses -= 1;
+                    }
+                    kept += 1;
+                    self.unlink(tail);
+                    self.push_head(tail, true);
+                    continue;
+                }
+            }
+            let hash = self.key_hash(&self.node(tail).key);
+            if from_small {
+                self.remember(hash);
+            }
+            let node = self.remove_index(tail, hash);
+            return Some((node.key, node.val));
+        }
+    }
+
+    /// Removes every entry for which `keep` returns false, without changing the order or use counts
+    /// of the rest. `keep` runs once per entry, in no particular order.
+    pub fn retain<F>(&mut self, mut keep: F)
+    where
+        F: FnMut(&K, &mut V) -> bool,
+    {
+        for slot in 0..self.nodes.len() {
+            let kept = match self.nodes[slot].as_mut() {
+                Some(node) => keep(&node.key, &mut node.val),
+                None => continue,
+            };
+            if !kept {
+                let index = NodeIndex::try_from(slot)
+                    .expect("Map node index must fit the u32 range checked at construction");
+                let hash = self.key_hash(&self.node(index).key);
+                self.remove_index(index, hash);
+            }
+        }
+    }
+
+    /// Unlinks the node from both chains, frees its slot, and returns the node. A node left in the
+    /// collision chain would leave a link to a freed slot for the next lookup to read; a broken
+    /// chain cannot be repaired, so this panics.
+    fn remove_index(&mut self, index: NodeIndex, hash: Digest) -> Node<K, V> {
+        let hash_next = self.node(index).hash_next;
+        let head = *self.map.get(&hash).expect("Map hash chain head must exist");
+        if head == index {
+            if hash_next == NIL {
+                self.map.remove(&hash);
+            } else {
+                self.map.insert(hash, hash_next);
+            }
+        } else {
+            let mut previous = head;
+            loop {
+                let next = self.node(previous).hash_next;
+                assert!(next != NIL, "Map hash collision chain is broken");
+                if next == index {
+                    self.node_mut(previous).hash_next = hash_next;
+                    break;
+                }
+                previous = next;
+            }
+        }
+        self.unlink(index);
+        self.free.push(index);
+        self.nodes[index as usize]
+            .take()
+            .expect("Map node to remove must exist")
+    }
+
+    /// Multiply-shift maps the seeded digest onto the slots without a division.
+    fn ghost_slot(&self, digest: Digest) -> usize {
+        ((u64::from(digest) * self.ghost.len() as u64) >> 32) as usize
+    }
+
+    /// Allocates the ghost on first use, so a map that never fills pays nothing for it; if that
+    /// allocation fails the key is just not remembered.
+    fn remember(&mut self, digest: Digest) {
+        if self.ghost.is_empty() {
+            let len = (self.cap - self.small_cap).max(1);
+            let mut ghost = Vec::new();
+            if ghost.try_reserve_exact(len).is_err() {
+                return;
+            }
+            ghost.resize(len, 0);
+            self.ghost = ghost.into_boxed_slice();
+        }
+        let slot = self.ghost_slot(digest);
+        self.ghost[slot] = digest;
+    }
+
+    fn recall(&mut self, digest: Digest) -> bool {
+        if self.ghost.is_empty() {
+            return false;
+        }
+        let slot = self.ghost_slot(digest);
+        let remembered = self.ghost[slot] == digest;
+        if remembered {
+            self.ghost[slot] = 0;
+        }
+        remembered
+    }
+
+    /// Makes room for one more entry; a no-op while reserved space remains. Grows with try_reserve,
+    /// so running out of memory is an Err, which the caller answers by evicting.
+    fn try_grow_one(&mut self) -> Result<(), ()> {
+        if self.nodes.len() < self.nodes.capacity() && self.map.len() < self.map.capacity() {
+            return Ok(());
+        }
+        self.nodes.try_reserve(1).map_err(|_| ())?;
+        self.map.try_reserve(1).map_err(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap as ReferenceMap, VecDeque};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct NonCloneKey(u32);
+
+    impl Hash for NonCloneKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.0.hash(state);
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CollidingKey(u32);
+
+    impl Hash for CollidingKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            0u8.hash(state);
+        }
+    }
+
+    #[test]
+    fn index_hasher_spreads_into_the_control_byte() {
+        let mut seen = std::collections::HashSet::new();
+        for value in 0..256u32 {
+            let mut hasher = IdentityHasher::default();
+            value.hash(&mut hasher);
+            seen.insert((hasher.finish() >> 57) as u8);
+        }
+        assert!(
+            seen.len() >= 64,
+            "상위 7비트가 {}가지뿐입니다. 인덱스 키 확산이 빠졌습니다",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn basic_get_put() {
+        let mut m: BoundedMap<u32, u32> = BoundedMap::new(2);
+        m.put(1, 10);
+        m.put(2, 20);
+        assert_eq!(m.get(&1), Some(&10));
+        assert_eq!(m.get(&2), Some(&20));
+        assert_eq!(m.len(), 2);
+    }
+
+    #[test]
+    fn iter_skips_freed_slots() {
+        let mut m: BoundedMap<u32, u32> = BoundedMap::new(3);
+        m.put(1, 10);
+        m.put(2, 20);
+        m.put(3, 30);
+        m.pop(&2);
+        m.put(4, 40);
+        m.put(5, 50);
+        let mut seen: Vec<_> = m.iter().map(|(k, v)| (*k, *v)).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, [(3, 30), (4, 40), (5, 50)]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    /// Larger indexes would cost more memory per entry.
+    fn node_links_stay_compact() {
+        assert_eq!(
+            std::mem::size_of::<Option<Node<Box<[u8]>, [u8; 16]>>>(),
+            48,
+            "노드 링크나 불변 키 헤더가 다시 넓어졌습니다"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "map capacity must be less than u32::MAX")]
+    fn rejects_capacity_that_cannot_be_indexed() {
+        let _ = BoundedMap::<u8, u8>::new(u32::MAX as usize);
+    }
+
+    #[test]
+    fn owned_vec_keys_support_borrowed_slice_lookup() {
+        let mut map: BoundedMap<Vec<u8>, u32> = BoundedMap::new(2);
+        map.put(vec![1, 2, 3], 7);
+
+        assert_eq!(map.get([1, 2, 3].as_slice()), Some(&7));
+        assert!(map.contains_key([1, 2, 3].as_slice()));
+        assert_eq!(map.pop([1, 2, 3].as_slice()), Some(7));
+    }
+
+    #[test]
+    fn keys_seen_once_do_not_push_out_keys_in_use() {
+        let mut m = BoundedMap::new(10);
+        for key in 0..10u32 {
+            m.put(key, key);
+        }
+        for key in 0..5u32 {
+            m.get(&key);
+        }
+        for key in 100..1_000u32 {
+            m.put(key, key);
+        }
+        for key in 0..5u32 {
+            assert!(
+                m.contains_key(&key),
+                "한 번만 온 키가 쏟아져도 쓰던 키 {key}는 남아야 합니다"
+            );
+        }
+        assert_eq!(m.len(), 10);
+    }
+
+    #[test]
+    fn a_key_back_soon_after_eviction_skips_the_small_queue() {
+        let mut m = BoundedMap::new(4);
+        for key in 1..=5u32 {
+            m.put(key, key);
+        }
+        assert!(!m.contains_key(&1));
+        m.put(1, 1);
+        for key in 6..100u32 {
+            m.put(key, key);
+        }
+        assert!(
+            m.contains_key(&1),
+            "방금 밀려났다 돌아온 키는 main 큐로 들어가 한 번만 온 키들보다 오래 남아야 합니다"
+        );
+    }
+
+    #[test]
+    fn one_eviction_keeps_a_bounded_number_of_entries() {
+        let mut m = BoundedMap::new(100);
+        for key in 0..100u32 {
+            m.put(key, key);
+            m.get(&key);
+        }
+        m.put(1_000, 1_000);
+        let bound = MAX_KEPT_PER_EVICTION;
+        assert!(
+            !m.contains_key(&bound),
+            "쓴 항목을 {bound}개 남긴 뒤에는 다음 항목을 내보내야 합니다"
+        );
+        assert!((0..bound).all(|key| m.contains_key(&key)));
+        assert_eq!(m.len(), 100);
+    }
+
+    #[test]
+    fn pop_returns_value() {
+        let mut m: BoundedMap<u32, String> = BoundedMap::new(4);
+        m.put(1, "a".into());
+        assert_eq!(m.pop(&1), Some("a".into()));
+        assert_eq!(m.pop(&1), None);
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn evict_takes_the_oldest_unused_entry() {
+        let mut m = BoundedMap::new(3);
+        m.put(1, 10);
+        m.put(2, 20);
+        m.put(3, 30);
+        assert_eq!(m.get(&1), Some(&10));
+
+        assert_eq!(m.evict(), Some((2, 20)));
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.get(&2), None);
+    }
+
+    #[test]
+    fn update_existing() {
+        let mut m: BoundedMap<u32, u32> = BoundedMap::new(2);
+        m.put(1, 10);
+        m.put(1, 11);
+        assert_eq!(m.get(&1), Some(&11));
+        assert_eq!(m.len(), 1);
+    }
+
+    #[test]
+    fn slot_reuse_after_evict() {
+        let mut m: BoundedMap<u32, u32> = BoundedMap::new(2);
+        for i in 0..10 {
+            m.put(i, i * 10);
+        }
+
+        assert_eq!(m.len(), 2);
+        assert_eq!(m.get(&9), Some(&90));
+        assert_eq!(m.get(&8), Some(&80));
+        assert_eq!(m.get(&0), None);
+    }
+
+    #[test]
+    fn get_mut_counts_a_use() {
+        let mut m = BoundedMap::new(2);
+        m.put(1, 10);
+        m.put(2, 20);
+        *m.get_mut(&1).unwrap() = 11;
+        m.put(3, 30);
+        assert_eq!(m.get(&1), Some(&11));
+        assert_eq!(m.get(&2), None);
+    }
+
+    #[test]
+    fn keys_do_not_need_clone() {
+        let mut map = BoundedMap::new(2);
+        map.put(NonCloneKey(1), 10);
+        map.put(NonCloneKey(2), 20);
+
+        assert_eq!(map.get(&NonCloneKey(1)), Some(&10));
+        assert_eq!(map.evict(), Some((NonCloneKey(2), 20)));
+    }
+
+    #[test]
+    /// Mixing them up would serve another name's answer.
+    fn hash_collisions_keep_keys_distinct_through_eviction() {
+        let mut map = BoundedMap::new(3);
+        map.put(CollidingKey(1), 10);
+        map.put(CollidingKey(2), 20);
+        map.put(CollidingKey(3), 30);
+        assert_eq!(map.get(&CollidingKey(2)), Some(&20));
+        assert_eq!(map.pop(&CollidingKey(1)), Some(10));
+        map.put(CollidingKey(4), 40);
+        map.put(CollidingKey(5), 50);
+
+        assert_eq!(map.get(&CollidingKey(3)), None);
+        assert_eq!(map.peek(&CollidingKey(2)), Some(&20));
+        assert_eq!(map.peek(&CollidingKey(4)), Some(&40));
+        assert_eq!(map.peek(&CollidingKey(5)), Some(&50));
+        assert_eq!(map.evict(), Some((CollidingKey(4), 40)));
+        assert_eq!(map.evict(), Some((CollidingKey(5), 50)));
+        assert_eq!(map.evict(), Some((CollidingKey(2), 20)));
+        assert_eq!(map.evict(), None);
+    }
+
+    /// The same policy over plain collections, using the map's own digests for the ghost.
+    struct Reference {
+        cap: usize,
+        small_cap: usize,
+        small: VecDeque<u16>,
+        main: VecDeque<u16>,
+        entries: ReferenceMap<u16, (u32, u8)>,
+        ghost: Option<Vec<Digest>>,
+    }
+
+    impl Reference {
+        fn new(cap: usize) -> Self {
+            Self {
+                cap,
+                small_cap: (cap / 10).max(1),
+                small: VecDeque::new(),
+                main: VecDeque::new(),
+                entries: ReferenceMap::new(),
+                ghost: None,
+            }
+        }
+
+        fn slot(ghost: &[Digest], digest: Digest) -> usize {
+            ((u64::from(digest) * ghost.len() as u64) >> 32) as usize
+        }
+
+        fn use_key(&mut self, key: u16) -> Option<u32> {
+            let (value, uses) = self.entries.get_mut(&key)?;
+            *uses = (*uses + 1).min(MAX_USES);
+            Some(*value)
+        }
+
+        fn put(&mut self, key: u16, value: u32, digest_of: &dyn Fn(u16) -> Digest) {
+            let digest = digest_of(key);
+            if self.use_key(key).is_some() {
+                self.entries.get_mut(&key).unwrap().0 = value;
+                return;
+            }
+            let main = match &mut self.ghost {
+                Some(ghost) => {
+                    let slot = Self::slot(ghost, digest);
+                    let remembered = ghost[slot] == digest;
+                    if remembered {
+                        ghost[slot] = 0;
+                    }
+                    remembered
+                }
+                None => false,
+            };
+            if self.entries.len() >= self.cap {
+                self.evict(digest_of);
+            }
+            self.entries.insert(key, (value, 0));
+            if main {
+                self.main.push_front(key);
+            } else {
+                self.small.push_front(key);
+            }
+        }
+
+        fn evict(&mut self, digest_of: &dyn Fn(u16) -> Digest) -> Option<(u16, u32)> {
+            let mut kept = 0;
+            loop {
+                let from_small = !self.small.is_empty()
+                    && (self.small.len() >= self.small_cap || self.main.is_empty());
+                let queue = if from_small {
+                    &mut self.small
+                } else {
+                    &mut self.main
+                };
+                let key = queue.pop_back()?;
+                let uses = &mut self.entries.get_mut(&key).unwrap().1;
+                if kept < MAX_KEPT_PER_EVICTION && *uses > 0 {
+                    if !from_small {
+                        *uses -= 1;
+                    }
+                    kept += 1;
+                    self.main.push_front(key);
+                    continue;
+                }
+                if from_small {
+                    let cap = (self.cap - self.small_cap).max(1);
+                    let ghost = self.ghost.get_or_insert_with(|| vec![0; cap]);
+                    let digest = digest_of(key);
+                    let slot = Self::slot(ghost, digest);
+                    ghost[slot] = digest;
+                }
+                return Some((key, self.entries.remove(&key).unwrap().0));
+            }
+        }
+
+        fn pop(&mut self, key: u16) -> Option<u32> {
+            let (value, _) = self.entries.remove(&key)?;
+            self.small.retain(|candidate| *candidate != key);
+            self.main.retain(|candidate| *candidate != key);
+            Some(value)
+        }
+    }
+
+    #[test]
+    fn randomized_operations_match_reference_model() {
+        for capacity in [1usize, 2, 8, 40] {
+            let mut map = BoundedMap::new(capacity);
+            let mut reference = Reference::new(capacity);
+            let mut state = 0x6a09_e667_f3bc_c909u64;
+
+            for step in 0..20_000u32 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let key = ((state >> 32) as u16) & 63;
+                match state & 15 {
+                    0..=6 => {
+                        reference.put(key, step, &|key| map.key_hash(&key));
+                        map.put(key, step);
+                    }
+                    7..=10 => {
+                        assert_eq!(map.get(&key).copied(), reference.use_key(key));
+                    }
+                    11..=12 => {
+                        assert_eq!(map.pop(&key), reference.pop(key));
+                    }
+                    13 => {
+                        let expected = reference.evict(&|key| map.key_hash(&key));
+                        assert_eq!(map.evict(), expected);
+                    }
+                    14 if step % 257 == 0 => {
+                        map.clear();
+                        reference.small.clear();
+                        reference.main.clear();
+                        reference.entries.clear();
+                        if let Some(ghost) = &mut reference.ghost {
+                            ghost.fill(0);
+                        }
+                    }
+                    14 if step % 7 == 0 => {
+                        // Survivors change only in value; order and use counts stay the same.
+                        let keep = |key: u16| (u32::from(key) ^ step) % 4 != 0;
+                        map.retain(|key, value| {
+                            *value = value.wrapping_add(1);
+                            keep(*key)
+                        });
+                        reference.entries.retain(|key, (value, _)| {
+                            *value = value.wrapping_add(1);
+                            keep(*key)
+                        });
+                        let entries = &reference.entries;
+                        reference.small.retain(|key| entries.contains_key(key));
+                        reference.main.retain(|key| entries.contains_key(key));
+                    }
+                    15 => {
+                        // Editing must not count as a use, or a later eviction would keep this key.
+                        if let Some(value) = map.peek_mut(&key) {
+                            *value = step;
+                        }
+                        if let Some((value, _)) = reference.entries.get_mut(&key) {
+                            *value = step;
+                        }
+                    }
+                    _ => {}
+                }
+
+                assert_eq!(map.len(), reference.entries.len());
+                assert_eq!(map.small.len, reference.small.len());
+                assert_eq!(map.is_empty(), reference.entries.is_empty());
+                for candidate in 0..64u16 {
+                    assert_eq!(
+                        map.peek(&candidate),
+                        reference.entries.get(&candidate).map(|(value, _)| value)
+                    );
+                    assert_eq!(
+                        map.contains_key(&candidate),
+                        reference.entries.contains_key(&candidate)
+                    );
+                }
+            }
+        }
+    }
+}

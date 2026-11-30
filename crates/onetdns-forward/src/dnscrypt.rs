@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use onetdns_core::{LruMap, MutexExt};
+use onetdns_core::{BoundedMap, MutexExt};
 use onetdns_dnscrypt::client::{best_certificate, Certificate, Session, QUERY_OVERHEAD};
 use onetdns_dnscrypt::relay;
 use onetdns_proto::{Edns, Message, Name, RData, RecordType};
@@ -74,14 +74,14 @@ struct State {
 type Key = (SocketAddr, String, [u8; 32]);
 
 fn state(server: &Server<'_>) -> Arc<State> {
-    static STATES: OnceLock<Mutex<LruMap<Key, Arc<State>>>> = OnceLock::new();
+    static STATES: OnceLock<Mutex<BoundedMap<Key, Arc<State>>>> = OnceLock::new();
     let key = (
         server.addr,
         server.provider_name.to_string(),
         *server.public_key,
     );
     let mut states = STATES
-        .get_or_init(|| Mutex::new(LruMap::new(MAX_UPSTREAMS)))
+        .get_or_init(|| Mutex::new(BoundedMap::new(MAX_UPSTREAMS)))
         .lock_recover();
     if let Some(found) = states.get(&key) {
         return found.clone();
