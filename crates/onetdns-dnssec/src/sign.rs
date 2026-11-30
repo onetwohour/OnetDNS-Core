@@ -1,7 +1,6 @@
 //! Online signing of authoritative zones. Signing builds its input with the same `signed_data`
 //! the validator uses, so the two cannot drift apart.
 
-use ed25519_dalek::pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _};
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::SigningKey;
