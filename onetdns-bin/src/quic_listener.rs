@@ -272,7 +272,7 @@ impl Drop for QuicListener {
 pub(crate) fn serve<S: QuicService>(
     service: S,
     socket: UdpSocket,
-    tls: Arc<onetdns_core::ArcSwap<ServerConfig>>,
+    tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     shutdown: Arc<AtomicBool>,
     memory_budget: Arc<QuicMemoryBudget>,
@@ -631,7 +631,7 @@ impl<S: QuicService> ConnTable<S> {
 struct Listener<S: QuicService> {
     service: S,
     socket: UdpSocket,
-    tls: Arc<onetdns_core::ArcSwap<ServerConfig>>,
+    tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     pool: WorkerPool,
     /// Source of the datagram a worker sends to wake the loop.
     wake_source: SocketAddr,
@@ -734,7 +734,8 @@ impl<S: QuicService> Listener<S> {
         let _ = onetdns_core::isolation::catch_request(|| {
             self.table.close_all(&self.socket, now_ms);
         });
-        self.pool.shutdown();
+        self.pool
+            .shutdown_by(self.draining_until.unwrap_or_else(Instant::now));
     }
 
     /// `panic_key` is set to the connection being handled, so a panic drops only that one.
@@ -1114,7 +1115,7 @@ mod tests {
         Listener {
             service,
             socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
-            tls: Arc::new(onetdns_core::ArcSwap::new(server_config(b"doq"))),
+            tls: Arc::new(onetdns_core::SnapshotCell::new(server_config(b"doq"))),
             pool: WorkerPool::new(Arc::new(|_: &QueryJob| None), 1, 1, None).unwrap(),
             wake_source: "127.0.0.1:9".parse().unwrap(),
             drops: Box::new(|_| false),

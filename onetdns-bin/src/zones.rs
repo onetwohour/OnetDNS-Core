@@ -348,7 +348,7 @@ fn build_catalog_zone(
 
 fn spawn_zones_dir_watcher(
     dir: std::path::PathBuf,
-    store: Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     journal: ZoneJournals,
     notify: NotifySender,
     zonemd: ZonemdPolicy,
@@ -393,7 +393,7 @@ fn spawn_zones_dir_watcher(
 /// `prev_origins`: zones this source gave last time; those missing now are removed, calling
 /// `on_removed` for each. Returns the zones this source gave this time.
 fn apply_source_reload(
-    store: &onetdns_core::ArcSwap<onetdns_authority::ZoneStore>,
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journal: &ZoneJournals,
     notify: &NotifySender,
     zonemd: ZonemdPolicy,
@@ -513,7 +513,7 @@ pub(crate) fn zone_source_specs(
 pub(crate) fn reconcile_zone_watchers(
     cfg: &Config,
     watchers: &ZoneWatchers,
-    store: &Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+    store: &Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     journal: &ZoneJournals,
     notify: &NotifySender,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
@@ -635,7 +635,7 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
 
 fn spawn_zone_source_watcher(
     src: std::sync::Arc<dyn onetdns_authority::ZoneSource>,
-    store: Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     journal: ZoneJournals,
     notify: NotifySender,
     zonemd: ZonemdPolicy,
@@ -695,7 +695,7 @@ pub(crate) fn serial_gt(a: u32, b: u32) -> bool {
 /// read, compute, and swap under this lock; swapping outside it would let a dynamic update
 /// overwrite a change that arrived between its read and its swap.
 pub(crate) fn swap_zone(
-    store: &onetdns_core::ArcSwap<onetdns_authority::ZoneStore>,
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     _held: &mut ZoneJournalMap,
     zone: onetdns_authority::Zone,
 ) {
@@ -714,7 +714,7 @@ pub(crate) fn swap_zone(
 /// Also drops the zone's IXFR journal. `journals` is the locked ZoneJournals, under the same rule
 /// as `swap_zone`.
 pub(crate) fn remove_zone(
-    store: &onetdns_core::ArcSwap<onetdns_authority::ZoneStore>,
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
     origin: &onetdns_proto::Name,
 ) {
@@ -914,7 +914,7 @@ pub(crate) fn persist_zone(
 }
 
 pub(crate) fn apply_zone_mutation(
-    store: &onetdns_core::ArcSwap<onetdns_authority::ZoneStore>,
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     zone: onetdns_authority::Zone,
     signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
     journal: &Arc<Mutex<std::collections::HashMap<Vec<u8>, native::ZoneJournal>>>,
@@ -937,7 +937,7 @@ pub(crate) fn apply_zone_mutation(
 /// Reverts the store and the journal when saving fails; otherwise the file and memory would
 /// disagree.
 pub(crate) fn apply_zone_mutation_locked(
-    store: &onetdns_core::ArcSwap<onetdns_authority::ZoneStore>,
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     zone: onetdns_authority::Zone,
     signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
     journals: &mut std::collections::HashMap<Vec<u8>, native::ZoneJournal>,
@@ -1006,7 +1006,7 @@ const ZONE_FILE_WATCH_SECS: u64 = 10;
 /// server would keep answering the old zone after a serial bump, and secondaries would never get
 /// the change. `reload` rebuilds the edited zones from the whole config.
 pub(crate) fn spawn_zone_file_watch(
-    runtime_cfg: Arc<onetdns_core::ArcSwap<Config>>,
+    runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
     reload: ZoneKeyReload,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -1116,7 +1116,7 @@ pub(crate) type ZoneJournals = Arc<Mutex<ZoneJournalMap>>;
 /// `journals` must stay locked while the new store is built: a dynamic update arriving meanwhile is
 /// lost unless saved before the sources are reread.
 pub(crate) fn replace_zone_store(
-    store: &onetdns_core::ArcSwap<onetdns_authority::ZoneStore>,
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
     next: Arc<onetdns_authority::ZoneStore>,
 ) {
@@ -1142,7 +1142,7 @@ pub(crate) fn replace_zone_store(
 /// at the same state.
 #[derive(Clone)]
 pub(crate) struct ZoneState {
-    pub(crate) store: Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+    pub(crate) store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     pub(crate) signers: SharedZoneSigners,
     pub(crate) journal: ZoneJournals,
     pub(crate) notify: NotifySender,
@@ -1159,7 +1159,7 @@ impl ZoneState {
         shutdown: &Arc<std::sync::atomic::AtomicBool>,
         service_cleanup: &ServiceCleanup,
     ) -> BoxResult<Self> {
-        let signers: SharedZoneSigners = Arc::new(onetdns_core::ArcSwap::new(Arc::new(
+        let signers: SharedZoneSigners = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
             cfg.zones
                 .iter()
                 .filter(|z| z.dnssec_sign)
@@ -1171,7 +1171,7 @@ impl ZoneState {
                 .collect::<Result<Vec<_>, String>>()
                 .map_err(|error| crate::anyhow!(error))?,
         )));
-        let store = Arc::new(onetdns_core::ArcSwap::new(Arc::new(
+        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
             build_zone_store(cfg, tsig_keys, &signers.load())
                 .map_err(|error| crate::anyhow!(error))?,
         )));
@@ -1219,7 +1219,7 @@ impl ZoneState {
     /// exists, only the store is swapped.
     pub(crate) fn reload_from_config(
         &self,
-        runtime_cfg: &Arc<onetdns_core::ArcSwap<Config>>,
+        runtime_cfg: &Arc<onetdns_core::SnapshotCell<Config>>,
         native_hot_state: &Arc<Mutex<Option<NativeHotState>>>,
     ) -> ZoneKeyReload {
         let runtime = runtime_cfg.clone();
@@ -1621,7 +1621,7 @@ mod tests {
         .unwrap();
         let mut zones = onetdns_authority::ZoneStore::new();
         zones.add(old);
-        let store = onetdns_core::ArcSwap::new(Arc::new(zones));
+        let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let journal = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let missing_parent = std::env::temp_dir().join(format!(
             "onetdns-no-parent-{}-{}",
@@ -1663,7 +1663,7 @@ mod tests {
         .unwrap();
         let mut zones = onetdns_authority::ZoneStore::new();
         zones.add(onetdns_authority::source::load_zone_file(&path, "edit.test").unwrap());
-        let store = onetdns_core::ArcSwap::new(Arc::new(zones));
+        let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let journal: ZoneJournals = Arc::default();
         let mutate = |serial| {
             apply_zone_mutation(
@@ -1721,7 +1721,7 @@ mod tests {
     fn source_reload_waits_for_an_in_flight_zone_mutation() {
         let mut zones = onetdns_authority::ZoneStore::new();
         zones.add(tiny_zone("race.test", 1));
-        let store = Arc::new(onetdns_core::ArcSwap::new(Arc::new(zones)));
+        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones)));
         let journal: ZoneJournals = Arc::default();
 
         let mut held = journal.lock_recover();
@@ -1760,7 +1760,7 @@ mod tests {
         for (origin, serial) in [("same.test", 1), ("bumped.test", 1), ("gone.test", 1)] {
             zones.add(tiny_zone(origin, serial));
         }
-        let store = onetdns_core::ArcSwap::new(Arc::new(zones));
+        let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let key = |origin: &str| {
             onetdns_proto::Name::from_str(origin)
                 .unwrap()

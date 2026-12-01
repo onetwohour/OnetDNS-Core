@@ -13,6 +13,8 @@ zeroize.workspace = true
 [features]
 # RSA 테스트 서명기(rsa::testsign)를 외부 크레이트 테스트에 노출한다.
 rsa-test-sign = []
+# 디렉터리 sync 실패 주입(fs::FAIL_DIRECTORY_SYNC)을 외부 크레이트 테스트에 노출한다.
+fs-test-faults = []
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
-use onetdns_core::{ArcSwap, MutexExt};
+use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_forward::odoh::{OdohError, Relay, RelayError, Relayed, TargetKey};
 use onetdns_forward::ohttp::GatewayKey;
 use onetdns_http2::{DohAnswer, Oblivious, ObliviousMedia, ObliviousReply};
@@ -126,7 +126,7 @@ impl Destination {
 pub(crate) struct TargetLookup {
     /// The running config, read at each lookup, so a reload changing `bootstrap` alone needs no
     /// new listener.
-    pub(crate) runtime_cfg: Arc<ArcSwap<Config>>,
+    pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
     pub(crate) resolver: crate::http::HostResolver,
 }
 
@@ -329,7 +329,7 @@ impl TargetLookup {
     /// `cfg` as the running config, with no resolution of its own.
     pub(crate) fn fixed(cfg: Config) -> Self {
         Self {
-            runtime_cfg: Arc::new(ArcSwap::from_pointee(cfg)),
+            runtime_cfg: Arc::new(SnapshotCell::from_pointee(cfg)),
             resolver: Arc::new(|host: &str, _| Err(format!("No lookup for {host} in tests"))),
         }
     }

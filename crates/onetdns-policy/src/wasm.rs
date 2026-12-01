@@ -488,6 +488,32 @@ mod tests {
     }
 
     #[test]
+    fn the_sample_plugin_loads_and_decides() {
+        let wasm = wat::parse_str(include_str!("../examples/sample_policy.wat")).unwrap();
+        let p = WasmPolicy::from_wasm(&wasm).expect("예제 플러그인이 현재 ABI로 로드되어야 합니다");
+        assert_eq!(
+            p.evaluate(&input("xample.com", 1)),
+            Action::Block,
+            "x로 시작하는 이름은 차단해야 합니다"
+        );
+        assert_eq!(
+            p.evaluate(&input("good.com", 65)),
+            Action::Refuse,
+            "HTTPS 질의는 거부해야 합니다"
+        );
+        assert_eq!(
+            p.evaluate(&input("good.com", 1)),
+            Action::Continue,
+            "나머지 질의는 넘겨야 합니다"
+        );
+        assert_eq!(
+            p.metrics().error_total,
+            0,
+            "예제 플러그인이 실패하면 안 됩니다"
+        );
+    }
+
+    #[test]
     fn wasm_policy_blocks_by_qtype() {
         let wasm = wat::parse_str(POLICY_WAT).unwrap();
         let p = WasmPolicy::from_wasm(&wasm).unwrap();

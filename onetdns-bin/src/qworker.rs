@@ -9,6 +9,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
@@ -83,7 +84,7 @@ pub fn udp_completion_notifier(bound: SocketAddr) -> io::Result<(DoneNotify, Soc
         if let Err(e) = socket.send_to(COMPLETION_WAKE, target) {
             let count = failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if count.is_power_of_two() {
-                onetdns_core::warn!(event = "worker.wake_failed", target = %target, count = count, error = %e, "Could not send the completion notice; the finished response waits until the next packet arrives");
+                onetdns_core::warn!(event = "worker.wake_failed", target = %target, count = count, error = %e, "Could not send the completion notice; the finished response waits for the next packet or timer tick");
             }
         }
     });
@@ -99,11 +100,14 @@ pub fn is_completion_wake(source: SocketAddr, expected: SocketAddr, packet: &[u8
 struct Queue {
     jobs: VecDeque<QueryJob>,
     closed: bool,
+    /// Workers that have not left their loop.
+    live: usize,
 }
 
 struct Shared {
     queue: Mutex<Queue>,
     not_empty: Condvar,
+    exited: Condvar,
     capacity: usize,
     done: Mutex<VecDeque<QueryDone>>,
     done_notify: Option<DoneNotify>,
@@ -125,8 +129,10 @@ impl WorkerPool {
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
                 closed: false,
+                live: 0,
             }),
             not_empty: Condvar::new(),
+            exited: Condvar::new(),
             capacity: capacity.max(1),
             done: Mutex::new(VecDeque::new()),
             done_notify,
@@ -151,6 +157,7 @@ impl WorkerPool {
                     return Err(error);
                 }
             };
+            shared.queue.lock().unwrap_or_else(|e| e.into_inner()).live += 1;
             handles.push(handle);
         }
         Ok(WorkerPool {
@@ -176,27 +183,42 @@ impl WorkerPool {
         out.extend(done.drain(..));
     }
 
-    fn stop(&mut self) {
-        {
-            let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.closed = true;
-            q.jobs.clear();
-        }
+    /// Drops the queued jobs and waits for busy workers until `deadline`. A worker still resolving
+    /// after that is left to finish on its own, and its answer is dropped.
+    fn stop(&mut self, deadline: Instant) {
+        let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        q.jobs.clear();
         self.shared.not_empty.notify_all();
+        while q.live > 0 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            q = self
+                .shared
+                .exited
+                .wait_timeout(q, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let all_left = q.live == 0;
+        drop(q);
         for handle in self.workers.drain(..) {
-            let _ = handle.join();
+            if all_left || handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 
-    /// Stops the workers and joins them.
-    pub fn shutdown(mut self) {
-        self.stop();
+    pub fn shutdown_by(mut self, deadline: Instant) {
+        self.stop(deadline);
     }
 }
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        self.stop();
+        self.stop(Instant::now());
     }
 }
 
@@ -210,6 +232,8 @@ fn worker_loop(shared: &Arc<Shared>, resolve: &ResolveFn) {
                     break job;
                 }
                 if q.closed {
+                    q.live -= 1;
+                    shared.exited.notify_all();
                     return;
                 }
                 q = shared.not_empty.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -350,7 +374,7 @@ mod tests {
         for d in &done {
             assert_eq!(d.wire.as_deref(), Some([d.conn_key[0]; 3].as_slice()));
         }
-        pool.shutdown();
+        pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -389,7 +413,7 @@ mod tests {
             fast, 4,
             "빠른 job은 느린 job(200ms)에 막히지 않고 150ms 내 완료되어야"
         );
-        pool.shutdown();
+        pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -425,7 +449,41 @@ mod tests {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
             cv.notify_all();
         }
-        pool.shutdown();
+        pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_past_its_deadline_for_a_query_still_resolving() {
+        use std::time::{Duration, Instant};
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let g = gate.clone();
+        let resolve: ResolveFn = Arc::new(move |_: &QueryJob| {
+            let _ = started_tx.send(());
+            let (lock, cv) = &*g;
+            let open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cv.wait_timeout_while(open, Duration::from_secs(3), |open| !*open);
+            None
+        });
+        let pool = WorkerPool::new(resolve, 1, 4, None).unwrap();
+        pool.submit(job(1)).unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("작업자가 질의를 맡아야 합니다");
+
+        let begun = Instant::now();
+        pool.shutdown_by(begun + Duration::from_millis(100));
+        let elapsed = begun.elapsed();
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "해석 중인 작업자를 기한이 지나도록 기다렸습니다: {elapsed:?}"
+        );
     }
 
     #[test]
@@ -487,7 +545,7 @@ mod tests {
         let mut done = Vec::new();
         pool.drain_done(&mut done);
         assert_eq!(done.len(), 1);
-        pool.shutdown();
+        pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -529,6 +587,6 @@ mod tests {
         let healthy = Message::parse(done[1].wire.as_deref().unwrap()).unwrap();
         assert_eq!(healthy.header.id, 0x2222);
         assert!(!healthy.header.response);
-        pool.shutdown();
+        pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
     }
 }

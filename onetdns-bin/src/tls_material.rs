@@ -9,7 +9,7 @@ use onetdns_config::Config;
 use onetdns_core::MutexExt;
 use zeroize::Zeroizing;
 
-use crate::atomic_file::{atomic_write_secret, commit_cert_key, rollback_cert_key};
+use crate::atomic_file::{atomic_write_private, commit_cert_key, rollback_cert_key};
 use crate::config_apply::apply_config_edit;
 use crate::config_edit::{
     remove_config_key, rewrite_config_kv, rewrite_config_string_array, toml_quote,
@@ -73,7 +73,7 @@ fn self_signed_material(
         return Ok(material);
     };
     let text = Zeroizing::new(format!("{cert}{}", key.as_str()));
-    match atomic_write_secret(file, text.as_bytes()) {
+    match atomic_write_private(file, text.as_bytes()) {
         Ok(()) => {
             onetdns_core::info!(event = "tls.self_signed_created", host = %host, path = %file.display(), "Created a self-signed certificate and saved it for later starts")
         }
@@ -571,7 +571,7 @@ pub(crate) fn acme_issue(
 
     if let Some(path) = &files.account_key {
         if !path.exists() {
-            atomic_write_secret(path, res.account_key_pem.as_bytes())
+            atomic_write_private(path, res.account_key_pem.as_bytes())
                 .map_err(|e| format!("Could not save the ACME account key: {e}"))?;
         }
     }
@@ -614,7 +614,7 @@ fn renewal_due(not_before: i64, not_after: i64, now: i64) -> bool {
 
 #[derive(Clone)]
 pub(crate) struct AcmeRenewal {
-    pub(crate) runtime_cfg: Arc<onetdns_core::ArcSwap<Config>>,
+    pub(crate) runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
     pub(crate) tls_slots: Arc<std::sync::Mutex<Option<Arc<TlsSlots>>>>,
     pub(crate) resolver: http::HostResolver,
     pub(crate) config_path: Option<PathBuf>,

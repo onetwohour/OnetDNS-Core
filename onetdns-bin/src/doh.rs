@@ -28,12 +28,12 @@ const DOH_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// listener there forwards non-DNS requests to it.
 #[derive(Clone)]
 pub(crate) struct DashboardSlot(
-    Arc<onetdns_core::ArcSwap<Option<(SocketAddr, Arc<onetdns_control::SharedWeb>)>>>,
+    Arc<onetdns_core::SnapshotCell<Option<(SocketAddr, Arc<onetdns_control::SharedWeb>)>>>,
 );
 
 impl Default for DashboardSlot {
     fn default() -> Self {
-        Self(Arc::new(onetdns_core::ArcSwap::from_pointee(None)))
+        Self(Arc::new(onetdns_core::SnapshotCell::from_pointee(None)))
     }
 }
 
@@ -116,7 +116,7 @@ fn doh_answer(response: &Message) -> Result<onetdns_http2::DohAnswer, &'static s
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_doh(
     listener: TcpListener,
-    tls: Arc<onetdns_core::ArcSwap<ServerConfig>>,
+    tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     path: String,
     oblivious: Option<Arc<ObliviousDoh>>,
@@ -454,7 +454,7 @@ mod tests {
         let (tls, _) = self_signed();
         let listener = serve_doh(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(tls)),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
             native_handler(),
             "/dns-query".to_string(),
             None,
@@ -638,7 +638,7 @@ mod tests {
         let handler = native_handler();
         let l = serve_doh(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(tls)),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
             handler,
             "/dns-query".to_string(),
             None,
@@ -763,7 +763,7 @@ mod tests {
         let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
         let l = serve_doh(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            Arc::new(onetdns_core::ArcSwap::new(tls)),
+            Arc::new(onetdns_core::SnapshotCell::new(tls)),
             native_handler(),
             "/dns-query".to_string(),
             Some(odoh_target()),
@@ -827,7 +827,7 @@ mod tests {
         let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
         let l = serve_doh(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            Arc::new(onetdns_core::ArcSwap::new(tls)),
+            Arc::new(onetdns_core::SnapshotCell::new(tls)),
             native_handler(),
             "/dns-query".to_string(),
             Some(Arc::new(ObliviousDoh {
@@ -970,7 +970,7 @@ mod tests {
         use onetdns_tls::hpke::PrivateKey;
 
         let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-        let tls = Arc::new(onetdns_core::ArcSwap::new(tls));
+        let tls = Arc::new(onetdns_core::SnapshotCell::new(tls));
         let target = serve_doh(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
             tls.clone(),
@@ -1116,7 +1116,7 @@ mod tests {
         use onetdns_tls::hpke::PrivateKey;
 
         let (tls, trust) = self_signed_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
-        let tls = Arc::new(onetdns_core::ArcSwap::new(tls));
+        let tls = Arc::new(onetdns_core::SnapshotCell::new(tls));
         let key = GatewayKey::new(PrivateKey::generate());
         let keys = key.keys().to_vec();
         let gateway = serve_doh(
@@ -1271,7 +1271,7 @@ mod tests {
         let handler = native_handler();
         let l = serve_doh(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(tls)),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
             handler,
             "/dns-query".to_string(),
             None,
@@ -1304,7 +1304,7 @@ mod tests {
         let (tls, trust) = self_signed();
         let l = serve_doh(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            Arc::new(onetdns_core::ArcSwap::new(tls)),
+            Arc::new(onetdns_core::SnapshotCell::new(tls)),
             native_handler_with(acl.clone()),
             "/dns-query".to_string(),
             None,

@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use onetdns_config::Config;
-use onetdns_core::{ArcSwap, MutexExt};
+use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_filter::{BlockEngine, SharedFilter};
 
 use crate::atomic_file::with_rollback_result;
@@ -245,7 +245,7 @@ pub(crate) struct FilterState {
     pub(crate) deferred_rebuild: Arc<DeferredRebuild>,
     pub(crate) refresh_url_lists: ListRefresh,
     blocklist_resolver: http::HostResolver,
-    runtime_cfg: Arc<ArcSwap<Config>>,
+    runtime_cfg: Arc<SnapshotCell<Config>>,
     /// When the service catalog is next fetched.
     services_due: Arc<Mutex<Instant>>,
     lists_progress: Arc<Mutex<RefreshProgress>>,
@@ -259,7 +259,7 @@ impl FilterState {
     /// the list refresh, which `spawn_refresh` starts.
     pub(crate) fn start(
         cfg: &Config,
-        runtime_cfg: &Arc<ArcSwap<Config>>,
+        runtime_cfg: &Arc<SnapshotCell<Config>>,
         config_path: Option<&Path>,
         blocklist_resolver: &http::HostResolver,
         shutdown: &Arc<AtomicBool>,
@@ -848,7 +848,7 @@ mod tests {
     /// downloading, and has not run yet.
     fn filters_with_refresh(refresh: ListRefresh) -> (FilterState, ServiceCleanup) {
         let cfg = Config::from_toml_str("").unwrap();
-        let runtime_cfg = Arc::new(ArcSwap::from_pointee(cfg.clone()));
+        let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg.clone()));
         let resolver: http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let cleanup = ServiceCleanup::new(shutdown.clone());

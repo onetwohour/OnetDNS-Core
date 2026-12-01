@@ -3,6 +3,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Once;
 
 pub(crate) const SOCK_STREAM: i32 = 1;
 pub(crate) const SOCK_DGRAM: i32 = 2;
@@ -18,7 +19,6 @@ const AF_INET6: i32 = 23;
 const INVALID_SOCKET: usize = usize::MAX;
 const WSA_FLAG_OVERLAPPED: u32 = 0x01;
 const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
-const WSANOTINITIALISED: i32 = 10_093;
 /// The backlog std's `TcpListener::bind` uses.
 const LISTEN_BACKLOG: i32 = 128;
 
@@ -39,6 +39,8 @@ unsafe extern "system" {
     fn setsockopt(socket: usize, level: i32, name: i32, value: *const u8, len: i32) -> i32;
     #[link_name = "bind"]
     fn bind_socket(socket: usize, name: *const u8, len: i32) -> i32;
+    #[link_name = "connect"]
+    fn connect_socket(socket: usize, name: *const u8, len: i32) -> i32;
     #[link_name = "listen"]
     fn listen_socket(socket: usize, backlog: i32) -> i32;
     fn WSAIoctl(
@@ -57,28 +59,22 @@ unsafe extern "system" {
 /// Opens a socket for `addr`'s family the way std does: overlapped and not inherited by child
 /// processes. The caller owns the handle.
 pub(crate) fn open(addr: &SocketAddr, kind: i32, protocol: i32) -> io::Result<usize> {
+    // std starts Winsock when it opens its first socket. A raw call made while another thread is
+    // in the middle of that start fails with WSASYSCALLFAILURE, so every raw call waits for it.
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))));
     let family = if addr.is_ipv4() { AF_INET } else { AF_INET6 };
-    let open = || {
-        // SAFETY: every argument is a plain value or null.
-        unsafe {
-            WSASocketW(
-                family,
-                kind,
-                protocol,
-                core::ptr::null_mut(),
-                0,
-                WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
-            )
-        }
+    // SAFETY: every argument is a plain value or null.
+    let handle = unsafe {
+        WSASocketW(
+            family,
+            kind,
+            protocol,
+            core::ptr::null_mut(),
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        )
     };
-    let mut handle = open();
-    if handle == INVALID_SOCKET
-        && io::Error::last_os_error().raw_os_error() == Some(WSANOTINITIALISED)
-    {
-        // std starts Winsock when it opens its first socket.
-        drop(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)));
-        handle = open();
-    }
     if handle == INVALID_SOCKET {
         return Err(io::Error::last_os_error());
     }
@@ -103,6 +99,25 @@ pub(crate) fn set_option(socket: usize, level: i32, name: i32, value: u32) -> io
 }
 
 pub(crate) fn bind(socket: usize, addr: SocketAddr) -> io::Result<()> {
+    let (raw, len) = sockaddr(addr);
+    // SAFETY: `raw` holds `len` bytes of a valid socket address for this family.
+    if unsafe { bind_socket(socket, raw.0.as_ptr(), len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// On a non-blocking socket a connect still in progress fails with `WSAEWOULDBLOCK`.
+pub(crate) fn connect(socket: usize, addr: SocketAddr) -> io::Result<()> {
+    let (raw, len) = sockaddr(addr);
+    // SAFETY: as in `bind`.
+    if unsafe { connect_socket(socket, raw.0.as_ptr(), len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn sockaddr(addr: SocketAddr) -> (RawSockAddr, i32) {
     let mut raw = RawSockAddr([0; 28]);
     let len = match addr {
         SocketAddr::V4(v4) => {
@@ -120,11 +135,7 @@ pub(crate) fn bind(socket: usize, addr: SocketAddr) -> io::Result<()> {
             28
         }
     };
-    // SAFETY: `raw` holds `len` bytes of a valid socket address for this family.
-    if unsafe { bind_socket(socket, raw.0.as_ptr(), len) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    (raw, len)
 }
 
 pub(crate) fn listen(socket: usize) -> io::Result<()> {

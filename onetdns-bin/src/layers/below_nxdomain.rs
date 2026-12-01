@@ -3,14 +3,14 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::BoundedMap;
+use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
     answer_message, is_zone_ancestor, name_class_key, now_secs, nsec3_has_optout,
     outcome_to_option, retarget_message, suffix_starts, with_dnssec_records,
 };
-use crate::cache::{ReadMostly, Sharded};
+use crate::cache::ReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 #[derive(Clone)]

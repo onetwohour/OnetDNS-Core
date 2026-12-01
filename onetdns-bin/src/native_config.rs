@@ -101,7 +101,7 @@ fn build_update_policy(cfg: &Config) -> Result<Vec<native::UpdateRule>, String> 
 
 /// Swappable access control that answers cheaply whether it blocks nothing.
 pub(crate) struct DynamicAccessControl {
-    inner: onetdns_core::ArcSwap<dyn AccessControl>,
+    inner: onetdns_core::SnapshotCell<dyn AccessControl>,
     /// Kept apart so answering needs no lock.
     trivially_allow: std::sync::atomic::AtomicBool,
 }
@@ -110,7 +110,7 @@ impl DynamicAccessControl {
     pub(crate) fn new(inner: Arc<dyn AccessControl>) -> Self {
         let trivially_allow = inner.is_trivially_allow();
         Self {
-            inner: onetdns_core::ArcSwap::new(inner),
+            inner: onetdns_core::SnapshotCell::new(inner),
             trivially_allow: std::sync::atomic::AtomicBool::new(trivially_allow),
         }
     }
@@ -131,7 +131,11 @@ impl DynamicAccessControl {
 }
 
 impl AccessControl for DynamicAccessControl {
+    /// With no rules every client is allowed, so that answer needs no load.
     fn check(&self, client: &onetdns_core::ClientInfo) -> onetdns_core::AclDecision {
+        if self.is_trivially_allow() {
+            return onetdns_core::AclDecision::Allow;
+        }
         self.inner.load().check(client)
     }
 
@@ -153,7 +157,7 @@ impl AccessControl for DynamicAccessControl {
 
 /// Swappable rate limiting.
 pub(crate) struct DynamicRateLimiter {
-    inner: onetdns_core::ArcSwap<Vec<Arc<dyn RateLimiter>>>,
+    inner: onetdns_core::SnapshotCell<Vec<Arc<dyn RateLimiter>>>,
     /// Kept apart so answering needs no lock.
     active: std::sync::atomic::AtomicUsize,
 }
@@ -200,14 +204,14 @@ pub(crate) struct NativeHotState {
     pub(crate) block_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_only_names: Arc<layers::LocalOnlyNames>,
-    pub(crate) authority: Arc<onetdns_core::ArcSwap<native::AuthoritySettings>>,
+    pub(crate) authority: Arc<onetdns_core::SnapshotCell<native::AuthoritySettings>>,
 }
 
 impl DynamicRateLimiter {
     pub(crate) fn new(inner: Vec<Arc<dyn RateLimiter>>) -> Self {
         let active = inner.len();
         Self {
-            inner: onetdns_core::ArcSwap::from_pointee(inner),
+            inner: onetdns_core::SnapshotCell::from_pointee(inner),
             active: std::sync::atomic::AtomicUsize::new(active),
         }
     }
@@ -668,10 +672,7 @@ pub(crate) fn build_native_features(
             previous.map(|(running, features)| (running, &features.cookies)),
         ),
         inflight_max: cfg.max_inflight,
-        dnstap: build_dnstap(
-            cfg,
-            previous.and_then(|(_, features)| features.dnstap.as_ref()),
-        )?,
+        dnstap: build_dnstap(cfg)?,
         edns_buffer: cfg.edns_buffer_size,
         hide_identity: cfg.hide_identity,
         hide_version: cfg.hide_version,
@@ -723,19 +724,12 @@ fn dnstap_identity(cfg: &Config) -> &str {
     }
 }
 
-/// Fails rather than silently disabling when the file cannot be opened. `open`: the running writer;
-/// for the same file its stream continues and only the identity changes, since a second stream on
-/// one file would interleave frames.
-fn build_dnstap(
-    cfg: &Config,
-    open: Option<&Arc<onetdns_control::DnstapWriter>>,
-) -> Result<Option<Arc<onetdns_control::DnstapWriter>>, String> {
+/// Fails rather than silently disabling when the file cannot be opened. A file already being
+/// written keeps its stream, and only the identity changes.
+fn build_dnstap(cfg: &Config) -> Result<Option<Arc<onetdns_control::DnstapWriter>>, String> {
     let Some(path) = cfg.dnstap_file.as_ref() else {
         return Ok(None);
     };
-    if let Some(open) = open.filter(|open| open.path() == path.as_path()) {
-        return Ok(Some(Arc::new(open.with_identity(dnstap_identity(cfg)))));
-    }
     let writer =
         onetdns_control::DnstapWriter::create(path, dnstap_identity(cfg)).map_err(|error| {
             format!(
@@ -1619,7 +1613,7 @@ mod tests {
     fn configured_dnstap_open_failure_is_not_silently_disabled() {
         let mut config = Config::default();
         config.dnstap_file = Some(std::env::temp_dir());
-        assert!(build_dnstap(&config, None).is_err());
+        assert!(build_dnstap(&config).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
-use onetdns_core::{ClientInfo, IpNet, RateDecision, RateLimiter};
+use onetdns_core::{ClientInfo, IpNet, NetIndex, RateDecision, RateLimiter};
 
 use crate::bucket::TokenBucket;
 
@@ -10,7 +10,7 @@ pub struct SubnetRateLimiter {
     inner: TokenBucket<IpAddr>,
     v4_prefix: u8,
     v6_prefix: u8,
-    allow: Vec<IpNet>,
+    allow: NetIndex,
 }
 
 impl SubnetRateLimiter {
@@ -20,37 +20,22 @@ impl SubnetRateLimiter {
             inner: TokenBucket::new(per_second, burst)?,
             v4_prefix: v4_prefix.min(32),
             v6_prefix: v6_prefix.min(128),
-            allow: vec![],
+            allow: NetIndex::default(),
         })
     }
 
     pub fn with_allow(mut self, allow: Vec<IpNet>) -> Self {
-        self.allow = allow;
+        self.allow = NetIndex::new(&allow);
         self
     }
 
-    /// Prefix 0 is handled apart: a shift by the full width is undefined.
     fn key(&self, ip: IpAddr) -> IpAddr {
-        match ip {
-            IpAddr::V4(v4) => {
-                let bits = u32::from(v4);
-                let mask = if self.v4_prefix == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - self.v4_prefix)
-                };
-                IpAddr::V4(Ipv4Addr::from(bits & mask))
-            }
-            IpAddr::V6(v6) => {
-                let bits = u128::from(v6);
-                let mask = if self.v6_prefix == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - self.v6_prefix)
-                };
-                IpAddr::V6(Ipv6Addr::from(bits & mask))
-            }
-        }
+        let prefix = if ip.is_ipv4() {
+            self.v4_prefix
+        } else {
+            self.v6_prefix
+        };
+        onetdns_core::ipnet::mask_addr(ip, prefix)
     }
 }
 
@@ -58,7 +43,7 @@ impl RateLimiter for SubnetRateLimiter {
     /// Exemptions are checked against the original address: after truncation an exempt range and
     /// its neighbours share a key, and the exemption would spread to them.
     fn check(&self, client: &ClientInfo) -> RateDecision {
-        if self.allow.iter().any(|n| n.contains(&client.source_ip)) {
+        if self.allow.contains(&client.source_ip) {
             return RateDecision::Permit;
         }
         if self.inner.check(&self.key(client.source_ip)) {
@@ -92,5 +77,21 @@ mod tests {
         assert_eq!(rl.check(&client("203.0.113.250")), RateDecision::Throttle);
 
         assert_eq!(rl.check(&client("198.51.100.1")), RateDecision::Permit);
+    }
+
+    #[test]
+    fn keys_keep_only_the_prefix_of_each_family() {
+        let key = |v4, v6, ip: &str| {
+            SubnetRateLimiter::new(1, 1, v4, v6)
+                .unwrap()
+                .key(ip.parse().unwrap())
+                .to_string()
+        };
+        assert_eq!(key(24, 56, "203.0.113.77"), "203.0.113.0");
+        assert_eq!(key(24, 56, "2001:db8:1:2ff::1"), "2001:db8:1:200::");
+        assert_eq!(key(0, 0, "203.0.113.77"), "0.0.0.0");
+        assert_eq!(key(0, 0, "2001:db8::1"), "::");
+        assert_eq!(key(32, 128, "203.0.113.77"), "203.0.113.77");
+        assert_eq!(key(32, 128, "2001:db8::1"), "2001:db8::1");
     }
 }

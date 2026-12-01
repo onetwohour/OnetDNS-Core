@@ -21,7 +21,7 @@ use crate::transport_observe;
 /// Serves DoH3 on `socket`, already bound.
 pub fn serve_doh3(
     socket: UdpSocket,
-    tls: Arc<onetdns_core::ArcSwap<ServerConfig>>,
+    tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     doh_path: String,
     shutdown: Arc<AtomicBool>,
@@ -234,7 +234,7 @@ mod tests {
     fn dropping_doh3_listener_joins_event_loop() {
         let listener = serve_doh3(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_h3())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_h3())),
             native_handler(),
             "/dns-query".to_string(),
             Arc::new(AtomicBool::new(false)),
@@ -324,7 +324,7 @@ mod tests {
     fn doh3_allowed_query_resolves_over_self_h3() {
         let l = serve_doh3(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_h3())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_h3())),
             native_handler(),
             "/dns-query".into(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -345,7 +345,7 @@ mod tests {
     fn doh3_blocked_query_returns_nxdomain_over_self_h3() {
         let l = serve_doh3(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_h3())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_h3())),
             native_handler(),
             "/dns-query".into(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),

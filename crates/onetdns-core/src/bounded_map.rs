@@ -6,7 +6,7 @@
 
 use std::borrow::Borrow;
 use std::collections::{hash_map::RandomState, HashMap};
-use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash};
 
 type NodeIndex = u32;
 
@@ -22,34 +22,41 @@ const MAX_USES: u8 = 3;
 /// many entries are in use.
 const MAX_KEPT_PER_EVICTION: u32 = 16;
 
-/// Passes an already computed hash through: the seeded hasher hashes each key once, and the index
-/// map uses the result as is.
-///
-/// write_u32 multiplies by the golden-ratio constant. A raw 32-bit digest leaves the top bits zero,
-/// so the top 7 bits std's map keeps as its control byte would all be equal and collisions would
-/// pile up.
-#[derive(Default)]
-struct IdentityHasher(u64);
+pub(crate) use identity::IdentityHasher;
 
-impl Hasher for IdentityHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
+/// Private so nothing outside the crate can name it and hash keys it does not seed.
+mod identity {
+    use std::hash::Hasher;
 
-    fn write(&mut self, bytes: &[u8]) {
-        let mut value = 0u64;
-        for (shift, byte) in bytes.iter().take(8).enumerate() {
-            value |= u64::from(*byte) << (shift * 8);
+    /// Passes an already computed hash through: the seeded hasher hashes each key once, and the index
+    /// map uses the result as is.
+    ///
+    /// write_u32 multiplies by the golden-ratio constant. A raw 32-bit digest leaves the top bits zero,
+    /// so the top 7 bits std's map keeps as its control byte would all be equal and collisions would
+    /// pile up.
+    #[derive(Default)]
+    pub struct IdentityHasher(u64);
+
+    impl Hasher for IdentityHasher {
+        fn finish(&self) -> u64 {
+            self.0
         }
-        self.0 = value;
-    }
 
-    fn write_u32(&mut self, value: u32) {
-        self.0 = u64::from(value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
+        fn write(&mut self, bytes: &[u8]) {
+            let mut value = 0u64;
+            for (shift, byte) in bytes.iter().take(8).enumerate() {
+                value |= u64::from(*byte) << (shift * 8);
+            }
+            self.0 = value;
+        }
 
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value;
+        fn write_u32(&mut self, value: u32) {
+            self.0 = u64::from(value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+
+        fn write_u64(&mut self, value: u64) {
+            self.0 = value;
+        }
     }
 }
 
@@ -406,6 +413,13 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
 
     /// Removes the entry `put` would evict next and returns it.
     pub fn evict(&mut self) -> Option<(K, V)> {
+        self.evict_with(|_, _| false)
+    }
+
+    /// `evict` for a caller that sees uses the map does not, such as reads that skip its lock.
+    /// `used` runs on candidates with no use counted, and true counts one, under the same bound on
+    /// entries kept per eviction.
+    pub fn evict_with(&mut self, mut used: impl FnMut(&K, &V) -> bool) -> Option<(K, V)> {
         let mut kept = 0;
         loop {
             let from_small =
@@ -419,11 +433,13 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
                 return None;
             }
             if kept < MAX_KEPT_PER_EVICTION {
-                let node = self.node_mut(tail);
-                if node.uses > 0 {
-                    if !from_small {
-                        node.uses -= 1;
-                    }
+                let node = self.node(tail);
+                let uses = match node.uses {
+                    0 => u8::from(used(&node.key, &node.val)),
+                    uses => uses,
+                };
+                if uses > 0 {
+                    self.node_mut(tail).uses = if from_small { uses } else { uses - 1 };
                     kept += 1;
                     self.unlink(tail);
                     self.push_head(tail, true);
@@ -538,6 +554,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
 mod tests {
     use super::*;
     use std::collections::{HashMap as ReferenceMap, VecDeque};
+    use std::hash::Hasher;
 
     #[derive(Debug, PartialEq, Eq)]
     struct NonCloneKey(u32);
@@ -741,6 +758,29 @@ mod tests {
         assert_eq!(m.get(&9), Some(&90));
         assert_eq!(m.get(&8), Some(&80));
         assert_eq!(m.get(&0), None);
+    }
+
+    #[test]
+    fn evict_with_counts_uses_the_map_did_not_see() {
+        let mut map = BoundedMap::new(8);
+        for key in 0..8 {
+            map.put(key, ());
+        }
+        assert_eq!(
+            map.evict_with(|key, _| *key == 0).map(|(key, _)| key),
+            Some(1)
+        );
+        assert!(map.contains_key(&0));
+
+        let mut map = BoundedMap::new(40);
+        for key in 0..40 {
+            map.put(key, ());
+        }
+        assert!(
+            map.evict_with(|_, _| true).is_some(),
+            "모두 쓰였다고 해도 한 번에 지키는 수에는 상한이 있어야 합니다"
+        );
+        assert_eq!(map.len(), 39);
     }
 
     #[test]

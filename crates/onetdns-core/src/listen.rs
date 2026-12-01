@@ -29,44 +29,20 @@ pub(crate) use sys::dual_stack_udp;
 #[cfg(unix)]
 mod sys {
     use std::io;
-    use std::mem::size_of;
     use std::net::{SocketAddr, TcpListener, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use crate::posix::{bind, check, set_option as set};
 
     /// What std's `TcpListener::bind` uses.
     const LISTEN_BACKLOG: libc::c_int = 128;
 
-    fn check(rc: libc::c_int) -> io::Result<()> {
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn set(
-        fd: &OwnedFd,
-        level: libc::c_int,
-        name: libc::c_int,
-        value: libc::c_int,
-    ) -> io::Result<()> {
-        // SAFETY: a live socket and an int option value that outlives the call.
-        check(unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                level,
-                name,
-                (&value as *const libc::c_int).cast(),
-                size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        })
-    }
-
     /// An IPv6 socket bound to `addr` with `IPV6_V6ONLY` off. Closes on exec like std's sockets, or
     /// the executable an update starts would inherit the listener.
     fn bound(addr: SocketAddr, kind: libc::c_int) -> io::Result<OwnedFd> {
-        let SocketAddr::V6(addr) = addr else {
+        if !addr.is_ipv6() {
             return Err(io::ErrorKind::InvalidInput.into());
-        };
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let kind = kind | libc::SOCK_CLOEXEC;
         // SAFETY: every argument is a plain value.
@@ -84,35 +60,7 @@ mod sys {
             // std sets it on Unix listeners so a restart can rebind at once.
             set(&fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
         }
-
-        // SAFETY: all-zero bytes are a valid sockaddr_in6; the fields are set one by one because
-        // BSD systems have an extra sin6_len field.
-        let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-        raw.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-        raw.sin6_port = addr.port().to_be();
-        raw.sin6_flowinfo = addr.flowinfo();
-        raw.sin6_addr = libc::in6_addr {
-            s6_addr: addr.ip().octets(),
-        };
-        raw.sin6_scope_id = addr.scope_id();
-        #[cfg(any(
-            target_vendor = "apple",
-            target_os = "dragonfly",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd"
-        ))]
-        {
-            raw.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
-        }
-        // SAFETY: `raw` is a complete sockaddr_in6 that outlives the call.
-        check(unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&raw as *const libc::sockaddr_in6).cast(),
-                size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-            )
-        })?;
+        bind(&fd, addr)?;
         Ok(fd)
     }
 

@@ -12,7 +12,7 @@ use onetdns_filter::{BlockEngine, EngineParts, LocalZoneAction, StaticZone};
 use sha2::{Digest, Sha256};
 
 use crate::atomic_file::{atomic_write, atomic_write_with, with_rollback_result};
-use crate::config_apply::config_write_lock;
+use crate::config_apply::{config_write_lock, write_config_text};
 use crate::config_edit::{rewrite_config_kv, rewrite_config_string_array, toml_string_array};
 use crate::native_config::{days_mask, map_block, parse_hhmm};
 use crate::recursion::{new_recursor, recursor_roots};
@@ -75,7 +75,7 @@ pub(crate) fn mutate_user_rule(
                     &next.1,
                 )?);
             }
-            atomic_write(path, updated_text.as_bytes()).map_err(|error| error.to_string())?;
+            write_config_text(path, &updated_text, &previous_text)?;
             Some((path.to_path_buf(), previous_text, updated_text))
         } else {
             None
@@ -1551,10 +1551,11 @@ pub(crate) fn persist_subscription_state(
     let Some(p) = path else {
         return Err("There is no configuration file path".to_string());
     };
-    let text =
+    let _write_guard = config_write_lock().lock_recover();
+    let current =
         onetdns_core::SecretString::from(Config::read_text(p).map_err(|error| error.to_string())?);
     let text = onetdns_core::SecretString::from(rewrite_config_kv(
-        &text,
+        &current,
         "blocklist_urls",
         &toml_string_array(urls),
     )?);
@@ -1568,7 +1569,7 @@ pub(crate) fn persist_subscription_state(
         "disabled_blocklist_urls",
         &toml_string_array(disabled),
     )?);
-    atomic_write(p, text.as_bytes()).map_err(|e| e.to_string())
+    write_config_text(p, &text, &current)
 }
 
 #[cfg(test)]

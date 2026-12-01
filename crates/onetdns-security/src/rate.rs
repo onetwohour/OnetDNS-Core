@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use onetdns_core::{ClientInfo, IpNet, RateDecision, RateLimiter};
+use onetdns_core::{ClientInfo, IpNet, NetIndex, RateDecision, RateLimiter};
 
 use crate::bucket::TokenBucket;
 
@@ -9,7 +9,7 @@ use crate::bucket::TokenBucket;
 pub struct KeyedRateLimiter {
     inner: TokenBucket<IpAddr>,
 
-    allow: Vec<IpNet>,
+    allow: NetIndex,
 }
 
 impl KeyedRateLimiter {
@@ -17,20 +17,20 @@ impl KeyedRateLimiter {
     pub fn new(per_second: u32, burst: u32) -> Option<Self> {
         Some(Self {
             inner: TokenBucket::new(per_second, burst)?,
-            allow: vec![],
+            allow: NetIndex::default(),
         })
     }
 
     /// For trusted sources such as internal monitoring.
     pub fn with_allow(mut self, allow: Vec<IpNet>) -> Self {
-        self.allow = allow;
+        self.allow = NetIndex::new(&allow);
         self
     }
 }
 
 impl RateLimiter for KeyedRateLimiter {
     fn check(&self, client: &ClientInfo) -> RateDecision {
-        if self.allow.iter().any(|n| n.contains(&client.source_ip)) {
+        if self.allow.contains(&client.source_ip) {
             return RateDecision::Permit;
         }
         if self.inner.check(&client.source_ip) {

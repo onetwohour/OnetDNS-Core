@@ -4,12 +4,15 @@
 //! go out, only to targets the operator allows, and only a reply to that packet, no larger than it,
 //! comes back.
 
-use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{fence, AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::poll::{Bell, PollSet};
 use onetdns_core::udp::RecvWait;
 
 use crate::{read_qname, CLIENT_MAGIC_LEN, RESOLVER_MAGIC};
@@ -33,8 +36,20 @@ const MIN_QUERY: usize = MIN_RESPONSE;
 /// Clients give up on a server after about this long.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Relayed UDP queries waiting at once, each on its own thread.
-const MAX_INFLIGHT: usize = 128;
+/// Relayed UDP queries waiting at once. Each holds a socket and no thread, so descriptors bound it.
+const MAX_WAITING: usize = 1024;
+
+/// Relayed UDP queries handed to the relay thread and not yet taken.
+const QUEUE: usize = 256;
+
+/// How long the relay thread sleeps with nothing to wait for, in case a ring was lost.
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+
+/// Keeps a lasting poll failure from spinning.
+const POLL_FAILURE_PAUSE: Duration = Duration::from_millis(10);
+
+/// Datagrams read from one target per wake, so a target flooding its socket cannot hold the thread.
+const READS_PER_WAKE: usize = 8;
 
 const RELAY_STACK_BYTES: usize = 128 * 1024;
 
@@ -58,7 +73,10 @@ pub fn wrap(target: SocketAddr, packet: &[u8]) -> Vec<u8> {
 
 pub struct Relay {
     allow_target: Box<dyn Fn(SocketAddr) -> bool + Send + Sync>,
-    inflight: AtomicUsize,
+    queue: SyncSender<Waiting>,
+    bell: SocketAddr,
+    /// Set while the relay thread waits, so only a query handed over then rings it.
+    parked: Arc<AtomicBool>,
 }
 
 /// A packet accepted for relaying, with where it goes.
@@ -76,12 +94,52 @@ enum Kind {
     },
 }
 
+/// What one receive from the target amounts to.
+enum Heard {
+    Answer(usize),
+    Nothing,
+    /// The target's port is closed, so no answer will come.
+    Refused,
+    /// Not the answer; the wait goes on.
+    Other,
+}
+
+/// A relayed UDP query whose answer the relay thread waits for.
+struct Waiting {
+    socket: UdpSocket,
+    forward: Forward,
+    deadline: Instant,
+    reply: Option<Box<dyn FnOnce(&[u8]) + Send>>,
+}
+
 impl Relay {
-    pub fn new(allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static) -> Self {
-        Relay {
+    /// Starts the relay thread, which waits on every relayed UDP query at once. It ends within
+    /// `RELAY_TIMEOUT` of the relay being dropped.
+    pub fn new(
+        allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::start(allow_target, waiting_limit())
+    }
+
+    fn start(
+        allow_target: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
+        limit: usize,
+    ) -> io::Result<Self> {
+        let bell = Bell::new()?;
+        let addr = bell.addr();
+        let (queue, handed) = mpsc::sync_channel(QUEUE);
+        let parked = Arc::new(AtomicBool::new(false));
+        let thread_parked = parked.clone();
+        std::thread::Builder::new()
+            .name("dnscrypt-relay".into())
+            .stack_size(RELAY_STACK_BYTES)
+            .spawn(move || wait_for_answers(&handed, &bell, &thread_parked, limit))?;
+        Ok(Relay {
             allow_target: Box::new(allow_target),
-            inflight: AtomicUsize::new(0),
-        }
+            queue,
+            bell: addr,
+            parked,
+        })
     }
 
     /// None when `packet` must not be relayed: not anonymized, not DNSCrypt inside, or headed for a
@@ -101,44 +159,136 @@ impl Relay {
         })
     }
 
-    /// For UDP, whose listener cannot wait: the exchange runs on its own thread and `reply` gets
-    /// the answer. Dropped when too many are already waiting.
-    pub fn spawn(self: &Arc<Self>, forward: Forward, reply: impl FnOnce(&[u8]) + Send + 'static) {
-        if self.inflight.fetch_add(1, Ordering::AcqRel) >= MAX_INFLIGHT {
-            self.inflight.fetch_sub(1, Ordering::AcqRel);
-            onetdns_core::debug!(event = "dnscrypt.relay_busy", target = %forward.target, "Too many relayed DNSCrypt queries are waiting; dropped this one");
+    /// For UDP, whose listener cannot wait: sends the packet on and leaves the wait to the relay
+    /// thread, which passes the answer to `reply`. Dropped when that thread has fallen behind.
+    pub fn send(&self, forward: Forward, reply: impl FnOnce(&[u8]) + Send + 'static) {
+        let Some(socket) = forward.open() else {
+            return;
+        };
+        if socket.set_nonblocking(true).is_err() || socket.send(&forward.packet).is_err() {
             return;
         }
-        let relay = self.clone();
-        let spawned = std::thread::Builder::new()
-            .name("dnscrypt-relay".into())
-            .stack_size(RELAY_STACK_BYTES)
-            .spawn(move || {
-                let _ = onetdns_core::isolation::catch_request(|| {
-                    if let Some(answer) = forward.exchange() {
-                        reply(&answer);
-                    }
-                });
-                relay.inflight.fetch_sub(1, Ordering::AcqRel);
-            });
-        if let Err(error) = spawned {
-            self.inflight.fetch_sub(1, Ordering::AcqRel);
-            onetdns_core::debug!(event = "dnscrypt.relay_spawn_failed", %error, "Could not start a thread for a relayed DNSCrypt query");
+        let query = Waiting {
+            socket,
+            forward,
+            deadline: Instant::now() + RELAY_TIMEOUT,
+            reply: Some(Box::new(reply)),
+        };
+        match self.queue.try_send(query) {
+            Ok(()) => {}
+            Err(TrySendError::Full(query)) => {
+                onetdns_core::debug!(event = "dnscrypt.relay_busy", target = %query.forward.target, "The relay thread has fallen behind; dropped this relayed DNSCrypt query");
+                return;
+            }
+            Err(TrySendError::Disconnected(_)) => return,
         }
+        // Pairs with the fence in `wait_for_answers`: this sees the thread parked, or the thread
+        // sees the query.
+        fence(Ordering::SeqCst);
+        if self.parked.load(Ordering::Relaxed) && self.parked.swap(false, Ordering::Relaxed) {
+            onetdns_core::poll::ring(self.bell);
+        }
+    }
+}
+
+/// An eighth of the descriptor limit; the forward socket pool takes a quarter.
+fn waiting_limit() -> usize {
+    MAX_WAITING
+        .min(onetdns_core::udp::descriptor_limit() / 8)
+        .max(1)
+}
+
+/// The relay thread. When the table is full, the query that has waited longest gives way.
+fn wait_for_answers(handed: &Receiver<Waiting>, bell: &Bell, parked: &AtomicBool, limit: usize) {
+    let mut waiting = VecDeque::new();
+    let mut set = PollSet::default();
+    let mut buf = vec![0u8; MAX_PACKET + 1];
+    let admit = |waiting: &mut VecDeque<Waiting>, query| {
+        if waiting.len() >= limit && waiting.pop_front().is_some() {
+            onetdns_core::debug!(
+                event = "dnscrypt.relay_full",
+                "Too many relayed DNSCrypt queries are waiting; gave up the one waiting longest"
+            );
+        }
+        waiting.push_back(query);
+    };
+    loop {
+        loop {
+            match handed.try_recv() {
+                Ok(query) => admit(&mut waiting, query),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        let now = Instant::now();
+        waiting.retain(|query| query.deadline > now);
+        parked.store(true, Ordering::Relaxed);
+        // Pairs with the fence in `Relay::send`.
+        fence(Ordering::SeqCst);
+        match handed.try_recv() {
+            Ok(query) => {
+                parked.store(false, Ordering::Relaxed);
+                admit(&mut waiting, query);
+                continue;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return,
+        }
+        let timeout = waiting
+            .iter()
+            .map(|query| query.deadline)
+            .min()
+            .map_or(IDLE_WAIT, |deadline| {
+                deadline.saturating_duration_since(now)
+            });
+        let sockets =
+            std::iter::once(bell.socket()).chain(waiting.iter().map(|query| &query.socket));
+        let waited = set.wait(sockets, timeout);
+        parked.store(false, Ordering::Relaxed);
+        if waited.is_err() {
+            std::thread::sleep(POLL_FAILURE_PAUSE);
+            continue;
+        }
+        if set.readable(0) {
+            bell.drain();
+        }
+        let mut index = 0;
+        let _ = onetdns_core::isolation::catch_request(|| {
+            waiting.retain_mut(|query| {
+                index += 1;
+                !(set.readable(index) && query.read(&mut buf))
+            });
+        });
+    }
+}
+
+impl Waiting {
+    /// True once the exchange is over: answered, or refused by the target.
+    fn read(&mut self, buf: &mut [u8]) -> bool {
+        // One byte more than the query, so a larger answer shows as such.
+        let room = self.forward.packet.len() + 1;
+        for _ in 0..READS_PER_WAKE {
+            let received = self.socket.recv(&mut buf[..room]);
+            match self.forward.hear(received, buf) {
+                Heard::Answer(len) => {
+                    if let Some(reply) = self.reply.take() {
+                        reply(&buf[..len]);
+                    }
+                    return true;
+                }
+                Heard::Refused => return true,
+                Heard::Nothing => return false,
+                Heard::Other => {}
+            }
+        }
+        false
     }
 }
 
 impl Forward {
     /// Sends the packet to its target and waits for the answer.
     pub fn exchange(&self) -> Option<Vec<u8>> {
-        let any = if self.target.is_ipv4() {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-        } else {
-            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-        };
-        let socket = onetdns_core::udp::bind((any, 0)).ok()?;
-        onetdns_core::udp::allow_fragmentation(&socket);
-        socket.connect(self.target).ok()?;
+        let socket = self.open()?;
         socket.send(&self.packet).ok()?;
         let deadline = Instant::now() + RELAY_TIMEOUT;
         // One byte more than the query, so a larger answer shows as such.
@@ -146,19 +296,43 @@ impl Forward {
         loop {
             let wait = RecvWait::new(deadline.saturating_duration_since(Instant::now()));
             wait.install(&socket).ok()?;
-            match wait.recv(&socket, &mut buf) {
-                Ok(len) if len <= self.packet.len() && self.answered_by(&buf[..len]) => {
-                    return Some(buf[..len].to_vec());
-                }
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
-                {
-                    return None;
-                }
-                // Windows fails the receive of a datagram larger than the buffer.
-                _ if Instant::now() >= deadline => return None,
-                _ => {}
+            let received = wait.recv(&socket, &mut buf);
+            match self.hear(received, &buf) {
+                Heard::Answer(len) => return Some(buf[..len].to_vec()),
+                Heard::Nothing | Heard::Refused => return None,
+                Heard::Other if Instant::now() >= deadline => return None,
+                Heard::Other => {}
             }
+        }
+    }
+
+    /// A new socket on an ephemeral port, connected to the target so the kernel drops datagrams
+    /// from anywhere else.
+    fn open(&self) -> Option<UdpSocket> {
+        let socket = onetdns_core::udp::connect(self.target).ok()?;
+        onetdns_core::udp::allow_fragmentation(&socket);
+        Some(socket)
+    }
+
+    fn hear(&self, received: io::Result<usize>, buf: &[u8]) -> Heard {
+        match received {
+            Ok(len) if len <= self.packet.len() && self.answered_by(&buf[..len]) => {
+                Heard::Answer(len)
+            }
+            Ok(_) => Heard::Other,
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Heard::Nothing
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                ) =>
+            {
+                Heard::Refused
+            }
+            // Windows fails the receive of a datagram larger than the buffer.
+            Err(_) => Heard::Other,
         }
     }
 
@@ -248,7 +422,7 @@ mod tests {
     }
 
     fn open_relay() -> Relay {
-        Relay::new(|_target| true)
+        Relay::new(|_target| true).unwrap()
     }
 
     #[test]
@@ -301,7 +475,7 @@ mod tests {
     fn the_target_policy_decides_and_sees_mapped_addresses_as_ipv4() {
         let provider = Provider::generate("2.dnscrypt-cert.test", 3_600);
         let (_, sealed, _) = sealed_query(&provider);
-        let relay = Relay::new(|target| target == "192.0.2.1:443".parse().unwrap());
+        let relay = Relay::new(|target| target == "192.0.2.1:443".parse().unwrap()).unwrap();
         assert!(relay
             .accept(&wrap("192.0.2.1:443".parse().unwrap(), &sealed))
             .is_some());
@@ -425,5 +599,55 @@ mod tests {
         let answer = forward.exchange().expect("인증서 응답");
         assert_eq!(&answer[..2], &lookup[..2]);
         assert!(answer.windows(4).any(|window| window == b"DNSC"));
+    }
+
+    /// A target that answers every query with a sealed-looking packet as long as the query.
+    fn answering_target() -> (SocketAddr, UdpSocket) {
+        fake_server(|packet| {
+            let mut answer = RESOLVER_MAGIC.to_vec();
+            answer.resize(packet.len(), 7);
+            vec![answer]
+        })
+    }
+
+    #[test]
+    /// A flood to silent targets cannot shut the relay: when the table is full, the query that has
+    /// waited longest gives way to the new one.
+    fn a_full_relay_lets_the_query_waiting_longest_go() {
+        let (answering, _server) = answering_target();
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let query = [0x11; 256];
+        let relay = Relay::start(|_target| true, 2).unwrap();
+        for _ in 0..2 {
+            let forward = relay
+                .accept(&wrap(silent.local_addr().unwrap(), &query))
+                .unwrap();
+            relay.send(forward, |_| {});
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let forward = relay.accept(&wrap(answering, &query)).unwrap();
+        relay.send(forward, move |answer| {
+            let _ = tx.send(answer.len());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(query.len()),
+            "답하지 않는 대상이 릴레이를 막았습니다"
+        );
+    }
+
+    #[test]
+    fn a_closed_target_port_ends_the_exchange_at_once() {
+        // No other test here binds this address, so nothing takes the port while this one runs.
+        let closed = UdpSocket::bind("127.0.0.103:0").unwrap();
+        let target = closed.local_addr().unwrap();
+        drop(closed);
+        let forward = open_relay().accept(&wrap(target, &[0x11; 256])).unwrap();
+        let started = Instant::now();
+        assert!(forward.exchange().is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "닫힌 포트의 답을 시간 초과까지 기다렸습니다"
+        );
     }
 }

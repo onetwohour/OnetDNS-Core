@@ -10,7 +10,7 @@ use onetdns_core::MutexExt;
 use onetdns_forward::ohttp::GatewayKey;
 use zeroize::Zeroizing;
 
-use crate::atomic_file::atomic_write_secret;
+use crate::atomic_file::atomic_write_private;
 use crate::connection_limit::EncryptedTcpListener;
 use crate::edge::parse_hex_bytes;
 use crate::handoff::{ListeningSocket, SocketPool, SocketRole};
@@ -229,7 +229,7 @@ fn load_or_create_key_seed(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>
         hex.push(HEX[(byte >> 4) as usize] as char);
         hex.push(HEX[(byte & 0x0f) as usize] as char);
     }
-    atomic_write_secret(path, hex.as_bytes()).map_err(KeyFileError::Write)?;
+    atomic_write_private(path, hex.as_bytes()).map_err(KeyFileError::Write)?;
     Ok(seed)
 }
 
@@ -238,12 +238,12 @@ fn load_or_create_key_seed(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>
 ///
 /// All four slots always come from the same certificate; only ALPN differs.
 pub(crate) struct TlsSlots {
-    dot: Arc<onetdns_core::ArcSwap<onetdns_tls::ServerConfig>>,
-    doh: Arc<onetdns_core::ArcSwap<onetdns_tls::ServerConfig>>,
-    doq: Arc<onetdns_core::ArcSwap<onetdns_tls::ServerConfig>>,
-    doh3: Arc<onetdns_core::ArcSwap<onetdns_tls::ServerConfig>>,
+    dot: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
+    doh: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
+    doq: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
+    doh3: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
     /// The HTTPS management listener.
-    control: Arc<onetdns_core::ArcSwap<onetdns_tls::ServerConfig>>,
+    control: Arc<onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>>,
     /// Derived from the private key, so after a restart with the same key DoQ and DoH3 can still
     /// reset the connections made before it.
     quic_reset: onetdns_quic::reset::ResetKey,
@@ -327,11 +327,11 @@ impl TlsSlots {
         let (dot, doh, doq, doh3) = tls_configs_from(cfg, &material, tickets)?;
         let control = control_tls_config(&material)?;
         Ok(TlsSlots {
-            dot: Arc::new(onetdns_core::ArcSwap::new(dot)),
-            doh: Arc::new(onetdns_core::ArcSwap::new(doh)),
-            doq: Arc::new(onetdns_core::ArcSwap::new(doq)),
-            doh3: Arc::new(onetdns_core::ArcSwap::new(doh3)),
-            control: Arc::new(onetdns_core::ArcSwap::new(control)),
+            dot: Arc::new(onetdns_core::SnapshotCell::new(dot)),
+            doh: Arc::new(onetdns_core::SnapshotCell::new(doh)),
+            doq: Arc::new(onetdns_core::SnapshotCell::new(doq)),
+            doh3: Arc::new(onetdns_core::SnapshotCell::new(doh3)),
+            control: Arc::new(onetdns_core::SnapshotCell::new(control)),
             quic_reset: onetdns_quic::reset::ResetKey::derive(&material.1),
             live_files: Mutex::new(live_tls_files(cfg, material.0)?),
         })
@@ -428,7 +428,7 @@ impl TlsSlots {
     }
 
     pub(crate) fn ticket_keys(&self) -> TicketKeys {
-        let key = |slot: &onetdns_core::ArcSwap<onetdns_tls::ServerConfig>| {
+        let key = |slot: &onetdns_core::SnapshotCell<onetdns_tls::ServerConfig>| {
             slot.load()
                 .resumption
                 .as_ref()
@@ -1091,7 +1091,7 @@ pub(crate) const TLS_CERT_WATCH_SECS: u64 = 300;
 /// A renewal changes only the file contents at the same path, not the config. This lets new
 /// connections use the new certificate even though the renewal tool tells this server nothing.
 pub(crate) fn spawn_tls_cert_watch(
-    runtime_cfg: Arc<onetdns_core::ArcSwap<Config>>,
+    runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
     slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {

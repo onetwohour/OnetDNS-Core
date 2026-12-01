@@ -384,7 +384,7 @@ impl ChainPlan {
 /// and trust anchors.
 pub(crate) enum ChainBase {
     /// The base the plan's backend builds; holds the trust anchors when recursion validates.
-    Planned(Option<Arc<ArcSwap<Vec<onetdns_dnssec::Ds>>>>),
+    Planned(Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>),
     /// Client route forwarding only to these upstreams.
     Route {
         /// Normalized.
@@ -392,12 +392,12 @@ pub(crate) enum ChainBase {
         /// Trust anchors the same generation's recursive resolver validates with; None when it does
         /// not validate. Route answers are validated with them too, so RFC 5011 updates apply to
         /// the default chain and routes alike.
-        anchors: Option<Arc<ArcSwap<Vec<onetdns_dnssec::Ds>>>>,
+        anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
     },
 }
 
 impl ChainBase {
-    fn recursor_anchors(&self) -> Option<&Arc<ArcSwap<Vec<onetdns_dnssec::Ds>>>> {
+    fn recursor_anchors(&self) -> Option<&Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>> {
         match self {
             ChainBase::Planned(anchors) | ChainBase::Route { anchors, .. } => anchors.as_ref(),
         }
@@ -736,7 +736,7 @@ pub(crate) struct PreparedBase {
     recursor: Option<Arc<onetdns_recurse::Recursor>>,
     jobs: PendingJobs,
     /// None without DNSSEC validation.
-    anchors: Option<Arc<ArcSwap<Vec<onetdns_dnssec::Ds>>>>,
+    anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
 }
 
 /// This generation's handles for building the recursive base.
@@ -947,7 +947,7 @@ pub(crate) struct PreparedChain {
     /// For the reactor lane; None when only forwarding.
     recursor: Option<Arc<onetdns_recurse::Recursor>>,
     /// None without DNSSEC validation.
-    anchors: Option<Arc<ArcSwap<Vec<onetdns_dnssec::Ds>>>>,
+    anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
     /// None without a shared cache.
     shared_cache: Option<Arc<redis::RedisClient>>,
     jobs: PendingJobs,
@@ -959,7 +959,7 @@ pub(crate) struct InstalledChain {
     /// For the reactor lane; None when only forwarding.
     pub(crate) recursor: Option<Arc<onetdns_recurse::Recursor>>,
     /// Client route validation uses them too.
-    pub(crate) anchors: Option<Arc<ArcSwap<Vec<onetdns_dnssec::Ds>>>>,
+    pub(crate) anchors: Option<Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>>,
     /// Client routes share this client: a client per route would mean a connection pool per route,
     /// multiplying the shared cache connection cap by the number of routes.
     pub(crate) shared_cache: Option<Arc<redis::RedisClient>>,
@@ -1032,7 +1032,7 @@ pub(crate) struct ChainLayers {
     pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// The cache Split local address answers go into for the wire path.
     pub(crate) split_local_wire_cache: Arc<std::sync::OnceLock<cache::CacheHandle>>,
-    pub(crate) zone_store: Arc<ArcSwap<onetdns_authority::ZoneStore>>,
+    pub(crate) zone_store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
 }
 
 impl ChainLayers {
@@ -1096,7 +1096,7 @@ impl ChainLayers {
                 .collect::<Result<Vec<_>, String>>()?;
             let validation_anchors = match kind.recursor_anchors() {
                 Some(recursor) => recursor.clone(),
-                None => Arc::new(onetdns_core::ArcSwap::new(Arc::new(
+                None => Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
                     forward_trust_anchors(validation.dnssec_anchor_file.as_deref())
                         .map_err(|error| error.to_string())?,
                 ))),
@@ -1352,7 +1352,9 @@ mod tests {
                 recorder: None,
                 shutdown,
                 split_local_wire_cache: Arc::default(),
-                zone_store: Arc::new(ArcSwap::new(Arc::new(onetdns_authority::ZoneStore::new()))),
+                zone_store: Arc::new(SnapshotCell::new(Arc::new(
+                    onetdns_authority::ZoneStore::new(),
+                ))),
             },
             cache_slot: Arc::default(),
             recursor_jobs: Arc::default(),

@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{BoundedMap, MutexExt};
+use onetdns_core::{BoundedMap, MutexExt, Sharded};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
 use super::{cap_message_ttls, outcome_to_option, retarget_message};
-use crate::cache::{FlightKey, NormalizedRequestKey, Sharded};
+use crate::cache::{FlightKey, NormalizedRequestKey};
 use crate::native::{ResolveOutcome, Resolver};
 
 /// Cloned out of the store per query, so the response is shared rather than copied under the lock.

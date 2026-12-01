@@ -1,13 +1,15 @@
 //! Creates files whose access is settled at creation: private files for secrets, query logs and
-//! dnstap output, and replacements that keep the ACL of the file they replace.
+//! dnstap output, and replacements that keep the ACL of the file they replace. Replaces files
+//! whole, so a crash never leaves one half-written.
 //!
 //! On Windows the ACL goes into the `CreateFileW` call itself. A file restricted after it is
 //! created can be opened by another account in between, and that handle keeps reading whatever
 //! is written later.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How [`open_private`] opens a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +96,163 @@ pub fn access_rules(path: &Path) -> io::Result<String> {
 #[cfg(windows)]
 pub fn private_rules(path: &Path) -> io::Result<String> {
     windows::Descriptor::private(path, None)?.to_sddl()
+}
+
+/// Replaces `path` so that a crash never leaves a half-written file. An existing file keeps its
+/// Unix mode or Windows ACL.
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, false, |file| file.write_all(data))
+}
+
+/// Like [`atomic_write`], but only the owner can read the result.
+pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, true, |file| file.write_all(data))
+}
+
+/// Writes a temporary file next to `path` and renames it over `path`. Ok once the new file
+/// survives a crash. An error from flushing the directory after the rename is marked, since the
+/// new file is already what readers see: see [`replaced_before_error`].
+pub fn atomic_write_with(
+    path: &Path,
+    private: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("onetdns");
+    let nonce = u64::from_le_bytes(crate::rng::try_random_array::<8>()?);
+    let tmp = dir.join(format!(
+        ".{fname}.tmp.{}.{}.{nonce:016x}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let replaced = (|| -> io::Result<()> {
+        {
+            let mut file = create_replacement(&tmp, path, private)?;
+            write(&mut file)?;
+            file.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if private {
+                Some(0o600)
+            } else {
+                std::fs::metadata(path)
+                    .ok()
+                    .map(|m| m.permissions().mode() & 0o7777)
+            };
+            if let Some(mode) = mode {
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+            }
+        }
+        replace_file(&tmp, path)
+    })();
+    if let Err(error) = replaced {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
+    }
+
+    #[cfg(unix)]
+    sync_directory(dir).map_err(|error| io::Error::new(error.kind(), Replaced(error)))?;
+    Ok(())
+}
+
+/// Creates the replacement for `target` with its final ACL: the rename gives `target` this
+/// file's ACL, and restricting it afterwards would let another account open it first.
+fn create_replacement(tmp: &Path, target: &Path, private: bool) -> io::Result<File> {
+    if private {
+        return create_private_replacing(tmp, target);
+    }
+    #[cfg(windows)]
+    {
+        create_new_like(tmp, target)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp)
+    }
+}
+
+#[derive(Debug)]
+struct Replaced(io::Error);
+
+impl std::fmt::Display for Replaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The file was replaced, but flushing its folder to disk failed, so the change may not survive a power loss: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Replaced {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// True when the atomic write failed after the new file was already in place.
+pub fn replaced_before_error(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Replaced>())
+}
+
+#[cfg(all(unix, any(test, feature = "fs-test-faults")))]
+thread_local! {
+    /// Fails this thread's directory flushes while set.
+    pub static FAIL_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(any(test, feature = "fs-test-faults"))]
+    if FAIL_DIRECTORY_SYNC.with(std::cell::Cell::get) {
+        return Err(io::Error::other("injected directory sync failure"));
+    }
+    File::open(directory)?.sync_all()
+}
+
+#[cfg(not(windows))]
+pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    std::fs::rename(src, dst)
+}
+
+/// Returns once the move has reached the disk.
+#[cfg(windows)]
+pub fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    let (src, dst) = (windows::wide(src), windows::wide(dst));
+    retry_windows_replace(|| windows::move_replacing(&src, &dst))
+}
+
+/// Retries a replace that collided with an antivirus scan or another short exclusive open.
+#[cfg(windows)]
+fn retry_windows_replace(mut replace: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    // Waits at most 191 ms in total.
+    const RETRIES: u32 = 8;
+    for attempt in 0..=RETRIES {
+        match replace() {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if attempt < RETRIES && matches!(error.raw_os_error(), Some(5 | 32 | 33)) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1u64 << attempt.min(6)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("The Windows file replace retry loop always returns")
 }
 
 #[cfg(windows)]
@@ -211,10 +370,30 @@ mod windows {
             template: *mut c_void,
         ) -> *mut c_void;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
+        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
     }
 
-    fn wide(path: &Path) -> Vec<u16> {
+    pub(super) fn wide(path: &Path) -> Vec<u16> {
         path.as_os_str().encode_wide().chain(once(0)).collect()
+    }
+
+    /// Takes NUL-terminated paths from [`wide`].
+    pub(super) fn move_replacing(src: &[u16], dst: &[u16]) -> io::Result<()> {
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+        // SAFETY: both buffers are NUL-terminated and outlive the call.
+        let moved = unsafe {
+            MoveFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 
     fn allow_rule(account: &str) -> String {
@@ -637,7 +816,6 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
     use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
@@ -646,6 +824,138 @@ mod tests {
             std::process::id(),
             u64::from_le_bytes(crate::rng::random_array::<8>())
         ))
+    }
+
+    fn temporaries_of(path: &Path) -> usize {
+        let prefix = format!(
+            ".{}.tmp.",
+            path.file_name().and_then(|name| name.to_str()).unwrap()
+        );
+        std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .count()
+    }
+
+    #[test]
+    fn a_failed_streaming_write_keeps_the_previous_file_and_no_temporary() {
+        let path = scratch("stream");
+        atomic_write(&path, b"previous").unwrap();
+        let result = atomic_write_with(&path, false, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected streaming failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        assert_eq!(
+            temporaries_of(&path),
+            0,
+            "실패한 스트리밍 임시 파일이 남으면 안 됩니다"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_replace_reports_failure_and_leaves_no_temporary() {
+        let target = scratch("replace");
+        std::fs::create_dir(&target).unwrap();
+
+        let error = atomic_write(&target, b"data").unwrap_err();
+        assert!(!replaced_before_error(&error));
+        assert!(target.is_dir());
+        let leftovers = temporaries_of(&target);
+        std::fs::remove_dir(&target).unwrap();
+        assert_eq!(leftovers, 0, "교체에 실패한 임시 파일이 남으면 안 됩니다");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_directory_flush_says_the_file_was_already_replaced() {
+        let path = scratch("directory-sync");
+        atomic_write(&path, b"previous").unwrap();
+        FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        let result = atomic_write(&path, b"next");
+        FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
+        let on_disk = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            replaced_before_error(&result.unwrap_err()),
+            "새 파일이 이미 보인다는 것을 호출자가 알 수 있어야 합니다"
+        );
+        assert_eq!(on_disk, b"next");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_write_tightens_an_open_file_and_a_plain_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let path = scratch("mode");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        atomic_write(&path, b"plain").unwrap();
+        assert_eq!(mode(&path), 0o640, "일반 교체는 기존 권한을 지켜야 합니다");
+        atomic_write_private(&path, b"private").unwrap();
+        assert_eq!(
+            mode(&path),
+            0o600,
+            "비공개 교체는 소유자만 읽게 해야 합니다"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rewriting_a_private_file_keeps_its_acl() {
+        let path = scratch("acl");
+        atomic_write_private(&path, b"control_token = \"a\"\n").unwrap();
+        let private = access_rules(&path).unwrap();
+        assert_eq!(private, private_rules(&path).unwrap());
+
+        atomic_write(&path, b"control_token = \"b\"\n").unwrap();
+
+        let rules = access_rules(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(rules, private);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_replace_retries_only_transient_file_conflicts() {
+        for raw_error in [5, 32, 33] {
+            let mut attempts = 0;
+            retry_windows_replace(|| {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from_raw_os_error(raw_error))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+            assert_eq!(attempts, 3);
+        }
+
+        let mut exhausted_attempts = 0;
+        let error = retry_windows_replace(|| {
+            exhausted_attempts += 1;
+            Err(io::Error::from_raw_os_error(32))
+        })
+        .unwrap_err();
+        assert_eq!(exhausted_attempts, 9);
+        assert_eq!(error.raw_os_error(), Some(32));
+
+        let mut permanent_attempts = 0;
+        let error = retry_windows_replace(|| {
+            permanent_attempts += 1;
+            Err(io::Error::from_raw_os_error(87))
+        })
+        .unwrap_err();
+        assert_eq!(permanent_attempts, 1);
+        assert_eq!(error.raw_os_error(), Some(87));
     }
 
     #[cfg(windows)]

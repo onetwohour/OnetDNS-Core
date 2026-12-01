@@ -14,8 +14,8 @@ use crate::compact::{CompactDomainMap, CompactMatch};
 use crate::regex::{Regex, RegexSet};
 use crate::table::DomainTable;
 use onetdns_core::{
-    ArcSwap, BlockResponse, ClientInfo, FilterEngine, FilterExplanation, FilterVerdict, IpNet,
-    MatchStage, NetIndex, RewriteTarget,
+    BlockResponse, ClientInfo, FilterEngine, FilterExplanation, FilterVerdict, IpNet, MatchStage,
+    NetIndex, RewriteTarget, SnapshotCell,
 };
 use onetdns_proto::{Name, RecordType};
 
@@ -2214,7 +2214,7 @@ fn rule_key(r: &ClientRule) -> Option<&str> {
 
 /// Atomically swapped engine handle that holds the fast-path gate with it.
 pub struct SharedFilter {
-    swap: ArcSwap<BlockEngine>,
+    swap: SnapshotCell<BlockEngine>,
     /// Kept apart so it can be read without loading the engine.
     wire_blocked: AtomicBool,
 }
@@ -2223,7 +2223,7 @@ impl SharedFilter {
     pub fn from_pointee(engine: BlockEngine) -> Self {
         let wire_blocked = Self::blocks_wire(&engine);
         Self {
-            swap: ArcSwap::from_pointee(engine),
+            swap: SnapshotCell::from_pointee(engine),
             wire_blocked: AtomicBool::new(wire_blocked),
         }
     }
@@ -2231,7 +2231,7 @@ impl SharedFilter {
     pub fn new(engine: Arc<BlockEngine>) -> Self {
         let wire_blocked = Self::blocks_wire(&engine);
         Self {
-            swap: ArcSwap::new(engine),
+            swap: SnapshotCell::new(engine),
             wire_blocked: AtomicBool::new(wire_blocked),
         }
     }

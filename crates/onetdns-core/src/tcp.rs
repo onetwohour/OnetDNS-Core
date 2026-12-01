@@ -2,7 +2,7 @@
 //! lets a peer sending one byte at a time get a fresh timeout on every read and hold the connection
 //! forever, so each read and write sets the time left until the deadline. A connection watching
 //! stop flags checks them every STOP_POLL while waiting, so stopping the server does not wait for
-//! the deadline.
+//! the deadline. `start_connect` opens a connection without holding the thread for the handshake.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -41,6 +41,124 @@ pub fn time_left(deadline: Instant) -> io::Result<Duration> {
         .checked_duration_since(Instant::now())
         .filter(|left| !left.is_zero())
         .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+/// Starts connecting to `addr` and returns at once with a non-blocking socket that child processes
+/// do not inherit. The socket turns writable when the connect ends; `connect_done` then tells how.
+/// `source` picks the source address, unless it is unspecified.
+pub fn start_connect(addr: SocketAddr, source: SocketAddr) -> io::Result<TcpStream> {
+    sys::start_connect(addr, source)
+}
+
+/// True once the connect `start_connect` began has succeeded, false while it is in progress.
+pub fn connect_done(stream: &TcpStream) -> io::Result<bool> {
+    if let Some(error) = stream.take_error()? {
+        return Err(error);
+    }
+    match stream.peer_addr() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Like `start_connect`, waiting up to `timeout` for the connect; the stream it returns blocks.
+pub fn connect_from(
+    addr: SocketAddr,
+    source: SocketAddr,
+    timeout: Duration,
+) -> io::Result<TcpStream> {
+    let stream = start_connect(addr, source)?;
+    if timeout.is_zero() || !crate::poll::writable(&stream, timeout)? {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TCP connect timed out",
+        ));
+    }
+    if !connect_done(&stream)? {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(unix)]
+mod sys {
+    use std::io;
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::fd::FromRawFd;
+
+    use crate::posix;
+
+    pub(super) fn start_connect(addr: SocketAddr, source: SocketAddr) -> io::Result<TcpStream> {
+        let family = if addr.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let kind = libc::SOCK_STREAM;
+        // SAFETY: every argument is a plain value.
+        let fd = unsafe { libc::socket(family, kind, 0) };
+        posix::check(fd)?;
+        // SAFETY: the socket was just opened and nothing else owns it; `stream` closes it.
+        let stream = unsafe { TcpStream::from_raw_fd(fd) };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            // SAFETY: a live socket.
+            posix::check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+            stream.set_nonblocking(true)?;
+        }
+        #[cfg(target_vendor = "apple")]
+        posix::set_option(&stream, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, 1)?;
+        if !source.ip().is_unspecified() {
+            // Connect picks the port then and can share it across servers, so ports last longer.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if source.port() == 0 {
+                let _ =
+                    posix::set_option(&stream, libc::IPPROTO_IP, libc::IP_BIND_ADDRESS_NO_PORT, 1);
+            }
+            posix::bind(&stream, source)?;
+        }
+        match posix::connect(&stream, addr) {
+            Err(error)
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::EINPROGRESS) | Some(libc::EINTR)
+                ) =>
+            {
+                Err(error)
+            }
+            _ => Ok(stream),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use std::io;
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+
+    use crate::winsock;
+
+    const WSAEWOULDBLOCK: i32 = 10035;
+
+    pub(super) fn start_connect(addr: SocketAddr, source: SocketAddr) -> io::Result<TcpStream> {
+        let handle = winsock::open(&addr, winsock::SOCK_STREAM, winsock::IPPROTO_TCP)?;
+        // SAFETY: the socket was just opened and has no other owner; `stream` closes it.
+        let stream = unsafe { TcpStream::from_raw_socket(handle as RawSocket) };
+        stream.set_nonblocking(true)?;
+        if !source.ip().is_unspecified() {
+            winsock::bind(handle, source)?;
+        }
+        match winsock::connect(handle, addr) {
+            Err(error) if error.raw_os_error() != Some(WSAEWOULDBLOCK) => Err(error),
+            _ => Ok(stream),
+        }
+    }
 }
 
 /// The deadline covers all work on the connection until set_deadline moves it, not one read. Past
@@ -201,7 +319,119 @@ impl<S: Write + SocketTimeouts> Write for DeadlineTcp<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    const ANY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+    fn assert_connects_without_waiting(listener: TcpListener) {
+        let any: SocketAddr = match listener.local_addr().unwrap() {
+            SocketAddr::V4(_) => ANY,
+            SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let started = Instant::now();
+        let stream = start_connect(listener.local_addr().unwrap(), any).unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(crate::poll::writable(&stream, Duration::from_secs(5)).unwrap());
+        assert!(connect_done(&stream).unwrap(), "연결이 끝나지 않았습니다");
+        listener.accept().unwrap();
+    }
+
+    #[test]
+    fn ipv4_connect_completes_without_blocking_the_caller() {
+        assert_connects_without_waiting(TcpListener::bind("127.0.0.1:0").unwrap());
+    }
+
+    #[test]
+    fn ipv6_connect_completes_without_blocking_the_caller() {
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            return;
+        };
+        assert_connects_without_waiting(listener);
+    }
+
+    #[test]
+    fn connect_uses_the_configured_source_address() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = listener.local_addr().unwrap();
+        let source: SocketAddr = (Ipv4Addr::new(127, 0, 0, 2), 0).into();
+        let stream = connect_from(target, source, Duration::from_secs(3)).unwrap();
+        let (_, peer) = listener.accept().unwrap();
+        assert_eq!(peer.ip(), Ipv4Addr::new(127, 0, 0, 2));
+        assert_eq!(
+            stream.local_addr().unwrap().ip(),
+            Ipv4Addr::new(127, 0, 0, 2)
+        );
+
+        connect_from(target, ANY, Duration::from_secs(3)).unwrap();
+        let (_, peer) = listener.accept().unwrap();
+        assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+    }
+
+    #[test]
+    fn connect_to_a_closed_port_fails_without_waiting_out_the_timeout() {
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        for source in [ANY, (Ipv4Addr::new(127, 0, 0, 2), 0).into()] {
+            let started = Instant::now();
+            // Windows retries a refused connect for about two seconds before giving up.
+            assert!(connect_from(
+                (Ipv4Addr::LOCALHOST, port).into(),
+                source,
+                Duration::from_secs(10)
+            )
+            .is_err());
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "거절된 연결을 시간 초과까지 기다렸습니다"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    /// Otherwise a restarted server's child holds the connection and its port.
+    fn a_connected_socket_is_not_inherited_by_children() {
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = start_connect(listener.local_addr().unwrap(), ANY).unwrap();
+        // SAFETY: a live socket.
+        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0, "fcntl(F_GETFD) 실패");
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "연결 소켓이 exec 시 자식에게 상속됩니다"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    /// Otherwise a restarted server's child holds the connection and its port.
+    fn a_connected_socket_is_not_inherited_by_children() {
+        use std::os::windows::io::AsRawSocket;
+
+        const HANDLE_FLAG_INHERIT: u32 = 0x01;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetHandleInformation(handle: usize, flags: *mut u32) -> i32;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = start_connect(listener.local_addr().unwrap(), ANY).unwrap();
+        let mut flags = 0u32;
+        // SAFETY: a live socket handle and a flags slot that outlives the call.
+        let ok = unsafe { GetHandleInformation(stream.as_raw_socket() as usize, &mut flags) };
+        assert_ne!(ok, 0, "GetHandleInformation 실패");
+        assert_eq!(
+            flags & HANDLE_FLAG_INHERIT,
+            0,
+            "연결 소켓이 CreateProcess로 자식에게 상속됩니다"
+        );
+    }
 
     /// Accepts, then sends ten bytes, one every 30 ms.
     fn slow_drip_peer() -> (SocketAddr, std::thread::JoinHandle<()>) {

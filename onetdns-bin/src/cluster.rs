@@ -1073,7 +1073,7 @@ pub(crate) fn peer_cluster_status_json(
 /// each run, so a key rollover or config change never leaves it signing with old keys.
 pub(crate) fn spawn_resign_timer(
     zone_signers: SharedZoneSigners,
-    store: Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     journal: Arc<Mutex<std::collections::HashMap<Vec<u8>, native::ZoneJournal>>>,
     zone_files: Vec<(onetdns_proto::Name, std::path::PathBuf)>,
     notify: NotifySender,

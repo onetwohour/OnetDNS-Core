@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{is_globally_routable, BoundedMap, IpNet, MutexExt};
+use onetdns_core::{is_globally_routable, BoundedMap, IpNet, MutexExt, Sharded};
 use onetdns_proto::{
     ede_code, DnsClass, Edns, Header, Message, Name, Question, RData, Record, RecordType,
     ResponseCode,
@@ -125,7 +125,7 @@ pub struct Recursor {
     max_ns_resolves: usize,
 
     /// Swapped atomically, since automatic updates change it from outside.
-    trust_anchors: std::sync::Arc<onetdns_core::ArcSwap<Vec<onetdns_dnssec::Ds>>>,
+    trust_anchors: std::sync::Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
 
     /// Treats every validation failure as Bogus.
     strict: bool,
@@ -177,21 +177,21 @@ pub struct Recursor {
 
     /// Failure history per server and zone, which orders the servers to ask. Timeouts and lame
     /// answers concern whether the server serves that zone, so they are kept per zone.
-    infra: std::sync::Mutex<BoundedMap<InfraKey, InfraStat>>,
+    infra: Sharded<BoundedMap<InfraKey, InfraStat>>,
 
     /// Smoothed RTT per address. RTT depends on the path, not the zone; measuring per zone would
     /// treat a server known to be slow in one zone as new in its parent and ask it first.
-    rtt: std::sync::Mutex<BoundedMap<IpAddr, u32>>,
+    rtt: Sharded<BoundedMap<IpAddr, u32>>,
 
     /// Saves most side queries.
-    ns_addr_cache: std::sync::Mutex<BoundedMap<Vec<u8>, NsAddrEntry>>,
+    ns_addr_cache: Sharded<BoundedMap<Vec<u8>, NsAddrEntry>>,
 
     /// Saves walking down from the root again.
-    deleg_cache: std::sync::Mutex<BoundedMap<Vec<u8>, DelegationEntry>>,
+    deleg_cache: Sharded<BoundedMap<Vec<u8>, DelegationEntry>>,
 
-    dnskey_cache: std::sync::Mutex<BoundedMap<Vec<u8>, DnskeyEntry>>,
+    dnskey_cache: Sharded<BoundedMap<Vec<u8>, DnskeyEntry>>,
     /// Saves walking the whole chain each time.
-    validated_keys: std::sync::Mutex<BoundedMap<Vec<u8>, ValidatedKeyEntry>>,
+    validated_keys: Sharded<BoundedMap<Vec<u8>, ValidatedKeyEntry>>,
 
     /// Queries finishing in the background, so one is never run twice.
     background: std::sync::Mutex<HashSet<(Vec<u8>, RecordType)>>,
@@ -214,18 +214,42 @@ fn unfinished(result: &Result<(Message, NsContext), RecurseError>, deadline: Ins
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-/// One address answers differently per zone, so both form the key.
-struct InfraKey {
-    ip: IpAddr,
-    zone: Vec<u8>,
-}
+/// One address answers differently per zone, so both form the key. They share one buffer, so a
+/// lookup builds the key on the stack.
+struct InfraKey(Box<[u8]>);
+
+/// A family tag, an IPv6 address, and the longest zone key.
+const INFRA_KEY_MAX: usize = 1 + 16 + 255;
 
 impl InfraKey {
+    #[cfg(test)]
     fn new(ip: IpAddr, zone: &Name) -> Self {
-        Self {
-            ip,
-            zone: zone.canonical_key(),
-        }
+        Self(Self::write(ip, zone, &mut [0; INFRA_KEY_MAX]).into())
+    }
+
+    fn write<'a>(ip: IpAddr, zone: &Name, buf: &'a mut [u8; INFRA_KEY_MAX]) -> &'a [u8] {
+        let len = match ip {
+            IpAddr::V4(ip) => {
+                buf[0] = 4;
+                buf[1..5].copy_from_slice(&ip.octets());
+                5
+            }
+            IpAddr::V6(ip) => {
+                buf[0] = 6;
+                buf[1..17].copy_from_slice(&ip.octets());
+                17
+            }
+        };
+        let zone_len = zone
+            .canonical_key_into(&mut buf[len..])
+            .map_or(0, <[u8]>::len);
+        &buf[..len + zone_len]
+    }
+}
+
+impl std::borrow::Borrow<[u8]> for InfraKey {
+    fn borrow(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -234,13 +258,16 @@ struct InfraStat {
     /// For backing off briefly.
     last_fail: Option<Instant>,
 
-    /// Transport failures since the last success, which clears the record. Failures arriving while
-    /// the server is down are not counted, so queries sent just before it went down do not push the
-    /// back-off straight to the maximum.
+    /// Transport failures since the last answer; a usable answer clears the whole record. Failures
+    /// arriving while the server is down are not counted, so queries sent just before it went down
+    /// do not push the back-off straight to the maximum.
     consecutive_failures: u8,
 
     /// An answer came but could not be used.
     last_protocol_error: Option<Instant>,
+
+    /// Until then one query probes the server after its back-off, and others still skip it.
+    probing_until: Option<Instant>,
 }
 
 impl InfraStat {
@@ -261,6 +288,22 @@ impl InfraStat {
             .saturating_mul(1 << u32::from(extra).min(16))
             .min(SERVER_DOWN_MAX);
         self.failed_within(period, now)
+    }
+
+    /// False while the server is down or another query probes it. The first caller after the
+    /// back-off claims the probe for `window`; the probe's result ends the claim sooner.
+    fn claim(&mut self, now: Instant, window: Duration) -> bool {
+        if self.down(now) {
+            return false;
+        }
+        if self.consecutive_failures < SERVER_DOWN_AFTER_FAILURES {
+            return true;
+        }
+        if self.probing_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        self.probing_until = now.checked_add(window);
+        true
     }
 
     fn failed_within(&self, period: Duration, now: Instant) -> bool {
@@ -759,9 +802,9 @@ impl Recursor {
             max_dnames: 8,
 
             max_ns_resolves: 64,
-            trust_anchors: std::sync::Arc::new(onetdns_core::ArcSwap::new(std::sync::Arc::new(
-                Vec::new(),
-            ))),
+            trust_anchors: std::sync::Arc::new(onetdns_core::SnapshotCell::new(
+                std::sync::Arc::new(Vec::new()),
+            )),
             strict: false,
             permissive: false,
             caps_for_id: true,
@@ -781,12 +824,12 @@ impl Recursor {
             root_key_sentinel: true,
             nsec3_max_iterations: DEFAULT_NSEC3_MAX_ITERATIONS,
             recursive_cache_ttl_max: u32::MAX,
-            infra: std::sync::Mutex::new(BoundedMap::new(MAX_INFRA)),
-            rtt: std::sync::Mutex::new(BoundedMap::new(MAX_INFRA)),
-            ns_addr_cache: std::sync::Mutex::new(BoundedMap::new(NS_ADDR_CACHE_MAX)),
-            deleg_cache: std::sync::Mutex::new(BoundedMap::new(DELEGATION_CACHE_MAX)),
-            dnskey_cache: std::sync::Mutex::new(BoundedMap::new(DNSKEY_CACHE_MAX)),
-            validated_keys: std::sync::Mutex::new(BoundedMap::new(VALIDATED_KEY_CACHE_MAX)),
+            infra: Sharded::maps(MAX_INFRA),
+            rtt: Sharded::maps(MAX_INFRA),
+            ns_addr_cache: Sharded::maps(NS_ADDR_CACHE_MAX),
+            deleg_cache: Sharded::maps(DELEGATION_CACHE_MAX),
+            dnskey_cache: Sharded::maps(DNSKEY_CACHE_MAX),
+            validated_keys: Sharded::maps(VALIDATED_KEY_CACHE_MAX),
             background: std::sync::Mutex::new(HashSet::new()),
         }
     }
@@ -815,12 +858,12 @@ impl Recursor {
     pub fn with_ns_cache_max(mut self, max: usize) -> Self {
         if max > 0 {
             let max = max.min(MAX_NS_CACHE_CONFIGURED);
-            self.infra = std::sync::Mutex::new(BoundedMap::new(max));
-            self.rtt = std::sync::Mutex::new(BoundedMap::new(max));
-            self.ns_addr_cache = std::sync::Mutex::new(BoundedMap::new(max));
-            self.deleg_cache = std::sync::Mutex::new(BoundedMap::new(max));
-            self.dnskey_cache = std::sync::Mutex::new(BoundedMap::new(max));
-            self.validated_keys = std::sync::Mutex::new(BoundedMap::new(max));
+            self.infra = Sharded::maps(max);
+            self.rtt = Sharded::maps(max);
+            self.ns_addr_cache = Sharded::maps(max);
+            self.deleg_cache = Sharded::maps(max);
+            self.dnskey_cache = Sharded::maps(max);
+            self.validated_keys = Sharded::maps(max);
         }
         self
     }
@@ -962,7 +1005,9 @@ impl Recursor {
     }
 
     /// Automatic anchor updates swap anchors through this.
-    pub fn anchors_handle(&self) -> std::sync::Arc<onetdns_core::ArcSwap<Vec<onetdns_dnssec::Ds>>> {
+    pub fn anchors_handle(
+        &self,
+    ) -> std::sync::Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>> {
         self.trust_anchors.clone()
     }
 
@@ -1763,8 +1808,11 @@ impl Recursor {
         servers: &[SocketAddr],
         deadline: Instant,
     ) -> Result<(Vec<Record>, Vec<onetdns_dnssec::Rrsig>), RecurseError> {
-        let key = zone.canonical_key();
-        if let Some(cached) = self.dnskey_cached(&key) {
+        let mut key = [0u8; 255];
+        if let Some(cached) = zone
+            .canonical_key_into(&mut key)
+            .and_then(|key| self.dnskey_cached(key))
+        {
             return Ok(cached);
         }
         let resp = self.query_any(
@@ -1832,9 +1880,10 @@ impl Recursor {
 
     /// Lowers the TTLs to the remaining time, or clients would cache longer than they may.
     fn dnskey_cached(&self, key: &[u8]) -> Option<(Vec<Record>, Vec<onetdns_dnssec::Rrsig>)> {
-        let mut cache = self.dnskey_cache.lock_recover();
+        let hash = self.dnskey_cache.hash(key);
+        let mut cache = self.dnskey_cache.lock_hashed(hash);
         let now = cache_now_millis();
-        match cache.get(key) {
+        match cache.get_hashed(hash, key) {
             Some(entry) if entry.lifetime.is_live(now) => {
                 let remaining = entry
                     .lifetime
@@ -1866,7 +1915,7 @@ impl Recursor {
         if ttl == 0 {
             return;
         }
-        self.dnskey_cache.lock_recover().put(
+        self.dnskey_cache.lock(&key).put(
             key,
             DnskeyEntry {
                 records,
@@ -1892,9 +1941,10 @@ impl Recursor {
         zone_key: &[u8],
         anchors: &std::sync::Arc<Vec<onetdns_dnssec::Ds>>,
     ) -> Option<ValidatedKeyEntry> {
-        let mut cache = self.validated_keys.lock_recover();
+        let hash = self.validated_keys.hash(zone_key);
+        let mut cache = self.validated_keys.lock_hashed(hash);
         let now = cache_now_millis();
-        match cache.get(zone_key) {
+        match cache.get_hashed(hash, zone_key) {
             Some(entry)
                 if entry.lifetime.is_live(now)
                     && std::sync::Arc::ptr_eq(&entry.anchors, anchors) =>
@@ -1920,7 +1970,7 @@ impl Recursor {
         if ttl == 0 {
             return;
         }
-        self.validated_keys.lock_recover().put(
+        self.validated_keys.lock(&zone_key).put(
             zone_key,
             ValidatedKeyEntry {
                 trust,
@@ -1933,7 +1983,8 @@ impl Recursor {
     fn cached_chain_trust(&self, chain: &[ZoneStep]) -> Option<ZoneTrust> {
         let leaf = chain.last()?;
         let anchors = self.trust_anchors.load();
-        self.validated_keys_cached(&leaf.zone.canonical_key(), anchors.as_arc())
+        let mut key = [0u8; 255];
+        self.validated_keys_cached(leaf.zone.canonical_key_into(&mut key)?, anchors.as_arc())
     }
 
     #[cfg(unix)]
@@ -1943,14 +1994,26 @@ impl Recursor {
         chain: &[ZoneStep],
         skip: &[Vec<u8>],
     ) -> Option<(Name, Vec<SocketAddr>)> {
+        let mut key = [0u8; 255];
         keyed_steps(chain)
-            .find(|step| !skip.contains(&step.zone.canonical_key()) && self.lacks_keys(step))
+            .find(|step| {
+                let skipped = step
+                    .zone
+                    .canonical_key_into(&mut key)
+                    .is_some_and(|key| skip.iter().any(|skipped| skipped == key));
+                !skipped && self.lacks_keys(step)
+            })
             .map(|step| (step.zone.clone(), step.servers.clone()))
     }
 
     /// Whether validation has to fetch this step's DNSKEY.
     fn lacks_keys(&self, step: &ZoneStep) -> bool {
-        step.start_trust.is_none() && self.dnskey_cached(&step.zone.canonical_key()).is_none()
+        let mut key = [0u8; 255];
+        step.start_trust.is_none()
+            && step
+                .zone
+                .canonical_key_into(&mut key)
+                .is_none_or(|key| self.dnskey_cached(key).is_none())
     }
 
     #[cfg(unix)]
@@ -2007,15 +2070,15 @@ impl Recursor {
         validate: bool,
     ) -> Option<WalkStart> {
         let (zone, servers) = self.deepest_cached_delegation(qname, qtype)?;
-        let trust =
-            if validate && self.validating() {
-                Some(self.validated_key_entry(
-                    &zone.canonical_key(),
-                    self.trust_anchors.load().as_arc(),
-                )?)
-            } else {
-                None
-            };
+        let trust = if validate && self.validating() {
+            let mut key = [0u8; 255];
+            Some(self.validated_key_entry(
+                zone.canonical_key_into(&mut key)?,
+                self.trust_anchors.load().as_arc(),
+            )?)
+        } else {
+            None
+        };
         Some(WalkStart {
             zone,
             servers,
@@ -2767,9 +2830,10 @@ impl Recursor {
 
     /// Drops an expired entry on the way out.
     fn ns_addr_cached_with_ttl(&self, key: &[u8]) -> Option<(Vec<IpAddr>, u32)> {
-        let mut cache = self.ns_addr_cache.lock_recover();
+        let hash = self.ns_addr_cache.hash(key);
+        let mut cache = self.ns_addr_cache.lock_hashed(hash);
         let now = cache_now_millis();
-        match cache.get(key) {
+        match cache.get_hashed(hash, key) {
             Some(entry) if entry.lifetime.is_live(now) => {
                 let remaining = entry
                     .lifetime
@@ -2794,7 +2858,7 @@ impl Recursor {
         if ttl == 0 {
             return;
         }
-        self.ns_addr_cache.lock_recover().put(
+        self.ns_addr_cache.lock(&key).put(
             key,
             NsAddrEntry {
                 addrs,
@@ -2818,10 +2882,11 @@ impl Recursor {
         };
         let now = cache_now_millis();
         let mut key = [0u8; 255];
-        let mut cache = self.deleg_cache.lock_recover();
         for k in (1..=deepest).rev() {
             let key = qname.canonical_suffix_key_into(k, &mut key)?;
-            match cache.get(key) {
+            let hash = self.deleg_cache.hash(key);
+            let mut cache = self.deleg_cache.lock_hashed(hash);
+            match cache.get_hashed(hash, key) {
                 Some(entry) if entry.lifetime.is_live(now) => {
                     return Some((qname.suffix(k), entry.servers.clone()));
                 }
@@ -2839,9 +2904,10 @@ impl Recursor {
     fn deleg_cached(&self, zone: &Name) -> Option<Vec<SocketAddr>> {
         let mut key = [0u8; 255];
         let key = zone.canonical_key_into(&mut key)?;
-        let mut cache = self.deleg_cache.lock_recover();
+        let hash = self.deleg_cache.hash(key);
+        let mut cache = self.deleg_cache.lock_hashed(hash);
         let now = cache_now_millis();
-        match cache.get(key) {
+        match cache.get_hashed(hash, key) {
             Some(entry) if entry.lifetime.is_live(now) => Some(entry.servers.clone()),
             Some(_) => {
                 cache.pop(key);
@@ -2864,7 +2930,7 @@ impl Recursor {
             return;
         }
         let key = zone.canonical_key();
-        self.deleg_cache.lock_recover().put(
+        self.deleg_cache.lock(&key).put(
             key,
             DelegationEntry {
                 servers,
@@ -2877,11 +2943,10 @@ impl Recursor {
     /// the whole path goes and the walk restarts at the root.
     fn deleg_evict_path(&self, qname: &Name) {
         let total = qname.num_labels();
-        let mut cache = self.deleg_cache.lock_recover();
         let mut key = [0u8; 255];
         for k in 1..=total {
             if let Some(key) = qname.canonical_suffix_key_into(k, &mut key) {
-                cache.pop(key);
+                self.deleg_cache.lock(key).pop(key);
             }
         }
     }
@@ -2931,23 +2996,22 @@ impl Recursor {
         let divisor = (ordered.len() + reserve).clamp(1, 4) as u32;
         let per_server = (self.timeout / divisor).max(Duration::from_millis(300));
         let request = std::sync::Arc::new(sent);
-        let (tx, rx) = std::sync::mpsc::channel();
+        let mut flying: [Option<(usize, onetdns_forward::AuthorityQuery)>;
+            MAX_EXCHANGES_PER_QUERY] = [const { None }; MAX_EXCHANGES_PER_QUERY];
         let mut started: Vec<Option<Instant>> = vec![None; rungs.len()];
         let mut skipped = vec![false; rungs.len()];
         let mut next = 0;
-        let mut in_flight = 0usize;
         let mut ask_next_at = Instant::now();
 
-        // Each exchange's timeout already falls inside the deadline, so this applies only when an
-        // exchange overruns.
-        let settled_by = deadline + per_server;
+        // Each exchange times out inside the deadline, so past it the loop only collects them.
         loop {
             while skipped.get(next) == Some(&true) {
                 next += 1;
             }
             let now = Instant::now();
             let asking = now < deadline;
-            if !asking && (in_flight == 0 || now >= settled_by) {
+            let in_flight = flying.iter().flatten().count();
+            if !asking && in_flight == 0 {
                 if next < rungs.len() {
                     rtrace!(
                         "Ran out of time before asking some of the {} servers: name={}",
@@ -2967,30 +3031,38 @@ impl Recursor {
             {
                 let rung = rungs[next];
                 let attempt_timeout = per_server.min(deadline - now);
-                self.spawn_attempt(rung, &request, attempt_timeout, next, &tx);
+                let query = self.start_attempt(rung, &request, attempt_timeout);
+                if let Some(slot) = flying.iter_mut().find(|slot| slot.is_none()) {
+                    *slot = Some((next, query));
+                }
                 started[next] = Some(now);
                 next += 1;
-                in_flight += 1;
                 ask_next_at = now + self.rung_patience(rung).min(per_server);
                 continue;
             }
             if in_flight == 0 {
                 break;
             }
-            // Past the deadline, ask nothing new and wait only until the exchanges in flight report
-            // back. Returning earlier would leave one in flight, and the next identical query would
-            // join it and time out with it.
-            let wake = if !asking {
-                settled_by
-            } else if next < rungs.len() && in_flight < MAX_EXCHANGES_PER_QUERY {
-                ask_next_at.min(deadline)
-            } else {
-                deadline
-            };
-            let Ok((idx, result)) = rx.recv_timeout(wake.saturating_duration_since(now)) else {
+            let finished = flying.iter_mut().find_map(|slot| {
+                let (idx, query) = slot.as_mut()?;
+                let result = query.poll()?;
+                let idx = *idx;
+                *slot = None;
+                Some((idx, result))
+            });
+            let Some((idx, result)) = finished else {
+                let mut wake =
+                    if asking && next < rungs.len() && in_flight < MAX_EXCHANGES_PER_QUERY {
+                        ask_next_at.min(deadline)
+                    } else {
+                        deadline
+                    };
+                for (_, query) in flying.iter().flatten() {
+                    wake = wake.min(query.deadline());
+                }
+                onetdns_forward::wait_any(flying.iter().flatten().map(|(_, query)| query), wake);
                 continue;
             };
-            in_flight -= 1;
             let rung = rungs[idx];
             let s = rung.server;
             let target = rung.encrypted.map_or(s, |route| route.endpoint);
@@ -3104,19 +3176,15 @@ impl Recursor {
         }
     }
 
-    /// Lets the caller ask other servers while this one runs. If the caller finishes first and
-    /// drops the channel, the exchange still ends within its own timeout and the result is dropped.
-    /// Without a thread it asks in place. The transport is chosen per exchange, since UDP 53
-    /// interception may be detected mid-resolution and a UDP query after that gets no answer.
-    fn spawn_attempt(
+    /// Asks one server without holding the thread, so the caller can ask the next while it waits.
+    /// The transport is chosen per exchange, since UDP 53 interception may be detected
+    /// mid-resolution and a UDP query after that gets no answer.
+    fn start_attempt(
         &self,
         rung: Rung,
         request: &std::sync::Arc<Message>,
         timeout: Duration,
-        idx: usize,
-        tx: &std::sync::mpsc::Sender<(usize, Result<Message, onetdns_forward::ForwardError>)>,
-    ) {
-        let merge_case = self.caps_for_id;
+    ) -> onetdns_forward::AuthorityQuery {
         let (server, transport) = match rung.encrypted {
             Some(route) => (route.endpoint, route.transport()),
             None if self.authority_over_tcp() => {
@@ -3124,33 +3192,27 @@ impl Recursor {
             }
             None => (rung.server, onetdns_forward::AuthorityTransport::Udp),
         };
-        let attempt = {
-            let request = request.clone();
-            let tx = tx.clone();
-            move || {
-                let result = onetdns_forward::query_server_over(
-                    server, &request, timeout, transport, merge_case,
-                );
-                let _ = tx.send((idx, result));
-            }
-        };
-        if std::thread::Builder::new()
-            .name("recurse-exchange".into())
-            .spawn(attempt)
-            .is_err()
-        {
-            let result =
-                onetdns_forward::query_server_over(server, request, timeout, transport, merge_case);
-            let _ = tx.send((idx, result));
-        }
+        onetdns_forward::AuthorityQuery::start(
+            server,
+            request,
+            timeout,
+            transport,
+            self.caps_for_id,
+        )
     }
 
     /// Records the RTT of servers abandoned before answering as at least the time waited. An
-    /// encrypted wait may include a handshake, so it is not counted.
+    /// encrypted wait may include a handshake, so it is no RTT sample; one that outlasted its
+    /// patience drops the encrypted route instead, so later queries do not wait on it.
     fn record_unanswered(&self, rungs: &[Rung], started: &[Option<Instant>]) {
         for (rung, at) in rungs.iter().zip(started) {
-            if let (None, Some(at)) = (rung.encrypted, at) {
-                self.record_rtt_at_least(rung.server.ip(), at.elapsed());
+            let Some(at) = at else { continue };
+            match (rung.encrypted, self.opportunistic) {
+                (None, _) => self.record_rtt_at_least(rung.server.ip(), at.elapsed()),
+                (Some(route), Some(encryption)) if at.elapsed() >= self.rung_patience(*rung) => {
+                    encryption.outlasted(route);
+                }
+                (Some(_), _) => {}
             }
         }
     }
@@ -3166,30 +3228,35 @@ impl Recursor {
 
     /// Sorts by preferred family and score. Recently failed servers get a penalty but stay listed,
     /// since the query must still try them if the first ones do not answer. Only servers down after
-    /// repeated failures are dropped, so the list is empty when all are down.
+    /// repeated failures are dropped, so the list is empty when all are down. A server whose
+    /// back-off ended is listed for the one query that claims its probe.
     fn order_by_infra(&self, servers: &[SocketAddr], zone: &Name) -> Vec<SocketAddr> {
-        let infra = self.infra.lock_recover();
-        let rtt = self.rtt.lock_recover();
         let now = Instant::now();
+        let mut key = [0; INFRA_KEY_MAX];
 
         let mut ranked: Vec<(u8, u64, SocketAddr)> = servers
             .iter()
             .copied()
             .filter(|server| self.family_allowed(server.ip()))
             .filter_map(|server| {
-                let state = infra.peek(&InfraKey::new(server.ip(), zone));
-                if state.is_some_and(|state| state.down(now)) {
+                let srtt = self.srtt(server.ip());
+                let key = InfraKey::write(server.ip(), zone, &mut key);
+                let hash = self.infra.hash(key);
+                let mut infra = self.infra.lock_hashed(hash);
+                let mut state = infra.get_mut_hashed(hash, key);
+                if state
+                    .as_mut()
+                    .is_some_and(|state| !state.claim(now, self.timeout))
+                {
                     return None;
                 }
                 Some((
                     self.family_rank(server.ip()),
-                    infra_score(state, rtt.peek(&server.ip()).copied(), now),
+                    infra_score(state.as_deref(), srtt, now),
                     server,
                 ))
             })
             .collect();
-        drop(rtt);
-        drop(infra);
         ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         ranked.into_iter().map(|(_, _, server)| server).collect()
     }
@@ -3223,19 +3290,20 @@ impl Recursor {
 
     /// `None` for an address not measured yet.
     fn srtt(&self, ip: IpAddr) -> Option<u32> {
-        self.rtt.lock_recover().peek(&ip).copied()
+        let hash = self.rtt.hash(&ip);
+        self.rtt.lock_hashed(hash).get_hashed(hash, &ip).copied()
     }
 
     /// Exponential smoothing: a new sample counts one eighth, so one slow answer does not flip the
     /// order.
     fn record_rtt(&self, ip: IpAddr, sample: Duration) {
         let ms = sample.as_millis().min(u128::from(u32::MAX)) as u32;
-        let mut rtt = self.rtt.lock_recover();
-        let smoothed = match rtt.peek(&ip) {
-            Some(&old) => ((u64::from(old) * 7 + u64::from(ms)) / 8) as u32,
-            None => ms,
-        };
-        rtt.put(ip, smoothed);
+        let hash = self.rtt.hash(&ip);
+        let mut rtt = self.rtt.lock_hashed(hash);
+        match rtt.get_mut_hashed(hash, &ip) {
+            Some(old) => *old = ((u64::from(*old) * 7 + u64::from(ms)) / 8) as u32,
+            None => rtt.put(ip, ms),
+        }
     }
 
     /// Its RTT is at least the time waited; without this the server stays unmeasured and is asked
@@ -3256,29 +3324,45 @@ impl Recursor {
     }
 
     fn infra_answered(&self, ip: IpAddr, zone: &Name) {
-        self.infra.lock_recover().pop(&InfraKey::new(ip, zone));
+        let mut key = [0; INFRA_KEY_MAX];
+        let key = InfraKey::write(ip, zone, &mut key);
+        self.infra.lock(key).pop(key);
     }
 
     /// An answer came, so it counts differently from a transport failure.
     fn infra_protocol_error(&self, ip: IpAddr, zone: &Name) {
-        let key = InfraKey::new(ip, zone);
-        let mut infra = self.infra.lock_recover();
-        let mut state = infra.pop(&key).unwrap_or_default();
-        state.last_protocol_error = Some(Instant::now());
-        infra.put(key, state);
+        let now = Instant::now();
+        self.edit_infra(ip, zone, |state| {
+            state.last_protocol_error = Some(now);
+            state.consecutive_failures = 0;
+        });
     }
 
     /// Lowers the rank; repeated failures stop queries to it for a while.
     fn infra_fail(&self, ip: IpAddr, zone: &Name) {
-        let key = InfraKey::new(ip, zone);
         let now = Instant::now();
-        let mut infra = self.infra.lock_recover();
-        let mut state = infra.pop(&key).unwrap_or_default();
-        if !state.down(now) {
-            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        self.edit_infra(ip, zone, |state| {
+            if !state.down(now) {
+                state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            }
+            state.last_fail = Some(now);
+            state.probing_until = None;
+        });
+    }
+
+    /// Creates the record first when there is none.
+    fn edit_infra(&self, ip: IpAddr, zone: &Name, edit: impl FnOnce(&mut InfraStat)) {
+        let mut key = [0; INFRA_KEY_MAX];
+        let key = InfraKey::write(ip, zone, &mut key);
+        let hash = self.infra.hash(key);
+        let mut infra = self.infra.lock_hashed(hash);
+        if let Some(state) = infra.get_mut_hashed(hash, key) {
+            edit(state);
+            return;
         }
-        state.last_fail = Some(now);
-        infra.put(key, state);
+        let mut state = InfraStat::default();
+        edit(&mut state);
+        infra.put(InfraKey(key.into()), state);
     }
 }
 
@@ -4298,9 +4382,9 @@ mod tests {
         assert_eq!(rec.ns_addr_cached(&active), Some(vec![ip]));
 
         {
-            let mut cache = rec.ns_addr_cache.lock_recover();
-            cache.put(
-                name_key("stale.azure-dns.net."),
+            let key = name_key("stale.azure-dns.net.");
+            rec.ns_addr_cache.lock(&key).put(
+                key,
                 NsAddrEntry {
                     addrs: vec![ip],
                     lifetime: TtlLifetime::expired(),
@@ -4309,7 +4393,7 @@ mod tests {
         }
         let stale = name_key("stale.azure-dns.net.");
         assert_eq!(rec.ns_addr_cached(&stale), None);
-        assert!(!rec.ns_addr_cache.lock_recover().contains_key(&stale));
+        assert!(!rec.ns_addr_cache.lock(&stale).contains_key(&stale));
     }
 
     #[test]
@@ -4393,7 +4477,7 @@ mod tests {
 
         let ns_remaining = rec
             .ns_addr_cache
-            .lock_recover()
+            .lock(&key)
             .peek(&key)
             .unwrap()
             .lifetime
@@ -4401,7 +4485,7 @@ mod tests {
             .unwrap();
         let deleg_remaining = rec
             .deleg_cache
-            .lock_recover()
+            .lock(&zone.canonical_key())
             .peek(&zone.canonical_key())
             .unwrap()
             .lifetime
@@ -4417,7 +4501,7 @@ mod tests {
         rec.deleg_store(&zone, &[SocketAddr::new(address, 53)], 86_400);
         let ns_remaining = rec
             .ns_addr_cache
-            .lock_recover()
+            .lock(&key)
             .peek(&key)
             .unwrap()
             .lifetime
@@ -4425,7 +4509,7 @@ mod tests {
             .unwrap();
         let deleg_remaining = rec
             .deleg_cache
-            .lock_recover()
+            .lock(&zone.canonical_key())
             .peek(&zone.canonical_key())
             .unwrap()
             .lifetime
@@ -4445,7 +4529,7 @@ mod tests {
         rec.ns_addr_store(key.clone(), vec![address], u32::MAX);
         let full_dns_ttl = rec
             .ns_addr_cache
-            .lock_recover()
+            .lock(&key)
             .peek(&key)
             .unwrap()
             .lifetime
@@ -4486,7 +4570,7 @@ mod tests {
         let configured_max = Duration::from_secs(5);
         assert!(
             rec.ns_addr_cache
-                .lock_recover()
+                .lock(&key)
                 .peek(&key)
                 .unwrap()
                 .lifetime
@@ -4496,7 +4580,7 @@ mod tests {
         );
         assert!(
             rec.deleg_cache
-                .lock_recover()
+                .lock(&zone.canonical_key())
                 .peek(&zone.canonical_key())
                 .unwrap()
                 .lifetime
@@ -4506,7 +4590,7 @@ mod tests {
         );
         assert!(
             rec.dnskey_cache
-                .lock_recover()
+                .lock(&key)
                 .peek(&key)
                 .unwrap()
                 .lifetime
@@ -4606,7 +4690,7 @@ mod tests {
 
         rec.dnskey_store(key.clone(), records, signatures, 300);
         assert!(rec.dnskey_cached(&key).is_some());
-        rec.dnskey_cache.lock_recover().put(
+        rec.dnskey_cache.lock(&key).put(
             key.clone(),
             DnskeyEntry {
                 records: vec![],
@@ -4732,16 +4816,14 @@ mod tests {
         rec.deleg_evict_path(&q);
         assert!(rec.deepest_cached_delegation(&q, RecordType::A).is_none());
 
-        {
-            let mut cache = rec.deleg_cache.lock_recover();
-            cache.put(
-                com.canonical_key(),
-                DelegationEntry {
-                    servers: com_srv.clone(),
-                    lifetime: TtlLifetime::expired(),
-                },
-            );
-        }
+        let key = com.canonical_key();
+        rec.deleg_cache.lock(&key).put(
+            key,
+            DelegationEntry {
+                servers: com_srv.clone(),
+                lifetime: TtlLifetime::expired(),
+            },
+        );
         assert!(rec.deleg_cached(&com).is_none());
     }
 
@@ -4758,7 +4840,10 @@ mod tests {
         assert_eq!(rec.ns_addr_cached(&ns1), Some(vec![ip1]));
         rec.ns_addr_store(name_key("ns3.test"), vec![ip1], 300);
         assert!(rec.ns_addr_cached(&ns2).is_none());
-        assert_eq!(rec.ns_addr_cache.lock_recover().len(), 2);
+        assert_eq!(
+            rec.ns_addr_cache.each().map(|map| map.len()).sum::<usize>(),
+            2
+        );
 
         let a = Name::from_str("a.test").unwrap();
         let b = Name::from_str("b.test").unwrap();
@@ -4769,25 +4854,30 @@ mod tests {
         assert!(rec.deleg_cached(&a).is_some());
         rec.deleg_store(&c, &server, 300);
         assert!(rec.deleg_cached(&b).is_none());
-        assert_eq!(rec.deleg_cache.lock_recover().len(), 2);
+        assert_eq!(
+            rec.deleg_cache.each().map(|map| map.len()).sum::<usize>(),
+            2
+        );
 
         rec.infra_fail(ip1, &a);
         rec.infra_fail(ip1, &b);
         rec.infra_protocol_error(ip1, &a);
         rec.infra_fail(ip1, &c);
-        let infra = rec.infra.lock_recover();
-        assert!(infra.peek(&InfraKey::new(ip1, &a)).is_some());
-        assert!(infra.peek(&InfraKey::new(ip1, &b)).is_none());
-        assert!(infra.peek(&InfraKey::new(ip1, &c)).is_some());
-        assert_eq!(infra.len(), 2);
-        drop(infra);
+        let kept = |zone: &Name| {
+            let key = InfraKey::new(ip1, zone);
+            rec.infra.lock(&key).peek(&key).is_some()
+        };
+        assert!(kept(&a));
+        assert!(!kept(&b));
+        assert!(kept(&c));
+        assert_eq!(rec.infra.each().map(|map| map.len()).sum::<usize>(), 2);
 
         let ip3 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3));
         rec.record_rtt(ip1, Duration::from_millis(10));
         rec.record_rtt(ip2, Duration::from_millis(10));
         rec.record_rtt(ip3, Duration::from_millis(10));
         assert!(rec.srtt(ip1).is_none());
-        assert_eq!(rec.rtt.lock_recover().len(), 2);
+        assert_eq!(rec.rtt.each().map(|map| map.len()).sum::<usize>(), 2);
 
         let key1 = name_key("key1.test");
         let key2 = name_key("key2.test");
@@ -4796,7 +4886,10 @@ mod tests {
         assert!(rec.dnskey_cached(&key1).is_some());
         rec.dnskey_store(name_key("key3.test"), vec![], vec![], 300);
         assert!(rec.dnskey_cached(&key2).is_none());
-        assert_eq!(rec.dnskey_cache.lock_recover().len(), 2);
+        assert_eq!(
+            rec.dnskey_cache.each().map(|map| map.len()).sum::<usize>(),
+            2
+        );
 
         let anchors = rec.trust_anchors.load_full();
         let validated1 = name_key("validated1.test");
@@ -4821,7 +4914,13 @@ mod tests {
             300,
         );
         assert!(rec.validated_keys_cached(&validated2, &anchors).is_none());
-        assert_eq!(rec.validated_keys.lock_recover().len(), 2);
+        assert_eq!(
+            rec.validated_keys
+                .each()
+                .map(|map| map.len())
+                .sum::<usize>(),
+            2
+        );
     }
 
     #[test]
@@ -5264,13 +5363,8 @@ mod tests {
         let ip: IpAddr = "8.8.4.4".parse().unwrap();
         let zone = Name::from_str("example").unwrap();
         let key = InfraKey::new(ip, &zone);
-        let score = |r: &Recursor| {
-            infra_score(
-                r.infra.lock_recover().peek(&key),
-                r.srtt(ip),
-                Instant::now(),
-            )
-        };
+        let score =
+            |r: &Recursor| infra_score(r.infra.lock(&key).peek(&key), r.srtt(ip), Instant::now());
         r.infra_fail(ip, &zone);
         assert!(score(&r) >= INFRA_FAIL_PENALTY_MS, "실패는 큰 점수");
 
@@ -5294,7 +5388,7 @@ mod tests {
         );
 
         {
-            let mut infra = r.infra.lock_recover();
+            let mut infra = r.infra.lock(&key);
             infra.get_mut(&key).unwrap().last_fail =
                 Instant::now().checked_sub(INFRA_FAIL_COOLDOWN + Duration::from_secs(1));
         }
@@ -5385,6 +5479,109 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_result_decides_whether_other_queries_ask_again() {
+        let r = Recursor::new(vec![], Duration::from_secs(1));
+        let ip: IpAddr = "192.0.2.54".parse().unwrap();
+        let server = SocketAddr::new(ip, 53);
+        let zone = Name::from_str("example").unwrap();
+        let key = InfraKey::new(ip, &zone);
+        let end_back_off = |r: &Recursor| {
+            r.infra.lock(&key).get_mut(&key).unwrap().last_fail =
+                Instant::now().checked_sub(SERVER_DOWN_BASE * 4);
+        };
+        for _ in 0..SERVER_DOWN_AFTER_FAILURES {
+            r.infra_fail(ip, &zone);
+        }
+        end_back_off(&r);
+        assert_eq!(r.order_by_infra(&[server], &zone), vec![server]);
+        assert!(
+            r.order_by_infra(&[server], &zone).is_empty(),
+            "probe 가 끝나기 전에 다른 질의도 물었습니다"
+        );
+
+        r.infra.lock(&key).get_mut(&key).unwrap().probing_until =
+            Instant::now().checked_sub(Duration::from_millis(1));
+        assert_eq!(
+            r.order_by_infra(&[server], &zone),
+            vec![server],
+            "결과가 오지 않은 probe 가 다음 probe 를 계속 막았습니다"
+        );
+
+        r.infra_fail(ip, &zone);
+        assert!(r.order_by_infra(&[server], &zone).is_empty());
+        end_back_off(&r);
+        assert_eq!(
+            r.order_by_infra(&[server], &zone),
+            vec![server],
+            "실패한 probe 가 backoff 뒤의 probe 를 막았습니다"
+        );
+
+        r.infra_protocol_error(ip, &zone);
+        for _ in 0..2 {
+            assert_eq!(
+                r.order_by_infra(&[server], &zone),
+                vec![server],
+                "답한 서버를 계속 probe 로만 물었습니다"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_whose_back_off_ended_is_probed_by_one_query() {
+        const QUERIES: usize = 16;
+        let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+        blackhole
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let server = blackhole.local_addr().unwrap();
+        let recursor = Recursor::new(vec![], Duration::from_millis(600))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
+        let zone = Name::from_str("probe.test").unwrap();
+        for _ in 0..SERVER_DOWN_AFTER_FAILURES {
+            recursor.infra_fail(server.ip(), &zone);
+        }
+        let key = InfraKey::new(server.ip(), &zone);
+        recursor.infra.lock(&key).get_mut(&key).unwrap().last_fail =
+            Instant::now().checked_sub(SERVER_DOWN_BASE + Duration::from_secs(1));
+
+        let barrier = std::sync::Barrier::new(QUERIES);
+        let waited: Vec<Duration> = std::thread::scope(|scope| {
+            let queries: Vec<_> = (0..QUERIES)
+                .map(|i| {
+                    let query = make_query(
+                        &Name::from_str(&format!("q{i}.probe.test")).unwrap(),
+                        RecordType::A,
+                        false,
+                    );
+                    let (recursor, barrier, zone) = (&recursor, &barrier, &zone);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let started = Instant::now();
+                        let _ =
+                            recursor.query_any(&[server], &query, zone, recursor.query_deadline());
+                        started.elapsed()
+                    })
+                })
+                .collect();
+            queries.into_iter().map(|q| q.join().unwrap()).collect()
+        });
+        let mut sent = 0;
+        let mut buf = [0u8; 512];
+        while blackhole.recv(&mut buf).is_ok() {
+            sent += 1;
+        }
+        let waiting = waited
+            .iter()
+            .filter(|waited| **waited >= Duration::from_millis(300))
+            .count();
+        assert_eq!(
+            (sent, waiting),
+            (1, 1),
+            "backoff 가 끝난 서버에 (보낸 질의, 제한 시간을 다 쓴 질의)가 하나씩이어야 합니다"
+        );
+    }
+
+    #[test]
     /// Failures while the server is down are not counted, so queries sent just before it went down
     /// do not push the back-off straight to the maximum.
     fn a_down_server_backs_off_exponentially() {
@@ -5394,19 +5591,14 @@ mod tests {
         let zone = Name::from_str("example").unwrap();
         let key = InfraKey::new(ip, &zone);
         let failed_ago = |r: &Recursor, ago: Duration| {
-            r.infra.lock_recover().get_mut(&key).unwrap().last_fail =
-                Instant::now().checked_sub(ago);
+            r.infra.lock(&key).get_mut(&key).unwrap().last_fail = Instant::now().checked_sub(ago);
         };
 
         for _ in 0..SERVER_DOWN_AFTER_FAILURES + 3 {
             r.infra_fail(ip, &zone);
         }
         assert_eq!(
-            r.infra
-                .lock_recover()
-                .peek(&key)
-                .unwrap()
-                .consecutive_failures,
+            r.infra.lock(&key).peek(&key).unwrap().consecutive_failures,
             SERVER_DOWN_AFTER_FAILURES,
             "내려가 있는 동안의 실패를 셌습니다"
         );
@@ -5427,7 +5619,7 @@ mod tests {
         // Moves the check time forward rather than the failure time back: Instant counts from
         // around boot, so on a host up for less than the maximum the failure time cannot move that
         // far back.
-        let mut infra = r.infra.lock_recover();
+        let mut infra = r.infra.lock(&key);
         let state = infra.get_mut(&key).unwrap();
         state.consecutive_failures = u8::MAX;
         let failed_at = state.last_fail.expect("마지막 실패 시각");
@@ -9694,6 +9886,11 @@ mod tests {
             );
             assert_eq!(plain_asked.load(Ordering::SeqCst), plain_before + 1);
             assert_eq!(dot_asked.load(Ordering::SeqCst), dot_before + 1);
+            assert_eq!(
+                encryption.route(server.ip()),
+                None,
+                "인내 시간을 넘긴 암호화 경로를 다음 질의도 씁니다"
+            );
         }
 
         #[test]

@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use crate::MutexExt;
 
 /// The value is replaced under an RwLock, but readers do not take it: each thread loads through a
-/// slot of its own holding a per-thread Arc of the current value, so a load writes only that
-/// thread's cache lines. Cloning the shared Arc from every core would bounce its count between them.
+/// Mutex-guarded slot of its own holding a per-thread Arc of the current value, so a load writes
+/// only that thread's cache lines. Cloning the shared Arc from every core would bounce its count between them.
 /// A slot is used only while its generation is current, so once any thread has seen a new value,
 /// no thread is served the old one. A snapshot taken stays valid after replacement.
 ///
 /// Every lock path recovers from poisoning; if one request's panic made this state unreachable for
 /// good, the server would stop.
-pub struct ArcSwap<T: ?Sized> {
+pub struct SnapshotCell<T: ?Sized> {
     current: RwLock<Arc<T>>,
     /// Raised under the write lock with each replacement.
     generation: AtomicU64,
@@ -72,13 +72,13 @@ pub fn thread_slot(len: usize) -> usize {
     INDEX.with(|index| *index) & (len - 1)
 }
 
-impl<T> ArcSwap<T> {
+impl<T> SnapshotCell<T> {
     pub fn from_pointee(val: T) -> Self {
         Self::new(Arc::new(val))
     }
 }
 
-impl<T: ?Sized> ArcSwap<T> {
+impl<T: ?Sized> SnapshotCell<T> {
     pub fn new(arc: Arc<T>) -> Self {
         Self {
             current: RwLock::new(arc),
@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn load_store() {
-        let s = ArcSwap::from_pointee(10u32);
+        let s = SnapshotCell::from_pointee(10u32);
         assert_eq!(*s.load(), 10);
         s.store(Arc::new(20));
         assert_eq!(*s.load(), 20);
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn every_thread_sees_a_store_at_once() {
-        let value = Arc::new(ArcSwap::from_pointee(0usize));
+        let value = Arc::new(SnapshotCell::from_pointee(0usize));
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 let value = value.clone();
@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn a_slot_a_store_has_not_cleared_yet_is_not_served() {
-        let value = ArcSwap::from_pointee(1u32);
+        let value = SnapshotCell::from_pointee(1u32);
         let old = value.load();
         value.store(Arc::new(2));
         // A store clears the slots one at a time; this one is put back as if not reached yet.
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn a_replaced_value_is_freed_once_no_snapshot_holds_it() {
         let first = Arc::new(1u32);
-        let value = ArcSwap::new(first.clone());
+        let value = SnapshotCell::new(first.clone());
         let held = value.load();
         value.store(Arc::new(2));
         assert_eq!(
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     /// Otherwise one writer's change would be lost.
     fn update_serializes_concurrent_writers() {
-        let value = Arc::new(ArcSwap::from_pointee(0usize));
+        let value = Arc::new(SnapshotCell::from_pointee(0usize));
         let mut threads = Vec::new();
         for _ in 0..8 {
             let value = value.clone();

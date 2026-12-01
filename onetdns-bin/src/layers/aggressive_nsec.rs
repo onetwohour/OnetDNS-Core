@@ -1,6 +1,5 @@
 //! RFC 8198: synthesizes negative answers from cached NSEC and NSEC3 proofs.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,243 +14,414 @@ use super::{
 use crate::cache::ReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
-/// Owner, type, and RDATA.
-type RecKey = (Vec<u8>, u16, Vec<u8>);
-
-fn rec_key(record: &Record) -> RecKey {
-    let mut writer = onetdns_proto::Writer::new();
-    record.rdata.encode(&mut writer);
-    (record.name.canonical_key(), record.rtype.0, writer.buf)
+/// One RRset with the signatures over it, each record with its expiry. Versions of a zone share it.
+struct Proof {
+    owner: Name,
+    rtype: RecordType,
+    /// The owner hash of an NSEC3; empty for other types.
+    hash: Box<[u8]>,
+    records: Vec<(Record, Instant)>,
+    signatures: Vec<(Record, Instant)>,
+    /// When the last record expires.
+    expiry: Instant,
 }
 
-/// Denial proofs collected from one zone, with sorted indexes for binary search; without them,
-/// finding one proof would scan the whole zone.
-#[derive(Clone)]
+impl Proof {
+    /// None without records, or for an NSEC3 whose owner is not a hash.
+    fn new(records: Vec<(Record, Instant)>, signatures: Vec<(Record, Instant)>) -> Option<Self> {
+        let first = &records.first()?.0;
+        let hash = if first.rtype == RecordType::NSEC3 {
+            onetdns_dnssec::base32hex_decode_pub(first.name.labels().next()?)?.into()
+        } else {
+            Box::default()
+        };
+        let expiry = records.iter().map(|(_, expiry)| *expiry).max()?;
+        Some(Self {
+            owner: first.name.clone(),
+            rtype: first.rtype,
+            hash,
+            records,
+            signatures,
+            expiry,
+        })
+    }
+
+    /// Records and signatures, as the store counts them.
+    fn len(&self) -> usize {
+        self.records.len() + self.signatures.len()
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.expiry <= now
+    }
+}
+
+/// TTLs set to the time left until expiry; expired records are left out.
+fn aged(records: &[(Record, Instant)], now: Instant) -> impl Iterator<Item = Record> + '_ {
+    records
+        .iter()
+        .filter(move |(_, expiry)| *expiry > now)
+        .map(move |(record, expiry)| {
+            let mut record = record.clone();
+            record.ttl = expiry.saturating_duration_since(now).as_secs() as u32;
+            record
+        })
+}
+
+/// A chunk splits past twice this.
+const CHUNK: usize = 32;
+
+/// Proofs in sorted order, in chunks that versions of a zone share: a write copies the chunk it
+/// changes and the list of chunks, not every proof.
+#[derive(Clone, Default)]
+struct Chunks {
+    chunks: Vec<Arc<[Arc<Proof>]>>,
+    /// Records and signatures held, expired ones included until they are dropped.
+    records: usize,
+    /// No proof held expires before this.
+    next_expiry: Option<Instant>,
+}
+
+impl Chunks {
+    /// The chunk and place of the first proof not before the target; `order` compares a proof
+    /// with the target.
+    fn locate(&self, order: &impl Fn(&Proof) -> std::cmp::Ordering) -> (usize, usize) {
+        let before = |proof: &Arc<Proof>| order(proof) == std::cmp::Ordering::Less;
+        let chunk = self
+            .chunks
+            .partition_point(|chunk| chunk.last().is_some_and(before));
+        let place = self
+            .chunks
+            .get(chunk)
+            .map_or(0, |chunk| chunk.partition_point(before));
+        (chunk, place)
+    }
+
+    fn exact(&self, order: impl Fn(&Proof) -> std::cmp::Ordering) -> Option<&Proof> {
+        let (chunk, place) = self.locate(&order);
+        let proof = self.chunks.get(chunk)?.get(place)?;
+        (order(proof) == std::cmp::Ordering::Equal).then_some(&**proof)
+    }
+
+    /// The last proof before the target, or the last of all when none is: denial chains wrap.
+    fn before(&self, order: impl Fn(&Proof) -> std::cmp::Ordering) -> Option<&Proof> {
+        let proof = match self.locate(&order) {
+            (0, 0) => self.chunks.last()?.last(),
+            (chunk, 0) => self.chunks[chunk - 1].last(),
+            (chunk, place) => self.chunks[chunk].get(place - 1),
+        }?;
+        Some(&**proof)
+    }
+
+    fn first(&self) -> Option<&Proof> {
+        Some(&**self.chunks.first()?.first()?)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Proof> {
+        self.chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().map(|proof| &**proof))
+    }
+
+    /// Puts `proof` in order, in place of an equal one. Expired proofs in the chunk it lands in go
+    /// as well.
+    fn put(
+        &mut self,
+        proof: Arc<Proof>,
+        order: impl Fn(&Proof) -> std::cmp::Ordering,
+        now: Instant,
+    ) {
+        let index = self
+            .chunks
+            .partition_point(|chunk| {
+                chunk
+                    .last()
+                    .is_some_and(|last| order(last) == std::cmp::Ordering::Less)
+            })
+            .min(self.chunks.len().saturating_sub(1));
+        let mut proofs = Vec::with_capacity(CHUNK * 2 + 1);
+        for kept in self
+            .chunks
+            .get(index)
+            .into_iter()
+            .flat_map(|chunk| chunk.iter())
+        {
+            if kept.expired(now) {
+                self.records = self.records.saturating_sub(kept.len());
+            } else {
+                proofs.push(kept.clone());
+            }
+        }
+        self.records += proof.len();
+        self.next_expiry = Some(
+            self.next_expiry
+                .map_or(proof.expiry, |next| next.min(proof.expiry)),
+        );
+        match proofs.binary_search_by(|kept| order(kept)) {
+            Ok(place) => {
+                self.records = self.records.saturating_sub(proofs[place].len());
+                proofs[place] = proof;
+            }
+            Err(place) => proofs.insert(place, proof),
+        }
+        let tail = (proofs.len() > CHUNK * 2).then(|| proofs.split_off(proofs.len() / 2));
+        if index < self.chunks.len() {
+            self.chunks[index] = proofs.into();
+        } else {
+            self.chunks.push(proofs.into());
+        }
+        if let Some(tail) = tail {
+            self.chunks.insert(index + 1, tail.into());
+        }
+    }
+
+    /// Drops every expired proof.
+    fn purge(&mut self, now: Instant) {
+        let mut kept = Chunks::default();
+        let mut proofs = Vec::with_capacity(CHUNK);
+        for proof in self.chunks.iter().flat_map(|chunk| chunk.iter()) {
+            if proof.expired(now) {
+                continue;
+            }
+            kept.records += proof.len();
+            kept.next_expiry = Some(
+                kept.next_expiry
+                    .map_or(proof.expiry, |next| next.min(proof.expiry)),
+            );
+            proofs.push(proof.clone());
+            if proofs.len() == CHUNK {
+                kept.chunks.push(std::mem::take(&mut proofs).into());
+            }
+        }
+        if !proofs.is_empty() {
+            kept.chunks.push(proofs.into());
+        }
+        *self = kept;
+    }
+}
+
+/// Denial proofs collected from one zone. Cloning it copies only chunk pointers, so a write costs
+/// the same whatever the zone holds.
+#[derive(Clone, Default)]
 struct NsecZoneEntry {
-    /// Each with its expiry.
-    records: HashMap<RecKey, (Record, Instant)>,
-    /// Sorted by owner name.
-    nsec_index: Vec<RecKey>,
-    /// Sorted by hash.
-    nsec3_index: Vec<(Vec<u8>, RecKey)>,
-    /// Signatures by the name and type they cover.
-    signatures: HashMap<(Vec<u8>, u16), Vec<RecKey>>,
     /// Source of the negative TTL.
-    soa: Option<RecKey>,
+    soa: Option<Arc<Proof>>,
+    /// By owner name in canonical order.
+    nsec: Chunks,
+    /// By owner hash.
+    nsec3: Chunks,
+    /// Hash algorithm, iterations, and salt that every stored NSEC3 shares. Mixing parameters would
+    /// deny names that exist, or the reverse.
+    nsec3_parameters: Option<(u8, u16, Vec<u8>)>,
 }
 
 impl NsecZoneEntry {
-    fn new() -> Self {
-        Self {
-            records: HashMap::new(),
-            nsec_index: Vec::new(),
-            nsec3_index: Vec::new(),
-            signatures: HashMap::new(),
-            soa: None,
+    fn records(&self) -> usize {
+        self.soa.as_ref().map_or(0, |soa| soa.len()) + self.nsec.records + self.nsec3.records
+    }
+
+    /// Replaces the stored RRset of the same owner and type. An NSEC3 with other parameters
+    /// replaces every stored NSEC3.
+    fn put(&mut self, proof: Arc<Proof>, now: Instant) {
+        let target = proof.clone();
+        match proof.rtype {
+            RecordType::SOA => self.soa = Some(proof),
+            RecordType::NSEC => self.nsec.put(
+                proof,
+                |kept| onetdns_dnssec::canonical_name_cmp(&kept.owner, &target.owner),
+                now,
+            ),
+            RecordType::NSEC3 => {
+                let Some(nsec3) = proof
+                    .records
+                    .first()
+                    .and_then(|(record, _)| onetdns_dnssec::Nsec3::from_record(record))
+                else {
+                    return;
+                };
+                let parameters = (nsec3.hash_alg, nsec3.iterations, nsec3.salt);
+                if self.nsec3_parameters.as_ref() != Some(&parameters) {
+                    self.nsec3 = Chunks::default();
+                    self.nsec3_parameters = Some(parameters);
+                }
+                self.nsec3
+                    .put(proof, |kept| kept.hash.as_ref().cmp(&target.hash), now);
+            }
+            _ => {}
         }
     }
 
-    /// Must run after every change to `records`.
-    fn rebuild_indexes(&mut self) {
-        let mut nsec_index = Vec::new();
-        let mut nsec3_index = Vec::new();
-        let mut signatures: HashMap<(Vec<u8>, u16), Vec<RecKey>> = HashMap::new();
-        let mut soa = None;
-        for (key, (record, _)) in &self.records {
-            match record.rtype {
-                RecordType::SOA => soa = Some(key.clone()),
-                RecordType::NSEC => nsec_index.push(key.clone()),
-                RecordType::NSEC3 => {
-                    if let Some(hash) = record
-                        .name
-                        .labels()
-                        .first()
-                        .and_then(onetdns_dnssec::base32hex_decode_pub)
-                    {
-                        nsec3_index.push((hash, key.clone()));
-                    }
-                }
-                RecordType::RRSIG => {
-                    if let Some(signature) = onetdns_dnssec::Rrsig::from_record(record) {
-                        signatures
-                            .entry((record.name.canonical_key(), signature.type_covered))
-                            .or_default()
-                            .push(key.clone());
-                    }
-                }
-                _ => {}
+    /// Drops expired proofs, when any are held.
+    fn purge(&mut self, now: Instant) {
+        for chunks in [&mut self.nsec, &mut self.nsec3] {
+            if chunks.next_expiry.is_some_and(|next| next <= now) {
+                chunks.purge(now);
             }
         }
-        nsec_index.sort_unstable_by(|left, right| {
-            let left = &self.records.get(left).expect("indexed NSEC").0.name;
-            let right = &self.records.get(right).expect("indexed NSEC").0.name;
-            onetdns_dnssec::canonical_name_cmp(left, right)
-        });
-        nsec3_index.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        self.nsec_index = nsec_index;
-        self.nsec3_index = nsec3_index;
-        self.signatures = signatures;
-        self.soa = soa;
     }
 
-    /// TTL set to the time left until expiry; None once expired. Reads leave expired records in
-    /// place, and the next write to the zone drops them.
-    fn aged_record(&self, key: &RecKey, now: Instant) -> Option<Record> {
-        let (record, expiry) = self.records.get(key)?;
-        if *expiry <= now {
-            return None;
-        }
-        let mut record = record.clone();
-        record.ttl = expiry.saturating_duration_since(now).as_secs() as u32;
-        Some(record)
-    }
-
-    fn nsec_exact(&self, name: &Name) -> Option<&RecKey> {
-        self.nsec_index
-            .binary_search_by(|key| {
-                let owner = &self.records.get(key).expect("indexed NSEC").0.name;
-                onetdns_dnssec::canonical_name_cmp(owner, name)
-            })
-            .ok()
-            .map(|index| &self.nsec_index[index])
-    }
-
-    fn nsec_covering(&self, name: &Name) -> Option<&RecKey> {
-        let len = self.nsec_index.len();
-        if len == 0 {
-            return None;
-        }
-        let insertion = self
-            .nsec_index
-            .binary_search_by(|key| {
-                let owner = &self.records.get(key).expect("indexed NSEC").0.name;
-                onetdns_dnssec::canonical_name_cmp(owner, name)
-            })
-            .unwrap_or_else(|index| index);
-        let predecessor = if insertion == 0 {
-            len - 1
-        } else {
-            insertion - 1
-        };
-        let key = &self.nsec_index[predecessor];
-        let record = &self.records.get(key).expect("indexed NSEC").0;
-        let nsec = onetdns_dnssec::Nsec::from_record(record)?;
-        onetdns_dnssec::nsec_covers(&record.name, &nsec.next, name).then_some(key)
-    }
-
-    fn nsec3_exact(&self, hash: &[u8]) -> Option<&RecKey> {
-        self.nsec3_index
-            .binary_search_by(|(owner, _)| owner.as_slice().cmp(hash))
-            .ok()
-            .map(|index| &self.nsec3_index[index].1)
-    }
-
-    fn nsec3_covering(&self, hash: &[u8]) -> Option<&RecKey> {
-        let len = self.nsec3_index.len();
-        if len == 0 {
-            return None;
-        }
-        let insertion = self
-            .nsec3_index
-            .binary_search_by(|(owner, _)| owner.as_slice().cmp(hash))
-            .unwrap_or_else(|index| index);
-        let predecessor = if insertion == 0 {
-            len - 1
-        } else {
-            insertion - 1
-        };
-        let (owner, key) = &self.nsec3_index[predecessor];
-        let record = &self.records.get(key).expect("indexed NSEC3").0;
-        let nsec3 = onetdns_dnssec::Nsec3::from_record(record)?;
-        onetdns_dnssec::hash_covers_pub(owner, &nsec3.next_hashed, hash).then_some(key)
-    }
-
-    fn signatures_for(&self, covered: &Record, now: Instant) -> Vec<Record> {
-        self.signatures
-            .get(&(covered.name.canonical_key(), covered.rtype.0))
+    #[cfg(test)]
+    fn stored(&self) -> impl Iterator<Item = &Record> {
+        self.soa
+            .as_deref()
             .into_iter()
-            .flatten()
-            .filter_map(|key| self.aged_record(key, now))
-            .collect()
+            .chain(self.nsec.iter())
+            .chain(self.nsec3.iter())
+            .flat_map(|proof| proof.records.iter().chain(&proof.signatures))
+            .map(|(record, _)| record)
     }
 
-    /// Proofs and their signatures; without the signatures a validating client would reject them.
-    fn denial_candidates(&self, qname: &Name, now: Instant) -> (Vec<Record>, Vec<Record>) {
-        let mut nsec_keys = Vec::with_capacity(5);
-        Self::push_key(&mut nsec_keys, self.nsec_exact(qname));
-        if let Some((closest, key)) = (0..qname.num_labels()).rev().find_map(|labels| {
+    fn nsec_exact(&self, name: &Name) -> Option<&Proof> {
+        self.nsec
+            .exact(|kept| onetdns_dnssec::canonical_name_cmp(&kept.owner, name))
+    }
+
+    fn nsec_covering(&self, name: &Name) -> Option<&Proof> {
+        let proof = self
+            .nsec
+            .before(|kept| onetdns_dnssec::canonical_name_cmp(&kept.owner, name))?;
+        let (record, _) = proof.records.first()?;
+        let nsec = onetdns_dnssec::Nsec::from_record(record)?;
+        onetdns_dnssec::nsec_covers(&record.name, &nsec.next, name).then_some(proof)
+    }
+
+    fn nsec3_exact(&self, hash: &[u8]) -> Option<&Proof> {
+        self.nsec3.exact(|kept| kept.hash.as_ref().cmp(hash))
+    }
+
+    fn nsec3_covering(&self, hash: &[u8]) -> Option<&Proof> {
+        let proof = self.nsec3.before(|kept| kept.hash.as_ref().cmp(hash))?;
+        let (record, _) = proof.records.first()?;
+        let nsec3 = onetdns_dnssec::Nsec3::from_record(record)?;
+        onetdns_dnssec::hash_covers_pub(&proof.hash, &nsec3.next_hashed, hash).then_some(proof)
+    }
+
+    /// The NSEC and NSEC3 RRsets that may prove `qname` absent.
+    fn denial_candidates(&self, qname: &Name) -> (Vec<&Proof>, Vec<&Proof>) {
+        let mut nsecs = Vec::with_capacity(5);
+        Self::push(&mut nsecs, self.nsec_exact(qname));
+        if let Some((closest, proof)) = (0..qname.num_labels()).rev().find_map(|labels| {
             let candidate = qname.suffix(labels);
-            self.nsec_exact(&candidate).map(|key| (candidate, key))
+            self.nsec_exact(&candidate).map(|proof| (candidate, proof))
         }) {
-            Self::push_key(&mut nsec_keys, Some(key));
+            Self::push(&mut nsecs, Some(proof));
             let next_closer = qname.suffix(closest.num_labels() + 1);
-            Self::push_key(&mut nsec_keys, self.nsec_covering(&next_closer));
+            Self::push(&mut nsecs, self.nsec_covering(&next_closer));
             if let Some(wildcard) = wildcard_name(&closest) {
-                Self::push_key(&mut nsec_keys, self.nsec_exact(&wildcard));
-                Self::push_key(&mut nsec_keys, self.nsec_covering(&wildcard));
+                Self::push(&mut nsecs, self.nsec_exact(&wildcard));
+                Self::push(&mut nsecs, self.nsec_covering(&wildcard));
             }
         }
-        let nsecs = nsec_keys
-            .iter()
-            .filter_map(|key| self.aged_record(key, now))
-            .collect();
 
-        let mut nsec3_keys = Vec::with_capacity(5);
-        let parameters = self.nsec3_index.first().and_then(|(_, key)| {
-            let record = &self.records.get(key)?.0;
-            let nsec3 = onetdns_dnssec::Nsec3::from_record(record)?;
-            Some((nsec3.salt, nsec3.iterations))
-        });
-        if let Some((salt, iterations)) =
-            parameters.filter(|(_, iterations)| *iterations <= onetdns_dnssec::MAX_NSEC3_ITERATIONS)
-        {
-            let mut hash_budget = onetdns_dnssec::Nsec3HashBudget::default();
-            let Some(qhash) = hash_budget.hash(qname, &salt, iterations) else {
+        let mut nsec3s = Vec::with_capacity(5);
+        let Some((_, iterations, salt)) = self
+            .nsec3_parameters
+            .as_ref()
+            .filter(|(_, iterations, _)| *iterations <= onetdns_dnssec::MAX_NSEC3_ITERATIONS)
+            .filter(|_| self.nsec3.first().is_some())
+        else {
+            return (nsecs, nsec3s);
+        };
+        let (salt, iterations) = (salt.as_slice(), *iterations);
+        let mut hash_budget = onetdns_dnssec::Nsec3HashBudget::default();
+        let Some(qhash) = hash_budget.hash(qname, salt, iterations) else {
+            return (nsecs, Vec::new());
+        };
+        Self::push(&mut nsec3s, self.nsec3_exact(&qhash));
+        let mut closest_match = None;
+        for labels in (0..qname.num_labels()).rev() {
+            let candidate = qname.suffix(labels);
+            let Some(hash) = hash_budget.hash(&candidate, salt, iterations) else {
                 return (nsecs, Vec::new());
             };
-            Self::push_key(&mut nsec3_keys, self.nsec3_exact(&qhash));
-            let mut closest_match = None;
-            for labels in (0..qname.num_labels()).rev() {
-                let candidate = qname.suffix(labels);
-                let Some(hash) = hash_budget.hash(&candidate, &salt, iterations) else {
-                    return (nsecs, Vec::new());
-                };
-                if let Some(key) = self.nsec3_exact(&hash) {
-                    closest_match = Some((candidate, key));
-                    break;
-                }
-            }
-            if let Some((closest, key)) = closest_match {
-                Self::push_key(&mut nsec3_keys, Some(key));
-                let next_closer = qname.suffix(closest.num_labels() + 1);
-                let Some(next_hash) = hash_budget.hash(&next_closer, &salt, iterations) else {
-                    return (nsecs, Vec::new());
-                };
-                Self::push_key(&mut nsec3_keys, self.nsec3_covering(&next_hash));
-                if let Some(wildcard) = wildcard_name(&closest) {
-                    let Some(wildcard_hash) = hash_budget.hash(&wildcard, &salt, iterations) else {
-                        return (nsecs, Vec::new());
-                    };
-                    Self::push_key(&mut nsec3_keys, self.nsec3_exact(&wildcard_hash));
-                    Self::push_key(&mut nsec3_keys, self.nsec3_covering(&wildcard_hash));
-                }
+            if let Some(proof) = self.nsec3_exact(&hash) {
+                closest_match = Some((candidate, proof));
+                break;
             }
         }
-        let nsec3s = nsec3_keys
-            .iter()
-            .filter_map(|key| self.aged_record(key, now))
-            .collect();
+        if let Some((closest, proof)) = closest_match {
+            Self::push(&mut nsec3s, Some(proof));
+            let next_closer = qname.suffix(closest.num_labels() + 1);
+            let Some(next_hash) = hash_budget.hash(&next_closer, salt, iterations) else {
+                return (nsecs, Vec::new());
+            };
+            Self::push(&mut nsec3s, self.nsec3_covering(&next_hash));
+            if let Some(wildcard) = wildcard_name(&closest) {
+                let Some(wildcard_hash) = hash_budget.hash(&wildcard, salt, iterations) else {
+                    return (nsecs, Vec::new());
+                };
+                Self::push(&mut nsec3s, self.nsec3_exact(&wildcard_hash));
+                Self::push(&mut nsec3s, self.nsec3_covering(&wildcard_hash));
+            }
+        }
         (nsecs, nsec3s)
     }
 
     /// Skips duplicates.
-    fn push_key(keys: &mut Vec<RecKey>, key: Option<&RecKey>) {
-        if let Some(key) = key {
-            if !keys.contains(key) {
-                keys.push(key.clone());
+    fn push<'a>(proofs: &mut Vec<&'a Proof>, proof: Option<&'a Proof>) {
+        if let Some(proof) = proof {
+            if !proofs.iter().any(|kept| std::ptr::eq(*kept, proof)) {
+                proofs.push(proof);
             }
         }
     }
+}
+
+/// Groups records into RRsets with the signatures over them; None when an RRset has no signature
+/// valid now. A signature over an RRset the response does not carry is dropped: kept, it could
+/// pair with an older copy it never signed.
+fn signed_proofs(eligible: Vec<Record>, now: Instant) -> Option<Vec<Arc<Proof>>> {
+    let now_secs = now_secs() as u32;
+    let mut keyed: Vec<(Vec<u8>, u16, bool, Record)> = eligible
+        .into_iter()
+        .map(|record| {
+            let (covered, valid) = if record.rtype == RecordType::RRSIG {
+                onetdns_dnssec::Rrsig::from_record(&record).map_or(
+                    (record.rtype.0, false),
+                    |signature| {
+                        let valid = onetdns_dnssec::rrsig_time_valid(&signature, now_secs);
+                        (signature.type_covered, valid)
+                    },
+                )
+            } else {
+                (record.rtype.0, false)
+            };
+            (record.name.canonical_key(), covered, valid, record)
+        })
+        .collect();
+    keyed.sort_by(|left, right| (&left.0, left.1).cmp(&(&right.0, right.1)));
+    let mut proofs = Vec::new();
+    let mut records = Vec::new();
+    let mut signatures = Vec::new();
+    let mut signed = false;
+    let mut keyed = keyed.into_iter().peekable();
+    while let Some((owner, covered, valid, record)) = keyed.next() {
+        signed |= valid;
+        let expiry = now + Duration::from_secs(u64::from(record.ttl));
+        if record.rtype == RecordType::RRSIG {
+            signatures.push((record, expiry));
+        } else {
+            records.push((record, expiry));
+        }
+        if keyed
+            .peek()
+            .is_none_or(|next| next.0 != owner || next.1 != covered)
+        {
+            if !records.is_empty() && !signed {
+                return None;
+            }
+            proofs.extend(
+                Proof::new(
+                    std::mem::take(&mut records),
+                    std::mem::take(&mut signatures),
+                )
+                .map(Arc::new),
+            );
+            signed = false;
+        }
+    }
+    Some(proofs)
 }
 
 /// `*.encloser`.
@@ -282,8 +452,17 @@ impl NsecZone {
             self.used.store(true, Ordering::Relaxed);
         }
         let zone = &self.entry;
-        let (nsecs, nsec3s) = zone.denial_candidates(qname, now);
-        let soa = zone.aged_record(zone.soa.as_ref()?, now)?;
+        let (nsec_proofs, nsec3_proofs) = zone.denial_candidates(qname);
+        let nsecs: Vec<Record> = nsec_proofs
+            .iter()
+            .flat_map(|proof| aged(&proof.records, now))
+            .collect();
+        let nsec3s: Vec<Record> = nsec3_proofs
+            .iter()
+            .flat_map(|proof| aged(&proof.records, now))
+            .collect();
+        let soa_proof = zone.soa.as_deref()?;
+        let soa = aged(&soa_proof.records, now).next()?;
         let (rcode, denial) = onetdns_dnssec::nsec_name_nonexistent_proof(&nsecs, qname)
             .map(|proof| (ResponseCode::NXDomain.0, proof))
             .or_else(|| {
@@ -304,11 +483,17 @@ impl NsecZone {
         proof.extend(denial);
         let mut signatures = Vec::with_capacity(proof.len());
         for covered in &proof {
-            let mut covered_signatures = zone.signatures_for(covered, now);
-            if covered_signatures.is_empty() {
+            let rrset = std::iter::once(soa_proof)
+                .chain(nsec_proofs.iter().copied())
+                .chain(nsec3_proofs.iter().copied())
+                .find(|rrset| {
+                    rrset.rtype == covered.rtype && rrset.owner.eq_ignore_case(&covered.name)
+                })?;
+            let before = signatures.len();
+            signatures.extend(aged(&rrset.signatures, now));
+            if signatures.len() == before {
                 return None;
             }
-            signatures.append(&mut covered_signatures);
         }
         Some((rcode, proof, signatures))
     }
@@ -431,27 +616,12 @@ impl AggressiveNsecLayer {
                 record
             })
             .collect();
-        let now_secs = now_secs() as u32;
-        let signed_data_is_complete = eligible
-            .iter()
-            .filter(|record| {
-                matches!(
-                    record.rtype,
-                    RecordType::SOA | RecordType::NSEC | RecordType::NSEC3
-                )
-            })
-            .all(|covered| {
-                eligible.iter().any(|signature_record| {
-                    signature_record.class == covered.class
-                        && signature_record.name.eq_ignore_case(&covered.name)
-                        && onetdns_dnssec::Rrsig::from_record(signature_record).is_some_and(
-                            |signature| {
-                                signature.type_covered == covered.rtype.0
-                                    && onetdns_dnssec::rrsig_time_valid(&signature, now_secs)
-                            },
-                        )
-                })
-            });
+        if eligible.is_empty()
+            || eligible.len() > self.per_zone
+            || eligible.iter().any(|record| record.ttl == 0)
+        {
+            return;
+        }
         let Some(denied_name) = crate::cache::terminal_answer_name(response, &response.answers)
         else {
             return;
@@ -466,10 +636,6 @@ impl AggressiveNsecLayer {
             .filter(|record| record.rtype == RecordType::NSEC3)
             .cloned()
             .collect();
-        let nsec3_parameters = nsec3
-            .first()
-            .and_then(onetdns_dnssec::Nsec3::from_record)
-            .map(|record| (record.hash_alg, record.iterations, record.salt));
         let denial_is_replayable = if rcode == ResponseCode::NXDomain.0 {
             onetdns_dnssec::prove_name_nonexistent(&nsec, &denied_name)
                 || !nsec3_has_optout(&nsec3)
@@ -482,12 +648,7 @@ impl AggressiveNsecLayer {
                     response.questions[0].qtype.0,
                 )
         };
-        if eligible.is_empty()
-            || eligible.len() > self.per_zone
-            || eligible.iter().any(|record| record.ttl == 0)
-            || !signed_data_is_complete
-            || !denial_is_replayable
-        {
+        if !denial_is_replayable {
             return;
         }
         let mut zone_name = [0u8; 257];
@@ -495,79 +656,55 @@ impl AggressiveNsecLayer {
             return;
         };
         let now = Instant::now();
-        let replaced_rrsets: HashSet<(Vec<u8>, u16)> = eligible
-            .iter()
-            .filter(|record| {
-                matches!(
-                    record.rtype,
-                    RecordType::SOA | RecordType::NSEC | RecordType::NSEC3
-                )
-            })
-            .map(|record| (record.name.canonical_key(), record.rtype.0))
-            .collect();
-        let mut store = self.store.lock_recover();
-        let mut zone = self
-            .zones
-            .get(zone_name)
-            .map_or_else(NsecZoneEntry::new, |zone| zone.entry.clone());
-        if let Some(stored) = store.order.pop(zone_name) {
-            store.records = store.records.saturating_sub(stored);
-        }
-        zone.records.retain(|_, (_, expiry)| *expiry > now);
-        if let Some(parameters) = nsec3_parameters {
-            let rollover = zone.records.values().any(|(record, _)| {
-                record.rtype == RecordType::NSEC3
-                    && onetdns_dnssec::Nsec3::from_record(record).is_some_and(|cached| {
-                        (cached.hash_alg, cached.iterations, cached.salt) != parameters
-                    })
-            });
-            if rollover {
-                zone.records.retain(|_, (record, _)| {
-                    record.rtype != RecordType::NSEC3
-                        && onetdns_dnssec::Rrsig::from_record(record)
-                            .is_none_or(|signature| signature.type_covered != RecordType::NSEC3.0)
-                });
+        let Some(proofs) = signed_proofs(eligible, now) else {
+            return;
+        };
+        let build = |stored: Option<&NsecZone>| {
+            let mut zone =
+                stored.map_or_else(NsecZoneEntry::default, |stored| stored.entry.clone());
+            for proof in &proofs {
+                zone.put(proof.clone(), now);
             }
+            if zone.records() > self.per_zone {
+                zone.purge(now);
+            }
+            zone
+        };
+        // Built outside the lock; rebuilt under it only when another write replaced the zone.
+        let stored = self.zones.get(zone_name);
+        let mut zone = build(stored.as_deref());
+        let mut store = self.store.lock_recover();
+        let latest = self.zones.get(zone_name);
+        if latest.as_ref().map(Arc::as_ptr) != stored.as_ref().map(Arc::as_ptr) {
+            zone = build(latest.as_deref());
         }
-        zone.records.retain(|(owner, rtype, _), (record, _)| {
-            let covered_type = if *rtype == RecordType::RRSIG.0 {
-                onetdns_dnssec::Rrsig::from_record(record)
-                    .map(|signature| signature.type_covered)
-                    .unwrap_or(*rtype)
-            } else {
-                *rtype
-            };
-            !replaced_rrsets.contains(&(owner.clone(), covered_type))
-        });
-        for record in eligible {
-            let expiry = now + Duration::from_secs(u64::from(record.ttl));
-            zone.records.insert(rec_key(&record), (record, expiry));
+        let held = store.order.peek(zone_name).copied().unwrap_or(0);
+        store.records = store.records.saturating_sub(held);
+        if store.records.saturating_add(zone.records()) > self.cap {
+            zone.purge(now);
         }
-        if zone.records.len() > self.per_zone {
+        if zone.records() > self.per_zone {
+            store.order.pop(zone_name);
             self.zones.remove(zone_name);
             return;
         }
-        zone.rebuild_indexes();
-        let mut second_chances = store.order.len();
-        while store.records.saturating_add(zone.records.len()) > self.cap {
-            let Some((evicted, size)) = store.order.evict() else {
+        while store.records.saturating_add(zone.records()) > self.cap {
+            let zones = &self.zones;
+            let Some((evicted, size)) = store.order.evict_with(|key, _| {
+                zones
+                    .with(key, |zone| zone.used.swap(false, Ordering::Relaxed))
+                    .unwrap_or(false)
+            }) else {
                 self.zones.remove(zone_name);
                 return;
             };
-            let used = self
-                .zones
-                .with(&evicted, |zone| zone.used.swap(false, Ordering::Relaxed))
-                .unwrap_or(false);
-            if used && second_chances > 0 {
-                second_chances -= 1;
-                store.order.put(evicted, size);
-                continue;
+            if *evicted != *zone_name {
+                store.records = store.records.saturating_sub(size);
             }
-            store.records = store.records.saturating_sub(size);
             self.zones.remove(&evicted);
         }
-        store.records += zone.records.len();
-        store.order.put(zone_name.into(), zone.records.len());
+        store.records += zone.records();
+        store.order.put(zone_name.into(), zone.records());
         self.zones.insert(
             zone_name,
             Arc::new(NsecZone {
@@ -906,6 +1043,61 @@ mod tests {
     }
 
     #[test]
+    fn a_denial_is_stored_only_when_every_rrset_has_a_current_signature() {
+        let not_yet_valid = |record: &Record| {
+            let now = now_secs() as u32;
+            let signature = onetdns_dnssec::Rrsig {
+                type_covered: record.rtype.0,
+                algorithm: 13,
+                labels: record.name.num_labels() as u8,
+                original_ttl: record.ttl,
+                expiration: now.wrapping_add(7200),
+                inception: now.wrapping_add(3600),
+                key_tag: 1,
+                signer: record.name.clone(),
+                signature: vec![0; 64],
+            };
+            Record::new(
+                record.name.clone(),
+                record.ttl,
+                RData::Unknown(RecordType::RRSIG.0, signature.rdata_bytes()),
+            )
+        };
+        let apex = nsec_record("example.com", "a.example.com", &[6, 47]);
+        let cases = [
+            ("서명이 없는 RRset", None),
+            ("유효 기간이 시작되지 않은 서명", Some(not_yet_valid(&apex))),
+        ];
+        for (case, apex_signature) in cases {
+            let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
+            let mut response = answer_message(
+                1,
+                Name::from_str("b.example.com").unwrap(),
+                RecordType::A,
+                vec![],
+            );
+            response.header.rcode = ResponseCode::NXDomain.0;
+            response.header.authentic_data = true;
+            let soa = soa_record("example.com");
+            let covering = nsec_record("a.example.com", "c.example.com", &[1, 47]);
+            response.authorities = vec![
+                rrsig_record(&soa),
+                rrsig_record(&covering),
+                soa,
+                apex.clone(),
+                covering,
+            ];
+            response.authorities.extend(apex_signature);
+            layer.maybe_cache(&response);
+            assert_eq!(
+                layer.zones.len(),
+                0,
+                "{case}이 있는 부정 응답을 저장했습니다"
+            );
+        }
+    }
+
+    #[test]
     /// Storing it would synthesize from an expired proof.
     fn aggressive_nsec_never_caches_zero_ttl_proof_records() {
         let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 16, 0, 86_400);
@@ -962,19 +1154,278 @@ mod tests {
     }
 
     #[test]
+    fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
+        let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 15, 0, 86_400);
+        let response = |qname: &str, zone: &str, owner: &str, next: &str| {
+            let mut message =
+                answer_message(1, Name::from_str(qname).unwrap(), RecordType::A, vec![]);
+            message.header.rcode = ResponseCode::NXDomain.0;
+            message.header.authentic_data = true;
+            message.authorities = with_rrsigs(vec![
+                soa_record(zone),
+                nsec_record(zone, &format!("a.{zone}"), &[6, 47]),
+                nsec_record(owner, next, &[1, 47]),
+            ]);
+            message
+        };
+        layer.maybe_cache(&response("m.a.test", "a.test", "a.a.test", "z.a.test"));
+        layer.maybe_cache(&response("m.b.test", "b.test", "a.b.test", "z.b.test"));
+
+        let key = zone_key("b.test");
+        let mut entry = layer.zones.get(key.as_slice()).unwrap().entry.clone();
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let nsec3 = nsec3_nodata_record("x.b.test", "b.test", &[]);
+        let signature = rrsig_record(&nsec3);
+        entry.put(
+            Arc::new(Proof::new(vec![(nsec3, past)], vec![(signature, past)]).unwrap()),
+            Instant::now(),
+        );
+        {
+            let mut store = layer.store.lock_recover();
+            store.records += 2;
+            store.order.put(key.as_slice().into(), entry.records());
+        }
+        layer.zones.insert(
+            key.as_slice(),
+            Arc::new(NsecZone {
+                entry,
+                used: AtomicBool::new(false),
+            }),
+        );
+
+        layer.maybe_cache(&response("zz.b.test", "b.test", "z.b.test", "b.test"));
+        assert!(
+            layer.zones.get(zone_key("a.test").as_slice()).is_some(),
+            "만료된 증명이 상한을 차지해서 살아 있는 다른 영역을 밀어내면 안 됩니다"
+        );
+        assert_eq!(layer.store.lock_recover().records, 14);
+    }
+
+    #[test]
+    fn concurrent_writes_to_one_zone_lose_no_proof() {
+        let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 1 << 16, 0, 86_400);
+        let response = |span: usize| {
+            let mut message = answer_message(
+                1,
+                Name::from_str(&format!("x{span:04}a.example")).unwrap(),
+                RecordType::A,
+                vec![],
+            );
+            message.header.rcode = ResponseCode::NXDomain.0;
+            message.header.authentic_data = true;
+            message.authorities = with_rrsigs(vec![
+                soa_record("example"),
+                nsec_record("example", "a.example", &[6, 47]),
+                nsec_record(
+                    &format!("x{span:04}.example"),
+                    &format!("x{span:04}z.example"),
+                    &[1, 47],
+                ),
+            ]);
+            message
+        };
+        let (threads, spans) = (8, 100);
+        let writes: Vec<Vec<Message>> = (0..threads)
+            .map(|thread| {
+                (0..spans)
+                    .map(|span| response(thread * spans + span))
+                    .collect()
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for writes in &writes {
+                let layer = &layer;
+                scope.spawn(move || writes.iter().for_each(|write| layer.maybe_cache(write)));
+            }
+        });
+
+        let expected = 4 + 2 * threads * spans;
+        let zone = layer.zones.get(zone_key("example").as_slice()).unwrap();
+        assert_eq!(
+            zone.entry.records(),
+            expected,
+            "동시에 쓴 증명 가운데 사라진 것이 있습니다"
+        );
+        assert_eq!(layer.store.lock_recover().records, expected);
+    }
+
+    #[test]
+    fn a_used_zone_keeps_its_place_when_it_is_updated() {
+        let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 18, 0, 86_400);
+        let response = |zone: &str| {
+            let mut message = answer_message(
+                1,
+                Name::from_str(&format!("missing.{zone}")).unwrap(),
+                RecordType::A,
+                vec![],
+            );
+            message.header.rcode = ResponseCode::NXDomain.0;
+            message.header.authentic_data = true;
+            message.authorities = with_rrsigs(vec![
+                soa_record(zone),
+                nsec_record(zone, &format!("a.{zone}"), &[6, 47]),
+                nsec_record(&format!("a.{zone}"), &format!("z.{zone}"), &[1, 47]),
+            ]);
+            message
+        };
+        let mark_used = |zone: &str| {
+            layer
+                .zones
+                .with(zone_key(zone).as_slice(), |zone| {
+                    zone.used.store(true, Ordering::Relaxed)
+                })
+                .unwrap();
+        };
+
+        for zone in ["a.test", "b.test", "c.test"] {
+            layer.maybe_cache(&response(zone));
+        }
+        mark_used("a.test");
+        layer.maybe_cache(&response("d.test"));
+        assert!(layer.zones.get(zone_key("b.test").as_slice()).is_none());
+
+        layer.maybe_cache(&response("a.test"));
+        for zone in ["e.test", "f.test", "g.test"] {
+            layer.maybe_cache(&response(zone));
+        }
+        assert!(
+            layer.zones.get(zone_key("a.test").as_slice()).is_some(),
+            "쓰이다가 갱신된 영역이 한 번도 쓰이지 않은 영역보다 먼저 밀려나면 안 됩니다"
+        );
+        assert_eq!(layer.store.lock_recover().records, 18);
+    }
+
+    #[test]
+    fn chunked_proofs_match_a_sorted_map_under_random_writes() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let now = Instant::now();
+        let live = now + Duration::from_secs(60);
+        let gone = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        let proof = |key: u16, records: usize, expiry: Instant| {
+            let owner = Name::from_labels(Vec::new()).unwrap();
+            let record = Record::new(owner.clone(), 60, RData::Unknown(1, Vec::new()));
+            Arc::new(Proof {
+                owner,
+                rtype: RecordType::NSEC3,
+                hash: key.to_be_bytes().into(),
+                records: vec![(record, expiry); records],
+                signatures: Vec::new(),
+                expiry,
+            })
+        };
+        let by_key = |key: u16| move |kept: &Proof| kept.hash.as_ref().cmp(&key.to_be_bytes()[..]);
+
+        let mut chunks = Chunks::default();
+        let mut model = std::collections::BTreeMap::new();
+        for _ in 0..3000 {
+            let key = random(2000) as u16;
+            let records = 1 + random(3) as usize;
+            let expired = random(10) == 0;
+            chunks.put(
+                proof(key, records, if expired { gone } else { live }),
+                by_key(key),
+                now,
+            );
+            model.insert(key, (records, expired));
+        }
+        let stored: Vec<(u16, usize, bool)> = chunks
+            .iter()
+            .map(|kept| {
+                let key = u16::from_be_bytes([kept.hash[0], kept.hash[1]]);
+                (key, kept.len(), kept.expired(now))
+            })
+            .collect();
+        assert!(
+            stored.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "chunk 를 이은 순서가 정렬되지 않았습니다"
+        );
+        assert!(chunks
+            .chunks
+            .iter()
+            .all(|chunk| !chunk.is_empty() && chunk.len() <= CHUNK * 2));
+        assert_eq!(
+            chunks.records,
+            stored.iter().map(|kept| kept.1).sum::<usize>(),
+            "센 레코드 수가 담긴 것과 다릅니다"
+        );
+        let live_model: Vec<(u16, usize)> = model
+            .iter()
+            .filter(|(_, (_, expired))| !expired)
+            .map(|(key, (records, _))| (*key, *records))
+            .collect();
+        let live_stored: Vec<(u16, usize)> = stored
+            .iter()
+            .filter(|kept| !kept.2)
+            .map(|kept| (kept.0, kept.1))
+            .collect();
+        assert_eq!(
+            live_stored, live_model,
+            "살아 있는 증명이 정렬 맵과 다릅니다"
+        );
+        assert!(
+            stored.iter().all(|kept| !kept.2) || chunks.next_expiry.is_some_and(|next| next <= now),
+            "만료된 증명이 남았는데 비울 때가 되지 않았다고 봅니다"
+        );
+
+        chunks.purge(now);
+        let purged: Vec<(u16, usize)> = chunks
+            .iter()
+            .map(|kept| (u16::from_be_bytes([kept.hash[0], kept.hash[1]]), kept.len()))
+            .collect();
+        assert_eq!(purged, live_model, "만료된 증명을 비운 결과가 다릅니다");
+        assert_eq!(
+            chunks.records,
+            live_model.iter().map(|kept| kept.1).sum::<usize>()
+        );
+        assert_eq!(chunks.next_expiry, Some(live));
+
+        let keys: Vec<u16> = live_model.iter().map(|kept| kept.0).collect();
+        let edges = [0, keys[0], keys[keys.len() - 1], u16::MAX];
+        let targets: Vec<u16> = (0..2000).map(|_| random(2100) as u16).collect();
+        for target in edges.into_iter().chain(targets) {
+            let key_of = |kept: &Proof| u16::from_be_bytes([kept.hash[0], kept.hash[1]]);
+            let expected_before = keys
+                .iter()
+                .rev()
+                .find(|key| **key < target)
+                .or(keys.last())
+                .copied();
+            assert_eq!(
+                chunks.before(by_key(target)).map(key_of),
+                expected_before,
+                "{target} 앞의 증명이 다릅니다"
+            );
+            assert_eq!(
+                chunks.exact(by_key(target)).map(key_of),
+                keys.binary_search(&target).ok().map(|_| target),
+                "{target} 와 같은 증명을 찾지 못했습니다"
+            );
+        }
+    }
+
+    #[test]
     /// When the immediate predecessor does not cover the name, it does not fall back to an older,
     /// wider proof.
     fn aggressive_denial_covering_never_skips_a_closer_owner() {
         let expiry = Instant::now() + Duration::from_secs(60);
 
-        let mut nsec_zone = NsecZoneEntry::new();
+        let now = Instant::now();
+        let mut nsec_zone = NsecZoneEntry::default();
         for record in [
             nsec_record("a.example", "z.example", &[47]),
             nsec_record("l.example", "l1.example", &[47]),
         ] {
-            nsec_zone.records.insert(rec_key(&record), (record, expiry));
+            nsec_zone.put(
+                Arc::new(Proof::new(vec![(record, expiry)], vec![]).unwrap()),
+                now,
+            );
         }
-        nsec_zone.rebuild_indexes();
         assert!(
             nsec_zone
                 .nsec_covering(&Name::from_str("m.example").unwrap())
@@ -995,16 +1446,16 @@ mod tests {
                 RData::Unknown(RecordType::NSEC3.0, rdata),
             )
         };
-        let mut nsec3_zone = NsecZoneEntry::new();
+        let mut nsec3_zone = NsecZoneEntry::default();
         for record in [
             nsec3_record([0x10; 20], [0xf0; 20]),
             nsec3_record([0x70; 20], [0x75; 20]),
         ] {
-            nsec3_zone
-                .records
-                .insert(rec_key(&record), (record, expiry));
+            nsec3_zone.put(
+                Arc::new(Proof::new(vec![(record, expiry)], vec![]).unwrap()),
+                now,
+            );
         }
-        nsec3_zone.rebuild_indexes();
         assert!(
             nsec3_zone.nsec3_covering(&[0x80; 20]).is_none(),
             "정렬상 더 가까운 0x70 owner를 건너뛰고 0x10의 겹친 구간을 쓰면 안 된다"
@@ -1033,32 +1484,28 @@ mod tests {
             let root_hash: [u8; 20] = onetdns_dnssec::nsec3_hash(&root, &[], iterations)
                 .try_into()
                 .unwrap();
-            let mut zone = NsecZoneEntry::new();
+            let mut zone = NsecZoneEntry::default();
             for record in [
                 nsec3_record(root_hash, [0xff; 20]),
                 nsec3_record([0; 20], [0xff; 20]),
             ] {
-                zone.records.insert(rec_key(&record), (record, expiry));
+                zone.put(
+                    Arc::new(Proof::new(vec![(record, expiry)], vec![]).unwrap()),
+                    Instant::now(),
+                );
             }
-            zone.rebuild_indexes();
             zone
         };
 
         let within_budget = build_zone(62);
         assert!(
-            !within_budget
-                .denial_candidates(&qname, Instant::now())
-                .1
-                .is_empty(),
+            !within_budget.denial_candidates(&qname).1.is_empty(),
             "130×63=8,190 SHA 라운드는 후보를 반환해야 한다"
         );
 
         let over_budget = build_zone(63);
         assert!(
-            over_budget
-                .denial_candidates(&qname, Instant::now())
-                .1
-                .is_empty(),
+            over_budget.denial_candidates(&qname).1.is_empty(),
             "후보 탐색도 8,192 SHA 라운드 뒤 다음 이름 해시 전에 닫혀야 한다"
         );
     }
@@ -1196,9 +1643,7 @@ mod tests {
         let owner = Name::from_str("a.example.com").unwrap();
         let cached: Vec<&Record> = zone
             .entry
-            .records
-            .values()
-            .map(|(record, _)| record)
+            .stored()
             .filter(|record| record.rtype == RecordType::NSEC && record.name.eq_ignore_case(&owner))
             .collect();
         assert_eq!(cached.len(), 1, "old and new NSEC RRsets must not be mixed");
@@ -1325,9 +1770,8 @@ mod tests {
             let zone = layer.zones.get(zone_key("example").as_slice()).unwrap();
             let nsec3: Vec<onetdns_dnssec::Nsec3> = zone
                 .entry
-                .records
-                .values()
-                .filter_map(|(record, _)| onetdns_dnssec::Nsec3::from_record(record))
+                .stored()
+                .filter_map(onetdns_dnssec::Nsec3::from_record)
                 .collect();
             assert_eq!(nsec3.len(), 1);
             assert_eq!(nsec3[0].salt, vec![1]);

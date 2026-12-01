@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::BoundedMap;
+use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::{Message, ResponseCode};
 
 use super::outcome_to_option;
-use crate::cache::{FlightKey, NormalizedRequestKey, Sharded};
+use crate::cache::{FlightKey, NormalizedRequestKey};
 use crate::native::{ResolveOutcome, Resolver};
 
 /// When `pct` percent of the TTL has passed, clamped to 10–99.
@@ -247,7 +247,7 @@ mod tests {
 
     /// Small maps have one shard, so its order is the whole map's.
     fn whole(layer: &PrefetchLayer) -> MutexGuard<'_, BoundedMap<FlightKey, PrefetchEntry>> {
-        assert_eq!(layer.tracked.count(), 1);
+        assert_eq!(layer.tracked.each().count(), 1);
         layer.tracked.each().next().unwrap()
     }
 

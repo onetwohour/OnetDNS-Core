@@ -2723,14 +2723,7 @@ impl Connection {
             }
             return false;
         }
-        let peer_idle = self.peer_tp.as_ref().map_or(0, |tp| tp.max_idle_timeout);
-        let idle_timeout = match (self.base_tp.max_idle_timeout, peer_idle) {
-            (0, 0) => 0,
-            (0, peer) => peer,
-            (local, 0) => local,
-            (local, peer) => local.min(peer),
-        };
-        if idle_timeout > 0 && now_ms.saturating_sub(self.last_activity_ms) >= idle_timeout {
+        if self.idle_deadline_ms().is_some_and(|due| now_ms >= due) {
             self.closed = true;
             self.idle_timed_out = true;
             self.discard_send_output();
@@ -2769,6 +2762,33 @@ impl Connection {
         self.pto_count = (self.pto_count + 1).min(8);
         self.flush_packets(PROBE_PACKETS);
         true
+    }
+
+    /// When `on_timeout` next has work: a loss timer, the PTO, the idle deadline, or the end of the
+    /// closing or draining period. None when nothing is pending.
+    pub fn next_timeout_ms(&self) -> Option<u64> {
+        if self.closed {
+            return self.close_period.as_ref().map(|period| period.until_ms);
+        }
+        let loss = [INITIAL, HANDSHAKE, APP]
+            .into_iter()
+            .filter_map(|space| self.spaces[space].loss_time_ms)
+            .min();
+        [self.idle_deadline_ms(), loss, self.pto_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn idle_deadline_ms(&self) -> Option<u64> {
+        let peer_idle = self.peer_tp.as_ref().map_or(0, |tp| tp.max_idle_timeout);
+        let idle_timeout = match (self.base_tp.max_idle_timeout, peer_idle) {
+            (0, 0) => return None,
+            (0, peer) => peer,
+            (local, 0) => local,
+            (local, peer) => local.min(peer),
+        };
+        Some(self.last_activity_ms.saturating_add(idle_timeout))
     }
 
     /// This state machine never reads a clock.
@@ -5250,10 +5270,12 @@ mod tests {
         server.close(0x2, "bye");
         let close = server.next_datagram().expect("종료 데이터그램이 없습니다");
         assert!(!server.is_terminated());
+        assert_eq!(server.next_timeout_ms(), Some(1_000 + closing));
         assert!(!server.on_timeout(1_000 + closing - 1));
         assert!(!server.is_terminated());
         assert!(!server.on_timeout(1_000 + closing));
         assert!(server.is_terminated());
+        assert_eq!(server.next_timeout_ms(), None);
         server.recv_datagram(&[0x40; 100]).unwrap();
         assert!(
             server.next_datagram().is_none(),
@@ -7378,6 +7400,11 @@ mod tests {
 
         let base = server.base_pto_ms();
         let first_probe_at = 1_000 + base;
+        assert_eq!(
+            server.next_timeout_ms(),
+            Some(first_probe_at),
+            "다음 타이머가 PTO 를 가리켜야 합니다"
+        );
         server.on_timeout(first_probe_at - 1);
         assert!(
             server.next_datagram().is_none(),
@@ -7390,6 +7417,7 @@ mod tests {
         );
         while server.next_datagram().is_some() {}
 
+        assert_eq!(server.next_timeout_ms(), Some(first_probe_at + 2 * base));
         server.on_timeout(first_probe_at + 2 * base - 1);
         assert!(
             server.next_datagram().is_none(),
@@ -7927,6 +7955,13 @@ mod tests {
         conn.send_stream(1, b"pending", true).unwrap();
         assert!(!conn.pending_stream_sends.is_empty());
 
+        assert_eq!(
+            conn.next_timeout_ms(),
+            Some(100),
+            "유휴 기한을 가리켜야 합니다"
+        );
+        conn.on_timeout(99);
+        assert!(!conn.is_closed(), "유휴 기한 전에 닫혔습니다");
         assert!(!conn.on_timeout(100));
         assert!(conn.is_closed());
         assert!(

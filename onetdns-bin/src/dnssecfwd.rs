@@ -52,7 +52,7 @@ struct CachedChain {
 pub struct ForwardValidateLayer {
     inner: Arc<dyn Resolver>,
     /// Root trust anchors; replaced by hot reload.
-    anchors: Arc<onetdns_core::ArcSwap<Vec<onetdns_dnssec::Ds>>>,
+    anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
     chains: Mutex<onetdns_core::BoundedMap<Vec<u8>, CachedChain>>,
     next_id: AtomicU16,
     policy: ForwardValidationPolicy,
@@ -77,7 +77,7 @@ impl ForwardValidateLayer {
     /// `inner` must include the fallback upstreams.
     pub fn new(
         inner: Arc<dyn Resolver>,
-        anchors: Arc<onetdns_core::ArcSwap<Vec<onetdns_dnssec::Ds>>>,
+        anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
         policy: ForwardValidationPolicy,
     ) -> Self {
         ForwardValidateLayer {
@@ -737,7 +737,7 @@ mod tests {
     fn layer_without_anchors(inner: Arc<dyn Resolver>) -> ForwardValidateLayer {
         ForwardValidateLayer::new(
             inner,
-            Arc::new(onetdns_core::ArcSwap::new(Arc::new(Vec::new()))),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
             ForwardValidationPolicy {
                 strict: true,
                 permissive: false,
@@ -1035,7 +1035,7 @@ mod tests {
         fn layer(self: &Arc<Self>) -> ForwardValidateLayer {
             ForwardValidateLayer::new(
                 self.clone(),
-                Arc::new(onetdns_core::ArcSwap::new(Arc::new(vec![self
+                Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![self
                     .anchor
                     .clone()]))),
                 ForwardValidationPolicy {

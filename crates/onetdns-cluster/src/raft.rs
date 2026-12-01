@@ -2013,119 +2013,21 @@ fn store_state(path: &Path, state: &StableView) -> Result<[u8; 32], String> {
     Ok(digest)
 }
 
-/// A bare file name has an empty parent rather than none; an empty path cannot be opened for the
-/// directory fsync, so it becomes the current directory.
-fn state_parent(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
-/// Writes a private temporary file, fsyncs it and renames it over `path`: writing in place could
-/// leave a half-written state file that keeps the node from starting. The directory fsync makes
-/// the rename durable.
+/// The state file is private: writing it in place could leave a half-written file that keeps the
+/// node from starting.
 fn write_state_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = state_parent(path);
-    fs::create_dir_all(parent).map_err(|error| {
-        format!("Could not create the directory for the Raft state file: {error}")
-    })?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "Invalid Raft state file name".to_string())?;
-    let nonce = u64::from_le_bytes(onetdns_core::random_array::<8>());
-    let tmp = parent.join(format!(
-        ".{file_name}.tmp-{}-{nonce:016x}",
-        std::process::id()
-    ));
-    let write_result = (|| -> Result<(), String> {
-        let mut file = onetdns_core::fs::create_private_replacing(&tmp, path)
-            .map_err(|error| format!("Could not open a temporary file for Raft state: {error}"))?;
-        file.write_all(bytes)
-            .map_err(|error| format!("Could not write the Raft state file: {error}"))?;
-        file.sync_all()
-            .map_err(|error| format!("Could not sync the Raft state file to disk: {error}"))?;
-        drop(file);
-        replace_state_file(&tmp, path).map_err(|error| {
-            format!("Could not atomically replace the Raft state file: {error}")
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!("Could not create the directory for the Raft state file: {error}")
         })?;
-        sync_state_parent(parent)
-            .map_err(|error| format!("Could not sync the Raft state directory to disk: {error}"))?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
     }
-    write_result
-}
-
-#[cfg(unix)]
-/// Fsyncs the parent directory so the rename is durable.
-fn sync_state_parent(parent: &Path) -> std::io::Result<()> {
-    File::open(parent)?.sync_all()
-}
-
-#[cfg(windows)]
-fn sync_state_parent(_parent: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn sync_state_parent(_parent: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn replace_state_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::rename(src, dst)
-}
-
-#[cfg(windows)]
-/// Returns once the move reached the disk.
-fn replace_state_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::iter::once;
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
-    #[link(name = "Kernel32")]
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
-    }
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(once(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(once(0)).collect();
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    onetdns_core::fs::atomic_write_private(path, bytes)
+        .map_err(|error| format!("Could not save the Raft state file: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn state_parent_of_bare_file_name_is_current_dir() {
-        assert_eq!(
-            state_parent(Path::new("n1.toml.raft-1.state")),
-            Path::new(".")
-        );
-        assert_eq!(
-            state_parent(Path::new("dir/n1.toml.raft-1.state")),
-            Path::new("dir")
-        );
-        assert!(sync_state_parent(state_parent(Path::new("bare.state"))).is_ok());
-    }
 
     struct Cluster {
         nodes: Vec<RaftNode>,

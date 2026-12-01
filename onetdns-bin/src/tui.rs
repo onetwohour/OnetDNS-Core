@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use onetdns_config::{BackendKind, Config, Mode};
-use onetdns_core::{ArcSwap, MutexExt};
+use onetdns_core::{MutexExt, SnapshotCell};
 
 const TICK: Duration = Duration::from_millis(200);
 
@@ -29,7 +29,7 @@ static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// What one configuration generation serves. Each generation replaces it.
 #[derive(Clone)]
 pub(crate) struct Generation {
-    pub(crate) cfg: Arc<ArcSwap<Config>>,
+    pub(crate) cfg: Arc<SnapshotCell<Config>>,
     pub(crate) listeners: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     pub(crate) upstreams: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
 }

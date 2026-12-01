@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::atomic_file::{atomic_write, with_rollback_result};
-use crate::config_apply::{config_write_lock, update_runtime_config};
+use crate::config_apply::{config_write_lock, update_runtime_config, write_config_text};
 use crate::config_edit::{
     persist_config_string_array, rewrite_config_kv, rewrite_config_string_array, rewrites_to_toml,
 };
@@ -110,7 +110,7 @@ impl ControlDeps {
                 "safe_search",
                 &enable.to_string(),
             )?);
-            atomic_write(path, updated.as_bytes()).map_err(|e| e.to_string())?;
+            write_config_text(path, &updated, &text)?;
         }
         self.filters
             .safe_search
@@ -161,9 +161,10 @@ impl ControlDeps {
         } else {
             None
         };
-        if let (Some(path), Some(text)) = (self.config_path.as_deref(), previous_text.as_deref()) {
+        if let (Some(path), Some(current)) = (self.config_path.as_deref(), previous_text.as_deref())
+        {
             let text = onetdns_core::SecretString::from(rewrite_config_string_array(
-                text,
+                current,
                 "block_rules",
                 &block,
             )?);
@@ -187,7 +188,7 @@ impl ControlDeps {
                 "safe_search",
                 &safe_search.to_string(),
             )?);
-            atomic_write(path, text.as_bytes()).map_err(|e| e.to_string())?;
+            write_config_text(path, &text, current)?;
         }
         *overlay.lock_recover() = (block, allow);
         *service_set.lock_recover() = services;

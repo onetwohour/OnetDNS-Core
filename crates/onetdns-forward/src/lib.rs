@@ -5,10 +5,7 @@
 //! Never pass an upstream's AD bit through: that would vouch to clients for DNSSEC authenticity
 //! this server did not check.
 
-/// Binds the source address before connecting over TCP; std's connect cannot bind a local address
-/// first. On a multihomed host with query_source set, TCP leaving by another route lets a firewall
-/// pass UDP queries while blocking TCP retries after TC and encrypted upstreams.
-mod bound_tcp;
+mod authority_query;
 mod dnscrypt;
 mod doh;
 mod doh3;
@@ -19,8 +16,11 @@ pub mod ohttp;
 mod opportunistic;
 mod quicdrive;
 mod socks5;
+mod tcp_query;
 
+pub use authority_query::{wait_any, AuthorityQuery};
 pub use socks5::Socks5Proxy;
+use tcp_query::{tcp_exchange, TcpExchange};
 
 pub use opportunistic::{encrypted_servers, EncryptedRoute, Encryption, OpportunisticEncryption};
 
@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use onetdns_core::{Hashed, HashedMap, Sharded};
 pub use onetdns_proto::Message;
 use onetdns_proto::{Name, RData, RecordType, ResponseCode};
 pub use onetdns_tls::TrustStore;
@@ -39,8 +40,8 @@ pub use onetdns_tls::TrustStore;
 type QuerySource = (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>);
 
 /// Source addresses for upstream sockets, from config.
-static QUERY_SRC: std::sync::LazyLock<onetdns_core::ArcSwap<QuerySource>> =
-    std::sync::LazyLock::new(|| onetdns_core::ArcSwap::from_pointee((None, None)));
+static QUERY_SRC: std::sync::LazyLock<onetdns_core::SnapshotCell<QuerySource>> =
+    std::sync::LazyLock::new(|| onetdns_core::SnapshotCell::from_pointee((None, None)));
 
 /// Single-flight key: destination server, transport, and normalized query wire, with the
 /// transaction ID cleared and, when configured, the question name's case folded. Otherwise the same
@@ -56,6 +57,19 @@ struct AuthorityQueryKey {
 }
 
 impl AuthorityQueryKey {
+    /// From the encoded query, falling back to the message; None when the query is not grouped.
+    fn for_flight(
+        server: SocketAddr,
+        transport: AuthorityTransport,
+        wire: &[u8],
+        request: &Message,
+        normalize_question_case: bool,
+    ) -> Option<Hashed<Self>> {
+        let key = Self::from_wire(server, transport, wire, normalize_question_case)
+            .or_else(|| Self::from_request(server, transport, request, normalize_question_case))?;
+        Some(authority_flights().hashed(key))
+    }
+
     /// `normalize_question_case` folds case for 0x20 encoding. None when the key material exceeds
     /// the limit; that query is not grouped.
     fn from_wire(
@@ -70,7 +84,8 @@ impl AuthorityQueryKey {
         if wire[4] != 0 || wire[5] != 1 {
             return None;
         }
-        let mut normalized = wire.to_vec();
+        let mut normalized_wire: Arc<[u8]> = wire.into();
+        let normalized = Arc::get_mut(&mut normalized_wire)?;
         normalized[0] = 0;
         normalized[1] = 0;
         if normalize_question_case {
@@ -94,7 +109,7 @@ impl AuthorityQueryKey {
         Some(Self {
             server,
             transport,
-            normalized_wire: normalized.into(),
+            normalized_wire,
         })
     }
 
@@ -134,7 +149,7 @@ impl AuthorityQueryKey {
 /// concurrent request for a name upstream would pass this server's load straight to the upstream
 /// when the cache is cold, so one goes out and the result is shared.
 struct AuthorityFlight {
-    result: Mutex<Option<Result<Message, ForwardError>>>,
+    state: Mutex<FlightState>,
     ready: Condvar,
 
     /// No notify when 0.
@@ -144,10 +159,21 @@ struct AuthorityFlight {
     leader_thread: std::thread::ThreadId,
 }
 
+#[derive(Default)]
+struct FlightState {
+    result: Option<Result<Message, ForwardError>>,
+
+    /// Wake sockets of threads waiting without blocking; see `AuthorityQuery`.
+    wakes: Vec<SocketAddr>,
+}
+
+/// Threads one flight wakes at most; past it a thread sends its own query.
+const MAX_FLIGHT_WAKES: usize = 64;
+
 impl AuthorityFlight {
     fn new() -> Self {
         Self {
-            result: Mutex::new(None),
+            state: Mutex::new(FlightState::default()),
             ready: Condvar::new(),
             waiters: AtomicUsize::new(0),
             leader_thread: std::thread::current().id(),
@@ -157,12 +183,9 @@ impl AuthorityFlight {
     /// Gives up after `timeout`, so a stalled leader does not stall its followers.
     fn wait(&self, timeout: Duration) -> Result<Message, ForwardError> {
         let deadline = deadline_after(timeout);
-        let mut result = self
-            .result
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock();
         loop {
-            if let Some(completed) = result.as_ref() {
+            if let Some(completed) = state.result.as_ref() {
                 return completed.clone();
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -171,29 +194,70 @@ impl AuthorityFlight {
             }
             let (next, wait) = self
                 .ready
-                .wait_timeout(result, remaining)
+                .wait_timeout(state, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            result = next;
-            if wait.timed_out() && result.is_none() {
+            state = next;
+            if wait.timed_out() && state.result.is_none() {
                 return Err(ForwardError::Timeout);
             }
         }
     }
 
     fn complete(&self, result: Result<Message, ForwardError>) {
-        *self
-            .result
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
-
+        let wakes = {
+            let mut state = self.lock();
+            state.result = Some(result);
+            std::mem::take(&mut state.wakes)
+        };
         if self.waiters.load(Ordering::SeqCst) > 0 {
             self.ready.notify_all();
         }
+        for wake in wakes {
+            onetdns_core::poll::ring(wake);
+        }
+    }
+
+    fn result(&self) -> Option<Result<Message, ForwardError>> {
+        self.lock().result.clone()
+    }
+
+    /// Has `wake` rung on completion. False only when too many threads already watch.
+    fn watch(&self, wake: SocketAddr) -> bool {
+        let mut state = self.lock();
+        if state.result.is_some() {
+            return true;
+        }
+        if state.wakes.len() >= MAX_FLIGHT_WAKES {
+            return false;
+        }
+        state.wakes.push(wake);
+        true
+    }
+
+    fn unwatch(&self, wake: SocketAddr) {
+        self.lock().wakes.retain(|watching| *watching != wake);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FlightState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-static AUTHORITY_FLIGHTS: OnceLock<Mutex<HashMap<AuthorityQueryKey, Arc<AuthorityFlight>>>> =
-    OnceLock::new();
+/// Ends a flight this thread led and hands its result to whoever joined it.
+fn settle_authority_flight(
+    key: &Hashed<AuthorityQueryKey>,
+    flight: &AuthorityFlight,
+    result: &Result<Message, ForwardError>,
+) {
+    authority_flights().lock_for(key).map.remove(key);
+    if flight.waiters.load(Ordering::SeqCst) > 0 {
+        flight.complete(result.clone());
+    }
+}
+
+static AUTHORITY_FLIGHTS: OnceLock<Sharded<AuthorityFlights>> = OnceLock::new();
 /// Past this, new queries go out ungrouped.
 const MAX_AUTHORITY_FLIGHTS: usize = 1024;
 
@@ -211,6 +275,24 @@ thread_local! {
 
 const UDP_SOCKET_POOL_SIZE: usize = 16;
 
+/// Sockets kept by every thread's pool together. Each is a file descriptor and the threads that
+/// exchange are many, so past the limit a socket serves one exchange and is closed.
+static UDP_SOCKETS_KEPT: AtomicUsize = AtomicUsize::new(0);
+
+/// A quarter of the descriptor limit, leaving the rest to listeners and connections.
+fn udp_sockets_kept_max() -> usize {
+    onetdns_core::udp::descriptor_limit() / 4
+}
+
+/// Counts one more, unless `count` is already at `max`.
+fn reserve_within(count: &AtomicUsize, max: usize) -> bool {
+    count
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .is_ok()
+}
+
 /// Source port randomization is one leg of the cache poisoning defense. Reusing a socket
 /// indefinitely exposes one port for long and weakens it, so sockets are reopened after this many
 /// uses.
@@ -222,6 +304,11 @@ struct PooledUdpSocket {
 
     /// The receive timeout currently set.
     rcv_timeout: Option<Duration>,
+
+    nonblocking: bool,
+
+    /// Counted by this thread's pool and `UDP_SOCKETS_KEPT`; otherwise closed after one exchange.
+    kept: bool,
 }
 
 /// Resetting the timeout each time costs a system call per socket; skip it when the cached value is
@@ -242,89 +329,137 @@ struct UdpSocketPool {
     owned: usize,
 }
 
-/// Returns the socket, its use count, and its current receive timeout.
-fn take_pooled_udp_socket(bind: SocketAddr) -> std::io::Result<(UdpSocket, u32, Option<Duration>)> {
+impl Drop for UdpSocketPool {
+    fn drop(&mut self) {
+        UDP_SOCKETS_KEPT.fetch_sub(self.owned, Ordering::Relaxed);
+    }
+}
+
+/// In the mode asked for; a socket is switched only when its last user wanted the other.
+fn take_pooled_udp_socket(bind: SocketAddr, nonblocking: bool) -> std::io::Result<PooledUdpSocket> {
+    let mut socket = pooled_udp_socket(bind)?;
+    if socket.nonblocking != nonblocking {
+        if let Err(error) = socket.sock.set_nonblocking(nonblocking) {
+            discard_pooled_udp_socket(bind, socket);
+            return Err(error);
+        }
+        socket.nonblocking = nonblocking;
+    }
+    Ok(socket)
+}
+
+fn pooled_udp_socket(bind: SocketAddr) -> std::io::Result<PooledUdpSocket> {
     let reused = UDP_SOCKET_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         let entry = pool.entry(bind).or_default();
         loop {
-            if entry.owned < UDP_SOCKET_POOL_SIZE || entry.idle.is_empty() {
+            // Grows to its full size first, so queries spread over distinct ports.
+            let growing = entry.owned < UDP_SOCKET_POOL_SIZE
+                && UDP_SOCKETS_KEPT.load(Ordering::Relaxed) < udp_sockets_kept_max();
+            if growing || entry.idle.is_empty() {
                 return None;
             }
             let index = u64::from_le_bytes(onetdns_core::ephemeral_random_array::<8>()) as usize
                 % entry.idle.len();
-            let picked = entry.idle.swap_remove(index);
+            let mut picked = entry.idle.swap_remove(index);
             if picked.uses < UDP_SOCKET_POOL_MAX_USES {
-                return Some((picked.sock, picked.uses + 1, picked.rcv_timeout));
+                picked.uses += 1;
+                return Some(picked);
             }
             entry.owned -= 1;
+            UDP_SOCKETS_KEPT.fetch_sub(1, Ordering::Relaxed);
         }
     });
-    match reused {
-        Some(entry) => Ok(entry),
-        None => {
-            let sock = onetdns_core::udp::bind(bind)?;
-            UDP_SOCKET_POOL.with(|pool| {
-                pool.borrow_mut().entry(bind).or_default().owned += 1;
-            });
-            Ok((sock, 1, None))
-        }
+    if let Some(socket) = reused {
+        return Ok(socket);
     }
+    let sock = onetdns_core::udp::bind(bind)?;
+    let kept = UDP_SOCKET_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let entry = pool.entry(bind).or_default();
+        let kept = entry.owned < UDP_SOCKET_POOL_SIZE
+            && reserve_within(&UDP_SOCKETS_KEPT, udp_sockets_kept_max());
+        entry.owned += usize::from(kept);
+        kept
+    });
+    Ok(PooledUdpSocket {
+        sock,
+        uses: 1,
+        rcv_timeout: None,
+        nonblocking: false,
+        kept,
+    })
 }
 
-/// Drops it past the use limit.
-fn return_pooled_udp_socket(
-    bind: SocketAddr,
-    sock: UdpSocket,
-    uses: u32,
-    rcv_timeout: Option<Duration>,
-) {
+/// Closes it past the use limit, and when it is not kept.
+fn return_pooled_udp_socket(bind: SocketAddr, socket: PooledUdpSocket) {
+    if !socket.kept {
+        return;
+    }
     UDP_SOCKET_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         let entry = pool.entry(bind).or_default();
         if entry.idle.len() < UDP_SOCKET_POOL_SIZE {
-            entry.idle.push(PooledUdpSocket {
-                sock,
-                uses,
-                rcv_timeout,
-            });
+            entry.idle.push(socket);
         } else {
             entry.owned = entry.owned.saturating_sub(1);
+            UDP_SOCKETS_KEPT.fetch_sub(1, Ordering::Relaxed);
         }
     });
 }
 
 /// Called on a suspected spoofed response: the attacker already knows that port, and reusing it
 /// would send the next query from it too.
-fn discard_pooled_udp_socket(bind: SocketAddr) {
+fn discard_pooled_udp_socket(bind: SocketAddr, mut socket: PooledUdpSocket) {
+    unpool_udp_socket(bind, &mut socket);
+}
+
+/// Takes the socket off this thread's pool; it is then closed or handed to another thread.
+fn unpool_udp_socket(bind: SocketAddr, socket: &mut PooledUdpSocket) {
+    if !std::mem::take(&mut socket.kept) {
+        return;
+    }
     UDP_SOCKET_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         let entry = pool.entry(bind).or_default();
         entry.owned = entry.owned.saturating_sub(1);
     });
+    UDP_SOCKETS_KEPT.fetch_sub(1, Ordering::Relaxed);
 }
 
-fn authority_flights() -> &'static Mutex<HashMap<AuthorityQueryKey, Arc<AuthorityFlight>>> {
-    AUTHORITY_FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()))
+/// One shard of the authority queries in flight.
+struct AuthorityFlights {
+    /// This shard's part of `MAX_AUTHORITY_FLIGHTS`.
+    cap: usize,
+    map: HashedMap<AuthorityQueryKey, Arc<AuthorityFlight>>,
+}
+
+fn authority_flights() -> &'static Sharded<AuthorityFlights> {
+    AUTHORITY_FLIGHTS.get_or_init(|| {
+        Sharded::new(MAX_AUTHORITY_FLIGHTS, |cap| AuthorityFlights {
+            cap,
+            map: HashedMap::default(),
+        })
+    })
 }
 
 /// Returns whether this request leads; the leader sends upstream and fills the result, others wait.
 fn acquire_authority_flight(
-    flights: &mut HashMap<AuthorityQueryKey, Arc<AuthorityFlight>>,
-    key: &AuthorityQueryKey,
+    flights: &mut AuthorityFlights,
+    key: &Hashed<AuthorityQueryKey>,
 ) -> Option<(Arc<AuthorityFlight>, bool)> {
-    if let Some(existing) = flights.get(key) {
+    if let Some(existing) = flights.map.get(key) {
         if existing.leader_thread == std::thread::current().id() {
             return None;
         }
         existing.waiters.fetch_add(1, Ordering::SeqCst);
         return Some((existing.clone(), false));
     }
-    if flights.len() >= MAX_AUTHORITY_FLIGHTS {
+    if flights.map.len() >= flights.cap {
         return None;
     }
     let flight = Arc::new(AuthorityFlight::new());
-    flights.insert(key.clone(), flight.clone());
+    flights.map.insert(key.clone(), flight.clone());
     Some((flight, true))
 }
 
@@ -360,7 +495,7 @@ pub(crate) fn connect_upstream(
     deadline: Instant,
 ) -> std::io::Result<DeadlineTcp> {
     let left = onetdns_core::tcp::time_left(deadline)?;
-    let stream = bound_tcp::connect(outgoing_bind(addr), addr, left)?;
+    let stream = onetdns_core::tcp::connect_from(addr, outgoing_bind(addr), left)?;
     // With Nagle on, a query written while the previous one is unacknowledged waits for the
     // server's delayed ACK.
     let _ = stream.set_nodelay(true);
@@ -1925,10 +2060,7 @@ fn query_server_with_case_policy(
     let wire = request
         .try_encode()
         .map_err(|_| ForwardError::BadResponse)?;
-    let key =
-        AuthorityQueryKey::from_wire(server, transport, &wire, normalize_key_case).or_else(|| {
-            AuthorityQueryKey::from_request(server, transport, request, normalize_key_case)
-        });
+    let key = AuthorityQueryKey::for_flight(server, transport, &wire, request, normalize_key_case);
     let Some(key) = key else {
         return query_server_uncollapsed(
             server,
@@ -1940,12 +2072,7 @@ fn query_server_with_case_policy(
         );
     };
 
-    let acquired = {
-        let mut flights = authority_flights()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        acquire_authority_flight(&mut flights, &key)
-    };
+    let acquired = { acquire_authority_flight(&mut authority_flights().lock_for(&key), &key) };
     let Some((flight, leader)) = acquired else {
         return query_server_uncollapsed(
             server,
@@ -1957,22 +2084,29 @@ fn query_server_with_case_policy(
         );
     };
 
-    let mut result = if leader {
+    let result = if leader {
         let result =
             query_server_uncollapsed(server, request, timeout, exact_wire_echo, wire, transport);
-
-        authority_flights()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key);
-        if flight.waiters.load(Ordering::SeqCst) > 0 {
-            flight.complete(result.clone());
-        }
+        settle_authority_flight(&key, &flight, &result);
         result
     } else {
         flight.wait(timeout)
     };
 
+    let result = conform_authority_answer(request, policy, result);
+    if result.is_ok() {
+        note_response_addr(server);
+    }
+    result
+}
+
+/// Makes a shared answer this caller's: the 0x20 check under `Exact`, and its ID, opcode, and
+/// question.
+fn conform_authority_answer(
+    request: &Message,
+    policy: CasePolicy,
+    mut result: Result<Message, ForwardError>,
+) -> Result<Message, ForwardError> {
     if policy == CasePolicy::Exact
         && result
             .as_ref()
@@ -1986,7 +2120,6 @@ fn query_server_with_case_policy(
         if policy != CasePolicy::Exact {
             response.questions = request.questions.clone();
         }
-        note_response_addr(server);
     }
     result
 }
@@ -2195,10 +2328,10 @@ fn udp_exchange(
     // upstream no time.
     let deadline = deadline_after(timeout);
     let bind = outgoing_bind(upstream);
-    let (sock, uses, cached_timeout) = take_pooled_udp_socket(bind).map_err(io_err)?;
+    let mut socket = take_pooled_udp_socket(bind, false).map_err(io_err)?;
     let mut exchange = ExchangeSocket {
-        sock: &sock,
-        rcv_timeout: cached_timeout,
+        sock: &socket.sock,
+        rcv_timeout: socket.rcv_timeout,
     };
     let result = udp_exchange_on(
         &mut exchange,
@@ -2209,13 +2342,12 @@ fn udp_exchange(
         deadline,
         require_exact_question_case,
     );
-    let rcv_timeout = exchange.rcv_timeout;
+    socket.rcv_timeout = exchange.rcv_timeout;
 
     if result.is_ok() {
-        return_pooled_udp_socket(bind, sock, uses, rcv_timeout);
+        return_pooled_udp_socket(bind, socket);
     } else {
-        drop(sock);
-        discard_pooled_udp_socket(bind);
+        discard_pooled_udp_socket(bind, socket);
     }
     result
 }
@@ -2305,9 +2437,8 @@ struct Idle<C> {
     last_used: Instant,
 }
 
-/// Connections between queries to authoritative servers. Shared by the process: per-thread pools
-/// would keep the exchange threads recursion starts per server from using each other's
-/// connections.
+/// Connections between queries to authoritative servers. Shared by the process, so a resolver
+/// thread can use a connection another one opened.
 struct IdlePool<K, C> {
     idle: HashMap<K, Vec<Idle<C>>>,
     total: usize,
@@ -2478,158 +2609,16 @@ pub(crate) fn peer_open(stream: &TcpStream) -> bool {
     if stream.set_nonblocking(true).is_err() {
         return false;
     }
-    let open = matches!(
-        stream.peek(&mut [0u8; 1]),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-    );
+    let open = nonblocking_peer_open(stream);
     stream.set_nonblocking(false).is_ok() && open
 }
 
-/// Keyed by bind address and server address.
-fn tcp_idle_pool() -> &'static Mutex<IdlePool<(SocketAddr, SocketAddr), TcpStream>> {
-    static POOL: OnceLock<Mutex<IdlePool<(SocketAddr, SocketAddr), TcpStream>>> = OnceLock::new();
-    shared_idle_pool(&POOL, peer_open)
-}
-
-fn take_idle_tcp(bind: SocketAddr, upstream: SocketAddr) -> Option<TcpStream> {
-    tcp_idle_pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take(&(bind, upstream))
-}
-
-/// Only connections whose answer was read in full.
-fn return_idle_tcp(bind: SocketAddr, upstream: SocketAddr, stream: TcpStream) {
-    tcp_idle_pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .put((bind, upstream), stream);
-}
-
-/// Plain TCP with 2-byte length framing. Asks over a kept connection to the server first: a new
-/// connection costs another handshake round trip, hundreds of milliseconds per query for distant
-/// servers. A kept connection may have died, so its first try is cut short and a failure retries on
-/// a fresh connection.
-fn tcp_exchange(
-    upstream: SocketAddr,
-    wire: &[u8],
-    wire_id: u16,
-    request: &Message,
-    timeout: Duration,
-) -> Result<Message, ForwardError> {
-    let deadline = deadline_after(timeout);
-    if wire.len() > 0xffff {
-        return Err(ForwardError::BadResponse);
-    }
-    let mut framed = Vec::with_capacity(wire.len() + 2);
-    framed.extend_from_slice(&(wire.len() as u16).to_be_bytes());
-    framed.extend_from_slice(wire);
-    let bind = outgoing_bind(upstream);
-
-    if let Some(mut stream) = take_idle_tcp(bind, upstream) {
-        match tcp_roundtrip(
-            &mut stream,
-            &framed,
-            wire_id,
-            request,
-            bounded_first_try(deadline),
-        ) {
-            Ok(resp) => {
-                return_idle_tcp(bind, upstream, stream);
-                return Ok(resp);
-            }
-            Err(error) => {
-                if matches!(error, ForwardError::Timeout) {
-                    tcp_idle_pool()
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .stop_reusing(&(bind, upstream));
-                }
-                onetdns_core::debug!(event = "forward.conn_retry",
-                    transport = "tcp",
-                    addr = %upstream,
-                    reason = ?error,
-                    "Could not reuse the existing connection; retrying on a new one"
-                );
-            }
-        }
-    }
-
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(ForwardError::Timeout);
-    }
-    let mut stream = bound_tcp::connect(bind, upstream, remaining).map_err(io_err)?;
-    let resp = tcp_roundtrip(&mut stream, &framed, wire_id, request, deadline)?;
-    return_idle_tcp(bind, upstream, stream);
-    Ok(resp)
-}
-
-fn tcp_roundtrip(
-    stream: &mut TcpStream,
-    framed: &[u8],
-    wire_id: u16,
-    request: &Message,
-    deadline: Instant,
-) -> Result<Message, ForwardError> {
-    write_all_deadline(stream, framed, deadline)?;
-
-    let mut lenb = [0u8; 2];
-    read_exact_deadline(stream, &mut lenb, deadline)?;
-    let rlen = u16::from_be_bytes(lenb) as usize;
-    let mut rbuf = vec![0u8; rlen];
-    read_exact_deadline(stream, &mut rbuf, deadline)?;
-
-    let resp = Message::parse(&rbuf).map_err(|_| ForwardError::BadResponse)?;
-    validate_response(request, &resp, Some(wire_id))?;
-    Ok(resp)
-}
-
-/// Recomputes the time left after each partial write.
-fn write_all_deadline(
-    stream: &mut TcpStream,
-    mut buf: &[u8],
-    deadline: Instant,
-) -> Result<(), ForwardError> {
-    while !buf.is_empty() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ForwardError::Timeout);
-        }
-        stream.set_write_timeout(Some(remaining)).map_err(io_err)?;
-        match stream.write(buf) {
-            Ok(0) => {
-                return Err(ForwardError::Io(
-                    "Could not write to the TCP connection (wrote 0 bytes)".into(),
-                ))
-            }
-            Ok(written) => buf = &buf[written..],
-            Err(error) => return Err(io_err(error)),
-        }
-    }
-    Ok(())
-}
-
-/// Checks the absolute deadline after each partial read; socket timeouts alone would let a peer
-/// sending one byte at a time stretch the budget forever.
-fn read_exact_deadline(
-    stream: &mut TcpStream,
-    mut buf: &mut [u8],
-    deadline: Instant,
-) -> Result<(), ForwardError> {
-    while !buf.is_empty() {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(ForwardError::Timeout);
-        }
-        stream.set_read_timeout(Some(remaining)).map_err(io_err)?;
-        match stream.read(buf) {
-            Ok(0) => return Err(ForwardError::Io("TCP connection closed early".into())),
-            Ok(read) => buf = &mut buf[read..],
-            Err(error) => return Err(io_err(error)),
-        }
-    }
-    Ok(())
+/// `peer_open` for a stream that is already non-blocking.
+fn nonblocking_peer_open(stream: &TcpStream) -> bool {
+    matches!(
+        stream.peek(&mut [0u8; 1]),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    )
 }
 
 pub(crate) fn question_matches(req: &Message, resp: &Message) -> bool {
@@ -2984,18 +2973,21 @@ mod tests {
 
     #[test]
     fn authority_single_flight_state_is_bounded_without_breaking_existing_sharing() {
-        let mut flights = HashMap::new();
+        let mut flights = AuthorityFlights {
+            cap: MAX_AUTHORITY_FLIGHTS,
+            map: HashedMap::default(),
+        };
         for index in 0..MAX_AUTHORITY_FLIGHTS {
-            let key = AuthorityQueryKey {
+            let key = authority_flights().hashed(AuthorityQueryKey {
                 server: SocketAddr::from(([192, 0, 2, 1], 53)),
                 transport: AuthorityTransport::Udp,
                 normalized_wire: index.to_be_bytes().to_vec().into(),
-            };
+            });
             assert!(acquire_authority_flight(&mut flights, &key).is_some());
         }
 
-        let existing_key = flights.keys().next().unwrap().clone();
-        let existing = flights.get(&existing_key).unwrap().clone();
+        let existing_key = flights.map.keys().next().unwrap().clone();
+        let existing = flights.map.get(&existing_key).unwrap().clone();
         let shared = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
@@ -3009,13 +3001,13 @@ mod tests {
         });
         assert!(Arc::ptr_eq(&existing, &shared));
 
-        let overflow = AuthorityQueryKey {
+        let overflow = authority_flights().hashed(AuthorityQueryKey {
             server: SocketAddr::from(([192, 0, 2, 2], 53)),
             transport: AuthorityTransport::Udp,
             normalized_wire: b"overflow".to_vec().into(),
-        };
+        });
         assert!(acquire_authority_flight(&mut flights, &overflow).is_none());
-        assert_eq!(flights.len(), MAX_AUTHORITY_FLIGHTS);
+        assert_eq!(flights.map.len(), MAX_AUTHORITY_FLIGHTS);
     }
 
     #[test]
@@ -3056,9 +3048,15 @@ mod tests {
     fn same_thread_leader_flight_is_bypassed_not_joined() {
         let server = SocketAddr::from(([192, 0, 2, 1], 53));
         let request = Message::query(1, Name::from_str("nest.example").unwrap(), RecordType::A);
-        let key = AuthorityQueryKey::from_request(server, AuthorityTransport::Udp, &request, true)
-            .unwrap();
-        let mut flights = HashMap::new();
+        let key = authority_flights().hashed(
+            AuthorityQueryKey::from_request(server, AuthorityTransport::Udp, &request, true)
+                .unwrap(),
+        );
+        let unbounded = || AuthorityFlights {
+            cap: usize::MAX,
+            map: HashedMap::default(),
+        };
+        let mut flights = unbounded();
 
         let (leader_flight, leader) = acquire_authority_flight(&mut flights, &key).unwrap();
         assert!(leader);
@@ -3067,12 +3065,13 @@ mod tests {
         assert_eq!(leader_flight.waiters.load(Ordering::SeqCst), 0);
 
         let other = std::thread::spawn(move || {
-            let mut flights = HashMap::new();
+            let mut flights = unbounded();
             let request =
                 Message::query(2, Name::from_str("cross.example").unwrap(), RecordType::A);
-            let key =
+            let key = authority_flights().hashed(
                 AuthorityQueryKey::from_request(server, AuthorityTransport::Udp, &request, true)
-                    .unwrap();
+                    .unwrap(),
+            );
             let _ = acquire_authority_flight(&mut flights, &key).unwrap();
             (flights, key)
         });
@@ -3148,10 +3147,10 @@ mod tests {
 
         let mut ports = std::collections::HashSet::new();
         for _ in 0..UDP_SOCKET_POOL_SIZE {
-            let (sock, uses, _) = take_pooled_udp_socket(bind).unwrap();
-            assert_eq!(uses, 1, "상한 전에는 매번 새 소켓을 바인드한다");
-            ports.insert(sock.local_addr().unwrap().port());
-            return_pooled_udp_socket(bind, sock, uses, None);
+            let socket = take_pooled_udp_socket(bind, false).unwrap();
+            assert_eq!(socket.uses, 1, "상한 전에는 매번 새 소켓을 바인드한다");
+            ports.insert(socket.sock.local_addr().unwrap().port());
+            return_pooled_udp_socket(bind, socket);
         }
         assert_eq!(
             ports.len(),
@@ -3159,10 +3158,42 @@ mod tests {
             "보유 포트가 서로 달라야 질의별 선택에 엔트로피가 생긴다"
         );
 
-        let (sock, uses, _) = take_pooled_udp_socket(bind).unwrap();
-        assert!(uses >= 2, "상한 후에는 보유 소켓을 재사용");
-        assert!(ports.contains(&sock.local_addr().unwrap().port()));
-        return_pooled_udp_socket(bind, sock, uses, None);
+        let socket = take_pooled_udp_socket(bind, false).unwrap();
+        assert!(socket.uses >= 2, "상한 후에는 보유 소켓을 재사용");
+        assert!(ports.contains(&socket.sock.local_addr().unwrap().port()));
+        return_pooled_udp_socket(bind, socket);
+    }
+
+    #[test]
+    fn a_pooled_socket_is_handed_out_in_the_mode_asked_for() {
+        let bind: SocketAddr = "127.0.0.4:0".parse().unwrap();
+        let mut buf = [0u8; 16];
+        let sockets: Vec<_> = (0..UDP_SOCKET_POOL_SIZE)
+            .map(|_| take_pooled_udp_socket(bind, true).unwrap())
+            .collect();
+        for socket in &sockets {
+            assert_eq!(
+                socket.sock.recv_from(&mut buf).unwrap_err().kind(),
+                ErrorKind::WouldBlock,
+                "논블로킹으로 달라고 했는데 기다렸습니다"
+            );
+        }
+        for socket in sockets {
+            return_pooled_udp_socket(bind, socket);
+        }
+
+        let socket = take_pooled_udp_socket(bind, false).unwrap();
+        assert!(socket.uses >= 2, "풀에 돌려준 소켓을 다시 받지 못했습니다");
+        socket
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let started = Instant::now();
+        assert!(socket.sock.recv_from(&mut buf).is_err());
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "논블로킹으로 쓴 소켓이 블로킹으로 돌아오지 않았습니다"
+        );
     }
 
     #[test]
@@ -3190,11 +3221,12 @@ mod tests {
     #[test]
     fn udp_socket_pool_retires_by_use_count() {
         let bind: SocketAddr = "127.0.0.2:0".parse().unwrap();
-        let (sock, _, _) = take_pooled_udp_socket(bind).unwrap();
+        let mut socket = take_pooled_udp_socket(bind, false).unwrap();
 
-        return_pooled_udp_socket(bind, sock, UDP_SOCKET_POOL_MAX_USES, None);
-        let (next, uses, _) = take_pooled_udp_socket(bind).unwrap();
-        assert_eq!(uses, 1, "수명 소진 후 새 소켓");
+        socket.uses = UDP_SOCKET_POOL_MAX_USES;
+        return_pooled_udp_socket(bind, socket);
+        let next = take_pooled_udp_socket(bind, false).unwrap();
+        assert_eq!(next.uses, 1, "수명 소진 후 새 소켓");
         drop(next);
     }
 
@@ -3203,13 +3235,48 @@ mod tests {
         let bind: SocketAddr = "127.0.0.3:0".parse().unwrap();
 
         for _ in 0..(UDP_SOCKET_POOL_SIZE * 2) {
-            let (sock, uses, _) = take_pooled_udp_socket(bind).unwrap();
-            assert_eq!(uses, 1, "실패가 반복되면 매번 새 포트");
-            drop(sock);
-            discard_pooled_udp_socket(bind);
+            let socket = take_pooled_udp_socket(bind, false).unwrap();
+            assert_eq!(socket.uses, 1, "실패가 반복되면 매번 새 포트");
+            discard_pooled_udp_socket(bind, socket);
         }
         let owned = UDP_SOCKET_POOL.with(|pool| pool.borrow().get(&bind).map_or(0, |e| e.owned));
         assert_eq!(owned, 0, "보유 수가 새지 않는다");
+    }
+
+    #[test]
+    fn kept_sockets_stop_at_the_limit_and_free_their_count() {
+        let count = AtomicUsize::new(0);
+        assert!((0..3).all(|_| reserve_within(&count, 3)));
+        assert!(
+            !reserve_within(&count, 3),
+            "상한을 넘어 소켓을 보관했습니다"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 3);
+        count.fetch_sub(1, Ordering::Relaxed);
+        assert!(
+            reserve_within(&count, 3),
+            "돌려받은 몫을 다시 쓰지 못했습니다"
+        );
+    }
+
+    #[test]
+    fn exchange_threads_stop_at_the_bound_and_free_their_slot() {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        assert!(authority_query::spawn_exchange(&THREADS, 1, move || {
+            let _ = hold.recv();
+        }));
+        assert!(
+            !authority_query::spawn_exchange(&THREADS, 1, || {}),
+            "상한을 넘어 교환 스레드를 띄웠습니다"
+        );
+        drop(release);
+        assert!(
+            wait_until(Duration::from_secs(5), || THREADS.load(Ordering::Relaxed)
+                == 0),
+            "끝난 교환 스레드가 자리를 돌려주지 않았습니다"
+        );
+        assert!(authority_query::spawn_exchange(&THREADS, 1, || {}));
     }
 
     #[test]
@@ -4682,5 +4749,404 @@ mod tests {
             _ => panic!("A 기대"),
         }
         server.shutdown();
+    }
+
+    fn run_authority_query(query: &mut AuthorityQuery) -> Result<Message, ForwardError> {
+        loop {
+            if let Some(result) = query.poll() {
+                return result;
+            }
+            wait_any(std::iter::once(&*query), query.deadline());
+        }
+    }
+
+    /// Answers every query after `delay`, counting them; `skip` queries are dropped unanswered
+    /// first.
+    fn counting_udp(delay: Duration, skip: usize) -> (SocketAddr, Arc<AtomicUsize>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let Ok(req) = Message::parse(&buf[..n]) else {
+                    continue;
+                };
+                if seen.fetch_add(1, Ordering::SeqCst) < skip {
+                    continue;
+                }
+                std::thread::sleep(delay);
+                let answer = answer_for(&req, Ipv4Addr::new(192, 0, 2, 20));
+                let _ = sock.send_to(&answer.try_encode().unwrap(), from);
+            }
+        });
+        (addr, count)
+    }
+
+    #[test]
+    fn an_authority_query_runs_on_the_calling_thread_and_keeps_its_socket() {
+        let server = mock_udp(Ipv4Addr::new(192, 0, 2, 10));
+        let request = Arc::new(query("inline.example"));
+        let mut asked = AuthorityQuery::start(
+            server,
+            &request,
+            Duration::from_secs(5),
+            AuthorityTransport::Udp,
+            false,
+        );
+        let answer = run_authority_query(&mut asked).expect("답을 받아야 합니다");
+        assert_eq!(answer.header.id, request.header.id);
+        assert!(matches!(
+            answer.answers.first().map(|r| &r.rdata),
+            Some(RData::A(ip)) if *ip == Ipv4Addr::new(192, 0, 2, 10)
+        ));
+        let idle = UDP_SOCKET_POOL.with(|pool| {
+            pool.borrow()
+                .get(&outgoing_bind(server))
+                .map_or(0, |entry| entry.idle.len())
+        });
+        assert_eq!(
+            idle, 1,
+            "교환에 쓴 소켓이 이 스레드의 풀로 돌아오지 않았습니다"
+        );
+    }
+
+    #[test]
+    fn a_dropped_authority_query_does_not_hold_up_the_next_one() {
+        let (server, count) = counting_udp(Duration::ZERO, 1);
+        let request = Arc::new(query("cancel.example"));
+        let first = AuthorityQuery::start(
+            server,
+            &request,
+            Duration::from_secs(5),
+            AuthorityTransport::Udp,
+            false,
+        );
+        assert!(wait_until(Duration::from_secs(5), || count
+            .load(Ordering::SeqCst)
+            == 1));
+        drop(first);
+
+        // From another thread: a thread never joins an exchange it leads itself.
+        let started = Instant::now();
+        let answer = std::thread::spawn(move || {
+            query_server_over(
+                server,
+                &request,
+                Duration::from_secs(5),
+                AuthorityTransport::Udp,
+                false,
+            )
+        })
+        .join()
+        .unwrap();
+        assert!(answer.is_ok(), "{answer:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "버린 교환에 합류해 그 교환의 시간 초과를 기다렸습니다"
+        );
+    }
+
+    #[test]
+    fn a_query_another_thread_already_sent_is_joined_and_wakes_the_waiter() {
+        let (server, count) = counting_udp(Duration::from_millis(300), 0);
+        let request = Arc::new(query("join.example"));
+        let leader = {
+            let request = request.clone();
+            std::thread::spawn(move || {
+                query_server_over(
+                    server,
+                    &request,
+                    Duration::from_secs(5),
+                    AuthorityTransport::Udp,
+                    false,
+                )
+            })
+        };
+        assert!(wait_until(Duration::from_secs(5), || count
+            .load(Ordering::SeqCst)
+            == 1));
+
+        let started = Instant::now();
+        let mut follower = AuthorityQuery::start(
+            server,
+            &request,
+            Duration::from_secs(5),
+            AuthorityTransport::Udp,
+            false,
+        );
+        let answer = run_authority_query(&mut follower).expect("앞선 교환의 답을 받아야 합니다");
+        assert_eq!(answer.header.id, request.header.id);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "앞선 교환이 끝났는데 깨어나지 못했습니다"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "같은 질의를 한 번 더 보냈습니다"
+        );
+        assert!(leader.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_dropped_query_others_joined_is_finished_for_them() {
+        let (server, count) = counting_udp(Duration::from_millis(300), 0);
+        let request = Arc::new(query("handoff.example"));
+        let leader = AuthorityQuery::start(
+            server,
+            &request,
+            Duration::from_secs(5),
+            AuthorityTransport::Udp,
+            false,
+        );
+        assert!(wait_until(Duration::from_secs(5), || count
+            .load(Ordering::SeqCst)
+            == 1));
+        let follower = {
+            let request = request.clone();
+            std::thread::spawn(move || {
+                query_server_over(
+                    server,
+                    &request,
+                    Duration::from_secs(5),
+                    AuthorityTransport::Udp,
+                    false,
+                )
+            })
+        };
+        assert!(wait_until(Duration::from_secs(5), || {
+            authority_flights().each().any(|shard| {
+                shard.map.iter().any(|(key, flight)| {
+                    key.key().server == server && flight.waiters.load(Ordering::SeqCst) > 0
+                })
+            })
+        }));
+        drop(leader);
+
+        let answer = follower.join().unwrap();
+        assert!(
+            answer.is_ok(),
+            "합류한 쪽이 답을 받지 못했습니다: {answer:?}"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "같은 질의를 한 번 더 보냈습니다"
+        );
+    }
+
+    #[test]
+    /// The fourth SAD DNS layer on the path recursion takes; see `udp_exchange`'s test.
+    fn an_unanswered_or_dropped_authority_query_never_parks_its_socket() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = silent.local_addr().unwrap();
+        let bind = outgoing_bind(server);
+        let pooled = || {
+            UDP_SOCKET_POOL.with(|pool| {
+                pool.borrow()
+                    .get(&bind)
+                    .map_or((0, 0), |e| (e.idle.len(), e.owned))
+            })
+        };
+        let request = Arc::new(query("unanswered.example"));
+        for _ in 0..UDP_SOCKET_POOL_SIZE * 2 {
+            let mut asked = AuthorityQuery::start(
+                server,
+                &request,
+                Duration::from_millis(20),
+                AuthorityTransport::Udp,
+                false,
+            );
+            assert!(run_authority_query(&mut asked).is_err());
+            drop(AuthorityQuery::start(
+                server,
+                &request,
+                Duration::from_secs(5),
+                AuthorityTransport::Udp,
+                false,
+            ));
+        }
+        assert_eq!(
+            pooled(),
+            (0, 0),
+            "답을 못 받은 소켓이 풀에 들어갔습니다. 다음 질의가 관측된 포트로 나갑니다"
+        );
+        drop(silent);
+    }
+
+    #[test]
+    fn a_truncated_authority_answer_is_asked_again_over_tcp() {
+        let addr = spawn_udp_tcp_upstream(|req| {
+            let mut tc = Message::default();
+            tc.header.id = req.header.id;
+            tc.header.response = true;
+            tc.header.truncated = true;
+            tc.questions = req.questions.clone();
+            tc.try_encode().unwrap()
+        });
+        let request = Arc::new(query("trunc.example.com"));
+        let mut asked = AuthorityQuery::start(
+            addr,
+            &request,
+            Duration::from_secs(5),
+            AuthorityTransport::Udp,
+            false,
+        );
+        let answer = run_authority_query(&mut asked).expect("TCP로 다시 물어 답을 받아야 합니다");
+        assert!(matches!(
+            answer.answers.first().map(|r| &r.rdata),
+            Some(RData::A(ip)) if *ip == Ipv4Addr::new(9, 9, 9, 9)
+        ));
+    }
+
+    /// Answers every query over TCP after `delay`, counting them.
+    fn counting_tcp(delay: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let seen = seen.clone();
+                std::thread::spawn(move || loop {
+                    let mut len = [0u8; 2];
+                    if stream.read_exact(&mut len).is_err() {
+                        return;
+                    }
+                    let mut wire = vec![0; usize::from(u16::from_be_bytes(len))];
+                    if stream.read_exact(&mut wire).is_err() {
+                        return;
+                    }
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(delay);
+                    let request = Message::parse(&wire).unwrap();
+                    let answer = answer_for(&request, Ipv4Addr::new(192, 0, 2, 30));
+                    let answer = answer.try_encode().unwrap();
+                    let mut framed = (answer.len() as u16).to_be_bytes().to_vec();
+                    framed.extend_from_slice(&answer);
+                    if stream.write_all(&framed).is_err() {
+                        return;
+                    }
+                });
+            }
+        });
+        (addr, count)
+    }
+
+    #[test]
+    fn a_tcp_authority_query_moves_only_when_polled_and_keeps_its_connection() {
+        let (server, count) = counting_tcp(Duration::ZERO);
+        let request = Arc::new(query("tcp-here.example"));
+        let mut asked = AuthorityQuery::start(
+            server,
+            &request,
+            Duration::from_secs(5),
+            AuthorityTransport::Tcp,
+            false,
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            0,
+            "부르지 않았는데 질의가 나갔습니다. 다른 스레드가 교환을 돌립니다"
+        );
+        let answer = run_authority_query(&mut asked).expect("TCP로 답을 받아야 합니다");
+        assert!(matches!(
+            answer.answers.first().map(|r| &r.rdata),
+            Some(RData::A(ip)) if *ip == Ipv4Addr::new(192, 0, 2, 30)
+        ));
+
+        let (server, accepted) = spawn_tcp_answerer(AfterAnswer::AnswerAgain);
+        for name in ["kept-1.example", "kept-2.example"] {
+            let mut asked = AuthorityQuery::start(
+                server,
+                &Arc::new(query(name)),
+                Duration::from_secs(5),
+                AuthorityTransport::Tcp,
+                false,
+            );
+            run_authority_query(&mut asked).expect("TCP로 답을 받아야 합니다");
+        }
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "답을 다 읽은 연결을 다음 질의에 쓰지 않았습니다"
+        );
+    }
+
+    #[test]
+    fn a_tcp_authority_query_leaves_a_silent_kept_connection_before_its_deadline() {
+        let (server, accepted) = spawn_tcp_answerer(AfterAnswer::Ignore);
+        let request = Arc::new(query("silent-kept.example"));
+        let ask = || {
+            let mut asked = AuthorityQuery::start(
+                server,
+                &request,
+                Duration::from_secs(3),
+                AuthorityTransport::Tcp,
+                false,
+            );
+            run_authority_query(&mut asked)
+        };
+        ask().expect("첫 질의");
+        let started = Instant::now();
+        ask().expect("답하지 않는 연결을 버리고 새 연결로 물어야 합니다");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "이어 둔 연결의 첫 시도 기한에 깨어나지 않고 질의 기한까지 기다렸습니다"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_dropped_tcp_query_others_joined_is_finished_for_them() {
+        let (server, count) = counting_tcp(Duration::from_millis(300));
+        let request = Arc::new(query("tcp-handoff.example"));
+        let mut leader = AuthorityQuery::start(
+            server,
+            &request,
+            Duration::from_secs(5),
+            AuthorityTransport::Tcp,
+            false,
+        );
+        let until = Instant::now() + Duration::from_secs(5);
+        while count.load(Ordering::SeqCst) == 0 {
+            assert!(leader.poll().is_none(), "답이 너무 일찍 왔습니다");
+            assert!(Instant::now() < until, "질의가 나가지 않았습니다");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let follower = {
+            let request = request.clone();
+            std::thread::spawn(move || {
+                query_server_over(
+                    server,
+                    &request,
+                    Duration::from_secs(5),
+                    AuthorityTransport::Tcp,
+                    false,
+                )
+            })
+        };
+        assert!(wait_until(Duration::from_secs(5), || {
+            authority_flights().each().any(|shard| {
+                shard.map.iter().any(|(key, flight)| {
+                    key.key().server == server && flight.waiters.load(Ordering::SeqCst) > 0
+                })
+            })
+        }));
+        drop(leader);
+
+        let answer = follower.join().unwrap();
+        assert!(
+            answer.is_ok(),
+            "합류한 쪽이 답을 받지 못했습니다: {answer:?}"
+        );
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "같은 질의를 한 번 더 보냈습니다"
+        );
     }
 }

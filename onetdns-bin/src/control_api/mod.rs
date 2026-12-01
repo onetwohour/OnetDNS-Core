@@ -48,7 +48,7 @@ fn config_write(
 pub(crate) struct ControlDeps {
     pub(crate) zones: ZoneState,
     pub(crate) filters: FilterState,
-    pub(crate) runtime_cfg: Arc<ArcSwap<Config>>,
+    pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
     /// `None` when running without a config file.
     pub(crate) config_path: Option<PathBuf>,
     /// The config text read when this generation started.
@@ -67,7 +67,7 @@ pub(crate) struct ControlDeps {
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<crate::dhcp::LeasePool>>>>>,
     /// `None` while DHCPv6 is off.
     pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<crate::dhcp6::Lease6Pool>>>>>,
-    pub(crate) vendor_db: Arc<ArcSwap<mac::VendorDb>>,
+    pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     /// `None` until the chain is built.
     pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
     /// Set once the query handler is built. Weak, so it does not outlive this generation.

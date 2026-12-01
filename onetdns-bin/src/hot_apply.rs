@@ -85,8 +85,8 @@ pub(crate) struct HotApplyDeps {
     pub(crate) filters: FilterState,
     /// `None` without a dashboard listener.
     pub(crate) console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>>,
-    pub(crate) control_proxy: Arc<ArcSwap<onetdns_control::ProxyPolicy>>,
-    pub(crate) runtime_cfg: Arc<ArcSwap<Config>>,
+    pub(crate) control_proxy: Arc<SnapshotCell<onetdns_control::ProxyPolicy>>,
+    pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
     pub(crate) acl_state: Arc<DynamicAccessControl>,
     pub(crate) rate_state: Arc<DynamicRateLimiter>,
     pub(crate) recorder: onetdns_control::Recorder,
@@ -109,7 +109,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     /// Where the `tls_self_signed_host` certificate is kept; `None` without a config file.
     pub(crate) self_signed_tls: Option<std::path::PathBuf>,
-    pub(crate) vendor_db: Arc<ArcSwap<mac::VendorDb>>,
+    pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     /// Resolves the host names in the server's own HTTP requests.
     pub(crate) blocklist_resolver_slot: Arc<Mutex<http::HostResolver>>,
     /// Resolves the OCSP and CRL hosts of upstream certificates.

@@ -4,7 +4,7 @@
 //! because half-applied statistics are worse than none.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use onetdns_core::json::{self, Json};
@@ -19,50 +19,13 @@ use crate::metrics::{
 const MAX_STATS_FILE: usize = 16 * 1024 * 1024;
 const MAX_QUERYLOG_LINE: usize = 64 * 1024;
 
-/// Writes `data` to a temporary file and renames it over `path`. Only the owner can read the
-/// result, since the query log holds client addresses. On Unix the directory is synced too,
-/// or the rename may not reach the disk.
+/// Only the owner can read the result, since the query log holds client addresses. Creates the
+/// directory first, also private.
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let fname = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("onetdns");
-    let nonce = u64::from_le_bytes(onetdns_core::rng::try_random_array::<8>()?);
-    let tmp_name = format!(
-        ".{fname}.tmp.{}.{}.{nonce:016x}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(directory) = dir {
-        create_dir_private(directory)?;
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_private(dir)?;
     }
-    let tmp = match dir {
-        Some(d) => d.join(&tmp_name),
-        None => std::path::PathBuf::from(&tmp_name),
-    };
-    let write_result = (|| -> std::io::Result<()> {
-        let mut f = onetdns_core::fs::create_private_replacing(&tmp, path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = replace_file(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    #[cfg(unix)]
-    if let Some(directory) = dir {
-        std::fs::File::open(directory)?.sync_all()?;
-    }
-    Ok(())
+    onetdns_core::fs::atomic_write_private(path, data)
 }
 
 #[cfg(unix)]
@@ -78,39 +41,6 @@ fn create_dir_private(dir: &Path) -> std::io::Result<()> {
 /// Windows keeps the folder's ACL here; each file is created private instead.
 fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
-}
-
-#[cfg(not(windows))]
-fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::rename(src, dst)
-}
-
-#[cfg(windows)]
-fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::iter::once;
-    use std::os::windows::ffi::OsStrExt;
-
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
-    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
-    #[link(name = "Kernel32")]
-    extern "system" {
-        fn MoveFileExW(existing: *const u16, replacement: *const u16, flags: u32) -> i32;
-    }
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(once(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(once(0)).collect();
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 /// Reads the saved query log, dropping entries past retention or over the count limit. A

@@ -31,7 +31,7 @@ const DOT_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Serves DoT on `listener`, already bound.
 pub fn serve_dot(
     listener: TcpListener,
-    tls: Arc<onetdns_core::ArcSwap<ServerConfig>>,
+    tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     admission: Arc<ConnectionLimiter>,
     shutdown: Arc<AtomicBool>,
@@ -274,7 +274,7 @@ mod tests {
     fn dropping_dot_listener_joins_idle_handshake() {
         let listener = serve_dot(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_tls())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_tls())),
             native_handler(),
             Arc::new(ConnectionLimiter::default()),
             Arc::new(AtomicBool::new(false)),
@@ -385,7 +385,7 @@ mod tests {
         let tls = self_signed_tls();
         let listener = serve_dot(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(tls)),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
             handler,
             Arc::new(ConnectionLimiter::default()),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -445,7 +445,7 @@ mod tests {
     fn dot_eof_between_messages_is_not_counted_as_an_error() {
         let listener = serve_dot(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_tls())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_tls())),
             native_handler(),
             Arc::new(ConnectionLimiter::default()),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -497,7 +497,7 @@ mod tests {
     fn dot_dns_framing_error_closes_with_close_notify() {
         let listener = serve_dot(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_tls())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_tls())),
             native_handler(),
             Arc::new(ConnectionLimiter::default()),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -755,7 +755,7 @@ mod tests {
         let tls = self_signed_tls();
         let l = serve_dot(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(tls)),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
             handler,
             Arc::new(ConnectionLimiter::default()),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -777,7 +777,7 @@ mod tests {
         let tls = self_signed_tls();
         let l = serve_dot(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(tls)),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(tls)),
             handler,
             Arc::new(ConnectionLimiter::default()),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -814,7 +814,7 @@ mod tests {
     fn dot_handshake_under(acl: IpAcl) -> (bool, usize) {
         let listener = serve_dot(
             std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
-            Arc::new(onetdns_core::ArcSwap::new(self_signed_tls())),
+            Arc::new(onetdns_core::SnapshotCell::new(self_signed_tls())),
             native_handler_with(acl),
             Arc::new(ConnectionLimiter::default()),
             calm(),

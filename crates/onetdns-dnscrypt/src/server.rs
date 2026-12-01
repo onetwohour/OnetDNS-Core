@@ -142,7 +142,7 @@ where
         onetdns_core::error!(event = "dnscrypt.read_timeout_failed", %error, "Could not set a receive timeout; the DNSCrypt workers will not exit on reload and will keep the port bound");
     }
     let addr = socket.local_addr();
-    // Relay threads hold it weakly, so a late answer cannot keep the port bound after shutdown.
+    // The relay thread holds it weakly, so a late answer cannot keep the port bound after shutdown.
     let socket = Arc::new(socket);
     std::thread::scope(|scope| {
         let mut readers = Vec::new();
@@ -225,7 +225,7 @@ fn read_and_answer<H, A, D>(
             if let Some(relay) = relay.filter(|_| relay::is_anonymized(packet)) {
                 if let Some(forward) = relay.accept(packet).filter(|_| allowed(src)) {
                     let socket = Arc::downgrade(socket);
-                    relay.spawn(forward, move |answer| {
+                    relay.send(forward, move |answer| {
                         if let Some(socket) = socket.upgrade() {
                             if let Err(error) = socket.send_to(answer, src) {
                                 record_send_error(src, &error);
@@ -453,7 +453,9 @@ mod tests {
         let (relay_addr, relay_stop) = spawn_listener(
             Provider::generate("2.dnscrypt-cert.relay", 3_600),
             move |_src| gate.load(Ordering::Relaxed),
-            Some(Arc::new(Relay::new(move |target| target == server_addr))),
+            Some(Arc::new(
+                Relay::new(move |target| target == server_addr).unwrap(),
+            )),
         );
 
         let session = crate::client::Session::new(&cert).unwrap();

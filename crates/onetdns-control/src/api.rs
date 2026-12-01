@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use hmac::{Hmac, Mac};
 use onetdns_core::json;
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE};
-use onetdns_core::{ArcSwap, HttpsOrigin, IpNet, MutexExt, SecretString};
+use onetdns_core::{HttpsOrigin, IpNet, MutexExt, SecretString, SnapshotCell};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
@@ -2372,7 +2372,7 @@ pub struct AppState {
     pub readiness: Arc<std::sync::atomic::AtomicBool>,
 
     /// Replaced whole on config reload.
-    pub proxy: Arc<ArcSwap<ProxyPolicy>>,
+    pub proxy: Arc<SnapshotCell<ProxyPolicy>>,
 }
 
 #[derive(Default)]
@@ -6859,7 +6859,7 @@ mod tests {
             audit: AuditLog::new(100),
             controls: Arc::new(controls),
             readiness: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            proxy: Arc::new(ArcSwap::from_pointee(ProxyPolicy::default())),
+            proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
         }
     }
 
@@ -7080,7 +7080,7 @@ mod tests {
             audit: AuditLog::new(100),
             controls: Arc::new(controls),
             readiness: Arc::new(AtomicBool::new(true)),
-            proxy: Arc::new(ArcSwap::from_pointee(ProxyPolicy::default())),
+            proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7444,7 +7444,7 @@ mod tests {
             audit: AuditLog::new(100),
             controls: Arc::new(Controls::noop()),
             readiness: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            proxy: Arc::new(ArcSwap::from_pointee(ProxyPolicy::default())),
+            proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
         };
         let LoginResult::Success(session, _, _) =
             login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
@@ -9480,7 +9480,7 @@ mod tests {
             hash: hash_eventually("s3cret-passphrase").into(),
             role: Role::Admin,
         }]));
-        st.proxy = Arc::new(ArcSwap::from_pointee(proxied_policy()));
+        st.proxy = Arc::new(SnapshotCell::from_pointee(proxied_policy()));
         let body = "{\"user\":\"alice\",\"password\":\"s3cret-passphrase\"}";
         let login = format!(
             "POST /v1/login HTTP/1.1\r\nHost: admin.example.com\r\nOrigin: https://admin.example.com\r\n\
@@ -9524,7 +9524,7 @@ mod tests {
     #[test]
     fn first_account_setup_through_the_proxy_needs_the_code() {
         let mut st = state_without_accounts(Box::new(|_, _| Ok("{}".to_string())));
-        st.proxy = Arc::new(ArcSwap::from_pointee(proxied_policy()));
+        st.proxy = Arc::new(SnapshotCell::from_pointee(proxied_policy()));
         let setup = |code: &str| {
             let body = format!(
                 "{{\"user\":\"owner\",\"password\":\"correct-horse-battery\",\"code\":\"{code}\"}}"

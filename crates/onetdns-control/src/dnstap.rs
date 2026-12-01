@@ -1,11 +1,14 @@
 //! dnstap query log: protobuf messages in a Frame Streams file, encoding only the fields
-//! this server writes. A failed write is counted and never delays the query.
+//! this server writes. Queries hand frames to one writer thread through a bounded queue, so a slow
+//! or stalled file never holds them up; a frame that does not fit is dropped and counted.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
 use onetdns_core::MutexExt;
@@ -16,6 +19,11 @@ const CONTENT_TYPE: &[u8] = b"protobuf:dnstap.Dnstap";
 const CONTROL_START: u32 = 0x02;
 const CONTROL_STOP: u32 = 0x03;
 const FIELD_CONTENT_TYPE: u32 = 0x01;
+/// Frames waiting for the writer; past either bound a frame is dropped.
+const QUEUE_FRAMES: usize = 4096;
+const QUEUE_BYTES: usize = 4 << 20;
+/// Frames written between flushes at most.
+const BATCH_FRAMES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnstapProtocol {
@@ -41,21 +49,83 @@ impl DnstapProtocol {
     }
 }
 
-/// One Frame Streams file. Only one value may write a file: a second stream's stop frame
-/// would land in the middle of the first, and the collector drops what follows.
+/// One Frame Streams file, written only by its writer thread. Only one stream may write a file: a
+/// second stream's stop frame would land in the middle of the first, and the collector drops what
+/// follows.
 struct Stream {
-    out: Mutex<BufWriter<File>>,
+    frames: SyncSender<Vec<u8>>,
+    backlog: Arc<Backlog>,
     path: PathBuf,
-    failures: std::sync::atomic::AtomicU64,
 }
 
-impl Drop for Stream {
-    fn drop(&mut self) {
-        let mut w = self.out.lock_recover();
-        if let Err(e) = write_control_stop(&mut *w).and_then(|()| w.flush()) {
-            onetdns_core::warn!(event = "dnstap.stop_frame_failed", error = %e, "Could not write the dnstap stop frame; the collector will see this stream as ending abnormally");
+#[derive(Default)]
+struct Backlog {
+    bytes: AtomicUsize,
+    /// Frames that did not reach the file: dropped at a full queue or lost to a failed write.
+    lost: AtomicU64,
+}
+
+impl Backlog {
+    /// True when the count crosses a power of two, so a lasting failure logs rarely.
+    fn lose(&self, frames: u64) -> bool {
+        let before = self.lost.fetch_add(frames, Ordering::Relaxed);
+        before == 0 || (before + frames).ilog2() != before.ilog2()
+    }
+}
+
+/// Files whose writer thread is still running.
+static OPEN: Mutex<Vec<(PathBuf, Weak<Stream>)>> = Mutex::new(Vec::new());
+
+impl Stream {
+    fn start(path: &Path) -> io::Result<Self> {
+        let file = onetdns_core::fs::open_private(path, onetdns_core::fs::PrivateOpen::Append)?;
+        let mut out = BufWriter::new(file);
+        write_control_start(&mut out)?;
+        out.flush()?;
+        let (frames, queue) = std::sync::mpsc::sync_channel(QUEUE_FRAMES);
+        let backlog = Arc::new(Backlog::default());
+        let (writer_backlog, writer_path) = (backlog.clone(), path.to_path_buf());
+        std::thread::Builder::new()
+            .name("dnstap-writer".into())
+            .spawn(move || write_frames(out, &queue, &writer_backlog, &writer_path))?;
+        Ok(Stream {
+            frames,
+            backlog,
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+/// Runs until every writer of the stream is gone and the queue is empty, then ends the stream and
+/// frees its file for the next one.
+fn write_frames(
+    mut out: BufWriter<File>,
+    queue: &Receiver<Vec<u8>>,
+    backlog: &Backlog,
+    path: &Path,
+) {
+    while let Ok(first) = queue.recv() {
+        let mut result = Ok(());
+        let mut frames = 0u64;
+        let batch = std::iter::once(first).chain(std::iter::from_fn(|| queue.try_recv().ok()));
+        for frame in batch.take(BATCH_FRAMES) {
+            backlog.bytes.fetch_sub(frame.len(), Ordering::Relaxed);
+            frames += 1;
+            if result.is_ok() {
+                result = write_data_frame(&mut out, &frame);
+            }
+        }
+        if let Err(error) = result.and_then(|()| out.flush()) {
+            if backlog.lose(frames) {
+                onetdns_core::warn!(event = "dnstap.write_failed", %error, lost = backlog.lost.load(Ordering::Relaxed), "Could not write dnstap frames; they are dropped and counted");
+            }
         }
     }
+    if let Err(error) = write_control_stop(&mut out).and_then(|()| out.flush()) {
+        onetdns_core::warn!(event = "dnstap.stop_frame_failed", %error, "Could not write the dnstap stop frame; the collector will see this stream as ending abnormally");
+    }
+    drop(out);
+    OPEN.lock_recover().retain(|(open, _)| open != path);
 }
 
 pub struct DnstapWriter {
@@ -66,19 +136,22 @@ pub struct DnstapWriter {
 }
 
 impl DnstapWriter {
-    /// Opens the file and writes the start frame. A new file is readable only by the owner,
-    /// since it records client addresses and every query.
+    /// Opens the file and writes the start frame, or joins the stream already writing it. A new
+    /// file is readable only by the owner, since it records client addresses and every query.
     pub fn create(path: &Path, identity: &str) -> io::Result<Self> {
-        let file = onetdns_core::fs::open_private(path, onetdns_core::fs::PrivateOpen::Append)?;
-        let mut w = BufWriter::new(file);
-        write_control_start(&mut w)?;
-        w.flush()?;
+        let mut open = OPEN.lock_recover();
+        let stream = match open.iter().find(|(open, _)| open == path) {
+            Some((_, stream)) => stream.upgrade().ok_or_else(|| {
+                io::Error::other("the previous dnstap stream to this file is still being written")
+            })?,
+            None => {
+                let stream = Arc::new(Stream::start(path)?);
+                open.push((path.to_path_buf(), Arc::downgrade(&stream)));
+                stream
+            }
+        };
         Ok(DnstapWriter {
-            stream: Arc::new(Stream {
-                out: Mutex::new(w),
-                path: path.to_path_buf(),
-                failures: std::sync::atomic::AtomicU64::new(0),
-            }),
+            stream,
             identity: identity.as_bytes().to_vec(),
             version: b"OnetDNS".to_vec(),
         })
@@ -98,14 +171,13 @@ impl DnstapWriter {
         &self.stream.path
     }
 
-    /// Failed writes, exported as a metric.
+    /// Frames that did not reach the file.
     pub fn failures(&self) -> u64 {
-        self.stream
-            .failures
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.stream.backlog.lost.load(Ordering::Relaxed)
     }
 
-    /// Records one response sent to a client. A failure is only counted.
+    /// Records one response sent to a client. Never waits: a frame the queue cannot take is
+    /// dropped and counted.
     pub fn log_client_response(
         &self,
         client: SocketAddr,
@@ -115,18 +187,17 @@ impl DnstapWriter {
     ) {
         let msg = encode_message(client, proto.code(), query_time, response_wire);
         let frame = encode_dnstap(&self.identity, &self.version, &msg);
-        let mut w = self.stream.out.lock_recover();
-        if let Err(e) = write_data_frame(&mut *w, &frame).and_then(|()| w.flush()) {
-            if self
-                .stream
-                .failures
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                == 0
-            {
+        let backlog = &self.stream.backlog;
+        let len = frame.len();
+        if backlog.bytes.fetch_add(len, Ordering::Relaxed) + len > QUEUE_BYTES
+            || self.stream.frames.try_send(frame).is_err()
+        {
+            backlog.bytes.fetch_sub(len, Ordering::Relaxed);
+            if backlog.lose(1) {
                 onetdns_core::warn!(
-                    event = "dnstap.write_failed",
-                    error = %e,
-                    "Could not write dnstap frame"
+                    event = "dnstap.queue_full",
+                    lost = backlog.lost.load(Ordering::Relaxed),
+                    "The dnstap writer is behind; dropping frames and counting them"
                 );
             }
         }
@@ -234,6 +305,86 @@ fn encode_dnstap(identity: &[u8], version: &[u8], message: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    /// Waits for the writer thread to end the stream and close the file.
+    fn finished(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while OPEN.lock_recover().iter().any(|(open, _)| open == path) {
+            assert!(
+                Instant::now() < deadline,
+                "dnstap 기록 스레드가 끝나지 않았습니다"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stalled_reader_does_not_hold_up_queries() {
+        let path = std::env::temp_dir().join(format!(
+            "onetdns_dnstap_fifo_{}_{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
+        ));
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(
+            made.is_ok_and(|status| status.success()),
+            "FIFO를 만들지 못했습니다"
+        );
+        let reader_path = path.clone();
+        let reader = std::thread::spawn(move || File::open(reader_path).unwrap());
+        let writer = DnstapWriter::create(&path, "a").unwrap();
+        let reader = reader.join().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..QUEUE_FRAMES * 2 {
+                writer.log_client_response(
+                    "192.0.2.1:1234".parse().unwrap(),
+                    DnstapProtocol::Udp,
+                    SystemTime::UNIX_EPOCH,
+                    &[0u8; 512],
+                );
+            }
+            let _ = done_tx.send(writer.failures());
+        });
+        let lost = done_rx.recv_timeout(Duration::from_secs(5));
+        drop(reader);
+        finished(&path);
+        let _ = std::fs::remove_file(&path);
+        let lost = lost.expect("읽지 않는 수집기가 질의를 붙잡았습니다");
+        assert!(lost > 0, "큐에 들어가지 못한 프레임을 세야 합니다");
+    }
+
+    #[test]
+    fn a_second_writer_for_a_file_joins_its_stream() {
+        let path = std::env::temp_dir().join(format!(
+            "onetdns_dnstap_join_{}_{:016x}.fstrm",
+            std::process::id(),
+            u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
+        ));
+        {
+            let first = DnstapWriter::create(&path, "a").unwrap();
+            let second = DnstapWriter::create(&path, "b").unwrap();
+            for writer in [&first, &second] {
+                writer.log_client_response(
+                    "192.0.2.1:1234".parse().unwrap(),
+                    DnstapProtocol::Udp,
+                    SystemTime::UNIX_EPOCH,
+                    b"\x00\x01response",
+                );
+            }
+        }
+        finished(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            frame_kinds(&bytes),
+            vec![CONTROL_START, 0, 0, CONTROL_STOP],
+            "같은 파일에 스트림을 하나 더 열었습니다"
+        );
+    }
 
     fn pb_find_bytes(buf: &[u8], field: u32) -> Option<Vec<u8>> {
         let mut p = 0;
@@ -310,6 +461,7 @@ mod tests {
                 b"\x00\x01response",
             );
         }
+        finished(&path);
 
         let mut bytes = Vec::new();
         File::open(&path).unwrap().read_to_end(&mut bytes).unwrap();
@@ -377,6 +529,7 @@ mod tests {
                 b"\x00\x01response",
             );
         }
+        finished(&path);
         let mut bytes = Vec::new();
         File::open(&path).unwrap().read_to_end(&mut bytes).unwrap();
         let _ = std::fs::remove_file(&path);
@@ -392,6 +545,7 @@ mod tests {
             u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
         ));
         drop(DnstapWriter::create(&path, "a").unwrap());
+        finished(&path);
         let rules = onetdns_core::fs::access_rules(&path).unwrap();
         let expected = onetdns_core::fs::private_rules(&path).unwrap();
         std::fs::remove_file(&path).unwrap();

@@ -12,10 +12,15 @@ use std::time::{Duration, Instant};
 fn gated_swap_tracks_emptiness() {
     let views: GatedSwap<Vec<NativeView>> = GatedSwap::from_pointee(Vec::new());
     assert!(!views.present(), "빈 값은 present=false");
+    assert!(
+        views.load_present().is_none(),
+        "비어 있으면 값을 읽지 않아야 합니다"
+    );
 
     views.store(Arc::new(vec![NativeView::default()]));
     assert!(views.present(), "채워지면 present=true");
     assert_eq!(views.load().len(), 1);
+    assert_eq!(views.load_present().map(|views| views.len()), Some(1));
 
     views.store(Arc::new(Vec::new()));
     assert!(!views.present(), "다시 비우면 present=false");
@@ -41,13 +46,13 @@ fn native_server_passes_authority_referral_to_client() {
     let zone = onetdns_authority::parse_zone(root_text, ".").unwrap();
     let mut zs = onetdns_authority::ZoneStore::new();
     zs.add(zone);
-    let store = Arc::new(ArcSwap::new(Arc::new(zs)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FailBackend) as Arc<dyn Resolver>,
         store,
     ));
     let srv = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
             BlockResponse::NxDomain,
@@ -178,7 +183,7 @@ fn server_with_chain(
         Duration::from_secs(2),
     )));
     NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         wrap(base),
@@ -249,7 +254,7 @@ pub(crate) fn update_features(server: &NativeServer, update: impl FnOnce(&mut Na
     server.features.store(Arc::new(features));
 }
 
-pub(crate) fn shared_filter(filter: ArcSwap<BlockEngine>) -> Arc<SharedFilter> {
+pub(crate) fn shared_filter(filter: SnapshotCell<BlockEngine>) -> Arc<SharedFilter> {
     Arc::new(SharedFilter::new(filter.load_full()))
 }
 
@@ -261,7 +266,7 @@ fn bench_native_feature_snapshot_reuse() {
     const ITERS: u64 = 4_000_000;
     const ROUNDS: usize = 6;
 
-    fn once(swap: &ArcSwap<NativeFeatures>, iters: u64) -> f64 {
+    fn once(swap: &SnapshotCell<NativeFeatures>, iters: u64) -> f64 {
         let mut sink = 0usize;
         let started = Instant::now();
         for _ in 0..iters {
@@ -273,7 +278,7 @@ fn bench_native_feature_snapshot_reuse() {
         started.elapsed().as_nanos() as f64 / iters as f64
     }
 
-    fn twice(swap: &ArcSwap<NativeFeatures>, iters: u64) -> f64 {
+    fn twice(swap: &SnapshotCell<NativeFeatures>, iters: u64) -> f64 {
         let mut sink = 0usize;
         let started = Instant::now();
         for _ in 0..iters {
@@ -286,7 +291,7 @@ fn bench_native_feature_snapshot_reuse() {
         started.elapsed().as_nanos() as f64 / iters as f64
     }
 
-    let swap = ArcSwap::from_pointee(NativeFeatures::default());
+    let swap = SnapshotCell::from_pointee(NativeFeatures::default());
     black_box(once(&swap, 100_000));
     black_box(twice(&swap, 100_000));
     let mut one = Vec::with_capacity(ROUNDS);
@@ -344,7 +349,7 @@ fn an_unparsable_query_is_answered_with_formerr_behind_the_usual_gates() {
     assert!(response.questions.is_empty());
 
     let denied = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
             BlockResponse::NxDomain,
@@ -479,9 +484,9 @@ fn ra_and_rcode_query_bits_share_the_normal_cache() {
         86_400,
     ));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -539,7 +544,7 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
     let engine = onetdns_filter::build_from_str("||blocked.example^", "", BlockResponse::NxDomain);
     let (backend, cache) = fixed_answer_cache();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -612,11 +617,17 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
     assert_eq!(Message::parse(&out4.buf).unwrap().header.id, 0x0404);
 
     update_features(&server, |features| features.lanes.wire = false);
+    server.features.take_test_loads();
     let mut out5 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_udp_wire(&third_wire, &ctx(), &mut out5, std::time::Instant::now()),
         WireDisposition::Fallback,
         "경로 조건이 닫히면 담아 둔 답이 있어도 내보내지 않습니다"
+    );
+    assert_eq!(
+        server.features.take_test_loads(),
+        0,
+        "닫힌 wire 경로는 기능 세트를 읽지 않고 넘겨야 합니다"
     );
 }
 
@@ -638,7 +649,7 @@ fn wire_cache_hits_are_timed_from_the_datagram_arrival() {
     );
     let (backend, cache) = fixed_answer_cache();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(BlockEngine::empty(
+        shared_filter(SnapshotCell::from_pointee(BlockEngine::empty(
             BlockResponse::NxDomain,
         ))),
         Arc::new(IpAcl::allow_all()),
@@ -759,13 +770,157 @@ impl Resolver for ShapedAnswer {
     }
 }
 
+#[test]
+fn one_query_loads_the_feature_set_once() {
+    use onetdns_runtime::WireDisposition;
+
+    let zones = Arc::new(SnapshotCell::new(Arc::new(
+        onetdns_authority::ZoneStore::new(),
+    )));
+    let wire = shaped_server(true).with_authority_wire_path(Some(zones), true);
+    let request = Message::query(0x51, ApName::from_str("ok.example").unwrap(), ApRt::A);
+    let packet = request.try_encode().unwrap();
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        wire.handle_udp_wire(&packet, &ctx(), &mut out, Instant::now()),
+        WireDisposition::Respond
+    );
+    out.clear();
+    wire.features.take_test_loads();
+    assert_eq!(
+        wire.handle_udp_wire(&packet, &ctx(), &mut out, Instant::now()),
+        WireDisposition::Respond,
+        "두 번째 질의는 캐시에서 답해야 합니다"
+    );
+    assert_eq!(
+        wire.features.take_test_loads(),
+        1,
+        "권한 경로와 캐시 경로가 기능 세트를 함께 써야 합니다"
+    );
+
+    update_features(&wire, |features| {
+        features.lanes.wire = false;
+        features.lanes.authority = false;
+    });
+    wire.features.take_test_loads();
+    out.clear();
+    assert_eq!(
+        wire.handle_udp_wire(&packet, &ctx(), &mut out, Instant::now()),
+        WireDisposition::Fallback
+    );
+    assert_eq!(
+        wire.features.take_test_loads(),
+        0,
+        "닫힌 경로는 기능 세트를 읽지 않고 넘겨야 합니다"
+    );
+
+    let plain = shaped_server(false);
+    plain.features.take_test_loads();
+    plain.handle(&request, &ctx()).expect("일반 경로 응답");
+    assert_eq!(
+        plain.features.take_test_loads(),
+        1,
+        "일반 경로가 질의 하나에 기능 세트를 한 번만 읽어야 합니다"
+    );
+}
+
+#[test]
+fn one_query_decides_access_once() {
+    struct CountingAcl(AtomicUsize);
+    impl onetdns_core::AccessControl for CountingAcl {
+        fn check(&self, _: &onetdns_core::ClientInfo) -> onetdns_core::AclDecision {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            onetdns_core::AclDecision::Allow
+        }
+        fn drops(&self, _: std::net::IpAddr) -> Option<onetdns_core::DropReason> {
+            None
+        }
+    }
+
+    let acl = Arc::new(CountingAcl(AtomicUsize::new(0)));
+    let layer = crate::cache::CacheLayer::new(Arc::new(ShapedAnswer), 64, 1, 0, 86_400, 0, 86_400);
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        acl.clone(),
+        vec![],
+        Arc::new(layer),
+        60,
+    );
+    let request = Message::query(0x52, ApName::from_str("ok.example").unwrap(), ApRt::A);
+    server.handle(&request, &ctx()).expect("일반 경로 응답");
+    assert_eq!(
+        acl.0.load(Ordering::Relaxed),
+        1,
+        "질의 하나의 접근 판정은 한 번이어야 합니다"
+    );
+}
+
+#[test]
+fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
+    use onetdns_runtime::WireDisposition;
+
+    for response in [
+        BlockResponse::NxDomain,
+        BlockResponse::ZeroIp,
+        BlockResponse::Refused,
+        BlockResponse::NoData,
+    ] {
+        let layer =
+            crate::cache::CacheLayer::new(Arc::new(ShapedAnswer), 64, 1, 0, 86_400, 0, 86_400);
+        let cache = layer.handle();
+        let server = NativeServer::new(
+            shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
+                "||target.example^",
+                "",
+                response,
+            ))),
+            Arc::new(IpAcl::allow_all()),
+            vec![],
+            Arc::new(layer),
+            60,
+        )
+        .with_wire_fast_path(Some((
+            crate::wirecache::WireEntryFactory::new(0, 86_400),
+            cache.clone(),
+        )));
+        let packet = Message::query(0x61, ApName::from_str("alias.example").unwrap(), ApRt::A)
+            .try_encode()
+            .unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        assert_eq!(
+            server.handle_udp_wire(&packet, &ctx(), &mut out, Instant::now()),
+            WireDisposition::Respond
+        );
+        let answer = Message::parse(&out.buf).unwrap();
+        assert!(
+            !answer
+                .answers
+                .iter()
+                .any(|record| record.rdata == ApRData::A(Ipv4Addr::new(192, 0, 2, 20))),
+            "{response:?}: CNAME 뒤의 이름이 막혀야 합니다"
+        );
+
+        let tag = server
+            .features
+            .load()
+            .wire_tag(server.filter.load().as_arc());
+        let scanned = crate::wirecache::scan_query(&packet).unwrap();
+        assert!(
+            cache.wire_get(scanned.key(), tag, Instant::now()).is_none(),
+            "{response:?}: CNAME 뒤에서 막힌 답이 빠른 경로 캐시에 담겼습니다"
+        );
+    }
+}
+
 pub(crate) fn shaped_server(with_wire: bool) -> NativeServer {
     let layer = crate::cache::CacheLayer::new(Arc::new(ShapedAnswer), 64, 1, 0, 86_400, 0, 86_400);
     let cache = layer.handle();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(layer),
@@ -795,9 +950,9 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
             .unwrap(),
         );
         let empty_filter = || {
-            shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-                BlockResponse::NxDomain,
-            )))
+            shared_filter(SnapshotCell::from_pointee(
+                onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+            ))
         };
 
         if mode < 2 {
@@ -896,9 +1051,9 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     let _ = wire_cache.set(handle.clone());
     let local = crate::layers::LocalAddressLayer::new(Arc::new(cache), addresses, Some(wire_cache));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(local),
@@ -1037,9 +1192,9 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
     )
     .unwrap();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(stub),
@@ -1074,15 +1229,15 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n*.wild IN A 192.0.2.99\n";
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         authority,
@@ -1279,15 +1434,15 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     let zone_text = "$ORIGIN resolver.arpa.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n_dns IN A 192.0.2.9\nwww IN A 192.0.2.10\n";
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "resolver.arpa").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         authority,
@@ -1347,7 +1502,7 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
     ] {
         zones.add(onetdns_authority::parse_zone(text, origin).unwrap());
     }
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let local_only = Arc::new(crate::layers::LocalOnlyLayer::new(
         Arc::new(FixedAnswer),
         Arc::new(crate::layers::LocalOnlyNames::new(true, true, true)),
@@ -1358,9 +1513,9 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
         store.clone(),
     ));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         authority,
@@ -1457,15 +1612,15 @@ fn authoritative_external_alias_is_not_replaced_with_servfail() {
     let zone_text = "$ORIGIN alias.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nalias IN CNAME outside.example.\nold IN DNAME target.example.\n";
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "alias.test").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store,
     ));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         authority,
@@ -1518,7 +1673,7 @@ fn authoritative_external_alias_is_not_replaced_with_servfail() {
 #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
 fn bench_authoritative_exact_wire_vs_structured_path() {
     fn authority_server(
-        store: Arc<ArcSwap<onetdns_authority::ZoneStore>>,
+        store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
         direct: bool,
     ) -> NativeServer {
         let authority = Arc::new(crate::layers::AuthorityLayer::new(
@@ -1526,9 +1681,9 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
             store.clone(),
         ));
         let server = NativeServer::new(
-            shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-                BlockResponse::NxDomain,
-            ))),
+            shared_filter(SnapshotCell::from_pointee(
+                onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+            )),
             Arc::new(IpAcl::allow_all()),
             vec![],
             authority,
@@ -1716,7 +1871,7 @@ fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
     assert!(engine.is_trivially_allow(), "빈 필터는 자명-허용");
     let (backend, cache) = fixed_answer_cache();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -1762,7 +1917,7 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
         crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
     let response_cache = cache_layer.handle();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(cache_layer),
@@ -1813,9 +1968,9 @@ fn lane_runtime_replacement_is_generation_atomic() {
     let new_layer = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 32, 1, 0, 300, 0, 300);
     let new_cache = new_layer.handle();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(old_layer),
@@ -1863,9 +2018,9 @@ fn lane_runtime_replacement_applies_the_new_ttl_policy() {
     let old_cache = old_layer.handle();
     let slot = Arc::new(ResolverSlot::new(Arc::new(old_layer)));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         slot.clone(),
@@ -1937,7 +2092,7 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
         ]);
     let (backend, cache) = fixed_answer_cache();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![limiter.clone()],
         backend,
@@ -2064,9 +2219,9 @@ fn mock_private_upstream() -> SocketAddr {
 
 fn server_with_upstream(upstream: SocketAddr) -> NativeServer {
     NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(NativeBackend::Forward(Forwarder::new(
@@ -2267,9 +2422,9 @@ fn client_subnet_is_echoed_only_when_the_query_carried_one() {
 #[test]
 fn ede_passthrough_from_upstream() {
     let srv = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(NativeBackend::Forward(Forwarder::new(
@@ -2311,9 +2466,9 @@ fn resolver_failure_carries_diagnostic_ede() {
 
     let srv = |failure: ResolveFailure| {
         NativeServer::new(
-            shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-                BlockResponse::NxDomain,
-            ))),
+            shared_filter(SnapshotCell::from_pointee(
+                onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+            )),
             Arc::new(IpAcl::allow_all()),
             vec![],
             Arc::new(FailBackend(failure)),
@@ -2373,9 +2528,9 @@ fn resolver_failure_carries_diagnostic_ede() {
 #[test]
 fn acl_denied_query_carries_prohibited_ede() {
     let srv = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::new(vec![], vec![], false)),
         vec![],
         Arc::new(FixedRcode(ResponseCode::NoError.0)),
@@ -2431,7 +2586,7 @@ fn rpz_ip_blocks_resolved_answer() {
     ));
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let srv = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(NativeBackend::Forward(Forwarder::new(
@@ -2455,7 +2610,7 @@ fn rpz_ip_blocks_resolved_answer() {
         .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(7, 7, 7, 7))));
 }
 
-pub(crate) fn big_zone_store(n: usize) -> Arc<ArcSwap<onetdns_authority::ZoneStore>> {
+pub(crate) fn big_zone_store(n: usize) -> Arc<SnapshotCell<onetdns_authority::ZoneStore>> {
     let mut zone_text = String::from(
         "$ORIGIN big.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n",
     );
@@ -2470,7 +2625,7 @@ pub(crate) fn big_zone_store(n: usize) -> Arc<ArcSwap<onetdns_authority::ZoneSto
     let zone = onetdns_authority::parse_zone(&zone_text, "big.test").unwrap();
     let mut zs = onetdns_authority::ZoneStore::new();
     zs.add(zone);
-    Arc::new(ArcSwap::new(Arc::new(zs)))
+    Arc::new(SnapshotCell::new(Arc::new(zs)))
 }
 
 struct ActivePermitLimiter;
@@ -2503,15 +2658,15 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![Arc::new(LateActivatingLimiter {
             asked: std::sync::atomic::AtomicUsize::new(0),
@@ -2552,15 +2707,15 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     }
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(&zone_text, "wide.test").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         authority,
@@ -2617,15 +2772,15 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
     );
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "any.test").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         authority,
@@ -2969,7 +3124,7 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
     .unwrap();
     let mut zs = onetdns_authority::ZoneStore::new();
     zs.add(onetdns_authority::source::load_zone_file(&path, "example.com").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zs)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let origin = ApName::from_str("example.com").unwrap();
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
@@ -3064,14 +3219,14 @@ fn ddns_server(
     text: &str,
     origin: &str,
 ) -> (
-    Arc<ArcSwap<onetdns_authority::ZoneStore>>,
+    Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
     NativeServer,
     UpdateZoneFile,
 ) {
     let (file, zone) = UpdateZoneFile::new(text, origin);
     let mut zs = onetdns_authority::ZoneStore::new();
     zs.add(zone);
-    let store = Arc::new(ArcSwap::new(Arc::new(zs)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
         .with_ddns(
@@ -3083,7 +3238,7 @@ fn ddns_server(
 }
 
 fn ddns_fixture() -> (
-    Arc<ArcSwap<onetdns_authority::ZoneStore>>,
+    Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
     NativeServer,
     UpdateZoneFile,
 ) {
@@ -3106,7 +3261,7 @@ fn ddns_update(records: Vec<ApRecord>) -> Message {
 }
 
 fn ddns_count(
-    store: &Arc<ArcSwap<onetdns_authority::ZoneStore>>,
+    store: &Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
     name: &str,
     rtype: ApRt,
 ) -> usize {
@@ -3441,7 +3596,7 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
     let zone_text = "$ORIGIN rec.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "rec.test").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
@@ -3459,9 +3614,9 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         onetdns_control::PersistOpts::default(),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::new(
             vec!["127.0.0.0/8".parse().unwrap()],
             vec![],
@@ -3843,7 +3998,7 @@ fn ixfr_returns_incremental_after_ddns() {
     let (file, zone) = UpdateZoneFile::new(zone_text, "ix.test");
     let mut zs = onetdns_authority::ZoneStore::new();
     zs.add(zone);
-    let store = Arc::new(ArcSwap::new(Arc::new(zs)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let notified = Arc::new(std::sync::Mutex::new(Vec::new()));
     let notified_sink = notified.clone();
     let srv = server("")
@@ -4018,7 +4173,7 @@ fn per_client_upstream_match_prefers_specific_resolver() {
     let default = mock_upstream();
     let specific = mock_upstream();
     let s = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
             BlockResponse::NxDomain,
@@ -4096,10 +4251,9 @@ fn filter_block_records_the_subscription_list() {
         onetdns_control::PersistOpts::default(),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::new(
-            parts,
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(NativeBackend::Forward(Forwarder::new(
@@ -4145,7 +4299,7 @@ fn rewrite_uses_local_ttl_instead_of_block_ttl() {
     let block_ttl = Arc::new(AtomicU32::new(60));
     let local_ttl = Arc::new(AtomicU32::new(17));
     let s = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(NativeBackend::Forward(Forwarder::new(
@@ -4405,7 +4559,7 @@ fn acl_drop_withholds_cached_wire_answers() {
 
     let (backend, cache) = fixed_answer_cache();
     let mut server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
             BlockResponse::NxDomain,
@@ -4446,15 +4600,15 @@ fn acl_drop_withholds_authoritative_wire_answers() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
-    let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
     let mut server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         authority,
@@ -4732,7 +4886,7 @@ fn rewrite_log_names_the_rule_target() {
 fn cname_to_a_noresponse_name_answers_nothing() {
     let with_rules = |rules: &str| {
         NativeServer::new(
-            shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+            shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
                 rules,
                 "",
                 BlockResponse::NxDomain,
@@ -4912,7 +5066,7 @@ fn reactor_lane_defers_dropped_clients_to_sync_path() {
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
             BlockResponse::NxDomain,
@@ -4951,7 +5105,7 @@ fn reactor_lane_caps_pending_clients() {
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
             "",
             BlockResponse::NxDomain,
@@ -5014,7 +5168,7 @@ fn reactor_lane_defers_closed_gate_and_ns_rpz_to_sync_path() {
             .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
         );
         NativeServer::new(
-            shared_filter(ArcSwap::from_pointee(engine)),
+            shared_filter(SnapshotCell::from_pointee(engine)),
             Arc::new(IpAcl::allow_all()),
             vec![],
             backend,
@@ -5077,9 +5231,9 @@ fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
 
     let (backend, cache) = fixed_answer_cache();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -5141,9 +5295,9 @@ fn chain_only_names_skip_the_reactor_lane_and_other_names_keep_it() {
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -5194,9 +5348,9 @@ fn ddr_only_preempts_its_owner_in_the_reactor_lane() {
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -5230,9 +5384,9 @@ fn lenient_cookie_keeps_plain_reactor_and_defers_cookie_requests() {
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -5293,7 +5447,7 @@ fn reactor_submit_charges_rate_limit_once_across_fallback() {
             .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
         );
         NativeServer::new(
-            shared_filter(ArcSwap::from_pointee(engine)),
+            shared_filter(SnapshotCell::from_pointee(engine)),
             Arc::new(IpAcl::allow_all()),
             vec![limiter],
             backend,
@@ -5481,9 +5635,9 @@ fn parity_server_with(
         crate::cache::CacheLayer::new(backend, 64, 1, 0, 86_400, 0, 86_400).with_recorder(recorder);
     let cache = layer.handle();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(layer),
@@ -5793,9 +5947,9 @@ fn probe_lane_retry_fallback_head_of_line_delay() {
         crate::cache::CacheLayer::new(Arc::new(SlowAnswer(FALLBACK)), 64, 1, 0, 86_400, 0, 0);
     let cache = layer.handle();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(layer),
@@ -5872,9 +6026,9 @@ fn reactor_lane_retry_is_resolved_by_the_sync_chain_not_servfail() {
             .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -5951,9 +6105,9 @@ fn reactor_lane_fallback_failure_keeps_its_reason() {
             .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(layer),
@@ -6017,9 +6171,9 @@ fn reactor_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
             .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -6081,8 +6235,8 @@ fn pump_lane_until_answered(server: &NativeServer) -> Vec<(std::net::SocketAddr,
 
 #[cfg(unix)]
 #[test]
-/// The lane picks the answer with the feature set at submit; tagging it with the set at completion
-/// would serve an answer chosen under old conditions as a cache hit under the new config.
+/// The lane picks the answer with the feature set and filter at submit; tagging it with those at
+/// completion would serve an answer chosen under old conditions as a cache hit under the new config.
 fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
     use onetdns_runtime::{ReactorDisposition, WireDisposition};
 
@@ -6093,9 +6247,9 @@ fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
             .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::BlockEngine::empty(
-            BlockResponse::NxDomain,
-        ))),
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -6107,7 +6261,7 @@ fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
     )))
     .with_reactor_lane(recursor, cache, 32);
 
-    let resolve = |name: &str, reload_after_submit: bool| {
+    let resolve = |name: &str, reload_after_submit: fn(&NativeServer)| {
         let packet = Message::query(0x32, ApName::from_str(name).unwrap(), ApRt::A)
             .try_encode()
             .unwrap();
@@ -6117,9 +6271,7 @@ fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
             ReactorDisposition::Submitted,
             "{name}: 레인이 받아야 확인할 수 있습니다"
         );
-        if reload_after_submit {
-            update_features(&server, |features| features.wire_epoch += 1);
-        }
+        reload_after_submit(&server);
         assert_eq!(
             pump_lane_until_answered(&server).len(),
             1,
@@ -6130,14 +6282,23 @@ fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
     };
 
     assert_eq!(
-        resolve("okfresh.", false),
+        resolve("okfresh.", |_| {}),
         WireDisposition::Respond,
         "같은 세대 안에서 끝난 레인의 답은 wire 항목으로 나가야 합니다"
     );
     assert_eq!(
-        resolve("okstale.", true),
+        resolve("okstale.", |server| update_features(server, |features| {
+            features.wire_epoch += 1
+        })),
         WireDisposition::Fallback,
         "맡긴 뒤 세대가 바뀌었는데 레인의 답이 새 세대의 wire 항목으로 나갔습니다"
+    );
+    assert_eq!(
+        resolve("okrefiltered.", |server| server.filter.store(Arc::new(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain)
+        ))),
+        WireDisposition::Fallback,
+        "맡긴 뒤 필터가 바뀌었는데 레인의 답이 새 필터의 wire 항목으로 나갔습니다"
     );
 }
 
@@ -6189,7 +6350,7 @@ fn reactor_lane_applies_cname_uncloaking_to_resolved_answers() {
             .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "||tracker.evil.example^",
             "",
             BlockResponse::NxDomain,
@@ -6256,7 +6417,7 @@ fn reactor_lane_answers_nothing_when_a_cname_target_has_noresponse() {
     );
     let (recorder, stats) = querylog_recorder();
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "||tracker.evil.example^$dnsrewrite=NORESPONSE",
             "",
             BlockResponse::NxDomain,
@@ -6355,7 +6516,7 @@ fn dns64_upstream() -> SocketAddr {
 fn dns64_synthesizes_aaaa() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(NativeBackend::Forward(Forwarder::new(
@@ -6417,7 +6578,7 @@ fn dns64_servfail_aaaa_upstream() -> SocketAddr {
 fn dns64_does_not_mask_servfail() {
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let s = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(NativeBackend::Forward(Forwarder::new(
@@ -6599,7 +6760,7 @@ fn local_answers_win_over_the_local_only_cut() {
     let cut: Arc<dyn Resolver> = Arc::new(crate::layers::LocalOnlyLayer::new(base, names, ttl));
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         Arc::new(StaticFirst { local, inner: cut }),
@@ -6696,7 +6857,7 @@ fn each_answered_query_counts_its_rule_once() {
     )
     .with_hit_tracking(true);
     let server = NativeServer::new(
-        shared_filter(ArcSwap::from_pointee(engine)),
+        shared_filter(SnapshotCell::from_pointee(engine)),
         Arc::new(IpAcl::allow_all()),
         vec![],
         backend,
@@ -6788,7 +6949,7 @@ fn wire_lane_block_answers_match_the_normal_path() {
         let (backend, cache) = fixed_answer_cache();
         let engine = onetdns_filter::build_from_str("||blocked.example^", "", block);
         let server = NativeServer::new(
-            shared_filter(ArcSwap::from_pointee(engine)),
+            shared_filter(SnapshotCell::from_pointee(engine)),
             Arc::new(IpAcl::allow_all()),
             vec![],
             backend,

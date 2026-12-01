@@ -120,6 +120,8 @@ pub(crate) struct LaneClient {
     /// entry. A set swapped in meanwhile would tag an answer chosen under the old conditions with
     /// the new generation, and it would keep going out after those conditions changed.
     pub(crate) features: Arc<NativeFeatures>,
+    /// Read at submission with `features`, for the same reason.
+    pub(crate) filter: Arc<onetdns_filter::BlockEngine>,
 }
 
 #[cfg(unix)]
@@ -222,7 +224,6 @@ impl NativeServer {
             return;
         }
         let runtime = st.runtime.clone();
-        let filter = self.filter.load();
         let mut w = onetdns_proto::Writer::with_limit(1232);
         for comp in comps {
             let (token, lane_answer) = match comp {
@@ -259,6 +260,7 @@ impl NativeServer {
             };
             let req = &cl.request;
             let f = &cl.features;
+            let filter = &cl.filter;
 
             let timer = onetdns_control::RequestTimer::start_at(cl.submitted);
             let mut resp = match lane_answer {
@@ -311,7 +313,7 @@ impl NativeServer {
             runtime.cache.store(cl.epoch, req, &resp);
 
             let uncloaked = (!filter.is_trivially_allow())
-                .then(|| Self::cname_uncloak(&filter, &resp.answers, &cl.client, true))
+                .then(|| Self::cname_uncloak(filter, &resp.answers, &cl.client, true))
                 .flatten();
             let blocked = uncloaked.is_some();
             let q = &req.questions[0];
@@ -367,7 +369,7 @@ impl NativeServer {
                         cl.epoch,
                         scanned.key(),
                         &w.buf,
-                        f.wire_tag(filter.as_arc()),
+                        f.wire_tag(filter),
                         String::new(),
                         std::time::Instant::now(),
                     );

@@ -67,6 +67,14 @@ impl NetIndex {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    pub fn contains(&self, addr: &IpAddr) -> bool {
+        self.longest(addr).is_some()
+    }
+
     /// The list position of the longest network holding `addr`, with its prefix length.
     pub fn longest(&self, addr: &IpAddr) -> Option<(u8, usize)> {
         match addr {

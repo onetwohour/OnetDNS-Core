@@ -5,7 +5,7 @@ use std::sync::Arc;
 use onetdns_config::Config;
 use zeroize::Zeroizing;
 
-use crate::atomic_file::{atomic_write_secret, replace_file, FileBackup};
+use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
 use crate::config_apply::SecondaryRestart;
 use crate::edge::EdgeServices;
 use crate::{
@@ -68,7 +68,7 @@ pub(crate) fn spawn_zsk_rollover(
                     Some(state) => state,
                     None => {
                         let state = rollover::RollState::stable(now);
-                        if let Err(e) = atomic_write_secret(&sp, state.serialize().as_bytes()) {
+                        if let Err(e) = atomic_write_private(&sp, state.serialize().as_bytes()) {
                             onetdns_core::error!(event = "dnssec.zsk_init_save_failed", zone = %origin.to_ascii_lower(), error = %e, "Could not save the initial ZSK rollover state; not starting the rollover");
                             continue;
                         }
@@ -108,7 +108,7 @@ pub(crate) fn spawn_zsk_rollover(
                     continue;
                 }
 
-                if let Err(e) = atomic_write_secret(&sp, next_state.serialize().as_bytes()) {
+                if let Err(e) = atomic_write_private(&sp, next_state.serialize().as_bytes()) {
                     if let Err(rollback_err) = key_backup.restore(zsk) {
                         onetdns_core::error!(event = "dnssec.zsk_save_and_restore_failed", zone = %origin.to_ascii_lower(), error = %e, rollback_error = %rollback_err, "Saving ZSK state and restoring the keys both failed");
                     } else {
@@ -165,9 +165,9 @@ pub(crate) fn rollover_restart(
 
 /// Signed zones and their keys. Key rolls and config changes swap this one handle.
 pub(crate) type SharedZoneSigners =
-    Arc<onetdns_core::ArcSwap<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>>;
+    Arc<onetdns_core::SnapshotCell<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>>;
 
-pub(crate) type ZoneStoreHandle = Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>;
+pub(crate) type ZoneStoreHandle = Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>;
 
 /// Rebuilds the zones whose keys rolled.
 pub(crate) type ZoneKeyReload =
@@ -227,7 +227,7 @@ fn apply_roll_transition(
             match onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), random_seed())
                 .to_pkcs8_pem()
             {
-                Some(pem) => match atomic_write_secret(&next, pem.as_bytes()) {
+                Some(pem) => match atomic_write_private(&next, pem.as_bytes()) {
                     Ok(()) => {
                         onetdns_core::info!(event = "dnssec.zsk_next_published", zone = %origin.to_ascii_lower(), "Pre-published the next ZSK");
                         true
@@ -337,7 +337,7 @@ fn load_or_create_key_pem(
     let pem = s
         .to_pkcs8_pem()
         .ok_or_else(|| format!("Could not convert the {label} DNSSEC key to PKCS#8"))?;
-    if let Err(e) = atomic_write_secret(path, pem.as_bytes()) {
+    if let Err(e) = atomic_write_private(path, pem.as_bytes()) {
         return Err(format!(
             "Could not save {label} DNSSEC key '{}': {e}",
             path.display()

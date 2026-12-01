@@ -48,16 +48,15 @@ impl Resolver for FallbackLayer {
                     .additionals
                     .retain(|record| record.rtype == RecordType::OPT);
 
-                match self.fallback.resolve(&fallback_req) {
-                    Some(mut response) => {
+                match self.fallback.resolve_outcome(&fallback_req) {
+                    ResolveOutcome::Response(mut response) => {
                         response.header.id = req.header.id;
                         response.header.opcode = req.header.opcode;
                         response.header.recursion_desired = req.header.recursion_desired;
                         response.questions = req.questions.clone();
                         ResolveOutcome::Response(response)
                     }
-
-                    None => ResolveOutcome::Failure(ResolveFailure::TransportExhausted),
+                    failure @ ResolveOutcome::Failure(_) => failure,
                 }
             }
         }
@@ -205,6 +204,18 @@ mod tests {
         );
         assert_eq!(primary.calls.load(Ordering::SeqCst), 1);
         assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn fallback_failure_keeps_its_kind() {
+        let layer = FallbackLayer::new(TransportFailureMock::new(), PermanentFailureMock::new());
+        assert!(
+            matches!(
+                layer.resolve_outcome(&query("x.test", RecordType::A)),
+                ResolveOutcome::Failure(ResolveFailure::Permanent(_))
+            ),
+            "대체 경로의 영구 실패가 전송 실패로 바뀌면 안 됩니다"
+        );
     }
 
     #[test]

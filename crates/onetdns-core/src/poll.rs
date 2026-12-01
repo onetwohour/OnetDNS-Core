@@ -1,24 +1,102 @@
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::OnceLock;
 use std::time::Duration;
 
-/// Returns true when the socket became readable in time. An error state counts as readable; the
-/// call that follows reports it.
-///
-/// Unlike a receive timeout or a non-blocking socket, waiting this way leaves the socket's options
-/// alone. A listening socket handed to another process shares those options with it.
 #[cfg(unix)]
-pub fn readable(socket: &impl std::os::fd::AsRawFd, timeout: Duration) -> io::Result<bool> {
-    let millis = poll_millis(timeout);
-    let mut entry = libc::pollfd {
-        fd: socket.as_raw_fd(),
-        events: libc::POLLIN,
+type Entry = libc::pollfd;
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Entry {
+    fd: usize,
+    events: i16,
+    revents: i16,
+}
+
+#[cfg(windows)]
+const POLLRDNORM: i16 = 0x0100;
+#[cfg(windows)]
+const POLLWRNORM: i16 = 0x0010;
+
+/// Readable, or in an error state that the next call reports.
+#[cfg(unix)]
+const READY: i16 = libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+#[cfg(windows)]
+const READY: i16 = POLLRDNORM | 0x0001 | 0x0002 | 0x0004;
+
+#[cfg(windows)]
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    fn WSAPoll(fds: *mut Entry, count: u32, timeout_ms: i32) -> i32;
+}
+
+#[cfg(unix)]
+pub use std::os::fd::AsFd as AsSocket;
+#[cfg(windows)]
+pub use std::os::windows::io::AsSocket;
+
+/// What a wait watches a socket for. An error state ends the wait either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interest {
+    Read,
+    Write,
+}
+
+#[cfg(unix)]
+fn entry(fd: std::os::fd::RawFd, interest: Interest) -> Entry {
+    libc::pollfd {
+        fd,
+        events: match interest {
+            Interest::Read => libc::POLLIN,
+            Interest::Write => libc::POLLOUT,
+        },
         revents: 0,
-    };
+    }
+}
+
+#[cfg(windows)]
+fn entry(socket: std::os::windows::io::RawSocket, interest: Interest) -> Entry {
+    Entry {
+        fd: socket as usize,
+        events: match interest {
+            Interest::Read => POLLRDNORM,
+            Interest::Write => POLLWRNORM,
+        },
+        revents: 0,
+    }
+}
+
+#[cfg(unix)]
+fn watch(socket: &(impl AsSocket + ?Sized), interest: Interest) -> Entry {
+    use std::os::fd::AsRawFd;
+    entry(socket.as_fd().as_raw_fd(), interest)
+}
+
+#[cfg(windows)]
+fn watch(socket: &(impl AsSocket + ?Sized), interest: Interest) -> Entry {
+    use std::os::windows::io::AsRawSocket;
+    entry(socket.as_socket().as_raw_socket(), interest)
+}
+
+/// How many entries became ready in time.
+fn poll(entries: &mut [Entry], timeout: Duration) -> io::Result<usize> {
+    if entries.is_empty() {
+        std::thread::sleep(timeout);
+        return Ok(0);
+    }
+    let millis = poll_millis(timeout);
     loop {
-        // SAFETY: one entry holding a live descriptor, borrowed for the whole call.
-        let ready = unsafe { libc::poll(&mut entry, 1, millis) };
-        if ready >= 0 {
-            return Ok(ready > 0);
+        // SAFETY: the entries are borrowed for the whole call and hold plain descriptor numbers.
+        #[cfg(unix)]
+        let ready =
+            unsafe { libc::poll(entries.as_mut_ptr(), entries.len() as libc::nfds_t, millis) };
+        // SAFETY: as above.
+        #[cfg(windows)]
+        let ready = unsafe { WSAPoll(entries.as_mut_ptr(), entries.len() as u32, millis) };
+        if let Ok(ready) = usize::try_from(ready) {
+            return Ok(ready);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -27,36 +105,135 @@ pub fn readable(socket: &impl std::os::fd::AsRawFd, timeout: Duration) -> io::Re
     }
 }
 
+/// Returns true when the socket became readable in time. An error state counts as readable; the
+/// call that follows reports it.
+///
+/// Unlike a receive timeout or a non-blocking socket, waiting this way leaves the socket's options
+/// alone. A listening socket handed to another process shares those options with it.
+#[cfg(unix)]
+pub fn readable(socket: &impl std::os::fd::AsRawFd, timeout: Duration) -> io::Result<bool> {
+    poll(&mut [entry(socket.as_raw_fd(), Interest::Read)], timeout).map(|ready| ready > 0)
+}
+
 #[cfg(windows)]
 pub fn readable(
     socket: &impl std::os::windows::io::AsRawSocket,
     timeout: Duration,
 ) -> io::Result<bool> {
-    const POLLRDNORM: i16 = 0x0100;
+    poll(
+        &mut [entry(socket.as_raw_socket(), Interest::Read)],
+        timeout,
+    )
+    .map(|ready| ready > 0)
+}
 
-    #[repr(C)]
-    struct PollFd {
-        fd: usize,
-        events: i16,
-        revents: i16,
-    }
+/// Like `readable`, for room to write; a connect in progress ends with this.
+pub(crate) fn writable(socket: &impl AsSocket, timeout: Duration) -> io::Result<bool> {
+    poll(&mut [watch(socket, Interest::Write)], timeout).map(|ready| ready > 0)
+}
 
-    #[link(name = "ws2_32")]
-    unsafe extern "system" {
-        fn WSAPoll(fds: *mut PollFd, count: u32, timeout_ms: i32) -> i32;
-    }
+/// Sockets `any_ready` watches at most.
+pub const MAX_WATCHED: usize = 8;
 
-    let mut entry = PollFd {
-        fd: socket.as_raw_socket() as usize,
-        events: POLLRDNORM,
+/// Like `readable`, for several sockets at once, each watched for its own interest: true when any
+/// became ready in time.
+pub fn any_ready<'a>(
+    sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let mut entries = [Entry {
+        fd: 0 as _,
+        events: 0,
         revents: 0,
-    };
-    // SAFETY: one entry holding a live socket, borrowed for the whole call.
-    let ready = unsafe { WSAPoll(&mut entry, 1, poll_millis(timeout)) };
-    if ready < 0 {
-        return Err(io::Error::last_os_error());
+    }; MAX_WATCHED];
+    let mut count = 0;
+    for (socket, interest) in sockets {
+        *entries.get_mut(count).ok_or(io::ErrorKind::InvalidInput)? = watch(socket, interest);
+        count += 1;
     }
-    Ok(ready > 0)
+    poll(&mut entries[..count], timeout).map(|ready| ready > 0)
+}
+
+/// Waits on any number of sockets. It keeps its buffer between waits, so a wait allocates nothing
+/// once the set has been as large before.
+#[derive(Default)]
+pub struct PollSet {
+    entries: Vec<Entry>,
+}
+
+impl PollSet {
+    /// Waits until one of `sockets` is readable or `timeout` passes. `readable(i)` then tells
+    /// whether the `i`th was; an error state counts as readable.
+    pub fn wait<'a>(
+        &mut self,
+        sockets: impl IntoIterator<Item = &'a UdpSocket>,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        self.entries.clear();
+        self.entries.extend(
+            sockets
+                .into_iter()
+                .map(|socket| watch(socket, Interest::Read)),
+        );
+        let result = poll(&mut self.entries, timeout);
+        if result.is_err() {
+            self.entries.clear();
+        }
+        result.map(drop)
+    }
+
+    pub fn readable(&self, index: usize) -> bool {
+        self.entries
+            .get(index)
+            .is_some_and(|entry| entry.revents & READY != 0)
+    }
+}
+
+/// A loopback socket a thread waits on along with its others, so that another thread can end the
+/// wait with `ring`. Only loopback reaches it, so a forged datagram can only end a wait early.
+pub struct Bell {
+    socket: UdpSocket,
+    addr: SocketAddr,
+}
+
+impl Bell {
+    pub fn new() -> io::Result<Self> {
+        let socket = crate::udp::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.set_nonblocking(true)?;
+        let addr = socket.local_addr()?;
+        Ok(Bell { socket, addr })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
+    /// Reads the rings that ended a wait, so the next wait blocks again.
+    pub fn drain(&self) {
+        let mut buf = [0u8; 8];
+        for _ in 0..64 {
+            if self.socket.recv_from(&mut buf).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+/// Ends the wait of the thread holding the `Bell` at `addr`.
+pub fn ring(addr: SocketAddr) {
+    static RINGER: OnceLock<UdpSocket> = OnceLock::new();
+    let ringer = match RINGER.get() {
+        Some(ringer) => ringer,
+        None => match crate::udp::bind((Ipv4Addr::LOCALHOST, 0)) {
+            Ok(socket) => RINGER.get_or_init(|| socket),
+            Err(_) => return,
+        },
+    };
+    let _ = ringer.send_to(&[0], addr);
 }
 
 /// Rounds up, so a short timeout does not become a zero-length poll that never waits.
@@ -67,7 +244,6 @@ fn poll_millis(timeout: Duration) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
     use std::time::Instant;
 
     #[test]
@@ -80,5 +256,95 @@ mod tests {
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.send_to(b"x", socket.local_addr().unwrap()).unwrap();
         assert!(readable(&socket, Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn any_ready_wakes_for_any_watched_socket() {
+        let quiet = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let busy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let reading = |sockets: &[&UdpSocket], timeout| {
+            any_ready(
+                sockets
+                    .iter()
+                    .map(|socket| (*socket as &dyn AsSocket, Interest::Read)),
+                timeout,
+            )
+        };
+        let started = Instant::now();
+        assert!(!reading(&[&quiet, &busy], Duration::from_millis(30)).unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(25));
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.send_to(b"x", busy.local_addr().unwrap()).unwrap();
+        assert!(reading(&[&quiet, &busy], Duration::from_secs(5)).unwrap());
+
+        assert!(
+            reading(&[&quiet; MAX_WATCHED + 1], Duration::ZERO).is_err(),
+            "감시 상한을 넘는 소켓 목록을 받았습니다"
+        );
+    }
+
+    #[test]
+    fn a_write_interest_wakes_for_room_to_write_and_a_read_one_does_not() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _accepted = listener.accept().unwrap();
+        assert!(writable(&stream, Duration::from_secs(5)).unwrap());
+        let started = Instant::now();
+        assert!(!any_ready(
+            [(&stream as &dyn AsSocket, Interest::Read)],
+            Duration::from_millis(30)
+        )
+        .unwrap());
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!(any_ready(
+            [(&stream as &dyn AsSocket, Interest::Write)],
+            Duration::from_secs(5)
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn a_poll_set_tells_which_socket_woke_it_and_a_bell_ends_its_wait() {
+        let sockets: Vec<_> = (0..MAX_WATCHED * 4)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let mut set = PollSet::default();
+        let started = Instant::now();
+        set.wait(&sockets, Duration::from_millis(30)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(25));
+        assert!((0..sockets.len()).all(|i| !set.readable(i)));
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let last = sockets.len() - 1;
+        sender
+            .send_to(b"x", sockets[last].local_addr().unwrap())
+            .unwrap();
+        set.wait(&sockets, Duration::from_secs(5)).unwrap();
+        assert!(
+            set.readable(last),
+            "데이터가 온 소켓을 알려 주지 않았습니다"
+        );
+        assert!(
+            (0..last).all(|i| !set.readable(i)),
+            "조용한 소켓을 깨어난 것으로 보았습니다"
+        );
+
+        let bell = Bell::new().unwrap();
+        let addr = bell.addr();
+        let ringer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            ring(addr);
+        });
+        let started = Instant::now();
+        set.wait([bell.socket()], Duration::from_secs(5)).unwrap();
+        assert!(
+            set.readable(0) && started.elapsed() < Duration::from_secs(2),
+            "종이 기다림을 끝내지 못했습니다"
+        );
+        ringer.join().unwrap();
+        bell.drain();
+        set.wait([bell.socket()], Duration::ZERO).unwrap();
+        assert!(!set.readable(0), "읽어 낸 종이 다시 깨웠습니다");
     }
 }

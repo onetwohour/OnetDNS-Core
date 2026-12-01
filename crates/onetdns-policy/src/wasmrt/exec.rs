@@ -1105,24 +1105,35 @@ impl Store {
         Ok(())
     }
 
-    fn memory_grow(&mut self, m: usize, n: u64) -> Option<u64> {
+    /// `Ok(None)` is the -1 a refused grow returns; zeroing the new pages costs fuel like a fill,
+    /// and running out of it traps.
+    fn memory_grow(&mut self, m: usize, n: u64) -> Result<Option<u64>, Error> {
         let mem = &self.mems[m];
         let old = mem.data.len() as u64 / PAGE;
         let cap = if mem.ty.is64 { 1 << 48 } else { 1 << 16 };
-        let new = old.checked_add(n)?;
-        if new > mem.ty.max.unwrap_or(cap).min(cap) {
-            return None;
+        let Some(new) = old.checked_add(n) else {
+            return Ok(None);
+        };
+        let Some(bytes) = n.checked_mul(PAGE) else {
+            return Ok(None);
+        };
+        if new > mem.ty.max.unwrap_or(cap).min(cap)
+            || self.mem_bytes.saturating_add(bytes) > self.limits.memory_bytes
+        {
+            return Ok(None);
         }
-        let bytes = n.checked_mul(PAGE)?;
-        if self.mem_bytes.saturating_add(bytes) > self.limits.memory_bytes {
-            return None;
+        self.charge_fuel(bytes / 64)?;
+        let data = &mut self.mems[m].data;
+        if data.try_reserve_exact(bytes as usize).is_err() {
+            return Ok(None);
         }
+        data.resize((new * PAGE) as usize, 0);
         self.mem_bytes += bytes;
-        self.mems[m].data.resize((new * PAGE) as usize, 0);
-        Some(old)
+        Ok(Some(old))
     }
 
-    fn table_grow(&mut self, t: usize, n: u64, init: Ref) -> Option<u64> {
+    /// As [`Self::memory_grow`].
+    fn table_grow(&mut self, t: usize, n: u64, init: Ref) -> Result<Option<u64>, Error> {
         let table = &self.tables[t];
         let old = table.elems.len() as u64;
         let cap = if table.ty.is64 {
@@ -1130,16 +1141,22 @@ impl Store {
         } else {
             u64::from(u32::MAX)
         };
-        let new = old.checked_add(n)?;
-        if new > table.ty.max.unwrap_or(cap).min(cap) {
-            return None;
+        let Some(new) = old.checked_add(n) else {
+            return Ok(None);
+        };
+        if new > table.ty.max.unwrap_or(cap).min(cap)
+            || self.table_elems.saturating_add(n) > self.limits.table_elems
+        {
+            return Ok(None);
         }
-        if self.table_elems.saturating_add(n) > self.limits.table_elems {
-            return None;
+        self.charge_fuel(n / 64)?;
+        let elems = &mut self.tables[t].elems;
+        if elems.try_reserve_exact(n as usize).is_err() {
+            return Ok(None);
         }
+        elems.resize(new as usize, init);
         self.table_elems += n;
-        self.tables[t].elems.resize(new as usize, init);
-        Some(old)
+        Ok(Some(old))
     }
 
     fn load(&mut self, op: u16, m: usize, offset: u64) -> Result<(), Error> {
@@ -1425,7 +1442,7 @@ impl Store {
                         let init = self.pop_ref();
                         let t = inst.tables[*t as usize] as usize;
                         let is64 = self.tables[t].ty.is64;
-                        let old = self.table_grow(t, n, init).unwrap_or(u64::MAX);
+                        let old = self.table_grow(t, n, init)?.unwrap_or(u64::MAX);
                         self.stack.push(address(is64, old));
                     }
                     Op::TableFill(t) => {
@@ -1497,7 +1514,7 @@ impl Store {
                         let n = self.pop_u64();
                         let m = inst.mems[*m as usize] as usize;
                         let is64 = self.mems[m].ty.is64;
-                        let old = self.memory_grow(m, n).unwrap_or(u64::MAX);
+                        let old = self.memory_grow(m, n)?.unwrap_or(u64::MAX);
                         self.stack.push(address(is64, old));
                     }
                     Op::MemoryInit { data, mem } => {

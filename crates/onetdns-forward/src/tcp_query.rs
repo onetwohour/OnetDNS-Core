@@ -1,0 +1,266 @@
+//! Plain TCP exchanges with 2-byte length framing that never block: `advance` does what the socket
+//! allows and `interest` says what to wait for next, so one thread can drive several. The blocking
+//! `tcp_exchange` drives one to its end.
+
+use super::*;
+use onetdns_core::poll::{AsSocket, Interest};
+
+/// One query over plain TCP. Asks over a kept connection to the server first: a new connection costs
+/// another handshake round trip, hundreds of milliseconds per query for distant servers. A kept
+/// connection may have died, so its first try is cut short and a failure retries on a new one.
+pub(crate) struct TcpExchange {
+    upstream: SocketAddr,
+    bind: SocketAddr,
+    /// The query with its length prefix.
+    framed: Vec<u8>,
+    wire_id: u16,
+    deadline: Instant,
+    conn: Conn,
+}
+
+struct Conn {
+    stream: TcpStream,
+    /// Taken from the idle pool, so a failure retries on a new connection.
+    kept: bool,
+    /// When this connection's try ends.
+    until: Instant,
+    step: Step,
+}
+
+enum Step {
+    Connecting,
+    /// Bytes of the query written.
+    Writing(usize),
+    /// Bytes of the answer's length read.
+    Length([u8; 2], usize),
+    /// Bytes of the answer read.
+    Body(Vec<u8>, usize),
+}
+
+impl TcpExchange {
+    pub(crate) fn start(
+        upstream: SocketAddr,
+        wire: &[u8],
+        wire_id: u16,
+        deadline: Instant,
+    ) -> Result<Self, ForwardError> {
+        let len = u16::try_from(wire.len()).map_err(|_| ForwardError::BadResponse)?;
+        let mut framed = Vec::with_capacity(wire.len() + 2);
+        framed.extend_from_slice(&len.to_be_bytes());
+        framed.extend_from_slice(wire);
+        let bind = outgoing_bind(upstream);
+        let conn = match take_idle_tcp(bind, upstream) {
+            Some(stream) => Conn {
+                stream,
+                kept: true,
+                until: bounded_first_try(deadline),
+                step: Step::Writing(0),
+            },
+            None => Conn::open(bind, upstream, deadline)?,
+        };
+        Ok(TcpExchange {
+            upstream,
+            bind,
+            framed,
+            wire_id,
+            deadline,
+            conn,
+        })
+    }
+
+    pub(crate) fn stream(&self) -> &TcpStream {
+        &self.conn.stream
+    }
+
+    pub(crate) fn interest(&self) -> Interest {
+        match self.conn.step {
+            Step::Connecting | Step::Writing(_) => Interest::Write,
+            Step::Length(..) | Step::Body(..) => Interest::Read,
+        }
+    }
+
+    /// When `advance` next has something to do even if the socket stays quiet.
+    pub(crate) fn wake_by(&self) -> Instant {
+        self.conn.until
+    }
+
+    /// Does what the socket allows without waiting. Some once the exchange is over; `close` it then.
+    pub(crate) fn advance(&mut self, request: &Message) -> Option<Result<Message, ForwardError>> {
+        loop {
+            let error = match self.conn.advance(&self.framed, self.wire_id, request) {
+                Ok(Some(answer)) => return Some(Ok(answer)),
+                Ok(None) if Instant::now() < self.conn.until => return None,
+                Ok(None) => ForwardError::Timeout,
+                Err(error) => error,
+            };
+            if !self.conn.kept {
+                return Some(Err(error));
+            }
+            if matches!(error, ForwardError::Timeout) {
+                tcp_idle_pool()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .stop_reusing(&(self.bind, self.upstream));
+            }
+            onetdns_core::debug!(event = "forward.conn_retry",
+                transport = "tcp",
+                addr = %self.upstream,
+                reason = ?error,
+                "Could not reuse the existing connection; retrying on a new one"
+            );
+            match Conn::open(self.bind, self.upstream, self.deadline) {
+                Ok(conn) => self.conn = conn,
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+
+    /// Keeps the connection only when its answer was read in full.
+    pub(crate) fn close(self, result: &Result<Message, ForwardError>) {
+        if result.is_ok() {
+            return_idle_tcp(self.bind, self.upstream, self.conn.stream);
+        }
+    }
+
+    /// Waits out the exchange on this thread.
+    pub(crate) fn run(mut self, request: &Message) -> Result<Message, ForwardError> {
+        let result = loop {
+            if let Some(result) = self.advance(request) {
+                break result;
+            }
+            let left = self.wake_by().saturating_duration_since(Instant::now());
+            let watched = [(self.stream() as &dyn AsSocket, self.interest())];
+            if let Err(error) = onetdns_core::poll::any_ready(watched, left) {
+                break Err(io_err(error));
+            }
+        };
+        self.close(&result);
+        result
+    }
+}
+
+impl Conn {
+    fn open(
+        bind: SocketAddr,
+        upstream: SocketAddr,
+        deadline: Instant,
+    ) -> Result<Self, ForwardError> {
+        if Instant::now() >= deadline {
+            return Err(ForwardError::Timeout);
+        }
+        let stream = onetdns_core::tcp::start_connect(upstream, bind).map_err(io_err)?;
+        Ok(Conn {
+            stream,
+            kept: false,
+            until: deadline,
+            step: Step::Connecting,
+        })
+    }
+
+    /// Ok(None) once the socket has nothing more to give for now. The deadline is checked between
+    /// calls, so a peer sending one byte at a time cannot stretch it.
+    fn advance(
+        &mut self,
+        framed: &[u8],
+        wire_id: u16,
+        request: &Message,
+    ) -> Result<Option<Message>, ForwardError> {
+        loop {
+            match &mut self.step {
+                Step::Connecting => {
+                    if !onetdns_core::tcp::connect_done(&self.stream).map_err(io_err)? {
+                        return Ok(None);
+                    }
+                    self.step = Step::Writing(0);
+                }
+                Step::Writing(written) => {
+                    let Some(n) = attempt(|| (&self.stream).write(&framed[*written..]))? else {
+                        return Ok(None);
+                    };
+                    if n == 0 {
+                        return Err(ForwardError::Io(
+                            "Could not write to the TCP connection (wrote 0 bytes)".into(),
+                        ));
+                    }
+                    *written += n;
+                    if *written == framed.len() {
+                        self.step = Step::Length([0; 2], 0);
+                    }
+                }
+                Step::Length(len, have) => {
+                    let Some(n) = attempt(|| (&self.stream).read(&mut len[*have..]))? else {
+                        return Ok(None);
+                    };
+                    if n == 0 {
+                        return Err(closed_early());
+                    }
+                    *have += n;
+                    if *have == len.len() {
+                        let body = vec![0; usize::from(u16::from_be_bytes(*len))];
+                        self.step = Step::Body(body, 0);
+                    }
+                }
+                Step::Body(body, have) if *have == body.len() => {
+                    let answer = Message::parse(body).map_err(|_| ForwardError::BadResponse)?;
+                    validate_response(request, &answer, Some(wire_id))?;
+                    return Ok(Some(answer));
+                }
+                Step::Body(body, have) => {
+                    let Some(n) = attempt(|| (&self.stream).read(&mut body[*have..]))? else {
+                        return Ok(None);
+                    };
+                    if n == 0 {
+                        return Err(closed_early());
+                    }
+                    *have += n;
+                }
+            }
+        }
+    }
+}
+
+/// The bytes a read or write moved; None when it would block.
+fn attempt(mut io: impl FnMut() -> std::io::Result<usize>) -> Result<Option<usize>, ForwardError> {
+    loop {
+        match io() {
+            Ok(n) => return Ok(Some(n)),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(io_err(error)),
+        }
+    }
+}
+
+fn closed_early() -> ForwardError {
+    ForwardError::Io("TCP connection closed early".into())
+}
+
+pub(crate) fn tcp_exchange(
+    upstream: SocketAddr,
+    wire: &[u8],
+    wire_id: u16,
+    request: &Message,
+    timeout: Duration,
+) -> Result<Message, ForwardError> {
+    TcpExchange::start(upstream, wire, wire_id, deadline_after(timeout))?.run(request)
+}
+
+/// Keyed by bind address and server address. Its connections are non-blocking.
+fn tcp_idle_pool() -> &'static Mutex<IdlePool<(SocketAddr, SocketAddr), TcpStream>> {
+    static POOL: OnceLock<Mutex<IdlePool<(SocketAddr, SocketAddr), TcpStream>>> = OnceLock::new();
+    shared_idle_pool(&POOL, nonblocking_peer_open)
+}
+
+fn take_idle_tcp(bind: SocketAddr, upstream: SocketAddr) -> Option<TcpStream> {
+    tcp_idle_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take(&(bind, upstream))
+}
+
+fn return_idle_tcp(bind: SocketAddr, upstream: SocketAddr, stream: TcpStream) {
+    tcp_idle_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .put((bind, upstream), stream);
+}

@@ -59,7 +59,6 @@ mod mac;
 mod native;
 /// Builds query handler parts from config.
 mod native_config;
-mod nonblocking_tcp;
 /// NOTIFY to secondaries.
 mod notify;
 mod odoh;
@@ -135,8 +134,8 @@ use std::sync::Mutex;
 
 use crate::error::{BoxResult, Context};
 use config_keys::ApplyGroup;
-use onetdns_core::ArcSwap;
 use onetdns_core::MutexExt;
+use onetdns_core::SnapshotCell;
 
 use onetdns_config::SplitTarget;
 use onetdns_config::{
@@ -151,7 +150,7 @@ use secondary::refresh_restart;
 use zone_signing::rollover_restart;
 use zones::{configured_zone_files, spawn_zone_file_watch, zone_source_specs, ZoneState};
 
-use atomic_file::{atomic_write, atomic_write_secret};
+use atomic_file::{atomic_write, atomic_write_private};
 use cli::{parse_args, Command, ServiceAction};
 use config_apply::{
     backend_uses_forward, install_restart, ChainRebuild, RestartHooks, SecondaryRestart,
@@ -223,6 +222,8 @@ fn main() -> BoxResult<()> {
             no_web,
             no_supervisor,
         } => {
+            #[cfg(unix)]
+            raise_descriptor_limit();
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             if !no_supervisor {
                 return supervisor::run(config, no_web);
@@ -615,6 +616,35 @@ fn install_shutdown_handler() -> Arc<std::sync::atomic::AtomicBool> {
 /// Runs the server in this process without a supervisor. Unless supervised, it handles the
 /// update record and rolls back a trial version that exits with an error before it is ready;
 /// after an apply-and-stop it starts the swapped binary.
+/// Service managers often leave the soft limit at 1024, which a busy server passes. Socket budgets
+/// are shares of it, and the processes a supervisor starts inherit it.
+#[cfg(unix)]
+fn raise_descriptor_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit only writes the struct passed.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    // macOS refuses a soft limit above OPEN_MAX.
+    #[cfg(target_os = "macos")]
+    let wanted = limit.rlim_max.min(10_240);
+    #[cfg(not(target_os = "macos"))]
+    let wanted = limit.rlim_max;
+    if limit.rlim_cur >= wanted {
+        return;
+    }
+    let from = limit.rlim_cur;
+    limit.rlim_cur = wanted;
+    // SAFETY: setrlimit only reads the struct passed.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        let error = std::io::Error::last_os_error();
+        onetdns_core::warn!(event = "process.descriptor_limit_failed", limit = from, %error, "Could not raise the open file limit; a busy server may run out of sockets");
+    }
+}
+
 fn serve_directly(config: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     if !update::install::supervised_child() {
         match update::trial::on_start(&mut || {}) {
@@ -804,7 +834,7 @@ fn persist_control_token(path: &std::path::Path, token: &str) -> Result<(), Stri
         "control_token",
         &toml_quote(token),
     )?);
-    atomic_write_secret(path, new_text.as_bytes()).map_err(|e| e.to_string())
+    atomic_write_private(path, new_text.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn auto_config_path() -> Option<PathBuf> {
@@ -895,7 +925,7 @@ fn prepare_auto_config(path: &std::path::Path, exists: bool) -> std::io::Result<
             "# Configuration file created automatically by OnetDNS. Edit it in the dashboard or a text editor.\n# Each setting is described in the documentation and on the dashboard's full settings page.\ncontrol_token = \"{}\"\n",
             gen_token()
         );
-        atomic_write_secret(path, body.as_bytes())?;
+        atomic_write_private(path, body.as_bytes())?;
         onetdns_core::info!(event = "config.autocreated", path = %path.display(), "Created a default configuration file");
     }
     #[cfg(windows)]
@@ -1234,7 +1264,7 @@ impl ServeShared {
         stats: onetdns_control::Stats,
         controls: onetdns_control::Controls,
         readiness: Arc<std::sync::atomic::AtomicBool>,
-        proxy: Arc<ArcSwap<onetdns_control::ProxyPolicy>>,
+        proxy: Arc<SnapshotCell<onetdns_control::ProxyPolicy>>,
     ) -> BoxResult<onetdns_control::AppState> {
         let mut admin = cfg.control_admin_tokens.clone();
         if !cfg.control_token.is_empty() {
@@ -1567,7 +1597,7 @@ pub fn serve(
         Arc::new(Mutex::new(Vec::new()));
     let dnscrypt_identity = listeners::DnscryptIdentitySlot::default();
 
-    let runtime_cfg = Arc::new(ArcSwap::from_pointee(cfg.clone()));
+    let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg.clone()));
 
     let forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>> =
         Arc::new(Mutex::new(None));
@@ -1605,9 +1635,9 @@ pub fn serve(
         &service_cleanup,
     )?;
 
-    let vendor_db = Arc::new(onetdns_core::ArcSwap::new(Arc::new(mac::VendorDb::load(
-        cfg.mac_vendor_db.as_deref(),
-    ))));
+    let vendor_db = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
+        mac::VendorDb::load(cfg.mac_vendor_db.as_deref()),
+    )));
     if cfg.dhcp_enable || cfg.dhcp6_enable {
         onetdns_core::info!(
             event = "dhcp.vendor_db_ready",
@@ -1741,7 +1771,7 @@ pub fn serve(
     // Control-plane auth is built later; the slot is taken now so an accounts-only change can
     // swap the list without touching DNS.
     let console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>> = Arc::new(Mutex::new(None));
-    let control_proxy = Arc::new(ArcSwap::from_pointee(control_proxy_policy(&cfg)));
+    let control_proxy = Arc::new(SnapshotCell::from_pointee(control_proxy_policy(&cfg)));
 
     let hot_appliers = hot_apply::build(hot_apply::HotApplyDeps {
         restarts: restarts.clone(),
@@ -3033,7 +3063,7 @@ fn issue_setup_code(auth: &onetdns_control::Auth, config_path: Option<&std::path
         return;
     };
     let code: String = gen_token().chars().take(32).collect();
-    match atomic_write_secret(&path, format!("{code}\n").as_bytes()) {
+    match atomic_write_private(&path, format!("{code}\n").as_bytes()) {
         Ok(()) => {
             auth.set_setup_code(&code, path.display().to_string());
             onetdns_core::warn!(
@@ -3195,6 +3225,29 @@ fn init_tracing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn run_raises_the_open_file_limit_to_the_hard_limit() {
+        raise_descriptor_limit();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit only writes the struct passed.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        #[cfg(target_os = "macos")]
+        let wanted = limit.rlim_max.min(10_240);
+        #[cfg(not(target_os = "macos"))]
+        let wanted = limit.rlim_max;
+        assert_eq!(
+            limit.rlim_cur, wanted,
+            "열린 파일 수 한도를 올리지 않았습니다"
+        );
+    }
     use crate::listeners::tls_configs_from;
     use crate::notify::NotifySender;
     use crate::secondary::spawn_secondary_refresh_with_timeout;
@@ -4774,7 +4827,7 @@ mod tests {
         zones.add(zone(fast_origin));
         config.secondary.push(secondary(fast_origin, fast_address));
 
-        let store = Arc::new(onetdns_core::ArcSwap::from_pointee(zones));
+        let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let kick = Arc::new(native::NotifyKick::default());
         let started = std::time::Instant::now();

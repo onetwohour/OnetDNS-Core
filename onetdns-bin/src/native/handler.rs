@@ -26,7 +26,7 @@ use crate::native::response::{
     answers_summary, block_rcode, edns_error_resp, error_resp, finalize, now_unix, postprocess,
     with_ede, write_block_wire,
 };
-use crate::native::{NativeServer, MAX_LARGE_QUERY_BYTES};
+use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
 impl Handler for NativeServer {
     fn begin_round(&self) {
@@ -42,69 +42,7 @@ impl Handler for NativeServer {
     }
 
     fn handle(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
-        // Ahead of TSIG errors, which go out before admission, so a dropped client gets no response
-        // at all. With client-ID rules the ID decides whether a client is listed, not just the
-        // address.
-        if self.drops_client(ctx) {
-            return None;
-        }
-        let timer = onetdns_control::RequestTimer::start();
-        let ordinary_query = request.header.opcode == 0
-            && request
-                .questions
-                .first()
-                .is_none_or(|question| question.qtype != ApRt(251) && question.qtype != ApRt(252));
-        let query_tsig = if ordinary_query && onetdns_dnssec::tsig::contains_tsig(request) {
-            match self.check_tsig(request, ctx.raw, false, false) {
-                Ok(context) => context,
-                Err(response) => return Some(response),
-            }
-        } else {
-            None
-        };
-        let mut resp = self.handle_inner(request, ctx)?;
-        let features = self.features.load();
-        if let Err(error) = postprocess(&features, &mut resp, request, ctx) {
-            onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
-                "EDNS post-processing of the response failed; replacing it with SERVFAIL");
-            resp = error_resp(request, ResponseCode::ServFail);
-        }
-        if let Some((key, request_tsig)) = query_tsig {
-            resp.additionals.retain(|record| record.rtype != ApRt(250));
-            if onetdns_dnssec::tsig::sign_response_message(
-                &mut resp,
-                &key,
-                now_unix(),
-                &request_tsig,
-            )
-            .is_err()
-            {
-                resp = error_resp(request, ResponseCode::ServFail);
-                onetdns_dnssec::tsig::sign_response_message(
-                    &mut resp,
-                    &key,
-                    now_unix(),
-                    &request_tsig,
-                )
-                .expect("A minimal SERVFAIL can always be encoded before TSIG signing");
-            }
-        }
-        if self.events().is_some() {
-            let client = self.identify(ctx);
-            self.rec_latency(
-                &client,
-                request.questions.first().map(|q| &q.name),
-                timer.elapsed_us(),
-            );
-        }
-
-        if let Some(dt) = &features.dnstap {
-            let proto = dnstap_proto(ctx.transport);
-            if let Ok(wire) = resp.try_encode() {
-                dt.log_client_response(ctx.src, proto, SystemTime::now(), &wire);
-            }
-        }
-        Some(resp)
+        self.respond(request, ctx).map(|(response, _)| response)
     }
 
     /// Tries the fast path before parsing.
@@ -115,11 +53,12 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> onetdns_runtime::WireDisposition {
-        let authority = self.authority_wire_dispatch(packet, ctx, out, now);
+        let mut loaded = None;
+        let authority = self.authority_wire_dispatch(packet, ctx, out, now, &mut loaded);
         if authority != onetdns_runtime::WireDisposition::Fallback {
             return authority;
         }
-        self.wire_dispatch(packet, ctx, out, now, false)
+        self.wire_dispatch(packet, ctx, out, now, false, &mut loaded)
     }
 
     /// Tries the authority fast path before parsing.
@@ -130,7 +69,7 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> onetdns_runtime::WireDisposition {
-        self.authority_wire_dispatch(packet, ctx, out, now)
+        self.authority_wire_dispatch(packet, ctx, out, now, &mut None)
     }
 
     fn handle_preencoded_stream(
@@ -151,7 +90,7 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> onetdns_runtime::WireDisposition {
-        self.wire_dispatch(packet, ctx, out, now, true)
+        self.wire_dispatch(packet, ctx, out, now, true, &mut None)
     }
     #[cfg(unix)]
     /// True while exchanges handed to this thread remain, even after the lane conditions close; if
@@ -402,6 +341,7 @@ impl Handler for NativeServer {
                             submitted: now,
                             epoch,
                             features: f.as_arc().clone(),
+                            filter: filter.as_arc().clone(),
                         },
                     );
                     R::Submitted
@@ -514,6 +454,76 @@ impl Handler for NativeServer {
 }
 
 impl NativeServer {
+    /// Also tells whether the pipeline ran to its end. Only such a response may go to the wire
+    /// cache: a hit checks the query name again but not the answer.
+    pub(crate) fn respond(&self, request: &Message, ctx: &RequestCtx) -> Option<(Message, bool)> {
+        // Ahead of TSIG errors, which go out before admission, so a dropped client gets no response
+        // at all. With client-ID rules the ID decides whether a client is listed, not just the
+        // address.
+        let access = self.access(ctx)?;
+        let timer = onetdns_control::RequestTimer::start();
+        let ordinary_query = request.header.opcode == 0
+            && request
+                .questions
+                .first()
+                .is_none_or(|question| question.qtype != ApRt(251) && question.qtype != ApRt(252));
+        let query_tsig = if ordinary_query && onetdns_dnssec::tsig::contains_tsig(request) {
+            match self.check_tsig(request, ctx.raw, false, false) {
+                Ok(context) => context,
+                Err(response) => return Some((response, false)),
+            }
+        } else {
+            None
+        };
+        let features = self.features.load();
+        let (mut resp, mut completed) = match self.handle_inner(request, ctx, &features, access) {
+            std::ops::ControlFlow::Continue(reply) => (reply?, true),
+            std::ops::ControlFlow::Break(reply) => (reply?, false),
+        };
+        if let Err(error) = postprocess(&features, &mut resp, request, ctx) {
+            onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
+                "EDNS post-processing of the response failed; replacing it with SERVFAIL");
+            resp = error_resp(request, ResponseCode::ServFail);
+            completed = false;
+        }
+        if let Some((key, request_tsig)) = query_tsig {
+            resp.additionals.retain(|record| record.rtype != ApRt(250));
+            if onetdns_dnssec::tsig::sign_response_message(
+                &mut resp,
+                &key,
+                now_unix(),
+                &request_tsig,
+            )
+            .is_err()
+            {
+                resp = error_resp(request, ResponseCode::ServFail);
+                onetdns_dnssec::tsig::sign_response_message(
+                    &mut resp,
+                    &key,
+                    now_unix(),
+                    &request_tsig,
+                )
+                .expect("A minimal SERVFAIL can always be encoded before TSIG signing");
+            }
+        }
+        if self.events().is_some() {
+            let client = self.identify(ctx);
+            self.rec_latency(
+                &client,
+                request.questions.first().map(|q| &q.name),
+                timer.elapsed_us(),
+            );
+        }
+
+        if let Some(dt) = &features.dnstap {
+            let proto = dnstap_proto(ctx.transport);
+            if let Ok(wire) = resp.try_encode() {
+                dt.log_client_response(ctx.src, proto, SystemTime::now(), &wire);
+            }
+        }
+        Some((resp, completed))
+    }
+
     /// For paths that answer before resolving. Responses outside the pipeline must also pass access
     /// control and rate limits, or that path becomes an open amplifier.
     pub fn client_allowed(&self, ctx: &RequestCtx) -> bool {
@@ -532,6 +542,14 @@ impl NativeServer {
             .any(|limiter| limiter.check(&client) == RateDecision::Throttle)
     }
 
+    /// The fast paths one packet tries share one snapshot, loaded by whichever needs it first.
+    pub(crate) fn features_once<'a>(
+        &self,
+        loaded: &'a mut Option<onetdns_core::Snapshot<NativeFeatures>>,
+    ) -> &'a onetdns_core::Snapshot<NativeFeatures> {
+        loaded.get_or_insert_with(|| self.features.load())
+    }
+
     /// Sends a cached UDP answer without parsing. Access control, rate limits, and blocking are
     /// still checked against the current generation even on a hit; failing that, the query takes
     /// the normal path.
@@ -542,9 +560,13 @@ impl NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
         hit_only: bool,
+        loaded: &mut Option<onetdns_core::Snapshot<NativeFeatures>>,
     ) -> onetdns_runtime::WireDisposition {
         use onetdns_runtime::WireDisposition as Wire;
-        let f = self.features.load();
+        if !self.features.lanes_hint().wire {
+            return Wire::Fallback;
+        }
+        let f = self.features_once(loaded);
         if !f.lanes.wire {
             return Wire::Fallback;
         }
@@ -713,12 +735,15 @@ impl NativeServer {
             return Wire::Fallback;
         };
         let epoch = runtime.cache.epoch();
-        let Some(response) = self.handle(&request, ctx) else {
+        let Some((response, completed)) = self.respond(&request, ctx) else {
             return Wire::Drop;
         };
         onetdns_runtime::encode_limited(&request, &response, out);
         if out.buf.is_empty() {
             return Wire::Fallback;
+        }
+        if !completed {
+            return Wire::Respond;
         }
 
         let summary = if self.events().is_some() {

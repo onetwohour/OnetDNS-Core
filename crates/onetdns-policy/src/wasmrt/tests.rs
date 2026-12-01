@@ -300,6 +300,47 @@ fn guest_allocations_stay_within_the_limits() {
 }
 
 #[test]
+fn growing_pays_fuel_for_what_it_zeroes() {
+    let module = parse(
+        r#"(module (memory 0) (table 0 funcref) (func (export "f") (result i32)
+        (drop (table.grow (ref.null func) (i32.const 6400)))
+        (memory.grow (i32.const 2))))"#,
+    );
+    let grow = |fuel| {
+        let mut store = Store::new(policy_limits(fuel, 2 << 20));
+        let inst = store.instantiate(&module, &[]).unwrap();
+        let Some(Extern::Func(f)) = store.export(inst, "f") else {
+            panic!("f 함수 export 가 없습니다");
+        };
+        (store.invoke(f, &[]), store.fuel_remaining())
+    };
+    let (result, left) = grow(1_000_000);
+    assert_eq!(result.unwrap(), vec![Value::I32(0)]);
+    assert!(
+        1_000_000 - left >= 2 * 65_536 / 64 + 6_400 / 64,
+        "늘린 만큼 채운 0에 fuel 을 매겨야 합니다"
+    );
+    assert_eq!(
+        grow(1_000).0.unwrap_err().kind(),
+        ErrorKind::OutOfFuel,
+        "fuel 이 모자라면 -1 이 아니라 trap 이어야 합니다"
+    );
+
+    let refused = r#"(module (memory 0) (func (export "f") (result i32)
+        (memory.grow (i32.const 33))))"#;
+    let mut store = Store::new(policy_limits(10, 2 << 20));
+    let inst = store.instantiate(&parse(refused), &[]).unwrap();
+    let Some(Extern::Func(f)) = store.export(inst, "f") else {
+        panic!("f 함수 export 가 없습니다");
+    };
+    assert_eq!(
+        store.invoke(f, &[]).unwrap(),
+        vec![Value::I32(-1)],
+        "한도가 거절한 grow 는 fuel 과 무관하게 -1 입니다"
+    );
+}
+
+#[test]
 /// One query must not see what the guest wrote during another.
 fn a_reused_store_starts_from_zeroed_memory() {
     let module = parse(r#"(module (memory (export "memory") 1))"#);

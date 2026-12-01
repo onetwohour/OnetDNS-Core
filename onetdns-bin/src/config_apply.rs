@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::{BackendKind, Config};
-use onetdns_core::ArcSwap;
+use onetdns_core::SnapshotCell;
 
 use crate::atomic_file::atomic_write;
 use crate::config_keys::ApplyGroup;
@@ -280,7 +280,7 @@ pub(crate) fn apply_config_edit_smart_locked(
     runtime_preflight(&new_cfg)
         .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
 
-    atomic_write(p, new_text.as_bytes()).map_err(|e| e.to_string())?;
+    write_config_text(p, &new_text, &current)?;
     let (mode, effective_changed) = match hot_apply(&new_cfg, &changed) {
         Ok((true, effective_changed)) => (ConfigApplyMode::HotReload, effective_changed),
         Ok((false, effective_changed)) => {
@@ -338,10 +338,31 @@ pub(crate) fn apply_config_edit_locked(
     let new_text = onetdns_core::SecretString::from(edit(&current)?);
     onetdns_config::Config::from_toml_str(&new_text)
         .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
-    atomic_write(p, new_text.as_bytes()).map_err(|e| e.to_string())?;
+    write_config_text(p, &new_text, &current)?;
     *prev.lock_recover() = Some(current);
     reload.store(true, Ordering::Relaxed);
     Ok(())
+}
+
+/// A write that fails after the file was already replaced puts `current` back, so the file
+/// matches the failure the caller reports and the next start does not apply it.
+pub(crate) fn write_config_text(
+    p: &std::path::Path,
+    new_text: &str,
+    current: &str,
+) -> Result<(), String> {
+    let Err(error) = atomic_write(p, new_text.as_bytes()) else {
+        return Ok(());
+    };
+    if !crate::atomic_file::replaced_before_error(&error) {
+        return Err(error.to_string());
+    }
+    Err(match atomic_write(p, current.as_bytes()) {
+        Ok(()) => error.to_string(),
+        Err(restore) => {
+            format!("{error}; restoring the configuration file also failed: {restore}")
+        }
+    })
 }
 
 /// Serializes changes to the running config.
@@ -352,7 +373,7 @@ pub(crate) fn runtime_config_update_lock() -> &'static Mutex<()> {
 
 /// Reads and changes under the lock, so a concurrent change is not lost.
 pub(crate) fn update_runtime_config(
-    runtime: &Arc<ArcSwap<Config>>,
+    runtime: &Arc<SnapshotCell<Config>>,
     update: impl FnOnce(&mut Config),
 ) {
     use onetdns_core::MutexExt;
@@ -467,10 +488,40 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use onetdns_config::{Config, UpstreamStrategy};
-    use onetdns_core::{ArcSwap, MutexExt};
+    use onetdns_core::{MutexExt, SnapshotCell};
 
     use crate::config_keys::ApplyGroup;
     use crate::{config_keys, unix_now, ConfigTextSlot, CONFIG_FILE_NAME};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_fails_after_the_rename_puts_the_previous_file_back() {
+        let file_path = std::env::temp_dir().join(format!(
+            "onetdns-edit-directory-sync-{}-{}.toml",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::write(&file_path, "cache_size = 4096\n").unwrap();
+        let path = Some(file_path.clone());
+        let prev: ConfigTextSlot = Arc::new(Mutex::new(None));
+        let reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        let result = apply_config_edit(&path, &prev, &reload, |_| {
+            Ok("cache_size = 8192\n".to_string())
+        });
+        onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
+
+        let on_disk = std::fs::read_to_string(&file_path).unwrap();
+        std::fs::remove_file(file_path).unwrap();
+        assert!(result.is_err());
+        assert!(prev.lock_recover().is_none());
+        assert!(!reload.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            on_disk, "cache_size = 4096\n",
+            "실패를 알렸으면 다음 시작에 새 설정이 적용되면 안 됩니다"
+        );
+    }
 
     #[test]
     fn failed_config_edit_leaves_file_snapshot_and_reload_untouched() {
@@ -500,7 +551,7 @@ mod tests {
 
     #[test]
     fn runtime_config_updates_preserve_other_recent_changes() {
-        let runtime = Arc::new(ArcSwap::from_pointee(Config::default()));
+        let runtime = Arc::new(SnapshotCell::from_pointee(Config::default()));
         update_runtime_config(&runtime, |config| config.safe_search = true);
         update_runtime_config(&runtime, |config| {
             config.blocked_services = vec!["youtube".to_string()];

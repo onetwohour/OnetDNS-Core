@@ -1473,19 +1473,19 @@ pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Vec<u8> {
     use sha1::{Digest, Sha1};
     let mut wire = Vec::new();
     canonical_name_into(name, &mut wire);
-    let mut hash = {
-        let mut h = Sha1::new();
-        h.update(&wire);
-        h.update(salt);
-        h.finalize().to_vec()
-    };
+    let mut hash: [u8; 20] = Sha1::new()
+        .chain_update(&wire)
+        .chain_update(salt)
+        .finalize()
+        .into();
     for _ in 0..iterations {
-        let mut h = Sha1::new();
-        h.update(&hash);
-        h.update(salt);
-        hash = h.finalize().to_vec();
+        hash = Sha1::new()
+            .chain_update(hash)
+            .chain_update(salt)
+            .finalize()
+            .into();
     }
-    hash
+    hash.to_vec()
 }
 
 /// Unpadded: owner labels are a fixed 20 bytes, and `=` is not allowed in a DNS name.
@@ -1605,9 +1605,10 @@ fn type_bitmap_has(bitmap: &[u8], rtype: u16) -> bool {
         let len = usize::from(bitmap[i + 1]);
         i += 2;
         if window == wanted_window {
-            return bitmap
-                .get(i + wanted_bit / 8)
-                .is_some_and(|byte| byte & (0x80 >> (wanted_bit % 8)) != 0);
+            return wanted_bit / 8 < len
+                && bitmap
+                    .get(i + wanted_bit / 8)
+                    .is_some_and(|byte| byte & (0x80 >> (wanted_bit % 8)) != 0);
         }
         if window > wanted_window {
             return false;
@@ -4016,6 +4017,65 @@ mod tests {
     }
 
     #[test]
+    fn type_bitmap_lookup_stays_inside_its_window() {
+        let two_windows = [0, 1, 0x40, 1, 1, 0x80];
+        assert!(type_bitmap_has(&two_windows, 1));
+        assert!(type_bitmap_has(&two_windows, 256));
+        for absent in [15, 8, 9, 257, 43, 65] {
+            assert!(
+                !type_bitmap_has(&two_windows, absent),
+                "타입 {absent} 는 다음 window 의 머리를 읽어 있다고 나오면 안 됩니다"
+            );
+        }
+
+        let last_bit = [
+            0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 1,
+        ];
+        assert!(type_bitmap_has(&last_bit, 255));
+        assert!(!type_bitmap_has(&last_bit, 254));
+        assert!(!type_bitmap_has(&last_bit, 256));
+    }
+
+    #[test]
+    fn type_bitmap_lookup_matches_the_decoded_type_set() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2_000 {
+            let mut windows = [[0u8; 32]; 4];
+            let window_ids = [0u8, 1, 2, 255];
+            for _ in 0..next() % 12 {
+                let pick = next();
+                let (window, bit) = ((pick % 4) as usize, (pick >> 8) as usize % 256);
+                windows[window][bit / 8] |= 0x80 >> (bit % 8);
+            }
+            let mut bitmap = Vec::new();
+            for (window, bits) in window_ids.iter().zip(&windows) {
+                if let Some(last) = bits.iter().rposition(|&byte| byte != 0) {
+                    bitmap.extend_from_slice(&[*window, last as u8 + 1]);
+                    bitmap.extend_from_slice(&bits[..=last]);
+                }
+            }
+            let types = parse_type_bitmaps(&bitmap).expect("정규 인코딩");
+            for window in window_ids {
+                for low in 0..=255u16 {
+                    let rtype = u16::from(window) << 8 | low;
+                    assert_eq!(
+                        type_bitmap_has(&bitmap, rtype),
+                        types.contains(&rtype),
+                        "{bitmap:02x?} 에서 타입 {rtype}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn denial_type_bitmaps_reject_noncanonical_and_truncated_encodings() {
         assert_eq!(
             parse_type_bitmaps(&[0, 1, 0x40, 1, 1, 0x80]),
@@ -4279,12 +4339,34 @@ mod tests {
 
     #[test]
     fn nsec3_hash_rfc5155_vector() {
-        let h = nsec3_hash(
-            &Name::from_str("example").unwrap(),
-            &[0xaa, 0xbb, 0xcc, 0xdd],
-            12,
+        for (name, hash) in [
+            ("example", "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom"),
+            ("a.example", "35mthgpgcu1qg68fab165klnsnk3dpvl"),
+            ("ai.example", "gjeqe526plbf1g8mklp59enfd789njgi"),
+            ("ns1.example", "2t7b4g4vsa5smi47k61mv5bv1a22bojr"),
+            ("ns2.example", "q04jkcevqvmu85r014c7dkba38o0ji5r"),
+            ("w.example", "k8udemvp1j2f7eg6jebps17vp3n8i58h"),
+            ("*.w.example", "r53bq7cc2uvmubfu5ocmm6pers9tk9en"),
+            ("x.w.example", "b4um86eghhds6nea196smvmlo4ors995"),
+            ("y.w.example", "ji6neoaepv8b5o6k4ev33abha8ht9fgc"),
+            ("x.y.w.example", "2vptu5timamqttgl4luu9kg21e0aor3s"),
+            ("xx.example", "t644ebqk9bibcna874givr6joj62mlhv"),
+        ] {
+            let computed = nsec3_hash(
+                &Name::from_str(name).unwrap(),
+                &[0xaa, 0xbb, 0xcc, 0xdd],
+                12,
+            );
+            assert_eq!(
+                computed,
+                base32hex_decode(hash.as_bytes()).unwrap(),
+                "{name} 의 해시가 RFC 5155 부록과 다릅니다"
+            );
+        }
+        assert_eq!(
+            base32hex_encode(&nsec3_hash(&Name::from_str("EXAMPLE").unwrap(), &[], 0)),
+            "3msev9usmd4br9s97v51r2tdvmr9iqo1"
         );
-        assert_eq!(base32hex_encode(&h), "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom");
     }
 
     #[test]

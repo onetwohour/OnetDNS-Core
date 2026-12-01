@@ -52,7 +52,7 @@ pub(crate) struct NotifySender {
     /// None disables notifications.
     queue: Option<Arc<NotifyQueue>>,
     /// Swapped on config change.
-    targets: Arc<onetdns_core::ArcSwap<Vec<NotifyRuntimeTarget>>>,
+    targets: Arc<onetdns_core::SnapshotCell<Vec<NotifyRuntimeTarget>>>,
 }
 
 impl NotifySender {
@@ -61,7 +61,7 @@ impl NotifySender {
     pub(crate) fn disabled() -> Self {
         Self {
             queue: None,
-            targets: Arc::new(onetdns_core::ArcSwap::new(Arc::new(Vec::new()))),
+            targets: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
         }
     }
 
@@ -364,7 +364,7 @@ fn spawn_notify_worker(
         }
     };
     let queue = Arc::new(NotifyQueue::default());
-    let targets = Arc::new(onetdns_core::ArcSwap::new(Arc::new(targets)));
+    let targets = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(targets)));
     let sender = NotifySender {
         queue: Some(queue.clone()),
         targets: targets.clone(),
@@ -708,7 +708,7 @@ mod tests {
         let queue = Arc::new(NotifyQueue::default());
         let sender = NotifySender {
             queue: Some(queue.clone()),
-            targets: Arc::new(onetdns_core::ArcSwap::new(Arc::new(vec![
+            targets: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![
                 NotifyRuntimeTarget {
                     address: "127.0.0.1:5353".parse().unwrap(),
                     tsig_key: None,

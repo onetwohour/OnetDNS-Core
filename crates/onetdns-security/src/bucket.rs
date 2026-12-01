@@ -1,9 +1,7 @@
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash};
-use std::sync::Mutex;
+use std::hash::Hash;
 use std::time::Instant;
 
-use onetdns_core::BoundedMap;
+use onetdns_core::{BoundedMap, Sharded};
 
 /// Refilled lazily on lookup: no thread sweeps all keys, so the cost does not grow with the number
 /// of keys.
@@ -14,17 +12,12 @@ struct Bucket {
 
 /// This cap is the memory defence: an attacker querying from a new source each time would grow the
 /// keys without bound, so keys seen once are evicted first.
-const CAP_PER_SHARD: usize = 4096;
+const MAX_KEYS: usize = 65_536;
 
-/// Keys hash into 16 shards to cut lock contention. Shard placement uses a random per-process seed:
-/// with a fixed hash an attacker could pile keys onto one shard to contend its lock or evict other
-/// clients' entries.
 pub struct TokenBucket<K> {
     rate: f64,
     burst: f64,
-    shards: Vec<Mutex<BoundedMap<K, Bucket>>>,
-    mask: usize,
-    hash_builder: RandomState,
+    buckets: Sharded<BoundedMap<K, Bucket>>,
 }
 
 impl<K: Hash + Eq + Clone> TokenBucket<K> {
@@ -34,50 +27,34 @@ impl<K: Hash + Eq + Clone> TokenBucket<K> {
         if per_second == 0 {
             return None;
         }
-        let burst = burst.max(per_second) as f64;
-        const NSHARDS: usize = 16;
-        let shards = (0..NSHARDS)
-            .map(|_| Mutex::new(BoundedMap::new(CAP_PER_SHARD)))
-            .collect();
         Some(Self {
             rate: per_second as f64,
-            burst,
-            shards,
-            mask: NSHARDS - 1,
-            hash_builder: RandomState::new(),
+            burst: burst.max(per_second) as f64,
+            buckets: Sharded::maps(MAX_KEYS),
         })
     }
 
-    fn shard(&self, key: &K) -> usize {
-        (self.hash_builder.hash_one(key) as usize) & self.mask
-    }
-
-    /// Refills for the elapsed time, capped at the burst, then takes one token. A poisoned lock is
-    /// recovered: propagating the panic would turn one failed request into a permanent block for
-    /// every client in that shard. Returns false over the limit.
+    /// Refills for the elapsed time, capped at the burst, then takes one token. Returns false over
+    /// the limit.
     pub fn check(&self, key: &K) -> bool {
-        let idx = self.shard(key);
+        let hash = self.buckets.hash(key);
         let now = Instant::now();
-
-        let mut map = self.shards[idx].lock().unwrap_or_else(|e| e.into_inner());
-
-        if map.get(key).is_none() {
+        let mut map = self.buckets.lock_hashed(hash);
+        let Some(bucket) = map.get_mut_hashed(hash, key) else {
             map.put(
                 key.clone(),
                 Bucket {
-                    tokens: self.burst,
+                    tokens: self.burst - 1.0,
                     last: now,
                 },
             );
-        }
-        let b = map
-            .get_mut(key)
-            .expect("Just inserted or an existing bucket");
-        let elapsed = now.duration_since(b.last).as_secs_f64();
-        b.tokens = (b.tokens + elapsed * self.rate).min(self.burst);
-        b.last = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
+            return true;
+        };
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.rate).min(self.burst);
+        bucket.last = now;
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
             true
         } else {
             false
@@ -110,9 +87,8 @@ mod tests {
     fn survives_poisoned_shard() {
         let tb: TokenBucket<IpAddr> = TokenBucket::new(5, 5).unwrap();
         let ip: IpAddr = "9.9.9.9".parse().unwrap();
-        let idx = tb.shard(&ip);
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _g = tb.shards[idx].lock().unwrap();
+            let _g = tb.buckets.lock(&ip);
             panic!("intentional poison");
         }));
         assert!(poisoned.is_err(), "패닉이 뮤텍스를 poison");
@@ -123,27 +99,17 @@ mod tests {
     #[test]
     fn unique_keys_remain_bounded() {
         let tb: TokenBucket<u32> = TokenBucket::new(1, 1).unwrap();
-        let shard = tb.shard(&0);
-        let mut inserted = 0u32;
-        while inserted < 100_000 {
-            if tb.shard(&inserted) == shard {
-                assert!(tb.check(&inserted));
-            }
-            inserted += 1;
+        for key in 0..100_000u32 {
+            assert!(tb.check(&key), "처음 보는 키는 토큰이 남아 있어야 합니다");
         }
-        assert!(tb.shards[shard].lock().unwrap().len() <= CAP_PER_SHARD);
+        let kept: usize = tb.buckets.each().map(|map| map.len()).sum();
+        assert!(kept <= MAX_KEYS, "키 {kept}개가 남았습니다");
     }
 
     #[test]
-    fn shard_assignment_is_process_keyed() {
-        let first: TokenBucket<u32> = TokenBucket::new(1, 1).unwrap();
-        let second: TokenBucket<u32> = TokenBucket::new(1, 1).unwrap();
-        let changed = (0..1024)
-            .filter(|key| first.shard(key) != second.shard(key))
-            .count();
-        assert!(
-            changed > 512,
-            "프로세스 비밀이 바뀌어도 rate-limit 샤드 배치가 충분히 달라지지 않았습니다: {changed}"
-        );
+    fn a_new_key_spends_its_first_token_on_insert() {
+        let tb: TokenBucket<u32> = TokenBucket::new(1, 3).unwrap();
+        assert!(tb.check(&7) && tb.check(&7) && tb.check(&7));
+        assert!(!tb.check(&7), "burst 3 이면 네 번째는 막아야 합니다");
     }
 }

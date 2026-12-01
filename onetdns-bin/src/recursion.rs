@@ -190,7 +190,7 @@ fn ta_signal_label(anchors: &[onetdns_dnssec::Ds]) -> Option<String> {
 /// `anchors` is the resolver's anchor store, holding anchors from the config file or updated by RFC
 /// 5011; signaling these, not the built-in ones, reports the real state.
 pub(crate) fn spawn_ta_signaling(
-    anchors: Arc<onetdns_core::ArcSwap<Vec<onetdns_dnssec::Ds>>>,
+    anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
     timeout: Duration,
     roots: Vec<SocketAddr>,
     deny: Vec<onetdns_core::IpNet>,
@@ -303,7 +303,7 @@ fn record_anchors(text: &str) -> Result<Vec<onetdns_dnssec::Ds>, String> {
 
 pub(crate) fn spawn_rfc5011(
     plan: &resolver_chain::RecursivePlan,
-    anchors: Arc<onetdns_core::ArcSwap<Vec<onetdns_dnssec::Ds>>>,
+    anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     use onetdns_dnssec::anchor::{extract_dnskey_rrset, AnchorManager};

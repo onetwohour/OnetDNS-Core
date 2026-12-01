@@ -71,12 +71,19 @@ pub(crate) fn relay(cfg: &Config) -> Option<Arc<Relay>> {
     let ports = cfg.dnscrypt_relay_ports.clone();
     let allowed = cfg.dnscrypt_relay_allow_targets.clone();
     let listeners = crate::dns_listeners(cfg);
-    Some(Arc::new(Relay::new(move |target: SocketAddr| {
+    let relay = Relay::new(move |target: SocketAddr| {
         ports.contains(&target.port())
             && (allowed.iter().any(|net| net.contains(&target.ip()))
                 || onetdns_core::is_globally_routable(target.ip())
                     && !crate::upstream::points_at_listener(target, &listeners))
-    })))
+    });
+    match relay {
+        Ok(relay) => Some(Arc::new(relay)),
+        Err(error) => {
+            onetdns_core::error!(event = "dnscrypt.relay_start_failed", %error, "Could not start the DNSCrypt relay; relayed queries are dropped");
+            None
+        }
+    }
 }
 
 /// Serves DNSCrypt over UDP through the shared pipeline. A response larger than the query packet

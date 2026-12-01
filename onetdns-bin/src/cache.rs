@@ -7,15 +7,14 @@
 //! actually in it, and a negative one only with the authority record that proves it.
 
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use onetdns_core::BoundedMap;
 use onetdns_core::MutexExt;
+use onetdns_core::{BoundedMap, Hashed, HashedMap, Sharded};
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
@@ -32,7 +31,7 @@ pub(crate) use answer::{
 pub(crate) use key::{
     CacheKey, FailureKey, FlightKey, NormalizedRequestKey, MAX_CACHED_REQUEST_WIRE,
 };
-pub(crate) use sharded::{KeyCounts, ReadMostly, Sharded};
+pub(crate) use sharded::{KeyCounts, ReadMostly};
 pub(crate) use ttl::{cache_dnssec_ttl_cap, dnssec_ttl_cap};
 
 /// A resolution in flight, with the result its followers wait for.
@@ -53,12 +52,12 @@ struct ClientFlight {
 struct Flights {
     /// This shard's part of `MAX_CLIENT_FLIGHTS`.
     cap: usize,
-    map: HashMap<FlightKey, Arc<ClientFlight>>,
+    map: HashedMap<FlightKey, Arc<ClientFlight>>,
 }
 
 /// Wakes the followers even when the leader returns without a result.
 struct FlightLeaderGuard<'a> {
-    key: FlightKey,
+    key: Hashed<FlightKey>,
     flight: Arc<ClientFlight>,
     flights: &'a Sharded<Flights>,
     finished: bool,
@@ -68,7 +67,7 @@ impl FlightLeaderGuard<'_> {
     /// Publishes the result and removes the flight from the table.
     fn finish(&mut self, result: Result<Message, ResolveFailure>) {
         self.flight.complete(result);
-        self.flights.lock(self.key.as_slice()).map.remove(&self.key);
+        self.flights.lock_for(&self.key).map.remove(&self.key);
         self.finished = true;
     }
 }
@@ -78,7 +77,7 @@ impl Drop for FlightLeaderGuard<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.flight.complete(Err(ResolveFailure::Permanent(None)));
-            self.flights.lock(self.key.as_slice()).map.remove(&self.key);
+            self.flights.lock_for(&self.key).map.remove(&self.key);
         }
     }
 }
@@ -663,7 +662,7 @@ impl CacheLayer {
             recorder: None,
             flights: Sharded::new(MAX_CLIENT_FLIGHTS, |cap| Flights {
                 cap,
-                map: HashMap::new(),
+                map: HashedMap::default(),
             }),
         }
     }
@@ -969,9 +968,9 @@ impl Resolver for CacheLayer {
             ));
         }
 
-        let flight_key = request_key.into_owned();
+        let flight_key = self.flights.hashed(request_key.into_owned());
         let acquired = {
-            let mut flights = self.flights.lock(flight_key.as_slice());
+            let mut flights = self.flights.lock_for(&flight_key);
             if let Some(existing) = flights.map.get(&flight_key) {
                 if existing.leader_thread == std::thread::current().id() {
                     None
@@ -1019,7 +1018,7 @@ impl Resolver for CacheLayer {
         let result = (|| {
             if self.positive_enabled {
                 if let Some((rcode, answers, authorities, additionals, ad)) =
-                    self.cache.get_by_key(flight_key.as_slice())
+                    self.cache.get_by_key(flight_key.key().as_slice())
                 {
                     if let Some(recorder) = &self.recorder {
                         recorder.record_cache(true);
@@ -1035,7 +1034,7 @@ impl Resolver for CacheLayer {
                     ));
                 }
             }
-            if let Some(rcode) = self.cache.failure_hit(flight_key.as_slice()) {
+            if let Some(rcode) = self.cache.failure_hit(flight_key.key().as_slice()) {
                 if let Some(recorder) = &self.recorder {
                     recorder.record_cache(true);
                     onetdns_forward::note_response_source("cache");
@@ -1051,11 +1050,11 @@ impl Resolver for CacheLayer {
             let response = match self.inner.resolve_outcome(req) {
                 ResolveOutcome::Response(response) => response,
                 ResolveOutcome::Failure(failure) => {
-                    self.cache.remember_failure(epoch, flight_key.clone());
+                    self.cache.remember_failure(epoch, flight_key.key().clone());
                     return Err(failure);
                 }
             };
-            self.cache.forget_failure(flight_key.as_slice());
+            self.cache.forget_failure(flight_key.key().as_slice());
             let neg_min = neg_soa_minimum(req, &response);
             let negative = response.header.rcode == ResponseCode::NXDomain.0
                 || (response.header.rcode == ResponseCode::NoError.0
@@ -1066,7 +1065,7 @@ impl Resolver for CacheLayer {
                 self.cache.clamp_outgoing_ttls(&mut response, negative);
                 self.cache.put_by_key(
                     epoch,
-                    &flight_key,
+                    flight_key.key(),
                     req,
                     response.header.rcode,
                     &response.answers,
@@ -1851,12 +1850,14 @@ mod tests {
         .with_positive_cache(false);
 
         let request = Message::query(7, Name::from_str("nest.example").unwrap(), RecordType::A);
-        let key = FlightKey::from_request(&request).unwrap();
+        let key = layer
+            .flights
+            .hashed(FlightKey::from_request(&request).unwrap());
 
         let leader_flight = Arc::new(ClientFlight::new());
         layer
             .flights
-            .lock(key.as_slice())
+            .lock_for(&key)
             .map
             .insert(key, leader_flight.clone());
 
@@ -1966,7 +1967,7 @@ mod tests {
         for (request, normalized) in [(&short, short_key), (&long, long_key)] {
             let owned = FlightKey::from_request(request).unwrap();
             assert_eq!(owned.as_slice(), normalized.as_slice());
-            let mut map = HashMap::new();
+            let mut map = std::collections::HashMap::new();
             map.insert(owned, 7);
             assert_eq!(map.get(normalized.as_slice()), Some(&7));
         }
@@ -2041,7 +2042,11 @@ mod tests {
         for mut flights in layer.flights.each() {
             while flights.map.len() < flights.cap {
                 flights.map.insert(
-                    FlightKey::from_normalized_bytes(Box::new(index.to_be_bytes())),
+                    layer
+                        .flights
+                        .hashed(FlightKey::from_normalized_bytes(Box::new(
+                            index.to_be_bytes(),
+                        ))),
                     Arc::new(ClientFlight::new()),
                 );
                 index += 1;

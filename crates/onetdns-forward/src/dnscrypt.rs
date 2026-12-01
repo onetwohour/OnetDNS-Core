@@ -279,7 +279,8 @@ fn udp_roundtrip<T>(
     mut accept: impl FnMut(&[u8]) -> Option<T>,
 ) -> Result<T, ForwardError> {
     let bind = crate::outgoing_bind(dest);
-    let (sock, uses, _) = crate::take_pooled_udp_socket(bind).map_err(io_err)?;
+    let mut socket = crate::take_pooled_udp_socket(bind, false).map_err(io_err)?;
+    let sock = &socket.sock;
     let mut timeout = None;
     let result = (|| {
         sock.send_to(packet, dest).map_err(io_err)?;
@@ -301,10 +302,10 @@ fn udp_roundtrip<T>(
         }
     })();
     if result.is_ok() {
-        crate::return_pooled_udp_socket(bind, sock, uses, timeout);
+        socket.rcv_timeout = timeout;
+        crate::return_pooled_udp_socket(bind, socket);
     } else {
-        drop(sock);
-        crate::discard_pooled_udp_socket(bind);
+        crate::discard_pooled_udp_socket(bind, socket);
     }
     result
 }
@@ -509,10 +510,13 @@ pub(crate) mod tests {
                 |_query, _src, _budget| None,
                 |_src| true,
                 |_src| false,
-                Some(Arc::new(relay::Relay::new(move |to| {
-                    count.fetch_add(1, Ordering::Relaxed);
-                    to == target
-                }))),
+                Some(Arc::new(
+                    relay::Relay::new(move |to| {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        to == target
+                    })
+                    .unwrap(),
+                )),
                 2,
                 &stop,
             )

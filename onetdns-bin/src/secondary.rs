@@ -15,9 +15,7 @@ use crate::zones::{
     catalog_members, remove_zone, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
     ZonemdPolicy,
 };
-use crate::{
-    build_tsig_keys, native, nonblocking_tcp, read_text_limited, tsig_for_secondary, unix_now,
-};
+use crate::{build_tsig_keys, native, read_text_limited, tsig_for_secondary, unix_now};
 
 /// Reads the copy saved by the last transfer, so the zone is served before the first transfer
 /// succeeds. None when the copy is past its SOA expire, belongs to another origin, or fails ZONEMD.
@@ -1183,7 +1181,11 @@ impl SecondaryXfrAdmission {
             Err(error) => return Err(Box::new((job, error))),
         };
         let address = std::net::SocketAddr::new(job.entry.primary, job.entry.port);
-        let stream = match nonblocking_tcp::connect(address) {
+        let any = match address {
+            std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+            std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+        };
+        let stream = match onetdns_core::tcp::start_connect(address, any) {
             Ok(stream) => stream,
             Err(error) => {
                 return Err(Box::new((
@@ -1603,7 +1605,7 @@ fn complete_secondary_refresh(
     ready: &mut std::collections::VecDeque<(SecondaryRefreshJob, u32)>,
     xfr_origins: &mut std::collections::HashSet<String>,
     urgent: &mut std::collections::HashSet<String>,
-    store: &onetdns_core::ArcSwap<onetdns_authority::ZoneStore>,
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journal: &ZoneJournals,
     notify: &NotifySender,
     cfg: &Config,
@@ -1746,7 +1748,7 @@ fn complete_secondary_refresh(
 pub(crate) fn spawn_secondary_refresh(
     cfg: Config,
     tsig_keys: Vec<onetdns_dnssec::tsig::TsigKey>,
-    store: Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     journal: ZoneJournals,
     kick: Arc<native::NotifyKick>,
     notify: NotifySender,
@@ -1802,7 +1804,7 @@ pub(crate) fn refresh_restart(
 pub(crate) fn spawn_secondary_refresh_with_timeout(
     cfg: Config,
     tsig_keys: Vec<onetdns_dnssec::tsig::TsigKey>,
-    store: Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     journal: ZoneJournals,
     kick: Arc<native::NotifyKick>,
     notify: NotifySender,
@@ -3212,7 +3214,7 @@ mod tests {
         config
             .secondary
             .push(secondary("fast-secondary.test", fast_addr));
-        let store = Arc::new(onetdns_core::ArcSwap::from_pointee(zones));
+        let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let kick = Arc::new(native::NotifyKick::default());
         let started = std::time::Instant::now();
@@ -3493,7 +3495,7 @@ mod tests {
             tsig_key: Some("secondary-xfr-key".to_string()),
         });
 
-        let store = Arc::new(onetdns_core::ArcSwap::from_pointee(zones));
+        let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let kick = Arc::new(native::NotifyKick::default());
         let coordinator = spawn_secondary_refresh_with_timeout(
@@ -3599,7 +3601,7 @@ mod tests {
             tsig_key: None,
         });
 
-        let store = Arc::new(onetdns_core::ArcSwap::from_pointee(zones));
+        let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let kick = Arc::new(native::NotifyKick::default());
         let started = std::time::Instant::now();
@@ -3676,7 +3678,7 @@ mod tests {
             tsig_key: None,
         });
 
-        let store = Arc::new(onetdns_core::ArcSwap::from_pointee(zones));
+        let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let coordinator = spawn_secondary_refresh_with_timeout(
             config,

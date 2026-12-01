@@ -11,7 +11,7 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 pub struct AuthorityLayer {
     inner: Arc<dyn Resolver>,
     /// Swapped as a whole on reload.
-    store: Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
 
     /// Whether answers set RA.
     recursion_offered: bool,
@@ -20,7 +20,7 @@ pub struct AuthorityLayer {
 impl AuthorityLayer {
     pub fn new(
         inner: Arc<dyn Resolver>,
-        store: Arc<onetdns_core::ArcSwap<onetdns_authority::ZoneStore>>,
+        store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     ) -> Self {
         AuthorityLayer {
             inner,
@@ -366,7 +366,7 @@ mod tests {
         let zone = onetdns_authority::parse_zone(root_text, ".").unwrap();
         let mut zs = onetdns_authority::ZoneStore::new();
         zs.add(zone);
-        let store = Arc::new(onetdns_core::ArcSwap::new(Arc::new(zs)));
+        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
         let backend = Mock::new(9, 2);
         let layer = AuthorityLayer::new(backend.clone() as Arc<dyn Resolver>, store);
 
@@ -442,7 +442,7 @@ mod tests {
         let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
         let mut zs = onetdns_authority::ZoneStore::new();
         zs.add(signed);
-        let store = Arc::new(onetdns_core::ArcSwap::new(Arc::new(zs)));
+        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
         let layer = AuthorityLayer::new(Mock::new(9, 0) as Arc<dyn Resolver>, store);
 
         let do_query = |name: &str, qtype: RecordType| -> Message {
@@ -647,7 +647,7 @@ mod tests {
             zones.add(signed);
             let layer = AuthorityLayer::new(
                 Mock::new(9, 0) as Arc<dyn Resolver>,
-                Arc::new(onetdns_core::ArcSwap::new(Arc::new(zones))),
+                Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones))),
             );
             let query = |name: &str, qtype: RecordType| {
                 let mut message = Message::query(7, Name::from_str(name).unwrap(), qtype);
@@ -783,7 +783,7 @@ mod tests {
         zones.add(signed);
         let layer = AuthorityLayer::new(
             Mock::new(9, 0) as Arc<dyn Resolver>,
-            Arc::new(onetdns_core::ArcSwap::new(Arc::new(zones))),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones))),
         );
 
         let mut query = Message::query(
@@ -891,7 +891,7 @@ mod tests {
         let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
         let mut zs = onetdns_authority::ZoneStore::new();
         zs.add(signed);
-        let store = Arc::new(onetdns_core::ArcSwap::new(Arc::new(zs)));
+        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
         let layer = AuthorityLayer::new(Mock::new(9, 0) as Arc<dyn Resolver>, store);
 
         let mut q = Message::query(7, Name::from_str("abc.w.sec.test").unwrap(), RecordType::A);

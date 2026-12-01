@@ -2,8 +2,7 @@
 
 use onetdns_config::Config;
 
-use crate::atomic_file::atomic_write;
-use crate::config_apply::config_write_lock;
+use crate::config_apply::{config_write_lock, write_config_text};
 use crate::native_config::stable_resource_id;
 
 pub(crate) fn persist_config_string_array(
@@ -18,7 +17,7 @@ pub(crate) fn persist_config_string_array(
     let updated = onetdns_core::SecretString::from(
         rewrite_config_string_array(&text, key, values).map_err(std::io::Error::other)?,
     );
-    atomic_write(path, updated.as_bytes())
+    write_config_text(path, &updated, &text).map_err(std::io::Error::other)
 }
 
 pub(crate) fn rewrite_config_string_array<T: AsRef<str>>(
@@ -909,6 +908,37 @@ mod tests {
         assert!(
             !path.exists(),
             "읽지 못한 설정 파일을 새로 만들면 안 됩니다"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_save_that_fails_after_the_rename_puts_the_previous_file_back() {
+        let path = std::env::temp_dir().join(format!(
+            "onetdns-persist-directory-sync-{}-{}.toml",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::write(
+            &path,
+            "block_rules = []
+",
+        )
+        .unwrap();
+
+        onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        let result =
+            persist_config_string_array(&path, "block_rules", &["blocked.example".to_string()]);
+        onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.is_err());
+        assert_eq!(
+            on_disk,
+            "block_rules = []
+",
+            "실패를 알렸으면 다음 시작에 새 목록이 적용되면 안 됩니다"
         );
     }
 

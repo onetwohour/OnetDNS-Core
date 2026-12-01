@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
-use onetdns_core::{ArcSwap, SecretString, Snapshot};
+use onetdns_core::{SecretString, Snapshot, SnapshotCell};
 use onetdns_dnssec::Ds;
 use onetdns_proto::{Message, RecordType, ResponseCode};
 use sha2::Sha256;
@@ -60,7 +60,7 @@ pub struct CacheDbScope {
     /// Trust anchors the lower layers validate with. The recursive resolver's anchors change at run
     /// time through RFC 5011 updates, so the namespace follows the anchors' current contents, not a
     /// file path.
-    pub anchors: Vec<Arc<ArcSwap<Vec<Ds>>>>,
+    pub anchors: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
 }
 
 /// Derived from one set of trust anchors.
@@ -73,7 +73,7 @@ struct Namespace {
 
 impl Namespace {
     /// Whether the handles still point at the anchors this was derived from.
-    fn is_current(&self, handles: &[Arc<ArcSwap<Vec<Ds>>>]) -> bool {
+    fn is_current(&self, handles: &[Arc<SnapshotCell<Vec<Ds>>>]) -> bool {
         self.anchors.len() == handles.len()
             && handles
                 .iter()
@@ -101,7 +101,7 @@ fn update_field(mac: &mut HmacSha256, field: &[u8]) {
 fn derive_namespace(
     keyed: &HmacSha256,
     context: &str,
-    handles: &[Arc<ArcSwap<Vec<Ds>>>],
+    handles: &[Arc<SnapshotCell<Vec<Ds>>>],
 ) -> Namespace {
     let anchors: Vec<Arc<Vec<Ds>>> = handles.iter().map(|handle| handle.load_full()).collect();
     let mut mac = keyed.clone();
@@ -145,9 +145,9 @@ pub struct CacheDbLayer {
     /// Holds the secret; cloned for each use.
     keyed: HmacSha256,
     context: String,
-    anchors: Vec<Arc<ArcSwap<Vec<Ds>>>>,
+    anchors: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
     /// Last derived; recomputed when the anchors change.
-    namespace: ArcSwap<Namespace>,
+    namespace: SnapshotCell<Namespace>,
     /// Values dropped for a bad HMAC; logged at powers of two.
     rejected: AtomicU64,
 }
@@ -168,7 +168,7 @@ impl CacheDbLayer {
         } = scope;
         let keyed =
             HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-        let namespace = ArcSwap::new(Arc::new(derive_namespace(&keyed, &context, &anchors)));
+        let namespace = SnapshotCell::new(Arc::new(derive_namespace(&keyed, &context, &anchors)));
         CacheDbLayer {
             inner,
             redis,
@@ -433,8 +433,8 @@ mod tests {
         }
     }
 
-    fn anchors(set: Vec<Ds>) -> Arc<ArcSwap<Vec<Ds>>> {
-        Arc::new(ArcSwap::new(Arc::new(set)))
+    fn anchors(set: Vec<Ds>) -> Arc<SnapshotCell<Vec<Ds>>> {
+        Arc::new(SnapshotCell::new(Arc::new(set)))
     }
 
     fn cachedb_layer(
@@ -442,7 +442,7 @@ mod tests {
         redis: SocketAddr,
         secret: &str,
         context: &str,
-        handles: Vec<Arc<ArcSwap<Vec<Ds>>>>,
+        handles: Vec<Arc<SnapshotCell<Vec<Ds>>>>,
     ) -> CacheDbLayer {
         CacheDbLayer::new(
             inner,
@@ -817,7 +817,7 @@ mod tests {
 
     /// As when an RFC 5011 update lands mid-resolution.
     struct AnchorsChangeDuringResolution {
-        handle: Arc<ArcSwap<Vec<Ds>>>,
+        handle: Arc<SnapshotCell<Vec<Ds>>>,
         inner: Arc<Mock>,
     }
 

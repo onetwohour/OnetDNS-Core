@@ -3,12 +3,28 @@
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Opens a UDP socket. On Windows, ICMP errors no longer fail later receives, and port 0 gets a
 /// random port instead of the next one in sequence.
 pub fn bind(addr: impl Into<SocketAddr>) -> io::Result<UdpSocket> {
     open(addr.into(), false)
+}
+
+/// Opens a UDP socket on a random port, connected to `target`. ICMP errors then belong to that
+/// target, so on Windows too they fail the next receive.
+pub fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
+    let any: SocketAddr = match target {
+        SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    #[cfg(windows)]
+    let socket = windows::bind_raw(any, false)?;
+    #[cfg(not(windows))]
+    let socket = UdpSocket::bind(any)?;
+    socket.connect(target)?;
+    Ok(socket)
 }
 
 /// `dual_stack` is for the unspecified IPv6 address only; see `crate::listen`.
@@ -234,6 +250,30 @@ mod linux {
         }
         Ok(())
     }
+}
+
+/// The process's soft limit on open descriptors, which budgets for sockets are shares of. Windows
+/// has no small descriptor table, so it gets a fixed figure.
+pub fn descriptor_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: getrlimit only writes the struct passed.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+                return 1024;
+            }
+            usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX)
+        }
+        #[cfg(not(unix))]
+        {
+            16384
+        }
+    })
 }
 
 #[cfg(test)]

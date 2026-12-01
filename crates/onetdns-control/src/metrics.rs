@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use onetdns_core::{json, ArcSwap, MutexExt, Transport};
+use onetdns_core::{json, MutexExt, SnapshotCell, Transport};
 use onetdns_proto::suffix_map::SuffixMap;
 use onetdns_proto::{Name, RecordType};
 use std::sync::mpsc;
@@ -803,7 +803,7 @@ pub struct Recorder {
     collecting: Arc<AtomicBool>,
     /// The collector applies it to every event it takes in.
     anonymize: Arc<AnonymizeState>,
-    ignored: Arc<ArcSwap<IgnoredNames>>,
+    ignored: Arc<SnapshotCell<IgnoredNames>>,
 
     /// Whether the ignore list is non-empty; when empty, the list is not even loaded.
     ignored_active: Arc<AtomicBool>,
@@ -2300,7 +2300,7 @@ pub fn channel(
             collecting: Arc::new(AtomicBool::new(true)),
             anonymize,
             ignored_active: Arc::new(AtomicBool::new(!opts.ignored.is_empty())),
-            ignored: Arc::new(ArcSwap::from_pointee(IgnoredNames::new(&opts.ignored))),
+            ignored: Arc::new(SnapshotCell::from_pointee(IgnoredNames::new(&opts.ignored))),
             log_cap: log_cap_state.clone(),
             retention_ms,
             recent: recent.clone(),

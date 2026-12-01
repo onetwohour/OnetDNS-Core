@@ -1,99 +1,14 @@
-//! State split into shards by a keyed hash of the key bytes, so threads working on different keys
-//! rarely take the same lock.
+//! Read-mostly maps keyed by name bytes, and counters that skip lookups for absent keys.
 //!
-//! Placement hashes with SipHash. A cheaper multiply-xor mix has collisions that hold under every
-//! key, so chosen names would land in one shard, or one trie leaf, whatever the process secret.
+//! `ReadMostly` places keys with SipHash. A cheaper multiply-xor mix has collisions that hold under
+//! every key, so chosen names would land in one trie leaf whatever the process secret.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
-use onetdns_core::{ArcSwap, BoundedMap, MutexExt};
-
-/// Past this, more shards only spread the same work over more cache lines.
-const MAX_SHARDS: usize = 256;
-
-/// Fewer would make a shard evict by accident of placement rather than by use.
-const MIN_PER_SHARD: usize = 64;
-
-pub(crate) struct Sharded<T> {
-    shards: Box<[Mutex<T>]>,
-    mask: usize,
-    hasher: RandomState,
-}
-
-/// The high half picks the shard; a `BoundedMap` keys its index by the low half.
-fn shard_of(hash: u64, mask: usize) -> usize {
-    (hash >> 32) as usize & mask
-}
-
-impl<K: std::hash::Hash + Eq, V> Sharded<BoundedMap<K, V>> {
-    /// The maps hash with the shards' hasher, so one `hash` both picks the shard and finds the key.
-    pub(crate) fn maps(capacity: usize) -> Self {
-        Self::build(capacity, |part, hasher| {
-            BoundedMap::with_hasher(part, hasher.clone())
-        })
-    }
-}
-
-impl<T> Sharded<T> {
-    /// A few shards per core, each built by `make` with its part of `capacity`.
-    pub(crate) fn new(capacity: usize, mut make: impl FnMut(usize) -> T) -> Self {
-        Self::build(capacity, |part, _| make(part))
-    }
-
-    fn build(capacity: usize, mut make: impl FnMut(usize, &RandomState) -> T) -> Self {
-        let hasher = RandomState::new();
-        let capacity = capacity.max(1);
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let fit = (capacity / MIN_PER_SHARD).max(1);
-        let count = (cores * 4)
-            .next_power_of_two()
-            .min(MAX_SHARDS)
-            .min(1 << fit.ilog2());
-        let (base, extra) = (capacity / count, capacity % count);
-        Self {
-            shards: (0..count)
-                .map(|index| Mutex::new(make(base + usize::from(index < extra), &hasher)))
-                .collect(),
-            mask: count - 1,
-            hasher,
-        }
-    }
-
-    pub(crate) fn hash(&self, key: &[u8]) -> u64 {
-        self.hasher.hash_one(key)
-    }
-
-    pub(crate) fn lock(&self, key: &[u8]) -> MutexGuard<'_, T> {
-        self.lock_hashed(self.hash(key))
-    }
-
-    /// `hash` from [`Self::hash`].
-    pub(crate) fn lock_hashed(&self, hash: u64) -> MutexGuard<'_, T> {
-        self.shards[shard_of(hash, self.mask)].lock_recover()
-    }
-
-    /// None while another thread holds the shard. `hash` from [`Self::hash`].
-    pub(crate) fn try_lock_hashed(&self, hash: u64) -> Option<MutexGuard<'_, T>> {
-        match self.shards[shard_of(hash, self.mask)].try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// Locks one shard at a time; drop each guard before taking the next.
-    pub(crate) fn each(&self) -> impl Iterator<Item = MutexGuard<'_, T>> {
-        self.shards.iter().map(|shard| shard.lock_recover())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn count(&self) -> usize {
-        self.shards.len()
-    }
-}
+use onetdns_core::SnapshotCell;
 
 /// Fast and keyed, but chosen keys can share a result under every key: a top-bit difference in one
 /// word passes through the multiply unchanged and cancels against one in the next. Fit only where a
@@ -193,7 +108,7 @@ const MAX_DEPTH: u32 = (64 - READ_MOSTLY_SHARD_BITS) / BRANCH_BITS;
 /// Each shard is a trie that a write copies only along the path to its key, so a write costs the
 /// same at any capacity. A key with no entry is usually answered by a counter alone.
 pub(crate) struct ReadMostly<V> {
-    shards: Box<[ArcSwap<Option<Node<V>>>]>,
+    shards: Box<[SnapshotCell<Option<Node<V>>>]>,
     /// Levels from a shard's root down to its leaves.
     depth: u32,
     present: KeyCounts,
@@ -336,14 +251,16 @@ impl<V> ReadMostly<V> {
             depth += 1;
         }
         Self {
-            shards: (0..shards).map(|_| ArcSwap::from_pointee(None)).collect(),
+            shards: (0..shards)
+                .map(|_| SnapshotCell::from_pointee(None))
+                .collect(),
             depth,
             present: KeyCounts::new(capacity.saturating_mul(8).min(1 << 20)),
             hasher: RandomState::new(),
         }
     }
 
-    fn place(&self, key: &[u8]) -> (u64, &ArcSwap<Option<Node<V>>>) {
+    fn place(&self, key: &[u8]) -> (u64, &SnapshotCell<Option<Node<V>>>) {
         let hash = self.hasher.hash_one(key);
         (hash, &self.shards[hash as usize & (self.shards.len() - 1)])
     }
@@ -430,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_chosen_to_collide_spread_over_shards_and_leaves() {
+    fn keys_chosen_to_collide_spread_over_trie_leaves() {
         let keys = keys_colliding_under_every_seed();
         let seed = [
             u64::from_le_bytes(onetdns_core::random_array()),
@@ -441,13 +358,6 @@ mod tests {
                 .all(|key| counter_hash(key, seed) == counter_hash(&keys[0], seed)),
             "이 키들은 어떤 시드에서도 counter_hash 가 같아야 아래 검사가 의미가 있습니다"
         );
-
-        let sharded = Sharded::new(1 << 16, |_| ());
-        let used: std::collections::HashSet<usize> = keys
-            .iter()
-            .map(|key| shard_of(sharded.hash(key), sharded.mask))
-            .collect();
-        assert!(used.len() > 1, "고른 키들이 한 샤드에 몰리면 안 됩니다");
 
         let map = ReadMostly::new(keys.len());
         for key in &keys {
@@ -540,20 +450,5 @@ mod tests {
             .counters
             .iter()
             .all(|counter| counter.load(Ordering::Relaxed) == 0));
-    }
-
-    #[test]
-    fn shards_split_the_capacity_and_small_maps_stay_whole() {
-        let small = Sharded::new(MIN_PER_SHARD * 2 - 1, |part| part);
-        assert_eq!(
-            small.count(),
-            1,
-            "작은 용량은 한 조각에 모아야 축출이 키의 배치에 좌우되지 않습니다"
-        );
-        assert_eq!(*small.lock(b"any"), MIN_PER_SHARD * 2 - 1);
-
-        let large = Sharded::new(1_000_003, |part| part);
-        assert!(large.count().is_power_of_two() && large.count() <= MAX_SHARDS);
-        assert_eq!(large.each().map(|part| *part).sum::<usize>(), 1_000_003);
     }
 }

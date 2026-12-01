@@ -204,7 +204,39 @@ pub(crate) fn client_tls_config(
 /// Windows.
 pub(crate) struct QuicSocket {
     sock: UdpSocket,
-    wait: RecvWait,
+    /// None for a non-blocking socket, which its owner waits on with poll and reads with
+    /// `try_recv`.
+    wait: Option<RecvWait>,
+}
+
+impl QuicSocket {
+    pub(crate) fn socket(&self) -> &UdpSocket {
+        &self.sock
+    }
+
+    /// A datagram without waiting, from a non-blocking socket; None when there is none.
+    pub(crate) fn try_recv(&self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
+        loop {
+            match self.sock.recv(buf) {
+                Ok(n) => return Ok(Some(n)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.wait {
+            Some(wait) => wait.recv(&self.sock, buf),
+            None => {
+                if !onetdns_core::poll::readable(&self.sock, POLL)? {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                self.sock.recv(buf)
+            }
+        }
+    }
 }
 
 /// Resumes when a session ticket exists.
@@ -221,19 +253,29 @@ pub(crate) fn new_client_connection(
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
     let cfg = client_tls_config(addr, server_name, alpn, trust);
-    open_client_connection(addr, bind, cfg, read_timeout)
+    open_client_connection(addr, bind, cfg, Some(read_timeout))
 }
 
+/// `read_timeout` None leaves the socket non-blocking.
 pub(crate) fn open_client_connection(
     addr: SocketAddr,
     bind: SocketAddr,
     cfg: ClientConfig,
-    read_timeout: Duration,
+    read_timeout: Option<Duration>,
 ) -> Result<(QuicSocket, Connection), ForwardError> {
     let sock = onetdns_core::udp::bind(bind).map_err(io_err)?;
     sock.connect(addr).map_err(io_err)?;
-    let wait = RecvWait::new(read_timeout.min(POLL));
-    wait.install(&sock).map_err(io_err)?;
+    let wait = match read_timeout {
+        Some(timeout) => {
+            let wait = RecvWait::new(timeout.min(POLL));
+            wait.install(&sock).map_err(io_err)?;
+            Some(wait)
+        }
+        None => {
+            sock.set_nonblocking(true).map_err(io_err)?;
+            None
+        }
+    };
 
     let conn = Connection::new_client(
         cfg,
@@ -266,9 +308,15 @@ pub(crate) fn check_peer_revocation(
     Ok(())
 }
 
+/// A non-blocking socket with a full send buffer drops the datagram, as the network might; loss
+/// recovery sends it again.
 pub(crate) fn flush_out<D: QuicDriven>(sock: &QuicSocket, d: &mut D) -> Result<(), ForwardError> {
     while let Some(dg) = d.next_datagram() {
-        sock.sock.send(&dg).map_err(io_err)?;
+        match sock.sock.send(&dg) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(io_err(e)),
+        }
     }
     Ok(())
 }
@@ -282,13 +330,9 @@ pub(crate) fn recv_once<D: QuicDriven>(
     buf: &mut [u8],
 ) -> Result<bool, ForwardError> {
     use std::io::ErrorKind;
-    match sock.wait.recv(&sock.sock, buf) {
+    match sock.recv(buf) {
         Ok(n) => {
-            if let Err(error) = d.recv_datagram(&buf[..n]) {
-                return Err(ForwardError::Io(format!(
-                    "Could not process QUIC datagram: {error}"
-                )));
-            }
+            feed(d, &buf[..n])?;
             Ok(true)
         }
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(false),
@@ -296,8 +340,21 @@ pub(crate) fn recv_once<D: QuicDriven>(
     }
 }
 
-/// Watches both the deadline and the silence limit: a peer that answers without progress and one
-/// that stays silent must both be cut off.
+/// A connection error queues a close frame and closes the state, as in `recv_once`.
+pub(crate) fn feed<D: QuicDriven>(d: &mut D, datagram: &[u8]) -> Result<(), ForwardError> {
+    d.recv_datagram(datagram)
+        .map_err(|error| ForwardError::Io(format!("Could not process QUIC datagram: {error}")))
+}
+
+pub(crate) fn handshake_failed<D: QuicDriven>(d: &mut D) -> ForwardError {
+    let detail = d
+        .close_detail()
+        .unwrap_or_else(|| "Closed without a reason".into());
+    ForwardError::Io(format!("QUIC handshake failed: {detail}"))
+}
+
+/// Ends at the deadline or when the connection closes. A peer that answers without progress is cut
+/// off by the deadline too.
 pub(crate) fn pump_handshake<D: QuicDriven>(
     sock: &QuicSocket,
     d: &mut D,
@@ -309,10 +366,7 @@ pub(crate) fn pump_handshake<D: QuicDriven>(
     flush_out(sock, d)?;
     while Instant::now() < deadline {
         if d.is_closed() {
-            let detail = d
-                .close_detail()
-                .unwrap_or_else(|| "Closed without a reason".into());
-            return Err(ForwardError::Io(format!("QUIC handshake failed: {detail}")));
+            return Err(handshake_failed(d));
         }
         if d.is_handshake_complete() && d.can_send_app() {
             d.set_now(created.elapsed().as_millis() as u64);

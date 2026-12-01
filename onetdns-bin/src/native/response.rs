@@ -890,7 +890,7 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::sync::Arc;
 
-    use onetdns_core::{ArcSwap, BlockResponse};
+    use onetdns_core::{BlockResponse, SnapshotCell};
     use onetdns_proto::{
         DnsClass, Edns, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType,
         RecordType as ApRt, ResponseCode,
@@ -1012,7 +1012,7 @@ mod tests {
         let zone = onetdns_authority::parse_zone(zone_text, "example.com").unwrap();
         let mut zs = onetdns_authority::ZoneStore::new();
         zs.add(zone);
-        let store = Arc::new(ArcSwap::new(Arc::new(zs)));
+        let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
         let key = tsig::TsigKey::new(
             ApName::from_str("xfer-key").unwrap(),
             b"0123456789abcdef0123456789abcdef".to_vec(),
@@ -1218,7 +1218,7 @@ mod tests {
         let zone = onetdns_authority::parse_zone(zone_text, "example.com").unwrap();
         let mut zones = onetdns_authority::ZoneStore::new();
         zones.add(zone);
-        let store = Arc::new(ArcSwap::new(Arc::new(zones)));
+        let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
         let key = tsig::TsigKey::new(
             ApName::from_str("xfer-key").unwrap(),
             b"0123456789abcdef0123456789abcdef".to_vec(),
@@ -1431,7 +1431,7 @@ mod tests {
             crate::cache::CacheLayer::new(Arc::new(CloakedAnswer), 64, 1, 0, 86_400, 0, 86_400);
         let cache = layer.handle();
         let server = NativeServer::new(
-            shared_filter(ArcSwap::from_pointee(engine)),
+            shared_filter(SnapshotCell::from_pointee(engine)),
             Arc::new(IpAcl::allow_all()),
             vec![],
             Arc::new(layer),
@@ -1498,7 +1498,7 @@ mod tests {
             crate::cache::CacheLayer::new(Arc::new(CloakedAnswer), 64, 1, 0, 86_400, 0, 86_400);
         let plain_cache = plain_layer.handle();
         let plain = NativeServer::new(
-            shared_filter(ArcSwap::from_pointee(onetdns_filter::build_from_str(
+            shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
                 "",
                 "",
                 BlockResponse::ZeroIp,

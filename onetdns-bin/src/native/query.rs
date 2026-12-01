@@ -49,10 +49,7 @@ impl NativeServer {
         qname: &ApName,
         qtype: ApRt,
     ) -> Option<Vec<ApRecord>> {
-        let views = self.views.load();
-        if views.is_empty() {
-            return None;
-        }
+        let views = self.views.load_present()?;
         let mut key = [0u8; 255];
         let key = qname.canonical_key_into(&mut key)?;
         let ttl = self.local_ttl.load(Ordering::Acquire);
@@ -75,9 +72,13 @@ impl NativeServer {
     }
 
     /// Answers CHAOS name and version queries, unless they are configured hidden.
-    fn handle_chaos(&self, request: &Message, qname: &ApName) -> Option<Message> {
+    fn handle_chaos(
+        &self,
+        request: &Message,
+        qname: &ApName,
+        f: &NativeFeatures,
+    ) -> Option<Message> {
         let name = qname.to_ascii_lower();
-        let f = self.features.load();
         let txt: Option<&[u8]> = match name.as_str() {
             "id.server" | "hostname.bind" => {
                 if f.hide_identity {
@@ -141,20 +142,18 @@ impl NativeServer {
         }
     }
 
-    /// Unlike drops_source, this also checks the client ID. With ID rules, the ID decides whether a
-    /// client is listed, so clients the address check could not drop reach this point. Called after
-    /// the query is read and before any response goes out.
-    pub(crate) fn drops_client(&self, ctx: &RequestCtx) -> bool {
-        if self.acl.is_trivially_allow() {
-            return false;
-        }
+    /// The query's client and access decision, made once; None when the client is dropped. Unlike
+    /// drops_source, this also checks the client ID. With ID rules, the ID decides whether a client
+    /// is listed, so clients the address check could not drop reach this point. Called after the
+    /// query is read and before any response goes out.
+    pub(crate) fn access(&self, ctx: &RequestCtx) -> Option<(ClientInfo, AclDecision)> {
         let client = self.identify(ctx);
         match self.acl.check(&client) {
             AclDecision::Drop(reason) => {
                 note_dropped(client.source_ip, reason);
-                true
+                None
             }
-            AclDecision::Allow | AclDecision::Deny => false,
+            decision => Some((client, decision)),
         }
     }
 
@@ -183,14 +182,17 @@ impl NativeServer {
     }
 
     /// Admission, request policy, resolution, answer completion, then response policy. Once a stage
-    /// settles the response, the rest are skipped.
-    pub(crate) fn handle_inner(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
-        let f = self.features.load();
-        let policy = self.policy.load();
+    /// settles the response, the rest are skipped and the result is Break.
+    pub(crate) fn handle_inner(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx,
+        f: &NativeFeatures,
+        access: (ClientInfo, AclDecision),
+    ) -> Stage<Option<Message>> {
+        let policy = self.policy.load_present();
         let block_ttl = self.block_ttl.load(Ordering::Acquire);
-        match self.run_pipeline(request, ctx, &f, &policy, block_ttl) {
-            ControlFlow::Break(reply) | ControlFlow::Continue(reply) => reply,
-        }
+        self.run_pipeline(request, ctx, f, policy.as_deref(), block_ttl, access)
     }
 
     fn run_pipeline(
@@ -198,10 +200,11 @@ impl NativeServer {
         request: &Message,
         ctx: &RequestCtx,
         f: &NativeFeatures,
-        policy: &onetdns_policy::PolicyEngine,
+        policy: Option<&onetdns_policy::PolicyEngine>,
         block_ttl: u32,
+        access: (ClientInfo, AclDecision),
     ) -> Stage<Option<Message>> {
-        let mut scope = self.admit(request, ctx, f, block_ttl)?;
+        let mut scope = self.admit(request, ctx, f, block_ttl, access)?;
         let filter = self.apply_request_policy(&mut scope, ctx, f, policy)?;
         let _permit = self.acquire_inflight(&mut scope, f)?;
         let resolved = self.resolve_query(&mut scope, &filter)?;
@@ -222,6 +225,7 @@ impl NativeServer {
         ctx: &RequestCtx,
         f: &NativeFeatures,
         block_ttl: u32,
+        (client, acl): (ClientInfo, AclDecision),
     ) -> Stage<QueryScope<'r>> {
         if request.header.response {
             return ControlFlow::Break(None);
@@ -240,15 +244,6 @@ impl NativeServer {
                     f.edns_buffer,
                 )));
             }
-        }
-
-        let client = self.identify(ctx);
-        // handle has already filtered dropped clients. If the ACL changed in between and drops
-        // here, the new rule applies.
-        let acl = self.acl.check(&client);
-        if let AclDecision::Drop(reason) = acl {
-            note_dropped(client.source_ip, reason);
-            return ControlFlow::Break(None);
         }
 
         if request.header.opcode == 4 || request.header.opcode == 5 {
@@ -435,7 +430,7 @@ impl NativeServer {
         scope: &mut QueryScope<'_>,
         ctx: &RequestCtx,
         f: &NativeFeatures,
-        policy: &onetdns_policy::PolicyEngine,
+        policy: Option<&onetdns_policy::PolicyEngine>,
     ) -> Stage<onetdns_core::Snapshot<BlockEngine>> {
         let request = scope.request;
         let qname = &scope.qname;
@@ -457,7 +452,7 @@ impl NativeServer {
 
         let qclass = request.questions[0].qclass;
         if qclass.0 == 3 && qtype == ApRt::TXT {
-            if let Some(resp) = self.handle_chaos(request, qname) {
+            if let Some(resp) = self.handle_chaos(request, qname, f) {
                 self.rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
                 return ControlFlow::Break(scope.reply(resp, None));
             }
@@ -500,8 +495,9 @@ impl NativeServer {
             ));
         }
 
+        let filter = self.filter.load();
         let mut policy_allow = false;
-        if !policy.is_empty() {
+        if let Some(policy) = policy.filter(|policy| !policy.is_empty()) {
             if let Some(qn) = normalized_text_name(qname) {
                 let now = SystemTime::now();
                 let pin = onetdns_policy::PolicyInput {
@@ -518,7 +514,7 @@ impl NativeServer {
                     onetdns_policy::Action::Continue => {}
                     onetdns_policy::Action::Allow => policy_allow = true,
                     onetdns_policy::Action::Block => {
-                        let br = self.filter.load().default_block();
+                        let br = filter.default_block();
                         self.rec_rc(
                             &scope.client,
                             Action::Blocked,
@@ -556,7 +552,6 @@ impl NativeServer {
             }
         }
 
-        let filter = self.filter.load();
         if !policy_allow {
             let FilterExplanation {
                 verdict,
@@ -842,7 +837,7 @@ impl NativeServer {
         &self,
         scope: &mut QueryScope<'_>,
         f: &NativeFeatures,
-        policy: &onetdns_policy::PolicyEngine,
+        policy: Option<&onetdns_policy::PolicyEngine>,
         filter: &BlockEngine,
         resolved: Resolved<'_>,
     ) -> Stage<Message> {
@@ -996,7 +991,7 @@ impl NativeServer {
             );
         }
 
-        if policy.has_response_hook() {
+        if let Some(policy) = policy.filter(|policy| policy.has_response_hook()) {
             if let Some(qn) = normalized_text_name(qname) {
                 let mut addrs: Vec<IpAddr> = Vec::new();
                 for record in &resp.answers {
@@ -1016,7 +1011,7 @@ impl NativeServer {
                 match policy.evaluate_response(&rin) {
                     onetdns_policy::ResponseVerdict::Pass => {}
                     onetdns_policy::ResponseVerdict::Block => {
-                        let br = self.filter.load().default_block();
+                        let br = filter.default_block();
                         self.rec_rc(
                             &scope.client,
                             Action::Blocked,

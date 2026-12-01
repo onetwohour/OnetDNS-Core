@@ -1,17 +1,18 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 
-use onetdns_core::{AccessControl, AclDecision, ClientInfo, DropReason, IpNet};
+use onetdns_core::{AccessControl, AclDecision, ClientInfo, DropReason, IpNet, NetIndex};
 
 /// Drop beats deny and deny beats allow, whatever order the rules were added in. Without this,
 /// adding a rule could open or weaken an existing block. Dropping unlisted requests only touches
 /// requests no rule matched, so it leaves that order alone.
 pub struct IpAcl {
-    allow: Vec<IpNet>,
-    deny: Vec<IpNet>,
-    drop: Vec<IpNet>,
+    allow: NetIndex,
+    deny: NetIndex,
+    drop: NetIndex,
 
-    allow_ids: Vec<String>,
-    deny_ids: Vec<String>,
+    allow_ids: HashSet<String>,
+    deny_ids: HashSet<String>,
     default_allow: bool,
     /// Drop rather than refuse requests no rule matched. Has no effect when `default_allow` is set.
     drop_unlisted: bool,
@@ -22,11 +23,11 @@ impl IpAcl {
     /// `with_unlisted_drop` decides between refusing and dropping them.
     pub fn new(allow: Vec<IpNet>, deny: Vec<IpNet>, default_allow: bool) -> Self {
         Self {
-            allow,
-            deny,
-            drop: vec![],
-            allow_ids: vec![],
-            deny_ids: vec![],
+            allow: NetIndex::new(&allow),
+            deny: NetIndex::new(&deny),
+            drop: NetIndex::default(),
+            allow_ids: HashSet::new(),
+            deny_ids: HashSet::new(),
             default_allow,
             drop_unlisted: false,
         }
@@ -35,15 +36,15 @@ impl IpAcl {
     /// Client IDs come only from encrypted transports (DoH path suffix, DNSCrypt name and so on).
     /// Plain Do53 has no ID, so only address rules apply to it.
     pub fn with_ids(mut self, allow_ids: Vec<String>, deny_ids: Vec<String>) -> Self {
-        self.allow_ids = allow_ids;
-        self.deny_ids = deny_ids;
+        self.allow_ids = allow_ids.into_iter().collect();
+        self.deny_ids = deny_ids.into_iter().collect();
         self
     }
 
     /// Decided by address only: a client ID is known only after the handshake, too late for a
     /// decision that must come before it.
     pub fn with_drop(mut self, drop: Vec<IpNet>) -> Self {
-        self.drop = drop;
+        self.drop = NetIndex::new(&drop);
         self
     }
 
@@ -59,8 +60,8 @@ impl IpAcl {
         Self::new(vec![], vec![], true)
     }
 
-    fn contained(nets: &[IpNet], ip: IpAddr) -> bool {
-        nets.iter().any(|n| n.contains(&ip))
+    fn contained(nets: &NetIndex, ip: IpAddr) -> bool {
+        nets.contains(&ip)
     }
 
     /// With any client ID rule, clients from one address may be allowed or refused depending on
@@ -90,7 +91,7 @@ impl AccessControl for IpAcl {
             return AclDecision::Deny;
         }
         if let Some(id) = id {
-            if self.deny_ids.iter().any(|x| x == id) {
+            if self.deny_ids.contains(id) {
                 return AclDecision::Deny;
             }
         }
@@ -99,7 +100,7 @@ impl AccessControl for IpAcl {
             return AclDecision::Allow;
         }
         if let Some(id) = id {
-            if self.allow_ids.iter().any(|x| x == id) {
+            if self.allow_ids.contains(id) {
                 return AclDecision::Allow;
             }
         }

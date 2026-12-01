@@ -21,7 +21,7 @@ use crate::transport_observe;
 /// Serves DoQ on `socket`, already bound.
 pub fn serve_doq(
     socket: UdpSocket,
-    tls: Arc<onetdns_core::ArcSwap<ServerConfig>>,
+    tls: Arc<onetdns_core::SnapshotCell<ServerConfig>>,
     handler: Arc<NativeServer>,
     shutdown: Arc<AtomicBool>,
     memory_budget: Arc<QuicMemoryBudget>,
@@ -229,7 +229,7 @@ mod tests {
     fn dropping_doq_listener_joins_event_loop() {
         let listener = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_doq())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(AtomicBool::new(false)),
             memory_budget(),
@@ -332,7 +332,7 @@ mod tests {
     fn doq_allowed_query_resolves_over_self_quic() {
         let l = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_doq())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             memory_budget(),
@@ -352,7 +352,7 @@ mod tests {
     fn first_packet_answered(acl: IpAcl, wait: Duration) -> bool {
         let listener = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            Arc::new(onetdns_core::ArcSwap::new(self_signed_doq())),
+            Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler_with(acl),
             Arc::new(AtomicBool::new(false)),
             memory_budget(),
@@ -413,7 +413,7 @@ mod tests {
         ]));
         let listener = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            Arc::new(onetdns_core::ArcSwap::new(Arc::new(tls))),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
             native_handler(),
             Arc::new(AtomicBool::new(false)),
             memory_budget(),
@@ -474,7 +474,7 @@ mod tests {
     fn stopping_the_listener_answers_queries_in_flight_then_closes() {
         let listener = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            Arc::new(onetdns_core::ArcSwap::new(self_signed_doq())),
+            Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_server(
                 IpAcl::allow_all(),
                 mock_upstream_after(Duration::from_millis(400)),
@@ -576,7 +576,7 @@ mod tests {
     fn doq_blocked_query_returns_nxdomain_over_self_quic() {
         let l = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_doq())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             memory_budget(),
@@ -593,7 +593,7 @@ mod tests {
     fn doq_server_pto_retransmits_without_new_client_packets() {
         let l = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_doq())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             memory_budget(),
@@ -616,7 +616,7 @@ mod tests {
     fn doq_answers_client_with_zero_length_connection_id() {
         let l = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
-            std::sync::Arc::new(onetdns_core::ArcSwap::new(self_signed_doq())),
+            std::sync::Arc::new(onetdns_core::SnapshotCell::new(self_signed_doq())),
             native_handler(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             memory_budget(),

@@ -8,14 +8,14 @@
 //! assembly; any feature that changes the response turns them off.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::{
-    AccessControl, ArcSwap, BlockResponse, BoundedMap, ClientInfo, FilterVerdict, IpNet,
-    RateLimiter, RewriteTarget,
+    AccessControl, BlockResponse, BoundedMap, ClientInfo, FilterVerdict, IpNet, RateLimiter,
+    RewriteTarget, SnapshotCell,
 };
 use onetdns_filter::SharedFilter;
 use onetdns_forward::Forwarder;
@@ -121,6 +121,20 @@ pub(crate) struct LaneGates {
     pub(crate) authority: bool,
     /// Recursive cold misses, without holding a thread while waiting.
     pub(crate) reactor: bool,
+}
+
+impl LaneGates {
+    fn bits(self) -> u8 {
+        u8::from(self.wire) | u8::from(self.authority) << 1 | u8::from(self.reactor) << 2
+    }
+
+    fn from_bits(bits: u8) -> Self {
+        LaneGates {
+            wire: bits & 1 != 0,
+            authority: bits & 2 != 0,
+            reactor: bits & 4 != 0,
+        }
+    }
 }
 
 impl Default for LaneGates {
@@ -236,7 +250,9 @@ impl NativeFeatures {
 }
 
 pub struct NativeFeatureSwap {
-    swap: ArcSwap<NativeFeatures>,
+    swap: SnapshotCell<NativeFeatures>,
+    /// `lanes` of the stored set, so a closed fast path costs no load.
+    lanes: AtomicU8,
     /// So tests can pin the number of snapshots per query.
     #[cfg(test)]
     test_loads: AtomicUsize,
@@ -245,7 +261,8 @@ pub struct NativeFeatureSwap {
 impl NativeFeatureSwap {
     fn from_pointee(value: NativeFeatures) -> Self {
         Self {
-            swap: ArcSwap::from_pointee(value),
+            lanes: AtomicU8::new(value.lanes.bits()),
+            swap: SnapshotCell::from_pointee(value),
             #[cfg(test)]
             test_loads: AtomicUsize::new(0),
         }
@@ -264,7 +281,15 @@ impl NativeFeatureSwap {
     }
 
     pub fn store(&self, value: Arc<NativeFeatures>) {
+        let lanes = value.lanes.bits();
         self.swap.store(value);
+        self.lanes.store(lanes, Ordering::Relaxed);
+    }
+
+    /// A hint: while a store is in flight it may disagree with the set. A stale open costs a load
+    /// and the set's own gate; a stale closed sends the query to `handle()`, which serves anything.
+    pub(crate) fn lanes_hint(&self) -> LaneGates {
+        LaneGates::from_bits(self.lanes.load(Ordering::Relaxed))
     }
 }
 
@@ -449,13 +474,13 @@ impl Resolver for UnbuiltForward {
 /// Swaps one resolver on reload without rebuilding the chain. Queries already holding the slot
 /// finish on the previous one.
 pub struct ResolverSlot {
-    inner: Arc<ArcSwap<dyn Resolver>>,
+    inner: Arc<SnapshotCell<dyn Resolver>>,
 }
 
 impl ResolverSlot {
     pub fn new(resolver: Arc<dyn Resolver>) -> Self {
         Self {
-            inner: Arc::new(ArcSwap::new(resolver)),
+            inner: Arc::new(SnapshotCell::new(resolver)),
         }
     }
 
@@ -776,7 +801,7 @@ impl GatePresence for onetdns_policy::PolicyEngine {
 /// Swappable, and answers whether it is empty without cloning: checking the contents per query
 /// would cost a clone, so emptiness is a separate atomic.
 pub struct GatedSwap<T> {
-    swap: ArcSwap<T>,
+    swap: SnapshotCell<T>,
     present: AtomicBool,
 }
 
@@ -784,7 +809,7 @@ impl<T: GatePresence> GatedSwap<T> {
     pub fn from_pointee(value: T) -> Self {
         let present = value.gate_present();
         GatedSwap {
-            swap: ArcSwap::from_pointee(value),
+            swap: SnapshotCell::from_pointee(value),
             present: AtomicBool::new(present),
         }
     }
@@ -793,13 +818,18 @@ impl<T: GatePresence> GatedSwap<T> {
     pub fn new(value: Arc<T>) -> Self {
         let present = value.gate_present();
         GatedSwap {
-            swap: ArcSwap::new(value),
+            swap: SnapshotCell::new(value),
             present: AtomicBool::new(present),
         }
     }
 
     pub fn load(&self) -> onetdns_core::Snapshot<T> {
         self.swap.load()
+    }
+
+    /// None while empty, without a load.
+    pub fn load_present(&self) -> Option<onetdns_core::Snapshot<T>> {
+        self.present().then(|| self.swap.load())
     }
 
     pub fn present(&self) -> bool {
@@ -902,10 +932,10 @@ pub struct NativeServer {
     pub policy: Arc<GatedSwap<onetdns_policy::PolicyEngine>>,
 
     /// None disables zone transfers.
-    pub xfr_store: Option<Arc<ArcSwap<onetdns_authority::ZoneStore>>>,
+    pub xfr_store: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
 
     /// Transfer, dynamic update, and signing settings, swapped together.
-    pub authority: Arc<ArcSwap<AuthoritySettings>>,
+    pub authority: Arc<SnapshotCell<AuthoritySettings>>,
 
     /// Signatures already seen, so a captured request cannot be replayed.
     tsig_replay: std::sync::Mutex<BoundedMap<Vec<u8>, u64>>,
@@ -1005,7 +1035,7 @@ impl NativeServer {
                 onetdns_policy::PolicyEngine::default(),
             )),
             xfr_store: None,
-            authority: Arc::new(ArcSwap::from_pointee(AuthoritySettings::default())),
+            authority: Arc::new(SnapshotCell::from_pointee(AuthoritySettings::default())),
             tsig_replay: std::sync::Mutex::new(BoundedMap::new(4096)),
             update_notify: None,
             notify_kick: Arc::new(NotifyKick::default()),
@@ -1091,7 +1121,7 @@ impl NativeServer {
 
     pub fn with_authority_wire_path(
         mut self,
-        store: Option<Arc<ArcSwap<onetdns_authority::ZoneStore>>>,
+        store: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
         recursion_available: bool,
     ) -> Self {
         self.authority_wire_path = store.map(|store| AuthorityWirePath {
@@ -1181,7 +1211,7 @@ impl NativeServer {
 
     pub fn with_xfr(
         mut self,
-        store: Arc<ArcSwap<onetdns_authority::ZoneStore>>,
+        store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
         allow: Vec<IpNet>,
     ) -> Self {
         self.xfr_store = Some(store);

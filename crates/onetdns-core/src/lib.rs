@@ -20,19 +20,22 @@ pub mod log;
 pub mod origin;
 /// What ACLs, rate limits and blocking must guarantee.
 pub mod policy;
-/// Waiting for a socket to become readable.
+/// Waiting for sockets to become readable or writable.
 pub mod poll;
+#[cfg(unix)]
+mod posix;
 pub mod rng;
 /// RSA signature verification.
 pub mod rsa;
 /// A secret string whose clones share one buffer.
 pub mod secret;
+pub mod sharded;
 /// A value that is replaced as a whole.
-pub mod swap;
+pub mod snapshot;
 #[cfg(unix)]
 /// An allocator with a small per-thread cache.
 pub mod talloc;
-/// TCP streams that honor an absolute deadline and a shutdown flag.
+/// TCP streams that honor an absolute deadline and a shutdown flag, and connects that do not block.
 pub mod tcp;
 /// UDP sockets that ICMP errors cannot break.
 pub mod udp;
@@ -52,7 +55,8 @@ pub use rng::{
     try_random_array,
 };
 pub use secret::{SecretBytes, SecretString};
-pub use swap::{thread_slot, ArcSwap, Snapshot};
+pub use sharded::{Hashed, HashedMap, Sharded};
+pub use snapshot::{thread_slot, Snapshot, SnapshotCell};
 
 /// Size classes of the thread-local allocator. A request is rounded up to one of these so that
 /// freed blocks of the same class can be reused.

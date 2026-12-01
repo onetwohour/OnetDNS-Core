@@ -4,9 +4,7 @@
 use std::cell::RefCell;
 #[cfg(test)]
 use std::collections::HashMap;
-use std::net::SocketAddr;
-#[cfg(test)]
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use onetdns_core::BoundedMap;
@@ -15,10 +13,13 @@ use onetdns_quic::{doq, Connection};
 use onetdns_tls::TrustStore;
 
 use crate::quicdrive::{
-    check_peer_revocation, flush_out, harvest_sessions, new_client_connection, pump_handshake,
-    recv_once, silence_limit_ms, QuicSocket,
+    check_peer_revocation, feed, flush_out, handshake_failed, harvest_sessions,
+    new_client_connection, pump_handshake, recv_once, silence_limit_ms, QuicSocket,
 };
-use crate::{validate_response, ForwardError};
+use crate::{io_err, validate_response, ForwardError};
+
+/// Datagrams read per `pump`, so a flood cannot hold the caller.
+const READS_PER_PUMP: usize = 64;
 
 pub(crate) struct DoqConn {
     sock: QuicSocket,
@@ -127,105 +128,241 @@ impl DoqConn {
         self.conn.take_new_sessions()
     }
 
-    /// Completes the handshake. `created` is when `conn` was made, its clock's zero.
-    pub(crate) fn establish(
+    /// `created` is when `conn` was made, its clock's zero.
+    pub(crate) fn new(
         sock: QuicSocket,
         conn: Connection,
         created: Instant,
         server_name: String,
-        deadline: Instant,
-    ) -> Result<Self, ForwardError> {
-        let mut c = DoqConn {
+    ) -> Self {
+        DoqConn {
             sock,
             conn,
             next_bidi: 0,
             created,
             server_name,
             revocation_checked: false,
-        };
+        }
+    }
+
+    /// Completes the handshake. `created` is when `conn` was made, its clock's zero.
+    fn establish(
+        sock: QuicSocket,
+        conn: Connection,
+        created: Instant,
+        server_name: String,
+        deadline: Instant,
+    ) -> Result<Self, ForwardError> {
+        let mut c = DoqConn::new(sock, conn, created, server_name);
         if !c.conn.can_send_early() {
             pump_handshake(&c.sock, &mut c.conn, created, deadline)?;
         }
         Ok(c)
     }
+
+    pub(crate) fn socket(&self) -> &UdpSocket {
+        self.sock.socket()
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.created.elapsed().as_millis() as u64
+    }
+
+    /// When the connection's timers next need running, if any is set.
+    pub(crate) fn next_timer(&self) -> Option<Instant> {
+        let due = self.conn.next_timeout_ms()?;
+        self.created.checked_add(Duration::from_millis(due))
+    }
+
+    /// True once a query can go out: the handshake is done, or the query can ride in early data.
+    fn can_ask(&self) -> bool {
+        self.conn.can_send_early()
+            || (self.conn.is_handshake_complete() && self.conn.can_send_app())
+    }
+
+    /// Reads what a non-blocking socket holds, runs the timers that are due, and sends what is
+    /// queued. True when a datagram arrived.
+    fn pump(&mut self) -> Result<bool, ForwardError> {
+        let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
+        let mut got = false;
+        self.conn.set_now(self.now_ms());
+        for _ in 0..READS_PER_PUMP {
+            let Some(n) = self.sock.try_recv(&mut buf).map_err(io_err)? else {
+                break;
+            };
+            feed(&mut self.conn, &buf[..n])?;
+            got = true;
+        }
+        let now = self.now_ms();
+        if self.conn.next_timeout_ms().is_some_and(|due| now >= due) {
+            self.conn.on_timeout(now);
+        }
+        flush_out(&self.sock, &mut self.conn)?;
+        Ok(got)
+    }
+
+    /// Sends with transaction ID 0, as RFC 9250 requires: the stream already pairs query and
+    /// response, and a kept ID would fingerprint the connection. Returns the query's stream.
+    fn send_query(&mut self, wire: &[u8]) -> Result<u64, ForwardError> {
+        if wire.len() > 0xffff {
+            return Err(ForwardError::BadResponse);
+        }
+        let mut q = wire.to_vec();
+        q[0] = 0;
+        q[1] = 0;
+
+        let now = self.now_ms();
+        self.conn.set_now(now);
+        self.conn.on_timeout(now);
+        if self.conn.is_closed() {
+            return Err(ForwardError::Io("Idle DoQ connection closed".into()));
+        }
+        check_peer_revocation(
+            &mut self.conn,
+            &self.server_name,
+            &mut self.revocation_checked,
+        )?;
+
+        let sid = self.next_bidi << 2;
+        if let Err(error) = self.conn.send_dns_message(sid, &q) {
+            self.conn
+                .close(doq::INTERNAL_ERROR, "Could not send the DNS query");
+            return Err(ForwardError::Io(format!(
+                "Could not send DoQ request: {error}"
+            )));
+        }
+        self.next_bidi += 1;
+        flush_out(&self.sock, &mut self.conn)?;
+        Ok(sid)
+    }
+
+    /// The answer on stream `sid`, once it has come or the stream has failed.
+    fn answer(&mut self, sid: u64, request: &Message) -> Option<Result<Message, ForwardError>> {
+        if let Err(error) = check_peer_revocation(
+            &mut self.conn,
+            &self.server_name,
+            &mut self.revocation_checked,
+        ) {
+            return Some(Err(error));
+        }
+        if self
+            .conn
+            .take_resets()
+            .iter()
+            .any(|(stream_id, _)| *stream_id == sid)
+        {
+            return Some(Err(ForwardError::Io(
+                "DoQ server reset the request stream".into(),
+            )));
+        }
+        let (_, dns) = self
+            .conn
+            .take_stream_requests()
+            .into_iter()
+            .find(|(stream_id, _)| *stream_id == sid)?;
+        let resp = Message::parse(&dns)
+            .map_err(|_| ForwardError::BadResponse)
+            .and_then(|resp| validate_response(request, &resp, Some(0)).map(|()| resp));
+        if resp.is_err() {
+            self.conn.close(doq::PROTOCOL_ERROR, "Invalid DNS response");
+        }
+        Some(resp)
+    }
+
+    /// On a non-blocking socket, moves the handshake on and sends `wire` once it can go out. Some
+    /// once sent.
+    pub(crate) fn try_ask(&mut self, wire: &[u8]) -> Result<Option<Asked>, ForwardError> {
+        if !self.can_ask() {
+            self.pump()?;
+            if self.conn.is_closed() {
+                return Err(handshake_failed(&mut self.conn));
+            }
+            if !self.can_ask() {
+                return Ok(None);
+            }
+        }
+        let sid = self.send_query(wire)?;
+        Ok(Some(Asked {
+            sid,
+            last_rx: Instant::now(),
+            silence: Duration::from_millis(silence_limit_ms(self.conn.base_pto_ms())),
+        }))
+    }
+
+    /// On a non-blocking socket, moves `asked` on. Some once it is over.
+    pub(crate) fn poll_answer(
+        &mut self,
+        asked: &mut Asked,
+        request: &Message,
+    ) -> Option<Result<Message, ForwardError>> {
+        match self.pump() {
+            Ok(true) => asked.last_rx = Instant::now(),
+            Ok(false) => {}
+            Err(error) => return Some(Err(error)),
+        }
+        if let Some(result) = self.answer(asked.sid, request) {
+            return Some(result);
+        }
+        if self.conn.is_closed() {
+            return Some(Err(closed_by_server()));
+        }
+        if asked.last_rx.elapsed() >= asked.silence {
+            return Some(Err(silent()));
+        }
+        None
+    }
 }
 
-/// Sends with transaction ID 0, as RFC 9250 requires: the stream already pairs query and response,
-/// and a kept ID would fingerprint the connection.
-pub(crate) fn roundtrip(
+/// A query sent over a non-blocking connection. Total silence after it ends the query before the
+/// deadline: a server gone mid-query would otherwise hold it to the end.
+pub(crate) struct Asked {
+    sid: u64,
+    last_rx: Instant,
+    silence: Duration,
+}
+
+impl Asked {
+    /// When the silence limit runs out.
+    pub(crate) fn wake_by(&self) -> Instant {
+        self.last_rx + self.silence
+    }
+}
+
+fn closed_by_server() -> ForwardError {
+    ForwardError::Io("DoQ server closed the connection".into())
+}
+
+fn silent() -> ForwardError {
+    ForwardError::Io("No response on the DoQ connection; server marked unavailable".into())
+}
+
+/// Waits on a blocking socket.
+fn roundtrip(
     c: &mut DoqConn,
     wire: &[u8],
     request: &Message,
     deadline: Instant,
 ) -> Result<Message, ForwardError> {
-    if wire.len() > 0xffff {
-        return Err(ForwardError::BadResponse);
-    }
-
-    let mut q = wire.to_vec();
-    q[0] = 0;
-    q[1] = 0;
-
-    c.conn.set_now(c.created.elapsed().as_millis() as u64);
-    c.conn.on_timeout(c.created.elapsed().as_millis() as u64);
-    if c.conn.is_closed() {
-        return Err(ForwardError::Io("Idle DoQ connection closed".into()));
-    }
-
-    check_peer_revocation(&mut c.conn, &c.server_name, &mut c.revocation_checked)?;
-
-    let sid = c.next_bidi << 2;
-    c.conn.set_now(c.created.elapsed().as_millis() as u64);
-    if let Err(error) = c.conn.send_dns_message(sid, &q) {
-        c.conn
-            .close(doq::INTERNAL_ERROR, "Could not send the DNS query");
-        return Err(ForwardError::Io(format!(
-            "Could not send DoQ request: {error}"
-        )));
-    }
-    c.next_bidi += 1;
-    flush_out(&c.sock, &mut c.conn)?;
-
+    let sid = c.send_query(wire)?;
     let silence_limit = Duration::from_millis(silence_limit_ms(c.conn.base_pto_ms()));
     let mut last_rx = Instant::now();
     let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
     while Instant::now() < deadline {
         if c.conn.is_closed() {
-            return Err(ForwardError::Io("DoQ server closed the connection".into()));
+            return Err(closed_by_server());
         }
-        c.conn.set_now(c.created.elapsed().as_millis() as u64);
+        c.conn.set_now(c.now_ms());
         if recv_once(&c.sock, &mut c.conn, &mut buf)? {
             last_rx = Instant::now();
         } else {
-            c.conn.on_timeout(c.created.elapsed().as_millis() as u64);
+            c.conn.on_timeout(c.now_ms());
             if last_rx.elapsed() >= silence_limit {
-                return Err(ForwardError::Io(
-                    "No response on the DoQ connection; server marked unavailable".into(),
-                ));
+                return Err(silent());
             }
         }
         flush_out(&c.sock, &mut c.conn)?;
-
-        check_peer_revocation(&mut c.conn, &c.server_name, &mut c.revocation_checked)?;
-        if c.conn
-            .take_resets()
-            .iter()
-            .any(|(stream_id, _)| *stream_id == sid)
-        {
-            return Err(ForwardError::Io(
-                "DoQ server reset the request stream".into(),
-            ));
-        }
-        for (rid, dns) in c.conn.take_stream_requests() {
-            if rid == sid {
-                let resp = Message::parse(&dns)
-                    .map_err(|_| ForwardError::BadResponse)
-                    .and_then(|resp| validate_response(request, &resp, Some(0)).map(|()| resp));
-                if resp.is_err() {
-                    c.conn.close(doq::PROTOCOL_ERROR, "Invalid DNS response");
-                }
-                return resp;
-            }
+        if let Some(result) = c.answer(sid, request) {
+            return result;
         }
     }
     Err(ForwardError::Timeout)

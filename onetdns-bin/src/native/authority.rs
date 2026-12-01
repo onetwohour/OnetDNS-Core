@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use onetdns_control::Action;
 use onetdns_core::log::sampled;
-use onetdns_core::{AclDecision, ArcSwap, ClientInfo, MutexExt, RateDecision};
+use onetdns_core::{AclDecision, ClientInfo, MutexExt, RateDecision, SnapshotCell};
 use onetdns_proto::{
     DnsClass, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
     ResponseCode,
@@ -16,7 +16,9 @@ use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::native::query::{advertised_udp_payload, base_edns};
 use crate::native::response::{base_response, edns_error_resp, error_resp, finalize, now_unix};
-use crate::native::{NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN, SERVER_UDP_MAX};
+use crate::native::{
+    NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN, SERVER_UDP_MAX,
+};
 
 /// The key a request was verified with; the response must be signed with the same key.
 type TsigContext = (
@@ -207,7 +209,7 @@ fn soa_serial_of(records: &[ApRecord]) -> Option<u32> {
 
 /// What the fast path for plain authoritative queries needs.
 pub(crate) struct AuthorityWirePath {
-    pub(crate) store: Arc<ArcSwap<onetdns_authority::ZoneStore>>,
+    pub(crate) store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
     pub(crate) recursion_available: bool,
 }
 
@@ -1118,12 +1120,16 @@ impl NativeServer {
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
+        loaded: &mut Option<onetdns_core::Snapshot<NativeFeatures>>,
     ) -> onetdns_runtime::WireDisposition {
         use onetdns_runtime::WireDisposition as Wire;
 
         let Some(path) = &self.authority_wire_path else {
             return Wire::Fallback;
         };
+        if !self.features.lanes_hint().authority {
+            return Wire::Fallback;
+        }
         let Some(scanned) = crate::wirecache::scan_query(packet) else {
             return Wire::Fallback;
         };
@@ -1156,9 +1162,9 @@ impl NativeServer {
         if self.filter.wire_blocked() {
             return Wire::Fallback;
         }
-        // Load the feature set once, after every content-based filter, so declined queries pay no
-        // lock and the path conditions, DDR check and EDNS size all see the same set.
-        let features = self.features.load();
+        // After every content-based filter, so declined queries pay no load. The path conditions,
+        // DDR check and EDNS size all see this set, and the cache path reuses it.
+        let features = self.features_once(loaded);
         if !features.lanes.authority
             || self.safe_search.load(Ordering::Acquire)
             || (features.ddr_enabled && scanned.canonical_qname() == DDR_OWNER_WIRE)

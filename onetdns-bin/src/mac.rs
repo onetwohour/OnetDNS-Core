@@ -9,7 +9,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::ArcSwap;
+use onetdns_core::SnapshotCell;
 
 const MAX_VENDOR_DB_FILE: u64 = 16 * 1024 * 1024;
 const MAX_VENDOR_ENTRIES: usize = 200_000;
@@ -28,13 +28,13 @@ fn read_text_limited(path: impl AsRef<std::path::Path>, max: u64) -> std::io::Re
 
 pub struct NeighborCache {
     /// Swapped as a whole on refresh.
-    map: ArcSwap<HashMap<IpAddr, String>>,
+    map: SnapshotCell<HashMap<IpAddr, String>>,
 }
 
 impl NeighborCache {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            map: ArcSwap::from_pointee(HashMap::new()),
+            map: SnapshotCell::from_pointee(HashMap::new()),
         })
     }
 
