@@ -9,7 +9,8 @@ use hmac::{Mac, SimpleHmac};
 use sha2::{Digest, Sha256};
 
 use crate::source::ZoneSource;
-use crate::{parse_zone, DeadlineTcp, ZoneStore};
+use crate::sql::{self, Dialect, RowCache};
+use crate::{DeadlineTcp, ZoneStore};
 
 type HmacSha256 = SimpleHmac<Sha256>;
 
@@ -36,7 +37,20 @@ pub struct PostgresZoneSource {
     pub password: onetdns_core::SecretString,
     pub database: String,
     pub table: String,
+    rows: RowCache,
 }
+
+/// `sha256` needs PostgreSQL 11; an older server falls back to reading the whole table. Origins go
+/// in as hex, so no quoting rule or `standard_conforming_strings` setting is involved.
+const DIALECT: Dialect = Dialect {
+    name: "postgres",
+    digest: "encode(sha256(convert_to(zone, 'UTF8')), 'hex')",
+    literal: |sql, text| {
+        sql.push_str("convert_from(decode('");
+        sql::push_hex(sql, text);
+        sql.push_str("', 'hex'), 'UTF8')");
+    },
+};
 
 impl PostgresZoneSource {
     /// Reports what fails before connecting: an address the connection would refuse, and a table
@@ -78,42 +92,34 @@ impl PostgresZoneSource {
                 database.to_string()
             },
             table: table.to_string(),
+            rows: RowCache::default(),
         })
     }
 
-    fn fetch_rows(&self) -> Result<Vec<(String, String)>, String> {
+    fn connect(&self) -> Result<PgConn, String> {
         let mut conn = PgConn::connect(&self.host, self.port, Duration::from_secs(10))?;
         conn.startup(&self.user, &self.database, &self.password)?;
-        let sql = format!("SELECT origin, zone FROM {}", sanitize_table(&self.table)?);
-        conn.simple_query(&sql)
+        Ok(conn)
     }
 }
 
 impl ZoneSource for PostgresZoneSource {
     /// An empty origin is the root zone.
     fn load(&self) -> Result<ZoneStore, String> {
-        let rows = self.fetch_rows()?;
-        let mut store = ZoneStore::new();
-        let mut missing_origin = 0usize;
-        for (origin, text) in rows {
-            let o = if origin.is_empty() {
-                missing_origin += 1;
-                "."
-            } else {
-                origin.as_str()
-            };
-            let z = parse_zone(&text, o).map_err(|e| format!("postgres[{origin}]: {e}"))?;
-            store.add(z);
+        let table = sanitize_table(&self.table)?;
+        let loaded = self.rows.load(&mut self.connect()?, &DIALECT, &table)?;
+        if loaded.missing_origin > 0 {
+            onetdns_core::warn!(event = "authority.postgres_origin_missing", table = %self.table, rows = loaded.missing_origin, "Read a row with an empty origin as the root zone; check the table if this is unintended");
         }
-        if missing_origin > 0 {
-            onetdns_core::warn!(event = "authority.postgres_origin_missing", table = %self.table, rows = missing_origin, "Read a row with an empty origin as the root zone; check the table if this is unintended");
-        }
-        Ok(store)
+        Ok(loaded.store)
     }
 
-    /// There is no cheap way to ask for a change time, so every cycle rereads.
+    /// Compares each row's hash with the last load; any failure counts as a change.
     fn changed_since(&self, _last: SystemTime) -> bool {
-        true
+        match (sanitize_table(&self.table), self.connect()) {
+            (Ok(table), Ok(mut conn)) => self.rows.changed(&mut conn, &DIALECT, &table),
+            _ => true,
+        }
     }
 
     /// Leaves out the password.
@@ -131,6 +137,12 @@ fn sanitize_table(t: &str) -> Result<String, String> {
         Ok(t.to_string())
     } else {
         Err(format!("Invalid table name: {t}"))
+    }
+}
+
+impl sql::Query for PgConn {
+    fn rows(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
+        self.simple_query(sql)
     }
 }
 
@@ -344,7 +356,8 @@ impl PgConn {
         Ok(())
     }
 
-    /// Counts rows, bytes and messages: no one of them alone bounds both memory and time.
+    /// Counts rows, bytes and messages: no one of them alone bounds both memory and time. Reads
+    /// up to ReadyForQuery even after an error, so the next query on this connection starts clean.
     fn simple_query(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
         let mut body = sql.as_bytes().to_vec();
         body.push(0);
@@ -352,6 +365,7 @@ impl PgConn {
 
         let mut rows = Vec::new();
         let mut result_bytes = 0usize;
+        let mut failed = None;
         for _ in 0..MAX_PG_QUERY_MESSAGES {
             let (tag, body) = self.recv()?;
             match tag {
@@ -372,8 +386,8 @@ impl PgConn {
                     rows.push((origin, zone));
                 }
                 b'C' => {}
-                b'E' => return Err(format!("Query error: {}", error_text(&body))),
-                b'Z' => return Ok(rows),
+                b'E' => failed = Some(format!("Query error: {}", error_text(&body))),
+                b'Z' => return failed.map_or(Ok(rows), Err),
                 _ => {}
             }
         }
@@ -681,6 +695,53 @@ mod tests {
             !received.windows(9).any(|window| window == b"s3cret-pw"),
             "{received:?}"
         );
+    }
+
+    #[test]
+    fn a_failed_query_leaves_the_connection_ready_for_the_next() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let message = |tag: u8, body: &[u8]| {
+                let mut out = vec![tag];
+                out.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+                out.extend_from_slice(body);
+                out
+            };
+            let read_query = |socket: &mut std::net::TcpStream| {
+                let mut head = [0u8; 5];
+                socket.read_exact(&mut head).unwrap();
+                let mut body =
+                    vec![0; u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4];
+                socket.read_exact(&mut body).unwrap();
+            };
+            read_query(&mut socket);
+            let mut reply = message(b'E', b"SERROR\0Mfunction sha256 does not exist\0\0");
+            reply.extend(message(b'Z', b"I"));
+            socket.write_all(&reply).unwrap();
+            read_query(&mut socket);
+            let mut row = vec![0u8, 2];
+            for value in [&b"a.test"[..], b"zone"] {
+                row.extend_from_slice(&(value.len() as i32).to_be_bytes());
+                row.extend_from_slice(value);
+            }
+            let mut reply = message(b'D', &row);
+            reply.extend(message(b'C', b"SELECT 1\0"));
+            reply.extend(message(b'Z', b"I"));
+            socket.write_all(&reply).unwrap();
+        });
+        let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+        assert!(conn.simple_query("SELECT 1").is_err());
+        assert_eq!(
+            conn.simple_query("SELECT 2").unwrap(),
+            [("a.test".to_string(), "zone".to_string())],
+            "오류 뒤에 남은 ReadyForQuery 를 다음 질의의 답으로 읽었다"
+        );
+        server.join().unwrap();
     }
 }
 

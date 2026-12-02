@@ -202,6 +202,14 @@ fn main() {
         "authority-query-spread(100k owners, shuffled): {:.1} ns/query",
         measure_spread(&zone, &spread, iterations),
     );
+    let started = Instant::now();
+    for _ in 0..100 {
+        black_box(zone.clone());
+    }
+    println!(
+        "zone-clone(100k owners): {:?}/clone",
+        started.elapsed() / 100
+    );
 
     let text = zone_text(100_000);
     let allocation_baseline = CURRENT.load(Ordering::Relaxed);
@@ -237,4 +245,9 @@ fn main() {
         "zone-select(10k zones): 1000000 lookups / {elapsed:?} -> {:.1} ns/lookup",
         elapsed.as_nanos() as f64 / 1_000_000.0
     );
+
+    let replacement = store.zones()[0].clone();
+    let started = Instant::now();
+    black_box(store.with_changes(&[], vec![replacement]));
+    println!("zone-store-replace-one(10k zones): {:?}", started.elapsed());
 }

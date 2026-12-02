@@ -31,6 +31,7 @@ pub use postgres::PostgresZoneSource;
 pub mod mysql;
 pub use mysql::MysqlZoneSource;
 pub mod lmdb;
+mod sql;
 pub use lmdb::LmdbZoneSource;
 
 const MAX_ZONE_RECORDS: usize = 1_000_000;
@@ -97,7 +98,8 @@ fn loopback_socket_addr(host: &str, port: u16, backend: &str) -> Result<SocketAd
 pub(crate) use onetdns_core::tcp::DeadlineTcp;
 
 /// Immutable after load. Records live in one arena and the index points at ranges in it, so queries
-/// walk the structure without allocating.
+/// walk the structure without allocating. A clone shares that storage: replacing one zone rebuilds
+/// the store from clones of all the others.
 #[derive(Clone)]
 pub struct Zone {
     origin: Name,
@@ -105,19 +107,20 @@ pub struct Zone {
     soa_ttl: u32,
 
     records: OwnerIndex,
-    record_arena: Box<[StoredRecord]>,
+    record_arena: Arc<[StoredRecord]>,
     /// Kept apart to shrink the stored record variant.
-    aaaa_arena: Box<[std::net::Ipv6Addr]>,
+    aaaa_arena: Arc<[std::net::Ipv6Addr]>,
     /// Records other than A and AAAA; the stored form holds only an index.
-    other_arena: Box<[Record]>,
+    other_arena: Arc<[Record]>,
 
-    /// Existence, wildcard, and DNAME flags per name, empty non-terminals included.
-    name_flags: HashMap<Vec<u8>, u8>,
+    /// Existence, wildcard, and DNAME flags per name, empty non-terminals included. None when no
+    /// name has any, so a flat zone's lookups stop here.
+    name_flags: Option<Arc<HashMap<Vec<u8>, u8>>>,
     /// When false, queries skip the delegation search.
     has_delegations: bool,
     /// No delegation, DNAME, or wildcard: the precondition of the allocation-free path.
     simple_nxdomain: bool,
-    denial_index: HashMap<RecordType, Vec<RecordLocation>>,
+    denial_index: Arc<HashMap<RecordType, Vec<RecordLocation>>>,
 
     /// Built once on first request.
     axfr_wire: Arc<OnceLock<Result<Box<[Box<[u8]>]>, ProtoError>>>,
@@ -174,14 +177,22 @@ struct OwnerSlot {
 #[derive(Clone)]
 struct OwnerIndex {
     /// Length is always a power of two, so the modulo is a mask.
-    slots: Box<[OwnerSlot]>,
+    slots: Arc<[OwnerSlot]>,
 
     /// Key length, record count, and key bytes, back to back.
-    metadata: Vec<u8>,
+    metadata: Arc<[u8]>,
     hash_builder: RandomState,
 }
 
-impl OwnerIndex {
+/// An `OwnerIndex` being filled at load time. Both arrays are allocated at their final size in the
+/// shared form, so finishing copies nothing.
+struct OwnerIndexBuilder {
+    index: OwnerIndex,
+    /// Metadata bytes written so far.
+    written: usize,
+}
+
+impl OwnerIndexBuilder {
     /// At least 1.25 slots per owner: the table never grows after load, and a high load factor
     /// makes linear probes long.
     fn new(owner_count: usize, metadata_len: usize) -> Result<Self, String> {
@@ -194,51 +205,51 @@ impl OwnerIndex {
             .max(2)
             .checked_next_power_of_two()
             .ok_or_else(|| "Zone owner index size overflowed".to_string())?;
+        let empty = OwnerSlot {
+            tag: 0,
+            metadata_start: 0,
+            record_start: 0,
+        };
         Ok(Self {
-            slots: vec![
-                OwnerSlot {
-                    tag: 0,
-                    metadata_start: 0,
-                    record_start: 0,
-                };
-                slot_count
-            ]
-            .into_boxed_slice(),
-            metadata: Vec::with_capacity(metadata_len),
-            hash_builder: RandomState::new(),
+            index: OwnerIndex {
+                slots: std::iter::repeat_n(empty, slot_count).collect(),
+                metadata: std::iter::repeat_n(0, metadata_len).collect(),
+                hash_builder: RandomState::new(),
+            },
+            written: 0,
         })
     }
 
-    fn tag_of(hash: u64) -> u32 {
-        ((hash >> 32) as u32) | 1
-    }
-
-    /// Never returns 0.
-    fn hash(&self, key: &[u8]) -> u64 {
-        let mut hasher = self.hash_builder.build_hasher();
-        hasher.write(key);
-        hasher.finish().max(1)
-    }
-
-    /// Load time only, called once per owner. Appends key length, record count, and key bytes to
-    /// metadata and stores the start in the slot, probing to the next slot on collision.
+    /// Called once per owner. Writes key length, record count, and key bytes to metadata and
+    /// stores the start in the slot, probing to the next slot on collision.
     fn insert(&mut self, key: &[u8], range: RecordRange) -> Result<(), String> {
         let key_len = u8::try_from(key.len())
             .map_err(|_| "Zone owner wire key exceeds 255 bytes".to_string())?;
-        let metadata_start = u32::try_from(self.metadata.len())
+        let metadata_start = u32::try_from(self.written)
             .map_err(|_| "Zone owner key arena offset exceeds 32 bits".to_string())?;
-        self.metadata.push(key_len);
-        self.metadata.extend_from_slice(&range.len.to_le_bytes());
-        self.metadata.extend_from_slice(key);
+        let end = self.written + 3 + key.len();
+        let hash = owner_hash(&self.index.hash_builder, key);
+        let (Some(metadata), Some(slots)) = (
+            Arc::get_mut(&mut self.index.metadata),
+            Arc::get_mut(&mut self.index.slots),
+        ) else {
+            return Err("Zone owner index was shared before it was filled".to_string());
+        };
+        let entry = metadata
+            .get_mut(self.written..end)
+            .ok_or_else(|| "Zone owner key arena size overflowed".to_string())?;
+        entry[0] = key_len;
+        entry[1..3].copy_from_slice(&range.len.to_le_bytes());
+        entry[3..].copy_from_slice(key);
+        self.written = end;
 
-        let hash = self.hash(key);
-        let mask = self.slots.len() - 1;
+        let mask = slots.len() - 1;
         let mut index = hash as usize & mask;
         loop {
-            let slot = &mut self.slots[index];
+            let slot = &mut slots[index];
             if slot.tag == 0 {
                 *slot = OwnerSlot {
-                    tag: Self::tag_of(hash),
+                    tag: OwnerIndex::tag_of(hash),
                     metadata_start,
                     record_start: range.start,
                 };
@@ -246,6 +257,27 @@ impl OwnerIndex {
             }
             index = (index + 1) & mask;
         }
+    }
+
+    fn finish(self) -> OwnerIndex {
+        self.index
+    }
+}
+
+/// Never returns 0.
+fn owner_hash(hash_builder: &RandomState, key: &[u8]) -> u64 {
+    let mut hasher = hash_builder.build_hasher();
+    hasher.write(key);
+    hasher.finish().max(1)
+}
+
+impl OwnerIndex {
+    fn tag_of(hash: u64) -> u32 {
+        ((hash >> 32) as u32) | 1
+    }
+
+    fn hash(&self, key: &[u8]) -> u64 {
+        owner_hash(&self.hash_builder, key)
     }
 
     /// Skips the 3-byte header in metadata.
@@ -542,7 +574,7 @@ fn build_owner_index(records: &[Record]) -> Result<OwnerIndex, String> {
         start = end;
     }
 
-    let mut index = OwnerIndex::new(owner_count, metadata_len)?;
+    let mut index = OwnerIndexBuilder::new(owner_count, metadata_len)?;
     let mut start = 0usize;
     while start < records.len() {
         let end = owner_group_end(records, start);
@@ -562,7 +594,7 @@ fn build_owner_index(records: &[Record]) -> Result<OwnerIndex, String> {
         )?;
         start = end;
     }
-    Ok(index)
+    Ok(index.finish())
 }
 
 /// Load-time lookup over the original records, before conversion to stored form.
@@ -785,13 +817,13 @@ impl Zone {
             soa,
             soa_ttl,
             records,
-            record_arena: record_arena.into_boxed_slice(),
-            aaaa_arena: aaaa_arena.into_boxed_slice(),
-            other_arena: other_arena.into_boxed_slice(),
-            name_flags,
+            record_arena: record_arena.into(),
+            aaaa_arena: aaaa_arena.into(),
+            other_arena: other_arena.into(),
+            name_flags: (!name_flags.is_empty()).then(|| Arc::new(name_flags)),
             has_delegations,
             simple_nxdomain,
-            denial_index,
+            denial_index: Arc::new(denial_index),
             axfr_wire: Arc::new(OnceLock::new()),
             source: None,
         })
@@ -806,6 +838,12 @@ impl Zone {
     pub fn with_source_digest(mut self, digest: source::SourceDigest) -> Self {
         self.source = Some(digest);
         self
+    }
+
+    /// Whether both are clones of one build or were read from the same source text.
+    pub fn same_source(&self, other: &Zone) -> bool {
+        Arc::ptr_eq(&self.record_arena, &other.record_arena)
+            || (self.source.is_some() && self.source == other.source)
     }
 
     /// Builds a zone from transferred records. A transfer starts and ends with SOA, so the two must
@@ -1375,12 +1413,7 @@ impl Zone {
         let mut storage = [0u8; 255];
         let mut key = qname.canonical_key_into(&mut storage)?;
         loop {
-            if self.records.contains_key(key)
-                || self
-                    .name_flags
-                    .get(key)
-                    .is_some_and(|flags| flags & NAME_EXISTS != 0)
-            {
+            if self.records.contains_key(key) || self.name_flag(key) & NAME_EXISTS != 0 {
                 return Some(qname.suffix(labels));
             }
             if labels == origin_labels {
@@ -1392,15 +1425,20 @@ impl Zone {
         None
     }
 
+    /// 0 for a name without flags.
+    fn name_flag(&self, key: &[u8]) -> u8 {
+        self.name_flags
+            .as_deref()
+            .and_then(|flags| flags.get(key))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Empty non-terminals count as existing.
     fn node_exists(&self, name: &Name) -> bool {
         let mut key = [0u8; 255];
         name.canonical_key_into(&mut key).is_some_and(|key| {
-            self.records.contains_key(key)
-                || self
-                    .name_flags
-                    .get(key)
-                    .is_some_and(|flags| flags & NAME_EXISTS != 0)
+            self.records.contains_key(key) || self.name_flag(key) & NAME_EXISTS != 0
         })
     }
 
@@ -1414,11 +1452,7 @@ impl Zone {
             return SimpleAbsent::NxDomain;
         }
 
-        let qname_flags = self
-            .name_flags
-            .get(canonical_qname)
-            .copied()
-            .unwrap_or_default();
+        let qname_flags = self.name_flag(canonical_qname);
         if qname_flags & NAME_HAS_DNAME != 0 {
             return SimpleAbsent::Fallback;
         }
@@ -1432,7 +1466,8 @@ impl Zone {
         let origin_len = self.origin.as_uncompressed_wire().len();
         let mut has_wildcard_branch = false;
         loop {
-            if let Some(flags) = self.name_flags.get(key).copied() {
+            let flags = self.name_flag(key);
+            if flags != 0 {
                 if flags & NAME_HAS_DNAME != 0 {
                     let Some(record) = self.records_for_key(key).and_then(|records| {
                         records.iter().find_map(|record| {
@@ -1462,12 +1497,7 @@ impl Zone {
 
         let mut key = canonical_qname;
         let closest_encloser = loop {
-            if self.records.contains_key(key)
-                || self
-                    .name_flags
-                    .get(key)
-                    .is_some_and(|flags| flags & NAME_EXISTS != 0)
-            {
+            if self.records.contains_key(key) || self.name_flag(key) & NAME_EXISTS != 0 {
                 break key;
             }
             let Some(parent) = parent_canonical_key(key) else {
@@ -1564,6 +1594,32 @@ impl ZoneStore {
         }
     }
 
+    /// A copy without the zones at `remove`, with `add` in place of any zone of the same origin.
+    /// Clones share their records, so this costs one key per zone.
+    pub fn with_changes(&self, remove: &[Name], add: Vec<Zone>) -> ZoneStore {
+        let replaced: HashSet<Vec<u8>> = remove
+            .iter()
+            .map(Name::canonical_key)
+            .chain(add.iter().map(|zone| zone.origin.canonical_key()))
+            .collect();
+        let capacity = self.zones.len() + add.len();
+        let mut next = ZoneStore {
+            zones: Vec::with_capacity(capacity),
+            index: HashMap::with_capacity(capacity),
+        };
+        for zone in &self.zones {
+            let key = zone.origin.canonical_key();
+            if !replaced.contains(&key) {
+                next.index.insert(key, next.zones.len());
+                next.zones.push(zone.clone());
+            }
+        }
+        for zone in add {
+            next.add(zone);
+        }
+        next
+    }
+
     pub fn is_empty(&self) -> bool {
         self.zones.is_empty()
     }
@@ -1575,7 +1631,11 @@ impl ZoneStore {
     /// For paths that name the apex, such as transfer requests.
     pub fn zone_exact(&self, origin: &Name) -> Option<&Zone> {
         let mut storage = [0u8; 255];
-        let key = origin.canonical_key_into(&mut storage)?;
+        self.zone_exact_key(origin.canonical_key_into(&mut storage)?)
+    }
+
+    /// `zone_exact` by `Name::canonical_key`.
+    pub fn zone_exact_key(&self, key: &[u8]) -> Option<&Zone> {
         self.index.get(key).and_then(|index| self.zones.get(*index))
     }
 
@@ -3989,6 +4049,64 @@ leaf.empty 60 IN A 192.0.2.2
             response.answers[0].rdata,
             RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 3)
         ));
+    }
+
+    #[test]
+    fn store_changes_keep_order_and_replace_by_origin() {
+        let make = |origin: &str, serial: u32| {
+            parse_zone(
+                &format!(
+                    "$ORIGIN {origin}.\n@ 60 IN SOA ns hostmaster {serial} 60 60 3600 60\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\n"
+                ),
+                origin,
+            )
+            .unwrap()
+        };
+        let mut store = ZoneStore::new();
+        for origin in ["a.test", "b.test", "c.test", "d.test"] {
+            store.add(make(origin, 1));
+        }
+        let next = store.with_changes(
+            &[n("B.test"), n("absent.test")],
+            vec![make("C.TEST", 2), make("e.test", 1)],
+        );
+        let listed: Vec<(String, u32)> = next
+            .zones()
+            .iter()
+            .map(|zone| (zone.origin().to_ascii_lower(), zone.soa().serial))
+            .collect();
+        assert_eq!(
+            listed,
+            [("a.test", 1), ("d.test", 1), ("c.test", 2), ("e.test", 1)]
+                .map(|(origin, serial)| (origin.to_string(), serial))
+        );
+        assert_eq!(next.index.len(), next.zones.len());
+        assert!(next.zone_exact(&n("b.test")).is_none());
+        assert_eq!(next.zone_exact(&n("c.test")).unwrap().soa().serial, 2);
+        assert!(
+            next.zone_exact(&n("a.test"))
+                .unwrap()
+                .same_source(store.zone_exact(&n("a.test")).unwrap()),
+            "바뀌지 않은 영역이 다시 만들어졌다"
+        );
+        assert_eq!(store.zones().len(), 4, "원래 저장소가 바뀌었다");
+    }
+
+    #[test]
+    fn same_source_means_one_build_or_one_text() {
+        let text = "$ORIGIN same.test.\n@ 60 IN SOA ns hostmaster 1 60 60 3600 60\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\n";
+        let built = parse_zone(text, "same.test").unwrap();
+        let reparsed = parse_zone(text, "same.test").unwrap();
+        assert!(built.same_source(&built.clone()));
+        assert!(
+            !built.same_source(&reparsed),
+            "따로 만든 영역을 같은 것으로 봤다"
+        );
+        let digest = source::SourceDigest::of(text.as_bytes());
+        let other = source::SourceDigest::of(b"other");
+        let built = built.with_source_digest(digest);
+        assert!(built.same_source(&reparsed.clone().with_source_digest(digest)));
+        assert!(!built.same_source(&reparsed.with_source_digest(other)));
     }
 
     #[test]

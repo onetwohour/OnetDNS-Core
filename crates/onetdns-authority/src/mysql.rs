@@ -12,7 +12,8 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::source::ZoneSource;
-use crate::{parse_zone, DeadlineTcp, ZoneStore};
+use crate::sql::{self, Dialect, RowCache};
+use crate::{DeadlineTcp, ZoneStore};
 
 /// The protocol's own limit.
 const MAX_MYSQL_PACKET: usize = 16 * 1024 * 1024;
@@ -38,7 +39,20 @@ pub struct MysqlZoneSource {
     pub password: onetdns_core::SecretString,
     pub database: String,
     pub table: String,
+    rows: RowCache,
 }
+
+/// `X'..'` is a binary string: nothing in an origin can end it, and it matches bytes whatever the
+/// collation or `NO_BACKSLASH_ESCAPES`.
+const DIALECT: Dialect = Dialect {
+    name: "mysql",
+    digest: "SHA2(zone, 256)",
+    literal: |sql, text| {
+        sql.push_str("X'");
+        sql::push_hex(sql, text);
+        sql.push('\'');
+    },
+};
 
 impl MysqlZoneSource {
     /// Reports, at config time, what can be checked without connecting: an address that connect
@@ -76,44 +90,35 @@ impl MysqlZoneSource {
             password: password.into(),
             database: database.to_string(),
             table: table.to_string(),
+            rows: RowCache::default(),
         })
     }
 
     /// Opens a new connection every time.
-    fn fetch_rows(&self) -> Result<Vec<(String, String)>, String> {
+    fn connect(&self) -> Result<MyConn, String> {
         let mut conn = MyConn::connect(&self.host, self.port, Duration::from_secs(10))?;
         conn.handshake(&self.user, &self.password, &self.database)?;
-        let sql = format!("SELECT origin, zone FROM {}", sanitize_table(&self.table)?);
-        conn.query(&sql)
+        Ok(conn)
     }
 }
 
 impl ZoneSource for MysqlZoneSource {
     /// An empty origin is the root.
     fn load(&self) -> Result<ZoneStore, String> {
-        let rows = self.fetch_rows()?;
-        let mut store = ZoneStore::new();
-        let mut missing_origin = 0usize;
-        for (origin, text) in rows {
-            let o = if origin.is_empty() {
-                missing_origin += 1;
-                "."
-            } else {
-                origin.as_str()
-            };
-            let z = parse_zone(&text, o).map_err(|e| format!("mysql[{origin}]: {e}"))?;
-            store.add(z);
+        let table = sanitize_table(&self.table)?;
+        let loaded = self.rows.load(&mut self.connect()?, &DIALECT, &table)?;
+        if loaded.missing_origin > 0 {
+            onetdns_core::warn!(event = "authority.mysql_origin_missing", table = %self.table, rows = loaded.missing_origin, "Read a row with an empty origin as the root zone; check the table if this is unintended");
         }
-        if missing_origin > 0 {
-            onetdns_core::warn!(event = "authority.mysql_origin_missing", table = %self.table, rows = missing_origin, "Read a row with an empty origin as the root zone; check the table if this is unintended");
-        }
-        Ok(store)
+        Ok(loaded.store)
     }
 
-    /// Always true: there is no cheap way to ask the server for a change time, and rereading every
-    /// cycle beats missing updates.
+    /// Compares each row's hash with the last load; any failure counts as a change.
     fn changed_since(&self, _last: SystemTime) -> bool {
-        true
+        match (sanitize_table(&self.table), self.connect()) {
+            (Ok(table), Ok(mut conn)) => self.rows.changed(&mut conn, &DIALECT, &table),
+            _ => true,
+        }
     }
 
     /// Leaves out the password.
@@ -132,6 +137,12 @@ fn sanitize_table(t: &str) -> Result<String, String> {
         Ok(t.to_string())
     } else {
         Err(format!("Invalid table name: {t}"))
+    }
+}
+
+impl sql::Query for MyConn {
+    fn rows(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
+        self.query(sql)
     }
 }
 

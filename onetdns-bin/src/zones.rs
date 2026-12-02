@@ -372,10 +372,12 @@ fn spawn_zones_dir_watcher(
             last = std::time::SystemTime::now();
             match src.load() {
                 Ok(new_store) => {
-                    let new_origins = apply_source_reload(&store, &journal, &notify, zonemd, &prev_origins, &new_store, |gone| {
+                    let (new_origins, changed) = apply_source_reload(&store, &journal, &notify, zonemd, &prev_origins, &new_store, |gone| {
                         onetdns_core::info!(event = "authority.zone_file_removed", origin = %gone, "Removed DNS zone because its zone file was deleted");
                     });
-                    onetdns_core::info!(event = "authority.zones_reloaded_dir", dir = %dir.display(), zones = new_origins.len(), "Replaced running DNS zones with the directory's current contents");
+                    if changed > 0 {
+                        onetdns_core::info!(event = "authority.zones_reloaded_dir", dir = %dir.display(), zones = new_origins.len(), changed, "Replaced running DNS zones with the directory's current contents");
+                    }
                     prev_origins = new_origins;
                 }
                 Err(e) => {
@@ -387,11 +389,13 @@ fn spawn_zones_dir_watcher(
 }
 
 /// Reading the source finishes outside the lock; only comparing and swapping take the zone change
-/// lock. IXFR journals of zones whose serial changed are dropped, since they do not lead to the new
+/// lock. Zones the source gave unchanged stay as they are, and the rest change in one store update.
+/// IXFR journals of zones whose serial changed are dropped, since they do not lead to the new
 /// serial.
 ///
 /// `prev_origins`: zones this source gave last time; those missing now are removed, calling
-/// `on_removed` for each. Returns the zones this source gave this time.
+/// `on_removed` for each. Returns the zones this source gave this time, and how many zones were
+/// replaced or removed.
 fn apply_source_reload(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journal: &ZoneJournals,
@@ -400,35 +404,47 @@ fn apply_source_reload(
     prev_origins: &[String],
     new_store: &onetdns_authority::ZoneStore,
     on_removed: impl Fn(&str),
-) -> Vec<String> {
+) -> (Vec<String>, usize) {
     let new_origins: Vec<String> = new_store
         .zones()
         .iter()
         .map(|z| z.origin().to_ascii_lower())
         .collect();
+    let given: std::collections::HashSet<&str> = new_origins.iter().map(String::as_str).collect();
+    let (gone_origins, gone): (Vec<&str>, Vec<onetdns_proto::Name>) = prev_origins
+        .iter()
+        .filter(|origin| !given.contains(origin.as_str()))
+        .filter_map(|origin| Some((origin.as_str(), onetdns_proto::Name::from_str(origin).ok()?)))
+        .unzip();
     let mut journals = journal.lock_recover();
-    for gone in prev_origins.iter().filter(|o| !new_origins.contains(o)) {
-        if let Ok(n) = onetdns_proto::Name::from_str(gone) {
-            remove_zone(store, &mut journals, &n);
-            on_removed(gone);
-        }
-    }
     let current = store.load();
-    for z in new_store.zones().iter().filter(|z| zonemd_ok(z, zonemd)) {
-        let changed = current
-            .zones()
-            .iter()
-            .find(|old| old.origin().eq_ignore_case(z.origin()))
-            .is_none_or(|old| old.soa().serial != z.soa().serial);
-        if changed {
-            journals.remove(&z.origin().canonical_key());
+    let mut replaced = Vec::new();
+    let mut new_serials = Vec::new();
+    for zone in new_store.zones() {
+        let old = current.zone_exact(zone.origin());
+        if old.is_some_and(|old| old.same_source(zone)) || !zonemd_ok(zone, zonemd) {
+            continue;
         }
-        swap_zone(store, &mut journals, z.clone());
-        if changed {
-            notify.enqueue_zone(z);
+        if old.is_none_or(|old| old.soa().serial != zone.soa().serial) {
+            journals.remove(&zone.origin().canonical_key());
+            new_serials.push(zone);
         }
+        replaced.push(zone.clone());
     }
-    new_origins
+    for name in &gone {
+        journals.remove(&name.canonical_key());
+    }
+    let changed = replaced.len() + gone.len();
+    if changed > 0 {
+        store.update(|current| current.with_changes(&gone, replaced));
+    }
+    for origin in gone_origins {
+        on_removed(origin);
+    }
+    for zone in new_serials {
+        notify.enqueue_zone(zone);
+    }
+    (new_origins, changed)
 }
 
 /// Running zone source watchers, each with its own stop signal, so a source removed from the config
@@ -669,10 +685,12 @@ fn spawn_zone_source_watcher(
                         onetdns_core::info!(event = "authority.source_recovered", source = %src.describe(), failures = consecutive_failures, "Store is readable again");
                         consecutive_failures = 0;
                     }
-                    let new_origins = apply_source_reload(&store, &journal, &notify, zonemd, &prev_origins, &new_store, |gone| {
+                    let (new_origins, changed) = apply_source_reload(&store, &journal, &notify, zonemd, &prev_origins, &new_store, |gone| {
                         onetdns_core::info!(event = "authority.zone_removed_source", origin = %gone, source = %src.describe(), "Removed DNS zone deleted at the source");
                     });
-                    onetdns_core::info!(event = "authority.zones_reloaded_source", source = %src.describe(), zones = new_origins.len(), "Replaced running DNS zones with the store's current contents");
+                    if changed > 0 {
+                        onetdns_core::info!(event = "authority.zones_reloaded_source", source = %src.describe(), zones = new_origins.len(), changed, "Replaced running DNS zones with the store's current contents");
+                    }
                     prev_origins = new_origins;
                 }
                 Err(e) => {
@@ -699,16 +717,7 @@ pub(crate) fn swap_zone(
     _held: &mut ZoneJournalMap,
     zone: onetdns_authority::Zone,
 ) {
-    store.update(|current| {
-        let mut next = onetdns_authority::ZoneStore::new();
-        for current_zone in current.zones() {
-            if !current_zone.origin().eq_ignore_case(zone.origin()) {
-                next.add(current_zone.clone());
-            }
-        }
-        next.add(zone);
-        next
-    });
+    store.update(|current| current.with_changes(&[], vec![zone]));
 }
 
 /// Also drops the zone's IXFR journal. `journals` is the locked ZoneJournals, under the same rule
@@ -719,15 +728,7 @@ pub(crate) fn remove_zone(
     origin: &onetdns_proto::Name,
 ) {
     journals.remove(&origin.canonical_key());
-    store.update(|current| {
-        let mut next = onetdns_authority::ZoneStore::new();
-        for zone in current.zones() {
-            if !zone.origin().eq_ignore_case(origin) {
-                next.add(zone.clone());
-            }
-        }
-        next
-    });
+    store.update(|current| current.with_changes(std::slice::from_ref(origin), Vec::new()));
 }
 
 pub(crate) struct ZoneApplyResult {
@@ -1120,19 +1121,12 @@ pub(crate) fn replace_zone_store(
     journals: &mut ZoneJournalMap,
     next: Arc<onetdns_authority::ZoneStore>,
 ) {
+    let current = store.load();
     journals.retain(|key, _| {
-        let current = store
-            .load()
-            .zones()
-            .iter()
-            .find(|zone| zone.origin().canonical_key() == *key)
-            .map(|zone| zone.soa().serial);
-        let replacement = next
-            .zones()
-            .iter()
-            .find(|zone| zone.origin().canonical_key() == *key)
-            .map(|zone| zone.soa().serial);
-        current.is_some() && current == replacement
+        let serial = |zones: &onetdns_authority::ZoneStore| {
+            zones.zone_exact_key(key).map(|zone| zone.soa().serial)
+        };
+        serial(&current).is_some_and(|serial_now| serial(&next) == Some(serial_now))
     });
     store.store(next);
 }
@@ -1752,6 +1746,51 @@ mod tests {
         drop(held);
         reloader.join().unwrap();
         assert_eq!(store.load().zones()[0].soa().serial, 20);
+    }
+
+    #[test]
+    fn a_source_reload_replaces_only_what_the_source_changed() {
+        let kept = tiny_zone("kept.test", 1);
+        let mut zones = onetdns_authority::ZoneStore::new();
+        zones.add(kept.clone());
+        zones.add(tiny_zone("bumped.test", 1));
+        zones.add(tiny_zone("gone.test", 1));
+        let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
+        let journal: ZoneJournals = Arc::default();
+        let mut source = onetdns_authority::ZoneStore::new();
+        source.add(kept.clone());
+        source.add(tiny_zone("bumped.test", 2));
+        let reload = |prev: &[String]| {
+            apply_source_reload(
+                &store,
+                &journal,
+                &NotifySender::disabled(),
+                ZonemdPolicy::of(&Config::default()),
+                prev,
+                &source,
+                |_| {},
+            )
+        };
+        let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
+
+        let (origins, changed) =
+            reload(&["kept.test", "bumped.test", "gone.test"].map(String::from));
+        assert_eq!(changed, 2);
+        let now = store.load();
+        assert!(
+            now.zone_exact(&name("kept.test"))
+                .unwrap()
+                .same_source(&kept),
+            "원본이 그대로 준 영역을 갈아 끼웠다"
+        );
+        assert_eq!(
+            now.zone_exact(&name("bumped.test")).unwrap().soa().serial,
+            2
+        );
+        assert!(now.zone_exact(&name("gone.test")).is_none());
+
+        let (_, changed) = reload(&origins);
+        assert_eq!(changed, 0, "같은 원본을 다시 읽었는데 영역을 바꿨다");
     }
 
     #[test]
