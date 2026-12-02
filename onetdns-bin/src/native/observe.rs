@@ -197,12 +197,12 @@ impl NativeServer {
         };
         let (log, stat) = self.filter.load().client_log_stat(client);
         let mut flags = query_flags(request) | response_flags(resp);
-        let upstream = match source {
+        let upstream = match &source {
             Some(ResponseSource::Cache) => {
                 flags |= flag::CACHE_HIT;
                 Cow::Borrowed("")
             }
-            Some(ResponseSource::Label(label)) => label,
+            Some(ResponseSource::Label(label)) => Cow::Borrowed(&**label),
             // Formatted only when the query will be logged.
             Some(source) if log => Cow::Owned(source.to_string()),
             _ => Cow::Borrowed(""),

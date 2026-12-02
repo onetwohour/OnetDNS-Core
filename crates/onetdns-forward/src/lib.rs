@@ -800,7 +800,7 @@ impl Upstream {
 /// Where the last response came from, for the query log.
 pub enum ResponseSource {
     Cache,
-    Label(std::borrow::Cow<'static, str>),
+    Label(SourceLabel),
     /// Defers building the string.
     Addr(SocketAddr),
 }
@@ -815,33 +815,55 @@ impl std::fmt::Display for ResponseSource {
     }
 }
 
-thread_local! {
+/// Dropping it gives the buffer back to the thread, so noting the next label does not allocate.
+pub struct SourceLabel(String);
 
+impl std::ops::Deref for SourceLabel {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SourceLabel {
+    fn drop(&mut self) {
+        let buffer = std::mem::take(&mut self.0);
+        // Fails only while the thread exits; the buffer is then freed.
+        let _ = SPARE_LABEL.try_with(|spare| spare.set(buffer));
+    }
+}
+
+thread_local! {
     static LAST_SOURCE: std::cell::RefCell<Option<ResponseSource>> =
         const { std::cell::RefCell::new(None) };
+    static SPARE_LABEL: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
 }
 
 /// The query log takes it after handling.
-pub fn note_response_source(label: impl Into<std::borrow::Cow<'static, str>>) {
-    LAST_SOURCE.with(|slot| *slot.borrow_mut() = Some(ResponseSource::Label(label.into())));
+pub fn note_response_source(label: &str) {
+    let mut buffer = SPARE_LABEL.take();
+    buffer.clear();
+    buffer.push_str(label);
+    LAST_SOURCE.set(Some(ResponseSource::Label(SourceLabel(buffer))));
 }
 
 pub fn note_cache_hit() {
-    LAST_SOURCE.with(|slot| *slot.borrow_mut() = Some(ResponseSource::Cache));
+    LAST_SOURCE.set(Some(ResponseSource::Cache));
 }
 
 fn note_response_addr(addr: SocketAddr) {
-    LAST_SOURCE.with(|slot| *slot.borrow_mut() = Some(ResponseSource::Addr(addr)));
+    LAST_SOURCE.set(Some(ResponseSource::Addr(addr)));
 }
 
 /// Takes and clears it.
 pub fn take_response_source() -> Option<ResponseSource> {
-    LAST_SOURCE.with(|slot| slot.borrow_mut().take())
+    LAST_SOURCE.take()
 }
 
 /// So a previous query's source does not leak into the next log.
 pub fn clear_response_source() {
-    LAST_SOURCE.with(|slot| *slot.borrow_mut() = None);
+    LAST_SOURCE.set(None);
 }
 
 /// Read once and shared by every TLS upstream.
@@ -1122,16 +1144,16 @@ impl ForwardStats {
 }
 
 pub struct Forwarder {
-    /// Per request.
     upstreams: Vec<Upstream>,
+    /// Each upstream's [`Upstream::label`], built once since every answer notes one.
+    labels: Box<[Box<str>]>,
+    /// Per request.
     timeout: Duration,
     strategy: Strategy,
-    /// Upstreams tried at once under Parallel.
     rr: AtomicUsize,
-
-    /// None uses the system store.
+    /// Upstreams tried at once under Parallel.
     parallel_limit: usize,
-
+    /// None uses the system store.
     trust: Option<Arc<TrustStore>>,
     stats: Arc<Vec<UpstreamStat>>,
 }
@@ -1149,6 +1171,7 @@ impl Forwarder {
                 .collect::<Vec<_>>(),
         );
         Self {
+            labels: upstreams.iter().map(|up| up.label().into()).collect(),
             upstreams,
             timeout,
             strategy: Strategy::Sequential,
@@ -1162,7 +1185,7 @@ impl Forwarder {
     /// The control plane reads current stats through it.
     pub fn stats_handle(&self) -> ForwardStats {
         ForwardStats {
-            labels: self.upstreams.iter().map(Upstream::label).collect(),
+            labels: self.labels.iter().map(|label| label.to_string()).collect(),
             stats: self.stats.clone(),
         }
     }
@@ -1278,7 +1301,7 @@ impl Forwarder {
                     self.record_upstream_result(idx, started.elapsed(), class == RespClass::Final);
                     match class {
                         RespClass::Final => {
-                            note_response_source(self.upstreams[idx].label());
+                            note_response_source(&self.labels[idx]);
                             return Ok(resp);
                         }
                         cls => {
@@ -1355,7 +1378,7 @@ impl Forwarder {
                     self.record_upstream_result(idx, started.elapsed(), cls == RespClass::Final);
                     match cls {
                         RespClass::Final => {
-                            note_response_source(up.label());
+                            note_response_source(&self.labels[idx]);
                             return Ok(resp);
                         }
 
@@ -1427,7 +1450,7 @@ impl Forwarder {
                         );
                         match class {
                             RespClass::Final => {
-                                note_response_source(upstream.label());
+                                note_response_source(&self.labels[idx]);
                                 return Ok(response);
                             }
                             class => {
@@ -1444,14 +1467,13 @@ impl Forwarder {
                 continue;
             }
 
-            type JobResult = (usize, Duration, Upstream, Result<Message, ForwardError>);
+            type JobResult = (usize, Duration, Result<Message, ForwardError>);
             let (tx, rx) = mpsc::channel::<JobResult>();
             let mut submitted = 0usize;
             let mut synchronous = Vec::new();
             for offset in 0..granted {
                 let index = (start + attempted + offset) % n;
-                let upstream = self.upstreams[index].clone();
-                let job_upstream = upstream.clone();
+                let job_upstream = self.upstreams[index].clone();
                 let job_wire = shared_wire.clone();
                 let job_request = shared_request.clone();
                 let job_trust = trust.clone();
@@ -1472,7 +1494,7 @@ impl Forwarder {
                             &job_trust,
                         )
                     };
-                    let _ = tx.send((index, started.elapsed(), job_upstream, result));
+                    let _ = tx.send((index, started.elapsed(), result));
                 }) {
                     submitted += 1;
                 } else {
@@ -1482,9 +1504,10 @@ impl Forwarder {
                     let result = if remaining.is_zero() {
                         Err(ForwardError::Timeout)
                     } else {
-                        exchange_one(&upstream, wire, wire_id, request, remaining, &trust)
+                        let upstream = &self.upstreams[index];
+                        exchange_one(upstream, wire, wire_id, request, remaining, &trust)
                     };
-                    synchronous.push((index, started.elapsed(), upstream, result));
+                    synchronous.push((index, started.elapsed(), result));
                 }
             }
             drop(tx);
@@ -1492,7 +1515,6 @@ impl Forwarder {
 
             let mut handle_result = |index: usize,
                                      elapsed: Duration,
-                                     upstream: Upstream,
                                      result: Result<Message, ForwardError>|
              -> Option<Message> {
                 match result {
@@ -1502,11 +1524,12 @@ impl Forwarder {
                         self.record_upstream_result(index, elapsed, class == RespClass::Final);
                         match class {
                             RespClass::Final => {
-                                note_response_source(upstream.label());
+                                note_response_source(&self.labels[index]);
                                 return Some(response);
                             }
                             class => {
-                                observe_non_final(&upstream, class, request, &response);
+                                let upstream = &self.upstreams[index];
+                                observe_non_final(upstream, class, request, &response);
                                 keep_best(&mut best, class, response);
                             }
                         }
@@ -1518,8 +1541,8 @@ impl Forwarder {
                 }
                 None
             };
-            for (index, elapsed, upstream, result) in synchronous {
-                if let Some(response) = handle_result(index, elapsed, upstream, result) {
+            for (index, elapsed, result) in synchronous {
+                if let Some(response) = handle_result(index, elapsed, result) {
                     return Ok(response);
                 }
             }
@@ -1529,8 +1552,8 @@ impl Forwarder {
                     break;
                 }
                 match rx.recv_timeout(remaining) {
-                    Ok((index, elapsed, upstream, result)) => {
-                        if let Some(response) = handle_result(index, elapsed, upstream, result) {
+                    Ok((index, elapsed, result)) => {
+                        if let Some(response) = handle_result(index, elapsed, result) {
                             return Ok(response);
                         }
                     }
@@ -4751,6 +4774,50 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[test]
+    fn every_strategy_notes_the_upstream_that_answered() {
+        let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+        let healthy = mock_udp(Ipv4Addr::new(4, 4, 4, 4));
+        for strategy in [
+            Strategy::Sequential,
+            Strategy::RoundRobin,
+            Strategy::QueryStatistics,
+            Strategy::Parallel,
+        ] {
+            let fwd = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
+                .with_strategy(strategy);
+            clear_response_source();
+            fwd.resolve(&query("source.example.com")).unwrap();
+            match take_response_source() {
+                Some(ResponseSource::Label(label)) => {
+                    assert_eq!(&*label, healthy.to_string(), "{strategy:?}")
+                }
+                _ => panic!("{strategy:?}: 응답한 업스트림이 기록되지 않았다"),
+            }
+        }
+    }
+
+    #[test]
+    fn noting_a_label_reuses_the_thread_buffer() {
+        note_response_source("tls://dns.example");
+        let first = take_response_source();
+        let Some(ResponseSource::Label(label)) = &first else {
+            panic!("레이블이 기록되지 않았다");
+        };
+        let buffer = label.as_ptr();
+        drop(first);
+        note_response_source("udp");
+        let Some(ResponseSource::Label(label)) = take_response_source() else {
+            panic!("레이블이 기록되지 않았다");
+        };
+        assert_eq!(&*label, "udp");
+        assert_eq!(
+            label.as_ptr(),
+            buffer,
+            "두 번째 기록이 버퍼를 새로 할당했다"
+        );
     }
 
     #[test]
