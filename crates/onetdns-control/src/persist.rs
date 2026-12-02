@@ -29,7 +29,7 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -39,7 +39,7 @@ fn create_dir_private(dir: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 /// Windows keeps the folder's ACL here; each file is created private instead.
-fn create_dir_private(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
@@ -168,26 +168,33 @@ fn parse_event(line: &str) -> Option<QueryEvent> {
     let Json::Obj(fields) = &j else {
         return None;
     };
-    if fields.len() != 16
+    // Added after the first release, so a log saved without them still reads.
+    const ADDED: [&str; 3] = ["flags", "client_id", "response_size"];
+    let added = fields
+        .iter()
+        .filter(|(key, _)| ADDED.contains(&key.as_str()))
+        .count();
+    if fields.len() != 16 + added
         || fields.iter().any(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "id" | "ts_ms"
-                    | "client"
-                    | "name"
-                    | "qtype"
-                    | "transport"
-                    | "action"
-                    | "rcode"
-                    | "reason"
-                    | "stage"
-                    | "detail"
-                    | "answers"
-                    | "upstream"
-                    | "rule"
-                    | "list"
-                    | "latency_us"
-            )
+            !ADDED.contains(&key.as_str())
+                && !matches!(
+                    key.as_str(),
+                    "id" | "ts_ms"
+                        | "client"
+                        | "name"
+                        | "qtype"
+                        | "transport"
+                        | "action"
+                        | "rcode"
+                        | "reason"
+                        | "stage"
+                        | "detail"
+                        | "answers"
+                        | "upstream"
+                        | "rule"
+                        | "list"
+                        | "latency_us"
+                )
         })
     {
         return None;
@@ -212,6 +219,26 @@ fn parse_event(line: &str) -> Option<QueryEvent> {
     }
     let parse_u64 = |key: &str| j.get(key)?.as_u64();
     let s = |key: &str| Some(j.get(key)?.as_str()?.to_string());
+    // A flag this version does not know is left out.
+    let flags = match j.get("flags") {
+        None => 0,
+        Some(names) => names.as_array()?.iter().try_fold(0u16, |bits, name| {
+            let name = name.as_str()?;
+            let bit = crate::querylog::record::FLAG_NAMES
+                .iter()
+                .find(|(_, known)| *known == name)
+                .map_or(0, |(bit, _)| *bit);
+            Some(bits | bit)
+        })?,
+    };
+    let client_id = match j.get("client_id") {
+        None => String::new(),
+        Some(id) => id.as_str()?.to_string(),
+    };
+    let response_size = match j.get("response_size") {
+        None => 0,
+        Some(size) => u16::try_from(size.as_u64()?).ok()?,
+    };
     Some(QueryEvent {
         id: parse_u64("id")?,
         ts_ms,
@@ -229,14 +256,21 @@ fn parse_event(line: &str) -> Option<QueryEvent> {
         rule: s("rule")?,
         list: s("list")?,
         latency_us: parse_u64("latency_us")?,
+        flags,
+        client_id,
+        response_size,
         log: true,
         stat: false,
     })
 }
 
-pub(crate) fn save_querylog(path: &Path, buf: &VecDeque<QueryEvent>) -> std::io::Result<()> {
-    let mut s = String::with_capacity(buf.len() * 80);
-    for ev in buf {
+/// Oldest first.
+pub(crate) fn save_querylog(
+    path: &Path,
+    events: impl Iterator<Item = QueryEvent>,
+) -> std::io::Result<()> {
+    let mut s = String::new();
+    for ev in events {
         s.push_str(&ev.to_json());
         s.push('\n');
     }
@@ -479,7 +513,7 @@ const CARRIED_VERSION: u64 = 1;
 /// format, then the query log in its file format.
 pub(crate) fn encode_carried(
     stats_line: &str,
-    recent: &VecDeque<QueryEvent>,
+    recent: impl Iterator<Item = QueryEvent>,
     next_event_id: u64,
     seconds: &VecDeque<MetricBucket>,
     minutes: &VecDeque<MetricBucket>,
@@ -956,6 +990,9 @@ mod tests {
             rule: String::new(),
             list: String::new(),
             latency_us: 0,
+            flags: 0,
+            client_id: String::new(),
+            response_size: 0,
             log: true,
             stat: true,
         }
@@ -971,7 +1008,7 @@ mod tests {
         blocked.rule = "||ads.example^".to_string();
         blocked.list = "https://lists.example/ads.txt".to_string();
         buf.push_back(blocked);
-        save_querylog(&path, &buf).unwrap();
+        save_querylog(&path, buf.iter().cloned()).unwrap();
 
         let all = load_querylog(&path, 100, 0, 10_000);
         assert_eq!(all.len(), 2);

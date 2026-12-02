@@ -798,10 +798,21 @@ impl Upstream {
 }
 
 /// Where the last response came from, for the query log.
-enum ResponseSource {
+pub enum ResponseSource {
+    Cache,
     Label(std::borrow::Cow<'static, str>),
     /// Defers building the string.
     Addr(SocketAddr),
+}
+
+impl std::fmt::Display for ResponseSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ResponseSource::Cache => f.write_str("cache"),
+            ResponseSource::Label(label) => f.write_str(label),
+            ResponseSource::Addr(addr) => addr.fmt(f),
+        }
+    }
 }
 
 thread_local! {
@@ -815,18 +826,17 @@ pub fn note_response_source(label: impl Into<std::borrow::Cow<'static, str>>) {
     LAST_SOURCE.with(|slot| *slot.borrow_mut() = Some(ResponseSource::Label(label.into())));
 }
 
+pub fn note_cache_hit() {
+    LAST_SOURCE.with(|slot| *slot.borrow_mut() = Some(ResponseSource::Cache));
+}
+
 fn note_response_addr(addr: SocketAddr) {
     LAST_SOURCE.with(|slot| *slot.borrow_mut() = Some(ResponseSource::Addr(addr)));
 }
 
 /// Takes and clears it.
-pub fn take_response_source() -> Option<std::borrow::Cow<'static, str>> {
-    LAST_SOURCE
-        .with(|slot| slot.borrow_mut().take())
-        .map(|source| match source {
-            ResponseSource::Label(label) => label,
-            ResponseSource::Addr(addr) => addr.to_string().into(),
-        })
+pub fn take_response_source() -> Option<ResponseSource> {
+    LAST_SOURCE.with(|slot| slot.borrow_mut().take())
 }
 
 /// So a previous query's source does not leak into the next log.

@@ -6,7 +6,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use onetdns_control::Action;
+use onetdns_control::{Action, Answers, EventDiag, QueryName, Rcode};
+
+use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
 use onetdns_core::{AclDecision, FilterVerdict, RateDecision};
 #[cfg(unix)]
 use onetdns_proto::Edns;
@@ -23,8 +25,8 @@ use crate::native::query::dnstap_proto;
 #[cfg(unix)]
 use crate::native::query::read_cookie;
 use crate::native::response::{
-    answers_summary, block_rcode, edns_error_resp, error_resp, finalize, now_unix, postprocess,
-    with_ede, write_block_wire,
+    block_rcode, edns_error_resp, error_resp, finalize, now_unix, postprocess, with_ede,
+    write_block_wire,
 };
 use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
@@ -269,10 +271,10 @@ impl Handler for NativeServer {
 
             if let Some(recorder) = self.events() {
                 recorder.record_cache(true);
-                onetdns_forward::note_response_source("cache");
+                onetdns_forward::note_cache_hit();
                 let timer = onetdns_control::RequestTimer::start_at(now);
                 let qname = &request.questions[0].name;
-                self.rec_final_answer(&client, qname, qtype, &resp);
+                self.rec_final_answer(&client, &request, qname, qtype, &resp);
                 self.rec_latency(&client, Some(qname), timer.elapsed_us());
             }
             let qname = &request.questions[0].name;
@@ -607,13 +609,13 @@ impl NativeServer {
                 return Wire::Fallback;
             }
 
-            let qname = if !trivial || events.is_some() {
+            let qname = if trivial {
+                None
+            } else {
                 match ApName::from_uncompressed_wire(scanned.qname) {
                     Some(name) => Some(name),
                     None => return Wire::Fallback,
                 }
-            } else {
-                None
             };
             if !trivial {
                 if filter.client_safe_search(&client).unwrap_or(false) {
@@ -645,18 +647,28 @@ impl NativeServer {
                     recorder,
                     &client,
                     Action::Resolved,
-                    qname.as_ref(),
+                    QueryName::Wire(scanned.qname),
                     Some(ApRt(scanned.qtype)),
-                    ResponseCode::NoError,
-                    entry.answers_summary(),
-                    "cache",
+                    wire_rcode(&out.buf),
                     "",
                     log,
                     stat,
                     None,
+                    EventDiag {
+                        answers: Answers::Encoded(entry.log_answers()),
+                        flags: scanned_query_flags(&scanned)
+                            | wire_response_flags(&out.buf)
+                            | onetdns_control::flag::CACHE_HIT,
+                        response_size: wire_size(&out.buf),
+                        ..Default::default()
+                    },
                 );
                 if let Some(timer) = timer {
-                    recorder.record_latency_for(timer.elapsed_us(), stat, qname.as_ref());
+                    recorder.record_latency_for(
+                        timer.elapsed_us(),
+                        stat,
+                        QueryName::Wire(scanned.qname),
+                    );
                 }
             }
             return Wire::Respond;
@@ -719,9 +731,7 @@ impl NativeServer {
                             Action::Blocked,
                             Some(&qname),
                             Some(qtype),
-                            block_rcode(&block, qtype),
-                            "",
-                            "",
+                            Rcode::Code(block_rcode(&block, qtype).0),
                             rule.as_match(),
                         );
                         self.rec_latency(&client, Some(&qname), timer.elapsed_us());
@@ -746,12 +756,18 @@ impl NativeServer {
             return Wire::Respond;
         }
 
-        let summary = if self.events().is_some() {
-            answers_summary(&response.answers)
-        } else {
-            String::new()
-        };
-        runtime.store_wire_response(epoch, scanned.key(), &out.buf, filter_tag, summary, now);
+        let mut log_answers = Vec::new();
+        if self.events().is_some() {
+            onetdns_control::querylog::encode_answers(&mut log_answers, &response.answers);
+        }
+        runtime.store_wire_response(
+            epoch,
+            scanned.key(),
+            &out.buf,
+            filter_tag,
+            &log_answers,
+            now,
+        );
         Wire::Respond
     }
 

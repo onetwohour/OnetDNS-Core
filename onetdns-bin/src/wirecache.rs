@@ -28,6 +28,8 @@ pub struct ScannedQuery<'a> {
     /// As received, for echoing the original case.
     pub qname: &'a [u8],
     pub qtype: u16,
+    pub rd: bool,
+    pub cd: bool,
     pub edns: Option<ScannedEdns>,
     key: KeyBuf,
 }
@@ -241,6 +243,8 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
         id: [packet[0], packet[1]],
         qname: &packet[12..qname_end],
         qtype,
+        rd,
+        cd,
         edns: edns.map(|(udp_payload, dnssec_ok, has_options)| ScannedEdns {
             udp_payload,
             dnssec_ok,
@@ -251,7 +255,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
 }
 
 #[repr(C)]
-/// Header of one block holding the response bytes, TTL table, and log summary together, so a cache
+/// Header of one block holding the response bytes, TTL table, and logged answers together, so a cache
 /// entry is one allocation.
 struct WireAllocation {
     /// Nanoseconds since the process epoch.
@@ -404,10 +408,9 @@ impl WireEntry {
         &self.storage()[self.header().wire_len as usize..self.ttl_metadata_end()]
     }
 
-    /// For the query log.
-    pub(crate) fn answers_summary(&self) -> &str {
-        std::str::from_utf8(&self.storage()[self.ttl_metadata_end()..])
-            .expect("A wire cache answer summary copied from a String is UTF-8")
+    /// The answers field of the query log, as given when stored.
+    pub(crate) fn log_answers(&self) -> &[u8] {
+        &self.storage()[self.ttl_metadata_end()..]
     }
 
     pub(crate) fn elapsed_secs(&self, now: Instant) -> u32 {
@@ -540,7 +543,7 @@ impl WireEntryFactory {
         &self,
         response_wire: &[u8],
         filter_tag: usize,
-        answers_summary: String,
+        log_answers: &[u8],
         now: Instant,
         lifetime_cap: u32,
     ) -> Option<WireEntry> {
@@ -569,7 +572,7 @@ impl WireEntryFactory {
         let storage_len = response_wire
             .len()
             .checked_add(metadata_len)?
-            .checked_add(answers_summary.len())?;
+            .checked_add(log_answers.len())?;
         WireEntry::allocate_with(
             storage_len,
             now,
@@ -590,8 +593,8 @@ impl WireEntryFactory {
                         .copy_from_slice(&original.to_ne_bytes());
                     metadata_at += 8;
                 }
-                storage[metadata_at..].copy_from_slice(answers_summary.as_bytes());
-                debug_assert_eq!(metadata_at + answers_summary.len(), storage_len);
+                storage[metadata_at..].copy_from_slice(log_answers);
+                debug_assert_eq!(metadata_at + log_answers.len(), storage_len);
             },
         )
     }
@@ -601,7 +604,7 @@ impl WireEntryFactory {
         &self,
         response_wire: &[u8],
         filter_tag: usize,
-        answers_summary: String,
+        log_answers: &[u8],
         now: Instant,
     ) -> Option<WireEntry> {
         if response_wire.len() < 12
@@ -616,7 +619,7 @@ impl WireEntryFactory {
             return None;
         }
         let wire_len = u16::try_from(response_wire.len()).ok()?;
-        let storage_len = response_wire.len().checked_add(answers_summary.len())?;
+        let storage_len = response_wire.len().checked_add(log_answers.len())?;
         WireEntry::allocate_with(
             storage_len,
             now,
@@ -626,7 +629,7 @@ impl WireEntryFactory {
             0,
             |storage| {
                 storage[..response_wire.len()].copy_from_slice(response_wire);
-                storage[response_wire.len()..].copy_from_slice(answers_summary.as_bytes());
+                storage[response_wire.len()..].copy_from_slice(log_answers);
             },
         )
     }
@@ -901,9 +904,9 @@ mod tests {
 
         let t0 = Instant::now();
         let entry = WireEntryFactory::new(0, 86_400)
-            .prepare(&wire, 1, "A 192.0.2.7".into(), t0, u32::MAX)
+            .prepare(&wire, 1, b"answers", t0, u32::MAX)
             .expect("저장 가능한 wire 응답");
-        assert_eq!(entry.answers_summary(), "A 192.0.2.7");
+        assert_eq!(entry.log_answers(), b"answers");
 
         let request2 = Message::query(9, Name::from_str("HOST.EXAMPLE").unwrap(), RecordType::A);
         let request2_wire = request2.try_encode().unwrap();
@@ -935,12 +938,12 @@ mod tests {
         let request = Message::query(7, Name::from_str("clone.example").unwrap(), RecordType::A);
         let wire = response_wire(&request, 300);
         let entry = WireEntryFactory::new(0, 86_400)
-            .prepare(&wire, 7, "A 192.0.2.7".into(), Instant::now(), u32::MAX)
+            .prepare(&wire, 7, b"answers", Instant::now(), u32::MAX)
             .unwrap();
         let survivor = entry.clone();
         assert!(WireEntry::ptr_eq(&entry, &survivor));
         drop(entry);
-        assert_eq!(survivor.answers_summary(), "A 192.0.2.7");
+        assert_eq!(survivor.log_answers(), b"answers");
 
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -954,7 +957,7 @@ mod tests {
                 });
             }
         });
-        assert_eq!(survivor.answers_summary(), "A 192.0.2.7");
+        assert_eq!(survivor.log_answers(), b"answers");
     }
 
     #[test]
@@ -965,7 +968,7 @@ mod tests {
 
         assert!(
             WireEntryFactory::new(0, 0)
-                .prepare(&wire, 0, String::new(), now, u32::MAX)
+                .prepare(&wire, 0, &[], now, u32::MAX)
                 .is_none(),
             "max_ttl=0이면 wire 캐시를 사용하지 않아야 함"
         );
@@ -979,7 +982,7 @@ mod tests {
         let wire = response_wire(&request, 300);
         let now = Instant::now();
         let entry = WireEntryFactory::new(0, 5)
-            .prepare(&wire, 0, String::new(), now, u32::MAX)
+            .prepare(&wire, 0, &[], now, u32::MAX)
             .expect("wire 항목 생성");
         let mut output = Writer::with_limit(1232);
 
@@ -998,7 +1001,7 @@ mod tests {
         let wire = response_wire(&request, 300);
         let now = Instant::now();
         let entry = WireEntryFactory::new(0, 86_400)
-            .prepare(&wire, 0, String::new(), now, 5)
+            .prepare(&wire, 0, &[], now, 5)
             .expect("구조화 캐시 수명으로 제한된 wire 항목");
 
         let mut out = Writer::with_limit(1232);
@@ -1024,7 +1027,7 @@ mod tests {
 
         let t0 = Instant::now();
         let entry = WireEntryFactory::new(0, 86_400)
-            .prepare(&wire, 1, String::new(), t0, u32::MAX)
+            .prepare(&wire, 1, &[], t0, u32::MAX)
             .unwrap();
         assert!(entry.matches_filter(1));
         assert!(
@@ -1044,13 +1047,7 @@ mod tests {
         let t0 = Instant::now();
         assert!(
             factory
-                .prepare(
-                    &negative.try_encode().unwrap(),
-                    1,
-                    String::new(),
-                    t0,
-                    u32::MAX,
-                )
+                .prepare(&negative.try_encode().unwrap(), 1, &[], t0, u32::MAX,)
                 .is_none(),
             "NXDOMAIN은 저장 안 함"
         );
@@ -1058,17 +1055,13 @@ mod tests {
         let mut truncated = response_wire(&request, 300);
         truncated[2] |= 0x02;
         assert!(
-            factory
-                .prepare(&truncated, 1, String::new(), t0, u32::MAX)
-                .is_none(),
+            factory.prepare(&truncated, 1, &[], t0, u32::MAX).is_none(),
             "TC 응답은 저장 안 함"
         );
 
         let zero_ttl = response_wire(&request, 0);
         assert!(
-            factory
-                .prepare(&zero_ttl, 1, String::new(), t0, u32::MAX)
-                .is_none(),
+            factory.prepare(&zero_ttl, 1, &[], t0, u32::MAX).is_none(),
             "TTL 0은 저장 안 함"
         );
     }
@@ -1099,13 +1092,7 @@ mod tests {
         cache.store(cache.epoch(), &request, &response_message);
         let candidate = cache.wire_candidate(scanned.key(), now).unwrap();
         let entry = WireEntryFactory::new(0, 3600)
-            .prepare(
-                &response,
-                1,
-                "A 192.0.2.7".into(),
-                now,
-                candidate.lifetime_secs(),
-            )
+            .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())
             .unwrap();
         assert!(cache.promote_wire(cache.epoch(), scanned.key(), &candidate, entry));
 
@@ -1143,7 +1130,7 @@ mod tests {
         for _ in 0..iters {
             let s = scan_query(black_box(&request_wire)).unwrap();
             let (e, _) = cache.wire_get(s.key(), 1, now).unwrap();
-            sink = sink.wrapping_add(black_box(e.answers_summary().len()) as u64);
+            sink = sink.wrapping_add(black_box(e.log_answers().len()) as u64);
         }
         let scan_get = t.elapsed().as_nanos() as f64 / iters as f64;
 
@@ -1183,7 +1170,7 @@ mod tests {
             if let Some(q) = scan_query(&b) {
                 let _ = q.key();
             }
-            let _ = factory.prepare(&b, 1, String::new(), now, u32::MAX);
+            let _ = factory.prepare(&b, 1, &[], now, u32::MAX);
         }
     }
 }

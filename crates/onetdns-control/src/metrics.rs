@@ -1,9 +1,9 @@
-//! Metric collection and live delivery. The data path puts detailed log events in a bounded channel
-//! and stats-only events in bounded per-worker slots, then returns at once; on overflow only
-//! top-list attribution is lost. A collector thread drains them into the top lists and subscribers,
-//! while cumulative counts stay exact under the slot locks.
+//! Metric collection and live delivery. The data path encodes each query as a binary record into
+//! a bounded per-worker shard and returns at once; a full shard drops the record but never the
+//! totals, which stay exact under the shard locks. A collector thread swaps the shard buffers out
+//! and feeds the top lists, the query log and subscribers.
 //!
-//! This path must never block query handling: waiting on a full channel turns metric collection
+//! This path must never block query handling: waiting for the collector turns metric collection
 //! into an outage.
 
 use std::collections::hash_map::RandomState;
@@ -20,11 +20,19 @@ use onetdns_proto::suffix_map::SuffixMap;
 use onetdns_proto::{Name, RecordType};
 use std::sync::mpsc;
 
-thread_local! {
+use crate::querylog::recent::{mask_records, RecentLog};
+use crate::querylog::record::{self, flag, Entry, EventDiag, Rcode, RecordView, Tag};
+use crate::querylog::store::{search, Catalog, Hits, Limits, Scan, Store};
+use crate::querylog::writer::DiskLog;
+use crate::querylog::LogQuery;
 
+thread_local! {
     static REQUEST_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     static HOLDING_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static HELD_LOG: std::cell::RefCell<Vec<QueryEvent>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// A shard got its first record while this thread held the wakeup back.
+    static WAKE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Encoding happens here, outside the shard lock.
+    static ENCODED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// 0 without a running timer.
@@ -86,6 +94,11 @@ impl Action {
         Action::ServFail,
         Action::Refused,
     ];
+
+    /// Position in [`Action::ALL`].
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
 
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -361,8 +374,8 @@ impl StatCounters {
 }
 
 #[derive(Default)]
-/// Cumulative metrics. The detailed-log path adds to the atomics; the default stats path adds to
-/// per-worker shards.
+/// Cumulative metrics. Queries are counted in per-worker shards; the atomics hold what was carried
+/// over from saved or handed-over state.
 pub struct Metrics {
     pub total: AtomicU64,
     pub resolved: AtomicU64,
@@ -379,34 +392,62 @@ pub struct Metrics {
     pub cache_hits: AtomicU64,
     pub cache_lookups: AtomicU64,
 
-    /// Log events dropped because the channel was full; a rising value means collection cannot keep
-    /// up.
+    /// Query log records dropped on a full shard; a rising value means collection cannot keep up.
     pub dropped_log_events: AtomicU64,
-    /// Stats-only events dropped on a full slot. Cumulative counters are added to the shard before
-    /// the slot limit is checked, so totals are never lost; only top-list attribution is, so a
-    /// rising value means the top lists are a sample.
+    /// Stats-only records dropped on a full shard. Totals are added before the limit is checked,
+    /// so they are never lost; only top-list attribution is, so a rising value means the top lists
+    /// are a sample.
     pub dropped_stat_events: AtomicU64,
     pub dropped_stream_events: AtomicU64,
     pub persist_failures: AtomicU64,
     /// Written only by the sampler thread.
     history: Mutex<MetricHistory>,
-    /// Shards the query-log-off hot path writes instead of a global cache line.
-    stat_slots: Option<Arc<Vec<Mutex<StatSlot>>>>,
+    shards: Shards,
 }
 
 impl Metrics {
-    fn sharded_stat_counters(&self) -> StatCounters {
+    /// The shards' counters, and the records they dropped: query log, then stats only.
+    fn shard_totals(&self) -> (StatCounters, [u64; 2]) {
         let mut total = StatCounters::default();
-        if let Some(slots) = &self.stat_slots {
-            for slot in slots.iter() {
-                total.add(&slot.lock_recover().counters);
+        let mut dropped = [0u64; 2];
+        for shard in self.shards.0.iter() {
+            let state = shard.state.lock_recover();
+            total.add(&state.counters);
+            for (sum, value) in dropped.iter_mut().zip(state.dropped) {
+                *sum = sum.saturating_add(value);
             }
         }
-        total
+        (total, dropped)
+    }
+
+    /// Latency sum and count, cache hits and lookups: what was carried in plus every shard.
+    fn latency_and_cache(&self) -> [u64; 4] {
+        let mut out = [
+            self.latency_sum_us.load(Ordering::Relaxed),
+            self.latency_count.load(Ordering::Relaxed),
+            self.cache_hits.load(Ordering::Relaxed),
+            self.cache_lookups.load(Ordering::Relaxed),
+        ];
+        for shard in self.shards.0.iter() {
+            for (total, counter) in out.iter_mut().zip([
+                &shard.latency_sum_us,
+                &shard.latency_count,
+                &shard.cache_hits,
+                &shard.cache_lookups,
+            ]) {
+                *total = total.saturating_add(counter.load(Ordering::Relaxed));
+            }
+        }
+        out
+    }
+
+    fn shard(&self) -> &Shard {
+        &self.shards.0[shard_index()]
     }
 
     fn counters(&self) -> MetricBucket {
-        let sharded = self.sharded_stat_counters();
+        let (sharded, _) = self.shard_totals();
+        let [latency_sum_us, latency_count, cache_hits, cache_lookups] = self.latency_and_cache();
         MetricBucket {
             queries: self
                 .total
@@ -416,10 +457,10 @@ impl Metrics {
                 .blocked
                 .load(Ordering::Relaxed)
                 .saturating_add(sharded.blocked),
-            latency_sum_us: self.latency_sum_us.load(Ordering::Relaxed),
-            latency_count: self.latency_count.load(Ordering::Relaxed),
-            cache_hits: self.cache_hits.load(Ordering::Relaxed),
-            cache_lookups: self.cache_lookups.load(Ordering::Relaxed),
+            latency_sum_us,
+            latency_count,
+            cache_hits,
+            cache_lookups,
             ..MetricBucket::default()
         }
     }
@@ -507,7 +548,7 @@ impl Metrics {
 
     /// Reads the current totals without adding a history sample; persistence uses it too.
     pub(crate) fn current_snapshot(&self) -> MetricsSnapshot {
-        let sharded = self.sharded_stat_counters();
+        let (sharded, [dropped_log, dropped_stat]) = self.shard_totals();
         let by_transport = Transport::ALL
             .iter()
             .map(|t| {
@@ -520,16 +561,14 @@ impl Metrics {
             })
             .collect();
 
-        let latency_count = self.latency_count.load(Ordering::Relaxed);
-        let latency_sum_us = self.latency_sum_us.load(Ordering::Relaxed);
+        let [latency_sum_us, latency_count, cache_hits, cache_lookups] = self.latency_and_cache();
         let avg_latency_ms = if latency_count > 0 {
             latency_sum_us as f64 / latency_count as f64 / 1_000.0
         } else {
             0.0
         };
-        let cache_lookups = self.cache_lookups.load(Ordering::Relaxed);
         let cache_hit_pct = if cache_lookups > 0 {
-            self.cache_hits.load(Ordering::Relaxed) as f64 * 100.0 / cache_lookups as f64
+            cache_hits as f64 * 100.0 / cache_lookups as f64
         } else {
             0.0
         };
@@ -571,10 +610,16 @@ impl Metrics {
             latency_sum_us,
             latency_count,
             cache_hit_pct,
-            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_hits,
             cache_lookups,
-            dropped_log_events: self.dropped_log_events.load(Ordering::Relaxed),
-            dropped_stat_events: self.dropped_stat_events.load(Ordering::Relaxed),
+            dropped_log_events: self
+                .dropped_log_events
+                .load(Ordering::Relaxed)
+                .saturating_add(dropped_log),
+            dropped_stat_events: self
+                .dropped_stat_events
+                .load(Ordering::Relaxed)
+                .saturating_add(dropped_stat),
             dropped_stream_events: self.dropped_stream_events.load(Ordering::Relaxed),
             persist_failures: self.persist_failures.load(Ordering::Relaxed),
         }
@@ -638,35 +683,127 @@ pub struct QueryEvent {
     pub list: String,
 
     pub latency_us: u64,
+    /// Bits from [`flag`], without [`flag::STAT`].
+    pub flags: u16,
+    pub client_id: String,
+    /// 0 when unknown.
+    pub response_size: u16,
 
     pub log: bool,
     pub stat: bool,
 }
 
-#[derive(Debug)]
-/// The minimum a top-list update needs.
-struct StatEvent {
-    client: IpAddr,
-    name: Option<Name>,
-    /// Selects the blocked top list.
-    action: Action,
+/// Workers use different shards, so no lock or counter is shared by every core.
+const SHARDS: usize = 16;
+/// Past this, a shard drops query log records until the collector empties it.
+const SHARD_LOG_CAP: usize = 512 * 1024;
+/// Past this, a shard drops what only the top lists would count.
+const SHARD_STAT_CAP: usize = 256 * 1024;
+// Every shard and the collector's spare full, each grown to twice its cap.
+const _: () = assert!((SHARDS + 1) * (SHARD_LOG_CAP + SHARD_STAT_CAP) * 2 <= 32 << 20);
+
+/// One worker group's counters and the records waiting for the collector. Aligned so that two
+/// shards never share a cache line.
+#[repr(align(128))]
+#[derive(Default)]
+struct Shard {
+    state: Mutex<ShardState>,
+    /// For calls that carry no record.
+    latency_sum_us: AtomicU64,
+    latency_count: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_lookups: AtomicU64,
 }
 
 #[derive(Default)]
-/// Per-worker shard; one lock guards its events and counters.
-struct StatSlot {
-    events: Vec<StatEvent>,
-    /// Summed by snapshot directly; kept when the collector empties the slot.
+struct ShardState {
+    /// Kept when the collector empties the buffers.
     counters: StatCounters,
+    /// Records a full buffer turned away: query log, then stats only.
+    dropped: [u64; 2],
+    /// Query log records, back to back.
+    log: Vec<u8>,
+    log_count: u32,
+    /// Records only the top lists read, without time or tagged fields.
+    stat: Vec<u8>,
 }
 
-#[allow(clippy::large_enum_variant)]
-/// A full log event, or a wake signal for the stats slots. Boxing the large variant would add an
-/// allocation per logged query, so it stays inline.
+impl ShardState {
+    /// Counts the query and adds its record. Ok says whether the shard was empty before; Err,
+    /// when the record did not fit, gives how many of its kind this shard has dropped.
+    fn push(
+        &mut self,
+        record: &[u8],
+        transport: Transport,
+        action: Action,
+        log: bool,
+        stat: bool,
+    ) -> Result<bool, u64> {
+        if stat {
+            self.counters.record(transport, action);
+        }
+        let was_empty = self.log.is_empty() && self.stat.is_empty();
+        let (buffer, cap, dropped) = if log {
+            (&mut self.log, SHARD_LOG_CAP, &mut self.dropped[0])
+        } else {
+            (&mut self.stat, SHARD_STAT_CAP, &mut self.dropped[1])
+        };
+        if buffer.len() + record.len() > cap {
+            *dropped = dropped.saturating_add(1);
+            return Err(*dropped);
+        }
+        buffer.extend_from_slice(record);
+        if log {
+            self.log_count += 1;
+        }
+        Ok(was_empty)
+    }
+}
+
+struct Shards(Box<[Shard]>);
+
+impl Default for Shards {
+    fn default() -> Self {
+        Self((0..SHARDS).map(|_| Shard::default()).collect())
+    }
+}
+
+/// The question name, parsed or as the request carried it.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum QueryName<'a> {
+    #[default]
+    None,
+    Name(&'a Name),
+    /// Uncompressed wire form, in any case.
+    Wire(&'a [u8]),
+}
+
+impl QueryName<'_> {
+    fn wire(&self) -> Option<&[u8]> {
+        match self {
+            QueryName::None => None,
+            QueryName::Name(name) => Some(name.as_uncompressed_wire()),
+            QueryName::Wire(wire) => Some(wire),
+        }
+    }
+}
+
+impl<'a> From<Option<&'a Name>> for QueryName<'a> {
+    fn from(name: Option<&'a Name>) -> Self {
+        name.map_or(QueryName::None, QueryName::Name)
+    }
+}
+
+impl<'a> From<&'a Name> for QueryName<'a> {
+    fn from(name: &'a Name) -> Self {
+        QueryName::Name(name)
+    }
+}
+
+/// A wake signal for the shards, or a request the collector answers.
 enum CollectorEvent {
-    Log(QueryEvent),
-    /// The first event entered an empty stats slot.
-    StatsReady,
+    /// A record entered an empty shard.
+    Ready,
     /// Counts everything still queued, then replies with the state for a successor.
     Export(mpsc::SyncSender<Vec<u8>>),
     /// Counts everything still queued, then adds a predecessor's state.
@@ -680,8 +817,19 @@ enum CollectorEvent {
 impl QueryEvent {
     /// One JSON line; persistence and live delivery share the format.
     pub fn to_json(&self) -> String {
+        let mut flags = String::new();
+        for (bit, name) in record::FLAG_NAMES {
+            if self.flags & bit != 0 {
+                if !flags.is_empty() {
+                    flags.push(',');
+                }
+                flags.push('"');
+                flags.push_str(name);
+                flags.push('"');
+            }
+        }
         format!(
-            "{{\"id\":{},\"ts_ms\":{},\"client\":{},\"name\":{},\"qtype\":{},\"transport\":{},\"action\":{},\"rcode\":{},\"reason\":{},\"stage\":{},\"detail\":{},\"answers\":{},\"upstream\":{},\"rule\":{},\"list\":{},\"latency_us\":{}}}",
+            "{{\"id\":{},\"ts_ms\":{},\"client\":{},\"name\":{},\"qtype\":{},\"transport\":{},\"action\":{},\"rcode\":{},\"reason\":{},\"stage\":{},\"detail\":{},\"answers\":{},\"upstream\":{},\"rule\":{},\"list\":{},\"latency_us\":{},\"flags\":[{}],\"client_id\":{},\"response_size\":{}}}",
             self.id,
             self.ts_ms,
             json::escape(&self.client.to_string()),
@@ -698,20 +846,80 @@ impl QueryEvent {
             json::escape(&self.rule),
             json::escape(&self.list),
             self.latency_us,
+            flags,
+            json::escape(&self.client_id),
+            self.response_size,
         )
     }
-}
 
-#[derive(Default, Clone, Copy)]
-pub struct EventDiag<'a> {
-    pub rcode: &'a str,
-    pub reason: &'a str,
-    pub stage: &'a str,
-    pub detail: &'a str,
-    pub answers: &'a str,
-    pub upstream: &'a str,
-    pub rule: &'a str,
-    pub list: &'a str,
+    /// Encodes an event loaded from a saved or handed-over log.
+    fn to_record(&self, out: &mut Vec<u8>) {
+        record::encode(
+            out,
+            &Entry {
+                ts_us: self.ts_ms.saturating_mul(1_000),
+                latency_us: self.latency_us,
+                transport: Transport::ALL
+                    .into_iter()
+                    .find(|transport| transport.name() == self.transport)
+                    .unwrap_or(Transport::Do53Udp),
+                action: Action::ALL
+                    .into_iter()
+                    .find(|action| action.name() == self.action)
+                    .unwrap_or(Action::Resolved),
+                client: self.client,
+                qname: self.name.as_ref().map(Name::as_uncompressed_wire),
+                qtype: record::saved_qtype(&self.qtype),
+                stat: self.stat,
+                diag: &EventDiag {
+                    rcode: Rcode::from_name(&self.rcode),
+                    reason: &self.reason,
+                    stage: &self.stage,
+                    detail: &self.detail,
+                    answers: crate::querylog::Answers::Text(&self.answers),
+                    upstream: &self.upstream,
+                    rule: &self.rule,
+                    list: &self.list,
+                    client_id: &self.client_id,
+                    flags: self.flags,
+                    response_size: self.response_size,
+                },
+            },
+        );
+    }
+
+    fn from_record(id: u64, record: &RecordView<'_>) -> Self {
+        QueryEvent {
+            id,
+            ts_ms: record.ts_us() / 1_000,
+            client: record.client(),
+            name: record.name(),
+            qtype: record
+                .qtype()
+                .map(|qtype| qtype.name().to_string())
+                .unwrap_or_default(),
+            transport: record.transport().name(),
+            action: record.action().name(),
+            rcode: record.rcode().name().into_owned(),
+            reason: record.text(Tag::Reason).to_string(),
+            stage: record.text(Tag::Stage).to_string(),
+            detail: record.text(Tag::Detail).to_string(),
+            answers: {
+                let mut text = Vec::new();
+                record.answers_text(&mut text);
+                String::from_utf8(text).unwrap_or_default()
+            },
+            upstream: record.upstream().to_string(),
+            rule: record.text(Tag::Rule).to_string(),
+            list: record.text(Tag::List).to_string(),
+            latency_us: u64::from(record.latency_us()),
+            flags: record.flags() & !flag::STAT,
+            client_id: record.text(Tag::ClientId).to_string(),
+            response_size: record.response_size(),
+            log: true,
+            stat: record.flags() & flag::STAT != 0,
+        }
+    }
 }
 
 /// Maps to a static string, so events do not allocate one.
@@ -743,6 +951,17 @@ pub struct PersistOpts {
     pub stats_file: Option<PathBuf>,
 
     pub flush_secs: u64,
+
+    /// On-disk query log.
+    pub querylog_store: Option<StoreOpts>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreOpts {
+    pub dir: PathBuf,
+    pub max_bytes: u64,
+    /// If the directory cannot be opened, warn and run without it.
+    pub optional: bool,
 }
 
 impl PersistOpts {
@@ -775,23 +994,16 @@ impl Default for RecorderOpts {
 }
 
 #[derive(Clone)]
-/// The data path's recorder. record calls never block: on a full channel they drop the event and
+/// The data path's recorder. record calls never block: on a full shard they drop the record and
 /// return.
 pub struct Recorder {
     metrics: Arc<Metrics>,
-    /// Bounded channel for full log events and stats slot wakeups.
+    /// Shard wakeups and requests to the collector. A send makes a wakeup system call even with no
+    /// waiter, so only a record entering an empty shard while the collector idles sends one, and
+    /// sustained load touches the channel at most once per drain.
     log_tx: mpsc::SyncSender<CollectorEvent>,
-
-    /// Slots collecting events used only for stats. A channel send makes a wakeup system call even
-    /// with no waiter, a large share of kernel time per query, so events that need no immediacy
-    /// gather here. Only the first push into an empty slot wakes the collector, so sustained load
-    /// touches the channel at most once per drain batch.
-    ///
-    /// Each slot has its own lock, held only to accumulate, push, or swap out the events. A full
-    /// slot drops instead of waiting, so metric collection still never blocks service.
-    stat_slots: Arc<Vec<Mutex<StatSlot>>>,
-    /// Set while the collector idles, so the first stats event must wake it.
-    stat_collector_idle: Arc<AtomicBool>,
+    /// Set while the collector idles, so the first record must wake it.
+    collector_idle: Arc<AtomicBool>,
     querylog: Arc<AtomicBool>,
 
     /// Whether anything can read what is collected. With neither a management listener nor stats or
@@ -812,7 +1024,7 @@ pub struct Recorder {
     log_cap: Arc<AtomicUsize>,
     retention_ms: Arc<AtomicU64>,
     /// The dashboard reads from here.
-    recent: Arc<Mutex<VecDeque<QueryEvent>>>,
+    recent: Arc<Mutex<RecentLog>>,
     /// Background threads, stopped when the last recorder drops.
     _runtime: Arc<RecorderRuntime>,
 }
@@ -881,21 +1093,9 @@ impl Recorder {
         let retention_ms = retention_secs.saturating_mul(1000);
         self.retention_ms.store(retention_ms, Ordering::Release);
         self.metrics.set_history_retention(stats_retention_secs);
-
-        let mut recent = self.recent.lock_recover();
-        if retention_ms > 0 {
-            let cutoff = now_ms().saturating_sub(retention_ms);
-            while recent
-                .front()
-                .map(|event| event.ts_ms < cutoff)
-                .unwrap_or(false)
-            {
-                recent.pop_front();
-            }
-        }
-        while recent.len() > log_cap.max(1) {
-            recent.pop_front();
-        }
+        self.recent
+            .lock_recover()
+            .trim(log_cap.max(1), retention_cutoff_us(retention_ms));
     }
 
     /// Lets callers skip building values only the query log uses; strings built while it is off are
@@ -965,23 +1165,22 @@ impl Recorder {
 
     #[allow(clippy::too_many_arguments)]
     /// Derives the rcode and reason from the action and passes on to record_detailed.
-    pub fn record(
+    pub fn record<'n>(
         &self,
         transport: Transport,
         action: Action,
         client: IpAddr,
-        name: Option<&Name>,
+        name: impl Into<QueryName<'n>>,
         qtype: Option<RecordType>,
         log_client: bool,
         stat_client: bool,
     ) {
         let (rcode, reason) = match action {
-            Action::ServFail => ("SERVFAIL", "UNSPECIFIED_SERVFAIL"),
-            Action::Refused | Action::Denied => ("REFUSED", "POLICY_REFUSED"),
-            Action::Blocked => ("NXDOMAIN", "FILTER_BLOCKED"),
-
-            Action::Throttled => ("DROPPED", "RATE_LIMITED"),
-            _ => ("NOERROR", ""),
+            Action::ServFail => (Rcode::Code(2), "UNSPECIFIED_SERVFAIL"),
+            Action::Refused | Action::Denied => (Rcode::Code(5), "POLICY_REFUSED"),
+            Action::Blocked => (Rcode::Code(3), "FILTER_BLOCKED"),
+            Action::Throttled => (Rcode::Dropped, "RATE_LIMITED"),
+            _ => (Rcode::Code(0), ""),
         };
         self.record_detailed(
             transport,
@@ -1000,14 +1199,14 @@ impl Recorder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Only enqueues and returns at once; on a full channel it drops the event and counts the drop.
-    /// Waiting here would turn metric collection into an outage.
-    pub fn record_detailed(
+    /// Encodes the query into this worker's shard and returns at once; on a full shard it drops
+    /// the record and counts the drop. Waiting here would turn metric collection into an outage.
+    pub fn record_detailed<'n>(
         &self,
         transport: Transport,
         action: Action,
         client: IpAddr,
-        name: Option<&Name>,
+        name: impl Into<QueryName<'n>>,
         qtype: Option<RecordType>,
         log_client: bool,
         stat_client: bool,
@@ -1018,161 +1217,119 @@ impl Recorder {
         if !self.collecting.load(Ordering::Acquire) {
             return;
         }
-        let m = &self.metrics;
-        // The name goes by value: Name is an Arc, so a clone is a reference count increment, and
-        // strings are built only where used (top-list keys, query log JSON).
+        let name = name.into();
         let ignored = self.is_ignored(name);
-        let do_log = self.querylog.load(Ordering::Acquire) && log_client && !ignored;
-        let do_stat = stat_client && !ignored;
-
-        // Log events go through the channel, so their totals go to the global atomics. The default
-        // log-off path folds these three into the stats slot lock it takes below, avoiding global
-        // cache line writes.
-        if do_stat && do_log {
-            m.total.fetch_add(1, Ordering::Relaxed);
-            m.by_transport[transport.index()].fetch_add(1, Ordering::Relaxed);
-            match action {
-                Action::Resolved => m.resolved.fetch_add(1, Ordering::Relaxed),
-                Action::Blocked => m.blocked.fetch_add(1, Ordering::Relaxed),
-                Action::Rewritten => m.rewritten.fetch_add(1, Ordering::Relaxed),
-                Action::Denied => m.denied.fetch_add(1, Ordering::Relaxed),
-                Action::Refused => m.refused.fetch_add(1, Ordering::Relaxed),
-                Action::Throttled => m.throttled.fetch_add(1, Ordering::Relaxed),
-                Action::ServFail => m.servfail.fetch_add(1, Ordering::Relaxed),
-            };
-        }
-        if !do_log && !do_stat {
+        let log = self.querylog.load(Ordering::Acquire) && log_client && !ignored;
+        let stat = stat_client && !ignored;
+        if !log && !stat {
             return;
         }
-
-        // The address goes by value; stringifying it where it is used avoids the worker allocating
-        // and the collector freeing.
-        if !do_log {
-            // Top lists look only at name, client, and action. A whole QueryEvent would write,
-            // move, and drop eight empty Strings and log-only fields through the slot.
-            let ev = StatEvent {
-                client,
-                name: name.cloned(),
-                action,
-            };
-            if !push_stat_event(
-                &self.stat_slots[stat_slot_index()],
-                &self.stat_collector_idle,
-                &self.log_tx,
-                transport,
-                ev,
-            ) {
-                let dropped = self
-                    .metrics
-                    .dropped_stat_events
-                    .fetch_add(1, Ordering::Relaxed)
-                    .saturating_add(1);
-                if dropped == 1 || dropped.is_power_of_two() {
-                    onetdns_core::warn!(
-                        event = "stats.slot_full",
-                        dropped,
-                        "Statistics slots are full; some top domain and client counts were lost, but total query counts are intact"
-                    );
-                }
-                return;
+        ENCODED.with_borrow_mut(|encoded| {
+            encoded.clear();
+            // The top lists read only the client, the name and the action, so a stats-only record
+            // reads no clock and formats nothing.
+            let bare = EventDiag::default();
+            record::encode(
+                encoded,
+                &Entry {
+                    ts_us: if log { now_us() } else { 0 },
+                    latency_us: if log { current_request_latency_us() } else { 0 },
+                    transport,
+                    action,
+                    client,
+                    qname: name.wire(),
+                    qtype,
+                    stat,
+                    diag: if log { &diag } else { &bare },
+                },
+            );
+            let pushed = self
+                .metrics
+                .shard()
+                .state
+                .lock_recover()
+                .push(encoded, transport, action, log, stat);
+            match pushed {
+                Ok(true) => self.wake(),
+                Ok(false) => {}
+                Err(dropped) => Self::note_full(log, dropped),
             }
-            return;
-        }
-
-        // From here on, values go into the actual query log. The stats-only path never builds these
-        // strings or reads the clock.
-        let ev = QueryEvent {
-            id: 0,
-            ts_ms: now_ms(),
-            client,
-            name: name.cloned(),
-            qtype: qtype.map(|t| t.name().to_string()).unwrap_or_default(),
-            transport: transport.name(),
-            action: action.name(),
-            rcode: diag.rcode.to_string(),
-            reason: diag.reason.to_string(),
-            stage: diag.stage.to_string(),
-            detail: diag.detail.to_string(),
-            answers: diag.answers.to_string(),
-            upstream: diag.upstream.to_string(),
-            rule: diag.rule.to_string(),
-            list: diag.list.to_string(),
-            latency_us: current_request_latency_us(),
-            log: true,
-            stat: do_stat,
-        };
-        if HOLDING_LOG.get() {
-            HELD_LOG.with_borrow_mut(|held| held.push(ev));
-            return;
-        }
-        self.queue_log(ev);
+        });
     }
 
-    /// Until `release_log` on this thread, query log entries wait here instead of going to the
-    /// collector. Queuing one wakes the collector with a system call, which a worker holding
-    /// responses it has yet to send should not wait for.
+    /// `dropped` counts one shard, so each shard warns on its own powers of two.
+    fn note_full(log: bool, dropped: u64) {
+        if !dropped.is_power_of_two() {
+            return;
+        }
+        if log {
+            onetdns_core::warn!(
+                event = "querylog.queue_full",
+                dropped,
+                "Query log records are arriving faster than they are collected; some were not recorded"
+            );
+        } else {
+            onetdns_core::warn!(
+                event = "stats.slot_full",
+                dropped,
+                "Statistics are arriving faster than they are collected; some top domain and client counts were lost, but total query counts are intact"
+            );
+        }
+    }
+
+    /// Wakes an idle collector, or leaves that to `release_log` while this thread holds it.
+    fn wake(&self) {
+        if HOLDING_LOG.get() {
+            WAKE_HELD.set(true);
+        } else if self.collector_idle.swap(false, Ordering::AcqRel) {
+            // A full channel means the collector already has work and drains the shards on its
+            // next loop.
+            let _ = self.log_tx.try_send(CollectorEvent::Ready);
+        }
+    }
+
+    /// Until `release_log` on this thread, records still enter the shard but do not wake the
+    /// collector. Waking it is a system call, which a worker holding responses it has yet to send
+    /// should not wait for.
     pub fn hold_log(&self) {
         HOLDING_LOG.set(true);
     }
 
-    /// Queues what this thread held since `hold_log` and stops holding.
+    /// Stops holding, and wakes the collector if a record arrived meanwhile.
     pub fn release_log(&self) {
         HOLDING_LOG.set(false);
-        let mut held = HELD_LOG.take();
-        for ev in held.drain(..) {
-            self.queue_log(ev);
-        }
-        HELD_LOG.set(held);
-    }
-
-    fn queue_log(&self, ev: QueryEvent) {
-        if let Err(error) = self.log_tx.try_send(CollectorEvent::Log(ev)) {
-            let dropped = self
-                .metrics
-                .dropped_log_events
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
-            if dropped == 1 || dropped.is_power_of_two() {
-                match error {
-                    mpsc::TrySendError::Full(_) => onetdns_core::warn!(
-                        event = "querylog.queue_full",
-                        dropped,
-                        "Query log queue is full; some entries were not recorded"
-                    ),
-                    mpsc::TrySendError::Disconnected(_) => onetdns_core::error!(
-                        event = "querylog.collector_disconnected",
-                        dropped,
-                        "Query log writer thread has exited; new entries cannot be saved"
-                    ),
-                }
-            }
+        if WAKE_HELD.replace(false) {
+            self.wake();
         }
     }
 
-    pub fn record_latency_for(&self, micros: u64, stat_client: bool, name: Option<&Name>) {
-        if !stat_client {
+    pub fn record_latency_for<'n>(
+        &self,
+        micros: u64,
+        stat_client: bool,
+        name: impl Into<QueryName<'n>>,
+    ) {
+        if !stat_client || self.is_ignored(name.into()) {
             return;
         }
-
-        if self.is_ignored(name) {
-            return;
-        }
-        self.metrics
-            .latency_sum_us
-            .fetch_add(micros, Ordering::Relaxed);
-        self.metrics.latency_count.fetch_add(1, Ordering::Relaxed);
+        let shard = self.metrics.shard();
+        shard.latency_sum_us.fetch_add(micros, Ordering::Relaxed);
+        shard.latency_count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A missing name never matches.
-    fn is_ignored(&self, name: Option<&Name>) -> bool {
+    fn is_ignored(&self, name: QueryName<'_>) -> bool {
         self.ignored_active.load(Ordering::Acquire)
-            && name.is_some_and(|name| self.ignored.load().matches(name))
+            && name
+                .wire()
+                .is_some_and(|wire| self.ignored.load().matches(wire))
     }
 
     pub fn record_cache(&self, hit: bool) {
-        self.metrics.cache_lookups.fetch_add(1, Ordering::Relaxed);
+        let shard = self.metrics.shard();
+        shard.cache_lookups.fetch_add(1, Ordering::Relaxed);
         if hit {
-            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            shard.cache_hits.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -1215,13 +1372,12 @@ impl IgnoredNames {
         Self { root, names }
     }
 
-    fn matches(&self, name: &Name) -> bool {
-        if name.is_root() {
+    /// `wire` is an uncompressed name in any case.
+    fn matches(&self, wire: &[u8]) -> bool {
+        if wire == [0] {
             return self.root;
         }
-        self.names
-            .as_ref()
-            .is_some_and(|names| names.any(name.as_uncompressed_wire()))
+        self.names.as_ref().is_some_and(|names| names.any(wire))
     }
 }
 
@@ -1269,14 +1425,8 @@ impl AnonymizeState {
     }
 }
 
-fn mask_recorded(
-    prefixes: AnonymizePrefixes,
-    recent: &Mutex<VecDeque<QueryEvent>>,
-    top: &Mutex<TopCounters>,
-) {
-    for event in recent.lock_recover().iter_mut() {
-        event.client = prefixes.mask(event.client);
-    }
+fn mask_recorded(prefixes: AnonymizePrefixes, recent: &Mutex<RecentLog>, top: &Mutex<TopCounters>) {
+    recent.lock_recover().mask(prefixes);
     let mut top = top.lock_recover();
     for (client, count) in std::mem::take(&mut top.clients) {
         let merged = top.clients.entry(prefixes.mask(client)).or_insert(0);
@@ -1348,55 +1498,28 @@ fn add_capped<K: Eq + std::hash::Hash + Ord>(
 /// Bounds memory under high-cardinality traffic.
 pub(crate) const TOP_CAP: usize = 10_000;
 
-/// Workers use different slots to reduce contention.
-const STAT_SLOTS: usize = 16;
+/// Most one search reads from disk; past it, the page ends early with a cursor.
+const SEARCH_BUDGET: u64 = 32 << 20;
 
-/// A full slot drops events and counts them.
-const STAT_SLOT_CAP: usize = 4096;
-
-/// Under load, slots keep draining at this interval.
+/// Under load, shards keep draining at this interval.
 const BUSY_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 
-static NEXT_STAT_SLOT: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// Assigned on first use and kept.
-    static STAT_SLOT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static SHARD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-fn stat_slot_index() -> usize {
-    STAT_SLOT.with(|cell| match cell.get() {
+fn shard_index() -> usize {
+    SHARD.with(|cell| match cell.get() {
         Some(index) => index,
         None => {
-            let index = NEXT_STAT_SLOT.fetch_add(1, Ordering::Relaxed) % STAT_SLOTS;
+            let index = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
             cell.set(Some(index));
             index
         }
     })
-}
-
-/// Only the first push into an empty slot notifies the collector. False when the slot is full.
-fn push_stat_event(
-    slot: &Mutex<StatSlot>,
-    collector_idle: &AtomicBool,
-    wake_tx: &mpsc::SyncSender<CollectorEvent>,
-    transport: Transport,
-    event: StatEvent,
-) -> bool {
-    let mut slot = slot.lock_recover();
-    slot.counters.record(transport, event.action);
-    if slot.events.len() >= STAT_SLOT_CAP {
-        return false;
-    }
-    let wake = slot.events.is_empty();
-    slot.events.push(event);
-    drop(slot);
-    if wake && collector_idle.swap(false, Ordering::AcqRel) {
-        // A full channel means the collector already has work and will drain the slots on its next
-        // loop; a lost wakeup must not count as a lost stats event.
-        let _ = wake_tx.try_send(CollectorEvent::StatsReady);
-    }
-    true
 }
 
 /// Rebuilt when lazily deleted entries pile up.
@@ -1502,20 +1625,99 @@ pub struct QuerySubscription {
 /// Read-side handle for the dashboard.
 pub struct Stats {
     pub metrics: Arc<Metrics>,
-    pub recent: Arc<Mutex<VecDeque<QueryEvent>>>,
+    pub(crate) recent: Arc<Mutex<RecentLog>>,
     pub top: Arc<Mutex<TopCounters>>,
 
     subscribers: Subscribers,
 
     log_cap: Arc<AtomicUsize>,
 
+    retention_ms: Arc<AtomicU64>,
+
+    anonymize: Arc<AnonymizeState>,
+
     persist: Arc<RwLock<PersistOpts>>,
+
+    /// Disk writer while the store is open. Lock after `recent`; clone out before blocking calls.
+    disk: Arc<Mutex<Option<Arc<DiskLog>>>>,
+
+    /// Store contents for search; empty while closed.
+    catalog: Arc<SnapshotCell<Catalog>>,
 }
 
 impl Stats {
+    /// Newest first.
     pub fn recent(&self, limit: usize) -> Vec<QueryEvent> {
-        let b = self.recent.lock_recover();
-        b.iter().rev().take(limit).cloned().collect()
+        let copied = {
+            let recent = self.recent.lock_recover();
+            CopiedRecords::of(recent.iter_from(recent.len().saturating_sub(limit)))
+        };
+        let mut events: Vec<QueryEvent> = copied.events().collect();
+        events.reverse();
+        events
+    }
+
+    /// A page of logged queries matching `query`, newest first, as JSON. Searches the query log
+    /// directory while it is open, and the recent log otherwise.
+    pub(crate) fn search_json(&self, query: &LogQuery, limit: usize) -> String {
+        let mut hits = Hits::default();
+        let open = self.disk.lock_recover().is_some();
+        let catalog = self.catalog.load();
+        let scan = if open {
+            search(&catalog, query, limit, SEARCH_BUDGET, &mut hits)
+        } else {
+            self.search_recent(query, limit, &mut hits)
+        };
+        let mut out = String::from("{\"queries\":[");
+        for (index, (id, record)) in hits.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&QueryEvent::from_record(id, &record).to_json());
+        }
+        out.push_str(&format!(
+            "],\"next_before\":{},\"unreadable_blocks\":{},\"stored_bytes\":{}}}",
+            scan.next_before
+                .map_or_else(|| "null".to_string(), |id| id.to_string()),
+            scan.unreadable,
+            catalog.bytes(),
+        ));
+        out
+    }
+
+    /// The store search over the recent log, which `querylog_size` bounds.
+    fn search_recent(&self, query: &LogQuery, limit: usize, hits: &mut Hits) -> Scan {
+        let before = query.before.unwrap_or(u64::MAX);
+        let limit = limit.max(1);
+        let mut kept: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+        let mut older = false;
+        let mut text = Vec::new();
+        {
+            let recent = self.recent.lock_recover();
+            for (id, record) in recent.iter() {
+                if id >= before {
+                    break;
+                }
+                if !query.matches(&record, &mut text) {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                if kept.len() == limit {
+                    older = true;
+                    bytes = kept.pop_front().map(|(_, bytes)| bytes).unwrap_or_default();
+                    bytes.clear();
+                }
+                bytes.extend_from_slice(record.bytes());
+                kept.push_back((id, bytes));
+            }
+        }
+        for (id, bytes) in kept.iter().rev() {
+            hits.push(*id, bytes);
+        }
+        Scan {
+            next_before: kept.front().filter(|_| older).map(|(id, _)| *id),
+            ..Scan::default()
+        }
     }
 
     pub fn persist_opts(&self) -> PersistOpts {
@@ -1534,9 +1736,13 @@ impl Stats {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .querylog_file
             .clone();
+        let disk = self.disk.lock_recover().clone();
+        if let Some(disk) = disk {
+            disk.clear()?;
+        }
         let mut recent = self.recent.lock_recover();
         if let Some(path) = querylog_file.as_deref() {
-            crate::persist::save_querylog(path, &VecDeque::<QueryEvent>::new())?;
+            crate::persist::save_querylog(path, std::iter::empty())?;
         }
         recent.clear();
         Ok(())
@@ -1544,9 +1750,20 @@ impl Stats {
 
     pub fn flush_persisted(&self) -> std::io::Result<()> {
         let persist = self.persist_opts();
+        let disk = self.disk.lock_recover().clone();
+        match (disk, &persist.querylog_store) {
+            (Some(disk), _) => disk.sync()?,
+            (None, Some(store)) if !store.optional => {
+                return Err(std::io::Error::other(format!(
+                    "the query log directory {} cannot be used",
+                    store.dir.display()
+                )));
+            }
+            (None, _) => {}
+        }
         if let Some(path) = persist.querylog_file.as_deref() {
             let recent = self.recent.lock_recover();
-            crate::persist::save_querylog(path, &recent)?;
+            crate::persist::save_querylog(path, events(&recent))?;
         }
         if let Some(path) = persist.stats_file.as_deref() {
             let top = self.top.lock_recover();
@@ -1565,12 +1782,13 @@ impl Stats {
         if current == persist {
             return Ok(());
         }
+        self.reconfigure_store(&current, &persist)?;
 
         let querylog_path_changed = current.querylog_file != persist.querylog_file;
         if querylog_path_changed {
             if let Some(path) = current.querylog_file.as_deref() {
                 let recent = self.recent.lock_recover();
-                if let Err(error) = crate::persist::save_querylog(path, &recent) {
+                if let Err(error) = crate::persist::save_querylog(path, events(&recent)) {
                     self.metrics
                         .persist_failures
                         .fetch_add(1, Ordering::Relaxed);
@@ -1584,7 +1802,7 @@ impl Stats {
             }
             if let Some(path) = persist.querylog_file.as_deref() {
                 let recent = self.recent.lock_recover();
-                crate::persist::save_querylog(path, &recent)?;
+                crate::persist::save_querylog(path, events(&recent))?;
             }
         }
 
@@ -1613,6 +1831,75 @@ impl Stats {
         Ok(())
     }
 
+    /// Reopens the store only when its directory changes.
+    fn reconfigure_store(&self, current: &PersistOpts, next: &PersistOpts) -> std::io::Result<()> {
+        if let (Some(open), Some(wanted)) = (&current.querylog_store, &next.querylog_store) {
+            if open.dir == wanted.dir {
+                if let Some(disk) = self.disk.lock_recover().as_ref() {
+                    disk.set_max_bytes(wanted.max_bytes);
+                    disk.set_flush_secs(next.flush_secs);
+                    return Ok(());
+                }
+            }
+        }
+        if current.querylog_store == next.querylog_store
+            && self.disk.lock_recover().is_some() == next.querylog_store.is_some()
+        {
+            return Ok(());
+        }
+        self.close_store();
+        let Some(opts) = &next.querylog_store else {
+            return Ok(());
+        };
+        match open_store(opts, &self.catalog, &self.retention_ms) {
+            Ok(store) => self.start_store(store, opts, next.flush_secs),
+            Err(error) if opts.optional => {
+                warn_store_unusable(opts, &error);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Starts the writer and queues the ring records the store does not have yet.
+    fn start_store(&self, store: Store, opts: &StoreOpts, flush_secs: u64) -> std::io::Result<()> {
+        let base = store.next_id();
+        let disk = DiskLog::start(
+            store,
+            opts.max_bytes,
+            flush_secs,
+            self.retention_ms.clone(),
+            self.metrics.clone(),
+        )?;
+        let mut recent = self.recent.lock_recover();
+        if recent.next_id() <= base {
+            recent.advance_to(base);
+        } else {
+            // The ring is already masked when anonymization is on.
+            let masked = self.anonymize.load();
+            for (id, record) in recent.iter_from(recent.index_after(base.saturating_sub(1))) {
+                disk.push(id, record.bytes(), 1, masked);
+            }
+        }
+        *self.disk.lock_recover() = Some(Arc::new(disk));
+        Ok(())
+    }
+
+    fn close_store(&self) {
+        let disk = self.disk.lock_recover().take();
+        if let Some(Err(error)) = disk.map(|disk| disk.close()) {
+            self.metrics
+                .persist_failures
+                .fetch_add(1, Ordering::Relaxed);
+            onetdns_core::warn!(
+                event = "querylog.store_close_failed",
+                %error,
+                "Could not finish writing the query log to disk before closing it"
+            );
+        }
+        self.catalog.store(Arc::new(Catalog::default()));
+    }
+
     pub fn subscribe(&self) -> mpsc::Receiver<QueryEvent> {
         self.subscribe_after(None).receiver
     }
@@ -1622,43 +1909,31 @@ impl Stats {
     pub fn subscribe_after(&self, last_id: Option<u64>) -> QuerySubscription {
         let live_capacity = self.log_cap.load(Ordering::Acquire).max(256);
         let (tx, rx) = mpsc::sync_channel::<QueryEvent>(live_capacity);
+        // The collector holds both locks while feeding, so a record is replayed or sent, not both.
         let recent = self.recent.lock_recover();
         let mut subscribers = self.subscribers.lock_recover();
         subscribers.push(tx);
+        drop(subscribers);
 
         let requested = last_id.filter(|id| *id > 0);
-        let replay = match requested {
-            Some(id) => recent
-                .iter()
-                .filter(|event| event.id > id)
-                .cloned()
-                .collect::<Vec<_>>(),
-
-            None => recent.iter().cloned().collect::<Vec<_>>(),
-        };
-        let replay_gap = requested.is_some_and(|id| {
-            let oldest = recent.front().map(|event| event.id);
-            let newest = recent.back().map(|event| event.id);
-            match (oldest, newest) {
-                (Some(oldest), Some(newest)) => {
-                    if newest < id || oldest > id.saturating_add(1) {
-                        true
-                    } else {
-                        let mut expected = id.saturating_add(1);
-                        recent.iter().filter(|event| event.id > id).any(|event| {
-                            let gap = event.id != expected;
-                            expected = event.id.saturating_add(1);
-                            gap
-                        })
-                    }
-                }
-
-                _ => true,
+        let copied =
+            CopiedRecords::of(recent.iter_from(requested.map_or(0, |id| recent.index_after(id))));
+        let replay_gap = requested.is_some_and(|id| match (recent.first_id(), recent.last_id()) {
+            (Some(oldest), Some(newest)) => {
+                newest < id
+                    || oldest > id.saturating_add(1)
+                    || copied
+                        .ids
+                        .iter()
+                        .zip(id.saturating_add(1)..)
+                        .any(|(got, expected)| *got != expected)
             }
+            _ => true,
         });
+        drop(recent);
 
         QuerySubscription {
-            replay,
+            replay: copied.events().collect(),
             receiver: rx,
             replay_gap,
         }
@@ -1674,64 +1949,286 @@ impl Stats {
     }
 }
 
-/// Updates stats and delivers to subscribers.
-fn process_event(
-    ev: QueryEvent,
-    subs: &Subscribers,
-    top: &Arc<Mutex<TopCounters>>,
-    buf: &Arc<Mutex<VecDeque<QueryEvent>>>,
-    retention_ms: &AtomicU64,
-    log_cap: &AtomicUsize,
-    metrics: &Metrics,
-) {
-    if ev.log {
-        let mut b = buf.lock_recover();
-        let retention_ms = retention_ms.load(Ordering::Acquire);
-        let log_cap = log_cap.load(Ordering::Acquire).max(1);
-        if retention_ms > 0 {
-            let cutoff = now_ms().saturating_sub(retention_ms);
-            while b.front().map(|e| e.ts_ms < cutoff).unwrap_or(false) {
-                b.pop_front();
+/// What the collector needs to take records in.
+struct Collect<'a> {
+    metrics: &'a Metrics,
+    top: &'a Mutex<TopCounters>,
+    recent: &'a Mutex<RecentLog>,
+    subscribers: &'a Subscribers,
+    disk: &'a Mutex<Option<Arc<DiskLog>>>,
+    anonymize: &'a AnonymizeState,
+    retention_ms: &'a AtomicU64,
+    log_cap: &'a AtomicUsize,
+}
+
+impl Collect<'_> {
+    /// Empties every shard into the top lists, the query log and subscribers. `spare` is swapped
+    /// with each shard's buffers, so neither side allocates again. True if any shard had records.
+    fn drain(&self, spare: &mut (Vec<u8>, Vec<u8>)) -> bool {
+        let mut seen = false;
+        for shard in self.metrics.shards.0.iter() {
+            let mut state = shard.state.lock_recover();
+            if state.log.is_empty() && state.stat.is_empty() {
+                continue;
             }
-        }
-        while b.len() >= log_cap {
-            b.pop_front();
-        }
-        b.push_back(ev.clone());
-
-        let mut list = subs.lock_recover();
-        if !list.is_empty() {
-            list.retain(|s| match s.try_send(ev.clone()) {
-                Ok(()) => true,
-
-                Err(mpsc::TrySendError::Full(_)) => {
-                    let dropped = metrics
-                        .dropped_stream_events
-                        .fetch_add(1, Ordering::Relaxed)
-                        .saturating_add(1);
-                    if dropped == 1 || dropped.is_power_of_two() {
-                        onetdns_core::warn!(
-                            event = "querylog.subscriber_dropped",
-                            dropped,
-                            "Closed a slow live log subscriber"
-                        );
-                    }
-                    false
+            std::mem::swap(&mut state.log, &mut spare.0);
+            std::mem::swap(&mut state.stat, &mut spare.1);
+            let log_count = std::mem::take(&mut state.log_count) as usize;
+            drop(state);
+            seen = true;
+            let masked = self.anonymize.load();
+            if let Some(prefixes) = masked {
+                mask_records(&mut spare.0, prefixes);
+                mask_records(&mut spare.1, prefixes);
+            }
+            self.take_log(&spare.0, log_count, masked);
+            if !spare.1.is_empty() {
+                let mut top = self.top.lock_recover();
+                for record in records(&spare.1) {
+                    count_record(&record, &mut top);
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => false,
-            });
+            }
+            spare.0.clear();
+            spare.1.clear();
         }
+        seen
     }
-    if ev.stat {
-        process_stat_values(
-            &ev.client,
-            ev.name.as_ref(),
-            ev.action == Action::Blocked.name(),
-            top,
-        );
+
+    /// Assigns IDs, counts top lists, keeps the last `log_cap` records and queues all for disk.
+    fn take_log(&self, bytes: &[u8], count: usize, masked: Option<AnonymizePrefixes>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
+        let keep_from = count.saturating_sub(log_cap);
+        // The order subscribe_after takes them in.
+        let mut recent = self.recent.lock_recover();
+        let mut subscribers = self.subscribers.lock_recover();
+        let mut top = self.top.lock_recover();
+        let first_id = recent.next_id();
+        let (mut taken, mut end, mut keep_at) = (0, 0, 0);
+        for record in records(bytes) {
+            if taken == keep_from {
+                keep_at = end;
+            }
+            if record.flags() & flag::STAT != 0 {
+                count_record(&record, &mut top);
+            }
+            if !subscribers.is_empty() {
+                let event = QueryEvent::from_record(first_id.saturating_add(taken as u64), &record);
+                deliver(&mut subscribers, &event, self.metrics);
+            }
+            end += record.bytes().len();
+            taken += 1;
+        }
+        recent.advance_to(first_id.saturating_add(taken as u64));
+        if let Some(disk) = self.disk.lock_recover().as_ref() {
+            disk.push(first_id, &bytes[..end], taken, masked);
+        }
+        if taken > keep_from {
+            recent.push(
+                first_id.saturating_add(keep_from as u64),
+                &bytes[keep_at..end],
+                taken - keep_from,
+            );
+        }
+        let retention_ms = self.retention_ms.load(Ordering::Acquire);
+        recent.trim(log_cap, retention_cutoff_us(retention_ms));
     }
 }
 
+/// Records copied out of the ring so conversion runs without its lock.
+struct CopiedRecords {
+    ids: Vec<u64>,
+    bytes: Vec<u8>,
+}
+
+impl CopiedRecords {
+    fn of<'a>(picked: impl IntoIterator<Item = (u64, RecordView<'a>)>) -> Self {
+        let mut copied = CopiedRecords {
+            ids: Vec::new(),
+            bytes: Vec::new(),
+        };
+        for (id, record) in picked {
+            copied.ids.push(id);
+            copied.bytes.extend_from_slice(record.bytes());
+        }
+        copied
+    }
+
+    fn events(&self) -> impl Iterator<Item = QueryEvent> + '_ {
+        self.ids
+            .iter()
+            .zip(records(&self.bytes))
+            .map(|(id, record)| QueryEvent::from_record(*id, &record))
+    }
+}
+
+/// The ring as events, oldest first.
+fn events(recent: &RecentLog) -> impl Iterator<Item = QueryEvent> + '_ {
+    recent
+        .iter()
+        .map(|(id, record)| QueryEvent::from_record(id, &record))
+}
+
+/// Builds a ring from saved events; events whose ID does not increase are skipped.
+fn recent_from_events<'a>(events: impl IntoIterator<Item = &'a QueryEvent>) -> RecentLog {
+    let mut recent = RecentLog::default();
+    let mut encoded = Vec::new();
+    let mut last_id = 0;
+    for event in events {
+        if event.id <= last_id {
+            continue;
+        }
+        last_id = event.id;
+        encoded.clear();
+        event.to_record(&mut encoded);
+        recent.push(event.id, &encoded, 1);
+    }
+    recent
+}
+
+fn open_store(
+    opts: &StoreOpts,
+    catalog: &Arc<SnapshotCell<Catalog>>,
+    retention_ms: &AtomicU64,
+) -> std::io::Result<Store> {
+    let limits = Limits {
+        max_bytes: opts.max_bytes,
+        retention_us: retention_ms.load(Ordering::Relaxed).saturating_mul(1_000),
+    };
+    let (store, problems) = Store::open(&opts.dir, limits, catalog.clone())?;
+    for problem in problems {
+        onetdns_core::warn!(event = "querylog.segment_unreadable", %problem, "Skipping an unreadable query log segment; it is left in place");
+    }
+    Ok(store)
+}
+
+fn warn_store_unusable(opts: &StoreOpts, error: &std::io::Error) {
+    onetdns_core::warn!(
+        event = "querylog.store_unusable",
+        dir = %opts.dir.display(),
+        %error,
+        "Could not open the query log directory; queries are not saved to disk"
+    );
+}
+
+/// Fills the ring from the store. An empty store first imports the saved JSONL log.
+fn initial_log(
+    store: Option<Store>,
+    catalog: &SnapshotCell<Catalog>,
+    saved: &VecDeque<QueryEvent>,
+    log_cap: usize,
+    retention_ms: u64,
+) -> (RecentLog, Option<Store>) {
+    let mut recent = RecentLog::default();
+    let Some(mut store) = store else {
+        return (recent_from_events(saved), None);
+    };
+    if store.next_id() == 0 {
+        recent = recent_from_events(saved);
+        if let Err(error) = store.update_mask_marker(None) {
+            onetdns_core::warn!(event = "querylog.import_failed", %error, "Could not import the saved query log file into the query log directory");
+            recent.advance_to(store.next_id());
+            return (recent, Some(store));
+        }
+        let mut run = Vec::new();
+        let mut run_first = 0;
+        let mut run_count = 0u32;
+        let mut ids = recent
+            .iter()
+            .map(|(id, record)| (id, record.bytes()))
+            .peekable();
+        while let Some((id, bytes)) = ids.next() {
+            if run_count == 0 {
+                run_first = id;
+            }
+            run.extend_from_slice(bytes);
+            run_count += 1;
+            if ids.peek().is_none_or(|(next, _)| *next != id + 1) {
+                if let Err(error) = store.append(run_first, &run, run_count, now_us()) {
+                    onetdns_core::warn!(event = "querylog.import_failed", %error, "Could not import the saved query log file into the query log directory");
+                    break;
+                }
+                run.clear();
+                run_count = 0;
+            }
+        }
+    } else {
+        let mut hits = crate::querylog::store::Hits::default();
+        crate::querylog::store::search(
+            &catalog.load(),
+            &LogQuery::default(),
+            log_cap,
+            u64::MAX,
+            &mut hits,
+        );
+        let mut newest: Vec<(u64, RecordView<'_>)> = hits.iter().collect();
+        newest.reverse();
+        for (id, record) in newest {
+            recent.push(id, record.bytes(), 1);
+        }
+        recent.trim(log_cap, retention_cutoff_us(retention_ms));
+    }
+    recent.advance_to(store.next_id());
+    (recent, Some(store))
+}
+
+/// Records older than this are dropped; 0 keeps them all.
+fn retention_cutoff_us(retention_ms: u64) -> u64 {
+    if retention_ms == 0 {
+        return 0;
+    }
+    now_us().saturating_sub(retention_ms.saturating_mul(1_000))
+}
+
+/// The records back to back in `bytes`, up to the first that does not parse.
+fn records(bytes: &[u8]) -> impl Iterator<Item = RecordView<'_>> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let record = RecordView::parse(bytes.get(at..)?)?;
+        at += record.bytes().len();
+        Some(record)
+    })
+}
+
+fn count_record(record: &RecordView<'_>, top: &mut TopCounters) {
+    let name = record.lower_name();
+    process_stat_values_locked(
+        &record.client(),
+        name.as_ref(),
+        matches!(record.action(), Action::Blocked),
+        top,
+    );
+}
+
+/// Drops a subscriber that cannot keep up rather than wait for it.
+fn deliver(
+    subscribers: &mut Vec<mpsc::SyncSender<QueryEvent>>,
+    event: &QueryEvent,
+    metrics: &Metrics,
+) {
+    subscribers.retain(|subscriber| match subscriber.try_send(event.clone()) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Full(_)) => {
+            let dropped = metrics
+                .dropped_stream_events
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if dropped == 1 || dropped.is_power_of_two() {
+                onetdns_core::warn!(
+                    event = "querylog.subscriber_dropped",
+                    dropped,
+                    "Closed a slow live log subscriber"
+                );
+            }
+            false
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    });
+}
+
+#[cfg(test)]
 fn process_stat_values(
     client: &IpAddr,
     name: Option<&Name>,
@@ -1877,12 +2374,12 @@ fn flush_persist(
     persist: &PersistOpts,
     metrics: &Metrics,
     top: &Arc<Mutex<TopCounters>>,
-    buf: &Arc<Mutex<VecDeque<QueryEvent>>>,
+    buf: &Arc<Mutex<RecentLog>>,
     warnings: &mut PersistWarnings,
 ) {
     if let Some(p) = &persist.querylog_file {
         let b = buf.lock_recover();
-        match crate::persist::save_querylog(p, &b) {
+        match crate::persist::save_querylog(p, events(&b)) {
             Ok(()) => persist_warning(warnings, PersistKind::Querylog, p, None),
             Err(e) => {
                 metrics.persist_failures.fetch_add(1, Ordering::Relaxed);
@@ -1910,8 +2407,7 @@ fn merge_carried(
     carried: crate::persist::CarriedStats,
     metrics: &Metrics,
     top: &Mutex<TopCounters>,
-    recent: &Mutex<VecDeque<QueryEvent>>,
-    next_event_id: &std::cell::Cell<u64>,
+    recent: &Mutex<RecentLog>,
     retention_ms: &AtomicU64,
     log_cap: &AtomicUsize,
 ) {
@@ -1930,24 +2426,16 @@ fn merge_carried(
     );
 
     let offset = their_next.saturating_sub(1);
-    let mut events = recent.lock_recover();
-    let ours = std::mem::replace(&mut *events, theirs);
-    events.extend(ours.into_iter().map(|mut event| {
-        event.id = event.id.saturating_add(offset);
-        event
-    }));
-    next_event_id.set(next_event_id.get().saturating_add(offset));
-    let retention_ms = retention_ms.load(Ordering::Acquire);
-    if retention_ms > 0 {
-        let cutoff = now_ms().saturating_sub(retention_ms);
-        while events.front().is_some_and(|event| event.ts_ms < cutoff) {
-            events.pop_front();
-        }
-    }
-    let log_cap = log_cap.load(Ordering::Acquire).max(1);
-    while events.len() > log_cap {
-        events.pop_front();
-    }
+    let mut theirs = recent_from_events(&theirs);
+    theirs.advance_to(their_next);
+    let mut recent = recent.lock_recover();
+    let mut ours = std::mem::replace(&mut *recent, theirs);
+    ours.shift_ids(offset);
+    recent.append(ours);
+    recent.trim(
+        log_cap.load(Ordering::Acquire).max(1),
+        retention_cutoff_us(retention_ms.load(Ordering::Acquire)),
+    );
 }
 
 /// Creates the recorder and read handle and starts the background threads. The bounded channel
@@ -1961,25 +2449,18 @@ pub fn channel(
 ) -> (Recorder, Stats) {
     let (tx, rx) = mpsc::sync_channel::<CollectorEvent>(queue.max(1));
     let anonymize = Arc::new(AnonymizeState::new(opts.anonymize));
-    let stat_slots: Arc<Vec<Mutex<StatSlot>>> = Arc::new(
-        (0..STAT_SLOTS)
-            .map(|_| Mutex::new(StatSlot::default()))
-            .collect::<Vec<_>>(),
-    );
-    let stat_collector_idle = Arc::new(AtomicBool::new(false));
-    let metrics = Arc::new(Metrics {
-        stat_slots: Some(stat_slots.clone()),
-        ..Metrics::default()
-    });
+    let anonymize_stats = anonymize.clone();
+    let collector_idle = Arc::new(AtomicBool::new(false));
+    let metrics = Arc::new(Metrics::default());
     let retention_ms = Arc::new(AtomicU64::new(retention_secs.saturating_mul(1000)));
     let log_cap_state = Arc::new(AtomicUsize::new(log_cap.max(1)));
     let persist_state = Arc::new(RwLock::new(persist.clone()));
     metrics.set_history_retention(opts.stats_retention_secs);
 
-    let mut initial_recent = VecDeque::<QueryEvent>::new();
+    let mut initial_events = VecDeque::<QueryEvent>::new();
     let mut initial_top = TopCounters::default();
     if let Some(p) = &persist.querylog_file {
-        initial_recent = crate::persist::load_querylog(
+        initial_events = crate::persist::load_querylog(
             p,
             log_cap,
             retention_ms.load(Ordering::Relaxed),
@@ -1989,7 +2470,21 @@ pub fn channel(
     if let Some(p) = &persist.stats_file {
         crate::persist::load_stats(p, &metrics, &mut initial_top);
     }
-    let next_event_id = std::cell::Cell::new(crate::persist::number_events(&mut initial_recent));
+    crate::persist::number_events(&mut initial_events);
+    let catalog = Catalog::cell();
+    let store = persist.querylog_store.as_ref().and_then(|opts| {
+        open_store(opts, &catalog, &retention_ms)
+            .map_err(|error| warn_store_unusable(opts, &error))
+            .ok()
+    });
+    let (initial_recent, store) = initial_log(
+        store,
+        &catalog,
+        &initial_events,
+        log_cap.max(1),
+        retention_ms.load(Ordering::Relaxed),
+    );
+    drop(initial_events);
     metrics.reset_history_baseline();
     let stop = Arc::new(AtomicBool::new(false));
     let sampler = {
@@ -2002,8 +2497,8 @@ pub fn channel(
                     return;
                 };
                 let initial = initial_metrics.snapshot();
-                let initial_latency_sum_us = initial_metrics.latency_sum_us.load(Ordering::Relaxed);
-                let initial_latency_count = initial_metrics.latency_count.load(Ordering::Relaxed);
+                let initial_latency_sum_us = initial.latency_sum_us;
+                let initial_latency_count = initial.latency_count;
                 drop(initial_metrics);
                 let mut seconds = 0u64;
                 let mut previous_total = initial.total;
@@ -2030,8 +2525,8 @@ pub fn channel(
                         continue;
                     }
                     let snapshot = metrics.snapshot();
-                    let latency_sum_us = metrics.latency_sum_us.load(Ordering::Relaxed);
-                    let latency_count = metrics.latency_count.load(Ordering::Relaxed);
+                    let latency_sum_us = snapshot.latency_sum_us;
+                    let latency_count = snapshot.latency_count;
                     let minute_latency_sum = latency_sum_us.saturating_sub(previous_latency_sum_us);
                     let minute_latency_count = latency_count.saturating_sub(previous_latency_count);
                     let minute_avg_latency_ms = if minute_latency_count > 0 {
@@ -2099,6 +2594,20 @@ pub fn channel(
     let recent = Arc::new(Mutex::new(initial_recent));
     let top = Arc::new(Mutex::new(initial_top));
     let subscribers: Subscribers = Arc::new(Mutex::new(Vec::new()));
+    let disk = Arc::new(Mutex::new(None));
+    if let (Some(store), Some(opts)) = (store, &persist.querylog_store) {
+        match DiskLog::start(
+            store,
+            opts.max_bytes,
+            persist.flush_secs,
+            retention_ms.clone(),
+            metrics.clone(),
+        ) {
+            Ok(writer) => *disk.lock_recover() = Some(Arc::new(writer)),
+            Err(error) => warn_store_unusable(opts, &error),
+        }
+    }
+    let disk_c = disk.clone();
 
     let buf = recent.clone();
     let top_c = top.clone();
@@ -2111,8 +2620,7 @@ pub fn channel(
     let anonymize_t = anonymize.clone();
 
     let collector_stop = stop.clone();
-    let collector_slots = stat_slots.clone();
-    let collector_idle = stat_collector_idle.clone();
+    let collector_idle_t = collector_idle.clone();
     let collector = match std::thread::Builder::new()
         .name("onetdns-metrics-collector".into())
         .spawn(move || {
@@ -2120,66 +2628,36 @@ pub fn channel(
             let mut dirty = false;
             let mut flush_now = false;
             let mut persist_warnings = PersistWarnings::default();
+            let collect = Collect {
+                metrics: &metrics_t,
+                top: &top_c,
+                recent: &buf,
+                subscribers: &subs,
+                disk: &disk_c,
+                anonymize: &anonymize_t,
+                retention_ms: &retention_t,
+                log_cap: &log_cap_t,
+            };
+            let mut spare = (Vec::new(), Vec::new());
+            let mut drain_slots = || collect.drain(&mut spare);
 
-            // Also the slot drain period. Too long and slots overflow, turning stats into a sample:
-            // total slot capacity must exceed the queries arriving in this time.
+            // Also the drain period when idle. Too long and shards overflow, turning stats into a
+            // sample: total shard capacity must exceed the queries arriving in this time.
             let poll_interval = Duration::from_millis(20);
-            let process = |mut ev: QueryEvent| {
-                if let Some(prefixes) = anonymize_t.load() {
-                    ev.client = prefixes.mask(ev.client);
-                }
-                if ev.log {
-                    ev.id = next_event_id.get();
-                    next_event_id.set(next_event_id.get().saturating_add(1));
-                }
-                process_event(
-                    ev,
-                    &subs,
-                    &top_c,
-                    &buf,
-                    &retention_t,
-                    &log_cap_t,
-                    &metrics_t,
-                );
-            };
-            // Takes the stats-only events from the slots. A slot lock is held only for the swap,
-            // the top-list lock for one batch.
-            let drain_slots = || -> bool {
-                let mut seen = false;
-                for slot in collector_slots.iter() {
-                    let batch = std::mem::take(&mut slot.lock_recover().events);
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    seen = true;
-                    let anonymize = anonymize_t.load();
-                    let mut top = top_c.lock_recover();
-                    for ev in batch {
-                        process_stat_values_locked(
-                            &anonymize.map_or(ev.client, |prefixes| prefixes.mask(ev.client)),
-                            ev.name.as_ref(),
-                            matches!(ev.action, Action::Blocked),
-                            &mut top,
-                        );
-                    }
-                }
-                seen
-            };
-
-            // If the slots had work, look again almost at once; draining only on the period lets
-            // slots overflow under load.
+            // If the shards had work, look again almost at once; draining only on the period lets
+            // shards overflow under load.
             loop {
                 let wait = if drain_slots() {
-                    collector_idle.store(false, Ordering::Release);
+                    collector_idle_t.store(false, Ordering::Release);
                     dirty = true;
                     BUSY_DRAIN_INTERVAL
                 } else {
-                    // Events arriving between the first drain and the idle flag are caught by the
-                    // recheck after setting it. The first event after that clears the flag and
+                    // Records arriving between the first drain and the idle flag are caught by the
+                    // recheck after setting it. The first record after that clears the flag and
                     // sends a wake token.
-                    collector_idle.store(true, Ordering::Release);
+                    collector_idle_t.store(true, Ordering::Release);
                     if drain_slots() {
-                        collector_idle.store(false, Ordering::Release);
+                        collector_idle_t.store(false, Ordering::Release);
                         dirty = true;
                         BUSY_DRAIN_INTERVAL
                     } else {
@@ -2187,26 +2665,23 @@ pub fn channel(
                     }
                 };
                 match rx.recv_timeout(wait) {
-                    Ok(CollectorEvent::Log(ev)) => {
-                        process(ev);
-                        dirty = true;
-                    }
-                    Ok(CollectorEvent::StatsReady) => {}
-                    // Logs sent before a handoff request arrived ahead of it. Stats-only events may
-                    // have entered a slot since the last drain.
+                    Ok(CollectorEvent::Ready) => {}
+                    // Records may have entered a shard since the last drain.
                     Ok(CollectorEvent::Export(reply)) => {
                         drain_slots();
                         metrics_t.sample_now();
                         let stats_line =
                             crate::persist::stats_json(&metrics_t, &top_c.lock_recover());
                         let history = metrics_t.history.lock_recover();
+                        let recent = buf.lock_recover();
                         let state = crate::persist::encode_carried(
                             &stats_line,
-                            &buf.lock_recover(),
-                            next_event_id.get(),
+                            events(&recent),
+                            recent.next_id(),
                             &history.seconds,
                             &history.minutes,
                         );
+                        drop(recent);
                         drop(history);
                         let _ = reply.send(state);
                     }
@@ -2217,7 +2692,6 @@ pub fn channel(
                             &metrics_t,
                             &top_c,
                             &buf,
-                            &next_event_id,
                             &retention_t,
                             &log_cap_t,
                         );
@@ -2229,6 +2703,10 @@ pub fn channel(
                     }
                     Ok(CollectorEvent::Save(reply)) => {
                         drain_slots();
+                        let disk = disk_c.lock_recover().clone();
+                        if let Some(Err(error)) = disk.map(|disk| disk.sync()) {
+                            onetdns_core::warn!(event = "querylog.store_sync_failed", %error, "Could not finish writing the query log to disk");
+                        }
                         let persist = persist_state_t
                             .read()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2248,6 +2726,9 @@ pub fn channel(
                     }
                     Ok(CollectorEvent::Anonymize(prefixes)) => {
                         mask_recorded(prefixes, &buf, &top_c);
+                        if let Some(disk) = disk_c.lock_recover().as_ref() {
+                            disk.mask(prefixes);
+                        }
                         dirty = true;
                         // Whole addresses must not stay on disk until the next period.
                         flush_now = true;
@@ -2274,11 +2755,6 @@ pub fn channel(
                     }
                 }
                 if collector_stop.load(Ordering::Acquire) {
-                    while let Ok(event) = rx.try_recv() {
-                        if let CollectorEvent::Log(ev) = event {
-                            process(ev);
-                        }
-                    }
                     drain_slots();
                     let persist = persist_state_t
                         .read()
@@ -2325,15 +2801,14 @@ pub fn channel(
         Recorder {
             metrics: metrics.clone(),
             log_tx: tx,
-            stat_slots,
-            stat_collector_idle,
+            collector_idle,
             querylog: Arc::new(AtomicBool::new(opts.querylog)),
             collecting: Arc::new(AtomicBool::new(true)),
             anonymize,
             ignored_active: Arc::new(AtomicBool::new(!opts.ignored.is_empty())),
             ignored: Arc::new(SnapshotCell::from_pointee(IgnoredNames::new(&opts.ignored))),
             log_cap: log_cap_state.clone(),
-            retention_ms,
+            retention_ms: retention_ms.clone(),
             recent: recent.clone(),
             _runtime: runtime,
         },
@@ -2343,7 +2818,11 @@ pub fn channel(
             top,
             subscribers,
             log_cap: log_cap_state,
+            retention_ms,
+            anonymize: anonymize_stats,
             persist: persist_state,
+            disk,
+            catalog,
         },
     )
 }
@@ -2352,6 +2831,13 @@ pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
 }
 
@@ -2377,8 +2863,273 @@ mod tests {
             .recent
             .lock_recover()
             .iter()
-            .map(|event| (event.id, event.name.as_ref().unwrap().to_string()))
+            .map(|(id, record)| (id, record.name().unwrap().to_string()))
             .collect()
+    }
+
+    #[test]
+    /// The store and the recent log give the same page, newest first, and the cursor goes on
+    /// where the page ended.
+    fn a_search_pages_through_the_store_and_the_recent_log() {
+        let dir = store_dir("search");
+        for persist in [with_store(&dir), PersistOpts::default()] {
+            let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
+            for name in ["a.example", "x.other", "b.example", "c.example"] {
+                ask(&recorder, name, Action::Resolved, true);
+            }
+            recorder.save_now().unwrap();
+            let page = |query: &LogQuery| {
+                let page = json::parse(&stats.search_json(query, 2)).unwrap();
+                let names: Vec<String> = page
+                    .get("queries")
+                    .and_then(json::Json::as_array)
+                    .unwrap()
+                    .iter()
+                    .map(|found| found.get("name").unwrap().as_str().unwrap().to_string())
+                    .collect();
+                (names, page.get("next_before").and_then(json::Json::as_u64))
+            };
+            let (query, _) = LogQuery::from_params("domain=example").unwrap();
+            let (first, next) = page(&query);
+            assert_eq!(first, ["c.example.", "b.example."]);
+            let (second, end) = page(&LogQuery {
+                before: next,
+                ..query
+            });
+            assert_eq!(second, ["a.example."], "커서 다음 쪽이 이어지지 않았다");
+            assert_eq!(end, None);
+            drop((recorder, stats));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// Saved events survive encoding to records and back.
+    fn saved_events_survive_the_record() {
+        let event = QueryEvent {
+            id: 7,
+            ts_ms: 1_700_000_000_123,
+            client: "2001:db8::9".parse().unwrap(),
+            name: Some(Name::from_str("Saved.Example.").unwrap()),
+            qtype: "UNKNOWN".into(),
+            transport: Transport::DoT.name(),
+            action: Action::Blocked.name(),
+            rcode: "UNKNOWN(4000)".into(),
+            reason: "FILTER_BLOCKED".into(),
+            stage: "filter".into(),
+            detail: "detail".into(),
+            answers: "A 192.0.2.1 · +3 more".into(),
+            upstream: "cache".into(),
+            rule: "||saved.example^".into(),
+            list: "ads".into(),
+            latency_us: 1_234,
+            flags: flag::CACHE_HIT | flag::SECURE | flag::DO,
+            client_id: "laptop".into(),
+            response_size: 512,
+            log: true,
+            stat: false,
+        };
+        let mut recent = RecentLog::default();
+        push_event(&mut recent, event.clone());
+        push_event(
+            &mut recent,
+            QueryEvent {
+                id: 8,
+                qtype: "AAAA".into(),
+                rcode: "NXDOMAIN".into(),
+                answers: String::new(),
+                upstream: String::new(),
+                flags: 0,
+                ..event.clone()
+            },
+        );
+        let back = events(&recent).collect::<Vec<_>>();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].to_json(), event.to_json());
+        assert_eq!(back[1].qtype, "AAAA");
+        assert_eq!(back[1].rcode, "NXDOMAIN");
+        assert_eq!(back[1].upstream, "");
+    }
+
+    fn store_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "onetdns-store-{name}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn with_store(dir: &Path) -> PersistOpts {
+        PersistOpts {
+            flush_secs: 3_600,
+            querylog_store: Some(StoreOpts {
+                dir: dir.join("querylog"),
+                max_bytes: 1 << 30,
+                optional: false,
+            }),
+            ..PersistOpts::default()
+        }
+    }
+
+    /// What is on disk, oldest first.
+    fn stored(stats: &Stats) -> Vec<(u64, String)> {
+        let mut hits = crate::querylog::store::Hits::default();
+        crate::querylog::store::search(
+            &stats.catalog.load(),
+            &LogQuery::default(),
+            usize::MAX,
+            u64::MAX,
+            &mut hits,
+        );
+        let mut found: Vec<(u64, String)> = hits
+            .iter()
+            .map(|(id, record)| (id, record.name().unwrap().to_string()))
+            .collect();
+        found.reverse();
+        found
+    }
+
+    fn names_from(first_id: u64, list: &[&str]) -> Vec<(u64, String)> {
+        list.iter()
+            .zip(first_id..)
+            .map(|(name, id)| (id, format!("{name}.")))
+            .collect()
+    }
+
+    #[test]
+    /// Logged queries go to disk; a restart reloads the newest and continues the IDs.
+    fn logged_queries_are_kept_on_disk_across_restarts() {
+        let dir = store_dir("restart");
+        let (recorder, stats) = channel(64, 2, 0, RecorderOpts::default(), with_store(&dir));
+        for name in ["a.example", "b.example", "c.example"] {
+            ask(&recorder, name, Action::Resolved, true);
+        }
+        ask(&recorder, "unlogged.example", Action::Resolved, false);
+        recorder.save_now().unwrap();
+        assert_eq!(
+            stored(&stats),
+            names_from(1, &["a.example", "b.example", "c.example"])
+        );
+        drop((recorder, stats));
+
+        let (recorder, stats) = channel(64, 2, 0, RecorderOpts::default(), with_store(&dir));
+        assert_eq!(
+            logged_names(&stats),
+            names_from(2, &["b.example", "c.example"]),
+            "재시작 뒤 최근 로그를 디스크에서 읽어야 한다"
+        );
+        ask(&recorder, "d.example", Action::Resolved, true);
+        recorder.save_now().unwrap();
+        assert_eq!(
+            stored(&stats),
+            names_from(1, &["a.example", "b.example", "c.example", "d.example"])
+        );
+        drop((recorder, stats));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// A JSONL log from an earlier version is imported only into an empty store.
+    fn a_saved_file_is_copied_into_an_empty_store_once() {
+        let dir = store_dir("import");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_only = PersistOpts {
+            querylog_file: Some(dir.join("querylog.jsonl")),
+            flush_secs: 3_600,
+            ..PersistOpts::default()
+        };
+        let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), file_only.clone());
+        ask(&recorder, "old1.example", Action::Resolved, true);
+        ask(&recorder, "old2.example", Action::Blocked, true);
+        recorder.save_now().unwrap();
+        drop((recorder, stats));
+
+        let both = PersistOpts {
+            querylog_file: file_only.querylog_file.clone(),
+            ..with_store(&dir)
+        };
+        let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), both.clone());
+        assert_eq!(
+            stored(&stats),
+            names_from(1, &["old1.example", "old2.example"])
+        );
+        ask(&recorder, "new.example", Action::Resolved, true);
+        recorder.save_now().unwrap();
+        drop((recorder, stats));
+
+        let (_recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), both);
+        assert_eq!(
+            stored(&stats),
+            names_from(1, &["old1.example", "old2.example", "new.example"]),
+            "저장소가 비어 있지 않은데 파일을 다시 가져왔다"
+        );
+        drop((_recorder, stats));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// A handoff writes the store without ID gaps or duplicates.
+    fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
+        let dir = store_dir("handoff");
+        let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
+        ask(&old, "before1.example", Action::Resolved, true);
+        ask(&old, "before2.example", Action::Resolved, true);
+        let (new, new_stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+        ask(&new, "during.example", Action::Resolved, true);
+
+        let carried = old.export_state().unwrap();
+        old_stats
+            .reconfigure_persist(PersistOpts::default())
+            .unwrap();
+        drop((old, old_stats));
+        new.merge_state(&carried).unwrap();
+        new_stats.reconfigure_persist(with_store(&dir)).unwrap();
+        ask(&new, "after.example", Action::Resolved, true);
+        new.save_now().unwrap();
+        assert_eq!(
+            stored(&new_stats),
+            names_from(
+                1,
+                &[
+                    "before1.example",
+                    "before2.example",
+                    "during.example",
+                    "after.example"
+                ]
+            )
+        );
+        drop((new, new_stats));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// An unusable store is an error only when its directory was set explicitly.
+    fn an_unusable_store_fails_only_when_required() {
+        let dir = store_dir("unusable");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("querylog"), b"not a directory").unwrap();
+        let mut opts = with_store(&dir);
+
+        let (_recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), opts.clone());
+        assert!(
+            stats.flush_persisted().is_err(),
+            "지정한 저장소를 열지 못했는데 시작 점검이 통과했다"
+        );
+        let (_other, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+        assert!(stats.reconfigure_persist(opts.clone()).is_err());
+        assert!(stats.persist_opts().querylog_store.is_none());
+        opts.querylog_store.as_mut().unwrap().optional = true;
+        stats.reconfigure_persist(opts).unwrap();
+        stats.flush_persisted().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn push_event(recent: &mut RecentLog, event: QueryEvent) {
+        let mut encoded = Vec::new();
+        event.to_record(&mut encoded);
+        recent.push(event.id, &encoded, 1);
     }
 
     fn history_queries(recorder: &Recorder) -> u64 {
@@ -2474,6 +3225,7 @@ mod tests {
             querylog_file: Some(dir.join("querylog.jsonl")),
             stats_file: Some(dir.join("stats.json")),
             flush_secs: 3_600,
+            querylog_store: None,
         };
         let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), saved.clone());
         ask(&old, "a1.example", Action::Resolved, true);
@@ -2501,346 +3253,319 @@ mod tests {
     }
 
     #[test]
-    fn stat_event_keeps_slot_memory_compact() {
-        let compact = std::mem::size_of::<StatEvent>();
-        let full = std::mem::size_of::<QueryEvent>();
-        assert!(
-            compact <= 64,
-            "통계 전용 이벤트가 {compact}바이트라 캐시 친화적 상한을 넘었습니다"
+    fn shards_stay_small_and_apart() {
+        assert_eq!(
+            std::mem::align_of::<Shard>(),
+            128,
+            "샤드가 캐시 라인을 나눠 쓴다"
         );
-        assert!(
-            compact.saturating_mul(4) <= full,
-            "통계 전용 이벤트 {compact}B가 전체 로그 이벤트 {full}B와 다시 비슷해졌습니다"
+        let mut encoded = Vec::new();
+        let name = Name::from_str("a-rather-long-label.example.com").unwrap();
+        record::encode(
+            &mut encoded,
+            &Entry {
+                ts_us: 0,
+                latency_us: 0,
+                transport: Transport::Do53Udp,
+                action: Action::Resolved,
+                client: IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                qname: Some(name.as_uncompressed_wire()),
+                qtype: Some(RecordType::A),
+                stat: true,
+                diag: &EventDiag::default(),
+            },
         );
-        assert!(
-            STAT_SLOTS * STAT_SLOT_CAP * compact <= 4 * 1024 * 1024,
-            "모든 통계 슬롯의 payload 상한이 4 MiB를 넘었습니다"
-        );
-        assert!(
-            STAT_SLOTS * std::mem::size_of::<StatCounters>() <= 4 * 1024,
-            "샤드 누적 계수가 고정 메모리 4 KiB를 넘었습니다"
+        assert_eq!(
+            encoded.len(),
+            record::HEADER_LEN + name.as_uncompressed_wire().len(),
+            "통계 전용 레코드에 헤더와 이름 말고 다른 것이 붙었다"
         );
     }
 
     #[test]
-    /// Only an idle collector is woken by the first slot event, and wakeups under sustained load
-    /// coalesce.
-    fn stat_slot_wakes_only_an_idle_collector() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        let slot = Mutex::new(StatSlot::default());
-        let idle = AtomicBool::new(false);
-        let event = || StatEvent {
-            client: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            name: None,
-            action: Action::Resolved,
-        };
-
-        assert!(push_stat_event(
-            &slot,
-            &idle,
-            &tx,
-            Transport::Do53Udp,
-            event()
-        ));
-        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-
-        slot.lock_recover().events.clear();
-        idle.store(true, Ordering::Release);
-        assert!(push_stat_event(
-            &slot,
-            &idle,
-            &tx,
-            Transport::Do53Udp,
-            event()
-        ));
-        assert!(matches!(rx.try_recv(), Ok(CollectorEvent::StatsReady)));
-        assert!(!idle.load(Ordering::Acquire));
-        assert!(push_stat_event(
-            &slot,
-            &idle,
-            &tx,
-            Transport::Do53Udp,
-            event()
-        ));
-        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    /// A full shard drops the record; the totals still count it.
+    fn a_full_shard_drops_records_but_not_totals() {
+        let record = vec![0u8; 1000];
+        let mut state = ShardState::default();
+        assert_eq!(
+            state.push(&record, Transport::Do53Udp, Action::Resolved, true, true),
+            Ok(true),
+            "빈 샤드에 들어간 첫 레코드는 수집기를 깨워야 한다"
+        );
+        assert_eq!(
+            state.push(&record, Transport::Do53Udp, Action::Resolved, false, true),
+            Ok(false)
+        );
+        let mut accepted = 2;
+        while state
+            .push(&record, Transport::Do53Udp, Action::Resolved, true, true)
+            .is_ok()
+        {
+            accepted += 1;
+        }
+        assert_eq!(accepted - 1, SHARD_LOG_CAP / record.len());
+        assert_eq!(state.log_count as usize, accepted - 1);
+        assert!(state.log.len() <= SHARD_LOG_CAP);
+        assert_eq!(
+            state.counters.total,
+            accepted as u64 + 1,
+            "버린 레코드도 세야 한다"
+        );
+        assert_eq!(
+            state.push(&record, Transport::Do53Udp, Action::Resolved, true, false),
+            Err(2),
+            "샤드가 버린 수를 세지 않는다"
+        );
+        assert_eq!(
+            state.counters.total,
+            accepted as u64 + 1,
+            "통계 대상이 아니면 세지 않는다"
+        );
+        assert_eq!(state.dropped, [2, 0]);
     }
 
     #[test]
-    /// Log-off shard counts are exact at once and survive save and restore.
-    fn sharded_stat_counters_are_immediate_and_persisted() {
-        let opts = RecorderOpts {
-            querylog: false,
-            ..RecorderOpts::default()
+    /// A record held back during a round wakes the collector when the round ends, not before.
+    fn a_held_wakeup_is_sent_on_release() {
+        let (recorder, stats) =
+            channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !recorder.collector_idle.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            recorder.collector_idle.load(Ordering::Acquire),
+            "수집기가 쉬지 않는다"
+        );
+        let name = Name::from_str("held.example.").unwrap();
+        recorder.hold_log();
+        recorder.record(
+            Transport::Do53Udp,
+            Action::Resolved,
+            "127.0.0.1".parse().unwrap(),
+            Some(&name),
+            Some(RecordType::A),
+            true,
+            true,
+        );
+        assert_eq!(
+            recorder.metrics().snapshot().total,
+            1,
+            "계수는 기다리지 않는다"
+        );
+        assert!(WAKE_HELD.get(), "깨우기를 미뤄 두지 않았다");
+        recorder.release_log();
+        assert!(!WAKE_HELD.get());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stats.recent(4).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(stats.recent(4).len(), 1);
+    }
+
+    #[test]
+    /// What the records carry reaches the query log, and the client is masked before it is kept.
+    fn records_reach_the_log_with_their_fields() {
+        let (recorder, stats) = channel(
+            64,
+            100,
+            0,
+            RecorderOpts {
+                anonymize: Some(AnonymizePrefixes { v4: 24, v6: 48 }),
+                ..RecorderOpts::default()
+            },
+            PersistOpts::default(),
+        );
+        let name = Name::from_str("Fields.Example.").unwrap();
+        recorder.record_detailed(
+            Transport::DoH,
+            Action::Blocked,
+            "192.0.2.77".parse().unwrap(),
+            QueryName::Wire(name.as_uncompressed_wire()),
+            Some(RecordType::AAAA),
+            true,
+            true,
+            EventDiag {
+                rcode: Rcode::Code(3),
+                reason: "FILTER_BLOCKED",
+                rule: "||fields.example^",
+                list: "ads",
+                ..Default::default()
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while stats.recent(4).is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let event = stats.recent(4).remove(0);
+        assert_eq!(event.client.to_string(), "192.0.2.0");
+        assert_eq!(event.name.unwrap().to_string(), "Fields.Example.");
+        assert_eq!(event.qtype, "AAAA");
+        assert_eq!(event.transport, Transport::DoH.name());
+        assert_eq!(event.action, "blocked");
+        assert_eq!(event.rcode, "NXDOMAIN");
+        assert_eq!(event.rule, "||fields.example^");
+        assert_eq!(event.list, "ads");
+        let top = stats.top(4);
+        assert_eq!(top.blocked, [("fields.example.".to_string(), 1)]);
+        assert_eq!(top.clients, [("192.0.2.0".to_string(), 1)]);
+    }
+
+    #[test]
+    #[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_record_path -- --ignored --nocapture"]
+    /// What one record call costs a worker while the collector keeps up, alone and with others on
+    /// their own shards, and what the collector spends on each record it takes.
+    fn bench_record_path() {
+        const ROUNDS: usize = 200;
+        // Well inside a shard's cap, so the rounds measure the push and not the drop.
+        const PER_ROUND: usize = 2_000;
+        let name = Name::from_str("bench.example.com").unwrap();
+        let answers: Vec<onetdns_proto::Record> = (1..=2)
+            .map(|i| {
+                onetdns_proto::Record::new(
+                    name.clone(),
+                    60,
+                    onetdns_proto::RData::A(Ipv4Addr::new(192, 0, 2, i)),
+                )
+            })
+            .collect();
+        let diag = || EventDiag {
+            rcode: Rcode::Code(0),
+            answers: crate::querylog::Answers::Records(&answers),
+            upstream: "192.0.2.53:53",
+            flags: flag::RD | flag::EDNS,
+            ..Default::default()
         };
-        let (recorder, _stats) = channel(16, 16, 0, opts, PersistOpts::default());
-        let name = Name::from_str("sharded.example.").unwrap();
-        for (transport, action) in Transport::ALL.into_iter().zip(Action::ALL) {
-            recorder.record(
-                transport,
-                action,
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                Some(&name),
+        let call = |recorder: &Recorder, i: usize| {
+            recorder.record_detailed(
+                Transport::Do53Udp,
+                Action::Resolved,
+                IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
+                QueryName::Wire(name.as_uncompressed_wire()),
                 Some(RecordType::A),
                 true,
                 true,
+                diag(),
+            );
+        };
+        for threads in [1, 4] {
+            for querylog in [false, true] {
+                let (recorder, _stats) = channel(
+                    64,
+                    200,
+                    0,
+                    RecorderOpts {
+                        querylog,
+                        ..RecorderOpts::default()
+                    },
+                    PersistOpts::default(),
+                );
+                let busy_ns = AtomicU64::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            let shard = recorder.metrics().shard();
+                            for _ in 0..ROUNDS {
+                                let started = Instant::now();
+                                for i in 0..PER_ROUND {
+                                    call(&recorder, i);
+                                }
+                                busy_ns.fetch_add(
+                                    started.elapsed().as_nanos() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                // Untimed: the collector empties the shard before the next round.
+                                while {
+                                    let state = shard.state.lock_recover();
+                                    !state.log.is_empty() || !state.stat.is_empty()
+                                } {
+                                    std::thread::yield_now();
+                                }
+                            }
+                        });
+                    }
+                });
+                let calls = (threads * ROUNDS * PER_ROUND) as f64;
+                let snapshot = recorder.metrics().snapshot();
+                eprintln!(
+                    "record call: threads={threads} querylog={querylog} {:.0}ns, dropped log={} stat={}",
+                    busy_ns.load(Ordering::Relaxed) as f64 / calls,
+                    snapshot.dropped_log_events,
+                    snapshot.dropped_stat_events
+                );
+            }
+        }
+
+        for querylog in [false, true] {
+            let metrics = Metrics::default();
+            let top = Mutex::new(TopCounters::default());
+            let recent = Mutex::new(RecentLog::default());
+            let subscribers = Subscribers::default();
+            let disk = Mutex::new(None);
+            let anonymize = AnonymizeState::new(Some(AnonymizePrefixes { v4: 24, v6: 56 }));
+            let retention_ms = AtomicU64::new(0);
+            let log_cap = AtomicUsize::new(1_000);
+            let collect = Collect {
+                metrics: &metrics,
+                top: &top,
+                recent: &recent,
+                subscribers: &subscribers,
+                disk: &disk,
+                anonymize: &anonymize,
+                retention_ms: &retention_ms,
+                log_cap: &log_cap,
+            };
+            let mut spare = (Vec::new(), Vec::new());
+            let mut encoded = Vec::new();
+            let bare = EventDiag::default();
+            let full = diag();
+            let mut spent = Duration::ZERO;
+            for _ in 0..ROUNDS {
+                {
+                    let mut state = metrics.shards.0[0].state.lock_recover();
+                    for i in 0..PER_ROUND {
+                        encoded.clear();
+                        record::encode(
+                            &mut encoded,
+                            &Entry {
+                                ts_us: 1,
+                                latency_us: 1,
+                                transport: Transport::Do53Udp,
+                                action: Action::Resolved,
+                                client: IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
+                                qname: Some(name.as_uncompressed_wire()),
+                                qtype: Some(RecordType::A),
+                                stat: true,
+                                diag: if querylog { &full } else { &bare },
+                            },
+                        );
+                        state
+                            .push(
+                                &encoded,
+                                Transport::Do53Udp,
+                                Action::Resolved,
+                                querylog,
+                                true,
+                            )
+                            .expect("한 라운드가 샤드에 다 들어가야 한다");
+                    }
+                }
+                let started = Instant::now();
+                assert!(collect.drain(&mut spare));
+                spent += started.elapsed();
+            }
+            eprintln!(
+                "collector: querylog={querylog} {:.0}ns per record",
+                spent.as_nanos() as f64 / (ROUNDS * PER_ROUND) as f64
             );
         }
-
-        let snapshot = recorder.metrics().snapshot();
-        assert_eq!(snapshot.total, Action::ALL.len() as u64);
-        assert_eq!(snapshot.resolved, 1);
-        assert_eq!(snapshot.blocked, 1);
-        assert_eq!(snapshot.rewritten, 1);
-        assert_eq!(snapshot.denied, 1);
-        assert_eq!(snapshot.refused, 1);
-        assert_eq!(snapshot.throttled, 1);
-        assert_eq!(snapshot.servfail, 1);
-        assert!(snapshot.by_transport.iter().all(|(_, count)| *count == 1));
-
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-sharded-stats-{}-{}.json",
-            std::process::id(),
-            now_ms()
-        ));
-        crate::persist::save_stats(&path, recorder.metrics(), &TopCounters::default()).unwrap();
-        let restored = Metrics::default();
-        let mut restored_top = TopCounters::default();
-        crate::persist::load_stats(&path, &restored, &mut restored_top);
-        assert_eq!(restored.snapshot().total, Action::ALL.len() as u64);
-        assert_eq!(restored.snapshot().blocked, 1);
-        let _ = std::fs::remove_file(path);
     }
-
-    #[test]
-    fn full_stat_slot_drops_only_top_attribution() {
-        let (tx, _rx) = mpsc::sync_channel(1);
-        let slots = Arc::new(vec![Mutex::new(StatSlot::default())]);
-        let idle = AtomicBool::new(false);
-        let mut accepted = 0usize;
-        for _ in 0..STAT_SLOT_CAP + 3 {
-            accepted += usize::from(push_stat_event(
-                &slots[0],
-                &idle,
-                &tx,
-                Transport::Do53Udp,
-                StatEvent {
-                    client: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    name: None,
-                    action: Action::Resolved,
-                },
-            ));
-        }
-        assert_eq!(accepted, STAT_SLOT_CAP);
-        assert_eq!(slots[0].lock_recover().events.len(), STAT_SLOT_CAP);
-
-        let metrics = Metrics {
-            stat_slots: Some(slots),
-            ..Metrics::default()
-        };
-        let snapshot = metrics.snapshot();
-        assert_eq!(snapshot.total, (STAT_SLOT_CAP + 3) as u64);
-        assert_eq!(snapshot.resolved, snapshot.total);
-    }
-
-    #[test]
-    fn sharded_stat_counters_are_exact_under_concurrency() {
-        const THREADS: usize = 8;
-        const PER_THREAD: usize = 1_000;
-        let opts = RecorderOpts {
-            querylog: false,
-            ..RecorderOpts::default()
-        };
-        let (recorder, _stats) = channel(16, 16, 0, opts, PersistOpts::default());
-        let mut threads = Vec::new();
-        for index in 0..THREADS {
-            let recorder = recorder.clone();
-            threads.push(std::thread::spawn(move || {
-                let name = Name::from_str(&format!("worker-{index}.example.")).unwrap();
-                for _ in 0..PER_THREAD {
-                    recorder.record(
-                        Transport::Do53Udp,
-                        Action::Resolved,
-                        IpAddr::V4(Ipv4Addr::LOCALHOST),
-                        Some(&name),
-                        Some(RecordType::A),
-                        true,
-                        true,
-                    );
-                }
-            }));
-        }
-        for thread in threads {
-            thread.join().unwrap();
-        }
-
-        let snapshot = recorder.metrics().snapshot();
-        let expected = (THREADS * PER_THREAD) as u64;
-        assert_eq!(snapshot.total, expected);
-        assert_eq!(snapshot.resolved, expected);
-        assert_eq!(
-            snapshot.by_transport[Transport::Do53Udp.index()].1,
-            expected
-        );
-    }
-
-    #[test]
-    #[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_stat_slot_payload -- --ignored --nocapture"]
-    /// Compares slot write cost of full log events and compact stats events in the same binary.
-    fn bench_stat_slot_payload() {
-        const BATCHES: usize = 256;
-        let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let name = Name::from_str("stat.example.").unwrap();
-
-        let bench_full = || {
-            let started = Instant::now();
-            for _ in 0..BATCHES {
-                let mut slot = Vec::with_capacity(STAT_SLOT_CAP);
-                for _ in 0..STAT_SLOT_CAP {
-                    slot.push(QueryEvent {
-                        id: 0,
-                        ts_ms: 0,
-                        client,
-                        name: Some(name.clone()),
-                        qtype: String::new(),
-                        transport: Transport::Do53Udp.name(),
-                        action: Action::Resolved.name(),
-                        rcode: String::new(),
-                        reason: String::new(),
-                        stage: String::new(),
-                        detail: String::new(),
-                        answers: String::new(),
-                        upstream: String::new(),
-                        rule: String::new(),
-                        list: String::new(),
-                        latency_us: 0,
-                        log: false,
-                        stat: true,
-                    });
-                }
-                std::hint::black_box(&slot);
-            }
-            started.elapsed()
-        };
-        let bench_compact = || {
-            let started = Instant::now();
-            for _ in 0..BATCHES {
-                let mut slot = Vec::with_capacity(STAT_SLOT_CAP);
-                for _ in 0..STAT_SLOT_CAP {
-                    slot.push(StatEvent {
-                        client,
-                        name: Some(name.clone()),
-                        action: Action::Resolved,
-                    });
-                }
-                std::hint::black_box(&slot);
-            }
-            started.elapsed()
-        };
-
-        let mut full = [Duration::ZERO; 5];
-        let mut compact = [Duration::ZERO; 5];
-        for i in 0..5 {
-            full[i] = bench_full();
-            compact[i] = bench_compact();
-        }
-        full.sort_unstable();
-        compact.sort_unstable();
-        let events = (BATCHES * STAT_SLOT_CAP) as f64;
-        let full_ns = full[2].as_nanos() as f64 / events;
-        let compact_ns = compact[2].as_nanos() as f64 / events;
-        eprintln!(
-            "stat slot payload: full={}B {:.2}ns/event, compact={}B {:.2}ns/event, speedup={:.2}x",
-            std::mem::size_of::<QueryEvent>(),
-            full_ns,
-            std::mem::size_of::<StatEvent>(),
-            compact_ns,
-            full_ns / compact_ns
-        );
-    }
-
-    #[test]
-    #[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_stat_counter_folding -- --ignored --nocapture"]
-    /// Whether folding three global atomics into the slot lock already held is worth it.
-    fn bench_stat_counter_folding() {
-        const EVENTS: usize = 1_000_000;
-        let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let name = Name::from_str("counter.example.").unwrap();
-
-        let old = || {
-            let total = AtomicU64::new(0);
-            let transport = AtomicU64::new(0);
-            let resolved = AtomicU64::new(0);
-            let slot = Mutex::new(Vec::with_capacity(STAT_SLOT_CAP));
-            let started = Instant::now();
-            for _ in 0..EVENTS {
-                total.fetch_add(1, Ordering::Relaxed);
-                transport.fetch_add(1, Ordering::Relaxed);
-                resolved.fetch_add(1, Ordering::Relaxed);
-                let mut slot = slot.lock_recover();
-                if slot.len() == STAT_SLOT_CAP {
-                    slot.clear();
-                }
-                slot.push(StatEvent {
-                    client,
-                    name: Some(name.clone()),
-                    action: Action::Resolved,
-                });
-            }
-            std::hint::black_box((
-                total.load(Ordering::Relaxed),
-                transport.load(Ordering::Relaxed),
-                resolved.load(Ordering::Relaxed),
-                slot,
-            ));
-            started.elapsed()
-        };
-        let folded = || {
-            let slot = Mutex::new((Vec::with_capacity(STAT_SLOT_CAP), [0u64; 3]));
-            let started = Instant::now();
-            for _ in 0..EVENTS {
-                let mut slot = slot.lock_recover();
-                slot.1[0] += 1;
-                slot.1[1] += 1;
-                slot.1[2] += 1;
-                if slot.0.len() == STAT_SLOT_CAP {
-                    slot.0.clear();
-                }
-                slot.0.push(StatEvent {
-                    client,
-                    name: Some(name.clone()),
-                    action: Action::Resolved,
-                });
-            }
-            std::hint::black_box(slot);
-            started.elapsed()
-        };
-
-        let mut baseline = [Duration::ZERO; 6];
-        let mut candidate = [Duration::ZERO; 6];
-        for index in 0..baseline.len() {
-            if index % 2 == 0 {
-                baseline[index] = old();
-                candidate[index] = folded();
-            } else {
-                candidate[index] = folded();
-                baseline[index] = old();
-            }
-        }
-        baseline.sort_unstable();
-        candidate.sort_unstable();
-        let old_ns = baseline[baseline.len() / 2].as_nanos() as f64 / EVENTS as f64;
-        let new_ns = candidate[candidate.len() / 2].as_nanos() as f64 / EVENTS as f64;
-        eprintln!(
-            "stat counter folding: atomics+slot={old_ns:.2}ns/event folded={new_ns:.2}ns/event speedup={:.2}x",
-            old_ns / new_ns
-        );
-    }
-
     #[test]
     #[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_stat_top_batch_lock -- --ignored --nocapture"]
     /// Top-list lock per event versus per slot batch.
     fn bench_stat_top_batch_lock() {
         const BATCHES: usize = 128;
+        const PER_BATCH: usize = 4096;
         let client = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let name = Name::from_str("stat.example.").unwrap();
 
@@ -2848,7 +3573,7 @@ mod tests {
             let top = Arc::new(Mutex::new(TopCounters::default()));
             let started = Instant::now();
             for _ in 0..BATCHES {
-                for _ in 0..STAT_SLOT_CAP {
+                for _ in 0..PER_BATCH {
                     process_stat_values(&client, Some(&name), false, &top);
                 }
             }
@@ -2860,7 +3585,7 @@ mod tests {
             let started = Instant::now();
             for _ in 0..BATCHES {
                 let mut top = top.lock_recover();
-                for _ in 0..STAT_SLOT_CAP {
+                for _ in 0..PER_BATCH {
                     process_stat_values_locked(&client, Some(&name), false, &mut top);
                 }
             }
@@ -2881,7 +3606,7 @@ mod tests {
         }
         old.sort_unstable();
         new.sort_unstable();
-        let events = (BATCHES * STAT_SLOT_CAP) as f64;
+        let events = (BATCHES * PER_BATCH) as f64;
         let old_ns = old[old.len() / 2].as_nanos() as f64 / events;
         let new_ns = new[new.len() / 2].as_nanos() as f64 / events;
         eprintln!(
@@ -3032,28 +3757,34 @@ mod tests {
         {
             let mut recent = stats.recent.lock_recover();
             for index in 0..5u64 {
-                recent.push_back(QueryEvent {
-                    id: index + 1,
-                    ts_ms: now_ms(),
-                    client: "127.0.0.1".parse().expect("테스트용 주소"),
-                    name: Some(
-                        Name::from_str(&format!("{index}.example.")).expect("테스트용 이름"),
-                    ),
-                    qtype: "A".into(),
-                    transport: "do53-udp",
-                    action: "resolved",
-                    rcode: "NOERROR".into(),
-                    reason: String::new(),
-                    stage: String::new(),
-                    detail: String::new(),
-                    answers: String::new(),
-                    upstream: String::new(),
-                    rule: String::new(),
-                    list: String::new(),
-                    latency_us: 0,
-                    log: true,
-                    stat: false,
-                });
+                push_event(
+                    &mut recent,
+                    QueryEvent {
+                        id: index + 1,
+                        ts_ms: now_ms(),
+                        client: "127.0.0.1".parse().expect("테스트용 주소"),
+                        name: Some(
+                            Name::from_str(&format!("{index}.example.")).expect("테스트용 이름"),
+                        ),
+                        qtype: "A".into(),
+                        transport: "do53-udp",
+                        action: "resolved",
+                        rcode: "NOERROR".into(),
+                        reason: String::new(),
+                        stage: String::new(),
+                        detail: String::new(),
+                        answers: String::new(),
+                        upstream: String::new(),
+                        rule: String::new(),
+                        list: String::new(),
+                        latency_us: 0,
+                        flags: 0,
+                        client_id: String::new(),
+                        response_size: 0,
+                        log: true,
+                        stat: false,
+                    },
+                );
             }
         }
         recorder.reconfigure(true, None, Vec::new(), 2, 0, 0);
@@ -3140,6 +3871,7 @@ mod tests {
                 querylog_file: Some(querylog.clone()),
                 stats_file: Some(stats_file.clone()),
                 flush_secs: 30,
+                querylog_store: None,
             })
             .unwrap();
 
@@ -3172,6 +3904,7 @@ mod tests {
                 querylog_file: Some(querylog.clone()),
                 stats_file: Some(stats_file.clone()),
                 flush_secs: 3_600,
+                querylog_store: None,
             },
         );
         let name = Name::from_str("persist-disable.example").unwrap();
@@ -3218,6 +3951,7 @@ mod tests {
                 querylog_file: Some(querylog.clone()),
                 stats_file: None,
                 flush_secs: 3_600,
+                querylog_store: None,
             },
         );
         let name = Name::from_str("clear-failure.example").unwrap();
@@ -3294,7 +4028,7 @@ mod tests {
             .recent
             .lock_recover()
             .iter()
-            .map(|event| event.client.to_string())
+            .map(|(_, record)| record.client().to_string())
             .collect();
         assert_eq!(clients, ["192.0.0.0", "192.0.0.0"]);
         assert_eq!(stats.top(10).clients, [("192.0.0.0".to_string(), 3)]);
@@ -3313,6 +4047,7 @@ mod tests {
             querylog_file: Some(dir.join("querylog.jsonl")),
             stats_file: Some(dir.join("stats.json")),
             flush_secs: 3_600,
+            querylog_store: None,
         };
         let (recorder, _stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
         ask(&recorder, "logged.example", Action::Resolved, true);
@@ -3351,6 +4086,7 @@ mod tests {
             querylog_file: Some(dir.join("querylog.jsonl")),
             stats_file: Some(dir.join("stats.json")),
             flush_secs: 3_600,
+            querylog_store: None,
         };
         let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), persist.clone());
         ask(&old, "saved.example", Action::Resolved, true);
@@ -3364,8 +4100,8 @@ mod tests {
         };
         let (new, stats) = channel(64, 100, 0, opts, persist.clone());
         new.merge_state(&carried).unwrap();
-        for event in stats.recent.lock_recover().iter() {
-            assert_eq!(event.client.to_string(), "192.0.2.0");
+        for (_, record) in stats.recent.lock_recover().iter() {
+            assert_eq!(record.client().to_string(), "192.0.2.0");
         }
         assert_eq!(stats.top(10).clients, [("192.0.2.0".to_string(), 2)]);
         for file in [&persist.querylog_file, &persist.stats_file] {
@@ -3491,48 +4227,6 @@ mod tests {
     }
 
     #[test]
-    fn held_log_entries_reach_the_log_only_when_released() {
-        let (recorder, stats) =
-            channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
-        let name = Name::from_str("held.example.").unwrap();
-        let record = || {
-            recorder.record(
-                Transport::Do53Udp,
-                Action::Resolved,
-                "127.0.0.1".parse().unwrap(),
-                Some(&name),
-                Some(RecordType::A),
-                true,
-                true,
-            )
-        };
-        recorder.hold_log();
-        record();
-        record();
-        assert_eq!(HELD_LOG.with_borrow(Vec::len), 2);
-        assert_eq!(
-            recorder.metrics().snapshot().total,
-            2,
-            "counters do not wait"
-        );
-
-        recorder.release_log();
-        assert_eq!(HELD_LOG.with_borrow(Vec::len), 0);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while stats.recent(4).len() < 2 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(stats.recent(4).len(), 2);
-
-        record();
-        assert_eq!(
-            HELD_LOG.with_borrow(Vec::len),
-            0,
-            "released means queued at once"
-        );
-    }
-
-    #[test]
     /// Without eviction, maintaining it is waste.
     fn bump_leaves_heap_untouched_below_capacity() {
         let mut map = std::collections::HashMap::new();
@@ -3638,7 +4332,8 @@ mod tests {
     #[test]
     fn ignored_domain_suffix_match() {
         let matches = |name: &str, d: &str| {
-            IgnoredNames::new(&[d.to_string()]).matches(&Name::from_str(name).unwrap())
+            IgnoredNames::new(&[d.to_string()])
+                .matches(Name::from_str(name).unwrap().as_uncompressed_wire())
         };
         assert!(matches("a.b.tracking.test.", "tracking.test"));
         assert!(matches("tracking.test", "tracking.test"));
@@ -3932,10 +4627,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let ordered = {
-            let recent = stats.recent.lock_recover();
-            recent.iter().cloned().collect::<Vec<_>>()
-        };
+        let mut ordered = stats.recent(usize::MAX);
+        ordered.reverse();
         assert_eq!(ordered.len(), 3);
         let subscription = stats.subscribe_after(Some(ordered[0].id));
         assert!(!subscription.replay_gap);
@@ -3982,10 +4675,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let ordered = {
-            let recent = stats.recent.lock_recover();
-            recent.iter().cloned().collect::<Vec<_>>()
-        };
+        let mut ordered = stats.recent(usize::MAX);
+        ordered.reverse();
         assert_eq!(ordered.len(), 2, "로그 이벤트만 recent에 로드되어야");
         assert_eq!(
             ordered[1].id,
@@ -4038,46 +4729,58 @@ mod tests {
         let (_rec, stats) = channel(8, 8, 0, RecorderOpts::default(), PersistOpts::default());
         {
             let mut recent = stats.recent.lock_recover();
-            recent.push_back(QueryEvent {
-                id: 10,
-                ts_ms: now_ms(),
-                client: "192.0.2.1".parse().expect("테스트용 주소"),
-                name: Some(Name::from_str("one.example.").expect("테스트용 이름")),
-                qtype: "A".into(),
-                transport: "do53-udp",
-                action: "resolved",
-                rcode: "NOERROR".into(),
-                reason: String::new(),
-                stage: String::new(),
-                detail: String::new(),
-                answers: String::new(),
-                upstream: String::new(),
-                rule: String::new(),
-                list: String::new(),
-                latency_us: 0,
-                log: true,
-                stat: true,
-            });
-            recent.push_back(QueryEvent {
-                id: 12,
-                ts_ms: now_ms(),
-                client: "192.0.2.1".parse().expect("테스트용 주소"),
-                name: Some(Name::from_str("three.example.").expect("테스트용 이름")),
-                qtype: "A".into(),
-                transport: "do53-udp",
-                action: "resolved",
-                rcode: "NOERROR".into(),
-                reason: String::new(),
-                stage: String::new(),
-                detail: String::new(),
-                answers: String::new(),
-                upstream: String::new(),
-                rule: String::new(),
-                list: String::new(),
-                latency_us: 0,
-                log: true,
-                stat: true,
-            });
+            push_event(
+                &mut recent,
+                QueryEvent {
+                    id: 10,
+                    ts_ms: now_ms(),
+                    client: "192.0.2.1".parse().expect("테스트용 주소"),
+                    name: Some(Name::from_str("one.example.").expect("테스트용 이름")),
+                    qtype: "A".into(),
+                    transport: "do53-udp",
+                    action: "resolved",
+                    rcode: "NOERROR".into(),
+                    reason: String::new(),
+                    stage: String::new(),
+                    detail: String::new(),
+                    answers: String::new(),
+                    upstream: String::new(),
+                    rule: String::new(),
+                    list: String::new(),
+                    latency_us: 0,
+                    flags: 0,
+                    client_id: String::new(),
+                    response_size: 0,
+                    log: true,
+                    stat: true,
+                },
+            );
+            push_event(
+                &mut recent,
+                QueryEvent {
+                    id: 12,
+                    ts_ms: now_ms(),
+                    client: "192.0.2.1".parse().expect("테스트용 주소"),
+                    name: Some(Name::from_str("three.example.").expect("테스트용 이름")),
+                    qtype: "A".into(),
+                    transport: "do53-udp",
+                    action: "resolved",
+                    rcode: "NOERROR".into(),
+                    reason: String::new(),
+                    stage: String::new(),
+                    detail: String::new(),
+                    answers: String::new(),
+                    upstream: String::new(),
+                    rule: String::new(),
+                    list: String::new(),
+                    latency_us: 0,
+                    flags: 0,
+                    client_id: String::new(),
+                    response_size: 0,
+                    log: true,
+                    stat: true,
+                },
+            );
         }
         let subscription = stats.subscribe_after(Some(10));
         assert!(subscription.replay_gap);

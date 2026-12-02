@@ -1,14 +1,16 @@
 //! Records query results to metrics, dnstap, and the query log.
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 
-use onetdns_control::{Action, EventDiag, Recorder};
+use onetdns_control::{flag, Action, Answers, EventDiag, QueryName, Rcode, Recorder};
 use onetdns_core::{ClientInfo, DropReason, MatchStage};
+use onetdns_forward::ResponseSource;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt, ResponseCode};
 
 use crate::native::query::RuleMatch;
-use crate::native::response::{answers_summary, rcode_str};
 use crate::native::NativeServer;
+use crate::wirecache::ScannedQuery;
 
 /// The rule and list behind a filter verdict, held until recorded.
 pub(crate) struct FilterRuleLabel {
@@ -33,6 +35,94 @@ impl FilterRuleLabel {
     }
 }
 
+/// What every record of this client carries.
+pub(crate) fn client_diag<'a>(client: &'a ClientInfo, mut diag: EventDiag<'a>) -> EventDiag<'a> {
+    diag.client_id = client.client_id.as_deref().unwrap_or("");
+    if client.authenticated {
+        diag.flags |= flag::AUTHENTICATED;
+    }
+    diag
+}
+
+/// What the log shows of the query itself.
+pub(crate) fn query_flags(request: &Message) -> u16 {
+    let mut flags = 0;
+    if request.header.recursion_desired {
+        flags |= flag::RD;
+    }
+    if request.header.checking_disabled {
+        flags |= flag::CD;
+    }
+    if let Some(opt) = request.opt() {
+        flags |= flag::EDNS;
+        // DO is the top bit of the low half of the OPT TTL.
+        if opt.ttl & 0x8000 != 0 {
+            flags |= flag::DO;
+        }
+    }
+    flags
+}
+
+/// [`query_flags`] of a query the wire fast path took.
+pub(crate) fn scanned_query_flags(scanned: &ScannedQuery<'_>) -> u16 {
+    let mut flags = 0;
+    if scanned.rd {
+        flags |= flag::RD;
+    }
+    if scanned.cd {
+        flags |= flag::CD;
+    }
+    if let Some(edns) = scanned.edns {
+        flags |= flag::EDNS;
+        if edns.dnssec_ok {
+            flags |= flag::DO;
+        }
+    }
+    flags
+}
+
+/// What the log shows of the response a client got.
+pub(crate) fn response_flags(response: &Message) -> u16 {
+    let mut flags = 0;
+    if response.header.authoritative {
+        flags |= flag::AUTHORITATIVE;
+    }
+    if response.header.authentic_data {
+        flags |= flag::SECURE;
+    }
+    if response.header.truncated {
+        flags |= flag::TRUNCATED;
+    }
+    flags
+}
+
+/// [`response_flags`] of an encoded response.
+pub(crate) fn wire_response_flags(wire: &[u8]) -> u16 {
+    let (Some(&high), Some(&low)) = (wire.get(2), wire.get(3)) else {
+        return 0;
+    };
+    let mut flags = 0;
+    if high & 0x04 != 0 {
+        flags |= flag::AUTHORITATIVE;
+    }
+    if high & 0x02 != 0 {
+        flags |= flag::TRUNCATED;
+    }
+    if low & 0x20 != 0 {
+        flags |= flag::SECURE;
+    }
+    flags
+}
+
+/// The header rcode of an encoded response; extended rcodes live in OPT and are not read.
+pub(crate) fn wire_rcode(wire: &[u8]) -> Rcode {
+    Rcode::Code(wire.get(3).map_or(0, |low| u16::from(low & 0x0f)))
+}
+
+pub(crate) fn wire_size(wire: &[u8]) -> u16 {
+    u16::try_from(wire.len()).unwrap_or(u16::MAX)
+}
+
 impl NativeServer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rec_failure(
@@ -55,13 +145,16 @@ impl NativeServer {
                 qtype,
                 log,
                 stat,
-                EventDiag {
-                    rcode: "SERVFAIL",
-                    reason,
-                    stage,
-                    detail,
-                    ..Default::default()
-                },
+                client_diag(
+                    client,
+                    EventDiag {
+                        rcode: Rcode::Code(ResponseCode::ServFail.0),
+                        reason,
+                        stage,
+                        detail,
+                        ..Default::default()
+                    },
+                ),
             );
         }
     }
@@ -69,11 +162,12 @@ impl NativeServer {
     pub(crate) fn rec_final_answer(
         &self,
         client: &ClientInfo,
+        request: &Message,
         qname: &ApName,
         qtype: ApRt,
         resp: &Message,
     ) {
-        let source = onetdns_forward::take_response_source().unwrap_or_default();
+        let source = onetdns_forward::take_response_source();
         let Some(recorder) = self.events() else {
             return;
         };
@@ -101,26 +195,35 @@ impl NativeServer {
         } else {
             Action::Resolved
         };
-        // Only the query log uses the summary.
-        let answers = if recorder.querylog_enabled() {
-            answers_summary(&resp.answers)
-        } else {
-            String::new()
-        };
         let (log, stat) = self.filter.load().client_log_stat(client);
+        let mut flags = query_flags(request) | response_flags(resp);
+        let upstream = match source {
+            Some(ResponseSource::Cache) => {
+                flags |= flag::CACHE_HIT;
+                Cow::Borrowed("")
+            }
+            Some(ResponseSource::Label(label)) => label,
+            // Formatted only when the query will be logged.
+            Some(source) if log => Cow::Owned(source.to_string()),
+            _ => Cow::Borrowed(""),
+        };
         self.rec_rc_diag_with(
             recorder,
             client,
             action,
-            Some(qname),
+            qname,
             Some(qtype),
-            ResponseCode(resp.header.rcode),
-            &answers,
-            &source,
+            Rcode::Code(resp.header.rcode),
             "",
             log,
             stat,
             None,
+            EventDiag {
+                answers: Answers::Records(&resp.answers),
+                upstream: &upstream,
+                flags,
+                ..Default::default()
+            },
         );
     }
 
@@ -138,19 +241,14 @@ impl NativeServer {
         name: Option<&ApName>,
         qtype: Option<ApRt>,
     ) {
-        note_rejection(action, client);
-        if let Some(r) = self.events() {
-            let (log, stat) = self.filter.load().client_log_stat(client);
-            r.record(
-                client.transport,
-                action,
-                client.source_ip,
-                name,
-                qtype,
-                log,
-                stat,
-            );
-        }
+        let rcode = match action {
+            Action::ServFail => Rcode::Code(ResponseCode::ServFail.0),
+            Action::Refused | Action::Denied => Rcode::Code(ResponseCode::Refused.0),
+            Action::Blocked => Rcode::Code(ResponseCode::NXDomain.0),
+            Action::Throttled => Rcode::Dropped,
+            _ => Rcode::Code(ResponseCode::NoError.0),
+        };
+        self.rec_rc_diag(client, action, name, qtype, rcode, "");
     }
 
     pub(crate) fn rec_rc(
@@ -161,27 +259,33 @@ impl NativeServer {
         qtype: Option<ApRt>,
         rcode: ResponseCode,
     ) {
-        self.rec_rc_diag(client, action, name, qtype, rcode, "", "", "");
+        self.rec_rc_diag(client, action, name, qtype, Rcode::Code(rcode.0), "");
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rec_rc_diag<'r>(
         &self,
         client: &ClientInfo,
         action: Action,
         name: Option<&ApName>,
         qtype: Option<ApRt>,
-        rcode: ResponseCode,
-        answers: &str,
-        upstream: &str,
+        rcode: Rcode,
         rule: impl Into<RuleMatch<'r>>,
     ) {
         note_rejection(action, client);
         if let Some(recorder) = self.events() {
             let (log, stat) = self.filter.load().client_log_stat(client);
             self.rec_rc_diag_with(
-                recorder, client, action, name, qtype, rcode, answers, upstream, rule, log, stat,
+                recorder,
+                client,
+                action,
+                name,
+                qtype,
+                rcode,
+                rule,
+                log,
+                stat,
                 None,
+                EventDiag::default(),
             );
         }
     }
@@ -196,15 +300,14 @@ impl NativeServer {
                 recorder,
                 client,
                 Action::Throttled,
-                Some(name),
+                name,
                 Some(qtype),
-                ResponseCode::ServFail,
-                "",
-                "",
+                Rcode::Code(ResponseCode::ServFail.0),
                 "",
                 log,
                 stat,
                 Some("MAX_INFLIGHT"),
+                EventDiag::default(),
             );
         }
     }
@@ -220,43 +323,38 @@ impl NativeServer {
     ) {
         if let Some(recorder) = self.events() {
             let (log, stat) = self.filter.load().client_log_stat(client);
-            let rule = rule.into();
-            recorder.record_detailed(
-                client.transport,
+            self.rec_rc_diag_with(
+                recorder,
+                client,
                 Action::Blocked,
-                client.source_ip,
-                Some(name),
+                name,
                 Some(qtype),
+                Rcode::Dropped,
+                rule,
                 log,
                 stat,
-                EventDiag {
-                    rcode: "DROPPED",
-                    reason: "FILTER_BLOCKED",
-                    rule: rule.rule,
-                    list: rule.list,
-                    ..Default::default()
-                },
+                None,
+                EventDiag::default(),
             );
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     /// `reason` is for when the action alone does not decide it; otherwise it comes from the
-    /// action.
-    pub(crate) fn rec_rc_diag_with<'r>(
+    /// action. `diag` brings what only the caller knows, such as the answers.
+    pub(crate) fn rec_rc_diag_with<'r, 'n>(
         &self,
         recorder: &Recorder,
         client: &ClientInfo,
         action: Action,
-        name: Option<&ApName>,
+        name: impl Into<QueryName<'n>>,
         qtype: Option<ApRt>,
-        rcode: ResponseCode,
-        answers: &str,
-        upstream: &str,
+        rcode: Rcode,
         rule: impl Into<RuleMatch<'r>>,
         log: bool,
         stat: bool,
         reason: Option<&'static str>,
+        diag: EventDiag<'_>,
     ) {
         let reason = reason.unwrap_or(match action {
             Action::ServFail => "UNSPECIFIED_SERVFAIL",
@@ -265,7 +363,6 @@ impl NativeServer {
             Action::Throttled => "RATE_LIMITED",
             _ => "",
         });
-        let rcode_name = rcode_str(rcode);
         let rule = rule.into();
         recorder.record_detailed(
             client.transport,
@@ -275,15 +372,16 @@ impl NativeServer {
             qtype,
             log,
             stat,
-            EventDiag {
-                rcode: &rcode_name,
-                reason,
-                answers,
-                upstream,
-                rule: rule.rule,
-                list: rule.list,
-                ..Default::default()
-            },
+            client_diag(
+                client,
+                EventDiag {
+                    rcode,
+                    reason,
+                    rule: rule.rule,
+                    list: rule.list,
+                    ..diag
+                },
+            ),
         );
     }
 }

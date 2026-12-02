@@ -879,7 +879,7 @@ impl LaneRuntime {
         key: &[u8],
         response_wire: &[u8],
         filter_tag: usize,
-        answers_summary: String,
+        log_answers: &[u8],
         now: std::time::Instant,
     ) {
         let Some(factory) = self.factory.as_ref() else {
@@ -889,12 +889,12 @@ impl LaneRuntime {
             return;
         };
         let entry = if candidate.has_fixed_local_ttl() {
-            factory.prepare_fixed(response_wire, filter_tag, answers_summary, now)
+            factory.prepare_fixed(response_wire, filter_tag, log_answers, now)
         } else {
             factory.prepare(
                 response_wire,
                 filter_tag,
-                answers_summary,
+                log_answers,
                 now,
                 candidate.lifetime_secs(),
             )

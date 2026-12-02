@@ -368,10 +368,13 @@ impl Exclusive {
 
 /// Saving statistics and the query log is exclusive too: two processes would overwrite each other's
 /// files. A successor starts without it and turns it on once it has added its predecessor's counts.
-pub(crate) fn persistence_restart(stats: Stats) -> SecondaryRestart {
+pub(crate) fn persistence_restart(
+    stats: Stats,
+    config_path: Option<std::path::PathBuf>,
+) -> SecondaryRestart {
     Arc::new(move |cfg: &Config| {
         stats
-            .reconfigure_persist(crate::hot_apply::persist_opts(cfg))
+            .reconfigure_persist(crate::hot_apply::persist_opts(cfg, config_path.as_deref()))
             .map_err(|error| format!("Could not save the statistics or the query log: {error}"))
     })
 }
@@ -401,6 +404,7 @@ pub(crate) struct Handoff {
     /// What the forwarding resolver was seeded with from the saved upstream statistics.
     pub(crate) upstream_seed: Vec<onetdns_forward::UpstreamStatReport>,
     pub(crate) upstream_stats_path: Option<std::path::PathBuf>,
+    pub(crate) config_path: Option<std::path::PathBuf>,
 }
 
 impl Handoff {
@@ -586,8 +590,10 @@ impl Handoff {
 
     fn carry_stats_in(&self, state: Option<Vec<u8>>, cfg: &Config) {
         let saved = || {
-            self.recorder
-                .merge_saved(&crate::hot_apply::persist_opts(cfg))
+            self.recorder.merge_saved(&crate::hot_apply::persist_opts(
+                cfg,
+                self.config_path.as_deref(),
+            ))
         };
         let merged = match state {
             Some(state) => self.recorder.merge_state(&state).or_else(|error| {
@@ -1174,9 +1180,9 @@ mod tests {
             || stats.metrics.snapshot().total == answered,
         );
         let ids: Vec<u64> = stats
-            .recent
-            .lock_recover()
+            .recent(usize::MAX)
             .iter()
+            .rev()
             .map(|event| event.id)
             .collect();
         assert!(

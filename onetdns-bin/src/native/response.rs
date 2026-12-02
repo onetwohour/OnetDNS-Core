@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use onetdns_control::{Action, EventDiag};
+use onetdns_control::{Action, Answers, EventDiag, Rcode};
 use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, IpNet, RewriteTarget};
 use onetdns_filter::BlockEngine;
 use onetdns_proto::{
@@ -45,21 +45,22 @@ impl NativeServer {
             self.rec_rc(client, Action::Refused, Some(name), Some(qtype), rcode);
         } else if let Some(recorder) = self.events() {
             let (log, stat) = self.filter.load().client_log_stat(client);
-            let rule = rule.into();
-            recorder.record_detailed(
-                client.transport,
+            let detail = rewrite_target_summary(target);
+            self.rec_rc_diag_with(
+                recorder,
+                client,
                 Action::Rewritten,
-                client.source_ip,
-                Some(name),
+                name,
                 Some(qtype),
+                Rcode::Code(rcode.0),
+                rule,
                 log,
                 stat,
+                Some(""),
                 EventDiag {
-                    rcode: &rcode_str(rcode),
-                    detail: &rewrite_target_summary(target),
-                    answers: &answers_summary(&response.answers),
-                    rule: rule.rule,
-                    list: rule.list,
+                    detail: &detail,
+                    answers: Answers::Records(&response.answers),
+                    flags: crate::native::observe::response_flags(response),
                     ..Default::default()
                 },
             );
@@ -460,11 +461,6 @@ pub(crate) fn is_delegation_referral(response: &Message) -> bool {
             .any(|record| record.rtype == ApRt::NS)
 }
 
-/// For the query log.
-pub(crate) fn answers_summary(answers: &[ApRecord]) -> String {
-    rdata_summary(answers.iter().map(|record| (record.rtype, &record.rdata)))
-}
-
 fn rewrite_target_summary(target: &RewriteTarget) -> String {
     match target {
         RewriteTarget::Records(rdatas) => {
@@ -475,58 +471,15 @@ fn rewrite_target_summary(target: &RewriteTarget) -> String {
 }
 
 fn rdata_summary<'a>(records: impl ExactSizeIterator<Item = (ApRt, &'a ApRData)>) -> String {
-    /// Most entries the summary lists.
-    const MAX: usize = 5;
-    let total = records.len();
-    let mut parts: Vec<String> = records
-        .take(MAX)
-        .map(|(rtype, rdata)| {
-            let value = rdata_brief(rdata);
-            if value.is_empty() {
-                rtype.name().to_string()
-            } else {
-                format!("{} {value}", rtype.name())
-            }
-        })
-        .collect();
-    if total > MAX {
-        parts.push(format!("+{} more", total - MAX));
-    }
-    parts.join(" · ")
+    let mut out = String::new();
+    let _ = onetdns_control::querylog::write_rdata_summary(&mut out, records);
+    out
 }
 
 pub(crate) fn rdata_brief(rdata: &ApRData) -> String {
-    match rdata {
-        ApRData::A(ip) => ip.to_string(),
-        ApRData::Aaaa(ip) => ip.to_string(),
-        ApRData::Cname(n) | ApRData::Ns(n) | ApRData::Ptr(n) | ApRData::Dname(n) => {
-            n.to_ascii_lower()
-        }
-        ApRData::Mx {
-            preference,
-            exchange,
-        } => format!("{preference} {}", exchange.to_ascii_lower()),
-        ApRData::Txt(parts) => {
-            let text = parts
-                .first()
-                .map(|p| String::from_utf8_lossy(p).to_string())
-                .unwrap_or_default();
-            if text.chars().count() > 60 {
-                let head: String = text.chars().take(60).collect();
-                format!("{head}…")
-            } else {
-                text
-            }
-        }
-        ApRData::Soa(s) => s.mname.to_ascii_lower(),
-        ApRData::Srv {
-            priority,
-            weight,
-            port,
-            target,
-        } => format!("{priority} {weight} {port} {}", target.to_ascii_lower()),
-        _ => String::new(),
-    }
+    let mut out = String::new();
+    let _ = onetdns_control::querylog::write_rdata_brief(&mut out, rdata, false);
+    out
 }
 
 /// Follows CNAME and DNAME.
@@ -692,31 +645,8 @@ pub(crate) fn policy_negative_resp(
     response
 }
 
-/// Borrows a static string for known codes, since this runs per query.
 pub(crate) fn rcode_str(code: ResponseCode) -> std::borrow::Cow<'static, str> {
-    let name = match code.0 {
-        0 => "NOERROR",
-        1 => "FORMERR",
-        2 => "SERVFAIL",
-        3 => "NXDOMAIN",
-        4 => "NOTIMP",
-        5 => "REFUSED",
-        6 => "YXDOMAIN",
-        7 => "YXRRSET",
-        8 => "NXRRSET",
-        9 => "NOTAUTH",
-        10 => "NOTZONE",
-        16 => "BADVERS_OR_BADSIG",
-        17 => "BADKEY",
-        18 => "BADTIME",
-        19 => "BADMODE",
-        20 => "BADNAME",
-        21 => "BADALG",
-        22 => "BADTRUNC",
-        23 => "BADCOOKIE",
-        _ => return std::borrow::Cow::Owned(format!("UNKNOWN({})", code.0)),
-    };
-    std::borrow::Cow::Borrowed(name)
+    onetdns_control::querylog::rcode_name(code.0)
 }
 
 pub(crate) fn block_rcode(br: &BlockResponse, qtype: ApRt) -> ResponseCode {
@@ -978,31 +908,6 @@ mod tests {
         assert_eq!(rcode_str(ResponseCode::Refused), "REFUSED");
         assert_eq!(rcode_str(ResponseCode(9)), "NOTAUTH");
         assert_eq!(rcode_str(ResponseCode(4095)), "UNKNOWN(4095)");
-    }
-
-    #[test]
-    #[ignore = "마이크로벤치: cargo test -p onetdns --release -- --ignored --nocapture"]
-    fn bench_answers_summary_cost() {
-        use std::time::Instant;
-        let name = ApName::from_str("www.example.com").unwrap();
-        let ip = |b: u8| ApRData::A(Ipv4Addr::new(93, 184, 216, b));
-        let answers = vec![
-            ApRecord::new(name.clone(), 300, ip(34)),
-            ApRecord::new(name.clone(), 300, ip(35)),
-        ];
-        for _ in 0..50_000 {
-            let _ = answers_summary(&answers);
-        }
-        let iters = 1_000_000u128;
-        let mut sink = 0usize;
-        let t = Instant::now();
-        for _ in 0..iters {
-            sink = sink.wrapping_add(answers_summary(&answers).len());
-        }
-        let ns = t.elapsed().as_nanos() as f64 / iters as f64;
-        println!(
-            "answers_summary(2xA): {ns:.1} ns/call saved per store when no recorder (sink={sink})"
-        );
     }
 
     #[test]

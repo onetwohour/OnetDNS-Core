@@ -1248,31 +1248,34 @@ impl NativeServer {
             return;
         };
         let timer = onetdns_control::RequestTimer::start_at(now);
-        let Some(flags) = out.buf.get(3) else {
+        if out.buf.len() < 4 {
             return;
-        };
-        let rcode = ResponseCode(u16::from(flags & 0x0f));
+        }
         let client = match client {
             Some(client) => client,
             None => self.identify(ctx),
         };
-        let qname = ApName::from_uncompressed_wire(scanned.qname);
+        let qname = onetdns_control::QueryName::Wire(scanned.qname);
         let (log, stat) = self.filter.load().client_log_stat(&client);
         self.rec_rc_diag_with(
             recorder,
             &client,
             Action::Resolved,
-            qname.as_ref(),
+            qname,
             Some(ApRt(scanned.qtype)),
-            rcode,
-            "",
-            "",
+            crate::native::observe::wire_rcode(&out.buf),
             "",
             log,
             stat,
             None,
+            onetdns_control::EventDiag {
+                flags: crate::native::observe::scanned_query_flags(scanned)
+                    | crate::native::observe::wire_response_flags(&out.buf),
+                response_size: crate::native::observe::wire_size(&out.buf),
+                ..Default::default()
+            },
         );
-        recorder.record_latency_for(timer.elapsed_us(), stat, qname.as_ref());
+        recorder.record_latency_for(timer.elapsed_us(), stat, qname);
     }
 }
 

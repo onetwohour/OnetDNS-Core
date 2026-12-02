@@ -209,15 +209,15 @@ Maximum recent query-log entries kept in memory and exposed to the dashboard. At
 ### `querylog_retention_secs`
 
 **Type:** integer  
-**Default:** `0`
+**Default:** `7776000` (90 days)
 
 **TOML:**
 
 ```toml
-querylog_retention_secs = 0
+querylog_retention_secs = 7776000
 ```
 
-Removes query-log entries older than this age from memory.
+Removes query-log entries older than this, in memory and in `querylog_dir`. `0` keeps them until `querylog_size` or `querylog_max_bytes` removes them.
 
 **Unit:** seconds.
 
@@ -232,7 +232,7 @@ Removes query-log entries older than this age from memory.
 anonymize_client_ip = false
 ```
 
-Clears the tail of client addresses in the query log and statistics, keeping the leading bits set by `anonymize_client_ip_v4_prefix` and `anonymize_client_ip_v6_prefix`. Server log lines keep whole addresses.
+Clears the tail of client addresses in the query log and statistics, keeping the leading bits set by `anonymize_client_ip_v4_prefix` and `anonymize_client_ip_v6_prefix`. Turning it on also rewrites the records already in `querylog_dir`. Server log lines keep whole addresses.
 
 ### `anonymize_client_ip_v4_prefix`
 
@@ -285,6 +285,36 @@ querylog_file = "/var/log/OnetDNS/querylog.jsonl"
 ```
 
 File used to save the recent query log and restore it on the next start.
+
+### `querylog_dir`
+
+**Type:** string
+**Default:** not set
+
+**TOML:**
+
+```toml
+querylog_dir = "/var/lib/OnetDNS/querylog"
+```
+
+Directory that keeps every logged query on disk for search. When not set, `querylog` next to the configuration file is used; if it cannot be opened, the server logs a warning and runs without it. A directory set here that cannot be opened is a configuration error. An empty string turns it off.
+
+When the directory is empty, the log saved in `querylog_file` is imported into it once.
+
+### `querylog_max_bytes`
+
+**Type:** integer
+**Default:** `1073741824` (1 GiB)
+
+**TOML:**
+
+```toml
+querylog_max_bytes = 1073741824
+```
+
+Largest size of `querylog_dir`; past it, the oldest records are deleted. A value below 16 MiB is read as 16 MiB and reported as a warning.
+
+**Unit:** bytes.
 
 ### `stats_retention_secs`
 

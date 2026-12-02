@@ -126,16 +126,31 @@ fn tag_of<'a>(operation: &Operation<'a>) -> &'a str {
     }
 }
 
+/// A description column only when some parameter has a description.
 fn render_parameters(out: &mut String, parameters: &[Json]) {
-    out.push_str("| Parameter | In | Type |\n|---|---|---|\n");
+    let described = parameters
+        .iter()
+        .any(|parameter| text(parameter, "description").is_some());
+    if described {
+        out.push_str("| Parameter | In | Type | Description |\n|---|---|---|---|\n");
+    } else {
+        out.push_str("| Parameter | In | Type |\n|---|---|---|\n");
+    }
     for parameter in parameters {
         let schema = parameter.get("schema").unwrap_or(&Json::Null);
         out.push_str(&format!(
-            "| `{}` | {} | {} |\n",
+            "| `{}` | {} | {} |",
             text(parameter, "name").unwrap_or(""),
             text(parameter, "in").unwrap_or(""),
             type_name(schema)
         ));
+        if described {
+            out.push_str(&format!(
+                " {} |",
+                prose(text(parameter, "description").unwrap_or(""))
+            ));
+        }
+        out.push('\n');
     }
     out.push('\n');
 }

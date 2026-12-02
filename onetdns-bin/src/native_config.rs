@@ -1,7 +1,7 @@
 //! Builds the query handler's policy, access control, rate limits, and fast-path gates from the
 //! config.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use onetdns_config::{AclUnlisted, BackendKind, BlockResponseKind, Config, EcsMode};
@@ -575,15 +575,13 @@ fn parse_time_window(
     })
 }
 
-/// Whether anything reads the collected statistics and query log: the dashboard and REST when there
-/// is a control listen address, or the files when configured. With none, the events built per query
-/// are discarded as soon as they are made.
-pub(crate) fn telemetry_consumed(cfg: &Config) -> bool {
-    let has_file = |path: &Option<PathBuf>| {
-        path.as_ref()
-            .is_some_and(|path| !path.as_os_str().is_empty())
-    };
-    cfg.control_listen.is_some() || has_file(&cfg.stats_file) || has_file(&cfg.querylog_file)
+/// Whether the dashboard, a saved file, or the query log directory reads what is collected.
+pub(crate) fn telemetry_consumed(cfg: &Config, config_path: Option<&Path>) -> bool {
+    let persist = crate::hot_apply::persist_opts(cfg, config_path);
+    cfg.control_listen.is_some()
+        || persist.stats_file.is_some()
+        || persist.querylog_file.is_some()
+        || (cfg.querylog && persist.querylog_store.is_some())
 }
 
 /// Cluster secret the server cookie secret derives from; None means each node uses a random secret.
@@ -1115,35 +1113,52 @@ mod tests {
         cfg.stats_file = None;
         cfg.querylog_file = None;
         assert!(
-            !telemetry_consumed(&cfg),
+            !telemetry_consumed(&cfg, None),
             "볼 곳이 하나도 없는데 모으기로 했습니다"
         );
 
         cfg.control_listen = Some("127.0.0.1:8553".parse().unwrap());
         assert!(
-            telemetry_consumed(&cfg),
+            telemetry_consumed(&cfg, None),
             "관리 수신 주소가 있으면 모아야 합니다"
         );
         cfg.control_listen = None;
 
         cfg.stats_file = Some(PathBuf::from("/var/lib/onetdns/stats.json"));
         assert!(
-            telemetry_consumed(&cfg),
+            telemetry_consumed(&cfg, None),
             "통계 저장 파일이 있으면 모아야 합니다"
         );
         cfg.stats_file = None;
 
         cfg.querylog_file = Some(PathBuf::from("/var/lib/onetdns/querylog.jsonl"));
         assert!(
-            telemetry_consumed(&cfg),
+            telemetry_consumed(&cfg, None),
             "질의 기록 파일이 있으면 모아야 합니다"
         );
 
         // An empty path means off; configs with the key left and the value cleared do occur.
         cfg.querylog_file = Some(PathBuf::new());
         assert!(
-            !telemetry_consumed(&cfg),
+            !telemetry_consumed(&cfg, None),
             "빈 경로를 저장 파일이 있는 것으로 셌습니다"
+        );
+
+        let config = Path::new("/etc/onetdns/OnetDNS.toml");
+        assert!(
+            telemetry_consumed(&cfg, Some(config)),
+            "설정 파일 옆의 질의 로그 폴더를 세지 않았습니다"
+        );
+        cfg.querylog = false;
+        assert!(
+            !telemetry_consumed(&cfg, Some(config)),
+            "질의 로그가 꺼져 있는데 폴더 때문에 모으기로 했습니다"
+        );
+        cfg.querylog = true;
+        cfg.querylog_dir = Some(PathBuf::new());
+        assert!(
+            !telemetry_consumed(&cfg, Some(config)),
+            "질의 로그 폴더를 껐는데 모으기로 했습니다"
         );
     }
 

@@ -241,8 +241,10 @@ Top-level keys are indexed alphabetically below.
 [`query_source_v6`](upstreams.md#query_source_v6)
 [`query_timeout_secs`](core.md#query_timeout_secs)
 [`querylog`](administration.md#querylog)
+[`querylog_dir`](administration.md#querylog_dir)
 [`querylog_file`](administration.md#querylog_file)
 [`querylog_ignored`](administration.md#querylog_ignored)
+[`querylog_max_bytes`](administration.md#querylog_max_bytes)
 [`querylog_retention_secs`](administration.md#querylog_retention_secs)
 [`querylog_size`](administration.md#querylog_size)
 

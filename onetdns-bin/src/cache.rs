@@ -941,7 +941,7 @@ impl Resolver for CacheLayer {
             {
                 if let Some(recorder) = &self.recorder {
                     recorder.record_cache(true);
-                    onetdns_forward::note_response_source("cache");
+                    onetdns_forward::note_cache_hit();
                 }
                 return ResolveOutcome::Response(cached_message(
                     req,
@@ -956,7 +956,7 @@ impl Resolver for CacheLayer {
         if let Some(rcode) = self.cache.failure_hit(request_key.as_slice()) {
             if let Some(recorder) = &self.recorder {
                 recorder.record_cache(true);
-                onetdns_forward::note_response_source("cache");
+                onetdns_forward::note_cache_hit();
             }
             return ResolveOutcome::Response(cached_message(
                 req,
@@ -1022,7 +1022,7 @@ impl Resolver for CacheLayer {
                 {
                     if let Some(recorder) = &self.recorder {
                         recorder.record_cache(true);
-                        onetdns_forward::note_response_source("cache");
+                        onetdns_forward::note_cache_hit();
                     }
                     return Ok(cached_message(
                         req,
@@ -1037,7 +1037,7 @@ impl Resolver for CacheLayer {
             if let Some(rcode) = self.cache.failure_hit(flight_key.key().as_slice()) {
                 if let Some(recorder) = &self.recorder {
                     recorder.record_cache(true);
-                    onetdns_forward::note_response_source("cache");
+                    onetdns_forward::note_cache_hit();
                 }
                 return Ok(cached_message(req, rcode, vec![], vec![], vec![], false));
             }
@@ -1429,7 +1429,7 @@ mod tests {
             .prepare(
                 &old_response.try_encode().unwrap(),
                 0,
-                String::new(),
+                &[],
                 now,
                 candidate.lifetime_secs(),
             )
@@ -1478,7 +1478,7 @@ mod tests {
             .prepare(
                 &response.try_encode().unwrap(),
                 7,
-                String::new(),
+                &[],
                 now,
                 candidate.lifetime_secs(),
             )
@@ -2316,7 +2316,7 @@ mod tests {
             .prepare(
                 &stale.try_encode().unwrap(),
                 0,
-                String::new(),
+                &[],
                 now,
                 candidate.lifetime_secs(),
             )

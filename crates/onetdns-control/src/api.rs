@@ -3333,12 +3333,12 @@ fn handle_conn_inner(
             "Malformed HTTP request line",
         );
     }
-    // The query string is not part of the path; left on, `/?x=1` and `/healthz?src=lb` would 404
+    // Routes match the path alone; with the query string, `/?x=1` and `/healthz?src=lb` would 404
     // or 401. Only the path goes to the audit log.
-    let path = match target.find('?') {
-        Some(mark) => target[..mark].to_string(),
-        None => target,
-    };
+    let path = target
+        .split_once('?')
+        .map_or(target.as_str(), |(path, _)| path)
+        .to_string();
     let mut content_length: Option<usize> = None;
     let mut content_type: Option<String> = None;
     let mut auth = String::new();
@@ -3705,7 +3705,7 @@ fn handle_conn_inner(
         );
     }
 
-    let (status, ctype, resp) = route(&method, &path, &auth, &session, &body, &caller, st);
+    let (status, ctype, resp) = route(&method, &target, &auth, &session, &body, &caller, st);
     write_simple(stream, status, ctype, "", &resp)
 }
 
@@ -4688,13 +4688,14 @@ fn event_json(e: &QueryEvent) -> String {
 /// document; a test enforces they match.
 fn route(
     method: &str,
-    path: &str,
+    target: &str,
     auth: &str,
     session: &str,
     body: &str,
     caller: &Caller,
     st: &AppState,
 ) -> (&'static str, &'static str, Vec<u8>) {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let peer_s = caller.label();
 
     if method == "GET" {
@@ -4870,7 +4871,8 @@ fn route(
             }
         }
     } else {
-        let mut dispatch = || route_dispatch(method, path, session, body, caller.filter_apply, st);
+        let mut dispatch =
+            || route_dispatch(method, path, query, session, body, caller.filter_apply, st);
         let (status, ctype, text) = if requires_control_mutation_lock(method, path) {
             (st.controls.cluster_write)(method, path, body, &mut dispatch)
         } else {
@@ -4902,6 +4904,7 @@ fn route(
 fn route_dispatch(
     method: &str,
     path: &str,
+    query: &str,
     session: &str,
     body: &str,
     filter_apply: FilterApply,
@@ -5031,6 +5034,18 @@ fn route_dispatch(
         ("GET", "/v1/stats") => ("200 OK", "application/json", stats_json(st)),
         ("GET", "/v1/metrics") => ("200 OK", "application/json", metrics_only_json(st)),
         ("GET", "/v1/queries") => ("200 OK", "application/json", recent_json(st)),
+        ("GET", "/v1/querylog/search") => match crate::querylog::LogQuery::from_params(query) {
+            Ok((search, limit)) => (
+                "200 OK",
+                "application/json",
+                st.stats.search_json(&search, limit),
+            ),
+            Err(error) => (
+                "400 Bad Request",
+                "application/json",
+                format!("{{\"error\":{}}}", json::escape(&error)),
+            ),
+        },
         ("GET", "/v1/top") => ("200 OK", "application/json", top_json(st)),
         ("GET", "/v1/audit") => ("200 OK", "application/json", st.audit.json()),
         ("GET", "/v1/backup") => ("200 OK", "application/json", (st.controls.export)()),
@@ -5765,6 +5780,23 @@ fn openapi_json() -> String {
     "/v1/restore": { "post": { "tags": ["Filtering"], "summary": "Restore a user filter data backup (replaces everything)", "requestBody": { "content": { "application/json": { "schema": { "type": "object" } } } }, "responses": { "200": { "description": "{block,allow}" }, "400": { "description": "Invalid input" } } } },
     "/v1/safesearch": { "post": { "tags": ["Filtering"], "summary": "Change the safe search setting", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "enable": { "type": "boolean" } }, "required": ["enable"] } } } }, "responses": { "200": { "description": "{safe_search}" }, "400": { "description": "Could not save the config file" } } } },
     "/v1/password": { "post": { "tags": ["Authentication"], "summary": "Change the signed-in user's password and revoke all of that user's sessions", "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "current_password": { "type": "string" }, "new_password": { "type": "string", "minLength": 12 } }, "required": ["current_password","new_password"] } } } }, "responses": { "200": { "description": "{changed,reloading}" }, "403": { "description": "Current password does not match" } } } },
+    "/v1/querylog/search": { "get": { "tags": ["Statistics and logs"], "summary": "Search logged queries, newest first", "description": "Reads the query log directory, or the recent query log while the directory is off. Conditions combine with AND; an empty value is ignored. A page that reaches the read limit ends early: pass next_before as before to continue.", "parameters": [
+      { "name": "q", "in": "query", "description": "Text in the name, answers, or rule, ignoring case", "schema": { "type": "string" } },
+      { "name": "domain", "in": "query", "description": "This name and names below it", "schema": { "type": "string" } },
+      { "name": "client", "in": "query", "description": "Client address or CIDR range", "schema": { "type": "string" } },
+      { "name": "client_id", "in": "query", "description": "Client ID, exact", "schema": { "type": "string" } },
+      { "name": "action", "in": "query", "description": "Comma-separated: resolved, blocked, rewritten, denied, throttled, servfail, refused", "schema": { "type": "string" } },
+      { "name": "transport", "in": "query", "description": "Comma-separated: do53-udp, do53-tcp, dot, doh, doh3, doq, dnscrypt", "schema": { "type": "string" } },
+      { "name": "rcode", "in": "query", "description": "Response code name, such as NXDOMAIN", "schema": { "type": "string" } },
+      { "name": "qtype", "in": "query", "description": "Query type name, such as AAAA", "schema": { "type": "string" } },
+      { "name": "upstream", "in": "query", "description": "Text in the upstream name, ignoring case", "schema": { "type": "string" } },
+      { "name": "flags", "in": "query", "description": "Comma-separated flags that must be set: cache_hit, secure, truncated, authenticated, edns, do, cd, rd, authoritative", "schema": { "type": "string" } },
+      { "name": "not_flags", "in": "query", "description": "Comma-separated flags that must not be set", "schema": { "type": "string" } },
+      { "name": "since", "in": "query", "description": "Unix time in milliseconds, inclusive", "schema": { "type": "integer" } },
+      { "name": "until", "in": "query", "description": "Unix time in milliseconds, exclusive", "schema": { "type": "integer" } },
+      { "name": "before", "in": "query", "description": "Only IDs below this: next_before from the previous page", "schema": { "type": "integer" } },
+      { "name": "limit", "in": "query", "description": "From 1 to 1000; 100 when not given", "schema": { "type": "integer" } }
+    ], "responses": { "200": { "description": "{queries,next_before,unreadable_blocks,stored_bytes}" }, "400": { "description": "{error}" } } } },
     "/v1/querylog/clear": { "post": { "tags": ["Statistics and logs"], "summary": "Clear the recent query log", "responses": { "200": { "description": "{cleared}" } } } },
     "/v1/config/validate": { "post": { "tags": ["Configuration"], "summary": "Check whether a TOML fragment is valid when merged into the current config. The actual config is not changed", "requestBody": { "content": { "text/plain": { "schema": { "type": "string" } } } }, "responses": { "200": { "description": "{valid:true}" }, "400": { "description": "{valid:false,error}" } } } },
     "/v1/config/diff": { "post": { "tags": ["Configuration"], "summary": "Compare a TOML fragment with the current config file and show which entries change and how they are applied", "requestBody": { "content": { "text/plain": { "schema": { "type": "string" } } } }, "responses": { "200": { "description": "{added[],removed[],changed[],effective_changed[],hot_reload[],service_restart[],restart_required}" }, "400": { "description": "Returns the error when the proposed config is invalid" } } } },
@@ -7224,6 +7256,25 @@ mod tests {
     fn call_session(st: &AppState, m: &str, p: &str, session: &str, body: &str) -> (u16, String) {
         let (s, _ct, b) = route(m, p, "", session, body, &Caller::direct(None), st);
         (status_code(s), String::from_utf8(b).expect("텍스트 응답"))
+    }
+
+    #[test]
+    /// The parameters come from the query string, and a bad one is a 400 that names it.
+    fn a_read_only_token_searches_the_query_log() {
+        let st = test_state("adm", "ro");
+        let (status, body) = call(
+            &st,
+            "GET",
+            "/v1/querylog/search?action=blocked&limit=5",
+            "ro",
+            "",
+        );
+        assert_eq!(status, 200, "{body}");
+        let page = json::parse(&body).unwrap();
+        assert!(page.get("queries").and_then(json::Json::as_array).is_some());
+        let (status, body) = call(&st, "GET", "/v1/querylog/search?limit=0", "ro", "");
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("limit"), "{body}");
     }
 
     #[test]

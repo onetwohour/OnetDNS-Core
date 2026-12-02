@@ -1198,9 +1198,10 @@ impl ServeShared {
     fn open_metrics(
         &self,
         cfg: &Config,
+        config_path: Option<&std::path::Path>,
         successor: bool,
     ) -> BoxResult<(onetdns_control::Recorder, onetdns_control::Stats)> {
-        let persist_opts = hot_apply::persist_opts(cfg);
+        let persist_opts = hot_apply::persist_opts(cfg, config_path);
         let mut slot = self.metrics.lock_recover();
         if let Some((recorder, stats)) = slot.as_ref() {
             onetdns_core::info!(
@@ -1221,6 +1222,7 @@ impl ServeShared {
             onetdns_core::info!(
                 event = "stats.persistence_reconfigured",
                 querylog_file = ?persist_opts.querylog_file,
+                querylog_dir = ?persist_opts.querylog_store.as_ref().map(|store| &store.dir),
                 stats_file = ?persist_opts.stats_file,
                 flush_secs = persist_opts.flush_secs,
                 "Updated storage settings for statistics and the query log"
@@ -1244,7 +1246,7 @@ impl ServeShared {
             },
         );
         pair.1.flush_persisted().with_context(|| {
-            "Could not start management because the statistics or query log file cannot be used"
+            "Could not start management because the statistics or query log storage cannot be used"
         })?;
         onetdns_core::debug!(
             event = "stats.channel_created",
@@ -1758,12 +1760,13 @@ pub fn serve(
     let config_prev = shared.previous_config_text.clone();
     let applied_config_text = shared.applied_config_text.clone();
 
-    let (recorder, stats) = shared.open_metrics(&cfg, exclusive.deferred())?;
-    recorder.set_collecting(telemetry_consumed(&cfg));
+    let (recorder, stats) =
+        shared.open_metrics(&cfg, config_path.as_deref(), exclusive.deferred())?;
+    recorder.set_collecting(telemetry_consumed(&cfg, config_path.as_deref()));
     exclusive
         .install(
             &Arc::default(),
-            handoff::persistence_restart(stats.clone()),
+            handoff::persistence_restart(stats.clone(), config_path.clone()),
             &cfg,
         )
         .map_err(std::io::Error::other)?;
@@ -1798,6 +1801,7 @@ pub fn serve(
         blocklist_resolver_slot: blocklist_resolver_slot.clone(),
         revocation_resolver_slot: revocation_resolver_slot.clone(),
         cache_slot: cache_slot.clone(),
+        config_path: config_path.clone(),
     });
 
     // The control plane is built even without a listen address, so adding one later only opens
@@ -1950,6 +1954,7 @@ pub fn serve(
         forward_stats: forward_stats.clone(),
         upstream_seed,
         upstream_stats_path: upstream_stats_path(config_path.as_deref()),
+        config_path: config_path.clone(),
     };
     let stopping = || {
         external_stop

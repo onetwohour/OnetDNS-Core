@@ -64,7 +64,10 @@ pub(crate) fn anonymize_prefixes(cfg: &Config) -> Option<onetdns_control::Anonym
 }
 
 /// An empty path turns that storage off.
-pub(crate) fn persist_opts(cfg: &Config) -> onetdns_control::PersistOpts {
+pub(crate) fn persist_opts(
+    cfg: &Config,
+    config_path: Option<&std::path::Path>,
+) -> onetdns_control::PersistOpts {
     onetdns_control::PersistOpts {
         querylog_file: cfg
             .querylog_file
@@ -75,7 +78,25 @@ pub(crate) fn persist_opts(cfg: &Config) -> onetdns_control::PersistOpts {
             .clone()
             .filter(|path| !path.as_os_str().is_empty()),
         flush_secs: cfg.persist_flush_secs,
+        querylog_store: querylog_store(cfg, config_path),
     }
+}
+
+/// Unset: `querylog` beside the config file, skipped with a warning if it cannot be opened.
+fn querylog_store(
+    cfg: &Config,
+    config_path: Option<&std::path::Path>,
+) -> Option<onetdns_control::StoreOpts> {
+    let (dir, optional) = match &cfg.querylog_dir {
+        Some(dir) if dir.as_os_str().is_empty() => return None,
+        Some(dir) => (dir.clone(), false),
+        None => (config_path?.parent()?.join("querylog"), true),
+    };
+    Some(onetdns_control::StoreOpts {
+        dir,
+        max_bytes: cfg.querylog_store_bytes(),
+        optional,
+    })
 }
 
 /// The handles of this generation that a hot apply swaps.
@@ -116,6 +137,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) revocation_resolver_slot: Arc<Mutex<http::HostResolver>>,
     /// `None` until the chain is built.
     pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
+    pub(crate) config_path: Option<std::path::PathBuf>,
 }
 
 /// What `prepare` built, not yet in the running state. The steps are separate functions so
@@ -261,7 +283,8 @@ impl HotApplyDeps {
 
         // A dashboard address or storage file can appear or vanish here, and without a new
         // generation the startup decision would otherwise stay.
-        self.recorder.set_collecting(telemetry_consumed(next));
+        self.recorder
+            .set_collecting(telemetry_consumed(next, self.config_path.as_deref()));
         onetdns_core::info!(
             event = "config.runtime_hot_applied",
             changed = changed.len(),
@@ -504,6 +527,7 @@ impl HotApplyDeps {
             edge_services,
             dhcp_slot,
             dhcp6_slot,
+            config_path,
             ..
         } = self;
 
@@ -570,12 +594,12 @@ impl HotApplyDeps {
             }
             undo.push(|| {
                 stats
-                    .reconfigure_persist(persist_opts(previous))
+                    .reconfigure_persist(persist_opts(previous, config_path.as_deref()))
                     .map_err(storage_error)
             });
             undo.check(
                 stats
-                    .reconfigure_persist(persist_opts(next))
+                    .reconfigure_persist(persist_opts(next, config_path.as_deref()))
                     .map_err(storage_error),
             )?;
         }

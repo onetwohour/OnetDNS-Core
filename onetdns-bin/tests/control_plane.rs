@@ -53,7 +53,7 @@ const METRICS_REQUIRED: &[&str] = &[
     "disabling_persistence_flushes_the_previous_files",
     "persistence_paths_can_change_without_resetting_stats",
     "clear_recent_keeps_memory_when_persistent_clear_fails",
-    "crate::persist::save_querylog(path, &VecDeque::<QueryEvent>::new())?;",
+    "crate::persist::save_querylog(path, std::iter::empty())?;",
     "event = \"metrics.minute_summary\"",
     "event = \"stats.slot_full\"",
     "dropped_log_events",

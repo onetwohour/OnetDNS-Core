@@ -13,6 +13,7 @@ dashboard = []
 onetdns-core.workspace = true
 onetdns-proto.workspace = true
 onetdns-tls.workspace = true
+onetdns-security.workspace = true
 sha2.workspace = true
 sha1.workspace = true
 hmac.workspace = true

@@ -211,7 +211,7 @@ impl NativeServer {
         let resolved = self.complete_answer(&mut scope, f, resolved)?;
         let mut response = self.apply_response_policy(&mut scope, f, policy, &filter, resolved)?;
 
-        self.rec_final_answer(&scope.client, &scope.qname, scope.qtype, &response);
+        self.rec_final_answer(&scope.client, request, &scope.qname, scope.qtype, &response);
         normalize_recursive_response(&mut response, request);
         ControlFlow::Continue(Some(finalize(response, scope.resp_edns.take())))
     }
@@ -568,9 +568,7 @@ impl NativeServer {
                         Action::Blocked,
                         Some(qname),
                         Some(qtype),
-                        block_rcode(&br, qtype),
-                        "",
-                        "",
+                        onetdns_control::Rcode::Code(block_rcode(&br, qtype).0),
                         rule.as_match(),
                     );
                     return ControlFlow::Break(scope.reply(

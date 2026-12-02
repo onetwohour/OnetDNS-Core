@@ -338,7 +338,7 @@ impl NativeServer {
                     self.rec_dropped(&cl.client, &q.name, q.qtype, "");
                     continue;
                 }
-                None => self.rec_final_answer(&cl.client, &q.name, q.qtype, &resp),
+                None => self.rec_final_answer(&cl.client, req, &q.name, q.qtype, &resp),
             }
             self.rec_latency(&cl.client, Some(&q.name), timer.elapsed_us());
             w.clear();
@@ -365,12 +365,16 @@ impl NativeServer {
                             FilterVerdict::Allow
                         ));
                 if storable {
+                    let mut log_answers = Vec::new();
+                    if self.events().is_some() {
+                        onetdns_control::querylog::encode_answers(&mut log_answers, &resp.answers);
+                    }
                     fast_path.store_wire_response(
                         cl.epoch,
                         scanned.key(),
                         &w.buf,
                         f.wire_tag(filter),
-                        String::new(),
+                        &log_answers,
                         std::time::Instant::now(),
                     );
                 }

@@ -120,7 +120,7 @@ fn hot_apply_redecides_whether_to_collect() {
         .find("event = \"config.runtime_hot_applied\"")
         .expect("교체 성공 지점을 찾지 못했습니다");
     assert!(
-        HOT_APPLY_RS[end..end + done].contains("set_collecting(telemetry_consumed(next))"),
+        HOT_APPLY_RS[end..end + done].contains("set_collecting(telemetry_consumed(next,"),
         "교체 성공 경로가 통계 수집 여부를 다시 정하지 않습니다. 시작할 때의 \
          판정이 그대로 남아 관리 주소를 열어도 대시보드가 비어 있게 됩니다."
     );

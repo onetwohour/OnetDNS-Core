@@ -5,6 +5,7 @@ pub mod dnstap;
 pub mod metrics;
 pub mod password;
 mod persist;
+pub mod querylog;
 
 pub use api::{
     adopt_credential_key, clear_acme_http01, credential_key, serve, serve_https_listener,
@@ -14,7 +15,8 @@ pub use api::{
 };
 pub use dnstap::{DnstapProtocol, DnstapWriter};
 pub use metrics::{
-    channel, Action, AnonymizePrefixes, EventDiag, Metrics, MetricsSnapshot, PersistOpts,
-    QueryEvent, Recorder, RecorderOpts, RequestTimer, Stats, TopLists,
+    channel, Action, AnonymizePrefixes, Metrics, MetricsSnapshot, PersistOpts, QueryEvent,
+    QueryName, Recorder, RecorderOpts, RequestTimer, Stats, StoreOpts, TopLists,
 };
 pub use password::{hash_password, verify_password, PasswordError};
+pub use querylog::{flag, Answers, EventDiag, Rcode};

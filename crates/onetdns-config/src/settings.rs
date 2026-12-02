@@ -16,6 +16,8 @@ const MAX_UPSTREAMS_PER_RESOLVER: usize = 256;
 const MAX_DYNAMIC_RECORD_VALUES: usize = 64;
 /// Larger values are read as this cap rather than refused, since a released version accepted them.
 const MAX_QUERYLOG_SIZE: usize = 1_000_000;
+/// Below this, segments would be deleted about as fast as they fill.
+const MIN_QUERYLOG_MAX_BYTES: u64 = 16 << 20;
 /// Hard security limit on NSEC3 iterations the validator accepts.
 const MAX_VALIDATOR_NSEC3_ITERATIONS: u16 = 150;
 /// DNS-over-HTTP/3 servers used when no upstream is configured. Some networks intercept plain
@@ -983,6 +985,11 @@ pub struct Config {
 
     pub querylog_file: Option<PathBuf>,
 
+    /// Not set: `querylog` next to the config file. Empty: off.
+    pub querylog_dir: Option<PathBuf>,
+
+    pub querylog_max_bytes: u64,
+
     pub stats_file: Option<PathBuf>,
 
     pub persist_flush_secs: u64,
@@ -1273,13 +1280,15 @@ impl Default for Config {
             log_level: None,
             querylog: true,
             querylog_size: 200,
-            querylog_retention_secs: 0,
+            querylog_retention_secs: 90 * 86_400,
             anonymize_client_ip: false,
             anonymize_client_ip_v4_prefix: 24,
             anonymize_client_ip_v6_prefix: 48,
             querylog_ignored: vec![],
             stats_retention_secs: 0,
             querylog_file: None,
+            querylog_dir: None,
+            querylog_max_bytes: 1 << 30,
             stats_file: None,
             persist_flush_secs: 30,
             dnstap_file: None,
@@ -1766,6 +1775,11 @@ impl Config {
         self.querylog_size.clamp(1, MAX_QUERYLOG_SIZE)
     }
 
+    /// The most the query log directory may hold.
+    pub fn querylog_store_bytes(&self) -> u64 {
+        self.querylog_max_bytes.max(MIN_QUERYLOG_MAX_BYTES)
+    }
+
     /// The AD bit set by an upstream is never trusted: recursion validates along referrals, and
     /// forwarding builds the chain by asking upstreams for DNSKEY and DS. Everything reporting
     /// validation as on must use this, or operators would trust unvalidated answers.
@@ -1857,6 +1871,11 @@ impl Config {
         if self.querylog_size > MAX_QUERYLOG_SIZE {
             soft.push(format!(
                 "`querylog_size` is above {MAX_QUERYLOG_SIZE}; the query log keeps the newest {MAX_QUERYLOG_SIZE} entries"
+            ));
+        }
+        if self.querylog_max_bytes < MIN_QUERYLOG_MAX_BYTES {
+            soft.push(format!(
+                "`querylog_max_bytes` is below {MIN_QUERYLOG_MAX_BYTES}; the query log directory may hold {MIN_QUERYLOG_MAX_BYTES} bytes"
             ));
         }
         for (key, name) in [
@@ -3378,6 +3397,8 @@ impl Config {
             self.stats_retention_secs.to_string(),
         );
         kv("querylog_file", opt_p(&self.querylog_file));
+        kv("querylog_dir", opt_p(&self.querylog_dir));
+        kv("querylog_max_bytes", self.querylog_max_bytes.to_string());
         kv("stats_file", opt_p(&self.stats_file));
         kv("persist_flush_secs", self.persist_flush_secs.to_string());
         kv("dnstap_file", opt_p(&self.dnstap_file));
@@ -3923,6 +3944,7 @@ fn strict_check(root: &Value) -> Result<(), ConfigError> {
         "nsid",
         "query_source",
         "query_source_v6",
+        "querylog_dir",
         "querylog_file",
         "ra_prefix",
         "run_as_user",
@@ -4112,6 +4134,7 @@ fn strict_check(root: &Value) -> Result<(), ConfigError> {
         "persist_flush_secs",
         "prefetch_interval_secs",
         "query_timeout_secs",
+        "querylog_max_bytes",
         "querylog_retention_secs",
         "ra_interval",
         "serve_expired_client_timeout_ms",
@@ -5921,6 +5944,8 @@ const KNOWN_KEYS: &[&str] = &[
     "querylog_ignored",
     "stats_retention_secs",
     "querylog_file",
+    "querylog_dir",
+    "querylog_max_bytes",
     "stats_file",
     "persist_flush_secs",
     "dnstap_file",
@@ -6452,6 +6477,8 @@ pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
     c.querylog_ignored = gstrvec(root, "querylog_ignored");
     c.stats_retention_secs = gu64(root, "stats_retention_secs", d.stats_retention_secs);
     c.querylog_file = gstr(root, "querylog_file").map(PathBuf::from);
+    c.querylog_dir = gstr(root, "querylog_dir").map(PathBuf::from);
+    c.querylog_max_bytes = gu64(root, "querylog_max_bytes", d.querylog_max_bytes);
     c.stats_file = gstr(root, "stats_file").map(PathBuf::from);
     c.persist_flush_secs = gu64(root, "persist_flush_secs", d.persist_flush_secs);
     c.dnstap_file = gstr(root, "dnstap_file").map(PathBuf::from);

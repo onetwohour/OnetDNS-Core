@@ -223,6 +223,7 @@ Query statistics, recent queries, the dashboard stream, Prometheus metrics, and 
 | GET | `/v1/audit` | read-only | Management actions and access denials |
 | GET | `/v1/dashboard/ws` | read-only | Dashboard WebSocket |
 | GET | `/metrics` | read-only | Prometheus exposition |
+| GET | `/v1/querylog/search` | read-only | Search logged queries, newest first |
 | POST | `/v1/querylog/clear` | admin | Clear the recent query log |
 
 #### `GET /v1/stats`
@@ -280,6 +281,33 @@ Sends query events, stats, top entries, and job status over one connection. Uses
 | Status | Response |
 |---|---|
 | 200 | text/plain 0.0.4 |
+
+#### `GET /v1/querylog/search`
+
+Reads the query log directory, or the recent query log while the directory is off. Conditions combine with AND; an empty value is ignored. A page that reaches the read limit ends early: pass next_before as before to continue.
+
+| Parameter | In | Type | Description |
+|---|---|---|---|
+| `q` | query | string | Text in the name, answers, or rule, ignoring case |
+| `domain` | query | string | This name and names below it |
+| `client` | query | string | Client address or CIDR range |
+| `client_id` | query | string | Client ID, exact |
+| `action` | query | string | Comma-separated: resolved, blocked, rewritten, denied, throttled, servfail, refused |
+| `transport` | query | string | Comma-separated: do53-udp, do53-tcp, dot, doh, doh3, doq, dnscrypt |
+| `rcode` | query | string | Response code name, such as NXDOMAIN |
+| `qtype` | query | string | Query type name, such as AAAA |
+| `upstream` | query | string | Text in the upstream name, ignoring case |
+| `flags` | query | string | Comma-separated flags that must be set: cache_hit, secure, truncated, authenticated, edns, do, cd, rd, authoritative |
+| `not_flags` | query | string | Comma-separated flags that must not be set |
+| `since` | query | integer | Unix time in milliseconds, inclusive |
+| `until` | query | integer | Unix time in milliseconds, exclusive |
+| `before` | query | integer | Only IDs below this: next_before from the previous page |
+| `limit` | query | integer | From 1 to 1000; 100 when not given |
+
+| Status | Response |
+|---|---|
+| 200 | `{queries,next_before,unreadable_blocks,stored_bytes}` |
+| 400 | `{error}` |
 
 #### `POST /v1/querylog/clear`
 
