@@ -4051,7 +4051,7 @@ mod tests {
             flush_secs: 3_600,
             querylog_store: None,
         };
-        let (recorder, _stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
+        let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
         ask(&recorder, "logged.example", Action::Resolved, true);
         ask(&recorder, "counted.example", Action::Blocked, false);
         recorder.save_now().unwrap();
@@ -4071,6 +4071,8 @@ mod tests {
             saved.contains("counted.example"),
             "슬롯에 남은 통계 이벤트가 상위 목록에 저장되지 않았다: {saved}"
         );
+        // The last recorder saves once more as it stops, recreating the directory.
+        drop((recorder, stats));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
