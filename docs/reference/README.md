@@ -6,7 +6,7 @@ Read [Structured configuration entries](structures.md) for arrays of tables (`[[
 
 ## Using the reference
 
-- [Configuration](../configuration.md): file locations, validation, and applying changes.
+- [Configuration](../configuration.md): file locations, value syntax such as `"90d"` and `"1GiB"`, validation, and applying changes.
 - [Examples](../examples.md): deployable TOML patterns.
 - [Structured configuration entries](structures.md): exact TOML layout and nested fields, including the non-table formats.
 

@@ -1011,7 +1011,7 @@
             <sc-if value="{{ quickSettingsOpen }}"><div style="padding:16px 20px">
               <div style="display:grid;grid-template-columns:{{ g2 }};gap:12px;margin-bottom:16px">
                 <sc-for list="{{ cfgNums }}" as="f" hint-placeholder-count="5">
-                  <div><label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px">{{ f.label }} <span style="color:var(--faint);font-weight:500">({{ f.unit }})</span></label><input value="{{ f.value }}" aria-label="{{ f.label }}" onInput="{{ f.onInput }}" class="od-input od-mono" style="width:100%;min-width:0"><div style="font-size:12px;color:var(--muted);line-height:1.4;margin-top:5px">{{ f.help }}</div></div>
+                  <div><label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:5px">{{ f.label }}<sc-if value="{{ f.unit }}"><span style="margin-left:4px;color:var(--faint);font-weight:500">({{ f.unit }})</span></sc-if></label><div style="display:flex;align-items:center;gap:6px"><input value="{{ f.value }}" aria-label="{{ f.label }}" onInput="{{ f.onInput }}" onBlur="{{ f.onBlur }}" class="od-input od-mono" style="flex:1;width:100%;min-width:0"><sc-if value="{{ f.unitDd }}"><div onClick="{{ f.unitDd.toggle }}" onKeyDown="{{ f.unitDd.keyDown }}" role="button" tabIndex="0" aria-haspopup="listbox" aria-expanded="{{ f.unitDd.open }}" aria-label="{{ f.unitDd.ariaLabel }}" style="display:flex;align-items:center;gap:6px;flex:0 0 96px;width:96px;padding:9px 11px;border-radius:4px;border:1px solid var(--border);background:var(--surface2);color:var(--fg);font:inherit;font-size:12.5px;font-weight:500;cursor:pointer"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ f.unitDd.label }}</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"></path></svg></div></sc-if></div><div style="font-size:12px;color:var(--muted);line-height:1.4;margin-top:5px">{{ f.help }}</div></div>
                 </sc-for>
               </div>
               <label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:7px">차단 시 응답 방식</label>
@@ -1044,7 +1044,7 @@
                       <div style="font-size:12px;color:var(--muted);line-height:1.45;margin-top:3px;max-width:520px">{{ fd.help }}</div>
                     </div>
                     <sc-if value="{{ fd.isBool }}"><button onClick="{{ fd.onToggle }}" role="switch" aria-checked="{{ fd.boolValue }}" aria-label="{{ fd.toggleLabel }}" style="{{ fd.track }}"><span style="{{ fd.knob }}"></span></button></sc-if>
-                    <sc-if value="{{ fd.isNum }}"><span style="display:flex;align-items:center;gap:7px"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" class="od-input od-mono" style="flex:0 0 auto;width:120px;min-width:0"><span style="font-size:10px;color:var(--faint);min-width:36px">{{ fd.unit }}</span></span></sc-if>
+                    <sc-if value="{{ fd.isNum }}"><span style="display:flex;align-items:center;gap:7px"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" class="od-input od-mono" style="flex:0 0 auto;width:120px;min-width:0"><sc-if value="{{ fd.unitDd }}"><div onClick="{{ fd.unitDd.toggle }}" onKeyDown="{{ fd.unitDd.keyDown }}" role="button" tabIndex="0" aria-haspopup="listbox" aria-expanded="{{ fd.unitDd.open }}" aria-label="{{ fd.unitDd.ariaLabel }}" style="display:flex;align-items:center;gap:6px;flex:0 0 96px;width:96px;padding:9px 11px;border-radius:4px;border:1px solid var(--border);background:var(--surface2);color:var(--fg);font:inherit;font-size:12.5px;font-weight:500;cursor:pointer"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ fd.unitDd.label }}</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"></path></svg></div></sc-if><sc-if value="{{ fd.plainUnit }}"><span style="font-size:10px;color:var(--faint);min-width:36px">{{ fd.unit }}</span></sc-if></span></sc-if>
                     <sc-if value="{{ fd.isStr }}"><input value="{{ fd.value }}" aria-label="{{ fd.label }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" placeholder="(미설정)" class="od-input od-mono" style="flex:0 0 auto;width:210px;min-width:0"></sc-if>
                     <sc-if value="{{ fd.isSecret }}"><input type="password" autocomplete="new-password" value="{{ fd.value }}" aria-label="{{ fd.label }}" onInput="{{ fd.onInput }}" onBlur="{{ fd.onBlur }}" placeholder="(변경할 때만 입력)" class="od-input od-mono" style="flex:0 0 auto;width:210px;min-width:0"></sc-if>
                     <sc-if value="{{ fd.isEnum }}"><div onClick="{{ fd.dd.toggle }}" onKeyDown="{{ fd.dd.keyDown }}" role="button" tabIndex="0" aria-haspopup="listbox" aria-expanded="{{ fd.dd.open }}" aria-label="{{ fd.dd.ariaLabel }}" style="display:flex;align-items:center;gap:8px;width:180px;padding:9px 11px;border-radius:4px;border:1px solid var(--border);background:var(--surface2);color:var(--fg);font:inherit;font-size:12.5px;font-weight:500;cursor:pointer"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ fd.dd.label }}</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"></path></svg></div></sc-if>
@@ -3076,7 +3076,6 @@ Object.assign(I18N.en, {
   '{port}번 포트의 수신을 허용했습니다':'Allowed inbound traffic on port {port}',
   '{port}번 포트의 방화벽 규칙을 삭제했습니다':'Removed the firewall rule for port {port}',
   '{range} · 평균 QPS':'{range} · Average QPS','{range} · {bucket}당 질의 수':'{range} · queries per {bucket}','{n}초':'{n}s','{n}분':'{n}min','{n}시간':'{n}h','{h}시간 {m}분':'{h}h {m}min',
-  '{count}초':'{count} seconds',
   '{name} · {count}개':'{name} · {count}',
   '정상 응답':'Answered',
   '응답 변경':'Modified response'
@@ -3094,7 +3093,6 @@ Object.assign(I18N.ja, {
   '{port}번 포트의 수신을 허용했습니다':'ポート {port} の受信を許可しました',
   '{port}번 포트의 방화벽 규칙을 삭제했습니다':'ポート {port} のファイアウォール規則を削除しました',
   '{range} · 평균 QPS':'{range} · 平均 QPS','{range} · {bucket}당 질의 수':'{range} · {bucket}あたりのクエリ数','{n}초':'{n}秒','{n}분':'{n}分','{n}시간':'{n}時間','{h}시간 {m}분':'{h}時間{m}分',
-  '{count}초':'{count} 秒',
   '{name} · {count}개':'{name} · {count} 件',
   '정상 응답':'正常応答',
   '응답 변경':'応答変更'
@@ -4139,7 +4137,6 @@ Object.assign(I18N.zh, {
   "{n}분":"{n} 分钟",
   "{n}시간":"{n} 小时",
   "{h}시간 {m}분":"{h} 小时 {m} 分钟",
-  "{count}초":"{count} 秒",
   "{name} · {count}개":"{name} · {count} 个",
   "정상 응답":"正常应答",
   "응답 변경":"已改写应答",
@@ -4950,7 +4947,7 @@ class Component extends DCLogic {
 
     rootServers: [],
     cfg: { cacheSize:0, ttlMin:0, ttlMax:0, negTtl:0, blockMode:'nxdomain', edns:false, prefetch:false, upstreamTimeout:0, serveStale:false, cacheEnabled:true, recursionLimit:0, cnameLimit:8, dnameLimit:8 },
-    schema: [], schemaHot:[], schemaConditional:[], cfgRaw: {}, cfgApplied:{},
+    schema: [], schemaHot:[], schemaConditional:[], cfgRaw: {}, cfgApplied:{}, unitPick:{}, unitText:{},
     configStatus:{in_sync:true,source:'runtime',changed_keys:[],error:null},
     log: [],
     audit: [],
@@ -5895,7 +5892,7 @@ class Component extends DCLogic {
     this.setState(s=>({
       cfg:{...s.cfg,cacheSize:num(c.cache_size,s.cfg.cacheSize),ttlMin:num(c.min_ttl,s.cfg.ttlMin),ttlMax:num(c.max_ttl,s.cfg.ttlMax),
         negTtl:num(c.neg_min_ttl,s.cfg.negTtl),blockMode:(c.block_response||s.cfg.blockMode),edns:num(c.edns_buffer_size,1)>0,
-        prefetch:bl(c.prefetch),upstreamTimeout:num(c.query_timeout_secs,3)*1000,serveStale:num(c.serve_stale_secs,0)>0,
+        prefetch:bl(c.prefetch),upstreamTimeout:num(c.query_timeout_secs,3),serveStale:num(c.serve_stale_secs,0)>0,
         negMaxTtl:num(c.neg_max_ttl,86400),maxInflight:num(c.max_inflight,0),ednsBuf:num(c.edns_buffer_size,1232),cacheShards:num(c.cache_shards,0),
         serveStaleSecs:num(c.serve_stale_secs,0),staleReplyTtl:num(c.serve_expired_reply_ttl,30),prefetchInterval:num(c.prefetch_interval_secs,0),
         prefetchMinHits:num(c.prefetch_min_hits,0),prefetchTtlPct:num(c.prefetch_ttl_pct,0),blockedTtl:num(c.blocked_response_ttl,0),recursionLimit:num(c.recursion_limit,0),cnameLimit:num(c.cname_limit,8),dnameLimit:num(c.dname_limit,8),
@@ -6435,7 +6432,7 @@ class Component extends DCLogic {
       for(const [key,value] of Object.entries(obj||{})){raw[key]=value;if(this.sameConfigValue(value,state.cfgApplied&&state.cfgApplied[key])){delete draft[key];delete dirty[key];}else{draft[key]=value;dirty[key]=true;}}
       return {cfgRaw:raw,configDraft:draft,configDraftDirty:dirty};});
   }
-  setCfgNum=(sk,ck,toCfg)=>(e)=>{const raw=e.target.value;if(raw===''){this.setState(state=>({cfg:{...state.cfg,[sk]:''}}));return;}const n=Number(raw);if(!Number.isSafeInteger(n))return;const value=toCfg?toCfg(n):n;this.setState(state=>({cfg:{...state.cfg,[sk]:n}}));this.stageConfig({[ck]:value});};
+  setCfgNum=(sk,ck)=>(e)=>{const raw=e.target.value;if(raw===''){this.setState(state=>({cfg:{...state.cfg,[sk]:''}}));return;}const n=Number(raw);if(!Number.isSafeInteger(n))return;this.setState(state=>({cfg:{...state.cfg,[sk]:n}}));this.stageConfig({[ck]:n});};
   toggleCfgKey=(sk,ck,toCfg)=>()=>{const en=!this.state.cfg[sk];this.setState(state=>({cfg:{...state.cfg,[sk]:en}}));this.stageConfig({[ck]:toCfg?toCfg(en):en});};
   setBlockMode=(m)=>()=>{this.setState(state=>({cfg:{...state.cfg,blockMode:m}}));this.stageConfig({block_response:m});};
   cfgQueue(obj){this.stageConfig(obj);}
@@ -6448,6 +6445,36 @@ class Component extends DCLogic {
    */
   schemaSetNum=(key)=>(e)=>{const raw=String(e.target.value);this.stageConfig({[key]:raw===''?null:raw});};
   schemaCommitNum=(key)=>(e)=>{const raw=String(e.target.value).trim();if(raw==='')return;const n=Number(raw);if(!Number.isSafeInteger(n))return this.toastMsg('정수를 입력하세요',true);this.stageConfig({[key]:n});};
+  /** The unit picked for the key while the value divides by it, else the largest unit that does. */
+  unitStep(key,units,value){
+    const v=Number(value),whole=([,factor])=>Number.isSafeInteger(v)&&v%factor===0;
+    const picked=units.find(([suffix])=>suffix===(this.state.unitPick||{})[key]);
+    if(picked&&whole(picked))return picked;
+    return units.slice().reverse().find(unit=>v>0&&whole(unit))||units[0];
+  }
+  /** Typing pins the unit shown, so the box does not switch units mid-edit. */
+  unitInput(key,units,value,stage){
+    const [suffix,factor]=this.unitStep(key,units,value),typed=(this.state.unitText||{})[key],v=Number(value);
+    const text=typed!=null?typed:value==null||value===''?'':Number.isSafeInteger(v)?String(v/factor):String(value);
+    const set=(raw,size)=>{const s=String(raw).trim();if(s==='')return stage(null);if(!/^\d+$/.test(s))return;const n=Number(s)*size;if(Number.isSafeInteger(n))stage(n);};
+    return {
+      value:text,
+      onInput:(e)=>{const raw=e.target.value;this.setState(st=>({unitPick:{...st.unitPick,[key]:suffix},unitText:{...st.unitText,[key]:raw}}));set(raw,factor);},
+      onBlur:(e)=>{const raw=String(e.target.value).trim();this.setState(st=>{const unitText={...st.unitText};delete unitText[key];return {unitText};});if(raw!==''&&!/^\d+$/.test(raw))this.toastMsg('정수를 입력하세요',true);},
+      unitDd:this.mkDropdown('unit_'+key,suffix,units.map(([name])=>[name,this.unitName(name)]),(name)=>{const unit=units.find(([u])=>u===name);if(!unit)return;this.setState(st=>({unitPick:{...st.unitPick,[key]:name}}));if(text!=='')set(text,unit[1]);})
+    };
+  }
+  /** Sends unit settings as "90d", so the config file keeps the unit. */
+  unitWire(obj){
+    const out={...obj};
+    for(const [key,value] of Object.entries(obj||{})){
+      const fd=(this.state.schema||[]).find(x=>x.key===key),units=fd&&Array.isArray(fd.units)?fd.units:[];
+      if(!units.length||!Number.isSafeInteger(value))continue;
+      const [suffix,factor]=this.unitStep(key,units,value);
+      if(factor>1)out[key]=String(value/factor)+suffix;
+    }
+    return out;
+  }
   // 비밀 설정은 기존 값을 화면에 되돌려주지 않으므로, 빈 입력란은 "지운다"가 아니라
   // "바꾸지 않는다"로 해석해 draft에서 제외한다.
   schemaSetSecret=(key)=>(e)=>{const v=e.target.value;if(v===''){this.unstageConfig(key);}else{this.stageConfig({[key]:v});}};
@@ -6530,6 +6557,7 @@ class Component extends DCLogic {
   fieldText(fd,name){ const map=fd&&fd[name+'_i18n']; return (map&&map[this.state.lang])||(fd&&fd[name])||''; }
   enumText(fd,value){ const maps=fd&&fd.enum_labels_i18n,lang=this.state.lang; return (maps&&maps[lang]&&maps[lang][value])||String(value); }
   unitLabel(unit){ const u=String(unit||''); const map={seconds:{ko:'초',en:'seconds',ja:'秒',zh:'秒'},ms:{ko:'밀리초',en:'ms',ja:'ミリ秒',zh:'毫秒'},bytes:{ko:'바이트',en:'bytes',ja:'バイト',zh:'字节'},entries:{ko:'항목',en:'entries',ja:'件',zh:'项'},hits:{ko:'적중',en:'hits',ja:'ヒット',zh:'次命中'},hops:{ko:'단계',en:'hops',ja:'段階',zh:'跳'},threads:{ko:'스레드',en:'threads',ja:'スレッド',zh:'线程'},qps:{ko:'초당 건수',en:'queries/sec',ja:'件/秒',zh:'次/秒'},queries:{ko:'질의',en:'queries',ja:'クエリ',zh:'次查询'},shards:{ko:'분할',en:'partitions',ja:'分割',zh:'分区'},referrals:{ko:'단계',en:'referrals',ja:'段階',zh:'次委派'},'%':{ko:'%',en:'%',ja:'%',zh:'%'}}; return (map[u]&&map[u][this.state.lang])||u; }
+  unitName(suffix){ const map={ms:{ko:'밀리초',en:'ms',ja:'ミリ秒',zh:'毫秒'},s:{ko:'초',en:'seconds',ja:'秒',zh:'秒'},m:{ko:'분',en:'minutes',ja:'分',zh:'分钟'},h:{ko:'시간',en:'hours',ja:'時間',zh:'小时'},d:{ko:'일',en:'days',ja:'日',zh:'天'},B:{ko:'바이트',en:'bytes',ja:'バイト',zh:'字节'}}; return (map[suffix]&&map[suffix][this.state.lang])||suffix; }
   schemaApplyMode(key){ if((this.state.schemaHot||[]).includes(key))return 'hot';if((this.state.schemaConditional||[]).includes(key))return 'conditional';return 'restart'; }
   /**
    * 상태 응답의 조건부 항목 목록으로 항목 분류를 다시 나눈다. 무중단 항목과 조건부 항목을 합친 집합은
@@ -6565,7 +6593,11 @@ class Component extends DCLogic {
       const pending=(this.state.configStatus&&Array.isArray(this.state.configStatus.changed_keys)&&this.state.configStatus.changed_keys.includes(fd.key));
       const row={key:fd.key,label,help,unit:this.unitLabel(fd.unit||''),applyLabel:apply.label,applyColor:apply.color,pending,pendingLabel:this.t('파일에서 변경됨'),isBool:fd.kind==='bool'&&editable,isNum:fd.kind==='int'&&editable,isStr:fd.kind==='string'&&!secret&&editable,isSecret:secret&&editable,isEnum:fd.kind==='enum'&&editable,isArr:fd.kind==='array'&&editable,isTable:fd.kind==='table'||!editable,isReadonly:!editable};
       if(fd.kind==='bool'){ const on=(cur===true||cur==='true'); const s=sw(on); row.boolValue=on; row.toggleLabel=this.tr(on?'{label} 끄기':'{label} 켜기',{label}); row.track=s.track; row.knob=s.knob; row.onToggle=this.schemaToggle(fd.key); }
-      else if(fd.kind==='int'){ row.value=(cur==null?'':String(cur)); row.onInput=this.schemaSetNum(fd.key); row.onBlur=this.schemaCommitNum(fd.key); }
+      else if(fd.kind==='int'){
+        const units=Array.isArray(fd.units)?fd.units:[];
+        if(units.length){ const u=this.unitInput(fd.key,units,cur,(n)=>this.stageConfig({[fd.key]:n})); row.value=u.value; row.onInput=u.onInput; row.onBlur=u.onBlur; row.unitDd=u.unitDd; }
+        else { row.value=(cur==null?'':String(cur)); row.onInput=this.schemaSetNum(fd.key); row.onBlur=this.schemaCommitNum(fd.key); row.plainUnit=true; }
+      }
       else if(fd.kind==='string'){
         // 비밀 설정은 저장된 값을 절대 돌려주지 않되, 이번에 입력 중인 draft 값은 유지한다.
         // 항상 ''로 고정하면 controlled input이라 타이핑 직후 리렌더에서 지워져 수정 자체가 불가능하다.
@@ -6813,6 +6845,7 @@ class Component extends DCLogic {
   /** 적용하기 전에 같은 본문으로 변경 미리보기를 받아, 서비스를 다시 시작하는 변경이면 먼저 묻는다. */
   async cset(obj,options){
     const keys=Object.keys(obj||{});
+    obj=this.unitWire(obj);
     if(!(options&&options.skipConfirm)){
       const preview=await this.apiSend('/v1/config/set/diff','POST',obj);
       if(!preview.ok){if(!(options&&options.silent))this.toastMsg(this.t((options&&options.errorPrefix)||'설정 적용 실패')+': '+this.errorText(preview),true);await this.loadConfigState();return false;}
@@ -7396,7 +7429,7 @@ class Component extends DCLogic {
     const totalRules=this.fmt(srcAll.length?srcAll.reduce((a,r)=>a+(Number(r.rules)||0),0):s.blocklists.filter(b=>b.enabled).reduce((a,b)=>a+b.rules,0));
     const lrSecs=Number((s.cfgRaw||{}).list_refresh_secs)||0;
     const lrPresets=[[0,'자동 갱신 끔'],[3600,'1시간마다'],[21600,'6시간마다'],[43200,'12시간마다'],[86400,'24시간마다']].map(([v,label])=>[v,this.t(label)]);
-    if(!lrPresets.some(([v])=>v===lrSecs)) lrPresets.push([lrSecs,this.tr('{count}초',{count:lrSecs.toLocaleString(this.locale())})]);
+    if(!lrPresets.some(([v])=>v===lrSecs)) lrPresets.push([lrSecs,lrSecs%3600===0?this.tr('{n}시간',{n:(lrSecs/3600).toLocaleString(this.locale())}):lrSecs%60===0?this.tr('{n}분',{n:(lrSecs/60).toLocaleString(this.locale())}):this.tr('{n}초',{n:lrSecs.toLocaleString(this.locale())})]);
     const listRefreshOpts=lrPresets.map(([v,t])=>({v:String(v),t}));
 
 
@@ -7531,7 +7564,7 @@ class Component extends DCLogic {
       ['ttlMax','max_ttl','최대 TTL','seconds'],
       ['negTtl','neg_min_ttl','부정 응답 TTL','seconds'],
       ['negMaxTtl','neg_max_ttl','최대 부정 응답 TTL','seconds'],
-      ['upstreamTimeout','query_timeout_secs','업스트림 DNS 서버 응답 대기 시간','ms',v=>Math.max(1,Math.round(v/1000))],
+      ['upstreamTimeout','query_timeout_secs','업스트림 DNS 서버 응답 대기 시간','seconds'],
       ['maxInflight','max_inflight','최대 동시 질의','queries'],
       ['ednsBuf','edns_buffer_size','EDNS 버퍼','bytes'],
       ['cacheShards','cache_shards','캐시 분할 수','shards'],
@@ -7545,7 +7578,13 @@ class Component extends DCLogic {
       ['cnameLimit','cname_limit','CNAME 추적 한계','hops'],
       ['dnameLimit','dname_limit','DNAME 추적 한계','hops']
     ];
-    const cfgNums=numSpec.map(([sk,ck,label,unit,toCfg])=>{const fd=(s.schema||[]).find(x=>x.key===ck)||{key:ck,label,kind:'int',meta:unit};return {label:this.fieldText(fd,'label')||this.t(label),unit:this.unitLabel(unit),help:this.settingHelp(fd),value:(c[sk]==null?'':String(c[sk])),onInput:this.setCfgNum(sk,ck,toCfg)};});
+    const cfgNums=numSpec.map(([sk,ck,label,unit])=>{
+      const fd=(s.schema||[]).find(x=>x.key===ck)||{key:ck,label,kind:'int',meta:unit},units=Array.isArray(fd.units)?fd.units:[];
+      const row={label:this.fieldText(fd,'label')||this.t(label),help:this.settingHelp(fd)};
+      if(!units.length)return {...row,unit:this.unitLabel(unit),value:(c[sk]==null?'':String(c[sk])),onInput:this.setCfgNum(sk,ck)};
+      const u=this.unitInput(ck,units,c[sk],(n)=>{this.setState(state=>({cfg:{...state.cfg,[sk]:n==null?'':n}}));if(n!=null)this.stageConfig({[ck]:n});});
+      return {...row,unit:'',value:u.value,onInput:u.onInput,onBlur:u.onBlur,unitDd:u.unitDd};
+    });
     const blockModes=[['nxdomain','NXDOMAIN','존재하지 않는 도메인으로 응답'],['zero_ip','영 주소','0.0.0.0 / :: 로 응답'],['refused','REFUSED','질의 자체를 거부']].map(([m,label,desc])=>({m,label:this.t(label),desc:this.t(desc),on:c.blockMode===m,onClick:this.setBlockMode(m),
       style:`flex:1;text-align:left;padding:11px 13px;border-radius:3px;cursor:pointer;font:inherit;border:1.5px solid ${c.blockMode===m?'var(--accent)':'var(--border)'};background:${c.blockMode===m?'var(--accent-bg)':'var(--surface)'}`}));
     const mkSw=(on)=>({track:`width:38px;height:22px;border-radius:999px;border:0;cursor:pointer;padding:0;position:relative;flex:0 0 38px;background:${on?'var(--accent)':SW3}`,knob:`position:absolute;top:2px;left:${on?'18px':'2px'};width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)`});

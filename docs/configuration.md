@@ -22,6 +22,8 @@ A syntax check is only the first test. Port binding, certificate usability, netw
 backend = "forward"                    # enum: quoted string
 cache_enabled = true                    # boolean: no quotes
 query_timeout_secs = 5                  # integer: no quotes
+querylog_retention_secs = "90d"         # duration: number and s, m, h or d
+querylog_max_bytes = "1GiB"             # size: number and B, KiB, MiB or GiB
 listen = ["127.0.0.1:53"]              # array of strings
 block_rules = ["||ads.example.com^"]  # rule string array
 local_a = [["router.lan", "192.168.1.1"]]  # array of name/address pairs
@@ -30,6 +32,8 @@ local_a = [["router.lan", "192.168.1.1"]]  # array of name/address pairs
 name = "Laptop"
 ids = ["192.168.1.50/32"]
 ```
+
+A duration can also be a quoted whole number with a unit: `s`, `m`, `h` or `d`, or `ms`, `s` or `m` for a setting in milliseconds. A size takes `B`, `KiB`, `MiB` or `GiB`. A bare number is in the unit the reference lists.
 
 These are examples of syntax. A full configuration can omit any option whose default is sufficient. Keep all top-level settings above the first `[[clients]]`, `[[zones]]`, or other table array. For all accepted option values, see the [reference](reference/README.md).
 

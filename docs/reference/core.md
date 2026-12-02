@@ -329,7 +329,7 @@ Proxy address ranges allowed to send PROXY protocol headers.
 
 ### `query_timeout_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `5`
 
 **TOML:**
@@ -387,7 +387,7 @@ Padding block size for encrypted DNS messages. Zero disables padding.
 
 ### `edns_tcp_keepalive_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `0`
 
 **TOML:**
@@ -498,7 +498,7 @@ Maximum number of DNS responses kept in memory. Zero disables the response cache
 
 ### `min_ttl`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `0`
 
 **TOML:**
@@ -513,7 +513,7 @@ Raises shorter authoritative TTLs to this value before caching.
 
 ### `max_ttl`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `86400`
 
 **TOML:**
@@ -528,7 +528,7 @@ Longest time an answer stays in the cache. Longer TTLs are shortened to this val
 
 ### `neg_min_ttl`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `0`
 
 **TOML:**
@@ -543,7 +543,7 @@ Keeps "name does not exist" and "no such record type" answers in the cache for a
 
 ### `neg_max_ttl`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `86400`
 
 **TOML:**
@@ -597,7 +597,7 @@ Number of parts the cache is split into when the split cache is on.
 
 ### `serve_stale_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `0`
 
 **TOML:**
@@ -612,7 +612,7 @@ How long an expired cached response may be served when upstream resolution fails
 
 ### `serve_expired_reply_ttl`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `30`
 
 **TOML:**
@@ -640,7 +640,7 @@ Each time an expired answer is served, the period during which it may still be s
 
 ### `serve_expired_client_timeout_ms`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"500ms"` or `"2s"`  
 **Default:** `0`
 
 **TOML:**
@@ -711,7 +711,7 @@ Prefetches an entry once this percentage of its original TTL has elapsed; 90 ref
 
 ### `prefetch_interval_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `10`
 
 **TOML:**

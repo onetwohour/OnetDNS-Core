@@ -663,7 +663,7 @@ File the DNSSEC root trust anchor is read from at startup: root DS or DNSKEY rec
 
 ### `dnssec_roll_interval_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `0`
 
 **TOML:**

@@ -208,13 +208,13 @@ Maximum recent query-log entries kept in memory and exposed to the dashboard. At
 
 ### `querylog_retention_secs`
 
-**Type:** integer  
-**Default:** `7776000` (90 days)
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
+**Default:** `"90d"`
 
 **TOML:**
 
 ```toml
-querylog_retention_secs = 7776000
+querylog_retention_secs = "90d"
 ```
 
 Removes query-log entries older than this, in memory and in `querylog_dir`. `0` keeps them until `querylog_size` or `querylog_max_bytes` removes them.
@@ -303,13 +303,13 @@ When the directory is empty, the log saved in `querylog_file` is imported into i
 
 ### `querylog_max_bytes`
 
-**Type:** integer
-**Default:** `1073741824` (1 GiB)
+**Type:** integer, or a size such as `"512MiB"` or `"1GiB"`  
+**Default:** `"1GiB"`
 
 **TOML:**
 
 ```toml
-querylog_max_bytes = 1073741824
+querylog_max_bytes = "1GiB"
 ```
 
 Largest size of `querylog_dir`; past it, the oldest records are deleted. A value below 16 MiB is read as 16 MiB and reported as a warning.
@@ -318,7 +318,7 @@ Largest size of `querylog_dir`; past it, the oldest records are deleted. A value
 
 ### `stats_retention_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `0`
 
 **TOML:**
@@ -346,7 +346,7 @@ File used to save cumulative counters and top domain and client statistics.
 
 ### `persist_flush_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `30`
 
 **TOML:**

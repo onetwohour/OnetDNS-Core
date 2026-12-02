@@ -5959,6 +5959,8 @@ pub fn known_keys() -> &'static [&'static str] {
 }
 
 pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
+    let resolved = crate::units::resolve(root)?;
+    let root: &Value = &resolved;
     strict_check(root)?;
     let table = root.as_table().ok_or_else(|| {
         ConfigError::Parse(

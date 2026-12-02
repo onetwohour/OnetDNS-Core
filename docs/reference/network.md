@@ -106,7 +106,7 @@ DNS server addresses sent to DHCPv4 clients. When empty, `dhcp_server_ip` is sen
 
 ### `dhcp_lease_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `86400`
 
 **TOML:**
@@ -421,7 +421,7 @@ O flag indicating that clients should obtain non-address settings through DHCPv6
 
 ### `ra_router_lifetime`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `1800`
 
 **TOML:**
@@ -436,7 +436,7 @@ Time clients may use this server as their default IPv6 router.
 
 ### `ra_interval`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `600`
 
 **TOML:**
@@ -557,7 +557,7 @@ TCP port of the external Redis response cache.
 
 ### `cachedb_redis_expire_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `0`
 
 **TOML:**

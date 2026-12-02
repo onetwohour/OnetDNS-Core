@@ -8,6 +8,7 @@ pub mod schema;
 pub mod settings;
 pub mod stamp;
 pub mod toml;
+pub mod units;
 
 pub use mode::Mode;
 pub use onetdns_core::SecretString;

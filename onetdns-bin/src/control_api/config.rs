@@ -282,3 +282,21 @@ fn change_report(active: &Config, current: &str, proposed: &str) -> Result<Strin
         !restart.is_empty()
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    /// The dashboard sends time and size settings as written, such as "90d"; the file keeps them
+    /// that way and reads them back in base units.
+    fn a_value_with_a_unit_is_saved_as_written() {
+        let pairs = super::config_patch(
+            r#"{"querylog_retention_secs":"90d","querylog_max_bytes":"512MiB"}"#,
+        )
+        .unwrap();
+        let text = super::apply_config_patch("workers = 1\n", &pairs).unwrap();
+        assert!(text.contains("querylog_retention_secs = \"90d\""), "{text}");
+        let cfg = onetdns_config::Config::from_toml_str(&text).unwrap();
+        assert_eq!(cfg.querylog_retention_secs, 90 * 86_400);
+        assert_eq!(cfg.querylog_max_bytes, 512 << 20);
+    }
+}

@@ -107,7 +107,7 @@ Allow rules that take precedence over block rules.
 
 ### `list_refresh_secs`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `0`
 
 **TOML:**
@@ -267,7 +267,7 @@ IPv6 address returned when the block response mode is custom.
 
 ### `blocked_response_ttl`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `10`
 
 **TOML:**
@@ -347,7 +347,7 @@ Keeps queries for special zones that do not exist on the internet, such as priva
 
 ### `local_ttl`
 
-**Type:** integer  
+**Type:** integer, or a duration such as `"30s"` or `"1d"`  
 **Default:** `300`
 
 **TOML:**

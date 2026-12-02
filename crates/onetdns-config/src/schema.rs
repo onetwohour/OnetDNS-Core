@@ -6,7 +6,8 @@ pub struct Field {
     pub kind: &'static str,
     /// Group id; `group_i18n` names it.
     pub group: &'static str,
-    /// Extra data for the kind, such as the values to pick from.
+    /// Extra data for the kind: the values to pick from, or an int's unit. `size` is bytes that
+    /// can be written in KiB, MiB or GiB; `bytes` is a plain byte count.
     pub meta: &'static str,
 }
 
@@ -355,7 +356,7 @@ static FIELDS: &[Field] = &[
     f("querylog_ignored", "array", "control", ""),
     f("querylog_file", "string", "control", ""),
     f("querylog_dir", "string", "control", ""),
-    f("querylog_max_bytes", "int", "control", "bytes"),
+    f("querylog_max_bytes", "int", "control", "size"),
     f("stats_retention_secs", "int", "control", "seconds"),
     f("stats_file", "string", "control", ""),
     f("persist_flush_secs", "int", "control", "seconds"),
@@ -3757,11 +3758,21 @@ fn field_unit(field: &Field) -> &'static str {
         return "";
     }
     match field.meta {
+        "size" => "bytes",
         "seconds" | "ms" | "bytes" | "entries" | "hits" | "hops" | "threads" | "qps" | "%" => {
             field.meta
         }
         _ => "",
     }
+}
+
+/// `[["s",1],["m",60],...]`: the suffixes the value can be written with and their sizes.
+fn field_units(field: &Field) -> String {
+    let units: Vec<String> = crate::units::units(field.meta)
+        .iter()
+        .map(|(name, factor)| format!("[{},{factor}]", onetdns_core::json::escape(name)))
+        .collect();
+    format!("[{}]", units.join(","))
 }
 
 /// Same order as the per-language arrays.
@@ -3812,13 +3823,14 @@ pub fn schema_json() -> String {
             .map(|(lang, column)| format!("\"{lang}\":{{{}}}", column.join(",")))
             .collect();
         out.push_str(&format!(
-            "{{\"key\":{},\"kind\":{},\"group\":{},\"label\":{},\"meta\":{},\"unit\":{},\"items\":{},\"sensitive\":{},\"write_only\":{},\"editable\":{},\"nullable\":{},\"enum_values\":[{}],\"enum_labels_i18n\":{{{}}},\"group_i18n\":{},\"label_i18n\":{},\"description_i18n\":{}}}",
+            "{{\"key\":{},\"kind\":{},\"group\":{},\"label\":{},\"meta\":{},\"unit\":{},\"units\":{},\"items\":{},\"sensitive\":{},\"write_only\":{},\"editable\":{},\"nullable\":{},\"enum_values\":[{}],\"enum_labels_i18n\":{{{}}},\"group_i18n\":{},\"label_i18n\":{},\"description_i18n\":{}}}",
             json::escape(fd.key),
             json::escape(fd.kind),
             json::escape(fd.group),
             json::escape(copy.label_en),
             json::escape(fd.meta),
             json::escape(unit),
+            field_units(fd),
             json::escape(field_items(fd)),
             field_sensitive(fd.key),
             field_write_only(fd.key),
