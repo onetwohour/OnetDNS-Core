@@ -2000,6 +2000,10 @@ Object.assign(I18N.en, {
   "신원 숨김": "Hide identity",
   "응답 검증": "Response validation",
   "응답 서버": "Upstream server",
+  "클라이언트 ID": "Client ID",
+  "인증됨": "authenticated",
+  "응답 크기": "Response size",
+  "DNS 플래그": "DNS flags",
   "UTF-8로 표현할 수 없는 이름은 정책 평가에서 제외됩니다": "Names that cannot be represented in UTF-8 are excluded from policy evaluation",
   "qname 항목을 입력해야 합니다": "The qname field is required",
   "qname 값의 형식이 올바르지 않습니다": "The qname value is not a valid domain name",
@@ -2078,6 +2082,7 @@ Object.assign(I18N.en, {
   "규칙 변경 실패: ": "Rule update failed: ",
   "노드와 합의 상태": "Nodes · consensus",
   "로그 삭제 실패: ": "Log deletion failed: ",
+  "검색 실패: ": "Search failed: ",
   "로컬 DNS 영역과 레코드": "Local zones · records",
   "모드 전환 실패: ": "Mode change failed: ",
   "번 포트 규칙 제거": " port rule removed",
@@ -2291,6 +2296,10 @@ Object.assign(I18N.ja, {
   "신원 숨김": "識別情報を非表示",
   "응답 검증": "応答検証",
   "응답 서버": "応答サーバー",
+  "클라이언트 ID": "クライアント ID",
+  "인증됨": "認証済み",
+  "응답 크기": "応答サイズ",
+  "DNS 플래그": "DNS フラグ",
   "UTF-8로 표현할 수 없는 이름은 정책 평가에서 제외됩니다": "UTF-8 で表現できない名前はポリシー評価から除外されます",
   "qname 항목을 입력해야 합니다": "qname 項目は必須です",
   "qname 값의 형식이 올바르지 않습니다": "qname の形式が正しくありません",
@@ -2369,6 +2378,7 @@ Object.assign(I18N.ja, {
   "규칙 변경 실패: ": "ルール変更失敗: ",
   "노드와 합의 상태": "ノード · 合意状態",
   "로그 삭제 실패: ": "ログ削除失敗: ",
+  "검색 실패: ": "検索失敗: ",
   "로컬 DNS 영역과 레코드": "ローカルゾーン · レコード",
   "모드 전환 실패: ": "モード変更失敗: ",
   "번 포트 규칙 제거": "番ポートの規則を削除",
@@ -3788,6 +3798,10 @@ Object.assign(I18N.zh, {
   "신원 숨김":"隐藏身份",
   "응답 검증":"响应验证",
   "응답 서버":"响应服务器",
+  "클라이언트 ID":"客户端 ID",
+  "인증됨":"已认证",
+  "응답 크기":"响应大小",
+  "DNS 플래그":"DNS 标志",
   "UTF-8로 표현할 수 없는 이름은 정책 평가에서 제외됩니다":"无法用 UTF-8 表示的名称不参与策略评估",
   "qname 항목을 입력해야 합니다":"必须填写 qname",
   "qname 값의 형식이 올바르지 않습니다":"qname 的格式无效",
@@ -3866,6 +3880,7 @@ Object.assign(I18N.zh, {
   "규칙 변경 실패: ":"更改规则失败：",
   "노드와 합의 상태":"节点与共识状态",
   "로그 삭제 실패: ":"删除日志失败：",
+  "검색 실패: ":"搜索失败：",
   "로컬 DNS 영역과 레코드":"本地 DNS 区域和记录",
   "모드 전환 실패: ":"切换模式失败：",
   "번 포트 규칙 제거":" 端口规则已删除",
@@ -5414,7 +5429,8 @@ class Component extends DCLogic {
       // incorrectly displayed "해석 / NOERROR" in the query-log drawer.
       rcode:String(ev.rcode||''), reason:String(ev.reason||''),
       stage:String(ev.stage||''), detail:String(ev.detail||''),
-      answers:String(ev.answers||''), upstream:String(ev.upstream||''), rule:String(ev.rule||''), list:String(ev.list||'') }; }
+      answers:String(ev.answers||''), upstream:String(ev.upstream||''), rule:String(ev.rule||''), list:String(ev.list||''),
+      flags:Array.isArray(ev.flags)?ev.flags.map(String):[], clientId:String(ev.client_id||''), responseSize:Number(ev.response_size)||0 }; }
   mergeLog(items,cap){
     cap=cap||LOG_CAP;
     const seen=new Set(), out=[];
@@ -6060,6 +6076,7 @@ class Component extends DCLogic {
     // 임대와 고정 할당은 실시간 스트림으로 오지 않는다. 화면에 들어올 때 다시 읽지 않으면
     // 처음 연 뒤에 나간 임대나 DHCP를 켠 사실이 새로 고칠 때까지 보이지 않는다.
     if(prevState&&prevState.view!==this.state.view&&this.state.view==='dhcp'&&this.state.loggedIn){this.loadLeases();this.loadReservations();}
+    if(prevState&&this.state.view==='querylog'&&this.state.loggedIn&&(prevState.view!=='querylog'||this.qlSearchKey(prevState.forms)!==this.qlSearchKey(this.state.forms)))this.scheduleQlSearch();
     if(prevState&&prevState.view!==this.state.view&&this.state.view==='encryption'&&this.state.loggedIn&&this.state.authRole==='admin')this.loadClientSetup(true);
     if(prevState){
       if(!prevState.helpOpen&&this.state.helpOpen)this.focusOverlay('help-dialog');
@@ -6691,7 +6708,33 @@ class Component extends DCLogic {
     this.apiSend('/v1/cluster/propose','POST',{patch}).then(r=>this.toastMsg(r.ok?this.tr('클러스터 설정 동기화 요청을 보냈습니다 (인덱스 {index})',{index:(r.body&&r.body.index)||'?'}):(this.t('제안 실패: ')+this.errorText(r)),!r.ok)); };
   onForm=(e)=>{ const k=e.target.dataset.k, val=e.target.value; this.setState(s=>({forms:{...s.forms,[k]:val}})); };
   setQlAction=(a)=>()=>this.setState(s=>({forms:{...s.forms,qlAction:a}}));
-  clearLog=async()=>{if(!await this.confirmDestructive('서버의 최근 질의 로그를 모두 삭제하시겠습니까?'))return;const r=await this.apiSend('/v1/querylog/clear','POST');if(r.ok){this.setState({log:[],pausedEvents:[]});this.toastMsg('서버의 최근 질의 로그를 비웠습니다');}else this.toastMsg('로그 삭제 실패: '+this.errorText(r),true);};
+  /**
+   * 필터가 있으면 브라우저가 받은 최근 질의가 아니라 서버에 쌓인 기록 전체에서 찾는다.
+   * 응답이 오기 전까지는 받은 질의 안에서 거른 결과를 보인다.
+   */
+  qlSearchKey(f){ return [f.qlText.trim(),f.qlAction,f.qlTransport].join('\n'); }
+  scheduleQlSearch(){
+    clearTimeout(this._qlSearchTimer);
+    const f=this.state.forms;
+    if(f.qlAction==='all'&&f.qlTransport==='all'&&!f.qlText.trim()){ this._qlSearchSeq=(this._qlSearchSeq||0)+1; if(this.state.qlSearch)this.setState({qlSearch:null}); return; }
+    this._qlSearchTimer=setTimeout(()=>this.runQlSearch(false),300);
+  }
+  async runQlSearch(more){
+    const f=this.state.forms,key=this.qlSearchKey(f),prev=this.state.qlSearch;
+    if(more&&!(prev&&prev.key===key&&prev.next!=null))return;
+    const params=new URLSearchParams({limit:'100'}),text=f.qlText.trim();
+    if(text)params.set('q',text);
+    if(f.qlAction!=='all')params.set('action',f.qlAction);
+    if(f.qlTransport!=='all')params.set('transport',f.qlTransport);
+    if(more)params.set('before',String(prev.next));
+    const seq=this._qlSearchSeq=(this._qlSearchSeq||0)+1;
+    const r=await this.apiGet('/v1/querylog/search?'+params.toString());
+    if(seq!==this._qlSearchSeq)return;
+    if(!r.ok||!r.body){this.toastMsg('검색 실패: '+this.errorText(r),true);return;}
+    const rows=(r.body.queries||[]).map(ev=>this.transform(ev)),next=r.body.next_before==null?null:r.body.next_before;
+    this.setState(s=>({qlSearch:{key,rows:(more&&s.qlSearch?s.qlSearch.rows:[]).concat(rows),next}}));
+  }
+  clearLog=async()=>{if(!await this.confirmDestructive('서버의 최근 질의 로그를 모두 삭제하시겠습니까?'))return;const r=await this.apiSend('/v1/querylog/clear','POST');if(r.ok){this.setState({log:[],pausedEvents:[],qlSearch:null});this.toastMsg('서버의 최근 질의 로그를 비웠습니다');}else this.toastMsg('로그 삭제 실패: '+this.errorText(r),true);};
   hoverOn=(e)=>{ e.currentTarget.style.background='var(--surface2)'; };
   hoverOff=(e)=>{ e.currentTarget.style.background='none'; };
 
@@ -6740,6 +6783,12 @@ class Component extends DCLogic {
     if(ev.list) stages.push({label:key==='blocked'?'차단한 목록':'규칙이 있는 목록',val:this.listLabel(ev.list)});
     stages.push({label:'전송',val:ev.transportLabel||ev.transport||'unknown'});
     if(ev.upstream) stages.push({label:'응답 서버',val:this.t(ev.upstream)});
+    const flags=ev.flags||[],authenticated=flags.includes('authenticated');
+    if(ev.clientId||authenticated) stages.push({label:'클라이언트 ID',val:(ev.clientId||'—')+(authenticated?' ('+this.t('인증됨')+')':'')});
+    const bits={secure:'AD',authoritative:'AA',truncated:'TC',rd:'RD',cd:'CD',do:'DO',edns:'EDNS'};
+    const shown=Object.keys(bits).filter(f=>flags.includes(f)).map(f=>bits[f]);
+    if(shown.length) stages.push({label:'DNS 플래그',val:shown.join(' ')});
+    if(ev.responseSize>0) stages.push({label:'응답 크기',val:ev.responseSize.toLocaleString(this.locale())+' B'});
     if(ev.latencyUs>0) stages.push({label:'처리시간',val:ev.latency});
     if(key==='rewritten'&&ev.detail&&ev.detail!==ev.answers) stages.push({label:'재작성 응답',val:ev.detail});
     if(ev.answers||key==='rewritten') stages.push({label:'응답',val:ev.answers||'없음'});
@@ -7181,26 +7230,28 @@ class Component extends DCLogic {
     const qlQueryMatches=r=>(f.qlAction==='all'||r.action===f.qlAction)&&(f.qlTransport==='all'||r.transport===f.qlTransport);
     // 조회 안의 질의 하나라도 맞으면 조회 전체를 보인다. 실패한 AAAA 를 찾을 때 같은 조회의
     // 성공한 A 가 곁에 있어야 무엇이 어긋났는지 읽힌다.
-    const qlMatched=s.log.filter(r=>{
+    const qlSearch=s.qlSearch&&s.qlSearch.key===this.qlSearchKey(f)?s.qlSearch:null;
+    const qlMatched=qlSearch?qlSearch.rows:s.log.filter(r=>{
       if(f.qlAction!=='all' && r.action!==f.qlAction) return false;
       if(f.qlTransport!=='all' && r.transport!==f.qlTransport) return false;
       if(f.qlText){ const q=f.qlText.toLowerCase(); if(!r.name.toLowerCase().includes(q) && !r.client.toLowerCase().includes(q)) return false; }
       return true;
     });
     const QL_WINDOW=this.state.qlWindow||100;
-    const filteredLog=qlMatched.slice(0,QL_WINDOW).map(r=>{ const da=this.domainAction(r.name,r.action),db=da.lift; return {...r, onClick:()=>this.openExplainFor(r),
+    const filteredLog=(qlSearch?qlMatched:qlMatched.slice(0,QL_WINDOW)).map(r=>{ const da=this.domainAction(r.name,r.action),db=da.lift; return {...r, onClick:()=>this.openExplainFor(r),
       pillStyle:`display:inline-block;font-size:11px;font-weight:700;color:${r.actColor};background:${r.actBg};padding:2px 9px;border-radius:2px`,
       domBlocked:db, notBlocked:!db, onToggleBlock:(e)=>{ if(e&&e.stopPropagation)e.stopPropagation(); this.toggleBlockDomain(r.name,r.action)(); },
       blockBtnStyle:`width:26px;height:26px;border-radius:2px;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;align-items:center;justify-content:center;color:${db?'var(--ok)':'var(--block)'};flex:0 0 26px`,
       blockTitle:da.title }; });
     const qlFiltered=f.qlAction!=='all'||f.qlTransport!=='all'||!!f.qlText,serverDropped=(s.m&&s.m.droppedLog)||0;
     const qlCountLabel=[
-      qlFiltered?this.tr('{count}개 일치',{count:qlMatched.length.toLocaleString(this.locale())}):'',
+      qlFiltered?this.tr('{count}개 일치',{count:qlMatched.length.toLocaleString(this.locale())+(qlSearch&&qlSearch.next!=null?'+':'')}):'',
       s.feedPaused&&s.pausedDropped?this.tr('일시정지 중 표시하지 못한 질의 {count}개',{count:s.pausedDropped.toLocaleString(this.locale())}):'',
       serverDropped>0?this.tr('서버가 기록하지 못한 질의 {count}개',{count:serverDropped.toLocaleString(this.locale())}):''
     ].filter(Boolean).join(' · ');
-    const qlHasMore=qlMatched.length>QL_WINDOW;
-    const qlLoadMore=()=>this.setState(st=>({qlWindow:(st.qlWindow||100)+200}));
+    const qlHasMore=qlSearch?qlSearch.next!=null:qlMatched.length>QL_WINDOW;
+    const qlLoadMore=qlSearch?()=>this.runQlSearch(true):()=>this.setState(st=>({qlWindow:(st.qlWindow||100)+200}));
+    const qlMoreLabel=qlSearch?this.t('더 보기'):`${this.t('더 보기')} (+${Math.min(200,qlMatched.length-QL_WINDOW).toLocaleString(this.locale())})`;
 
     const actionFilters=[['all','전체'],['resolved','해석'],['blocked','차단'],['rewritten','재작성'],['denied','거부'],['throttled','속도 제한'],['servfail','실패'],['refused','거절']].map(([k,label])=>{
       const on=f.qlAction===k;
@@ -7293,7 +7344,7 @@ class Component extends DCLogic {
       actionRows, actionPetals, transportRows, topDomainsEl, topBlockedEl, topClientsEl, topRulesEl, showTopRules, topListCols:mobile?'1fr':showTopRules?'repeat(2,minmax(0,1fr))':'repeat(3,minmax(0,1fr))',
       feed, scanBar,
       filteredLog, qlRows:this.qlRowsEl(filteredLog), qlCountLabel, actionFilters, forms:localizedForms,
-      qlMoreBtn: qlHasMore?React.createElement('button',{onClick:qlLoadMore,'data-readonly-safe':'',style:{margin:'8px auto',display:'block',padding:'7px 18px',borderRadius:'2px',border:'1px solid var(--border)',background:'var(--surface)',color:'var(--accent)',font:'inherit',fontSize:'12px',fontWeight:600,cursor:'pointer'}},`${this.t('더 보기')} (+${Math.min(200,qlMatched.length-QL_WINDOW).toLocaleString(this.locale())})`):null,
+      qlMoreBtn: qlHasMore?React.createElement('button',{onClick:qlLoadMore,'data-readonly-safe':'',style:{margin:'8px auto',display:'block',padding:'7px 18px',borderRadius:'2px',border:'1px solid var(--border)',background:'var(--surface)',color:'var(--accent)',font:'inherit',fontSize:'12px',fontWeight:600,cursor:'pointer'}},qlMoreLabel):null,
       onForm:this.onForm, onConfigText:this.onConfigText, clearLog:this.clearLog, hoverOn:this.hoverOn, hoverOff:this.hoverOff,
       drawerOpen:!!s.drawer, drawer:s.drawer, closeDrawer:this.closeDrawer,
       drawerBody:this.drawerBodyEl(),

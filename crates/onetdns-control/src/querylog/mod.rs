@@ -5,6 +5,8 @@ pub mod record;
 pub(crate) mod store;
 pub(crate) mod writer;
 
+use std::io::Write;
+
 use onetdns_core::ipnet::IpNet;
 use onetdns_core::Transport;
 use onetdns_proto::{Name, RecordType};
@@ -51,7 +53,7 @@ pub(crate) struct LogQuery {
     pub(crate) client: Option<IpNet>,
     /// The name or a name below it, as lower-case uncompressed wire.
     pub(crate) domain: Option<Vec<u8>>,
-    /// Lower case; found in the name, the answers or the rule, ignoring ASCII case.
+    /// Lower case; found in the name, the client, the answers or the rule, ignoring ASCII case.
     pub(crate) contains: Option<String>,
     /// Bit per action index; 0 for any.
     pub(crate) actions: u8,
@@ -200,6 +202,11 @@ impl LogQuery {
         if contains_folded(scratch, needle)
             || contains_folded(record.text(Tag::Rule).as_bytes(), needle)
         {
+            return true;
+        }
+        scratch.clear();
+        let _ = write!(scratch, "{}", record.client());
+        if contains_folded(scratch, needle) {
             return true;
         }
         record.answers_text(scratch);

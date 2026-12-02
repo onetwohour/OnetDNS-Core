@@ -2898,6 +2898,8 @@ mod tests {
             });
             assert_eq!(second, ["a.example."], "커서 다음 쪽이 이어지지 않았다");
             assert_eq!(end, None);
+            let (by_client, _) = page(&LogQuery::from_params("q=192.0.2.1").unwrap().0);
+            assert_eq!(by_client.len(), 2, "q 가 클라이언트 주소를 찾지 못했다");
             drop((recorder, stats));
         }
         let _ = std::fs::remove_dir_all(&dir);
