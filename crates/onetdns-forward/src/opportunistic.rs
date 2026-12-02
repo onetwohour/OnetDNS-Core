@@ -4,16 +4,17 @@
 //! not from an attacker on the path.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::BoundedMap;
+use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::Message;
 use onetdns_tls::{client_handshake, ClientConfig, InsecureVerifier, TlsSession};
 
 use crate::doq::{self, DoqConn};
 use crate::dot::{self, DotConn};
-use crate::{AuthorityTransport, ForwardError, IdlePool};
+use crate::{AuthorityTransport, ForwardError, SharedIdle};
 
 /// How long an answer over encryption keeps a server on the encrypted path (RFC 9539 default).
 const PERSISTENCE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -118,9 +119,7 @@ impl OpportunisticEncryption {
 
     /// Some while the server's last answer over DoT or DoQ is recent.
     pub fn route(self, server: IpAddr) -> Option<EncryptedRoute> {
-        memory()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        memory_of(server)
             .route(self.keys(server), Instant::now())
             .map(|(endpoint, encryption)| EncryptedRoute {
                 endpoint,
@@ -132,7 +131,7 @@ impl OpportunisticEncryption {
     /// in order, until one answers, and returns at once. Does nothing while a route is known, a
     /// probe runs, or both failed within `DAMPING`.
     pub fn probe(self, server: IpAddr, request: &Message) {
-        let Some(slot) = ProbeSlot::claim(self.keys(server)) else {
+        let Some(slot) = ProbeSlot::claim(self.keys(server), &PROBES) else {
             return;
         };
         let request = request.clone();
@@ -145,28 +144,27 @@ impl OpportunisticEncryption {
     /// Like a timeout shorter than a probe's, this drops a success but not a failure: the server
     /// is asked in plaintext until a probe gets an answer again.
     pub fn outlasted(self, route: EncryptedRoute) {
-        memory()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .record(
-                (route.endpoint, route.encryption),
-                Outcome::CutShort,
-                Instant::now(),
-            );
+        memory_of(route.endpoint.ip()).record(
+            (route.endpoint, route.encryption),
+            Outcome::CutShort,
+            Instant::now(),
+        );
     }
 }
 
 /// Servers whose last answer over encryption is recent, each with the protocol queries to it use.
 pub fn encrypted_servers() -> Vec<(IpAddr, Encryption)> {
     let now = Instant::now();
-    let mut servers: Vec<_> = memory()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .status
-        .iter()
-        .filter(|(_, status)| status.state(now) == State::Encrypted)
-        .map(|(&(endpoint, encryption), _)| (endpoint.ip(), encryption))
-        .collect();
+    let mut servers = Vec::new();
+    for shard in memory().each() {
+        servers.extend(
+            shard
+                .status
+                .iter()
+                .filter(|(_, status)| status.state(now) == State::Encrypted)
+                .map(|(&(endpoint, encryption), _)| (endpoint.ip(), encryption)),
+        );
+    }
     servers.sort_unstable_by_key(|&(server, encryption)| {
         let order = Encryption::ALL
             .iter()
@@ -282,33 +280,37 @@ impl Memory {
     }
 }
 
-fn memory() -> &'static Mutex<Memory> {
-    static MEMORY: OnceLock<Mutex<Memory>> = OnceLock::new();
-    MEMORY.get_or_init(|| Mutex::new(Memory::new(MAX_SERVERS)))
+/// Split by server, so resolver threads asking different servers rarely take the same lock.
+fn memory() -> &'static Sharded<Memory> {
+    static MEMORY: OnceLock<Sharded<Memory>> = OnceLock::new();
+    MEMORY.get_or_init(|| Sharded::new(MAX_SERVERS, Memory::new))
+}
+
+/// A server's endpoints share a shard, so a decision about the server takes one lock.
+fn memory_of(server: IpAddr) -> MutexGuard<'static, Memory> {
+    memory().lock(&server)
 }
 
 /// Holds one of `MAX_PROBES`; dropping it, on any path, frees the slot and the probing mark.
 struct ProbeSlot {
     keys: [Key; 2],
     key: Key,
+    probes: &'static AtomicUsize,
 }
 
-static PROBES: Mutex<usize> = Mutex::new(0);
+static PROBES: AtomicUsize = AtomicUsize::new(0);
 
 impl ProbeSlot {
-    fn claim(keys: [Key; 2]) -> Option<Self> {
-        let mut probes = PROBES
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *probes >= MAX_PROBES {
+    /// Asks the server's shard first: after every plaintext answer each server of the zone comes
+    /// here, and nearly all have a route or failed.
+    fn claim(keys: [Key; 2], probes: &'static AtomicUsize) -> Option<Self> {
+        let server = keys[0].0.ip();
+        let key = memory_of(server).claim_probe(keys, Instant::now())?;
+        if !crate::reserve_within(probes, MAX_PROBES) {
+            memory_of(server).release(key);
             return None;
         }
-        let key = memory()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .claim_probe(keys, Instant::now())?;
-        *probes += 1;
-        Some(Self { keys, key })
+        Some(Self { keys, key, probes })
     }
 
     /// Each exchange records its outcome, and a failure moves on to the next encryption; the
@@ -324,10 +326,7 @@ impl ProbeSlot {
                 AuthorityTransport::Encrypted(encryption),
                 true,
             );
-            let next = memory()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .claim_probe(self.keys, Instant::now());
+            let next = memory_of(self.key.0.ip()).claim_probe(self.keys, Instant::now());
             match next {
                 Some(next) => self.key = next,
                 None => return,
@@ -338,14 +337,8 @@ impl ProbeSlot {
 
 impl Drop for ProbeSlot {
     fn drop(&mut self) {
-        memory()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .release(self.key);
-        let mut probes = PROBES
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *probes = probes.saturating_sub(1);
+        memory_of(self.key.0.ip()).release(self.key);
+        self.probes.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -359,16 +352,13 @@ enum EncryptedConn {
 /// Keyed by bind address, endpoint, and protocol.
 type PoolKey = (SocketAddr, SocketAddr, Encryption);
 
-fn pool() -> &'static Mutex<IdlePool<PoolKey, EncryptedConn>> {
-    static POOL: OnceLock<Mutex<IdlePool<PoolKey, EncryptedConn>>> = OnceLock::new();
+fn pool() -> &'static SharedIdle<PoolKey, EncryptedConn> {
+    static POOL: OnceLock<SharedIdle<PoolKey, EncryptedConn>> = OnceLock::new();
     crate::shared_idle_pool(&POOL, EncryptedConn::open)
 }
 
 fn take_idle(key: &PoolKey) -> Option<EncryptedConn> {
-    pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take(key)
+    pool().take(key)
 }
 
 /// Any certificate and no SNI: there is no name to check against. DoQ resumes with the query in
@@ -499,20 +489,14 @@ fn settle(key: Key, timeout: Duration, error: Option<&ForwardError>) {
             "Could not ask the authoritative server over encryption; it is asked in plaintext"
         );
     }
-    memory()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .record(key, outcome, Instant::now());
+    memory_of(key.0.ip()).record(key, outcome, Instant::now());
 }
 
 /// A kept connection left the query unanswered. One that stayed open but silent is not kept again
 /// for its server.
 fn retrying(key: &PoolKey, error: &ForwardError) {
     if matches!(error, ForwardError::Timeout) {
-        pool()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stop_reusing(key);
+        pool().stop_reusing(key);
     }
     onetdns_core::debug!(event = "forward.conn_retry",
         transport = if key.2 == Encryption::Dot { "adot" } else { "adoq" },
@@ -551,10 +535,7 @@ fn put_idle(key: PoolKey, mut conn: EncryptedConn) {
     if let EncryptedConn::Doq(doq) = &mut conn {
         keep_tickets(key.1, doq.take_new_sessions());
     }
-    pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .put(key, conn);
+    pool().put(key, conn);
 }
 
 /// One query over DoQ that never blocks: `advance` does what the socket allows, and the caller
@@ -710,7 +691,27 @@ mod tests {
     }
 
     fn status(key: Key) -> Option<Status> {
-        memory().lock().unwrap().status.peek(&key).copied()
+        memory_of(key.0.ip()).status.peek(&key).copied()
+    }
+
+    #[test]
+    fn a_probe_past_the_cap_leaves_the_server_free_to_probe() {
+        static FULL: AtomicUsize = AtomicUsize::new(MAX_PROBES);
+        static FREE: AtomicUsize = AtomicUsize::new(0);
+        let keys = OpportunisticEncryption::default().keys(IpAddr::from([192, 0, 2, 9]));
+
+        assert!(ProbeSlot::claim(keys, &FULL).is_none());
+        assert_eq!(
+            status(keys[0]),
+            None,
+            "자리가 없어 묻지 않은 서버를 조사 중으로 남기면 다시는 조사하지 않습니다"
+        );
+
+        let slot = ProbeSlot::claim(keys, &FREE).expect("a free slot");
+        assert_eq!(status(keys[0]), Some(Status::Probing));
+        drop(slot);
+        assert_eq!(status(keys[0]), None);
+        assert_eq!(FREE.load(Ordering::Relaxed), 0);
     }
 
     /// A closed UDP port reports nothing on Windows, so a probe reaches DoT only once DoQ has
@@ -905,7 +906,7 @@ mod tests {
     fn encrypted_servers_name_each_server_once() {
         let server = SocketAddr::from(([192, 0, 2, 5], 853));
         {
-            let mut memory = memory().lock().unwrap();
+            let mut memory = memory_of(server.ip());
             let now = Instant::now();
             memory.record((server, Encryption::Doq), Outcome::Answered, now);
             memory.record((server, Encryption::Dot), Outcome::Answered, now);
@@ -1025,7 +1026,7 @@ mod tests {
             .is_some()));
         let route = encryption.route(server).unwrap();
         let pooled = (crate::outgoing_bind(endpoint), endpoint, Encryption::Doq);
-        drop(pool().lock().unwrap().take(&pooled));
+        drop(pool().take(&pooled));
 
         let response = crate::query_server_over(
             route.endpoint,
@@ -1104,10 +1105,7 @@ mod tests {
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let endpoint = silent.local_addr().unwrap();
         let key = (endpoint, Encryption::Doq);
-        memory()
-            .lock()
-            .unwrap()
-            .record(key, Outcome::Answered, Instant::now());
+        memory_of(key.0.ip()).record(key, Outcome::Answered, Instant::now());
 
         let mut asked = doq_query(endpoint, "dropped.test");
         assert!(asked.poll().is_none());
@@ -1181,10 +1179,7 @@ mod tests {
             )
         };
 
-        memory()
-            .lock()
-            .unwrap()
-            .record(key, Outcome::Answered, Instant::now());
+        memory_of(key.0.ip()).record(key, Outcome::Answered, Instant::now());
         assert!(matches!(
             ask(Duration::from_millis(300)),
             Err(ForwardError::Timeout)

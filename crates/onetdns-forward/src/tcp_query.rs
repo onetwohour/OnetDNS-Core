@@ -97,10 +97,7 @@ impl TcpExchange {
                 return Some(Err(error));
             }
             if matches!(error, ForwardError::Timeout) {
-                tcp_idle_pool()
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .stop_reusing(&(self.bind, self.upstream));
+                tcp_idle_pool().stop_reusing(&(self.bind, self.upstream));
             }
             onetdns_core::debug!(event = "forward.conn_retry",
                 transport = "tcp",
@@ -246,21 +243,15 @@ pub(crate) fn tcp_exchange(
 }
 
 /// Keyed by bind address and server address. Its connections are non-blocking.
-fn tcp_idle_pool() -> &'static Mutex<IdlePool<(SocketAddr, SocketAddr), TcpStream>> {
-    static POOL: OnceLock<Mutex<IdlePool<(SocketAddr, SocketAddr), TcpStream>>> = OnceLock::new();
+fn tcp_idle_pool() -> &'static SharedIdle<(SocketAddr, SocketAddr), TcpStream> {
+    static POOL: OnceLock<SharedIdle<(SocketAddr, SocketAddr), TcpStream>> = OnceLock::new();
     shared_idle_pool(&POOL, nonblocking_peer_open)
 }
 
 fn take_idle_tcp(bind: SocketAddr, upstream: SocketAddr) -> Option<TcpStream> {
-    tcp_idle_pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take(&(bind, upstream))
+    tcp_idle_pool().take(&(bind, upstream))
 }
 
 fn return_idle_tcp(bind: SocketAddr, upstream: SocketAddr, stream: TcpStream) {
-    tcp_idle_pool()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .put((bind, upstream), stream);
+    tcp_idle_pool().put((bind, upstream), stream);
 }
