@@ -1,17 +1,26 @@
 //! Reads zones from an LMDB file by parsing the file format directly, without linking liblmdb.
-//! Read-only, so no transactions or locks: pick the newest tree from the meta pages and walk the
-//! B+tree.
+//! It takes no slot in the lock file, so the writer never waits for it; [`read_snapshot`] checks
+//! that a load did not see pages the writer reused.
 //!
 //! The file is not written by this server: every offset is bounds-checked, and trees whose page
 //! numbers form a cycle must not trap the reader.
 
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use crate::source::{read_file_limited, ZoneSource};
+use crate::source::ZoneSource;
 use crate::{parse_zone, ZoneStore};
-/// The file is read whole.
-const MAX_DATABASE_FILE: u64 = 512 * 1024 * 1024;
+
+/// Caps the zone text copied out, and the tree pages read, at this many bytes each.
+const MAX_ZONE_DATA: usize = 512 * 1024 * 1024;
+/// A load that overlapped commits is retried this often; after that the old zones stay.
+const ATTEMPTS: usize = 3;
+/// The page header and `MDB_meta`, which ends with the transaction ID.
+const META_END: usize = 152;
+/// Long enough to find the second meta page at any page size LMDB uses.
+const HEAD: u64 = 65_536 + 32;
 
 const META_MAGIC: u32 = 0xBEEF_C0DE;
 const P_BRANCH: u16 = 0x01;
@@ -20,6 +29,8 @@ const P_OVERFLOW: u16 = 0x04;
 const P_META: u16 = 0x08;
 /// The node's value is on overflow pages.
 const F_BIGDATA: u16 = 0x01;
+
+type Pairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Keys are origins, values zone text.
 pub struct LmdbZoneSource {
@@ -41,8 +52,10 @@ impl LmdbZoneSource {
 impl ZoneSource for LmdbZoneSource {
     /// An empty key is the root.
     fn load(&self) -> Result<ZoneStore, String> {
-        let data = read_file_limited(&self.path, MAX_DATABASE_FILE, "database")?;
-        let pairs = read_all(&data)?;
+        let pairs = std::fs::File::open(&self.path)
+            .map_err(|e| e.to_string())
+            .and_then(read_snapshot)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
         let mut store = ZoneStore::new();
         let mut missing_origin = 0usize;
         for (key, val) in pairs {
@@ -71,6 +84,179 @@ impl ZoneSource for LmdbZoneSource {
 
     fn describe(&self) -> String {
         format!("lmdb({})", self.path.display())
+    }
+}
+
+/// The writer reuses a page only from the second commit after the one that freed it, and commits
+/// write the two meta slots in turn. The tree under a meta page therefore stays whole until the
+/// next commit into the same slot, so a read is consistent if that meta page is unchanged once the
+/// tree has been read.
+fn read_snapshot<R: Read + Seek>(mut src: R) -> Result<Pairs, String> {
+    for _ in 0..ATTEMPTS {
+        let mut reader = Reader::new(&mut src)?;
+        let meta = reader.newest_meta()?;
+        let pairs = reader.tree(meta.root)?;
+        if reader.bytes(meta.offset, META_END)? == meta.bytes {
+            return Ok(pairs);
+        }
+    }
+    Err("The database changed during every read; keeping the zones loaded before".into())
+}
+
+struct Meta {
+    offset: u64,
+    /// u64::MAX is an empty tree.
+    root: u64,
+    bytes: Vec<u8>,
+}
+
+/// Reads pages on demand, so memory holds the tree being walked and the values, not the file.
+struct Reader<'a, R> {
+    src: &'a mut R,
+    len: u64,
+    psize: usize,
+    visited: HashSet<u64>,
+    data_left: usize,
+}
+
+impl<'a, R: Read + Seek> Reader<'a, R> {
+    fn new(src: &'a mut R) -> Result<Self, String> {
+        let len = src.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        let mut reader = Reader {
+            src,
+            len,
+            psize: 0,
+            visited: HashSet::new(),
+            data_left: MAX_ZONE_DATA,
+        };
+        let head = reader.bytes(0, len.min(HEAD) as usize)?;
+        reader.psize = detect_psize(&head)?;
+        Ok(reader)
+    }
+
+    fn bytes(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+        if offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > self.len)
+        {
+            return Err("Read past the end of the LMDB file".into());
+        }
+        let mut buf = vec![0; len];
+        self.src
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| self.src.read_exact(&mut buf))
+            .map_err(|e| e.to_string())?;
+        Ok(buf)
+    }
+
+    fn page(&mut self, pgno: u64) -> Result<Vec<u8>, String> {
+        let offset = pgno
+            .checked_mul(self.psize as u64)
+            .ok_or("Page is out of range")?;
+        self.bytes(offset, self.psize)
+            .map_err(|_| "Page is out of range".into())
+    }
+
+    /// Two meta pages alternate between commits; the one with the larger transaction ID is newest.
+    fn newest_meta(&mut self) -> Result<Meta, String> {
+        let first = self.bytes(0, META_END)?;
+        let (txnid, root) = parse_meta(&first).ok_or("Could not parse the page 0 metadata")?;
+        let mut newest = Meta {
+            offset: 0,
+            root,
+            bytes: first,
+        };
+        let offset = self.psize as u64;
+        if let Ok(second) = self.bytes(offset, META_END) {
+            if let Some((_, root)) = parse_meta(&second).filter(|(other, _)| *other > txnid) {
+                newest = Meta {
+                    offset,
+                    root,
+                    bytes: second,
+                };
+            }
+        }
+        Ok(newest)
+    }
+
+    fn tree(&mut self, root: u64) -> Result<Pairs, String> {
+        let mut out = Vec::new();
+        if root != u64::MAX {
+            self.walk(root, &mut out, 0)?;
+        }
+        Ok(out)
+    }
+
+    /// Recursive, with two guards: visited page numbers break cycles, and a depth cap stops trees
+    /// deeper than any real one. A crafted file can point a page at itself to recurse forever.
+    fn walk(&mut self, pgno: u64, out: &mut Pairs, depth: u32) -> Result<(), String> {
+        if depth > 40 || !self.visited.insert(pgno) {
+            return Err("LMDB B+tree loop or excessive depth".into());
+        }
+        if self.visited.len() > MAX_ZONE_DATA / self.psize {
+            return Err("The LMDB tree exceeds the size limit".into());
+        }
+        let page = self.page(pgno)?;
+        let flags = u16le(&page, 10).ok_or("Could not read the LMDB page header")?;
+        let lower = u16le(&page, 12).ok_or("lower")? as usize;
+        if lower < 16 {
+            return Err("LMDB page lower bound is less than 16".into());
+        }
+        let nnodes = (lower - 16) / 2;
+        for i in 0..nnodes {
+            let ptr = u16le(&page, 16 + i * 2).ok_or("ptr")? as usize;
+            let lo = u16le(&page, ptr).ok_or("LMDB node start offset is invalid")? as u64;
+            let hi = u16le(&page, ptr + 2).ok_or("LMDB node end offset is invalid")? as u64;
+            let nflags = u16le(&page, ptr + 4).ok_or("Invalid LMDB node flags")?;
+            let ksize = u16le(&page, ptr + 6).ok_or("Invalid LMDB node key length")? as usize;
+            let key_start = ptr + 8;
+            let key = page
+                .get(key_start..key_start + ksize)
+                .ok_or("LMDB key crosses the page boundary")?
+                .to_vec();
+
+            if flags & P_LEAF != 0 {
+                let dsize = (lo | (hi << 16)) as usize;
+                self.data_left = self
+                    .data_left
+                    .checked_sub(dsize)
+                    .ok_or("LMDB zone data exceeds the size limit")?;
+                let data_start = key_start + ksize;
+                let val = if nflags & F_BIGDATA != 0 {
+                    let opg =
+                        u64le(&page, data_start).ok_or("Invalid LMDB overflow page number")?;
+                    self.overflow(opg, dsize)?
+                } else {
+                    page.get(data_start..data_start + dsize)
+                        .ok_or("LMDB value crosses the page boundary")?
+                        .to_vec()
+                };
+                out.push((key, val));
+            } else if flags & P_BRANCH != 0 {
+                let child = lo | (hi << 16) | ((nflags as u64) << 32);
+                self.walk(child, out, depth + 1)?;
+            } else {
+                return Err("Page is neither a leaf nor a branch".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the target really is an overflow page; otherwise an arbitrary page number would read
+    /// another part of the file as the value.
+    fn overflow(&mut self, pgno: u64, dsize: usize) -> Result<Vec<u8>, String> {
+        let start = pgno
+            .checked_mul(self.psize as u64)
+            .ok_or("Overflow page number is out of range")?;
+        let header = self
+            .bytes(start, 16)
+            .map_err(|_| "Overflow page number is out of range")?;
+        let flags = u16le(&header, 10).ok_or("Invalid overflow page header")?;
+        if flags & P_OVERFLOW == 0 {
+            return Err("Overflow page flag is missing".into());
+        }
+        self.bytes(start + 16, dsize)
+            .map_err(|_| "Overflow data runs past the end of the file".into())
     }
 }
 
@@ -112,13 +298,8 @@ fn detect_psize(data: &[u8]) -> Result<usize, String> {
     Ok(4096)
 }
 
-struct Db {
-    /// u64::MAX is an empty tree.
-    root: u64,
-}
-
 /// Transaction ID and root; None unless it is a meta page with the right magic.
-fn parse_meta(page: &[u8]) -> Option<(u64, Db)> {
+fn parse_meta(page: &[u8]) -> Option<(u64, u64)> {
     let flags = u16le(page, 10)?;
     if flags & P_META == 0 {
         return None;
@@ -126,129 +307,28 @@ fn parse_meta(page: &[u8]) -> Option<(u64, Db)> {
     if u32le(page, 16)? != META_MAGIC {
         return None;
     }
-
-    let txnid = u64le(page, 144)?;
-
-    let root = u64le(page, 88 + 40)?;
-    Some((txnid, Db { root }))
-}
-
-/// Two meta pages alternate between commits; the one with the larger transaction ID is newest, and
-/// choosing it avoids a half-written state.
-fn read_all(data: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-    let psize = detect_psize(data)?;
-    let meta0 = parse_meta(&data[0..]).ok_or("Could not parse the page 0 metadata")?;
-    let meta1 = data
-        .get(psize..)
-        .and_then(parse_meta)
-        .filter(|_| data.len() >= psize + 152);
-    let db = match meta1 {
-        Some(m1) if m1.0 > meta0.0 => m1.1,
-        _ => meta0.1,
-    };
-    let mut out = Vec::new();
-    if db.root == u64::MAX {
-        return Ok(out);
-    }
-    let mut visited = std::collections::HashSet::new();
-    walk(data, psize, db.root, &mut out, &mut visited, 0)?;
-    Ok(out)
-}
-
-/// Checks multiplication overflow and range.
-fn page_at(data: &[u8], psize: usize, pgno: u64) -> Option<&[u8]> {
-    let start = (pgno as usize).checked_mul(psize)?;
-    data.get(start..start + psize)
-}
-
-/// Recursive, with two guards: visited page numbers break cycles, and a depth cap stops trees
-/// deeper than any real one. A crafted file can point a page at itself to recurse forever.
-fn walk(
-    data: &[u8],
-    psize: usize,
-    pgno: u64,
-    out: &mut Vec<(Vec<u8>, Vec<u8>)>,
-    visited: &mut std::collections::HashSet<u64>,
-    depth: u32,
-) -> Result<(), String> {
-    if depth > 40 || !visited.insert(pgno) {
-        return Err("LMDB B+tree loop or excessive depth".into());
-    }
-    let page = page_at(data, psize, pgno).ok_or("Page is out of range")?;
-    let flags = u16le(page, 10).ok_or("Could not read the LMDB page header")?;
-    let lower = u16le(page, 12).ok_or("lower")? as usize;
-    if lower < 16 {
-        return Err("LMDB page lower bound is less than 16".into());
-    }
-    let nnodes = (lower - 16) / 2;
-    for i in 0..nnodes {
-        let ptr = u16le(page, 16 + i * 2).ok_or("ptr")? as usize;
-        let lo = u16le(page, ptr).ok_or("LMDB node start offset is invalid")? as u64;
-        let hi = u16le(page, ptr + 2).ok_or("LMDB node end offset is invalid")? as u64;
-        let nflags = u16le(page, ptr + 4).ok_or("Invalid LMDB node flags")?;
-        let ksize = u16le(page, ptr + 6).ok_or("Invalid LMDB node key length")? as usize;
-        let key_start = ptr + 8;
-        let key = page
-            .get(key_start..key_start + ksize)
-            .ok_or("LMDB key crosses the page boundary")?
-            .to_vec();
-
-        if flags & P_LEAF != 0 {
-            let dsize = (lo | (hi << 16)) as usize;
-            let data_start = key_start + ksize;
-            if nflags & F_BIGDATA != 0 {
-                let opg = u64le(page, data_start).ok_or("Invalid LMDB overflow page number")?;
-                let val = read_overflow(data, psize, opg, dsize)?;
-                out.push((key, val));
-            } else {
-                let val = page
-                    .get(data_start..data_start + dsize)
-                    .ok_or("LMDB value crosses the page boundary")?
-                    .to_vec();
-                out.push((key, val));
-            }
-        } else if flags & P_BRANCH != 0 {
-            let child = lo | (hi << 16) | ((nflags as u64) << 32);
-            walk(data, psize, child, out, visited, depth + 1)?;
-        } else {
-            return Err("Page is neither a leaf nor a branch".into());
-        }
-    }
-    Ok(())
-}
-
-/// Checks the target really is an overflow page; otherwise an arbitrary page number would read
-/// another part of the file as the value.
-fn read_overflow(data: &[u8], psize: usize, pgno: u64, dsize: usize) -> Result<Vec<u8>, String> {
-    let page = page_at(data, psize, pgno).ok_or("Overflow page number is out of range")?;
-    let flags = u16le(page, 10).ok_or("Invalid overflow page header")?;
-    if flags & P_OVERFLOW == 0 {
-        return Err("Overflow page flag is missing".into());
-    }
-
-    let start = (pgno as usize) * psize + 16;
-    data.get(start..start + dsize)
-        .map(|s| s.to_vec())
-        .ok_or("Overflow data exceeds the size limit".into())
+    Some((u64le(page, 144)?, u64le(page, 88 + 40)?))
 }
 
 /// Builds minimal LMDB images by hand to pin format handling.
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    const PSIZE: usize = 4096;
+    const LEAF: usize = 2 * PSIZE;
 
     /// Two meta pages and one leaf. Nodes fill from the end of the page and the pointer array grows
     /// from the front, the real layout, so the parser is tested properly.
-    fn build_lmdb(entries: &[(&str, &str)]) -> Vec<u8> {
-        let psize = 4096usize;
-        let mut file = vec![0u8; psize * 3];
+    fn build_lmdb(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut file = vec![0u8; PSIZE * 3];
 
-        let leaf = 2 * psize;
+        file[LEAF..LEAF + 8].copy_from_slice(&2u64.to_le_bytes());
+        file[LEAF + 10..LEAF + 12].copy_from_slice(&P_LEAF.to_le_bytes());
 
-        file[leaf..leaf + 8].copy_from_slice(&2u64.to_le_bytes());
-        file[leaf + 10..leaf + 12].copy_from_slice(&P_LEAF.to_le_bytes());
-
-        let mut upper = psize;
+        let mut upper = PSIZE;
         let mut ptrs = Vec::new();
         for (k, v) in entries {
             let node_len = 8 + k.len() + v.len();
@@ -256,28 +336,28 @@ mod tests {
             let off = upper;
             let lo = (v.len() & 0xffff) as u16;
             let hi = ((v.len() >> 16) & 0xffff) as u16;
-            file[leaf + off..leaf + off + 2].copy_from_slice(&lo.to_le_bytes());
-            file[leaf + off + 2..leaf + off + 4].copy_from_slice(&hi.to_le_bytes());
+            file[LEAF + off..LEAF + off + 2].copy_from_slice(&lo.to_le_bytes());
+            file[LEAF + off + 2..LEAF + off + 4].copy_from_slice(&hi.to_le_bytes());
 
-            file[leaf + off + 6..leaf + off + 8].copy_from_slice(&(k.len() as u16).to_le_bytes());
-            file[leaf + off + 8..leaf + off + 8 + k.len()].copy_from_slice(k.as_bytes());
-            file[leaf + off + 8 + k.len()..leaf + off + node_len].copy_from_slice(v.as_bytes());
+            file[LEAF + off + 6..LEAF + off + 8].copy_from_slice(&(k.len() as u16).to_le_bytes());
+            file[LEAF + off + 8..LEAF + off + 8 + k.len()].copy_from_slice(k.as_bytes());
+            file[LEAF + off + 8 + k.len()..LEAF + off + node_len].copy_from_slice(v);
             ptrs.push(off as u16);
         }
         let lower = 16 + ptrs.len() * 2;
         for (i, p) in ptrs.iter().enumerate() {
-            file[leaf + 16 + i * 2..leaf + 16 + i * 2 + 2].copy_from_slice(&p.to_le_bytes());
+            file[LEAF + 16 + i * 2..LEAF + 16 + i * 2 + 2].copy_from_slice(&p.to_le_bytes());
         }
-        file[leaf + 12..leaf + 14].copy_from_slice(&(lower as u16).to_le_bytes());
-        file[leaf + 14..leaf + 16].copy_from_slice(&(upper as u16).to_le_bytes());
+        file[LEAF + 12..LEAF + 14].copy_from_slice(&(lower as u16).to_le_bytes());
+        file[LEAF + 14..LEAF + 16].copy_from_slice(&(upper as u16).to_le_bytes());
 
         for (pg, txnid) in [(0usize, 2u64), (1usize, 1u64)] {
-            let m = pg * psize;
+            let m = pg * PSIZE;
             file[m..m + 8].copy_from_slice(&(pg as u64).to_le_bytes());
             file[m + 10..m + 12].copy_from_slice(&P_META.to_le_bytes());
             file[m + 16..m + 20].copy_from_slice(&META_MAGIC.to_le_bytes());
             file[m + 20..m + 24].copy_from_slice(&1u32.to_le_bytes());
-            file[m + 32..m + 40].copy_from_slice(&((psize * 3) as u64).to_le_bytes());
+            file[m + 32..m + 40].copy_from_slice(&((PSIZE * 3) as u64).to_le_bytes());
 
             file[m + 40 + 40..m + 40 + 48].copy_from_slice(&u64::MAX.to_le_bytes());
 
@@ -289,11 +369,39 @@ mod tests {
         file
     }
 
+    fn read(image: Vec<u8>) -> Result<Pairs, String> {
+        read_snapshot(Cursor::new(image))
+    }
+
+    /// Commits into the meta slot that was read each time the leaf is read, `commits` times.
+    struct BusyWriter {
+        image: Cursor<Vec<u8>>,
+        commits: usize,
+    }
+
+    impl Read for BusyWriter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.image.position() == LEAF as u64 && self.commits > 0 {
+                self.commits -= 1;
+                let txnid = &mut self.image.get_mut()[144..152];
+                let next = u64::from_le_bytes(txnid.try_into().unwrap()) + 2;
+                txnid.copy_from_slice(&next.to_le_bytes());
+            }
+            self.image.read(buf)
+        }
+    }
+
+    impl Seek for BusyWriter {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.image.seek(pos)
+        }
+    }
+
     #[test]
     fn detect_and_read_leaf_entries() {
-        let img = build_lmdb(&[("a.test", "zoneA"), ("b.test", "zoneB-longer-text")]);
+        let img = build_lmdb(&[("a.test", b"zoneA"), ("b.test", b"zoneB-longer-text")]);
         assert_eq!(detect_psize(&img).unwrap(), 4096);
-        let pairs = read_all(&img).unwrap();
+        let pairs = read(img).unwrap();
         assert_eq!(pairs.len(), 2);
         assert_eq!(pairs[0].0, b"a.test");
         assert_eq!(pairs[0].1, b"zoneA");
@@ -304,29 +412,70 @@ mod tests {
     /// Otherwise a half-written state would be read.
     #[test]
     fn picks_higher_txnid_meta() {
-        let img = build_lmdb(&[("x.test", "z")]);
-        assert_eq!(read_all(&img).unwrap().len(), 1);
+        let mut img = build_lmdb(&[("x.test", b"z")]);
+        img[PSIZE + 128..PSIZE + 136].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            read(img.clone()).unwrap().len(),
+            1,
+            "더 오래된 메타를 골랐다"
+        );
+        img[PSIZE + 144..PSIZE + 152].copy_from_slice(&3u64.to_le_bytes());
+        assert!(
+            read(img).unwrap().is_empty(),
+            "더 새로운 메타를 고르지 않았다"
+        );
     }
 
     #[test]
     fn full_zone_roundtrip() {
         let zone = "$ORIGIN ex.lmdb.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.9\nwww IN A 10.0.0.10\n";
-        let img = build_lmdb(&[("ex.lmdb", zone)]);
-        let src = LmdbZoneSource::new("dummy");
-
-        let pairs = read_all(&img).unwrap();
+        let pairs = read(build_lmdb(&[("ex.lmdb", zone.as_bytes())])).unwrap();
         let z = parse_zone(
             &String::from_utf8_lossy(&pairs[0].1),
             &String::from_utf8_lossy(&pairs[0].0),
         )
         .unwrap();
         assert!(z.origin().to_ascii_lower().contains("ex.lmdb"));
-        let _ = src.describe();
     }
 
     #[test]
     fn bad_magic_rejected() {
-        let img = vec![0u8; 4096 * 2];
-        assert!(read_all(&img).is_err());
+        assert!(read(vec![0u8; 4096 * 2]).is_err());
+    }
+
+    #[test]
+    fn a_commit_into_the_slot_being_read_reads_again() {
+        let image = build_lmdb(&[("a.test", b"zoneA")]);
+        let writer = BusyWriter {
+            image: Cursor::new(image),
+            commits: 1,
+        };
+        let pairs = read_snapshot(writer).unwrap();
+        assert_eq!(pairs, vec![(b"a.test".to_vec(), b"zoneA".to_vec())]);
+    }
+
+    #[test]
+    fn a_database_that_changes_during_every_read_is_not_loaded() {
+        let image = build_lmdb(&[("a.test", b"zoneA")]);
+        let writer = BusyWriter {
+            image: Cursor::new(image),
+            commits: ATTEMPTS,
+        };
+        let error = read_snapshot(writer).unwrap_err();
+        assert!(error.contains("changed during every read"), "{error}");
+    }
+
+    /// The size comes from the file; reading it before the check would allocate whatever it says.
+    #[test]
+    fn an_oversized_value_is_refused_before_it_is_read() {
+        let mut img = build_lmdb(&[("big.test", &3u64.to_le_bytes())]);
+        let node = LEAF + PSIZE - (8 + 8 + 8);
+        img[node..node + 2].copy_from_slice(&0xffffu16.to_le_bytes());
+        img[node + 2..node + 4].copy_from_slice(&0x7fffu16.to_le_bytes());
+        img[node + 4..node + 6].copy_from_slice(&F_BIGDATA.to_le_bytes());
+        img.resize(4 * PSIZE, 0);
+        img[3 * PSIZE + 10..3 * PSIZE + 12].copy_from_slice(&P_OVERFLOW.to_le_bytes());
+        let error = read(img).unwrap_err();
+        assert!(error.contains("size limit"), "{error}");
     }
 }
