@@ -58,7 +58,7 @@ pub struct Sharded<T> {
 impl<K: Hash + Eq, V> Sharded<BoundedMap<K, V>> {
     /// The maps hash with the shards' hasher, so one `hash` both picks the shard and finds the key.
     pub fn maps(capacity: usize) -> Self {
-        Self::build(capacity, |part, hasher| {
+        Self::with_hasher(capacity, |part, hasher| {
             BoundedMap::with_hasher(part, hasher.clone())
         })
     }
@@ -67,10 +67,12 @@ impl<K: Hash + Eq, V> Sharded<BoundedMap<K, V>> {
 impl<T> Sharded<T> {
     /// A few shards per core, each built by `make` with its part of `capacity`.
     pub fn new(capacity: usize, mut make: impl FnMut(usize) -> T) -> Self {
-        Self::build(capacity, |part, _| make(part))
+        Self::with_hasher(capacity, |part, _| make(part))
     }
 
-    fn build(capacity: usize, mut make: impl FnMut(usize, &RandomState) -> T) -> Self {
+    /// `new` that also hands `make` the shards' hasher, so a shard can find a key by the hash that
+    /// picked it.
+    pub fn with_hasher(capacity: usize, mut make: impl FnMut(usize, &RandomState) -> T) -> Self {
         let hasher = RandomState::new();
         let capacity = capacity.max(1);
         let cores = std::thread::available_parallelism().map_or(1, usize::from);

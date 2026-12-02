@@ -3,6 +3,8 @@
 //! in plaintext. The certificate is not checked, so this hides queries from passive observers but
 //! not from an attacker on the path.
 
+use std::collections::hash_map::RandomState;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -119,8 +121,11 @@ impl OpportunisticEncryption {
 
     /// Some while the server's last answer over DoT or DoQ is recent.
     pub fn route(self, server: IpAddr) -> Option<EncryptedRoute> {
-        memory_of(server)
-            .route(self.keys(server), Instant::now())
+        let memory = memory();
+        let hash = memory.hash(&server);
+        memory
+            .lock_hashed(hash)
+            .route(hash, self.keys(server), Instant::now())
             .map(|(endpoint, encryption)| EncryptedRoute {
                 endpoint,
                 encryption,
@@ -162,7 +167,7 @@ pub fn encrypted_servers() -> Vec<(IpAddr, Encryption)> {
                 .status
                 .iter()
                 .filter(|(_, status)| status.state(now) == State::Encrypted)
-                .map(|(&(endpoint, encryption), _)| (endpoint.ip(), encryption)),
+                .map(|(&ByServer((endpoint, encryption)), _)| (endpoint.ip(), encryption)),
         );
     }
     servers.sort_unstable_by_key(|&(server, encryption)| {
@@ -220,38 +225,51 @@ enum Outcome {
     CutShort,
 }
 
-/// Per encrypted endpoint, the RFC 9539 state reduced to what changes a decision.
+/// Hashes as its server's IP, so the hash that picks a server's shard also finds both of its
+/// endpoints there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ByServer(Key);
+
+impl Hash for ByServer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0 .0.ip().hash(state);
+    }
+}
+
+/// Per encrypted endpoint, the RFC 9539 state reduced to what changes a decision. A `hash`
+/// argument is the hash of the server's IP by the hasher the memory was built with.
 struct Memory {
-    status: BoundedMap<Key, Status>,
+    status: BoundedMap<ByServer, Status>,
 }
 
 impl Memory {
-    fn new(capacity: usize) -> Self {
+    fn with_hasher(capacity: usize, hasher: &RandomState) -> Self {
         Self {
-            status: BoundedMap::new(capacity),
+            status: BoundedMap::with_hasher(capacity, hasher.clone()),
         }
     }
 
-    fn route(&mut self, keys: [Key; 2], now: Instant) -> Option<Key> {
-        keys.into_iter().find(|key| {
+    fn route(&mut self, hash: u64, keys: [Key; 2], now: Instant) -> Option<Key> {
+        keys.into_iter().find(|&key| {
             self.status
-                .get(key)
+                .get_hashed(hash, &ByServer(key))
                 .is_some_and(|status| status.state(now) == State::Encrypted)
         })
     }
 
     /// The endpoint to probe now, marked as probing. None while one answers, one is being probed,
     /// or all failed within `DAMPING`.
-    fn claim_probe(&mut self, keys: [Key; 2], now: Instant) -> Option<Key> {
-        if self.route(keys, now).is_some() {
+    fn claim_probe(&mut self, hash: u64, keys: [Key; 2], now: Instant) -> Option<Key> {
+        if self.route(hash, keys, now).is_some() {
             return None;
         }
         for key in keys {
-            match self.status.get(&key).map(|status| status.state(now)) {
+            let status = self.status.get_hashed(hash, &ByServer(key));
+            match status.map(|status| status.state(now)) {
                 Some(State::Probing) => return None,
                 Some(State::Failed) => {}
                 _ => {
-                    self.status.put(key, Status::Probing);
+                    self.status.put(ByServer(key), Status::Probing);
                     return Some(key);
                 }
             }
@@ -262,11 +280,11 @@ impl Memory {
     /// A short timeout drops a success but never erases a failure or a running probe.
     fn record(&mut self, key: Key, outcome: Outcome, now: Instant) {
         match outcome {
-            Outcome::Answered => self.status.put(key, Status::Answered(now)),
-            Outcome::Failed => self.status.put(key, Status::Failed(now)),
+            Outcome::Answered => self.status.put(ByServer(key), Status::Answered(now)),
+            Outcome::Failed => self.status.put(ByServer(key), Status::Failed(now)),
             Outcome::CutShort => {
-                if matches!(self.status.peek(&key), Some(Status::Answered(_))) {
-                    self.status.pop(&key);
+                if matches!(self.status.peek(&ByServer(key)), Some(Status::Answered(_))) {
+                    self.status.pop(&ByServer(key));
                 }
             }
         }
@@ -274,8 +292,8 @@ impl Memory {
 
     /// For a probe that ended without recording anything.
     fn release(&mut self, key: Key) {
-        if self.status.peek(&key) == Some(&Status::Probing) {
-            self.status.pop(&key);
+        if self.status.peek(&ByServer(key)) == Some(&Status::Probing) {
+            self.status.pop(&ByServer(key));
         }
     }
 }
@@ -283,7 +301,7 @@ impl Memory {
 /// Split by server, so resolver threads asking different servers rarely take the same lock.
 fn memory() -> &'static Sharded<Memory> {
     static MEMORY: OnceLock<Sharded<Memory>> = OnceLock::new();
-    MEMORY.get_or_init(|| Sharded::new(MAX_SERVERS, Memory::new))
+    MEMORY.get_or_init(|| Sharded::with_hasher(MAX_SERVERS, Memory::with_hasher))
 }
 
 /// A server's endpoints share a shard, so a decision about the server takes one lock.
@@ -295,6 +313,8 @@ fn memory_of(server: IpAddr) -> MutexGuard<'static, Memory> {
 struct ProbeSlot {
     keys: [Key; 2],
     key: Key,
+    /// The server's hash in `memory`.
+    hash: u64,
     probes: &'static AtomicUsize,
 }
 
@@ -304,13 +324,21 @@ impl ProbeSlot {
     /// Asks the server's shard first: after every plaintext answer each server of the zone comes
     /// here, and nearly all have a route or failed.
     fn claim(keys: [Key; 2], probes: &'static AtomicUsize) -> Option<Self> {
-        let server = keys[0].0.ip();
-        let key = memory_of(server).claim_probe(keys, Instant::now())?;
+        let memory = memory();
+        let hash = memory.hash(&keys[0].0.ip());
+        let key = memory
+            .lock_hashed(hash)
+            .claim_probe(hash, keys, Instant::now())?;
         if !crate::reserve_within(probes, MAX_PROBES) {
-            memory_of(server).release(key);
+            memory.lock_hashed(hash).release(key);
             return None;
         }
-        Some(Self { keys, key, probes })
+        Some(Self {
+            keys,
+            key,
+            hash,
+            probes,
+        })
     }
 
     /// Each exchange records its outcome, and a failure moves on to the next encryption; the
@@ -326,7 +354,10 @@ impl ProbeSlot {
                 AuthorityTransport::Encrypted(encryption),
                 true,
             );
-            let next = memory_of(self.key.0.ip()).claim_probe(self.keys, Instant::now());
+            let next =
+                memory()
+                    .lock_hashed(self.hash)
+                    .claim_probe(self.hash, self.keys, Instant::now());
             match next {
                 Some(next) => self.key = next,
                 None => return,
@@ -337,7 +368,7 @@ impl ProbeSlot {
 
 impl Drop for ProbeSlot {
     fn drop(&mut self) {
-        memory_of(self.key.0.ip()).release(self.key);
+        memory().lock_hashed(self.hash).release(self.key);
         self.probes.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -671,6 +702,7 @@ impl DoqExchange {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::hash::BuildHasher;
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -691,7 +723,7 @@ mod tests {
     }
 
     fn status(key: Key) -> Option<Status> {
-        memory_of(key.0.ip()).status.peek(&key).copied()
+        memory_of(key.0.ip()).status.peek(&ByServer(key)).copied()
     }
 
     #[test]
@@ -877,26 +909,40 @@ mod tests {
         let doq = (server, Encryption::Doq);
         let dot = (server, Encryption::Dot);
         let keys = [doq, dot];
-        let mut memory = Memory::new(8);
+        let hasher = RandomState::new();
+        let hash = hasher.hash_one(server.ip());
+        let mut memory = Memory::with_hasher(8, &hasher);
         let start = Instant::now();
 
-        assert_eq!(memory.claim_probe(keys, start), Some(doq));
-        assert_eq!(memory.claim_probe(keys, start), None, "one probe at a time");
-        memory.record(doq, Outcome::Failed, start);
-        assert_eq!(memory.route(keys, start), None);
-        assert_eq!(memory.claim_probe(keys, start), Some(dot), "DoQ is damped");
-        memory.record(dot, Outcome::Answered, start);
-        assert_eq!(memory.route(keys, start), Some(dot));
+        assert_eq!(memory.claim_probe(hash, keys, start), Some(doq));
         assert_eq!(
-            memory.claim_probe(keys, start + DAMPING),
+            memory.claim_probe(hash, keys, start),
+            None,
+            "one probe at a time"
+        );
+        memory.record(doq, Outcome::Failed, start);
+        assert_eq!(memory.route(hash, keys, start), None);
+        assert_eq!(
+            memory.claim_probe(hash, keys, start),
+            Some(dot),
+            "DoQ is damped"
+        );
+        memory.record(dot, Outcome::Answered, start);
+        assert_eq!(memory.route(hash, keys, start), Some(dot));
+        assert_eq!(
+            memory.claim_probe(hash, keys, start + DAMPING),
             None,
             "nothing is probed while DoT answers"
         );
 
         let later = start + PERSISTENCE;
-        assert_eq!(memory.route(keys, later), None, "the answer is too old");
         assert_eq!(
-            memory.claim_probe(keys, later),
+            memory.route(hash, keys, later),
+            None,
+            "the answer is too old"
+        );
+        assert_eq!(
+            memory.claim_probe(hash, keys, later),
             Some(doq),
             "DoQ is probed again"
         );
@@ -926,22 +972,27 @@ mod tests {
     fn a_short_timeout_drops_a_success_but_not_a_failure_or_a_probe() {
         let dot = (SocketAddr::from(([192, 0, 2, 2], 853)), Encryption::Dot);
         let doq = (dot.0, Encryption::Doq);
-        let mut memory = Memory::new(8);
+        let hasher = RandomState::new();
+        let hash = hasher.hash_one(dot.0.ip());
+        let mut memory = Memory::with_hasher(8, &hasher);
         let now = Instant::now();
 
         memory.record(dot, Outcome::Answered, now);
         memory.record(dot, Outcome::CutShort, now);
-        assert_eq!(memory.status.peek(&dot), None);
+        assert_eq!(memory.status.peek(&ByServer(dot)), None);
 
         memory.record(dot, Outcome::Failed, now);
         memory.record(dot, Outcome::CutShort, now);
-        assert_eq!(memory.status.peek(&dot), Some(&Status::Failed(now)));
+        assert_eq!(
+            memory.status.peek(&ByServer(dot)),
+            Some(&Status::Failed(now))
+        );
 
-        assert_eq!(memory.claim_probe([dot, doq], now), Some(doq));
+        assert_eq!(memory.claim_probe(hash, [dot, doq], now), Some(doq));
         memory.record(doq, Outcome::CutShort, now);
-        assert_eq!(memory.status.peek(&doq), Some(&Status::Probing));
+        assert_eq!(memory.status.peek(&ByServer(doq)), Some(&Status::Probing));
         memory.release(doq);
-        assert_eq!(memory.status.peek(&doq), None);
+        assert_eq!(memory.status.peek(&ByServer(doq)), None);
     }
 
     #[test]
