@@ -671,6 +671,8 @@ enum CollectorEvent {
     Export(mpsc::SyncSender<Vec<u8>>),
     /// Counts everything still queued, then adds a predecessor's state.
     Merge(Box<crate::persist::CarriedStats>, mpsc::SyncSender<()>),
+    /// Counts everything still queued, then writes the files.
+    Save(mpsc::SyncSender<()>),
     /// Masks the clients already recorded and rewrites the files.
     Anonymize(AnonymizePrefixes),
 }
@@ -941,6 +943,16 @@ impl Recorder {
             Transport::COUNT,
         );
         self.merge(carried)
+    }
+
+    /// Counts what is still queued and writes the files, for a process about to exit: the periodic
+    /// save alone loses up to `persist_flush_secs` of records.
+    pub fn save_now(&self) -> Result<(), String> {
+        let (reply, done) = mpsc::sync_channel(1);
+        self.log_tx
+            .send(CollectorEvent::Save(reply))
+            .map_err(|_| COLLECTOR_GONE.to_string())?;
+        done.recv().map_err(|_| COLLECTOR_GONE.to_string())
     }
 
     fn merge(&self, carried: crate::persist::CarriedStats) -> Result<(), String> {
@@ -2215,6 +2227,25 @@ pub fn channel(
                         dirty = true;
                         let _ = reply.send(());
                     }
+                    Ok(CollectorEvent::Save(reply)) => {
+                        drain_slots();
+                        let persist = persist_state_t
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        if persist.enabled() {
+                            flush_persist(
+                                &persist,
+                                &metrics_t,
+                                &top_c,
+                                &buf,
+                                &mut persist_warnings,
+                            );
+                        }
+                        last_flush = Instant::now();
+                        dirty = false;
+                        let _ = reply.send(());
+                    }
                     Ok(CollectorEvent::Anonymize(prefixes)) => {
                         mask_recorded(prefixes, &buf, &top_c);
                         dirty = true;
@@ -3267,6 +3298,43 @@ mod tests {
             .collect();
         assert_eq!(clients, ["192.0.0.0", "192.0.0.0"]);
         assert_eq!(stats.top(10).clients, [("192.0.0.0".to_string(), 3)]);
+    }
+
+    #[test]
+    /// What is still queued when the process stops reaches the files without waiting for the period.
+    fn save_now_writes_what_is_still_queued() {
+        let dir = std::env::temp_dir().join(format!(
+            "onetdns-save-now-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let persist = PersistOpts {
+            querylog_file: Some(dir.join("querylog.jsonl")),
+            stats_file: Some(dir.join("stats.json")),
+            flush_secs: 3_600,
+        };
+        let (recorder, _stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
+        ask(&recorder, "logged.example", Action::Resolved, true);
+        ask(&recorder, "counted.example", Action::Blocked, false);
+        recorder.save_now().unwrap();
+
+        let log = std::fs::read_to_string(dir.join("querylog.jsonl")).unwrap();
+        assert_eq!(
+            log.lines().count(),
+            1,
+            "큐에 있던 질의 로그가 파일에 없다: {log}"
+        );
+        let saved = std::fs::read_to_string(dir.join("stats.json")).unwrap();
+        assert!(
+            saved.contains("\"total\":\"2\""),
+            "총계가 저장되지 않았다: {saved}"
+        );
+        assert!(
+            saved.contains("counted.example"),
+            "슬롯에 남은 통계 이벤트가 상위 목록에 저장되지 않았다: {saved}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

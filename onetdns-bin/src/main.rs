@@ -2003,15 +2003,15 @@ pub fn serve(
         let _ = link.send(handoff::FromSuccessor::Ready);
     }
 
-    let reloaded = loop {
+    let (reloaded, stopped) = loop {
         match wait_for_wake(&reload, external_stop.as_deref(), &shared.links) {
-            Wake::Stop => break false,
-            Wake::Reload => break true,
+            Wake::Stop => break (false, true),
+            Wake::Reload => break (true, false),
             Wake::Successor(link) => {
                 if handover.hand_over(&link, &runtime_cfg.load(), &stopping) {
                     // The successor takes the terminal once this process lets go of the link.
                     tui::leave();
-                    break false;
+                    break (false, false);
                 }
             }
         }
@@ -2023,6 +2023,12 @@ pub fn serve(
 
     service_cleanup.shutdown_and_join();
     std::thread::sleep(Duration::from_millis(500));
+    // A reload keeps the recorder and a successor took over the files; only a stop ends them here.
+    if stopped {
+        if let Err(error) = handover.recorder.save_now() {
+            onetdns_core::warn!(event = "stats.final_save_failed", %error, "Could not save the last statistics and query log before stopping");
+        }
+    }
     onetdns_core::info!(
         event = "server.configuration_stopped",
         reload = reloaded,

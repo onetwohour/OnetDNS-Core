@@ -549,12 +549,9 @@ impl Handoff {
         expect(link, FromSuccessor::Ready, abort)
     }
 
-    /// Stops saving statistics, which writes the last state, and exports them. Saving resumes with
-    /// the exclusive part if the handoff fails.
+    /// Exports the statistics, which counts everything still queued, then stops saving them, which
+    /// writes that last state. Saving resumes with the exclusive part if the handoff fails.
     fn carry_out(&self) -> Carried {
-        if let Err(error) = self.stats.reconfigure_persist(PersistOpts::default()) {
-            onetdns_core::warn!(event = "handoff.stats_not_saved", %error, "Could not save the last statistics and query log before handing them over");
-        }
         let stats = self
             .recorder
             .export_state()
@@ -562,6 +559,9 @@ impl Handoff {
                 onetdns_core::warn!(event = "handoff.stats_not_exported", %error, "Could not hand over the statistics; the new process reads the saved ones");
             })
             .ok();
+        if let Err(error) = self.stats.reconfigure_persist(PersistOpts::default()) {
+            onetdns_core::warn!(event = "handoff.stats_not_saved", %error, "Could not save the last statistics and query log before handing them over");
+        }
         let upstreams = self
             .forward_stats
             .lock_recover()
