@@ -188,6 +188,7 @@ impl NativeServer {
             self.resolver_mode(&cl.client)
         );
         let timer = onetdns_control::RequestTimer::start_at(cl.submitted);
+        let mut pending = onetdns_control::PendingResponse::open(self.events());
         self.rec_failure(
             &cl.client,
             qname,
@@ -207,6 +208,7 @@ impl NativeServer {
         let _ = postprocess(f, &mut resp, &cl.request, &ctx);
         let mut w = onetdns_proto::Writer::with_limit(1232);
         onetdns_runtime::encode_limited(&cl.request, &resp, &mut w);
+        pending.sent(w.buf.len());
         if !w.buf.is_empty() {
             out.push((cl.src, w.buf));
         }
@@ -317,6 +319,7 @@ impl NativeServer {
                 .flatten();
             let blocked = uncloaked.is_some();
             let q = &req.questions[0];
+            let mut pending = onetdns_control::PendingResponse::open(self.events());
             match uncloaked {
                 Some(CloakedBlock::Respond(br)) => {
                     resp = block_resp(
@@ -343,6 +346,7 @@ impl NativeServer {
             self.rec_latency(&cl.client, Some(&q.name), timer.elapsed_us());
             w.clear();
             onetdns_runtime::encode_limited(req, &resp, &mut w);
+            pending.sent(w.buf.len());
             if w.buf.is_empty() {
                 continue;
             }

@@ -476,17 +476,15 @@ fn handle_conn<H: Handler>(
                     .try_encode_into(&mut writer)
                     .is_err()
                 {
-                    return false;
+                    return None;
                 }
             }
             let l = writer.buf.len();
             if l > u16::MAX as usize {
-                return false;
+                return None;
             }
-            if write_dns_frame(&mut stream, &writer.buf).is_err() {
-                return false;
-            }
-            true
+            write_dns_frame(&mut stream, &writer.buf).ok()?;
+            Some(l)
         });
         if !completed {
             return;

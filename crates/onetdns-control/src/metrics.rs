@@ -33,6 +33,76 @@ thread_local! {
     static WAKE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Encoding happens here, outside the shard lock.
     static ENCODED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING: std::cell::RefCell<Pending> = const {
+        std::cell::RefCell::new(Pending {
+            open: false,
+            record: Vec::new(),
+            transport: Transport::Do53Udp,
+            action: Action::Resolved,
+            stat: false,
+        })
+    };
+}
+
+/// The query log record kept by a [`PendingResponse`] on this thread.
+struct Pending {
+    open: bool,
+    /// Empty when none is kept.
+    record: Vec<u8>,
+    transport: Transport,
+    action: Action,
+    stat: bool,
+}
+
+/// Keeps the first query log record this thread makes without a response size until dropped, then
+/// adds the size given to [`PendingResponse::sent`]. The structured path records a query before a
+/// transport encodes the response, so the record could not carry the size otherwise.
+pub struct PendingResponse<'a> {
+    /// None without a recorder, or inside another one, which then keeps the record.
+    recorder: Option<&'a Recorder>,
+    size: usize,
+}
+
+impl<'a> PendingResponse<'a> {
+    pub fn open(recorder: Option<&'a Recorder>) -> Self {
+        let recorder = recorder.filter(|_| {
+            PENDING.with_borrow_mut(|pending| !std::mem::replace(&mut pending.open, true))
+        });
+        PendingResponse { recorder, size: 0 }
+    }
+
+    /// The response went out in `size` bytes; 0 when nothing did.
+    pub fn sent(&mut self, size: usize) {
+        self.size = size;
+    }
+}
+
+impl Drop for PendingResponse<'_> {
+    fn drop(&mut self) {
+        let Some(recorder) = self.recorder else {
+            return;
+        };
+        // Drop must not panic, not even at thread exit.
+        let _ = PENDING.try_with(|pending| {
+            let Ok(mut pending) = pending.try_borrow_mut() else {
+                return;
+            };
+            pending.open = false;
+            if pending.record.is_empty() {
+                return;
+            }
+            let size = u16::try_from(self.size).unwrap_or(u16::MAX);
+            record::add_response_size(&mut pending.record, size);
+            recorder.push(
+                &pending.record,
+                pending.transport,
+                pending.action,
+                true,
+                pending.stat,
+            );
+            pending.record.clear();
+        });
+    }
 }
 
 /// 0 without a running timer.
@@ -1243,18 +1313,36 @@ impl Recorder {
                     diag: if log { &diag } else { &bare },
                 },
             );
-            let pushed = self
-                .metrics
-                .shard()
-                .state
-                .lock_recover()
-                .push(encoded, transport, action, log, stat);
-            match pushed {
-                Ok(true) => self.wake(),
-                Ok(false) => {}
-                Err(dropped) => Self::note_full(log, dropped),
+            let kept = log
+                && diag.response_size == 0
+                && PENDING.with_borrow_mut(|pending| {
+                    if !pending.open || !pending.record.is_empty() {
+                        return false;
+                    }
+                    std::mem::swap(&mut pending.record, encoded);
+                    pending.transport = transport;
+                    pending.action = action;
+                    pending.stat = stat;
+                    true
+                });
+            if !kept {
+                self.push(encoded, transport, action, log, stat);
             }
         });
+    }
+
+    fn push(&self, record: &[u8], transport: Transport, action: Action, log: bool, stat: bool) {
+        let pushed = self
+            .metrics
+            .shard()
+            .state
+            .lock_recover()
+            .push(record, transport, action, log, stat);
+        match pushed {
+            Ok(true) => self.wake(),
+            Ok(false) => {}
+            Err(dropped) => Self::note_full(log, dropped),
+        }
     }
 
     /// `dropped` counts one shard, so each shard warns on its own powers of two.
@@ -5005,6 +5093,70 @@ mod tests {
                 .map(|event| event.id)
                 .eq(first as u64 + 1..=2_000),
             "재생이 빠지거나 겹쳤다"
+        );
+    }
+
+    #[test]
+    /// The kept record reaches the shard only when the guard drops, so it is collected after the
+    /// records pushed meanwhile.
+    fn a_pending_response_gives_its_size_to_the_record_made_before_it() {
+        let opts = RecorderOpts {
+            querylog: true,
+            ..RecorderOpts::default()
+        };
+        let (recorder, stats) = channel(8, 8, 0, opts, PersistOpts::default());
+        let record = |name: &str, response_size: u16| {
+            recorder.record_detailed(
+                Transport::Do53Udp,
+                Action::Resolved,
+                "198.51.100.4".parse().unwrap(),
+                &Name::from_str(name).unwrap(),
+                Some(RecordType::A),
+                true,
+                true,
+                EventDiag {
+                    response_size,
+                    ..EventDiag::default()
+                },
+            );
+        };
+        {
+            let mut pending = PendingResponse::open(Some(&recorder));
+            record("kept.example", 0);
+            {
+                let mut inner = PendingResponse::open(Some(&recorder));
+                inner.sent(1);
+            }
+            record("second.example", 0);
+            record("known.example", 77);
+            pending.sent(300);
+        }
+        {
+            let _unsent = PendingResponse::open(Some(&recorder));
+            record("unsent.example", 0);
+        }
+        record("outside.example", 0);
+
+        wait_collected(&stats, 5);
+        let mut events = stats.recent(8);
+        events.sort_by_key(|event| event.id);
+        let logged: Vec<_> = events
+            .iter()
+            .map(|event| {
+                let name = event.name.as_ref().map(Name::to_string).unwrap_or_default();
+                (name, event.response_size)
+            })
+            .collect();
+        let expected = [
+            ("second.example.", 0),
+            ("known.example.", 77),
+            ("kept.example.", 300),
+            ("unsent.example.", 0),
+            ("outside.example.", 0),
+        ];
+        assert!(
+            logged.iter().map(|(n, s)| (n.as_str(), *s)).eq(expected),
+            "응답 크기를 엉뚱한 레코드에 붙였다: {logged:?}"
         );
     }
 

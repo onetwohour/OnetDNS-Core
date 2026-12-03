@@ -41,10 +41,12 @@ fn make_handler(
             authenticated: false,
             auth_identity: None,
         };
-        let response = handler.handle(&request, &ctx)?;
         let mut writer = Writer::new();
-        onetdns_runtime::encode_within(&request, &response, &mut writer, budget);
-        writer.finish().ok()
+        let sent = handler.respond(&request, &ctx, &mut |response| {
+            onetdns_runtime::encode_within(&request, response, &mut writer, budget);
+            Some(writer.buf.len())
+        });
+        sent.then(|| writer.finish().ok()).flatten()
     }
 }
 

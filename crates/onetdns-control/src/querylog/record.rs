@@ -331,6 +331,19 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     out[start + LEN..start + LEN + 2].copy_from_slice(&len.to_le_bytes());
 }
 
+/// Adds the size of the response to `record`, the only record in it, encoded before the response
+/// was. A full record goes without it.
+pub(crate) fn add_response_size(record: &mut Vec<u8>, size: u16) {
+    if size == 0 || room(record, 0) < 5 {
+        return;
+    }
+    record.push(Tag::ResponseSize as u8);
+    record.extend_from_slice(&2u16.to_le_bytes());
+    record.extend_from_slice(&size.to_le_bytes());
+    let len = record.len() as u16;
+    record[LEN..LEN + 2].copy_from_slice(&len.to_le_bytes());
+}
+
 /// Bytes a field value may still take in the record starting at `start`, after its tag and length.
 fn room(out: &[u8], start: usize) -> usize {
     MAX_RECORD.saturating_sub(out.len() - start)

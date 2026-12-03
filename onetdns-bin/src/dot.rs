@@ -213,7 +213,7 @@ fn serve_queries(
 
         let mut write_error = None;
         let completed = handler.handle_stream(&request, &ctx, &mut |resp| {
-            let result = (|| -> Result<(), ConnError> {
+            let result = (|| -> Result<usize, ConnError> {
                 writer.clear();
                 resp.try_encode_into(&mut writer)
                     .map_err(|_| ConnError::Dns("dns_encode", "response could not be encoded"))?;
@@ -224,13 +224,15 @@ fn serve_queries(
                 framed.extend_from_slice(&n.to_be_bytes());
                 framed.extend_from_slice(&writer.buf);
                 conn.write_app(stream, &framed)?;
-                Ok(())
+                Ok(writer.buf.len())
             })();
-            if let Err(error) = result {
-                write_error = Some(error);
-                return false;
+            match result {
+                Ok(size) => Some(size),
+                Err(error) => {
+                    write_error = Some(error);
+                    None
+                }
             }
-            true
         });
         if let Some(error) = write_error {
             return Err(error);

@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use onetdns_control::{Action, Answers, EventDiag, QueryName, Rcode};
+use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
 
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
 use onetdns_core::{AclDecision, FilterVerdict, RateDecision};
@@ -44,7 +44,24 @@ impl Handler for NativeServer {
     }
 
     fn handle(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
-        self.respond(request, ctx).map(|(response, _)| response)
+        self.answer(request, ctx).map(|(response, _)| response)
+    }
+
+    fn respond(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx,
+        send: &mut dyn FnMut(&Message) -> Option<usize>,
+    ) -> bool {
+        let mut pending = PendingResponse::open(self.events());
+        let Some(size) = self
+            .handle(request, ctx)
+            .and_then(|response| send(&response))
+        else {
+            return false;
+        };
+        pending.sent(size);
+        true
     }
 
     /// Tries the fast path before parsing.
@@ -274,7 +291,9 @@ impl Handler for NativeServer {
                 onetdns_forward::note_cache_hit();
                 let timer = onetdns_control::RequestTimer::start_at(now);
                 let qname = &request.questions[0].name;
+                let mut pending = PendingResponse::open(Some(recorder));
                 self.rec_final_answer(&client, &request, qname, qtype, &resp);
+                pending.sent(out.buf.len());
                 self.rec_latency(&client, Some(qname), timer.elapsed_us());
             }
             let qname = &request.questions[0].name;
@@ -448,17 +467,27 @@ impl Handler for NativeServer {
         &self,
         request: &Message,
         ctx: &RequestCtx,
-        emit: &mut dyn FnMut(&Message) -> bool,
+        emit: &mut dyn FnMut(&Message) -> Option<usize>,
     ) -> bool {
-        self.emit_responses(request, ctx, &mut |message| emit(&message))
-            .is_some()
+        // A zone transfer is one response of many messages.
+        let mut pending = PendingResponse::open(self.events());
+        let mut sent = 0usize;
+        let completed = self
+            .emit_responses(request, ctx, &mut |message| {
+                emit(&message)
+                    .map(|size| sent = sent.saturating_add(size))
+                    .is_some()
+            })
+            .is_some();
+        pending.sent(sent);
+        completed
     }
 }
 
 impl NativeServer {
     /// Also tells whether the pipeline ran to its end. Only such a response may go to the wire
     /// cache: a hit checks the query name again but not the answer.
-    pub(crate) fn respond(&self, request: &Message, ctx: &RequestCtx) -> Option<(Message, bool)> {
+    pub(crate) fn answer(&self, request: &Message, ctx: &RequestCtx) -> Option<(Message, bool)> {
         // Ahead of TSIG errors, which go out before admission, so a dropped client gets no response
         // at all. With client-ID rules the ID decides whether a client is listed, not just the
         // address.
@@ -726,6 +755,7 @@ impl NativeServer {
                             explained.matched,
                             explained.source,
                         );
+                        let mut pending = PendingResponse::open(self.events());
                         self.rec_rc_diag(
                             &client,
                             Action::Blocked,
@@ -734,6 +764,7 @@ impl NativeServer {
                             Rcode::Code(block_rcode(&block, qtype).0),
                             rule.as_match(),
                         );
+                        pending.sent(out.buf.len());
                         self.rec_latency(&client, Some(&qname), timer.elapsed_us());
                     }
                     return Wire::Respond;
@@ -745,10 +776,12 @@ impl NativeServer {
             return Wire::Fallback;
         };
         let epoch = runtime.cache.epoch();
-        let Some((response, completed)) = self.respond(&request, ctx) else {
+        let mut pending = PendingResponse::open(self.events());
+        let Some((response, completed)) = self.answer(&request, ctx) else {
             return Wire::Drop;
         };
         onetdns_runtime::encode_limited(&request, &response, out);
+        pending.sent(out.buf.len());
         if out.buf.is_empty() {
             return Wire::Fallback;
         }

@@ -283,12 +283,17 @@ pub fn handler_resolver(handler: Arc<NativeServer>) -> ResolveFn {
             authenticated: job.authenticated,
             auth_identity: job.auth_identity.clone(),
         };
-        let response = handler.handle(&req, &ctx)?;
-        let max_age = crate::doh::http_freshness_secs(&response);
-        Some(ResolvedAnswer {
-            wire: response.try_encode().ok()?,
-            max_age,
-        })
+        let mut answer = None;
+        handler.respond(&req, &ctx, &mut |response| {
+            let wire = response.try_encode().ok()?;
+            let size = wire.len();
+            answer = Some(ResolvedAnswer {
+                wire,
+                max_age: crate::doh::http_freshness_secs(response),
+            });
+            Some(size)
+        });
+        answer
     })
 }
 

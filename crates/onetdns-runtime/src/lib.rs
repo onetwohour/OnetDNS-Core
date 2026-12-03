@@ -147,6 +147,19 @@ pub trait Handler: Send + Sync + 'static {
     /// `None` sends no response.
     fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message>;
 
+    /// Hands the response to `send`, which encodes and sends it and returns its encoded size, or
+    /// None when it could not; the handler gets to know the size. True when a response went out.
+    fn respond(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx<'_>,
+        send: &mut dyn FnMut(&Message) -> Option<usize>,
+    ) -> bool {
+        self.handle(request, ctx)
+            .and_then(|response| send(&response))
+            .is_some()
+    }
+
     /// Tries to answer a UDP packet without parsing it: a cache hit goes out without parsing,
     /// response assembly or name compression, patching only the transaction ID, query name case and
     /// TTLs of the stored wire.
@@ -264,13 +277,14 @@ pub trait Handler: Send + Sync + 'static {
         false
     }
 
-    /// Streams responses one at a time for stream transports. Stops as soon as `emit` returns
-    /// false; returns true when every response went out.
+    /// Streams responses one at a time for stream transports. `emit` sends one as
+    /// [`Handler::respond`]'s `send` does, and the stream stops as soon as it returns None; true
+    /// when every response went out.
     fn handle_stream(
         &self,
         request: &Message,
         ctx: &RequestCtx<'_>,
-        emit: &mut dyn FnMut(&Message) -> bool,
+        emit: &mut dyn FnMut(&Message) -> Option<usize>,
     ) -> bool {
         let Some(responses) = self.handle_multi(request, ctx) else {
             return false;
@@ -278,7 +292,7 @@ pub trait Handler: Send + Sync + 'static {
         if responses.is_empty() {
             return false;
         }
-        responses.iter().all(emit)
+        responses.iter().all(|response| emit(response).is_some())
     }
 
     /// Sends wire that is already encoded, such as a zone transfer, without re-encoding. `None`

@@ -204,12 +204,10 @@ fn process_datagram<H: Handler>(
                 return response.try_encode_into(writer).is_ok() && !writer.buf.is_empty();
             }
         };
-        let response = match handler.handle(&request, &ctx) {
-            Some(response) => response,
-            None => return false,
-        };
-        encode_limited(&request, &response, writer);
-        true
+        handler.respond(&request, &ctx, &mut |response| {
+            encode_limited(&request, response, writer);
+            Some(writer.buf.len())
+        })
     });
     handled == Ok(true)
 }

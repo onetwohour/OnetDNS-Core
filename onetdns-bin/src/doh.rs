@@ -217,7 +217,9 @@ fn serve_conn(
     // Failures are HTTP statuses. An unreadable body is the request's fault, so it gets a 4xx; a
     // 5xx means a server fault, and clients would resend to the same server. A query the handler
     // chose not to answer gets no status; the connection just ends.
-    let resolve = |q: &[u8], client_id: Option<String>| -> Result<Option<Message>, &'static str> {
+    let resolve = |q: &[u8],
+                   client_id: Option<String>|
+     -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
         let request = match Message::parse(q) {
             Ok(request) => request,
             Err(error) => {
@@ -242,7 +244,14 @@ fn serve_conn(
             authenticated: tls_authenticated,
             auth_identity: tls_auth_identity.clone(),
         };
-        Ok(handler.handle(&request, &ctx))
+        let mut answer = None;
+        handler.respond(&request, &ctx, &mut |response| {
+            let encoded = doh_answer(response);
+            let size = encoded.as_ref().ok().map(|doh| doh.body.len());
+            answer = Some(encoded);
+            size
+        });
+        answer.transpose()
     };
     let dns = |q: &[u8],
                path_client_id: Option<&str>|
@@ -269,7 +278,7 @@ fn serve_conn(
                 return Err("403");
             }
         };
-        resolve(q, client_id)?.as_ref().map(doh_answer).transpose()
+        resolve(q, client_id)
     };
     // A relayed message names no client in the path; the connection's own identity is the only
     // one.
@@ -278,10 +287,7 @@ fn serve_conn(
             .ok()
             .flatten();
     let relayed = |q: &[u8]| -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
-        resolve(q, connection_identity.clone())?
-            .as_ref()
-            .map(doh_answer)
-            .transpose()
+        resolve(q, connection_identity.clone())
     };
     let admit_relay = || {
         handler.admit_relay(&RequestCtx {

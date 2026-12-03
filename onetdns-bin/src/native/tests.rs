@@ -2864,7 +2864,7 @@ fn axfr_large_zone_streams_multiple_envelopes() {
     let mut streamed = 0usize;
     let completed = srv.handle_stream(&axfr, &tcp, &mut |_| {
         streamed += 1;
-        false
+        None
     });
     assert!(!completed, "전송 중단을 즉시 전파");
     assert_eq!(streamed, 1, "나머지 AXFR envelope을 미리 생성하지 않음");
@@ -4663,7 +4663,7 @@ fn acl_drop_withholds_zone_transfers() {
     );
     let completed = srv.handle_stream(&axfr, &tcp, &mut |_| {
         emitted += 1;
-        true
+        Some(0)
     });
     assert!(
         !completed,
@@ -4878,6 +4878,36 @@ fn rewrite_log_names_the_rule_target() {
         assert_eq!(event.action, "rewritten", "{name}");
         assert_eq!(event.answers, answers, "{name}");
         assert_eq!(event.detail, "A 192.0.2.7", "{name}");
+    }
+}
+
+#[test]
+/// The structured path records a query before the transport encodes the response.
+fn structured_responses_log_the_size_that_went_out() {
+    let (recorder, stats) = querylog_recorder();
+    let s = server("||blocked.test^\n").with_recorder(Some(recorder));
+    let mut sizes = Vec::new();
+    for name in ["blocked.test", "other.test"] {
+        let mut size = 0;
+        assert!(s.respond(&q(name), &ctx(), &mut |response| {
+            size = response.try_encode().unwrap().len();
+            Some(size)
+        }));
+        sizes.push((name, size));
+    }
+    let mut size = 0;
+    assert!(s.handle_stream(&q("stream.test"), &ctx(), &mut |response| {
+        size = response.try_encode().unwrap().len();
+        Some(size)
+    }));
+    sizes.push(("stream.test", size));
+    for (name, size) in sizes {
+        let event = wait_for_event(&stats, &format!("{name}."));
+        assert_eq!(
+            usize::from(event.response_size),
+            size,
+            "{name} 의 기록에 보낸 응답 크기가 없습니다"
+        );
     }
 }
 
@@ -5787,7 +5817,12 @@ fn reactor_lane_records_query_events_like_the_sync_path() {
         let request = Message::query(0x44, ApName::from_str(qname).unwrap(), ApRt::A);
 
         let (sync_server, sync_stats) = parity_server_recording(authority, false);
-        sync_server.handle(&request, &ctx()).expect("동기 응답");
+        let responded = sync_server.respond(&request, &ctx(), &mut |response| {
+            let mut w = onetdns_proto::Writer::new();
+            onetdns_runtime::encode_limited(&request, response, &mut w);
+            Some(w.buf.len())
+        });
+        assert!(responded, "동기 응답");
         let sync_events = drain_recent(&sync_stats);
 
         let (lane_server, lane_stats) = parity_server_recording(authority, true);
@@ -5817,6 +5852,11 @@ fn reactor_lane_records_query_events_like_the_sync_path() {
             "레인 이벤트가 동기 경로와 다르다"
         );
         assert_eq!(l.answers, s.answers, "답변 요약 불일치");
+        assert!(
+            s.response_size > 0,
+            "동기 경로가 보낸 응답 크기를 남기지 않았다"
+        );
+        assert_eq!(l.response_size, s.response_size, "응답 크기 불일치");
         assert_eq!(
             (l.reason.as_str(), l.stage.as_str(), l.detail.as_str()),
             (s.reason.as_str(), s.stage.as_str(), s.detail.as_str()),
