@@ -1541,14 +1541,39 @@ fn rebuild_heap<K: Eq + std::hash::Hash + Ord + Clone>(
 /// Must be a power of two, so the modulo becomes a bit mask.
 const ADMIT_EVERY_MISSES: u64 = 16;
 
+/// A top-list key, looked up in its borrowed form so that counting a listed key does not allocate.
+trait TopKey: std::borrow::Borrow<Self::Lookup> + Eq + std::hash::Hash + Ord + Clone {
+    type Lookup: Eq + std::hash::Hash + ?Sized;
+
+    /// Runs only when the key goes into the list.
+    fn owned(lookup: &Self::Lookup) -> Option<Self>;
+}
+
+impl TopKey for Name {
+    /// The wire form in lower case.
+    type Lookup = [u8];
+
+    fn owned(wire: &[u8]) -> Option<Self> {
+        Name::from_uncompressed_wire(wire)
+    }
+}
+
+impl TopKey for IpAddr {
+    type Lookup = IpAddr;
+
+    fn owned(client: &IpAddr) -> Option<Self> {
+        Some(*client)
+    }
+}
+
 /// Increments a key, evicting the smallest when over the cap. `misses` counts misses after the cap
 /// was reached and narrows this map's admission. Memory must stay within the cap even under extreme
 /// cardinality.
-fn bump<K: Eq + std::hash::Hash + Ord + Clone>(
+fn bump<K: TopKey>(
     map: &mut std::collections::HashMap<K, u64>,
     heap: &mut CounterHeap<K>,
     misses: &mut u64,
-    key: &K,
+    key: &K::Lookup,
 ) {
     // The heap is used only when an eviction is actually admitted. At the cap with no new key, or
     // before the admission gate opens, cloning 10,000 keys and the heap memory are unnecessary.
@@ -1559,7 +1584,9 @@ fn bump<K: Eq + std::hash::Hash + Ord + Clone>(
         return;
     }
     if map.len() < TOP_CAP {
-        map.insert(key.clone(), 1);
+        if let Some(key) = K::owned(key) {
+            map.insert(key, 1);
+        }
         return;
     }
 
@@ -1569,6 +1596,9 @@ fn bump<K: Eq + std::hash::Hash + Ord + Clone>(
     if *misses % ADMIT_EVERY_MISSES != 0 {
         return;
     }
+    let Some(key) = K::owned(key) else {
+        return;
+    };
 
     if heap.is_empty() {
         rebuild_heap(map, heap);
@@ -1578,13 +1608,13 @@ fn bump<K: Eq + std::hash::Hash + Ord + Clone>(
     // valid. Without this fallback, a stale heap would silently drop the new name.
     for attempt in 0..2 {
         while let Some(std::cmp::Reverse((count, candidate))) = heap.pop() {
-            if map.get(&candidate) != Some(&count) {
+            if map.get::<K>(&candidate) != Some(&count) {
                 continue;
             }
-            map.remove(&candidate);
+            map.remove::<K>(&candidate);
             let next = count.saturating_add(1);
             map.insert(key.clone(), next);
-            heap.push(std::cmp::Reverse((next, key.clone())));
+            heap.push(std::cmp::Reverse((next, key)));
             return;
         }
         if attempt == 0 {
@@ -2193,10 +2223,10 @@ fn records(bytes: &[u8]) -> impl Iterator<Item = RecordView<'_>> {
 }
 
 fn count_record(record: &RecordView<'_>, top: &mut TopCounters) {
-    let name = record.lower_name();
+    let mut lower = [0u8; 255];
     process_stat_values_locked(
         &record.client(),
-        name.as_ref(),
+        record.lower_name_wire(&mut lower),
         matches!(record.action(), Action::Blocked),
         top,
     );
@@ -2235,14 +2265,20 @@ fn process_stat_values(
     blocked_action: bool,
     top: &Arc<Mutex<TopCounters>>,
 ) {
+    let name = name.map(Name::to_ascii_lower_name);
     let mut t = top.lock_recover();
-    process_stat_values_locked(client, name, blocked_action, &mut t);
+    process_stat_values_locked(
+        client,
+        name.as_deref().map(Name::as_uncompressed_wire),
+        blocked_action,
+        &mut t,
+    );
 }
 
-/// For a batch that already holds the top-list lock.
+/// For a batch that already holds the top-list lock. `name` is the wire form in lower case.
 fn process_stat_values_locked(
     client: &IpAddr,
-    name: Option<&Name>,
+    name: Option<&[u8]>,
     blocked_action: bool,
     t: &mut TopCounters,
 ) {
@@ -2258,9 +2294,6 @@ fn process_stat_values_locked(
         clients_misses,
     } = t;
     if let Some(name) = name {
-        // Keys are case-sensitive, so fold first; an already lowercase name is borrowed as is.
-        let name = name.to_ascii_lower_name();
-        let name = name.as_ref();
         bump(domains, domains_heap, domains_misses, name);
         if blocked_action {
             bump(blocked, blocked_heap, blocked_misses, name);
@@ -3588,7 +3621,12 @@ mod tests {
             for _ in 0..BATCHES {
                 let mut top = top.lock_recover();
                 for _ in 0..PER_BATCH {
-                    process_stat_values_locked(&client, Some(&name), false, &mut top);
+                    process_stat_values_locked(
+                        &client,
+                        Some(name.as_uncompressed_wire()),
+                        false,
+                        &mut top,
+                    );
                 }
             }
             std::hint::black_box(top);
@@ -4117,6 +4155,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    impl TopKey for String {
+        type Lookup = str;
+
+        fn owned(key: &str) -> Option<Self> {
+            Some(key.to_owned())
+        }
+    }
+
     #[test]
     /// Once at the cap, a new name is admitted only every few misses. A frequent name misses
     /// repeatedly and soon gets in; a one-off name does not churn the map.
@@ -4233,7 +4279,7 @@ mod tests {
     #[test]
     /// Without eviction, maintaining it is waste.
     fn bump_leaves_heap_untouched_below_capacity() {
-        let mut map = std::collections::HashMap::new();
+        let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let mut heap = CounterHeap::new();
         let mut misses = 0u64;
         for i in 0..64 {
@@ -4248,7 +4294,7 @@ mod tests {
 
     #[test]
     fn bump_builds_heap_only_when_eviction_is_admitted() {
-        let mut map = std::collections::HashMap::new();
+        let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let mut heap = CounterHeap::new();
         let mut misses = 0u64;
         for i in 0..TOP_CAP {
@@ -4261,11 +4307,11 @@ mod tests {
         );
         assert_eq!(heap.capacity(), 0, "빈 힙 버퍼도 미리 잡지 않아야 합니다");
 
-        bump(&mut map, &mut heap, &mut misses, &"k0".to_string());
+        bump(&mut map, &mut heap, &mut misses, "k0");
         assert!(heap.is_empty(), "기존 이름 hit도 힙이 필요하지 않습니다");
 
         for _ in 1..ADMIT_EVERY_MISSES {
-            bump(&mut map, &mut heap, &mut misses, &"newcomer".to_string());
+            bump(&mut map, &mut heap, &mut misses, "newcomer");
         }
         assert!(
             heap.is_empty(),
@@ -4276,7 +4322,7 @@ mod tests {
             0,
             "거부된 miss도 힙 버퍼를 잡지 않아야 합니다"
         );
-        bump(&mut map, &mut heap, &mut misses, &"newcomer".to_string());
+        bump(&mut map, &mut heap, &mut misses, "newcomer");
         assert_eq!(map.len(), TOP_CAP, "상한을 넘기지 않아야 합니다");
         assert!(map.contains_key("newcomer"), "새 이름이 들어가야 합니다");
         assert_eq!(heap.len(), TOP_CAP, "첫 축출 때 힙이 완성되어야 합니다");
@@ -4287,7 +4333,7 @@ mod tests {
     /// heap entry stale. If eviction did not rebuild the heap then, the new name would vanish
     /// silently.
     fn bump_admits_newcomer_even_when_heap_is_entirely_stale() {
-        let mut map = std::collections::HashMap::new();
+        let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let mut heap = CounterHeap::new();
         let mut misses = 0u64;
         for i in 0..TOP_CAP {
@@ -4319,14 +4365,14 @@ mod tests {
 
     #[test]
     fn bump_heap_remains_bounded_under_high_cardinality() {
-        let mut map = std::collections::HashMap::new();
+        let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let mut heap = CounterHeap::new();
         let mut misses = 0u64;
         for i in 0..TOP_CAP * 5 {
             bump(&mut map, &mut heap, &mut misses, &format!("unique-{i}"));
         }
         for _ in 0..TOP_CAP * 3 {
-            bump(&mut map, &mut heap, &mut misses, &"hot".to_string());
+            bump(&mut map, &mut heap, &mut misses, "hot");
         }
         assert_eq!(map.len(), TOP_CAP);
         assert!(heap.len() <= TOP_CAP * 2);

@@ -798,19 +798,18 @@ impl<'a> RecordView<'a> {
         }
     }
 
-    /// The name in lower case, as the top lists key it.
-    pub(crate) fn lower_name(&self) -> Option<Name> {
+    /// The name's wire form in lower case, as the top lists key it.
+    pub(crate) fn lower_name_wire<'b>(&self, out: &'b mut [u8; 255]) -> Option<&'b [u8]> {
         let wire = self.name_wire();
         if wire.is_empty() {
             return None;
         }
         // Length bytes are below 64, so lowering the whole wire touches only the labels.
-        let mut lower = [0u8; 255];
-        let lower = &mut lower[..wire.len()];
+        let lower = &mut out[..wire.len()];
         for (to, from) in lower.iter_mut().zip(wire) {
             *to = from.to_ascii_lowercase();
         }
-        Name::from_uncompressed_wire(lower)
+        Some(lower)
     }
 
     fn field(&self, tag: Tag) -> Option<&'a [u8]> {

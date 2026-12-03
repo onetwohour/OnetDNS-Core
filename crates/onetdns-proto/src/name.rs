@@ -132,6 +132,13 @@ impl Default for Name {
     }
 }
 
+/// Lets a map keyed by names be searched with a wire form, without building a name.
+impl std::borrow::Borrow<[u8]> for Name {
+    fn borrow(&self) -> &[u8] {
+        &self.wire
+    }
+}
+
 impl Name {
     /// Allocates instead of sharing one global root: every EDNS message has a root owner, and a
     /// shared one would have every core write its reference count.
