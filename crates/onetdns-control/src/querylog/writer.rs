@@ -11,8 +11,8 @@ use onetdns_core::MutexExt;
 use super::store::{Limits, Store};
 use crate::metrics::{AnonymizePrefixes, Metrics};
 
-/// Queue limit in bytes; records beyond it are dropped and counted.
-const QUEUE_BYTES: usize = 8 << 20;
+/// Bytes of records that may wait for the disk; the rest are dropped and counted.
+pub(crate) const QUEUE_BYTES: usize = 8 << 20;
 
 /// Handle to the writer thread. Closing or dropping it flushes the queue and syncs.
 pub(crate) struct DiskLog {
@@ -85,6 +85,23 @@ impl DiskLog {
         count: usize,
         masked: Option<AnonymizePrefixes>,
     ) {
+        self.queue(first_id, bytes, count, masked, QUEUE_BYTES);
+    }
+
+    /// Queues a record the store missed while it was closed. What is in memory is bounded
+    /// already, so the queue limit does not apply.
+    pub(crate) fn catch_up(&self, id: u64, record: &[u8], masked: Option<AnonymizePrefixes>) {
+        self.queue(id, record, 1, masked, usize::MAX);
+    }
+
+    fn queue(
+        &self,
+        first_id: u64,
+        bytes: &[u8],
+        count: usize,
+        masked: Option<AnonymizePrefixes>,
+        limit: usize,
+    ) {
         if count == 0 {
             return;
         }
@@ -92,22 +109,9 @@ impl DiskLog {
         if queue.closing {
             return;
         }
-        if queue.bytes.len() + bytes.len() > QUEUE_BYTES {
+        if queue.bytes.len() + bytes.len() > limit {
             drop(queue);
-            let before = self
-                .shared
-                .metrics
-                .dropped_store_events
-                .fetch_add(count as u64, Ordering::Relaxed);
-            let after = before + count as u64;
-            // Warn at powers of two so a stalled disk does not flood the log.
-            if before == 0 || after.ilog2() != before.ilog2() {
-                onetdns_core::warn!(
-                    event = "querylog.store_behind",
-                    dropped = after,
-                    "The disk is slower than incoming query log records; some were not saved"
-                );
-            }
+            count_dropped(&self.shared.metrics, count as u64);
             return;
         }
         let was_empty = queue.items.is_empty();
@@ -197,6 +201,22 @@ impl DiskLog {
 impl Drop for DiskLog {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Counts records that could not be saved in time, warning at powers of two so a stalled disk
+/// does not flood the log.
+pub(crate) fn count_dropped(metrics: &Metrics, count: u64) {
+    let before = metrics
+        .dropped_store_events
+        .fetch_add(count, Ordering::Relaxed);
+    let after = before.saturating_add(count);
+    if before == 0 || after.ilog2() != before.ilog2() {
+        onetdns_core::warn!(
+            event = "querylog.store_behind",
+            dropped = after,
+            "Query log records arrived faster than they could be saved to disk; some were dropped"
+        );
     }
 }
 

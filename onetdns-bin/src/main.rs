@@ -1194,7 +1194,8 @@ static CONTROL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 impl ServeShared {
     /// Reuses the previous generation's recorder and store with new settings, so statistics and
     /// the query log survive reloads. A successor neither reads nor writes the saved ones: it adds
-    /// its predecessor's counts later and saves only then.
+    /// its predecessor's counts later and saves only then, holding what it logs until the store
+    /// opens.
     fn open_metrics(
         &self,
         cfg: &Config,
@@ -1229,6 +1230,7 @@ impl ServeShared {
             );
             return Ok((recorder.clone(), stats.clone()));
         }
+        let holds_for_store = successor && persist_opts.querylog_store.is_some();
         let pair = onetdns_control::channel(
             1024,
             cfg.querylog_capacity(),
@@ -1245,6 +1247,9 @@ impl ServeShared {
                 persist_opts
             },
         );
+        if holds_for_store {
+            pair.1.hold_for_store();
+        }
         pair.1.flush_persisted().with_context(|| {
             "Could not start management because the statistics or query log storage cannot be used"
         })?;

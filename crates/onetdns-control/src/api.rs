@@ -5701,7 +5701,7 @@ fn metrics_text(st: &AppState) -> String {
     line(
         &mut s,
         "onetdns_dropped_store_events_total",
-        "Query log records not saved because the disk fell behind",
+        "Query log records dropped before they could be saved to disk",
         m.dropped_store_events,
     );
     line(

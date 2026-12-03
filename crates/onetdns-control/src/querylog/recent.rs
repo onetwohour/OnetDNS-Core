@@ -1,9 +1,11 @@
 //! In-memory ring of the newest query log records, kept encoded.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use super::record::{self, RecordView};
-use crate::metrics::AnonymizePrefixes;
+use super::writer;
+use crate::metrics::{AnonymizePrefixes, Metrics};
 
 /// Records go into the newest chunk until it holds this many bytes.
 const CHUNK_TARGET: usize = 64 * 1024;
@@ -22,6 +24,8 @@ pub(crate) struct RecentLog {
     len: usize,
     /// Buffer of a dropped chunk, reused for the next one.
     free: Vec<u8>,
+    /// What trimming dropped that a store about to open still needs. Readers do not see it.
+    held: Option<Box<Held>>,
 }
 
 struct Chunk {
@@ -29,6 +33,68 @@ struct Chunk {
     first_id: u64,
     count: usize,
     bytes: Vec<u8>,
+}
+
+/// Records trimmed from the ring while the store was closed, for when it opens.
+struct Held {
+    /// Records numbered from here are held; the store has the ones below.
+    from: u64,
+    log: RecentLog,
+    bytes: usize,
+    metrics: Arc<Metrics>,
+}
+
+impl Held {
+    fn new(from: u64, metrics: Arc<Metrics>) -> Box<Self> {
+        Box::new(Held {
+            from,
+            log: RecentLog::default(),
+            bytes: 0,
+            metrics,
+        })
+    }
+
+    fn keep(&mut self, id: u64, record: &[u8]) {
+        if id >= self.from {
+            self.log.push(id, record, 1);
+            self.bytes += record.len();
+            self.limit();
+        }
+    }
+
+    /// Keeps what the store needs of `chunk`, whose first `skip` records, up to byte `skip_at`,
+    /// are gone.
+    fn keep_chunk(&mut self, chunk: Chunk, skip: usize, skip_at: usize) {
+        if skip == 0 && chunk.first_id >= self.from {
+            self.bytes += chunk.bytes.len();
+            self.log.len += chunk.count;
+            self.log
+                .advance_to(chunk.first_id.saturating_add(chunk.count as u64));
+            self.log.chunks.push_back(chunk);
+            self.limit();
+            return;
+        }
+        let (mut at, mut id) = (skip_at, chunk.first_id.saturating_add(skip as u64));
+        while let Some(len) =
+            RecordView::parse(&chunk.bytes[at..]).map(|record| record.bytes().len())
+        {
+            self.keep(id, &chunk.bytes[at..at + len]);
+            at += len;
+            id = id.saturating_add(1);
+        }
+    }
+
+    /// Past the disk queue's limit, drops the oldest and counts them.
+    fn limit(&mut self) {
+        while self.bytes > writer::QUEUE_BYTES {
+            let Some(chunk) = self.log.chunks.pop_front() else {
+                return;
+            };
+            self.bytes -= chunk.bytes.len();
+            self.log.len -= chunk.count;
+            writer::count_dropped(&self.metrics, chunk.count as u64);
+        }
+    }
 }
 
 impl RecentLog {
@@ -103,8 +169,11 @@ impl RecentLog {
         self.len += count;
     }
 
-    /// Appends `other`, whose IDs must all be higher.
+    /// Appends `other`, whose IDs must all be higher, and takes over its hold.
     pub(crate) fn append(&mut self, mut other: RecentLog) {
+        if let Some(held) = other.held.take() {
+            self.held = Some(held);
+        }
         if other.len == 0 {
             return;
         }
@@ -127,6 +196,10 @@ impl RecentLog {
         self.next_id = self.next_id().saturating_add(offset);
         if self.evicted_below > 0 {
             self.evicted_below = self.evicted_below.saturating_add(offset);
+        }
+        if let Some(held) = self.held.as_deref_mut() {
+            held.from = held.from.saturating_add(offset);
+            held.log.shift_ids(offset);
         }
     }
 
@@ -154,16 +227,21 @@ impl RecentLog {
     }
 
     fn pop_chunk(&mut self) {
-        if let Some(chunk) = self.chunks.pop_front() {
-            self.len -= chunk.count - self.skip;
-            self.evicted_below = self
-                .evicted_below
-                .max(chunk.first_id.saturating_add(chunk.count as u64));
-            self.skip = 0;
-            self.skip_at = 0;
-            if chunk.bytes.capacity() > self.free.capacity() {
-                self.free = chunk.bytes;
-            }
+        let Some(chunk) = self.chunks.pop_front() else {
+            return;
+        };
+        let (skip, skip_at) = (
+            std::mem::take(&mut self.skip),
+            std::mem::take(&mut self.skip_at),
+        );
+        self.len -= chunk.count - skip;
+        self.evicted_below = self
+            .evicted_below
+            .max(chunk.first_id.saturating_add(chunk.count as u64));
+        if let Some(held) = self.held.as_deref_mut() {
+            held.keep_chunk(chunk, skip, skip_at);
+        } else if chunk.bytes.capacity() > self.free.capacity() {
+            self.free = chunk.bytes;
         }
     }
 
@@ -177,22 +255,27 @@ impl RecentLog {
         }
         match RecordView::parse(&front.bytes[self.skip_at..]) {
             Some(record) => {
+                let id = front.first_id.saturating_add(self.skip as u64);
+                if let Some(held) = self.held.as_deref_mut() {
+                    held.keep(id, record.bytes());
+                }
                 self.skip_at += record.bytes().len();
                 self.skip += 1;
                 self.len -= 1;
-                self.evicted_below = self
-                    .evicted_below
-                    .max(front.first_id.saturating_add(self.skip as u64));
+                self.evicted_below = self.evicted_below.max(id.saturating_add(1));
             }
             // Unreachable for pushed records; drop the chunk rather than loop.
             None => self.pop_chunk(),
         }
     }
 
+    /// Empties the ring and the hold, which goes on.
     pub(crate) fn clear(&mut self) {
+        let held = self.held.take();
         while !self.chunks.is_empty() {
             self.pop_chunk();
         }
+        self.held = held.map(|held| Held::new(held.from, held.metrics));
     }
 
     /// Oldest first, with their IDs.
@@ -263,6 +346,46 @@ impl RecentLog {
         for chunk in &mut self.chunks {
             mask_records(&mut chunk.bytes, prefixes);
         }
+        if let Some(held) = self.held.as_deref_mut() {
+            held.log.mask(prefixes);
+        }
+    }
+
+    /// Holds the records numbered from `from` that trimming drops, until `release`. A hold already
+    /// in place stays as it is.
+    pub(crate) fn hold_from(&mut self, from: u64, metrics: &Arc<Metrics>) {
+        if self.held.is_none() {
+            self.held = Some(Held::new(from, metrics.clone()));
+        }
+    }
+
+    pub(crate) fn holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    pub(crate) fn drop_hold(&mut self) {
+        self.held = None;
+    }
+
+    /// Ends the hold and passes every record numbered from `base` on, held or in the ring, oldest
+    /// first.
+    pub(crate) fn release(&mut self, base: u64, mut each: impl FnMut(u64, RecordView<'_>)) {
+        let held = self.held.take();
+        // IDs below `from` are only in the ring, the hold has the next ones, and the ring the newest.
+        let from = held.as_ref().map_or(u64::MAX, |held| held.from);
+        for (id, record) in self.iter_from_id(base).take_while(|(id, _)| *id < from) {
+            each(id, record);
+        }
+        if let Some(held) = held {
+            let newer = self.iter_from_id(base.max(from));
+            for (id, record) in held.log.iter_from_id(base).chain(newer) {
+                each(id, record);
+            }
+        }
+    }
+
+    fn iter_from_id(&self, id: u64) -> impl Iterator<Item = (u64, RecordView<'_>)> {
+        self.iter_from(self.index_after(id.saturating_sub(1)))
     }
 }
 
@@ -282,6 +405,7 @@ mod tests {
     use crate::querylog::record::{encode, Entry, EventDiag};
     use onetdns_core::Transport;
     use onetdns_proto::Name;
+    use std::sync::atomic::Ordering;
 
     /// `count` records from `first_id`; name and timestamp come from the ID.
     fn batch(first_id: u64, count: u64) -> Vec<u8> {
@@ -420,11 +544,113 @@ mod tests {
 
     #[test]
     fn masking_reaches_every_kept_record() {
+        let metrics = Arc::new(Metrics::default());
+        let mut log = RecentLog::default();
+        log.hold_from(1, &metrics);
+        log.push(1, &batch(1, 3), 3);
+        log.trim(1, 0);
+        log.mask(AnonymizePrefixes { v4: 24, v6: 48 });
+        let mut clients = Vec::new();
+        log.release(1, |_, record| clients.push(record.client().to_string()));
+        assert_eq!(
+            clients, ["192.0.2.0"; 3],
+            "들고 있는 레코드까지 마스킹하지 않았다"
+        );
+    }
+
+    fn released(log: &mut RecentLog, base: u64) -> Vec<u64> {
+        let mut ids = Vec::new();
+        log.release(base, |id, _| ids.push(id));
+        ids
+    }
+
+    #[test]
+    fn a_hold_keeps_for_the_store_what_trimming_drops() {
+        let metrics = Arc::new(Metrics::default());
+        let mut log = RecentLog::default();
+        log.push(1, &batch(1, 2), 2);
+        log.hold_from(2, &metrics);
+        // Gaps start new chunks, so the trim takes part of one, a whole one and a single record.
+        log.push(5, &batch(5, 2), 2);
+        log.push(9, &batch(9, 2), 2);
+        log.trim(1, 0);
+        assert_eq!(ids(&log), [10], "읽는 쪽에 링 밖의 레코드가 보였다");
+        assert_eq!(log.evicted_below(), 10);
+        assert_eq!(
+            released(&mut log, 2),
+            [2, 5, 6, 9, 10],
+            "저장소에 없는 레코드를 ID 순서대로 넘기지 않았다"
+        );
+        assert!(!log.holding());
+        log.push(11, &batch(11, 1), 1);
+        log.trim(1, 0);
+        assert_eq!(
+            released(&mut log, 1),
+            [11],
+            "보관이 끝났는데 트림한 레코드를 들고 있다"
+        );
+    }
+
+    #[test]
+    /// A successor's log is renumbered behind its predecessor's; the store still gets IDs in order.
+    fn a_hold_keeps_its_order_behind_older_records() {
+        let metrics = Arc::new(Metrics::default());
+        let mut ours = RecentLog::default();
+        ours.hold_from(1, &metrics);
+        ours.push(1, &batch(1, 4), 4);
+        ours.trim(1, 0);
+        ours.shift_ids(3);
         let mut log = RecentLog::default();
         log.push(1, &batch(1, 3), 3);
-        log.mask(AnonymizePrefixes { v4: 24, v6: 48 });
-        assert!(log
-            .iter()
-            .all(|(_, record)| record.client().to_string() == "192.0.2.0"));
+        log.append(ours);
+        log.trim(2, 0);
+        assert_eq!(
+            released(&mut log, 3),
+            [3, 4, 5, 6, 7],
+            "링에 남은 이전 레코드와 들고 있던 레코드의 순서가 어긋났다"
+        );
+    }
+
+    #[test]
+    fn a_hold_drops_its_oldest_past_the_disk_queue_limit() {
+        let metrics = Arc::new(Metrics::default());
+        let dropped = || metrics.dropped_store_events.load(Ordering::Relaxed);
+        let mut log = RecentLog::default();
+        log.hold_from(1, &metrics);
+        let records = batch(1, 1000);
+        let mut next = 1;
+        while dropped() == 0 {
+            log.push(next, &records, 1000);
+            log.trim(1, 0);
+            next += 1000;
+        }
+        let kept = released(&mut log, 1);
+        assert_eq!(
+            kept.first(),
+            Some(&(dropped() + 1)),
+            "가장 오래된 레코드부터 버리지 않았다"
+        );
+        assert_eq!(kept.last(), Some(&(next - 1)));
+        assert!(
+            kept.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "남긴 레코드 사이가 비었다"
+        );
+    }
+
+    #[test]
+    fn clearing_drops_what_is_held_and_keeps_holding() {
+        let metrics = Arc::new(Metrics::default());
+        let mut log = RecentLog::default();
+        log.hold_from(1, &metrics);
+        log.push(1, &batch(1, 3), 3);
+        log.trim(1, 0);
+        log.clear();
+        log.push(4, &batch(4, 2), 2);
+        log.trim(1, 0);
+        assert_eq!(
+            released(&mut log, 1),
+            [4, 5],
+            "지운 레코드를 저장소에 넘겼다"
+        );
     }
 }

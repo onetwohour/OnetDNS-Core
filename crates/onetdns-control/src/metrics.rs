@@ -470,8 +470,8 @@ pub struct Metrics {
     pub dropped_stat_events: AtomicU64,
     /// Live query log subscribers closed because they fell behind.
     pub dropped_stream_events: AtomicU64,
-    /// Query log records the disk fell too far behind to save. Not saved with the stats, which
-    /// older versions read by exact keys.
+    /// Query log records dropped before they could be saved to disk. Not saved with the stats,
+    /// which older versions read by exact keys.
     pub dropped_store_events: AtomicU64,
     pub persist_failures: AtomicU64,
     /// Written only by the sampler thread.
@@ -2029,7 +2029,16 @@ impl Stats {
         Ok(())
     }
 
-    /// Reopens the store only when its directory changes.
+    /// Keeps the query log records trimmed from memory until a store opens, for a successor that
+    /// serves before its predecessor releases the store.
+    pub fn hold_for_store(&self) {
+        let mut recent = self.recent.lock_recover();
+        let from = recent.next_id();
+        recent.hold_from(from, &self.metrics);
+    }
+
+    /// Reopens the store only when its directory changes. What is logged while none is open
+    /// waits for the next one.
     fn reconfigure_store(&self, current: &PersistOpts, next: &PersistOpts) -> std::io::Result<()> {
         if let (Some(open), Some(wanted)) = (&current.querylog_store, &next.querylog_store) {
             if open.dir == wanted.dir {
@@ -2045,21 +2054,29 @@ impl Stats {
         {
             return Ok(());
         }
-        self.close_store();
-        let Some(opts) = &next.querylog_store else {
-            return Ok(());
-        };
-        match open_store(opts, &self.catalog, &self.retention_ms) {
-            Ok(store) => self.start_store(store, opts, next.flush_secs),
-            Err(error) if opts.optional => {
-                warn_store_unusable(opts, &error);
-                Ok(())
-            }
-            Err(error) => Err(error),
+        if next.querylog_store.is_some() {
+            self.hold_for_store();
         }
+        self.close_store();
+        let opened = match &next.querylog_store {
+            None => Ok(()),
+            Some(opts) => match open_store(opts, &self.catalog, &self.retention_ms) {
+                Ok(store) => self.start_store(store, opts, next.flush_secs),
+                Err(error) if opts.optional => {
+                    warn_store_unusable(opts, &error);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            },
+        };
+        // With no store open, nothing will take what was held.
+        if self.disk.lock_recover().is_none() {
+            self.recent.lock_recover().drop_hold();
+        }
+        opened
     }
 
-    /// Starts the writer and queues the ring records the store does not have yet.
+    /// Starts the writer, which first writes the records in memory the store does not have.
     fn start_store(&self, store: Store, opts: &StoreOpts, flush_secs: u64) -> std::io::Result<()> {
         let base = store.next_id();
         let disk = DiskLog::start(
@@ -2070,15 +2087,10 @@ impl Stats {
             self.metrics.clone(),
         )?;
         let mut recent = self.recent.lock_recover();
-        if recent.next_id() <= base {
-            recent.advance_to(base);
-        } else {
-            // The ring is already masked when anonymization is on.
-            let masked = self.anonymize.load();
-            for (id, record) in recent.iter_from(recent.index_after(base.saturating_sub(1))) {
-                disk.push(id, record.bytes(), 1, masked);
-            }
-        }
+        // Records in memory are already masked when anonymization is on.
+        let masked = self.anonymize.load();
+        recent.release(base, |id, record| disk.catch_up(id, record.bytes(), masked));
+        recent.advance_to(base);
         *self.disk.lock_recover() = Some(Arc::new(disk));
         Ok(())
     }
@@ -2191,8 +2203,13 @@ impl Collect<'_> {
             return;
         }
         let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
-        let keep_from = count.saturating_sub(log_cap);
         let mut recent = self.recent.lock_recover();
+        // A store about to open needs them all; the trim below hands it the older ones.
+        let keep_from = if recent.holding() {
+            0
+        } else {
+            count.saturating_sub(log_cap)
+        };
         let mut top = self.top.lock_recover();
         let first_id = recent.next_id();
         let (mut taken, mut end, mut keep_at) = (0, 0, 0);
@@ -3249,14 +3266,18 @@ mod tests {
     }
 
     #[test]
-    /// A handoff writes the store without ID gaps or duplicates.
+    /// A handoff writes the store without ID gaps or duplicates, also when the successor logs more
+    /// before it opens the store than its ring keeps.
     fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
         let dir = store_dir("handoff");
         let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
         ask(&old, "before1.example", Action::Resolved, true);
         ask(&old, "before2.example", Action::Resolved, true);
-        let (new, new_stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
-        ask(&new, "during.example", Action::Resolved, true);
+        let (new, new_stats) = channel(64, 2, 0, RecorderOpts::default(), PersistOpts::default());
+        new_stats.hold_for_store();
+        for name in ["during1.example", "during2.example", "during3.example"] {
+            ask(&new, name, Action::Resolved, true);
+        }
 
         let carried = old.export_state().unwrap();
         old_stats
@@ -3274,7 +3295,9 @@ mod tests {
                 &[
                     "before1.example",
                     "before2.example",
-                    "during.example",
+                    "during1.example",
+                    "during2.example",
+                    "during3.example",
                     "after.example"
                 ]
             )
