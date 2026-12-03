@@ -13,6 +13,9 @@ pub(crate) struct RecentLog {
     chunks: VecDeque<Chunk>,
     /// ID for the next record.
     next_id: u64,
+    /// Records numbered below this were trimmed, or dropped before reaching the ring, so a reader
+    /// still before it missed some.
+    evicted_below: u64,
     /// Records trimmed from the front of the first chunk, and the byte offset after them.
     skip: usize,
     skip_at: usize,
@@ -41,6 +44,35 @@ impl RecentLog {
     /// Skips IDs below `next`.
     pub(crate) fn advance_to(&mut self, next: u64) {
         self.next_id = self.next_id.max(next);
+    }
+
+    /// Skips IDs below `next` whose records were dropped before reaching the ring.
+    pub(crate) fn skip_dropped(&mut self, next: u64) {
+        if next > self.next_id() {
+            self.evicted_below = next;
+            self.next_id = next;
+        }
+    }
+
+    pub(crate) fn evicted_below(&self) -> u64 {
+        self.evicted_below
+    }
+
+    /// Whether the ring holds a record for every ID from `from` up to the next.
+    pub(crate) fn holds_from(&self, from: u64) -> bool {
+        let mut expect = from;
+        for (at, chunk) in self.chunks.iter().enumerate() {
+            let skip = if at == 0 { self.skip } else { 0 };
+            let end = chunk.first_id.saturating_add(chunk.count as u64);
+            if end <= expect {
+                continue;
+            }
+            if chunk.first_id.saturating_add(skip as u64) > expect {
+                return false;
+            }
+            expect = end;
+        }
+        expect >= self.next_id()
     }
 
     /// Appends `count` valid records numbered from `first_id`, which must be at least `next_id`.
@@ -77,6 +109,7 @@ impl RecentLog {
             return;
         }
         self.advance_to(other.next_id);
+        self.evicted_below = self.evicted_below.max(other.evicted_below);
         if let Some(first) = other.chunks.front_mut() {
             first.bytes.drain(..other.skip_at);
             first.first_id = first.first_id.saturating_add(other.skip as u64);
@@ -92,6 +125,9 @@ impl RecentLog {
             chunk.first_id = chunk.first_id.saturating_add(offset);
         }
         self.next_id = self.next_id().saturating_add(offset);
+        if self.evicted_below > 0 {
+            self.evicted_below = self.evicted_below.saturating_add(offset);
+        }
     }
 
     /// Keeps at most `cap` records, none older than `cutoff_us` when it is not 0.
@@ -120,6 +156,9 @@ impl RecentLog {
     fn pop_chunk(&mut self) {
         if let Some(chunk) = self.chunks.pop_front() {
             self.len -= chunk.count - self.skip;
+            self.evicted_below = self
+                .evicted_below
+                .max(chunk.first_id.saturating_add(chunk.count as u64));
             self.skip = 0;
             self.skip_at = 0;
             if chunk.bytes.capacity() > self.free.capacity() {
@@ -141,6 +180,9 @@ impl RecentLog {
                 self.skip_at += record.bytes().len();
                 self.skip += 1;
                 self.len -= 1;
+                self.evicted_below = self
+                    .evicted_below
+                    .max(front.first_id.saturating_add(self.skip as u64));
             }
             // Unreachable for pushed records; drop the chunk rather than loop.
             None => self.pop_chunk(),
@@ -217,11 +259,6 @@ impl RecentLog {
         Some(front.first_id.saturating_add(self.skip as u64))
     }
 
-    pub(crate) fn last_id(&self) -> Option<u64> {
-        let back = self.chunks.back()?;
-        Some(back.first_id.saturating_add(back.count as u64 - 1))
-    }
-
     pub(crate) fn mask(&mut self, prefixes: AnonymizePrefixes) {
         for chunk in &mut self.chunks {
             mask_records(&mut chunk.bytes, prefixes);
@@ -287,7 +324,7 @@ mod tests {
         assert_eq!(ids(&log), [1, 2, 3, 4, 10, 11, 12]);
         log.trim(5, 0);
         assert_eq!(ids(&log), [3, 4, 10, 11, 12]);
-        assert_eq!((log.first_id(), log.last_id()), (Some(3), Some(12)));
+        assert_eq!(log.first_id(), Some(3));
         log.trim(2, 0);
         assert_eq!(ids(&log), [11, 12]);
         log.trim(5, 12);
@@ -354,6 +391,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2, 3, 3, 4]
         );
+        assert_eq!(
+            theirs.evicted_below(),
+            6,
+            "우리 쪽에서 잘린 레코드를 잊었다"
+        );
+    }
+
+    #[test]
+    /// A reader has missed records only when they were trimmed or dropped, not when IDs were skipped.
+    fn evictions_tell_readers_what_they_missed() {
+        let mut log = RecentLog::default();
+        log.push(1, &batch(1, 4), 4);
+        log.trim(3, 0);
+        assert_eq!(log.evicted_below(), 2);
+        assert!(log.holds_from(2));
+        assert!(!log.holds_from(1));
+        log.advance_to(10);
+        assert_eq!(log.evicted_below(), 2, "건너뛴 ID를 잃은 레코드로 셌다");
+        assert!(!log.holds_from(4), "기록이 없는 ID를 링이 가졌다고 했다");
+        log.push(10, &batch(10, 2), 2);
+        log.skip_dropped(15);
+        assert_eq!((log.evicted_below(), log.next_id()), (15, 15));
+        log.clear();
+        assert_eq!(log.evicted_below(), 15);
+        assert!(log.holds_from(15));
     }
 
     #[test]

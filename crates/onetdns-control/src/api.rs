@@ -4285,7 +4285,7 @@ fn handle_dashboard_websocket(
         101,
     );
 
-    let subscription = st.stats.subscribe_after(resume);
+    let mut subscription = st.stats.subscribe_after(resume);
     let hello = format!(
         "{{\"type\":\"hello\",\"replay_gap\":{},\"version\":\"{}\"}}",
         if subscription.replay_gap {
@@ -4296,14 +4296,19 @@ fn handle_dashboard_websocket(
         env!("CARGO_PKG_VERSION")
     );
     ws_write_text(&mut stream, &hello)?;
-    for event in subscription.replay {
-        ws_write_text(
-            &mut stream,
-            &format!(
-                "{{\"type\":\"query\",\"replay\":true,\"event\":{}}}",
-                event_json(&event)
-            ),
-        )?;
+    while subscription.replaying() {
+        let Some(events) = subscription.read(std::time::Duration::ZERO) else {
+            break;
+        };
+        for event in events {
+            ws_write_text(
+                &mut stream,
+                &format!(
+                    "{{\"type\":\"query\",\"replay\":true,\"event\":{}}}",
+                    event_json(&event)
+                ),
+            )?;
+        }
     }
     ws_write_text(&mut stream, &dashboard_snapshot_json(st))?;
     ws_write_text(&mut stream, &dashboard_top_json(st))?;
@@ -4317,7 +4322,6 @@ fn handle_dashboard_websocket(
     let mut next_top = now + std::time::Duration::from_secs(5);
     let mut next_jobs = now + std::time::Duration::from_secs(2);
     let mut next_history = now;
-    let receiver = subscription.receiver;
     let mut closed = false;
     let mut auth_expired = false;
     let mut going_away = false;
@@ -4366,13 +4370,14 @@ fn handle_dashboard_websocket(
             next_history = now + std::time::Duration::from_secs(5);
         }
 
-        match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(event) => ws_write_text(
+        let Some(events) = subscription.read(std::time::Duration::from_millis(100)) else {
+            break;
+        };
+        for event in events {
+            ws_write_text(
                 &mut stream,
                 &format!("{{\"type\":\"query\",\"event\":{}}}", event_json(&event)),
-            )?,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            )?;
         }
     }
     let close_code = if auth_expired {
@@ -7808,6 +7813,123 @@ mod tests {
             .expect("write websocket close frame");
             drop(ws_client);
 
+            server.join().expect("join test server");
+        });
+    }
+
+    /// The payload of the next text frame the server sends.
+    fn next_text_frame(stream: &mut TcpStream) -> String {
+        loop {
+            let mut head = [0u8; 2];
+            stream
+                .read_exact(&mut head)
+                .expect("프레임 머리를 읽지 못했다");
+            let len = match head[1] & 0x7f {
+                126 => {
+                    let mut len = [0u8; 2];
+                    stream.read_exact(&mut len).expect("프레임 길이");
+                    u16::from_be_bytes(len) as usize
+                }
+                127 => {
+                    let mut len = [0u8; 8];
+                    stream.read_exact(&mut len).expect("프레임 길이");
+                    u64::from_be_bytes(len) as usize
+                }
+                len => len as usize,
+            };
+            let mut payload = vec![0u8; len];
+            stream.read_exact(&mut payload).expect("프레임 본문");
+            if head[0] & 0x0f == 0x1 {
+                return String::from_utf8(payload).expect("텍스트 프레임이 UTF-8이 아니다");
+            }
+        }
+    }
+
+    #[test]
+    /// The dashboard first gets what it missed as replay, then queries as they come.
+    fn the_dashboard_websocket_replays_then_follows_the_query_log() {
+        let mut st = test_state("adm", "ro");
+        let (recorder, stats) = channel(8, 100, 0, RecorderOpts::default(), PersistOpts::default());
+        st.stats = stats;
+        let record = |name: &str| {
+            recorder.record(
+                onetdns_core::Transport::Do53Udp,
+                crate::metrics::Action::Resolved,
+                "192.0.2.9".parse().unwrap(),
+                Some(&onetdns_proto::Name::from_str(name).unwrap()),
+                Some(onetdns_proto::RecordType::A),
+                true,
+                true,
+            );
+        };
+        record("before.example");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while st.stats.recent(1).is_empty() {
+            assert!(Instant::now() < deadline, "기록이 최근 로그에 닿지 않았다");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener address");
+
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (stream, _) = accept_before_deadline(&listener).expect("accept websocket");
+                let _ = handle_conn(stream, &st);
+            });
+            let mut ws = TcpStream::connect(addr).expect("connect websocket client");
+            ws.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set websocket read timeout");
+            ws.write_all(
+                concat!(
+                    "GET /v1/dashboard/ws HTTP/1.1\r\n",
+                    "Host: localhost\r\n",
+                    "Upgrade: websocket\r\n",
+                    "Connection: Upgrade\r\n",
+                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                    "Sec-WebSocket-Version: 13\r\n",
+                    "Sec-WebSocket-Protocol: onetdns.v1\r\n",
+                    "Authorization: Bearer adm\r\n",
+                    "\r\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write websocket request");
+            let mut header = Vec::new();
+            let mut byte = [0u8; 1];
+            while !header.ends_with(b"\r\n\r\n") {
+                ws.read_exact(&mut byte)
+                    .expect("read websocket response header");
+                header.push(byte[0]);
+            }
+            assert!(header.starts_with(b"HTTP/1.1 101 "));
+
+            let hello = next_text_frame(&mut ws);
+            assert!(
+                hello.contains("\"type\":\"hello\",\"replay_gap\":false"),
+                "{hello}"
+            );
+            let replay = next_text_frame(&mut ws);
+            assert!(
+                replay.starts_with("{\"type\":\"query\",\"replay\":true,")
+                    && replay.contains("before.example"),
+                "{replay}"
+            );
+            record("after.example");
+            let live = loop {
+                let text = next_text_frame(&mut ws);
+                if text.starts_with("{\"type\":\"query\"") {
+                    break text;
+                }
+            };
+            assert!(
+                live.starts_with("{\"type\":\"query\",\"event\":")
+                    && live.contains("after.example"),
+                "{live}"
+            );
+
+            ws.write_all(&[0x88, 0x82, 0x01, 0x02, 0x03, 0x04, 0x02, 0xEA])
+                .expect("write websocket close frame");
+            drop(ws);
             server.join().expect("join test server");
         });
     }

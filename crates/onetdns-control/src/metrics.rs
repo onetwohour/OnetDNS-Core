@@ -1,7 +1,7 @@
 //! Metric collection and live delivery. The data path encodes each query as a binary record into
 //! a bounded per-worker shard and returns at once; a full shard drops the record but never the
 //! totals, which stay exact under the shard locks. A collector thread swaps the shard buffers out
-//! and feeds the top lists, the query log and subscribers.
+//! and feeds the top lists and the query log, which subscribers read on their own threads.
 //!
 //! This path must never block query handling: waiting for the collector turns metric collection
 //! into an outage.
@@ -12,7 +12,7 @@ use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use onetdns_core::{json, MutexExt, SnapshotCell, Transport};
@@ -1640,15 +1640,91 @@ pub struct TopLists {
     pub clients: Vec<(String, u64)>,
 }
 
-type Subscribers = Arc<Mutex<Vec<mpsc::SyncSender<QueryEvent>>>>;
+/// Most record bytes one subscription read copies out of the ring.
+const READ_BYTES: usize = 64 * 1024;
 
-/// One subscription, reporting any gap it missed.
+/// Reads the query log from where a client left off, then follows it. Records it has not read can
+/// leave the ring; it is then closed, so the client reconnects and learns of the gap.
 pub struct QuerySubscription {
-    /// Events recorded just before subscribing, closing the gap at the moment of attaching.
-    pub replay: Vec<QueryEvent>,
-    pub receiver: mpsc::Receiver<QueryEvent>,
+    recent: Arc<Mutex<RecentLog>>,
+    arrived: Arc<Condvar>,
+    metrics: Arc<Metrics>,
+    /// ID of the next record to read.
+    next_id: u64,
+    /// Records numbered below this were recorded before subscribing.
+    live_from: u64,
     /// Events from before subscribing were already evicted, so some are missing.
     pub replay_gap: bool,
+    closed: bool,
+    copied: CopiedRecords,
+}
+
+impl QuerySubscription {
+    /// Records from before subscribing are left. Until they are read, no read returns later ones.
+    pub fn replaying(&self) -> bool {
+        self.next_id < self.live_from
+    }
+
+    /// The next records, oldest first, waiting up to `timeout` for one. None once it fell behind.
+    pub fn read(&mut self, timeout: Duration) -> Option<impl Iterator<Item = QueryEvent> + '_> {
+        if self.closed {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut recent = self.recent.lock_recover();
+        loop {
+            if self.next_id < recent.evicted_below() {
+                drop(recent);
+                self.fall_behind();
+                return None;
+            }
+            let replaying = self.replaying();
+            self.copied.clear();
+            let from = recent.index_after(self.next_id.saturating_sub(1));
+            for (id, record) in recent.iter_from(from) {
+                let full = self.copied.bytes.len() + record.bytes().len() > READ_BYTES;
+                if (replaying && id >= self.live_from) || (full && !self.copied.ids.is_empty()) {
+                    break;
+                }
+                self.copied.push(id, &record);
+            }
+            if let Some(last) = self.copied.ids.last() {
+                self.next_id = last.saturating_add(1);
+                break;
+            }
+            if replaying {
+                self.next_id = self.live_from;
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            recent = self
+                .arrived
+                .wait_timeout(recent, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        drop(recent);
+        Some(self.copied.events())
+    }
+
+    fn fall_behind(&mut self) {
+        self.closed = true;
+        let dropped = self
+            .metrics
+            .dropped_stream_events
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if dropped == 1 || dropped.is_power_of_two() {
+            onetdns_core::warn!(
+                event = "querylog.subscriber_dropped",
+                dropped,
+                "Closed a slow live log subscriber"
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1656,11 +1732,9 @@ pub struct QuerySubscription {
 pub struct Stats {
     pub metrics: Arc<Metrics>,
     pub(crate) recent: Arc<Mutex<RecentLog>>,
+    /// Signalled when records reach `recent`; waited on with its lock.
+    arrived: Arc<Condvar>,
     pub top: Arc<Mutex<TopCounters>>,
-
-    subscribers: Subscribers,
-
-    log_cap: Arc<AtomicUsize>,
 
     retention_ms: Arc<AtomicU64>,
 
@@ -1930,42 +2004,30 @@ impl Stats {
         self.catalog.store(Arc::new(Catalog::default()));
     }
 
-    pub fn subscribe(&self) -> mpsc::Receiver<QueryEvent> {
-        self.subscribe_after(None).receiver
-    }
-
-    /// Replays what was missed after `last_id` first. If that is past retention, it says so;
-    /// skipping silently, the subscriber would not know anything was lost.
+    /// Replays what was missed after `last_id` first, or the whole ring without one. If some of
+    /// that is already gone, it says so; skipping silently, the subscriber would not know anything
+    /// was lost.
     pub fn subscribe_after(&self, last_id: Option<u64>) -> QuerySubscription {
-        let live_capacity = self.log_cap.load(Ordering::Acquire).max(256);
-        let (tx, rx) = mpsc::sync_channel::<QueryEvent>(live_capacity);
-        // The collector holds both locks while feeding, so a record is replayed or sent, not both.
         let recent = self.recent.lock_recover();
-        let mut subscribers = self.subscribers.lock_recover();
-        subscribers.push(tx);
-        drop(subscribers);
-
-        let requested = last_id.filter(|id| *id > 0);
-        let copied =
-            CopiedRecords::of(recent.iter_from(requested.map_or(0, |id| recent.index_after(id))));
-        let replay_gap = requested.is_some_and(|id| match (recent.first_id(), recent.last_id()) {
-            (Some(oldest), Some(newest)) => {
-                newest < id
-                    || oldest > id.saturating_add(1)
-                    || copied
-                        .ids
-                        .iter()
-                        .zip(id.saturating_add(1)..)
-                        .any(|(got, expected)| *got != expected)
-            }
-            _ => true,
-        });
+        let live_from = recent.next_id();
+        let (start, replay_gap) = match last_id.filter(|id| *id > 0) {
+            None => (recent.first_id().unwrap_or(live_from), false),
+            Some(id) => match id.saturating_add(1) {
+                from if from > live_from => (live_from, true),
+                from => (from, !recent.holds_from(from)),
+            },
+        };
+        let next_id = start.max(recent.evicted_below());
         drop(recent);
-
         QuerySubscription {
-            replay: copied.events().collect(),
-            receiver: rx,
+            recent: self.recent.clone(),
+            arrived: self.arrived.clone(),
+            metrics: self.metrics.clone(),
+            next_id,
+            live_from,
             replay_gap,
+            closed: false,
+            copied: CopiedRecords::default(),
         }
     }
 
@@ -1984,7 +2046,7 @@ struct Collect<'a> {
     metrics: &'a Metrics,
     top: &'a Mutex<TopCounters>,
     recent: &'a Mutex<RecentLog>,
-    subscribers: &'a Subscribers,
+    arrived: &'a Condvar,
     disk: &'a Mutex<Option<Arc<DiskLog>>>,
     anonymize: &'a AnonymizeState,
     retention_ms: &'a AtomicU64,
@@ -1992,10 +2054,11 @@ struct Collect<'a> {
 }
 
 impl Collect<'_> {
-    /// Empties every shard into the top lists, the query log and subscribers. `spare` is swapped
-    /// with each shard's buffers, so neither side allocates again. True if any shard had records.
+    /// Empties every shard into the top lists and the query log, then wakes subscribers. `spare` is
+    /// swapped with each shard's buffers, so neither side allocates again. True if any shard had
+    /// records.
     fn drain(&self, spare: &mut (Vec<u8>, Vec<u8>)) -> bool {
-        let mut seen = false;
+        let (mut seen, mut logged) = (false, false);
         for shard in self.metrics.shards.0.iter() {
             let mut state = shard.state.lock_recover();
             if state.log.is_empty() && state.stat.is_empty() {
@@ -2011,6 +2074,7 @@ impl Collect<'_> {
                 mask_records(&mut spare.0, prefixes);
                 mask_records(&mut spare.1, prefixes);
             }
+            logged |= !spare.0.is_empty();
             self.take_log(&spare.0, log_count, masked);
             if !spare.1.is_empty() {
                 let mut top = self.top.lock_recover();
@@ -2020,6 +2084,9 @@ impl Collect<'_> {
             }
             spare.0.clear();
             spare.1.clear();
+        }
+        if logged {
+            self.arrived.notify_all();
         }
         seen
     }
@@ -2031,9 +2098,7 @@ impl Collect<'_> {
         }
         let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
         let keep_from = count.saturating_sub(log_cap);
-        // The order subscribe_after takes them in.
         let mut recent = self.recent.lock_recover();
-        let mut subscribers = self.subscribers.lock_recover();
         let mut top = self.top.lock_recover();
         let first_id = recent.next_id();
         let (mut taken, mut end, mut keep_at) = (0, 0, 0);
@@ -2044,17 +2109,15 @@ impl Collect<'_> {
             if record.flags() & flag::STAT != 0 {
                 count_record(&record, &mut top);
             }
-            if !subscribers.is_empty() {
-                let event = QueryEvent::from_record(first_id.saturating_add(taken as u64), &record);
-                deliver(&mut subscribers, &event, self.metrics);
-            }
             end += record.bytes().len();
             taken += 1;
         }
-        recent.advance_to(first_id.saturating_add(taken as u64));
         if let Some(disk) = self.disk.lock_recover().as_ref() {
             disk.push(first_id, &bytes[..end], taken, masked);
         }
+        // When the batch alone fills the ring, the records before its last `log_cap` never reach
+        // it, and the trim below removes all older ones.
+        recent.skip_dropped(first_id.saturating_add(keep_from.min(taken) as u64));
         if taken > keep_from {
             recent.push(
                 first_id.saturating_add(keep_from as u64),
@@ -2068,6 +2131,7 @@ impl Collect<'_> {
 }
 
 /// Records copied out of the ring so conversion runs without its lock.
+#[derive(Default)]
 struct CopiedRecords {
     ids: Vec<u64>,
     bytes: Vec<u8>,
@@ -2075,15 +2139,21 @@ struct CopiedRecords {
 
 impl CopiedRecords {
     fn of<'a>(picked: impl IntoIterator<Item = (u64, RecordView<'a>)>) -> Self {
-        let mut copied = CopiedRecords {
-            ids: Vec::new(),
-            bytes: Vec::new(),
-        };
+        let mut copied = CopiedRecords::default();
         for (id, record) in picked {
-            copied.ids.push(id);
-            copied.bytes.extend_from_slice(record.bytes());
+            copied.push(id, &record);
         }
         copied
+    }
+
+    fn push(&mut self, id: u64, record: &RecordView<'_>) {
+        self.ids.push(id);
+        self.bytes.extend_from_slice(record.bytes());
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.bytes.clear();
     }
 
     fn events(&self) -> impl Iterator<Item = QueryEvent> + '_ {
@@ -2230,32 +2300,6 @@ fn count_record(record: &RecordView<'_>, top: &mut TopCounters) {
         matches!(record.action(), Action::Blocked),
         top,
     );
-}
-
-/// Drops a subscriber that cannot keep up rather than wait for it.
-fn deliver(
-    subscribers: &mut Vec<mpsc::SyncSender<QueryEvent>>,
-    event: &QueryEvent,
-    metrics: &Metrics,
-) {
-    subscribers.retain(|subscriber| match subscriber.try_send(event.clone()) {
-        Ok(()) => true,
-        Err(mpsc::TrySendError::Full(_)) => {
-            let dropped = metrics
-                .dropped_stream_events
-                .fetch_add(1, Ordering::Relaxed)
-                .saturating_add(1);
-            if dropped == 1 || dropped.is_power_of_two() {
-                onetdns_core::warn!(
-                    event = "querylog.subscriber_dropped",
-                    dropped,
-                    "Closed a slow live log subscriber"
-                );
-            }
-            false
-        }
-        Err(mpsc::TrySendError::Disconnected(_)) => false,
-    });
 }
 
 #[cfg(test)]
@@ -2626,7 +2670,7 @@ pub fn channel(
 
     let recent = Arc::new(Mutex::new(initial_recent));
     let top = Arc::new(Mutex::new(initial_top));
-    let subscribers: Subscribers = Arc::new(Mutex::new(Vec::new()));
+    let arrived = Arc::new(Condvar::new());
     let disk = Arc::new(Mutex::new(None));
     if let (Some(store), Some(opts)) = (store, &persist.querylog_store) {
         match DiskLog::start(
@@ -2644,7 +2688,7 @@ pub fn channel(
 
     let buf = recent.clone();
     let top_c = top.clone();
-    let subs = subscribers.clone();
+    let arrived_t = arrived.clone();
     let metrics_t = metrics.clone();
     let retention_t = retention_ms.clone();
     let log_cap_t = log_cap_state.clone();
@@ -2665,7 +2709,7 @@ pub fn channel(
                 metrics: &metrics_t,
                 top: &top_c,
                 recent: &buf,
-                subscribers: &subs,
+                arrived: &arrived_t,
                 disk: &disk_c,
                 anonymize: &anonymize_t,
                 retention_ms: &retention_t,
@@ -2840,7 +2884,7 @@ pub fn channel(
             anonymize,
             ignored_active: Arc::new(AtomicBool::new(!opts.ignored.is_empty())),
             ignored: Arc::new(SnapshotCell::from_pointee(IgnoredNames::new(&opts.ignored))),
-            log_cap: log_cap_state.clone(),
+            log_cap: log_cap_state,
             retention_ms: retention_ms.clone(),
             recent: recent.clone(),
             _runtime: runtime,
@@ -2848,9 +2892,8 @@ pub fn channel(
         Stats {
             metrics,
             recent,
+            arrived,
             top,
-            subscribers,
-            log_cap: log_cap_state,
             retention_ms,
             anonymize: anonymize_stats,
             persist: persist_state,
@@ -3159,6 +3202,19 @@ mod tests {
         stats.reconfigure_persist(opts).unwrap();
         stats.flush_persisted().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Everything a new subscription replays.
+    fn replayed(subscription: &mut QuerySubscription) -> Vec<QueryEvent> {
+        let mut events = Vec::new();
+        while subscription.replaying() {
+            events.extend(
+                subscription
+                    .read(Duration::ZERO)
+                    .expect("재생하다 뒤처졌다"),
+            );
+        }
+        events
     }
 
     fn push_event(recent: &mut RecentLog, event: QueryEvent) {
@@ -3531,20 +3587,34 @@ mod tests {
             }
         }
 
-        for querylog in [false, true] {
-            let metrics = Metrics::default();
+        // `live` adds a subscriber reading every record on its own thread.
+        for (querylog, live) in [(false, false), (true, false), (true, true)] {
+            let metrics = Arc::new(Metrics::default());
             let top = Mutex::new(TopCounters::default());
-            let recent = Mutex::new(RecentLog::default());
-            let subscribers = Subscribers::default();
+            let recent = Arc::new(Mutex::new(RecentLog::default()));
+            let arrived = Arc::new(Condvar::new());
+            let mut subscriber = QuerySubscription {
+                recent: recent.clone(),
+                arrived: arrived.clone(),
+                metrics: metrics.clone(),
+                next_id: 1,
+                live_from: 1,
+                replay_gap: false,
+                closed: false,
+                copied: CopiedRecords::default(),
+            };
+            // The next ID the subscriber reads; 0 once it fell behind.
+            let read_to = AtomicU64::new(1);
+            let stop = AtomicBool::new(false);
             let disk = Mutex::new(None);
             let anonymize = AnonymizeState::new(Some(AnonymizePrefixes { v4: 24, v6: 56 }));
             let retention_ms = AtomicU64::new(0);
-            let log_cap = AtomicUsize::new(1_000);
+            let log_cap = AtomicUsize::new(2 * PER_ROUND);
             let collect = Collect {
                 metrics: &metrics,
                 top: &top,
                 recent: &recent,
-                subscribers: &subscribers,
+                arrived: &arrived,
                 disk: &disk,
                 anonymize: &anonymize,
                 retention_ms: &retention_ms,
@@ -3555,43 +3625,73 @@ mod tests {
             let bare = EventDiag::default();
             let full = diag();
             let mut spent = Duration::ZERO;
-            for _ in 0..ROUNDS {
-                {
-                    let mut state = metrics.shards.0[0].state.lock_recover();
-                    for i in 0..PER_ROUND {
-                        encoded.clear();
-                        record::encode(
-                            &mut encoded,
-                            &Entry {
-                                ts_us: 1,
-                                latency_us: 1,
-                                transport: Transport::Do53Udp,
-                                action: Action::Resolved,
-                                client: IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
-                                qname: Some(name.as_uncompressed_wire()),
-                                qtype: Some(RecordType::A),
-                                stat: true,
-                                diag: if querylog { &full } else { &bare },
-                            },
-                        );
-                        state
-                            .push(
-                                &encoded,
-                                Transport::Do53Udp,
-                                Action::Resolved,
-                                querylog,
-                                true,
-                            )
-                            .expect("한 라운드가 샤드에 다 들어가야 한다");
+            std::thread::scope(|scope| {
+                if live {
+                    scope.spawn(|| {
+                        while !stop.load(Ordering::Relaxed) {
+                            let Some(events) = subscriber.read(Duration::from_millis(10)) else {
+                                read_to.store(0, Ordering::Release);
+                                return;
+                            };
+                            events.for_each(|event| drop(std::hint::black_box(event)));
+                            read_to.store(subscriber.next_id, Ordering::Release);
+                        }
+                    });
+                }
+                for round in 0..ROUNDS {
+                    {
+                        let mut state = metrics.shards.0[0].state.lock_recover();
+                        for i in 0..PER_ROUND {
+                            encoded.clear();
+                            record::encode(
+                                &mut encoded,
+                                &Entry {
+                                    ts_us: 1,
+                                    latency_us: 1,
+                                    transport: Transport::Do53Udp,
+                                    action: Action::Resolved,
+                                    client: IpAddr::V4(Ipv4Addr::new(
+                                        10,
+                                        0,
+                                        (i >> 8) as u8,
+                                        i as u8,
+                                    )),
+                                    qname: Some(name.as_uncompressed_wire()),
+                                    qtype: Some(RecordType::A),
+                                    stat: true,
+                                    diag: if querylog { &full } else { &bare },
+                                },
+                            );
+                            state
+                                .push(
+                                    &encoded,
+                                    Transport::Do53Udp,
+                                    Action::Resolved,
+                                    querylog,
+                                    true,
+                                )
+                                .expect("한 라운드가 샤드에 다 들어가야 한다");
+                        }
+                    }
+                    let started = Instant::now();
+                    assert!(collect.drain(&mut spare));
+                    spent += started.elapsed();
+                    // Untimed: the subscriber reads the round before the next one comes.
+                    let next = (PER_ROUND * (round + 1) + 1) as u64;
+                    while live && (1..next).contains(&read_to.load(Ordering::Acquire)) {
+                        std::thread::yield_now();
                     }
                 }
-                let started = Instant::now();
-                assert!(collect.drain(&mut spare));
-                spent += started.elapsed();
-            }
+                stop.store(true, Ordering::Relaxed);
+            });
             eprintln!(
-                "collector: querylog={querylog} {:.0}ns per record",
-                spent.as_nanos() as f64 / (ROUNDS * PER_ROUND) as f64
+                "collector: querylog={querylog} live={live} {:.0}ns per record{}",
+                spent.as_nanos() as f64 / (ROUNDS * PER_ROUND) as f64,
+                if read_to.load(Ordering::Relaxed) == 0 {
+                    ", subscriber fell behind"
+                } else {
+                    ""
+                }
             );
         }
     }
@@ -4623,18 +4723,9 @@ mod tests {
     }
 
     #[test]
-    fn stats_shares_reconfigured_log_capacity() {
-        let (rec, stats) = channel(8, 32, 0, RecorderOpts::default(), PersistOpts::default());
-        assert_eq!(stats.log_cap.load(Ordering::Acquire), 32);
-
-        rec.reconfigure(true, None, Vec::new(), 512, 0, 0);
-        assert_eq!(stats.log_cap.load(Ordering::Acquire), 512);
-    }
-
-    #[test]
     fn subscribe_receives_broadcast_events() {
         let (rec, stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
-        let rx = stats.subscribe();
+        let mut subscription = stats.subscribe_after(None);
 
         rec.record(
             Transport::Do53Udp,
@@ -4645,8 +4736,10 @@ mod tests {
             true,
             true,
         );
-        let ev = rx
-            .recv_timeout(std::time::Duration::from_secs(2))
+        let ev = subscription
+            .read(Duration::from_secs(2))
+            .expect("구독이 닫혔다")
+            .next()
             .expect("이벤트 수신");
         assert!(ev
             .name
@@ -4680,11 +4773,12 @@ mod tests {
         let mut ordered = stats.recent(usize::MAX);
         ordered.reverse();
         assert_eq!(ordered.len(), 3);
-        let subscription = stats.subscribe_after(Some(ordered[0].id));
+        let mut subscription = stats.subscribe_after(Some(ordered[0].id));
         assert!(!subscription.replay_gap);
-        assert_eq!(subscription.replay.len(), 2);
-        assert_eq!(subscription.replay[0].id, ordered[1].id);
-        assert_eq!(subscription.replay[1].id, ordered[2].id);
+        let replay = replayed(&mut subscription);
+        assert_eq!(replay.len(), 2);
+        assert_eq!(replay[0].id, ordered[1].id);
+        assert_eq!(replay[1].id, ordered[2].id);
     }
 
     #[test]
@@ -4733,12 +4827,12 @@ mod tests {
             ordered[0].id + 1,
             "로그 ID는 연속이어야: 비로그/드롭 이벤트가 틈을 만들면 안 됨"
         );
-        let subscription = stats.subscribe_after(Some(ordered[0].id));
+        let mut subscription = stats.subscribe_after(Some(ordered[0].id));
         assert!(
             !subscription.replay_gap,
             "연속 ID이므로 replay_gap이 없어야"
         );
-        assert_eq!(subscription.replay.len(), 1);
+        assert_eq!(replayed(&mut subscription).len(), 1);
     }
 
     #[test]
@@ -4766,12 +4860,17 @@ mod tests {
         }
         let retained: Vec<u64> = stats.recent(10).iter().map(|event| event.id).collect();
         assert_eq!(retained, vec![4, 3], "기록 네 개가 다 처리되지 않았습니다");
-        let subscription = stats.subscribe_after(Some(0));
+        let mut subscription = stats.subscribe_after(Some(0));
 
         assert!(!subscription.replay_gap);
-        assert_eq!(subscription.replay.len(), 2);
-        let subscription = stats.subscribe_after(Some(1));
+        assert_eq!(replayed(&mut subscription).len(), 2);
+        let mut subscription = stats.subscribe_after(Some(1));
         assert!(subscription.replay_gap);
+        let replay: Vec<u64> = replayed(&mut subscription)
+            .iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(replay, [3, 4], "남은 기록을 재생하지 않았다");
     }
 
     #[test]
@@ -4832,73 +4931,105 @@ mod tests {
                 },
             );
         }
-        let subscription = stats.subscribe_after(Some(10));
+        let mut subscription = stats.subscribe_after(Some(10));
         assert!(subscription.replay_gap);
-        assert_eq!(subscription.replay.len(), 1);
-        assert_eq!(subscription.replay[0].id, 12);
+        let replay = replayed(&mut subscription);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].id, 12);
     }
 
     #[test]
     fn subscribe_after_reports_restart_gap_when_recent_is_empty() {
         let (_rec, stats) = channel(8, 8, 0, RecorderOpts::default(), PersistOpts::default());
-        let subscription = stats.subscribe_after(Some(42));
+        let mut subscription = stats.subscribe_after(Some(42));
         assert!(subscription.replay_gap);
-        assert!(subscription.replay.is_empty());
+        assert!(replayed(&mut subscription).is_empty());
     }
 
     #[test]
-    /// Holding on to it would stall all collection.
-    fn slow_subscriber_is_disconnected_on_queue_overflow() {
+    /// Records it had not read left the ring, so the client must reconnect to learn of the gap.
+    fn a_subscriber_that_falls_behind_is_closed() {
         let (rec, stats) = channel(1024, 64, 0, RecorderOpts::default(), PersistOpts::default());
-        let _rx = stats.subscribe();
-        for _ in 0..300 {
-            rec.record(
+        let mut subscription = stats.subscribe_after(None);
+        record_resolved(&rec, 300);
+        wait_collected(&stats, 300);
+        assert!(
+            subscription.read(Duration::ZERO).is_none(),
+            "뒤처진 구독이 열려 있다"
+        );
+        assert!(subscription.read(Duration::ZERO).is_none());
+        assert_eq!(
+            stats.metrics.dropped_stream_events.load(Ordering::Relaxed),
+            1,
+            "닫힌 구독을 한 번만 세야 한다"
+        );
+    }
+
+    #[test]
+    /// What arrives after subscribing is not replayed, and replaying stops before it.
+    fn replay_ends_where_live_records_begin() {
+        let (rec, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+        record_resolved(&rec, 3);
+        wait_collected(&stats, 3);
+        let mut subscription = stats.subscribe_after(None);
+        record_resolved(&rec, 2);
+        wait_collected(&stats, 5);
+        let replay: Vec<u64> = replayed(&mut subscription)
+            .iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(replay, [1, 2, 3], "구독 뒤에 온 기록을 재생했다");
+        let live: Vec<u64> = subscription
+            .read(Duration::ZERO)
+            .expect("구독이 닫혔다")
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(live, [4, 5]);
+    }
+
+    #[test]
+    /// One read never copies the whole ring.
+    fn a_long_replay_is_read_in_pieces() {
+        let (rec, stats) = channel(64, 4096, 0, RecorderOpts::default(), PersistOpts::default());
+        record_resolved(&rec, 2_000);
+        wait_collected(&stats, 2_000);
+        let mut subscription = stats.subscribe_after(None);
+        let first = subscription
+            .read(Duration::ZERO)
+            .expect("구독이 닫혔다")
+            .count();
+        assert!(first > 0 && first < 2_000, "한 번에 {first}건을 읽었다");
+        let rest = replayed(&mut subscription);
+        assert!(
+            rest.iter()
+                .map(|event| event.id)
+                .eq(first as u64 + 1..=2_000),
+            "재생이 빠지거나 겹쳤다"
+        );
+    }
+
+    fn record_resolved(recorder: &Recorder, count: usize) {
+        let name = Name::from_str("a-fairly-long-name-for-record-size.example.com").unwrap();
+        for _ in 0..count {
+            recorder.record(
                 Transport::Do53Udp,
                 Action::Resolved,
                 "198.51.100.4".parse().unwrap(),
-                None,
-                None,
+                Some(&name),
+                Some(RecordType::A),
                 true,
                 true,
             );
         }
-        for _ in 0..100 {
-            if stats.subscribers.lock_recover().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(stats.subscribers.lock_recover().is_empty());
-        assert!(
-            stats
-                .metrics
-                .dropped_stream_events
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > 0
-        );
     }
 
-    #[test]
-    fn dropped_subscriber_is_pruned() {
-        let (rec, stats) = channel(16, 100, 0, RecorderOpts::default(), PersistOpts::default());
-        let rx = stats.subscribe();
-        drop(rx);
-
-        for _ in 0..3 {
-            rec.record(
-                Transport::Do53Udp,
-                Action::Resolved,
-                "1.2.3.4".parse().unwrap(),
-                None,
-                None,
-                true,
-                true,
-            );
+    fn wait_collected(stats: &Stats, id: u64) {
+        for _ in 0..400 {
+            if stats.recent(1).first().is_some_and(|event| event.id == id) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(
-            stats.subscribers.lock_recover().is_empty(),
-            "끊긴 구독자 정리됨"
-        );
+        panic!("기록 {id}까지 처리되지 않았다");
     }
 }
