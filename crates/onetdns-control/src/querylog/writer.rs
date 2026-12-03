@@ -33,6 +33,8 @@ struct Queue {
     bytes: Vec<u8>,
     items: Vec<Item>,
     closing: bool,
+    /// Takes no more records; other items still go through.
+    sealed: bool,
 }
 
 enum Item {
@@ -106,7 +108,7 @@ impl DiskLog {
             return;
         }
         let mut queue = self.shared.queue.lock_recover();
-        if queue.closing {
+        if queue.closing || queue.sealed {
             return;
         }
         if queue.bytes.len() + bytes.len() > limit {
@@ -140,6 +142,11 @@ impl DiskLog {
         if was_empty {
             self.shared.wake.notify_one();
         }
+    }
+
+    /// Takes no more records, for a process whose successor numbers them from here on.
+    pub(crate) fn seal(&self) {
+        self.shared.queue.lock_recover().sealed = true;
     }
 
     /// Masks the clients already on disk.

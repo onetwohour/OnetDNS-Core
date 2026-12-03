@@ -1192,7 +1192,8 @@ impl Recorder {
     }
 
     /// Counts what is still queued, then returns what a successor process needs to go on counting
-    /// from here: the totals and top lists, the graph history and the query log.
+    /// from here: the totals and top lists, the graph history and the query log. The successor
+    /// numbers query log records from here on, so the store takes no more from this process.
     pub fn export_state(&self) -> Result<Vec<u8>, String> {
         let (reply, state) = mpsc::sync_channel(1);
         self.log_tx
@@ -2864,6 +2865,9 @@ pub fn channel(
                     // Records may have entered a shard since the last drain.
                     Ok(CollectorEvent::Export(reply)) => {
                         drain_slots();
+                        if let Some(disk) = disk_c.lock_recover().as_ref() {
+                            disk.seal();
+                        }
                         metrics_t.sample_now();
                         let stats_line =
                             crate::persist::stats_json(&metrics_t, &top_c.lock_recover());
@@ -3267,7 +3271,7 @@ mod tests {
 
     #[test]
     /// A handoff writes the store without ID gaps or duplicates, also when the successor logs more
-    /// before it opens the store than its ring keeps.
+    /// before it opens the store than its ring keeps, or the predecessor logs after exporting.
     fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
         let dir = store_dir("handoff");
         let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
@@ -3280,6 +3284,9 @@ mod tests {
         }
 
         let carried = old.export_state().unwrap();
+        // Numbered like the successor's first record, so the store must not take it.
+        ask(&old, "late.example", Action::Resolved, true);
+        old.save_now().unwrap();
         old_stats
             .reconfigure_persist(PersistOpts::default())
             .unwrap();
