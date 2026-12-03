@@ -10,8 +10,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use crate::source::ZoneSource;
-use crate::{parse_zone, ZoneStore};
+use crate::source::{parse_source_zone, ZoneSource};
+use crate::ZoneStore;
 
 /// Caps the zone text copied out, and the tree pages read, at this many bytes each.
 const MAX_ZONE_DATA: usize = 512 * 1024 * 1024;
@@ -67,7 +67,7 @@ impl ZoneSource for LmdbZoneSource {
             } else {
                 origin.as_str()
             };
-            let z = parse_zone(&text, o)
+            let z = parse_source_zone(&text, o)
                 .map_err(|e| format!("Could not parse zone {origin} in LMDB: {e}"))?;
             store.add(z);
         }
@@ -430,7 +430,7 @@ mod tests {
     fn full_zone_roundtrip() {
         let zone = "$ORIGIN ex.lmdb.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.9\nwww IN A 10.0.0.10\n";
         let pairs = read(build_lmdb(&[("ex.lmdb", zone.as_bytes())])).unwrap();
-        let z = parse_zone(
+        let z = parse_source_zone(
             &String::from_utf8_lossy(&pairs[0].1),
             &String::from_utf8_lossy(&pairs[0].0),
         )

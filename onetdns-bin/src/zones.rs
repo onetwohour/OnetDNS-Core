@@ -74,11 +74,20 @@ pub(crate) fn zonemd_ok(zone: &onetdns_authority::Zone, policy: ZonemdPolicy) ->
     }
 }
 
+pub(crate) struct ZoneBuild {
+    pub(crate) store: onetdns_authority::ZoneStore,
+    /// For [`reconcile_zone_watchers`], so a new watcher continues from this read instead of reading
+    /// again.
+    pub(crate) sources: Vec<ZoneSourceSpec>,
+}
+
+/// `current` is the running store: a source that cannot be read keeps the zones it gave there.
 pub(crate) fn build_zone_store(
     cfg: &Config,
     tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
     zone_signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
-) -> Result<onetdns_authority::ZoneStore, String> {
+    current: Option<&onetdns_authority::ZoneStore>,
+) -> Result<ZoneBuild, String> {
     let mut store = onetdns_authority::ZoneStore::new();
     for z in &cfg.zones {
         let path = z
@@ -122,99 +131,30 @@ pub(crate) fn build_zone_store(
         store.add(zone.with_source_digest(SourceDigest::of(text.as_bytes())));
     }
 
-    if let Some(dir) = &cfg.zones_dir {
-        let src = onetdns_authority::DirZoneSource::new(dir.clone());
-        match onetdns_authority::ZoneSource::load(&src) {
-            Ok(dir_store) => {
-                for z in dir_store.zones() {
-                    if zonemd_ok(z, ZonemdPolicy::of(cfg)) {
-                        onetdns_core::info!(event = "authority.zones_loaded_dir", origin = %z.origin().to_ascii_lower(), dir = %dir.display(), "Loaded authoritative DNS zones from directory");
-                        store.add(z.clone());
-                    }
+    let zonemd = ZonemdPolicy::of(cfg);
+    let mut sources = zone_source_specs(cfg);
+    for spec in &mut sources {
+        let Some(source) = &spec.source else {
+            continue;
+        };
+        let read_at = std::time::SystemTime::now();
+        match source.load() {
+            Ok(read) => {
+                spec.read_at = Some(read_at);
+                for zone in read.zones().iter().filter(|zone| zonemd_ok(zone, zonemd)) {
+                    onetdns_core::info!(event = "authority.zones_loaded_source", origin = %zone.origin().to_ascii_lower(), source = %source.describe(), "Loaded authoritative DNS zone");
+                    store.add(zone.clone().with_source_name(spec.name.clone()));
                 }
             }
-            Err(e) => {
-                onetdns_core::error!(event = "authority.zone_dir_read_failed", dir = %dir.display(), error = %e, "Could not read the DNS zone directory")
-            }
-        }
-    }
-
-    if let Some(db) = &cfg.zones_db {
-        let src =
-            onetdns_authority::SqliteZoneSource::with_table(db.clone(), cfg.zones_db_table.clone());
-        match onetdns_authority::ZoneSource::load(&src) {
-            Ok(db_store) => {
-                for z in db_store.zones() {
-                    if zonemd_ok(z, ZonemdPolicy::of(cfg)) {
-                        onetdns_core::info!(event = "authority.zones_loaded_sqlite", origin = %z.origin().to_ascii_lower(), db = %db.display(), "Loaded authoritative DNS zones from SQLite");
-                        store.add(z.clone());
-                    }
+            Err(error) => {
+                onetdns_core::error!(event = "authority.source_read_failed", source = %source.describe(), %error, "Could not read DNS zones; keeping the zones this source gave before and retrying");
+                let kept = current
+                    .into_iter()
+                    .flat_map(|current| current.zones())
+                    .filter(|zone| zone.source_name() == Some(&*spec.name));
+                for zone in kept.filter(|zone| zonemd_ok(zone, zonemd)) {
+                    store.add(zone.clone());
                 }
-            }
-            Err(e) => {
-                onetdns_core::error!(event = "authority.sqlite_read_failed", db = %db.display(), error = %e, "Could not read DNS zones from SQLite")
-            }
-        }
-    }
-
-    if let Some(ep) = &cfg.zones_etcd {
-        if let Some(src) = build_etcd_source(cfg) {
-            match onetdns_authority::ZoneSource::load(&src) {
-                Ok(etcd_store) => {
-                    for z in etcd_store
-                        .zones()
-                        .iter()
-                        .filter(|z| zonemd_ok(z, ZonemdPolicy::of(cfg)))
-                    {
-                        onetdns_core::info!(event = "authority.zones_loaded_etcd", origin = %z.origin().to_ascii_lower(), endpoint = %ep, "Loaded authoritative DNS zones from etcd");
-                        store.add(z.clone());
-                    }
-                }
-                Err(e) => {
-                    onetdns_core::error!(event = "authority.etcd_read_failed", endpoint = %ep, error = %e, "Could not read DNS zones from etcd; retrying next check")
-                }
-            }
-        }
-    }
-
-    let sql_table = cfg.zones_sql_table.clone();
-    let mut sql_sources: Vec<(String, Box<dyn onetdns_authority::ZoneSource>)> = Vec::new();
-    if let Some(url) = &cfg.zones_postgres {
-        if let Some(s) = onetdns_authority::PostgresZoneSource::from_url(url, &sql_table) {
-            sql_sources.push((
-                format!("postgres({})", onetdns_config::redact_url_credentials(url)),
-                Box::new(s),
-            ));
-        }
-    }
-    if let Some(url) = &cfg.zones_mysql {
-        if let Some(s) = onetdns_authority::MysqlZoneSource::from_url(url, &sql_table) {
-            sql_sources.push((
-                format!("mysql({})", onetdns_config::redact_url_credentials(url)),
-                Box::new(s),
-            ));
-        }
-    }
-    if let Some(path) = &cfg.zones_lmdb {
-        sql_sources.push((
-            format!("lmdb({})", path.display()),
-            Box::new(onetdns_authority::LmdbZoneSource::new(path.clone())),
-        ));
-    }
-    for (label, src) in &sql_sources {
-        match onetdns_authority::ZoneSource::load(src.as_ref()) {
-            Ok(db_store) => {
-                for z in db_store
-                    .zones()
-                    .iter()
-                    .filter(|z| zonemd_ok(z, ZonemdPolicy::of(cfg)))
-                {
-                    onetdns_core::info!(event = "authority.zones_loaded_db", origin = %z.origin().to_ascii_lower(), backend = %label, "Loaded authoritative DNS zones from the database");
-                    store.add(z.clone());
-                }
-            }
-            Err(e) => {
-                onetdns_core::error!(event = "authority.db_read_failed", backend = %label, error = %e, "Could not read DNS zones from the database; retrying next check")
             }
         }
     }
@@ -269,7 +209,7 @@ pub(crate) fn build_zone_store(
             }
         }
     }
-    Ok(store)
+    Ok(ZoneBuild { store, sources })
 }
 
 pub(crate) fn catalog_members(records: &[onetdns_proto::Record], catalog: &str) -> Vec<String> {
@@ -346,105 +286,54 @@ fn build_catalog_zone(
     onetdns_authority::Zone::from_records(recs)
 }
 
-fn spawn_zones_dir_watcher(
-    dir: std::path::PathBuf,
-    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
-    journal: ZoneJournals,
-    notify: NotifySender,
-    zonemd: ZonemdPolicy,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-    retire: Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("zones-dir-watch".into())
-        .spawn(move || {
-        use onetdns_authority::{DirZoneSource, ZoneSource};
-        let src = DirZoneSource::new(dir.clone());
-        let mut last = std::time::SystemTime::now();
-        let mut prev_origins: Vec<String> = Vec::new();
-        loop {
-            if sleep_or_retire(10, &shutdown, &retire) {
-                break;
-            }
-            if !src.changed_since(last) {
-                continue;
-            }
-            last = std::time::SystemTime::now();
-            match src.load() {
-                Ok(new_store) => {
-                    let (new_origins, changed) = apply_source_reload(&store, &journal, &notify, zonemd, &prev_origins, &new_store, |gone| {
-                        onetdns_core::info!(event = "authority.zone_file_removed", origin = %gone, "Removed DNS zone because its zone file was deleted");
-                    });
-                    if changed > 0 {
-                        onetdns_core::info!(event = "authority.zones_reloaded_dir", dir = %dir.display(), zones = new_origins.len(), changed, "Replaced running DNS zones with the directory's current contents");
-                    }
-                    prev_origins = new_origins;
-                }
-                Err(e) => {
-                    onetdns_core::warn!(event = "authority.zone_dir_reload_failed", dir = %dir.display(), error = %e, "Could not reread the DNS zone directory; keeping the existing zones")
-                }
-            }
-        }
-        })
-}
-
 /// Reading the source finishes outside the lock; only comparing and swapping take the zone change
-/// lock. Zones the source gave unchanged stay as they are, and the rest change in one store update.
+/// lock. Zones this source gave unchanged stay as they are, and the rest change in one store update.
 /// IXFR journals of zones whose serial changed are dropped, since they do not lead to the new
 /// serial.
 ///
-/// `prev_origins`: zones this source gave last time; those missing now are removed, calling
-/// `on_removed` for each. Returns the zones this source gave this time, and how many zones were
-/// replaced or removed.
+/// Zones the store holds under `name` that `read` lacks are removed. Returns those, and how many
+/// zones were replaced or removed.
 fn apply_source_reload(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journal: &ZoneJournals,
     notify: &NotifySender,
     zonemd: ZonemdPolicy,
-    prev_origins: &[String],
-    new_store: &onetdns_authority::ZoneStore,
-    on_removed: impl Fn(&str),
-) -> (Vec<String>, usize) {
-    let new_origins: Vec<String> = new_store
-        .zones()
-        .iter()
-        .map(|z| z.origin().to_ascii_lower())
-        .collect();
-    let given: std::collections::HashSet<&str> = new_origins.iter().map(String::as_str).collect();
-    let (gone_origins, gone): (Vec<&str>, Vec<onetdns_proto::Name>) = prev_origins
-        .iter()
-        .filter(|origin| !given.contains(origin.as_str()))
-        .filter_map(|origin| Some((origin.as_str(), onetdns_proto::Name::from_str(origin).ok()?)))
-        .unzip();
+    name: &Arc<str>,
+    read: &onetdns_authority::ZoneStore,
+) -> (Vec<onetdns_proto::Name>, usize) {
+    let ours = |zone: &onetdns_authority::Zone| zone.source_name() == Some(&**name);
     let mut journals = journal.lock_recover();
     let current = store.load();
+    let gone: Vec<onetdns_proto::Name> = current
+        .zones()
+        .iter()
+        .filter(|zone| ours(zone) && read.zone_exact(zone.origin()).is_none())
+        .map(|zone| zone.origin().clone())
+        .collect();
     let mut replaced = Vec::new();
     let mut new_serials = Vec::new();
-    for zone in new_store.zones() {
+    for zone in read.zones() {
         let old = current.zone_exact(zone.origin());
-        if old.is_some_and(|old| old.same_source(zone)) || !zonemd_ok(zone, zonemd) {
+        if old.is_some_and(|old| ours(old) && old.same_content(zone)) || !zonemd_ok(zone, zonemd) {
             continue;
         }
         if old.is_none_or(|old| old.soa().serial != zone.soa().serial) {
             journals.remove(&zone.origin().canonical_key());
             new_serials.push(zone);
         }
-        replaced.push(zone.clone());
+        replaced.push(zone.clone().with_source_name(name.clone()));
     }
-    for name in &gone {
-        journals.remove(&name.canonical_key());
+    for origin in &gone {
+        journals.remove(&origin.canonical_key());
     }
     let changed = replaced.len() + gone.len();
     if changed > 0 {
         store.update(|current| current.with_changes(&gone, replaced));
     }
-    for origin in gone_origins {
-        on_removed(origin);
-    }
     for zone in new_serials {
         notify.enqueue_zone(zone);
     }
-    (new_origins, changed)
+    (gone, changed)
 }
 
 /// Running zone source watchers, each with its own stop signal, so a source removed from the config
@@ -454,13 +343,24 @@ pub(crate) struct ZoneWatchers {
     running: Mutex<Vec<(String, Arc<std::sync::atomic::AtomicBool>)>>,
 }
 
-/// Configured zone sources by name: the same name is the same source, and a changed name stops the
-/// old watcher and starts a new one. Returns (name, constructor) pairs; a source that cannot be
-/// built has no constructor.
-pub(crate) fn zone_source_specs(
-    cfg: &Config,
-) -> Vec<(String, Option<Arc<dyn onetdns_authority::ZoneSource>>)> {
+/// A configured zone source. The same name is the same source: a changed name stops the old watcher
+/// and starts a new one. Zones read from it carry the name.
+pub(crate) struct ZoneSourceSpec {
+    pub(crate) name: Arc<str>,
+    /// None when it cannot be built, such as for an invalid address.
+    pub(crate) source: Option<Arc<dyn onetdns_authority::ZoneSource>>,
+    /// When the read that built the store began; None until a read succeeds.
+    read_at: Option<std::time::SystemTime>,
+}
+
+pub(crate) fn zone_source_specs(cfg: &Config) -> Vec<ZoneSourceSpec> {
     let mut specs: Vec<(String, Option<Arc<dyn onetdns_authority::ZoneSource>>)> = Vec::new();
+    if let Some(dir) = &cfg.zones_dir {
+        specs.push((
+            format!("dir:{}", dir.display()),
+            Some(Arc::new(onetdns_authority::DirZoneSource::new(dir.clone()))),
+        ));
+    }
     if let Some(db) = &cfg.zones_db {
         specs.push((
             format!("sqlite:{}:{}", db.display(), cfg.zones_db_table),
@@ -521,86 +421,13 @@ pub(crate) fn zone_source_specs(
         ));
     }
     specs
-}
-
-/// Startup and config swaps both go through this alone; starting watchers in two places would leave
-/// one watching the old source after a swap and bring deleted zones back. Fails when a source
-/// address is wrong; watchers already running stay.
-pub(crate) fn reconcile_zone_watchers(
-    cfg: &Config,
-    watchers: &ZoneWatchers,
-    store: &Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
-    journal: &ZoneJournals,
-    notify: &NotifySender,
-    shutdown: &Arc<std::sync::atomic::AtomicBool>,
-    tracker: &Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>,
-) -> Result<(), String> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let mut wanted: Vec<(String, Option<Arc<dyn onetdns_authority::ZoneSource>>)> =
-        zone_source_specs(cfg);
-    if let Some(dir) = &cfg.zones_dir {
-        wanted.push((format!("dir:{}", dir.display()), None));
-    }
-    let zonemd = ZonemdPolicy::of(cfg);
-    let zonemd_tag = format!("#zonemd={}{}", zonemd.check, zonemd.reject_absence);
-
-    let mut running = watchers.running.lock_recover();
-    running.retain(|(key, retire)| {
-        let keep = wanted
-            .iter()
-            .any(|(want, _)| format!("{want}{zonemd_tag}") == *key);
-        if !keep {
-            retire.store(true, Ordering::Release);
-            onetdns_core::info!(
-                event = "authority.source_watch_retired",
-                source = %key,
-                "Stopped watching DNS zone sources removed from the configuration"
-            );
-        }
-        keep
-    });
-
-    for (key, source) in wanted {
-        let tagged = format!("{key}{zonemd_tag}");
-        if running.iter().any(|(have, _)| have == &tagged) {
-            continue;
-        }
-        let retire = Arc::new(AtomicBool::new(false));
-        let thread = if let Some(dir) = key.strip_prefix("dir:") {
-            spawn_zones_dir_watcher(
-                std::path::PathBuf::from(dir),
-                store.clone(),
-                journal.clone(),
-                notify.clone(),
-                ZonemdPolicy::of(cfg),
-                shutdown.clone(),
-                retire.clone(),
-            )
-        } else {
-            let Some(source) = source else {
-                return Err(format!("DNS zone source '{key}' has an invalid address"));
-            };
-            spawn_zone_source_watcher(
-                source,
-                store.clone(),
-                journal.clone(),
-                notify.clone(),
-                ZonemdPolicy::of(cfg),
-                shutdown.clone(),
-                retire.clone(),
-            )
-        }
-        .map_err(|error| format!("Could not start the DNS zone watch task: {error}"))?;
-        track_service_thread(tracker, thread);
-        onetdns_core::info!(
-            event = "authority.source_watch_started",
-            source = %key,
-            "Started watching DNS zone sources"
-        );
-        running.push((tagged, retire));
-    }
-    Ok(())
+        .into_iter()
+        .map(|(name, source)| ZoneSourceSpec {
+            name: name.into(),
+            source,
+            read_at: None,
+        })
+        .collect()
 }
 
 fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> {
@@ -649,8 +476,58 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
     Some(src)
 }
 
+/// Rereads one source when it changes and applies the difference to the store.
+struct SourceWatch {
+    name: Arc<str>,
+    source: Arc<dyn onetdns_authority::ZoneSource>,
+    /// When the last successful read began; None until one succeeds, so a failed read is retried.
+    read_at: Option<std::time::SystemTime>,
+    failures: u64,
+}
+
+impl SourceWatch {
+    fn refresh(
+        &mut self,
+        store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
+        journal: &ZoneJournals,
+        notify: &NotifySender,
+        zonemd: ZonemdPolicy,
+    ) {
+        if self
+            .read_at
+            .is_some_and(|at| !self.source.changed_since(at))
+        {
+            return;
+        }
+        let started = std::time::SystemTime::now();
+        match self.source.load() {
+            Ok(read) => {
+                if self.failures > 0 {
+                    onetdns_core::info!(event = "authority.source_recovered", source = %self.source.describe(), failures = self.failures, "DNS zone source is readable again");
+                    self.failures = 0;
+                }
+                self.read_at = Some(started);
+                let (removed, changed) =
+                    apply_source_reload(store, journal, notify, zonemd, &self.name, &read);
+                for origin in removed {
+                    onetdns_core::info!(event = "authority.zone_removed_source", origin = %origin.to_ascii_lower(), source = %self.source.describe(), "Removed DNS zone that its source no longer has");
+                }
+                if changed > 0 {
+                    onetdns_core::info!(event = "authority.zones_reloaded_source", source = %self.source.describe(), zones = read.zones().len(), changed, "Replaced running DNS zones with the source's current contents");
+                }
+            }
+            Err(error) => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures == 1 || self.failures % 60 == 0 {
+                    onetdns_core::warn!(event = "authority.source_reload_failed", source = %self.source.describe(), %error, failures = self.failures, "Could not reread DNS zones; keeping the existing zones");
+                }
+            }
+        }
+    }
+}
+
 fn spawn_zone_source_watcher(
-    src: std::sync::Arc<dyn onetdns_authority::ZoneSource>,
+    mut watch: SourceWatch,
     store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     journal: ZoneJournals,
     notify: NotifySender,
@@ -661,46 +538,9 @@ fn spawn_zone_source_watcher(
     std::thread::Builder::new()
         .name("zone-source-watch".into())
         .spawn(move || {
-        let mut last = std::time::SystemTime::now();
-
-        let mut prev_origins: Vec<String> = match src.load() {
-            Ok(s) => s.zones().iter().map(|z| z.origin().to_ascii_lower()).collect(),
-            Err(error) => {
-                onetdns_core::error!(event = "authority.source_initial_load_failed", source = %src.describe(), %error, "Could not load DNS zones from the store; zones from this store are not answered yet");
-                Vec::new()
+            while !sleep_or_retire(10, &shutdown, &retire) {
+                watch.refresh(&store, &journal, &notify, zonemd);
             }
-        };
-        let mut consecutive_failures = 0u64;
-        loop {
-            if sleep_or_retire(10, &shutdown, &retire) {
-                break;
-            }
-            if !src.changed_since(last) {
-                continue;
-            }
-            last = std::time::SystemTime::now();
-            match src.load() {
-                Ok(new_store) => {
-                    if consecutive_failures > 0 {
-                        onetdns_core::info!(event = "authority.source_recovered", source = %src.describe(), failures = consecutive_failures, "Store is readable again");
-                        consecutive_failures = 0;
-                    }
-                    let (new_origins, changed) = apply_source_reload(&store, &journal, &notify, zonemd, &prev_origins, &new_store, |gone| {
-                        onetdns_core::info!(event = "authority.zone_removed_source", origin = %gone, source = %src.describe(), "Removed DNS zone deleted at the source");
-                    });
-                    if changed > 0 {
-                        onetdns_core::info!(event = "authority.zones_reloaded_source", source = %src.describe(), zones = new_origins.len(), changed, "Replaced running DNS zones with the store's current contents");
-                    }
-                    prev_origins = new_origins;
-                }
-                Err(e) => {
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    if consecutive_failures == 1 || consecutive_failures % 60 == 0 {
-                        onetdns_core::warn!(event = "authority.source_reload_failed", source = %src.describe(), error = %e, failures = consecutive_failures, "Could not reread the DNS zone store; keeping the existing zones");
-                    }
-                }
-            }
-        }
         })
 }
 
@@ -1165,10 +1005,9 @@ impl ZoneState {
                 .collect::<Result<Vec<_>, String>>()
                 .map_err(|error| crate::anyhow!(error))?,
         )));
-        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
-            build_zone_store(cfg, tsig_keys, &signers.load())
-                .map_err(|error| crate::anyhow!(error))?,
-        )));
+        let build = build_zone_store(cfg, tsig_keys, &signers.load(), None)
+            .map_err(|error| crate::anyhow!(error))?;
+        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(build.store)));
 
         let (notify, notify_thread) =
             start_notify_dispatcher(&cfg.notify, tsig_keys, shutdown.clone())
@@ -1183,26 +1022,88 @@ impl ZoneState {
             }
         }
 
-        let watchers = Arc::new(ZoneWatchers::default());
-        let journal: ZoneJournals = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        reconcile_zone_watchers(
-            cfg,
-            &watchers,
-            &store,
-            &journal,
-            &notify,
-            shutdown,
-            &service_cleanup.tracker(),
-        )
-        .map_err(std::io::Error::other)?;
-
-        Ok(Self {
+        let state = Self {
             store,
             signers,
-            journal,
+            journal: Arc::new(Mutex::new(std::collections::HashMap::new())),
             notify,
-            watchers,
-        })
+            watchers: Arc::default(),
+        };
+        state
+            .reconcile_watchers(cfg, build.sources, shutdown, &service_cleanup.tracker())
+            .map_err(std::io::Error::other)?;
+        Ok(state)
+    }
+
+    /// Startup and config swaps both go through this alone; starting watchers in two places would
+    /// leave one watching the old source after a swap and bring deleted zones back. Fails when a
+    /// source address is wrong; watchers already running stay.
+    pub(crate) fn reconcile_watchers(
+        &self,
+        cfg: &Config,
+        sources: Vec<ZoneSourceSpec>,
+        shutdown: &Arc<std::sync::atomic::AtomicBool>,
+        tracker: &Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    ) -> Result<(), String> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let zonemd = ZonemdPolicy::of(cfg);
+        let zonemd_tag = format!("#zonemd={}{}", zonemd.check, zonemd.reject_absence);
+        let keys: Vec<String> = sources
+            .iter()
+            .map(|spec| format!("{}{zonemd_tag}", spec.name))
+            .collect();
+
+        let mut running = self.watchers.running.lock_recover();
+        running.retain(|(key, retire)| {
+            let keep = keys.contains(key);
+            if !keep {
+                retire.store(true, Ordering::Release);
+                onetdns_core::info!(
+                    event = "authority.source_watch_retired",
+                    source = %key,
+                    "Stopped watching DNS zone sources removed from the configuration"
+                );
+            }
+            keep
+        });
+
+        for (spec, key) in sources.into_iter().zip(keys) {
+            if running.iter().any(|(have, _)| *have == key) {
+                continue;
+            }
+            let Some(source) = spec.source else {
+                return Err(format!(
+                    "DNS zone source '{}' has an invalid address",
+                    spec.name
+                ));
+            };
+            let watch = SourceWatch {
+                name: spec.name,
+                source,
+                read_at: spec.read_at,
+                failures: 0,
+            };
+            let retire = Arc::new(AtomicBool::new(false));
+            let thread = spawn_zone_source_watcher(
+                watch,
+                self.store.clone(),
+                self.journal.clone(),
+                self.notify.clone(),
+                zonemd,
+                shutdown.clone(),
+                retire.clone(),
+            )
+            .map_err(|error| format!("Could not start the DNS zone watch task: {error}"))?;
+            track_service_thread(tracker, thread);
+            onetdns_core::info!(
+                event = "authority.source_watch_started",
+                source = %key,
+                "Started watching DNS zone sources"
+            );
+            running.push((key, retire));
+        }
+        Ok(())
     }
 
     /// Returns a function that rebuilds the signing keys and store from the whole config and swaps
@@ -1231,7 +1132,13 @@ impl ZoneState {
                 // The zone change lock is held while the sources are reread: a dynamic update
                 // arriving after the read is not in the new store and would be lost by the swap.
                 let mut journals = journal.lock_recover();
-                let store = build_zone_store(&cfg, &settings.tsig_keys, &settings.zone_signers)?;
+                let store = build_zone_store(
+                    &cfg,
+                    &settings.tsig_keys,
+                    &settings.zone_signers,
+                    Some(&*store_slot.load()),
+                )?
+                .store;
                 signers.store(Arc::new(settings.zone_signers.clone()));
                 if let Some(state) = native.as_ref() {
                     state.authority.store(Arc::new(settings));
@@ -1346,14 +1253,14 @@ mod tests {
             origin: "example.test".to_string(),
             ..Default::default()
         });
-        assert!(build_zone_store(&config, &[], &[]).is_err());
+        assert!(build_zone_store(&config, &[], &[], None).is_err());
 
         config.zones[0].file = Some(std::env::temp_dir().join(format!(
             "onetdns-missing-zone-{}-{}.zone",
             std::process::id(),
             line!()
         )));
-        assert!(build_zone_store(&config, &[], &[]).is_err());
+        assert!(build_zone_store(&config, &[], &[], None).is_err());
     }
 
     #[test]
@@ -1367,7 +1274,7 @@ mod tests {
         };
         let old_keys: Vec<String> = zone_source_specs(&applied)
             .into_iter()
-            .map(|(key, _)| key)
+            .map(|spec| spec.name.to_string())
             .collect();
         for key in &old_keys {
             assert!(!key.contains("old-postgres-secret"));
@@ -1379,7 +1286,7 @@ mod tests {
         desired.zones_mysql = Some("mysql://dns:new-mysql-secret@127.0.0.1/zones".into());
         let new_keys: Vec<String> = zone_source_specs(&desired)
             .into_iter()
-            .map(|(key, _)| key)
+            .map(|spec| spec.name.to_string())
             .collect();
         assert_ne!(old_keys, new_keys, "자격증명 변경은 감시자를 교체한다");
         assert_eq!(
@@ -1589,7 +1496,7 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        let store = build_zone_store(&config, &[], &[]).unwrap();
+        let store = build_zone_store(&config, &[], &[], None).unwrap().store;
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(store.zones().is_empty());
         let mut wire = [0u8; 512];
@@ -1700,12 +1607,12 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn tiny_zone_text(origin: &str, serial: u32) -> String {
+        format!("$ORIGIN {origin}.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n")
+    }
+
     fn tiny_zone(origin: &str, serial: u32) -> onetdns_authority::Zone {
-        onetdns_authority::parse_zone(
-            &format!("$ORIGIN {origin}.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"),
-            origin,
-        )
-        .unwrap()
+        onetdns_authority::parse_zone(&tiny_zone_text(origin, serial), origin).unwrap()
     }
 
     #[test]
@@ -1730,9 +1637,8 @@ mod tests {
                     &journal,
                     &NotifySender::disabled(),
                     ZonemdPolicy::of(&Config::default()),
-                    &["race.test".to_string()],
+                    &Arc::from("test"),
                     &source,
-                    |_| {},
                 );
             })
         };
@@ -1749,48 +1655,139 @@ mod tests {
     }
 
     #[test]
+    /// The store tells which zones a source gave: one the build read is removed once the source drops
+    /// it, though the watcher never read it, and another source's zones stay.
     fn a_source_reload_replaces_only_what_the_source_changed() {
-        let kept = tiny_zone("kept.test", 1);
+        let source_name: Arc<str> = Arc::from("sqlite:zones.db:zones");
+        let ours = |zone: onetdns_authority::Zone| zone.with_source_name(source_name.clone());
+        let unchanged = tiny_zone("kept.test", 1);
         let mut zones = onetdns_authority::ZoneStore::new();
-        zones.add(kept.clone());
-        zones.add(tiny_zone("bumped.test", 1));
-        zones.add(tiny_zone("gone.test", 1));
+        zones.add(ours(unchanged.clone()));
+        zones.add(ours(tiny_zone("bumped.test", 1)));
+        zones.add(ours(tiny_zone("gone.test", 1)));
+        zones.add(tiny_zone("other.test", 1).with_source_name(Arc::from("dir:zones")));
         let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let journal: ZoneJournals = Arc::default();
         let mut source = onetdns_authority::ZoneStore::new();
-        source.add(kept.clone());
+        source.add(unchanged.clone());
         source.add(tiny_zone("bumped.test", 2));
-        let reload = |prev: &[String]| {
+        let reload = || {
             apply_source_reload(
                 &store,
                 &journal,
                 &NotifySender::disabled(),
                 ZonemdPolicy::of(&Config::default()),
-                prev,
+                &source_name,
                 &source,
-                |_| {},
             )
         };
         let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
 
-        let (origins, changed) =
-            reload(&["kept.test", "bumped.test", "gone.test"].map(String::from));
+        let (removed, changed) = reload();
+        assert_eq!(removed, [name("gone.test")]);
         assert_eq!(changed, 2);
         let now = store.load();
         assert!(
             now.zone_exact(&name("kept.test"))
                 .unwrap()
-                .same_source(&kept),
+                .same_content(&unchanged),
             "원본이 그대로 준 영역을 갈아 끼웠다"
         );
-        assert_eq!(
-            now.zone_exact(&name("bumped.test")).unwrap().soa().serial,
-            2
+        let bumped = now.zone_exact(&name("bumped.test")).unwrap();
+        assert_eq!(bumped.soa().serial, 2);
+        assert_eq!(bumped.source_name(), Some(&*source_name));
+        assert!(
+            now.zone_exact(&name("other.test")).is_some(),
+            "다른 원본의 영역을 지웠다"
         );
-        assert!(now.zone_exact(&name("gone.test")).is_none());
 
-        let (_, changed) = reload(&origins);
+        let (_, changed) = reload();
         assert_eq!(changed, 0, "같은 원본을 다시 읽었는데 영역을 바꿨다");
+    }
+
+    #[test]
+    /// The zone directory is a source like the others: its watcher removes the first zone file
+    /// deleted after startup, and rereading unchanged files leaves the store as it is.
+    fn a_zone_dir_watcher_continues_from_the_store_build() {
+        let dir =
+            std::env::temp_dir().join(format!("onetdns-zone-dir-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for origin in ["kept.test", "gone.test"] {
+            std::fs::write(
+                dir.join(format!("{origin}.zone")),
+                tiny_zone_text(origin, 1),
+            )
+            .unwrap();
+        }
+        let config = Config {
+            zones_dir: Some(dir.clone()),
+            ..Config::default()
+        };
+        let build = build_zone_store(&config, &[], &[], None).unwrap();
+        let store = onetdns_core::SnapshotCell::new(Arc::new(build.store));
+        let spec = build.sources.into_iter().next().unwrap();
+        assert!(spec.read_at.is_some());
+        let mut watch = SourceWatch {
+            name: spec.name,
+            source: spec.source.unwrap(),
+            read_at: None,
+            failures: 0,
+        };
+        let journal: ZoneJournals = Arc::default();
+        let refresh = |watch: &mut SourceWatch| {
+            watch.refresh(
+                &store,
+                &journal,
+                &NotifySender::disabled(),
+                ZonemdPolicy::of(&config),
+            )
+        };
+        let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
+
+        std::fs::remove_file(dir.join("gone.test.zone")).unwrap();
+        refresh(&mut watch);
+        let after = store.load_full();
+        assert!(
+            after.zone_exact(&name("gone.test")).is_none(),
+            "지운 영역 파일의 영역이 남았다"
+        );
+        assert!(after.zone_exact(&name("kept.test")).is_some());
+
+        watch.read_at = None;
+        refresh(&mut watch);
+        assert!(
+            Arc::ptr_eq(&store.load_full(), &after),
+            "바뀌지 않은 파일을 다시 읽고 영역을 바꿨다"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    /// A rebuild that cannot read a source keeps what that source gave the running store, and its
+    /// watcher reads again at the first check.
+    fn a_store_build_keeps_the_zones_of_a_source_it_cannot_read() {
+        let config = Config {
+            zones_db: Some(
+                std::env::temp_dir()
+                    .join(format!("onetdns-missing-zones-{}.db", std::process::id())),
+            ),
+            ..Config::default()
+        };
+        let source_name = zone_source_specs(&config).remove(0).name;
+        let mut running = onetdns_authority::ZoneStore::new();
+        running.add(tiny_zone("kept.test", 1).with_source_name(source_name));
+        running.add(tiny_zone("dropped.test", 1).with_source_name(Arc::from("dir:removed")));
+        let build = build_zone_store(&config, &[], &[], Some(&running)).unwrap();
+        let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
+        assert!(
+            build.store.zone_exact(&name("kept.test")).is_some(),
+            "읽지 못한 원본의 영역을 버렸다"
+        );
+        assert!(
+            build.store.zone_exact(&name("dropped.test")).is_none(),
+            "설정에서 빠진 원본의 영역을 남겼다"
+        );
+        assert!(build.sources[0].read_at.is_none());
     }
 
     #[test]

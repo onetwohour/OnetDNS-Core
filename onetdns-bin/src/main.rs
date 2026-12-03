@@ -2529,9 +2529,12 @@ fn runtime_preflight(cfg: &Config) -> Result<(), String> {
         load_configured_trust_anchors(path).map_err(|error| error.to_string())?;
     }
     build_policy_engine(cfg)?;
-    for (key, source) in zone_source_specs(cfg) {
-        if source.is_none() {
-            return Err(format!("DNS zone source '{key}' has an invalid address"));
+    for spec in zone_source_specs(cfg) {
+        if spec.source.is_none() {
+            return Err(format!(
+                "DNS zone source '{}' has an invalid address",
+                spec.name
+            ));
         }
     }
     if let Some(host) = &cfg.cachedb_redis_host {

@@ -21,7 +21,7 @@ use crate::native_config::{
 };
 use crate::notify::NotifyTargets;
 use crate::resolver_chain::PreparedChain;
-use crate::zones::{build_zone_store, reconcile_zone_watchers, replace_zone_store, ZoneState};
+use crate::zones::{build_zone_store, replace_zone_store, zone_source_specs, ZoneBuild, ZoneState};
 use onetdns_control::FilterApply;
 use std::sync::atomic::Ordering;
 
@@ -166,9 +166,9 @@ struct Prepared {
 
 struct PreparedAuthority {
     settings: native::AuthoritySettings,
-    /// The store that was running when `store` was built.
+    /// The store that was running when `build` was made.
     seen: Arc<onetdns_authority::ZoneStore>,
-    store: onetdns_authority::ZoneStore,
+    build: ZoneBuild,
 }
 
 struct Effects {
@@ -462,17 +462,21 @@ impl HotApplyDeps {
             )?);
             // If the store changes before the swap, a dynamic update came in; `run_effects`
             // rebuilds rather than drop it.
-            let (seen, store) = {
+            let (seen, build) = {
                 let _journals = zone_journal.lock_recover();
-                (
-                    zone_store.load_full(),
-                    build_zone_store(next, &settings.tsig_keys, &settings.zone_signers)?,
-                )
+                let seen = zone_store.load_full();
+                let build = build_zone_store(
+                    next,
+                    &settings.tsig_keys,
+                    &settings.zone_signers,
+                    Some(&seen),
+                )?;
+                (seen, build)
             };
             Some(PreparedAuthority {
                 settings,
                 seen,
-                store,
+                build,
             })
         } else {
             None
@@ -513,12 +517,11 @@ impl HotApplyDeps {
                     ..
                 },
             zones:
-                ZoneState {
+                zones @ ZoneState {
                     store: zone_store,
                     journal: zone_journal,
-                    watchers: zone_watchers,
-                    notify: zone_notify,
                     signers: zone_signers,
+                    ..
                 },
             native_hot_state,
             stats,
@@ -606,7 +609,7 @@ impl HotApplyDeps {
         let Some(PreparedAuthority {
             settings,
             seen,
-            store,
+            build,
         }) = prepared.authority.take()
         else {
             return Ok(Effects { chain });
@@ -614,15 +617,16 @@ impl HotApplyDeps {
         // Access settings and zones change under one lock; swapping zones first would let a dynamic
         // update write through the old journal path and overwrite the wrong file.
         let native = native_hot_state.lock_recover().clone();
-        {
+        let sources = {
             let mut journals = zone_journal.lock_recover();
-            let store = if Arc::ptr_eq(zone_store.load().as_arc(), &seen) {
-                store
+            let ZoneBuild { store, sources } = if Arc::ptr_eq(zone_store.load().as_arc(), &seen) {
+                build
             } else {
                 undo.check(build_zone_store(
                     next,
                     &settings.tsig_keys,
                     &settings.zone_signers,
+                    Some(&*zone_store.load()),
                 ))?
             };
             let old_store = zone_store.load_full();
@@ -643,20 +647,13 @@ impl HotApplyDeps {
                 state.authority.store(Arc::new(settings));
             }
             replace_zone_store(zone_store, &mut journals, Arc::new(store));
-        }
-        let watch = |cfg: &Config| {
-            reconcile_zone_watchers(
-                cfg,
-                zone_watchers,
-                zone_store,
-                zone_journal,
-                zone_notify,
-                zone_shutdown,
-                zone_threads,
-            )
+            sources
         };
-        undo.push(move || watch(previous));
-        undo.check(watch(next))?;
+        let watch = |cfg: &Config, sources| {
+            zones.reconcile_watchers(cfg, sources, zone_shutdown, zone_threads)
+        };
+        undo.push(move || watch(previous, zone_source_specs(previous)));
+        undo.check(watch(next, sources))?;
         for slot in [secondary_restart, zsk_rollover_restart] {
             if let Some(restart) = slot.lock_recover().clone() {
                 let undo_restart = restart.clone();

@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use crate::source::{read_file_limited, ZoneSource};
-use crate::{parse_zone, ZoneStore};
+use crate::source::{parse_source_zone, read_file_limited, ZoneSource};
+use crate::ZoneStore;
 /// The file is read whole.
 const MAX_DATABASE_FILE: u64 = 512 * 1024 * 1024;
 /// A second guard beside cycle detection.
@@ -67,7 +67,7 @@ impl ZoneSource for SqliteZoneSource {
         let rows = read_table_wal(&data, wal.as_deref(), &self.table)?;
         let mut store = ZoneStore::new();
         for (origin, text) in rows {
-            let z = parse_zone(&text, &origin)
+            let z = parse_source_zone(&text, &origin)
                 .map_err(|e| format!("{}[{}]: {e}", self.path.display(), origin))?;
             store.add(z);
         }
@@ -947,6 +947,11 @@ mod tests {
             .zones()
             .iter()
             .any(|z| z.origin().to_ascii_lower() == "alpha.db"));
+        let again = src.load().expect("로드");
+        assert!(
+            store.zones()[0].same_content(&again.zones()[0]),
+            "같은 행을 다시 읽은 영역을 바뀐 것으로 봤다"
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -982,7 +987,7 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, big, "overflow 체인을 건너 전체 텍스트 복원");
 
-        let z = parse_zone(&rows[0].1, &rows[0].0).unwrap();
+        let z = parse_source_zone(&rows[0].1, &rows[0].0).unwrap();
         assert_eq!(z.axfr_records().len(), 400 + 2 + 2);
     }
 
@@ -1176,7 +1181,7 @@ mod tests {
             "WAL 프레임이 메인 DB 페이지를 오버라이드"
         );
 
-        let z = parse_zone(&rows[0].1, &rows[0].0).unwrap();
+        let z = parse_source_zone(&rows[0].1, &rows[0].0).unwrap();
         assert_eq!(z.origin().to_ascii_lower(), "wal-new.db");
     }
 

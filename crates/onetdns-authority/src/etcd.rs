@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TrustStore};
 
-use crate::source::ZoneSource;
-use crate::{parse_zone, DeadlineTcp, ZoneStore};
+use crate::source::{parse_source_zone, ZoneSource};
+use crate::{DeadlineTcp, ZoneStore};
 const MAX_HTTP_HEADER: usize = 64 * 1024;
 const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
 /// Reading stops at this many bytes.
@@ -252,7 +252,7 @@ impl ZoneSource for EtcdZoneSource {
             if origin.is_empty() || value.is_empty() {
                 continue;
             }
-            let z = parse_zone(&value, origin)
+            let z = parse_source_zone(&value, origin)
                 .map_err(|e| format!("Could not parse the DNS zone at etcd key {key}: {e}"))?;
             store.add(z);
         }
@@ -1157,7 +1157,11 @@ mod tests {
             src.changed_since(SystemTime::now()),
             "revision 증가: 변경 감지"
         );
-        let _ = src.load().expect("재로드");
+        let reread = src.load().expect("재로드");
+        assert!(
+            store.zones()[0].same_content(&reread.zones()[0]),
+            "같은 값을 다시 읽은 영역을 바뀐 것으로 봤다"
+        );
         assert!(!src.changed_since(SystemTime::now()), "재로드 후 변경 없음");
     }
 

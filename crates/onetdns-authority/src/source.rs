@@ -37,10 +37,10 @@ pub fn read_zone_text(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{}: not valid UTF-8", path.display()))
 }
 
-/// Content digest of a zone file, recording which content an in-memory zone came from. Before
-/// rewriting the file, this server compares it with the current file's digest so outside edits are
-/// not overwritten. Modification times are coarse and editors may preserve them, so content is
-/// compared instead.
+/// Content digest of the text a zone was read from. Two reads of the same text give the same zone,
+/// and before rewriting a zone file this server compares it with the file's current digest so
+/// outside edits are not overwritten. Modification times are coarse and editors may preserve them,
+/// so content is compared instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceDigest([u8; 32]);
 
@@ -62,12 +62,16 @@ impl SourceDigest {
     }
 }
 
-/// Attaches the content digest.
+/// Every source parses through this, so a zone read twice from the same text is recognized as
+/// unchanged.
+pub fn parse_source_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
+    parse_zone(text, default_origin)
+        .map(|zone| zone.with_source_digest(SourceDigest::of(text.as_bytes())))
+}
+
 pub fn load_zone_file(path: &Path, default_origin: &str) -> Result<Zone, String> {
     let text = read_zone_text(path)?;
-    parse_zone(&text, default_origin)
-        .map(|zone| zone.with_source_digest(SourceDigest::of(text.as_bytes())))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    parse_source_zone(&text, default_origin).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 use crate::{parse_zone, Zone, ZoneStore};

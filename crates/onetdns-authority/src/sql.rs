@@ -8,7 +8,8 @@ use std::sync::{Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 
-use crate::{parse_zone, Zone, ZoneStore};
+use crate::source::parse_source_zone;
+use crate::{Zone, ZoneStore};
 
 /// Past this many changed rows, or this much query text, one read of the whole table is cheaper
 /// than naming each row.
@@ -145,7 +146,7 @@ fn parse_all(dialect: &Dialect, texts: Vec<(String, String)>) -> Result<Loaded, 
 /// An empty origin is the root.
 fn parse_row(dialect: &Dialect, origin: &str, text: &str) -> Result<Zone, String> {
     let default_origin = if origin.is_empty() { "." } else { origin };
-    parse_zone(text, default_origin).map_err(|e| format!("{}[{origin}]: {e}", dialect.name))
+    parse_source_zone(text, default_origin).map_err(|e| format!("{}[{origin}]: {e}", dialect.name))
 }
 
 fn digest_query(dialect: &Dialect, table: &str) -> String {
@@ -296,7 +297,7 @@ mod tests {
                 .clone()
         };
         assert!(
-            find(&second, "a.test").same_source(&find(&first, "a.test")),
+            find(&second, "a.test").same_build(&find(&first, "a.test")),
             "바뀌지 않은 행을 다시 파싱했다"
         );
         assert_eq!(find(&second, "b.test").soa().serial, 2);

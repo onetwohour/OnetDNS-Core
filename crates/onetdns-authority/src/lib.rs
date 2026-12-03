@@ -124,9 +124,11 @@ pub struct Zone {
 
     /// Built once on first request.
     axfr_wire: Arc<OnceLock<Result<Box<[Box<[u8]>]>, ProtoError>>>,
-    /// Digest of the file this content was read from or written to; None when it did not come from
-    /// a file.
-    source: Option<source::SourceDigest>,
+    /// Digest of the text this content was read from or last written as.
+    digest: Option<source::SourceDigest>,
+    /// The configured source that gave this zone; its watcher removes the zone once the source no
+    /// longer has it.
+    source_name: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -825,25 +827,38 @@ impl Zone {
             simple_nxdomain,
             denial_index: Arc::new(denial_index),
             axfr_wire: Arc::new(OnceLock::new()),
-            source: None,
+            digest: None,
+            source_name: None,
         })
     }
 
     pub fn source_digest(&self) -> Option<source::SourceDigest> {
-        self.source
+        self.digest
     }
 
     /// A writer compares the file's current digest with this before writing; a difference means the
     /// file changed without this server knowing.
     pub fn with_source_digest(mut self, digest: source::SourceDigest) -> Self {
-        self.source = Some(digest);
+        self.digest = Some(digest);
         self
     }
 
-    /// Whether both are clones of one build or were read from the same source text.
-    pub fn same_source(&self, other: &Zone) -> bool {
+    pub fn source_name(&self) -> Option<&str> {
+        self.source_name.as_deref()
+    }
+
+    pub fn with_source_name(mut self, name: Arc<str>) -> Self {
+        self.source_name = Some(name);
+        self
+    }
+
+    pub(crate) fn same_build(&self, other: &Zone) -> bool {
         Arc::ptr_eq(&self.record_arena, &other.record_arena)
-            || (self.source.is_some() && self.source == other.source)
+    }
+
+    /// Whether both are clones of one build or were read from the same text.
+    pub fn same_content(&self, other: &Zone) -> bool {
+        self.same_build(other) || (self.digest.is_some() && self.digest == other.digest)
     }
 
     /// Builds a zone from transferred records. A transfer starts and ends with SOA, so the two must
@@ -4086,27 +4101,26 @@ leaf.empty 60 IN A 192.0.2.2
         assert!(
             next.zone_exact(&n("a.test"))
                 .unwrap()
-                .same_source(store.zone_exact(&n("a.test")).unwrap()),
+                .same_build(store.zone_exact(&n("a.test")).unwrap()),
             "바뀌지 않은 영역이 다시 만들어졌다"
         );
         assert_eq!(store.zones().len(), 4, "원래 저장소가 바뀌었다");
     }
 
     #[test]
-    fn same_source_means_one_build_or_one_text() {
+    fn same_content_means_one_build_or_one_text() {
         let text = "$ORIGIN same.test.\n@ 60 IN SOA ns hostmaster 1 60 60 3600 60\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\n";
         let built = parse_zone(text, "same.test").unwrap();
         let reparsed = parse_zone(text, "same.test").unwrap();
-        assert!(built.same_source(&built.clone()));
+        assert!(built.same_content(&built.clone()));
         assert!(
-            !built.same_source(&reparsed),
+            !built.same_content(&reparsed),
             "따로 만든 영역을 같은 것으로 봤다"
         );
-        let digest = source::SourceDigest::of(text.as_bytes());
         let other = source::SourceDigest::of(b"other");
-        let built = built.with_source_digest(digest);
-        assert!(built.same_source(&reparsed.clone().with_source_digest(digest)));
-        assert!(!built.same_source(&reparsed.with_source_digest(other)));
+        let read = source::parse_source_zone(text, "same.test").unwrap();
+        assert!(read.same_content(&source::parse_source_zone(text, "same.test").unwrap()));
+        assert!(!read.same_content(&reparsed.with_source_digest(other)));
     }
 
     #[test]
