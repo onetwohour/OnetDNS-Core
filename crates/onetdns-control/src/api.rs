@@ -5695,7 +5695,7 @@ fn metrics_text(st: &AppState) -> String {
     line(
         &mut s,
         "onetdns_dropped_stream_events_total",
-        "Live events not sent because a subscriber was slow",
+        "Live query log subscribers closed because they fell behind",
         m.dropped_stream_events,
     );
     line(

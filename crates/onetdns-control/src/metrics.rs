@@ -468,6 +468,7 @@ pub struct Metrics {
     /// so they are never lost; only top-list attribution is, so a rising value means the top lists
     /// are a sample.
     pub dropped_stat_events: AtomicU64,
+    /// Live query log subscribers closed because they fell behind.
     pub dropped_stream_events: AtomicU64,
     /// Query log records the disk fell too far behind to save. Not saved with the stats, which
     /// older versions read by exact keys.
