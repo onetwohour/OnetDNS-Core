@@ -122,7 +122,7 @@ impl LogQuery {
                 },
                 "qtype" => {
                     query.qtype =
-                        Some(record::saved_qtype(&value.to_ascii_uppercase()).ok_or_else(invalid)?);
+                        Some(record::named_qtype(&value.to_ascii_uppercase()).ok_or_else(invalid)?);
                 }
                 "upstream" => query.upstream = Some(lower),
                 "client_id" => query.client_id = Some(value),
@@ -332,6 +332,8 @@ mod tests {
             "client=300.1.1.1",
             "q=a&q=b",
             "flags=fast",
+            "qtype=nope",
+            "qtype=unknown",
             "since=yesterday",
             "q=%zz",
         ] {
