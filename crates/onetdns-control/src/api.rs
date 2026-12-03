@@ -5543,9 +5543,9 @@ fn metrics_obj(m: &MetricsSnapshot) -> String {
         .map(|(t, c)| format!("{}:{}", json::escape(t), c))
         .collect();
     format!(
-        "{{\"total\":{},\"resolved\":{},\"blocked\":{},\"rewritten\":{},\"denied\":{},\"refused\":{},\"throttled\":{},\"servfail\":{},\"by_transport\":{{{}}},\"avg_latency_ms\":{:.1},\"cache_hit_pct\":{:.1},\"dropped_log_events\":{},\"dropped_stat_events\":{},\"dropped_stream_events\":{},\"persist_failures\":{}}}",
+        "{{\"total\":{},\"resolved\":{},\"blocked\":{},\"rewritten\":{},\"denied\":{},\"refused\":{},\"throttled\":{},\"servfail\":{},\"by_transport\":{{{}}},\"avg_latency_ms\":{:.1},\"cache_hit_pct\":{:.1},\"dropped_log_events\":{},\"dropped_stat_events\":{},\"dropped_stream_events\":{},\"dropped_store_events\":{},\"persist_failures\":{}}}",
         m.total, m.resolved, m.blocked, m.rewritten, m.denied, m.refused, m.throttled, m.servfail, by_t.join(","),
-        m.avg_latency_ms, m.cache_hit_pct, m.dropped_log_events, m.dropped_stat_events, m.dropped_stream_events, m.persist_failures
+        m.avg_latency_ms, m.cache_hit_pct, m.dropped_log_events, m.dropped_stat_events, m.dropped_stream_events, m.dropped_store_events, m.persist_failures
     )
 }
 
@@ -5697,6 +5697,12 @@ fn metrics_text(st: &AppState) -> String {
         "onetdns_dropped_stream_events_total",
         "Live events not sent because a subscriber was slow",
         m.dropped_stream_events,
+    );
+    line(
+        &mut s,
+        "onetdns_dropped_store_events_total",
+        "Query log records not saved because the disk fell behind",
+        m.dropped_store_events,
     );
     line(
         &mut s,
@@ -7356,6 +7362,7 @@ mod tests {
         assert!(text.contains("onetdns_cache_lookups_total"));
         assert!(text.contains("onetdns_dropped_log_events_total"));
         assert!(text.contains("onetdns_dropped_stream_events_total"));
+        assert!(text.contains("onetdns_dropped_store_events_total"));
         assert!(text.contains("onetdns_persist_failures_total"));
     }
 

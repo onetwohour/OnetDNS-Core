@@ -1125,6 +1125,7 @@ mod tests {
         m.dropped_log_events.store(2, Ordering::Relaxed);
         m.dropped_stat_events.store(3, Ordering::Relaxed);
         m.dropped_stream_events.store(4, Ordering::Relaxed);
+        m.dropped_store_events.store(5, Ordering::Relaxed);
         m.persist_failures.store(6, Ordering::Relaxed);
         m.by_transport[3].store(5, Ordering::Relaxed);
         let mut top = TopCounters::default();
@@ -1135,6 +1136,12 @@ mod tests {
         top.clients
             .insert("10.0.0.1".parse().expect("테스트용 주소"), 3);
         save_stats(&path, &m, &top).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("dropped_store_events"),
+            "이전 버전이 모르는 키를 통계 파일에 썼다"
+        );
 
         let m2 = Metrics::default();
         let mut top2 = TopCounters::default();

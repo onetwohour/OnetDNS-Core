@@ -469,6 +469,9 @@ pub struct Metrics {
     /// are a sample.
     pub dropped_stat_events: AtomicU64,
     pub dropped_stream_events: AtomicU64,
+    /// Query log records the disk fell too far behind to save. Not saved with the stats, which
+    /// older versions read by exact keys.
+    pub dropped_store_events: AtomicU64,
     pub persist_failures: AtomicU64,
     /// Written only by the sampler thread.
     history: Mutex<MetricHistory>,
@@ -691,6 +694,7 @@ impl Metrics {
                 .load(Ordering::Relaxed)
                 .saturating_add(dropped_stat),
             dropped_stream_events: self.dropped_stream_events.load(Ordering::Relaxed),
+            dropped_store_events: self.dropped_store_events.load(Ordering::Relaxed),
             persist_failures: self.persist_failures.load(Ordering::Relaxed),
         }
     }
@@ -729,6 +733,7 @@ pub struct MetricsSnapshot {
     /// Only the top lists become a sample.
     pub dropped_stat_events: u64,
     pub dropped_stream_events: u64,
+    pub dropped_store_events: u64,
     pub persist_failures: u64,
 }
 
@@ -2671,6 +2676,7 @@ pub fn channel(
                 let mut previous_servfail = initial.servfail;
                 let mut previous_dropped_logs = initial.dropped_log_events;
                 let mut previous_dropped_stream = initial.dropped_stream_events;
+                let mut previous_dropped_store = initial.dropped_store_events;
                 let mut previous_persist_failures = initial.persist_failures;
                 let mut previous_latency_sum_us = initial_latency_sum_us;
                 let mut previous_latency_count = initial_latency_count;
@@ -2714,12 +2720,16 @@ pub fn channel(
                     let dropped_live_events = snapshot
                         .dropped_stream_events
                         .saturating_sub(previous_dropped_stream);
+                    let dropped_store_logs = snapshot
+                        .dropped_store_events
+                        .saturating_sub(previous_dropped_store);
                     let persist_failures = snapshot
                         .persist_failures
                         .saturating_sub(previous_persist_failures);
                     if snapshot.total != previous_total
                         || dropped_query_logs > 0
                         || dropped_live_events > 0
+                        || dropped_store_logs > 0
                         || persist_failures > 0
                     {
                         onetdns_core::info!(
@@ -2732,6 +2742,7 @@ pub fn channel(
                             cache_hit_pct = minute_cache_hit_pct,
                             dropped_query_logs,
                             dropped_live_events,
+                            dropped_store_logs,
                             persist_failures,
                             "DNS activity over the last minute"
                         );
@@ -2741,6 +2752,7 @@ pub fn channel(
                     previous_servfail = snapshot.servfail;
                     previous_dropped_logs = snapshot.dropped_log_events;
                     previous_dropped_stream = snapshot.dropped_stream_events;
+                    previous_dropped_store = snapshot.dropped_store_events;
                     previous_persist_failures = snapshot.persist_failures;
                     previous_latency_sum_us = latency_sum_us;
                     previous_latency_count = latency_count;

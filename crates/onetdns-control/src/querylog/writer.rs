@@ -25,7 +25,7 @@ struct Shared {
     wake: Condvar,
     max_bytes: AtomicU64,
     flush_secs: AtomicU64,
-    dropped: AtomicU64,
+    metrics: Arc<Metrics>,
 }
 
 #[derive(Default)]
@@ -63,13 +63,13 @@ impl DiskLog {
             wake: Condvar::new(),
             max_bytes: AtomicU64::new(max_bytes),
             flush_secs: AtomicU64::new(flush_secs),
-            dropped: AtomicU64::new(0),
+            metrics,
         });
         let thread = std::thread::Builder::new()
             .name("onetdns-querylog-writer".into())
             .spawn({
                 let shared = shared.clone();
-                move || run(&shared, store, &retention_ms, &metrics)
+                move || run(&shared, store, &retention_ms)
             })?;
         Ok(Self {
             shared,
@@ -96,7 +96,8 @@ impl DiskLog {
             drop(queue);
             let before = self
                 .shared
-                .dropped
+                .metrics
+                .dropped_store_events
                 .fetch_add(count as u64, Ordering::Relaxed);
             let after = before + count as u64;
             // Warn at powers of two so a stalled disk does not flood the log.
@@ -203,7 +204,8 @@ fn gone() -> io::Error {
     io::Error::other("the query log writer stopped")
 }
 
-fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64, metrics: &Metrics) {
+fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
+    let metrics = &shared.metrics;
     let mut bytes = Vec::new();
     let mut items = Vec::new();
     let mut last_sync = Instant::now();
@@ -287,4 +289,33 @@ fn now_us() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_micros() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::querylog::store::Catalog;
+
+    #[test]
+    fn records_the_disk_cannot_take_are_counted_in_the_metrics() {
+        let dir = std::env::temp_dir().join(format!("onetdns-qlog-{}-behind", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let limits = Limits {
+            max_bytes: 1 << 30,
+            retention_us: 0,
+        };
+        let (store, _) = Store::open(&dir, limits, Catalog::cell()).unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let retention_ms = Arc::new(AtomicU64::new(0));
+        let disk = DiskLog::start(store, 1 << 30, 3_600, retention_ms, metrics.clone()).unwrap();
+        // Past the queue limit even with the queue empty, so dropped whatever the writer does.
+        disk.push(1, &vec![0; QUEUE_BYTES + 1], 3, None);
+        assert_eq!(
+            metrics.snapshot().dropped_store_events,
+            3,
+            "디스크가 받지 못한 레코드를 세지 않았다"
+        );
+        disk.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

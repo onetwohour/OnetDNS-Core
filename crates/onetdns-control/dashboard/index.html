@@ -1815,6 +1815,7 @@ Object.assign(I18N.en, {
   "{count}개 일치": "{count} matching",
   "일시정지 중 표시하지 못한 질의 {count}개": "{count} queries not shown while paused",
   "서버가 기록하지 못한 질의 {count}개": "{count} queries the server could not log",
+  "디스크에 저장하지 못한 질의 {count}개": "{count} queries not saved to disk",
   "{name} 차단 해제": "Unblock {name}",
   "{name} 차단": "Block {name}",
   "{name} 목록 비활성화": "Disable list {name}",
@@ -1881,6 +1882,7 @@ Object.assign(I18N.ja, {
   "{count}개 일치": "一致 {count} 件",
   "일시정지 중 표시하지 못한 질의 {count}개": "一時停止中に表示できなかったクエリ {count} 件",
   "서버가 기록하지 못한 질의 {count}개": "サーバーが記録できなかったクエリ {count} 件",
+  "디스크에 저장하지 못한 질의 {count}개": "ディスクに保存できなかったクエリ {count} 件",
   "{name} 차단 해제": "{name} の遮断を解除",
   "{name} 차단": "{name} を遮断",
   "{name} 목록 비활성화": "リスト {name} を無効化",
@@ -3676,6 +3678,7 @@ Object.assign(I18N.zh, {
   "{count}개 일치":"匹配 {count} 条",
   "일시정지 중 표시하지 못한 질의 {count}개":"暂停期间未显示的查询 {count} 条",
   "서버가 기록하지 못한 질의 {count}개":"服务器未能记录的查询 {count} 条",
+  "디스크에 저장하지 못한 질의 {count}개":"未能保存到磁盘的查询 {count} 条",
   "{name} 차단 해제":"取消拦截 {name}",
   "{name} 차단":"拦截 {name}",
   "{name} 목록 비활성화":"停用列表 {name}",
@@ -4952,7 +4955,7 @@ class Component extends DCLogic {
     log: [],
     audit: [],
     m: { total:0, resolved:0, blocked:0, rewritten:0, denied:0, throttled:0, servfail:0, refused:0,
-         byTransport:{}, avgLatency:0, cacheHit:0, clients:0, droppedLog:0, droppedStream:0, persistFailures:0 },
+         byTransport:{}, avgLatency:0, cacheHit:0, clients:0, droppedLog:0, droppedStream:0, droppedStore:0, persistFailures:0 },
     qlWindow: 100,
     hover: null,
     drawer: null,
@@ -5315,7 +5318,7 @@ class Component extends DCLogic {
     this.setState(s=>{
       const m={...s.m,total:x.total||0,resolved:x.resolved||0,blocked:x.blocked||0,denied:x.denied||0,
         throttled:x.throttled||0,servfail:x.servfail||0,rewritten:x.rewritten||0,refused:x.refused||0,byTransport:x.by_transport||{},
-        droppedLog:x.dropped_log_events||0,droppedStat:x.dropped_stat_events||0,droppedStream:x.dropped_stream_events||0,persistFailures:x.persist_failures||0};
+        droppedLog:x.dropped_log_events||0,droppedStat:x.dropped_stat_events||0,droppedStream:x.dropped_stream_events||0,droppedStore:x.dropped_store_events||0,persistFailures:x.persist_failures||0};
       if(x.cache_hit_pct!=null){const value=Number(x.cache_hit_pct);m.cacheHit=Number.isFinite(value)?Math.max(0,Math.min(100,value)):0;}
       if(x.avg_latency_ms!=null){const value=Number(x.avg_latency_ms);m.avgLatency=Number.isFinite(value)?Math.max(0,value):0;}
       return {m};
@@ -7276,11 +7279,12 @@ class Component extends DCLogic {
       domBlocked:db, notBlocked:!db, onToggleBlock:(e)=>{ if(e&&e.stopPropagation)e.stopPropagation(); this.toggleBlockDomain(r.name,r.action)(); },
       blockBtnStyle:`width:26px;height:26px;border-radius:2px;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;align-items:center;justify-content:center;color:${db?'var(--ok)':'var(--block)'};flex:0 0 26px`,
       blockTitle:da.title }; });
-    const qlFiltered=f.qlAction!=='all'||f.qlTransport!=='all'||!!f.qlText,serverDropped=(s.m&&s.m.droppedLog)||0;
+    const qlFiltered=f.qlAction!=='all'||f.qlTransport!=='all'||!!f.qlText,serverDropped=(s.m&&s.m.droppedLog)||0,diskDropped=(s.m&&s.m.droppedStore)||0;
     const qlCountLabel=[
       qlFiltered?this.tr('{count}개 일치',{count:qlMatched.length.toLocaleString(this.locale())+(qlSearch&&qlSearch.next!=null?'+':'')}):'',
       s.feedPaused&&s.pausedDropped?this.tr('일시정지 중 표시하지 못한 질의 {count}개',{count:s.pausedDropped.toLocaleString(this.locale())}):'',
-      serverDropped>0?this.tr('서버가 기록하지 못한 질의 {count}개',{count:serverDropped.toLocaleString(this.locale())}):''
+      serverDropped>0?this.tr('서버가 기록하지 못한 질의 {count}개',{count:serverDropped.toLocaleString(this.locale())}):'',
+      qlSearch&&diskDropped>0?this.tr('디스크에 저장하지 못한 질의 {count}개',{count:diskDropped.toLocaleString(this.locale())}):''
     ].filter(Boolean).join(' · ');
     const qlHasMore=qlSearch?qlSearch.next!=null:qlMatched.length>QL_WINDOW;
     const qlLoadMore=qlSearch?()=>this.runQlSearch(true):()=>this.setState(st=>({qlWindow:(st.qlWindow||100)+200}));
