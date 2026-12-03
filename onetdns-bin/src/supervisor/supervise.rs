@@ -28,7 +28,7 @@ const END_GRACE: Duration = Duration::from_secs(30);
 /// How to start a worker; the platform adds its end of the channel.
 pub(super) struct WorkerCommand<'a> {
     pub(super) image: &'a Path,
-    /// argv[0], the name ps and service managers show.
+    /// `argv[0]`, the name ps and service managers show.
     pub(super) program: &'a Path,
     pub(super) args: Vec<OsString>,
     pub(super) env: Vec<(&'static str, OsString)>,

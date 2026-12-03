@@ -42,7 +42,7 @@ pub struct HttpsOrigin {
 }
 
 impl HttpsOrigin {
-    /// Reads https://host[:port]; rejects any path, query, or user info.
+    /// Reads `https://host[:port]`; rejects any path, query, or user info.
     pub fn parse(value: &str) -> Option<Self> {
         let scheme = value.get(..8)?;
         if !scheme.eq_ignore_ascii_case("https://") {

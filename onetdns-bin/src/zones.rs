@@ -76,8 +76,8 @@ pub(crate) fn zonemd_ok(zone: &onetdns_authority::Zone, policy: ZonemdPolicy) ->
 
 pub(crate) struct ZoneBuild {
     pub(crate) store: onetdns_authority::ZoneStore,
-    /// For [`reconcile_zone_watchers`], so a new watcher continues from this read instead of reading
-    /// again.
+    /// For [`ZoneState::reconcile_watchers`], so a new watcher continues from this read instead of
+    /// reading again.
     pub(crate) sources: Vec<ZoneSourceSpec>,
 }
 

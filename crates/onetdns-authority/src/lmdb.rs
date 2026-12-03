@@ -1,5 +1,5 @@
 //! Reads zones from an LMDB file by parsing the file format directly, without linking liblmdb.
-//! It takes no slot in the lock file, so the writer never waits for it; [`read_snapshot`] checks
+//! It takes no slot in the lock file, so the writer never waits for it; `read_snapshot` checks
 //! that a load did not see pages the writer reused.
 //!
 //! The file is not written by this server: every offset is bounds-checked, and trees whose page
