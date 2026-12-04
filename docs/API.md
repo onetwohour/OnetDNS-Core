@@ -70,7 +70,7 @@ curl -s -X POST -H "$AUTH" -H "Content-Type: application/json" \
 
 ## Endpoints
 
-<!-- Generated from openapi_json in crates/onetdns-control/src/api.rs; access comes from Role::allows. Do not edit between the markers. Regenerate with: ONETDNS_WRITE_API_DOC=1 cargo test -p onetdns-control api::reference -->
+<!-- Generated from openapi_json in crates/onetdns-control/src/api/openapi.rs; access comes from Role::allows. Do not edit between the markers. Regenerate with: ONETDNS_WRITE_API_DOC=1 cargo test -p onetdns-control api::openapi::reference -->
 <!-- endpoints:begin -->
 
 ### Service

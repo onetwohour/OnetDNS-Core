@@ -133,22 +133,22 @@ fn string_literals(source: &str) -> Vec<(usize, String)> {
     out
 }
 
-/// Every binary source is read, not a chosen list, so code that moves to another file stays
-/// covered.
+/// Every binary source and each listed module with its submodules, so code that moves to another
+/// file stays covered.
 fn public_sources() -> Vec<(String, String)> {
-    let repo = root();
-    let mut paths = production_files(&["onetdns-bin/src"]);
-    paths.push(repo.join("crates/onetdns-control/src/api.rs"));
-    for name in ["settings.rs", "key.rs", "keys.rs"] {
-        paths.push(repo.join("crates/onetdns-config/src").join(name));
-    }
-    paths
-        .into_iter()
-        .map(|path| {
-            let text = read(&path);
-            (rel(&path), production_prefix(&text).to_string())
-        })
-        .collect()
+    production_files(&[
+        "onetdns-bin/src",
+        "crates/onetdns-control/src/api.rs",
+        "crates/onetdns-config/src/settings.rs",
+        "crates/onetdns-config/src/key.rs",
+        "crates/onetdns-config/src/keys.rs",
+    ])
+    .into_iter()
+    .map(|path| {
+        let text = read(&path);
+        (rel(&path), production_prefix(&text).to_string())
+    })
+    .collect()
 }
 
 fn binary_production_source() -> String {

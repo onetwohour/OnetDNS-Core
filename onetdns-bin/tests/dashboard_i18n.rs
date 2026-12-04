@@ -13,7 +13,7 @@
 
 mod common;
 
-use common::{collect, production_prefix, read, rel, root};
+use common::{production_files, production_prefix, read, rel, root};
 use onetdns_core::json::{parse, Json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -215,14 +215,8 @@ fn resolvable(key: &str, keys: &BTreeSet<String>) -> bool {
 
 /// Test modules are skipped; their responses are mocks.
 fn server_error_strings() -> BTreeMap<String, String> {
-    let repo = root();
-    let mut sources = Vec::new();
-    collect(&repo.join("crates"), "rs", &mut sources);
-    collect(&repo.join("onetdns-bin/src"), "rs", &mut sources);
-    sources.sort();
-
     let mut found = BTreeMap::new();
-    for path in sources {
+    for path in production_files(&["crates", "onetdns-bin/src"]) {
         let where_ = rel(&path);
         if where_.contains("/tests/") {
             continue;

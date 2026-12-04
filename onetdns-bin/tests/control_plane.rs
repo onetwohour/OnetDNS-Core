@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{production_files, read, root};
+use common::{production_files, read, root, rust_sources};
 
 const BIN_REQUIRED: &[&str] = &[
     "metrics: tui::MetricsSlot,",
@@ -158,11 +158,12 @@ fn every_control_plane_safeguard_is_present() {
         METRICS_REQUIRED,
         "통계 수명 주기",
     );
-    require(
-        &read(&repo.join("crates/onetdns-control/src/api.rs")),
-        API_REQUIRED,
-        "관리 API",
-    );
+    // Some required items are test names, so the test files are read too.
+    let api: Vec<String> = rust_sources(&["crates/onetdns-control/src/api.rs"])
+        .iter()
+        .map(|path| read(path))
+        .collect();
+    require(&api.join("\n"), API_REQUIRED, "관리 API");
     require(
         &read(&repo.join("crates/onetdns-control/src/persist.rs")),
         PERSIST_REQUIRED,

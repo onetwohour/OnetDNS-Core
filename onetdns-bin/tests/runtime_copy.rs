@@ -413,18 +413,15 @@ fn the_structured_logger_keeps_its_fixed_fields() {
 
 #[test]
 fn user_facing_errors_avoid_implementation_wording() {
-    let repo = root();
     let mut found = Vec::new();
-    let mut paths = production_files(&["onetdns-bin/src"]);
-    for name in [
+    let paths = production_files(&[
+        "onetdns-bin/src",
         "crates/onetdns-control/src/api.rs",
         "crates/onetdns-config/src/settings.rs",
         "crates/onetdns-config/src/key.rs",
         "crates/onetdns-config/src/keys.rs",
         "crates/onetdns-filter/src/cache.rs",
-    ] {
-        paths.push(repo.join(name));
-    }
+    ]);
     for path in paths {
         let name = rel(&path);
         let text = read(&path);

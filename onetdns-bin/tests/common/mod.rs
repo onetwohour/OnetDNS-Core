@@ -28,11 +28,19 @@ pub fn collect(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// A base is a directory, or a module file such as `api.rs` together with its submodules under
+/// `api/`.
 pub fn rust_sources(bases: &[&str]) -> Vec<PathBuf> {
     let repo = root();
     let mut out = Vec::new();
     for base in bases {
-        collect(&repo.join(base), "rs", &mut out);
+        match base.strip_suffix(".rs") {
+            Some(submodules) => {
+                out.push(repo.join(base));
+                collect(&repo.join(submodules), "rs", &mut out);
+            }
+            None => collect(&repo.join(base), "rs", &mut out),
+        }
     }
     out.sort();
     out

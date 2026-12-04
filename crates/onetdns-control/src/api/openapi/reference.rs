@@ -6,7 +6,8 @@
 
 use onetdns_core::json::{self, Json};
 
-use super::{openapi_json, Role};
+use super::openapi_json;
+use crate::api::Role;
 
 const BEGIN: &str = "<!-- endpoints:begin -->";
 const END: &str = "<!-- endpoints:end -->";
@@ -308,6 +309,6 @@ fn api_reference_matches_the_openapi_document() {
         + 1;
     assert!(
         current == expected,
-        "API.md 의 {line}번째 줄부터 OpenAPI 문서와 다릅니다. {WRITE_ENV}=1 cargo test -p onetdns-control api::reference 로 다시 만드십시오"
+        "API.md 의 {line}번째 줄부터 OpenAPI 문서와 다릅니다. {WRITE_ENV}=1 cargo test -p onetdns-control api::openapi::reference 로 다시 만드십시오"
     );
 }
