@@ -4,6 +4,7 @@
 //! The protocol has no authentication, so limits are the whole defense: without caps on client ID
 //! length and lease count, made-up IDs could exhaust every address and all memory.
 
+use onetdns_core::unix_now;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -890,7 +891,7 @@ impl Lease6Pool {
     pub fn new(cfg: &Dhcp6Config) -> Self {
         let start = u128::from(cfg.range_start);
         let end = u128::from(cfg.range_end);
-        let now = crate::unix_now();
+        let now = unix_now();
         let mut leases = cfg
             .lease_file
             .as_deref()
@@ -926,8 +927,7 @@ impl Lease6Pool {
         let start = u128::from(cfg.range_start);
         let end = u128::from(cfg.range_end);
         let mut used = HashSet::with_capacity(self.leases.len());
-        self.leases
-            .retain_valid(crate::unix_now(), start, end, &mut used);
+        self.leases.retain_valid(unix_now(), start, end, &mut used);
         self.start = start;
         self.end = end;
         self.lease_secs = cfg.lease_secs;
@@ -1027,7 +1027,7 @@ impl Lease6Pool {
         if duid.is_empty() || duid.len() > MAX_DUID_LEN {
             return None;
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         let mut has_binding = false;
         if let Some(value) = self.leases.get(duid, iaid) {
@@ -1085,7 +1085,7 @@ impl Lease6Pool {
         if ip < self.start || ip > self.end {
             return false;
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         if self
             .leases
@@ -1124,7 +1124,7 @@ impl Lease6Pool {
         if duid.is_empty() || duid.len() > MAX_DUID_LEN {
             return false;
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         if ip < self.start || ip > self.end {
             return false;
@@ -1179,7 +1179,7 @@ impl Lease6Pool {
         if duid.is_empty() || duid.len() > MAX_DUID_LEN {
             return false;
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         let Some(value) = self.leases.get_mut(duid, iaid) else {
             return false;
@@ -1219,7 +1219,7 @@ impl Lease6Pool {
         if duid.is_empty() || duid.len() > MAX_DUID_LEN {
             return false;
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         if !self
             .leases
             .get(duid, iaid)
@@ -1245,7 +1245,7 @@ impl Lease6Pool {
     }
 
     pub fn active(&self) -> usize {
-        let now = crate::unix_now();
+        let now = unix_now();
         self.leases
             .values()
             .filter(|value| value.expiry > now)
@@ -1254,7 +1254,7 @@ impl Lease6Pool {
 
     /// For the dashboard.
     pub fn snapshot(&self) -> Vec<Lease6Info> {
-        let now = crate::unix_now();
+        let now = unix_now();
         let mut out: Vec<Lease6Info> = self
             .leases
             .entries()
@@ -1283,7 +1283,7 @@ impl Lease6Pool {
     /// Leaves out expired leases.
     fn lease_file_text(&self) -> String {
         use std::fmt::Write;
-        let now = crate::unix_now();
+        let now = unix_now();
         let mut text = String::with_capacity(LEASE_HEADER.len() + self.leases.len() * 80);
         text.push_str(LEASE_HEADER);
         for (duid, value) in self
@@ -1346,7 +1346,7 @@ fn load_leases6(path: &std::path::Path) -> IaMap {
         onetdns_core::warn!(event = "dhcp6.leases_restore_invalid", path = %path.display(), "DHCPv6 lease file does not match the current format; starting empty");
         return out;
     };
-    let now = crate::unix_now();
+    let now = unix_now();
     let mut malformed = 0u64;
     for line in text.lines() {
         if out.len() >= MAX_LEASES {
@@ -1502,7 +1502,7 @@ pub fn handle(
     options.push((OPT_SERVER_ID, cfg.server_duid.clone()));
     let lease = cfg.lease_secs;
     let (t1, t2) = renewal_timers(lease);
-    let now = crate::unix_now();
+    let now = unix_now();
     let mut changed = false;
 
     for (_, data) in req.options.iter().filter(|(code, _)| *code == OPT_IA_NA) {
@@ -2498,7 +2498,7 @@ mod tests {
         let mut pool = Lease6Pool::new(&c);
         let duid = b"three-ia-client";
         let first = u128::from(c.range_start);
-        let now = crate::unix_now();
+        let now = unix_now();
         for (offset, iaid) in [[0, 0, 0, 1], [0, 0, 0, 2], [0, 0, 0, 3]]
             .into_iter()
             .enumerate()
@@ -2692,7 +2692,7 @@ mod tests {
         c.range_end = "2001:db8::ffff:ffff".parse().unwrap();
         let mut pool = Lease6Pool::new(&c);
         let first = u128::from(c.range_start);
-        let now = crate::unix_now();
+        let now = unix_now();
         let half = MAX_LEASES / 2;
         for index in 0..half {
             insert_test_binding(
@@ -2771,7 +2771,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let expiry = crate::unix_now() + 3_600;
+        let expiry = unix_now() + 3_600;
         std::fs::write(
             &path,
             format!(
@@ -2793,7 +2793,7 @@ mod tests {
         c.range_end = "2001:db8::ffff:ffff".parse().unwrap();
         let mut pool = Lease6Pool::new(&c);
         let first = u128::from(c.range_start);
-        let now = crate::unix_now();
+        let now = unix_now();
         for index in 0..20_000 {
             insert_test_binding(
                 &mut pool.leases,
@@ -2828,7 +2828,7 @@ mod tests {
                 c.range_end = "2001:db8::ffff:ffff".parse().unwrap();
                 let mut pool = Lease6Pool::new(&c);
                 let first = u128::from(c.range_start);
-                let expiry = crate::unix_now() + 3_600;
+                let expiry = unix_now() + 3_600;
                 for index in 0..preload {
                     insert_test_binding(
                         &mut pool.leases,
@@ -2864,7 +2864,7 @@ mod tests {
             b"expired",
             [0; 4],
             u128::from(c.range_start),
-            crate::unix_now(),
+            unix_now(),
         );
         pool.rebuild_runtime();
 
@@ -2908,7 +2908,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            format!("647569642d78 2001:db8::100 {}\n", crate::unix_now() + 60),
+            format!("647569642d78 2001:db8::100 {}\n", unix_now() + 60),
         )
         .unwrap();
         assert!(Lease6Pool::new(&c).snapshot().is_empty());

@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use onetdns_control::{Action, Answers, EventDiag, Rcode};
 use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, IpNet, RewriteTarget};
@@ -560,13 +559,6 @@ pub(crate) fn base_response(request: &Message) -> Message {
     m
 }
 
-pub(crate) fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 pub(crate) fn error_resp(request: &Message, code: ResponseCode) -> Message {
     let mut m = base_response(request);
     m.header.rcode = code.0;
@@ -940,7 +932,8 @@ mod tests {
         assert_eq!(resp.header.rcode, ResponseCode::Refused.0, "비서명 거부");
 
         let mut signed = Message::query(8, ApName::from_str("example.com").unwrap(), ApRt(252));
-        let req_mac = tsig::sign_message(&mut signed, &key, now_unix(), None).unwrap();
+        let req_mac =
+            tsig::sign_message(&mut signed, &key, onetdns_core::unix_now(), None).unwrap();
         let signed_wire = signed.try_encode().unwrap();
         let tcp_raw = RequestCtx {
             src: "127.0.0.1:5555".parse().unwrap(),
@@ -957,22 +950,29 @@ mod tests {
             resp.answers.iter().any(|r| r.rtype == RecordType::SOA),
             "SOA 포함"
         );
-        tsig::verify_message(&resp, &key, now_unix(), Some(&req_mac)).expect("응답 TSIG 검증");
+        tsig::verify_message(&resp, &key, onetdns_core::unix_now(), Some(&req_mac))
+            .expect("응답 TSIG 검증");
 
         let mut ordinary = q("ordinary.example");
-        let ordinary_mac = tsig::sign_message(&mut ordinary, &key, now_unix(), None).unwrap();
+        let ordinary_mac =
+            tsig::sign_message(&mut ordinary, &key, onetdns_core::unix_now(), None).unwrap();
         let ordinary_wire = ordinary.try_encode().unwrap();
         let ordinary_ctx = RequestCtx {
             raw: Some(&ordinary_wire),
             ..tcp_raw
         };
         let ordinary_resp = srv.handle(&ordinary, &ordinary_ctx).unwrap();
-        tsig::verify_message(&ordinary_resp, &key, now_unix(), Some(&ordinary_mac))
-            .expect("일반 DNS 응답도 요청 TSIG에 연쇄 서명");
+        tsig::verify_message(
+            &ordinary_resp,
+            &key,
+            onetdns_core::unix_now(),
+            Some(&ordinary_mac),
+        )
+        .expect("일반 DNS 응답도 요청 TSIG에 연쇄 서명");
 
         let bad = tsig::TsigKey::new(key.name.clone(), b"wrong-wrong-wrong!".to_vec()).unwrap();
         let mut forged = Message::query(9, ApName::from_str("example.com").unwrap(), ApRt(252));
-        tsig::sign_message(&mut forged, &bad, now_unix(), None).unwrap();
+        tsig::sign_message(&mut forged, &bad, onetdns_core::unix_now(), None).unwrap();
         let forged_wire = forged.try_encode().unwrap();
         let forged_ctx = RequestCtx {
             raw: Some(&forged_wire),
@@ -997,7 +997,13 @@ mod tests {
         .unwrap();
         let mut unknown_request =
             Message::query(10, ApName::from_str("example.com").unwrap(), ApRt(252));
-        tsig::sign_message(&mut unknown_request, &unknown, now_unix(), None).unwrap();
+        tsig::sign_message(
+            &mut unknown_request,
+            &unknown,
+            onetdns_core::unix_now(),
+            None,
+        )
+        .unwrap();
         let unknown_wire = unknown_request.try_encode().unwrap();
         let unknown_ctx = RequestCtx {
             raw: Some(&unknown_wire),
@@ -1018,7 +1024,7 @@ mod tests {
 
         let mut unsupported =
             Message::query(11, ApName::from_str("example.com").unwrap(), ApRt(252));
-        tsig::sign_message(&mut unsupported, &key, now_unix(), None).unwrap();
+        tsig::sign_message(&mut unsupported, &key, onetdns_core::unix_now(), None).unwrap();
         let raw = match &mut unsupported.additionals.last_mut().unwrap().rdata {
             ApRData::Unknown(250, raw) => raw,
             _ => panic!("TSIG RDATA가 아닙니다"),
@@ -1039,7 +1045,7 @@ mod tests {
         assert_eq!(error.algorithm().to_ascii_lower(), "hmac-sha512");
         assert!(error.mac().is_empty());
 
-        let client_time = now_unix().saturating_sub(301);
+        let client_time = onetdns_core::unix_now().saturating_sub(301);
         let mut expired = Message::query(12, ApName::from_str("example.com").unwrap(), ApRt(252));
         let expired_mac = tsig::sign_message(&mut expired, &key, client_time, None).unwrap();
         let expired_wire = expired.try_encode().unwrap();
@@ -1064,7 +1070,7 @@ mod tests {
             .other()
             .iter()
             .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
-        assert!(now_unix().abs_diff(server_time) <= 1);
+        assert!(onetdns_core::unix_now().abs_diff(server_time) <= 1);
         tsig::verify_message(&resp, &key, client_time, Some(&expired_mac))
             .expect("BADTIME 응답 MAC 검증");
 
@@ -1134,7 +1140,7 @@ mod tests {
             .with_tsig(vec![key.clone()], false);
 
         let mut request = Message::query(8, ApName::from_str("example.com").unwrap(), ApRt(252));
-        tsig::sign_message(&mut request, &key, now_unix(), None).unwrap();
+        tsig::sign_message(&mut request, &key, onetdns_core::unix_now(), None).unwrap();
         request.additionals.push(ApRecord {
             name: ApName::from_str("padding.example.com").unwrap(),
             rtype: ApRt(65_000),
@@ -1174,7 +1180,8 @@ mod tests {
             .with_tsig(vec![key.clone()], true);
 
         let mut signed = Message::query(8, ApName::from_str("big.test").unwrap(), ApRt(252));
-        let req_mac = tsig::sign_message(&mut signed, &key, now_unix(), None).unwrap();
+        let req_mac =
+            tsig::sign_message(&mut signed, &key, onetdns_core::unix_now(), None).unwrap();
         let wire = signed.try_encode().unwrap();
         let tcp_raw = RequestCtx {
             src: "127.0.0.1:5555".parse().unwrap(),
@@ -1192,9 +1199,9 @@ mod tests {
         for (i, m) in msgs.iter().enumerate() {
             let w = m.try_encode().unwrap();
             let res = if i == 0 {
-                tsig::verify_wire(&w, &key, now_unix(), Some(&prev))
+                tsig::verify_wire(&w, &key, onetdns_core::unix_now(), Some(&prev))
             } else {
-                tsig::verify_wire_subsequent(&w, &key, now_unix(), &prev)
+                tsig::verify_wire_subsequent(&w, &key, onetdns_core::unix_now(), &prev)
             };
             let (_, mac) = res.unwrap_or_else(|e| {
                 panic!("{i}번째 전송 메시지의 TSIG 검증에 실패했습니다: {e:?}")
@@ -1216,9 +1223,9 @@ mod tests {
         let mut prev = req_mac;
         for (index, wire) in wires.iter().enumerate() {
             let (stripped, mac) = if index == 0 {
-                tsig::verify_wire(wire, &key, now_unix(), Some(&prev))
+                tsig::verify_wire(wire, &key, onetdns_core::unix_now(), Some(&prev))
             } else {
-                tsig::verify_wire_subsequent(wire, &key, now_unix(), &prev)
+                tsig::verify_wire_subsequent(wire, &key, onetdns_core::unix_now(), &prev)
             }
             .unwrap_or_else(|error| panic!("{index}번째 fast TSIG envelope: {error:?}"));
             let message = Message::parse(&stripped).unwrap();

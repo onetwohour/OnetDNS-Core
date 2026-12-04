@@ -7,7 +7,6 @@ pub mod relay;
 pub mod server;
 
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20::ChaCha20Legacy;
@@ -431,10 +430,7 @@ fn unpad_checked(padded: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn unix_now() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0)
+    onetdns_core::unix_now() as u32
 }
 
 #[cfg(test)]

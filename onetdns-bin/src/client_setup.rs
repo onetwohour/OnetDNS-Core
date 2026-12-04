@@ -582,7 +582,7 @@ mod tests {
     use super::*;
 
     fn now() -> i64 {
-        crate::unix_now() as i64
+        onetdns_core::unix_now() as i64
     }
 
     fn decode(stamp: &str) -> Vec<u8> {

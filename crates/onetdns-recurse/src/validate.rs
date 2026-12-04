@@ -449,10 +449,7 @@ pub(crate) fn bogus_servfail(template: &Message, ede: u16) -> Message {
 }
 
 pub(crate) fn now_secs() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0)
+    onetdns_core::unix_now() as u32
 }
 
 pub(crate) fn extract_rrsigs(

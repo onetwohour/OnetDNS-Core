@@ -8,9 +8,7 @@ use std::time::Duration;
 use onetdns_config::Config;
 
 use crate::error::{BoxResult, Context};
-use crate::{
-    read_text_limited, resolver_chain, sleep_or_shutdown, unix_now, LOCAL_STATE_MAX_BYTES,
-};
+use crate::{read_text_limited, resolver_chain, sleep_or_shutdown, LOCAL_STATE_MAX_BYTES};
 
 pub(crate) fn recursor_roots(cfg: &Config) -> Vec<SocketAddr> {
     if cfg.root_hints.is_empty() {
@@ -353,11 +351,11 @@ pub(crate) fn spawn_rfc5011(
                             })
                             .collect();
                         if !bootstrap.is_empty() {
-                            mgr = AnchorManager::bootstrap(root.clone(), bootstrap, unix_now());
+                            mgr = AnchorManager::bootstrap(root.clone(), bootstrap, onetdns_core::unix_now());
                             onetdns_core::info!(event = "dnssec.rfc5011_initialized", keys = mgr.active_ds().len(), "Finished RFC 5011 root KSK initialization");
                         }
                     } else {
-                        let changed = mgr.update(&keys, &sigs, unix_now());
+                        let changed = mgr.update(&keys, &sigs, onetdns_core::unix_now());
                         if changed {
                             onetdns_core::info!(event = "dnssec.rfc5011_state_changed", active = mgr.active_ds().len(), "RFC 5011 trust anchor state changed");
                         }

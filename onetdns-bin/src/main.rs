@@ -2606,13 +2606,6 @@ fn authority_sources_configured(cfg: &Config) -> bool {
         || cfg.zones_lmdb.is_some()
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn build_tsig_keys(cfg: &Config) -> Result<Vec<onetdns_dnssec::tsig::TsigKey>, String> {
     let mut keys = Vec::new();
     for k in &cfg.tsig_keys {
@@ -2816,7 +2809,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "onetdns-config-recovery-{}-{}.toml",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::write(&path, "listen = [\"127.0.0.1:1\"]\n").unwrap();
         let shared = ServeShared::default();
@@ -3139,7 +3132,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "onetdns-tftp-startup-{}-{}",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&root).unwrap();
 
@@ -3247,7 +3240,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "onetdns-hot-apply-{}-{}",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("OnetDNS.toml");
@@ -3344,7 +3337,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "onetdns-hot-apply-effects-{}-{}",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("OnetDNS.toml");
@@ -3463,7 +3456,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "onetdns-hot-apply-features-{}-{}",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("OnetDNS.toml");
@@ -3573,7 +3566,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "onetdns-route-restart-{}-{}",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("OnetDNS.toml");
@@ -3706,7 +3699,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "onetdns-bounded-text-{}-{}",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::write(&path, b"12345").unwrap();
         assert!(read_text_limited(&path, 4).is_err());

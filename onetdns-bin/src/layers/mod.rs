@@ -137,13 +137,6 @@ fn with_dnssec_records(req: &Message) -> std::borrow::Cow<'_, Message> {
     std::borrow::Cow::Owned(asked)
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 pub(crate) fn outcome_to_option(outcome: ResolveOutcome) -> Option<Message> {
     match outcome {
         ResolveOutcome::Response(response) => Some(response),

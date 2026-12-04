@@ -1132,7 +1132,6 @@ mod tests {
 
     use crate::config_apply::HotConfigApply;
     use crate::config_edit::{json_to_raft_toml_literal, rewrite_config_kv, MAX_RAFT_VALUE_DEPTH};
-    use crate::unix_now;
 
     #[test]
     /// Replicating them would give every node the same key.
@@ -1384,7 +1383,7 @@ mod tests {
         let file_path = std::env::temp_dir().join(format!(
             "onetdns-raft-hot-{}-{}.toml",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::write(&file_path, "blocked_response_ttl = 10\n").unwrap();
         let path = Some(file_path.clone());
@@ -1431,7 +1430,7 @@ mod tests {
         let file_path = std::env::temp_dir().join(format!(
             "onetdns-raft-check-{}-{}.toml",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::write(&file_path, "blocked_response_ttl = 10\n").unwrap();
         let hot_apply: HotConfigApply = Arc::new(|_, _| panic!("a check applies nothing"));

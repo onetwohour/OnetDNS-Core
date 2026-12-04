@@ -491,7 +491,7 @@ mod tests {
     use onetdns_core::{MutexExt, SnapshotCell};
 
     use crate::config_keys::ApplyGroup;
-    use crate::{config_keys, unix_now, ConfigTextSlot, CONFIG_FILE_NAME};
+    use crate::{config_keys, ConfigTextSlot, CONFIG_FILE_NAME};
 
     #[cfg(unix)]
     #[test]
@@ -499,7 +499,7 @@ mod tests {
         let file_path = std::env::temp_dir().join(format!(
             "onetdns-edit-directory-sync-{}-{}.toml",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::write(&file_path, "cache_size = 4096\n").unwrap();
         let path = Some(file_path.clone());
@@ -528,7 +528,7 @@ mod tests {
         let file_path = std::env::temp_dir().join(format!(
             "onetdns-edit-noop-{}-{}.toml",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::write(&file_path, "cache_size = 4096\n").unwrap();
         let path = Some(file_path.clone());
@@ -650,7 +650,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "onetdns-preflight-edit-{}-{}.toml",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         let original = "listen = [\"127.0.0.1:15399\"]\n";
         std::fs::write(&path, original).unwrap();
@@ -801,7 +801,7 @@ mod tests {
 
     #[test]
     fn desired_config_reports_invalid_disk_file_instead_of_runtime_fallback() {
-        let suffix = format!("{}-{}", std::process::id(), unix_now());
+        let suffix = format!("{}-{}", std::process::id(), onetdns_core::unix_now());
         let path = std::env::temp_dir().join(format!("onetdns-invalid-config-{suffix}.toml"));
         std::fs::write(&path, "backend = [broken").unwrap();
         let runtime =

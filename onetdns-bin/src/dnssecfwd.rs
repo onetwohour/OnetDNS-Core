@@ -546,7 +546,7 @@ impl Resolver for ForwardValidateLayer {
             return ResolveOutcome::Response(response);
         }
 
-        let now = now_secs();
+        let now = onetdns_core::unix_now() as u32;
         let mut budget = MAX_CHAIN_QUERIES;
         match self.verdict_for(&response, now, &mut budget) {
             Some(true) if self.policy.root_key_sentinel && self.sentinel_fails(request) => {
@@ -684,13 +684,6 @@ fn answer_signer(response: &Message) -> Option<Name> {
         .filter_map(onetdns_dnssec::Rrsig::from_record)
         .find(|rrsig| rrsig.type_covered == qtype.0 || rrsig.type_covered == RecordType::CNAME.0)
         .map(|rrsig| rrsig.signer)
-}
-
-fn now_secs() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -979,7 +972,7 @@ mod tests {
     impl SignedTree {
         fn new() -> Arc<Self> {
             use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
-            let now = u64::from(now_secs());
+            let now = onetdns_core::unix_now();
             let name = |text: &str| Name::from_str(text).unwrap();
             let record = |owner: &str, rtype: RecordType, rdata: RData| Record {
                 name: name(owner),

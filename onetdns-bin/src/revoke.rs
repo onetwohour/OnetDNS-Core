@@ -341,7 +341,7 @@ pub(crate) fn install_revocation_policy(cfg: &Config, resolver: http::HostResolv
             .with_resolver(resolver);
     onetdns_forward::set_revocation_hook(Box::new(move |chain, _host| {
         checker
-            .check_chain(chain, crate::unix_now() as i64)
+            .check_chain(chain, onetdns_core::unix_now() as i64)
             .map(|_| ())
     }));
     onetdns_core::info!(event = "tls.revocation_check_enabled",

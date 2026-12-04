@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::{BackendKind, Config, LocalZone, LocalZoneKind, Rewrite, SplitTarget};
-use onetdns_core::{MutexExt, RewriteTarget};
+use onetdns_core::{unix_now, MutexExt, RewriteTarget};
 use onetdns_filter::{BlockEngine, EngineParts, LocalZoneAction, StaticZone};
 use sha2::{Digest, Sha256};
 
@@ -16,7 +16,7 @@ use crate::config_apply::{config_write_lock, write_config_text};
 use crate::config_edit::{rewrite_config_kv, rewrite_config_string_array, toml_string_array};
 use crate::native_config::{days_mask, map_block, parse_hhmm};
 use crate::recursion::{new_recursor, recursor_roots};
-use crate::{http, mac, native, read_text_limited, unix_now, upstream};
+use crate::{http, mac, native, read_text_limited, upstream};
 
 /// Validates an added rule; an `@@` rule goes to the allow list from either tab.
 pub(crate) fn mutate_user_rule(

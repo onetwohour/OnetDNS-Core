@@ -122,7 +122,7 @@ impl DhcpDnsLayer {
 
     fn answer(&self, req: &Message, domain: &Name) -> Option<Message> {
         let q = req.questions.first()?;
-        let now = crate::unix_now();
+        let now = onetdns_core::unix_now();
         let record = match lease_question(
             q.name.as_uncompressed_wire(),
             q.qtype.0,

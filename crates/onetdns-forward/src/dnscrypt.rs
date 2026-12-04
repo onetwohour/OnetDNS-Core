@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use onetdns_core::{BoundedMap, MutexExt};
 use onetdns_dnscrypt::client::{best_certificate, Certificate, Session, QUERY_OVERHEAD};
@@ -93,11 +93,7 @@ fn state(server: &Server<'_>) -> Arc<State> {
 }
 
 fn unix_now() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX)
-        })
+    u32::try_from(onetdns_core::unix_now()).unwrap_or(u32::MAX)
 }
 
 impl State {

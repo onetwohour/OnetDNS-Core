@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, ResponseCode};
 
-use super::{answer_message, now_secs, outcome_to_option};
+use super::{answer_message, outcome_to_option};
 use crate::native::{ResolveOutcome, Resolver};
 
 /// Fixed, so a flood of new names costs no memory and no name is refused for lack of room.
@@ -42,7 +42,7 @@ impl NameRateLimitLayer {
     }
 
     fn allow(&self, name: &Name) -> bool {
-        self.allow_in(name, now_secs() & u64::from(u32::MAX))
+        self.allow_in(name, onetdns_core::unix_now() & u64::from(u32::MAX))
     }
 
     fn allow_in(&self, name: &Name, second: u64) -> bool {

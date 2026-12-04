@@ -1131,7 +1131,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "onetdns-handoff-stats-{}-{}",
             std::process::id(),
-            crate::unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let stats_file = dir.join("stats.json");
@@ -1209,7 +1209,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "onetdns-handoff-upstreams-{}-{}",
             std::process::id(),
-            crate::unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let upstream = crate::listeners::tests::upstream_answering(OLD_ANSWER);
@@ -1439,7 +1439,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "onetdns-handoff-keys-{}-{}",
             std::process::id(),
-            crate::unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let _serial = one_at_a_time();

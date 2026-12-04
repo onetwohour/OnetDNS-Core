@@ -7,8 +7,8 @@ use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
-    answer_message, is_zone_ancestor, name_class_key, now_secs, nsec3_has_optout,
-    outcome_to_option, retarget_message, suffix_starts, with_dnssec_records,
+    answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, outcome_to_option,
+    retarget_message, suffix_starts, with_dnssec_records,
 };
 use crate::cache::ReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
@@ -104,7 +104,7 @@ impl BelowNxdomainLayer {
         if !(2..=MAX_BELOW_NX_PROOF_RECORDS).contains(&data_len) {
             return None;
         }
-        let now = now_secs() as u32;
+        let now = onetdns_core::unix_now() as u32;
         let signatures: Vec<Record> = response
             .authorities
             .iter()

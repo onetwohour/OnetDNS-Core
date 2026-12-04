@@ -93,3 +93,10 @@ impl<T: ?Sized> MutexExt<T> for std::sync::Mutex<T> {
         self.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+
+/// Seconds since 1970; 0 when the clock reads earlier.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}

@@ -40,7 +40,7 @@ impl ControlDeps {
             address,
             text("hostname"),
             &onetdns_tls::TrustStore::system(),
-            unix_now() as i64,
+            onetdns_core::unix_now() as i64,
         )
     }
 

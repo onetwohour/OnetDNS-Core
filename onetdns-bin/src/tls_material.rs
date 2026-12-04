@@ -17,8 +17,8 @@ use crate::config_edit::{
 use crate::error::{BoxResult, Context};
 use crate::listeners::TlsSlots;
 use crate::{
-    acme, http, read_bytes_limited, read_text_limited, unix_now, ConfigTextSlot,
-    LOCAL_CA_MAX_BYTES, LOCAL_KEY_MAX_BYTES,
+    acme, http, read_bytes_limited, read_text_limited, ConfigTextSlot, LOCAL_CA_MAX_BYTES,
+    LOCAL_KEY_MAX_BYTES,
 };
 
 /// One certificate and key for every encrypted transport. Per-transport self-signed certificates
@@ -97,7 +97,7 @@ fn kept_self_signed(file: &Path, host: &str) -> Option<(Vec<Vec<u8>>, Vec<u8>)> 
     };
     let leaf = onetdns_tls::X509::parse(certs.first()?).ok()?;
     let usable = leaf.matches_hostname(host)
-        && leaf.not_after - unix_now() as i64 > SELF_SIGNED_RENEW_SECS
+        && leaf.not_after - onetdns_core::unix_now() as i64 > SELF_SIGNED_RENEW_SECS
         && onetdns_transport::verify_key_matches_cert(&certs[0], &key).is_ok();
     usable.then_some((certs, key))
 }
@@ -240,7 +240,7 @@ pub(crate) fn inspect_tls_material(
         .first()
         .ok_or("The certificate chain is empty".to_string())?;
     let self_signed = leaf.issuer_raw == leaf.subject_raw;
-    let now = unix_now() as i64;
+    let now = onetdns_core::unix_now() as i64;
     let all_times_valid = parsed.iter().all(|cert| cert.valid_at(now));
 
     let chain_links_valid = if parsed.len() == 1 {
@@ -664,7 +664,7 @@ impl AcmeRenewal {
         else {
             return;
         };
-        let now = unix_now() as i64;
+        let now = onetdns_core::unix_now() as i64;
         if !renewal_due(leaf.not_before, leaf.not_after, now) {
             return;
         }

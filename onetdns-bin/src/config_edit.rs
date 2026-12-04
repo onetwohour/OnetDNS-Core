@@ -775,8 +775,6 @@ mod tests {
     use super::*;
     use onetdns_config::Config;
 
-    use crate::unix_now;
-
     #[test]
     fn token_ids_are_stable_without_exposing_token_contents() {
         let first = token_id("secret-token-value");
@@ -831,7 +829,7 @@ mod tests {
     fn persist_subscriptions_rewrites_key_preserving_rest() {
         let dir = std::env::temp_dir();
 
-        let stamp = format!("{}-{}", std::process::id(), unix_now());
+        let stamp = format!("{}-{}", std::process::id(), onetdns_core::unix_now());
 
         let p = dir.join(format!("onetdns-persist-a-{stamp}.toml"));
         std::fs::write(
@@ -897,7 +895,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "onetdns-persist-missing-{}-{}.toml",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         let _ = std::fs::remove_file(&path);
 
@@ -917,7 +915,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "onetdns-persist-directory-sync-{}-{}.toml",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::write(
             &path,

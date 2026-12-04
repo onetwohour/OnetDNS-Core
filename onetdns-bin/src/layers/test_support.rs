@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
-use crate::layers::{answer_message, now_secs};
+use crate::layers::answer_message;
 use crate::native::Resolver;
 
 /// Answers with a fixed rcode; `tag` shows which resolver answered.
@@ -132,7 +132,7 @@ pub(super) fn soa_record(zone: &str) -> Record {
 }
 
 pub(super) fn rrsig_record_with_lifetime(record: &Record, lifetime: u32) -> Record {
-    let now = now_secs() as u32;
+    let now = onetdns_core::unix_now() as u32;
     let signature = onetdns_dnssec::Rrsig {
         type_covered: record.rtype.0,
         algorithm: 13,

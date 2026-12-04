@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::MutexExt;
+use onetdns_core::{unix_now, MutexExt};
 
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
@@ -15,7 +15,7 @@ use crate::zones::{
     catalog_members, remove_zone, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
     ZonemdPolicy,
 };
-use crate::{build_tsig_keys, native, read_text_limited, tsig_for_secondary, unix_now};
+use crate::{build_tsig_keys, native, read_text_limited, tsig_for_secondary};
 
 /// Reads the copy saved by the last transfer, so the zone is served before the first transfer
 /// succeeds. None when the copy is past its SOA expire, belongs to another origin, or fails ZONEMD.
@@ -2299,8 +2299,8 @@ mod tests {
     use onetdns_config::Config;
 
     use crate::atomic_file::atomic_write;
+    use crate::native;
     use crate::notify::NotifySender;
-    use crate::{native, unix_now};
 
     /// Uses the real nonblocking listener; a test-only receive path would test only itself and
     /// leave the real listener's deadlines and checks untested.

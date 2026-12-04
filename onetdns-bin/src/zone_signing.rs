@@ -9,8 +9,7 @@ use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
 use crate::config_apply::SecondaryRestart;
 use crate::edge::EdgeServices;
 use crate::{
-    read_text_limited, rollover, sleep_or_shutdown, unix_now, LOCAL_KEY_MAX_BYTES,
-    LOCAL_STATE_MAX_BYTES,
+    read_text_limited, rollover, sleep_or_shutdown, LOCAL_KEY_MAX_BYTES, LOCAL_STATE_MAX_BYTES,
 };
 
 pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBuf {
@@ -46,7 +45,7 @@ pub(crate) fn spawn_zsk_rollover(
             if sleep_or_shutdown(check, &shutdown) {
                 break;
             }
-            let now = unix_now();
+            let now = onetdns_core::unix_now();
             let mut rolled = Vec::new();
             for (origin, zsk) in &zones {
                 let sp = rollover::state_path(zsk);
@@ -300,7 +299,7 @@ impl ZoneSigningCtx {
         onetdns_dnssec::sign::sign_zone_reusing(
             records,
             &self.signer,
-            unix_now(),
+            onetdns_core::unix_now(),
             &self.mode,
             previous,
         )
@@ -487,7 +486,7 @@ pub(crate) fn sign_authority_zone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{unix_now, LOCAL_KEY_MAX_BYTES};
+    use crate::LOCAL_KEY_MAX_BYTES;
 
     #[test]
     /// A new key would change every signature.
@@ -495,7 +494,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "onetdns-oversized-key-{}-{}",
             std::process::id(),
-            unix_now()
+            onetdns_core::unix_now()
         ));
         let original = vec![b'x'; LOCAL_KEY_MAX_BYTES as usize + 1];
         std::fs::write(&path, &original).unwrap();

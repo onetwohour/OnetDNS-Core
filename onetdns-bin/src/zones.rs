@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use onetdns_authority::source::SourceDigest;
 use onetdns_config::Config;
-use onetdns_core::MutexExt;
+use onetdns_core::{unix_now, MutexExt};
 
 use crate::config_apply::config_write_lock;
 use crate::error::{BoxResult, Context};
@@ -19,7 +19,7 @@ use crate::zone_signing::{
 };
 use crate::{
     native, read_bytes_limited, sleep_or_retire, sleep_or_shutdown, track_service_thread,
-    tsig_for_secondary, unix_now, upstream, ServiceCleanup, LOCAL_CA_MAX_BYTES,
+    tsig_for_secondary, upstream, ServiceCleanup, LOCAL_CA_MAX_BYTES,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1166,7 +1166,6 @@ mod tests {
 
     use crate::config_apply::config_changed_keys;
     use crate::notify::NotifySender;
-    use crate::unix_now;
 
     #[test]
     /// If this server answers the old zone after a serial bump, secondaries never get the change;

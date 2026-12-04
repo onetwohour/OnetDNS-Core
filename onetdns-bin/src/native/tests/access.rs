@@ -282,7 +282,7 @@ fn acl_unlisted_drop_with_client_ids_checks_the_id_before_any_answer() {
     let known = tsig::TsigKey::new(ApName::from_str("query-key").unwrap(), secret.clone()).unwrap();
     let unknown = tsig::TsigKey::new(ApName::from_str("unknown-key").unwrap(), secret).unwrap();
     let mut signed = q("signed.test");
-    tsig::sign_message(&mut signed, &unknown, now_unix(), None).unwrap();
+    tsig::sign_message(&mut signed, &unknown, onetdns_core::unix_now(), None).unwrap();
     let wire = signed.try_encode().unwrap();
     let anonymous = RequestCtx {
         raw: Some(&wire),

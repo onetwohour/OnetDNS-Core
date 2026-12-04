@@ -9,9 +9,7 @@ use onetdns_core::MutexExt;
 
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
-use crate::{
-    dhcp, dhcp6, dnr, http, mac, ra, read_text_limited, sleep_or_shutdown, tftp, unix_now,
-};
+use crate::{dhcp, dhcp6, dnr, http, mac, ra, read_text_limited, sleep_or_shutdown, tftp};
 
 /// Most leases accepted in one sync.
 const MAX_SYNCED_LEASES: usize = 16_384;
@@ -370,7 +368,7 @@ pub(crate) fn leases_json(
     vendor: &mac::VendorDb,
 ) -> String {
     use onetdns_core::MutexExt;
-    let now = unix_now();
+    let now = onetdns_core::unix_now();
     let esc = onetdns_core::json::escape;
     let v4_items: Vec<String> = match v4 {
         Some(p) => p
@@ -1179,7 +1177,7 @@ mod tests {
     fn lease_sync_accepts_batch_and_single() {
         use onetdns_core::MutexExt;
         let pool = lease_sync_pool();
-        let expiry = crate::unix_now() + 3_600;
+        let expiry = onetdns_core::unix_now() + 3_600;
 
         let batch = format!(
             "[{{\"identity\":\"id:0102\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}},\
@@ -1223,7 +1221,7 @@ mod tests {
     fn lease_sync_rejects_whole_batch_on_any_bad_item() {
         use onetdns_core::MutexExt;
         let pool = lease_sync_pool();
-        let expiry = crate::unix_now() + 3_600;
+        let expiry = onetdns_core::unix_now() + 3_600;
 
         let mixed = format!(
             "[{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}},\
@@ -1255,7 +1253,7 @@ mod tests {
     fn lease_sync_rejects_duplicate_ip_batch_atomically() {
         use onetdns_core::MutexExt;
         let pool = lease_sync_pool();
-        let expiry = crate::unix_now() + 3_600;
+        let expiry = onetdns_core::unix_now() + 3_600;
         let duplicate = format!(
             "[{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}},\
               {{\"identity\":\"mac:aabbccddee02\",\"mac\":\"aa:bb:cc:dd:ee:02\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}}]"
@@ -1278,7 +1276,7 @@ mod tests {
     #[test]
     fn lease_sync_bounds_batch_size() {
         let pool = lease_sync_pool();
-        let expiry = crate::unix_now() + 3_600;
+        let expiry = onetdns_core::unix_now() + 3_600;
         let one = format!(
             "{{\"identity\":\"mac:aabbccddee01\",\"mac\":\"aa:bb:cc:dd:ee:01\",\"ip\":\"192.168.1.100\",\"expiry\":\"{expiry}\"}}"
         );

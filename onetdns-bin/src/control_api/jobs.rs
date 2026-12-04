@@ -68,7 +68,7 @@ impl JobRegistry {
                 id,
                 kind: kind.to_string(),
                 status: "running",
-                created: crate::unix_now(),
+                created: onetdns_core::unix_now(),
                 finished: None,
                 result: String::new(),
             },
@@ -79,7 +79,7 @@ impl JobRegistry {
     pub(crate) fn finish(&self, id: u64, ok: bool, result: String) {
         if let Some(j) = self.jobs.lock_recover().get_mut(&id) {
             j.status = if ok { "done" } else { "failed" };
-            j.finished = Some(crate::unix_now());
+            j.finished = Some(onetdns_core::unix_now());
             j.result = result;
         }
     }
@@ -135,7 +135,7 @@ impl JobRegistry {
     pub(crate) fn adopt(&self, state: &str) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         let (next, jobs) = decode_jobs(state)?;
-        let now = crate::unix_now();
+        let now = onetdns_core::unix_now();
         let mut g = self.jobs.lock_recover();
         for mut job in jobs {
             if job.status == "running" {

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use onetdns_core::MutexExt;
 
-use crate::{tsig_for_secondary, unix_now};
+use crate::tsig_for_secondary;
 
 #[derive(Clone)]
 struct NotifyRuntimeTarget {
@@ -139,7 +139,7 @@ fn notify_wire(
         .tsig_key
         .as_ref()
         .map(|key| {
-            onetdns_dnssec::tsig::sign_message(&mut message, key, unix_now(), None)
+            onetdns_dnssec::tsig::sign_message(&mut message, key, onetdns_core::unix_now(), None)
                 .map_err(|error| error.to_string())
         })
         .transpose()?;
@@ -194,9 +194,12 @@ fn valid_notify_ack(
         let Some(request_mac) = outstanding.request_mac.as_deref() else {
             return false;
         };
-        let Ok((stripped, _)) =
-            onetdns_dnssec::tsig::verify_wire(wire, tsig_key, unix_now(), Some(request_mac))
-        else {
+        let Ok((stripped, _)) = onetdns_dnssec::tsig::verify_wire(
+            wire,
+            tsig_key,
+            onetdns_core::unix_now(),
+            Some(request_mac),
+        ) else {
             return false;
         };
         let Ok(message) = Message::parse(&stripped) else {
@@ -471,8 +474,6 @@ mod tests {
 
     use onetdns_core::MutexExt;
 
-    use crate::unix_now;
-
     #[test]
     fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -575,11 +576,17 @@ mod tests {
 
         let mut wire = [0u8; 2048];
         let (first_len, source) = receiver.recv_from(&mut wire).unwrap();
-        let (stripped, verified) =
-            match tsig::verify_wire_detailed(&wire[..first_len], &key, unix_now(), None).unwrap() {
-                WireVerification::Valid { stripped, tsig } => (stripped, tsig),
-                WireVerification::BadTime { .. } => panic!("fresh NOTIFY TSIG"),
-            };
+        let (stripped, verified) = match tsig::verify_wire_detailed(
+            &wire[..first_len],
+            &key,
+            onetdns_core::unix_now(),
+            None,
+        )
+        .unwrap()
+        {
+            WireVerification::Valid { stripped, tsig } => (stripped, tsig),
+            WireVerification::BadTime { .. } => panic!("fresh NOTIFY TSIG"),
+        };
         let request = onetdns_proto::Message::parse(&stripped).unwrap();
 
         let mut unsigned_ack = onetdns_proto::Message::default();
@@ -593,13 +600,25 @@ mod tests {
             .unwrap();
 
         let (retry_len, retry_source) = receiver.recv_from(&mut wire).unwrap();
-        let retry_verified =
-            match tsig::verify_wire_detailed(&wire[..retry_len], &key, unix_now(), None).unwrap() {
-                WireVerification::Valid { tsig, .. } => tsig,
-                WireVerification::BadTime { .. } => panic!("fresh retry TSIG"),
-            };
+        let retry_verified = match tsig::verify_wire_detailed(
+            &wire[..retry_len],
+            &key,
+            onetdns_core::unix_now(),
+            None,
+        )
+        .unwrap()
+        {
+            WireVerification::Valid { tsig, .. } => tsig,
+            WireVerification::BadTime { .. } => panic!("fresh retry TSIG"),
+        };
         let mut signed_ack = unsigned_ack;
-        tsig::sign_response_message(&mut signed_ack, &key, unix_now(), &retry_verified).unwrap();
+        tsig::sign_response_message(
+            &mut signed_ack,
+            &key,
+            onetdns_core::unix_now(),
+            &retry_verified,
+        )
+        .unwrap();
         receiver
             .send_to(&signed_ack.try_encode().unwrap(), retry_source)
             .unwrap();

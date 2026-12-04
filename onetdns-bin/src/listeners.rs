@@ -1742,7 +1742,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!(
             "onetdns-dnscrypt-handover-{}-{}",
             std::process::id(),
-            crate::unix_now()
+            onetdns_core::unix_now()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let config_path = Some(dir.join(CONFIG_FILE_NAME));

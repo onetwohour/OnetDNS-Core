@@ -36,7 +36,7 @@ impl ControlDeps {
             .parsed
             .first()
             .ok_or("Certificate chain is empty".to_string())?;
-        let now = unix_now() as i64;
+        let now = onetdns_core::unix_now() as i64;
         let self_signed = material.self_signed;
         let all_times_valid = material.all_times_valid;
         let chain_links_valid = material.chain_links_valid;
@@ -83,7 +83,7 @@ impl ControlDeps {
             .ok_or("`certificate_chain` is required")?;
         revoke::check_pem_chain_json(
             pem,
-            unix_now() as i64,
+            onetdns_core::unix_now() as i64,
             Duration::from_secs(10),
             self.blocklist_resolver.clone(),
         )

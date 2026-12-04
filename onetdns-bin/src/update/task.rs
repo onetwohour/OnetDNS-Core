@@ -142,7 +142,7 @@ pub(crate) fn check(
         ),
     }
     *LAST.lock_recover() = Some(Checked {
-        at: crate::unix_now(),
+        at: onetdns_core::unix_now(),
         channel,
         outcome: outcome.clone(),
     });

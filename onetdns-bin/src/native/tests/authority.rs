@@ -999,7 +999,8 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
     );
     assert!(kick.wait_take(Duration::ZERO).is_empty());
 
-    let request_mac = tsig::sign_message(&mut request, &key, now_unix(), None).unwrap();
+    let request_mac =
+        tsig::sign_message(&mut request, &key, onetdns_core::unix_now(), None).unwrap();
     let wire = request.try_encode().unwrap();
     let signed_context = RequestCtx {
         raw: Some(&wire),
@@ -1007,8 +1008,13 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
     };
     let response = srv.handle(&request, &signed_context).expect("signed ACK");
     assert_eq!(response.header.rcode, ResponseCode::NoError.0);
-    tsig::verify_message(&response, &key, now_unix(), Some(&request_mac))
-        .expect("NOTIFY ACK TSIG 검증");
+    tsig::verify_message(
+        &response,
+        &key,
+        onetdns_core::unix_now(),
+        Some(&request_mac),
+    )
+    .expect("NOTIFY ACK TSIG 검증");
     assert!(kick
         .wait_take(Duration::ZERO)
         .contains("signed-secondary.test"));

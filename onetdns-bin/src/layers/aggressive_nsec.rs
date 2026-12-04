@@ -8,8 +8,8 @@ use onetdns_core::{BoundedMap, MutexExt};
 use onetdns_proto::{Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
-    answer_message, is_zone_ancestor, name_class_key, now_secs, nsec3_has_optout,
-    outcome_to_option, retarget_message, suffix_starts, with_dnssec_records,
+    answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, outcome_to_option,
+    retarget_message, suffix_starts, with_dnssec_records,
 };
 use crate::cache::ReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
@@ -372,7 +372,7 @@ impl NsecZoneEntry {
 /// valid now. A signature over an RRset the response does not carry is dropped: kept, it could
 /// pair with an older copy it never signed.
 fn signed_proofs(eligible: Vec<Record>, now: Instant) -> Option<Vec<Arc<Proof>>> {
-    let now_secs = now_secs() as u32;
+    let now_secs = onetdns_core::unix_now() as u32;
     let mut keyed: Vec<(Vec<u8>, u16, bool, Record)> = eligible
         .into_iter()
         .map(|record| {
@@ -1045,7 +1045,7 @@ mod tests {
     #[test]
     fn a_denial_is_stored_only_when_every_rrset_has_a_current_signature() {
         let not_yet_valid = |record: &Record| {
-            let now = now_secs() as u32;
+            let now = onetdns_core::unix_now() as u32;
             let signature = onetdns_dnssec::Rrsig {
                 type_covered: record.rtype.0,
                 algorithm: 13,

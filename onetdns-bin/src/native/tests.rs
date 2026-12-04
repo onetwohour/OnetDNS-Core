@@ -11,7 +11,7 @@ mod reload;
 mod upstream;
 
 use super::*;
-use crate::native::response::{base_response, now_unix};
+use crate::native::response::base_response;
 use onetdns_core::{BlockResponse, MutexExt, RateDecision};
 use onetdns_filter::BlockEngine;
 use onetdns_proto::{DnsClass, Edns, RecordType, ResponseCode};

@@ -328,13 +328,6 @@ pub(crate) fn random_cid() -> Vec<u8> {
     cid.to_vec()
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 /// The datagram must meet the RFC minimum and the total and per-client limits must have room.
 fn initial_connection_allowed(datagram_len: usize, total: usize, client_has_room: bool) -> bool {
     datagram_len >= MIN_INITIAL_DATAGRAM && total < MAX_CONNECTIONS && client_has_room
@@ -894,19 +887,21 @@ impl<S: QuicService> Listener<S> {
         let header = parse_initial_header(bytes)?;
         if header.token.is_empty() {
             let retry_cid = self.table.unique_cid();
-            let token = self
-                .retry_key
-                .issue(peer.ip(), header.dcid, &retry_cid, unix_now());
+            let token =
+                self.retry_key
+                    .issue(peer.ip(), header.dcid, &retry_cid, onetdns_core::unix_now());
             let retry = build_retry(header.dcid, header.scid, &retry_cid, &token);
             if let Err(error) = self.socket.send_to(&retry, peer) {
                 transport_observe::record_error(S::NAME, "send_retry", Some(peer), error);
             }
             return None;
         }
-        let Some(original_dcid) =
-            self.retry_key
-                .validate(header.token, peer.ip(), header.dcid, unix_now())
-        else {
+        let Some(original_dcid) = self.retry_key.validate(
+            header.token,
+            peer.ip(),
+            header.dcid,
+            onetdns_core::unix_now(),
+        ) else {
             transport_observe::record_error(
                 S::NAME,
                 "retry_token",

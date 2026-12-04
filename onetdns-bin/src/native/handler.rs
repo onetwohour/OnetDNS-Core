@@ -24,8 +24,7 @@ use crate::native::observe::Tap;
 #[cfg(unix)]
 use crate::native::query::read_cookie;
 use crate::native::response::{
-    block_rcode, edns_error_resp, error_resp, finalize, now_unix, postprocess, with_ede,
-    write_block_wire,
+    block_rcode, edns_error_resp, error_resp, finalize, postprocess, with_ede, write_block_wire,
 };
 use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
@@ -524,7 +523,7 @@ impl NativeServer {
             if onetdns_dnssec::tsig::sign_response_message(
                 &mut resp,
                 &key,
-                now_unix(),
+                onetdns_core::unix_now(),
                 &request_tsig,
             )
             .is_err()
@@ -533,7 +532,7 @@ impl NativeServer {
                 onetdns_dnssec::tsig::sign_response_message(
                     &mut resp,
                     &key,
-                    now_unix(),
+                    onetdns_core::unix_now(),
                     &request_tsig,
                 )
                 .expect("A minimal SERVFAIL can always be encoded before TSIG signing");

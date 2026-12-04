@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use onetdns_control::Action;
 use onetdns_core::log::sampled;
-use onetdns_core::{AclDecision, ClientInfo, MutexExt, RateDecision, SnapshotCell};
+use onetdns_core::{unix_now, AclDecision, ClientInfo, MutexExt, RateDecision, SnapshotCell};
 use onetdns_proto::{
     DnsClass, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
     ResponseCode,
@@ -15,7 +15,7 @@ use onetdns_proto::{
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::native::query::{advertised_udp_payload, base_edns};
-use crate::native::response::{base_response, edns_error_resp, error_resp, finalize, now_unix};
+use crate::native::response::{base_response, edns_error_resp, error_resp, finalize};
 use crate::native::{
     NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN, SERVER_UDP_MAX,
 };
@@ -372,7 +372,7 @@ impl NativeServer {
             .find(|zone| zone.origin().eq_ignore_case(&question.name))?;
         let templates = zone.axfr_wire_templates().ok()?;
         let question_wire = question.name.as_uncompressed_wire();
-        let now = now_unix();
+        let now = unix_now();
         let mut previous_mac = None;
         for (index, template) in templates.iter().enumerate() {
             out.clear();
@@ -600,7 +600,7 @@ impl NativeServer {
                     edns_buffer,
                 ));
             };
-            let now = now_unix();
+            let now = unix_now();
             let verified = match raw {
                 Some(wire) => onetdns_dnssec::tsig::verify_wire_detailed(wire, &key, now, None),
                 None => return Err(edns_error_resp(request, ResponseCode::FormErr, edns_buffer)),
@@ -753,7 +753,7 @@ impl NativeServer {
                     if onetdns_dnssec::tsig::sign_response_message(
                         &mut m,
                         key,
-                        now_unix(),
+                        unix_now(),
                         verified,
                     )
                     .is_err()
@@ -823,7 +823,7 @@ impl NativeServer {
             m.header.rcode = rcode;
             m.additionals.clear();
             if let Some((key, request_tsig)) = &tsig_ctx {
-                onetdns_dnssec::tsig::sign_response_message(&mut m, key, now_unix(), request_tsig)
+                onetdns_dnssec::tsig::sign_response_message(&mut m, key, unix_now(), request_tsig)
                     .expect("A minimal UPDATE response can always be encoded before TSIG signing");
             }
             Some(m)
@@ -1336,12 +1336,12 @@ fn signed_tsig_error_response(
     udp_payload: u16,
 ) -> Message {
     let mut response = edns_error_resp(request, code, udp_payload);
-    if onetdns_dnssec::tsig::sign_response_message(&mut response, key, now_unix(), request_tsig)
+    if onetdns_dnssec::tsig::sign_response_message(&mut response, key, unix_now(), request_tsig)
         .is_err()
     {
         response.questions.clear();
         response.additionals.clear();
-        onetdns_dnssec::tsig::sign_response_message(&mut response, key, now_unix(), request_tsig)
+        onetdns_dnssec::tsig::sign_response_message(&mut response, key, unix_now(), request_tsig)
             .expect("A minimal TSIG error response can always be encoded before signing");
     }
     response
@@ -1363,7 +1363,7 @@ fn xfr_single_response(
     response.header.truncated = truncated;
     response.answers.extend(answer);
     if let Some((key, request_tsig)) = tsig_ctx {
-        onetdns_dnssec::tsig::sign_response_message(&mut response, key, now_unix(), request_tsig)
+        onetdns_dnssec::tsig::sign_response_message(&mut response, key, unix_now(), request_tsig)
             .expect("A size-limited single XFR response can be encoded before TSIG signing");
     }
     response
@@ -1430,12 +1430,12 @@ fn xfr_envelope(
     message.answers = answers;
     if let Some((key, request_tsig)) = tsig_ctx {
         let mac = if index == 0 {
-            onetdns_dnssec::tsig::sign_response_message(&mut message, key, now_unix(), request_tsig)
+            onetdns_dnssec::tsig::sign_response_message(&mut message, key, unix_now(), request_tsig)
         } else {
             onetdns_dnssec::tsig::sign_response_subsequent(
                 &mut message,
                 key,
-                now_unix(),
+                unix_now(),
                 prev_mac.as_deref().unwrap_or(&[]),
                 request_tsig,
             )

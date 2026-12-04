@@ -4,7 +4,6 @@
 //! server from being reflected in amplification attacks.
 
 use std::net::IpAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::siphash::SipHasher24;
 use zeroize::Zeroize;
@@ -174,10 +173,7 @@ impl Drop for CookieKeeper {
 }
 
 fn unix_now() -> u32 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(0)
+    onetdns_core::unix_now() as u32
 }
 
 /// Constant time, even for short inputs: an early exit would let an attacker guess the server

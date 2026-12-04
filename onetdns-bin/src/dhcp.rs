@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cache::KeyCounts;
+use onetdns_core::unix_now;
 
 /// The DHCP magic cookie, which starts the options.
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
@@ -1011,12 +1012,12 @@ impl LeasePool {
     }
 
     fn has_record(&mut self, identity: &ClientIdentity) -> bool {
-        self.cleanup_expired(crate::unix_now());
+        self.cleanup_expired(unix_now());
         self.leases.contains_key(identity)
     }
 
     fn address_used_by_other(&mut self, identity: &ClientIdentity, ip: u32) -> bool {
-        self.cleanup_expired(crate::unix_now());
+        self.cleanup_expired(unix_now());
         self.address_used_by_other_inner(identity, ip)
     }
 
@@ -1170,7 +1171,7 @@ impl LeasePool {
     /// Drops overlapping static assignments, leases outside the range, and leases on another
     /// client's static address.
     fn revalidate_loaded_state(&mut self) {
-        let now = crate::unix_now();
+        let now = unix_now();
         let mut seen = std::collections::HashSet::new();
         let invalid_reservations: Vec<ClientIdentity> = self
             .reservations
@@ -1224,7 +1225,7 @@ impl LeasePool {
     }
 
     pub fn hold_offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         if !self.offers.contains_key(identity) && !self.admit_dynamic_after_removing(0) {
             return false;
@@ -1245,7 +1246,7 @@ impl LeasePool {
     /// Both the transaction ID and the address must match; otherwise this server would confirm an
     /// address another server offered.
     fn consume_offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         let valid = matches!(
             self.offers.get(identity),
@@ -1261,7 +1262,7 @@ impl LeasePool {
 
     /// Only the address's holder can decline it; otherwise a few messages would empty the range.
     pub fn decline(&mut self, identity: &ClientIdentity, ip: u32) {
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         let owns = self
             .offers
@@ -1301,7 +1302,7 @@ impl LeasePool {
         if let Some((ip, _)) = self.reservations.get(identity) {
             return Some(*ip);
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         if let Some((ip, _, expiry)) = self.offers.get(identity) {
             if *expiry > now {
@@ -1376,7 +1377,7 @@ impl LeasePool {
                 "At most {MAX_STATE_ENTRIES} DHCPv4 static assignments are allowed"
             ));
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         let stale: Vec<ClientIdentity> = self
             .leases
             .iter()
@@ -1479,7 +1480,7 @@ impl LeasePool {
         {
             return false;
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         let previous = self
             .leases
             .get(identity)
@@ -1563,7 +1564,7 @@ impl LeasePool {
         &mut self,
         entries: impl IntoIterator<Item = (ClientIdentity, u32, u64)>,
     ) -> Result<(), String> {
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         let mut projected = self.dynamic_entries();
         for (identity, ip, expiry) in entries {
@@ -1609,7 +1610,7 @@ impl LeasePool {
         {
             return false;
         }
-        let now = crate::unix_now();
+        let now = unix_now();
         self.cleanup_expired(now);
         if expiry_unix <= now {
             return false;
@@ -1669,7 +1670,7 @@ impl LeasePool {
     }
 
     pub fn active(&self) -> usize {
-        let now = crate::unix_now();
+        let now = unix_now();
         self.leases.values().filter(|l| l.expiry > now).count()
     }
 
@@ -1680,7 +1681,7 @@ impl LeasePool {
 
     /// Live leases, by address. The dashboard shows them.
     pub fn snapshot(&self) -> Vec<LeaseInfo> {
-        let now = crate::unix_now();
+        let now = unix_now();
         let mut out: Vec<LeaseInfo> = self
             .leases
             .iter()
@@ -1716,7 +1717,7 @@ impl LeasePool {
 
     fn lease_file_text(&self) -> String {
         use std::fmt::Write;
-        let now = crate::unix_now();
+        let now = unix_now();
         let mut text = String::with_capacity(LEASE_HEADER.len() + self.leases.len() * 64);
         text.push_str(LEASE_HEADER);
         for (identity, l) in self.leases.iter().filter(|(_, l)| l.expiry > now) {
@@ -1882,7 +1883,7 @@ fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lease> {
         onetdns_core::warn!(event = "dhcp4.leases_restore_invalid", path = %path.display(), "DHCP lease file does not match the current format; starting empty");
         return out;
     };
-    let now = crate::unix_now();
+    let now = unix_now();
     let mut malformed = 0u64;
     for line in text.lines() {
         if out.len() >= MAX_STATE_ENTRIES {
@@ -2498,7 +2499,7 @@ mod tests {
     fn the_name_index_follows_expiry_shared_names_and_static_assignments() {
         let c = cfg();
         let mut pool = LeasePool::new(&c);
-        let now = crate::unix_now();
+        let now = unix_now();
         let held = |ip: u32, expiry: u64| Lease {
             mac: [0; 6],
             ip,
@@ -2580,7 +2581,7 @@ mod tests {
             Lease {
                 mac: expired_mac,
                 ip: u32::from(Ipv4Addr::new(192, 168, 1, 100)),
-                expiry: crate::unix_now(),
+                expiry: unix_now(),
                 hostname: None,
             },
         );
@@ -2610,7 +2611,7 @@ mod tests {
     fn address_index_releases_high_water_capacity_after_expiry() {
         let c = cfg();
         let mut pool = LeasePool::new(&c);
-        let now = crate::unix_now();
+        let now = unix_now();
         for index in 0..20_000 {
             let mac = mac_for(index);
             pool.leases.insert(
@@ -3335,7 +3336,7 @@ mod tests {
                 let mut pool = LeasePool::new(&c);
                 let first = u32::from(c.range_start);
                 let reserved_first = u32::from(Ipv4Addr::new(10, 200, 0, 1));
-                let expiry = crate::unix_now() + 3_600;
+                let expiry = unix_now() + 3_600;
                 for index in 0..preload {
                     let lease_mac = mac_for(index);
                     pool.leases.insert(
@@ -3730,10 +3731,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            format!(
-                "aabbccddeeff 192.168.1.100 {} host1\n",
-                crate::unix_now() + 60
-            ),
+            format!("aabbccddeeff 192.168.1.100 {} host1\n", unix_now() + 60),
         )
         .unwrap();
         assert!(LeasePool::new(&c).snapshot().is_empty());
@@ -3807,7 +3805,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "onetdns-client-id-persist-{}-{}.txt",
             std::process::id(),
-            crate::unix_now()
+            unix_now()
         ));
         let _ = std::fs::remove_file(&path);
         let mut c = cfg();
@@ -3821,7 +3819,7 @@ mod tests {
                 &identity,
                 mac,
                 ip,
-                crate::unix_now() + 3_600,
+                unix_now() + 3_600,
                 Some("opaque".into()),
             ));
             pool.save();
@@ -3841,7 +3839,7 @@ mod tests {
         let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
         let identity = ClientIdentity::Hardware(mac);
         let ip = u32::from(Ipv4Addr::new(192, 168, 1, 100));
-        let now = crate::unix_now();
+        let now = unix_now();
 
         assert!(pool.insert(&identity, mac, ip, now + 1000, Some("peer".into())));
         let s = pool.snapshot();
@@ -3865,7 +3863,7 @@ mod tests {
     #[test]
     fn synced_lease_rejects_out_of_range_and_duplicate_ip() {
         let mut pool = LeasePool::new(&cfg());
-        let now = crate::unix_now();
+        let now = unix_now();
         let first = [0xaa, 0, 0, 0, 0, 1];
         let second = [0xbb, 0, 0, 0, 0, 2];
         let first_identity = ClientIdentity::Hardware(first);
@@ -3896,7 +3894,7 @@ mod tests {
         c.subnet_mask = Ipv4Addr::new(255, 0, 0, 0);
         c.router = c.server_ip;
         let mut pool = LeasePool::new(&c);
-        let now = crate::unix_now();
+        let now = unix_now();
         let first = u32::from(c.range_start);
         for index in 0..MAX_STATE_ENTRIES {
             let mac = mac_for(index);
@@ -3937,7 +3935,7 @@ mod tests {
         let reserved = u32::from(Ipv4Addr::new(192, 168, 1, 50));
         pool.add_reservation(identity.clone(), reserved, None)
             .unwrap();
-        assert!(pool.insert(&identity, mac, reserved, crate::unix_now() + 3_600, None,));
+        assert!(pool.insert(&identity, mac, reserved, unix_now() + 3_600, None,));
 
         pool.revalidate_loaded_state();
 
@@ -3958,7 +3956,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let expiry = crate::unix_now() + 3_600;
+        let expiry = unix_now() + 3_600;
         std::fs::write(
             &path,
             format!(
