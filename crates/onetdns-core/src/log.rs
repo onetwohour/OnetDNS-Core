@@ -6,6 +6,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{OnceLock, PoisonError, RwLock};
 
+use crate::json;
 use crate::system_log::{self, SystemLog};
 
 /// Lower is more severe; threshold checks rely on this order.
@@ -285,22 +286,21 @@ fn json_line(
     use std::fmt::Write as _;
     let current = std::thread::current();
     let mut out = format!(
-        "{{\"ts\":\"{}\",\"level\":\"{}\",\"event\":\"{}\",\"target\":\"{}\",\"pid\":{},\"thread\":\"{}\",\"source\":\"{}:{}\",\"message\":\"{}\",\"fields\":{{",
-        json_escape(timestamp),
+        "{{\"ts\":{},\"level\":\"{}\",\"event\":{},\"target\":{},\"pid\":{},\"thread\":{},\"source\":{},\"message\":{},\"fields\":{{",
+        json::escape(timestamp),
         level.label(),
-        json_escape(event),
-        json_escape(target),
+        json::escape(event),
+        json::escape(target),
         std::process::id(),
-        json_escape(current.name().unwrap_or("unnamed")),
-        json_escape(file),
-        line,
-        json_escape(message)
+        json::escape(current.name().unwrap_or("unnamed")),
+        json::escape(&format!("{file}:{line}")),
+        json::escape(message)
     );
     for (at, (key, value)) in fields(raw_fields).enumerate() {
         if at > 0 {
             out.push(',');
         }
-        let _ = write!(out, "\"{}\":\"{}\"", json_escape(key), json_escape(value));
+        let _ = write!(out, "{}:{}", json::escape(key), json::escape(value));
     }
     out.push_str("}}");
     out
@@ -325,26 +325,6 @@ fn fallback_event_code(target: &str, level: Level) -> String {
     event.push('.');
     event.push_str(level.label().to_ascii_lowercase().as_str());
     event
-}
-
-/// Escapes quotes, backslashes and C0 controls so outside input in the body cannot break the JSON.
-fn json_escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 8);
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ch if ch <= '\u{1f}' => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", ch as u32);
-            }
-            ch => out.push(ch),
-        }
-    }
-    out
 }
 
 /// ISO 8601 UTC with milliseconds.
@@ -456,7 +436,7 @@ macro_rules! trace { ($($a:tt)+) => { $crate::log_at!($crate::log::Level::Trace,
 mod tests {
     use super::{
         civil_from_days, event_code, fallback_event_code, field_text, fields, human_line,
-        json_escape, json_line, split_body, Level,
+        json_line, split_body, Level,
     };
     use std::sync::atomic::AtomicU64;
 
@@ -690,11 +670,6 @@ mod tests {
         assert_eq!(civil_from_days(10_957 + 59), (2000, 2, 29), "윤년 2/29");
         assert_eq!(civil_from_days(20_652), (2026, 7, 18));
         assert_eq!(civil_from_days(20_653), (2026, 7, 19));
-    }
-
-    #[test]
-    fn json_log_values_are_escaped() {
-        assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
     }
 
     #[test]

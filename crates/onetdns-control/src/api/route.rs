@@ -318,7 +318,7 @@ fn route_dispatch(
                     Err(e) => (
                         "404 Not Found",
                         "application/json",
-                        format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                        format!("{{\"error\":{}}}", json::escape(&e)),
                     ),
                 },
                 _ => (
@@ -336,7 +336,7 @@ fn route_dispatch(
                     Err(e) => (
                         "400 Bad Request",
                         "application/json",
-                        format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                        format!("{{\"error\":{}}}", json::escape(&e)),
                     ),
                 },
                 "DELETE" => match (st.controls.zone_record_delete)(origin, body) {
@@ -344,7 +344,7 @@ fn route_dispatch(
                     Err(e) => (
                         "404 Not Found",
                         "application/json",
-                        format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                        format!("{{\"error\":{}}}", json::escape(&e)),
                     ),
                 },
                 _ => (
@@ -362,7 +362,7 @@ fn route_dispatch(
                 Err(e) => (
                     "404 Not Found",
                     "application/json",
-                    format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                    format!("{{\"error\":{}}}", json::escape(&e)),
                 ),
             },
             "PUT" => match (st.controls.zone_put)(origin, body) {
@@ -370,7 +370,7 @@ fn route_dispatch(
                 Err(e) => (
                     "400 Bad Request",
                     "application/json",
-                    format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                    format!("{{\"error\":{}}}", json::escape(&e)),
                 ),
             },
             "DELETE" => match (st.controls.zone_delete)(origin) {
@@ -378,7 +378,7 @@ fn route_dispatch(
                 Err(e) => (
                     "404 Not Found",
                     "application/json",
-                    format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                    format!("{{\"error\":{}}}", json::escape(&e)),
                 ),
             },
             _ => (
@@ -417,7 +417,7 @@ fn route_dispatch(
                     Err(e) => (
                         "404 Not Found",
                         "application/json",
-                        format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                        format!("{{\"error\":{}}}", json::escape(&e)),
                     ),
                 },
                 Err(_) => (
@@ -565,7 +565,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"valid\":false,\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"valid\":false,\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("POST", "/v1/config/diff") => match (st.controls.config_diff)(body) {
@@ -573,7 +573,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("POST", "/v1/config/apply") => match (st.controls.config_apply)(body) {
@@ -581,7 +581,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("POST", "/v1/config/set") => match (st.controls.config_set)(body, filter_apply) {
@@ -589,7 +589,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("POST", "/v1/config/set/diff") => match (st.controls.config_set_diff)(body) {
@@ -597,7 +597,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("GET", "/v1/config/schema") => {
@@ -608,7 +608,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("POST", "/v1/cache/flush") => ("200 OK", "application/json", (st.controls.cache_flush)()),
@@ -618,7 +618,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("DELETE", "/v1/tokens") => match (st.controls.token_delete)(body) {
@@ -626,7 +626,7 @@ fn route_dispatch(
             Err(e) => (
                 "404 Not Found",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("GET", "/v1/rewrites") => ("200 OK", "application/json", (st.controls.rewrites_list)()),
@@ -635,7 +635,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("DELETE", "/v1/rewrites") => match (st.controls.rewrite_delete)(body, filter_apply) {
@@ -643,7 +643,7 @@ fn route_dispatch(
             Err(e) => (
                 "404 Not Found",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("GET", "/v1/services") => (
@@ -658,7 +658,7 @@ fn route_dispatch(
             Err(e) => (
                 "400 Bad Request",
                 "application/json",
-                format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                format!("{{\"error\":{}}}", json::escape(&e)),
             ),
         },
         ("POST", "/v1/tls/configure") => result_resp((st.controls.tls_configure)(body)),
@@ -747,7 +747,7 @@ fn route_dispatch(
                 Err(e) => (
                     "404 Not Found",
                     "application/json",
-                    format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                    format!("{{\"error\":{}}}", json::escape(&e)),
                 ),
             }
         }
@@ -812,7 +812,7 @@ fn route_dispatch(
                 Err(e) => (
                     "404 Not Found",
                     "application/json",
-                    format!("{{\"error\":\"{}\"}}", jesc(&e)),
+                    format!("{{\"error\":{}}}", json::escape(&e)),
                 ),
             }
         }
@@ -822,22 +822,6 @@ fn route_dispatch(
             "Requested path not found".to_string(),
         ),
     }
-}
-
-fn jesc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 pub(super) fn status_code(s: &str) -> u16 {
@@ -864,7 +848,7 @@ pub(super) fn result_resp(r: Result<String, String>) -> (&'static str, &'static 
         Err(e) => (
             "400 Bad Request",
             "application/json",
-            format!("{{\"error\":\"{}\"}}", jesc(&e)),
+            format!("{{\"error\":{}}}", json::escape(&e)),
         ),
     }
 }
@@ -876,7 +860,7 @@ fn conflict_resp(r: Result<String, String>) -> ApiResponse {
         Err(e) => (
             "409 Conflict",
             "application/json",
-            format!("{{\"error\":\"{}\"}}", jesc(&e)),
+            format!("{{\"error\":{}}}", json::escape(&e)),
         ),
     }
 }
