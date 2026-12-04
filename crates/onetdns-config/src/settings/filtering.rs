@@ -1,0 +1,249 @@
+//! Filtering keys: block responses, lists, rewrites, and local answers.
+
+use std::net::IpAddr;
+
+use super::choices::BlockResponseKind;
+use super::entries::LocalZoneKind;
+use super::formats::{normalized_dns_name, valid_dns_name};
+use super::load::ConfigError;
+use crate::keys::Config;
+
+pub(super) const MAX_DYNAMIC_RECORD_VALUES: usize = 64;
+
+impl Config {
+    pub(super) fn check_filtering(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
+        if let Some(record) = self
+            .dynamic_records
+            .iter()
+            .find(|record| record.values.len() > MAX_DYNAMIC_RECORD_VALUES)
+        {
+            return Err(ConfigError::Invalid(format!(
+                "Dynamic record '{}' can have at most {MAX_DYNAMIC_RECORD_VALUES} values; {} are set",
+                record.name,
+                record.values.len()
+            )));
+        }
+        if self.block_response == BlockResponseKind::Custom
+            && self.block_ipv4.is_none()
+            && self.block_ipv6.is_none()
+        {
+            soft.push("With the custom block response, set `block_ipv4` or `block_ipv6`; until then blocked names are answered with NXDOMAIN".into(),);
+        }
+
+        for (key, urls) in [
+            ("blocklist_urls", &self.blocklist_urls),
+            ("rpz_urls", &self.rpz_urls),
+        ] {
+            if let Some(url) = urls.iter().find(|url| !valid_http_url(url)) {
+                return Err(ConfigError::Invalid(format!(
+                    "'{url}' in {key} must be an http:// or https:// URL"
+                )));
+            }
+        }
+        let mut local_names: Vec<(String, Vec<&String>)> = vec![
+            (
+                "local_a".into(),
+                self.local_a.iter().map(|(name, _)| name).collect(),
+            ),
+            (
+                "local_aaaa".into(),
+                self.local_aaaa.iter().map(|(name, _)| name).collect(),
+            ),
+        ];
+        for (index, view) in self.views.iter().enumerate() {
+            local_names.push((
+                format!("views[{index}].local_a"),
+                view.local_a.iter().map(|(name, _)| name).collect(),
+            ));
+            local_names.push((
+                format!("views[{index}].local_aaaa"),
+                view.local_aaaa.iter().map(|(name, _)| name).collect(),
+            ));
+        }
+        let mut zone_names = std::collections::HashSet::new();
+        for (index, zone) in self.local_zones.iter().enumerate() {
+            let normalized = if zone.name.trim() == "." {
+                Some(String::new())
+            } else {
+                normalized_dns_name(&zone.name)
+            };
+            let Some(normalized) = normalized else {
+                return Err(ConfigError::Invalid(format!(
+                    "local_zones[{index}].name '{}' is not a valid DNS name",
+                    zone.name
+                )));
+            };
+            if !zone_names.insert(normalized) {
+                return Err(ConfigError::Invalid(format!(
+                    "Zone '{}' appears twice in local_zones; a zone can have only one kind",
+                    zone.name
+                )));
+            }
+            if !zone.records.is_empty()
+                && !matches!(zone.kind, LocalZoneKind::Static | LocalZoneKind::Redirect)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "local_zones[{index}].records is used only when kind is static or redirect"
+                )));
+            }
+            zone.answers()
+                .map_err(|error| ConfigError::Invalid(format!("local_zones[{index}].{error}")))?;
+        }
+        for (key, names) in local_names {
+            let mut seen = std::collections::HashSet::new();
+            for name in names {
+                let Some(normalized) = normalized_dns_name(name) else {
+                    return Err(ConfigError::Invalid(format!(
+                        "'{name}' in {key} is not a valid DNS name"
+                    )));
+                };
+                if !seen.insert(normalized) {
+                    return Err(ConfigError::Invalid(format!(
+                        "'{name}' appears twice in {key}"
+                    )));
+                }
+            }
+        }
+        for (index, rewrite) in self.rewrites.iter().enumerate() {
+            let answer = rewrite.answer.trim();
+            if answer.parse::<IpAddr>().is_err() && !valid_dns_name(answer) {
+                return Err(ConfigError::Invalid(format!(
+                    "rewrites[{index}].answer needs an IP address or DNS name: '{answer}'"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// The downloader knows only http and https; anything else would be stored and then fail on
+/// every refresh.
+fn valid_http_url(raw: &str) -> bool {
+    let rest = raw
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| raw.trim().strip_prefix("http://"));
+    rest.and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|authority| !authority.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::entries::LocalAnswer;
+    use crate::settings::testing::saved_with_advisory;
+
+    #[test]
+    /// A zone listed twice has no single action, and records outside static and redirect zones are
+    /// used nowhere.
+    fn ambiguous_or_unused_local_zone_values_are_rejected() {
+        for text in [
+            "local_zones = [{ name = \"corp.example\", kind = \"deny\" }, { name = \"Corp.Example.\", kind = \"transparent\" }]\n",
+            "local_zones = [{ name = \"corp.example\", kind = \"deny\", records = [\"192.0.2.1\"] }]\n",
+            "local_zones = [{ name = \"a.corp.example\", kind = \"transparent\", records = [\"192.0.2.1\"] }]\n",
+        ] {
+            assert!(Config::from_toml_str(text).is_err(), "{text:?}");
+        }
+        Config::from_toml_str(
+            "local_zones = [{ name = \"corp.example\", kind = \"deny\" }, { name = \"api.corp.example\", kind = \"transparent\" }, { name = \".\", kind = \"refuse\" }]\n",
+        )
+        .expect("겹치는 영역과 루트 영역은 받아들인다");
+        Config::from_toml_str(
+            "backend = \"split\"\nsplit_recurse = [\"corp.example\"]\nsplit_forward = [\"public.example\"]\n",
+        )
+        .expect("겹치지 않는 분할 이름은 받아들인다");
+    }
+
+    #[test]
+    /// A bare value in static, or a name outside the zone, has no name to answer for. A name on a
+    /// redirect value suggests per-name answers, but the whole zone gets the same one.
+    fn static_and_redirect_records_follow_their_kind() {
+        for text in [
+            "local_zones = [{ name = \"corp.example\", kind = \"static\", records = [\"192.0.2.1\"] }]
+",
+            "local_zones = [{ name = \"corp.example\", kind = \"static\", records = [\"www.other.example 192.0.2.1\"] }]
+",
+            "local_zones = [{ name = \"corp.example\", kind = \"static\", records = [\"xcorp.example 192.0.2.1\"] }]
+",
+            "local_zones = [{ name = \"corp.example\", kind = \"static\", records = [\"www.corp.example 192.0.2.1\", \"www.corp.example alias.example\"] }]
+",
+            "local_zones = [{ name = \"corp.example\", kind = \"static\", records = [\"www.corp.example a.example\", \"www.corp.example b.example\"] }]
+",
+            "local_zones = [{ name = \"corp.example\", kind = \"redirect\", records = [\"www.corp.example 192.0.2.1\"] }]
+",
+        ] {
+            assert!(Config::from_toml_str(text).is_err(), "{text:?}");
+        }
+        let cfg = Config::from_toml_str(
+            "local_zones = [{ name = \"corp.example\", kind = \"static\", records = [\"corp.example 192.0.2.1\", \"WWW.corp.example. 192.0.2.2\", \"www.corp.example 2001:db8::2\", \"mail.corp.example www.corp.example\"] }]
+",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.local_zones[0].answers().unwrap(),
+            vec![
+                (
+                    "corp.example".to_string(),
+                    LocalAnswer::Addresses(vec!["192.0.2.1".parse().unwrap()])
+                ),
+                (
+                    "www.corp.example".to_string(),
+                    LocalAnswer::Addresses(vec![
+                        "192.0.2.2".parse().unwrap(),
+                        "2001:db8::2".parse().unwrap()
+                    ])
+                ),
+                (
+                    "mail.corp.example".to_string(),
+                    LocalAnswer::Alias("www.corp.example".to_string())
+                ),
+            ]
+        );
+        let root = Config::from_toml_str(
+            "local_zones = [{ name = \".\", kind = \"static\", records = [\"router.lan 192.0.2.9\"] }]
+",
+        )
+        .unwrap();
+        assert_eq!(root.local_zones[0].answers().unwrap()[0].0, "router.lan");
+    }
+
+    #[test]
+    /// Unreachable URLs, port 0 and rewrite answers that are not names would show up only as
+    /// failure logs or broken answers after start.
+    fn unusable_urls_ports_and_rewrite_answers_are_rejected() {
+        for text in [
+            "blocklist_urls = [\"ftp://x/y\"]
+",
+            "rpz_urls = [\"notaurl\"]
+",
+            "rpz_urls = [\"https:///path\"]
+",
+            "cachedb_redis_port = 0
+",
+            "[[rewrites]]
+domain = \"rw.example\"
+answer = \"not valid answer!!\"
+",
+        ] {
+            assert!(Config::from_toml_str(text).is_err(), "{text:?}");
+        }
+        Config::from_toml_str(
+            "blocklist_urls = [\"https://lists.example/a.txt\"]
+rpz_urls = [\"http://rpz.example\"]
+[[rewrites]]
+domain = \"rw.example\"
+answer = \"target.example\"
+",
+        )
+        .expect("쓸 수 있는 값은 받아들인다");
+    }
+
+    #[test]
+    fn custom_block_requires_ip() {
+        let toml = r#"block_response = "custom""#;
+        assert!(saved_with_advisory(toml));
+        let toml = "block_response = \"custom\"\nblock_ipv4 = \"0.0.0.0\"\n";
+        assert!(Config::from_toml_str(toml).is_ok());
+    }
+}

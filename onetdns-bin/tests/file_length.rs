@@ -15,7 +15,6 @@ const OVER: &[(&str, usize)] = &[
     ("crates/onetdns-cluster/src/raft.rs", 3416),
     ("crates/onetdns-cluster/src/transport.rs", 2973),
     ("crates/onetdns-config/src/schema.rs", 3602),
-    ("crates/onetdns-config/src/settings.rs", 6337),
     ("crates/onetdns-control/dashboard/app.js", 3041),
     ("crates/onetdns-control/src/metrics.rs", 5233),
     ("crates/onetdns-control/src/querylog/store.rs", 1755),

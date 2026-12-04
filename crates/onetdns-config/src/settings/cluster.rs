@@ -1,0 +1,224 @@
+//! Cluster keys: peers and Raft.
+
+use std::net::{IpAddr, SocketAddr};
+
+use super::load::ConfigError;
+use crate::keys::Config;
+
+impl Config {
+    pub(super) fn check_cluster(&self) -> Result<(), ConfigError> {
+        for peer in &self.cluster_peers {
+            validate_cluster_peer_url(peer)?;
+        }
+
+        if self.cluster_raft {
+            if self.cluster_node_id == 0 {
+                return Err(ConfigError::Invalid(
+                    "With Raft, set `cluster_node_id` to a nonzero node number".into(),
+                ));
+            }
+            if self
+                .cluster_raft_listen
+                .as_deref()
+                .and_then(|address| address.trim().parse::<SocketAddr>().ok())
+                .is_none()
+            {
+                return Err(ConfigError::Invalid(
+                    "Set `cluster_raft_listen` to a numeric IP address and port that need no operating system DNS lookup"
+                        .into(),
+                ));
+            }
+            if self.cluster_raft_secret.len() < 32 {
+                return Err(ConfigError::Invalid(
+                    "With Raft, set `cluster_raft_secret` to at least 32 bytes".into(),
+                ));
+            }
+            if !is_hex_len(&self.cluster_raft_node_key, 64) {
+                return Err(ConfigError::Invalid(
+                    "cluster_raft needs a 64-digit hex Ed25519 seed in cluster_raft_node_key"
+                        .into(),
+                ));
+            }
+            let mut peer_ids = std::collections::HashSet::new();
+            let mut peer_pubkeys = std::collections::HashSet::new();
+            for peer in &self.cluster_raft_peers {
+                let Some((id, rest)) = peer.split_once('@') else {
+                    return Err(ConfigError::Invalid(format!(
+                        "Write each `cluster_raft_peers` entry as `node-number@IP-address:port#public-key`: '{peer}'"
+                    )));
+                };
+                let Some((addr, pubkey)) = rest.split_once('#') else {
+                    return Err(ConfigError::Invalid(format!(
+                        "Each cluster_raft_peers entry needs a 64-digit hex public key for node authentication: '{peer}'"
+                    )));
+                };
+                let Ok(id) = id.trim().parse::<u64>() else {
+                    return Err(ConfigError::Invalid(format!(
+                        "Invalid node ID in cluster_raft_peers: '{peer}'"
+                    )));
+                };
+                if id == 0
+                    || id == self.cluster_node_id
+                    || addr.trim().parse::<SocketAddr>().is_err()
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "Write `cluster_raft_peers` entries as `node-number@numeric-IP:port#public-key`, which needs no operating system DNS lookup: '{peer}'"
+                    )));
+                }
+                if !is_hex_len(pubkey.trim(), 64) {
+                    return Err(ConfigError::Invalid(format!(
+                        "The public key in `cluster_raft_peers` must be a 64-digit hex Ed25519 public key: '{peer}'"
+                    )));
+                }
+                if !peer_ids.insert(id) {
+                    return Err(ConfigError::Invalid(format!(
+                        "The same node ID appears twice in cluster_raft_peers: {id}"
+                    )));
+                }
+
+                if !peer_pubkeys.insert(pubkey.trim().to_ascii_lowercase()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "Several nodes in cluster_raft_peers use the same public key: '{peer}'"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn is_hex_len(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_cluster_peer_url(raw: &str) -> Result<(), ConfigError> {
+    let peer = raw.trim();
+    let Some(host_port) = peer
+        .strip_prefix("https://")
+        .or_else(|| peer.strip_prefix("http://"))
+    else {
+        return Err(ConfigError::Invalid(format!(
+            "`cluster_peers` entries must be `https://host[:port]`: '{raw}'"
+        )));
+    };
+    let authority = host_port.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    if host.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "A `cluster_peers` entry has no host: '{raw}'"
+        )));
+    }
+    if peer.starts_with("http://") {
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<IpAddr>()
+                .map(|ip| ip.is_loopback())
+                .unwrap_or(false);
+        if !loopback {
+            return Err(ConfigError::Invalid(format!(
+                "`cluster_peers` receive the control plane token, so use `https://` for peers that are not on loopback: '{raw}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onetdns_core::SecretString;
+
+    #[test]
+    fn raft_secrets_are_shared_and_redacted() {
+        let shared: SecretString = "cluster-shared-secret-32-bytes!!".to_string().into();
+        let node: SecretString = "0123456789abcdef0123456789abcdef".to_string().into();
+        let shared_clone = shared.clone();
+        let node_clone = node.clone();
+
+        assert_eq!(shared.as_ptr(), shared_clone.as_ptr());
+        assert_eq!(node.as_ptr(), node_clone.as_ptr());
+        assert_eq!(format!("{shared:?}"), "<redacted>");
+        assert_eq!(format!("{node:?}"), "<redacted>");
+    }
+
+    #[test]
+    /// Name resolution there would loop during startup.
+    fn raft_addresses_never_require_os_dns() {
+        let pubkey = "b".repeat(64);
+        let mut config = Config {
+            cluster_raft: true,
+            cluster_node_id: 1,
+            cluster_raft_listen: Some("127.0.0.1:7001".into()),
+            cluster_raft_peers: vec![format!("2@[::1]:7002#{pubkey}")],
+            cluster_raft_secret: "x".repeat(32).into(),
+            cluster_raft_node_key: "a".repeat(64).into(),
+            ..Config::default()
+        };
+        assert!(config.validate().is_ok());
+
+        config.cluster_raft_listen = Some("localhost:7001".into());
+        assert!(config.validate().is_err());
+
+        config.cluster_raft_listen = Some("127.0.0.1:7001".into());
+        config.cluster_raft_peers = vec![format!("2@raft-peer.example:7002#{pubkey}")];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    /// Without them anyone could join consensus. As a warning the check would pass and the server
+    /// still not start; a node without public keys drops out at runtime, so each such node would
+    /// lead alone and consensus would split.
+    fn raft_requires_node_key_and_peer_pubkeys() {
+        let pubkey = "b".repeat(64);
+        let base = Config {
+            cluster_raft: true,
+            cluster_node_id: 1,
+            cluster_raft_listen: Some("127.0.0.1:7001".into()),
+            cluster_raft_peers: vec![format!("2@127.0.0.1:7002#{pubkey}")],
+            cluster_raft_secret: "x".repeat(32).into(),
+            cluster_raft_node_key: "a".repeat(64).into(),
+            ..Config::default()
+        };
+        assert!(base.validate().is_ok());
+
+        let mut no_key = base.clone();
+        no_key.cluster_raft_node_key = String::new().into();
+        assert!(no_key.validate().is_err());
+
+        let mut short_secret = base.clone();
+        short_secret.cluster_raft_secret = "x".repeat(31).into();
+        assert!(short_secret.validate().is_err());
+
+        let mut no_peer_key = base.clone();
+        no_peer_key.cluster_raft_peers = vec!["2@127.0.0.1:7002".into()];
+        assert!(no_peer_key.validate().is_err());
+
+        let mut dup_pubkey = base.clone();
+        dup_pubkey.cluster_raft_peers = vec![
+            format!("2@127.0.0.1:7002#{pubkey}"),
+            format!("3@127.0.0.1:7003#{}", pubkey.to_uppercase()),
+        ];
+        assert!(dup_pubkey.validate().is_err(), "중복 peer 공개키는 거부");
+    }
+
+    #[test]
+    fn cluster_peers_requires_https_off_loopback() {
+        assert!(Config::from_toml_str("cluster_peers = [\"http://127.0.0.1:8553\"]\n").is_ok());
+        assert!(Config::from_toml_str("cluster_peers = [\"http://localhost:8553\"]\n").is_ok());
+        assert!(Config::from_toml_str("cluster_peers = [\"http://[::1]:8553\"]\n").is_ok());
+        assert!(
+            Config::from_toml_str("cluster_peers = [\"https://node2.example:8553\"]\n").is_ok()
+        );
+
+        assert!(
+            Config::from_toml_str("cluster_peers = [\"http://node2.example:8553\"]\n").is_err()
+        );
+        assert!(Config::from_toml_str("cluster_peers = [\"http://10.0.0.2\"]\n").is_err());
+        assert!(Config::from_toml_str("cluster_peers = [\"node2.example\"]\n").is_err());
+        assert!(Config::from_toml_str("cluster_peers = [\"https://\"]\n").is_err());
+    }
+}
