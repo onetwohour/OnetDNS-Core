@@ -43,8 +43,12 @@ fn make_handler(
         };
         let mut writer = Writer::new();
         let sent = handler.respond(&request, &ctx, &mut |response| {
-            onetdns_runtime::encode_within(&request, response, &mut writer, budget);
-            Some(writer.buf.len())
+            Some(onetdns_runtime::encode_within(
+                &request,
+                response,
+                &mut writer,
+                budget,
+            ))
         });
         sent.then(|| writer.finish().ok()).flatten()
     }

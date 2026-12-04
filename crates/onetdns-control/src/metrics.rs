@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use onetdns_core::{json, MutexExt, SnapshotCell, Transport};
+use onetdns_core::{json, MutexExt, Sent, SnapshotCell, Transport};
 use onetdns_proto::suffix_map::SuffixMap;
 use onetdns_proto::{Name, RecordType};
 use std::sync::mpsc;
@@ -55,12 +55,13 @@ struct Pending {
 }
 
 /// Keeps the first query log record this thread makes without a response size until dropped, then
-/// adds the size given to [`PendingResponse::sent`]. The structured path records a query before a
-/// transport encodes the response, so the record could not carry the size otherwise.
+/// completes it with what [`PendingResponse::sent`] says went out. The structured path records a
+/// query before a transport encodes the response, so the record could not carry it otherwise.
 pub struct PendingResponse<'a> {
     /// None without a recorder, or inside another one, which then keeps the record.
     recorder: Option<&'a Recorder>,
-    size: usize,
+    /// Nothing until a response goes out.
+    sent: Sent,
 }
 
 impl<'a> PendingResponse<'a> {
@@ -68,12 +69,14 @@ impl<'a> PendingResponse<'a> {
         let recorder = recorder.filter(|_| {
             PENDING.with_borrow_mut(|pending| !std::mem::replace(&mut pending.open, true))
         });
-        PendingResponse { recorder, size: 0 }
+        PendingResponse {
+            recorder,
+            sent: Sent::default(),
+        }
     }
 
-    /// The response went out in `size` bytes; 0 when nothing did.
-    pub fn sent(&mut self, size: usize) {
-        self.size = size;
+    pub fn sent(&mut self, sent: Sent) {
+        self.sent = sent;
     }
 }
 
@@ -91,8 +94,7 @@ impl Drop for PendingResponse<'_> {
             if pending.record.is_empty() {
                 return;
             }
-            let size = u16::try_from(self.size).unwrap_or(u16::MAX);
-            record::add_response_size(&mut pending.record, size);
+            record::add_response(&mut pending.record, self.sent);
             recorder.push(
                 &pending.record,
                 pending.transport,
@@ -5168,11 +5170,11 @@ mod tests {
             record("kept.example", 0);
             {
                 let mut inner = PendingResponse::open(Some(&recorder));
-                inner.sent(1);
+                inner.sent(Sent::whole(1));
             }
             record("second.example", 0);
             record("known.example", 77);
-            pending.sent(300);
+            pending.sent(Sent::whole(300));
         }
         {
             let _unsent = PendingResponse::open(Some(&recorder));

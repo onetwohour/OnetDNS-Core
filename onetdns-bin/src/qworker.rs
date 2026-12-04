@@ -286,12 +286,12 @@ pub fn handler_resolver(handler: Arc<NativeServer>) -> ResolveFn {
         let mut answer = None;
         handler.respond(&req, &ctx, &mut |response| {
             let wire = response.try_encode().ok()?;
-            let size = wire.len();
+            let sent = onetdns_core::Sent::whole(wire.len());
             answer = Some(ResolvedAnswer {
                 wire,
                 max_age: crate::doh::http_freshness_secs(response),
             });
-            Some(size)
+            Some(sent)
         });
         answer
     })

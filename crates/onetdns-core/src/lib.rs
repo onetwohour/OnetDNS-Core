@@ -79,6 +79,23 @@ pub fn alloc_class_size(size: usize, align: usize) -> usize {
     }
 }
 
+/// A response as it went out to the client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub bytes: usize,
+    /// It did not fit, so it went out cut, with TC set and without its answers.
+    pub truncated: bool,
+}
+
+impl Sent {
+    pub fn whole(bytes: usize) -> Sent {
+        Sent {
+            bytes,
+            truncated: false,
+        }
+    }
+}
+
 /// Locks a mutex even when a panicking thread poisoned it.
 ///
 /// Unwrapping a poisoned lock would spread one request's panic to every later request that

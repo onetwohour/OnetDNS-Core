@@ -4891,7 +4891,7 @@ fn structured_responses_log_the_size_that_went_out() {
         let mut size = 0;
         assert!(s.respond(&q(name), &ctx(), &mut |response| {
             size = response.try_encode().unwrap().len();
-            Some(size)
+            Some(onetdns_core::Sent::whole(size))
         }));
         sizes.push((name, size));
     }
@@ -4909,6 +4909,40 @@ fn structured_responses_log_the_size_that_went_out() {
             "{name} 의 기록에 보낸 응답 크기가 없습니다"
         );
     }
+}
+
+#[test]
+/// The client got TC and none of the answers, and asks again over TCP.
+fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
+    let (recorder, stats) = querylog_recorder();
+    let s = server("||cut.test^$dnsrewrite=192.0.2.7\n").with_recorder(Some(recorder));
+    let request = q("cut.test");
+    // Fits the question but not the answer.
+    let limit = 40;
+    let mut wire = onetdns_proto::Writer::new();
+    assert!(s.respond(&request, &ctx(), &mut |response| {
+        assert!(
+            !response.answers.is_empty() && response.try_encode().unwrap().len() > limit,
+            "대조군이 무효입니다: 자를 필요가 없는 응답입니다"
+        );
+        Some(onetdns_runtime::encode_within(
+            &request, response, &mut wire, limit,
+        ))
+    }));
+    let sent = Message::parse(&wire.buf).unwrap();
+    assert!(sent.header.truncated && sent.answers.is_empty());
+
+    let event = wait_for_event(&stats, "cut.test.");
+    assert_ne!(
+        event.flags & onetdns_control::flag::TRUNCATED,
+        0,
+        "잘린 응답의 기록에 TC 가 없습니다"
+    );
+    assert_eq!(
+        event.answers, "",
+        "클라이언트가 받지 못한 답이 기록에 남았습니다"
+    );
+    assert_eq!(usize::from(event.response_size), wire.buf.len());
 }
 
 #[test]
@@ -5819,8 +5853,7 @@ fn reactor_lane_records_query_events_like_the_sync_path() {
         let (sync_server, sync_stats) = parity_server_recording(authority, false);
         let responded = sync_server.respond(&request, &ctx(), &mut |response| {
             let mut w = onetdns_proto::Writer::new();
-            onetdns_runtime::encode_limited(&request, response, &mut w);
-            Some(w.buf.len())
+            Some(onetdns_runtime::encode_limited(&request, response, &mut w))
         });
         assert!(responded, "동기 응답");
         let sync_events = drain_recent(&sync_stats);

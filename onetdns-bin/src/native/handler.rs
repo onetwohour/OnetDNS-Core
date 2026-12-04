@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
 
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
-use onetdns_core::{AclDecision, FilterVerdict, RateDecision};
+use onetdns_core::{AclDecision, FilterVerdict, RateDecision, Sent};
 #[cfg(unix)]
 use onetdns_proto::Edns;
 use onetdns_proto::{DnsClass, Message, Name as ApName, RecordType as ApRt, ResponseCode};
@@ -51,16 +51,16 @@ impl Handler for NativeServer {
         &self,
         request: &Message,
         ctx: &RequestCtx,
-        send: &mut dyn FnMut(&Message) -> Option<usize>,
+        send: &mut dyn FnMut(&Message) -> Option<Sent>,
     ) -> bool {
         let mut pending = PendingResponse::open(self.events());
-        let Some(size) = self
+        let Some(sent) = self
             .handle(request, ctx)
             .and_then(|response| send(&response))
         else {
             return false;
         };
-        pending.sent(size);
+        pending.sent(sent);
         true
     }
 
@@ -274,7 +274,7 @@ impl Handler for NativeServer {
             if postprocess(&f, &mut resp, &request, ctx).is_err() {
                 return R::Fallback;
             }
-            onetdns_runtime::encode_limited(&request, &resp, out);
+            let sent = onetdns_runtime::encode_limited(&request, &resp, out);
             if out.buf.is_empty() {
                 return R::Fallback;
             }
@@ -293,7 +293,7 @@ impl Handler for NativeServer {
                 let qname = &request.questions[0].name;
                 let mut pending = PendingResponse::open(Some(recorder));
                 self.rec_final_answer(&client, &request, qname, qtype, &resp);
-                pending.sent(out.buf.len());
+                pending.sent(sent);
                 self.rec_latency(&client, Some(qname), timer.elapsed_us());
             }
             let qname = &request.questions[0].name;
@@ -471,15 +471,15 @@ impl Handler for NativeServer {
     ) -> bool {
         // A zone transfer is one response of many messages.
         let mut pending = PendingResponse::open(self.events());
-        let mut sent = 0usize;
+        let mut bytes = 0usize;
         let completed = self
             .emit_responses(request, ctx, &mut |message| {
                 emit(&message)
-                    .map(|size| sent = sent.saturating_add(size))
+                    .map(|size| bytes = bytes.saturating_add(size))
                     .is_some()
             })
             .is_some();
-        pending.sent(sent);
+        pending.sent(Sent::whole(bytes));
         completed
     }
 }
@@ -764,7 +764,7 @@ impl NativeServer {
                             Rcode::Code(block_rcode(&block, qtype).0),
                             rule.as_match(),
                         );
-                        pending.sent(out.buf.len());
+                        pending.sent(Sent::whole(out.buf.len()));
                         self.rec_latency(&client, Some(&qname), timer.elapsed_us());
                     }
                     return Wire::Respond;
@@ -780,8 +780,7 @@ impl NativeServer {
         let Some((response, completed)) = self.answer(&request, ctx) else {
             return Wire::Drop;
         };
-        onetdns_runtime::encode_limited(&request, &response, out);
-        pending.sent(out.buf.len());
+        pending.sent(onetdns_runtime::encode_limited(&request, &response, out));
         if out.buf.is_empty() {
             return Wire::Fallback;
         }

@@ -247,9 +247,12 @@ fn serve_conn(
         let mut answer = None;
         handler.respond(&request, &ctx, &mut |response| {
             let encoded = doh_answer(response);
-            let size = encoded.as_ref().ok().map(|doh| doh.body.len());
+            let sent = encoded
+                .as_ref()
+                .ok()
+                .map(|doh| onetdns_core::Sent::whole(doh.body.len()));
             answer = Some(encoded);
-            size
+            sent
         });
         answer.transpose()
     };

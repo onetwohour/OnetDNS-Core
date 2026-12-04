@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use onetdns_core::IpNet;
+use onetdns_core::{IpNet, Sent};
 
 pub use onetdns_proto::Message;
 
@@ -147,13 +147,14 @@ pub trait Handler: Send + Sync + 'static {
     /// `None` sends no response.
     fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message>;
 
-    /// Hands the response to `send`, which encodes and sends it and returns its encoded size, or
-    /// None when it could not; the handler gets to know the size. True when a response went out.
+    /// Hands the response to `send`, which encodes and sends it and says what went out, or None
+    /// when it could not; the handler gets to know the size and whether the response was cut. True
+    /// when a response went out.
     fn respond(
         &self,
         request: &Message,
         ctx: &RequestCtx<'_>,
-        send: &mut dyn FnMut(&Message) -> Option<usize>,
+        send: &mut dyn FnMut(&Message) -> Option<Sent>,
     ) -> bool {
         self.handle(request, ctx)
             .and_then(|response| send(&response))
@@ -277,9 +278,9 @@ pub trait Handler: Send + Sync + 'static {
         false
     }
 
-    /// Streams responses one at a time for stream transports. `emit` sends one as
-    /// [`Handler::respond`]'s `send` does, and the stream stops as soon as it returns None; true
-    /// when every response went out.
+    /// Streams responses one at a time for stream transports. `emit` encodes and sends one whole
+    /// and returns its size, and the stream stops as soon as it returns None; true when every
+    /// response went out.
     fn handle_stream(
         &self,
         request: &Message,

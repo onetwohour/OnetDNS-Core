@@ -207,8 +207,7 @@ impl NativeServer {
         reactor_response_edns(f, &mut resp, &cl.request);
         let _ = postprocess(f, &mut resp, &cl.request, &ctx);
         let mut w = onetdns_proto::Writer::with_limit(1232);
-        onetdns_runtime::encode_limited(&cl.request, &resp, &mut w);
-        pending.sent(w.buf.len());
+        pending.sent(onetdns_runtime::encode_limited(&cl.request, &resp, &mut w));
         if !w.buf.is_empty() {
             out.push((cl.src, w.buf));
         }
@@ -345,8 +344,7 @@ impl NativeServer {
             }
             self.rec_latency(&cl.client, Some(&q.name), timer.elapsed_us());
             w.clear();
-            onetdns_runtime::encode_limited(req, &resp, &mut w);
-            pending.sent(w.buf.len());
+            pending.sent(onetdns_runtime::encode_limited(req, &resp, &mut w));
             if w.buf.is_empty() {
                 continue;
             }

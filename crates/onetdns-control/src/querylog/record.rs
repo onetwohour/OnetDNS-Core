@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use onetdns_core::Transport;
+use onetdns_core::{Sent, Transport};
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 use crate::metrics::{Action, AnonymizePrefixes};
@@ -335,17 +335,41 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     out[start + LEN..start + LEN + 2].copy_from_slice(&len.to_le_bytes());
 }
 
-/// Adds the size of the response to `record`, the only record in it, encoded before the response
-/// was. A full record goes without it.
-pub(crate) fn add_response_size(record: &mut Vec<u8>, size: u16) {
-    if size == 0 || room(record, 0) < 5 {
-        return;
+/// Completes `record`, the only record in it, encoded before the response was. A response the
+/// transport cut reached the client without its answers, so the record drops them. A full record
+/// goes without the size.
+pub(crate) fn add_response(record: &mut Vec<u8>, sent: Sent) {
+    if sent.truncated {
+        let flags = u16::from_le_bytes([record[FLAGS], record[FLAGS + 1]]) | flag::TRUNCATED;
+        record[FLAGS..FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
+        if let Some(answers) = field_span(record, Tag::Answers) {
+            record.drain(answers);
+        }
     }
-    record.push(Tag::ResponseSize as u8);
-    record.extend_from_slice(&2u16.to_le_bytes());
-    record.extend_from_slice(&size.to_le_bytes());
+    let size = u16::try_from(sent.bytes).unwrap_or(u16::MAX);
+    if size != 0 && room(record, 0) >= 5 {
+        record.push(Tag::ResponseSize as u8);
+        record.extend_from_slice(&2u16.to_le_bytes());
+        record.extend_from_slice(&size.to_le_bytes());
+    }
     let len = record.len() as u16;
     record[LEN..LEN + 2].copy_from_slice(&len.to_le_bytes());
+}
+
+/// Where the field with `tag` lies in `record`, from its tag to the end of its value.
+fn field_span(record: &[u8], tag: Tag) -> Option<std::ops::Range<usize>> {
+    let mut at = HEADER_LEN + record[NAME_LEN] as usize;
+    while at + 3 <= record.len() {
+        let end = at + 3 + u16::from_le_bytes([record[at + 1], record[at + 2]]) as usize;
+        if end > record.len() {
+            return None;
+        }
+        if record[at] == tag as u8 {
+            return Some(at..end);
+        }
+        at = end;
+    }
+    None
 }
 
 /// Bytes a field value may still take in the record starting at `start`, after its tag and length.
@@ -830,16 +854,7 @@ impl<'a> RecordView<'a> {
     }
 
     fn field(&self, tag: Tag) -> Option<&'a [u8]> {
-        let mut at = HEADER_LEN + self.0[NAME_LEN] as usize;
-        while at + 3 <= self.0.len() {
-            let len = u16::from_le_bytes([self.0[at + 1], self.0[at + 2]]) as usize;
-            let value = self.0.get(at + 3..at + 3 + len)?;
-            if self.0[at] == tag as u8 {
-                return Some(value);
-            }
-            at += 3 + len;
-        }
-        None
+        field_span(self.0, tag).map(|span| &self.0[span.start + 3..span.end])
     }
 
     /// Bit `n` for each tag `n` below 32 the record has.
@@ -992,6 +1007,44 @@ mod tests {
             "없는 필드는 빈 값이어야 한다"
         );
         assert_eq!(record.response_size(), 512);
+    }
+
+    #[test]
+    fn a_cut_response_leaves_the_record_truncated_without_answers() {
+        let answers = [Record::new(
+            Name::from_str("a.example").unwrap(),
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+        )];
+        let before = EventDiag {
+            answers: Answers::Records(&answers),
+            response_size: 0,
+            ..diag()
+        };
+        for truncated in [false, true] {
+            let mut bytes = encode_one("a.example", &before);
+            add_response(
+                &mut bytes,
+                Sent {
+                    bytes: 300,
+                    truncated,
+                },
+            );
+            let record = RecordView::parse(&bytes).expect("고친 레코드를 읽지 못했다");
+            assert_eq!(record.bytes().len(), bytes.len());
+            assert_eq!(record.response_size(), 300);
+            assert_eq!(record.text(Tag::Rule), "||ads.example^");
+            assert_eq!(
+                record.flags() & flag::TRUNCATED != 0,
+                truncated,
+                "TC 플래그가 보낸 응답과 다르다"
+            );
+            assert_eq!(
+                record.field(Tag::Answers).is_some(),
+                !truncated,
+                "클라이언트가 받은 답과 기록의 답이 다르다"
+            );
+        }
     }
 
     #[test]
