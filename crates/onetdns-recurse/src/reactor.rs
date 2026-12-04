@@ -5,10 +5,10 @@
 //! Bugs here come from lifetimes, not decisions: if slots, deadlines, or budgets are not handed
 //! correctly between parent and child, resolutions leak or starve each other.
 
-use crate::{
-    make_query, questions_case_exact, response_usable_for_iteration, IterationContext,
-    IterationState, NextQuery, PendingReferral, Recursor, StepOutcome,
-};
+use crate::exchange::{make_query, questions_case_exact, MAX_EXCHANGES_PER_QUERY};
+use crate::response::response_usable_for_iteration;
+use crate::walk::{IterationContext, IterationState, NextQuery, PendingReferral, StepOutcome};
+use crate::Recursor;
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -179,7 +179,7 @@ impl Session {
     ) -> Option<Self> {
         let start = r
             .cached_walk_start(&qname, qtype, true)
-            .unwrap_or_else(|| crate::WalkStart::root(r.roots.clone()));
+            .unwrap_or_else(|| crate::walk::WalkStart::root(r.roots.clone()));
         Self::start_at(r, qname, qtype, start, budget, now)
     }
 
@@ -187,7 +187,7 @@ impl Session {
         r: &Recursor,
         qname: Name,
         qtype: RecordType,
-        start: crate::WalkStart,
+        start: crate::walk::WalkStart,
         budget: Duration,
         now: Instant,
     ) -> Option<Self> {
@@ -315,7 +315,7 @@ impl Session {
             live
         });
         if self.attempts.is_empty()
-            || (now >= self.ask_next_at && self.attempts.len() < crate::MAX_EXCHANGES_PER_QUERY)
+            || (now >= self.ask_next_at && self.attempts.len() < MAX_EXCHANGES_PER_QUERY)
         {
             if self.next_idx >= self.ladder.len() && self.attempts.is_empty() {
                 return Err(());
@@ -331,7 +331,7 @@ impl Session {
     fn next_wake(&self) -> Option<Instant> {
         let deadline = self.attempts.iter().map(|attempt| attempt.deadline).min();
         let ask_next = (self.next_idx < self.ladder.len()
-            && self.attempts.len() < crate::MAX_EXCHANGES_PER_QUERY)
+            && self.attempts.len() < MAX_EXCHANGES_PER_QUERY)
             .then_some(self.ask_next_at);
         deadline.into_iter().chain(ask_next).min()
     }
@@ -426,7 +426,7 @@ impl Session {
     ) -> Option<SessionEnd> {
         pending.addrs.extend(addrs);
 
-        pending.address_ttl = crate::min_optional_ttl(pending.address_ttl, addr_ttl);
+        pending.address_ttl = crate::ttl::min_optional_ttl(pending.address_ttl, addr_ttl);
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
         match r.finish_referral(&mut self.state, &ctx, pending) {
             StepOutcome::Done(final_msg) => Some(SessionEnd::Done(final_msg)),
@@ -458,7 +458,7 @@ struct RootCtx {
     dname_hops: usize,
 
     /// DNSSEC status so far; one broken link breaks the whole chain.
-    acc_status: crate::SecurityStatus,
+    acc_status: crate::validate::SecurityStatus,
 }
 
 enum SlotKind {
@@ -648,7 +648,7 @@ impl Reactor {
                         acc_answers: vec![],
                         cname_hops: 0,
                         dname_hops: 0,
-                        acc_status: crate::SecurityStatus::Secure,
+                        acc_status: crate::validate::SecurityStatus::Secure,
                     }),
                     parked: None,
                     awaiting: None,
@@ -871,7 +871,7 @@ impl Reactor {
                         let qtype = slot.session.qtype;
                         let chain = &slot.session.state.chain;
                         let validating = r.is_validating();
-                        if let Some(mut hop) = crate::alias_hop(&final_msg, qname, qtype) {
+                        if let Some(mut hop) = crate::alias::alias_hop(&final_msg, qname, qtype) {
                             let dname = hop.atype == RecordType::DNAME;
                             let (hops, limit, over) = if dname {
                                 (
@@ -917,7 +917,7 @@ impl Reactor {
                         }
                         let positive = final_msg.header.rcode
                             == onetdns_proto::ResponseCode::NoError.0
-                            && crate::has_direct_qtype_answer(&final_msg, qname, qtype);
+                            && crate::response::has_direct_qtype_answer(&final_msg, qname, qtype);
                         let ns_budget = slot.ns_budget;
                         self.complete_terminal(
                             r,
@@ -978,7 +978,7 @@ impl Reactor {
                                 if !r.server_eligible(ip) {
                                     return None;
                                 }
-                                ttl = crate::min_optional_ttl(ttl, Some(rec.ttl));
+                                ttl = crate::ttl::min_optional_ttl(ttl, Some(rec.ttl));
                                 Some(SocketAddr::new(ip, r.port))
                             })
                             .collect::<Vec<_>>();
@@ -1064,15 +1064,15 @@ impl Reactor {
                 msg.authorities = proof;
             }
             match root.acc_status.combine(status) {
-                crate::SecurityStatus::Secure => msg.header.authentic_data = true,
-                crate::SecurityStatus::Bogus(ede) if !r.permissive => {
-                    msg = crate::bogus_servfail(&msg, ede)
+                crate::validate::SecurityStatus::Secure => msg.header.authentic_data = true,
+                crate::validate::SecurityStatus::Bogus(ede) if !r.permissive => {
+                    msg = crate::validate::bogus_servfail(&msg, ede)
                 }
                 _ => {}
             }
         }
 
-        crate::sanitize_terminal_response(
+        crate::response::sanitize_terminal_response(
             &mut msg,
             &session.qname,
             session.qtype,
@@ -1111,7 +1111,7 @@ impl Reactor {
                 r,
                 zone.clone(),
                 RecordType::DNSKEY,
-                crate::WalkStart {
+                crate::walk::WalkStart {
                     zone: zone.clone(),
                     servers,
                     trust: None,
@@ -1167,7 +1167,7 @@ impl Reactor {
         {
             return;
         }
-        let next = crate::keyed_steps(&session.state.chain)
+        let next = crate::keys::keyed_steps(&session.state.chain)
             .enumerate()
             .skip(session.keys_seen)
             .find(|(_, step)| {
@@ -1282,7 +1282,7 @@ impl Reactor {
             return;
         };
         parked.addrs.extend(addrs);
-        parked.addr_ttl = crate::min_optional_ttl(parked.addr_ttl, addr_ttl);
+        parked.addr_ttl = crate::ttl::min_optional_ttl(parked.addr_ttl, addr_ttl);
 
         // Once a usable address exists, descend without resolving the remaining names. If those
         // addresses all fail, the sync path resolves the rest.
@@ -2432,7 +2432,7 @@ mod tests {
             "{msg:?}"
         );
         assert!(
-            elapsed >= crate::UNKNOWN_SERVER_PATIENCE && elapsed < SLOW_DELAY,
+            elapsed >= crate::exchange::UNKNOWN_SERVER_PATIENCE && elapsed < SLOW_DELAY,
             "둘째 서버에 물은 시점이 기대와 다릅니다: {elapsed:?}"
         );
     }

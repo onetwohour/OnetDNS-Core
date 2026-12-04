@@ -1,0 +1,252 @@
+//! Test fixtures: fake authoritative servers, signed zone hierarchies, and their records.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+
+use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
+
+pub(crate) fn name_key(name: &str) -> Vec<u8> {
+    Name::from_str(name).unwrap().canonical_key()
+}
+
+pub(crate) fn base(req: &Message) -> Message {
+    Message {
+        header: Header {
+            id: req.header.id,
+            response: true,
+            recursion_desired: req.header.recursion_desired,
+            ..Default::default()
+        },
+        questions: req.questions.clone(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn spawn_server(
+    bind_ip: &str,
+    port: u16,
+    respond: impl Fn(&Message) -> Message + Send + 'static,
+) -> SocketAddr {
+    let addr: SocketAddr = format!("{bind_ip}:{port}").parse().unwrap();
+    let sock = UdpSocket::bind(addr).unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Ok(req) = Message::parse(&buf[..n]) {
+                let _ = sock.send_to(&respond(&req).try_encode().unwrap(), from);
+            }
+        }
+    });
+    addr
+}
+
+pub(crate) fn referral(req: &Message, zone: &str, ns: &str, glue: Ipv4Addr) -> Message {
+    let mut m = base(req);
+    m.header.authoritative = false;
+    m.authorities.push(Record::new(
+        Name::from_str(zone).unwrap(),
+        172800,
+        RData::Ns(Name::from_str(ns).unwrap()),
+    ));
+    m.additionals.push(Record::new(
+        Name::from_str(ns).unwrap(),
+        172800,
+        RData::A(glue),
+    ));
+    m
+}
+
+pub(crate) fn a_answer(req: &Message, ip: Ipv4Addr) -> Message {
+    let mut m = base(req);
+    m.header.authoritative = true;
+    if let Some(q) = req.questions.first() {
+        m.answers
+            .push(Record::new(q.name.clone(), 300, RData::A(ip)));
+    }
+    m
+}
+
+pub(crate) fn ecdsa_key(seed: u8) -> (p256::ecdsa::SigningKey, onetdns_dnssec::Dnskey) {
+    let sk = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    let point = sk.verifying_key().to_sec1_point(false);
+    let dnskey = onetdns_dnssec::Dnskey {
+        flags: 257,
+        protocol: 3,
+        algorithm: 13,
+        public_key: point.as_bytes()[1..].to_vec(),
+    };
+    (sk, dnskey)
+}
+
+pub(crate) fn dnskey_rec(owner: &str, key: &onetdns_dnssec::Dnskey) -> Record {
+    Record::new(
+        Name::from_str(owner).unwrap(),
+        3600,
+        RData::Unknown(48, key.rdata_bytes()),
+    )
+}
+
+pub(crate) fn nsec_rec(owner: &str, next: &str, types: &[u16]) -> Record {
+    let mut rdata = Vec::new();
+    for label in next.trim_end_matches('.').split('.') {
+        rdata.push(label.len() as u8);
+        rdata.extend_from_slice(label.as_bytes());
+    }
+    rdata.push(0);
+    let max = types.iter().copied().max().unwrap_or(0);
+    let nbytes = (max / 8 + 1) as usize;
+    let mut bm = vec![0u8; nbytes];
+    for &t in types {
+        bm[(t / 8) as usize] |= 0x80 >> (t % 8);
+    }
+    rdata.push(0);
+    rdata.push(nbytes as u8);
+    rdata.extend_from_slice(&bm);
+    Record::new(
+        Name::from_str(owner).unwrap(),
+        3600,
+        RData::Unknown(47, rdata),
+    )
+}
+
+pub(crate) fn rrsig_rec(
+    sk: &p256::ecdsa::SigningKey,
+    key: &onetdns_dnssec::Dnskey,
+    signer: &str,
+    type_covered: u16,
+    rrset: &[Record],
+) -> Record {
+    use p256::ecdsa::{signature::Signer, Signature};
+    let owner = rrset[0].name.clone();
+    let mut sig = onetdns_dnssec::Rrsig {
+        type_covered,
+        algorithm: 13,
+        labels: owner.num_labels() as u8,
+        original_ttl: 3600,
+        expiration: 0x7FFF_FFFF,
+        inception: 0,
+        key_tag: key.key_tag(),
+        signer: Name::from_str(signer).unwrap(),
+        signature: vec![],
+    };
+    let s: Signature = sk.sign(&onetdns_dnssec::signed_data(&sig, rrset));
+    sig.signature = s.to_bytes().to_vec();
+    Record::new(owner, 3600, RData::Unknown(46, sig.rdata_bytes()))
+}
+
+#[cfg(unix)]
+pub(crate) fn drive_lane(
+    reactor: &mut crate::reactor::Reactor,
+    rec: &crate::Recursor,
+) -> Option<crate::reactor::Completion> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let mut fds = Vec::new();
+        let mut map = Vec::new();
+        reactor.collect_pollfds(&mut fds, &mut map);
+        if fds.is_empty() {
+            return None;
+        }
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+        let now = Instant::now();
+        let mut out = Vec::new();
+        if rc > 0 {
+            reactor.pump(rec, &fds, 0, &map, now, &mut out);
+        }
+        reactor.on_tick(rec, now, &mut out);
+        if let Some(first) = out.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+pub(crate) const COHOSTED_TARGET: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 50);
+
+/// The root delegates to parent.test. The zone server answers the child's NS authoritatively,
+/// answers the empty non-terminal myaddr.l.parent.test with NXDOMAIN, and answers DS queries
+/// with the parent's DS in the answer section, counting them. Returns the root address and the
+/// DS query count.
+pub(crate) fn spawn_cohosted_zones(
+    root_ip: Ipv4Addr,
+    zone_ip: Ipv4Addr,
+    port: u16,
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    fn name(text: &str) -> Name {
+        Name::from_str(text).unwrap()
+    }
+    fn soa(apex: &str) -> Record {
+        Record::new(
+            name(apex),
+            300,
+            RData::soa(onetdns_proto::Soa {
+                mname: name("ns.parent.test"),
+                rname: name("hostmaster.parent.test"),
+                serial: 1,
+                refresh: 3600,
+                retry: 600,
+                expire: 86_400,
+                minimum: 300,
+            }),
+        )
+    }
+
+    spawn_server(&root_ip.to_string(), port, move |req| {
+        let mut m = base(req);
+        m.authorities.push(Record::new(
+            name("parent.test"),
+            3600,
+            RData::Ns(name("ns.parent.test")),
+        ));
+        m.additionals
+            .push(Record::new(name("ns.parent.test"), 3600, RData::A(zone_ip)));
+        m
+    });
+    let ds_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = ds_queries.clone();
+    spawn_server(&zone_ip.to_string(), port, move |req| {
+        let q = req.questions.first().unwrap().clone();
+        let asked = q.name.to_ascii_lower();
+        let mut m = base(req);
+        m.header.authoritative = true;
+        match (asked.as_str(), q.qtype) {
+            ("l.parent.test", RecordType::NS) => {
+                m.answers.push(Record::new(
+                    name("l.parent.test"),
+                    3600,
+                    RData::Ns(name("ns.parent.test")),
+                ));
+                m.additionals
+                    .push(Record::new(name("ns.parent.test"), 3600, RData::A(zone_ip)));
+            }
+            ("l.parent.test", RecordType::DS) => {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let ds = onetdns_dnssec::Ds {
+                    key_tag: 4321,
+                    algorithm: 13,
+                    digest_type: 2,
+                    digest: vec![5; 32],
+                };
+                m.answers.push(Record::new(
+                    name("l.parent.test"),
+                    300,
+                    RData::Unknown(RecordType::DS.0, ds.rdata_bytes()),
+                ));
+            }
+            ("myaddr.l.parent.test", _) => {
+                m.header.rcode = ResponseCode::NXDomain.0;
+                m.authorities.push(soa("l.parent.test"));
+            }
+            ("o-o.myaddr.l.parent.test", RecordType::A) => {
+                m.answers
+                    .push(Record::new(q.name, 60, RData::A(COHOSTED_TARGET)));
+            }
+            (other, _) if other.ends_with("l.parent.test") => {
+                m.authorities.push(soa("l.parent.test"));
+            }
+            _ => m.authorities.push(soa("parent.test")),
+        }
+        m
+    });
+    (SocketAddr::new(IpAddr::V4(root_ip), port), ds_queries)
+}

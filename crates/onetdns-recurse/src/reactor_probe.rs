@@ -3,9 +3,19 @@
 //!
 //! Ignored by default; it runs only when environment variables name the query list and upstream.
 
-use super::*;
 use std::io::ErrorKind;
+use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
+
+use onetdns_proto::{Message, Name, Question, RData, Record, RecordType, ResponseCode};
+
+use crate::exchange::{make_query, questions_case_exact};
+use crate::response::response_usable_for_iteration;
+use crate::walk::{
+    IterationContext, IterationState, NextQuery, PendingReferral, StepOutcome, WalkStart,
+};
+use crate::Recursor;
 
 struct Exchange {
     sent: Message,
