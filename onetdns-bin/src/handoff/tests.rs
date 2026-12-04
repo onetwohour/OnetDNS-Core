@@ -467,6 +467,13 @@ fn the_statistics_carry_over_to_the_successor() {
         "the successor did not count every answered query once",
         || stats.metrics.snapshot().total == answered,
     );
+    // Workers count a query as they record it; the log gets it when the collector drains them.
+    wait_until("the successor did not log every answered query", || {
+        stats
+            .recent(1)
+            .first()
+            .is_some_and(|event| event.id >= answered)
+    });
     let ids: Vec<u64> = stats
         .recent(usize::MAX)
         .iter()
