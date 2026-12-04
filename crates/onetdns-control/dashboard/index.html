@@ -323,7 +323,7 @@
       <sc-if value="{{ isQuerylog }}">
       <div class="od-page">
         <section class="od-card">
-          <div class="od-band" data-mform="" style="align-items:center">
+          <div class="od-band" data-mform="" style="align-items:center;border-bottom:0;padding-bottom:0">
             <div data-readonly-safe="" class="od-input" style="display:flex;align-items:center;gap:8px;min-width:200px;padding:8px 12px">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
               <input aria-label="질의 로그 검색" data-k="qlText" value="{{ forms.qlText }}" onInput="{{ onForm }}" placeholder="도메인 또는 클라이언트 검색" style="flex:1;min-width:0;border:0;background:none;outline:none;font:inherit;font-size:13px;color:var(--fg)">
@@ -331,8 +331,13 @@
             <div data-readonly-safe="" data-query-actions="" style="display:flex;flex-wrap:wrap;gap:4px;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:3px">
               <sc-for list="{{ actionFilters }}" as="f" hint-placeholder-count="4"><button onClick="{{ f.onClick }}" style="{{ f.style }}">{{ f.label }}</button></sc-for>
             </div>
-            <div data-readonly-safe="" onClick="{{ dd.qlTransport.toggle }}" onKeyDown="{{ dd.qlTransport.keyDown }}" role="button" tabIndex="0" aria-haspopup="listbox" aria-expanded="{{ dd.qlTransport.open }}" aria-label="{{ dd.qlTransport.ariaLabel }}" class="od-input" style="flex:0 0 auto;min-width:118px;display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;font-weight:500"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ dd.qlTransport.label }}</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"></path></svg></div>
             <button onClick="{{ clearLog }}" class="od-btn" style="display:flex;align-items:center;gap:6px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2m-9 0v14a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V6"></path></svg>비우기</button>
+          </div>
+          <div class="od-band" data-readonly-safe="" style="align-items:center;padding-top:8px">
+            <input aria-label="클라이언트 ID" data-k="qlClientId" value="{{ forms.qlClientId }}" onInput="{{ onForm }}" placeholder="클라이언트 ID" class="od-input" style="flex:0 1 150px;min-width:120px;font-size:12.5px">
+            <sc-for list="{{ qlDropdowns }}" as="d" hint-placeholder-count="5"><div onClick="{{ d.toggle }}" onKeyDown="{{ d.keyDown }}" role="button" tabIndex="0" aria-haspopup="listbox" aria-expanded="{{ d.open }}" aria-label="{{ d.ariaLabel }}" class="od-input" style="flex:0 0 auto;min-width:118px;display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;font-weight:500"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ d.label }}</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"></path></svg></div></sc-for>
+            <sc-if value="{{ qlCustomRange }}"><input type="datetime-local" aria-label="시작 시각" data-k="qlSince" value="{{ forms.qlSince }}" onInput="{{ onForm }}" class="od-input" style="flex:0 0 auto;min-width:0;font-size:12.5px"></sc-if>
+            <sc-if value="{{ qlCustomRange }}"><input type="datetime-local" aria-label="끝 시각" data-k="qlUntil" value="{{ forms.qlUntil }}" onInput="{{ onForm }}" class="od-input" style="flex:0 0 auto;min-width:0;font-size:12.5px"></sc-if>
           </div>
           <div data-querylog-table="" class="od-scroll">
             <div data-querylog-inner="" style="min-width:724px">
@@ -4307,6 +4312,9 @@ Object.assign(I18N.zh, {
 Object.assign(I18N.en, {'적용 중…':'Applying…','처리 중…':'Working…','필터 적용 중…':'Applying filter…','필터를 적용하지 못했습니다':'Could not apply the filter'});
 Object.assign(I18N.ja, {'적용 중…':'適用中…','처리 중…':'処理中…','필터 적용 중…':'フィルターを適用中…','필터를 적용하지 못했습니다':'フィルターを適用できませんでした'});
 Object.assign(I18N.zh, {'적용 중…':'正在应用…','처리 중…':'正在处理…','필터 적용 중…':'正在应用过滤器…','필터를 적용하지 못했습니다':'无法应用过滤器'});
+Object.assign(I18N.en, {'모든 응답 코드':'All response codes','모든 유형':'All types','모든 플래그':'All flags','캐시 미적중':'Cache misses','인증된 클라이언트':'Authenticated clients','모든 기간':'All time','직접 지정':'Custom range','시작 시각':'From','끝 시각':'To'});
+Object.assign(I18N.ja, {'모든 응답 코드':'すべての応答コード','모든 유형':'すべての種類','모든 플래그':'すべてのフラグ','캐시 미적중':'キャッシュミス','인증된 클라이언트':'認証済みクライアント','모든 기간':'全期間','직접 지정':'期間を指定','시작 시각':'開始時刻','끝 시각':'終了時刻'});
+Object.assign(I18N.zh, {'모든 응답 코드':'所有响应码','모든 유형':'所有类型','모든 플래그':'所有标志','캐시 미적중':'缓存未命中','인증된 클라이언트':'已认证客户端','모든 기간':'全部时间','직접 지정':'自定义时间','시작 시각':'开始时间','끝 시각':'结束时间'});
 Object.assign(I18N.ko, {'The filter build stopped unexpectedly':'필터를 만드는 작업이 비정상적으로 끝났습니다'});
 Object.assign(I18N.ja, {'The filter build stopped unexpectedly':'フィルターの構築が異常終了しました'});
 Object.assign(I18N.zh, {'The filter build stopped unexpectedly':'过滤器构建意外中止'});
@@ -4835,6 +4843,12 @@ function clientSetupForms(){
 const UPDATE_VISIT_CHECK_AGE = 60*60;
 // Query log entries kept in the browser, live and paused alike.
 const LOG_CAP = 5000;
+// Query log filters. A range is milliseconds back from now.
+const QL_RANGES = [['1h','최근 1시간',3600e3],['24h','최근 24시간',86400e3],['7d','최근 7일',7*86400e3]];
+const QL_RCODES = ['NOERROR','NXDOMAIN','SERVFAIL','REFUSED','FORMERR','NOTIMP','DROPPED'];
+const QL_QTYPES = ['A','AAAA','HTTPS','SVCB','CNAME','MX','TXT','PTR','SRV','NS','SOA','CAA','DS','DNSKEY','NAPTR','ANY'];
+// DNS flags by their name in the query log, with how the dashboard shows them.
+const DNS_FLAGS = [['secure','AD'],['authoritative','AA'],['truncated','TC'],['rd','RD'],['cd','CD'],['do','DO'],['edns','EDNS']];
 
 class Component extends DCLogic {
   seq = 1;
@@ -4960,7 +4974,7 @@ class Component extends DCLogic {
     hover: null,
     drawer: null,
     toasts: [],
-    forms: { qlText:'', qlAction:'all', qlTransport:'all',
+    forms: { qlText:'', qlAction:'all', qlTransport:'all', qlRcode:'all', qlQtype:'all', qlFlag:'all', qlRange:'all', qlSince:'', qlUntil:'', qlClientId:'',
              block:'', allowD:'', ruleText:'', ruleType:'block', subName:'', subUrl:'',
              clName:'', clId:'', exQname:'', exQtype:'A', exClient:'',
              upAddr:'', zoneName:'', zoneOrigin:'', zoneText:'', recName:'', recType:'A', recVal:'', config:'', acmeMethod:'DNS-01',
@@ -6362,8 +6376,14 @@ class Component extends DCLogic {
   };
   setQpsRange=(r)=>()=>{ this._snapY=true; this.setState({qpsRange:r},()=>this.sendSocket({type:'history',range:r})); };
   setForm(k,v){ this.setState(s=>({forms:{...s.forms,[k]:v}})); }
+  qlDropdowns(){ const f=this.state.forms,pick=k=>v=>this.setForm(k,v); return [
+    this.mkDropdown('qlTransport',f.qlTransport,[['all','모든 전송'],...Object.entries(this.TRANSPORT).map(([key,T])=>[key,T.label])],pick('qlTransport')),
+    this.mkDropdown('qlRcode',f.qlRcode,[['all','모든 응답 코드'],...QL_RCODES.map(c=>[c,c])],pick('qlRcode')),
+    this.mkDropdown('qlQtype',f.qlQtype,[['all','모든 유형'],...QL_QTYPES.map(t=>[t,t])],pick('qlQtype')),
+    this.mkDropdown('qlFlag',f.qlFlag,[['all','모든 플래그'],['cache_hit','캐시 적중'],['!cache_hit','캐시 미적중'],...DNS_FLAGS,['authenticated','인증된 클라이언트']],pick('qlFlag')),
+    this.mkDropdown('qlRange',f.qlRange,[['all','모든 기간'],...QL_RANGES,['custom','직접 지정']],pick('qlRange'))
+  ]; }
   ddSet(){ const f=this.state.forms; return {
-    qlTransport:this.mkDropdown('qlTransport',f.qlTransport,[['all','모든 전송'],...Object.entries(this.TRANSPORT).map(([key,T])=>[key,T.label])],v=>this.setForm('qlTransport',v)),
     recType:this.mkDropdown('recType',f.recType,[['A','A'],['AAAA','AAAA'],['CNAME','CNAME'],['MX','MX'],['TXT','TXT'],['NS','NS']],v=>this.setForm('recType',v)),
     exQtype:this.mkDropdown('exQtype',f.exQtype,[['A','A'],['AAAA','AAAA'],['HTTPS','HTTPS'],['MX','MX'],['TXT','TXT']],v=>this.setForm('exQtype',v)),
     acmeMethod:this.mkDropdown('acmeMethod',f.acmeMethod,[['HTTP-01','HTTP-01'],['DNS-01','DNS-01']],v=>this.setForm('acmeMethod',v))
@@ -6747,27 +6767,42 @@ class Component extends DCLogic {
    * 필터가 있으면 브라우저가 받은 최근 질의가 아니라 서버에 쌓인 기록 전체에서 찾는다.
    * 응답이 오기 전까지는 받은 질의 안에서 거른 결과를 보인다.
    */
-  qlSearchKey(f){ return [f.qlText.trim(),f.qlAction,f.qlTransport].join('\n'); }
+  qlFilter(f){
+    const p={},put=(k,v)=>{if(v&&v!=='all')p[k]=String(v);};
+    put('q',f.qlText.trim());put('action',f.qlAction);put('transport',f.qlTransport);
+    put('rcode',f.qlRcode);put('qtype',f.qlQtype);put('client_id',f.qlClientId.trim());
+    if(f.qlFlag.startsWith('!'))put('not_flags',f.qlFlag.slice(1));else put('flags',f.qlFlag);
+    if(f.qlRange==='custom'){put('since',Date.parse(f.qlSince));put('until',Date.parse(f.qlUntil));}
+    else put('range',f.qlRange);
+    return p;
+  }
+  // A recent range stays a name until a search starts, so the search key does not move with the clock.
+  qlPinned({range,...p}){ const r=QL_RANGES.find(x=>x[0]===range); if(r)p.since=String(Date.now()-r[2]); return p; }
+  qlSearchKey(f){ return new URLSearchParams(this.qlFilter(f)).toString(); }
+  // Matches a row the way the server matches these search parameters.
+  qlRowFilter(p){
+    const since=Number(p.since||0),until=p.until?Number(p.until):Infinity,q=(p.q||'').toLowerCase(),has=s=>s.toLowerCase().includes(q);
+    return r=>(!p.action||r.action===p.action)&&(!p.transport||r.transport===p.transport)
+      &&(!p.rcode||r.rcode===p.rcode)&&(!p.qtype||r.qtype===p.qtype)&&(!p.client_id||r.clientId===p.client_id)
+      &&(!p.flags||r.flags.includes(p.flags))&&!(p.not_flags&&r.flags.includes(p.not_flags))
+      &&r.tsMs>=since&&r.tsMs<until&&(!q||has(r.name)||has(r.client)||has(r.answers)||has(r.rule));
+  }
   scheduleQlSearch(){
     clearTimeout(this._qlSearchTimer);
-    const f=this.state.forms;
-    if(f.qlAction==='all'&&f.qlTransport==='all'&&!f.qlText.trim()){ this._qlSearchSeq=(this._qlSearchSeq||0)+1; if(this.state.qlSearch)this.setState({qlSearch:null}); return; }
+    if(!this.qlSearchKey(this.state.forms)){ this._qlSearchSeq=(this._qlSearchSeq||0)+1; if(this.state.qlSearch)this.setState({qlSearch:null}); return; }
     this._qlSearchTimer=setTimeout(()=>this.runQlSearch(false),300);
   }
   async runQlSearch(more){
     const f=this.state.forms,key=this.qlSearchKey(f),prev=this.state.qlSearch;
     if(more&&!(prev&&prev.key===key&&prev.next!=null))return;
-    const params=new URLSearchParams({limit:'100'}),text=f.qlText.trim();
-    if(text)params.set('q',text);
-    if(f.qlAction!=='all')params.set('action',f.qlAction);
-    if(f.qlTransport!=='all')params.set('transport',f.qlTransport);
-    if(more)params.set('before',String(prev.next));
+    // Later pages keep the time the first one was pinned to.
+    const params=more?prev.params:new URLSearchParams({limit:'100',...this.qlPinned(this.qlFilter(f))}).toString();
     const seq=this._qlSearchSeq=(this._qlSearchSeq||0)+1;
-    const r=await this.apiGet('/v1/querylog/search?'+params.toString());
+    const r=await this.apiGet('/v1/querylog/search?'+params+(more?'&before='+prev.next:''));
     if(seq!==this._qlSearchSeq)return;
     if(!r.ok||!r.body){this.toastMsg('검색 실패: '+this.errorText(r),true);return;}
     const rows=(r.body.queries||[]).map(ev=>this.transform(ev)),next=r.body.next_before==null?null:r.body.next_before;
-    this.setState(s=>({qlSearch:{key,rows:(more&&s.qlSearch?s.qlSearch.rows:[]).concat(rows),next}}));
+    this.setState(s=>({qlSearch:{key,params,rows:(more&&s.qlSearch?s.qlSearch.rows:[]).concat(rows),next}}));
   }
   clearLog=async()=>{if(!await this.confirmDestructive('서버의 최근 질의 로그를 모두 삭제하시겠습니까?'))return;const r=await this.apiSend('/v1/querylog/clear','POST');if(r.ok){this.setState({log:[],pausedEvents:[],qlSearch:null});this.toastMsg('서버의 최근 질의 로그를 비웠습니다');}else this.toastMsg('로그 삭제 실패: '+this.errorText(r),true);};
   hoverOn=(e)=>{ e.currentTarget.style.background='var(--surface2)'; };
@@ -6820,8 +6855,7 @@ class Component extends DCLogic {
     if(ev.upstream) stages.push({label:'응답 서버',val:this.t(ev.upstream)});
     const flags=ev.flags||[],authenticated=flags.includes('authenticated');
     if(ev.clientId||authenticated) stages.push({label:'클라이언트 ID',val:(ev.clientId||'—')+(authenticated?' ('+this.t('인증됨')+')':'')});
-    const bits={secure:'AD',authoritative:'AA',truncated:'TC',rd:'RD',cd:'CD',do:'DO',edns:'EDNS'};
-    const shown=Object.keys(bits).filter(f=>flags.includes(f)).map(f=>bits[f]);
+    const shown=DNS_FLAGS.filter(([flag])=>flags.includes(flag)).map(([,abbr])=>abbr);
     if(shown.length) stages.push({label:'DNS 플래그',val:shown.join(' ')});
     if(ev.responseSize>0) stages.push({label:'응답 크기',val:ev.responseSize.toLocaleString(this.locale())+' B'});
     if(ev.latencyUs>0) stages.push({label:'처리시간',val:ev.latency});
@@ -7102,7 +7136,7 @@ class Component extends DCLogic {
    */
   qlEmptyEl(){
     const R=React.createElement,f=this.state.forms;
-    const filtering=f.qlAction!=='all'||f.qlTransport!=='all'||!!f.qlText;
+    const filtering=!!this.qlSearchKey(f);
     const text=!this.state.security.querylog
       ? this.t('질의 로그가 꺼져 있습니다. 설정에서 켜면 여기에 질의가 쌓입니다.')
       : filtering?this.t('필터와 일치하는 질의가 없습니다.'):this.t('아직 기록된 질의가 없습니다.');
@@ -7262,24 +7296,15 @@ class Component extends DCLogic {
 
     const f=s.forms;
     const localizedForms={...s.forms,certFileName:this.t(s.forms.certFileName),keyFileName:this.t(s.forms.keyFileName),revocationFileName:this.t(s.forms.revocationFileName),restoreFileName:this.t(s.forms.restoreFileName)};
-    const qlText=f.qlText.toLowerCase();
-    const qlQueryMatches=r=>(f.qlAction==='all'||r.action===f.qlAction)&&(f.qlTransport==='all'||r.transport===f.qlTransport);
-    // 조회 안의 질의 하나라도 맞으면 조회 전체를 보인다. 실패한 AAAA 를 찾을 때 같은 조회의
-    // 성공한 A 가 곁에 있어야 무엇이 어긋났는지 읽힌다.
-    const qlSearch=s.qlSearch&&s.qlSearch.key===this.qlSearchKey(f)?s.qlSearch:null;
-    const qlMatched=qlSearch?qlSearch.rows:s.log.filter(r=>{
-      if(f.qlAction!=='all' && r.action!==f.qlAction) return false;
-      if(f.qlTransport!=='all' && r.transport!==f.qlTransport) return false;
-      if(f.qlText){ const q=f.qlText.toLowerCase(); if(!r.name.toLowerCase().includes(q) && !r.client.toLowerCase().includes(q)) return false; }
-      return true;
-    });
+    const qlKey=this.qlSearchKey(f),qlSearch=s.qlSearch&&s.qlSearch.key===qlKey?s.qlSearch:null;
+    const qlMatched=qlSearch?qlSearch.rows:qlKey?s.log.filter(this.qlRowFilter(this.qlPinned(this.qlFilter(f)))):s.log;
     const QL_WINDOW=this.state.qlWindow||100;
     const filteredLog=(qlSearch?qlMatched:qlMatched.slice(0,QL_WINDOW)).map(r=>{ const da=this.domainAction(r.name,r.action),db=da.lift; return {...r, onClick:()=>this.openExplainFor(r),
       pillStyle:`display:inline-block;font-size:11px;font-weight:700;color:${r.actColor};background:${r.actBg};padding:2px 9px;border-radius:2px`,
       domBlocked:db, notBlocked:!db, onToggleBlock:(e)=>{ if(e&&e.stopPropagation)e.stopPropagation(); this.toggleBlockDomain(r.name,r.action)(); },
       blockBtnStyle:`width:26px;height:26px;border-radius:2px;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;align-items:center;justify-content:center;color:${db?'var(--ok)':'var(--block)'};flex:0 0 26px`,
       blockTitle:da.title }; });
-    const qlFiltered=f.qlAction!=='all'||f.qlTransport!=='all'||!!f.qlText,serverDropped=(s.m&&s.m.droppedLog)||0,diskDropped=(s.m&&s.m.droppedStore)||0;
+    const qlFiltered=!!qlKey,serverDropped=(s.m&&s.m.droppedLog)||0,diskDropped=(s.m&&s.m.droppedStore)||0;
     const qlCountLabel=[
       qlFiltered?this.tr('{count}개 일치',{count:qlMatched.length.toLocaleString(this.locale())+(qlSearch&&qlSearch.next!=null?'+':'')}):'',
       s.feedPaused&&s.pausedDropped?this.tr('일시정지 중 표시하지 못한 질의 {count}개',{count:s.pausedDropped.toLocaleString(this.locale())}):'',
@@ -7381,6 +7406,7 @@ class Component extends DCLogic {
       actionRows, actionPetals, transportRows, topDomainsEl, topBlockedEl, topClientsEl, topRulesEl, showTopRules, topListCols:mobile?'1fr':showTopRules?'repeat(2,minmax(0,1fr))':'repeat(3,minmax(0,1fr))',
       feed, scanBar,
       filteredLog, qlRows:this.qlRowsEl(filteredLog), qlCountLabel, actionFilters, forms:localizedForms,
+      qlDropdowns:this.qlDropdowns(), qlCustomRange:f.qlRange==='custom',
       qlMoreBtn: qlHasMore?React.createElement('button',{onClick:qlLoadMore,'data-readonly-safe':'',style:{margin:'8px auto',display:'block',padding:'7px 18px',borderRadius:'2px',border:'1px solid var(--border)',background:'var(--surface)',color:'var(--accent)',font:'inherit',fontSize:'12px',fontWeight:600,cursor:'pointer'}},qlMoreLabel):null,
       onForm:this.onForm, onConfigText:this.onConfigText, clearLog:this.clearLog, hoverOn:this.hoverOn, hoverOff:this.hoverOff,
       drawerOpen:!!s.drawer, drawer:s.drawer, closeDrawer:this.closeDrawer,
