@@ -1119,7 +1119,7 @@ fn core_transport(t: RtTransport) -> Transport {
         RtTransport::DoH => Transport::DoH,
         RtTransport::DoH3 => Transport::DoH3,
         RtTransport::DoQ => Transport::DoQ,
-        RtTransport::DnsCrypt => Transport::DnsCrypt,
+        RtTransport::DnsCryptUdp | RtTransport::DnsCryptTcp => Transport::DnsCrypt,
     }
 }
 
@@ -1128,9 +1128,11 @@ pub(crate) fn dnstap_proto(t: RtTransport) -> onetdns_control::DnstapProtocol {
         RtTransport::Do53Udp => onetdns_control::DnstapProtocol::Udp,
         RtTransport::Do53Tcp => onetdns_control::DnstapProtocol::Tcp,
         RtTransport::DoT => onetdns_control::DnstapProtocol::Dot,
-        RtTransport::DoH | RtTransport::DoH3 => onetdns_control::DnstapProtocol::Doh,
+        RtTransport::DoH => onetdns_control::DnstapProtocol::Doh,
+        RtTransport::DoH3 => onetdns_control::DnstapProtocol::Doh3,
         RtTransport::DoQ => onetdns_control::DnstapProtocol::Doq,
-        RtTransport::DnsCrypt => onetdns_control::DnstapProtocol::DnscryptUdp,
+        RtTransport::DnsCryptUdp => onetdns_control::DnstapProtocol::DnscryptUdp,
+        RtTransport::DnsCryptTcp => onetdns_control::DnstapProtocol::DnscryptTcp,
     }
 }
 
@@ -1426,25 +1428,28 @@ mod tests {
 
     #[test]
     fn encrypted_runtime_transport_is_preserved() {
-        assert_eq!(core_transport(RtTransport::DoT), Transport::DoT);
-        assert_eq!(core_transport(RtTransport::DoH), Transport::DoH);
-        assert_eq!(core_transport(RtTransport::DoQ), Transport::DoQ);
-        assert_eq!(core_transport(RtTransport::DnsCrypt), Transport::DnsCrypt);
-        assert_eq!(
-            dnstap_proto(RtTransport::DoT),
-            onetdns_control::DnstapProtocol::Dot
-        );
-        assert_eq!(
-            dnstap_proto(RtTransport::DoH),
-            onetdns_control::DnstapProtocol::Doh
-        );
-        assert_eq!(
-            dnstap_proto(RtTransport::DoQ),
-            onetdns_control::DnstapProtocol::Doq
-        );
-        assert_eq!(
-            dnstap_proto(RtTransport::DnsCrypt),
-            onetdns_control::DnstapProtocol::DnscryptUdp
-        );
+        use onetdns_control::DnstapProtocol as Tap;
+        for (runtime, core, tap) in [
+            (RtTransport::DoT, Transport::DoT, Tap::Dot),
+            (RtTransport::DoH, Transport::DoH, Tap::Doh),
+            (RtTransport::DoH3, Transport::DoH3, Tap::Doh3),
+            (RtTransport::DoQ, Transport::DoQ, Tap::Doq),
+            (
+                RtTransport::DnsCryptUdp,
+                Transport::DnsCrypt,
+                Tap::DnscryptUdp,
+            ),
+            (
+                RtTransport::DnsCryptTcp,
+                Transport::DnsCrypt,
+                Tap::DnscryptTcp,
+            ),
+        ] {
+            assert_eq!(
+                (core_transport(runtime), dnstap_proto(runtime)),
+                (core, tap),
+                "{runtime:?} 의 전송 구분이 바뀌었습니다"
+            );
+        }
     }
 }

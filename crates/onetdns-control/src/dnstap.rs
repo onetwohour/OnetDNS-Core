@@ -4,7 +4,7 @@
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -30,8 +30,11 @@ pub enum DnstapProtocol {
     Udp,
     Tcp,
     Dot,
+    /// Over HTTP/1.1 or HTTP/2; the handler does not know which.
     Doh,
+    Doh3,
     DnscryptUdp,
+    DnscryptTcp,
     Doq,
 }
 
@@ -42,10 +45,16 @@ impl DnstapProtocol {
             DnstapProtocol::Udp => 1,
             DnstapProtocol::Tcp => 2,
             DnstapProtocol::Dot => 3,
-            DnstapProtocol::Doh => 4,
+            DnstapProtocol::Doh | DnstapProtocol::Doh3 => 4,
             DnstapProtocol::DnscryptUdp => 5,
+            DnstapProtocol::DnscryptTcp => 6,
             DnstapProtocol::Doq => 7,
         }
+    }
+
+    /// HTTP protocol number in the dnstap schema, where it is known.
+    fn http(self) -> Option<u64> {
+        (self == DnstapProtocol::Doh3).then_some(3)
     }
 }
 
@@ -185,13 +194,7 @@ impl DnstapWriter {
         received: SystemTime,
         response_wire: &[u8],
     ) {
-        let msg = encode_message(
-            client,
-            proto.code(),
-            received,
-            SystemTime::now(),
-            response_wire,
-        );
+        let msg = encode_message(client, proto, received, SystemTime::now(), response_wire);
         let frame = encode_dnstap(&self.identity, &self.version, &msg);
         let backlog = &self.stream.backlog;
         let len = frame.len();
@@ -270,24 +273,34 @@ fn pb_fixed32(out: &mut Vec<u8>, field: u32, v: u32) {
 
 fn encode_message(
     client: SocketAddr,
-    proto_code: u64,
+    proto: DnstapProtocol,
     received: SystemTime,
     sent: SystemTime,
     response_wire: &[u8],
 ) -> Vec<u8> {
-    let mut m = Vec::new();
+    let mut m = Vec::with_capacity(64 + response_wire.len());
     pb_uint(&mut m, 1, 6);
-    let (family, addr) = match client.ip() {
-        std::net::IpAddr::V4(a) => (1u64, a.octets().to_vec()),
-        std::net::IpAddr::V6(a) => (2u64, a.octets().to_vec()),
+    let (v4, v6);
+    let (family, addr): (u64, &[u8]) = match client.ip() {
+        IpAddr::V4(a) => {
+            v4 = a.octets();
+            (1, &v4)
+        }
+        IpAddr::V6(a) => {
+            v6 = a.octets();
+            (2, &v6)
+        }
     };
     pb_uint(&mut m, 2, family);
-    pb_uint(&mut m, 3, proto_code);
-    pb_bytes(&mut m, 4, &addr);
+    pb_uint(&mut m, 3, proto.code());
+    pb_bytes(&mut m, 4, addr);
     pb_uint(&mut m, 6, client.port() as u64);
     pb_time(&mut m, 8, received);
     pb_time(&mut m, 12, sent);
     pb_bytes(&mut m, 14, response_wire);
+    if let Some(http) = proto.http() {
+        pb_uint(&mut m, 16, http);
+    }
     m
 }
 
@@ -301,7 +314,7 @@ fn pb_time(out: &mut Vec<u8>, field: u32, time: SystemTime) {
 }
 
 fn encode_dnstap(identity: &[u8], version: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(16 + identity.len() + version.len() + message.len());
     if !identity.is_empty() {
         pb_bytes(&mut out, 1, identity);
     }
@@ -464,9 +477,19 @@ mod tests {
         // Windows keeps time in 100 ns steps.
         let received = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 500);
         let sent = received + Duration::from_millis(3);
-        let m = encode_message("203.0.113.9:5353".parse().unwrap(), 1, received, sent, resp);
+        let m = encode_message(
+            "203.0.113.9:5353".parse().unwrap(),
+            DnstapProtocol::Udp,
+            received,
+            sent,
+            resp,
+        );
 
         assert_eq!(pb_find_bytes(&m, 14).as_deref(), Some(resp.as_slice()));
+        assert_eq!(
+            (pb_find(&m, 3), pb_find(&m, 16)),
+            (Some(Pb::Varint(1)), None)
+        );
         assert_eq!(
             (pb_find(&m, 8), pb_find(&m, 9)),
             (Some(Pb::Varint(1_700_000_000)), Some(Pb::Fixed32(500))),
@@ -487,6 +510,39 @@ mod tests {
 
         let inner = pb_find_bytes(&dt, 14).unwrap();
         assert_eq!(pb_find_bytes(&inner, 14).as_deref(), Some(resp.as_slice()));
+    }
+
+    #[test]
+    fn each_transport_keeps_its_dnstap_protocol() {
+        let ip: std::net::Ipv6Addr = "2001:db8::9".parse().unwrap();
+        let client = SocketAddr::from((ip, 443));
+        let fields = |proto| {
+            let m = encode_message(client, proto, SystemTime::now(), SystemTime::now(), b"");
+            (pb_find(&m, 3), pb_find(&m, 16))
+        };
+        assert_eq!(
+            fields(DnstapProtocol::Doh3),
+            (Some(Pb::Varint(4)), Some(Pb::Varint(3))),
+            "DoH3 가 HTTP/3 위의 DoH 로 남지 않았습니다"
+        );
+        assert_eq!(fields(DnstapProtocol::Doh), (Some(Pb::Varint(4)), None));
+        assert_eq!(
+            fields(DnstapProtocol::DnscryptTcp),
+            (Some(Pb::Varint(6)), None),
+            "TCP 로 온 DNSCrypt 가 DNSCryptTCP 로 남지 않았습니다"
+        );
+
+        let m = encode_message(
+            client,
+            DnstapProtocol::Tcp,
+            SystemTime::now(),
+            SystemTime::now(),
+            b"",
+        );
+        assert_eq!(
+            (pb_find(&m, 2), pb_find_bytes(&m, 4)),
+            (Some(Pb::Varint(2)), Some(ip.octets().to_vec()))
+        );
     }
 
     #[test]

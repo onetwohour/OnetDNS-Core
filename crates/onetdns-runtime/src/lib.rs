@@ -52,7 +52,8 @@ pub enum Transport {
     DoH,
     DoH3,
     DoQ,
-    DnsCrypt,
+    DnsCryptUdp,
+    DnsCryptTcp,
 }
 
 impl Transport {
@@ -68,18 +69,6 @@ impl Transport {
     /// assumes one response per query.
     pub fn supports_xfr(self) -> bool {
         matches!(self, Transport::Do53Tcp | Transport::DoT)
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Transport::Do53Udp => "do53-udp",
-            Transport::Do53Tcp => "do53-tcp",
-            Transport::DoT => "dot",
-            Transport::DoH => "doh",
-            Transport::DoH3 => "doh3",
-            Transport::DoQ => "doq",
-            Transport::DnsCrypt => "dnscrypt",
-        }
     }
 }
 

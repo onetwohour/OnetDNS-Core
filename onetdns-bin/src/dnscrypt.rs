@@ -27,6 +27,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn make_handler(
     handler: Arc<NativeServer>,
+    transport: RtTransport,
 ) -> impl Fn(Vec<u8>, SocketAddr, usize) -> Option<Vec<u8>> {
     move |dns_query: Vec<u8>, src: SocketAddr, budget: usize| {
         let request = Message::parse(&dns_query).ok()?;
@@ -35,7 +36,7 @@ fn make_handler(
         }
         let ctx = RequestCtx {
             src,
-            transport: RtTransport::DnsCrypt,
+            transport,
             raw: Some(dns_query.as_slice()),
             client_id: None,
             authenticated: false,
@@ -52,11 +53,11 @@ fn make_handler(
 }
 
 /// Whether a source address may be answered.
-fn make_gate(handler: Arc<NativeServer>) -> impl Fn(SocketAddr) -> bool {
+fn make_gate(handler: Arc<NativeServer>, transport: RtTransport) -> impl Fn(SocketAddr) -> bool {
     move |src: SocketAddr| {
         handler.client_allowed(&RequestCtx {
             src,
-            transport: RtTransport::DnsCrypt,
+            transport,
             raw: None,
             client_id: None,
             authenticated: false,
@@ -103,12 +104,12 @@ pub fn serve(
     workers: usize,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let gate = make_gate(handler.clone());
+    let gate = make_gate(handler.clone(), RtTransport::DnsCryptUdp);
     let drops = {
         let handler = handler.clone();
         move |src: SocketAddr| handler.drops_source(src.ip())
     };
-    let h = make_handler(handler);
+    let h = make_handler(handler, RtTransport::DnsCryptUdp);
     onetdns_dnscrypt::server::serve(provider, socket, h, gate, drops, relay, workers, &shutdown)
 }
 
@@ -190,7 +191,7 @@ fn serve_conn(
     let mut packet = vec![0u8; len];
     stream.read_exact(&mut packet)?;
 
-    let gate = make_gate(handler.clone());
+    let gate = make_gate(handler.clone(), RtTransport::DnsCryptTcp);
     if let Some(relay) = relay.filter(|_| relay::is_anonymized(&packet)) {
         return match relay.accept(&packet).filter(|_| gate(peer)) {
             Some(forward) => match forward.exchange() {
@@ -200,7 +201,7 @@ fn serve_conn(
             None => Ok(()),
         };
     }
-    let respond_to = make_handler(handler.clone());
+    let respond_to = make_handler(handler.clone(), RtTransport::DnsCryptTcp);
     let Some(payload) =
         onetdns_dnscrypt::server::respond(provider, &packet, peer, false, &respond_to, &gate)
     else {
@@ -500,6 +501,90 @@ mod tests {
         assert_eq!(response.header.id, 0x5151);
         assert!(!response.header.truncated);
         assert_eq!(response.answers.len(), 40);
+    }
+
+    #[test]
+    /// The answer does not fit the UDP query, so the client asks again over TCP, and dnstap tells
+    /// the two responses apart.
+    fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
+        let dir = std::env::temp_dir().join(format!("onetdns-dnscrypt-tap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tap.fstrm");
+        let _ = std::fs::remove_file(&path);
+        let handler = native_handler(
+            onetdns_security::IpAcl::allow_all(),
+            many_answers_upstream(40),
+        );
+        let mut features = (*handler.features.load()).clone();
+        features.dnstap = Some(Arc::new(
+            onetdns_control::DnstapWriter::create(&path, "test").unwrap(),
+        ));
+        handler.features.store(Arc::new(features));
+
+        // TCP first, as Windows reserves TCP port ranges that UDP may still be given.
+        let mut taken = Vec::new();
+        let (tcp, udp) = loop {
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            match UdpSocket::bind(tcp.local_addr().unwrap()) {
+                Ok(udp) => break (tcp, udp),
+                Err(_) => taken.push(tcp),
+            }
+        };
+        let addr = udp.local_addr().unwrap();
+        let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
+        let _tcp = serve_tcp(
+            tcp,
+            handler.clone(),
+            provider.clone(),
+            None,
+            Arc::new(ConnectionLimiter::default()),
+        )
+        .expect("TCP 리스너");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (udp_handler, udp_provider, udp_stop) =
+            (handler.clone(), provider.clone(), stop.clone());
+        std::thread::spawn(move || serve(udp_handler, udp, udp_provider, None, 2, udp_stop));
+
+        let client = onetdns_forward::Forwarder::with_upstreams(
+            vec![onetdns_forward::Upstream::dnscrypt(
+                addr,
+                "2.dnscrypt-cert.onetdns",
+                provider.provider_public_key(),
+                None,
+            )],
+            Duration::from_secs(3),
+        );
+        let query = Message::query(
+            0x7a7a,
+            onetdns_proto::Name::from_str("many.test").unwrap(),
+            onetdns_proto::RecordType::A,
+        );
+        let response = client.resolve(&query);
+        stop.store(true, Ordering::Release);
+        assert_eq!(response.expect("TCP 로 다시 물은 응답").answers.len(), 40);
+
+        // A message opens with its type, the client's address family, then the protocol.
+        let holds = |file: &[u8], protocol: u8| {
+            file.windows(6)
+                .any(|bytes| bytes == [0x08, 6, 0x10, 1, 0x18, protocol])
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let logged = loop {
+            let file = std::fs::read(&path).unwrap_or_default();
+            if (holds(&file, 5) && holds(&file, 6)) || std::time::Instant::now() > deadline {
+                break file;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            holds(&logged, 5),
+            "UDP 로 잘라 보낸 응답이 DNSCryptUDP 로 남지 않았습니다"
+        );
+        assert!(
+            holds(&logged, 6),
+            "TCP 로 다시 보낸 응답이 DNSCryptTCP 로 남지 않았습니다"
+        );
     }
 
     /// Answers every query after `delay`, each on its own thread.
