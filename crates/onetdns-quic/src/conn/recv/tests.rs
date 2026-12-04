@@ -1,0 +1,363 @@
+use super::*;
+use crate::conn::limits::MIN_INITIAL_DATAGRAM;
+use crate::conn::testing::{
+    client_cfg, deliver_query, encode_frames, established_doq_pair, new_cid, peer_sequences, pump,
+    server_cfg,
+};
+use crate::conn::SpaceState;
+use crate::derive_packet_keys;
+use crate::frame;
+use crate::packet;
+use crate::params::TransportParams;
+use crate::protect::Aead;
+
+#[test]
+/// Acknowledging would let the client drop its Handshake keys; a lost client Finished would
+/// then never be resent and the connection would stall. The client resends dropped queries
+/// after confirmation.
+fn server_ignores_one_rtt_before_handshake_completes() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        server.recv_datagram(&datagram).unwrap();
+    }
+    while let Some(datagram) = server.next_datagram() {
+        client.recv_datagram(&datagram).unwrap();
+    }
+    assert!(client.is_handshake_complete());
+    let finished: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    assert!(
+        !finished.is_empty(),
+        "클라이언트가 Finished 를 보내야 합니다"
+    );
+
+    client.send_dns_message(0, b"\x00\x00 QUERY").unwrap();
+    let early: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    assert!(
+        !early.is_empty() && early.iter().all(|datagram| datagram[0] & 0x80 == 0),
+        "질의가 1-RTT 패킷으로만 나가야 이 시험이 의미가 있습니다"
+    );
+    for datagram in &early {
+        server.recv_datagram(datagram).unwrap();
+    }
+    assert!(!server.is_handshake_complete());
+    assert!(
+        server.take_stream_requests().is_empty(),
+        "핸드셰이크를 끝내기 전에 1-RTT 질의를 처리했습니다"
+    );
+    assert!(
+        server.next_datagram().is_none(),
+        "핸드셰이크를 끝내기 전에 1-RTT 패킷에 답했습니다"
+    );
+
+    for datagram in &finished {
+        server.recv_datagram(datagram).unwrap();
+    }
+    pump(&mut client, &mut server);
+    assert!(server.is_handshake_complete() && client.is_handshake_confirmed());
+    client.on_timeout(5_000);
+    while let Some(datagram) = client.next_datagram() {
+        server.recv_datagram(&datagram).unwrap();
+    }
+    assert_eq!(
+        server.take_stream_requests().len(),
+        1,
+        "버린 질의가 다시 오지 않았습니다"
+    );
+}
+
+#[test]
+fn zero_rtt_rejects_ack_and_crypto_frames() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut ack = Vec::new();
+    frame::encode(
+        &mut ack,
+        &Frame::Ack {
+            largest: 0,
+            delay: 0,
+            first_range: 0,
+            ranges: Vec::new(),
+        },
+    );
+    let mut crypto = Vec::new();
+    frame::encode(
+        &mut crypto,
+        &Frame::Crypto {
+            offset: 0,
+            data: vec![1],
+        },
+    );
+
+    assert_eq!(
+        conn.process_packet_kind(APP, 0, &ack, PacketKind::ZeroRtt),
+        Err(QuicError::Frame)
+    );
+    assert_eq!(
+        conn.process_packet_kind(APP, 1, &crypto, PacketKind::ZeroRtt),
+        Err(QuicError::Frame)
+    );
+}
+
+#[test]
+/// Breaking that would allow bypassing the handshake.
+fn frame_encryption_level_and_sender_are_enforced() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut stream = Vec::new();
+    frame::encode(
+        &mut stream,
+        &Frame::Stream {
+            id: 0,
+            offset: 0,
+            fin: false,
+            data: vec![1],
+        },
+    );
+    let mut done = Vec::new();
+    frame::encode(&mut done, &Frame::HandshakeDone);
+
+    assert_eq!(
+        server.process_packet_kind(INITIAL, 0, &stream, PacketKind::Initial),
+        Err(QuicError::Frame)
+    );
+    assert_eq!(
+        server.process_packet_kind(APP, 0, &done, PacketKind::OneRtt),
+        Err(QuicError::Frame)
+    );
+
+    let data_blocked = [frame::ftype::DATA_BLOCKED as u8, 0];
+    assert_eq!(
+        server.process_packet_kind(INITIAL, 1, &data_blocked, PacketKind::Initial),
+        Err(QuicError::Frame)
+    );
+    let new_token = [frame::ftype::NEW_TOKEN as u8, 1, 0xa5];
+    assert_eq!(
+        server.process_packet_kind(APP, 1, &new_token, PacketKind::OneRtt),
+        Err(QuicError::Frame)
+    );
+}
+
+#[test]
+fn receive_packet_history_is_bounded_before_ack_keys_exist() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut ping = Vec::new();
+    frame::encode(&mut ping, &Frame::Ping);
+
+    for pn in 0..(MAX_RECV_PACKET_HISTORY as u64 * 4) {
+        conn.process_packet_kind(APP, pn, &ping, PacketKind::ZeroRtt)
+            .unwrap();
+    }
+
+    assert_eq!(conn.spaces[APP].recv_pns.len(), MAX_RECV_PACKET_HISTORY);
+    assert_eq!(
+        conn.spaces[APP].recv_pns.iter().copied().min(),
+        Some(MAX_RECV_PACKET_HISTORY as u64 * 3)
+    );
+}
+
+#[test]
+fn replayed_protected_packet_delivers_stream_only_once() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+
+    client.send_dns_message(0, b"one-query").unwrap();
+    let datagram = client.next_datagram().expect("protected query datagram");
+    assert!(client.next_datagram().is_none());
+    server.recv_datagram(&datagram).unwrap();
+    server.recv_datagram(&datagram).unwrap();
+
+    assert_eq!(
+        server.take_stream_requests(),
+        vec![(0, b"one-query".to_vec())]
+    );
+    assert!(server.take_stream_requests().is_empty());
+}
+
+#[test]
+fn packet_number_window_accepts_reordering_once_and_drops_stale_packets() {
+    let mut space = SpaceState::default();
+    assert!(space.accept_packet_number(10));
+    assert!(space.accept_packet_number(8));
+    assert!(!space.accept_packet_number(8));
+    assert!(space.accept_packet_number(200));
+    assert!(space.accept_packet_number(199));
+    assert!(!space.accept_packet_number(10));
+}
+
+#[test]
+/// Without an acknowledgment the server never gets that packet acknowledged: its PTO keeps
+/// doubling, and a response lost later goes unnoticed.
+fn handshake_done_alone_is_acknowledged() {
+    let (mut client, mut server) = established_doq_pair();
+    server.out_frames_app.push(Frame::HandshakeDone);
+    server.flush();
+    let datagram = server.next_datagram().expect("HANDSHAKE_DONE 데이터그램");
+    assert_eq!(server.spaces[APP].sent.len(), 1);
+
+    client.recv_datagram(&datagram).unwrap();
+    let ack = client
+        .next_datagram()
+        .expect("HANDSHAKE_DONE 을 받고도 확인을 보내지 않았습니다");
+    server.recv_datagram(&ack).unwrap();
+    assert!(server.spaces[APP].sent.is_empty());
+}
+
+#[test]
+/// Even after the Initial space is dropped, the peer may coalesce an Initial with other
+/// packets; stopping at the first would lose the ones after it.
+fn packet_after_undecryptable_long_packet_is_processed() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+    server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
+    let response = server.next_datagram().expect("응답 데이터그램");
+
+    let stale_keys = derive_packet_keys(&[9; 32], 16);
+    let mut datagram = packet::protect_long(
+        Aead::Aes128Gcm,
+        &stale_keys,
+        ptype::INITIAL,
+        b"CLIENTID",
+        b"SERVERID",
+        &[],
+        7,
+        4,
+        &[0u8; 40],
+    );
+    datagram.extend_from_slice(&response);
+    client.recv_datagram(&datagram).unwrap();
+
+    let responses = client.take_stream_requests();
+    assert_eq!(responses.len(), 1, "앞의 Initial 에서 처리를 멈췄습니다");
+}
+
+/// An Initial datagram, padded to the minimum, carrying only PING under this connection's
+/// Initial send keys.
+fn ping_initial(sender: &Connection, dcid: &[u8], scid: &[u8], pn: u64) -> Vec<u8> {
+    let (aead, keys) = sender.spaces[INITIAL]
+        .send_keys
+        .clone()
+        .expect("Initial 송신 키가 없습니다");
+    let payload = encode_frames(&[Frame::Ping]);
+    let mut datagram = packet::protect_long(
+        aead,
+        &keys,
+        ptype::INITIAL,
+        dcid,
+        scid,
+        &[],
+        pn,
+        4,
+        &payload,
+    );
+    datagram.resize(MIN_INITIAL_DATAGRAM, 0);
+    datagram
+}
+
+#[test]
+/// Anyone who knows the destination ID can derive Initial keys, so accepting it would let one
+/// forged packet redirect this side's traffic. A client that processed a server Initial must
+/// drop a Retry as well.
+fn later_initial_with_another_source_id_is_discarded() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    let first = client.next_datagram().unwrap();
+    server.recv_datagram(&first).unwrap();
+    let largest = server.spaces[INITIAL].largest_recv;
+
+    let forged = ping_initial(&client, b"INITDCID", b"OTHERCID", 5);
+    server.recv_datagram(&forged).unwrap();
+    assert_eq!(
+        server.spaces[INITIAL].largest_recv, largest,
+        "다른 출발지 식별자로 온 Initial 을 처리했습니다"
+    );
+    assert_eq!(server.remote_cid, b"CLIENTID");
+
+    client
+        .recv_datagram(&ping_initial(&server, b"CLIENTID", b"SERVERID", 10))
+        .unwrap();
+    assert_eq!(client.remote_cid, b"SERVERID");
+    client
+        .recv_datagram(&ping_initial(&server, b"CLIENTID", b"OTHERSID", 11))
+        .unwrap();
+    assert_eq!(
+        client.remote_cid, b"SERVERID",
+        "두 번째 서버 Initial 이 목적지를 바꿨습니다"
+    );
+    assert_eq!(client.spaces[INITIAL].largest_recv, Some(10));
+
+    let retry = crate::retry::build_retry(b"INITDCID", b"CLIENTID", b"NEWSCID1", b"token");
+    client.recv_datagram(&retry).unwrap();
+    assert_eq!(
+        client.remote_cid, b"SERVERID",
+        "서버 Initial 을 처리한 뒤의 Retry 를 받아들였습니다"
+    );
+    assert!(client.retry_scid.is_none());
+}
+
+#[test]
+/// NEW_CONNECTION_ID and PATH_CHALLENGE may travel in 0-RTT. RETIRE_CONNECTION_ID may not, and
+/// receiving it there may be treated as a protocol violation; none of them may appear in
+/// Initial or Handshake packets.
+fn zero_rtt_carries_connection_id_and_path_challenge_frames() {
+    let (_client, mut server) = established_doq_pair();
+    let allowed = encode_frames(&[Frame::PathChallenge([7; 8]), new_cid(1, 0)]);
+    assert_eq!(
+        server.process_packet_kind(APP, 100, &allowed, PacketKind::ZeroRtt),
+        Ok(())
+    );
+    assert_eq!(peer_sequences(&server), [0, 1]);
+    assert!(server.out_frames_app.contains(&Frame::PathResponse([7; 8])));
+
+    let retire = encode_frames(&[Frame::RetireConnectionId(0)]);
+    assert_eq!(
+        server.process_packet_kind(APP, 101, &retire, PacketKind::ZeroRtt),
+        Err(QuicError::Frame)
+    );
+    let handshake = encode_frames(&[new_cid(2, 0)]);
+    assert_eq!(
+        server.process_packet_kind(HANDSHAKE, 0, &handshake, PacketKind::Handshake),
+        Err(QuicError::Frame)
+    );
+}

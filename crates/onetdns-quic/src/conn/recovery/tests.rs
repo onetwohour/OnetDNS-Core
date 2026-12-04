@@ -1,0 +1,477 @@
+use super::*;
+use crate::conn::limits::STREAM_FRAME_CHUNK;
+use crate::conn::testing::{client_cfg, deliver_query, established_doq_pair, pump, server_cfg};
+use crate::derive_packet_keys;
+use crate::frame;
+use crate::params::TransportParams;
+use crate::protect::Aead;
+
+#[test]
+fn huge_ack_range_stays_compact_and_malformed_ranges_are_rejected() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let largest = 1u64 << 60;
+    conn.spaces[APP].next_pn = largest + 1;
+
+    assert_eq!(conn.on_ack(APP, largest, 0, largest, &[]), Ok(()));
+    assert_eq!(ack_ranges(largest, largest, &[]), Some(vec![(0, largest)]));
+    assert_eq!(
+        conn.on_ack(APP, 0, 0, 1, &[]),
+        Err(QuicError::FrameEncoding)
+    );
+    assert_eq!(
+        conn.on_ack(APP, 10, 0, 0, &[(9, 0)]),
+        Err(QuicError::FrameEncoding)
+    );
+}
+
+#[test]
+/// Accepting it would let the peer manipulate the RTT.
+fn ack_cannot_claim_an_unsent_packet() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.spaces[APP].next_pn = 1;
+
+    assert_eq!(conn.on_ack(APP, 1, 0, 0, &[]), Err(QuicError::Frame));
+}
+
+#[test]
+/// Counting a close-only packet as awaiting acknowledgment would make a closing connection run
+/// loss recovery for acknowledgments that never come.
+fn only_padding_ack_and_close_do_not_elicit_acks() {
+    let ack = Frame::Ack {
+        largest: 0,
+        delay: 0,
+        first_range: 0,
+        ranges: Vec::new(),
+    };
+    let close = Frame::ConnectionClose {
+        error_code: 0,
+        frame_type: Some(0),
+        reason: Vec::new(),
+    };
+    assert!(!is_ack_eliciting(&Frame::Padding(1)));
+    assert!(!is_ack_eliciting(&ack));
+    assert!(!is_ack_eliciting(&close));
+    assert!(is_ack_eliciting(&Frame::Ping));
+    assert!(is_ack_eliciting(&Frame::HandshakeDone));
+}
+
+#[test]
+/// Otherwise loss would make congestion worse.
+fn retransmissions_respect_congestion_window() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.spaces[APP].send_keys = Some((Aead::Aes128Gcm, derive_packet_keys(&[7; 32], 16)));
+    conn.remote_cid = b"CLIENTID".to_vec();
+    conn.cwnd = MAX_DATAGRAM as u64;
+    conn.spaces[APP].rtx = (0..32)
+        .map(|i| Frame::Stream {
+            id: 0,
+            offset: i * STREAM_FRAME_CHUNK as u64,
+            fin: false,
+            data: vec![0; STREAM_FRAME_CHUNK],
+        })
+        .collect();
+
+    conn.flush();
+
+    assert!(conn.bytes_in_flight <= conn.cwnd + MAX_DATAGRAM as u64);
+    assert!(conn.spaces[APP].sent.len() <= 2);
+    let outstanding = conn.spaces[APP].rtx.len()
+        + conn.spaces[APP]
+            .sent
+            .iter()
+            .map(|packet| packet.frames.len())
+            .sum::<usize>();
+    assert_eq!(outstanding, 32);
+}
+
+#[test]
+fn loss_recovery_retransmits_dropped_query() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+
+    client.set_now(1000);
+    let dns_query = b"\xAB\xCD QUERY";
+    client.send_dns_message(0, dns_query).unwrap();
+    let dropped: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    assert!(!dropped.is_empty(), "질의 데이터그램 생성됨");
+
+    assert!(
+        client.bytes_in_flight() > 0,
+        "손실된 패킷이 비행 중으로 남음"
+    );
+
+    client.on_timeout(1000 + 10_000);
+    let retransmitted: Vec<Vec<u8>> = std::iter::from_fn(|| client.next_datagram()).collect();
+    assert!(!retransmitted.is_empty(), "PTO로 질의가 재전송됨");
+
+    for dg in &retransmitted {
+        server.recv_datagram(dg).unwrap();
+    }
+    let reqs = server.take_stream_requests();
+    assert_eq!(reqs.len(), 1, "재전송으로 질의가 결국 도착");
+    assert_eq!(reqs[0].1, dns_query);
+}
+
+#[test]
+fn ack_processing_updates_rtt_and_clears_inflight() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+
+    assert_eq!(client.bytes_in_flight(), 0, "핸드셰이크 패킷 모두 ACK됨");
+    assert!(client.srtt_ms() > 0, "RTT 추정값 존재");
+}
+
+#[test]
+/// Going below would make retransmission too eager.
+fn ack_delay_is_removed_without_going_below_minimum_rtt() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+
+    conn.update_rtt(50, 0);
+    conn.update_rtt(100, 20);
+
+    assert_eq!(conn.min_rtt_ms, 50);
+    assert_eq!(conn.srtt_ms, 53);
+}
+
+#[test]
+/// Reducing it more than once would be overly conservative.
+fn congestion_window_is_reduced_once_per_recovery_period() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.cwnd = 16 * MAX_DATAGRAM as u64;
+    conn.now_ms = 200;
+    conn.spaces[APP].sent.push(SentPacket {
+        pn: 0,
+        time_ms: 100,
+        ack_eliciting: true,
+        size: 1000,
+        frames: vec![Frame::Ping],
+    });
+    conn.spaces[APP].largest_acked = Some(3);
+    conn.detect_lost(APP);
+    let once = conn.cwnd;
+    assert!(
+        once < 16 * MAX_DATAGRAM as u64,
+        "첫 손실에 윈도우가 줄어야 합니다"
+    );
+
+    conn.now_ms = 201;
+    conn.spaces[APP].sent.push(SentPacket {
+        pn: 1,
+        time_ms: 150,
+        ack_eliciting: true,
+        size: 1000,
+        frames: vec![Frame::Ping],
+    });
+    conn.spaces[APP].largest_acked = Some(4);
+    conn.detect_lost(APP);
+
+    assert_eq!(conn.cwnd, once);
+}
+
+#[test]
+/// ACK-only packets are not tracked, so this acknowledgment reports no bytes; skipping loss
+/// detection then would resend lost data only by PTO even while the peer keeps acknowledging.
+/// With ServerHello lost during the handshake, the client keeps resending its Initial and
+/// acknowledging the server's ACK, and a server waiting only on the PTO stalls.
+fn ack_of_ack_only_packets_detects_earlier_loss() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+
+    server.set_now(1_000);
+    server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
+    while server.next_datagram().is_some() {}
+    let lost = server.spaces[APP].sent.last().expect("응답 패킷").pn;
+
+    for _ in 0..3 {
+        client.out_frames_app.push(Frame::Ping);
+        client.flush();
+        while let Some(datagram) = client.next_datagram() {
+            server.recv_datagram(&datagram).unwrap();
+        }
+        while server.next_datagram().is_some() {}
+    }
+    let largest = server.spaces[APP].next_pn - 1;
+    assert!(
+        server.spaces[APP]
+            .sent
+            .iter()
+            .all(|packet| packet.pn <= lost),
+        "PING 에 대한 답은 ACK 만 담아야 이 시험이 의미가 있습니다"
+    );
+    assert!(lost + 3 <= largest);
+
+    let mut ack = Vec::new();
+    frame::encode(
+        &mut ack,
+        &Frame::Ack {
+            largest,
+            delay: 0,
+            first_range: largest - lost - 1,
+            ranges: Vec::new(),
+        },
+    );
+    server.process_packet(APP, 1_000, &ack).unwrap();
+    server.flush();
+    while let Some(datagram) = server.next_datagram() {
+        client.recv_datagram(&datagram).unwrap();
+    }
+    let responses = client.take_stream_requests();
+    assert_eq!(
+        responses.len(),
+        1,
+        "PTO 전에 잃은 응답을 다시 보내지 않았습니다"
+    );
+    assert_eq!(responses[0].1, b"\x00\x00 RESPONSE");
+}
+
+#[test]
+/// The server sent HANDSHAKE_DONE and the response separately and lost both. Carrying only the
+/// oldest packet per probe would send the response copy every other PTO with the interval
+/// doubling, and if those copies kept getting lost, a client that sends nothing would never get
+/// the response.
+fn first_probe_carries_data_behind_the_oldest_packet() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+
+    server.set_now(1_000);
+    server.out_frames_app.push(Frame::HandshakeDone);
+    server.flush();
+    server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
+    let lost: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    assert_eq!(
+        lost.len(),
+        2,
+        "HANDSHAKE_DONE 과 응답이 따로 나가야 이 모양이 됩니다"
+    );
+
+    server.on_timeout(1_000 + server.base_pto_ms());
+    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    assert!(!probes.is_empty(), "PTO 에 프로브가 나가야 합니다");
+    for datagram in &probes {
+        client.recv_datagram(datagram).unwrap();
+    }
+    let responses = client.take_stream_requests();
+    assert_eq!(responses.len(), 1, "첫 프로브가 응답을 싣지 않았습니다");
+    assert_eq!(responses[0].1, b"\x00\x00 RESPONSE");
+}
+
+#[test]
+/// Moving every unacknowledged frame would resend the whole window on one lost tail; the rest
+/// is resent by loss detection once a probe is acknowledged.
+fn pto_requeues_only_what_its_probes_carry() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+
+    server.set_now(1_000);
+    server.send_dns_message(0, &[0x5a; 8_000]).unwrap();
+    while server.next_datagram().is_some() {}
+    let carrying = |conn: &Connection| {
+        conn.spaces[APP]
+            .sent
+            .iter()
+            .filter(|packet| packet.time_ms == 1_000 && !packet.frames.is_empty())
+            .count()
+    };
+    let outstanding = carrying(&server);
+    assert!(
+        outstanding > 2 * usize::from(PROBE_PACKETS),
+        "프로브보다 훨씬 많은 패킷이 남아 있어야 이 시험이 의미가 있습니다"
+    );
+
+    server.on_timeout(1_000 + server.base_pto_ms());
+    let requeued = outstanding - carrying(&server);
+    assert!(
+        (1..=usize::from(PROBE_PACKETS)).contains(&requeued),
+        "PTO 가 원래 패킷 {requeued}개의 프레임을 옮겼습니다"
+    );
+}
+
+#[test]
+/// The original packets stay for acknowledgment, so measuring from the oldest one's age would
+/// put the deadline in the past right after a probe and send probes on every PTO.
+fn next_pto_waits_twice_as_long_after_the_latest_probe() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+
+    server.set_now(1_000);
+    server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
+    while server.next_datagram().is_some() {}
+
+    let base = server.base_pto_ms();
+    let first_probe_at = 1_000 + base;
+    assert_eq!(
+        server.next_timeout_ms(),
+        Some(first_probe_at),
+        "다음 타이머가 PTO 를 가리켜야 합니다"
+    );
+    server.on_timeout(first_probe_at - 1);
+    assert!(
+        server.next_datagram().is_none(),
+        "PTO 가 너무 일찍 났습니다"
+    );
+    server.on_timeout(first_probe_at);
+    assert!(
+        server.next_datagram().is_some(),
+        "첫 PTO 에 프로브가 나가야 합니다"
+    );
+    while server.next_datagram().is_some() {}
+
+    assert_eq!(server.next_timeout_ms(), Some(first_probe_at + 2 * base));
+    server.on_timeout(first_probe_at + 2 * base - 1);
+    assert!(
+        server.next_datagram().is_none(),
+        "다음 PTO 는 마지막 프로브로부터 두 배를 기다려야 합니다"
+    );
+    server.on_timeout(first_probe_at + 2 * base);
+    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    assert!(!probes.is_empty(), "두 번째 PTO 에 프로브가 나가야 합니다");
+    for datagram in &probes {
+        client.recv_datagram(datagram).unwrap();
+    }
+    assert_eq!(client.take_stream_requests().len(), 1);
+}
+
+#[test]
+/// A PTO leaves the original packets in flight. A probe blocked by the window would stall
+/// recovery: the window opens only on acknowledgments, which come only after a probe goes out.
+fn probe_is_sent_when_congestion_window_is_full() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+
+    server.set_now(1_000);
+    server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
+    while server.next_datagram().is_some() {}
+    server.bytes_in_flight = server.cwnd;
+    assert!(!server.can_send_new());
+
+    server.on_timeout(1_000 + server.base_pto_ms());
+    let probes: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    assert!(
+        !probes.is_empty(),
+        "윈도우가 찼다고 프로브를 보내지 않았습니다"
+    );
+    for datagram in &probes {
+        client.recv_datagram(datagram).unwrap();
+    }
+    assert_eq!(client.take_stream_requests().len(), 1);
+}
+
+#[test]
+/// When a later packet is acknowledged but an earlier one has not reached the time threshold,
+/// it must be checked again at that time; deciding only on ACKs would wait for the PTO unless
+/// another ACK comes.
+fn time_threshold_loss_fires_without_another_ack() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+    deliver_query(&mut client, &mut server, 4);
+    server.srtt_ms = 80;
+    server.latest_rtt_ms = 80;
+    server.rttvar_ms = 0;
+
+    server.set_now(1_000);
+    server.send_dns_message(0, b"\x00\x00 FIRST").unwrap();
+    while server.next_datagram().is_some() {}
+    server.set_now(1_010);
+    server.send_dns_message(4, b"\x00\x00 SECOND").unwrap();
+    while let Some(datagram) = server.next_datagram() {
+        client.recv_datagram(&datagram).unwrap();
+    }
+    server.set_now(1_020);
+    while let Some(datagram) = client.next_datagram() {
+        server.recv_datagram(&datagram).unwrap();
+    }
+    while server.next_datagram().is_some() {}
+
+    let due = server.spaces[APP]
+        .loss_time_ms
+        .expect("시간 기준을 기다리는 패킷에 판정 시각이 걸려야 합니다");
+    assert!(
+        due < server.pto_deadline().expect("PTO 데드라인"),
+        "손실 판정이 PTO 보다 먼저 와야 이 시험이 의미가 있습니다"
+    );
+    server.on_timeout(due - 1);
+    assert!(server.next_datagram().is_none());
+
+    server.on_timeout(due);
+    let resent: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    assert!(!resent.is_empty(), "판정 시각에 다시 보내지 않았습니다");
+    for datagram in &resent {
+        client.recv_datagram(datagram).unwrap();
+    }
+    let responses = client.take_stream_requests();
+    assert!(responses
+        .iter()
+        .any(|(stream, body)| *stream == 0 && body == b"\x00\x00 FIRST"));
+}
+
+#[test]
+fn negotiated_idle_timeout_closes_and_discards_pending_output() {
+    let mut tp = TransportParams::server_defaults();
+    tp.max_idle_timeout = 100;
+    let mut conn =
+        Connection::new_server(server_cfg(vec![b"doq".to_vec()]), b"SERVERID".to_vec(), tp);
+    conn.out_datagrams.push_back(vec![1, 2, 3]);
+    conn.out_frames_app.push(Frame::Ping);
+    conn.send_stream(1, b"pending", true).unwrap();
+    assert!(!conn.pending_stream_sends.is_empty());
+
+    assert_eq!(
+        conn.next_timeout_ms(),
+        Some(100),
+        "유휴 기한을 가리켜야 합니다"
+    );
+    conn.on_timeout(99);
+    assert!(!conn.is_closed(), "유휴 기한 전에 닫혔습니다");
+    assert!(!conn.on_timeout(100));
+    assert!(conn.is_closed());
+    assert!(
+        conn.is_terminated(),
+        "유휴 종료는 RFC 9000 대로 기다릴 기간 없이 상태를 버려야 합니다"
+    );
+    assert!(conn.next_datagram().is_none());
+    assert!(conn.out_frames_app.is_empty());
+    assert!(conn.pending_stream_sends.is_empty());
+}

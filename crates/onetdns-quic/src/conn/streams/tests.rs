@@ -1,0 +1,706 @@
+use super::*;
+use crate::conn::recovery::is_retransmittable;
+use crate::conn::testing::{client_cfg, established_doq_pair, forge_packet, pump, server_cfg};
+use crate::conn::APP;
+use crate::frame;
+use crate::params::TransportParams;
+
+#[test]
+fn max_stream_data_state_is_connection_bounded() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    for number in 0..MAX_STREAMS_HARD as u64 {
+        let id = (number << 2) | 1;
+        mark_stream_range(&mut conn.opened_send_ranges, id);
+        conn.on_max_stream_data(id, 1).unwrap();
+    }
+    let next = (MAX_STREAMS_HARD as u64) << 2 | 1;
+    mark_stream_range(&mut conn.opened_send_ranges, next);
+
+    assert_eq!(
+        conn.on_max_stream_data(next, 1),
+        Err(QuicError::StreamLimit)
+    );
+    assert_eq!(conn.peer_stream_max.len(), MAX_STREAMS_HARD);
+}
+
+#[test]
+fn queued_stream_data_is_connection_bounded() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.peer_max_data = MAX_FLOW_CONTROL;
+    conn.peer_max_streams_bidi = 1;
+    conn.peer_stream_max.insert(1, MAX_FLOW_CONTROL);
+    conn.out_frames_app.push(Frame::Stream {
+        id: 1,
+        offset: 0,
+        fin: false,
+        data: vec![0; MAX_CONNECTION_SEND_BUFFER],
+    });
+
+    assert_eq!(conn.send_stream(1, &[1], true), Err(QuicError::FlowControl));
+
+    assert!(!conn.is_closed());
+    assert_eq!(
+        conn.buffered_stream_send_bytes(),
+        MAX_CONNECTION_SEND_BUFFER
+    );
+}
+
+#[test]
+fn local_stream_and_flow_limits_are_non_destructive_backpressure() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut peer_tp = TransportParams::server_defaults();
+    peer_tp.initial_max_stream_data_bidi_remote = 1024;
+    conn.peer_tp = Some(peer_tp);
+
+    assert_eq!(conn.open_uni_stream(), Ok(3));
+    assert_eq!(conn.send_stream(1, b"response", true), Ok(()));
+    assert_eq!(conn.pending_stream_sends.len(), 1);
+    assert!(!conn
+        .out_frames_app
+        .iter()
+        .any(|frame| matches!(frame, Frame::Stream { id: 1, .. })));
+    assert!(!conn.is_closed());
+
+    conn.peer_max_streams_uni = 1;
+    assert_eq!(conn.open_uni_stream(), Ok(7));
+
+    let mut credit = Vec::new();
+    frame::encode(&mut credit, &Frame::MaxStreams { uni: false, max: 1 });
+    frame::encode(&mut credit, &Frame::MaxData(1024));
+    conn.process_packet(APP, 1, &credit).unwrap();
+    conn.flush();
+    assert!(conn.pending_stream_sends.is_empty());
+    assert!(conn.out_frames_app.iter().any(|frame| matches!(
+        frame,
+        Frame::Stream {
+            id: 1,
+            fin: true,
+            data,
+            ..
+        } if data == b"response"
+    )));
+    assert!(!conn.is_closed());
+}
+
+#[test]
+fn pending_sends_resume_partially_without_starving_other_streams() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.peer_max_streams_bidi = 2;
+    conn.peer_stream_max.insert(1, 16);
+    conn.peer_stream_max.insert(5, 16);
+    conn.peer_max_data = 4;
+
+    conn.send_stream(1, b"abcdef", true).unwrap();
+    conn.send_stream(5, b"uvwxyz", true).unwrap();
+    assert_eq!(conn.pending_stream_sends.len(), 2);
+    assert_eq!(conn.send_total, 4);
+
+    conn.peer_max_data = 8;
+    conn.flush();
+    assert_eq!(conn.send_total, 8);
+    assert_eq!(conn.pending_stream_sends.len(), 1);
+    assert_eq!(conn.pending_stream_sends[0].id, 5);
+    assert_eq!(conn.pending_stream_sends[0].cursor, 2);
+
+    conn.peer_max_data = 12;
+    conn.flush();
+    assert!(conn.pending_stream_sends.is_empty());
+    assert_eq!(conn.send_total, 12);
+    let stream_five: Vec<u8> = conn
+        .out_frames_app
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::Stream { id: 5, data, .. } => Some(data.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(stream_five, b"uvwxyz");
+}
+
+#[test]
+fn stop_sending_discards_unscheduled_tail_and_uses_accepted_final_size() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.peer_max_streams_bidi = 1;
+    conn.peer_stream_max.insert(1, 16);
+    conn.peer_max_data = 3;
+
+    conn.send_stream(1, b"abcdef", true).unwrap();
+    assert_eq!(conn.pending_stream_sends.len(), 1);
+    assert_eq!(conn.send_offsets.get(&1), Some(&6));
+
+    conn.on_stop_sending(1, 0x42).unwrap();
+    assert!(conn.pending_stream_sends.is_empty());
+    assert!(!conn
+        .out_frames_app
+        .iter()
+        .any(|frame| matches!(frame, Frame::Stream { id: 1, .. })));
+    assert!(conn.out_frames_app.iter().any(|frame| matches!(
+        frame,
+        Frame::ResetStream {
+            id: 1,
+            error_code: 0x42,
+            final_size: 6
+        }
+    )));
+}
+
+#[test]
+/// Otherwise empty requests alone could fill the queue.
+fn zero_length_pending_operations_are_count_bounded() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    for number in 0..MAX_PENDING_SEND_OPS as u64 {
+        let id = (number << 2) | 1;
+        assert_eq!(conn.send_stream(id, &[], true), Ok(()));
+    }
+    assert_eq!(conn.pending_stream_sends.len(), MAX_PENDING_SEND_OPS);
+    let next = (MAX_PENDING_SEND_OPS as u64) << 2 | 1;
+    assert_eq!(
+        conn.send_stream(next, &[], true),
+        Err(QuicError::FlowControl)
+    );
+    assert!(!conn.is_closed());
+}
+
+#[test]
+fn loopback_doq_query_response() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+
+    let dns_query = b"\xAB\xCD QUERY-DNS-MESSAGE-BYTES";
+    client.send_dns_message(0, dns_query).unwrap();
+    while let Some(dg) = client.next_datagram() {
+        server.recv_datagram(&dg).unwrap();
+    }
+
+    let reqs = server.take_stream_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].0, 0);
+    assert_eq!(reqs[0].1, dns_query);
+
+    let dns_resp = b"\xAB\xCD RESPONSE-DNS-MESSAGE";
+    server.send_dns_message(0, dns_resp).unwrap();
+    while let Some(dg) = server.next_datagram() {
+        client.recv_datagram(&dg).unwrap();
+    }
+    let resps = client.take_stream_requests();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].0, 0);
+    assert_eq!(resps[0].1, dns_resp);
+}
+
+#[test]
+fn completed_doq_request_batches_flow_credit_with_response() {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+
+    client.send_dns_message(0, b"query").unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        server.recv_datagram(&datagram).unwrap();
+    }
+    while server.next_datagram().is_some() {}
+
+    assert_eq!(server.take_stream_requests(), vec![(0, b"query".to_vec())]);
+    assert!(
+        server.next_datagram().is_none(),
+        "흐름 제어 갱신만 든 별도 패킷을 보내지 않아야 한다"
+    );
+
+    server.send_dns_message(0, b"response").unwrap();
+    let datagrams: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
+    assert_eq!(
+        datagrams.len(),
+        1,
+        "작은 응답과 흐름 제어 갱신은 한 패킷이어야 한다"
+    );
+}
+
+#[test]
+fn completed_stream_replenishes_stream_and_connection_credit() {
+    let mut server_tp = TransportParams::server_defaults();
+    server_tp.initial_max_streams_bidi = 1;
+    server_tp.initial_max_data = 32;
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        server_tp,
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+
+    for (stream_id, query) in [(0, b"first-query-contents"), (4, b"second-query-content")] {
+        client.send_dns_message(stream_id, query).unwrap();
+        pump(&mut client, &mut server);
+        let requests = server.take_stream_requests();
+        assert_eq!(requests, vec![(stream_id, query.to_vec())]);
+        server.send_dns_message(stream_id, b"response").unwrap();
+        pump(&mut client, &mut server);
+        assert_eq!(
+            client.take_stream_requests(),
+            vec![(stream_id, b"response".to_vec())]
+        );
+    }
+
+    assert_eq!(server.local_max_streams_bidi, 3);
+    assert!(server.local_max_data > 32);
+    assert_eq!(server.recv_buffered, 0);
+}
+
+#[test]
+fn application_reads_release_buffer_and_slide_flow_control_windows() {
+    let mut tp = TransportParams::server_defaults();
+    tp.initial_max_data = 4;
+    tp.initial_max_stream_data_bidi_remote = 2;
+    let mut conn =
+        Connection::new_server(server_cfg(vec![b"h3".to_vec()]), b"SERVERID".to_vec(), tp);
+
+    conn.on_stream(0, 0, false, b"ab".to_vec()).unwrap();
+    assert_eq!(conn.recv_buffered, 2);
+    assert_eq!(conn.streams[&0].buf, b"ab");
+
+    assert_eq!(conn.take_readable(), vec![(0, b"ab".to_vec(), false)]);
+    assert_eq!(conn.recv_buffered, 0);
+    assert!(conn.streams[&0].buf.is_empty());
+    assert_eq!(conn.streams[&0].app_consumed, 2);
+    assert_eq!(conn.local_max_data, 6);
+    assert_eq!(conn.local_stream_max[&0], MAX_STREAM_REASSEMBLY + 2);
+
+    conn.on_stream(0, 2, false, b"cdef".to_vec()).unwrap();
+    assert_eq!(conn.take_readable(), vec![(0, b"cdef".to_vec(), false)]);
+    assert_eq!(conn.recv_buffered, 0);
+    assert_eq!(conn.streams[&0].app_consumed, 6);
+    assert_eq!(conn.local_max_data, 10);
+}
+
+#[test]
+/// Returning credit twice would inflate the window.
+fn reset_after_application_read_releases_only_unconsumed_credit() {
+    let mut tp = TransportParams::server_defaults();
+    tp.initial_max_data = 4;
+    tp.initial_max_stream_data_bidi_remote = 2;
+    let mut conn =
+        Connection::new_server(server_cfg(vec![b"h3".to_vec()]), b"SERVERID".to_vec(), tp);
+
+    conn.on_stream(0, 0, false, b"ab".to_vec()).unwrap();
+    conn.take_readable();
+    assert_eq!(conn.local_max_data, 6);
+
+    conn.on_reset_stream(0, 0x10, 5).unwrap();
+    assert_eq!(conn.local_max_data, 9);
+    assert_eq!(conn.recv_buffered, 0);
+    assert!(!conn.local_stream_max.contains_key(&0));
+    assert_eq!(conn.take_resets(), vec![(0, 0x10)]);
+}
+
+#[test]
+fn one_byte_initial_stream_window_progresses_large_doq_message() {
+    let mut server_tp = TransportParams::server_defaults();
+    server_tp.initial_max_stream_data_bidi_remote = 1;
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        server_tp,
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+
+    let query = vec![0x5a; 4096];
+    client.send_dns_message(0, &query).unwrap();
+    pump(&mut client, &mut server);
+
+    assert_eq!(server.take_stream_requests(), vec![(0, query)]);
+    assert!(!client.is_closed());
+    assert!(!server.is_closed());
+}
+
+#[test]
+fn retransmitted_stream_after_application_release_is_not_delivered_twice() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut payload = Vec::new();
+    frame::encode(
+        &mut payload,
+        &Frame::Stream {
+            id: 0,
+            offset: 0,
+            fin: true,
+            data: b"\x00\x03dns".to_vec(),
+        },
+    );
+
+    conn.process_packet(APP, 1, &payload).unwrap();
+    assert_eq!(conn.take_stream_requests(), vec![(0, b"dns".to_vec())]);
+    let max_data_after_release = conn.local_max_data;
+
+    conn.process_packet(APP, 2, &payload).unwrap();
+    assert!(conn.take_stream_requests().is_empty());
+    assert_eq!(conn.local_max_data, max_data_after_release);
+}
+
+#[test]
+fn reset_stream_releases_credit_once_and_reports_cancellation() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let initial_data = conn.local_max_data;
+    let initial_streams = conn.local_max_streams_bidi;
+
+    conn.on_stream(0, 0, false, b"partial".to_vec()).unwrap();
+    conn.on_reset_stream(0, 0x10, 12).unwrap();
+
+    assert_eq!(conn.take_resets(), vec![(0, 0x10)]);
+    assert_eq!(conn.recv_buffered, 0);
+    assert_eq!(conn.local_max_data, initial_data + 12);
+    assert_eq!(conn.local_max_streams_bidi, initial_streams + 1);
+
+    conn.on_reset_stream(0, 0x10, 12).unwrap();
+    assert!(conn.take_resets().is_empty());
+    assert_eq!(conn.local_max_data, initial_data + 12);
+    assert!(conn.on_stream(0, 0, true, b"duplicate".to_vec()).is_ok());
+    assert!(conn.take_stream_requests().is_empty());
+}
+
+#[test]
+fn stop_sending_cancels_pending_stream_data_and_queues_reset() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.peer_max_data = 1024;
+    conn.peer_max_streams_bidi = 1;
+    conn.peer_stream_max.insert(1, 1024);
+    conn.send_stream(1, b"pending", false).unwrap();
+    assert!(conn
+        .out_frames_app
+        .iter()
+        .any(|frame| matches!(frame, Frame::Stream { id: 1, .. })));
+
+    conn.on_stop_sending(1, 0x20).unwrap();
+
+    assert!(!conn
+        .out_frames_app
+        .iter()
+        .any(|frame| matches!(frame, Frame::Stream { id: 1, .. })));
+    assert!(conn.out_frames_app.iter().any(|frame| matches!(
+        frame,
+        Frame::ResetStream {
+            id: 1,
+            error_code: 0x20,
+            final_size: 7
+        }
+    )));
+}
+
+#[test]
+fn stop_sending_before_response_prevents_late_stream_send() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.on_stream(0, 0, false, b"request".to_vec()).unwrap();
+    conn.on_stop_sending(0, 0x21).unwrap();
+    assert!(conn.out_frames_app.iter().any(|frame| matches!(
+        frame,
+        Frame::ResetStream {
+            id: 0,
+            error_code: 0x21,
+            final_size: 0
+        }
+    )));
+
+    conn.peer_max_data = 1024;
+    conn.peer_stream_max.insert(0, 1024);
+    assert_eq!(
+        conn.send_stream(0, b"late response", true),
+        Err(QuicError::StreamClosed)
+    );
+    assert!(!conn
+        .out_frames_app
+        .iter()
+        .any(|frame| matches!(frame, Frame::Stream { id: 0, .. })));
+    assert!(!conn.is_closed());
+}
+
+#[test]
+/// A fully received stream has nothing to refuse, and RFC 9000 says not to send STOP_SENDING on
+/// a stream that got RESET_STREAM.
+fn stop_sending_skips_streams_that_already_ended() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.on_stream(0, 0, true, b"request".to_vec()).unwrap();
+    conn.take_readable();
+    conn.on_stream(4, 0, false, b"partial".to_vec()).unwrap();
+    conn.on_reset_stream(4, 0x010c, 7).unwrap();
+    conn.on_stream(8, 0, false, b"partial".to_vec()).unwrap();
+    for id in [0, 4, 8] {
+        conn.stop_sending(id, 0x010c);
+    }
+    let stopped: Vec<u64> = conn
+        .out_frames_app
+        .iter()
+        .filter_map(|frame| match frame {
+            Frame::StopSending { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stopped, [8]);
+}
+
+#[test]
+/// These frames can also open a peer's bidirectional stream. STOP_SENDING is answered with
+/// RESET_STREAM.
+fn send_side_frames_follow_stream_direction_and_limits() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    assert_eq!(conn.on_stop_sending(0, 7), Ok(()));
+    assert!(conn.out_frames_app.iter().any(|frame| matches!(
+        frame,
+        Frame::ResetStream {
+            id: 0,
+            error_code: 7,
+            final_size: 0
+        }
+    )));
+    assert_eq!(conn.on_max_stream_data(4, 2048), Ok(()));
+    assert_eq!(conn.peer_stream_max.get(&4), Some(&2048));
+
+    for id in [1, 2, 3] {
+        assert_eq!(conn.on_stop_sending(id, 0), Err(QuicError::StreamState));
+        assert_eq!(conn.on_max_stream_data(id, 10), Err(QuicError::StreamState));
+    }
+    let beyond = conn.local_max_streams_bidi << 2;
+    assert_eq!(conn.on_stop_sending(beyond, 0), Err(QuicError::StreamLimit));
+    assert_eq!(
+        conn.on_max_stream_data(beyond, 10),
+        Err(QuicError::StreamLimit)
+    );
+}
+
+#[test]
+/// Stream ID spaces are split by role.
+fn peer_cannot_open_or_grant_credit_to_local_stream_ids() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+
+    assert_eq!(
+        conn.on_stream(1, 0, false, b"forged".to_vec()),
+        Err(QuicError::StreamState)
+    );
+    assert_eq!(conn.on_max_stream_data(1, 10), Err(QuicError::StreamState));
+    assert_eq!(conn.on_max_stream_data(2, 10), Err(QuicError::StreamState));
+    assert!(conn.streams.is_empty());
+    assert!(conn.peer_stream_max.is_empty());
+}
+
+#[test]
+fn max_stream_data_after_send_fin_does_not_recreate_state() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"h3".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.peer_max_data = 1024;
+    conn.peer_max_streams_bidi = 1;
+    conn.peer_stream_max.insert(1, 1024);
+    conn.send_stream(1, b"done", true).unwrap();
+    assert!(conn.peer_stream_max.is_empty());
+
+    conn.on_max_stream_data(1, 2048).unwrap();
+    assert!(conn.peer_stream_max.is_empty());
+}
+
+#[test]
+/// A lost update would leave the peer blocked for good.
+fn flow_control_updates_are_retransmittable() {
+    assert!(is_retransmittable(&Frame::MaxData(10)));
+    assert!(is_retransmittable(&Frame::MaxStreamData { id: 0, max: 10 }));
+    assert!(is_retransmittable(&Frame::MaxStreams {
+        uni: false,
+        max: 10
+    }));
+    assert!(is_retransmittable(&Frame::ResetStream {
+        id: 0,
+        error_code: 0,
+        final_size: 0
+    }));
+}
+
+#[test]
+/// Each reset returns its stream's credit, so an acknowledging peer can keep opening and
+/// resetting streams. What the closed streams leave behind must not grow with the cycles.
+fn reset_cycles_leave_no_per_stream_state() {
+    let (mut client, mut server) = established_doq_pair();
+    let cycles = MAX_STREAMS_HARD as u64 * 4;
+    for number in 0..cycles {
+        let id = number << 2;
+        let mut payload = Vec::new();
+        frame::encode(
+            &mut payload,
+            &Frame::Stream {
+                id,
+                offset: 0,
+                fin: false,
+                data: b"\x00\x40partial".to_vec(),
+            },
+        );
+        frame::encode(
+            &mut payload,
+            &Frame::ResetStream {
+                id,
+                error_code: 0x10,
+                final_size: 9,
+            },
+        );
+        server
+            .recv_datagram(&forge_packet(&mut client, APP, &payload))
+            .unwrap();
+        assert_eq!(server.take_resets(), vec![(id, 0x10)]);
+        pump(&mut client, &mut server);
+    }
+    assert!(server.streams.is_empty(), "끊은 스트림의 상태가 남았습니다");
+    assert!(server.local_stream_max.is_empty());
+    assert_eq!(server.recv_buffered, 0);
+    assert_eq!(
+        server.closed_recv_ranges[0],
+        vec![(0, cycles - 1)],
+        "닫힌 스트림 기록이 범위 하나로 합쳐지지 않았습니다"
+    );
+}
+
+#[test]
+/// RFC 9000 holds the peer to the stream limit this side has sent. Credit for closed streams
+/// still queued behind a full window does not count yet; otherwise a peer that never
+/// acknowledges could open and close streams without end, each leaving a frame queued.
+fn peer_streams_are_held_to_the_limit_actually_sent() {
+    let (mut client, mut server) = established_doq_pair();
+    let limit = TransportParams::server_defaults().initial_max_streams_bidi;
+    let churn = |client: &mut Connection,
+                 server: &mut Connection,
+                 numbers: std::ops::Range<u64>|
+     -> Result<(), QuicError> {
+        for number in numbers {
+            let id = number << 2;
+            let mut payload = Vec::new();
+            frame::encode(&mut payload, &Frame::StopSending { id, error_code: 0 });
+            frame::encode(
+                &mut payload,
+                &Frame::ResetStream {
+                    id,
+                    error_code: 0,
+                    final_size: 0,
+                },
+            );
+            server.recv_datagram(&forge_packet(client, APP, &payload))?;
+            server.take_resets();
+        }
+        Ok(())
+    };
+    let max_streams_queued = |server: &Connection| {
+        server
+            .out_frames_app
+            .iter()
+            .filter(|frame| matches!(frame, Frame::MaxStreams { .. }))
+            .count()
+    };
+
+    server.bytes_in_flight = server.cwnd;
+    churn(&mut client, &mut server, 0..limit).unwrap();
+    assert_eq!(
+        max_streams_queued(&server),
+        1,
+        "새 스트림 한도는 가장 최근 것 하나만 기다려야 합니다"
+    );
+
+    server.bytes_in_flight = 0;
+    server.flush();
+    while server.next_datagram().is_some() {}
+    assert_eq!(
+        max_streams_queued(&server),
+        0,
+        "대조군이 무효입니다. 윈도우를 열었는데 새 스트림 한도를 보내지 않았습니다"
+    );
+    server.bytes_in_flight = server.cwnd;
+    churn(&mut client, &mut server, limit..limit * 2)
+        .expect("보낸 한도 안의 스트림을 거절했습니다");
+    assert_eq!(
+        churn(&mut client, &mut server, limit * 2..limit * 2 + 1),
+        Err(QuicError::StreamLimit),
+        "아직 보내지 않은 한도로 스트림을 열게 했습니다"
+    );
+}

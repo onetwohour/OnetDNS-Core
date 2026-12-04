@@ -1,0 +1,270 @@
+//! Test fixtures: client and server configurations, connected pairs, and packet inspection.
+
+use std::sync::Arc;
+
+use onetdns_tls::{ClientConfig, ServerConfig};
+use p256::pkcs8::DecodePrivateKey;
+
+use crate::conn::limits::MAX_RETRY_TOKEN;
+use crate::conn::{Connection, APP, HANDSHAKE, INITIAL};
+use crate::frame::{self, Frame};
+use crate::packet::{self, ptype};
+use crate::params::TransportParams;
+
+pub(super) fn server_cfg(alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {
+    let ck = rcgen::generate_simple_self_signed(vec!["dns.example".to_string()]).unwrap();
+    let cert_der = ck.cert.der().as_ref().to_vec();
+    let key_der = ck.key_pair.serialize_der();
+    let signing = p256::ecdsa::SigningKey::from(p256::SecretKey::from_pkcs8_der(&key_der).unwrap());
+    Arc::new(ServerConfig {
+        cert_chain: vec![cert_der],
+        sign_scheme: 0x0403,
+        sign: Arc::new(move |content| {
+            use p256::ecdsa::{signature::Signer, Signature};
+            let sig: Signature = signing.sign(content);
+            sig.to_der().as_bytes().to_vec()
+        }),
+        alpn,
+        client_ca: None,
+        resumption: None,
+    })
+}
+
+pub(super) fn client_cfg(alpn: Vec<Vec<u8>>) -> ClientConfig {
+    ClientConfig {
+        server_name: "dns.example".to_string(),
+        verify_name: true,
+        roots: None,
+        insecure_verifier: Some(
+            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
+        ),
+        alpn,
+        ..Default::default()
+    }
+}
+
+pub(super) fn pump(client: &mut Connection, server: &mut Connection) {
+    for _ in 0..20 {
+        let mut moved = false;
+        while let Some(dg) = client.next_datagram() {
+            server.recv_datagram(&dg).expect("server recv");
+            moved = true;
+        }
+        while let Some(dg) = server.next_datagram() {
+            client.recv_datagram(&dg).expect("client recv");
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
+/// Stops at padding.
+pub(super) fn packet_kinds(dg: &[u8]) -> Vec<&'static str> {
+    let mut kinds = Vec::new();
+    let mut rest = dg;
+    while let Some(&first) = rest.first() {
+        if first & 0x40 == 0 {
+            break;
+        }
+        if first & 0x80 == 0 {
+            kinds.push("1-RTT");
+            break;
+        }
+        kinds.push(match (first & 0x30) >> 4 {
+            ptype::INITIAL => "Initial",
+            ptype::HANDSHAKE => "Handshake",
+            _ => "other",
+        });
+        let Some(len) = packet::long_packet_len(rest) else {
+            break;
+        };
+        rest = &rest[len..];
+    }
+    kinds
+}
+
+/// Decrypts with the sender's keys and lists each packet's space and frames in order. A
+/// receiver stops reading a packet after CONNECTION_CLOSE, so what went out with the close
+/// shows only with the sender's keys.
+pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Frame>)> {
+    let mut packets = Vec::new();
+    let mut rest = dg;
+    while let Some(&first) = rest.first() {
+        if first & 0x40 == 0 {
+            break;
+        }
+        let (space, payload) = if first & 0x80 == 0 {
+            let (aead, keys) = sender.spaces[APP]
+                .send_keys
+                .clone()
+                .expect("1-RTT 송신 키가 없습니다");
+            let (pkt, _) = packet::unprotect_short(
+                aead,
+                &keys,
+                None,
+                sender.send_key_phase,
+                rest,
+                sender.remote_cid.len(),
+                0,
+            )
+            .expect("1-RTT 패킷을 풀지 못했습니다");
+            rest = &[];
+            (APP, pkt.payload)
+        } else {
+            let space = if (first & 0x30) >> 4 == ptype::INITIAL {
+                INITIAL
+            } else {
+                HANDSHAKE
+            };
+            let len = packet::long_packet_len(rest).expect("긴 헤더 길이를 읽지 못했습니다");
+            let (aead, keys) = sender.spaces[space]
+                .send_keys
+                .clone()
+                .expect("긴 헤더 송신 키가 없습니다");
+            let pkt = packet::unprotect_long(aead, &keys, &rest[..len], 0)
+                .expect("긴 헤더 패킷을 풀지 못했습니다");
+            rest = &rest[len..];
+            (space, pkt.payload)
+        };
+        let frames = frame::parse(&payload).expect("프레임을 읽지 못했습니다");
+        packets.push((space, frames));
+    }
+    packets
+}
+
+pub(super) fn sent_frames(sender: &Connection, dg: &[u8]) -> Vec<Frame> {
+    sent_packets(sender, dg)
+        .into_iter()
+        .flat_map(|(_, frames)| frames)
+        .collect()
+}
+
+/// The sender's state machine never builds frames that break the rules, so raw bytes go in
+/// directly.
+pub(super) fn forge_packet(sender: &mut Connection, space: usize, payload: &[u8]) -> Vec<u8> {
+    let (aead, keys) = sender.spaces[space]
+        .send_keys
+        .clone()
+        .expect("송신 키가 없습니다");
+    let pn = sender.spaces[space].next_pn;
+    sender.spaces[space].next_pn += 1;
+    if space == APP {
+        return packet::protect_short(
+            aead,
+            &keys,
+            &sender.remote_cid,
+            pn,
+            4,
+            payload,
+            sender.send_key_phase,
+        );
+    }
+    let ptype_val = if space == INITIAL {
+        ptype::INITIAL
+    } else {
+        ptype::HANDSHAKE
+    };
+    packet::protect_long(
+        aead,
+        &keys,
+        ptype_val,
+        &sender.remote_cid,
+        &sender.local_cid,
+        &[],
+        pn,
+        4,
+        payload,
+    )
+}
+
+pub(super) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for frame in frames {
+        frame::encode(&mut payload, frame);
+    }
+    payload
+}
+
+/// A client that received a Retry with the longest token. Returns the client and the token; the
+/// Initial resent after the Retry has not been taken yet.
+pub(super) fn client_after_longest_retry() -> (Connection, Vec<u8>) {
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"ORIGDCID".to_vec(),
+        b"CLNTSCID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    let first = client.next_datagram().expect("첫 Initial 이 없습니다");
+    while client.next_datagram().is_some() {}
+    let header = crate::retry::parse_initial_header(&first).expect("Initial 파싱");
+    let token = vec![0xab; MAX_RETRY_TOKEN];
+    let retry = crate::retry::build_retry(header.dcid, header.scid, b"RETRYCID", &token);
+    client.recv_datagram(&retry).unwrap();
+    (client, token)
+}
+
+pub(super) fn established_doq_pair() -> (Connection, Connection) {
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+    assert!(client.is_handshake_confirmed() && server.is_handshake_complete());
+    (client, server)
+}
+
+/// Also relays the server's acknowledgment back to the client.
+pub(super) fn deliver_query(client: &mut Connection, server: &mut Connection, stream: u64) {
+    client.send_dns_message(stream, b"\x00\x00 QUERY").unwrap();
+    while let Some(dg) = client.next_datagram() {
+        server.recv_datagram(&dg).unwrap();
+    }
+    assert_eq!(server.take_stream_requests().len(), 1);
+    while let Some(dg) = server.next_datagram() {
+        client.recv_datagram(&dg).unwrap();
+    }
+}
+
+/// 8 bytes, distinct per sequence; the peer reads short headers with the same length.
+pub(super) fn issued_cid(sequence: u64) -> Vec<u8> {
+    let mut cid = b"PEERCID".to_vec();
+    cid.push(sequence as u8);
+    cid
+}
+
+pub(super) fn issued_token(sequence: u64) -> [u8; 16] {
+    [0x40 | sequence as u8; 16]
+}
+
+pub(super) fn new_cid(sequence: u64, retire_prior_to: u64) -> Frame {
+    Frame::NewConnectionId {
+        sequence,
+        retire_prior_to,
+        cid: issued_cid(sequence),
+        reset_token: issued_token(sequence),
+    }
+}
+
+pub(super) fn peer_sequences(conn: &Connection) -> Vec<u64> {
+    conn.peer_cids.iter().map(|known| known.sequence).collect()
+}
+
+pub(super) fn preferred_address(cid: &[u8]) -> crate::params::PreferredAddress {
+    crate::params::PreferredAddress {
+        ipv4: "192.0.2.1:853".parse().unwrap(),
+        ipv6: "[2001:db8::1]:853".parse().unwrap(),
+        cid: cid.to_vec(),
+        reset_token: [0x3c; 16],
+    }
+}
