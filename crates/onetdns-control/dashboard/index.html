@@ -5908,7 +5908,7 @@ class Component extends DCLogic {
     const arr=(v)=>Array.isArray(v)?v:[];
     this.setState(s=>({
       cfg:{...s.cfg,cacheSize:num(c.cache_size,s.cfg.cacheSize),ttlMin:num(c.min_ttl,s.cfg.ttlMin),ttlMax:num(c.max_ttl,s.cfg.ttlMax),
-        negTtl:num(c.neg_min_ttl,s.cfg.negTtl),blockMode:(c.block_response||s.cfg.blockMode),edns:num(c.edns_buffer_size,1)>0,
+        negTtl:num(c.neg_min_ttl,s.cfg.negTtl),blockMode:({nxdomain:'nxdomain',zeroip:'zero_ip',refused:'refused',custom:'custom'}[String(c.block_response||'').replace(/_/g,'').toLowerCase()]||s.cfg.blockMode),edns:num(c.edns_buffer_size,1)>0,
         prefetch:bl(c.prefetch),upstreamTimeout:num(c.query_timeout_secs,3),serveStale:num(c.serve_stale_secs,0)>0,
         negMaxTtl:num(c.neg_max_ttl,86400),maxInflight:num(c.max_inflight,0),ednsBuf:num(c.edns_buffer_size,1232),cacheShards:num(c.cache_shards,0),
         serveStaleSecs:num(c.serve_stale_secs,0),staleReplyTtl:num(c.serve_expired_reply_ttl,30),prefetchInterval:num(c.prefetch_interval_secs,0),
