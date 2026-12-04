@@ -759,7 +759,7 @@ mod limit_tests {
         };
         let wire = out
             .send(&response)
-            .expect("SERVFAIL 로 바꿔 보내지 않았습니다")
+            .expect("the response went out unchanged instead of as SERVFAIL")
             .to_vec();
         assert_eq!(
             Message::parse(&wire).unwrap().header.rcode,
@@ -768,7 +768,7 @@ mod limit_tests {
         assert_eq!(
             &stream[2..],
             wire.as_slice(),
-            "보낸 바이트와 처리기에 알린 바이트가 다릅니다"
+            "the handler was told other bytes than the ones sent"
         );
     }
 
