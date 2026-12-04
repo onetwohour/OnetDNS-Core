@@ -4,6 +4,8 @@ pub const DASHBOARD_PATHS: &[&str] = &[
     "/",
     "/v1/",
     "/.well-known/acme-challenge/",
+    "/app.js",
+    "/i18n/",
     "/support.js",
     "/react.js",
     "/react-dom.js",

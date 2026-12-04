@@ -50,18 +50,45 @@ const REQUIRED_CLI_COPY: &[&str] = &[
     "Per-subnet response limit:",
 ];
 
+const DASHBOARD: &str = "crates/onetdns-control/dashboard";
+
 /// How the dashboard handles server errors per language: English shows the server text as is; other
 /// languages translate it from the dictionary, or show a translated fallback followed by the
-/// original.
-const REQUIRED_DASHBOARD: &[&str] = &[
-    "if(this.state.lang==='en'||translated!==raw)return translated;",
-    "'요청을 처리하지 못했습니다':'The request could not be completed'",
-    "'요청을 처리하지 못했습니다':'リクエストを処理できませんでした'",
-    "\"요청을 처리하지 못했습니다\":\"无法处理请求\"",
-    "'서버에서 요청을 처리하지 못했습니다':'The server could not complete the request'",
-    "'서버에서 요청을 처리하지 못했습니다':'サーバーでリクエストを処理できませんでした'",
-    "\"서버에서 요청을 처리하지 못했습니다\":\"服务器无法处理请求\"",
+/// original. Each text is in the dashboard file named next to it.
+const REQUIRED_DASHBOARD: &[(&str, &str)] = &[
+    (
+        "app.js",
+        "if(this.state.lang==='en'||translated!==raw)return translated;",
+    ),
+    (
+        "i18n/en.js",
+        "\"요청을 처리하지 못했습니다\": \"The request could not be completed\",",
+    ),
+    (
+        "i18n/ja.js",
+        "\"요청을 처리하지 못했습니다\": \"リクエストを処理できませんでした\",",
+    ),
+    (
+        "i18n/zh.js",
+        "\"요청을 처리하지 못했습니다\": \"无法处理请求\",",
+    ),
+    (
+        "i18n/en.js",
+        "\"서버에서 요청을 처리하지 못했습니다\": \"The server could not complete the request\",",
+    ),
+    (
+        "i18n/ja.js",
+        "\"서버에서 요청을 처리하지 못했습니다\": \"サーバーでリクエストを処理できませんでした\",",
+    ),
+    (
+        "i18n/zh.js",
+        "\"서버에서 요청을 처리하지 못했습니다\": \"服务器无法处理请求\",",
+    ),
 ];
+
+fn dashboard_file(name: &str) -> String {
+    read(&root().join(format!("{DASHBOARD}/{name}")))
+}
 
 fn string_literals(source: &str) -> Vec<(usize, String)> {
     let bytes = source.as_bytes();
@@ -181,24 +208,24 @@ fn the_configuration_summary_stays_human_readable() {
 
 #[test]
 fn the_dashboard_localizes_unmatched_server_errors() {
-    let dashboard = read(&root().join("crates/onetdns-control/dashboard/index.html"));
-    let missing: Vec<&&str> = REQUIRED_DASHBOARD
+    let missing: Vec<&(&str, &str)> = REQUIRED_DASHBOARD
         .iter()
-        .filter(|text| !dashboard.contains(**text))
+        .filter(|(file, text)| !dashboard_file(file).contains(text))
         .collect();
     assert!(
         missing.is_empty(),
         "서버 오류의 언어별 대비가 빠졌습니다: {missing:?}"
     );
 
-    let start = dashboard
+    let logic = dashboard_file("app.js");
+    let start = logic
         .find("\n  errorText(r){")
         .expect("errorText 를 찾지 못했습니다");
-    let end = dashboard[start..]
+    let end = logic[start..]
         .find("\n  }")
         .map(|offset| start + offset)
         .expect("errorText 의 끝을 찾지 못했습니다");
-    let body = &dashboard[start..end];
+    let body = &logic[start..end];
     assert!(
         body.contains("statusMessage") && body.contains("this.t(statusMessage)"),
         "errorText 가 번역된 대비 문구를 내놓지 않습니다"
@@ -208,19 +235,21 @@ fn the_dashboard_localizes_unmatched_server_errors() {
 /// People paste the TOML editor's example as is, so it and its translations must load.
 #[test]
 fn the_dashboard_toml_example_is_a_valid_config() {
-    let dashboard = read(&root().join("crates/onetdns-control/dashboard/index.html"));
-    let tag = dashboard
+    let page = dashboard_file("index.html");
+    let tag = page
         .find("data-k=\"config\"")
         .expect("TOML 편집 칸을 찾지 못했습니다");
-    let start = tag + dashboard[tag..].find("placeholder=\"").unwrap() + "placeholder=\"".len();
-    let example =
-        dashboard[start..start + dashboard[start..].find('"').unwrap()].replace("\r\n", "\n");
+    let start = tag + page[tag..].find("placeholder=\"").unwrap() + "placeholder=\"".len();
+    let example = page[start..start + page[start..].find('"').unwrap()].replace("\r\n", "\n");
     let key = format!("\"{}\":", example.replace('\n', "\\n"));
     let mut examples = vec![example];
-    for line in dashboard.lines().map(str::trim_start) {
-        if let Some(value) = line.strip_prefix(&key) {
-            let value = value.trim().trim_end_matches(',').trim_matches('"');
-            examples.push(value.replace("\\n", "\n"));
+    for lang in ["en", "ja", "zh"] {
+        let dictionary = dashboard_file(&format!("i18n/{lang}.js"));
+        for line in dictionary.lines().map(str::trim_start) {
+            if let Some(value) = line.strip_prefix(&key) {
+                let value = value.trim().trim_end_matches(',').trim_matches('"');
+                examples.push(value.replace("\\n", "\n"));
+            }
         }
     }
     for example in &examples {

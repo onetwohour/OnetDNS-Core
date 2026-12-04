@@ -6,7 +6,7 @@
 //!
 //! Server strings are checked too: the management API answers in English, so error bodies must be
 //! keys in the ko, ja, and zh dictionaries, or errorText shows a fallback followed by the English
-//! original. Those strings live in Rust, not in the HTML.
+//! original. Those strings live in Rust, not in the dashboard.
 //!
 //! Not caught: removing t from a variable at the render site, since the source alone does not show
 //! what the variable holds.
@@ -14,7 +14,10 @@
 mod common;
 
 use common::{collect, production_prefix, read, rel, root};
+use onetdns_core::json::{parse, Json};
 use std::collections::{BTreeMap, BTreeSet};
+
+const DASHBOARD: &str = "crates/onetdns-control/dashboard";
 
 /// Where a suffix match may start; must match the runtime rule in t.
 const SUFFIX_STARTS: &[&str] = &[" ", "개 ", "개를 ", "번 ", "\" DNS"];
@@ -103,61 +106,14 @@ fn quoted_spans(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// Keys in a dictionary block: Korean source for screen copy, English for server copy. A key is a
-/// string followed by a colon. When no colon follows, the quote did not open a key, so this moves
-/// on by one character instead of past the closing quote; some keys start with a double quote, and
-/// skipping would miss them all.
-fn literal_keys(segment: &str) -> BTreeSet<String> {
-    let bytes = segment.as_bytes();
-    let mut found = BTreeSet::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        let quote = bytes[index];
-        if quote != b'\'' && quote != b'"' {
-            index += segment[index..].chars().next().map_or(1, char::len_utf8);
-            continue;
-        }
-        let start = index + 1;
-        let mut cursor = start;
-        while cursor < bytes.len() && bytes[cursor] != quote && bytes[cursor] != b'\n' {
-            cursor += segment[cursor..].chars().next().map_or(1, char::len_utf8);
-        }
-        if cursor >= bytes.len() || bytes[cursor] != quote {
-            index += 1;
-            continue;
-        }
-        let mut after = cursor + 1;
-        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
-            after += 1;
-        }
-        if bytes.get(after) != Some(&b':') {
-            index += 1;
-            continue;
-        }
-        found.insert(unescape(&segment[start..cursor]));
-        index = after + 1;
+/// The key of a `"key": "value",` line, the one form tools/verify_dashboard.py allows in a
+/// dictionary file.
+fn entry_key(line: &str) -> Option<String> {
+    let entry = line.strip_prefix("  ")?.strip_suffix(',')?;
+    match parse(&format!("{{{entry}}}")) {
+        Ok(Json::Obj(fields)) => fields.into_iter().next().map(|(key, _)| key),
+        _ => None,
     }
-    found
-}
-
-fn balanced_object(text: &str, brace: usize) -> &str {
-    let bytes = text.as_bytes();
-    let mut depth = 0usize;
-    let mut index = brace;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &text[brace..=index];
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    panic!("사전 객체의 괄호가 닫히지 않았습니다");
 }
 
 fn call_end(source: &str, open: usize) -> usize {
@@ -234,39 +190,12 @@ fn within(position: usize, spans: &[(usize, usize)]) -> bool {
         .any(|(start, end)| *start < position && position < *end)
 }
 
-fn dictionary(text: &str, lang: &str) -> BTreeSet<String> {
-    let start = text
-        .find("const I18N = {")
-        .expect("사전 선언을 찾지 못했습니다");
-    let end = text[start..]
-        .find("\n};")
-        .map(|offset| start + offset)
-        .expect("사전 선언의 끝을 찾지 못했습니다");
-    let block = &text[start..end];
-
-    let mut keys = BTreeSet::new();
-    let marker = format!("{lang}: {{");
-    if let Some(at) = block.find(&marker) {
-        let rest = &block[at..];
-        let next = ["\n  en: {", "\n  ja: {", "\n  ko: {", "\n  zh: {"]
-            .iter()
-            .filter_map(|head| rest.find(head))
-            .filter(|offset| *offset > 0)
-            .min();
-        keys.extend(literal_keys(next.map_or(rest, |offset| &rest[..offset])));
-    }
-
-    let assign = format!("Object.assign(I18N.{lang},");
-    let mut from = 0usize;
-    while let Some(at) = text[from..].find(&assign) {
-        let start = from + at + assign.len();
-        from = start;
-        let Some(brace) = text[start..].find('{').map(|offset| start + offset) else {
-            break;
-        };
-        keys.extend(literal_keys(balanced_object(text, brace)));
-    }
-    keys
+/// Keys of one language: Korean source for screen copy, English for server copy.
+fn dictionary(lang: &str) -> BTreeSet<String> {
+    read(&root().join(format!("{DASHBOARD}/i18n/{lang}.js")))
+        .lines()
+        .filter_map(entry_key)
+        .collect()
 }
 
 /// Exactly, or by the prefix and suffix matches t uses.
@@ -427,7 +356,6 @@ fn wanted_strings(
 
 fn untranslated_render_strings(
     script: &str,
-    line_offset: usize,
     translating: &[(usize, usize)],
     rendering: &[(usize, usize)],
 ) -> Vec<String> {
@@ -436,7 +364,7 @@ fn untranslated_render_strings(
         .filter(|(start, end)| has_korean(&script[*start..*end]))
         .filter(|(start, _)| !within(*start, translating) && within(*start, rendering))
         .map(|(start, end)| {
-            let line = script[..start].matches('\n').count() + line_offset;
+            let line = script[..start].matches('\n').count() + 1;
             format!("{line}행 {:?}", unescape(&script[start..end]))
         })
         .collect()
@@ -491,14 +419,15 @@ fn raw_render_data(script: &str, translating: &[(usize, usize)]) -> BTreeSet<(St
 
 #[test]
 fn every_korean_string_the_dashboard_shows_has_a_translation() {
-    let source = root().join("crates/onetdns-control/dashboard/index.html");
     // Template attributes can span lines, and dictionary keys hold LF; a CRLF checkout would make
     // equal strings differ.
-    let text = read(&source).replace("\r\n", "\n");
-    let english = dictionary(&text, "en");
-    let japanese = dictionary(&text, "ja");
-    let chinese = dictionary(&text, "zh");
-    let korean = dictionary(&text, "ko");
+    let page = read(&root().join(format!("{DASHBOARD}/index.html"))).replace("\r\n", "\n");
+    let script = read(&root().join(format!("{DASHBOARD}/app.js"))).replace("\r\n", "\n");
+    let script = script.as_str();
+    let english = dictionary("en");
+    let japanese = dictionary("ja");
+    let chinese = dictionary("zh");
+    let korean = dictionary("ko");
     assert!(
         english.len() > 500 && japanese.len() > 500 && chinese.len() > 500,
         "사전을 거의 읽지 못했습니다. en {} / ja {} / zh {}",
@@ -509,11 +438,9 @@ fn every_korean_string_the_dashboard_shows_has_a_translation() {
     let screen_languages = [("en", &english), ("ja", &japanese), ("zh", &chinese)];
     let server_languages = [("ko", &korean), ("ja", &japanese), ("zh", &chinese)];
 
-    let open = text.find("<x-dc>").expect("템플릿 시작을 찾지 못했습니다");
-    let close = text.find("</x-dc>").expect("템플릿 끝을 찾지 못했습니다");
-    let template = &text[open..close];
-    let script = &text[close..];
-    let line_offset = text[..close].matches('\n').count() + 1;
+    let open = page.find("<x-dc>").expect("템플릿 시작을 찾지 못했습니다");
+    let close = page.find("</x-dc>").expect("템플릿 끝을 찾지 못했습니다");
+    let template = &page[open..close];
 
     let translating = translating_spans(script);
     let rendering = rendering_spans(script);
@@ -524,11 +451,10 @@ fn every_korean_string_the_dashboard_shows_has_a_translation() {
         wanted.len()
     );
 
-    let mut problems: Vec<String> =
-        untranslated_render_strings(script, line_offset, &translating, &rendering)
-            .into_iter()
-            .map(|item| format!("React 렌더 문자열가 t 를 거치지 않습니다 ({item})"))
-            .collect();
+    let mut problems: Vec<String> = untranslated_render_strings(script, &translating, &rendering)
+        .into_iter()
+        .map(|item| format!("React 렌더 문자열가 t 를 거치지 않습니다 (app.js {item})"))
+        .collect();
 
     let pinned: BTreeSet<(String, String)> = RENDER_DATA_LITERALS
         .iter()
@@ -604,13 +530,12 @@ fn the_scanning_helpers_behave() {
     // An R ending a name is not a render call.
     assert!(rendering_spans("myR('가')").is_empty());
 
-    // A key only when a colon follows.
+    // Dictionary lines, including a key that starts with a quote.
     assert_eq!(
-        literal_keys("{'가':'A','나'}")
-            .into_iter()
-            .collect::<Vec<_>>(),
-        vec!["가".to_string()]
+        entry_key(r#"  "\" DNS 복원": "\" DNS restored","#).as_deref(),
+        Some("\" DNS 복원")
     );
+    assert_eq!(entry_key("I18N.en = {"), None);
 
     // Prefix and suffix matches.
     let keys: BTreeSet<String> = ["삭제 실패: ".to_string(), "개 항목".to_string()]

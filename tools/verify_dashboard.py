@@ -18,7 +18,10 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DASHBOARD = ROOT / "crates/onetdns-control/dashboard/index.html"
+DASHBOARD = ROOT / "crates/onetdns-control/dashboard"
+LANGUAGES = ("en", "ja", "ko", "zh")
+# One `"key": "value",` per line, so a key written twice is seen instead of silently overriding.
+ENTRY = re.compile(r'  ("(?:[^"\\]|\\.)*"): "(?:[^"\\]|\\.)*",')
 KOREAN = re.compile(r"[가-힣]")
 # "업스트림" is deliberately absent. The config key is `upstream_urls`, so a reader
 # who sees "상류" or "상위 서버" cannot connect the screen to the setting they wrote.
@@ -744,7 +747,7 @@ def check_writes_show_first_and_undo_on_failure(source: str) -> None:
         fail("write queue behaved differently:\n got " + repr(got) + "\nwant " + repr(want))
 
 
-def check_toast_is_never_painted_behind_an_overlay(source: str) -> None:
+def check_toast_is_never_painted_behind_an_overlay(page: str, logic: str) -> None:
     """The toast must outrank every full-screen overlay.
 
     The login and first-admin screen is an opaque `inset:0` overlay. When the toast
@@ -753,10 +756,10 @@ def check_toast_is_never_painted_behind_an_overlay(source: str) -> None:
     read it as "the button does nothing". Every other overlay has the same hazard,
     so the rule is that the toast outranks all of them rather than just that one.
     """
-    layers = [int(value) for value in re.findall(r"z-index:\s*(\d+)", source)]
+    layers = [int(value) for value in re.findall(r"z-index:\s*(\d+)", page + logic)]
     if not layers:
         fail("no z-index declarations found; the stacking check cannot run")
-    match = re.search(r"const toastStackStyle=`[^`]*?z-index:\s*(\d+)", source)
+    match = re.search(r"const toastStackStyle=`[^`]*?z-index:\s*(\d+)", logic)
     if not match:
         fail("toastStackStyle not found, or it no longer declares a z-index")
     toast = int(match.group(1))
@@ -807,7 +810,7 @@ def check_hidden_row_controls_keep_their_slot(source: str) -> None:
             )
 
 
-def check_template_names_are_exposed(source: str) -> None:
+def check_template_names_are_exposed(page: str, logic: str) -> None:
     """Every bare name the template reads must be a key of the view object.
 
     The template only sees what renderVals() returns, together with the methods it
@@ -817,7 +820,7 @@ def check_template_names_are_exposed(source: str) -> None:
     defined as a method but never exposed kept resetting to empty on every render,
     so typed text vanished while every other check stayed green.
     """
-    template = re.sub(r"<script(?:\s[^>]*)?>.*?</script>", "", source, flags=re.S | re.I)
+    template = re.sub(r"<script(?:\s[^>]*)?>.*?</script>", "", page, flags=re.S | re.I)
     next_member = re.compile(r"\n  [A-Za-z_$][\w$]*\s*(?:=|\()")
     bodies: list[str] = []
     pending, seen = ["renderVals"], set()
@@ -826,11 +829,11 @@ def check_template_names_are_exposed(source: str) -> None:
         if name in seen:
             continue
         seen.add(name)
-        start = source.find("\n  " + name + "(){")
+        start = logic.find("\n  " + name + "(){")
         if start < 0:
             fail(name + "() not found; the template binding check cannot run")
-        end = next_member.search(source, start + 5)
-        body = source[start : end.start() if end else len(source)]
+        end = next_member.search(logic, start + 5)
+        body = logic[start : end.start() if end else len(logic)]
         bodies.append(body)
         pending += re.findall(r"\.\.\.this\.([A-Za-z_$][\w$]*)\(\)", body)
     view = "\n".join(bodies)
@@ -879,38 +882,58 @@ def check_conditions_use_only_supported_operators(source: str) -> None:
         )
 
 
+def check_dictionary_shape(lang: str, text: str) -> None:
+    """Each language file assigns its own dictionary once, one entry per line, each key once."""
+    lines = text.split("\n")
+    if lines[1] != "I18N." + lang + " = {" or lines[-2:] != ["};", ""]:
+        fail(f"i18n/{lang}.js must be a comment line, I18N.{lang} = {{, one entry per line and }};")
+    seen: set[str] = set()
+    for number, line in enumerate(lines[2:-2], start=3):
+        entry = ENTRY.fullmatch(line)
+        if not entry:
+            fail(f"i18n/{lang}.js line {number}: not one \"key\": \"value\", entry")
+        key = json.loads(entry.group(1))
+        if key in seen:
+            fail(f"i18n/{lang}.js line {number}: {key!r} is written twice; only the last one applies")
+        seen.add(key)
+
+
 def main() -> None:
-    source = DASHBOARD.read_text(encoding="utf-8")
-    scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", source, re.S | re.I)
-    if not scripts:
-        fail("no inline script blocks found")
+    page = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+    logic = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+    sources = {lang: DASHBOARD / "i18n" / (lang + ".js") for lang in LANGUAGES}
+    texts = {lang: path.read_text(encoding="utf-8") for lang, path in sources.items()}
+    for lang, text in texts.items():
+        check_dictionary_shape(lang, text.replace("\r\n", "\n"))
+    scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", page, re.S | re.I)
+    if not any(script.strip() for script in scripts):
+        fail("the page has no data-dc-script, so support.js finds no logic")
 
     with tempfile.TemporaryDirectory(prefix="onetdns-dashboard-") as td:
         temp = Path(td)
-        combined = temp / "dashboard.js"
-        combined.write_text("\n".join(scripts), encoding="utf-8")
-        subprocess.run(["node", "--check", str(combined)], check=True)
+        inline = temp / "inline.js"
+        inline.write_text("\n".join(scripts), encoding="utf-8")
+        for path in [inline, DASHBOARD / "app.js", *sources.values()]:
+            subprocess.run(["node", "--check", str(path)], check=True)
 
-        start = source.find("const I18N =")
-        end = source.find("\nclass Component", start)
-        if start < 0 or end < 0:
-            fail("I18N block or Component class not found")
         module = temp / "i18n.js"
         module.write_text(
-            source[start:end] + "\nprocess.stdout.write(JSON.stringify(I18N));\n",
+            "const I18N = {};\n"
+            + "\n".join(texts.values())
+            + "\nprocess.stdout.write(JSON.stringify(I18N));\n",
             encoding="utf-8",
         )
         dictionaries = json.loads(
             subprocess.check_output(["node", str(module)], text=True, encoding="utf-8")
         )
 
-        home_start = source.find("const DEDICATED_HOME = {")
-        home_end = source.find("\n};", home_start)
+        home_start = logic.find("const DEDICATED_HOME = {")
+        home_end = logic.find("\n};", home_start)
         if home_start < 0 or home_end < 0:
             fail("DEDICATED_HOME map not found; the settings search cannot point anywhere")
         home_module = temp / "dedicated.js"
         home_module.write_text(
-            source[home_start : home_end + 3]
+            logic[home_start : home_end + 3]
             + "\nprocess.stdout.write(JSON.stringify(DEDICATED_HOME));\n",
             encoding="utf-8",
         )
@@ -918,7 +941,7 @@ def main() -> None:
             subprocess.check_output(["node", str(home_module)], text=True, encoding="utf-8")
         )
 
-    views = set(re.findall(r"'([a-z]+)'", re.search(r"validViews\(\)\{return new Set\(\[([^\]]*)\]", source).group(1)))
+    views = set(re.findall(r"'([a-z]+)'", re.search(r"validViews\(\)\{return new Set\(\[([^\]]*)\]", logic).group(1)))
     unknown_homes = sorted(
         {home for home in dedicated_home.values() if home != "settings-quick"} - views
     )
@@ -968,14 +991,14 @@ def main() -> None:
         fail(f"translationese terminology remains: en={bad_en[:8]}, ja={bad_ja[:8]}")
     raw_bad = re.findall(
         r"server generation|listener generation|サーバー世代|リスナー世代|ロールバック|ネットワーク世代",
-        source,
+        "\n".join([page, logic, *texts.values()]),
         re.I,
     )
     if raw_bad:
-        fail(f"translationese remains in duplicate or overridden dashboard copy: {sorted(set(raw_bad))}")
+        fail(f"translationese remains in dashboard copy: {sorted(set(raw_bad))}")
 
     parser = VisibleTextParser()
-    parser.feed(source)
+    parser.feed(page)
     missing = sorted(set(parser.values) - set(en))
     if missing:
         fail("untranslated static strings:\n  " + "\n  ".join(missing))
@@ -987,29 +1010,26 @@ def main() -> None:
     if duplicate_ids:
         fail(f"duplicate HTML ids: {duplicate_ids}")
 
-    component = source[source.find("class Component") :]
+    component = logic[logic.find("class Component") :]
     methods = re.findall(r"^  (?:async\s+)?([A-Za-z_$][\w$]*)\s*\(", component, re.M)
     duplicate_methods = sorted(key for key, count in Counter(methods).items() if count > 1)
     if duplicate_methods:
         fail(f"duplicate class methods: {duplicate_methods}")
 
-    # Remove the dictionary construction before checking runtime literals.
-    runtime_scripts = "\n".join(scripts)
+    runtime_scripts = "\n".join([*scripts, logic])
     direct_style_strings = re.findall(
         r"(?:React\.createElement|\bR)\([^\r\n]*?\bstyle\s*:\s*['\"`]", runtime_scripts
     )
     if direct_style_strings:
         fail("React elements must receive style objects, not CSS strings")
 
-    i18n_start = runtime_scripts.find("const I18N =")
-    class_start = runtime_scripts.find("\nclass Component", i18n_start)
-    if i18n_start >= 0 and class_start >= 0:
-        runtime_scripts = runtime_scripts[:i18n_start] + runtime_scripts[class_start:]
     internal_suffixes = {"개 ", "개를 ", "번 "}
+    # The language menu names each language in that language.
+    endonyms = {"한국어"}
     dynamic_missing: list[str] = []
     dynamic_awkward: list[str] = []
     for literal in sorted(set(scan_js_string_literals(runtime_scripts))):
-        if literal in internal_suffixes:
+        if literal in internal_suffixes or literal in endonyms:
             continue
         if literal not in en and "this.t(" not in literal and "this.tr(" not in literal:
             dynamic_missing.append(literal)
@@ -1049,10 +1069,11 @@ def main() -> None:
         "'/v1/setup'",
         "['main-content','query-drawer']",
     ]
-    missing_snippets = [snippet for snippet in required_snippets if snippet not in source]
+    dashboard = page + "\n" + logic
+    missing_snippets = [snippet for snippet in required_snippets if snippet not in dashboard]
     if missing_snippets:
         fail(f"critical dashboard safeguards missing: {missing_snippets}")
-    if "return localized||this.t('이 설정에 대한 설명이 없습니다.');" not in source:
+    if "return localized||this.t('이 설정에 대한 설명이 없습니다.');" not in logic:
         fail("settings help no longer uses schema-provided descriptions")
     forbidden_snippets = [
         "z.일련번호",
@@ -1068,7 +1089,7 @@ def main() -> None:
         # 읽기 전용 잠금이 템플릿 컨트롤만 고르면 React로 만든 버튼이 그대로 눌린다.
         "button[data-dc-tpl],input[data-dc-tpl]",
     ]
-    present_forbidden = [snippet for snippet in forbidden_snippets if snippet in source]
+    present_forbidden = [snippet for snippet in forbidden_snippets if snippet in dashboard]
     if present_forbidden:
         fail(f"removed dashboard defects returned: {present_forbidden}")
     for dialog in (
@@ -1076,14 +1097,14 @@ def main() -> None:
         'id="help-dialog" role="dialog"',
         'id="login-gate" role="dialog"',
     ):
-        if dialog not in source:
+        if dialog not in page:
             fail(f"accessible dialog semantics missing: {dialog}")
-    if ':focus-visible' not in source or 'aria-live="{{ tt.live }}"' not in source:
+    if ':focus-visible' not in page or 'aria-live="{{ tt.live }}"' not in page:
         fail("keyboard focus or live-region accessibility support is missing")
 
     # 확인 대화상자는 답을 기다려야 한다. await 를 빠뜨리면 Promise 가 늘 참이라
     # 대화상자가 뜨는 것과 동시에 지우는 동작이 실행된다 -- 실제로 그렇게 나갔었다.
-    if "window.confirm" in source or "window.alert" in source:
+    if "window.confirm" in dashboard or "window.alert" in dashboard:
         fail("browser native dialogs are back; use the in-app confirm instead")
     for asker in (
         "confirmDestructive",
@@ -1091,13 +1112,13 @@ def main() -> None:
         "askConfirm",
     ):
         pattern = "(?<!await )this\\." + asker + "\\("
-        for hit in re.finditer(pattern, source):
-            head = source[max(0, hit.start() - 40) : hit.start()].rstrip()
+        for hit in re.finditer(pattern, logic):
+            head = logic[max(0, hit.start() - 40) : hit.start()].rstrip()
             if head.endswith("return"):
                 continue
-            line = source.count("\n", 0, hit.start()) + 1
+            line = logic.count("\n", 0, hit.start()) + 1
             fail(
-                "line "
+                "app.js line "
                 + str(line)
                 + ": this."
                 + asker
@@ -1105,22 +1126,22 @@ def main() -> None:
                 " action would run while the dialog is still open"
             )
 
-    check_chart_curve_stays_in_band(source)
-    check_chart_axis_labels_are_evenly_spaced(source)
-    check_live_chart_buckets_are_time_anchored(source)
-    check_cleared_fields_remove_their_key(source)
-    check_integer_arrays_are_sent_as_numbers(source)
-    check_cluster_proposals_follow_the_schema(source)
-    check_restart_verdict_is_confirmed(source)
-    check_writes_show_first_and_undo_on_failure(source)
-    check_toast_is_never_painted_behind_an_overlay(source)
-    check_hidden_row_controls_keep_their_slot(source)
-    check_template_names_are_exposed(source)
-    check_conditions_use_only_supported_operators(source)
+    check_chart_curve_stays_in_band(logic)
+    check_chart_axis_labels_are_evenly_spaced(logic)
+    check_live_chart_buckets_are_time_anchored(logic)
+    check_cleared_fields_remove_their_key(logic)
+    check_integer_arrays_are_sent_as_numbers(logic)
+    check_cluster_proposals_follow_the_schema(logic)
+    check_restart_verdict_is_confirmed(logic)
+    check_writes_show_first_and_undo_on_failure(logic)
+    check_toast_is_never_painted_behind_an_overlay(page, logic)
+    check_hidden_row_controls_keep_their_slot(page)
+    check_template_names_are_exposed(page, logic)
+    check_conditions_use_only_supported_operators(page)
 
     print(
         "dashboard verification OK: "
-        f"{len(scripts)} script blocks, {len(en)} translation keys/language, "
+        f"{len(LANGUAGES)} dictionaries, {len(en)} translation keys/language, "
         f"{len(set(parser.values))} static and {len(set(scan_js_string_literals(runtime_scripts)))} dynamic Korean strings checked"
     )
 

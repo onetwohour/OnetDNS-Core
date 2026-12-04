@@ -3784,16 +3784,74 @@ fn select_session_cookie(candidates: &[String], auth: &Auth) -> String {
         .unwrap_or_default()
 }
 
-/// Same shape as the dashboard header mark.
 #[cfg(feature = "dashboard")]
-const FAVICON_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 48\">\
-<rect width=\"48\" height=\"48\" rx=\"10\" fill=\"#2f4a6b\"/>\
-<g fill=\"none\" stroke=\"#ffffff\" stroke-width=\"4.6\" stroke-linecap=\"round\" \
-stroke-linejoin=\"round\" transform=\"translate(5.28,5.28) scale(0.78)\">\
-<path d=\"M38 14.4A17 17 0 1 0 38 33.6\"/>\
-<path d=\"M31.5 24H39.5\"/>\
-<path d=\"M9.5 24H17l3-7.5 4.5 15 3-7.5H33\"/>\
-</g></svg>";
+const JAVASCRIPT: &str = "application/javascript; charset=utf-8";
+
+/// Served before authentication: the dashboard page and every file it loads, since the login
+/// screen is part of the page, and the tab icon. Browsers request the icon on their own, and a 401
+/// would make admins read their own browser's requests as break-in attempts.
+#[cfg(feature = "dashboard")]
+const PAGE_FILES: &[(&str, &str, &[u8])] = &[
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_bytes!("../dashboard/index.html"),
+    ),
+    ("/app.js", JAVASCRIPT, include_bytes!("../dashboard/app.js")),
+    (
+        "/i18n/en.js",
+        JAVASCRIPT,
+        include_bytes!("../dashboard/i18n/en.js"),
+    ),
+    (
+        "/i18n/ja.js",
+        JAVASCRIPT,
+        include_bytes!("../dashboard/i18n/ja.js"),
+    ),
+    (
+        "/i18n/ko.js",
+        JAVASCRIPT,
+        include_bytes!("../dashboard/i18n/ko.js"),
+    ),
+    (
+        "/i18n/zh.js",
+        JAVASCRIPT,
+        include_bytes!("../dashboard/i18n/zh.js"),
+    ),
+    (
+        "/react.js",
+        JAVASCRIPT,
+        include_bytes!("../dashboard/react.js"),
+    ),
+    (
+        "/react-dom.js",
+        JAVASCRIPT,
+        include_bytes!("../dashboard/react-dom.js"),
+    ),
+    (
+        "/support.js",
+        JAVASCRIPT,
+        include_bytes!("../dashboard/support.js"),
+    ),
+    (
+        "/favicon.ico",
+        "image/svg+xml",
+        include_bytes!("../dashboard/favicon.svg"),
+    ),
+];
+#[cfg(not(feature = "dashboard"))]
+const PAGE_FILES: &[(&str, &str, &[u8])] = &[
+    (
+        "/",
+        "text/plain",
+        b"OnetDNS management API is running. The web dashboard is disabled.",
+    ),
+    (
+        "/favicon.ico",
+        "image/svg+xml",
+        include_bytes!("../dashboard/favicon.svg"),
+    ),
+];
 
 fn control_security_headers() -> &'static str {
     "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
@@ -4714,82 +4772,12 @@ fn route(
                 ),
             };
         }
+        if let Some(&(_, kind, body)) = PAGE_FILES.iter().find(|&&(at, ..)| at == path) {
+            return ("200 OK", kind, body.to_vec());
+        }
     }
 
     match (method, path) {
-        ("GET", "/") => {
-            #[cfg(feature = "dashboard")]
-            let page = (
-                "200 OK",
-                "text/html; charset=utf-8",
-                include_str!("../dashboard/index.html").into(),
-            );
-            #[cfg(not(feature = "dashboard"))]
-            let page = (
-                "200 OK",
-                "text/plain",
-                "OnetDNS management API is running. The web dashboard is disabled.".into(),
-            );
-            return page;
-        }
-
-        ("GET", "/support.js") => {
-            #[cfg(feature = "dashboard")]
-            return (
-                "200 OK",
-                "application/javascript; charset=utf-8",
-                include_str!("../dashboard/support.js").into(),
-            );
-            #[cfg(not(feature = "dashboard"))]
-            return (
-                "404 Not Found",
-                "text/plain",
-                "Requested path not found".into(),
-            );
-        }
-
-        ("GET", "/react.js") => {
-            #[cfg(feature = "dashboard")]
-            return (
-                "200 OK",
-                "application/javascript; charset=utf-8",
-                include_str!("../dashboard/react.js").into(),
-            );
-            #[cfg(not(feature = "dashboard"))]
-            return (
-                "404 Not Found",
-                "text/plain",
-                "Requested path not found".into(),
-            );
-        }
-        ("GET", "/react-dom.js") => {
-            #[cfg(feature = "dashboard")]
-            return (
-                "200 OK",
-                "application/javascript; charset=utf-8",
-                include_str!("../dashboard/react-dom.js").into(),
-            );
-            #[cfg(not(feature = "dashboard"))]
-            return (
-                "404 Not Found",
-                "text/plain",
-                "Requested path not found".into(),
-            );
-        }
-        // Linking the icon alone still leaves browsers, bookmarks and checkers requesting this
-        // path, and blocking it before authentication fills the audit log with 401s that look like
-        // break-in attempts.
-        ("GET", "/favicon.ico") => {
-            #[cfg(feature = "dashboard")]
-            return ("200 OK", "image/svg+xml", FAVICON_SVG.into());
-            #[cfg(not(feature = "dashboard"))]
-            return (
-                "404 Not Found",
-                "text/plain",
-                "Requested path not found".into(),
-            );
-        }
-
         ("GET", "/healthz") => return ("200 OK", "text/plain", "ok".into()),
 
         ("GET", "/readyz") => {
@@ -6361,6 +6349,7 @@ mod tests {
             }
         }
         assert!(routed.len() > 20, "라우팅 경로를 찾지 못함: {routed:?}");
+        routed.extend(PAGE_FILES.iter().map(|&(path, ..)| path));
         for path in routed {
             assert!(
                 onetdns_core::dashboard_path_overlap(path, false).is_some(),
@@ -7397,12 +7386,7 @@ mod tests {
                     continue;
                 };
                 let path = &rest[..end];
-                if path.starts_with('/')
-                    && !matches!(
-                        path,
-                        "/" | "/react.js" | "/react-dom.js" | "/support.js" | "/favicon.ico"
-                    )
-                {
+                if path.starts_with('/') {
                     implemented.insert((method.to_ascii_lowercase(), path.to_string()));
                 }
             }

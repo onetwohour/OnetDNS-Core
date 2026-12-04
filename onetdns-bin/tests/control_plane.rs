@@ -169,7 +169,7 @@ fn every_control_plane_safeguard_is_present() {
         "통계 복구",
     );
     require(
-        &read(&repo.join("crates/onetdns-control/dashboard/index.html")),
+        &read(&repo.join("crates/onetdns-control/dashboard/app.js")),
         DASHBOARD_REQUIRED,
         "대시보드 상태 동기화",
     );
@@ -210,7 +210,7 @@ fn session_rollback_comes_after_its_checkpoint() {
 
 #[test]
 fn upstream_rows_keep_stable_identifiers() {
-    let dashboard = read(&root().join("crates/onetdns-control/dashboard/index.html"));
+    let dashboard = read(&root().join("crates/onetdns-control/dashboard/app.js"));
 
     let mut from = 0usize;
     while let Some(at) = dashboard[from..].find("upstreams") {
