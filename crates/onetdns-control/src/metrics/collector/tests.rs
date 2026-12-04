@@ -1,15 +1,12 @@
 use super::*;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::AtomicBool;
-use std::time::Instant;
+use std::sync::atomic::AtomicU64;
 
 use onetdns_core::Transport;
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{ask, logged_names, replayed};
-use crate::metrics::{
-    channel, now_ms, Action, PersistOpts, QueryName, QuerySubscription, Recorder, RecorderOpts,
-};
+use crate::metrics::{channel, now_ms, Action, QueryName, Recorder, RecorderOpts};
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
 fn history_queries(recorder: &Recorder) -> u64 {
@@ -214,29 +211,17 @@ fn bench_record_path() {
 
     // `live` adds a subscriber reading every record on its own thread.
     for (querylog, live) in [(false, false), (true, false), (true, true)] {
-        let metrics = Arc::new(Metrics::default());
-        let top = Mutex::new(TopCounters::default());
-        let recent = Arc::new(Mutex::new(RecentLog::default()));
-        let arrived = Arc::new(Condvar::new());
-        let mut subscriber = QuerySubscription::after(&recent, &arrived, &metrics, None);
+        let opts = RecorderOpts {
+            anonymize: Some(AnonymizePrefixes { v4: 24, v6: 56 }),
+            ..RecorderOpts::default()
+        };
+        let stats = Stats::open(PersistOpts::default(), 2 * PER_ROUND, 0, &opts);
+        let mut collector =
+            Collector::new(stats.clone(), Arc::new(AtomicUsize::new(2 * PER_ROUND)));
+        let mut subscriber = stats.subscribe_after(None);
         // The next ID the subscriber reads; 0 once it fell behind.
         let read_to = AtomicU64::new(1);
         let stop = AtomicBool::new(false);
-        let disk = Mutex::new(None);
-        let anonymize = AnonymizeState::new(Some(AnonymizePrefixes { v4: 24, v6: 56 }));
-        let retention_ms = AtomicU64::new(0);
-        let log_cap = AtomicUsize::new(2 * PER_ROUND);
-        let collect = Collect {
-            metrics: &metrics,
-            top: &top,
-            recent: &recent,
-            arrived: &arrived,
-            disk: &disk,
-            anonymize: &anonymize,
-            retention_ms: &retention_ms,
-            log_cap: &log_cap,
-        };
-        let mut spare = (Vec::new(), Vec::new());
         let mut encoded = Vec::new();
         let bare = EventDiag::default();
         let full = diag();
@@ -255,7 +240,7 @@ fn bench_record_path() {
                 });
             }
             for round in 0..ROUNDS {
-                let shard = metrics.shard();
+                let shard = stats.metrics.shard();
                 for i in 0..PER_ROUND {
                     encoded.clear();
                     record::encode(
@@ -283,7 +268,7 @@ fn bench_record_path() {
                         .expect("한 라운드가 샤드에 다 들어가야 한다");
                 }
                 let started = Instant::now();
-                assert!(collect.drain(&mut spare));
+                assert!(collector.drain());
                 spent += started.elapsed();
                 // Untimed: the subscriber reads the round before the next one comes.
                 let next = (PER_ROUND * (round + 1) + 1) as u64;

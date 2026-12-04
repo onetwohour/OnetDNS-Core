@@ -8,8 +8,10 @@ use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::anonymize::AnonymizeState;
 use super::event::{events, QueryEvent};
+use super::now_ms;
+use super::recorder::RecorderOpts;
 use super::save::PersistOpts;
-use super::store::{open_store, warn_store_unusable, StoreOpts};
+use super::store::{initial_log, open_store, warn_store_unusable, StoreOpts};
 use super::subscription::{CopiedRecords, QuerySubscription};
 use super::top::{TopCounters, TopLists};
 use super::totals::Metrics;
@@ -34,7 +36,7 @@ pub struct Stats {
 
     pub(super) anonymize: Arc<AnonymizeState>,
 
-    pub(super) persist: Arc<RwLock<PersistOpts>>,
+    persist: Arc<RwLock<PersistOpts>>,
 
     /// Disk writer while the store is open. Lock after `recent`; clone out before blocking calls.
     pub(super) disk: Arc<Mutex<Option<Arc<DiskLog>>>>,
@@ -44,6 +46,71 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Starts from what the stats and query log files saved, with the query log directory open.
+    pub(super) fn open(
+        persist: PersistOpts,
+        log_cap: usize,
+        retention_secs: u64,
+        opts: &RecorderOpts,
+    ) -> Self {
+        let metrics = Arc::new(Metrics::default());
+        metrics.set_history_retention(opts.stats_retention_secs);
+        let retention_ms = Arc::new(AtomicU64::new(retention_secs.saturating_mul(1000)));
+        let mut saved = VecDeque::new();
+        if let Some(path) = &persist.querylog_file {
+            saved = crate::persist::load_querylog(
+                path,
+                log_cap,
+                retention_ms.load(Ordering::Relaxed),
+                now_ms(),
+            );
+        }
+        let mut top = TopCounters::default();
+        if let Some(path) = &persist.stats_file {
+            crate::persist::load_stats(path, &metrics, &mut top);
+        }
+        crate::persist::number_events(&mut saved);
+        let catalog = Catalog::cell();
+        let store = persist.querylog_store.as_ref().and_then(|opts| {
+            open_store(opts, &catalog, &retention_ms)
+                .map_err(|error| warn_store_unusable(opts, &error))
+                .ok()
+        });
+        let (recent, store) = initial_log(
+            store,
+            &catalog,
+            &saved,
+            log_cap.max(1),
+            retention_ms.load(Ordering::Relaxed),
+        );
+        drop(saved);
+        metrics.reset_history_baseline();
+        let mut disk = None;
+        if let (Some(store), Some(opts)) = (store, &persist.querylog_store) {
+            match DiskLog::start(
+                store,
+                opts.max_bytes,
+                persist.flush_secs,
+                retention_ms.clone(),
+                metrics.clone(),
+            ) {
+                Ok(writer) => disk = Some(Arc::new(writer)),
+                Err(error) => warn_store_unusable(opts, &error),
+            }
+        }
+        Stats {
+            metrics,
+            recent: Arc::new(Mutex::new(recent)),
+            arrived: Arc::default(),
+            top: Arc::new(Mutex::new(top)),
+            retention_ms,
+            anonymize: Arc::new(AnonymizeState::new(opts.anonymize)),
+            persist: Arc::new(RwLock::new(persist)),
+            disk: Arc::new(Mutex::new(disk)),
+            catalog,
+        }
+    }
+
     /// Newest first.
     pub fn recent(&self, limit: usize) -> Vec<QueryEvent> {
         let copied = {

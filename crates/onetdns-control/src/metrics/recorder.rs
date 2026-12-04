@@ -13,6 +13,7 @@ use super::anonymize::{AnonymizePrefixes, AnonymizeState};
 use super::collector::CollectorEvent;
 use super::ignored::IgnoredNames;
 use super::save::PersistOpts;
+use super::stats::Stats;
 use super::totals::Metrics;
 use super::{now_ms, now_us, retention_cutoff_us, Action, RecorderRuntime};
 use crate::querylog::recent::RecentLog;
@@ -195,14 +196,14 @@ impl Default for RecorderOpts {
 /// The data path's recorder. record calls never block: on a full shard they drop the record and
 /// return.
 pub struct Recorder {
-    pub(super) metrics: Arc<Metrics>,
+    metrics: Arc<Metrics>,
     /// Shard wakeups and requests to the collector. A send makes a wakeup system call even with no
     /// waiter, so only a record entering an empty shard while the collector idles sends one, and
     /// sustained load touches the channel at most once per drain.
-    pub(super) log_tx: mpsc::SyncSender<CollectorEvent>,
+    log_tx: mpsc::SyncSender<CollectorEvent>,
     /// Set while the collector idles, so the first record must wake it.
-    pub(super) collector_idle: Arc<AtomicBool>,
-    pub(super) querylog: Arc<AtomicBool>,
+    collector_idle: Arc<AtomicBool>,
+    querylog: Arc<AtomicBool>,
 
     /// Whether anything can read what is collected. With neither a management listener nor stats or
     /// log files, nothing can, and building an event per query is pure waste for a headless
@@ -212,22 +213,47 @@ pub struct Recorder {
     ///
     /// A live update that adds a management address must set it true. Some update paths do not
     /// rebuild the generation, so they must set it again in place.
-    pub(super) collecting: Arc<AtomicBool>,
+    collecting: Arc<AtomicBool>,
     /// The collector applies it to every event it takes in.
-    pub(super) anonymize: Arc<AnonymizeState>,
-    pub(super) ignored: Arc<SnapshotCell<IgnoredNames>>,
+    anonymize: Arc<AnonymizeState>,
+    ignored: Arc<SnapshotCell<IgnoredNames>>,
 
     /// Whether the ignore list is non-empty; when empty, the list is not even loaded.
-    pub(super) ignored_active: Arc<AtomicBool>,
-    pub(super) log_cap: Arc<AtomicUsize>,
-    pub(super) retention_ms: Arc<AtomicU64>,
+    ignored_active: Arc<AtomicBool>,
+    log_cap: Arc<AtomicUsize>,
+    retention_ms: Arc<AtomicU64>,
     /// The dashboard reads from here.
-    pub(super) recent: Arc<Mutex<RecentLog>>,
+    recent: Arc<Mutex<RecentLog>>,
     /// Background threads, stopped when the last recorder drops.
     pub(super) _runtime: Arc<RecorderRuntime>,
 }
 
 impl Recorder {
+    /// A recorder for the state `stats` reads.
+    pub(super) fn new(
+        stats: &Stats,
+        opts: &RecorderOpts,
+        log_tx: mpsc::SyncSender<CollectorEvent>,
+        collector_idle: Arc<AtomicBool>,
+        log_cap: Arc<AtomicUsize>,
+        runtime: Arc<RecorderRuntime>,
+    ) -> Self {
+        Recorder {
+            metrics: stats.metrics.clone(),
+            log_tx,
+            collector_idle,
+            querylog: Arc::new(AtomicBool::new(opts.querylog)),
+            collecting: Arc::new(AtomicBool::new(true)),
+            anonymize: stats.anonymize.clone(),
+            ignored_active: Arc::new(AtomicBool::new(!opts.ignored.is_empty())),
+            ignored: Arc::new(SnapshotCell::from_pointee(IgnoredNames::new(&opts.ignored))),
+            log_cap,
+            retention_ms: stats.retention_ms.clone(),
+            recent: stats.recent.clone(),
+            _runtime: runtime,
+        }
+    }
+
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
     }

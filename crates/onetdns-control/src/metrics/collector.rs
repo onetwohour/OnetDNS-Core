@@ -1,20 +1,21 @@
-//! The collector's side of the shards: taking their records into the top lists, the recent log
-//! and the disk writer, and the requests it answers.
+//! The collector thread: taking the shards' records into the top lists, the recent log and the disk
+//! writer, answering the recorder's requests, and saving the files.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
 
-use super::anonymize::{AnonymizePrefixes, AnonymizeState};
-use super::event::recent_from_events;
-use super::top::{count_record, TopCounters};
-use super::totals::Metrics;
+use super::anonymize::AnonymizePrefixes;
+use super::event::{events, recent_from_events};
+use super::save::{flush_persist, PersistOpts, PersistWarnings};
+use super::stats::Stats;
+use super::top::count_record;
 use super::{records, retention_cutoff_us};
-use crate::querylog::recent::{mask_records, RecentLog};
+use crate::querylog::recent::mask_records;
 use crate::querylog::record::flag;
-use crate::querylog::writer::DiskLog;
 
 /// A wake signal for the shards, or a request the collector answers.
 pub(super) enum CollectorEvent {
@@ -30,60 +31,169 @@ pub(super) enum CollectorEvent {
     Anonymize(AnonymizePrefixes),
 }
 
-pub(super) fn mask_recorded(
-    prefixes: AnonymizePrefixes,
-    recent: &Mutex<RecentLog>,
-    top: &Mutex<TopCounters>,
-) {
-    recent.lock_recover().mask(prefixes);
-    top.lock_recover().mask_clients(prefixes);
-}
-
 /// Under load, shards keep draining at this interval.
-pub(super) const BUSY_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
+const BUSY_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
+/// The drain period when idle. Too long and shards overflow, turning stats into a sample: total
+/// shard capacity must exceed the queries arriving in this time.
+const IDLE_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
 
-/// What the collector needs to take records in.
-pub(super) struct Collect<'a> {
-    pub(super) metrics: &'a Metrics,
-    pub(super) top: &'a Mutex<TopCounters>,
-    pub(super) recent: &'a Mutex<RecentLog>,
-    pub(super) arrived: &'a Condvar,
-    pub(super) disk: &'a Mutex<Option<Arc<DiskLog>>>,
-    pub(super) anonymize: &'a AnonymizeState,
-    pub(super) retention_ms: &'a AtomicU64,
-    pub(super) log_cap: &'a AtomicUsize,
+/// Starts the collector thread. It runs until `stop` is set or every sender of `events` is gone,
+/// then counts what the shards still hold and saves the files.
+pub(super) fn spawn(
+    stats: Stats,
+    log_cap: Arc<AtomicUsize>,
+    idle: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    events: mpsc::Receiver<CollectorEvent>,
+) -> Option<JoinHandle<()>> {
+    let collector = Collector::new(stats, log_cap);
+    let spawned = std::thread::Builder::new()
+        .name("onetdns-metrics-collector".into())
+        .spawn(move || collector.run(&events, &idle, &stop));
+    match spawned {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            onetdns_core::warn!(event = "metrics.collector_start_failed", %error, "Could not start the statistics writer thread; query logging is disabled");
+            None
+        }
+    }
 }
 
-impl Collect<'_> {
-    /// Empties every shard into the top lists and the query log, then wakes subscribers. `spare` is
-    /// swapped with each shard's buffers, so neither side allocates again. True if any shard had
-    /// records.
-    pub(super) fn drain(&self, spare: &mut (Vec<u8>, Vec<u8>)) -> bool {
+/// What the collector fills, and when it last saved the files.
+struct Collector {
+    stats: Stats,
+    log_cap: Arc<AtomicUsize>,
+    /// Swapped with each shard's buffers, so neither side allocates again.
+    spare: (Vec<u8>, Vec<u8>),
+    warnings: PersistWarnings,
+    last_save: Instant,
+    /// Something changed since the files were last saved.
+    dirty: bool,
+}
+
+impl Collector {
+    fn new(stats: Stats, log_cap: Arc<AtomicUsize>) -> Self {
+        Collector {
+            stats,
+            log_cap,
+            spare: (Vec::new(), Vec::new()),
+            warnings: PersistWarnings::default(),
+            last_save: Instant::now(),
+            dirty: false,
+        }
+    }
+
+    fn run(
+        mut self,
+        events: &mpsc::Receiver<CollectorEvent>,
+        idle: &AtomicBool,
+        stop: &AtomicBool,
+    ) {
+        loop {
+            let mut busy = self.drain();
+            if !busy {
+                // Records arriving between the first drain and the idle flag are caught by the
+                // recheck after setting it. The first record after that clears the flag and sends a
+                // wake token.
+                idle.store(true, Ordering::Release);
+                busy = self.drain();
+            }
+            if busy {
+                idle.store(false, Ordering::Release);
+            }
+            // If the shards had work, look again almost at once; draining only on the period lets
+            // shards overflow under load.
+            let wait = if busy {
+                BUSY_DRAIN_INTERVAL
+            } else {
+                IDLE_DRAIN_INTERVAL
+            };
+            match events.recv_timeout(wait) {
+                Ok(event) => self.answer(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            self.save_if_due();
+        }
+        // Even with every sender gone, what remains in the shards is counted before exiting.
+        self.drain();
+        let persist = self.stats.persist_opts();
+        self.save(&persist);
+    }
+
+    /// A request that waits for a reply first counts what the shards hold, as records may have
+    /// entered them since the last drain.
+    fn answer(&mut self, event: CollectorEvent) {
+        match event {
+            CollectorEvent::Ready => {}
+            CollectorEvent::Export(reply) => {
+                self.drain();
+                let _ = reply.send(self.export());
+            }
+            CollectorEvent::Merge(carried, reply) => {
+                self.drain();
+                self.merge(*carried);
+                if let Some(prefixes) = self.stats.anonymize.load() {
+                    self.mask(prefixes);
+                }
+                self.dirty = true;
+                let _ = reply.send(());
+            }
+            CollectorEvent::Save(reply) => {
+                self.drain();
+                let disk = self.stats.disk.lock_recover().clone();
+                if let Some(Err(error)) = disk.map(|disk| disk.sync()) {
+                    onetdns_core::warn!(event = "querylog.store_sync_failed", %error, "Could not finish writing the query log to disk");
+                }
+                let persist = self.stats.persist_opts();
+                self.save(&persist);
+                let _ = reply.send(());
+            }
+            CollectorEvent::Anonymize(prefixes) => {
+                self.mask(prefixes);
+                if let Some(disk) = self.stats.disk.lock_recover().as_ref() {
+                    disk.mask(prefixes);
+                }
+                self.dirty = true;
+                // Whole addresses must not stay on disk until the next period.
+                let persist = self.stats.persist_opts();
+                self.save(&persist);
+            }
+        }
+    }
+
+    /// Empties every shard into the top lists and the query log, then wakes subscribers. True if any
+    /// shard had records.
+    fn drain(&mut self) -> bool {
         let (mut seen, mut logged) = (false, false);
-        for shard in self.metrics.shards() {
-            let Some(log_count) = shard.take(spare) else {
+        for shard in self.stats.metrics.shards() {
+            let Some(log_count) = shard.take(&mut self.spare) else {
                 continue;
             };
             seen = true;
-            let masked = self.anonymize.load();
+            let masked = self.stats.anonymize.load();
             if let Some(prefixes) = masked {
-                mask_records(&mut spare.0, prefixes);
-                mask_records(&mut spare.1, prefixes);
+                mask_records(&mut self.spare.0, prefixes);
+                mask_records(&mut self.spare.1, prefixes);
             }
-            logged |= !spare.0.is_empty();
-            self.take_log(&spare.0, log_count, masked);
-            if !spare.1.is_empty() {
-                let mut top = self.top.lock_recover();
-                for record in records(&spare.1) {
+            logged |= !self.spare.0.is_empty();
+            self.take_log(&self.spare.0, log_count, masked);
+            if !self.spare.1.is_empty() {
+                let mut top = self.stats.top.lock_recover();
+                for record in records(&self.spare.1) {
                     count_record(&record, &mut top);
                 }
             }
-            spare.0.clear();
-            spare.1.clear();
+            self.spare.0.clear();
+            self.spare.1.clear();
         }
         if logged {
-            self.arrived.notify_all();
+            self.stats.arrived.notify_all();
         }
+        self.dirty |= seen;
         seen
     }
 
@@ -93,14 +203,14 @@ impl Collect<'_> {
             return;
         }
         let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
-        let mut recent = self.recent.lock_recover();
+        let mut recent = self.stats.recent.lock_recover();
         // A store about to open needs them all; the trim below hands it the older ones.
         let keep_from = if recent.holding() {
             0
         } else {
             count.saturating_sub(log_cap)
         };
-        let mut top = self.top.lock_recover();
+        let mut top = self.stats.top.lock_recover();
         let first_id = recent.next_id();
         let (mut taken, mut end, mut keep_at) = (0, 0, 0);
         for record in records(bytes) {
@@ -113,7 +223,7 @@ impl Collect<'_> {
             end += record.bytes().len();
             taken += 1;
         }
-        if let Some(disk) = self.disk.lock_recover().as_ref() {
+        if let Some(disk) = self.stats.disk.lock_recover().as_ref() {
             disk.push(first_id, &bytes[..end], taken, masked);
         }
         // When the batch alone fills the ring, the records before its last `log_cap` never reach
@@ -126,46 +236,94 @@ impl Collect<'_> {
                 taken - keep_from,
             );
         }
-        let retention_ms = self.retention_ms.load(Ordering::Acquire);
+        let retention_ms = self.stats.retention_ms.load(Ordering::Acquire);
         recent.trim(log_cap, retention_cutoff_us(retention_ms));
     }
-}
 
-/// The predecessor's events come first with their IDs; the ones counted here follow, numbered after
-/// them. Nothing reads these IDs yet, as the successor's dashboard starts after the merge.
-pub(super) fn merge_carried(
-    carried: crate::persist::CarriedStats,
-    metrics: &Metrics,
-    top: &Mutex<TopCounters>,
-    recent: &Mutex<RecentLog>,
-    retention_ms: &AtomicU64,
-    log_cap: &AtomicUsize,
-) {
-    let crate::persist::CarriedStats {
-        mut totals,
-        recent: theirs,
-        next_event_id: their_next,
-        seconds,
-        minutes,
-    } = carried;
-    metrics.add_history(&totals, seconds, minutes);
-    top.lock_recover().add_counts(
-        std::mem::take(&mut totals.domains),
-        std::mem::take(&mut totals.top_blocked),
-        std::mem::take(&mut totals.clients),
-    );
+    /// What a successor goes on counting from. The store takes no more records from this process.
+    fn export(&self) -> Vec<u8> {
+        let stats = &self.stats;
+        if let Some(disk) = stats.disk.lock_recover().as_ref() {
+            disk.seal();
+        }
+        stats.metrics.sample_now();
+        let stats_line = crate::persist::stats_json(&stats.metrics, &stats.top.lock_recover());
+        stats.metrics.with_history(|seconds, minutes| {
+            let recent = stats.recent.lock_recover();
+            crate::persist::encode_carried(
+                &stats_line,
+                events(&recent),
+                recent.next_id(),
+                seconds,
+                minutes,
+            )
+        })
+    }
 
-    let offset = their_next.saturating_sub(1);
-    let mut theirs = recent_from_events(&theirs);
-    theirs.advance_to(their_next);
-    let mut recent = recent.lock_recover();
-    let mut ours = std::mem::replace(&mut *recent, theirs);
-    ours.shift_ids(offset);
-    recent.append(ours);
-    recent.trim(
-        log_cap.load(Ordering::Acquire).max(1),
-        retention_cutoff_us(retention_ms.load(Ordering::Acquire)),
-    );
+    /// Adds a predecessor's state. Its events come first with their IDs; the ones counted here
+    /// follow, numbered after them. Nothing reads these IDs yet, as the successor's dashboard starts
+    /// after the merge.
+    fn merge(&self, carried: crate::persist::CarriedStats) {
+        let crate::persist::CarriedStats {
+            mut totals,
+            recent: theirs,
+            next_event_id: their_next,
+            seconds,
+            minutes,
+        } = carried;
+        let stats = &self.stats;
+        stats.metrics.add_history(&totals, seconds, minutes);
+        stats.top.lock_recover().add_counts(
+            std::mem::take(&mut totals.domains),
+            std::mem::take(&mut totals.top_blocked),
+            std::mem::take(&mut totals.clients),
+        );
+
+        let offset = their_next.saturating_sub(1);
+        let mut theirs = recent_from_events(&theirs);
+        theirs.advance_to(their_next);
+        let mut recent = stats.recent.lock_recover();
+        let mut ours = std::mem::replace(&mut *recent, theirs);
+        ours.shift_ids(offset);
+        recent.append(ours);
+        recent.trim(
+            self.log_cap.load(Ordering::Acquire).max(1),
+            retention_cutoff_us(stats.retention_ms.load(Ordering::Acquire)),
+        );
+    }
+
+    /// Masks the clients already recorded in memory.
+    fn mask(&self, prefixes: AnonymizePrefixes) {
+        self.stats.recent.lock_recover().mask(prefixes);
+        self.stats.top.lock_recover().mask_clients(prefixes);
+    }
+
+    /// Saves the files once the period has passed since the last save, if anything changed.
+    fn save_if_due(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let persist = self.stats.persist_opts();
+        if self.last_save.elapsed() >= Duration::from_secs(persist.flush_secs.max(1)) {
+            self.save(&persist);
+        }
+    }
+
+    /// Writes the stats and query log files that `persist` names.
+    fn save(&mut self, persist: &PersistOpts) {
+        if !persist.enabled() {
+            return;
+        }
+        flush_persist(
+            persist,
+            &self.stats.metrics,
+            &self.stats.top,
+            &self.stats.recent,
+            &mut self.warnings,
+        );
+        self.last_save = Instant::now();
+        self.dirty = false;
+    }
 }
 
 #[cfg(test)]
