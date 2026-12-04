@@ -506,6 +506,7 @@ def check_restart_verdict_is_confirmed(source: str) -> None:
         "applyConfig": r"\n  applyConfig=(async\(\)=>\{.*?\};)\n",
         "applyDiskConfig": r"\n  applyDiskConfig=(async\(\)=>\{.*?\n  \};)\n",
         "cset": r"\n  (async cset\(obj,options\)\{.*?\n  \})\n",
+        "unitWire": r"\n  (unitWire\(obj\)\{.*?\n  \})\n",
         "confirmServiceRestart": r"\n  (confirmServiceRestart\(keys\)\{.*?\})\n",
         "restartClassFrom": r"\n  (restartClassFrom\(s,status\)\{.*?\})\n",
         "loadConfigState": r"\n  (async loadConfigState\(\)\{.*?\n  \})\n",
@@ -535,6 +536,7 @@ def check_restart_verdict_is_confirmed(source: str) -> None:
         + "    loadConfigState() { return Promise.resolve(); }," + chr(10)
         + "    " + found["confirmServiceRestart"] + "," + chr(10)
         + "    " + found["cset"] + "," + chr(10)
+        + "    " + found["unitWire"] + "," + chr(10)
         + "    " + found["restartClassFrom"] + "," + chr(10)
         + "  };" + chr(10)
         + "  return { self, record };" + chr(10)
