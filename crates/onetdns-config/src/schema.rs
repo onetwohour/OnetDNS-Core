@@ -1,370 +1,8 @@
-//! Config field metadata the dashboard builds its editor from: name, kind, group and copy in
-//! four languages. Fields and config keys must match one to one, which the tests enforce.
+//! The schema the dashboard builds its settings editor from: each key in `KEYS` with its copy
+//! in four languages.
 
-pub struct Field {
-    pub key: &'static str,
-    pub kind: &'static str,
-    /// Group id; `group_i18n` names it.
-    pub group: &'static str,
-    /// Extra data for the kind: the values to pick from, or an int's unit. `size` is bytes that
-    /// can be written in KiB, MiB or GiB; `bytes` is a plain byte count.
-    pub meta: &'static str,
-}
-
-const fn f(
-    key: &'static str,
-    kind: &'static str,
-    group: &'static str,
-    meta: &'static str,
-) -> Field {
-    Field {
-        key,
-        kind,
-        group,
-        meta,
-    }
-}
-
-pub fn fields() -> &'static [Field] {
-    FIELDS
-}
-
-/// One row per config key.
-static FIELDS: &[Field] = &[
-    f("mode", "enum", "general", "personal|public"),
-    f("backend", "enum", "general", "forward|recurse|split"),
-    f("workers", "int", "general", "threads"),
-    f("do_udp", "bool", "listen", ""),
-    f("do_tcp", "bool", "listen", ""),
-    f("listen", "array", "listen", ""),
-    f("listen_dot", "array", "listen", ""),
-    f("listen_doh", "array", "listen", ""),
-    f("listen_doq", "array", "listen", ""),
-    f("listen_doh3", "array", "listen", ""),
-    f("listen_dnscrypt", "array", "listen", ""),
-    f("dnscrypt_provider_name", "string", "listen", ""),
-    f("dnscrypt_relay", "bool", "listen", ""),
-    f("dnscrypt_relay_ports", "array", "listen", "443"),
-    f(
-        "dnscrypt_relay_allow_targets",
-        "array",
-        "listen",
-        "192.168.1.0/24",
-    ),
-    f("doh_path", "string", "listen", ""),
-    f("odoh_target", "bool", "listen", ""),
-    f("odoh_proxy_targets", "array", "listen", ""),
-    f("ohttp_gateway", "bool", "listen", ""),
-    f("ohttp_relays", "table", "listen", ""),
-    f("proxy_protocol_ports", "array", "listen", ""),
-    f("proxy_protocol_trusted", "array", "listen", "127.0.0.1/32"),
-    f("upstreams", "array", "upstream", ""),
-    f("upstream_urls", "array", "upstream", ""),
-    f("bootstrap", "array", "upstream", ""),
-    f("root_hints", "array", "upstream", ""),
-    f("fallback_upstreams", "array", "upstream", "IP or URL"),
-    f(
-        "upstream_strategy",
-        "enum",
-        "upstream",
-        "query_statistics|user_order|round_robin|parallel",
-    ),
-    f("upstream_concurrency", "int", "upstream", ""),
-    f("query_source", "string", "upstream", ""),
-    f("query_source_v6", "string", "upstream", ""),
-    f(
-        "upstream_proxy",
-        "string",
-        "upstream",
-        "socks5://127.0.0.1:9050",
-    ),
-    f("upstream_proxy_username", "string", "upstream", ""),
-    f("upstream_proxy_password", "string", "upstream", ""),
-    f("cache_size", "int", "cache", "entries"),
-    f("min_ttl", "int", "cache", "seconds"),
-    f("max_ttl", "int", "cache", "seconds"),
-    f("neg_min_ttl", "int", "cache", "seconds"),
-    f("neg_max_ttl", "int", "cache", "seconds"),
-    f("cache_enabled", "bool", "cache", ""),
-    f("sharded_cache", "bool", "cache", ""),
-    f("cache_shards", "int", "cache", ""),
-    f("serve_stale_secs", "int", "cache", "seconds"),
-    f("serve_expired_reply_ttl", "int", "cache", "seconds"),
-    f("serve_expired_ttl_reset", "bool", "cache", ""),
-    f("serve_expired_client_timeout_ms", "int", "cache", "ms"),
-    f("serve_stale_refresh", "bool", "cache", ""),
-    f("prefetch", "bool", "cache", ""),
-    f("prefetch_min_hits", "int", "cache", "hits"),
-    f("prefetch_ttl_pct", "int", "cache", "%"),
-    f("prefetch_interval_secs", "int", "cache", "seconds"),
-    f("rrset_roundrobin", "bool", "cache", ""),
-    f("query_timeout_secs", "int", "query", "seconds"),
-    f("max_inflight", "int", "query", ""),
-    f("edns_buffer_size", "int", "query", "bytes"),
-    f("edns_padding_block", "int", "query", "bytes"),
-    f("edns_tcp_keepalive_secs", "int", "query", "seconds"),
-    f("deny_any", "bool", "query", ""),
-    f("minimal_responses", "bool", "query", ""),
-    f("recursion_limit", "int", "recursion", "hops"),
-    f("cname_limit", "int", "recursion", "hops"),
-    f("dname_limit", "int", "recursion", "hops"),
-    f("ecs_mode", "enum", "query", "off|strip|send"),
-    f("ecs_custom_ip", "string", "query", ""),
-    f("dns64_prefix", "string", "query", ""),
-    f("dns64_synthall", "bool", "query", ""),
-    f("blocklists", "array", "filtering", ""),
-    f("allowlists", "array", "filtering", ""),
-    f("blocklist_urls", "array", "filtering", ""),
-    f("blocklist_titles", "array", "filtering", ""),
-    f("disabled_blocklist_urls", "array", "filtering", ""),
-    f("block_rules", "array", "filtering", ""),
-    f("allow_rules", "array", "filtering", ""),
-    f("list_refresh_secs", "int", "filtering", "seconds"),
-    f("blocked_services", "array", "filtering", ""),
-    f("refused_domains", "array", "filtering", ""),
-    f("safe_search", "bool", "filtering", ""),
-    f("safe_browsing", "bool", "filtering", ""),
-    f("parental_control", "bool", "filtering", ""),
-    f("rpz_files", "array", "filtering", ""),
-    f("rpz_urls", "array", "filtering", ""),
-    f(
-        "block_response",
-        "enum",
-        "filtering",
-        "nxdomain|zero_ip|refused|custom",
-    ),
-    f("block_ipv4", "string", "filtering", ""),
-    f("block_ipv6", "string", "filtering", ""),
-    f("blocked_response_ttl", "int", "filtering", "seconds"),
-    f("block_aaaa", "bool", "filtering", ""),
-    f("bogus_nxdomain", "array", "filtering", ""),
-    f("domain_needed", "bool", "filtering", ""),
-    f("bogus_priv", "bool", "filtering", ""),
-    f("empty_zones", "bool", "filtering", ""),
-    f("local_ttl", "int", "filtering", "seconds"),
-    f("track_rule_hits", "bool", "filtering", ""),
-    f("rewrites", "table", "filtering", ""),
-    f("dynamic_records", "table", "filtering", ""),
-    f("local_zones", "table", "filtering", ""),
-    f("service_schedule", "table", "filtering", ""),
-    f("acl_allow", "array", "security", ""),
-    f("acl_deny", "array", "security", ""),
-    f("acl_drop", "array", "security", ""),
-    f("acl_unlisted", "enum", "security", "deny|drop"),
-    f("acl_allow_ids", "array", "security", ""),
-    f("acl_deny_ids", "array", "security", ""),
-    f("rate_limit_per_sec", "int", "security", "qps"),
-    f("rate_limit_burst", "int", "security", ""),
-    f("run_as_user", "string", "security", ""),
-    f("run_as_group", "string", "security", ""),
-    f("rate_limit_allow", "array", "security", ""),
-    f("subnet_rrl_per_sec", "int", "security", "qps"),
-    f("subnet_rrl_burst", "int", "security", ""),
-    f("name_ratelimit_per_sec", "int", "security", "qps"),
-    f("name_ratelimit_labels", "int", "security", ""),
-    f("cookies", "enum", "security", "off|lenient|strict"),
-    f("rebind_protection", "bool", "security", ""),
-    f("rebind_allow", "array", "security", ""),
-    f("hide_identity", "bool", "security", ""),
-    f("hide_version", "bool", "security", ""),
-    f("nsid", "string", "security", ""),
-    f("identity", "string", "security", ""),
-    f("version", "string", "security", ""),
-    f("dnssec", "bool", "dnssec", ""),
-    f("dnssec_strict", "bool", "dnssec", ""),
-    f("val_permissive_mode", "bool", "dnssec", ""),
-    f("dnssec_accept_expired", "bool", "dnssec", ""),
-    f("ignore_cd_flag", "bool", "dnssec", ""),
-    f("dnssec_rfc5011", "bool", "dnssec", ""),
-    f("dnssec_anchor_file", "string", "dnssec", ""),
-    f("dnssec_roll_interval_secs", "int", "dnssec", "seconds"),
-    f("root_key_sentinel", "bool", "dnssec", ""),
-    f("trust_anchor_signaling", "bool", "dnssec", ""),
-    f(
-        "aggressive_nsec",
-        "bool",
-        "dnssec",
-        "Requires DNSSEC validation and recursive resolution",
-    ),
-    f("val_nsec3_max_iterations", "int", "dnssec", ""),
-    f("domain_insecure", "array", "dnssec", ""),
-    f("do_ip4", "bool", "recursion", ""),
-    f("do_ip6", "bool", "recursion", ""),
-    f("prefer_ip4", "bool", "recursion", ""),
-    f("prefer_ip6", "bool", "recursion", ""),
-    f("qname_minimisation_strict", "bool", "recursion", ""),
-    f("harden_referral_path", "bool", "recursion", ""),
-    f("use_caps_for_id", "bool", "recursion", ""),
-    f("lowercase_outgoing", "bool", "recursion", ""),
-    f("harden_large_queries", "bool", "recursion", ""),
-    f(
-        "harden_below_nxdomain",
-        "bool",
-        "recursion",
-        "Requires DNSSEC validation and recursive resolution",
-    ),
-    f("recurse_deny_server", "array", "recursion", ""),
-    f("recurse_allow_server", "array", "recursion", ""),
-    f("recurse_opportunistic_encryption", "bool", "recursion", ""),
-    f("recurse_deny_answers", "array", "recursion", ""),
-    f("recurse_allow_answers", "array", "recursion", ""),
-    f("ns_recursion_limit", "int", "recursion", ""),
-    f("ns_cache_size", "int", "recursion", "entries"),
-    f("split_default", "enum", "recursion", "forward|recurse"),
-    f("split_recurse", "array", "recursion", ""),
-    f("split_forward", "array", "recursion", ""),
-    f("local_a", "table", "recursion", ""),
-    f("local_aaaa", "table", "recursion", ""),
-    f("stub_zones", "table", "recursion", ""),
-    f("views", "table", "recursion", ""),
-    f("tls_cert", "string", "tls", ""),
-    f("tls_key", "string", "tls", ""),
-    f("tls_self_signed_host", "string", "tls", ""),
-    f("tls_client_ca", "string", "tls", ""),
-    f("tls_revocation", "string", "tls", ""),
-    f("tls_revocation_softfail", "bool", "tls", ""),
-    f("ddr_name", "string", "other", ""),
-    f("acme_directory_url", "string", "acme", ""),
-    f("acme_contact_email", "string", "acme", ""),
-    f("acme_domains", "array", "acme", ""),
-    f("acme_challenge", "enum", "acme", "http01|dns01"),
-    f("acme_account_key_file", "string", "acme", ""),
-    f("acme_cert_file", "string", "acme", ""),
-    f("acme_key_file", "string", "acme", ""),
-    f("zones", "table", "authority", ""),
-    f("zones_dir", "string", "authority", ""),
-    f("zones_db", "string", "authority", ""),
-    f("zones_db_table", "string", "authority", ""),
-    f("zones_postgres", "string", "authority", ""),
-    f("zones_mysql", "string", "authority", ""),
-    f("zones_lmdb", "string", "authority", ""),
-    f("zones_sql_table", "string", "authority", ""),
-    f("zones_etcd", "string", "authority", ""),
-    f("zones_etcd_prefix", "string", "authority", ""),
-    f("zones_etcd_ca", "string", "authority", ""),
-    f("zones_etcd_user", "string", "authority", ""),
-    f("zones_etcd_password", "string", "authority", ""),
-    f("secondary", "table", "authority", ""),
-    f("catalog", "table", "authority", ""),
-    f("catalog_serve", "string", "authority", ""),
-    f("xfr_allow", "array", "authority", ""),
-    f("xfr_tsig_required", "bool", "authority", ""),
-    f("notify", "table", "authority", ""),
-    f("tsig_keys", "table", "authority", ""),
-    f("zonemd_check", "bool", "authority", ""),
-    f("zonemd_reject_absence", "bool", "authority", ""),
-    f("update_allow", "array", "authority", ""),
-    f("update_policy", "table", "authority", ""),
-    f("update_tsig_required", "bool", "authority", ""),
-    f("dhcp_enable", "bool", "dhcp", ""),
-    f("dhcp_server_ip", "string", "dhcp", ""),
-    f("dhcp_range_start", "string", "dhcp", ""),
-    f("dhcp_range_end", "string", "dhcp", ""),
-    f("dhcp_subnet_mask", "string", "dhcp", ""),
-    f("dhcp_router", "string", "dhcp", ""),
-    f("dhcp_dns", "array", "dhcp", ""),
-    f("dhcp_lease_secs", "int", "dhcp", "seconds"),
-    f("dhcp_local_domain", "string", "dhcp", ""),
-    f("dhcp_tftp_server", "string", "dhcp", ""),
-    f("dhcp_boot_file", "string", "dhcp", ""),
-    f("dhcp_lease_file", "string", "dhcp", ""),
-    f("dhcp_static_file", "string", "dhcp", ""),
-    f("dhcp6_enable", "bool", "dhcp", ""),
-    f("dhcp6_range_start", "string", "dhcp", ""),
-    f("dhcp6_range_end", "string", "dhcp", ""),
-    f("dhcp6_dns", "array", "dhcp", ""),
-    f("dhcp6_interface_index", "int", "dhcp", ""),
-    f("dhcp6_lease_file", "string", "dhcp", ""),
-    f("mac_vendor_db", "string", "dhcp", ""),
-    f("tftp_enable", "bool", "dhcp", ""),
-    f("tftp_root", "string", "dhcp", ""),
-    f("tftp_listen", "string", "dhcp", "127.0.0.1:69"),
-    f("tftp_read_allow", "array", "dhcp", ""),
-    f("tftp_writable", "bool", "dhcp", ""),
-    f("tftp_write_allow", "array", "dhcp", ""),
-    f("tftp_allow_overwrite", "bool", "dhcp", ""),
-    f("ra_enable", "bool", "dhcp", ""),
-    f("ra_prefix", "string", "dhcp", ""),
-    f("ra_managed", "bool", "dhcp", ""),
-    f("ra_other", "bool", "dhcp", ""),
-    f("ra_router_lifetime", "int", "dhcp", "seconds"),
-    f("ra_interval", "int", "dhcp", "seconds"),
-    f("ra_mtu", "int", "dhcp", ""),
-    f("ra_interface_index", "int", "dhcp", ""),
-    f("ra_dns", "array", "dhcp", ""),
-    f("ipset_name_v4", "string", "network", ""),
-    f("ipset_name_v6", "string", "network", ""),
-    f("ipset_domains", "array", "network", ""),
-    f("cachedb_redis_host", "string", "network", ""),
-    f("cachedb_redis_port", "int", "network", ""),
-    f("cachedb_redis_expire_secs", "int", "network", "seconds"),
-    f("cachedb_redis_secret", "string", "network", ""),
-    f("cachedb_redis_username", "string", "network", ""),
-    f("cachedb_redis_password", "string", "network", ""),
-    f("cachedb_redis_tls", "bool", "network", ""),
-    f("cachedb_redis_tls_ca", "string", "network", ""),
-    f("cluster_peers", "array", "cluster", ""),
-    f("cluster_raft", "bool", "cluster", ""),
-    f("cluster_node_id", "int", "cluster", ""),
-    f("cluster_raft_listen", "string", "cluster", ""),
-    f("cluster_raft_peers", "array", "cluster", ""),
-    f("cluster_raft_secret", "string", "cluster", ""),
-    f("cluster_raft_node_key", "string", "cluster", ""),
-    f("policy", "table", "policy", ""),
-    f("wasm_policy", "string", "policy", ""),
-    f("wasm_plugins", "array", "policy", ""),
-    f(
-        "wasm_fail_mode",
-        "enum",
-        "policy",
-        "closed-refuse|closed-block|open",
-    ),
-    f("control_listen", "string", "control", ""),
-    f("control_listen_https", "string", "control", "0.0.0.0:8554"),
-    // Neither the HTTPS address nor the proxy answers without a public address, so the settings
-    // screen shows the three together.
-    f(
-        "control_public_origins",
-        "array",
-        "control",
-        "https://admin.example.com",
-    ),
-    f(
-        "control_trusted_proxies",
-        "array",
-        "control",
-        "127.0.0.1/32",
-    ),
-    f("control_allow", "array", "control", "198.51.100.0/24"),
-    f("control_token", "string", "control", ""),
-    f("control_admin_tokens", "array", "control", ""),
-    f("control_readonly_tokens", "array", "control", ""),
-    f("users", "table", "control", ""),
-    f("clients", "table", "control", ""),
-    f(
-        "log_level",
-        "enum",
-        "control",
-        "error|warn|info|debug|trace",
-    ),
-    f("querylog", "bool", "control", ""),
-    f("querylog_size", "int", "control", "entries"),
-    f("querylog_retention_secs", "int", "control", "seconds"),
-    f("anonymize_client_ip", "bool", "control", ""),
-    f("anonymize_client_ip_v4_prefix", "int", "control", ""),
-    f("anonymize_client_ip_v6_prefix", "int", "control", ""),
-    f("querylog_ignored", "array", "control", ""),
-    f("querylog_file", "string", "control", ""),
-    f("querylog_dir", "string", "control", ""),
-    f("querylog_max_bytes", "int", "control", "size"),
-    f("stats_retention_secs", "int", "control", "seconds"),
-    f("stats_file", "string", "control", ""),
-    f("persist_flush_secs", "int", "control", "seconds"),
-    f("dnstap_file", "string", "control", ""),
-    f("dnstap_identity", "string", "control", ""),
-    f("release_check", "bool", "control", ""),
-    f("update_channel", "enum", "control", "stable|alpha"),
-];
+use crate::key::{Key, Kind};
+use crate::KEYS;
 
 /// Order: ko, en, ja, zh.
 fn group_i18n(group: &str) -> [&'static str; 4] {
@@ -3625,6 +3263,10 @@ fn enum_label_i18n(key: &str, value: &str) -> Option<[&'static str; 4]> {
             "指定したアドレスを返す",
             "返回指定地址",
         ],
+        ("tls_revocation", "off") => DISABLED_LABELS,
+        ("tls_revocation", "crl") => ["CRL", "CRL", "CRL", "CRL"],
+        ("tls_revocation", "ocsp") => ["OCSP", "OCSP", "OCSP", "OCSP"],
+        ("tls_revocation", "both") => ["CRL과 OCSP", "CRL and OCSP", "CRL と OCSP", "CRL 和 OCSP"],
         ("acme_challenge", "http01") => ["HTTP-01", "HTTP-01", "HTTP-01", "HTTP-01"],
         ("acme_challenge", "dns01") => ["DNS-01", "DNS-01", "DNS-01", "DNS-01"],
         ("update_channel", "stable") => ["정식판", "Stable", "安定版", "稳定版"],
@@ -3696,45 +3338,10 @@ fn enum_label_i18n(key: &str, value: &str) -> Option<[&'static str; 4]> {
     })
 }
 
-/// Values of these fields are not shown on screen or returned by the API.
-fn field_sensitive(key: &str) -> bool {
-    matches!(
-        key,
-        "control_token"
-            | "control_admin_tokens"
-            | "control_readonly_tokens"
-            | "zones_postgres"
-            | "zones_mysql"
-            | "zones_etcd_password"
-            | "cachedb_redis_secret"
-            | "cachedb_redis_password"
-            | "upstream_proxy_password"
-            | "cluster_raft_secret"
-            | "cluster_raft_node_key"
-            | "tsig_keys"
-            | "users"
-    )
-}
-
-fn field_write_only(key: &str) -> bool {
-    matches!(
-        key,
-        "control_token"
-            | "control_admin_tokens"
-            | "control_readonly_tokens"
-            | "zones_postgres"
-            | "zones_mysql"
-            | "zones_etcd_password"
-            | "cachedb_redis_secret"
-            | "cachedb_redis_password"
-            | "upstream_proxy_password"
-            | "cluster_raft_secret"
-            | "cluster_raft_node_key"
-    )
-}
-
-fn field_editable(key: &str, kind: &str) -> bool {
-    kind != "table" && !matches!(key, "control_admin_tokens" | "control_readonly_tokens")
+/// Token lists are replaced through their own screen, never edited as text.
+fn field_editable(key: &Key) -> bool {
+    let kind = key.kind();
+    kind != Kind::Table && !(key.secret() && kind == Kind::Strings)
 }
 
 /// Unset means no value for these fields, so clearing the input removes the key instead of
@@ -3744,31 +3351,22 @@ fn field_nullable(defaults: &onetdns_core::json::Json, key: &str) -> bool {
     matches!(defaults.get(key), Some(onetdns_core::json::Json::Null))
 }
 
-/// `int` for arrays the editor must send as numbers; empty otherwise.
-fn field_items(field: &Field) -> &'static str {
-    if field.kind == "array" && crate::settings::PORT_ARRAY_KEYS.contains(&field.key) {
-        "int"
-    } else {
-        ""
-    }
-}
-
-fn field_unit(field: &Field) -> &'static str {
-    if field.kind != "int" {
+fn field_unit(key: &Key) -> &'static str {
+    if key.kind() != Kind::Int {
         return "";
     }
-    match field.meta {
+    match key.meta {
         "size" => "bytes",
         "seconds" | "ms" | "bytes" | "entries" | "hits" | "hops" | "threads" | "qps" | "%" => {
-            field.meta
+            key.meta
         }
         _ => "",
     }
 }
 
 /// `[["s",1],["m",60],...]`: the suffixes the value can be written with and their sizes.
-fn field_units(field: &Field) -> String {
-    let units: Vec<String> = crate::units::units(field.meta)
+fn field_units(key: &Key) -> String {
+    let units: Vec<String> = crate::units::units(key.meta)
         .iter()
         .map(|(name, factor)| format!("[{},{factor}]", onetdns_core::json::escape(name)))
         .collect();
@@ -3793,25 +3391,26 @@ pub fn schema_json() -> String {
     let defaults = json::parse(&crate::Config::default().effective_json())
         .expect("the default configuration serializes to valid JSON");
     let mut out = String::from("[");
-    for (i, fd) in FIELDS.iter().enumerate() {
+    for (i, key) in KEYS.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let copy = field_copy(fd.key);
-        let unit = field_unit(fd);
-        let enum_raw: Vec<&str> = if fd.kind == "enum" {
-            fd.meta
-                .split('|')
-                .filter(|value| !value.is_empty())
-                .collect()
-        } else {
-            Vec::new()
+        let copy = field_copy(key.name);
+        let kind = key.kind();
+        let values: &[&str] = match kind {
+            Kind::Enum(values) => values,
+            _ => &[],
         };
-        let enum_values: Vec<String> = enum_raw.iter().map(|value| json::escape(value)).collect();
+        let meta = if values.is_empty() {
+            key.meta.to_string()
+        } else {
+            values.join("|")
+        };
+        let enum_values: Vec<String> = values.iter().map(|value| json::escape(value)).collect();
         let mut enum_labels: [Vec<String>; 4] = Default::default();
-        for value in &enum_raw {
-            let labels = enum_label_i18n(fd.key, value).unwrap_or_else(|| {
-                panic!("enum value {}={} has no localized label", fd.key, value)
+        for value in values {
+            let labels = enum_label_i18n(key.name, value).unwrap_or_else(|| {
+                panic!("enum value {}={} has no localized label", key.name, value)
             });
             for (column, label) in enum_labels.iter_mut().zip(labels) {
                 column.push(format!("{}:{}", json::escape(value), json::escape(label)));
@@ -3824,21 +3423,21 @@ pub fn schema_json() -> String {
             .collect();
         out.push_str(&format!(
             "{{\"key\":{},\"kind\":{},\"group\":{},\"label\":{},\"meta\":{},\"unit\":{},\"units\":{},\"items\":{},\"sensitive\":{},\"write_only\":{},\"editable\":{},\"nullable\":{},\"enum_values\":[{}],\"enum_labels_i18n\":{{{}}},\"group_i18n\":{},\"label_i18n\":{},\"description_i18n\":{}}}",
-            json::escape(fd.key),
-            json::escape(fd.kind),
-            json::escape(fd.group),
+            json::escape(key.name),
+            json::escape(kind.name()),
+            json::escape(key.group),
             json::escape(copy.label_en),
-            json::escape(fd.meta),
-            json::escape(unit),
-            field_units(fd),
-            json::escape(field_items(fd)),
-            field_sensitive(fd.key),
-            field_write_only(fd.key),
-            field_editable(fd.key, fd.kind),
-            field_nullable(&defaults, fd.key),
+            json::escape(&meta),
+            json::escape(field_unit(key)),
+            field_units(key),
+            json::escape(if kind == Kind::Ints { "int" } else { "" }),
+            key.sensitive(),
+            key.secret(),
+            field_editable(key),
+            field_nullable(&defaults, key.name),
             enum_values.join(","),
             enum_i18n.join(","),
-            i18n_object(group_i18n(fd.group)),
+            i18n_object(group_i18n(key.group)),
             i18n_object([copy.label_ko, copy.label_en, copy.label_ja, copy.label_zh]),
             i18n_object([
                 copy.description_ko,
@@ -3855,22 +3454,6 @@ pub fn schema_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::known_keys;
-
-    #[test]
-    fn schema_covers_every_known_key_exactly_once() {
-        for fd in fields() {
-            assert!(
-                known_keys().contains(&fd.key),
-                "스키마에 알 수 없는 키: {}",
-                fd.key
-            );
-        }
-        for k in known_keys() {
-            let n = fields().iter().filter(|fd| fd.key == *k).count();
-            assert_eq!(n, 1, "키 '{k}' 스키마 항목 {n}개(정확히 1이어야)");
-        }
-    }
 
     #[test]
     fn items_marks_exactly_the_arrays_that_take_integers() {
@@ -3928,20 +3511,25 @@ mod tests {
     }
 
     #[test]
-    fn enum_meta_present_for_enum_kind() {
-        for fd in fields() {
-            if fd.kind == "enum" {
-                assert!(fd.meta.contains('|'), "enum '{}' meta 누락", fd.key);
+    fn every_enum_value_has_a_label() {
+        for key in KEYS {
+            if let Kind::Enum(values) = key.kind() {
+                for value in values {
+                    assert!(
+                        enum_label_i18n(key.name, value).is_some(),
+                        "{}={value} 에 표시 이름이 없습니다",
+                        key.name
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn localized_copy_covers_every_field_without_generic_fallbacks() {
-        assert_eq!(FIELD_COPY.len(), FIELDS.len());
-        for fd in fields() {
-            let copy = field_copy(fd.key);
-            assert_eq!(copy.key, fd.key);
+        assert_eq!(FIELD_COPY.len(), KEYS.len());
+        for key in KEYS {
+            let copy = field_copy(key.name);
             for (language, label, description) in [
                 ("ko", copy.label_ko, copy.description_ko),
                 ("en", copy.label_en, copy.description_en),
@@ -3951,25 +3539,25 @@ mod tests {
                 assert!(
                     !label.trim().is_empty(),
                     "{} {language} label missing",
-                    fd.key
+                    key.name
                 );
                 assert!(
                     description.trim().len() >= 8,
                     "{} {language} description is too short",
-                    fd.key
+                    key.name
                 );
             }
             assert!(
                 !copy.description_ko.contains("관련 보안·성능 영향을 확인"),
                 "{} still uses a generic Korean description",
-                fd.key
+                key.name
             );
             assert!(
                 !copy
                     .description_en
                     .contains("Value, address, or path used by"),
                 "{} still uses a generic English description",
-                fd.key
+                key.name
             );
         }
     }
@@ -3988,16 +3576,16 @@ mod tests {
     #[test]
     fn every_field_has_multilingual_human_description() {
         let json = schema_json();
-        for fd in fields() {
-            let copy = field_copy(fd.key);
+        for key in KEYS {
+            let copy = field_copy(key.name);
             let ko = copy.description_ko;
             let en = copy.description_en;
             let ja = copy.description_ja;
             let zh = copy.description_zh;
-            assert!(!ko.trim().is_empty(), "{} 한국어 설명 누락", fd.key);
-            assert!(!en.trim().is_empty(), "{} 영어 설명 누락", fd.key);
-            assert!(!ja.trim().is_empty(), "{} 일본어 설명 누락", fd.key);
-            assert!(!zh.trim().is_empty(), "{} 중국어 설명 누락", fd.key);
+            assert!(!ko.trim().is_empty(), "{} 한국어 설명 누락", key.name);
+            assert!(!en.trim().is_empty(), "{} 영어 설명 누락", key.name);
+            assert!(!ja.trim().is_empty(), "{} 일본어 설명 누락", key.name);
+            assert!(!zh.trim().is_empty(), "{} 중국어 설명 누락", key.name);
         }
         for lang in LANGUAGES {
             assert!(

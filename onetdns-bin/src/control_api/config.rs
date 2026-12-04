@@ -72,13 +72,11 @@ impl ControlDeps {
     }
 
     pub(super) fn config_schema(&self) -> String {
-        let keys = onetdns_config::known_keys();
-        let list: Vec<String> = keys.iter().map(|k| onetdns_core::json::escape(k)).collect();
+        let keys = || onetdns_config::KEYS.iter().map(|key| key.name);
+        let list: Vec<String> = keys().map(onetdns_core::json::escape).collect();
         // Uses the rule applying uses, or the dashboard would call a restarting key hot.
         let conditional_keys = conditional_hot_reload_keys(&self.runtime_cfg.load());
-        let hot: Vec<String> = keys
-            .iter()
-            .copied()
+        let hot: Vec<String> = keys()
             .filter(|key| config_keys::is_hot(key) && !conditional_keys.contains(key))
             .map(onetdns_core::json::escape)
             .collect();
@@ -88,7 +86,7 @@ impl ControlDeps {
             .collect();
         format!(
             "{{\"count\":{},\"keys\":[{}],\"hot_reload_keys\":[{}],\"conditional_hot_reload_keys\":[{}],\"fields\":{},\"note\":\"Settings in hot_reload_keys apply without restarting the DNS service. Settings in conditional_hot_reload_keys can restart it under the current configuration; for example, while a client has dedicated upstream DNS servers, a change that rebuilds the resolver chain restarts the service. /v1/config/diff and /v1/config/set/diff report what a specific change does.\"}}",
-            keys.len(),
+            list.len(),
             list.join(","),
             hot.join(","),
             conditional.join(","),

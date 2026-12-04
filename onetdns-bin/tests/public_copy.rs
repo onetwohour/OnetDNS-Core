@@ -112,7 +112,9 @@ fn public_sources() -> Vec<(String, String)> {
     let repo = root();
     let mut paths = production_files(&["onetdns-bin/src"]);
     paths.push(repo.join("crates/onetdns-control/src/api.rs"));
-    paths.push(repo.join("crates/onetdns-config/src/settings.rs"));
+    for name in ["settings.rs", "key.rs", "keys.rs"] {
+        paths.push(repo.join("crates/onetdns-config/src").join(name));
+    }
     paths
         .into_iter()
         .map(|path| {

@@ -698,7 +698,7 @@ fn likely_rpz_rule_count(body: &str) -> usize {
 const BLOCKLIST_MAX_RESPONSE: u64 = 128 * 1024 * 1024;
 
 const HOST_RESOLVER_CACHE_CAPACITY: usize = 512;
-const HOST_RESOLVER_CACHE_TTL_MAX_SECS: u64 = 300;
+const HOST_RESOLVER_CACHE_TTL_MAX_SECS: u32 = 300;
 const HOST_RESOLVER_FAILURE_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Resolves the host names in the server's own HTTP requests (blocklists, update checks, ACME,
@@ -785,7 +785,7 @@ fn recursive_backend(cfg: &Config) -> Arc<dyn native::Resolver> {
     Arc::new(native::NativeBackend::Recurse {
         recursor: Arc::new(
             new_recursor(recursor_roots(cfg), Duration::from_secs(8))
-                .with_recursive_cache_ttl_max(cfg.max_ttl as u32),
+                .with_recursive_cache_ttl_max(cfg.max_ttl),
         ),
         ns_rpz: None,
         block_ttl: Arc::default(),
@@ -858,7 +858,7 @@ fn resolve_host_addresses(
 
 /// Keeps an answer for its TTL, capped by `max_ttl` and five minutes, and a failure briefly.
 fn cached_host_resolver(
-    max_ttl: u64,
+    max_ttl: u32,
     lookup: impl Fn(&str, Duration) -> Result<(Vec<IpAddr>, u32), String> + Send + Sync + 'static,
 ) -> http::HostResolver {
     let success_ttl_cap_secs = max_ttl.min(HOST_RESOLVER_CACHE_TTL_MAX_SECS);
@@ -875,7 +875,7 @@ fn cached_host_resolver(
         }
         let (ttl, result) = match lookup(host, timeout) {
             Ok((addresses, authoritative_ttl)) => (
-                Duration::from_secs(u64::from(authoritative_ttl).min(success_ttl_cap_secs)),
+                Duration::from_secs(u64::from(authoritative_ttl.min(success_ttl_cap_secs))),
                 Ok(addresses),
             ),
             Err(error) => (HOST_RESOLVER_FAILURE_CACHE_TTL, Err(error)),

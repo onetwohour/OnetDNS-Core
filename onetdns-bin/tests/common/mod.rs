@@ -80,26 +80,6 @@ pub fn rel(path: &Path) -> String {
         .join("/")
 }
 
-/// Counts braces to cut out a declaration body. `head` opens it, as in `pub struct Config {`.
-/// Returns the text from after the opening brace to just before its matching close.
-pub fn block_after<'a>(source: &'a str, head: &str) -> Option<&'a str> {
-    let start = source.find(head)? + head.len();
-    let mut depth = 1usize;
-    for (offset, ch) in source[start..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&source[start..start + offset]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Strings inside tests are never shown to users. A test module still counts with a doc comment
 /// between the attribute and `mod tests`, or as `pub(crate) mod tests`.
 pub fn production_prefix(source: &str) -> &str {

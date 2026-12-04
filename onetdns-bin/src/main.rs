@@ -2287,7 +2287,7 @@ fn build_native_server(
     let wire_fast_path = cache_slot.lock_recover().clone().map(|response_cache| {
         let _ = split_local_wire_cache.set(response_cache.clone());
         (
-            wirecache::WireEntryFactory::new(cfg.min_ttl as u32, cfg.max_ttl as u32),
+            wirecache::WireEntryFactory::new(cfg.min_ttl, cfg.max_ttl),
             response_cache,
         )
     });
@@ -4916,9 +4916,9 @@ mod tests {
         ] {
             assert!(config_keys::is_hot(key), "{key} must remain hot-reloadable");
         }
-        let mut cold_keys: Vec<_> = onetdns_config::known_keys()
+        let mut cold_keys: Vec<_> = onetdns_config::KEYS
             .iter()
-            .copied()
+            .map(|key| key.name)
             .filter(|key| !config_keys::is_hot(key))
             .collect();
         cold_keys.sort_unstable();

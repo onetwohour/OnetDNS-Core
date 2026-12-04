@@ -687,7 +687,7 @@ pub(crate) fn build_native_features(
             .into_bytes(),
         allow_any: !cfg.deny_any,
         minimal_responses: cfg.minimal_responses,
-        padding_block: cfg.edns_padding_block,
+        padding_block: usize::from(cfg.edns_padding_block),
         tcp_keepalive_100ms: (cfg.edns_tcp_keepalive_secs > 0)
             .then(|| (cfg.edns_tcp_keepalive_secs.saturating_mul(10)).min(65535) as u16),
         ecs_in_use: cfg.ecs_mode == EcsMode::Send && cfg.ecs_custom_ip.is_some(),

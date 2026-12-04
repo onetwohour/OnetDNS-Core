@@ -8,6 +8,10 @@ use std::path::PathBuf;
 
 use onetdns_core::{HttpsOrigin, IpNet, SecretString};
 
+use onetdns_core::json::escape;
+
+use crate::key::{Item, Kind, Problem, Shown};
+use crate::keys::{Config, KEYS};
 use crate::mode::Mode;
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -24,7 +28,7 @@ const MAX_VALIDATOR_NSEC3_ITERATIONS: u16 = 150;
 /// UDP 53 and answer from their own resolver; encrypted transport on 443 cannot be intercepted
 /// and the certificate proves the peer. Addresses are IP literals with a certificate name, so no
 /// bootstrap is needed.
-const DEFAULT_UPSTREAM_URLS: [&str; 2] = [
+pub(crate) const DEFAULT_UPSTREAM_URLS: [&str; 2] = [
     "h3://1.1.1.1/dns-query#cloudflare-dns.com",
     "h3://1.0.0.1/dns-query#cloudflare-dns.com",
 ];
@@ -440,863 +444,6 @@ pub struct UpdatePolicyRule {
     pub name: String,
     /// Empty means every type.
     pub types: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-/// The whole config.
-pub struct Config {
-    pub mode: Mode,
-    pub backend: BackendKind,
-
-    pub listen: Vec<SocketAddr>,
-
-    pub upstreams: Vec<IpAddr>,
-
-    pub blocklists: Vec<PathBuf>,
-
-    pub allowlists: Vec<PathBuf>,
-
-    pub blocklist_urls: Vec<String>,
-
-    pub blocklist_titles: Vec<String>,
-
-    pub disabled_blocklist_urls: Vec<String>,
-
-    pub block_rules: Vec<String>,
-
-    pub allow_rules: Vec<String>,
-
-    pub list_refresh_secs: u64,
-
-    pub blocked_services: Vec<String>,
-
-    pub safe_search: bool,
-
-    pub clients: Vec<ClientConfig>,
-
-    pub users: Vec<UserConfig>,
-
-    pub views: Vec<ViewConfig>,
-
-    pub policy: Vec<PolicyRule>,
-
-    pub wasm_policy: Option<PathBuf>,
-
-    pub wasm_plugins: Vec<WasmPluginConfig>,
-
-    pub wasm_fail_mode: String,
-
-    pub block_response: BlockResponseKind,
-
-    pub cache_size: u64,
-
-    pub min_ttl: u64,
-    pub max_ttl: u64,
-
-    pub query_timeout_secs: u64,
-
-    pub max_inflight: usize,
-
-    pub serve_stale_secs: u64,
-
-    pub serve_expired_reply_ttl: u32,
-
-    pub serve_expired_ttl_reset: bool,
-
-    pub serve_expired_client_timeout_ms: u64,
-
-    pub serve_stale_refresh: bool,
-
-    pub proxy_protocol_ports: Vec<u16>,
-
-    pub proxy_protocol_trusted: Vec<IpNet>,
-
-    pub dns64_prefix: Option<String>,
-
-    pub rebind_protection: bool,
-
-    pub prefetch: bool,
-
-    pub workers: usize,
-
-    pub do_udp: bool,
-
-    pub do_tcp: bool,
-
-    pub dnssec: bool,
-
-    pub dnssec_strict: bool,
-
-    pub val_permissive_mode: bool,
-
-    pub dnssec_accept_expired: bool,
-
-    pub ignore_cd_flag: bool,
-
-    pub dnssec_rfc5011: bool,
-
-    pub dnssec_anchor_file: Option<PathBuf>,
-
-    pub dnssec_roll_interval_secs: u64,
-
-    pub root_key_sentinel: bool,
-
-    pub trust_anchor_signaling: bool,
-
-    pub recursion_limit: u8,
-
-    pub cname_limit: u8,
-
-    pub dname_limit: u8,
-
-    pub do_ip4: bool,
-    pub do_ip6: bool,
-    pub prefer_ip4: bool,
-    pub prefer_ip6: bool,
-
-    pub qname_minimisation_strict: bool,
-
-    pub harden_referral_path: bool,
-
-    pub use_caps_for_id: bool,
-
-    pub lowercase_outgoing: bool,
-
-    pub harden_large_queries: bool,
-
-    pub domain_insecure: Vec<String>,
-
-    pub split_default: SplitTarget,
-
-    pub split_recurse: Vec<String>,
-
-    pub split_forward: Vec<String>,
-
-    pub local_a: Vec<(String, Ipv4Addr)>,
-
-    pub local_aaaa: Vec<(String, Ipv6Addr)>,
-
-    pub acl_allow: Vec<IpNet>,
-
-    pub acl_deny: Vec<IpNet>,
-
-    pub acl_drop: Vec<IpNet>,
-
-    pub acl_unlisted: AclUnlisted,
-
-    pub rate_limit_per_sec: u32,
-
-    pub rate_limit_burst: u32,
-
-    pub run_as_user: Option<String>,
-    pub run_as_group: Option<String>,
-
-    pub cookies: CookieMode,
-
-    pub subnet_rrl_per_sec: u32,
-    pub subnet_rrl_burst: u32,
-
-    pub listen_dot: Vec<SocketAddr>,
-
-    pub listen_doh: Vec<SocketAddr>,
-
-    pub listen_doq: Vec<SocketAddr>,
-
-    pub listen_doh3: Vec<SocketAddr>,
-
-    pub listen_dnscrypt: Vec<SocketAddr>,
-
-    pub dnscrypt_provider_name: String,
-
-    /// Pass anonymized DNSCrypt queries arriving on `listen_dnscrypt` on to their server.
-    pub dnscrypt_relay: bool,
-
-    pub dnscrypt_relay_ports: Vec<u16>,
-
-    /// Targets a relayed query may reach though they are not public addresses or are this server.
-    pub dnscrypt_relay_allow_targets: Vec<IpNet>,
-
-    pub doh_path: String,
-
-    /// Answers Oblivious DoH (RFC 9230) on the DoH listeners: relayed queries POSTed to `doh_path`
-    /// and the key config at /.well-known/odohconfigs. Queries count as coming from the proxy.
-    pub odoh_target: bool,
-
-    /// Oblivious DoH targets the DoH listeners relay to, as `https://host[:port]/path[#sni]`; empty
-    /// turns the proxy off. A proxy request whose `targethost` and `targetpath` match no entry is
-    /// refused, so the proxy never relays anywhere else.
-    pub odoh_proxy_targets: Vec<String>,
-
-    /// Runs an Oblivious HTTP gateway (RFC 9458) for DoH on the DoH listeners, at
-    /// /.well-known/ohttp-gateway (RFC 9540). Queries count as coming from the relay.
-    pub ohttp_gateway: bool,
-
-    /// Oblivious HTTP relay resources on the DoH listeners; empty turns the relay off.
-    pub ohttp_relays: Vec<OhttpRelay>,
-
-    /// Authentication name advertised by DDR (RFC 9462); empty disables DDR. With a name,
-    /// `_dns.resolver.arpa` SVCB queries list the encrypted listeners so clients upgrade from Do53
-    /// on their own. Clients verify TLS against this name, so the certificate must carry it.
-    pub ddr_name: String,
-
-    pub tls_cert: Option<PathBuf>,
-    pub tls_key: Option<PathBuf>,
-
-    pub tls_self_signed_host: Option<String>,
-
-    pub tls_client_ca: Option<PathBuf>,
-
-    pub tls_revocation: String,
-
-    pub tls_revocation_softfail: bool,
-
-    pub acme_directory_url: Option<String>,
-    pub acme_contact_email: Option<String>,
-    pub acme_domains: Vec<String>,
-
-    pub acme_challenge: String,
-    pub acme_account_key_file: Option<String>,
-    pub acme_cert_file: Option<String>,
-    pub acme_key_file: Option<String>,
-
-    pub control_listen: Option<SocketAddr>,
-
-    /// Serves the dashboard and API over HTTPS on any address, answering only at
-    /// `control_public_origins`.
-    pub control_listen_https: Option<SocketAddr>,
-
-    pub control_token: SecretString,
-
-    pub control_admin_tokens: Vec<SecretString>,
-
-    pub control_readonly_tokens: Vec<SecretString>,
-
-    /// Only requests from these ranges may use a `control_public_origins` Host, and only then is
-    /// the client address read from X-Forwarded-For.
-    pub control_trusted_proxies: Vec<IpNet>,
-
-    /// Remote clients allowed to use the management server; empty allows all. Direct
-    /// `control_listen` requests are not checked.
-    pub control_allow: Vec<IpNet>,
-
-    pub control_public_origins: Vec<HttpsOrigin>,
-
-    pub block_ipv4: Option<Ipv4Addr>,
-
-    pub block_ipv6: Option<Ipv6Addr>,
-
-    pub blocked_response_ttl: u32,
-
-    pub block_aaaa: bool,
-
-    pub bogus_nxdomain: Vec<IpNet>,
-
-    pub domain_needed: bool,
-
-    pub bogus_priv: bool,
-
-    pub empty_zones: bool,
-
-    pub local_ttl: u32,
-
-    pub rewrites: Vec<Rewrite>,
-
-    pub dynamic_records: Vec<DynamicRecord>,
-
-    pub local_zones: Vec<LocalZone>,
-
-    pub refused_domains: Vec<String>,
-
-    pub rpz_files: Vec<PathBuf>,
-
-    pub rpz_urls: Vec<String>,
-
-    pub safe_browsing: bool,
-
-    pub parental_control: bool,
-
-    pub service_schedule: Vec<ScheduleWindow>,
-
-    pub upstream_urls: Vec<String>,
-
-    pub bootstrap: Vec<IpAddr>,
-
-    pub root_hints: Vec<IpAddr>,
-
-    pub fallback_upstreams: Vec<String>,
-
-    pub upstream_strategy: UpstreamStrategy,
-
-    pub upstream_concurrency: usize,
-
-    pub query_source: Option<Ipv4Addr>,
-
-    pub query_source_v6: Option<Ipv6Addr>,
-
-    /// SOCKS5 proxy that forwarding upstreams are reached through.
-    pub upstream_proxy: Option<SocketAddr>,
-
-    pub upstream_proxy_username: Option<String>,
-
-    pub upstream_proxy_password: Option<SecretString>,
-
-    pub stub_zones: Vec<StubZone>,
-
-    pub zones: Vec<ZoneConfig>,
-
-    pub secondary: Vec<SecondaryZone>,
-
-    pub zones_dir: Option<PathBuf>,
-
-    pub zones_db: Option<PathBuf>,
-
-    pub zones_db_table: String,
-
-    pub zones_postgres: Option<SecretString>,
-    pub zones_mysql: Option<SecretString>,
-    pub zones_lmdb: Option<PathBuf>,
-    pub zones_sql_table: String,
-
-    pub zones_etcd: Option<String>,
-
-    pub zones_etcd_prefix: String,
-
-    pub zones_etcd_ca: Option<PathBuf>,
-
-    pub zones_etcd_user: Option<String>,
-
-    pub zones_etcd_password: Option<SecretString>,
-
-    pub catalog: Vec<SecondaryZone>,
-
-    pub catalog_serve: Option<String>,
-
-    pub xfr_allow: Vec<IpNet>,
-
-    pub notify: Vec<NotifyTarget>,
-
-    pub tsig_keys: Vec<TsigKeyConfig>,
-
-    pub xfr_tsig_required: bool,
-
-    pub zonemd_check: bool,
-
-    pub zonemd_reject_absence: bool,
-
-    pub update_allow: Vec<IpNet>,
-
-    pub update_policy: Vec<UpdatePolicyRule>,
-
-    pub update_tsig_required: bool,
-
-    pub ecs_mode: EcsMode,
-
-    pub ecs_custom_ip: Option<IpAddr>,
-
-    pub neg_min_ttl: u64,
-    pub neg_max_ttl: u64,
-
-    pub edns_buffer_size: u16,
-
-    pub deny_any: bool,
-
-    pub minimal_responses: bool,
-
-    pub edns_padding_block: usize,
-
-    pub edns_tcp_keepalive_secs: u64,
-
-    pub cache_enabled: bool,
-
-    pub sharded_cache: bool,
-
-    pub cache_shards: usize,
-
-    pub prefetch_interval_secs: u64,
-
-    pub prefetch_min_hits: u32,
-
-    pub prefetch_ttl_pct: u32,
-
-    pub dns64_synthall: bool,
-
-    pub rrset_roundrobin: bool,
-
-    pub track_rule_hits: bool,
-
-    pub aggressive_nsec: bool,
-
-    pub name_ratelimit_per_sec: u32,
-
-    pub name_ratelimit_labels: usize,
-
-    pub harden_below_nxdomain: bool,
-
-    pub dhcp_enable: bool,
-
-    pub dhcp_server_ip: Option<String>,
-
-    pub dhcp_range_start: Option<String>,
-    pub dhcp_range_end: Option<String>,
-
-    pub dhcp_subnet_mask: Option<String>,
-    pub dhcp_router: Option<String>,
-
-    pub dhcp_dns: Vec<String>,
-
-    pub dhcp_lease_secs: u64,
-
-    pub dhcp_local_domain: String,
-
-    pub dhcp_tftp_server: Option<String>,
-
-    pub dhcp_boot_file: Option<String>,
-
-    pub tftp_enable: bool,
-
-    pub tftp_root: Option<String>,
-
-    pub tftp_listen: SocketAddr,
-
-    /// Sources allowed to read besides loopback.
-    pub tftp_read_allow: Vec<IpNet>,
-
-    pub tftp_writable: bool,
-
-    /// Sources allowed to write besides loopback.
-    pub tftp_write_allow: Vec<IpNet>,
-
-    pub tftp_allow_overwrite: bool,
-
-    pub ra_enable: bool,
-
-    pub ra_prefix: Option<String>,
-
-    pub ra_managed: bool,
-
-    pub ra_other: bool,
-
-    pub ra_router_lifetime: u16,
-
-    pub ra_interval: u64,
-
-    pub ra_mtu: u32,
-
-    pub ra_interface_index: u32,
-
-    /// Sent as the RDNSS option, for hosts that learn DNS servers only from router advertisements.
-    pub ra_dns: Vec<String>,
-
-    pub dhcp6_enable: bool,
-
-    pub dhcp6_range_start: Option<String>,
-    pub dhcp6_range_end: Option<String>,
-
-    pub dhcp6_dns: Vec<String>,
-
-    /// 0 uses the OS default.
-    pub dhcp6_interface_index: u32,
-
-    pub dhcp_lease_file: Option<String>,
-
-    pub dhcp_static_file: Option<String>,
-
-    pub dhcp6_lease_file: Option<String>,
-
-    pub mac_vendor_db: Option<String>,
-
-    pub ipset_name_v4: Option<String>,
-    pub ipset_name_v6: Option<String>,
-    pub ipset_domains: Vec<String>,
-
-    pub cachedb_redis_host: Option<String>,
-    pub cachedb_redis_port: u16,
-    pub cachedb_redis_expire_secs: u64,
-    /// Shared secret authenticating the values stored in the Redis cache.
-    pub cachedb_redis_secret: SecretString,
-    pub cachedb_redis_username: Option<String>,
-    pub cachedb_redis_password: Option<SecretString>,
-    pub cachedb_redis_tls: bool,
-    /// Without it the system trust store is used.
-    pub cachedb_redis_tls_ca: Option<PathBuf>,
-
-    pub cluster_peers: Vec<String>,
-
-    pub cluster_raft: bool,
-    pub cluster_node_id: u64,
-    pub cluster_raft_listen: Option<String>,
-    pub cluster_raft_peers: Vec<String>,
-    /// Shared key authenticating cluster nodes.
-    pub cluster_raft_secret: SecretString,
-
-    pub cluster_raft_node_key: SecretString,
-
-    pub rebind_allow: Vec<String>,
-
-    pub recurse_deny_server: Vec<IpNet>,
-
-    pub recurse_allow_server: Vec<IpNet>,
-
-    /// RFC 9539: authoritative servers that answer over DoT or DoQ are asked that way, without
-    /// authentication.
-    pub recurse_opportunistic_encryption: bool,
-
-    pub ns_recursion_limit: u8,
-
-    pub ns_cache_size: usize,
-
-    pub recurse_deny_answers: Vec<IpNet>,
-    pub recurse_allow_answers: Vec<IpNet>,
-
-    pub val_nsec3_max_iterations: u16,
-
-    pub rate_limit_allow: Vec<IpNet>,
-
-    pub acl_allow_ids: Vec<String>,
-    pub acl_deny_ids: Vec<String>,
-
-    pub hide_identity: bool,
-
-    pub hide_version: bool,
-
-    pub nsid: Option<String>,
-
-    pub identity: Option<String>,
-
-    pub version: Option<String>,
-
-    pub log_level: Option<String>,
-
-    pub querylog: bool,
-
-    pub querylog_size: usize,
-
-    pub querylog_retention_secs: u64,
-
-    pub anonymize_client_ip: bool,
-
-    pub anonymize_client_ip_v4_prefix: u8,
-
-    pub anonymize_client_ip_v6_prefix: u8,
-
-    pub querylog_ignored: Vec<String>,
-
-    pub stats_retention_secs: u64,
-
-    pub querylog_file: Option<PathBuf>,
-
-    /// Not set: `querylog` next to the config file. Empty: off.
-    pub querylog_dir: Option<PathBuf>,
-
-    pub querylog_max_bytes: u64,
-
-    pub stats_file: Option<PathBuf>,
-
-    pub persist_flush_secs: u64,
-
-    pub dnstap_file: Option<PathBuf>,
-
-    pub dnstap_identity: String,
-
-    /// Off stops only the periodic check; an administrator can still check and apply by hand.
-    pub release_check: bool,
-    pub update_channel: UpdateChannel,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            mode: Mode::Personal,
-            backend: BackendKind::Forward,
-
-            listen: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)],
-
-            upstreams: vec![],
-            blocklists: vec![],
-            allowlists: vec![],
-            blocklist_urls: vec![],
-            blocklist_titles: vec![],
-            disabled_blocklist_urls: vec![],
-            block_rules: vec![],
-            allow_rules: vec![],
-            list_refresh_secs: 0,
-            blocked_services: vec![],
-            safe_search: false,
-            clients: vec![],
-            users: vec![],
-            views: vec![],
-            policy: vec![],
-            wasm_policy: None,
-            wasm_plugins: vec![],
-            wasm_fail_mode: "closed-refuse".to_string(),
-            block_response: BlockResponseKind::Nxdomain,
-            cache_size: 4096,
-            min_ttl: 0,
-            max_ttl: 86_400,
-            query_timeout_secs: 5,
-            max_inflight: 0,
-            serve_stale_secs: 0,
-            serve_expired_reply_ttl: 30,
-            serve_expired_ttl_reset: false,
-            serve_expired_client_timeout_ms: 0,
-            serve_stale_refresh: false,
-            proxy_protocol_ports: vec![],
-            proxy_protocol_trusted: vec![],
-            dns64_prefix: None,
-            rebind_protection: false,
-            prefetch: false,
-            workers: 0,
-            do_udp: true,
-            do_tcp: true,
-            dnssec: false,
-            dnssec_strict: true,
-            val_permissive_mode: false,
-            dnssec_accept_expired: false,
-            ignore_cd_flag: true,
-            dnssec_rfc5011: false,
-            dnssec_anchor_file: None,
-            dnssec_roll_interval_secs: 0,
-            root_key_sentinel: true,
-            trust_anchor_signaling: true,
-            recursion_limit: 0,
-            cname_limit: 8,
-            dname_limit: 8,
-            do_ip4: true,
-            do_ip6: true,
-            prefer_ip4: false,
-            prefer_ip6: false,
-            qname_minimisation_strict: false,
-            harden_referral_path: false,
-            use_caps_for_id: true,
-            lowercase_outgoing: false,
-            harden_large_queries: false,
-            domain_insecure: vec![],
-            split_default: SplitTarget::Forward,
-            split_recurse: vec![],
-            split_forward: vec![],
-            local_a: vec![],
-            local_aaaa: vec![],
-            acl_allow: Mode::Personal.preset_acl_allow(),
-            acl_deny: vec![],
-            acl_drop: vec![],
-            acl_unlisted: AclUnlisted::Deny,
-            rate_limit_per_sec: 0,
-            rate_limit_burst: 0,
-            run_as_user: None,
-            run_as_group: None,
-            cookies: CookieMode::Lenient,
-            subnet_rrl_per_sec: 0,
-            subnet_rrl_burst: 0,
-            listen_dot: vec![],
-            listen_doh: vec![],
-            listen_doq: vec![],
-            listen_doh3: vec![],
-            listen_dnscrypt: vec![],
-            dnscrypt_provider_name: "2.dnscrypt-cert.onetdns".to_string(),
-            dnscrypt_relay: false,
-            dnscrypt_relay_ports: vec![443],
-            dnscrypt_relay_allow_targets: vec![],
-            doh_path: "/dns-query".to_string(),
-            odoh_target: false,
-            odoh_proxy_targets: vec![],
-            ohttp_gateway: false,
-            ohttp_relays: vec![],
-            ddr_name: String::new(),
-            tls_cert: None,
-            tls_key: None,
-            tls_self_signed_host: None,
-            tls_client_ca: None,
-            tls_revocation: "off".to_string(),
-            tls_revocation_softfail: true,
-            acme_directory_url: None,
-            acme_contact_email: None,
-            acme_domains: vec![],
-            acme_challenge: "http01".to_string(),
-            acme_account_key_file: None,
-            acme_cert_file: None,
-            acme_key_file: None,
-            control_listen: None,
-            control_listen_https: None,
-            control_token: SecretString::default(),
-            control_admin_tokens: vec![],
-            control_readonly_tokens: vec![],
-            control_trusted_proxies: vec![],
-            control_allow: vec![],
-            control_public_origins: vec![],
-
-            block_ipv4: None,
-            block_ipv6: None,
-            blocked_response_ttl: 10,
-            block_aaaa: false,
-            bogus_nxdomain: vec![],
-            domain_needed: false,
-            bogus_priv: false,
-            empty_zones: false,
-            local_ttl: 300,
-            rewrites: vec![],
-            dynamic_records: vec![],
-            local_zones: vec![],
-            refused_domains: vec![],
-            rpz_files: vec![],
-            rpz_urls: vec![],
-            safe_browsing: false,
-            parental_control: false,
-            service_schedule: vec![],
-            upstream_urls: DEFAULT_UPSTREAM_URLS
-                .iter()
-                .map(|url| (*url).to_string())
-                .collect(),
-            bootstrap: vec![],
-            root_hints: vec![],
-            fallback_upstreams: vec![],
-            upstream_strategy: UpstreamStrategy::QueryStatistics,
-            upstream_concurrency: 0,
-            query_source: None,
-            query_source_v6: None,
-            upstream_proxy: None,
-            upstream_proxy_username: None,
-            upstream_proxy_password: None,
-            stub_zones: vec![],
-            zones: vec![],
-            secondary: vec![],
-            catalog: vec![],
-            catalog_serve: None,
-            zones_dir: None,
-            zones_db: None,
-            zones_db_table: "zones".to_string(),
-            zones_postgres: None,
-            zones_mysql: None,
-            zones_lmdb: None,
-            zones_sql_table: "zones".to_string(),
-            zones_etcd: None,
-            zones_etcd_prefix: "/onetdns/zones/".to_string(),
-            zones_etcd_ca: None,
-            zones_etcd_user: None,
-            zones_etcd_password: None,
-            xfr_allow: vec![],
-            notify: vec![],
-            tsig_keys: vec![],
-            xfr_tsig_required: false,
-            zonemd_check: false,
-            zonemd_reject_absence: false,
-            update_allow: vec![],
-            update_policy: vec![],
-            update_tsig_required: false,
-            ecs_mode: EcsMode::Off,
-            ecs_custom_ip: None,
-            neg_min_ttl: 0,
-            neg_max_ttl: 86_400,
-            edns_buffer_size: 1232,
-            deny_any: true,
-            minimal_responses: false,
-            edns_padding_block: 0,
-            edns_tcp_keepalive_secs: 0,
-            cache_enabled: true,
-            sharded_cache: false,
-            cache_shards: 16,
-            prefetch_interval_secs: 10,
-            prefetch_min_hits: 1,
-            prefetch_ttl_pct: 90,
-            dns64_synthall: false,
-            rrset_roundrobin: false,
-            track_rule_hits: false,
-            aggressive_nsec: false,
-            name_ratelimit_per_sec: 0,
-            name_ratelimit_labels: 2,
-            harden_below_nxdomain: false,
-            dhcp_enable: false,
-            dhcp_server_ip: None,
-            dhcp_range_start: None,
-            dhcp_range_end: None,
-            dhcp_subnet_mask: None,
-            dhcp_router: None,
-            dhcp_dns: vec![],
-            dhcp_lease_secs: 86_400,
-            dhcp_local_domain: "lan".to_string(),
-            dhcp_tftp_server: None,
-            dhcp_boot_file: None,
-            tftp_enable: false,
-            tftp_root: None,
-            tftp_listen: "127.0.0.1:69"
-                .parse()
-                .expect("The default TFTP listening address must be valid"),
-            tftp_read_allow: vec![],
-            tftp_writable: false,
-            tftp_write_allow: vec![],
-            tftp_allow_overwrite: false,
-            ra_enable: false,
-            ra_prefix: None,
-            ra_managed: false,
-            ra_other: false,
-            ra_router_lifetime: 1800,
-            ra_interval: 600,
-            ra_mtu: 0,
-            ra_dns: vec![],
-            ra_interface_index: 0,
-            dhcp6_enable: false,
-            dhcp6_range_start: None,
-            dhcp6_range_end: None,
-            dhcp6_dns: vec![],
-            dhcp6_interface_index: 0,
-            dhcp_lease_file: None,
-            dhcp_static_file: None,
-            dhcp6_lease_file: None,
-            mac_vendor_db: None,
-            ipset_name_v4: None,
-            ipset_name_v6: None,
-            ipset_domains: vec![],
-            cachedb_redis_host: None,
-            cachedb_redis_port: 6379,
-            cachedb_redis_expire_secs: 0,
-            cachedb_redis_secret: String::new().into(),
-            cachedb_redis_username: None,
-            cachedb_redis_password: None,
-            cachedb_redis_tls: false,
-            cachedb_redis_tls_ca: None,
-            cluster_peers: vec![],
-            cluster_raft: false,
-            cluster_node_id: 0,
-            cluster_raft_listen: None,
-            cluster_raft_peers: vec![],
-            cluster_raft_secret: String::new().into(),
-            cluster_raft_node_key: String::new().into(),
-            rebind_allow: vec![],
-            recurse_deny_server: vec![],
-            recurse_allow_server: vec![],
-            recurse_opportunistic_encryption: false,
-            ns_recursion_limit: 0,
-            ns_cache_size: 0,
-            recurse_deny_answers: vec![],
-            recurse_allow_answers: vec![],
-            val_nsec3_max_iterations: 150,
-            rate_limit_allow: vec![],
-            acl_allow_ids: vec![],
-            acl_deny_ids: vec![],
-            hide_identity: false,
-            hide_version: false,
-            nsid: None,
-            identity: None,
-            version: None,
-            log_level: None,
-            querylog: true,
-            querylog_size: 200,
-            querylog_retention_secs: 90 * 86_400,
-            anonymize_client_ip: false,
-            anonymize_client_ip_v4_prefix: 24,
-            anonymize_client_ip_v6_prefix: 48,
-            querylog_ignored: vec![],
-            stats_retention_secs: 0,
-            querylog_file: None,
-            querylog_dir: None,
-            querylog_max_bytes: 1 << 30,
-            stats_file: None,
-            persist_flush_secs: 30,
-            dnstap_file: None,
-            dnstap_identity: String::new(),
-            release_check: true,
-            update_channel: UpdateChannel::Stable,
-        }
-    }
 }
 
 /// Keeps the address, which diagnostics need; only the user name and password are hidden.
@@ -1910,18 +1057,11 @@ impl Config {
                 "`val_nsec3_max_iterations` must be at most {MAX_VALIDATOR_NSEC3_ITERATIONS} to prevent CPU exhaustion"
             )));
         }
-        if [
-            self.min_ttl,
-            self.max_ttl,
-            self.neg_min_ttl,
-            self.neg_max_ttl,
-        ]
-        .into_iter()
-        .any(|ttl| ttl > u64::from(u32::MAX))
-        {
-            return Err(ConfigError::Invalid(
-                "DNS TTL values cannot exceed the u32 range".into(),
-            ));
+        if !(512..=4096).contains(&self.edns_buffer_size) {
+            return Err(ConfigError::Invalid(format!(
+                "edns_buffer_size must be within 512..=4096 (got {})",
+                self.edns_buffer_size
+            )));
         }
         if !(1..=u64::from(u32::MAX)).contains(&self.dhcp_lease_secs) {
             return Err(ConfigError::Invalid(
@@ -2869,544 +2009,12 @@ impl Config {
 
     /// Secrets are masked.
     pub fn effective_json(&self) -> String {
-        fn js(s: &str) -> String {
-            let mut out = String::with_capacity(s.len() + 2);
-            out.push('"');
-            for c in s.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => out.push(c),
-                }
-            }
-            out.push('"');
-            out
+        let mut out = Shown::default();
+        for key in KEYS {
+            (key.show)(self, &mut out);
         }
-        fn sarr<T: std::fmt::Display>(v: &[T]) -> String {
-            let items: Vec<String> = v.iter().map(|x| js(&x.to_string())).collect();
-            format!("[{}]", items.join(","))
-        }
-        fn parr(v: &[PathBuf]) -> String {
-            let items: Vec<String> = v.iter().map(|p| js(&p.display().to_string())).collect();
-            format!("[{}]", items.join(","))
-        }
-        fn opt_s(v: &Option<String>) -> String {
-            v.as_ref().map_or("null".to_string(), |s| js(s))
-        }
-        fn opt_redacted_url(v: &Option<SecretString>) -> String {
-            v.as_ref().map_or("null".to_string(), |s| {
-                js(&redact_url_credentials(s.as_str()))
-            })
-        }
-        fn opt_p(v: &Option<PathBuf>) -> String {
-            v.as_ref()
-                .map_or("null".to_string(), |p| js(&p.display().to_string()))
-        }
-        fn lower_dbg<T: std::fmt::Debug>(v: &T) -> String {
-            js(&format!("{v:?}").to_ascii_lowercase())
-        }
-
-        let mut o: Vec<String> = Vec::with_capacity(96);
-        let mut kv = |k: &str, v: String| o.push(format!("{}:{}", js(k), v));
-
-        kv("mode", lower_dbg(&self.mode));
-        kv("backend", lower_dbg(&self.backend));
-        kv("listen", sarr(&self.listen));
-        kv("upstreams", sarr(&self.upstreams));
-        kv("upstream_urls", sarr(&self.upstream_urls));
-        kv("bootstrap", sarr(&self.bootstrap));
-        kv("root_hints", sarr(&self.root_hints));
-        kv("fallback_upstreams", sarr(&self.fallback_upstreams));
-        kv("upstream_strategy", lower_dbg(&self.upstream_strategy));
-        kv(
-            "upstream_concurrency",
-            self.upstream_concurrency.to_string(),
-        );
-        kv(
-            "query_source",
-            opt_s(&self.query_source.map(|a| a.to_string())),
-        );
-        kv(
-            "query_source_v6",
-            opt_s(&self.query_source_v6.map(|a| a.to_string())),
-        );
-        kv(
-            "upstream_proxy",
-            opt_s(&self.upstream_proxy.map(|a| format!("socks5://{a}"))),
-        );
-        kv(
-            "upstream_proxy_username",
-            opt_s(&self.upstream_proxy_username),
-        );
-        kv(
-            "upstream_proxy_password_set",
-            self.upstream_proxy_password.is_some().to_string(),
-        );
-
-        kv("blocklists", parr(&self.blocklists));
-        kv("allowlists", parr(&self.allowlists));
-        kv("blocklist_urls", sarr(&self.blocklist_urls));
-        kv("blocklist_titles", sarr(&self.blocklist_titles));
-        kv(
-            "disabled_blocklist_urls",
-            sarr(&self.disabled_blocklist_urls),
-        );
-        kv("block_rules", sarr(&self.block_rules));
-        kv("allow_rules", sarr(&self.allow_rules));
-        kv("list_refresh_secs", self.list_refresh_secs.to_string());
-        kv("blocked_services", sarr(&self.blocked_services));
-        kv("safe_search", self.safe_search.to_string());
-        kv("safe_browsing", self.safe_browsing.to_string());
-        kv("parental_control", self.parental_control.to_string());
-        kv("refused_domains", sarr(&self.refused_domains));
-        kv("rpz_files", parr(&self.rpz_files));
-        kv("rpz_urls", sarr(&self.rpz_urls));
-        kv("rewrites", self.rewrites.len().to_string());
-        kv("dynamic_records", self.dynamic_records.len().to_string());
-        kv("local_zones", self.local_zones.len().to_string());
-        kv("clients", self.clients.len().to_string());
-        kv("users", self.users.len().to_string());
-        kv("views", self.views.len().to_string());
-        kv("policy", self.policy.len().to_string());
-        kv("wasm_policy", opt_p(&self.wasm_policy));
-        {
-            let items: Vec<String> = self
-                .wasm_plugins
-                .iter()
-                .map(|p| {
-                    let mut obj = format!("{{\"path\":{}", js(&p.path.display().to_string()));
-                    if let Some(name) = &p.name {
-                        obj.push_str(&format!(",\"name\":{}", js(name)));
-                    }
-                    if let Some(mode) = &p.fail_mode {
-                        obj.push_str(&format!(",\"fail_mode\":{}", js(mode)));
-                    }
-                    obj.push('}');
-                    obj
-                })
-                .collect();
-            kv("wasm_plugins", format!("[{}]", items.join(",")));
-        }
-        kv("wasm_fail_mode", js(&self.wasm_fail_mode));
-
-        kv("block_response", lower_dbg(&self.block_response));
-        kv(
-            "block_ipv4",
-            self.block_ipv4
-                .map_or("null".into(), |v| js(&v.to_string())),
-        );
-        kv(
-            "block_ipv6",
-            self.block_ipv6
-                .map_or("null".into(), |v| js(&v.to_string())),
-        );
-        kv(
-            "blocked_response_ttl",
-            self.blocked_response_ttl.to_string(),
-        );
-        kv("block_aaaa", self.block_aaaa.to_string());
-        kv("bogus_nxdomain", sarr(&self.bogus_nxdomain));
-        kv("domain_needed", self.domain_needed.to_string());
-        kv("bogus_priv", self.bogus_priv.to_string());
-        kv("empty_zones", self.empty_zones.to_string());
-        kv("local_ttl", self.local_ttl.to_string());
-
-        kv("cache_size", self.cache_size.to_string());
-        kv("min_ttl", self.min_ttl.to_string());
-        kv("max_ttl", self.max_ttl.to_string());
-        kv("neg_min_ttl", self.neg_min_ttl.to_string());
-        kv("neg_max_ttl", self.neg_max_ttl.to_string());
-        kv("query_timeout_secs", self.query_timeout_secs.to_string());
-        kv("max_inflight", self.max_inflight.to_string());
-        kv("workers", self.workers.to_string());
-        kv("do_udp", self.do_udp.to_string());
-        kv("do_tcp", self.do_tcp.to_string());
-        kv("serve_stale_secs", self.serve_stale_secs.to_string());
-        kv(
-            "serve_expired_reply_ttl",
-            self.serve_expired_reply_ttl.to_string(),
-        );
-        kv(
-            "serve_expired_ttl_reset",
-            self.serve_expired_ttl_reset.to_string(),
-        );
-        kv(
-            "serve_expired_client_timeout_ms",
-            self.serve_expired_client_timeout_ms.to_string(),
-        );
-        kv("serve_stale_refresh", self.serve_stale_refresh.to_string());
-        kv(
-            "proxy_protocol_ports",
-            format!(
-                "[{}]",
-                self.proxy_protocol_ports
-                    .iter()
-                    .map(|p| p.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-        );
-        kv(
-            "proxy_protocol_trusted",
-            sarr(
-                &self
-                    .proxy_protocol_trusted
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>(),
-            ),
-        );
-        kv("edns_buffer_size", self.edns_buffer_size.to_string());
-        kv("deny_any", self.deny_any.to_string());
-        kv("minimal_responses", self.minimal_responses.to_string());
-        kv("edns_padding_block", self.edns_padding_block.to_string());
-        kv(
-            "edns_tcp_keepalive_secs",
-            self.edns_tcp_keepalive_secs.to_string(),
-        );
-        kv("cache_enabled", self.cache_enabled.to_string());
-        kv("sharded_cache", self.sharded_cache.to_string());
-        kv("cache_shards", self.cache_shards.to_string());
-        kv("prefetch", self.prefetch.to_string());
-        kv("prefetch_min_hits", self.prefetch_min_hits.to_string());
-        kv("prefetch_ttl_pct", self.prefetch_ttl_pct.to_string());
-        kv(
-            "prefetch_interval_secs",
-            self.prefetch_interval_secs.to_string(),
-        );
-        kv("dns64_prefix", opt_s(&self.dns64_prefix));
-        kv("dns64_synthall", self.dns64_synthall.to_string());
-        kv("rrset_roundrobin", self.rrset_roundrobin.to_string());
-        kv("track_rule_hits", self.track_rule_hits.to_string());
-        kv("aggressive_nsec", self.aggressive_nsec.to_string());
-        kv(
-            "name_ratelimit_per_sec",
-            self.name_ratelimit_per_sec.to_string(),
-        );
-        kv(
-            "name_ratelimit_labels",
-            self.name_ratelimit_labels.to_string(),
-        );
-        kv(
-            "harden_below_nxdomain",
-            self.harden_below_nxdomain.to_string(),
-        );
-        kv("dhcp_enable", self.dhcp_enable.to_string());
-        kv("dhcp_server_ip", opt_s(&self.dhcp_server_ip));
-        kv("dhcp_range_start", opt_s(&self.dhcp_range_start));
-        kv("dhcp_range_end", opt_s(&self.dhcp_range_end));
-        kv("dhcp_subnet_mask", opt_s(&self.dhcp_subnet_mask));
-        kv("dhcp_router", opt_s(&self.dhcp_router));
-        kv("dhcp_dns", sarr(&self.dhcp_dns));
-        kv("dhcp_lease_secs", self.dhcp_lease_secs.to_string());
-        kv("dhcp_local_domain", js(&self.dhcp_local_domain));
-        kv("dhcp_tftp_server", opt_s(&self.dhcp_tftp_server));
-        kv("dhcp_boot_file", opt_s(&self.dhcp_boot_file));
-        kv("tftp_enable", self.tftp_enable.to_string());
-        kv("tftp_root", opt_s(&self.tftp_root));
-        kv("tftp_listen", js(&self.tftp_listen.to_string()));
-        kv("tftp_read_allow", sarr(&self.tftp_read_allow));
-        kv("tftp_writable", self.tftp_writable.to_string());
-        kv("tftp_write_allow", sarr(&self.tftp_write_allow));
-        kv(
-            "tftp_allow_overwrite",
-            self.tftp_allow_overwrite.to_string(),
-        );
-        kv("ra_enable", self.ra_enable.to_string());
-        kv("ra_prefix", opt_s(&self.ra_prefix));
-        kv("ra_managed", self.ra_managed.to_string());
-        kv("ra_other", self.ra_other.to_string());
-        kv("ra_router_lifetime", self.ra_router_lifetime.to_string());
-        kv("ra_interval", self.ra_interval.to_string());
-        kv("ra_mtu", self.ra_mtu.to_string());
-        kv("ra_dns", sarr(&self.ra_dns));
-        kv("ra_interface_index", self.ra_interface_index.to_string());
-        kv("dhcp6_enable", self.dhcp6_enable.to_string());
-        kv("dhcp6_range_start", opt_s(&self.dhcp6_range_start));
-        kv("dhcp6_range_end", opt_s(&self.dhcp6_range_end));
-        kv("dhcp6_dns", sarr(&self.dhcp6_dns));
-        kv(
-            "dhcp6_interface_index",
-            self.dhcp6_interface_index.to_string(),
-        );
-        kv("dhcp_lease_file", opt_s(&self.dhcp_lease_file));
-        kv("dhcp_static_file", opt_s(&self.dhcp_static_file));
-        kv("dhcp6_lease_file", opt_s(&self.dhcp6_lease_file));
-        kv("mac_vendor_db", opt_s(&self.mac_vendor_db));
-        kv("ipset_name_v4", opt_s(&self.ipset_name_v4));
-        kv("ipset_name_v6", opt_s(&self.ipset_name_v6));
-        kv("ipset_domains", sarr(&self.ipset_domains));
-        kv("cachedb_redis_host", opt_s(&self.cachedb_redis_host));
-        kv("cachedb_redis_port", self.cachedb_redis_port.to_string());
-        kv(
-            "cachedb_redis_expire_secs",
-            self.cachedb_redis_expire_secs.to_string(),
-        );
-        kv(
-            "cachedb_redis_secret_set",
-            (!self.cachedb_redis_secret.is_empty()).to_string(),
-        );
-        kv(
-            "cachedb_redis_username",
-            opt_s(&self.cachedb_redis_username),
-        );
-        kv(
-            "cachedb_redis_password_set",
-            self.cachedb_redis_password.is_some().to_string(),
-        );
-        kv("cachedb_redis_tls", self.cachedb_redis_tls.to_string());
-        kv("cachedb_redis_tls_ca", opt_p(&self.cachedb_redis_tls_ca));
-        kv("cluster_peers", sarr(&self.cluster_peers));
-        kv("cluster_raft", self.cluster_raft.to_string());
-        kv("cluster_node_id", self.cluster_node_id.to_string());
-        kv("cluster_raft_listen", opt_s(&self.cluster_raft_listen));
-        kv("cluster_raft_peers", sarr(&self.cluster_raft_peers));
-        kv(
-            "cluster_raft_secret_set",
-            (!self.cluster_raft_secret.is_empty()).to_string(),
-        );
-        kv(
-            "cluster_raft_node_key_set",
-            (!self.cluster_raft_node_key.is_empty()).to_string(),
-        );
-        kv("rebind_protection", self.rebind_protection.to_string());
-        kv("rebind_allow", sarr(&self.rebind_allow));
-
-        kv("dnssec", self.dnssec.to_string());
-        kv("dnssec_strict", self.dnssec_strict.to_string());
-        kv("val_permissive_mode", self.val_permissive_mode.to_string());
-        kv(
-            "dnssec_accept_expired",
-            self.dnssec_accept_expired.to_string(),
-        );
-        kv("ignore_cd_flag", self.ignore_cd_flag.to_string());
-        kv("dnssec_rfc5011", self.dnssec_rfc5011.to_string());
-        kv("dnssec_anchor_file", opt_p(&self.dnssec_anchor_file));
-        kv(
-            "dnssec_roll_interval_secs",
-            self.dnssec_roll_interval_secs.to_string(),
-        );
-        kv("root_key_sentinel", self.root_key_sentinel.to_string());
-        kv(
-            "trust_anchor_signaling",
-            self.trust_anchor_signaling.to_string(),
-        );
-        kv("recursion_limit", self.recursion_limit.to_string());
-        kv("cname_limit", self.cname_limit.to_string());
-        kv("dname_limit", self.dname_limit.to_string());
-        kv("do_ip4", self.do_ip4.to_string());
-        kv("do_ip6", self.do_ip6.to_string());
-        kv("prefer_ip4", self.prefer_ip4.to_string());
-        kv("prefer_ip6", self.prefer_ip6.to_string());
-        kv(
-            "qname_minimisation_strict",
-            self.qname_minimisation_strict.to_string(),
-        );
-        kv(
-            "harden_referral_path",
-            self.harden_referral_path.to_string(),
-        );
-        kv("use_caps_for_id", self.use_caps_for_id.to_string());
-        kv("lowercase_outgoing", self.lowercase_outgoing.to_string());
-        kv(
-            "harden_large_queries",
-            self.harden_large_queries.to_string(),
-        );
-        kv("domain_insecure", sarr(&self.domain_insecure));
-        kv("ns_recursion_limit", self.ns_recursion_limit.to_string());
-        kv("ns_cache_size", self.ns_cache_size.to_string());
-        kv("recurse_deny_server", sarr(&self.recurse_deny_server));
-        kv("recurse_allow_server", sarr(&self.recurse_allow_server));
-        kv(
-            "recurse_opportunistic_encryption",
-            self.recurse_opportunistic_encryption.to_string(),
-        );
-        kv("recurse_deny_answers", sarr(&self.recurse_deny_answers));
-        kv("recurse_allow_answers", sarr(&self.recurse_allow_answers));
-        kv(
-            "val_nsec3_max_iterations",
-            self.val_nsec3_max_iterations.to_string(),
-        );
-
-        kv("split_default", lower_dbg(&self.split_default));
-        kv("split_recurse", sarr(&self.split_recurse));
-        kv("split_forward", sarr(&self.split_forward));
-        kv("local_a", self.local_a.len().to_string());
-        kv("local_aaaa", self.local_aaaa.len().to_string());
-        kv("stub_zones", self.stub_zones.len().to_string());
-
-        kv("acl_allow", sarr(&self.acl_allow));
-        kv("acl_deny", sarr(&self.acl_deny));
-        kv("acl_drop", sarr(&self.acl_drop));
-        kv("acl_unlisted", lower_dbg(&self.acl_unlisted));
-        kv("acl_allow_ids", sarr(&self.acl_allow_ids));
-        kv("acl_deny_ids", sarr(&self.acl_deny_ids));
-        kv("rate_limit_per_sec", self.rate_limit_per_sec.to_string());
-        kv("rate_limit_burst", self.rate_limit_burst.to_string());
-        kv("run_as_user", opt_s(&self.run_as_user));
-        kv("run_as_group", opt_s(&self.run_as_group));
-        kv("rate_limit_allow", sarr(&self.rate_limit_allow));
-        kv("cookies", lower_dbg(&self.cookies));
-        kv("subnet_rrl_per_sec", self.subnet_rrl_per_sec.to_string());
-        kv("subnet_rrl_burst", self.subnet_rrl_burst.to_string());
-
-        kv("listen_dot", sarr(&self.listen_dot));
-        kv("listen_doh", sarr(&self.listen_doh));
-        kv("listen_doq", sarr(&self.listen_doq));
-        kv("listen_doh3", sarr(&self.listen_doh3));
-        kv("listen_dnscrypt", sarr(&self.listen_dnscrypt));
-        kv("dnscrypt_provider_name", js(&self.dnscrypt_provider_name));
-        kv("dnscrypt_relay", self.dnscrypt_relay.to_string());
-        kv(
-            "dnscrypt_relay_ports",
-            format!(
-                "[{}]",
-                self.dnscrypt_relay_ports
-                    .iter()
-                    .map(|p| p.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-        );
-        kv(
-            "dnscrypt_relay_allow_targets",
-            sarr(&self.dnscrypt_relay_allow_targets),
-        );
-        kv("doh_path", js(&self.doh_path));
-        kv("odoh_target", self.odoh_target.to_string());
-        kv("odoh_proxy_targets", sarr(&self.odoh_proxy_targets));
-        kv("ohttp_gateway", self.ohttp_gateway.to_string());
-        kv("ohttp_relays", self.ohttp_relays.len().to_string());
-        kv("ddr_name", js(&self.ddr_name));
-        kv("tls_cert", opt_p(&self.tls_cert));
-        kv("tls_key", opt_p(&self.tls_key));
-        kv("tls_self_signed_host", opt_s(&self.tls_self_signed_host));
-        kv("tls_client_ca", opt_p(&self.tls_client_ca));
-        kv("tls_revocation", js(&self.tls_revocation));
-        kv(
-            "tls_revocation_softfail",
-            self.tls_revocation_softfail.to_string(),
-        );
-        kv("acme_directory_url", opt_s(&self.acme_directory_url));
-        kv("acme_contact_email", opt_s(&self.acme_contact_email));
-        kv("acme_domains", sarr(&self.acme_domains));
-        kv("acme_challenge", js(&self.acme_challenge));
-        kv("acme_account_key_file", opt_s(&self.acme_account_key_file));
-        kv("acme_cert_file", opt_s(&self.acme_cert_file));
-        kv("acme_key_file", opt_s(&self.acme_key_file));
-        kv("mtls_enforced", self.tls_authenticated().to_string());
-
-        let zone_origins: Vec<String> = self.zones.iter().map(|z| z.origin.clone()).collect();
-        kv("zones", sarr(&zone_origins));
-        kv("zones_dir", opt_p(&self.zones_dir));
-        kv("zones_db", opt_p(&self.zones_db));
-        kv("zones_db_table", js(&self.zones_db_table));
-        kv("zones_postgres", opt_redacted_url(&self.zones_postgres));
-        kv("zones_mysql", opt_redacted_url(&self.zones_mysql));
-        kv("zones_lmdb", opt_p(&self.zones_lmdb));
-        kv("zones_sql_table", js(&self.zones_sql_table));
-        kv("catalog_serve", opt_s(&self.catalog_serve));
-        kv("zones_etcd", opt_s(&self.zones_etcd));
-        kv("zones_etcd_prefix", js(&self.zones_etcd_prefix));
-        kv("zones_etcd_ca", opt_p(&self.zones_etcd_ca));
-        kv("zones_etcd_user", opt_s(&self.zones_etcd_user));
-        kv(
-            "zones_etcd_auth",
-            self.zones_etcd_password.is_some().to_string(),
-        );
-        let sec_origins: Vec<String> = self.secondary.iter().map(|s| s.origin.clone()).collect();
-        kv("secondary", sarr(&sec_origins));
-        let cat_origins: Vec<String> = self.catalog.iter().map(|s| s.origin.clone()).collect();
-        kv("catalog", sarr(&cat_origins));
-        kv("xfr_allow", sarr(&self.xfr_allow));
-        kv("xfr_tsig_required", self.xfr_tsig_required.to_string());
-        kv("zonemd_check", self.zonemd_check.to_string());
-        kv(
-            "zonemd_reject_absence",
-            self.zonemd_reject_absence.to_string(),
-        );
-        let notify_addresses: Vec<SocketAddr> =
-            self.notify.iter().map(|target| target.address).collect();
-        kv("notify", sarr(&notify_addresses));
-
-        let tsig_names: Vec<String> = self.tsig_keys.iter().map(|k| k.name.clone()).collect();
-        kv("tsig_keys", sarr(&tsig_names));
-        kv("update_allow", sarr(&self.update_allow));
-        kv("update_policy", self.update_policy.len().to_string());
-        kv(
-            "update_tsig_required",
-            self.update_tsig_required.to_string(),
-        );
-        kv("ecs_mode", lower_dbg(&self.ecs_mode));
-        kv(
-            "ecs_custom_ip",
-            self.ecs_custom_ip
-                .map_or("null".into(), |v| js(&v.to_string())),
-        );
-
-        kv(
-            "control_listen",
-            self.control_listen
-                .map_or("null".into(), |v| js(&v.to_string())),
-        );
-        kv(
-            "control_listen_https",
-            self.control_listen_https
-                .map_or("null".into(), |v| js(&v.to_string())),
-        );
-        let admin_n = self.control_admin_tokens.len() + usize::from(!self.control_token.is_empty());
-        kv("control_admin_tokens", admin_n.to_string());
-        kv(
-            "control_readonly_tokens",
-            self.control_readonly_tokens.len().to_string(),
-        );
-        kv(
-            "control_trusted_proxies",
-            sarr(&self.control_trusted_proxies),
-        );
-        kv("control_allow", sarr(&self.control_allow));
-        kv("control_public_origins", sarr(&self.control_public_origins));
-        kv("hide_identity", self.hide_identity.to_string());
-        kv("hide_version", self.hide_version.to_string());
-        kv("nsid", opt_s(&self.nsid));
-        kv("identity", opt_s(&self.identity));
-        kv("version", opt_s(&self.version));
-        kv("log_level", opt_s(&self.log_level));
-        kv("querylog", self.querylog.to_string());
-        kv("querylog_size", self.querylog_size.to_string());
-        kv(
-            "querylog_retention_secs",
-            self.querylog_retention_secs.to_string(),
-        );
-        kv("anonymize_client_ip", self.anonymize_client_ip.to_string());
-        kv(
-            "anonymize_client_ip_v4_prefix",
-            self.anonymize_client_ip_v4_prefix.to_string(),
-        );
-        kv(
-            "anonymize_client_ip_v6_prefix",
-            self.anonymize_client_ip_v6_prefix.to_string(),
-        );
-        kv("querylog_ignored", sarr(&self.querylog_ignored));
-        kv(
-            "stats_retention_secs",
-            self.stats_retention_secs.to_string(),
-        );
-        kv("querylog_file", opt_p(&self.querylog_file));
-        kv("querylog_dir", opt_p(&self.querylog_dir));
-        kv("querylog_max_bytes", self.querylog_max_bytes.to_string());
-        kv("stats_file", opt_p(&self.stats_file));
-        kv("persist_flush_secs", self.persist_flush_secs.to_string());
-        kv("dnstap_file", opt_p(&self.dnstap_file));
-        kv("dnstap_identity", js(&self.dnstap_identity));
-        kv("release_check", self.release_check.to_string());
-        kv("update_channel", js(self.update_channel.as_str()));
-
-        format!("{{{}}}", o.join(","))
+        out.raw("mtls_enforced", self.tls_authenticated());
+        out.finish()
     }
 }
 
@@ -3421,7 +2029,7 @@ fn upstream_url_is_encrypted(url: &str) -> bool {
 
 /// `socks5://IP[:port]`, port 1080 when left out. Credentials in the URL are refused so they stay in
 /// the keys that are kept secret.
-fn parse_upstream_proxy(raw: &str) -> Option<SocketAddr> {
+pub(crate) fn parse_upstream_proxy(raw: &str) -> Option<SocketAddr> {
     let (scheme, authority) = raw.trim().split_once("://")?;
     if !scheme.eq_ignore_ascii_case("socks5") {
         return None;
@@ -3438,7 +2046,7 @@ fn parse_upstream_proxy(raw: &str) -> Option<SocketAddr> {
     (addr.port() != 0).then_some(addr)
 }
 
-fn valid_upstream_spec(raw: &str, allow_plain_ip: bool) -> bool {
+pub(crate) fn valid_upstream_spec(raw: &str, allow_plain_ip: bool) -> bool {
     let raw = raw.trim();
     if raw.is_empty() || raw.chars().any(char::is_control) {
         return false;
@@ -3751,12 +2359,6 @@ fn gbool(r: &Value, k: &str, d: bool) -> bool {
 fn gi64(r: &Value, k: &str) -> Option<i64> {
     r.get(k).and_then(|v| v.as_int())
 }
-fn gu64(r: &Value, k: &str, d: u64) -> u64 {
-    gi64(r, k).map(|i| i as u64).unwrap_or(d)
-}
-fn gusize(r: &Value, k: &str, d: usize) -> usize {
-    gi64(r, k).map(|i| i as usize).unwrap_or(d)
-}
 fn garr<'a>(r: &'a Value, k: &str) -> &'a [Value] {
     r.get(k).and_then(|v| v.as_array()).unwrap_or_default()
 }
@@ -3772,35 +2374,6 @@ fn gparsevec<T: FromStr>(r: &Value, k: &str) -> Vec<T> {
         .filter_map(|v| v.as_str()?.parse::<T>().ok())
         .collect()
 }
-fn gpathvec(r: &Value, k: &str) -> Vec<PathBuf> {
-    gstrvec(r, k).into_iter().map(PathBuf::from).collect()
-}
-
-/// Takes both a bare path and a table.
-fn dec_wasm_plugins(root: &Value) -> Vec<WasmPluginConfig> {
-    let Some(values) = root.get("wasm_plugins").and_then(Value::as_array) else {
-        return vec![];
-    };
-    values
-        .iter()
-        .filter_map(|value| match value {
-            Value::String(path) => Some(WasmPluginConfig {
-                path: PathBuf::from(path.as_str()),
-                name: None,
-                fail_mode: None,
-            }),
-            Value::Table(table) => Some(WasmPluginConfig {
-                path: PathBuf::from(table.get("path")?.as_str()?),
-                name: table.get("name").and_then(Value::as_str).map(String::from),
-                fail_mode: table
-                    .get("fail_mode")
-                    .and_then(Value::as_str)
-                    .map(String::from),
-            }),
-            _ => None,
-        })
-        .collect()
-}
 fn gopt_parse<T: FromStr>(r: &Value, k: &str) -> Option<T> {
     gstr(r, k).and_then(|s| s.parse::<T>().ok())
 }
@@ -3814,463 +2387,6 @@ fn gnamed_ip<T: FromStr>(r: &Value, k: &str) -> Vec<(String, T)> {
             Some((name, ip))
         })
         .collect()
-}
-
-/// Never ignored: a typo silently dropping a setting would leave the operator believing it is
-/// on.
-fn strict_check(root: &Value) -> Result<(), ConfigError> {
-    reject_negative_ints(root, "")?;
-
-    for key in [
-        "aggressive_nsec",
-        "anonymize_client_ip",
-        "block_aaaa",
-        "bogus_priv",
-        "cache_enabled",
-        "cachedb_redis_tls",
-        "cluster_raft",
-        "deny_any",
-        "dhcp6_enable",
-        "dhcp_enable",
-        "dns64_synthall",
-        "dnssec",
-        "dnssec_accept_expired",
-        "dnssec_rfc5011",
-        "dnssec_strict",
-        "do_ip4",
-        "do_ip6",
-        "do_tcp",
-        "dnscrypt_relay",
-        "do_udp",
-        "domain_needed",
-        "empty_zones",
-        "harden_below_nxdomain",
-        "harden_large_queries",
-        "harden_referral_path",
-        "hide_identity",
-        "hide_version",
-        "ignore_cd_flag",
-        "lowercase_outgoing",
-        "minimal_responses",
-        "odoh_target",
-        "ohttp_gateway",
-        "parental_control",
-        "prefer_ip4",
-        "prefer_ip6",
-        "prefetch",
-        "querylog",
-        "qname_minimisation_strict",
-        "ra_enable",
-        "ra_managed",
-        "ra_other",
-        "rebind_protection",
-        "recurse_opportunistic_encryption",
-        "release_check",
-        "root_key_sentinel",
-        "rrset_roundrobin",
-        "safe_browsing",
-        "safe_search",
-        "serve_expired_ttl_reset",
-        "serve_stale_refresh",
-        "sharded_cache",
-        "tftp_allow_overwrite",
-        "tftp_enable",
-        "tftp_writable",
-        "tls_revocation_softfail",
-        "track_rule_hits",
-        "trust_anchor_signaling",
-        "update_tsig_required",
-        "use_caps_for_id",
-        "val_permissive_mode",
-        "xfr_tsig_required",
-        "zonemd_check",
-        "zonemd_reject_absence",
-    ] {
-        check_kind(root, key, "bool", Value::as_bool)?;
-    }
-    for key in [
-        "acl_unlisted",
-        "acme_account_key_file",
-        "acme_cert_file",
-        "acme_challenge",
-        "acme_contact_email",
-        "acme_directory_url",
-        "acme_key_file",
-        "backend",
-        "block_response",
-        "block_ipv4",
-        "block_ipv6",
-        "cachedb_redis_host",
-        "cachedb_redis_password",
-        "cachedb_redis_secret",
-        "cachedb_redis_tls_ca",
-        "cachedb_redis_username",
-        "catalog_serve",
-        "cluster_raft_listen",
-        "cluster_raft_secret",
-        "cluster_raft_node_key",
-        "control_listen",
-        "control_listen_https",
-        "control_token",
-        "cookies",
-        "ddr_name",
-        "dhcp6_lease_file",
-        "dhcp6_range_end",
-        "dhcp6_range_start",
-        "dhcp_boot_file",
-        "dhcp_lease_file",
-        "dhcp_local_domain",
-        "dhcp_range_end",
-        "dhcp_range_start",
-        "dhcp_router",
-        "dhcp_server_ip",
-        "dhcp_static_file",
-        "dhcp_subnet_mask",
-        "dhcp_tftp_server",
-        "dns64_prefix",
-        "dnscrypt_provider_name",
-        "dnssec_anchor_file",
-        "dnstap_file",
-        "dnstap_identity",
-        "doh_path",
-        "ecs_custom_ip",
-        "ecs_mode",
-        "identity",
-        "ipset_name_v4",
-        "ipset_name_v6",
-        "log_level",
-        "mac_vendor_db",
-        "mode",
-        "nsid",
-        "query_source",
-        "query_source_v6",
-        "querylog_dir",
-        "querylog_file",
-        "ra_prefix",
-        "run_as_user",
-        "run_as_group",
-        "split_default",
-        "stats_file",
-        "tftp_root",
-        "tftp_listen",
-        "tls_cert",
-        "tls_client_ca",
-        "tls_key",
-        "tls_revocation",
-        "tls_self_signed_host",
-        "update_channel",
-        "upstream_proxy",
-        "upstream_proxy_password",
-        "upstream_proxy_username",
-        "upstream_strategy",
-        "version",
-        "wasm_fail_mode",
-        "wasm_policy",
-        "zones_db",
-        "zones_db_table",
-        "zones_dir",
-        "zones_etcd",
-        "zones_etcd_ca",
-        "zones_etcd_password",
-        "zones_etcd_prefix",
-        "zones_etcd_user",
-        "zones_lmdb",
-        "zones_mysql",
-        "zones_postgres",
-        "zones_sql_table",
-    ] {
-        check_kind(root, key, "string", Value::as_str)?;
-    }
-    for key in [
-        "acl_allow_ids",
-        "acl_deny_ids",
-        "acme_domains",
-        "allow_rules",
-        "allowlists",
-        "block_rules",
-        "blocklists",
-        "refused_domains",
-        "blocked_services",
-        "blocklist_titles",
-        "blocklist_urls",
-        "cluster_peers",
-        "cluster_raft_peers",
-        "control_admin_tokens",
-        "control_readonly_tokens",
-        "control_public_origins",
-        "control_trusted_proxies",
-        "control_allow",
-        "dhcp6_dns",
-        "dhcp_dns",
-        "ra_dns",
-        "disabled_blocklist_urls",
-        "domain_insecure",
-        "fallback_upstreams",
-        "ipset_domains",
-        "querylog_ignored",
-        "rebind_allow",
-        "rpz_files",
-        "rpz_urls",
-        "split_forward",
-        "split_recurse",
-        "upstream_urls",
-        "proxy_protocol_trusted",
-        "odoh_proxy_targets",
-    ] {
-        check_string_array(root, key)?;
-    }
-    check_wasm_plugins(root)?;
-
-    check_enum(root, "mode", &["personal", "public"])?;
-    check_enum(root, "backend", &["forward", "recurse", "split"])?;
-    check_enum(
-        root,
-        "block_response",
-        &["nxdomain", "zero_ip", "refused", "custom"],
-    )?;
-    check_enum(root, "cookies", &["off", "lenient", "strict"])?;
-    check_enum(root, "acl_unlisted", &["deny", "drop"])?;
-    check_enum(root, "split_default", &["forward", "recurse"])?;
-    check_enum(
-        root,
-        "upstream_strategy",
-        &["query_statistics", "user_order", "round_robin", "parallel"],
-    )?;
-    check_enum(root, "ecs_mode", &["off", "strip", "send"])?;
-    check_enum(root, "wasm_fail_mode", &WASM_FAIL_MODE_VALUES)?;
-    check_enum(root, "tls_revocation", &["off", "crl", "ocsp", "both"])?;
-    check_enum(root, "acme_challenge", &["http01", "dns01"])?;
-    check_enum(root, "update_channel", &["stable", "alpha"])?;
-    check_enum(
-        root,
-        "log_level",
-        &["trace", "debug", "info", "warn", "error"],
-    )?;
-
-    for key in [
-        "clients",
-        "dynamic_records",
-        "local_zones",
-        "ohttp_relays",
-        "policy",
-        "rewrites",
-        "secondary",
-        "notify",
-        "service_schedule",
-        "stub_zones",
-        "tsig_keys",
-        "update_policy",
-        "users",
-        "views",
-        "zones",
-        "catalog",
-    ] {
-        check_table_array(root, key)?;
-    }
-
-    validate_nested_config(root)?;
-    check_named_ip_array::<Ipv4Addr>(root, "local_a", "IPv4")?;
-    check_named_ip_array::<Ipv6Addr>(root, "local_aaaa", "IPv6")?;
-    check_optional_parse::<SocketAddr>(root, "control_listen", "address:port")?;
-    check_optional_parse::<SocketAddr>(root, "control_listen_https", "address:port")?;
-    check_optional_parse::<Ipv4Addr>(root, "block_ipv4", "IPv4 address")?;
-    check_optional_parse::<Ipv6Addr>(root, "block_ipv6", "IPv6 address")?;
-    check_optional_parse::<IpAddr>(root, "ecs_custom_ip", "IP address")?;
-    check_optional_parse::<Ipv4Addr>(root, "query_source", "IPv4 address")?;
-    check_optional_parse::<Ipv6Addr>(root, "query_source_v6", "IPv6 address")?;
-    if gstr(root, "upstream_proxy").is_some_and(|raw| parse_upstream_proxy(&raw).is_none()) {
-        return Err(ConfigError::Invalid(
-            "upstream_proxy: expected socks5://IP[:port], for example socks5://127.0.0.1:9050; the user name and password go in upstream_proxy_username and upstream_proxy_password".into(),
-        ));
-    }
-
-    for key in [
-        "recursion_limit",
-        "cname_limit",
-        "dname_limit",
-        "ns_recursion_limit",
-        "anonymize_client_ip_v4_prefix",
-        "anonymize_client_ip_v6_prefix",
-    ] {
-        check_int_range::<u8>(root, key)?;
-    }
-    for key in [
-        "cachedb_redis_port",
-        "edns_buffer_size",
-        "edns_padding_block",
-        "ra_router_lifetime",
-        "val_nsec3_max_iterations",
-    ] {
-        check_int_range::<u16>(root, key)?;
-    }
-    for key in [
-        "serve_expired_reply_ttl",
-        "min_ttl",
-        "max_ttl",
-        "neg_min_ttl",
-        "neg_max_ttl",
-        "prefetch_min_hits",
-        "prefetch_ttl_pct",
-        "rate_limit_per_sec",
-        "rate_limit_burst",
-        "subnet_rrl_per_sec",
-        "subnet_rrl_burst",
-        "blocked_response_ttl",
-        "local_ttl",
-        "name_ratelimit_per_sec",
-        "ra_mtu",
-        "ra_interface_index",
-        "dhcp6_interface_index",
-    ] {
-        check_int_range::<u32>(root, key)?;
-    }
-    for key in [
-        "cachedb_redis_expire_secs",
-        "cluster_node_id",
-        "dhcp_lease_secs",
-        "dnssec_roll_interval_secs",
-        "edns_tcp_keepalive_secs",
-        "list_refresh_secs",
-        "persist_flush_secs",
-        "prefetch_interval_secs",
-        "query_timeout_secs",
-        "querylog_max_bytes",
-        "querylog_retention_secs",
-        "ra_interval",
-        "serve_expired_client_timeout_ms",
-        "serve_stale_secs",
-        "stats_retention_secs",
-    ] {
-        check_int_range::<u64>(root, key)?;
-    }
-    for key in [
-        "cache_size",
-        "max_inflight",
-        "workers",
-        "upstream_concurrency",
-        "cache_shards",
-        "name_ratelimit_labels",
-        "ns_cache_size",
-        "querylog_size",
-    ] {
-        check_int_range::<usize>(root, key)?;
-    }
-    for key in PORT_ARRAY_KEYS {
-        check_int_array_range::<u16>(root, key)?;
-    }
-    check_typed_array::<IpNet>(
-        root,
-        "proxy_protocol_trusted",
-        "CIDR (for example 127.0.0.1/32)",
-    )?;
-    check_typed_array::<IpNet>(
-        root,
-        "control_trusted_proxies",
-        "CIDR (for example 127.0.0.1/32)",
-    )?;
-    check_typed_array::<IpNet>(
-        root,
-        "control_allow",
-        "CIDR or address (for example 198.51.100.0/24)",
-    )?;
-    for value in gstrvec(root, "control_public_origins") {
-        if HttpsOrigin::parse(&value).is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "control_public_origins: expected an HTTPS address with no path, like https://admin.example.com: {value}"
-            )));
-        }
-    }
-    if let Some(value) = root.get("tftp_listen") {
-        let valid = value
-            .as_str()
-            .and_then(|s| s.parse::<SocketAddr>().ok())
-            .is_some();
-        if !valid {
-            return Err(ConfigError::Invalid(
-                "tftp_listen: expected address:port".into(),
-            ));
-        }
-    }
-    check_nested_int_range::<u32>(root, "dynamic_records", "ttl")?;
-    check_nested_int_range::<u16>(root, "dynamic_records", "probe_port")?;
-    check_nested_int_range::<u16>(root, "zones", "dnssec_nsec3_iterations")?;
-    check_nested_int_range::<u16>(root, "secondary", "primary_port")?;
-    check_nested_int_range::<u16>(root, "catalog", "primary_port")?;
-
-    check_typed_array::<IpNet>(root, "acl_allow", "CIDR (for example 192.168.0.0/24)")?;
-    check_typed_array::<IpNet>(root, "acl_deny", "CIDR (for example 192.168.0.0/24)")?;
-    check_typed_array::<IpNet>(root, "acl_drop", "CIDR (for example 192.168.0.0/24)")?;
-    check_typed_array::<IpNet>(root, "tftp_read_allow", "CIDR (for example 192.168.0.0/24)")?;
-    check_typed_array::<IpNet>(
-        root,
-        "tftp_write_allow",
-        "CIDR (for example 192.168.0.0/24)",
-    )?;
-    check_typed_array::<IpNet>(
-        root,
-        "rate_limit_allow",
-        "CIDR (for example 192.168.0.0/24)",
-    )?;
-    check_typed_array::<IpNet>(root, "bogus_nxdomain", "CIDR (for example 10.10.10.10/32)")?;
-    check_typed_array::<IpNet>(root, "recurse_deny_server", "CIDR")?;
-    check_typed_array::<IpNet>(root, "recurse_allow_server", "CIDR")?;
-    check_typed_array::<IpNet>(root, "dnscrypt_relay_allow_targets", "CIDR")?;
-    check_typed_array::<IpNet>(root, "recurse_deny_answers", "CIDR")?;
-    check_typed_array::<IpNet>(root, "recurse_allow_answers", "CIDR")?;
-    check_typed_array::<IpNet>(root, "xfr_allow", "CIDR")?;
-    check_typed_array::<IpNet>(root, "update_allow", "CIDR")?;
-    check_typed_array::<IpAddr>(root, "upstreams", "IP address (for example 1.1.1.1)")?;
-    check_typed_array::<IpAddr>(root, "bootstrap", "IP address")?;
-    check_typed_array::<IpAddr>(root, "root_hints", "IP address")?;
-    for k in [
-        "listen",
-        "listen_dot",
-        "listen_doh",
-        "listen_doq",
-        "listen_doh3",
-        "listen_dnscrypt",
-    ] {
-        check_typed_array::<SocketAddr>(root, k, "address:port (for example 0.0.0.0:53)")?;
-    }
-
-    for (i, v) in garr(root, "fallback_upstreams").iter().enumerate() {
-        let Some(raw) = v.as_str() else {
-            return Err(invalid_elem(
-                "fallback_upstreams",
-                i,
-                v,
-                "an IP or a supported scheme://host[:port]",
-            ));
-        };
-        if !valid_upstream_spec(raw, true) {
-            return Err(invalid_elem(
-                "fallback_upstreams",
-                i,
-                v,
-                "an IP or udp|tcp|tls|https|quic|h3|odoh|ohttp://host[:port] or an sdns:// DNSCrypt stamp",
-            ));
-        }
-    }
-
-    for (i, v) in garr(root, "upstream_urls").iter().enumerate() {
-        let Some(raw) = v.as_str() else {
-            return Err(invalid_elem(
-                "upstream_urls",
-                i,
-                v,
-                "a supported scheme://host[:port]",
-            ));
-        };
-        if !valid_upstream_spec(raw, false) {
-            return Err(invalid_elem(
-                "upstream_urls",
-                i,
-                v,
-                "udp|tcp|tls|https|quic|h3|odoh|ohttp://host[:port] or an sdns:// DNSCrypt stamp",
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn validate_nested_config(root: &Value) -> Result<(), ConfigError> {
@@ -4666,6 +2782,11 @@ fn validate_nested_config(root: &Value) -> Result<(), ConfigError> {
         }
     }
 
+    check_nested_int_range::<u32>(root, "dynamic_records", "ttl")?;
+    check_nested_int_range::<u16>(root, "dynamic_records", "probe_port")?;
+    check_nested_int_range::<u16>(root, "zones", "dnssec_nsec3_iterations")?;
+    check_nested_int_range::<u16>(root, "secondary", "primary_port")?;
+    check_nested_int_range::<u16>(root, "catalog", "primary_port")?;
     Ok(())
 }
 
@@ -5101,175 +3222,14 @@ fn validate_optional_time_pair(
     }
 }
 
-fn check_kind<'a, T>(
-    root: &'a Value,
-    key: &str,
-    expected: &str,
-    extract: impl Fn(&'a Value) -> Option<T>,
-) -> Result<(), ConfigError> {
-    if let Some(value) = root.get(key) {
-        if extract(value).is_none() {
-            return Err(ConfigError::Invalid(format!("{key}: must be a {expected}")));
-        }
-    }
-    Ok(())
-}
-
 /// Fail open, or fail closed in two ways.
-const WASM_FAIL_MODE_VALUES: [&str; 3] = ["open", "closed-block", "closed-refuse"];
-
-fn check_wasm_plugins(root: &Value) -> Result<(), ConfigError> {
-    let Some(value) = root.get("wasm_plugins") else {
-        return Ok(());
-    };
-    let Some(values) = value.as_array() else {
-        return Err(ConfigError::Invalid(
-            "wasm_plugins: must be an array".into(),
-        ));
-    };
-    for (idx, entry) in values.iter().enumerate() {
-        match entry {
-            Value::String(path) => {
-                if path.is_empty() {
-                    return Err(ConfigError::Invalid(format!(
-                        "wasm_plugins[{idx}]: empty path"
-                    )));
-                }
-            }
-            Value::Table(table) => {
-                for key in table.keys() {
-                    if !matches!(key.as_str(), "path" | "name" | "fail_mode") {
-                        return Err(ConfigError::Invalid(format!(
-                            "wasm_plugins[{idx}]: unknown key '{key}'"
-                        )));
-                    }
-                }
-                let path_ok = table
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty());
-                if !path_ok {
-                    return Err(ConfigError::Invalid(format!(
-                        "wasm_plugins[{idx}].path needs a non-empty file path"
-                    )));
-                }
-                if let Some(name) = table.get("name") {
-                    if name.as_str().is_none() {
-                        return Err(ConfigError::Invalid(format!(
-                            "wasm_plugins[{idx}]: name must be a string"
-                        )));
-                    }
-                }
-                if let Some(mode) = table.get("fail_mode") {
-                    let valid = mode
-                        .as_str()
-                        .is_some_and(|s| WASM_FAIL_MODE_VALUES.contains(&s));
-                    if !valid {
-                        return Err(ConfigError::Invalid(format!(
-                            "wasm_plugins[{idx}].fail_mode must be one of: {WASM_FAIL_MODE_VALUES:?}"
-                        )));
-                    }
-                }
-            }
-            _ => {
-                return Err(ConfigError::Invalid(format!(
-                    "wasm_plugins[{idx}] must be a file path string or a table of the form {{ path, name, fail_mode }}"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_string_array(root: &Value, key: &str) -> Result<(), ConfigError> {
-    let Some(value) = root.get(key) else {
-        return Ok(());
-    };
-    let Some(values) = value.as_array() else {
-        return Err(ConfigError::Invalid(format!("{key}: must be an array")));
-    };
-    for (idx, value) in values.iter().enumerate() {
-        if value.as_str().is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "{key}[{idx}]: must be a string"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn check_enum(root: &Value, key: &str, allowed: &[&str]) -> Result<(), ConfigError> {
-    let Some(value) = root.get(key) else {
-        return Ok(());
-    };
-    let Some(value) = value.as_str() else {
-        return Err(ConfigError::Invalid(format!("{key}: must be a string")));
-    };
-    if !allowed.contains(&value) {
-        return Err(ConfigError::Invalid(format!(
-            "{key}: unknown value '{value}'; allowed values: {}",
-            allowed.join("|")
-        )));
-    }
-    Ok(())
-}
-
-/// Refuses overflow; truncating would apply a value other than the one written.
-fn check_int_range<T>(root: &Value, key: &str) -> Result<(), ConfigError>
-where
-    T: TryFrom<i64>,
-{
-    let Some(value) = root.get(key) else {
-        return Ok(());
-    };
-    let i = value
-        .as_int()
-        .ok_or_else(|| ConfigError::Invalid(format!("{key}: must be an integer")))?;
-    T::try_from(i)
-        .map_err(|_| ConfigError::Invalid(format!("{key}: integer out of range (={i})")))?;
-    Ok(())
-}
-
-/// The only arrays whose items are integers.
-pub(crate) const PORT_ARRAY_KEYS: [&str; 2] = ["proxy_protocol_ports", "dnscrypt_relay_ports"];
-
-fn check_int_array_range<T>(root: &Value, key: &str) -> Result<(), ConfigError>
-where
-    T: TryFrom<i64>,
-{
-    let Some(raw) = root.get(key) else {
-        return Ok(());
-    };
-    let values = raw
-        .as_array()
-        .ok_or_else(|| ConfigError::Invalid(format!("{key}: must be an array")))?;
-    for (idx, value) in values.iter().enumerate() {
-        let i = value
-            .as_int()
-            .ok_or_else(|| ConfigError::Invalid(format!("{key}[{idx}] must be an integer")))?;
-        T::try_from(i).map_err(|_| {
-            ConfigError::Invalid(format!("{key}[{idx}]: integer out of range (={i})"))
-        })?;
-    }
-    Ok(())
-}
+pub(crate) const WASM_FAIL_MODE_VALUES: [&str; 3] = ["closed-refuse", "closed-block", "open"];
 
 fn check_nested_int_range<T>(root: &Value, array_key: &str, field: &str) -> Result<(), ConfigError>
 where
     T: TryFrom<i64>,
 {
-    let Some(raw) = root.get(array_key) else {
-        return Ok(());
-    };
-    let values = raw
-        .as_array()
-        .ok_or_else(|| ConfigError::Invalid(format!("{array_key}: must be an array")))?;
-    for (idx, value) in values.iter().enumerate() {
-        if value.as_table().is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "{array_key}[{idx}]: must be a table"
-            )));
-        }
+    for (idx, value) in garr(root, array_key).iter().enumerate() {
         if let Some(raw_field) = value.get(field) {
             let i = raw_field.as_int().ok_or_else(|| {
                 ConfigError::Invalid(format!("{array_key}[{idx}].{field}: must be an integer"))
@@ -5310,72 +3270,6 @@ fn reject_negative_ints(v: &Value, path: &str) -> Result<(), ConfigError> {
         }
         _ => Ok(()),
     }
-}
-
-fn check_table_array(root: &Value, key: &str) -> Result<(), ConfigError> {
-    let Some(raw) = root.get(key) else {
-        return Ok(());
-    };
-    let values = raw
-        .as_array()
-        .ok_or_else(|| ConfigError::Invalid(format!("{key}: must be an array of tables")))?;
-    for (index, value) in values.iter().enumerate() {
-        if value.as_table().is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "{key}[{index}]: must be a table"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn check_optional_parse<T: FromStr>(
-    root: &Value,
-    key: &str,
-    hint: &str,
-) -> Result<(), ConfigError> {
-    let Some(raw) = root.get(key) else {
-        return Ok(());
-    };
-    let value = raw
-        .as_str()
-        .ok_or_else(|| ConfigError::Invalid(format!("{key}: must be a string")))?;
-    value
-        .parse::<T>()
-        .map(|_| ())
-        .map_err(|_| ConfigError::Invalid(format!("{key}: expected {hint}")))
-}
-
-fn check_named_ip_array<T: FromStr>(
-    root: &Value,
-    key: &str,
-    hint: &str,
-) -> Result<(), ConfigError> {
-    let Some(raw) = root.get(key) else {
-        return Ok(());
-    };
-    let values = raw
-        .as_array()
-        .ok_or_else(|| ConfigError::Invalid(format!("{key}: must be an array")))?;
-    for (index, value) in values.iter().enumerate() {
-        let pair = value.as_array().ok_or_else(|| {
-            ConfigError::Invalid(format!("{key}[{index}]: must be a [name, address] array"))
-        })?;
-        if pair.len() != 2 || pair[0].as_str().is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "{key}[{index}]: expected [name, address]"
-            )));
-        }
-        let address = pair[1]
-            .as_str()
-            .ok_or_else(|| ConfigError::Invalid(format!("{key}[{index}][1]: must be a string")))?;
-        if address.parse::<T>().is_err() {
-            return Err(ConfigError::Invalid(format!(
-                "{key}[{index}][1]: expected {hint}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// The two keys go together; either alone does nothing. The control server listens only on
@@ -5439,32 +3333,6 @@ fn validate_control_proxy(
         }
     }
     Ok(())
-}
-
-fn check_typed_array<T: FromStr>(root: &Value, key: &str, hint: &str) -> Result<(), ConfigError> {
-    let Some(raw) = root.get(key) else {
-        return Ok(());
-    };
-    let values = raw
-        .as_array()
-        .ok_or_else(|| ConfigError::Invalid(format!("{key}: must be an array")))?;
-    for (i, v) in values.iter().enumerate() {
-        let ok = v.as_str().map(|s| s.parse::<T>().is_ok()).unwrap_or(false);
-        if !ok {
-            return Err(invalid_elem(key, i, v, hint));
-        }
-    }
-    Ok(())
-}
-
-fn invalid_elem(key: &str, idx: usize, v: &Value, hint: &str) -> ConfigError {
-    let shown = v
-        .as_str()
-        .map(String::from)
-        .unwrap_or_else(|| "<not a string>".to_string());
-    ConfigError::Invalid(format!(
-        "Invalid value for {key}[{idx}]: \"{shown}\". {hint}"
-    ))
 }
 
 fn is_hex_len(s: &str, len: usize) -> bool {
@@ -5545,61 +3413,6 @@ fn valid_base64_secret(raw: &str, min_decoded: usize) -> bool {
     value.len() / 4 * 3 - padding >= min_decoded
 }
 
-fn dec_mode(s: &str) -> Mode {
-    match s {
-        "public" => Mode::Public,
-        _ => Mode::Personal,
-    }
-}
-fn dec_backend(s: &str) -> BackendKind {
-    match s {
-        "recurse" => BackendKind::Recurse,
-        "split" => BackendKind::Split,
-        _ => BackendKind::Forward,
-    }
-}
-fn dec_block(s: &str) -> BlockResponseKind {
-    match s {
-        "zero_ip" => BlockResponseKind::ZeroIp,
-        "refused" => BlockResponseKind::Refused,
-        "custom" => BlockResponseKind::Custom,
-        _ => BlockResponseKind::Nxdomain,
-    }
-}
-fn dec_cookies(s: &str) -> CookieMode {
-    match s {
-        "lenient" => CookieMode::Lenient,
-        "strict" => CookieMode::Strict,
-        _ => CookieMode::Off,
-    }
-}
-fn dec_acl_unlisted(s: &str) -> AclUnlisted {
-    match s {
-        "drop" => AclUnlisted::Drop,
-        _ => AclUnlisted::Deny,
-    }
-}
-fn dec_split(s: &str) -> SplitTarget {
-    match s {
-        "recurse" => SplitTarget::Recurse,
-        _ => SplitTarget::Forward,
-    }
-}
-fn dec_strategy(s: &str) -> UpstreamStrategy {
-    match s {
-        "user_order" => UpstreamStrategy::UserOrder,
-        "round_robin" => UpstreamStrategy::RoundRobin,
-        "parallel" => UpstreamStrategy::Parallel,
-        _ => UpstreamStrategy::QueryStatistics,
-    }
-}
-fn dec_ecs(s: &str) -> EcsMode {
-    match s {
-        "strip" => EcsMode::Strip,
-        "send" => EcsMode::Send,
-        _ => EcsMode::Off,
-    }
-}
 fn dec_lzkind(s: &str) -> LocalZoneKind {
     match s {
         "deny" => LocalZoneKind::Deny,
@@ -5611,604 +3424,161 @@ fn dec_lzkind(s: &str) -> LocalZoneKind {
     }
 }
 
-fn decode_policy(t: &Value) -> PolicyRule {
-    PolicyRule {
-        action: gstr(t, "action").unwrap_or_default(),
-        clients: gstrvec(t, "clients"),
-        suffixes: gstrvec(t, "suffixes"),
-        qtypes: gstrvec(t, "qtypes"),
-        rewrite: gstr(t, "rewrite"),
-        days: gstrvec(t, "days"),
-        start: gstr(t, "start"),
-        end: gstr(t, "end"),
-    }
-}
-
-fn decode_update_policy(t: &Value) -> UpdatePolicyRule {
-    UpdatePolicyRule {
-        action: gstr(t, "action").unwrap_or_default(),
-        identity: gstr(t, "identity").unwrap_or_default(),
-        name: gstr(t, "name").unwrap_or_default(),
-        types: gstrvec(t, "types"),
-    }
-}
-
-fn decode_client(t: &Value) -> ClientConfig {
-    ClientConfig {
-        name: gstr(t, "name").unwrap_or_default(),
-        ids: gparsevec(t, "ids"),
-        client_ids: gstrvec(t, "client_ids"),
-        mac: gstrvec(t, "mac"),
-        tags: gstrvec(t, "tags"),
-        block: gstrvec(t, "block"),
-        allow: gstrvec(t, "allow"),
-        disable_filtering: gbool(t, "disable_filtering", false),
-        safe_search: t.get("safe_search").and_then(|v| v.as_bool()),
-        blocked_services: gstrvec(t, "blocked_services"),
-        upstreams: gstrvec(t, "upstreams"),
-        ignore_querylog: gbool(t, "ignore_querylog", false),
-        ignore_stats: gbool(t, "ignore_stats", false),
-    }
-}
-
-fn decode_user(t: &Value) -> UserConfig {
-    UserConfig {
-        name: gstr(t, "name").unwrap_or_default(),
-        password_hash: gstr(t, "password_hash").unwrap_or_default().into(),
-        role: gstr(t, "role").unwrap_or_default(),
-    }
-}
-
-fn decode_view(t: &Value) -> ViewConfig {
-    ViewConfig {
-        name: gstr(t, "name").unwrap_or_default(),
-        clients: gstrvec(t, "clients"),
-        local_a: gnamed_ip(t, "local_a"),
-        local_aaaa: gnamed_ip(t, "local_aaaa"),
-    }
-}
-
-/// Keys not listed are refused, removed ones included, so an old config shows at once what is
-/// gone.
-const KNOWN_KEYS: &[&str] = &[
-    "mode",
-    "backend",
-    "listen",
-    "upstreams",
-    "blocklists",
-    "allowlists",
-    "blocklist_urls",
-    "blocklist_titles",
-    "disabled_blocklist_urls",
-    "block_rules",
-    "allow_rules",
-    "list_refresh_secs",
-    "blocked_services",
-    "safe_search",
-    "clients",
-    "users",
-    "views",
-    "policy",
-    "wasm_policy",
-    "wasm_plugins",
-    "wasm_fail_mode",
-    "block_response",
-    "cache_size",
-    "min_ttl",
-    "max_ttl",
-    "query_timeout_secs",
-    "max_inflight",
-    "workers",
-    "do_udp",
-    "do_tcp",
-    "serve_stale_secs",
-    "serve_expired_reply_ttl",
-    "serve_expired_ttl_reset",
-    "serve_expired_client_timeout_ms",
-    "serve_stale_refresh",
-    "proxy_protocol_ports",
-    "proxy_protocol_trusted",
-    "dns64_prefix",
-    "rebind_protection",
-    "prefetch",
-    "prefetch_min_hits",
-    "prefetch_ttl_pct",
-    "dnssec",
-    "dnssec_strict",
-    "val_permissive_mode",
-    "dnssec_accept_expired",
-    "ignore_cd_flag",
-    "dnssec_rfc5011",
-    "dnssec_anchor_file",
-    "dnssec_roll_interval_secs",
-    "root_key_sentinel",
-    "trust_anchor_signaling",
-    "recursion_limit",
-    "cname_limit",
-    "dname_limit",
-    "do_ip4",
-    "do_ip6",
-    "prefer_ip4",
-    "prefer_ip6",
-    "qname_minimisation_strict",
-    "harden_referral_path",
-    "use_caps_for_id",
-    "lowercase_outgoing",
-    "harden_large_queries",
-    "domain_insecure",
-    "split_default",
-    "split_recurse",
-    "split_forward",
-    "local_a",
-    "local_aaaa",
-    "acl_allow",
-    "acl_deny",
-    "acl_drop",
-    "acl_unlisted",
-    "rate_limit_per_sec",
-    "rate_limit_burst",
-    "run_as_user",
-    "run_as_group",
-    "cookies",
-    "subnet_rrl_per_sec",
-    "subnet_rrl_burst",
-    "listen_dot",
-    "listen_doh",
-    "listen_doq",
-    "listen_doh3",
-    "listen_dnscrypt",
-    "dnscrypt_provider_name",
-    "dnscrypt_relay",
-    "dnscrypt_relay_ports",
-    "dnscrypt_relay_allow_targets",
-    "doh_path",
-    "odoh_target",
-    "odoh_proxy_targets",
-    "ohttp_gateway",
-    "ohttp_relays",
-    "ddr_name",
-    "tls_cert",
-    "tls_key",
-    "tls_self_signed_host",
-    "tls_client_ca",
-    "tls_revocation",
-    "tls_revocation_softfail",
-    "acme_directory_url",
-    "acme_contact_email",
-    "acme_domains",
-    "acme_challenge",
-    "acme_account_key_file",
-    "acme_cert_file",
-    "acme_key_file",
-    "control_listen",
-    "control_listen_https",
-    "control_token",
-    "control_admin_tokens",
-    "control_readonly_tokens",
-    "control_trusted_proxies",
-    "control_allow",
-    "control_public_origins",
-    "block_ipv4",
-    "block_ipv6",
-    "blocked_response_ttl",
-    "block_aaaa",
-    "bogus_nxdomain",
-    "domain_needed",
-    "bogus_priv",
-    "empty_zones",
-    "local_ttl",
-    "rewrites",
-    "dynamic_records",
-    "local_zones",
-    "refused_domains",
-    "rpz_files",
-    "rpz_urls",
-    "safe_browsing",
-    "parental_control",
-    "service_schedule",
-    "upstream_urls",
-    "bootstrap",
-    "root_hints",
-    "fallback_upstreams",
-    "upstream_strategy",
-    "upstream_concurrency",
-    "query_source",
-    "query_source_v6",
-    "upstream_proxy",
-    "upstream_proxy_username",
-    "upstream_proxy_password",
-    "stub_zones",
-    "zones",
-    "zones_dir",
-    "zones_db",
-    "zones_db_table",
-    "zones_postgres",
-    "zones_mysql",
-    "zones_lmdb",
-    "zones_sql_table",
-    "zones_etcd",
-    "zones_etcd_prefix",
-    "zones_etcd_ca",
-    "zones_etcd_user",
-    "zones_etcd_password",
-    "secondary",
-    "catalog",
-    "catalog_serve",
-    "xfr_allow",
-    "notify",
-    "tsig_keys",
-    "xfr_tsig_required",
-    "zonemd_check",
-    "zonemd_reject_absence",
-    "update_allow",
-    "update_policy",
-    "update_tsig_required",
-    "ecs_mode",
-    "ecs_custom_ip",
-    "neg_min_ttl",
-    "neg_max_ttl",
-    "edns_buffer_size",
-    "deny_any",
-    "minimal_responses",
-    "edns_padding_block",
-    "edns_tcp_keepalive_secs",
-    "cache_enabled",
-    "sharded_cache",
-    "cache_shards",
-    "prefetch_interval_secs",
-    "dns64_synthall",
-    "rrset_roundrobin",
-    "track_rule_hits",
-    "aggressive_nsec",
-    "name_ratelimit_per_sec",
-    "name_ratelimit_labels",
-    "harden_below_nxdomain",
-    "dhcp_enable",
-    "dhcp_server_ip",
-    "dhcp_range_start",
-    "dhcp_range_end",
-    "dhcp_subnet_mask",
-    "dhcp_router",
-    "dhcp_dns",
-    "dhcp_lease_secs",
-    "dhcp_local_domain",
-    "dhcp_tftp_server",
-    "dhcp_boot_file",
-    "tftp_enable",
-    "tftp_root",
-    "tftp_listen",
-    "tftp_read_allow",
-    "tftp_writable",
-    "tftp_write_allow",
-    "tftp_allow_overwrite",
-    "ra_enable",
-    "ra_prefix",
-    "ra_managed",
-    "ra_other",
-    "ra_router_lifetime",
-    "ra_interval",
-    "ra_mtu",
-    "ra_interface_index",
-    "ra_dns",
-    "dhcp6_enable",
-    "dhcp6_range_start",
-    "dhcp6_range_end",
-    "dhcp6_dns",
-    "dhcp6_interface_index",
-    "dhcp_lease_file",
-    "dhcp_static_file",
-    "dhcp6_lease_file",
-    "mac_vendor_db",
-    "ipset_name_v4",
-    "ipset_name_v6",
-    "ipset_domains",
-    "cachedb_redis_host",
-    "cachedb_redis_port",
-    "cachedb_redis_expire_secs",
-    "cachedb_redis_secret",
-    "cachedb_redis_username",
-    "cachedb_redis_password",
-    "cachedb_redis_tls",
-    "cachedb_redis_tls_ca",
-    "cluster_peers",
-    "cluster_raft",
-    "cluster_node_id",
-    "cluster_raft_listen",
-    "cluster_raft_peers",
-    "cluster_raft_secret",
-    "cluster_raft_node_key",
-    "rebind_allow",
-    "recurse_deny_server",
-    "recurse_allow_server",
-    "recurse_opportunistic_encryption",
-    "ns_recursion_limit",
-    "ns_cache_size",
-    "recurse_deny_answers",
-    "recurse_allow_answers",
-    "val_nsec3_max_iterations",
-    "rate_limit_allow",
-    "acl_allow_ids",
-    "acl_deny_ids",
-    "hide_identity",
-    "hide_version",
-    "nsid",
-    "identity",
-    "version",
-    "log_level",
-    "querylog",
-    "querylog_size",
-    "querylog_retention_secs",
-    "anonymize_client_ip",
-    "anonymize_client_ip_v4_prefix",
-    "anonymize_client_ip_v6_prefix",
-    "querylog_ignored",
-    "stats_retention_secs",
-    "querylog_file",
-    "querylog_dir",
-    "querylog_max_bytes",
-    "stats_file",
-    "persist_flush_secs",
-    "dnstap_file",
-    "dnstap_identity",
-    "release_check",
-    "update_channel",
-];
-
-pub fn known_keys() -> &'static [&'static str] {
-    KNOWN_KEYS
-}
-
+/// Reads a parsed config file. Keys not in `KEYS` are refused, removed ones included, so an old
+/// config shows at once what is gone.
 pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
     let resolved = crate::units::resolve(root)?;
     let root: &Value = &resolved;
-    strict_check(root)?;
+    reject_negative_ints(root, "")?;
     let table = root.as_table().ok_or_else(|| {
         ConfigError::Parse(
             "The top-level value of the configuration document must be a TOML table".into(),
         )
     })?;
-    for k in table.keys() {
-        if !KNOWN_KEYS.contains(&k.as_str()) {
-            return Err(ConfigError::Invalid(format!(
-                "Unknown configuration key: {k}"
-            )));
-        }
-    }
-    let d = Config::default();
-    let mut c = Config::default();
-
-    if let Some(s) = gstr(root, "mode") {
-        c.mode = dec_mode(&s);
-    }
-    if let Some(s) = gstr(root, "backend") {
-        c.backend = dec_backend(&s);
-    }
-    if root.get("listen").is_some() {
-        c.listen = gparsevec(root, "listen");
+    validate_nested_config(root)?;
+    let mut config = Config::default();
+    for (name, value) in table {
+        let key = KEYS
+            .iter()
+            .find(|key| key.name == name)
+            .ok_or_else(|| ConfigError::Invalid(format!("Unknown configuration key: {name}")))?;
+        key.read(value, &mut config)?;
     }
     // The upstream default is the encrypted servers in `upstream_urls`. Keeping them for someone
     // who wrote only plain `upstreams` would send queries to servers never chosen and warn about
     // mixing. An unwritten list is not a choice, so writing one list drops the other's default.
-    let urls_written = root.get("upstream_urls").is_some();
-    if urls_written {
-        c.upstream_urls = gstrvec(root, "upstream_urls");
+    if table.contains_key("upstreams") && !table.contains_key("upstream_urls") {
+        config.upstream_urls.clear();
     }
-    if root.get("upstreams").is_some() {
-        c.upstreams = gparsevec(root, "upstreams");
-        if !urls_written {
-            c.upstream_urls.clear();
-        }
+    // A public resolver serves everyone; only an allow list written down limits it.
+    if config.mode == Mode::Public && !table.contains_key("acl_allow") {
+        config.acl_allow.clear();
     }
-    c.blocklists = gpathvec(root, "blocklists");
-    c.allowlists = gpathvec(root, "allowlists");
-    c.blocklist_urls = gstrvec(root, "blocklist_urls");
-    c.blocklist_titles = gstrvec(root, "blocklist_titles");
-    c.disabled_blocklist_urls = gstrvec(root, "disabled_blocklist_urls");
-    c.block_rules = gstrvec(root, "block_rules");
-    c.allow_rules = gstrvec(root, "allow_rules");
-    c.list_refresh_secs = gu64(root, "list_refresh_secs", d.list_refresh_secs);
-    c.blocked_services = gstrvec(root, "blocked_services");
-    c.safe_search = gbool(root, "safe_search", d.safe_search);
-    c.clients = garr(root, "clients").iter().map(decode_client).collect();
-    c.policy = garr(root, "policy").iter().map(decode_policy).collect();
-    c.users = garr(root, "users").iter().map(decode_user).collect();
-    c.views = garr(root, "views").iter().map(decode_view).collect();
-    c.wasm_policy = gstr(root, "wasm_policy").map(PathBuf::from);
-    c.wasm_plugins = dec_wasm_plugins(root);
-    c.wasm_fail_mode = gstr(root, "wasm_fail_mode").unwrap_or_else(|| d.wasm_fail_mode.clone());
-    if let Some(s) = gstr(root, "block_response") {
-        c.block_response = dec_block(&s);
+    Ok(config)
+}
+
+/// An item of a table array. `validate_nested_config` has checked its fields already, so the
+/// readers below only take them.
+fn table(value: &Value) -> Result<&Value, Problem> {
+    match value {
+        Value::Table(_) => Ok(value),
+        _ => Err(Problem::new("must be a table")),
     }
-    c.cache_size = gu64(root, "cache_size", d.cache_size);
-    c.min_ttl = gu64(root, "min_ttl", d.min_ttl);
-    c.max_ttl = gu64(root, "max_ttl", d.max_ttl);
-    c.query_timeout_secs = gu64(root, "query_timeout_secs", d.query_timeout_secs);
-    c.max_inflight = gusize(root, "max_inflight", d.max_inflight);
-    c.workers = gusize(root, "workers", d.workers);
-    c.do_udp = gbool(root, "do_udp", d.do_udp);
-    c.do_tcp = gbool(root, "do_tcp", d.do_tcp);
-    c.serve_stale_secs = gu64(root, "serve_stale_secs", d.serve_stale_secs);
-    c.serve_expired_reply_ttl = gu64(
-        root,
-        "serve_expired_reply_ttl",
-        d.serve_expired_reply_ttl as u64,
-    ) as u32;
-    c.serve_expired_ttl_reset = gbool(root, "serve_expired_ttl_reset", d.serve_expired_ttl_reset);
-    c.serve_expired_client_timeout_ms = gu64(
-        root,
-        "serve_expired_client_timeout_ms",
-        d.serve_expired_client_timeout_ms,
-    );
-    c.serve_stale_refresh = gbool(root, "serve_stale_refresh", d.serve_stale_refresh);
-    c.proxy_protocol_ports = garr(root, "proxy_protocol_ports")
-        .iter()
-        .filter_map(|v| v.as_int().map(|i| i as u16))
-        .collect();
-    c.proxy_protocol_trusted = gparsevec(root, "proxy_protocol_trusted");
-    c.dns64_prefix = gstr(root, "dns64_prefix");
-    c.rebind_protection = gbool(root, "rebind_protection", d.rebind_protection);
-    c.prefetch = gbool(root, "prefetch", d.prefetch);
-    c.prefetch_min_hits = gi64(root, "prefetch_min_hits")
-        .filter(|v| *v >= 0)
-        .map(|v| v as u32)
-        .unwrap_or(d.prefetch_min_hits);
-    c.prefetch_ttl_pct = gi64(root, "prefetch_ttl_pct")
-        .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(d.prefetch_ttl_pct);
-    c.dnssec = gbool(root, "dnssec", d.dnssec);
-    c.dnssec_strict = gbool(root, "dnssec_strict", d.dnssec_strict);
-    c.val_permissive_mode = gbool(root, "val_permissive_mode", d.val_permissive_mode);
-    c.dnssec_accept_expired = gbool(root, "dnssec_accept_expired", d.dnssec_accept_expired);
-    c.ignore_cd_flag = gbool(root, "ignore_cd_flag", d.ignore_cd_flag);
-    c.dnssec_rfc5011 = gbool(root, "dnssec_rfc5011", d.dnssec_rfc5011);
-    c.dnssec_anchor_file = gstr(root, "dnssec_anchor_file").map(PathBuf::from);
-    c.dnssec_roll_interval_secs = gu64(
-        root,
-        "dnssec_roll_interval_secs",
-        d.dnssec_roll_interval_secs,
-    );
-    c.root_key_sentinel = gbool(root, "root_key_sentinel", d.root_key_sentinel);
-    c.trust_anchor_signaling = gbool(root, "trust_anchor_signaling", d.trust_anchor_signaling);
-    c.recursion_limit = gi64(root, "recursion_limit")
-        .map(|i| i as u8)
-        .unwrap_or(d.recursion_limit);
-    c.cname_limit = gi64(root, "cname_limit")
-        .map(|i| i as u8)
-        .unwrap_or(d.cname_limit);
-    c.dname_limit = gi64(root, "dname_limit")
-        .map(|i| i as u8)
-        .unwrap_or(d.dname_limit);
-    c.do_ip4 = gbool(root, "do_ip4", d.do_ip4);
-    c.do_ip6 = gbool(root, "do_ip6", d.do_ip6);
-    c.prefer_ip4 = gbool(root, "prefer_ip4", d.prefer_ip4);
-    c.prefer_ip6 = gbool(root, "prefer_ip6", d.prefer_ip6);
-    c.qname_minimisation_strict = gbool(
-        root,
-        "qname_minimisation_strict",
-        d.qname_minimisation_strict,
-    );
-    c.harden_referral_path = gbool(root, "harden_referral_path", d.harden_referral_path);
-    c.use_caps_for_id = gbool(root, "use_caps_for_id", d.use_caps_for_id);
-    c.lowercase_outgoing = gbool(root, "lowercase_outgoing", d.lowercase_outgoing);
-    c.harden_large_queries = gbool(root, "harden_large_queries", d.harden_large_queries);
-    c.domain_insecure = gstrvec(root, "domain_insecure");
-    if let Some(s) = gstr(root, "split_default") {
-        c.split_default = dec_split(&s);
+}
+
+impl Item for ClientConfig {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(ClientConfig {
+            name: gstr(t, "name").unwrap_or_default(),
+            ids: gparsevec(t, "ids"),
+            client_ids: gstrvec(t, "client_ids"),
+            mac: gstrvec(t, "mac"),
+            tags: gstrvec(t, "tags"),
+            block: gstrvec(t, "block"),
+            allow: gstrvec(t, "allow"),
+            disable_filtering: gbool(t, "disable_filtering", false),
+            safe_search: t.get("safe_search").and_then(Value::as_bool),
+            blocked_services: gstrvec(t, "blocked_services"),
+            upstreams: gstrvec(t, "upstreams"),
+            ignore_querylog: gbool(t, "ignore_querylog", false),
+            ignore_stats: gbool(t, "ignore_stats", false),
+        })
     }
-    c.split_recurse = gstrvec(root, "split_recurse");
-    c.split_forward = gstrvec(root, "split_forward");
-    c.local_a = gnamed_ip(root, "local_a");
-    c.local_aaaa = gnamed_ip(root, "local_aaaa");
-    c.acl_allow = if root.get("acl_allow").is_some() {
-        gparsevec(root, "acl_allow")
-    } else {
-        match c.mode {
-            Mode::Public => Vec::new(),
-            Mode::Personal => c.mode.preset_acl_allow(),
-        }
-    };
-    c.acl_deny = gparsevec(root, "acl_deny");
-    c.acl_drop = gparsevec(root, "acl_drop");
-    if let Some(s) = gstr(root, "acl_unlisted") {
-        c.acl_unlisted = dec_acl_unlisted(&s);
+}
+
+impl Item for UserConfig {
+    const KIND: Kind = Kind::Table;
+    const HOLDS_SECRETS: bool = true;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(UserConfig {
+            name: gstr(t, "name").unwrap_or_default(),
+            password_hash: gstr(t, "password_hash").unwrap_or_default().into(),
+            role: gstr(t, "role").unwrap_or_default(),
+        })
     }
-    c.rate_limit_per_sec = gi64(root, "rate_limit_per_sec")
-        .map(|i| i as u32)
-        .unwrap_or(d.rate_limit_per_sec);
-    c.rate_limit_burst = gi64(root, "rate_limit_burst")
-        .map(|i| i as u32)
-        .unwrap_or(d.rate_limit_burst);
-    c.run_as_user = gstr(root, "run_as_user");
-    c.run_as_group = gstr(root, "run_as_group");
-    if let Some(s) = gstr(root, "cookies") {
-        c.cookies = dec_cookies(&s);
+}
+
+impl Item for ViewConfig {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(ViewConfig {
+            name: gstr(t, "name").unwrap_or_default(),
+            clients: gstrvec(t, "clients"),
+            local_a: gnamed_ip(t, "local_a"),
+            local_aaaa: gnamed_ip(t, "local_aaaa"),
+        })
     }
-    c.subnet_rrl_per_sec = gi64(root, "subnet_rrl_per_sec")
-        .map(|i| i as u32)
-        .unwrap_or(d.subnet_rrl_per_sec);
-    c.subnet_rrl_burst = gi64(root, "subnet_rrl_burst")
-        .map(|i| i as u32)
-        .unwrap_or(d.subnet_rrl_burst);
-    c.listen_dot = gparsevec(root, "listen_dot");
-    c.listen_doh = gparsevec(root, "listen_doh");
-    c.listen_doq = gparsevec(root, "listen_doq");
-    c.listen_doh3 = gparsevec(root, "listen_doh3");
-    c.listen_dnscrypt = gparsevec(root, "listen_dnscrypt");
-    c.dnscrypt_provider_name =
-        gstr(root, "dnscrypt_provider_name").unwrap_or(d.dnscrypt_provider_name);
-    c.dnscrypt_relay = gbool(root, "dnscrypt_relay", d.dnscrypt_relay);
-    if root.get("dnscrypt_relay_ports").is_some() {
-        c.dnscrypt_relay_ports = garr(root, "dnscrypt_relay_ports")
-            .iter()
-            .filter_map(|v| v.as_int().map(|i| i as u16))
-            .collect();
+}
+
+impl Item for PolicyRule {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(PolicyRule {
+            action: gstr(t, "action").unwrap_or_default(),
+            clients: gstrvec(t, "clients"),
+            suffixes: gstrvec(t, "suffixes"),
+            qtypes: gstrvec(t, "qtypes"),
+            rewrite: gstr(t, "rewrite"),
+            days: gstrvec(t, "days"),
+            start: gstr(t, "start"),
+            end: gstr(t, "end"),
+        })
     }
-    c.dnscrypt_relay_allow_targets = gparsevec(root, "dnscrypt_relay_allow_targets");
-    c.doh_path = gstr(root, "doh_path").unwrap_or(d.doh_path);
-    c.odoh_target = gbool(root, "odoh_target", d.odoh_target);
-    c.odoh_proxy_targets = gstrvec(root, "odoh_proxy_targets");
-    c.ohttp_gateway = gbool(root, "ohttp_gateway", d.ohttp_gateway);
-    c.ohttp_relays = garr(root, "ohttp_relays")
-        .iter()
-        .map(|t| OhttpRelay {
+}
+
+impl Item for UpdatePolicyRule {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(UpdatePolicyRule {
+            action: gstr(t, "action").unwrap_or_default(),
+            identity: gstr(t, "identity").unwrap_or_default(),
+            name: gstr(t, "name").unwrap_or_default(),
+            types: gstrvec(t, "types"),
+        })
+    }
+}
+
+impl Item for OhttpRelay {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(OhttpRelay {
             path: gstr(t, "path").unwrap_or_default(),
             gateway: gstr(t, "gateway").unwrap_or_default(),
         })
-        .collect();
-    c.ddr_name = gstr(root, "ddr_name").unwrap_or(d.ddr_name);
-    c.tls_cert = gstr(root, "tls_cert").map(PathBuf::from);
-    c.tls_key = gstr(root, "tls_key").map(PathBuf::from);
-    c.tls_self_signed_host = gstr(root, "tls_self_signed_host");
-    c.tls_client_ca = gstr(root, "tls_client_ca").map(PathBuf::from);
-    c.tls_revocation = gstr(root, "tls_revocation").unwrap_or(d.tls_revocation);
-    c.tls_revocation_softfail = gbool(root, "tls_revocation_softfail", d.tls_revocation_softfail);
-    c.acme_directory_url = gstr(root, "acme_directory_url");
-    c.acme_contact_email = gstr(root, "acme_contact_email");
-    c.acme_domains = gstrvec(root, "acme_domains");
-    c.acme_challenge = gstr(root, "acme_challenge").unwrap_or(d.acme_challenge);
-    c.acme_account_key_file = gstr(root, "acme_account_key_file");
-    c.acme_cert_file = gstr(root, "acme_cert_file");
-    c.acme_key_file = gstr(root, "acme_key_file");
-    c.control_listen = gopt_parse(root, "control_listen");
-    c.control_listen_https = gopt_parse(root, "control_listen_https");
-    c.control_token = gstr(root, "control_token")
-        .map(SecretString::from)
-        .unwrap_or(d.control_token);
-    c.control_admin_tokens = gstrvec(root, "control_admin_tokens")
-        .into_iter()
-        .map(SecretString::from)
-        .collect();
-    c.control_readonly_tokens = gstrvec(root, "control_readonly_tokens")
-        .into_iter()
-        .map(SecretString::from)
-        .collect();
-    c.control_trusted_proxies = gparsevec(root, "control_trusted_proxies");
-    c.control_allow = gparsevec(root, "control_allow");
-    c.control_public_origins = gstrvec(root, "control_public_origins")
-        .iter()
-        .filter_map(|value| HttpsOrigin::parse(value))
-        .collect();
-    c.block_ipv4 = gopt_parse(root, "block_ipv4");
-    c.block_ipv6 = gopt_parse(root, "block_ipv6");
-    c.blocked_response_ttl = gi64(root, "blocked_response_ttl")
-        .map(|i| i as u32)
-        .unwrap_or(d.blocked_response_ttl);
-    c.block_aaaa = gbool(root, "block_aaaa", d.block_aaaa);
-    c.bogus_nxdomain = gparsevec(root, "bogus_nxdomain");
-    c.domain_needed = gbool(root, "domain_needed", d.domain_needed);
-    c.bogus_priv = gbool(root, "bogus_priv", d.bogus_priv);
-    c.empty_zones = gbool(root, "empty_zones", d.empty_zones);
-    c.local_ttl = gu64(root, "local_ttl", d.local_ttl as u64) as u32;
-    c.rewrites = garr(root, "rewrites")
-        .iter()
-        .map(|t| Rewrite {
+    }
+}
+
+impl Item for Rewrite {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(Rewrite {
             domain: gstr(t, "domain").unwrap_or_default(),
             answer: gstr(t, "answer").unwrap_or_default(),
         })
-        .collect();
-    c.dynamic_records = garr(root, "dynamic_records")
-        .iter()
-        .map(|t| DynamicRecord {
+    }
+}
+
+impl Item for DynamicRecord {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(DynamicRecord {
             name: gstr(t, "name").unwrap_or_default(),
             qtype: gstr(t, "qtype").unwrap_or_else(|| "A".to_string()),
             mode: gstr(t, "mode").unwrap_or_else(|| "random".to_string()),
@@ -6220,50 +3590,53 @@ pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
                 .map(|v| v.clamp(0, u16::MAX as i64) as u16)
                 .unwrap_or(0),
         })
-        .collect();
-    c.local_zones = garr(root, "local_zones")
-        .iter()
-        .map(|t| LocalZone {
+    }
+}
+
+impl Item for LocalZone {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(LocalZone {
             name: gstr(t, "name").unwrap_or_default(),
             kind: dec_lzkind(gstr(t, "kind").as_deref().unwrap_or("refuse")),
             records: gstrvec(t, "records"),
         })
-        .collect();
-    c.refused_domains = gstrvec(root, "refused_domains");
-    c.rpz_files = gpathvec(root, "rpz_files");
-    c.rpz_urls = gstrvec(root, "rpz_urls");
-    c.safe_browsing = gbool(root, "safe_browsing", d.safe_browsing);
-    c.parental_control = gbool(root, "parental_control", d.parental_control);
-    c.service_schedule = garr(root, "service_schedule")
-        .iter()
-        .map(|t| ScheduleWindow {
+    }
+}
+
+impl Item for ScheduleWindow {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(ScheduleWindow {
             days: gstrvec(t, "days"),
             start: gstr(t, "start").unwrap_or_default(),
             end: gstr(t, "end").unwrap_or_default(),
         })
-        .collect();
-    c.bootstrap = gparsevec(root, "bootstrap");
-    c.root_hints = gparsevec(root, "root_hints");
-    c.fallback_upstreams = gstrvec(root, "fallback_upstreams");
-    if let Some(s) = gstr(root, "upstream_strategy") {
-        c.upstream_strategy = dec_strategy(&s);
     }
-    c.upstream_concurrency = gusize(root, "upstream_concurrency", d.upstream_concurrency);
-    c.query_source = gstr(root, "query_source").and_then(|s| s.parse().ok());
-    c.query_source_v6 = gstr(root, "query_source_v6").and_then(|s| s.parse().ok());
-    c.upstream_proxy = gstr(root, "upstream_proxy").and_then(|s| parse_upstream_proxy(&s));
-    c.upstream_proxy_username = gstr(root, "upstream_proxy_username");
-    c.upstream_proxy_password = gstr(root, "upstream_proxy_password").map(SecretString::from);
-    c.stub_zones = garr(root, "stub_zones")
-        .iter()
-        .map(|t| StubZone {
+}
+
+impl Item for StubZone {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(StubZone {
             suffix: gstr(t, "suffix").unwrap_or_default(),
             servers: gstrvec(t, "servers"),
         })
-        .collect();
-    c.zones = garr(root, "zones")
-        .iter()
-        .map(|t| ZoneConfig {
+    }
+}
+
+impl Item for ZoneConfig {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(ZoneConfig {
             origin: gstr(t, "origin").unwrap_or_default(),
             file: gstr(t, "file").map(PathBuf::from),
             dnssec_sign: gbool(t, "dnssec_sign", false),
@@ -6274,223 +3647,141 @@ pub fn decode_config(root: &Value) -> Result<Config, ConfigError> {
             dnssec_nsec3: gbool(t, "dnssec_nsec3", false),
             dnssec_nsec3_iterations: gi64(t, "dnssec_nsec3_iterations").unwrap_or(0) as u16,
         })
-        .collect();
-    let dec_secondary = |key: &str| -> Vec<SecondaryZone> {
-        garr(root, key)
-            .iter()
-            .map(|t| SecondaryZone {
-                origin: gstr(t, "origin").unwrap_or_default(),
-                file: gstr(t, "file").map(PathBuf::from),
-                primary: gopt_parse(t, "primary"),
-                primary_port: gi64(t, "primary_port").map(|i| i as u16),
-                tsig_key: gstr(t, "tsig_key"),
-            })
-            .collect()
-    };
-    c.secondary = dec_secondary("secondary");
-    c.catalog = dec_secondary("catalog");
-    c.catalog_serve = gstr(root, "catalog_serve");
-    c.zones_dir = gstr(root, "zones_dir").map(PathBuf::from);
-    c.zones_db = gstr(root, "zones_db").map(PathBuf::from);
-    if let Some(t) = gstr(root, "zones_db_table") {
-        c.zones_db_table = t;
     }
-    c.zones_postgres = gstr(root, "zones_postgres").map(SecretString::from);
-    c.zones_mysql = gstr(root, "zones_mysql").map(SecretString::from);
-    c.zones_lmdb = gstr(root, "zones_lmdb").map(PathBuf::from);
-    if let Some(t) = gstr(root, "zones_sql_table") {
-        c.zones_sql_table = t;
+
+    fn show(zones: &[Self], key: &str, out: &mut Shown) {
+        out.texts(key, zones.iter().map(|zone| &zone.origin));
     }
-    c.zones_etcd = gstr(root, "zones_etcd");
-    if let Some(pf) = gstr(root, "zones_etcd_prefix") {
-        c.zones_etcd_prefix = pf;
-    }
-    c.zones_etcd_ca = gstr(root, "zones_etcd_ca").map(PathBuf::from);
-    c.zones_etcd_user = gstr(root, "zones_etcd_user");
-    c.zones_etcd_password = gstr(root, "zones_etcd_password").map(SecretString::from);
-    c.xfr_allow = gparsevec(root, "xfr_allow");
-    c.notify = garr(root, "notify")
-        .iter()
-        .filter_map(|table| {
-            Some(NotifyTarget {
-                address: gopt_parse(table, "address")?,
-                tsig_key: gstr(table, "tsig_key"),
-            })
+}
+
+impl Item for SecondaryZone {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(SecondaryZone {
+            origin: gstr(t, "origin").unwrap_or_default(),
+            file: gstr(t, "file").map(PathBuf::from),
+            primary: gopt_parse(t, "primary"),
+            primary_port: gi64(t, "primary_port").map(|i| i as u16),
+            tsig_key: gstr(t, "tsig_key"),
         })
-        .collect();
-    c.tsig_keys = garr(root, "tsig_keys")
-        .iter()
-        .map(|t| TsigKeyConfig {
+    }
+
+    fn show(zones: &[Self], key: &str, out: &mut Shown) {
+        out.texts(key, zones.iter().map(|zone| &zone.origin));
+    }
+}
+
+impl Item for NotifyTarget {
+    const KIND: Kind = Kind::Table;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(NotifyTarget {
+            address: gopt_parse(t, "address")
+                .ok_or_else(|| Problem::new("must be address:port").field("address"))?,
+            tsig_key: gstr(t, "tsig_key"),
+        })
+    }
+
+    fn show(targets: &[Self], key: &str, out: &mut Shown) {
+        out.texts(key, targets.iter().map(|target| target.address));
+    }
+}
+
+impl Item for TsigKeyConfig {
+    const KIND: Kind = Kind::Table;
+    const HOLDS_SECRETS: bool = true;
+
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let t = table(value)?;
+        Ok(TsigKeyConfig {
             name: gstr(t, "name").unwrap_or_default(),
             secret: gstr(t, "secret").unwrap_or_default().into(),
         })
-        .collect();
-    c.xfr_tsig_required = gbool(root, "xfr_tsig_required", d.xfr_tsig_required);
-    c.zonemd_check = gbool(root, "zonemd_check", d.zonemd_check);
-    c.zonemd_reject_absence = gbool(root, "zonemd_reject_absence", d.zonemd_reject_absence);
-    c.update_allow = gparsevec(root, "update_allow");
-    c.update_policy = garr(root, "update_policy")
-        .iter()
-        .map(decode_update_policy)
-        .collect();
-    c.update_tsig_required = gbool(root, "update_tsig_required", d.update_tsig_required);
-    if let Some(s) = gstr(root, "ecs_mode") {
-        c.ecs_mode = dec_ecs(&s);
-    }
-    c.ecs_custom_ip = gopt_parse(root, "ecs_custom_ip");
-    c.neg_min_ttl = gu64(root, "neg_min_ttl", d.neg_min_ttl);
-    c.neg_max_ttl = gu64(root, "neg_max_ttl", d.neg_max_ttl);
-    c.edns_buffer_size = match gi64(root, "edns_buffer_size") {
-        Some(i) if (512..=4096).contains(&i) => i as u16,
-        Some(i) => {
-            return Err(ConfigError::Invalid(format!(
-                "edns_buffer_size must be within 512..=4096 (got {i})"
-            )));
-        }
-        None => d.edns_buffer_size,
-    };
-    c.deny_any = gbool(root, "deny_any", d.deny_any);
-    c.minimal_responses = gbool(root, "minimal_responses", d.minimal_responses);
-    c.edns_padding_block = gusize(root, "edns_padding_block", d.edns_padding_block);
-    c.edns_tcp_keepalive_secs = gu64(root, "edns_tcp_keepalive_secs", d.edns_tcp_keepalive_secs);
-    c.cache_enabled = gbool(root, "cache_enabled", d.cache_enabled);
-    c.sharded_cache = gbool(root, "sharded_cache", d.sharded_cache);
-    c.cache_shards = gusize(root, "cache_shards", d.cache_shards);
-    c.prefetch_interval_secs = gu64(root, "prefetch_interval_secs", d.prefetch_interval_secs);
-    c.dns64_synthall = gbool(root, "dns64_synthall", d.dns64_synthall);
-    c.rrset_roundrobin = gbool(root, "rrset_roundrobin", d.rrset_roundrobin);
-    c.track_rule_hits = gbool(root, "track_rule_hits", d.track_rule_hits);
-    c.aggressive_nsec = gbool(root, "aggressive_nsec", d.aggressive_nsec);
-    c.name_ratelimit_per_sec = gu64(
-        root,
-        "name_ratelimit_per_sec",
-        d.name_ratelimit_per_sec as u64,
-    ) as u32;
-    c.name_ratelimit_labels = gusize(root, "name_ratelimit_labels", d.name_ratelimit_labels);
-    c.harden_below_nxdomain = gbool(root, "harden_below_nxdomain", d.harden_below_nxdomain);
-    c.dhcp_enable = gbool(root, "dhcp_enable", d.dhcp_enable);
-    c.dhcp_server_ip = gstr(root, "dhcp_server_ip");
-    c.dhcp_range_start = gstr(root, "dhcp_range_start");
-    c.dhcp_range_end = gstr(root, "dhcp_range_end");
-    c.dhcp_subnet_mask = gstr(root, "dhcp_subnet_mask");
-    c.dhcp_router = gstr(root, "dhcp_router");
-    c.dhcp_dns = gstrvec(root, "dhcp_dns");
-    c.dhcp_lease_secs = gu64(root, "dhcp_lease_secs", d.dhcp_lease_secs);
-    c.dhcp_local_domain = gstr(root, "dhcp_local_domain").unwrap_or(d.dhcp_local_domain);
-    c.dhcp_tftp_server = gstr(root, "dhcp_tftp_server");
-    c.dhcp_boot_file = gstr(root, "dhcp_boot_file");
-    c.tftp_enable = gbool(root, "tftp_enable", d.tftp_enable);
-    c.tftp_root = gstr(root, "tftp_root");
-    c.tftp_listen = gopt_parse(root, "tftp_listen").unwrap_or(d.tftp_listen);
-    c.tftp_read_allow = gparsevec(root, "tftp_read_allow");
-    c.tftp_writable = gbool(root, "tftp_writable", d.tftp_writable);
-    c.tftp_write_allow = gparsevec(root, "tftp_write_allow");
-    c.tftp_allow_overwrite = gbool(root, "tftp_allow_overwrite", d.tftp_allow_overwrite);
-    c.ra_enable = gbool(root, "ra_enable", d.ra_enable);
-    c.ra_prefix = gstr(root, "ra_prefix");
-    c.ra_managed = gbool(root, "ra_managed", d.ra_managed);
-    c.ra_other = gbool(root, "ra_other", d.ra_other);
-    c.ra_router_lifetime = gi64(root, "ra_router_lifetime")
-        .filter(|v| (0..=u16::MAX as i64).contains(v))
-        .map(|v| v as u16)
-        .unwrap_or(d.ra_router_lifetime);
-    c.ra_interval = gu64(root, "ra_interval", d.ra_interval);
-    c.ra_mtu = gi64(root, "ra_mtu").unwrap_or(0).max(0) as u32;
-    c.ra_interface_index = gi64(root, "ra_interface_index").unwrap_or(0).max(0) as u32;
-    c.dhcp6_enable = gbool(root, "dhcp6_enable", d.dhcp6_enable);
-    c.dhcp6_range_start = gstr(root, "dhcp6_range_start");
-    c.dhcp6_range_end = gstr(root, "dhcp6_range_end");
-    c.dhcp6_dns = gstrvec(root, "dhcp6_dns");
-    c.ra_dns = gstrvec(root, "ra_dns");
-    c.dhcp6_interface_index = gi64(root, "dhcp6_interface_index")
-        .filter(|value| (0..=u32::MAX as i64).contains(value))
-        .map(|value| value as u32)
-        .unwrap_or(d.dhcp6_interface_index);
-    c.dhcp_lease_file = gstr(root, "dhcp_lease_file");
-    c.dhcp_static_file = gstr(root, "dhcp_static_file");
-    c.dhcp6_lease_file = gstr(root, "dhcp6_lease_file");
-    c.mac_vendor_db = gstr(root, "mac_vendor_db");
-    c.ipset_name_v4 = gstr(root, "ipset_name_v4");
-    c.ipset_name_v6 = gstr(root, "ipset_name_v6");
-    c.ipset_domains = gstrvec(root, "ipset_domains");
-    c.cachedb_redis_host = gstr(root, "cachedb_redis_host");
-    c.cachedb_redis_port = gi64(root, "cachedb_redis_port")
-        .map(|i| i as u16)
-        .unwrap_or(d.cachedb_redis_port);
-    c.cachedb_redis_expire_secs = gu64(
-        root,
-        "cachedb_redis_expire_secs",
-        d.cachedb_redis_expire_secs,
-    );
-    c.cachedb_redis_secret = gstr(root, "cachedb_redis_secret")
-        .unwrap_or_default()
-        .into();
-    c.cachedb_redis_username = gstr(root, "cachedb_redis_username");
-    c.cachedb_redis_password = gstr(root, "cachedb_redis_password").map(SecretString::from);
-    c.cachedb_redis_tls = gbool(root, "cachedb_redis_tls", d.cachedb_redis_tls);
-    c.cachedb_redis_tls_ca = gstr(root, "cachedb_redis_tls_ca").map(PathBuf::from);
-    c.cluster_raft = gbool(root, "cluster_raft", d.cluster_raft);
-    c.cluster_node_id = gi64(root, "cluster_node_id")
-        .map(|i| i.max(0) as u64)
-        .unwrap_or(d.cluster_node_id);
-    c.cluster_raft_listen = gstr(root, "cluster_raft_listen");
-    c.cluster_peers = gstrvec(root, "cluster_peers");
-    c.cluster_raft_peers = gstrvec(root, "cluster_raft_peers");
-    c.cluster_raft_secret = gstr(root, "cluster_raft_secret").unwrap_or_default().into();
-    c.cluster_raft_node_key = gstr(root, "cluster_raft_node_key")
-        .unwrap_or_default()
-        .into();
-    c.rebind_allow = gstrvec(root, "rebind_allow");
-    c.recurse_deny_server = gparsevec(root, "recurse_deny_server");
-    c.recurse_allow_server = gparsevec(root, "recurse_allow_server");
-    c.recurse_opportunistic_encryption = gbool(
-        root,
-        "recurse_opportunistic_encryption",
-        d.recurse_opportunistic_encryption,
-    );
-    c.ns_recursion_limit = gi64(root, "ns_recursion_limit")
-        .map(|i| i as u8)
-        .unwrap_or(d.ns_recursion_limit);
-    c.ns_cache_size = gusize(root, "ns_cache_size", d.ns_cache_size);
-    c.recurse_deny_answers = gparsevec(root, "recurse_deny_answers");
-    c.recurse_allow_answers = gparsevec(root, "recurse_allow_answers");
-    c.val_nsec3_max_iterations = gi64(root, "val_nsec3_max_iterations")
-        .map(|i| i.clamp(0, u16::MAX as i64) as u16)
-        .unwrap_or(d.val_nsec3_max_iterations);
-    c.rate_limit_allow = gparsevec(root, "rate_limit_allow");
-    c.acl_allow_ids = gstrvec(root, "acl_allow_ids");
-    c.acl_deny_ids = gstrvec(root, "acl_deny_ids");
-    c.hide_identity = gbool(root, "hide_identity", d.hide_identity);
-    c.hide_version = gbool(root, "hide_version", d.hide_version);
-    c.nsid = gstr(root, "nsid");
-    c.identity = gstr(root, "identity");
-    c.version = gstr(root, "version");
-    c.log_level = gstr(root, "log_level");
-    c.querylog = gbool(root, "querylog", d.querylog);
-    c.querylog_size = gusize(root, "querylog_size", d.querylog_size);
-    c.querylog_retention_secs = gu64(root, "querylog_retention_secs", d.querylog_retention_secs);
-    c.anonymize_client_ip = gbool(root, "anonymize_client_ip", d.anonymize_client_ip);
-    c.anonymize_client_ip_v4_prefix = gi64(root, "anonymize_client_ip_v4_prefix")
-        .map(|i| i as u8)
-        .unwrap_or(d.anonymize_client_ip_v4_prefix);
-    c.anonymize_client_ip_v6_prefix = gi64(root, "anonymize_client_ip_v6_prefix")
-        .map(|i| i as u8)
-        .unwrap_or(d.anonymize_client_ip_v6_prefix);
-    c.querylog_ignored = gstrvec(root, "querylog_ignored");
-    c.stats_retention_secs = gu64(root, "stats_retention_secs", d.stats_retention_secs);
-    c.querylog_file = gstr(root, "querylog_file").map(PathBuf::from);
-    c.querylog_dir = gstr(root, "querylog_dir").map(PathBuf::from);
-    c.querylog_max_bytes = gu64(root, "querylog_max_bytes", d.querylog_max_bytes);
-    c.stats_file = gstr(root, "stats_file").map(PathBuf::from);
-    c.persist_flush_secs = gu64(root, "persist_flush_secs", d.persist_flush_secs);
-    c.dnstap_file = gstr(root, "dnstap_file").map(PathBuf::from);
-    c.dnstap_identity = gstr(root, "dnstap_identity").unwrap_or(d.dnstap_identity);
-    c.release_check = gbool(root, "release_check", d.release_check);
-    if gstr(root, "update_channel").as_deref() == Some("alpha") {
-        c.update_channel = UpdateChannel::Alpha;
     }
 
-    Ok(c)
+    fn show(keys: &[Self], key: &str, out: &mut Shown) {
+        out.texts(key, keys.iter().map(|tsig| &tsig.name));
+    }
+}
+
+impl Item for WasmPluginConfig {
+    const KIND: Kind = Kind::Strings;
+
+    /// Never ignores a field: a typo silently dropping a setting would leave the operator
+    /// believing it is on.
+    fn read(value: &Value) -> Result<Self, Problem> {
+        let Value::Table(table) = value else {
+            return match value.as_str() {
+                Some("") => Err(Problem::new("empty path")),
+                Some(path) => Ok(WasmPluginConfig {
+                    path: PathBuf::from(path),
+                    name: None,
+                    fail_mode: None,
+                }),
+                None => Err(Problem::new(
+                    "must be a file path or a table of the form { path, name, fail_mode }",
+                )),
+            };
+        };
+        if let Some(key) = table
+            .keys()
+            .find(|key| !matches!(key.as_str(), "path" | "name" | "fail_mode"))
+        {
+            return Err(Problem::new(format_args!("unknown key '{key}'")));
+        }
+        let path = table
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| Problem::new("needs a non-empty file path").field("path"))?;
+        let name = match table.get("name") {
+            Some(name) => Some(
+                name.as_str()
+                    .ok_or_else(|| Problem::new("must be a string").field("name"))?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        let fail_mode = match table.get("fail_mode") {
+            Some(mode) => Some(
+                mode.as_str()
+                    .filter(|mode| WASM_FAIL_MODE_VALUES.contains(mode))
+                    .ok_or_else(|| {
+                        Problem::new(format_args!("must be one of: {WASM_FAIL_MODE_VALUES:?}"))
+                            .field("fail_mode")
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
+        Ok(WasmPluginConfig {
+            path: PathBuf::from(path),
+            name,
+            fail_mode,
+        })
+    }
+
+    fn show(plugins: &[Self], key: &str, out: &mut Shown) {
+        let plugins: Vec<String> = plugins
+            .iter()
+            .map(|plugin| {
+                let mut object =
+                    format!("{{\"path\":{}", escape(&plugin.path.display().to_string()));
+                if let Some(name) = &plugin.name {
+                    object.push_str(&format!(",\"name\":{}", escape(name)));
+                }
+                if let Some(mode) = &plugin.fail_mode {
+                    object.push_str(&format!(",\"fail_mode\":{}", escape(mode)));
+                }
+                object.push('}');
+                object
+            })
+            .collect();
+        out.raw(key, format_args!("[{}]", plugins.join(",")));
+    }
 }
 
 #[cfg(test)]
@@ -6585,7 +3876,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Unknown configuration key: udp_worker_overlap"));
-        assert!(!known_keys().contains(&"udp_worker_overlap"));
+        assert!(KEYS.iter().all(|key| key.name != "udp_worker_overlap"));
     }
 
     #[test]
@@ -7514,11 +4805,9 @@ answer = \"target.example\"
 
     #[test]
     fn rejects_cache_time_values_that_overflow_runtime_or_wire_ranges() {
-        let mut config = Config::default();
-        config.max_ttl = u64::from(u32::MAX) + 1;
-        assert!(config.validate().is_err());
+        assert!(Config::from_toml_str("max_ttl = 4294967296\n").is_err());
 
-        config = Config::default();
+        let mut config = Config::default();
         config.serve_stale_secs = 31_536_001;
         assert!(config.validate().is_err());
 
@@ -8905,14 +6194,17 @@ types = ["A", "AAAA", "CAA", "257"]
 
     #[test]
     fn upstream_strategy_values() {
-        assert_eq!(dec_strategy("parallel"), UpstreamStrategy::Parallel);
-        assert_eq!(dec_strategy("user_order"), UpstreamStrategy::UserOrder);
-        assert_eq!(dec_strategy("round_robin"), UpstreamStrategy::RoundRobin);
-        assert_eq!(
-            dec_strategy("query_statistics"),
-            UpstreamStrategy::QueryStatistics
-        );
-        assert_eq!(dec_strategy("???"), UpstreamStrategy::QueryStatistics);
+        for (text, strategy) in [
+            ("parallel", UpstreamStrategy::Parallel),
+            ("user_order", UpstreamStrategy::UserOrder),
+            ("round_robin", UpstreamStrategy::RoundRobin),
+            ("query_statistics", UpstreamStrategy::QueryStatistics),
+        ] {
+            let config =
+                Config::from_toml_str(&format!("upstream_strategy = \"{text}\"\n")).unwrap();
+            assert_eq!(config.upstream_strategy, strategy);
+        }
+        assert!(Config::from_toml_str("upstream_strategy = \"???\"\n").is_err());
     }
 
     #[test]

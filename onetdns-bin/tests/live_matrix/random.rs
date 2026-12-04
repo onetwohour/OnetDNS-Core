@@ -10,7 +10,7 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
-use onetdns_config::Config;
+use onetdns_config::{Config, Kind};
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::pairwise::Row;
@@ -53,14 +53,11 @@ fn integer(rng: &mut Rng) -> String {
 }
 
 /// What a key of the schema's `kind` may take beyond its listed values, if anything.
-fn drawn(kind: &str, meta: &str, rng: &mut Rng) -> Option<String> {
+fn drawn(kind: Kind, rng: &mut Rng) -> Option<String> {
     match kind {
-        "int" => Some(integer(rng)),
-        "bool" => Some(["true", "false"][rng.below(2)].into()),
-        "enum" => {
-            let choices: Vec<&str> = meta.split('|').collect();
-            Some(format!("\"{}\"", choices[rng.below(choices.len())]))
-        }
+        Kind::Int => Some(integer(rng)),
+        Kind::Bool => Some(["true", "false"][rng.below(2)].into()),
+        Kind::Enum(values) => Some(format!("\"{}\"", values[rng.below(values.len())])),
         _ => None,
     }
 }
@@ -102,14 +99,13 @@ pub fn plan(
     check: &mut dyn FnMut(&[Param], &Row) -> Result<(), String>,
     confirm: &mut dyn FnMut(&[Param], &Row) -> Result<(), String>,
 ) -> Vec<Row> {
-    let fields = onetdns_config::schema::fields();
-    let schema: Vec<Option<(&str, &str)>> = params
+    let kinds: Vec<Option<Kind>> = params
         .iter()
         .map(|param| {
-            fields
+            onetdns_config::KEYS
                 .iter()
-                .find(|field| field.key == param.key)
-                .map(|field| (field.kind, field.meta))
+                .find(|key| key.name == param.key)
+                .map(|key| key.kind())
         })
         .collect();
     let listed: Vec<usize> = params.iter().map(|param| param.values.len()).collect();
@@ -124,9 +120,9 @@ pub fn plan(
         let mut row = Vec::with_capacity(params.len());
         for (k, param) in params.iter_mut().enumerate() {
             let mut value = None;
-            if let Some((kind, meta)) = schema[k] {
+            if let Some(kind) = kinds[k] {
                 if rng.below(2) == 0 && param.values.len() < usize::from(u8::MAX) {
-                    value = drawn(kind, meta, rng);
+                    value = drawn(kind, rng);
                 }
             }
             match value {

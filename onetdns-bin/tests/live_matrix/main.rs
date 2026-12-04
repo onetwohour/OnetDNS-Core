@@ -2206,10 +2206,7 @@ fn run_matrix(mode: Mode) {
 
 #[test]
 fn every_key_has_live_values_or_a_reason() {
-    let schema: Vec<&str> = onetdns_config::schema::fields()
-        .iter()
-        .map(|field| field.key)
-        .collect();
+    let schema: Vec<&str> = onetdns_config::KEYS.iter().map(|key| key.name).collect();
     let mut seen = std::collections::HashSet::new();
     for key in DOMAINS
         .iter()

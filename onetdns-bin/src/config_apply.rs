@@ -487,7 +487,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
-    use onetdns_config::{Config, UpstreamStrategy};
+    use onetdns_config::{Config, Kind, UpstreamStrategy};
     use onetdns_core::{MutexExt, SnapshotCell};
 
     use crate::config_keys::ApplyGroup;
@@ -1276,15 +1276,15 @@ mod tests {
     /// Each base config turns on only one of the components that function looks at; turning on
     /// several would let one component's list hide another's missing key.
     fn every_key_that_changes_the_chain_plan_is_announced() {
-        let candidates = |kind: &str, meta: &str| -> Vec<String> {
+        let candidates = |kind: Kind| -> Vec<String> {
             let quoted = |values: &[&str]| values.iter().map(|v| format!("\"{v}\"")).collect();
             match kind {
-                "bool" => vec!["true".into(), "false".into()],
-                "enum" => quoted(&meta.split('|').collect::<Vec<_>>()),
-                "int" => ["0", "1", "2", "3", "7", "60", "300", "4096"]
+                Kind::Bool => vec!["true".into(), "false".into()],
+                Kind::Enum(values) => quoted(values),
+                Kind::Int => ["0", "1", "2", "3", "7", "60", "300", "4096"]
                     .map(String::from)
                     .to_vec(),
-                "string" => quoted(&[
+                Kind::String => quoted(&[
                     "",
                     "x.example",
                     "192.0.2.7",
@@ -1292,7 +1292,7 @@ mod tests {
                     "/x",
                     "https://x.example/dns-query",
                 ]),
-                "array" => [
+                Kind::Strings | Kind::Ints => [
                     "[]",
                     "[\"192.0.2.7\"]",
                     "[\"192.0.2.7:5353\"]",
@@ -1303,7 +1303,7 @@ mod tests {
                 ]
                 .map(String::from)
                 .to_vec(),
-                _ => Vec::new(),
+                Kind::Table => Vec::new(),
             }
         };
         let forward = "backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n";
@@ -1338,12 +1338,12 @@ mod tests {
             let now = Config::from_toml_str(&format!("{top}{tables}")).unwrap();
             let plan = resolver_chain::ChainPlan::new(&now);
             let announced = conditional_hot_reload_keys(&now);
-            for field in onetdns_config::schema::fields() {
-                if !config_keys::is_hot(field.key) || announced.contains(&field.key) {
+            for key in onetdns_config::KEYS {
+                if !config_keys::is_hot(key.name) || announced.contains(&key.name) {
                     continue;
                 }
-                for value in candidates(field.kind, field.meta) {
-                    let text = with_key(&top, field.key, &value, &tables);
+                for value in candidates(key.kind()) {
+                    let text = with_key(&top, key.name, &value, &tables);
                     let Ok(probe) = Config::from_toml_str(&text) else {
                         continue;
                     };
@@ -1351,7 +1351,7 @@ mod tests {
                     assert!(
                         resolver_chain::ChainPlan::new(&probe) == plan,
                         "{} = {value} changes the chain plan, but the dashboard is told it applies without a restart",
-                        field.key
+                        key.name
                     );
                 }
             }

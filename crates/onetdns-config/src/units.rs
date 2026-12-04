@@ -35,20 +35,20 @@ pub(crate) fn resolve(root: &Value) -> Result<Cow<'_, Value>, ConfigError> {
         return Ok(Cow::Borrowed(root));
     };
     let mut resolved = None;
-    for field in crate::schema::fields() {
-        let units = units(field.meta);
+    for key in crate::KEYS {
+        let units = units(key.meta);
         if units.is_empty() {
             continue;
         }
-        let Some(text) = table.get(field.key).and_then(Value::as_str) else {
+        let Some(text) = table.get(key.name).and_then(Value::as_str) else {
             continue;
         };
         let value = parse(text, units).map_err(|problem| {
-            ConfigError::Invalid(format!("{}: \"{text}\" {problem}", field.key))
+            ConfigError::Invalid(format!("{}: \"{text}\" {problem}", key.name))
         })?;
         resolved
             .get_or_insert_with(|| table.clone())
-            .insert(field.key.to_string(), Value::Int(value));
+            .insert(key.name.to_string(), Value::Int(value));
     }
     Ok(resolved.map_or(Cow::Borrowed(root), |table| Cow::Owned(Value::Table(table))))
 }

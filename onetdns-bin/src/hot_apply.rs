@@ -888,7 +888,7 @@ impl HotApplyDeps {
             let mut features = native.unwrap_or_else(|| (*current).clone());
             match chain_generation {
                 Some((cache, recursor)) => features.adopt_chain(
-                    wirecache::WireEntryFactory::new(next.min_ttl as u32, next.max_ttl as u32),
+                    wirecache::WireEntryFactory::new(next.min_ttl, next.max_ttl),
                     cache,
                     recursor,
                 ),

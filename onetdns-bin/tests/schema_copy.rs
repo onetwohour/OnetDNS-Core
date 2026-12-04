@@ -7,6 +7,8 @@
 mod common;
 
 use common::{read, root};
+use onetdns_config::Kind;
+use onetdns_core::json::{parse, Json};
 use std::collections::BTreeMap;
 
 /// Filler that describes nothing.
@@ -125,33 +127,6 @@ fn string_after(source: &str, from: usize, marker: &str) -> Option<(String, usiz
     Some(string_at(source, quote))
 }
 
-/// Start of FIELD_COPY; key declarations come before it.
-fn copy_start(source: &str) -> usize {
-    source
-        .find("static FIELD_COPY")
-        .expect("schema.rs 에서 static FIELD_COPY 를 찾지 못했습니다")
-}
-
-/// Keys declared as `f("key"`.
-fn field_keys(source: &str) -> Vec<String> {
-    let head = &source[..copy_start(source)];
-    let mut out = Vec::new();
-    let mut from = 0usize;
-    while let Some(at) = head[from..].find("f(") {
-        let call = from + at + 2;
-        let rest = head[call..].trim_start();
-        if rest.starts_with('"') {
-            let quote = call + (head[call..].len() - rest.len());
-            let (key, next) = string_at(head, quote);
-            out.push(key);
-            from = next;
-        } else {
-            from = call;
-        }
-    }
-    out
-}
-
 /// Labels and descriptions in ko, en, ja, zh order.
 struct Copy {
     key: String,
@@ -225,7 +200,7 @@ fn has_word(text: &str, words: &[&str]) -> bool {
 #[test]
 fn every_field_has_exactly_one_copy_entry() {
     let source = schema();
-    let keys = field_keys(&source);
+    let keys: Vec<&str> = onetdns_config::KEYS.iter().map(|key| key.name).collect();
     let entries = copies(&source);
     assert!(
         entries.len() > 200,
@@ -249,7 +224,7 @@ fn every_field_has_exactly_one_copy_entry() {
         .map(|(key, _)| key)
         .collect();
     assert!(duplicates.is_empty(), "문구가 중복된 항목: {duplicates:?}");
-    let declared: std::collections::BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+    let declared: std::collections::BTreeSet<&str> = keys.into_iter().collect();
     let described: std::collections::BTreeSet<&str> =
         entries.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(
@@ -339,37 +314,29 @@ fn no_description_is_pasted_across_many_fields() {
 
 #[test]
 fn every_enum_value_has_a_label() {
-    let source = schema();
-    let head = &source[..copy_start(&source)];
     let mut declared = std::collections::BTreeSet::new();
-    let mut from = 0usize;
-    while let Some(at) = head[from..].find("f(") {
-        let call = from + at + 2;
-        let mut cursor = call;
-        let mut values = Vec::new();
-        // String arguments of one call, in order.
-        let end = head[call..]
-            .find("\n    f(")
-            .map_or(head.len(), |offset| call + offset);
-        while let Some(quote) = head[cursor..end].find('"') {
-            let (value, next) = string_at(head, cursor + quote);
-            values.push(value);
-            cursor = next;
-        }
-        if values.len() >= 4 && values[1] == "enum" {
-            for value in values[3].split('|').filter(|v| !v.is_empty()) {
+    for key in onetdns_config::KEYS {
+        if let Kind::Enum(values) = key.kind() {
+            for value in values {
                 assert!(
                     !value.contains('('),
                     "선택지의 원값에 설명이 섞여 있습니다: {value}"
                 );
-                declared.insert((values[0].clone(), value.to_string()));
+                declared.insert((key.name.to_string(), value.to_string()));
             }
         }
-        from = end.max(call);
     }
 
+    // The arms of `enum_label_i18n`, so a label left for a value no key takes is found too.
+    let source = schema();
+    let start = source
+        .find("fn enum_label_i18n")
+        .expect("schema.rs 에서 enum_label_i18n 을 찾지 못했습니다");
+    let end = source[start..]
+        .find("\n}\n")
+        .map_or(source.len(), |offset| start + offset);
+    let source = &source[start..end];
     let mut mapped = std::collections::BTreeSet::new();
-    let source = source.as_str();
     let mut from = 0usize;
     while let Some(at) = source[from..].find("=>") {
         let arrow = from + at;
@@ -399,25 +366,19 @@ fn every_enum_value_has_a_label() {
     );
 }
 
+/// Examples such as `127.0.0.1/32` belong in `meta`.
 #[test]
 fn the_unit_column_carries_only_units() {
-    let source = schema();
-    assert!(
-        source.contains("fn field_unit(field: &Field)")
-            && source.contains("let unit = field_unit(fd);"),
-        "설정 스키마가 단위 필드를 다른 정보로 쓰고 있습니다"
-    );
-    let start = source
-        .find("fn field_unit")
-        .expect("field_unit 을 찾지 못했습니다");
-    let end = source
-        .find("pub fn schema_json")
-        .expect("schema_json 을 찾지 못했습니다");
-    let body = &source[start..end];
-    for forbidden in ["127.0.0.1/32", "IP 또는 URL", "dnssec=true"] {
+    const UNITS: &[&str] = &[
+        "", "seconds", "ms", "bytes", "entries", "hits", "hops", "threads", "qps", "%",
+    ];
+    let schema = parse(&onetdns_config::schema::schema_json()).expect("스키마가 JSON 이 아닙니다");
+    for field in schema.as_array().expect("스키마가 배열이 아닙니다") {
+        let key = field.get("key").and_then(Json::as_str).unwrap_or_default();
+        let unit = field.get("unit").and_then(Json::as_str).unwrap_or_default();
         assert!(
-            !body.contains(forbidden),
-            "단위가 아닌 것이 단위 필드에 들어 있습니다: {forbidden}"
+            UNITS.contains(&unit),
+            "단위가 아닌 것이 단위 필드에 들어 있습니다: {key} = {unit}"
         );
     }
 }

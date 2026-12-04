@@ -34,13 +34,13 @@ pub(crate) struct ChainPlan {
     ecs_mode: EcsMode,
     ecs_custom_ip: Option<IpAddr>,
     cache_enabled: bool,
-    cache_size: u64,
+    cache_size: usize,
     sharded_cache: bool,
     cache_shards: usize,
-    min_ttl: u64,
-    max_ttl: u64,
-    neg_min_ttl: u64,
-    neg_max_ttl: u64,
+    min_ttl: u32,
+    max_ttl: u32,
+    neg_min_ttl: u32,
+    neg_max_ttl: u32,
     serve_stale_secs: u64,
     serve_expired_reply_ttl: u32,
     serve_expired_ttl_reset: bool,
@@ -108,10 +108,10 @@ pub(crate) struct RecursivePlan {
     trust_anchor_signaling: bool,
     harden_below_nxdomain: bool,
     aggressive_nsec: bool,
-    cache_size: u64,
-    max_ttl: u64,
-    neg_min_ttl: u64,
-    neg_max_ttl: u64,
+    cache_size: usize,
+    max_ttl: u32,
+    neg_min_ttl: u32,
+    neg_max_ttl: u32,
 }
 
 /// Forwarder for one fallback upstream or stub zone. Carries this server's listen addresses: an
@@ -686,7 +686,7 @@ impl RecursivePlan {
     }
 
     pub(crate) fn max_ttl(&self) -> u32 {
-        self.max_ttl as u32
+        self.max_ttl
     }
 }
 
@@ -854,17 +854,17 @@ impl RecursiveBase {
         if plan.harden_below_nxdomain {
             base = Arc::new(layers::BelowNxdomainLayer::new(
                 base,
-                plan.cache_size as usize,
-                plan.neg_min_ttl as u32,
-                plan.neg_max_ttl as u32,
+                plan.cache_size,
+                plan.neg_min_ttl,
+                plan.neg_max_ttl,
             ));
         }
         if plan.aggressive_nsec {
             base = Arc::new(layers::AggressiveNsecLayer::new(
                 base,
-                plan.cache_size as usize,
-                plan.neg_min_ttl as u32,
-                plan.neg_max_ttl as u32,
+                plan.cache_size,
+                plan.neg_min_ttl,
+                plan.neg_max_ttl,
             ));
         }
         Ok(PreparedBase {
@@ -1134,8 +1134,8 @@ impl ChainLayers {
                     anchors,
                 },
                 cachedb.expire_secs,
-                plan.min_ttl as u32,
-                plan.max_ttl as u32,
+                plan.min_ttl,
+                plan.max_ttl,
             ));
             if report {
                 onetdns_core::info!(event = "cache.redis_enabled", %addr, "Using external Redis response cache");
@@ -1164,12 +1164,12 @@ impl ChainLayers {
             };
             let cl = cache::CacheLayer::new(
                 chain,
-                plan.cache_size.max(1) as usize,
+                plan.cache_size.max(1),
                 shards,
-                plan.min_ttl as u32,
-                plan.max_ttl as u32,
-                plan.neg_min_ttl as u32,
-                plan.neg_max_ttl as u32,
+                plan.min_ttl,
+                plan.max_ttl,
+                plan.neg_min_ttl,
+                plan.neg_max_ttl,
             )
             .with_positive_cache(positive_cache_enabled)
             .with_recorder(recorder.clone());
@@ -1182,9 +1182,9 @@ impl ChainLayers {
                 layers::ServeStaleLayer::new(
                     chain,
                     Duration::from_secs(plan.serve_stale_secs),
-                    plan.cache_size as usize,
-                    plan.min_ttl as u32,
-                    plan.max_ttl as u32,
+                    plan.cache_size,
+                    plan.min_ttl,
+                    plan.max_ttl,
                     plan.serve_expired_reply_ttl,
                     plan.serve_expired_ttl_reset,
                     (plan.serve_expired_client_timeout_ms > 0)
@@ -1213,7 +1213,7 @@ impl ChainLayers {
                 chain,
                 refresher,
                 Duration::from_secs(plan.prefetch_interval_secs.max(1)),
-                plan.cache_size as usize,
+                plan.cache_size,
                 plan.prefetch_min_hits,
                 plan.prefetch_ttl_pct,
                 shutdown.clone(),
