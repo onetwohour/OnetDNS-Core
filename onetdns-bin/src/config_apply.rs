@@ -9,7 +9,9 @@ use onetdns_core::SnapshotCell;
 
 use crate::atomic_file::atomic_write;
 use crate::config_keys::ApplyGroup;
-use crate::{config_keys, edge, resolver_chain, runtime_preflight, ConfigTextSlot};
+use crate::generation::ConfigTextSlot;
+use crate::preflight::runtime_preflight;
+use crate::{config_keys, edge, resolver_chain};
 
 /// Local-only name settings decided below the response cache. Their verdicts are cached, so
 /// changing them must clear the cache for the new verdict to show at once.
@@ -491,7 +493,8 @@ mod tests {
     use onetdns_core::{MutexExt, SnapshotCell};
 
     use crate::config_keys::ApplyGroup;
-    use crate::{config_keys, ConfigTextSlot, CONFIG_FILE_NAME};
+    use crate::generation::ConfigTextSlot;
+    use crate::{config_keys, CONFIG_FILE_NAME};
 
     #[cfg(unix)]
     #[test]

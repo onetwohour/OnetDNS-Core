@@ -18,7 +18,7 @@ use crate::config_edit::{
 use crate::notify::NotifySender;
 use crate::zone_signing::SharedZoneSigners;
 use crate::zones::apply_zone_mutation_locked;
-use crate::{config_keys, http, native, sleep_or_shutdown, ConfigTextSlot};
+use crate::{config_keys, generation::ConfigTextSlot, http, native, threads};
 
 #[derive(Clone, PartialEq, Eq)]
 struct RaftRuntimeIdentity {
@@ -916,7 +916,7 @@ fn check_raft_patch(
     let edited = onetdns_core::SecretString::from(raft_patch_edit(&current, patch)?);
     let config = Config::from_toml_str(&edited)
         .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
-    crate::runtime_preflight(&config)
+    crate::preflight::runtime_preflight(&config)
         .map_err(|e| format!("The changed configuration is invalid: {e}"))
 }
 
@@ -1082,7 +1082,7 @@ pub(crate) fn spawn_resign_timer(
     std::thread::Builder::new()
         .name("dnssec-resign".into())
         .spawn(move || loop {
-            if sleep_or_shutdown(86_400, &shutdown) {
+            if threads::sleep_or_shutdown(86_400, &shutdown) {
                 break;
             }
             let signers = zone_signers.load();

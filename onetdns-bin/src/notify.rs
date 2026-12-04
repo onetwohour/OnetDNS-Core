@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use onetdns_core::MutexExt;
 
-use crate::tsig_for_secondary;
+use crate::tsig;
 
 #[derive(Clone)]
 struct NotifyRuntimeTarget {
@@ -446,16 +446,14 @@ fn notify_runtime_targets(
         .iter()
         .map(|target| {
             let tsig_key = match &target.tsig_key {
-                Some(name) => Some(
-                    tsig_for_secondary(tsig_keys, &Some(name.clone()))
-                        .cloned()
-                        .ok_or_else(|| {
-                            format!(
-                                "Could not find TSIG key '{}' for NOTIFY target '{}'",
-                                target.address, name
-                            )
-                        })?,
-                ),
+                Some(name) => {
+                    Some(tsig::find(tsig_keys, Some(name)).cloned().ok_or_else(|| {
+                        format!(
+                            "Could not find TSIG key '{}' for NOTIFY target '{}'",
+                            target.address, name
+                        )
+                    })?)
+                }
                 None => None,
             };
             Ok(NotifyRuntimeTarget {

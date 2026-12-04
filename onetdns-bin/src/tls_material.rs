@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::fs::{read_bytes_limited, read_text_limited};
 use onetdns_core::MutexExt;
 use zeroize::Zeroizing;
 
@@ -15,11 +16,9 @@ use crate::config_edit::{
     remove_config_key, rewrite_config_kv, rewrite_config_string_array, toml_quote,
 };
 use crate::error::{BoxResult, Context};
+use crate::generation::ConfigTextSlot;
 use crate::listeners::TlsSlots;
-use crate::{
-    acme, http, read_bytes_limited, read_text_limited, ConfigTextSlot, LOCAL_CA_MAX_BYTES,
-    LOCAL_KEY_MAX_BYTES,
-};
+use crate::{acme, http, LOCAL_CA_MAX_BYTES, LOCAL_KEY_MAX_BYTES};
 
 /// One certificate and key for every encrypted transport. Per-transport self-signed certificates
 /// would differ, and a client that pinned one could not connect over another; DDR announcing
@@ -631,7 +630,7 @@ impl AcmeRenewal {
         std::thread::Builder::new()
             .name("acme-renew".into())
             .spawn(move || loop {
-                if crate::sleep_or_shutdown(60, &stop) {
+                if crate::threads::sleep_or_shutdown(60, &stop) {
                     break;
                 }
                 let now = std::time::Instant::now();

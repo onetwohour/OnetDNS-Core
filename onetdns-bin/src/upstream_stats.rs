@@ -3,10 +3,11 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use onetdns_core::fs::read_text_limited;
 use onetdns_core::MutexExt;
 
 use crate::atomic_file::atomic_write;
-use crate::{read_text_limited, sleep_or_shutdown};
+use crate::threads::sleep_or_shutdown;
 
 const UPSTREAM_STATS_FILE: &str = "upstream-stats.json";
 

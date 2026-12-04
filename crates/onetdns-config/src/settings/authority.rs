@@ -9,6 +9,20 @@ use super::load::ConfigError;
 use crate::keys::Config;
 
 impl Config {
+    /// Without a zone source the authority layer is not added, so zones added through the control
+    /// API would not answer.
+    pub fn has_zone_sources(&self) -> bool {
+        !self.zones.is_empty()
+            || self.zones_dir.is_some()
+            || !self.secondary.is_empty()
+            || !self.catalog.is_empty()
+            || self.zones_db.is_some()
+            || self.zones_etcd.is_some()
+            || self.zones_postgres.is_some()
+            || self.zones_mysql.is_some()
+            || self.zones_lmdb.is_some()
+    }
+
     pub(super) fn check_authority(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         // Table names go into queries as written, so they take only the characters the store
         // accepts; otherwise a value passing validation would fail on every zone load.
@@ -333,6 +347,20 @@ mod tests {
             cloned.tsig_keys[0].secret.as_ptr()
         );
         assert!(!format!("{:?}", config.tsig_keys[0]).contains(secret));
+    }
+
+    #[test]
+    fn a_config_without_zone_sources_is_not_an_authority_server() {
+        let mut cfg = Config::default();
+        assert!(
+            !cfg.has_zone_sources(),
+            "영역 원본이 없는데 권한 서버로 판정함"
+        );
+        cfg.zones_dir = Some(PathBuf::from("zones"));
+        assert!(
+            cfg.has_zone_sources(),
+            "zones_dir를 영역 원본으로 세지 않음"
+        );
     }
 
     #[test]

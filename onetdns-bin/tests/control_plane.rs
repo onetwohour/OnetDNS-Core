@@ -207,7 +207,7 @@ fn an_invalid_desired_file_is_reported_rather_than_replaced() {
 #[test]
 /// The Windows service runs this loop too, in the worker its supervisor starts.
 fn session_rollback_comes_after_its_checkpoint() {
-    let source = read(&root().join("onetdns-bin/src/main.rs"));
+    let source = bin_source();
     let checkpoint = source
         .find("let session_checkpoint = shared.sessions.checkpoint();")
         .expect("서비스 루프: 체크포인트를 찾지 못했습니다");

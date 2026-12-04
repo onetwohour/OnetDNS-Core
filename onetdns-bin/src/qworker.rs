@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use onetdns_config::BackendKind;
 use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
@@ -337,6 +338,30 @@ pub fn default_worker_count() -> usize {
         .clamp(2, 16)
 }
 
+const RECURSIVE_UDP_WORKERS_PER_CPU: usize = 5;
+const FORWARD_UDP_WORKERS_PER_CPU: usize = 4;
+const MAX_PLAIN_DNS_WORKERS: usize = 256;
+
+/// UDP and TCP worker counts. Recursion waits longer for answers, so it gets more UDP workers.
+pub(crate) fn plain_dns_worker_counts(
+    configured: usize,
+    backend: BackendKind,
+    available_cpus: usize,
+) -> (usize, usize) {
+    if configured != 0 {
+        let workers = configured.min(MAX_PLAIN_DNS_WORKERS);
+        return (workers, workers);
+    }
+    let cpus = available_cpus.clamp(1, MAX_PLAIN_DNS_WORKERS);
+    let per_cpu = if matches!(backend, BackendKind::Recurse | BackendKind::Split) {
+        RECURSIVE_UDP_WORKERS_PER_CPU
+    } else {
+        FORWARD_UDP_WORKERS_PER_CPU
+    };
+    let udp_workers = cpus.saturating_mul(per_cpu).min(MAX_PLAIN_DNS_WORKERS);
+    (udp_workers, cpus)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,5 +623,18 @@ mod tests {
         assert_eq!(healthy.header.id, 0x2222);
         assert!(!healthy.header.response);
         pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn automatic_plain_dns_workers_separate_recursive_udp_from_tcp() {
+        assert_eq!(plain_dns_worker_counts(0, BackendKind::Forward, 1), (4, 1));
+        assert_eq!(plain_dns_worker_counts(0, BackendKind::Forward, 4), (16, 4));
+        assert_eq!(plain_dns_worker_counts(0, BackendKind::Recurse, 1), (5, 1));
+        assert_eq!(plain_dns_worker_counts(0, BackendKind::Split, 4), (20, 4));
+        assert_eq!(plain_dns_worker_counts(7, BackendKind::Recurse, 1), (7, 7));
+        assert_eq!(
+            plain_dns_worker_counts(0, BackendKind::Recurse, usize::MAX),
+            (MAX_PLAIN_DNS_WORKERS, MAX_PLAIN_DNS_WORKERS)
+        );
     }
 }

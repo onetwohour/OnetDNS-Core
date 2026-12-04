@@ -21,7 +21,8 @@ use crate::filters::{
     SERVICE_SCHEDULE_TICK_SECS,
 };
 use crate::native_config::map_block;
-use crate::{http, service_catalog, sleep_or_shutdown, ServiceCleanup};
+use crate::threads::{sleep_or_shutdown, ServiceCleanup};
+use crate::{http, service_catalog};
 
 /// Holds the downloaded lists and the service catalog; `None` without a config file.
 pub(crate) fn blocklist_cache_dir(config_path: Option<&Path>) -> Option<PathBuf> {

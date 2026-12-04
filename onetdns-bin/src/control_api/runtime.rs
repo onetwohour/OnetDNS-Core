@@ -295,6 +295,8 @@ mod tests {
     use super::*;
     use std::net::UdpSocket;
 
+    use onetdns_filter::SharedFilter;
+
     /// Blocks `blocked.test` and has no upstream, so every answer comes from the handler itself.
     fn probe_handler(acl: onetdns_security::IpAcl) -> native::NativeServer {
         let engine = onetdns_filter::build_from_str(

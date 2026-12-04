@@ -5,11 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::fs::read_text_limited;
 use onetdns_core::MutexExt;
 
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
-use crate::{dhcp, dhcp6, dnr, http, mac, ra, read_text_limited, sleep_or_shutdown, tftp};
+use crate::threads::sleep_or_shutdown;
+use crate::{dhcp, dhcp6, dnr, http, mac, ra, tftp};
 
 /// Most leases accepted in one sync.
 const MAX_SYNCED_LEASES: usize = 16_384;

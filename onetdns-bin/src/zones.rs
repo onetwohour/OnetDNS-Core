@@ -7,20 +7,18 @@ use std::sync::{Arc, Mutex};
 
 use onetdns_authority::source::SourceDigest;
 use onetdns_config::Config;
-use onetdns_core::{unix_now, MutexExt};
+use onetdns_core::{fs::read_bytes_limited, unix_now, MutexExt};
 
 use crate::config_apply::config_write_lock;
 use crate::error::{BoxResult, Context};
 use crate::native_config::{build_authority_settings, private_resource_id, NativeHotState};
 use crate::notify::{start_notify_dispatcher, NotifySender};
 use crate::secondary::load_secondary_cache;
+use crate::threads::{sleep_or_retire, sleep_or_shutdown, track_service_thread, ServiceCleanup};
 use crate::zone_signing::{
     load_zone_signer, sign_authority_zone, SharedZoneSigners, ZoneKeyReload, ZoneSigningCtx,
 };
-use crate::{
-    native, read_bytes_limited, sleep_or_retire, sleep_or_shutdown, track_service_thread,
-    tsig_for_secondary, upstream, ServiceCleanup, LOCAL_CA_MAX_BYTES,
-};
+use crate::{native, tsig, upstream, LOCAL_CA_MAX_BYTES};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 /// How ZONEMD is checked before a zone loads; the same for zones from files, directories, external
@@ -171,7 +169,7 @@ pub(crate) fn build_zone_store(
                 continue;
             }
         };
-        let key = tsig_for_secondary(tsig_keys, &s.tsig_key);
+        let key = tsig::find(tsig_keys, s.tsig_key.as_deref());
         if s.tsig_key.is_some() && key.is_none() {
             onetdns_core::error!(event = "authority.secondary_tsig_missing", origin = %s.origin, "Skipped a secondary zone whose TSIG key was not found");
             continue;

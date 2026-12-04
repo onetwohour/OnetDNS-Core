@@ -1,11 +1,19 @@
 //! Applies a config change to the running generation without building a new one.
 
-use super::*;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use onetdns_config::Config;
+use onetdns_control::FilterApply;
+use onetdns_core::{MutexExt, SnapshotCell};
+
 use crate::config_apply::{
     backend_uses_forward, config_changed_keys, hot_reload_groups, normalize_config_for_comparison,
     runtime_config_update_lock, service_restart_keys, HotConfigApply, LOCAL_ONLY_CONFIG_KEYS,
 };
 use crate::config_apply::{ChainRebuild, RestartHooks, SecondaryRestart};
+use crate::config_keys::ApplyGroup;
 use crate::edge::{reconcile_edge_services, EdgeServices};
 use crate::filter_runtime::FilterState;
 use crate::filters::{
@@ -13,6 +21,7 @@ use crate::filters::{
     release_subscription_lines, revocation_host_resolver, validate_filter_config,
     FilterBuildInputs,
 };
+use crate::generation::build_user_creds;
 use crate::listeners::{PreparedTls, TlsSlots};
 use crate::native_config::{
     build_authority_settings, build_native_features, build_policy_engine, build_views,
@@ -24,8 +33,7 @@ use crate::resolver_chain::PreparedChain;
 use crate::revoke::install_revocation_policy;
 use crate::upstream::build_forward_backend;
 use crate::zones::{build_zone_store, replace_zone_store, zone_source_specs, ZoneBuild, ZoneState};
-use onetdns_control::FilterApply;
-use std::sync::atomic::Ordering;
+use crate::{cache, dhcp, dhcp6, http, mac, native, resolver_chain, wirecache};
 
 /// Steps that undo effects already applied. Register a step before causing its effect: one
 /// that fails midway may have half-applied it.
@@ -750,7 +758,7 @@ impl HotApplyDeps {
                 }
                 auth.replace_tokens(admin, next.control_readonly_tokens.clone());
             }
-            control_proxy.store(Arc::new(crate::control_proxy_policy(next)));
+            control_proxy.store(Arc::new(crate::generation::control_proxy_policy(next)));
             onetdns_core::info!(
                 event = "control.tokens_reloaded",
                 "Updated the control token without stopping DNS"

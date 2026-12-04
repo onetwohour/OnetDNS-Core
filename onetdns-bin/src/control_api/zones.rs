@@ -79,7 +79,7 @@ impl ControlDeps {
             applied.records,
             applied.persisted,
             applied.signed,
-            authority_sources_configured(&current_cfg)
+            current_cfg.has_zone_sources()
         ))
     }
 

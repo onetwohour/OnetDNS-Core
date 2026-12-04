@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::{unix_now, MutexExt};
+use onetdns_core::{fs::read_text_limited, unix_now, MutexExt};
 
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
@@ -15,7 +15,7 @@ use crate::zones::{
     catalog_members, remove_zone, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
     ZonemdPolicy,
 };
-use crate::{build_tsig_keys, native, read_text_limited, tsig_for_secondary};
+use crate::{native, tsig};
 
 /// Reads the copy saved by the last transfer, so the zone is served before the first transfer
 /// succeeds. None when the copy is past its SOA expire, belongs to another origin, or fails ZONEMD.
@@ -1153,7 +1153,7 @@ impl SecondaryXfrAdmission {
                 )));
             }
         };
-        let key = tsig_for_secondary(tsig_keys, &job.entry.tsig_key);
+        let key = tsig::find(tsig_keys, job.entry.tsig_key.as_deref());
         if job.entry.tsig_key.is_some() && key.is_none() {
             return Err(Box::new((
                 job,
@@ -1353,7 +1353,7 @@ impl SecondarySoaProber {
                 )));
             }
         };
-        let tsig_key = tsig_for_secondary(tsig_keys, &job.entry.tsig_key)
+        let tsig_key = tsig::find(tsig_keys, job.entry.tsig_key.as_deref())
             .and_then(|wanted| tsig_keys.iter().position(|key| std::ptr::eq(key, wanted)));
         if job.entry.tsig_key.is_some() && tsig_key.is_none() {
             return Err(Box::new((
@@ -1545,7 +1545,7 @@ fn run_prepared_secondary_transfer(
 ) -> Result<SecondaryXferOutcome, String> {
     let origin = onetdns_proto::Name::from_str(&entry.origin)
         .map_err(|_| "Invalid secondary DNS zone name".to_string())?;
-    let key = tsig_for_secondary(tsig_keys, &entry.tsig_key);
+    let key = tsig::find(tsig_keys, entry.tsig_key.as_deref());
     if entry.tsig_key.is_some() && key.is_none() {
         return Err("Could not find the TSIG key for the secondary zone".to_string());
     }
@@ -1782,7 +1782,7 @@ pub(crate) fn refresh_restart(
         if next.secondary.is_empty() && next.catalog.is_empty() {
             return Ok(());
         }
-        let keys = build_tsig_keys(next)?;
+        let keys = tsig::keys(next)?;
         let thread = spawn_secondary_refresh(
             next.clone(),
             keys,
@@ -2292,7 +2292,7 @@ fn soa_response_matches_question(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{secondary_xfr_admission_test_server, tcp_udp_test_listeners};
+    use crate::testing::{secondary_xfr_admission_test_server, tcp_udp_test_listeners};
     use std::sync::Arc;
     use std::time::Duration;
 

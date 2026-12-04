@@ -1,6 +1,6 @@
 //! Creates files whose access is settled at creation: private files for secrets, query logs and
 //! dnstap output, and replacements that keep the ACL of the file they replace. Replaces files
-//! whole, so a crash never leaves one half-written.
+//! whole, so a crash never leaves one half-written. Reads files only up to a size cap.
 //!
 //! On Windows the ACL goes into the `CreateFileW` call itself. A file restricted after it is
 //! created can be opened by another account in between, and that handle keeps reading whatever
@@ -207,6 +207,28 @@ impl std::error::Error for Replaced {
 /// True when the atomic write failed after the new file was already in place.
 pub fn replaced_before_error(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Replaced>())
+}
+
+/// Reads a whole file, failing with `InvalidData` when it holds more than `max_bytes`.
+pub fn read_bytes_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let file = File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "File exceeds the size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Like [`read_bytes_limited`], and fails with `InvalidData` on text that is not UTF-8.
+pub fn read_text_limited(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let bytes = read_bytes_limited(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 #[cfg(all(unix, any(test, feature = "fs-test-faults")))]
@@ -1098,5 +1120,16 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bounded_text_reader_rejects_oversized_and_invalid_utf8_files() {
+        let path = scratch("bounded-text");
+        std::fs::write(&path, b"12345").unwrap();
+        assert!(read_text_limited(&path, 4).is_err());
+        assert_eq!(read_text_limited(&path, 5).unwrap(), "12345");
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(read_text_limited(&path, 5).is_err());
+        let _ = std::fs::remove_file(path);
     }
 }

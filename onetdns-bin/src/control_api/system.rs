@@ -1,6 +1,8 @@
 //! Management API: this machine's network settings, boot service, and self-update.
 
 use super::*;
+#[cfg(windows)]
+use crate::service;
 
 impl ControlDeps {
     /// Next to the config file; the original values go here before system DNS settings change.

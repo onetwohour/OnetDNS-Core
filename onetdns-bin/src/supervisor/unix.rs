@@ -478,7 +478,7 @@ pub(super) fn watch_supervisor(channel: &Stream) -> BoxResult<()> {
                     event = "supervisor.lost",
                     "The supervisor ended without stopping the DNS service process; shutting down"
                 );
-                crate::request_shutdown();
+                crate::shutdown::request_shutdown();
             }
         })
         .with_context(|| "Could not watch the channel to the supervisor")?;

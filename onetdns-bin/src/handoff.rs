@@ -14,8 +14,8 @@ use onetdns_core::MutexExt;
 use zeroize::Zeroizing;
 
 use crate::config_apply::{install_restart, SecondaryRestart};
+use crate::generation::GenerationJobs;
 use crate::listeners::{ListenerSet, TicketKeys, TlsSlots};
-use crate::GenerationJobs;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod wire;
@@ -803,13 +803,17 @@ mod tests {
         stop: Arc<AtomicBool>,
     }
 
-    fn start(cfg: Config, config_path: Option<PathBuf>, shared: crate::ServeShared) -> Running {
+    fn start(
+        cfg: Config,
+        config_path: Option<PathBuf>,
+        shared: crate::generation::ServeShared,
+    ) -> Running {
         let ready = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
             let (ready, stop) = (ready.clone(), stop.clone());
             std::thread::spawn(move || {
-                crate::serve(
+                crate::generation::serve(
                     cfg,
                     None,
                     config_path,
@@ -831,7 +835,7 @@ mod tests {
         cfg: Config,
         config_path: Option<PathBuf>,
         links: &Links,
-        shared: crate::ServeShared,
+        shared: crate::generation::ServeShared,
     ) -> Running {
         let (successor, predecessor) = link();
         *shared.links.predecessor.lock_recover() = Some(predecessor);
@@ -934,13 +938,13 @@ mod tests {
 
     /// Free for both UDP and TCP, and released at once for the server to bind.
     fn dns_addr() -> SocketAddr {
-        crate::tests::tcp_udp_test_listeners().2
+        crate::testing::tcp_udp_test_listeners().2
     }
 
     /// Each address is chosen while the ones before it are still held, so no two are the same.
     fn distinct_addrs<const N: usize>() -> [SocketAddr; N] {
         let held: Vec<_> = (0..N)
-            .map(|_| crate::tests::tcp_udp_test_listeners())
+            .map(|_| crate::testing::tcp_udp_test_listeners())
             .collect();
         std::array::from_fn(|i| held[i].2)
     }
@@ -949,7 +953,7 @@ mod tests {
     fn start_serving(
         cfg: Config,
         config_path: Option<PathBuf>,
-        shared: crate::ServeShared,
+        shared: crate::generation::ServeShared,
     ) -> Running {
         let running = start(cfg, config_path, shared);
         wait_until("the running generation did not start", || {
@@ -969,7 +973,7 @@ mod tests {
     fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
         let _serial = one_at_a_time();
         let dns = dns_addr();
-        let old_shared = crate::ServeShared::default();
+        let old_shared = crate::generation::ServeShared::default();
         let old_links = old_shared.links.clone();
         let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
         let load = Load::start(dns);
@@ -978,7 +982,7 @@ mod tests {
             config(dns, NEW_ANSWER, ""),
             None,
             &old_links,
-            crate::ServeShared::default(),
+            crate::generation::ServeShared::default(),
         );
         wait_until("the running generation did not hand over", || {
             old.thread.is_finished() || new.thread.is_finished()
@@ -1012,7 +1016,7 @@ mod tests {
         let _serial = one_at_a_time();
         let busy = TcpListener::bind("127.0.0.1:0").unwrap();
         let dns = dns_addr();
-        let old_shared = crate::ServeShared::default();
+        let old_shared = crate::generation::ServeShared::default();
         let old_links = old_shared.links.clone();
         let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
         let load = Load::start(dns);
@@ -1022,7 +1026,7 @@ mod tests {
             config(dns, NEW_ANSWER, &failing),
             None,
             &old_links,
-            crate::ServeShared::default(),
+            crate::generation::ServeShared::default(),
         );
         wait_until("the successor did not end", || new.thread.is_finished());
         assert!(new.thread.join().unwrap().is_err(), "the successor started");
@@ -1092,7 +1096,7 @@ mod tests {
         let _serial = one_at_a_time();
         let busy = TcpListener::bind("127.0.0.1:0").unwrap();
         let dns = dns_addr();
-        let old_shared = crate::ServeShared::default();
+        let old_shared = crate::generation::ServeShared::default();
         let old_links = old_shared.links.clone();
         let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
         let asking = AskingConnection::open(dns);
@@ -1102,7 +1106,7 @@ mod tests {
             config(dns, NEW_ANSWER, &failing),
             None,
             &old_links,
-            crate::ServeShared::default(),
+            crate::generation::ServeShared::default(),
         );
         wait_until("the successor did not end", || new.thread.is_finished());
         let asked = Instant::now();
@@ -1143,7 +1147,7 @@ mod tests {
         );
         let _serial = one_at_a_time();
         let dns = dns_addr();
-        let old_shared = crate::ServeShared::default();
+        let old_shared = crate::generation::ServeShared::default();
         let old_links = old_shared.links.clone();
         let old = start_serving(config(dns, OLD_ANSWER, &files), None, old_shared);
         let load = Load::start(dns);
@@ -1154,7 +1158,7 @@ mod tests {
                 .is_ok_and(|saved| !saved.contains("\"total\":\"0\""))
         });
 
-        let new_shared = crate::ServeShared::default();
+        let new_shared = crate::generation::ServeShared::default();
         let new = start_successor(
             config(dns, NEW_ANSWER, &files),
             None,
@@ -1224,7 +1228,7 @@ mod tests {
         let config = || Config::from_toml_str(&text).unwrap();
         let saved = crate::upstream_stats::upstream_stats_path(Some(&config_path)).unwrap();
 
-        let old_shared = crate::ServeShared::default();
+        let old_shared = crate::generation::ServeShared::default();
         let old_links = old_shared.links.clone();
         let old = start_serving(config(), Some(config_path.clone()), old_shared);
         let load = Load::start(dns);
@@ -1239,7 +1243,7 @@ mod tests {
             },
         );
 
-        let new_shared = crate::ServeShared::default();
+        let new_shared = crate::generation::ServeShared::default();
         let new = start_successor(
             config(),
             Some(config_path.clone()),
@@ -1321,7 +1325,7 @@ mod tests {
             "control_listen = \"{control}\"\n[[users]]\nname = \"alice\"\n\
              password_hash = \"{PASSWORD_HASH}\"\nrole = \"admin\"\n"
         );
-        let old_shared = crate::ServeShared::default();
+        let old_shared = crate::generation::ServeShared::default();
         let old_links = old_shared.links.clone();
         let old = start_serving(config(dns, OLD_ANSWER, &account), None, old_shared);
 
@@ -1345,7 +1349,7 @@ mod tests {
             config(dns, NEW_ANSWER, &account),
             None,
             &old_links,
-            crate::ServeShared::default(),
+            crate::generation::ServeShared::default(),
         );
         wait_until("the running generation did not hand over", || {
             old.thread.is_finished() || new.thread.is_finished()
@@ -1373,14 +1377,14 @@ mod tests {
     fn the_job_list_carries_over_to_the_successor() {
         let _serial = one_at_a_time();
         let dns = dns_addr();
-        let old_shared = crate::ServeShared::default();
+        let old_shared = crate::generation::ServeShared::default();
         let (old_links, old_jobs) = (old_shared.links.clone(), old_shared.jobs.clone());
         let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
         let done = old_jobs.create("refresh-lists").unwrap();
         old_jobs.finish(done, true, "block=10".to_string());
         let unfinished = old_jobs.create("update-check").unwrap();
 
-        let new_shared = crate::ServeShared::default();
+        let new_shared = crate::generation::ServeShared::default();
         let new_jobs = new_shared.jobs.clone();
         let new = start_successor(config(dns, NEW_ANSWER, ""), None, &old_links, new_shared);
         wait_until("the running generation did not hand over", || {
@@ -1455,7 +1459,7 @@ mod tests {
         let config = || Config::from_toml_str(&text).unwrap();
         let provider_name = config().dnscrypt_provider_name;
 
-        let old_shared = crate::ServeShared::default();
+        let old_shared = crate::generation::ServeShared::default();
         let old_links = old_shared.links.clone();
         let old = start_serving(config(), Some(config_path.clone()), old_shared);
         let (resumed, mut tickets) = ask_dot(dot, None);
@@ -1469,7 +1473,7 @@ mod tests {
             config(),
             Some(config_path.clone()),
             &old_links,
-            crate::ServeShared::default(),
+            crate::generation::ServeShared::default(),
         );
         wait_until("the running generation did not hand over", || {
             old.thread.is_finished() || new.thread.is_finished()

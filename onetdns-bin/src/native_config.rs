@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use onetdns_config::{AclUnlisted, BackendKind, BlockResponseKind, Config, EcsMode};
+use onetdns_core::fs::read_bytes_limited;
 use onetdns_core::{AccessControl, BlockResponse, RateLimiter};
 use onetdns_security::{CookieKeeper, IpAcl, KeyedRateLimiter, SubnetRateLimiter};
 use sha2::{Digest, Sha256};
@@ -12,10 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::error::BoxResult;
 use crate::zone_signing::load_zone_signer;
-use crate::{
-    authority_sources_configured, build_tsig_keys, config_keys, layers, native, read_bytes_limited,
-    tsig_for_secondary, PRODUCT_NAME, WASM_MODULE_MAX_BYTES,
-};
+use crate::{config_keys, layers, native, tsig, PRODUCT_NAME};
 
 pub(crate) fn build_views(cfg: &Config) -> Result<Vec<native::NativeView>, String> {
     cfg.views
@@ -184,8 +182,7 @@ pub(crate) fn ipset_layer_active(cfg: &Config) -> bool {
 pub(crate) fn evaluate_lane_gates(cfg: &Config, facts: &LaneFacts) -> native::LaneGates {
     use config_keys::{lane_unblocked, Lane};
     let wire = lane_unblocked(Lane::Wire, cfg, facts);
-    let authority =
-        authority_sources_configured(cfg) && lane_unblocked(Lane::Authority, cfg, facts);
+    let authority = cfg.has_zone_sources() && lane_unblocked(Lane::Authority, cfg, facts);
     let reactor = cfg!(unix) && wire && lane_unblocked(Lane::Reactor, cfg, facts);
     native::LaneGates {
         wire,
@@ -272,7 +269,7 @@ pub(crate) fn runtime_access_control(cfg: &Config) -> Arc<dyn AccessControl> {
 /// editable zones, so building them separately would let them disagree. Fails on an invalid key or
 /// rule, keeping the previous settings.
 pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::AuthoritySettings, String> {
-    let tsig_keys = build_tsig_keys(cfg)?;
+    let tsig_keys = tsig::keys(cfg)?;
     let zone_signers = cfg
         .zones
         .iter()
@@ -291,7 +288,7 @@ pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::Authority
             Some((
                 onetdns_proto::Name::from_str(&s.origin).ok()?,
                 s.primary?,
-                tsig_for_secondary(&tsig_keys, &s.tsig_key).map(|key| key.name.clone()),
+                tsig::find(&tsig_keys, s.tsig_key.as_deref()).map(|key| key.name.clone()),
             ))
         })
         .collect();
@@ -301,7 +298,7 @@ pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::Authority
         .filter_map(|catalog| {
             Some((
                 catalog.primary?,
-                tsig_for_secondary(&tsig_keys, &catalog.tsig_key).map(|key| key.name.clone()),
+                tsig::find(&tsig_keys, catalog.tsig_key.as_deref()).map(|key| key.name.clone()),
             ))
         })
         .collect();
@@ -358,6 +355,8 @@ pub(crate) fn runtime_rate_limiters(cfg: &Config) -> Vec<Arc<dyn RateLimiter>> {
     }
     rate_limiters
 }
+
+const WASM_MODULE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn build_policy_engine(cfg: &Config) -> Result<onetdns_policy::PolicyEngine, String> {
     use onetdns_policy::{Action, Rule, RuleEngine, WasmPolicy};

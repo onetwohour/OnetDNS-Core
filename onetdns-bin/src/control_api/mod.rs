@@ -14,14 +14,30 @@ mod tls;
 mod upstreams;
 mod zones;
 
-use super::*;
+pub(crate) use accounts::issue_setup_code;
+pub(crate) use jobs::JobRegistry;
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use onetdns_config::Config;
+use onetdns_control::FilterApply;
+use onetdns_core::{MutexExt, SnapshotCell};
+
+use crate::atomic_file::atomic_write_private;
+use crate::auto_config::gen_token;
 use crate::cluster::cluster_routed_write;
 use crate::config_apply::{apply_config_edit_smart, ConfigApplyResult, HotConfigApply};
 use crate::filter_runtime::FilterState;
+use crate::generation::ConfigTextSlot;
 use crate::listeners::TlsSlots;
+use crate::native_config::qtype_numbers;
+use crate::preflight::runtime_preflight;
+use crate::threads::track_service_thread;
 use crate::zones::ZoneState;
-pub(crate) use jobs::JobRegistry;
-use onetdns_control::FilterApply;
+use crate::{cache, config_keys, http, mac, native, osnet, revoke, transport_observe, upstream};
 
 /// State-changing management requests go through here. A successor taking over may already have
 /// read the configuration, so they wait until the handoff ends.

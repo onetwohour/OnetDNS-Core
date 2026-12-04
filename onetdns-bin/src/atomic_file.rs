@@ -5,7 +5,9 @@ pub(crate) use onetdns_core::fs::{
     atomic_write, atomic_write_private, atomic_write_with, replace_file, replaced_before_error,
 };
 
-use crate::{read_bytes_limited, LOCAL_CA_MAX_BYTES};
+use onetdns_core::fs::read_bytes_limited;
+
+use crate::LOCAL_CA_MAX_BYTES;
 
 #[cfg(windows)]
 pub(crate) use onetdns_core::fs::restrict_to_owner as harden_windows_secret_acl;

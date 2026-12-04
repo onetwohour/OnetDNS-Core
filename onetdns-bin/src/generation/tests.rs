@@ -1,0 +1,896 @@
+use super::*;
+use std::net::{SocketAddr, UdpSocket};
+
+use onetdns_core::MutexExt;
+
+use crate::testing::tcp_udp_test_listeners;
+
+#[test]
+fn failed_restart_restores_last_applied_config_once() {
+    let path = std::env::temp_dir().join(format!(
+        "onetdns-config-recovery-{}-{}.toml",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::write(&path, "listen = [\"127.0.0.1:1\"]\n").unwrap();
+    let shared = ServeShared::default();
+    *shared.applied_config_text.lock_recover() = Some("listen = [\"127.0.0.1:0\"]\n".into());
+
+    assert!(restore_last_applied_config(Some(&path), &shared).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "listen = [\"127.0.0.1:0\"]\n"
+    );
+    assert!(!restore_last_applied_config(Some(&path), &shared).unwrap());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+/// Otherwise the next attempt fails too.
+fn partial_listener_failure_releases_previously_bound_port() {
+    let first_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_addr = first_probe.local_addr().unwrap();
+    drop(first_probe);
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    let mut cfg = Config::default();
+    cfg.listen = vec![first_addr, occupied_addr];
+    cfg.do_udp = false;
+    cfg.do_tcp = true;
+    cfg.workers = 1;
+
+    let result = serve(cfg, None, None, Default::default(), None, None);
+    assert!(result.is_err(), "second occupied listener must fail");
+    let rebound = std::net::TcpListener::bind(first_addr)
+        .expect("first listener must be released after partial startup failure");
+    drop(rebound);
+    drop(occupied);
+}
+
+#[test]
+/// A handoff retires the control group before the successor serves the management socket; by
+/// then this process must no longer accept on it.
+fn the_management_api_stops_accepting_before_its_group_retires() {
+    let control = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut cfg = Config::default();
+    cfg.control_listen = Some(control);
+    cfg.listen = vec![tcp_udp_test_listeners().2];
+    cfg.workers = 1;
+    let shared = ServeShared::default();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let generation = {
+        let (shared, stop, ready) = (shared.clone(), stop.clone(), ready.clone());
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                None,
+                None,
+                shared,
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst)
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        if generation.is_finished() {
+            panic!(
+                "the generation ended: {:?}",
+                generation.join().unwrap().err()
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the generation did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // From here on only the listener's own handle keeps the socket open.
+    drop(shared.control_listener.lock_recover().take());
+    shared.control_jobs.retire_all();
+    assert!(
+        std::net::TcpStream::connect_timeout(&control, Duration::from_secs(3)).is_err(),
+        "the management API still listened after its group retired"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    generation.join().unwrap().unwrap();
+}
+
+#[test]
+/// Both management listeners serve one generation; the HTTPS one with the encrypted DNS
+/// certificate, at the public origin only.
+fn the_management_api_answers_over_http_and_https_together() {
+    use std::io::{Read as _, Write as _};
+
+    let free = || {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    };
+    let (control, https) = (free(), free());
+    let mut cfg = Config::default();
+    cfg.control_listen = Some(control);
+    cfg.control_listen_https = Some(https);
+    cfg.control_public_origins =
+        vec![onetdns_core::HttpsOrigin::parse("https://admin.example.com").unwrap()];
+    cfg.tls_self_signed_host = Some("admin.example.com".to_string());
+    cfg.listen = vec![tcp_udp_test_listeners().2];
+    cfg.workers = 1;
+    let shared = ServeShared::default();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let generation = {
+        let (shared, stop, ready) = (shared.clone(), stop.clone(), ready.clone());
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                None,
+                None,
+                shared,
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst)
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        if generation.is_finished() {
+            panic!(
+                "the generation ended: {:?}",
+                generation.join().unwrap().err()
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the generation did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut plain = std::net::TcpStream::connect(control).unwrap();
+    plain
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write!(plain, "GET /v1/auth HTTP/1.1\r\nHost: {control}\r\n\r\n").unwrap();
+    let mut response = String::new();
+    plain.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+    let mut tcp = std::net::TcpStream::connect(https).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let client = onetdns_tls::ClientConfig {
+        server_name: "admin.example.com".to_string(),
+        verify_name: true,
+        roots: None,
+        insecure_verifier: Some(
+            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
+        ),
+        alpn: vec![b"http/1.1".to_vec()],
+        ..Default::default()
+    };
+    let conn = onetdns_tls::client_handshake(&mut tcp, &client).expect("TLS 핸드셰이크");
+    let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
+    tls.write_all(b"GET /v1/auth HTTP/1.1\r\nHost: admin.example.com\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    tls.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    generation.join().unwrap().unwrap();
+    shared.control_jobs.retire_all();
+}
+
+#[test]
+/// RFC 9539 resolvers ask authoritative servers on DoT and DoQ without checking the
+/// certificate; zones served here must answer there as they do over Do53.
+fn local_zones_answer_opportunistic_dot_and_doq() {
+    use onetdns_forward::{AuthorityTransport, Encryption};
+    use onetdns_proto::{Message, Name, RData, RecordType};
+
+    let dir = std::env::temp_dir().join(format!(
+        "onetdns-adot-zone-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let zone_file = dir.join("adot.test.zone");
+    std::fs::write(
+        &zone_file,
+        "@ 300 IN SOA ns admin 1 7200 3600 1209600 3600\n\
+             @ 300 IN NS ns\n\
+             ns 300 IN A 192.0.2.53\n\
+             www 300 IN A 192.0.2.10\n",
+    )
+    .unwrap();
+
+    let dot = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let doq = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut cfg = Config::default();
+    cfg.listen = vec![tcp_udp_test_listeners().2];
+    cfg.listen_dot = vec![dot];
+    cfg.listen_doq = vec![doq];
+    cfg.tls_self_signed_host = Some("localhost".to_string());
+    cfg.upstream_urls = vec!["udp://192.0.2.1:53".to_string()];
+    cfg.release_check = false;
+    cfg.zones = vec![onetdns_config::ZoneConfig {
+        origin: "adot.test".to_string(),
+        file: Some(zone_file),
+        ..Default::default()
+    }];
+    cfg.workers = 1;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let generation = {
+        let (stop, ready) = (stop.clone(), ready.clone());
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                None,
+                None,
+                ServeShared::default(),
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst)
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        if generation.is_finished() {
+            panic!(
+                "the generation ended: {:?}",
+                generation.join().unwrap().err()
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the generation did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let query = Message::query(
+        0x5353,
+        Name::from_str("www.adot.test").unwrap(),
+        RecordType::A,
+    );
+    for (endpoint, encryption) in [(dot, Encryption::Dot), (doq, Encryption::Doq)] {
+        let response = onetdns_forward::query_server_over(
+            endpoint,
+            &query,
+            Duration::from_secs(5),
+            AuthorityTransport::Encrypted(encryption),
+            true,
+        )
+        .unwrap_or_else(|error| panic!("{encryption:?}: {error:?}"));
+        assert!(response.header.authoritative, "{encryption:?}");
+        assert_eq!(
+            response.answers.first().map(|record| &record.rdata),
+            Some(&RData::A("192.0.2.10".parse().unwrap())),
+            "{encryption:?}"
+        );
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    generation.join().unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn occupied_control_listener_fails_before_readiness() {
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    let mut cfg = Config::default();
+    cfg.control_listen = Some(occupied_addr);
+    cfg.listen = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.workers = 1;
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready_callback = ready.clone();
+    let result = serve(
+        cfg,
+        None,
+        None,
+        Default::default(),
+        None,
+        Some(Box::new(move || {
+            ready_callback.store(true, std::sync::atomic::Ordering::SeqCst);
+        })),
+    );
+    assert!(result.is_err());
+    assert!(!ready.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn occupied_enabled_tftp_listener_fails_before_readiness() {
+    let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "onetdns-tftp-startup-{}-{}",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut cfg = Config::default();
+    cfg.tftp_enable = true;
+    cfg.tftp_root = Some(root.display().to_string());
+    cfg.tftp_listen = occupied_addr;
+    cfg.listen = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.workers = 1;
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready_callback = ready.clone();
+    let result = serve(
+        cfg,
+        None,
+        None,
+        Default::default(),
+        None,
+        Some(Box::new(move || {
+            ready_callback.store(true, std::sync::atomic::Ordering::SeqCst);
+        })),
+    );
+    assert!(result.is_err());
+    assert!(!ready.load(std::sync::atomic::Ordering::SeqCst));
+    drop(occupied);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+/// The run loop restarts a failed generation with the last config, so one process runs several
+/// generations. A missing user is used, so no real privileges change.
+fn every_generation_fails_when_privileges_cannot_be_dropped() {
+    for generation in 1..=2 {
+        let mut cfg = Config::default();
+        cfg.listen = vec![UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()];
+        cfg.do_tcp = false;
+        cfg.workers = 1;
+        cfg.run_as_user = Some("onetdns-missing-test-user".into());
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_stop = stop.clone();
+        let result = serve(
+            cfg,
+            None,
+            None,
+            Default::default(),
+            Some(stop),
+            Some(Box::new(move || {
+                ready_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            })),
+        );
+        let error = match result {
+            Ok(_) => panic!("{generation}번째 세대가 권한을 내려놓지 않은 채 준비를 마쳤다"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("privileges could not be dropped"),
+            "{generation}번째 세대가 권한과 무관한 이유로 실패했다: {error}"
+        );
+    }
+}
+
+fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let content_type = if matches!(path, "/v1/config/apply" | "/v1/config/diff") {
+        "application/toml"
+    } else {
+        "application/json"
+    };
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n\
+             Authorization: Bearer hot-apply-test-token-0123456789\r\n\
+             Content-Type: {content_type}\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+#[test]
+/// The config file reverts; blocking rules swapped early would answer with rules not in the
+/// file and silently vanish at the next restart. Preflight does not read zone file contents, so
+/// this config is refused only on the swap path.
+fn failed_hot_apply_leaves_the_running_configuration_alone() {
+    let dns = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let control = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "onetdns-hot-apply-{}-{}",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://192.0.2.1:53\"]\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let cfg = Config::from_toml_str(&text).unwrap();
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let ready = ready.clone();
+        let stop = stop.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                Some(onetdns_core::SecretString::from(text)),
+                Some(path),
+                Default::default(),
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "server did not start");
+        assert!(!server.is_finished(), "server stopped before it was ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let zone = root.join("broken.zone");
+    std::fs::write(&zone, "this is not a zone file\n").unwrap();
+    let snippet = format!(
+        "block_rules = [\"||blocked.test^\"]\n\
+             [[zones]]\norigin = \"broken.test\"\nfile = \"{}\"\n",
+        zone.display().to_string().replace('\\', "/")
+    );
+    let applied = control_request(control, "POST", "/v1/config/apply", &snippet);
+    assert!(!applied.starts_with("HTTP/1.1 200"), "{applied}");
+    assert!(
+        applied.contains("Could not parse DNS zone file"),
+        "{applied}"
+    );
+
+    let explained = control_request(
+        control,
+        "POST",
+        "/v1/explain",
+        "{\"qname\":\"blocked.test\"}",
+    );
+    assert!(explained.starts_with("HTTP/1.1 200"), "{explained}");
+    assert!(!explained.contains("\"filter\":\"block"), "{explained}");
+    let effective = control_request(control, "GET", "/v1/config/effective", "");
+    assert!(!effective.contains("blocked.test"), "{effective}");
+    assert!(!effective.contains("broken.test"), "{effective}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    server.join().unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+/// Opening an extra listen address succeeds, then moving the control address to a busy port
+/// fails. A leftover new address would answer for a config not in the file; the original
+/// address must keep answering with the old blocking rules.
+fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
+    let dns = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let added = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let control = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "onetdns-hot-apply-effects-{}-{}",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://192.0.2.1:53\"]\n\
+             block_rules = [\"||old.test^\"]\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let cfg = Config::from_toml_str(&text).unwrap();
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let ready = ready.clone();
+        let stop = stop.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                Some(onetdns_core::SecretString::from(text)),
+                Some(path),
+                Default::default(),
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "server did not start");
+        assert!(!server.is_finished(), "server stopped before it was ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let snippet = format!(
+        "listen = [\"{dns}\", \"{added}\"]\n\
+             block_rules = [\"||old.test^\", \"||new.test^\"]\n\
+             control_listen = \"{occupied_addr}\"\n"
+    );
+    let applied = control_request(control, "POST", "/v1/config/apply", &snippet);
+    assert!(!applied.starts_with("HTTP/1.1 200"), "{applied}");
+    assert!(
+        applied.contains("Could not open the dashboard listening address"),
+        "{applied}"
+    );
+    assert!(!applied.contains("also failed"), "{applied}");
+
+    // If the rollback closed the socket, the address can be bound again.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match UdpSocket::bind(added) {
+            Ok(_) => break,
+            Err(error) => assert!(
+                std::time::Instant::now() < deadline,
+                "the listener opened by the failed apply is still bound: {error}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut query = vec![0x4f, 0x4e, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in ["old", "test"] {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    client.send_to(&query, dns).unwrap();
+    let mut reply = [0u8; 512];
+    let (len, _) = client.recv_from(&mut reply).unwrap();
+    assert!(len >= 12 && reply[..2] == [0x4f, 0x4e] && reply[2] & 0x80 != 0);
+
+    let explained = control_request(control, "POST", "/v1/explain", "{\"qname\":\"old.test\"}");
+    assert!(explained.contains("\"filter\":\"block"), "{explained}");
+    let resolved = control_request(control, "POST", "/v1/resolve", "{\"qname\":\"old.test\"}");
+    assert!(resolved.contains("\"rcode\":\"NXDOMAIN\""), "{resolved}");
+    let explained = control_request(control, "POST", "/v1/explain", "{\"qname\":\"new.test\"}");
+    assert!(explained.starts_with("HTTP/1.1 200"), "{explained}");
+    assert!(!explained.contains("\"filter\":\"block"), "{explained}");
+    let effective = control_request(control, "GET", "/v1/config/effective", "");
+    assert!(!effective.contains("new.test"), "{effective}");
+    assert!(!effective.contains(&added.to_string()), "{effective}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    server.join().unwrap().unwrap();
+    drop(occupied);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+/// `ecs_mode` and `ecs_custom_ip` rebuild the chain but also decide whether the client's ECS
+/// option is echoed; a feature set left on the old config would skip the echo RFC 7871 requires
+/// after ECS is turned on.
+fn hot_applied_chain_keys_reach_the_response_features() {
+    let dns = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let control = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "onetdns-hot-apply-features-{}-{}",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://192.0.2.1:53\"]\n\
+             block_rules = [\"||blocked.test^\"]\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let cfg = Config::from_toml_str(&text).unwrap();
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let ready = ready.clone();
+        let stop = stop.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                Some(onetdns_core::SecretString::from(text)),
+                Some(path),
+                Default::default(),
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "server did not start");
+        assert!(!server.is_finished(), "server stopped before it was ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Family 1 (IPv4), source prefix 24, scope prefix 0, address 192.0.2.
+    let subnet = vec![0, 1, 24, 0, 192, 0, 2];
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let echoed = |id: u16| {
+        let mut query = onetdns_proto::Message::query(
+            id,
+            onetdns_proto::Name::from_str("blocked.test").unwrap(),
+            onetdns_proto::RecordType::A,
+        );
+        let mut edns = onetdns_proto::Edns::default();
+        edns.set_client_subnet(subnet.clone());
+        query.additionals.push(edns.try_to_record().unwrap());
+        client.send_to(&query.try_encode().unwrap(), dns).unwrap();
+        let mut reply = [0u8; 512];
+        let (len, _) = client.recv_from(&mut reply).unwrap();
+        let response = onetdns_proto::Message::parse(&reply[..len]).unwrap();
+        assert_eq!(response.header.id, id);
+        response
+            .opt()
+            .and_then(onetdns_proto::Edns::from_record)
+            .and_then(|edns| edns.client_subnet().map(<[u8]>::to_vec))
+    };
+    assert_eq!(
+        echoed(1),
+        None,
+        "ECS 를 쓰지 않는 동안에는 되돌려 줄 옵션이 없습니다"
+    );
+
+    let applied = control_request(
+        control,
+        "POST",
+        "/v1/config/apply",
+        "ecs_mode = \"send\"\necs_custom_ip = \"203.0.113.1\"\n",
+    );
+    assert!(applied.contains("\"mode\":\"hot_reload\""), "{applied}");
+    assert_eq!(
+        echoed(2),
+        Some(subnet.clone()),
+        "ECS 를 켠 뒤에는 클라이언트가 보낸 옵션을 SCOPE 0 으로 되돌려 줘야 합니다"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    server.join().unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+/// Route chains are built only at generation start, so chain settings restart the service. The
+/// dashboard asks `/v1/config/diff` in the raw editor, `/v1/config/set/diff` in the settings
+/// view and `/v1/config/status` when applying the saved file, and labels follow the schema and
+/// status classification. Any of them answering hot applies without asking, so all must match
+/// what applying does.
+fn client_routes_make_chain_changes_announce_a_restart() {
+    let dns = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let control = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "onetdns-route-restart-{}-{}",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://192.0.2.1:53\"]\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n\
+             [[clients]]\nname = \"office\"\nids = [\"192.0.2.0/24\"]\n\
+             upstreams = [\"192.0.2.9\"]\n"
+    );
+    std::fs::write(&path, &text).unwrap();
+    let cfg = Config::from_toml_str(&text).unwrap();
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let ready = ready.clone();
+        let stop = stop.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                Some(onetdns_core::SecretString::from(text)),
+                Some(path),
+                Default::default(),
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "server did not start");
+        assert!(!server.is_finished(), "server stopped before it was ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let keys = |response: &str, name: &str| -> Vec<String> {
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        onetdns_core::json::parse(body)
+            .unwrap()
+            .get(name)
+            .and_then(|value| value.as_array())
+            .unwrap_or_else(|| panic!("{name} is missing: {body}"))
+            .iter()
+            .map(|key| key.as_str().unwrap().to_string())
+            .collect()
+    };
+    let schema = control_request(control, "GET", "/v1/config/schema", "");
+    let hot = keys(&schema, "hot_reload_keys");
+    let conditional = keys(&schema, "conditional_hot_reload_keys");
+    assert!(!hot.contains(&"min_ttl".to_string()), "{hot:?}");
+    assert!(
+        conditional.contains(&"min_ttl".to_string()),
+        "{conditional:?}"
+    );
+    assert!(hot.contains(&"block_rules".to_string()), "{hot:?}");
+
+    let preview = control_request(control, "POST", "/v1/config/diff", "min_ttl = 120\n");
+    assert_eq!(keys(&preview, "service_restart"), ["min_ttl"]);
+    assert!(preview.contains("\"restart_required\":true"), "{preview}");
+    let preview = control_request(
+        control,
+        "POST",
+        "/v1/config/diff",
+        "block_rules = [\"||blocked.test^\"]\n",
+    );
+    assert_eq!(keys(&preview, "hot_reload"), ["block_rules"]);
+    assert!(preview.contains("\"restart_required\":false"), "{preview}");
+
+    let preview = control_request(control, "POST", "/v1/config/set/diff", "{\"min_ttl\":120}");
+    assert_eq!(keys(&preview, "service_restart"), ["min_ttl"]);
+    assert!(preview.contains("\"restart_required\":true"), "{preview}");
+    let preview = control_request(
+        control,
+        "POST",
+        "/v1/config/set/diff",
+        "{\"block_rules\":[\"||blocked.test^\"]}",
+    );
+    assert_eq!(keys(&preview, "hot_reload"), ["block_rules"]);
+    assert!(preview.contains("\"restart_required\":false"), "{preview}");
+    let preview = control_request(control, "POST", "/v1/config/set/diff", "{\"min_ttl\":null}");
+    assert!(preview.contains("\"restart_required\":false"), "{preview}");
+    let rejected = control_request(control, "POST", "/v1/config/set/diff", "{\"no_such\":1}");
+    assert!(rejected.starts_with("HTTP/1.1 400"), "{rejected}");
+
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("min_ttl = 120\n{saved}")).unwrap();
+    let status = control_request(control, "GET", "/v1/config/status", "");
+    assert_eq!(keys(&status, "changed_keys"), ["min_ttl"]);
+    assert_eq!(keys(&status, "service_restart"), ["min_ttl"]);
+    assert!(status.contains("\"restart_required\":true"), "{status}");
+    assert_eq!(keys(&status, "conditional_hot_reload_keys"), conditional);
+    let preview = control_request(control, "POST", "/v1/config/set/diff", "{\"min_ttl\":120}");
+    assert!(keys(&preview, "effective_changed").is_empty(), "{preview}");
+    assert!(preview.contains("\"restart_required\":false"), "{preview}");
+    let applied = control_request(control, "POST", "/v1/config/set", "{\"min_ttl\":120}");
+    assert!(applied.contains("\"mode\":\"no_change\""), "{applied}");
+    let preview = control_request(
+        control,
+        "POST",
+        "/v1/config/set/diff",
+        "{\"block_rules\":[\"||blocked.test^\"]}",
+    );
+    assert_eq!(keys(&preview, "hot_reload"), ["block_rules"]);
+    assert_eq!(keys(&preview, "service_restart"), ["min_ttl"]);
+    assert!(preview.contains("\"restart_required\":true"), "{preview}");
+    std::fs::write(&path, saved).unwrap();
+
+    let applied = control_request(control, "POST", "/v1/config/apply", "min_ttl = 120\n");
+    assert!(
+        applied.contains("\"mode\":\"service_restart\""),
+        "{applied}"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    server.join().unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

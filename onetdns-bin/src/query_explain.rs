@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use onetdns_config::{BackendKind, Config};
 
 use crate::native_config::qtype_numbers;
-use crate::{authority_sources_configured, localtime, native};
+use crate::{localtime, native};
 
 /// Without sending a query.
 pub(crate) fn simulate_policy(
@@ -227,7 +227,8 @@ pub(crate) fn explain_query(
     ));
 
     let backend = backend_label(cfg.backend);
-    let authority = authority_sources_configured(cfg)
+    let authority = cfg
+        .has_zone_sources()
         .then(|| zones.zone_for(&name))
         .flatten()
         .map(|zone| zone.origin().to_ascii_lower());

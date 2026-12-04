@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::fs::{read_bytes_limited, read_text_limited};
 use onetdns_core::MutexExt;
 use onetdns_forward::ohttp::GatewayKey;
 use zeroize::Zeroizing;
@@ -18,9 +19,8 @@ use crate::odoh::{ObliviousDoh, OdohProxy, OdohTarget};
 use crate::ohttp::OhttpRelays;
 use crate::tls_material::{control_tls_config, native_tls_config, native_tls_material};
 use crate::{
-    connection_limit, dnscrypt, doh, doh3, doq, dot, native, plain_dns_worker_counts,
-    quic_listener, quic_memory, read_bytes_limited, read_text_limited, sleep_or_shutdown,
-    track_service_thread, LOCAL_CA_MAX_BYTES,
+    connection_limit, dnscrypt, doh, doh3, doq, dot, native, quic_listener, quic_memory, qworker,
+    threads, LOCAL_CA_MAX_BYTES,
 };
 
 /// The provider name and public key DNSCrypt clients must trust; `None` while no DNSCrypt listener
@@ -775,7 +775,7 @@ pub(crate) fn reconcile_listeners(
         .map(|count| count.get())
         .unwrap_or(1);
     let (udp_workers, tcp_acceptors) =
-        plain_dns_worker_counts(cfg.workers, cfg.backend, available_cpus);
+        qworker::plain_dns_worker_counts(cfg.workers, cfg.backend, available_cpus);
 
     let mut plain = set.plain.lock_recover();
     let wanted_plain: Vec<(String, SocketAddr)> = cfg
@@ -1100,7 +1100,7 @@ pub(crate) fn spawn_tls_cert_watch(
         .spawn(move || {
             let mut last_error: Option<String> = None;
             loop {
-                if sleep_or_shutdown(TLS_CERT_WATCH_SECS, &shutdown) {
+                if threads::sleep_or_shutdown(TLS_CERT_WATCH_SECS, &shutdown) {
                     break;
                 }
                 let Some(current) = slots.lock_recover().clone() else {
@@ -1182,7 +1182,7 @@ pub(crate) fn reconcile_dnscrypt(
     let available_cpus = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
-    let (workers, _) = plain_dns_worker_counts(0, cfg.backend, available_cpus);
+    let (workers, _) = qworker::plain_dns_worker_counts(0, cfg.backend, available_cpus);
     let wanted: Vec<(String, SocketAddr)> = cfg
         .listen_dnscrypt
         .iter()
@@ -1278,7 +1278,7 @@ pub(crate) fn reconcile_dnscrypt(
             let thread = std::thread::Builder::new()
                 .name("dnscrypt-cert-refresh".into())
                 .spawn(move || loop {
-                    if sleep_or_shutdown((DNSCRYPT_CERT_VALID_SECS / 2) as u64, &stop) {
+                    if threads::sleep_or_shutdown((DNSCRYPT_CERT_VALID_SECS / 2) as u64, &stop) {
                         break;
                     }
                     provider.reissue_cert(DNSCRYPT_CERT_VALID_SECS);
@@ -1290,7 +1290,7 @@ pub(crate) fn reconcile_dnscrypt(
                 .map_err(|error| {
                     format!("Could not start the DNSCrypt certificate renewal task: {error}")
                 })?;
-            track_service_thread(tracker, thread);
+            threads::track_service_thread(tracker, thread);
         }
         // The spec sends certificate lookups and truncated-response retries over TCP, and UDP alone
         // would break them, so the same address listens on both.
@@ -1746,7 +1746,7 @@ pub(crate) mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let config_path = Some(dir.join(CONFIG_FILE_NAME));
-        let addr = crate::tests::tcp_udp_test_listeners().2;
+        let addr = crate::testing::tcp_udp_test_listeners().2;
         let cfg = Config {
             listen_dnscrypt: vec![addr],
             ..Config::default()

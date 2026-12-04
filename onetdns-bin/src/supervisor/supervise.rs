@@ -393,13 +393,13 @@ fn trial_after_update(version: &str) -> Option<Trial> {
 /// Without a config path, finds or creates the config file and gives the workers that path.
 pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     let config_path = match config_path {
-        None if !no_web => crate::ensure_auto_config()?,
+        None if !no_web => crate::auto_config::ensure_auto_config()?,
         given => given,
     };
     supervise(
         config_path,
         no_web,
-        crate::install_shutdown_handler(),
+        crate::shutdown::install_shutdown_handler(),
         &mut || {},
         None,
     )

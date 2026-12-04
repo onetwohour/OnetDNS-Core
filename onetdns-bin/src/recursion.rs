@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_core::fs::read_text_limited;
 
 use crate::error::{BoxResult, Context};
-use crate::{read_text_limited, resolver_chain, sleep_or_shutdown, LOCAL_STATE_MAX_BYTES};
+use crate::threads::sleep_or_shutdown;
+use crate::{resolver_chain, LOCAL_STATE_MAX_BYTES};
 
 pub(crate) fn recursor_roots(cfg: &Config) -> Vec<SocketAddr> {
     if cfg.root_hints.is_empty() {
@@ -364,7 +366,7 @@ pub(crate) fn spawn_rfc5011(
                     // An empty state would replace the configured anchors, and the next start fails.
                     if mgr.keys.is_empty() {
                         onetdns_core::warn!(event = "dnssec.rfc5011_no_matching_key", "No fetched root DNSKEY matches the trust anchors, so RFC 5011 has no key to track; retrying next cycle");
-                    } else if let Err(e) = crate::atomic_write(&anchor_file, mgr.serialize().as_bytes()) {
+                    } else if let Err(e) = crate::atomic_file::atomic_write(&anchor_file, mgr.serialize().as_bytes()) {
 
                         mgr = previous_mgr;
                         onetdns_core::warn!(event = "dnssec.rfc5011_save_failed", error = %e, "Could not save RFC 5011 trust anchor state; reverted the in-memory change too");

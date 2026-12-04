@@ -1,4 +1,5 @@
-//! Management API: control tokens and dashboard accounts.
+//! Management API: control tokens, dashboard accounts, and the setup code that lets the first
+//! account be created.
 
 use super::*;
 use crate::config_edit::{
@@ -100,13 +101,87 @@ impl ControlDeps {
     /// Writes the first admin account and removes the setup code file.
     pub(super) fn user_create(&self, name: &str, hash: &str) -> Result<String, String> {
         let result = self.edit_config(|text| append_user_block(text, name, hash))?;
-        if let Some(code_file) = crate::setup_code_path(self.config_path.as_deref()) {
-            crate::remove_setup_code_file(&code_file);
+        if let Some(code_file) = setup_code_path(self.config_path.as_deref()) {
+            remove_setup_code_file(&code_file);
         }
         Ok(format!(
             "{{\"created\":true,\"mode\":\"{}\",\"restart_required\":{}}}",
             result.mode.as_str(),
             result.mode.restart_required()
         ))
+    }
+}
+
+/// Next to the config file.
+const SETUP_CODE_FILE_NAME: &str = "setup-code.txt";
+
+/// `None` without a config file. Next to the config file rather than the executable: the
+/// executable's folder is often readable or writable by other users, the config folder already
+/// holds secrets such as the control token and only the service account reads it, and instances
+/// of one executable with different configs keep their codes apart.
+fn setup_code_path(config_path: Option<&std::path::Path>) -> Option<PathBuf> {
+    let dir = config_path?.parent()?;
+    let dir = if dir.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        dir
+    };
+    Some(dir.join(SETUP_CODE_FILE_NAME))
+}
+
+/// Issues the code while there is no account; with accounts, removes a leftover code file. Logs
+/// only the file path, since logs are often more widely readable than the config folder.
+pub(crate) fn issue_setup_code(
+    auth: &onetdns_control::Auth,
+    config_path: Option<&std::path::Path>,
+) {
+    let path = setup_code_path(config_path);
+    if auth.has_users() {
+        auth.clear_setup_code();
+        if let Some(path) = path {
+            remove_setup_code_file(&path);
+        }
+        return;
+    }
+    let Some(path) = path else {
+        auth.clear_setup_code();
+        onetdns_core::warn!(
+            event = "console.setup_code_unavailable",
+            "No configuration file, so there is nowhere to write a setup code. Add a [[users]] entry to create the first dashboard account"
+        );
+        return;
+    };
+    let code: String = gen_token().chars().take(32).collect();
+    match atomic_write_private(&path, format!("{code}\n").as_bytes()) {
+        Ok(()) => {
+            auth.set_setup_code(&code, path.display().to_string());
+            onetdns_core::warn!(
+                event = "console.setup_code_issued",
+                path = %path.display(),
+                "No dashboard account exists yet. Open the dashboard and enter the setup code from this file to create the first administrator"
+            );
+        }
+        Err(error) => {
+            auth.clear_setup_code();
+            onetdns_core::error!(
+                event = "console.setup_code_write_failed",
+                path = %path.display(),
+                %error,
+                "Could not write the setup code, so the dashboard cannot create the first account"
+            );
+        }
+    }
+}
+
+fn remove_setup_code_file(path: &std::path::Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => onetdns_core::warn!(
+            event = "console.setup_code_remove_failed",
+            path = %path.display(),
+            %error,
+            "Could not delete the used setup code file. It no longer works; delete it by hand"
+        ),
     }
 }

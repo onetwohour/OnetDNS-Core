@@ -783,7 +783,7 @@ pub(super) fn prepare_worker() -> BoxResult<()> {
             if unsafe { win32::WaitForSingleObject(raw(&event), win32::INFINITE) }
                 == win32::WAIT_OBJECT_0
             {
-                crate::request_shutdown();
+                crate::shutdown::request_shutdown();
             }
         })
         .with_context(|| "Could not watch for the supervisor's stop request")?;

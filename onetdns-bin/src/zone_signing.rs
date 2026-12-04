@@ -3,14 +3,14 @@
 use std::sync::Arc;
 
 use onetdns_config::Config;
+use onetdns_core::fs::read_text_limited;
 use zeroize::Zeroizing;
 
 use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
 use crate::config_apply::SecondaryRestart;
 use crate::edge::EdgeServices;
-use crate::{
-    read_text_limited, rollover, sleep_or_shutdown, LOCAL_KEY_MAX_BYTES, LOCAL_STATE_MAX_BYTES,
-};
+use crate::threads::sleep_or_shutdown;
+use crate::{rollover, LOCAL_KEY_MAX_BYTES, LOCAL_STATE_MAX_BYTES};
 
 pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBuf {
     zc.dnssec_key.clone().unwrap_or_else(|| {
