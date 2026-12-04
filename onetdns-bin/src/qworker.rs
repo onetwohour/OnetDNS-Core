@@ -11,8 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use onetdns_core::Sent;
 use onetdns_proto::{Message, ResponseCode};
-use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
+use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
 use crate::native::NativeServer;
 
@@ -51,6 +52,19 @@ pub struct QueryDone {
 pub struct ResolvedAnswer {
     pub wire: Vec<u8>,
     pub max_age: u32,
+}
+
+/// Keeps the response for the transport that queued the query.
+struct Reply(Option<ResolvedAnswer>);
+
+impl Transmit for Reply {
+    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+        let answer = self.0.insert(ResolvedAnswer {
+            wire: response.try_encode().ok()?,
+            max_age: crate::doh::http_freshness_secs(response),
+        });
+        Some(Sent::whole(&answer.wire))
+    }
 }
 
 pub type ResolveFn = Arc<dyn Fn(&QueryJob) -> Option<ResolvedAnswer> + Send + Sync>;
@@ -283,17 +297,9 @@ pub fn handler_resolver(handler: Arc<NativeServer>) -> ResolveFn {
             authenticated: job.authenticated,
             auth_identity: job.auth_identity.clone(),
         };
-        let mut answer = None;
-        handler.respond(&req, &ctx, &mut |response| {
-            let wire = response.try_encode().ok()?;
-            let sent = onetdns_core::Sent::whole(wire.len());
-            answer = Some(ResolvedAnswer {
-                wire,
-                max_age: crate::doh::http_freshness_secs(response),
-            });
-            Some(sent)
-        });
-        answer
+        let mut reply = Reply(None);
+        handler.respond(&req, &ctx, &mut reply);
+        reply.0
     })
 }
 

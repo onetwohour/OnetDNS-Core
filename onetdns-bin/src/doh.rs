@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
+use onetdns_core::Sent;
 use onetdns_proto::Message;
-use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
+use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 use onetdns_tls::{server_handshake, ServerConfig, TlsStream};
 
 use crate::connection_limit::{
@@ -109,6 +110,16 @@ fn doh_answer(response: &Message) -> Result<onetdns_http2::DohAnswer, &'static s
         body: response.try_encode().map_err(|_| "502")?,
         max_age: http_freshness_secs(response),
     })
+}
+
+/// The response as an HTTP body; one that cannot be encoded becomes a 502.
+struct Body(Option<Result<onetdns_http2::DohAnswer, &'static str>>);
+
+impl Transmit for Body {
+    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+        let answer = self.0.insert(doh_answer(response)).as_ref().ok()?;
+        Some(Sent::whole(&answer.body))
+    }
 }
 
 /// Serves DoH on the bound `listener`, the `oblivious` services, and the management server while
@@ -244,17 +255,9 @@ fn serve_conn(
             authenticated: tls_authenticated,
             auth_identity: tls_auth_identity.clone(),
         };
-        let mut answer = None;
-        handler.respond(&request, &ctx, &mut |response| {
-            let encoded = doh_answer(response);
-            let sent = encoded
-                .as_ref()
-                .ok()
-                .map(|doh| onetdns_core::Sent::whole(doh.body.len()));
-            answer = Some(encoded);
-            sent
-        });
-        answer.transpose()
+        let mut body = Body(None);
+        handler.respond(&request, &ctx, &mut body);
+        body.0.transpose()
     };
     let dns = |q: &[u8],
                path_client_id: Option<&str>|

@@ -248,6 +248,40 @@ impl Resolver for StaticFirst {
     }
 }
 
+/// A stream transport for tests: encodes each response whole and keeps the last. It takes the
+/// first `room` responses and fails on the next.
+struct Stream {
+    wire: Vec<u8>,
+    /// Responses the handler tried to send.
+    offered: usize,
+    room: usize,
+}
+
+impl Stream {
+    fn open() -> Self {
+        Self::taking(usize::MAX)
+    }
+
+    fn taking(room: usize) -> Self {
+        Stream {
+            wire: Vec::new(),
+            offered: 0,
+            room,
+        }
+    }
+}
+
+impl onetdns_runtime::Transmit for Stream {
+    fn send(&mut self, response: &Message) -> Option<onetdns_core::Sent<'_>> {
+        self.offered += 1;
+        if self.offered > self.room {
+            return None;
+        }
+        self.wire = response.try_encode().ok()?;
+        Some(onetdns_core::Sent::whole(&self.wire))
+    }
+}
+
 pub(crate) fn update_features(server: &NativeServer, update: impl FnOnce(&mut NativeFeatures)) {
     let mut features = (*server.features.load()).clone();
     update(&mut features);
@@ -2861,13 +2895,13 @@ fn axfr_large_zone_streams_multiple_envelopes() {
     let rebuilt = onetdns_authority::Zone::from_records(all).expect("재조립 영역 구성");
     assert_eq!(rebuilt.soa().serial, 1);
 
-    let mut streamed = 0usize;
-    let completed = srv.handle_stream(&axfr, &tcp, &mut |_| {
-        streamed += 1;
-        None
-    });
+    let mut closed = Stream::taking(0);
+    let completed = srv.handle_stream(&axfr, &tcp, &mut closed);
     assert!(!completed, "전송 중단을 즉시 전파");
-    assert_eq!(streamed, 1, "나머지 AXFR envelope을 미리 생성하지 않음");
+    assert_eq!(
+        closed.offered, 1,
+        "나머지 AXFR envelope을 미리 생성하지 않음"
+    );
 
     let first = srv.handle(&axfr, &tcp).unwrap();
     assert_eq!(first.answers.first().unwrap().rtype, RecordType::SOA);
@@ -4661,16 +4695,15 @@ fn acl_drop_withholds_zone_transfers() {
         Some(true),
         "버린 클라이언트의 영역 전송을 미리 인코딩한 경로가 처리했습니다"
     );
-    let completed = srv.handle_stream(&axfr, &tcp, &mut |_| {
-        emitted += 1;
-        Some(0)
-    });
+    let mut out = Stream::open();
+    let completed = srv.handle_stream(&axfr, &tcp, &mut out);
     assert!(
         !completed,
         "버린 클라이언트의 영역 전송을 끝까지 보냈습니다"
     );
     assert_eq!(
-        emitted, 0,
+        (emitted, out.offered),
+        (0, 0),
         "버린 클라이언트에게 영역 전송 응답을 보냈습니다"
     );
 }
@@ -4888,19 +4921,13 @@ fn structured_responses_log_the_size_that_went_out() {
     let s = server("||blocked.test^\n").with_recorder(Some(recorder));
     let mut sizes = Vec::new();
     for name in ["blocked.test", "other.test"] {
-        let mut size = 0;
-        assert!(s.respond(&q(name), &ctx(), &mut |response| {
-            size = response.try_encode().unwrap().len();
-            Some(onetdns_core::Sent::whole(size))
-        }));
-        sizes.push((name, size));
+        let mut out = Stream::open();
+        assert!(s.respond(&q(name), &ctx(), &mut out));
+        sizes.push((name, out.wire.len()));
     }
-    let mut size = 0;
-    assert!(s.handle_stream(&q("stream.test"), &ctx(), &mut |response| {
-        size = response.try_encode().unwrap().len();
-        Some(size)
-    }));
-    sizes.push(("stream.test", size));
+    let mut out = Stream::open();
+    assert!(s.handle_stream(&q("stream.test"), &ctx(), &mut out));
+    sizes.push(("stream.test", out.wire.len()));
     for (name, size) in sizes {
         let event = wait_for_event(&stats, &format!("{name}."));
         assert_eq!(
@@ -4917,20 +4944,15 @@ fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
     let (recorder, stats) = querylog_recorder();
     let s = server("||cut.test^$dnsrewrite=192.0.2.7\n").with_recorder(Some(recorder));
     let request = q("cut.test");
-    // Fits the question but not the answer.
-    let limit = 40;
     let mut wire = onetdns_proto::Writer::new();
-    assert!(s.respond(&request, &ctx(), &mut |response| {
-        assert!(
-            !response.answers.is_empty() && response.try_encode().unwrap().len() > limit,
-            "대조군이 무효입니다: 자를 필요가 없는 응답입니다"
-        );
-        Some(onetdns_runtime::encode_within(
-            &request, response, &mut wire, limit,
-        ))
-    }));
+    // Fits the question but not the answer.
+    let mut out = onetdns_runtime::Datagram::within(&request, &mut wire, 40);
+    assert!(s.respond(&request, &ctx(), &mut out));
     let sent = Message::parse(&wire.buf).unwrap();
-    assert!(sent.header.truncated && sent.answers.is_empty());
+    assert!(
+        sent.header.truncated && sent.answers.is_empty(),
+        "대조군이 무효입니다: 응답이 잘리지 않았습니다"
+    );
 
     let event = wait_for_event(&stats, "cut.test.");
     assert_ne!(
@@ -4943,6 +4965,54 @@ fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
         "클라이언트가 받지 못한 답이 기록에 남았습니다"
     );
     assert_eq!(usize::from(event.response_size), wire.buf.len());
+}
+
+#[test]
+/// dnstap gets the bytes the client got, not the response before the transport cut it.
+fn dnstap_logs_the_response_as_it_went_out() {
+    let dir = std::env::temp_dir().join(format!(
+        "onetdns-dnstap-sent-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tap.fstrm");
+    let _ = std::fs::remove_file(&path);
+    let s = server("||cut.test^$dnsrewrite=192.0.2.7\n");
+    update_features(&s, |features| {
+        features.dnstap = Some(Arc::new(
+            onetdns_control::DnstapWriter::create(&path, "test").unwrap(),
+        ));
+    });
+    let request = q("cut.test");
+    let whole = s.handle(&request, &ctx()).unwrap().try_encode().unwrap();
+    let mut wire = onetdns_proto::Writer::new();
+    let mut out = onetdns_runtime::Datagram::within(&request, &mut wire, 40);
+    assert!(s.respond(&request, &ctx(), &mut out));
+    assert_ne!(
+        wire.buf, whole,
+        "대조군이 무효입니다: 응답이 잘리지 않았습니다"
+    );
+
+    let holds = |file: &[u8], wire: &[u8]| file.windows(wire.len()).any(|bytes| bytes == wire);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let logged = loop {
+        let file = std::fs::read(&path).unwrap_or_default();
+        if holds(&file, &wire.buf) || Instant::now() > deadline {
+            break file;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        holds(&logged, &wire.buf),
+        "dnstap 에 클라이언트가 받은 응답이 없습니다"
+    );
+    assert!(
+        !holds(&logged, &whole),
+        "dnstap 에 클라이언트가 받지 못한 답이 남았습니다"
+    );
 }
 
 #[test]
@@ -5851,10 +5921,12 @@ fn reactor_lane_records_query_events_like_the_sync_path() {
         let request = Message::query(0x44, ApName::from_str(qname).unwrap(), ApRt::A);
 
         let (sync_server, sync_stats) = parity_server_recording(authority, false);
-        let responded = sync_server.respond(&request, &ctx(), &mut |response| {
-            let mut w = onetdns_proto::Writer::new();
-            Some(onetdns_runtime::encode_limited(&request, response, &mut w))
-        });
+        let mut w = onetdns_proto::Writer::new();
+        let responded = sync_server.respond(
+            &request,
+            &ctx(),
+            &mut onetdns_runtime::Datagram::new(&request, &mut w),
+        );
         assert!(responded, "동기 응답");
         let sync_events = drain_recent(&sync_stats);
 

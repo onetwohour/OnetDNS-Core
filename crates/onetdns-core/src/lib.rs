@@ -80,17 +80,18 @@ pub fn alloc_class_size(size: usize, align: usize) -> usize {
 }
 
 /// A response as it went out to the client.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Sent {
-    pub bytes: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sent<'a> {
+    /// The DNS message, without the transport's framing or encryption.
+    pub wire: &'a [u8],
     /// It did not fit, so it went out cut, with TC set and without its answers.
     pub truncated: bool,
 }
 
-impl Sent {
-    pub fn whole(bytes: usize) -> Sent {
+impl<'a> Sent<'a> {
+    pub fn whole(wire: &'a [u8]) -> Self {
         Sent {
-            bytes,
+            wire,
             truncated: false,
         }
     }

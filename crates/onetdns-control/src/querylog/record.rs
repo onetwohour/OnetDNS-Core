@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use onetdns_core::{Sent, Transport};
+use onetdns_core::Transport;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 use crate::metrics::{Action, AnonymizePrefixes};
@@ -335,18 +335,18 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     out[start + LEN..start + LEN + 2].copy_from_slice(&len.to_le_bytes());
 }
 
-/// Completes `record`, the only record in it, encoded before the response was. A response the
-/// transport cut reached the client without its answers, so the record drops them. A full record
-/// goes without the size.
-pub(crate) fn add_response(record: &mut Vec<u8>, sent: Sent) {
-    if sent.truncated {
+/// Completes `record`, the only record in it, encoded before the response was, with the `bytes`
+/// that went out. A response the transport `truncated` reached the client without its answers, so
+/// the record drops them. A full record goes without the size.
+pub(crate) fn add_response(record: &mut Vec<u8>, bytes: usize, truncated: bool) {
+    if truncated {
         let flags = u16::from_le_bytes([record[FLAGS], record[FLAGS + 1]]) | flag::TRUNCATED;
         record[FLAGS..FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
         if let Some(answers) = field_span(record, Tag::Answers) {
             record.drain(answers);
         }
     }
-    let size = u16::try_from(sent.bytes).unwrap_or(u16::MAX);
+    let size = u16::try_from(bytes).unwrap_or(u16::MAX);
     if size != 0 && room(record, 0) >= 5 {
         record.push(Tag::ResponseSize as u8);
         record.extend_from_slice(&2u16.to_le_bytes());
@@ -1023,13 +1023,7 @@ mod tests {
         };
         for truncated in [false, true] {
             let mut bytes = encode_one("a.example", &before);
-            add_response(
-                &mut bytes,
-                Sent {
-                    bytes: 300,
-                    truncated,
-                },
-            );
+            add_response(&mut bytes, 300, truncated);
             let record = RecordView::parse(&bytes).expect("고친 레코드를 읽지 못했다");
             assert_eq!(record.bytes().len(), bytes.len());
             assert_eq!(record.response_size(), 300);

@@ -60,8 +60,9 @@ struct Pending {
 pub struct PendingResponse<'a> {
     /// None without a recorder, or inside another one, which then keeps the record.
     recorder: Option<&'a Recorder>,
-    /// Nothing until a response goes out.
-    sent: Sent,
+    /// What went out so far; a zone transfer sends several messages.
+    bytes: usize,
+    truncated: bool,
 }
 
 impl<'a> PendingResponse<'a> {
@@ -71,12 +72,14 @@ impl<'a> PendingResponse<'a> {
         });
         PendingResponse {
             recorder,
-            sent: Sent::default(),
+            bytes: 0,
+            truncated: false,
         }
     }
 
-    pub fn sent(&mut self, sent: Sent) {
-        self.sent = sent;
+    pub fn sent(&mut self, sent: Sent<'_>) {
+        self.bytes = self.bytes.saturating_add(sent.wire.len());
+        self.truncated |= sent.truncated;
     }
 }
 
@@ -94,7 +97,7 @@ impl Drop for PendingResponse<'_> {
             if pending.record.is_empty() {
                 return;
             }
-            record::add_response(&mut pending.record, self.sent);
+            record::add_response(&mut pending.record, self.bytes, self.truncated);
             recorder.push(
                 &pending.record,
                 pending.transport,
@@ -5170,11 +5173,11 @@ mod tests {
             record("kept.example", 0);
             {
                 let mut inner = PendingResponse::open(Some(&recorder));
-                inner.sent(Sent::whole(1));
+                inner.sent(Sent::whole(&[0]));
             }
             record("second.example", 0);
             record("known.example", 77);
-            pending.sent(Sent::whole(300));
+            pending.sent(Sent::whole(&[0; 300]));
         }
         {
             let _unsent = PendingResponse::open(Some(&recorder));

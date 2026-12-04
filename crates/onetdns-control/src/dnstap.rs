@@ -176,16 +176,22 @@ impl DnstapWriter {
         self.stream.backlog.lost.load(Ordering::Relaxed)
     }
 
-    /// Records one response sent to a client. Never waits: a frame the queue cannot take is
-    /// dropped and counted.
+    /// Records a response sent to a client just now, for a query that arrived at `received`.
+    /// Never waits: a frame the queue cannot take is dropped and counted.
     pub fn log_client_response(
         &self,
         client: SocketAddr,
         proto: DnstapProtocol,
-        query_time: SystemTime,
+        received: SystemTime,
         response_wire: &[u8],
     ) {
-        let msg = encode_message(client, proto.code(), query_time, response_wire);
+        let msg = encode_message(
+            client,
+            proto.code(),
+            received,
+            SystemTime::now(),
+            response_wire,
+        );
         let frame = encode_dnstap(&self.identity, &self.version, &msg);
         let backlog = &self.stream.backlog;
         let len = frame.len();
@@ -265,7 +271,8 @@ fn pb_fixed32(out: &mut Vec<u8>, field: u32, v: u32) {
 fn encode_message(
     client: SocketAddr,
     proto_code: u64,
-    qtime: SystemTime,
+    received: SystemTime,
+    sent: SystemTime,
     response_wire: &[u8],
 ) -> Vec<u8> {
     let mut m = Vec::new();
@@ -278,14 +285,19 @@ fn encode_message(
     pb_uint(&mut m, 3, proto_code);
     pb_bytes(&mut m, 4, &addr);
     pb_uint(&mut m, 6, client.port() as u64);
-    let (sec, nsec) = match qtime.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => (d.as_secs(), d.subsec_nanos()),
-        Err(_) => (0, 0),
-    };
-    pb_uint(&mut m, 8, sec);
-    pb_fixed32(&mut m, 9, nsec);
+    pb_time(&mut m, 8, received);
+    pb_time(&mut m, 12, sent);
     pb_bytes(&mut m, 14, response_wire);
     m
+}
+
+/// A time as the schema stores it: seconds since the epoch in `field`, nanoseconds in the next.
+fn pb_time(out: &mut Vec<u8>, field: u32, time: SystemTime) {
+    let since = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    pb_uint(out, field, since.as_secs());
+    pb_fixed32(out, field + 1, since.subsec_nanos());
 }
 
 fn encode_dnstap(identity: &[u8], version: &[u8], message: &[u8]) -> Vec<u8> {
@@ -386,33 +398,51 @@ mod tests {
         );
     }
 
-    fn pb_find_bytes(buf: &[u8], field: u32) -> Option<Vec<u8>> {
+    #[derive(Debug, PartialEq)]
+    enum Pb {
+        Varint(u64),
+        Fixed32(u32),
+        Bytes(Vec<u8>),
+    }
+
+    fn pb_find(buf: &[u8], field: u32) -> Option<Pb> {
         let mut p = 0;
         while p < buf.len() {
             let (key, n) = read_varint(&buf[p..])?;
             p += n;
-            let f = (key >> 3) as u32;
-            let wire = (key & 7) as u32;
-            match wire {
+            let value = match key & 7 {
                 0 => {
-                    let (_, n) = read_varint(&buf[p..])?;
+                    let (v, n) = read_varint(&buf[p..])?;
                     p += n;
+                    Pb::Varint(v)
                 }
-                5 => p += 4,
+                5 => {
+                    let v = u32::from_le_bytes(buf.get(p..p + 4)?.try_into().ok()?);
+                    p += 4;
+                    Pb::Fixed32(v)
+                }
                 2 => {
                     let (len, n) = read_varint(&buf[p..])?;
                     p += n;
                     let end = p + len as usize;
                     let v = buf.get(p..end)?.to_vec();
-                    if f == field {
-                        return Some(v);
-                    }
                     p = end;
+                    Pb::Bytes(v)
                 }
                 _ => return None,
+            };
+            if key >> 3 == u64::from(field) {
+                return Some(value);
             }
         }
         None
+    }
+
+    fn pb_find_bytes(buf: &[u8], field: u32) -> Option<Vec<u8>> {
+        match pb_find(buf, field)? {
+            Pb::Bytes(v) => Some(v),
+            _ => None,
+        }
     }
 
     fn read_varint(buf: &[u8]) -> Option<(u64, usize)> {
@@ -431,14 +461,25 @@ mod tests {
     #[test]
     fn protobuf_message_roundtrips_response_wire() {
         let resp = b"\xAB\xCD fake dns response wire";
-        let m = encode_message(
-            "203.0.113.9:5353".parse().unwrap(),
-            1,
-            SystemTime::UNIX_EPOCH,
-            resp,
-        );
+        // Windows keeps time in 100 ns steps.
+        let received = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 500);
+        let sent = received + Duration::from_millis(3);
+        let m = encode_message("203.0.113.9:5353".parse().unwrap(), 1, received, sent, resp);
 
         assert_eq!(pb_find_bytes(&m, 14).as_deref(), Some(resp.as_slice()));
+        assert_eq!(
+            (pb_find(&m, 8), pb_find(&m, 9)),
+            (Some(Pb::Varint(1_700_000_000)), Some(Pb::Fixed32(500))),
+            "query_time 이 질의가 도착한 시각이 아닙니다"
+        );
+        assert_eq!(
+            (pb_find(&m, 12), pb_find(&m, 13)),
+            (
+                Some(Pb::Varint(1_700_000_000)),
+                Some(Pb::Fixed32(3_000_500))
+            ),
+            "response_time 이 응답을 보낸 시각이 아닙니다"
+        );
 
         assert_eq!(pb_find_bytes(&m, 4), Some(vec![203, 0, 113, 9]));
 

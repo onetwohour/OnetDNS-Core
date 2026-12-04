@@ -1,15 +1,19 @@
 //! Records query results to metrics, dnstap, and the query log.
 
 use std::borrow::Cow;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::time::SystemTime;
 
-use onetdns_control::{flag, Action, Answers, EventDiag, QueryName, Rcode, Recorder};
-use onetdns_core::{ClientInfo, DropReason, MatchStage};
+use onetdns_control::{
+    flag, Action, Answers, DnstapProtocol, DnstapWriter, EventDiag, QueryName, Rcode, Recorder,
+};
+use onetdns_core::{ClientInfo, DropReason, MatchStage, Sent};
 use onetdns_forward::ResponseSource;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt, ResponseCode};
+use onetdns_runtime::RequestCtx;
 
-use crate::native::query::RuleMatch;
-use crate::native::NativeServer;
+use crate::native::query::{dnstap_proto, RuleMatch};
+use crate::native::{NativeFeatures, NativeServer};
 use crate::wirecache::ScannedQuery;
 
 /// The rule and list behind a filter verdict, held until recorded.
@@ -121,6 +125,31 @@ pub(crate) fn wire_rcode(wire: &[u8]) -> Rcode {
 
 pub(crate) fn wire_size(wire: &[u8]) -> u16 {
     u16::try_from(wire.len()).unwrap_or(u16::MAX)
+}
+
+/// dnstap for one query: logs each response as it goes out.
+pub(crate) struct Tap<'a> {
+    writer: &'a DnstapWriter,
+    client: SocketAddr,
+    protocol: DnstapProtocol,
+    received: SystemTime,
+}
+
+impl<'a> Tap<'a> {
+    /// None while dnstap is off.
+    pub(crate) fn open(features: &'a NativeFeatures, ctx: &RequestCtx) -> Option<Self> {
+        Some(Tap {
+            writer: features.dnstap.as_deref()?,
+            client: ctx.src,
+            protocol: dnstap_proto(ctx.transport),
+            received: SystemTime::now(),
+        })
+    }
+
+    pub(crate) fn sent(&self, sent: Sent<'_>) {
+        self.writer
+            .log_client_response(self.client, self.protocol, self.received, sent.wire);
+    }
 }
 
 impl NativeServer {

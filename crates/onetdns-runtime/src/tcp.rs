@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ClientCounts;
 use onetdns_core::tcp::DRAIN_IDLE;
-use onetdns_core::IpNet;
+use onetdns_core::{IpNet, Sent};
 use onetdns_proto::{Message, Writer};
 
-use crate::{Handler, RequestCtx, Transport, WireDisposition};
+use crate::{Handler, RequestCtx, Transmit, Transport, WireDisposition};
 
 const PROXY_HEADER_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -31,6 +31,28 @@ const MAX_CONNECTION_QUEUE: usize = 4096;
 /// Behind a proxy every connection comes from the proxy's address, so the per-client limit is
 /// raised.
 const MAX_PROXY_CONNECTIONS_PER_IP: usize = 64;
+
+/// Sends each response as a length-prefixed message; one that cannot be encoded becomes a
+/// SERVFAIL.
+struct Frames<'a, S> {
+    request: &'a Message,
+    writer: &'a mut Writer,
+    stream: &'a mut S,
+}
+
+impl<S: Write> Transmit for Frames<'_, S> {
+    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+        self.writer.clear();
+        if response.try_encode_into(self.writer).is_err() {
+            self.writer.clear();
+            crate::encoding_failure_response(self.request)
+                .try_encode_into(self.writer)
+                .ok()?;
+        }
+        write_dns_frame(self.stream, &self.writer.buf).ok()?;
+        Some(Sent::whole(&self.writer.buf))
+    }
+}
 
 /// Sends the length prefix and body in one vectored write, so the prefix does not leave in a
 /// packet of its own. A short write may stop inside the prefix, so the rest is resumed from there.
@@ -468,24 +490,12 @@ fn handle_conn<H: Handler>(
             continue;
         }
 
-        let completed = handler.handle_stream(&request, &ctx, &mut |response| {
-            writer.clear();
-            if response.try_encode_into(&mut writer).is_err() {
-                writer.clear();
-                if crate::encoding_failure_response(&request)
-                    .try_encode_into(&mut writer)
-                    .is_err()
-                {
-                    return None;
-                }
-            }
-            let l = writer.buf.len();
-            if l > u16::MAX as usize {
-                return None;
-            }
-            write_dns_frame(&mut stream, &writer.buf).ok()?;
-            Some(l)
-        });
+        let mut out = Frames {
+            request: &request,
+            writer: &mut writer,
+            stream: &mut stream,
+        };
+        let completed = handler.handle_stream(&request, &ctx, &mut out);
         if !completed {
             return;
         }

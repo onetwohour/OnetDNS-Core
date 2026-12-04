@@ -12,7 +12,7 @@ use std::time::Instant;
 use onetdns_core::Sent;
 use onetdns_proto::{Edns, Message, Writer};
 
-use crate::{Handler, RequestCtx, Transport};
+use crate::{Handler, RequestCtx, Transmit, Transport};
 
 /// Only samples are logged to avoid log floods; the total accumulates here.
 static SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -205,9 +205,7 @@ fn process_datagram<H: Handler>(
                 return response.try_encode_into(writer).is_ok() && !writer.buf.is_empty();
             }
         };
-        handler.respond(&request, &ctx, &mut |response| {
-            Some(encode_limited(&request, response, writer))
-        })
+        handler.respond(&request, &ctx, &mut Datagram::new(&request, writer))
     });
     handled == Ok(true)
 }
@@ -662,22 +660,58 @@ mod batch {
     }
 }
 
+/// A response that goes out as one datagram, cut to fit its limit.
+pub struct Datagram<'a> {
+    request: &'a Message,
+    writer: &'a mut Writer,
+    limit: usize,
+}
+
+impl<'a> Datagram<'a> {
+    /// Within the size the request negotiated.
+    pub fn new(request: &'a Message, writer: &'a mut Writer) -> Self {
+        Self::within(request, writer, max_udp(request))
+    }
+
+    /// Within `limit`: DNSCrypt limits by the query packet length, not the negotiated EDNS size.
+    pub fn within(request: &'a Message, writer: &'a mut Writer, limit: usize) -> Self {
+        Datagram {
+            request,
+            writer,
+            limit,
+        }
+    }
+}
+
+impl Transmit for Datagram<'_> {
+    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+        Some(encode_within(
+            self.request,
+            response,
+            self.writer,
+            self.limit,
+        ))
+    }
+}
+
 /// Steps down a ladder: full, truncated with TC, without the additional section, without the
 /// question. The last resort is a minimal SERVFAIL, so encoding always succeeds. Public because the
 /// wire fast path reuses the same ladder; different truncation rules would give the same query
 /// different response sizes by path. `writer.buf` never exceeds the negotiated limit afterwards.
-pub fn encode_limited(request: &Message, response: &Message, writer: &mut Writer) -> Sent {
+pub fn encode_limited<'w>(
+    request: &Message,
+    response: &Message,
+    writer: &'w mut Writer,
+) -> Sent<'w> {
     encode_within(request, response, writer, max_udp(request))
 }
 
-/// The same ladder with the limit given by the caller: DNSCrypt limits by the query packet length,
-/// not the negotiated EDNS size. `writer.buf` never exceeds `limit` afterwards.
-pub fn encode_within(
+fn encode_within<'w>(
     request: &Message,
     response: &Message,
-    writer: &mut Writer,
+    writer: &'w mut Writer,
     limit: usize,
-) -> Sent {
+) -> Sent<'w> {
     let truncated = if encode_response(response, writer) && writer.buf.len() <= limit {
         false
     } else {
@@ -685,7 +719,7 @@ pub fn encode_within(
     };
     debug_assert!(writer.buf.len() <= limit);
     Sent {
-        bytes: writer.buf.len(),
+        wire: &writer.buf,
         truncated,
     }
 }
@@ -866,17 +900,11 @@ mod tests {
         let mut writer = Writer::with_limit(SERVER_UDP_MAX);
         let sent = encode_limited(&request, &response, &mut writer);
 
-        assert!(writer.buf.len() <= 512);
-        let parsed = Message::parse(&writer.buf).unwrap();
+        assert!(sent.truncated);
+        assert!(sent.wire.len() <= 512);
+        let parsed = Message::parse(sent.wire).unwrap();
         assert!(parsed.header.truncated);
         assert!(parsed.questions.is_empty(), "과대 question section 제거");
-        assert_eq!(
-            sent,
-            Sent {
-                bytes: writer.buf.len(),
-                truncated: true
-            }
-        );
     }
 
     #[test]
@@ -886,7 +914,7 @@ mod tests {
         response.header.response = true;
         let mut writer = Writer::with_limit(SERVER_UDP_MAX);
         let sent = encode_limited(&request, &response, &mut writer);
-        assert_eq!(sent, Sent::whole(writer.buf.len()));
+        assert_eq!(sent, Sent::whole(&response.try_encode().unwrap()));
     }
 
     #[test]
@@ -933,11 +961,11 @@ mod tests {
 
         let sent = encode_limited(&request, &response, &mut writer);
 
-        let parsed = Message::parse(&writer.buf).unwrap();
+        assert!(!sent.truncated, "TC 가 없는 SERVFAIL 을 잘린 응답으로 봤다");
+        assert!(sent.wire.len() <= 512);
+        let parsed = Message::parse(sent.wire).unwrap();
         assert!(parsed.header.response);
         assert_eq!(parsed.header.rcode, onetdns_proto::ResponseCode::ServFail.0);
-        assert!(!sent.truncated, "TC 가 없는 SERVFAIL 을 잘린 응답으로 봤다");
-        assert!(writer.buf.len() <= 512);
     }
 
     #[cfg(target_os = "linux")]

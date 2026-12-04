@@ -4,7 +4,6 @@
 use std::sync::atomic::Ordering;
 #[cfg(unix)]
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
 
@@ -13,7 +12,7 @@ use onetdns_core::{AclDecision, FilterVerdict, RateDecision, Sent};
 #[cfg(unix)]
 use onetdns_proto::Edns;
 use onetdns_proto::{DnsClass, Message, Name as ApName, RecordType as ApRt, ResponseCode};
-use onetdns_runtime::{Handler, RequestCtx};
+use onetdns_runtime::{Handler, RequestCtx, Transmit};
 
 #[cfg(unix)]
 use crate::native::ddr_owner;
@@ -21,7 +20,7 @@ use crate::native::ddr_owner;
 use crate::native::lane::{reactor_response_edns, LaneClient, LaneState, LANE, MAX_LANE_PENDING};
 use crate::native::observe::note_dropped;
 use crate::native::observe::FilterRuleLabel;
-use crate::native::query::dnstap_proto;
+use crate::native::observe::Tap;
 #[cfg(unix)]
 use crate::native::query::read_cookie;
 use crate::native::response::{
@@ -44,23 +43,24 @@ impl Handler for NativeServer {
     }
 
     fn handle(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
-        self.answer(request, ctx).map(|(response, _)| response)
+        self.answer(&self.features.load(), request, ctx)
+            .map(|(response, _)| response)
     }
 
-    fn respond(
-        &self,
-        request: &Message,
-        ctx: &RequestCtx,
-        send: &mut dyn FnMut(&Message) -> Option<Sent>,
-    ) -> bool {
+    fn respond(&self, request: &Message, ctx: &RequestCtx, out: &mut dyn Transmit) -> bool {
         let mut pending = PendingResponse::open(self.events());
-        let Some(sent) = self
-            .handle(request, ctx)
-            .and_then(|response| send(&response))
-        else {
+        let features = self.features.load();
+        let tap = Tap::open(&features, ctx);
+        let Some((response, _)) = self.answer(&features, request, ctx) else {
+            return false;
+        };
+        let Some(sent) = out.send(&response) else {
             return false;
         };
         pending.sent(sent);
+        if let Some(tap) = &tap {
+            tap.sent(sent);
+        }
         true
     }
 
@@ -274,7 +274,7 @@ impl Handler for NativeServer {
             if postprocess(&f, &mut resp, &request, ctx).is_err() {
                 return R::Fallback;
             }
-            let sent = onetdns_runtime::encode_limited(&request, &resp, out);
+            let truncated = onetdns_runtime::encode_limited(&request, &resp, out).truncated;
             if out.buf.is_empty() {
                 return R::Fallback;
             }
@@ -293,7 +293,10 @@ impl Handler for NativeServer {
                 let qname = &request.questions[0].name;
                 let mut pending = PendingResponse::open(Some(recorder));
                 self.rec_final_answer(&client, &request, qname, qtype, &resp);
-                pending.sent(sent);
+                pending.sent(Sent {
+                    wire: &out.buf,
+                    truncated,
+                });
                 self.rec_latency(&client, Some(qname), timer.elapsed_us());
             }
             let qname = &request.questions[0].name;
@@ -432,7 +435,7 @@ impl Handler for NativeServer {
 
     fn handle_multi(&self, request: &Message, ctx: &RequestCtx) -> Option<Vec<Message>> {
         let mut responses = Vec::new();
-        self.emit_responses(request, ctx, &mut |message| {
+        self.emit_responses(&self.features.load(), request, ctx, &mut |message| {
             responses.push(message);
             true
         })?;
@@ -463,31 +466,34 @@ impl Handler for NativeServer {
         Some(response)
     }
 
-    fn handle_stream(
-        &self,
-        request: &Message,
-        ctx: &RequestCtx,
-        emit: &mut dyn FnMut(&Message) -> Option<usize>,
-    ) -> bool {
+    fn handle_stream(&self, request: &Message, ctx: &RequestCtx, out: &mut dyn Transmit) -> bool {
         // A zone transfer is one response of many messages.
         let mut pending = PendingResponse::open(self.events());
-        let mut bytes = 0usize;
-        let completed = self
-            .emit_responses(request, ctx, &mut |message| {
-                emit(&message)
-                    .map(|size| bytes = bytes.saturating_add(size))
-                    .is_some()
-            })
-            .is_some();
-        pending.sent(Sent::whole(bytes));
-        completed
+        let features = self.features.load();
+        let tap = Tap::open(&features, ctx);
+        self.emit_responses(&features, request, ctx, &mut |message| {
+            let Some(sent) = out.send(&message) else {
+                return false;
+            };
+            pending.sent(sent);
+            if let Some(tap) = &tap {
+                tap.sent(sent);
+            }
+            true
+        })
+        .is_some()
     }
 }
 
 impl NativeServer {
     /// Also tells whether the pipeline ran to its end. Only such a response may go to the wire
     /// cache: a hit checks the query name again but not the answer.
-    pub(crate) fn answer(&self, request: &Message, ctx: &RequestCtx) -> Option<(Message, bool)> {
+    fn answer(
+        &self,
+        features: &NativeFeatures,
+        request: &Message,
+        ctx: &RequestCtx,
+    ) -> Option<(Message, bool)> {
         // Ahead of TSIG errors, which go out before admission, so a dropped client gets no response
         // at all. With client-ID rules the ID decides whether a client is listed, not just the
         // address.
@@ -506,12 +512,11 @@ impl NativeServer {
         } else {
             None
         };
-        let features = self.features.load();
-        let (mut resp, mut completed) = match self.handle_inner(request, ctx, &features, access) {
+        let (mut resp, mut completed) = match self.handle_inner(request, ctx, features, access) {
             std::ops::ControlFlow::Continue(reply) => (reply?, true),
             std::ops::ControlFlow::Break(reply) => (reply?, false),
         };
-        if let Err(error) = postprocess(&features, &mut resp, request, ctx) {
+        if let Err(error) = postprocess(features, &mut resp, request, ctx) {
             onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
                 "EDNS post-processing of the response failed; replacing it with SERVFAIL");
             resp = error_resp(request, ResponseCode::ServFail);
@@ -544,13 +549,6 @@ impl NativeServer {
                 request.questions.first().map(|q| &q.name),
                 timer.elapsed_us(),
             );
-        }
-
-        if let Some(dt) = &features.dnstap {
-            let proto = dnstap_proto(ctx.transport);
-            if let Ok(wire) = resp.try_encode() {
-                dt.log_client_response(ctx.src, proto, SystemTime::now(), &wire);
-            }
         }
         Some((resp, completed))
     }
@@ -764,7 +762,7 @@ impl NativeServer {
                             Rcode::Code(block_rcode(&block, qtype).0),
                             rule.as_match(),
                         );
-                        pending.sent(Sent::whole(out.buf.len()));
+                        pending.sent(Sent::whole(&out.buf));
                         self.rec_latency(&client, Some(&qname), timer.elapsed_us());
                     }
                     return Wire::Respond;
@@ -777,7 +775,7 @@ impl NativeServer {
         };
         let epoch = runtime.cache.epoch();
         let mut pending = PendingResponse::open(self.events());
-        let Some((response, completed)) = self.answer(&request, ctx) else {
+        let Some((response, completed)) = self.answer(f, &request, ctx) else {
             return Wire::Drop;
         };
         pending.sent(onetdns_runtime::encode_limited(&request, &response, out));
@@ -805,6 +803,7 @@ impl NativeServer {
 
     fn emit_responses(
         &self,
+        features: &NativeFeatures,
         request: &Message,
         ctx: &RequestCtx,
         emit: &mut dyn FnMut(Message) -> bool,
@@ -816,7 +815,7 @@ impl NativeServer {
                 .first()
                 .is_some_and(|q| q.qtype == ApRt(252) || q.qtype == ApRt(251));
         if !is_xfr {
-            return emit(self.handle(request, ctx)?).then_some(());
+            return emit(self.answer(features, request, ctx)?.0).then_some(());
         }
         let client = self.identify(ctx);
         let acl = self.acl.check(&client);
@@ -828,13 +827,12 @@ impl NativeServer {
             return emit(edns_error_resp(
                 request,
                 ResponseCode::FormErr,
-                self.features.load().edns_buffer,
+                features.edns_buffer,
             ))
             .then_some(());
         }
 
         let _timer = onetdns_control::RequestTimer::start();
-        let features = self.features.load();
         if acl == AclDecision::Deny {
             self.rec(&client, Action::Denied, None, None);
             let edns = with_ede(
@@ -867,15 +865,6 @@ impl NativeServer {
             }
         }
         let qname = request.questions.first()?.name.clone();
-        let dnstap = features.dnstap.as_ref();
-        let proto = dnstap_proto(ctx.transport);
-        self.handle_axfr(request, ctx, &qname, &client, &mut |message| {
-            if let Some(dt) = dnstap {
-                if let Ok(wire) = message.try_encode() {
-                    dt.log_client_response(ctx.src, proto, SystemTime::now(), &wire);
-                }
-            }
-            emit(message)
-        })
+        self.handle_axfr(request, ctx, &qname, &client, emit)
     }
 }

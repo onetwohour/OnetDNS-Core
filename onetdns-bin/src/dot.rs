@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
+use onetdns_core::Sent;
 use onetdns_proto::{Message, Writer};
-use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
+use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 use onetdns_tls::{server_handshake, ServerConfig, TlsConnection, TlsError};
 
 use crate::connection_limit::{
@@ -211,30 +212,15 @@ fn serve_queries(
             auth_identity: tls_auth_identity.clone(),
         };
 
-        let mut write_error = None;
-        let completed = handler.handle_stream(&request, &ctx, &mut |resp| {
-            let result = (|| -> Result<usize, ConnError> {
-                writer.clear();
-                resp.try_encode_into(&mut writer)
-                    .map_err(|_| ConnError::Dns("dns_encode", "response could not be encoded"))?;
-                let n = u16::try_from(writer.buf.len()).map_err(|_| {
-                    ConnError::Dns("dns_encode", "response exceeds the 65535-byte frame")
-                })?;
-                framed.clear();
-                framed.extend_from_slice(&n.to_be_bytes());
-                framed.extend_from_slice(&writer.buf);
-                conn.write_app(stream, &framed)?;
-                Ok(writer.buf.len())
-            })();
-            match result {
-                Ok(size) => Some(size),
-                Err(error) => {
-                    write_error = Some(error);
-                    None
-                }
-            }
-        });
-        if let Some(error) = write_error {
+        let mut out = Frames {
+            conn,
+            stream,
+            writer: &mut writer,
+            framed: &mut framed,
+            error: None,
+        };
+        let completed = handler.handle_stream(&request, &ctx, &mut out);
+        if let Some(error) = out.error {
             return Err(error);
         }
         if !completed {
@@ -243,6 +229,42 @@ fn serve_queries(
             // will never come.
             return Ok(());
         }
+    }
+}
+
+/// Sends each response as a length-prefixed message in TLS records. The error that stopped a send
+/// is kept: the connection ends with it, unlike a query the handler chose not to answer.
+struct Frames<'a> {
+    conn: &'a mut TlsConnection,
+    stream: &'a mut DeadlineTcp<PrefixedTcp>,
+    writer: &'a mut Writer,
+    framed: &'a mut Vec<u8>,
+    error: Option<ConnError>,
+}
+
+impl Frames<'_> {
+    fn write(&mut self, response: &Message) -> Result<(), ConnError> {
+        self.writer.clear();
+        response
+            .try_encode_into(self.writer)
+            .map_err(|_| ConnError::Dns("dns_encode", "response could not be encoded"))?;
+        let n = u16::try_from(self.writer.buf.len())
+            .map_err(|_| ConnError::Dns("dns_encode", "response exceeds the 65535-byte frame"))?;
+        self.framed.clear();
+        self.framed.extend_from_slice(&n.to_be_bytes());
+        self.framed.extend_from_slice(&self.writer.buf);
+        self.conn.write_app(self.stream, self.framed)?;
+        Ok(())
+    }
+}
+
+impl Transmit for Frames<'_> {
+    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+        if let Err(error) = self.write(response) {
+            self.error = Some(error);
+            return None;
+        }
+        Some(Sent::whole(&self.writer.buf))
     }
 }
 

@@ -11,8 +11,8 @@ mod tcp;
 mod udp;
 
 pub use udp::encode_limited;
-pub use udp::encode_within;
 pub use udp::recv_batch_counters;
+pub use udp::Datagram;
 pub use udp::NON_EDNS_UDP_MAX;
 
 pub use sys::{bind_tcp, bind_udp};
@@ -141,24 +141,23 @@ pub enum ReactorDisposition {
     Fallback,
 }
 
+/// How a transport puts responses on the wire.
+pub trait Transmit {
+    /// Encodes `response` and sends it; None when it could not.
+    fn send(&mut self, response: &Message) -> Option<Sent<'_>>;
+}
+
 /// Every default method means "this optimisation is not used", so an implementation only needs
 /// `handle`; the fast path and reactor methods are optional overrides.
 pub trait Handler: Send + Sync + 'static {
     /// `None` sends no response.
     fn handle(&self, request: &Message, ctx: &RequestCtx<'_>) -> Option<Message>;
 
-    /// Hands the response to `send`, which encodes and sends it and says what went out, or None
-    /// when it could not; the handler gets to know the size and whether the response was cut. True
-    /// when a response went out.
-    fn respond(
-        &self,
-        request: &Message,
-        ctx: &RequestCtx<'_>,
-        send: &mut dyn FnMut(&Message) -> Option<Sent>,
-    ) -> bool {
+    /// Sends the response through `out`, which tells the handler what went out. True when a
+    /// response went out.
+    fn respond(&self, request: &Message, ctx: &RequestCtx<'_>, out: &mut dyn Transmit) -> bool {
         self.handle(request, ctx)
-            .and_then(|response| send(&response))
-            .is_some()
+            .is_some_and(|response| out.send(&response).is_some())
     }
 
     /// Tries to answer a UDP packet without parsing it: a cache hit goes out without parsing,
@@ -278,22 +277,21 @@ pub trait Handler: Send + Sync + 'static {
         false
     }
 
-    /// Streams responses one at a time for stream transports. `emit` encodes and sends one whole
-    /// and returns its size, and the stream stops as soon as it returns None; true when every
-    /// response went out.
+    /// Streams responses one at a time through `out` for stream transports, stopping at the first
+    /// that does not go out; true when every response went out.
     fn handle_stream(
         &self,
         request: &Message,
         ctx: &RequestCtx<'_>,
-        emit: &mut dyn FnMut(&Message) -> Option<usize>,
+        out: &mut dyn Transmit,
     ) -> bool {
         let Some(responses) = self.handle_multi(request, ctx) else {
             return false;
         };
-        if responses.is_empty() {
-            return false;
-        }
-        responses.iter().all(|response| emit(response).is_some())
+        !responses.is_empty()
+            && responses
+                .iter()
+                .all(|response| out.send(response).is_some())
     }
 
     /// Sends wire that is already encoded, such as a zone transfer, without re-encoding. `None`

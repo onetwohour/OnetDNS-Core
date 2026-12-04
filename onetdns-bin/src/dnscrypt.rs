@@ -14,7 +14,7 @@ use onetdns_core::tcp::DeadlineTcp;
 use onetdns_dnscrypt::relay::{self, Relay};
 use onetdns_dnscrypt::Provider;
 use onetdns_proto::{Message, Writer};
-use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
+use onetdns_runtime::{Datagram, Handler, RequestCtx, Transport as RtTransport};
 
 use crate::connection_limit::{
     spawn_bounded_connection_thread, AdmissionProtocol, AdmittedConnection, ConnectionLimiter,
@@ -42,14 +42,11 @@ fn make_handler(
             auth_identity: None,
         };
         let mut writer = Writer::new();
-        let sent = handler.respond(&request, &ctx, &mut |response| {
-            Some(onetdns_runtime::encode_within(
-                &request,
-                response,
-                &mut writer,
-                budget,
-            ))
-        });
+        let sent = handler.respond(
+            &request,
+            &ctx,
+            &mut Datagram::within(&request, &mut writer, budget),
+        );
         sent.then(|| writer.finish().ok()).flatten()
     }
 }
