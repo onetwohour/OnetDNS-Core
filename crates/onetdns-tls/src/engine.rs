@@ -21,7 +21,7 @@ use crate::keyschedule::{
 use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
-use crate::sys::{fill_random, random_32};
+use crate::sys::{fill_random, now_epoch, random_32};
 use crate::wire::Writer;
 use crate::x509::X509;
 use crate::TlsError;
@@ -56,24 +56,6 @@ pub struct SecretPair {
     pub level: Level,
     pub client: Secret,
     pub server: Secret,
-}
-
-fn now_epoch() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-/// For diagnostic logs.
-fn short_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().min(32) * 2);
-    for &b in bytes.iter().take(32) {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 /// Carries the transport parameters.
@@ -749,9 +731,7 @@ impl ServerHandshake {
     }
 
     pub fn client_auth_identity(&self) -> Option<String> {
-        self.client_cert
-            .as_ref()
-            .map(|certificate| format!("mtls:{}", short_hex(&certificate.public_key)))
+        self.client_cert.as_ref().map(crate::trust::client_identity)
     }
 
     pub fn is_complete(&self) -> bool {

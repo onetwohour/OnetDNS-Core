@@ -266,6 +266,20 @@ pub fn verify_client_chain(chain: &[X509], store: &TrustStore, now: i64) -> Resu
     verify_chain_for(chain, store, ChainUsage::Client, now).map(drop)
 }
 
+/// The name a verified client certificate gives its connection: `mtls:` and the hex of the first
+/// 32 bytes of the public key.
+pub(crate) fn client_identity(certificate: &X509) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let key = &certificate.public_key[..certificate.public_key.len().min(32)];
+    let mut out = String::with_capacity(5 + key.len() * 2);
+    out.push_str("mtls:");
+    for &b in key {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 /// Each use requires a different key usage.
 enum ChainUsage<'a> {
@@ -635,6 +649,17 @@ mod tests {
             signing.allows_tls_leaf_usage(),
             "digitalSignature leaf는 허용되어야 한다"
         );
+    }
+
+    #[test]
+    fn client_identity_is_the_hex_of_the_first_32_key_bytes() {
+        let ck = rcgen::generate_simple_self_signed(vec!["client.test".to_string()]).unwrap();
+        let cert = X509::parse(ck.cert.der()).unwrap();
+        let hex: String = cert.public_key[..32]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(client_identity(&cert), format!("mtls:{hex}"));
     }
 
     #[test]

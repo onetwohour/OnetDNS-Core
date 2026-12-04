@@ -20,7 +20,7 @@ use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::record::{ContentType, TlsRecord, MAX_CIPHERTEXT, MAX_FRAGMENT};
-use crate::sys::{fill_random, random_32};
+use crate::sys::{fill_random, now_epoch, random_32};
 use crate::tls12::{self, Tls12RecordCrypto};
 use crate::wire::{Reader, Writer};
 use crate::x509::X509;
@@ -464,17 +464,6 @@ impl ClientConfig {
             _ => None,
         }
     }
-}
-
-/// Short hex for diagnostic logs.
-fn short_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().min(32) * 2);
-    for &b in bytes.iter().take(32) {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }
 
 pub struct TlsConnection {
@@ -1785,10 +1774,7 @@ fn run_server_handshake<S: Read + Write>(
         let store = cfg.client_ca.as_ref().ok_or(TlsError::Internal)?;
         crate::trust::verify_client_chain(&chain, store, now_epoch())?;
         let client_certificate = chain.first().ok_or(TlsError::Internal)?;
-        client_auth_identity = Some(format!(
-            "mtls:{}",
-            short_hex(&client_certificate.public_key)
-        ));
+        client_auth_identity = Some(crate::trust::client_identity(client_certificate));
         transcript.update(&cert_m.encode());
 
         let th_before_cv = transcript.hash();
@@ -2583,13 +2569,6 @@ fn client_handshake_tls12<S: Read + Write>(
         failed: None,
         consecutive: Consecutive::default(),
     })
-}
-
-fn now_epoch() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn encrypted_extensions(alpn: Option<&[u8]>) -> Vec<u8> {
