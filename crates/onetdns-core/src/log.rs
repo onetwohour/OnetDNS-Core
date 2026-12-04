@@ -4,7 +4,9 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{OnceLock, PoisonError, RwLock};
+
+use crate::system_log::{self, SystemLog};
 
 /// Lower is more severe; threshold checks rely on this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,6 +34,9 @@ impl Level {
 /// into it. Never printed.
 pub const MESSAGE_SEPARATOR: char = '\u{1}';
 
+/// Ends each field, so a value with spaces stays one value. Never printed.
+pub const FIELD_SEPARATOR: char = '\u{2}';
+
 /// Writes text with control characters escaped. Field values and messages carry outside input
 /// such as query names: a raw newline would forge a log line, a raw separator would move fields
 /// into the message, and an escape sequence would reach the operator's terminal.
@@ -57,7 +62,7 @@ static THRESHOLD: AtomicU8 = AtomicU8::new(Level::Info as u8);
 /// 0 for one human-readable line, 1 for JSON Lines.
 static FORMAT: AtomicU8 = AtomicU8::new(0);
 
-/// A text-format line handed to a sink in place of stderr.
+/// A line handed to a sink in place of stderr. `fields` are `key=value` pairs separated by spaces.
 pub struct Record<'a> {
     pub level: Level,
     pub timestamp: &'a str,
@@ -70,8 +75,7 @@ pub type Sink = Box<dyn Fn(&Record<'_>) + Send + Sync>;
 
 static SINK: RwLock<Option<Sink>> = RwLock::new(None);
 
-/// Text-format lines go to `sink` instead of stderr until it is cleared with `None`. JSON lines
-/// always go to stderr. The sink must not log.
+/// Lines go to `sink` instead of stderr until it is cleared with `None`. The sink must not log.
 pub fn set_sink(sink: Option<Sink>) {
     *SINK.write().unwrap_or_else(PoisonError::into_inner) = sink;
 }
@@ -80,9 +84,13 @@ pub fn json_format() -> bool {
     FORMAT.load(Ordering::Relaxed) == 1
 }
 
-/// `ONETDNS_LOG` sets the level and `ONETDNS_LOG_FORMAT=json` (or `jsonl`) the format. Unknown
-/// values fall back to the defaults so a typo does not stop startup.
-pub fn init_from_env() {
+/// Where lines go when stderr goes nowhere.
+static SYSTEM: OnceLock<SystemLog> = OnceLock::new();
+
+/// `ONETDNS_LOG` sets the level and `ONETDNS_LOG_FORMAT=json` (or `jsonl`) the format of stderr
+/// lines. Unknown values fall back to the defaults so a typo does not stop startup. When stderr
+/// goes nowhere, as under a Windows service or launchd, lines go to the system log instead.
+pub fn init() {
     let v = std::env::var("ONETDNS_LOG")
         .unwrap_or_default()
         .to_ascii_lowercase();
@@ -101,6 +109,15 @@ pub fn init_from_env() {
         })
         .unwrap_or(false);
     FORMAT.store(u8::from(format), Ordering::Relaxed);
+    if system_log::stderr_discarded() {
+        if let Some(system) = SystemLog::open() {
+            let _ = SYSTEM.set(system);
+        }
+    }
+}
+
+pub fn to_system_log() -> bool {
+    SYSTEM.get().is_some()
 }
 
 /// Ignores an unknown level: resetting it would drop the logs someone is reading while
@@ -148,47 +165,46 @@ pub fn sampled(counter: &AtomicU64) -> Option<u64> {
 /// shared with the supervisor and other workers in pieces that interleave with theirs. `target`
 /// builds the fallback event code.
 pub fn emit_with_context(level: Level, target: &str, file: &str, line: u32, body: &str) {
-    let timestamp = utc_timestamp();
-    let body = body.trim_end();
-    let fallback_event = fallback_event_code(target, level);
-    let matched_event = event_code(body);
-    let event = matched_event.unwrap_or(&fallback_event);
-    let pid = std::process::id();
-    let json = json_format();
-
     let (raw_fields, message) = split_body(body);
-    let fields = strip_event(raw_fields, matched_event);
-    let fields = fields.as_ref();
-
-    if !json {
-        if let Some(sink) = SINK.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            sink(&Record {
-                level,
-                timestamp: &timestamp,
-                event,
-                message,
-                fields,
-            });
-            return;
+    let fallback_event;
+    let event = match event_code(raw_fields) {
+        Some(code) => code,
+        None => {
+            fallback_event = fallback_event_code(target, level);
+            &fallback_event
         }
+    };
+    let timestamp = utc_timestamp();
+    let fields = field_text(raw_fields);
+
+    if let Some(sink) = SINK.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        sink(&Record {
+            level,
+            timestamp: &timestamp,
+            event,
+            message,
+            fields: &fields,
+        });
+        return;
     }
-    let mut text = if json {
-        let current = std::thread::current();
-        let thread = current.name().unwrap_or("unnamed");
-        format!(
-            "{{\"ts\":\"{}\",\"level\":\"{}\",\"event\":\"{}\",\"target\":\"{}\",\"pid\":{},\"thread\":\"{}\",\"source\":\"{}:{}\",\"message\":\"{}\"}}",
-            json_escape(&timestamp),
-            level.label(),
-            json_escape(event),
-            json_escape(target),
-            pid,
-            json_escape(thread),
-            json_escape(file),
-            line,
-            json_escape(&body.replace(MESSAGE_SEPARATOR, ""))
+    if let Some(system) = SYSTEM.get() {
+        let mut text = String::new();
+        push_summary(&mut text, event, message, &fields);
+        system.write(level, &text);
+        return;
+    }
+    let mut text = if json_format() {
+        json_line(
+            &timestamp,
+            level,
+            event,
+            target,
+            (file, line),
+            raw_fields,
+            message,
         )
     } else {
-        human_line(&timestamp, level, event, message, fields)
+        human_line(&timestamp, level, event, message, &fields)
     };
     text.push('\n');
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
@@ -205,40 +221,89 @@ fn split_body(body: &str) -> (&str, &str) {
     }
 }
 
-/// The event is printed at the front of the line, so the field would repeat it.
-fn strip_event<'a>(fields: &'a str, code: Option<&str>) -> std::borrow::Cow<'a, str> {
-    match code {
-        Some(code) => std::borrow::Cow::Owned(
-            fields
-                .replacen(&format!("event={code}"), "", 1)
-                .trim()
-                .to_string(),
-        ),
-        None => std::borrow::Cow::Borrowed(fields.trim()),
+/// An empty value counts as none.
+fn event_code(raw_fields: &str) -> Option<&str> {
+    raw_fields
+        .split(FIELD_SEPARATOR)
+        .find_map(|field| field.strip_prefix("event="))
+        .filter(|value| !value.is_empty())
+}
+
+/// The fields as the macro wrote them, without the event code, which goes at the front.
+fn fields(raw_fields: &str) -> impl Iterator<Item = (&str, &str)> {
+    raw_fields
+        .split(FIELD_SEPARATOR)
+        .filter_map(|field| field.split_once('='))
+        .filter(|(key, _)| *key != "event")
+}
+
+fn field_text(raw_fields: &str) -> String {
+    let mut text = String::with_capacity(raw_fields.len());
+    for (key, value) in fields(raw_fields) {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(key);
+        text.push('=');
+        text.push_str(value);
+    }
+    text
+}
+
+/// Event, message, then fields: a message after the fields is cut off at the right edge of the
+/// screen.
+fn push_summary(out: &mut String, event: &str, message: &str, fields: &str) {
+    out.push_str(event);
+    for part in [message, fields] {
+        if !part.is_empty() {
+            out.push_str("  ");
+            out.push_str(part);
+        }
     }
 }
 
-/// Time, level, event, message, then fields: a message after the fields is cut off at the
-/// right edge of the screen. Target, pid, source and thread go to JSON only.
+/// Time and level before the summary. Target, pid, source and thread go to JSON only.
 fn human_line(timestamp: &str, level: Level, event: &str, message: &str, fields: &str) -> String {
     use std::fmt::Write as _;
     let mut out =
-        String::with_capacity(timestamp.len() + event.len() + message.len() + fields.len() + 32);
-    let _ = write!(out, "{} {:<5} {}", timestamp, level.label(), event);
-    if !message.is_empty() {
-        let _ = write!(out, "  {message}");
-    }
-    if !fields.is_empty() {
-        let _ = write!(out, "  {fields}");
-    }
+        String::with_capacity(timestamp.len() + event.len() + message.len() + fields.len() + 16);
+    let _ = write!(out, "{} {:<5} ", timestamp, level.label());
+    push_summary(&mut out, event, message, fields);
     out
 }
 
-/// An empty value counts as none.
-fn event_code(body: &str) -> Option<&str> {
-    body.split_ascii_whitespace()
-        .find_map(|field| field.strip_prefix("event="))
-        .filter(|value| !value.is_empty())
+/// Fields go under `fields`, where no field name can collide with the keys around them.
+fn json_line(
+    timestamp: &str,
+    level: Level,
+    event: &str,
+    target: &str,
+    (file, line): (&str, u32),
+    raw_fields: &str,
+    message: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let current = std::thread::current();
+    let mut out = format!(
+        "{{\"ts\":\"{}\",\"level\":\"{}\",\"event\":\"{}\",\"target\":\"{}\",\"pid\":{},\"thread\":\"{}\",\"source\":\"{}:{}\",\"message\":\"{}\",\"fields\":{{",
+        json_escape(timestamp),
+        level.label(),
+        json_escape(event),
+        json_escape(target),
+        std::process::id(),
+        json_escape(current.name().unwrap_or("unnamed")),
+        json_escape(file),
+        line,
+        json_escape(message)
+    );
+    for (at, (key, value)) in fields(raw_fields).enumerate() {
+        if at > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{}\":\"{}\"", json_escape(key), json_escape(value));
+    }
+    out.push_str("}}");
+    out
 }
 
 /// Collectors match on this code, so it must stay stable for a module.
@@ -338,27 +403,32 @@ macro_rules! log_at {
 macro_rules! log_fields {
     ($m:ident, $k:ident = %$v:expr, $($rest:tt)+) => {{
         use ::std::fmt::Write as _;
-        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($k), "={} "), $v);
+        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($k), "={}"), $v);
+        $m.push($crate::log::FIELD_SEPARATOR);
         $crate::log_fields!($m, $($rest)+);
     }};
     ($m:ident, $k:ident = ?$v:expr, $($rest:tt)+) => {{
         use ::std::fmt::Write as _;
-        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($k), "={:?} "), $v);
+        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($k), "={:?}"), $v);
+        $m.push($crate::log::FIELD_SEPARATOR);
         $crate::log_fields!($m, $($rest)+);
     }};
     ($m:ident, $k:ident = $v:expr, $($rest:tt)+) => {{
         use ::std::fmt::Write as _;
-        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($k), "={} "), $v);
+        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($k), "={}"), $v);
+        $m.push($crate::log::FIELD_SEPARATOR);
         $crate::log_fields!($m, $($rest)+);
     }};
     ($m:ident, %$v:ident, $($rest:tt)+) => {{
         use ::std::fmt::Write as _;
-        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($v), "={} "), $v);
+        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($v), "={}"), $v);
+        $m.push($crate::log::FIELD_SEPARATOR);
         $crate::log_fields!($m, $($rest)+);
     }};
     ($m:ident, $v:ident, $($rest:tt)+) => {{
         use ::std::fmt::Write as _;
-        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($v), "={} "), $v);
+        let _ = write!($crate::log::Escaped(&mut $m), concat!(stringify!($v), "={}"), $v);
+        $m.push($crate::log::FIELD_SEPARATOR);
         $crate::log_fields!($m, $($rest)+);
     }};
     ($m:ident, $($msg:tt)+) => {{
@@ -385,13 +455,22 @@ macro_rules! trace { ($($a:tt)+) => { $crate::log_at!($crate::log::Level::Trace,
 #[cfg(test)]
 mod tests {
     use super::{
-        civil_from_days, event_code, fallback_event_code, human_line, json_escape, split_body,
-        strip_event, Level, MESSAGE_SEPARATOR,
+        civil_from_days, event_code, fallback_event_code, field_text, fields, human_line,
+        json_escape, json_line, split_body, Level,
     };
     use std::sync::atomic::AtomicU64;
 
     /// Set in a child this module's tests start: the number of lines it logs.
     const CHILD_LINES: &str = "ONETDNS_LOG_TEST_CHILD_LINES";
+
+    /// The body the log macros build from these arguments.
+    macro_rules! body {
+        ($($rest:tt)+) => {{
+            let mut body = String::new();
+            crate::log_fields!(body, $($rest)+);
+            body
+        }};
+    }
 
     #[test]
     /// The supervisor and its workers share one stderr pipe; a line written in pieces would
@@ -427,7 +506,7 @@ mod tests {
             .iter()
             .filter(|line| {
                 line.starts_with("{\"ts\":\"")
-                    && line.ends_with("\"}")
+                    && line.ends_with("\"}}")
                     && line.matches("{\"ts\"").count() == 1
             })
             .count();
@@ -442,13 +521,14 @@ mod tests {
         else {
             return;
         };
-        super::init_from_env();
-        let body = format!(
-            "event=log.shared_pipe filler={}{MESSAGE_SEPARATOR}Line from a process sharing stderr",
-            "x".repeat(200)
-        );
+        super::init();
+        let filler = "x".repeat(200);
         for _ in 0..count {
-            super::emit_with_context(Level::Info, "onetdns_core::log", "log.rs", 1, &body);
+            crate::info!(
+                event = "log.shared_pipe",
+                filler,
+                "Line from a process sharing stderr"
+            );
         }
     }
 
@@ -461,21 +541,24 @@ mod tests {
 
     #[test]
     fn human_line_shows_the_message_before_the_fields_and_never_repeats_the_event() {
-        let body = format!(
-            "event=do53.started addr=127.0.0.1:53 udp=true{MESSAGE_SEPARATOR}Listening for plain DNS"
+        let body = body!(
+            event = "do53.started",
+            addr = "127.0.0.1:53",
+            udp = true,
+            "Listening for plain DNS"
         );
-        let (fields, message) = split_body(&body);
-        let code = event_code(&body);
-        let fields = strip_event(fields, code);
+        let (raw, message) = split_body(&body);
+        let code = event_code(raw);
+        let fields = field_text(raw);
         assert_eq!(message, "Listening for plain DNS");
-        assert_eq!(fields.as_ref(), "addr=127.0.0.1:53 udp=true");
+        assert_eq!(fields, "addr=127.0.0.1:53 udp=true");
 
         let line = human_line(
             "2026-08-02T00:00:00.000Z",
             Level::Info,
             code.unwrap(),
             message,
-            fields.as_ref(),
+            &fields,
         );
         assert_eq!(
             line,
@@ -487,15 +570,59 @@ mod tests {
 
     #[test]
     fn a_field_value_with_spaces_does_not_leak_into_the_message() {
-        let body = format!(
-            "event=cert.loaded path=C:\\Program Files\\onetdns\\a.pem{MESSAGE_SEPARATOR}인증서를 읽었습니다"
+        let body = body!(
+            event = "cert.loaded",
+            path = r"C:\Program Files\onetdns\a.pem",
+            "인증서를 읽었습니다"
         );
-        let (fields, message) = split_body(&body);
+        let (raw, message) = split_body(&body);
         assert_eq!(message, "인증서를 읽었습니다");
+        assert_eq!(field_text(raw), r"path=C:\Program Files\onetdns\a.pem");
+    }
+
+    #[test]
+    fn a_value_cannot_add_a_field() {
+        let body = body!(event = "zone.loaded", name = "a\u{2}admin=true", "Loaded");
+        let (raw, _) = split_body(&body);
         assert_eq!(
-            strip_event(fields, event_code(&body)).as_ref(),
-            "path=C:\\Program Files\\onetdns\\a.pem"
+            fields(raw).collect::<Vec<_>>(),
+            [("name", r"a\x02admin=true")],
+            "값 안의 구분 문자가 필드를 만들었다"
         );
+    }
+
+    #[test]
+    fn json_lines_keep_each_field_under_its_own_key() {
+        let path = r#"C:\Program Files\"a".pem"#;
+        let body = body!(
+            event = "cert.loaded",
+            path,
+            count = 2,
+            "인증서를 읽었습니다"
+        );
+        let (raw, message) = split_body(&body);
+        let line = json_line(
+            "2026-08-02T00:00:00.000Z",
+            Level::Info,
+            "cert.loaded",
+            "onetdns_core::log",
+            ("log.rs", 1),
+            raw,
+            message,
+        );
+        let json = crate::json::parse(&line).unwrap();
+        fn text(value: Option<&crate::json::Json>) -> Option<&str> {
+            value.and_then(crate::json::Json::as_str)
+        }
+        assert_eq!(
+            text(json.get("message")),
+            Some("인증서를 읽었습니다"),
+            "message 에 필드가 섞였다"
+        );
+        let fields = json.get("fields").unwrap();
+        assert_eq!(text(fields.get("path")), Some(path));
+        assert_eq!(text(fields.get("count")), Some("2"));
+        assert!(fields.get("event").is_none(), "event 가 fields 에 남았다");
     }
 
     #[test]
@@ -511,7 +638,7 @@ mod tests {
                 record.fields.to_string(),
             ));
         })));
-        let body = format!("event=sink.test path=/x{MESSAGE_SEPARATOR}Read the file");
+        let body = body!(event = "sink.test", path = "/x", "Read the file");
         super::emit_with_context(Level::Warn, "onetdns_core::log", "log.rs", 1, &body);
         super::set_sink(None);
         super::emit_with_context(Level::Warn, "onetdns_core::log", "log.rs", 1, &body);
@@ -546,15 +673,14 @@ mod tests {
     #[test]
     fn outside_input_cannot_forge_a_line_or_move_fields_into_the_message() {
         let name = "a\n2026-08-02T00:00:00.000Z ERROR  forged\u{1}x\u{1b}[2J\u{9b}.";
-        let mut body = String::new();
-        crate::log_fields!(body, event = "xfr.refused", zone = %name, "Refused {}", name);
-        let (fields, message) = split_body(&body);
-        let fields = strip_event(fields, event_code(&body));
+        let body = body!(event = "xfr.refused", zone = %name, "Refused {}", name);
+        let (raw, message) = split_body(&body);
+        let fields = field_text(raw);
         let line = human_line("t", Level::Warn, "xfr.refused", message, &fields);
         assert!(!line.chars().any(char::is_control), "{line:?}");
         let escaped = "a\\x0a2026-08-02T00:00:00.000Z ERROR  forged\\x01x\\x1b[2J\\x9b.";
         assert_eq!(message, format!("Refused {escaped}"));
-        assert_eq!(fields.as_ref(), format!("zone={escaped}"));
+        assert_eq!(fields, format!("zone={escaped}"));
     }
 
     #[test]
@@ -573,11 +699,14 @@ mod tests {
 
     #[test]
     fn structured_event_code_is_extracted() {
+        let body = body!(event = "config.applied", count = 2, "설정 적용");
+        assert_eq!(event_code(split_body(&body).0), Some("config.applied"));
+        let body = body!(count = 2, "event=config.applied");
         assert_eq!(
-            event_code("event=config.applied count=2 설정 적용"),
-            Some("config.applied")
+            event_code(split_body(&body).0),
+            None,
+            "message 에서 event 를 읽었다"
         );
-        assert_eq!(event_code("count=2 설정 적용"), None);
     }
 
     #[test]

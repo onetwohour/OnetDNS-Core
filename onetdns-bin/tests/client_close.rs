@@ -74,13 +74,15 @@ fn a_client_that_closes_before_reading_does_not_end_the_server() {
         ),
     )
     .unwrap();
+    // A file, not null: a server whose stderr is /dev/null logs to syslog.
+    let log = std::fs::File::create(dir.join("server.log")).unwrap();
     let process = Command::new(env!("CARGO_BIN_EXE_OnetDNS"))
         .args(["run", "--no-web", "--no-supervisor", "--config"])
         .arg(&config)
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(log)
         .spawn()
         .expect("서버를 띄우지 못했습니다");
     let mut server = Server { process, dir };

@@ -6,6 +6,12 @@ Use the process and socket checks below to confirm the running worker, collect r
 
 Before treating a deployment as working, confirm the actual running configuration, expected network listeners, an allowed DNS answer, a filtered answer (if filtering is enabled), and the ability to read service logs. After adding a large filter list, confirm memory during the refresh, not only several minutes later.
 
+## Service logs
+
+The service logs to journald on Linux, to the unified log on macOS, and to the Application event log under the source `OnetDNS` on Windows. [Installation](installation.md#install-a-system-service) shows the command that reads each.
+
+Where the log goes to stderr, as in the foreground and under systemd, `ONETDNS_LOG_FORMAT=json` in the process environment writes one JSON object per line for a log collector. Each object has `ts`, `level`, `event`, `message`, and the event's details as strings under `fields`. For systemd, add `Environment=ONETDNS_LOG_FORMAT=json` with `sudo systemctl edit onetdns`.
+
 ## Process layout on Linux
 
 ```sh

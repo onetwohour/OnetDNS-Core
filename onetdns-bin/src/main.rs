@@ -3237,7 +3237,7 @@ fn tsig_for_secondary<'a>(
 }
 
 fn init_tracing() {
-    onetdns_core::log::init_from_env();
+    onetdns_core::log::init();
     onetdns_core::isolation::install_request_panic_hook();
 }
 

@@ -69,9 +69,10 @@ The registration command sets up a systemd unit for startup at boot. To remove t
 
 ```sh
 sudo /path/to/OnetDNS service install --config /absolute/path/OnetDNS.toml
+log show --last 1h --predicate 'process == "OnetDNS"'
 ```
 
-Use an absolute path to both binary and configuration. Check launchd service logs and port ownership if it fails to start.
+Use an absolute path to both binary and configuration. The service logs to the unified log, which the `log show` command reads. Check it and port ownership if the service fails to start.
 
 ### Windows
 
@@ -79,9 +80,10 @@ From an elevated PowerShell or Command Prompt:
 
 ```powershell
 C:\OnetDNS\OnetDNS.exe service install --config C:\OnetDNS\OnetDNS.toml
+Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='OnetDNS'} -MaxEvents 100
 ```
 
-Service registration needs administrative rights. Installing a service and binding port 53 are distinct privilege questions on Windows.
+Service registration needs administrative rights. Installing a service and binding port 53 are distinct privilege questions on Windows. The service logs to the Application event log under the source `OnetDNS`, which Event Viewer shows under Windows Logs.
 
 ## Why two OnetDNS processes may be visible
 

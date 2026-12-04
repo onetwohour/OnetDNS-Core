@@ -32,6 +32,7 @@ pub mod secret;
 pub mod sharded;
 /// A value that is replaced as a whole.
 pub mod snapshot;
+pub mod system_log;
 #[cfg(unix)]
 /// An allocator with a small per-thread cache.
 pub mod talloc;

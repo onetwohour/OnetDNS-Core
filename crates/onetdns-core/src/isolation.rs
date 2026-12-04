@@ -42,12 +42,23 @@ impl Drop for Boundary {
 
 /// Silences the default panic output inside request boundaries: a backtrace per contained panic
 /// would let an attacker flood the logs. Panics outside a boundary are real defects and go to the
-/// original hook. Installs once however often it is called.
+/// original hook, or to the system log when stderr goes nowhere. Installs once however often it is
+/// called.
 pub fn install_request_panic_hook() {
     INSTALL_HOOK.call_once(|| {
         let original = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if !panic_is_contained() {
+            if panic_is_contained() {
+                return;
+            }
+            if crate::log::to_system_log() {
+                let thread = std::thread::current();
+                crate::error!(
+                    event = "process.panicked",
+                    thread = thread.name().unwrap_or("unnamed"),
+                    "{info}"
+                );
+            } else {
                 original(info);
             }
         }));

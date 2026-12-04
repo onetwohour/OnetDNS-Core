@@ -593,6 +593,11 @@ pub fn uninstall() -> BoxResult<String> {
         });
     }
     bool_result(unsafe { win32::DeleteService(service.0) })?;
+    if let Err(error) = onetdns_core::system_log::unregister_source() {
+        return Ok(format!(
+            "Removed service '{SERVICE_NAME}'. Could not remove its event log source: {error}"
+        ));
+    }
     Ok(format!("Removed service '{SERVICE_NAME}'"))
 }
 
@@ -615,7 +620,7 @@ pub fn run_dispatcher(config: Option<PathBuf>) -> BoxResult<()> {
 
 extern "system" fn ffi_service_main(_argument_count: u32, _arguments: *mut *mut u16) {
     if let Err(error) = service_run() {
-        eprintln!("Service error: {error}");
+        onetdns_core::error!(event = "service.failed", %error, "The service stopped with an error");
     }
 }
 
@@ -638,7 +643,16 @@ extern "system" fn service_control_handler(
 }
 
 /// The service process is the supervisor, and reports its start and stop to the service manager.
+/// It registers the event log source at every start, so an installation that an update replaced
+/// gets it too.
 fn service_run() -> BoxResult<()> {
+    if let Err(error) = onetdns_core::system_log::register_source() {
+        onetdns_core::warn!(
+            event = "service.event_source_failed",
+            %error,
+            "Could not register the event log source; the event viewer will not find a description for each line"
+        );
+    }
     let stop = STOP_FLAG
         .get_or_init(|| Arc::new(AtomicBool::new(false)))
         .clone();
