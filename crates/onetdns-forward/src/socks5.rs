@@ -7,9 +7,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{SecretBytes, SecretString};
 
-use crate::{DeadlineTcp, ForwardError};
+use crate::ForwardError;
 
 const VERSION: u8 = 5;
 const NO_AUTHENTICATION: u8 = 0x00;
@@ -106,7 +107,7 @@ fn open(
     }) {
         return Err(proxy.error("takes a user name and a password of 1 to 255 bytes each"));
     }
-    let mut tcp = crate::connect_upstream(proxy.addr, deadline).map_err(crate::io_err)?;
+    let mut tcp = crate::connect::connect_upstream(proxy.addr, deadline).map_err(crate::io_err)?;
     negotiate(&mut tcp, proxy)?;
     tcp.write_all(&request).map_err(crate::io_err)?;
     read_reply(&mut tcp, proxy)?;

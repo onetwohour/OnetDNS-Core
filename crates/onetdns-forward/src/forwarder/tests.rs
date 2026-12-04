@@ -1,0 +1,482 @@
+use super::*;
+use std::net::{Ipv4Addr, UdpSocket};
+
+use onetdns_proto::{Name, RData, Record, ResponseCode};
+
+use crate::authority::query_server;
+use crate::source::{clear_response_source, take_response_source, ResponseSource};
+use crate::testing::{answer_for, mock_udp, query, spawn_udp_tcp_upstream};
+
+#[test]
+fn malformed_in_memory_query_is_never_sent_as_servfail_wire() {
+    let server = SocketAddr::from(([127, 0, 0, 1], 9));
+    let mut request = query("malformed.example");
+    request.header.rcode = 0x1000;
+
+    let forwarder = Forwarder::new(vec![server], Duration::from_millis(50));
+    assert!(matches!(
+        forwarder.resolve(&request),
+        Err(ForwardError::BadResponse)
+    ));
+    assert!(matches!(
+        query_server(server, &request, Duration::from_millis(50)),
+        Err(ForwardError::BadResponse)
+    ));
+}
+
+#[test]
+fn failover_strategies_share_one_overall_deadline() {
+    fn blackholes(count: usize) -> Vec<SocketAddr> {
+        (0..count)
+            .map(|_| {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let address = socket.local_addr().unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 512];
+                    while socket.recv_from(&mut buf).is_ok() {}
+                });
+                address
+            })
+            .collect()
+    }
+
+    for strategy in [
+        Strategy::Sequential,
+        Strategy::RoundRobin,
+        Strategy::QueryStatistics,
+        Strategy::Parallel,
+    ] {
+        let mut forwarder =
+            Forwarder::new(blackholes(3), Duration::from_millis(150)).with_strategy(strategy);
+        if strategy == Strategy::Parallel {
+            forwarder = forwarder.with_parallel_limit(1);
+        }
+        let started = Instant::now();
+        let result = forwarder.resolve(&query("overall-deadline.example"));
+        assert!(matches!(result, Err(ForwardError::Timeout)));
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "{strategy:?} exceeded overall deadline: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+fn mock_udp_empty(rcode: u16, delay: Duration) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Ok(req) = Message::parse(&buf[..n]) {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let mut response = Message::default();
+                response.header.id = req.header.id;
+                response.header.response = true;
+                response.header.recursion_available = true;
+                response.header.rcode = rcode;
+                response.questions = req.questions.clone();
+                let _ = sock.send_to(&response.try_encode().unwrap(), from);
+            }
+        }
+    });
+    addr
+}
+
+fn mock_udp_cname_only() -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Ok(req) = Message::parse(&buf[..n]) {
+                let mut response = Message::default();
+                response.header.id = req.header.id;
+                response.header.response = true;
+                response.header.recursion_available = true;
+                response.questions = req.questions.clone();
+                if let Some(question) = req.questions.first() {
+                    response.answers.push(Record::new(
+                        question.name.clone(),
+                        60,
+                        RData::Cname(Name::from_str("target.example").unwrap()),
+                    ));
+                }
+                let _ = sock.send_to(&response.try_encode().unwrap(), from);
+            }
+        }
+    });
+    addr
+}
+
+#[test]
+fn forwards_udp() {
+    let up = mock_udp(Ipv4Addr::new(5, 6, 7, 8));
+    let fwd = Forwarder::new(vec![up], Duration::from_secs(2));
+    let resp = fwd.resolve(&query("a.example.com")).unwrap();
+    assert_eq!(resp.header.id, 0xBEEF);
+    assert!(resp.header.response);
+    assert_eq!(resp.answers.len(), 1);
+    match &resp.answers[0].rdata {
+        RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(5, 6, 7, 8)),
+        other => panic!("A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+    }
+}
+
+/// Checks the full TCP answer comes back and returns the time taken.
+fn resolve_through_tcp_fallback(addr: SocketAddr) -> Duration {
+    let fwd = Forwarder::new(vec![addr], Duration::from_secs(20));
+    let started = Instant::now();
+    let resp = fwd.resolve(&query("trunc.example.com")).unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(resp.answers.len(), 1, "TCP 폴백으로 전체 응답");
+    match &resp.answers[0].rdata {
+        RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(9, 9, 9, 9)),
+        _ => panic!("A 기대"),
+    }
+    elapsed
+}
+
+#[test]
+fn tcp_fallback_on_truncation() {
+    let addr = spawn_udp_tcp_upstream(|req| {
+        let mut tc = Message::default();
+        tc.header.id = req.header.id;
+        tc.header.response = true;
+        tc.header.truncated = true;
+        tc.questions = req.questions.clone();
+        tc.try_encode().unwrap()
+    });
+    resolve_through_tcp_fallback(addr);
+}
+
+#[test]
+/// A proxy intercepting UDP 53 cuts answers this way at 512 bytes; dropping and waiting would
+/// spend the whole query timeout and fail.
+fn tcp_fallback_on_reply_cut_without_tc() {
+    let addr = spawn_udp_tcp_upstream(|req| {
+        let full = answer_for(req, Ipv4Addr::new(9, 9, 9, 9))
+            .try_encode()
+            .unwrap();
+        full[..full.len() - 3].to_vec()
+    });
+    let elapsed = resolve_through_tcp_fallback(addr);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "잘린 응답을 버리고 제한 시간까지 기다렸다: {elapsed:?}"
+    );
+}
+
+#[test]
+fn a_larger_client_udp_size_is_not_passed_upstream() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let (sizes, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Ok(req) = Message::parse(&buf[..n]) {
+                let _ = sizes.send(req.opt().map(|opt| opt.class.0));
+                let answer = answer_for(&req, Ipv4Addr::new(1, 2, 3, 4));
+                let _ = sock.send_to(&answer.try_encode().unwrap(), from);
+            }
+        }
+    });
+    let fwd = Forwarder::new(vec![addr], Duration::from_secs(2));
+    for (client, upstream) in [(4096, 1232), (1232, 1232), (512, 512)] {
+        let mut request = query("size.example.com");
+        let edns = onetdns_proto::Edns {
+            udp_payload: client,
+            ..Default::default()
+        };
+        request.additionals.push(edns.try_to_record().unwrap());
+        fwd.resolve(&request).unwrap();
+        let sent = seen.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(sent, Some(upstream), "client {client}");
+    }
+}
+
+#[test]
+fn fails_over_to_second_upstream() {
+    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead = blackhole.local_addr().unwrap();
+
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while blackhole.recv_from(&mut buf).is_ok() {}
+    });
+    let alive = mock_udp(Ipv4Addr::new(1, 1, 1, 1));
+
+    let fwd = Forwarder::new(vec![dead, alive], Duration::from_millis(300));
+    let resp = fwd.resolve(&query("failover.example.com")).unwrap();
+    assert_eq!(resp.answers.len(), 1);
+    match &resp.answers[0].rdata {
+        RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(1, 1, 1, 1)),
+        _ => panic!("A 기대"),
+    }
+}
+
+#[test]
+fn fails_over_on_servfail_rcode() {
+    let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+    let healthy = mock_udp(Ipv4Addr::new(4, 3, 2, 1));
+    let fwd = Forwarder::new(vec![failing, healthy], Duration::from_secs(2));
+
+    let response = fwd.resolve(&query("rcode-failover.example.com")).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NoError.0);
+    match response.answers.first().map(|r| &r.rdata) {
+        Some(RData::A(ip)) => assert_eq!(*ip, Ipv4Addr::new(4, 3, 2, 1)),
+        other => panic!("두 번째 업스트림의 A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+    }
+}
+
+#[test]
+fn query_statistics_penalizes_parseable_servfail() {
+    let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+    let healthy = mock_udp(Ipv4Addr::new(203, 0, 113, 8));
+    let forwarder = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
+        .with_strategy(Strategy::QueryStatistics);
+
+    let response = forwarder
+        .resolve(&query("statistics-failover.example.com"))
+        .unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NoError.0);
+    let (failing_stat, healthy_stat) = (&forwarder.stats[0], &forwarder.stats[1]);
+    assert_eq!(
+        failing_stat.failures.load(Ordering::Relaxed),
+        1,
+        "SERVFAIL은 성공으로 집계하면 안 됨"
+    );
+    assert_eq!(healthy_stat.failures.load(Ordering::Relaxed), 0);
+    assert!(healthy_stat.samples.load(Ordering::Relaxed) >= 1);
+}
+
+#[test]
+fn fails_over_on_empty_noerror() {
+    let lame = mock_udp_empty(ResponseCode::NoError.0, Duration::ZERO);
+    let healthy = mock_udp(Ipv4Addr::new(6, 5, 4, 3));
+    let fwd = Forwarder::new(vec![lame, healthy], Duration::from_secs(2));
+
+    let response = fwd.resolve(&query("lame-failover.example.com")).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NoError.0);
+    match response.answers.first().map(|r| &r.rdata) {
+        Some(RData::A(ip)) => assert_eq!(*ip, Ipv4Addr::new(6, 5, 4, 3)),
+        other => panic!("두 번째 업스트림의 A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+    }
+}
+
+#[test]
+fn fails_over_on_cname_only() {
+    let partial = mock_udp_cname_only();
+    let healthy = mock_udp(Ipv4Addr::new(9, 8, 7, 6));
+    let fwd = Forwarder::new(vec![partial, healthy], Duration::from_secs(2));
+
+    let response = fwd.resolve(&query("alias.example.com")).unwrap();
+    assert!(response
+        .answers
+        .iter()
+        .any(|record| record.rdata == RData::A(Ipv4Addr::new(9, 8, 7, 6))));
+}
+
+#[test]
+fn all_upstreams_servfail_returns_servfail() {
+    let a = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+    let b = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+    let fwd = Forwarder::new(vec![a, b], Duration::from_secs(2));
+
+    let response = fwd.resolve(&query("allfail.example.com")).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::ServFail.0);
+}
+
+#[test]
+fn unproven_nxdomain_fails_over() {
+    let nx = mock_udp_empty(ResponseCode::NXDomain.0, Duration::ZERO);
+    let healthy = mock_udp(Ipv4Addr::new(1, 2, 3, 4));
+    let fwd = Forwarder::new(vec![nx, healthy], Duration::from_secs(2));
+
+    let response = fwd.resolve(&query("nope.example.com")).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NoError.0);
+    assert!(response
+        .answers
+        .iter()
+        .any(|record| record.rdata == RData::A(Ipv4Addr::new(1, 2, 3, 4))));
+}
+
+#[test]
+fn no_upstream_errors() {
+    let fwd = Forwarder::new(vec![], Duration::from_secs(1));
+    assert!(matches!(
+        fwd.resolve(&query("x.com")),
+        Err(ForwardError::NoUpstream)
+    ));
+}
+
+fn mock_udp_slow(ip: Ipv4Addr, delay: Duration) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Ok(req) = Message::parse(&buf[..n]) {
+                std::thread::sleep(delay);
+                let _ = sock.send_to(&answer_for(&req, ip).try_encode().unwrap(), from);
+            }
+        }
+    });
+    addr
+}
+
+#[test]
+fn every_strategy_notes_the_upstream_that_answered() {
+    let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+    let healthy = mock_udp(Ipv4Addr::new(4, 4, 4, 4));
+    for strategy in [
+        Strategy::Sequential,
+        Strategy::RoundRobin,
+        Strategy::QueryStatistics,
+        Strategy::Parallel,
+    ] {
+        let fwd =
+            Forwarder::new(vec![failing, healthy], Duration::from_secs(2)).with_strategy(strategy);
+        clear_response_source();
+        fwd.resolve(&query("source.example.com")).unwrap();
+        match take_response_source() {
+            Some(ResponseSource::Label(label)) => {
+                assert_eq!(&*label, healthy.to_string(), "{strategy:?}")
+            }
+            _ => panic!("{strategy:?}: 응답한 업스트림이 기록되지 않았다"),
+        }
+    }
+}
+
+#[test]
+fn parallel_picks_fastest() {
+    let slow = mock_udp_slow(Ipv4Addr::new(2, 2, 2, 2), Duration::from_millis(600));
+    let fast = mock_udp(Ipv4Addr::new(1, 1, 1, 1));
+    let fwd =
+        Forwarder::new(vec![slow, fast], Duration::from_secs(3)).with_strategy(Strategy::Parallel);
+
+    let t0 = std::time::Instant::now();
+    let resp = fwd.resolve(&query("race.example.com")).unwrap();
+    let elapsed = t0.elapsed();
+    match &resp.answers[0].rdata {
+        RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(1, 1, 1, 1), "빠른 업스트림 응답"),
+        _ => panic!("A 기대"),
+    }
+
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "느린 업스트림 대기 안 함: {elapsed:?}"
+    );
+}
+
+#[test]
+/// Looking only at speed, the error would win.
+fn parallel_prefers_final_over_fast_servfail() {
+    let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+    let healthy = mock_udp_slow(Ipv4Addr::new(3, 3, 3, 3), Duration::from_millis(80));
+    let fwd = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
+        .with_strategy(Strategy::Parallel);
+
+    let response = fwd.resolve(&query("parallel-rcode.example.com")).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NoError.0);
+    match response.answers.first().map(|r| &r.rdata) {
+        Some(RData::A(ip)) => assert_eq!(*ip, Ipv4Addr::new(3, 3, 3, 3)),
+        other => panic!("정상 A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+    }
+}
+
+#[test]
+fn parallel_limit_is_concurrency_not_upstream_selection() {
+    let failing = mock_udp_empty(ResponseCode::ServFail.0, Duration::ZERO);
+    let healthy = mock_udp(Ipv4Addr::new(8, 8, 4, 4));
+    let forwarder = Forwarder::new(vec![failing, healthy], Duration::from_secs(2))
+        .with_strategy(Strategy::Parallel)
+        .with_parallel_limit(1);
+
+    let response = forwarder
+        .resolve(&query("parallel-limit.example.com"))
+        .unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NoError.0);
+    match response.answers.first().map(|record| &record.rdata) {
+        Some(RData::A(ip)) => assert_eq!(*ip, Ipv4Addr::new(8, 8, 4, 4)),
+        other => {
+            panic!("두 번째 업스트림의 정상 A 레코드를 예상했지만 실제 값은 {other:?}입니다")
+        }
+    }
+}
+
+#[test]
+fn parallel_survives_dead_upstream() {
+    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead = blackhole.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while blackhole.recv_from(&mut buf).is_ok() {}
+    });
+    let alive = mock_udp(Ipv4Addr::new(7, 7, 7, 7));
+
+    let fwd =
+        Forwarder::new(vec![dead, alive], Duration::from_secs(5)).with_strategy(Strategy::Parallel);
+    let t0 = std::time::Instant::now();
+    let resp = fwd.resolve(&query("survive.example.com")).unwrap();
+    assert_eq!(resp.answers.len(), 1);
+    match &resp.answers[0].rdata {
+        RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(7, 7, 7, 7)),
+        _ => panic!("A 기대"),
+    }
+
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "죽은 업스트림 대기 안 함"
+    );
+}
+
+#[test]
+fn e2e_runtime_plus_forwarder() {
+    use onetdns_runtime::{Handler, RequestCtx, Server, ServerConfig};
+
+    let up = mock_udp(Ipv4Addr::new(2, 2, 2, 2));
+
+    struct FwdHandler {
+        fwd: Forwarder,
+    }
+    impl Handler for FwdHandler {
+        fn handle(&self, request: &Message, _ctx: &RequestCtx) -> Option<Message> {
+            self.fwd.resolve(request).ok()
+        }
+    }
+
+    let handler = Arc::new(FwdHandler {
+        fwd: Forwarder::new(vec![up], Duration::from_secs(2)),
+    });
+    let cfg = ServerConfig {
+        pin_cores: false,
+        tcp: false,
+        poll_interval: Duration::from_millis(100),
+        ..Default::default()
+    };
+    let server = Server::bind(([127, 0, 0, 1], 0).into(), handler, cfg).unwrap();
+    let addr = server.udp_addr().unwrap();
+
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    client
+        .send_to(&query("e2e.example.com").try_encode().unwrap(), addr)
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    let (n, _) = client.recv_from(&mut buf).unwrap();
+    let resp = Message::parse(&buf[..n]).unwrap();
+
+    assert_eq!(resp.header.id, 0xBEEF);
+    assert_eq!(resp.answers.len(), 1);
+    match &resp.answers[0].rdata {
+        RData::A(ip) => assert_eq!(*ip, Ipv4Addr::new(2, 2, 2, 2)),
+        _ => panic!("A 기대"),
+    }
+    server.shutdown();
+}

@@ -17,7 +17,7 @@ const MAX_CACHED_SESSIONS: usize = 256;
 
 /// Keyed by address, server name, ALPN, and security policy; shared across workers.
 static SESSIONS: Mutex<
-    Option<HashMap<(SocketAddr, String, Vec<u8>, crate::TlsCacheScope), TlsSession>>,
+    Option<HashMap<(SocketAddr, String, Vec<u8>, crate::trust::TlsCacheScope), TlsSession>>,
 > = Mutex::new(None);
 
 pub(crate) fn cached_session(
@@ -32,7 +32,7 @@ pub(crate) fn cached_session(
         addr,
         server_name.to_string(),
         alpn.to_vec(),
-        crate::tls_cache_scope(trust),
+        crate::trust::tls_cache_scope(trust),
     );
     let now_ms = onetdns_tls::session::now_ms();
     if map.get(&key).is_some_and(|s| !s.is_fresh(now_ms)) {
@@ -44,8 +44,8 @@ pub(crate) fn cached_session(
 
 /// Evicts the oldest past the limit.
 fn cache_session(
-    map: &mut HashMap<(SocketAddr, String, Vec<u8>, crate::TlsCacheScope), TlsSession>,
-    key: (SocketAddr, String, Vec<u8>, crate::TlsCacheScope),
+    map: &mut HashMap<(SocketAddr, String, Vec<u8>, crate::trust::TlsCacheScope), TlsSession>,
+    key: (SocketAddr, String, Vec<u8>, crate::trust::TlsCacheScope),
     session: TlsSession,
     now_ms: u64,
 ) {
@@ -82,7 +82,7 @@ pub(crate) fn harvest_sessions(
                     addr,
                     server_name.to_string(),
                     alpn.to_vec(),
-                    crate::tls_cache_scope(trust),
+                    crate::trust::tls_cache_scope(trust),
                 ),
                 last,
                 onetdns_tls::session::now_ms(),
@@ -299,7 +299,7 @@ pub(crate) fn check_peer_revocation(
     }
     let chain = conn.verified_chain();
     if !chain.is_empty() {
-        if let Err(error) = crate::check_revocation(chain, server_name) {
+        if let Err(error) = crate::trust::check_revocation(chain, server_name) {
             conn.reject_peer_certificate("Certificate revocation check failed");
             return Err(error);
         }
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn session_cache_prunes_expired_entries_and_stays_bounded() {
         let mut map = HashMap::new();
-        let scope = crate::tls_cache_scope(&TrustStore::empty());
+        let scope = crate::trust::tls_cache_scope(&TrustStore::empty());
         map.insert(
             (
                 SocketAddr::from(([127, 0, 0, 1], 1)),

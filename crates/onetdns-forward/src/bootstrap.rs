@@ -1,0 +1,218 @@
+//! Resolving a host name through bootstrap servers instead of this server's own resolver, for the
+//! hosts the server itself connects to: upstreams and list downloads.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use onetdns_proto::Message;
+
+use crate::authority::query_server;
+use crate::classify::cname_target_at;
+use crate::deadline::deadline_after;
+
+/// Connecting to an encrypted upstream needs its address, and that lookup cannot go through the
+/// upstream itself, so a separate bootstrap server is used. Only addresses on the queried name's
+/// CNAME chain are accepted; using addresses of other names in the response would let the bootstrap
+/// server steer this server anywhere.
+pub fn resolve_via_bootstrap(
+    host: &str,
+    bootstrap: &[std::net::IpAddr],
+    timeout: Duration,
+) -> Option<(std::net::IpAddr, u32)> {
+    use onetdns_proto::{Name, RecordType};
+    if bootstrap.is_empty() {
+        return None;
+    }
+    let deadline = deadline_after(timeout);
+    let mut current = Name::from_str(host).ok()?;
+    let mut seen = HashSet::new();
+    let mut chain_ttl: Option<u32> = None;
+    for _ in 0..8 {
+        if !seen.insert(current.canonical_key()) {
+            return None;
+        }
+        let mut cname: Option<(Name, u32)> = None;
+        for qtype in [RecordType::A, RecordType::AAAA] {
+            let q = Message::query(0, current.clone(), qtype);
+            for &bip in bootstrap {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let Ok(resp) = query_server(SocketAddr::new(bip, 53), &q, remaining) else {
+                    continue;
+                };
+                let (address, next) = bootstrap_answer(&resp, &current, qtype);
+                if let Some((address, ttl)) = address {
+                    return Some((address, chain_ttl.map_or(ttl, |previous| previous.min(ttl))));
+                }
+                if let Some((next, ttl)) = next {
+                    match &mut cname {
+                        Some((existing, existing_ttl)) if existing.eq_ignore_case(&next) => {
+                            *existing_ttl = (*existing_ttl).min(ttl);
+                        }
+                        Some(_) => return None,
+                        None => cname = Some((next, ttl)),
+                    }
+                }
+            }
+        }
+        let (next, ttl) = cname?;
+        chain_ttl = Some(chain_ttl.map_or(ttl, |previous| previous.min(ttl)));
+        current = next;
+    }
+    None
+}
+
+/// Collects addresses only for names on the alias chain; a response whose chains disagree is
+/// discarded whole.
+fn bootstrap_answer(
+    response: &Message,
+    start: &onetdns_proto::Name,
+    qtype: onetdns_proto::RecordType,
+) -> (
+    Option<(std::net::IpAddr, u32)>,
+    Option<(onetdns_proto::Name, u32)>,
+) {
+    use onetdns_proto::{RData, RecordType, ResponseCode};
+    if response.header.rcode != ResponseCode::NoError.0 {
+        return (None, None);
+    }
+    let mut current = start.clone();
+    let mut seen = HashSet::new();
+    let mut cname = None;
+    let mut chain_ttl: Option<u32> = None;
+    for _ in 0..8 {
+        if !seen.insert(current.canonical_key()) {
+            return (None, None);
+        }
+        let next = match cname_target_at(&current, onetdns_proto::DnsClass::IN, &response.answers) {
+            Ok(next) => next,
+            Err(()) => return (None, None),
+        };
+        if let Some((address, ttl)) = response.answers.iter().find_map(|answer| {
+            if !answer.name.eq_ignore_case(&current) || answer.rtype != qtype {
+                return None;
+            }
+            let address = match (&answer.rdata, qtype) {
+                (RData::A(ip), RecordType::A) => std::net::IpAddr::V4(*ip),
+                (RData::Aaaa(ip), RecordType::AAAA) => std::net::IpAddr::V6(*ip),
+                _ => return None,
+            };
+            Some((address, answer.ttl))
+        }) {
+            return (
+                Some((address, chain_ttl.map_or(ttl, |previous| previous.min(ttl)))),
+                cname,
+            );
+        }
+        let Some(next) = next else {
+            break;
+        };
+        let Some(ttl) = response
+            .answers
+            .iter()
+            .filter(|record| {
+                record.class == onetdns_proto::DnsClass::IN
+                    && record.name.eq_ignore_case(&current)
+                    && matches!(&record.rdata, RData::Cname(candidate) if candidate.eq_ignore_case(&next))
+            })
+            .map(|record| record.ttl)
+            .min()
+        else {
+            return (None, None);
+        };
+        let effective_ttl = chain_ttl.map_or(ttl, |previous| previous.min(ttl));
+        chain_ttl = Some(effective_ttl);
+        cname = Some((next.clone(), effective_ttl));
+        current = next;
+    }
+    (None, cname)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    use onetdns_proto::{Name, RData, Record, RecordType};
+
+    #[test]
+    /// Otherwise it would connect to an address someone slipped in.
+    fn bootstrap_accepts_only_the_queried_cname_chain() {
+        let start = Name::from_str("resolver.example").unwrap();
+        let target = Name::from_str("edge.example").unwrap();
+        let unrelated = Name::from_str("attacker.example").unwrap();
+        let mut response = Message::default();
+        response.header.response = true;
+        response.answers.push(Record::new(
+            unrelated,
+            60,
+            RData::A(Ipv4Addr::new(203, 0, 113, 66)),
+        ));
+        response
+            .answers
+            .push(Record::new(start.clone(), 7, RData::Cname(target.clone())));
+        response.answers.push(Record::new(
+            target,
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, 53)),
+        ));
+
+        let (address, cname) = bootstrap_answer(&response, &start, RecordType::A);
+        assert_eq!(address, Some(("192.0.2.53".parse().unwrap(), 7)));
+        let (cname, ttl) = cname.unwrap();
+        assert_eq!(cname.to_ascii_lower(), "edge.example");
+        assert_eq!(ttl, 7);
+
+        response.answers.remove(1);
+        response.answers.remove(1);
+        assert_eq!(
+            bootstrap_answer(&response, &start, RecordType::A),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn bootstrap_rejects_conflicting_alias_data() {
+        let start = Name::from_str("resolver.example").unwrap();
+        let first = Name::from_str("one.example").unwrap();
+        let second = Name::from_str("two.example").unwrap();
+        let mut response = Message::default();
+        response.header.response = true;
+        response
+            .answers
+            .push(Record::new(start.clone(), 60, RData::Cname(first)));
+        response
+            .answers
+            .push(Record::new(start.clone(), 60, RData::Cname(second)));
+        assert_eq!(
+            bootstrap_answer(&response, &start, RecordType::A),
+            (None, None)
+        );
+
+        response.answers.truncate(1);
+        response.answers.push(Record::new(
+            start.clone(),
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, 53)),
+        ));
+        assert_eq!(
+            bootstrap_answer(&response, &start, RecordType::A),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn bootstrap_timeout_is_an_overall_deadline() {
+        let started = Instant::now();
+        assert!(resolve_via_bootstrap(
+            "resolver.example",
+            &["192.0.2.1".parse().unwrap()],
+            Duration::ZERO,
+        )
+        .is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+}

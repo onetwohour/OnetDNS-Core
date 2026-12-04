@@ -3,9 +3,34 @@
 //! another thread (DoT, or the same query another thread already sent) wakes the caller through a
 //! loopback socket of its own.
 
-use super::*;
+use std::cell::RefCell;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use onetdns_core::poll::{AsSocket, Bell, Interest};
-use opportunistic::DoqExchange;
+use onetdns_core::Hashed;
+use onetdns_proto::Message;
+
+use crate::authority::{
+    conform_authority_answer, query_server_over, questions_case_exact, AuthorityTransport,
+    CasePolicy,
+};
+use crate::connect::outgoing_bind;
+use crate::deadline::deadline_after;
+use crate::flight::{
+    acquire_authority_flight, close_authority_flight, settle_authority_flight, AuthorityFlight,
+    AuthorityQueryKey,
+};
+use crate::opportunistic::{DoqExchange, Encryption};
+use crate::tcp_query::{tcp_exchange, TcpExchange};
+use crate::udp::{
+    discard_pooled_udp_socket, return_pooled_udp_socket, take_pooled_udp_socket, unpool_udp_socket,
+    PooledUdpSocket, UDP_RECV_BUFFER,
+};
+use crate::{io_err, next_id, reserve_within, validate_response, ForwardError};
 
 /// Datagrams read per call, so forged answers flooding the socket cannot hold the caller.
 const READS_PER_POLL: usize = 64;
@@ -204,8 +229,7 @@ fn start_here(
     let key = AuthorityQueryKey::for_flight(server, transport, &wire, request, normalize);
     let mut flight = None;
     if let Some(key) = key {
-        let acquired = acquire_authority_flight(&mut authority_flights().lock_for(&key), &key);
-        match acquired {
+        match acquire_authority_flight(&key) {
             Some((existing, false)) => {
                 if wake_addr().is_some_and(|wake| existing.watch(wake)) {
                     return Leg::Shared {
@@ -213,7 +237,7 @@ fn start_here(
                         following: true,
                     };
                 }
-                existing.waiters.fetch_sub(1, Ordering::SeqCst);
+                existing.stop_waiting();
             }
             Some((led, true)) => flight = Some((key, led)),
             None => {}
@@ -492,8 +516,8 @@ fn hand_off(
     let Some((key, flight)) = led else {
         return;
     };
-    authority_flights().lock_for(&key).map.remove(&key);
-    if flight.waiters.load(Ordering::SeqCst) == 0 {
+    close_authority_flight(&key);
+    if !flight.has_waiters() {
         return;
     }
     let waiting = flight.clone();
@@ -509,7 +533,7 @@ fn leave(flight: &AuthorityFlight, following: bool) {
         flight.unwatch(wake);
     }
     if following {
-        flight.waiters.fetch_sub(1, Ordering::SeqCst);
+        flight.stop_waiting();
     }
 }
 
@@ -572,34 +596,4 @@ fn current_wake() -> Option<SocketAddr> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::TcpListener;
-
-    use onetdns_proto::{Name, RecordType};
-
-    #[test]
-    fn dot_past_the_thread_cap_fails_at_once_instead_of_holding_the_caller() {
-        static FULL: AtomicUsize = AtomicUsize::new(0);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let request = Arc::new(Message::query(
-            1,
-            Name::from_str("capped.test").unwrap(),
-            RecordType::A,
-        ));
-        let started = Instant::now();
-        let leg = start_on_thread(
-            listener.local_addr().unwrap(),
-            &request,
-            Duration::from_secs(5),
-            AuthorityTransport::Encrypted(Encryption::Dot),
-            false,
-            (&FULL, 0),
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "스레드 상한에서 호출한 스레드가 교환을 기다렸습니다"
-        );
-        assert!(matches!(leg, Leg::Ready(Err(ForwardError::Io(_)))));
-    }
-}
+mod tests;

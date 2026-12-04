@@ -16,7 +16,8 @@ use onetdns_tls::{TlsError, TrustStore};
 use zeroize::Zeroizing;
 
 use crate::doh::{self, ConnectError, DohConn};
-use crate::{validate_response, Endpoint, ForwardError};
+use crate::upstream::Endpoint;
+use crate::{validate_response, ForwardError};
 
 const VERSION: u16 = 0x0001;
 const QUERY: u8 = 0x01;
@@ -412,7 +413,7 @@ impl std::fmt::Display for RelayError {
 
 impl Default for Relay {
     fn default() -> Self {
-        Self::with_trust(crate::system_trust())
+        Self::with_trust(crate::trust::system_trust())
     }
 }
 
@@ -437,7 +438,7 @@ impl Relay {
         media: ObliviousMedia,
         timeout: Duration,
     ) -> Result<Relayed, RelayError> {
-        let deadline = crate::deadline_after(timeout);
+        let deadline = crate::deadline::deadline_after(timeout);
         let key = (addr, server_name.to_string());
         let mut retried = false;
         loop {
@@ -573,7 +574,7 @@ const REFRESH_POLL: Duration = Duration::from_secs(30);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CACHED_CONFIGS: usize = 64;
 
-type ConfigKey = (KeySource, String, SocketAddr, crate::TlsCacheScope);
+type ConfigKey = (KeySource, String, SocketAddr, crate::trust::TlsCacheScope);
 
 struct CachedConfig {
     keys: TargetKeys,
@@ -685,7 +686,7 @@ pub(crate) fn exchange(
     timeout: Duration,
     trust: &TrustStore,
 ) -> Result<Message, ForwardError> {
-    let deadline = crate::deadline_after(timeout);
+    let deadline = crate::deadline::deadline_after(timeout);
     if wire.len() < 2 {
         return Err(ForwardError::BadResponse);
     }
@@ -779,7 +780,7 @@ pub(crate) fn target_keys(
         source,
         name.to_string(),
         addr,
-        crate::tls_cache_scope(trust),
+        crate::trust::tls_cache_scope(trust),
     );
     if let Some(cached) = config_cache().lock_recover().get_mut(&key) {
         cached.used_at = Instant::now();
@@ -811,7 +812,7 @@ pub(crate) fn refetch_later(
         source,
         name.to_string(),
         addr,
-        crate::tls_cache_scope(trust),
+        crate::trust::tls_cache_scope(trust),
     );
     if let Some(cached) = config_cache().lock_recover().peek_mut(&key) {
         let now = Instant::now();
@@ -988,7 +989,7 @@ pub(crate) mod tests {
             let (server, trust) = serve();
             let target_host = format!("dns.test:{}", server.addr.port());
             let path = proxy_request_path("/dns-query", &target_host, "/dns-query");
-            let upstream = crate::Upstream::odoh(
+            let upstream = crate::upstream::Upstream::odoh(
                 server.addr,
                 "dns.test",
                 path.clone(),
@@ -999,7 +1000,7 @@ pub(crate) mod tests {
                 let request =
                     Message::query(id, Name::from_str("page.test").unwrap(), RecordType::A);
                 let wire = request.try_encode().unwrap();
-                crate::exchange_one(
+                crate::upstream::exchange_one(
                     &upstream,
                     &wire,
                     id,

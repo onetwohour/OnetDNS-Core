@@ -2,8 +2,18 @@
 //! allows and `interest` says what to wait for next, so one thread can drive several. The blocking
 //! `tcp_exchange` drives one to its end.
 
-use super::*;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
 use onetdns_core::poll::{AsSocket, Interest};
+use onetdns_proto::Message;
+
+use crate::connect::outgoing_bind;
+use crate::deadline::{bounded_first_try, deadline_after};
+use crate::idle::{nonblocking_peer_open, shared_idle_pool, SharedIdle};
+use crate::{io_err, validate_response, ForwardError};
 
 /// One query over plain TCP. Asks over a kept connection to the server first: a new connection costs
 /// another handshake round trip, hundreds of milliseconds per query for distant servers. A kept
@@ -255,3 +265,6 @@ fn take_idle_tcp(bind: SocketAddr, upstream: SocketAddr) -> Option<TcpStream> {
 fn return_idle_tcp(bind: SocketAddr, upstream: SocketAddr, stream: TcpStream) {
     tcp_idle_pool().put((bind, upstream), stream);
 }
+
+#[cfg(test)]
+mod tests;

@@ -46,7 +46,7 @@ impl Drop for Doh3Conn {
 
 thread_local! {
     /// Keyed by address, server name, path, and security policy.
-    static POOL: RefCell<BoundedMap<(SocketAddr, String, String, crate::TlsCacheScope), Doh3Conn>> =
+    static POOL: RefCell<BoundedMap<(SocketAddr, String, String, crate::trust::TlsCacheScope), Doh3Conn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
 }
 
@@ -67,13 +67,13 @@ pub(crate) fn exchange(
     timeout: Duration,
     trust: &TrustStore,
 ) -> Result<Message, ForwardError> {
-    let deadline = super::deadline_after(timeout);
+    let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
         let key = (
             addr,
             server_name.to_string(),
             path.to_string(),
-            crate::tls_cache_scope(trust),
+            crate::trust::tls_cache_scope(trust),
         );
 
         for attempt in 0..2 {
@@ -252,8 +252,9 @@ mod tests {
     use onetdns_quic::{Connection, H3Connection};
     use onetdns_tls::{signer_from_pkcs8_der, ServerConfig};
 
+    use crate::forwarder::Forwarder;
     use crate::quicdrive::random_cid;
-    use crate::{Forwarder, Upstream};
+    use crate::upstream::Upstream;
 
     /// Upstream with a self-signed certificate.
     fn doh3_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {

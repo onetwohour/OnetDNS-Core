@@ -1,0 +1,207 @@
+//! Fake upstreams over UDP and TCP, and the queries the tests of several modules send them.
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use onetdns_proto::{Message, Name, RData, Record, RecordType};
+
+/// TLS-over-TCP upstream that reports its first read after the handshake, to see how the client
+/// ended the connection: PeerAlert when it sent a fatal alert, another error when it closed without
+/// one. Returns the server address, a trust store that trusts only the dns.test certificate, and a
+/// receiver of each connection's first read.
+pub(crate) fn tls_first_read_recorder(
+    alpn: &[u8],
+) -> (
+    SocketAddr,
+    Arc<onetdns_tls::TrustStore>,
+    std::sync::mpsc::Receiver<Result<Vec<u8>, onetdns_tls::TlsError>>,
+) {
+    let ck = rcgen::generate_simple_self_signed(vec!["dns.test".to_string()]).unwrap();
+    let cert_der = ck.cert.der().to_vec();
+    let trust = Arc::new(onetdns_tls::TrustStore::from_ders([cert_der.as_slice()]));
+    let (sign_scheme, sign) =
+        onetdns_tls::signer_from_pkcs8_der(&ck.key_pair.serialize_der()).unwrap();
+    let cfg = onetdns_tls::ServerConfig {
+        cert_chain: vec![cert_der],
+        sign_scheme,
+        sign,
+        alpn: vec![alpn.to_vec()],
+        client_ca: None,
+        resumption: None,
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (reads, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let Ok(mut conn) = onetdns_tls::server_handshake(&mut stream, &cfg) else {
+                continue;
+            };
+            if reads.send(conn.read_app(&mut stream)).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, trust, received)
+}
+
+pub(crate) fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    condition()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AfterAnswer {
+    AnswerAgain,
+    Close,
+    /// Keeps the connection open and reads later queries without answering them.
+    Ignore,
+}
+
+/// TCP server answering queries with an empty response. Returns the address and the number of
+/// connections accepted.
+pub(crate) fn spawn_tcp_answerer(after: AfterAnswer) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = accepted.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut answered = false;
+            std::thread::spawn(move || loop {
+                let mut len = [0u8; 2];
+                if stream.read_exact(&mut len).is_err() {
+                    return;
+                }
+                let mut wire = vec![0; u16::from_be_bytes(len) as usize];
+                if stream.read_exact(&mut wire).is_err() {
+                    return;
+                }
+                if answered && after == AfterAnswer::Ignore {
+                    continue;
+                }
+                let request = Message::parse(&wire).unwrap();
+                let mut response = Message::default();
+                response.header.id = request.header.id;
+                response.header.response = true;
+                response.questions = request.questions.clone();
+                let wire = response.try_encode().unwrap();
+                let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
+                framed.extend_from_slice(&wire);
+                if stream.write_all(&framed).is_err() || after == AfterAnswer::Close {
+                    return;
+                }
+                answered = true;
+            });
+        }
+    });
+    (addr, accepted)
+}
+
+pub(crate) fn answer_for(req: &Message, ip: Ipv4Addr) -> Message {
+    let mut m = Message::default();
+    m.header.id = req.header.id;
+    m.header.response = true;
+    m.header.recursion_available = true;
+    m.questions = req.questions.clone();
+    if let Some(q) = req.questions.first() {
+        m.answers
+            .push(Record::new(q.name.clone(), 60, RData::A(ip)));
+    }
+    m
+}
+
+pub(crate) fn mock_udp(ip: Ipv4Addr) -> SocketAddr {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            if let Ok(req) = Message::parse(&buf[..n]) {
+                let _ = sock.send_to(&answer_for(&req, ip).try_encode().unwrap(), from);
+            }
+        }
+    });
+    addr
+}
+
+pub(crate) fn query(name: &str) -> Message {
+    Message::query(0xBEEF, Name::from_str(name).unwrap(), RecordType::A)
+}
+
+/// Fake upstream answering over UDP and TCP on one port. A port free for TCP may still fail for
+/// UDP: on Windows, ranges reserved by Hyper-V give permission denied, and those ranges differ
+/// per protocol. Ephemeral ports come out in order, so the mismatched TCP sockets are held
+/// while walking past the range. `udp_reply` builds the UDP answer; TCP always gives a full
+/// answer with 9.9.9.9.
+pub(crate) fn spawn_udp_tcp_upstream(udp_reply: fn(&Message) -> Vec<u8>) -> SocketAddr {
+    /// Enough to walk past a contiguous reserved range.
+    const ATTEMPTS: usize = 512;
+
+    let mut pair = None;
+    let mut last_error = None;
+    let mut taken = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let tcp = TcpListener::bind("127.0.0.1:0").expect("TCP 바인딩");
+        let addr = tcp.local_addr().expect("TCP 주소");
+        match UdpSocket::bind(addr) {
+            Ok(udp) => {
+                pair = Some((tcp, udp, addr));
+                break;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                taken.push(tcp);
+            }
+        }
+    }
+    let (tcp, udp, addr) = pair
+        .unwrap_or_else(|| panic!("같은 포트 UDP/TCP 바인딩 {ATTEMPTS}회 실패: {last_error:?}"));
+    drop(taken);
+
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = udp.recv_from(&mut buf) {
+            if let Ok(req) = Message::parse(&buf[..n]) {
+                let _ = udp.send_to(&udp_reply(&req), from);
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        for stream in tcp.incoming() {
+            let mut s = match stream {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let mut lenb = [0u8; 2];
+            if s.read_exact(&mut lenb).is_err() {
+                continue;
+            }
+            let len = u16::from_be_bytes(lenb) as usize;
+            let mut mbuf = vec![0u8; len];
+            if s.read_exact(&mut mbuf).is_err() {
+                continue;
+            }
+            let req = Message::parse(&mbuf).unwrap();
+            let out = answer_for(&req, Ipv4Addr::new(9, 9, 9, 9))
+                .try_encode()
+                .unwrap();
+            let _ = s.write_all(&(out.len() as u16).to_be_bytes());
+            let _ = s.write_all(&out);
+        }
+    });
+    addr
+}

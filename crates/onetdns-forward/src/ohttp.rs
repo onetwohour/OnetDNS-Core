@@ -275,7 +275,7 @@ pub(crate) fn exchange(
     timeout: Duration,
     trust: &TrustStore,
 ) -> Result<Message, ForwardError> {
-    let deadline = crate::deadline_after(timeout);
+    let deadline = crate::deadline::deadline_after(timeout);
     if wire.len() < 2 {
         return Err(ForwardError::BadResponse);
     }
@@ -596,7 +596,7 @@ mod tests {
         fn queries_go_through_the_relay_and_follow_a_key_change() {
             let (server, trust) = serve();
             let target_host = format!("dns.test:{}", server.addr.port());
-            let upstream = crate::Upstream::ohttp(
+            let upstream = crate::upstream::Upstream::ohttp(
                 server.addr,
                 "dns.test",
                 "/relay",
@@ -609,7 +609,7 @@ mod tests {
                 let request =
                     Message::query(id, Name::from_str("page.test").unwrap(), RecordType::A);
                 let wire = request.try_encode().unwrap();
-                crate::exchange_one(
+                crate::upstream::exchange_one(
                     &upstream,
                     &wire,
                     id,

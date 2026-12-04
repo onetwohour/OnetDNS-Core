@@ -3,12 +3,14 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::BoundedMap;
 use onetdns_http2::{H2Client, H2Error};
 use onetdns_proto::Message;
 use onetdns_tls::{client_handshake, ClientConfig, TlsSession, TlsStream, TrustStore};
 
-use crate::{validate_response, DeadlineTcp, Endpoint, ForwardError};
+use crate::upstream::Endpoint;
+use crate::{validate_response, ForwardError};
 
 pub(crate) struct DohConn {
     pub(crate) client: H2Client<TlsStream<DeadlineTcp>>,
@@ -27,10 +29,10 @@ pub(crate) enum ConnectError {
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<(Endpoint, String, String, crate::TlsCacheScope), DohConn>> =
+    static POOL: RefCell<BoundedMap<(Endpoint, String, String, crate::trust::TlsCacheScope), DohConn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
     /// Sessions for resuming dropped HTTP/2 connections quickly.
-    static SESSIONS: RefCell<BoundedMap<(Endpoint, String, crate::TlsCacheScope), TlsSession>> =
+    static SESSIONS: RefCell<BoundedMap<(Endpoint, String, crate::trust::TlsCacheScope), TlsSession>> =
         RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
 }
 
@@ -52,7 +54,7 @@ pub(crate) fn exchange(
     timeout: Duration,
     trust: &TrustStore,
 ) -> Result<Message, ForwardError> {
-    let deadline = super::deadline_after(timeout);
+    let deadline = crate::deadline::deadline_after(timeout);
     with_pooled(endpoint, server_name, path, deadline, trust, |conn| {
         roundtrip(conn, server_name, path, wire, request, deadline)
     })?
@@ -70,7 +72,7 @@ pub(crate) fn with_pooled<T>(
     mut roundtrip: impl FnMut(&mut DohConn) -> Result<T, ForwardError>,
 ) -> Result<T, ForwardError> {
     POOL.with(|pool| {
-        let scope = crate::tls_cache_scope(trust);
+        let scope = crate::trust::tls_cache_scope(trust);
         let key = (
             endpoint.clone(),
             server_name.to_string(),
@@ -150,7 +152,7 @@ pub(crate) fn connect_h2(
     let started = Instant::now();
     // Through a proxy this spans the tunnel setup, which the proxy completes only after reaching
     // the server, so it still approximates the round trip to the server.
-    let mut tcp = crate::connect_stream(endpoint, deadline).map_err(ConnectError::Tcp)?;
+    let mut tcp = crate::connect::connect_stream(endpoint, deadline).map_err(ConnectError::Tcp)?;
     let rtt_hint = started.elapsed();
     let cfg = ClientConfig {
         server_name: server_name.to_string(),
@@ -162,7 +164,7 @@ pub(crate) fn connect_h2(
     };
     let mut tls = client_handshake(&mut tcp, &cfg).map_err(ConnectError::Tls)?;
     if !tls.is_resumed() {
-        crate::check_revocation(tls.verified_chain(), server_name)
+        crate::trust::check_revocation(tls.verified_chain(), server_name)
             .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))
             .map_err(ConnectError::Revoked)?;
     }
@@ -242,8 +244,10 @@ mod tests {
     use onetdns_tls::ServerResumption;
     use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig as TlsServerConfig};
 
+    use crate::forwarder::Forwarder;
     use crate::socks5::test_proxy::{self, Mode, Request};
-    use crate::{Forwarder, Socks5Proxy, Upstream};
+    use crate::upstream::Upstream;
+    use crate::Socks5Proxy;
 
     fn doh_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
         let (addr, trust, _accepts, _signatures) = doh_server_ex(ip, false);
@@ -356,8 +360,8 @@ mod tests {
     /// Closing TCP without an alert leaves the server unable to tell a rejection from a connection
     /// cut on the way.
     fn doh_revocation_rejection_is_reported_to_the_server() {
-        let (addr, trust, reads) = crate::tls_first_read_recorder(b"h2");
-        crate::set_revocation_hook(Box::new(|_, host| {
+        let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"h2");
+        crate::trust::set_revocation_hook(Box::new(|_, host| {
             if host == "dns.test" {
                 Err("폐기됨".to_string())
             } else {
@@ -370,7 +374,7 @@ mod tests {
         )
         .with_trust(trust);
         let res = fwd.resolve(&q(1, "x.test"));
-        crate::clear_revocation_hook();
+        crate::trust::clear_revocation_hook();
         assert!(
             res.is_err(),
             "폐기 확인이 거부한 서버의 답을 받아들였습니다"

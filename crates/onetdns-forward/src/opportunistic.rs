@@ -14,9 +14,11 @@ use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::Message;
 use onetdns_tls::{client_handshake, ClientConfig, InsecureVerifier, TlsSession};
 
+use crate::authority::AuthorityTransport;
 use crate::doq::{self, DoqConn};
 use crate::dot::{self, DotConn};
-use crate::{AuthorityTransport, ForwardError, SharedIdle};
+use crate::idle::SharedIdle;
+use crate::ForwardError;
 
 /// How long an answer over encryption keeps a server on the encrypted path (RFC 9539 default).
 const PERSISTENCE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
@@ -347,7 +349,7 @@ impl ProbeSlot {
     fn probe(mut self, request: &Message) {
         for _ in Encryption::ALL {
             let (endpoint, encryption) = self.key;
-            let _ = crate::query_server_over(
+            let _ = crate::authority::query_server_over(
                 endpoint,
                 request,
                 PROBE_TIMEOUT,
@@ -385,7 +387,7 @@ type PoolKey = (SocketAddr, SocketAddr, Encryption);
 
 fn pool() -> &'static SharedIdle<PoolKey, EncryptedConn> {
     static POOL: OnceLock<SharedIdle<PoolKey, EncryptedConn>> = OnceLock::new();
-    crate::shared_idle_pool(&POOL, EncryptedConn::open)
+    crate::idle::shared_idle_pool(&POOL, EncryptedConn::open)
 }
 
 fn take_idle(key: &PoolKey) -> Option<EncryptedConn> {
@@ -457,7 +459,7 @@ impl EncryptedConn {
 
 fn connect_dot(endpoint: SocketAddr, deadline: Instant) -> Result<Box<DotConn>, ForwardError> {
     let cfg = unauthenticated_config(endpoint, Encryption::Dot);
-    let mut tcp = crate::connect_upstream(endpoint, deadline).map_err(crate::io_err)?;
+    let mut tcp = crate::connect::connect_upstream(endpoint, deadline).map_err(crate::io_err)?;
     let tls = client_handshake(&mut tcp, &cfg).map_err(|error| {
         if Instant::now() >= deadline {
             ForwardError::Timeout
@@ -494,7 +496,7 @@ pub(crate) fn exchange(
     request: &Message,
     timeout: Duration,
 ) -> Result<Message, ForwardError> {
-    let deadline = crate::deadline_after(timeout);
+    let deadline = crate::deadline::deadline_after(timeout);
     match encryption {
         Encryption::Dot => {
             let result = ask_dot(endpoint, wire, wire_id, request, deadline);
@@ -544,9 +546,13 @@ fn ask_dot(
     request: &Message,
     deadline: Instant,
 ) -> Result<Message, ForwardError> {
-    let key = (crate::outgoing_bind(endpoint), endpoint, Encryption::Dot);
+    let key = (
+        crate::connect::outgoing_bind(endpoint),
+        endpoint,
+        Encryption::Dot,
+    );
     if let Some(EncryptedConn::Dot(mut conn)) = take_idle(&key) {
-        let first_try = crate::bounded_first_try(deadline);
+        let first_try = crate::deadline::bounded_first_try(deadline);
         match dot::roundtrip(&mut conn, wire, wire_id, request, first_try) {
             Ok(response) => {
                 put_idle(key, EncryptedConn::Dot(conn));
@@ -596,9 +602,15 @@ impl DoqExchange {
         deadline: Instant,
         timeout: Duration,
     ) -> Result<Self, ForwardError> {
-        let key = (crate::outgoing_bind(endpoint), endpoint, Encryption::Doq);
+        let key = (
+            crate::connect::outgoing_bind(endpoint),
+            endpoint,
+            Encryption::Doq,
+        );
         let (conn, kept, until) = match take_idle(&key) {
-            Some(EncryptedConn::Doq(conn)) => (conn, true, crate::bounded_first_try(deadline)),
+            Some(EncryptedConn::Doq(conn)) => {
+                (conn, true, crate::deadline::bounded_first_try(deadline))
+            }
             _ => {
                 let conn = connect_doq(key.0, endpoint, deadline).inspect_err(|error| {
                     settle((endpoint, Encryption::Doq), timeout, Some(error));
@@ -1018,7 +1030,7 @@ mod tests {
             Some(Status::Failed(_))
         ));
 
-        let response = crate::query_server_over(
+        let response = crate::authority::query_server_over(
             route.endpoint,
             &query("next.test"),
             Duration::from_secs(2),
@@ -1052,7 +1064,7 @@ mod tests {
             None
         );
 
-        let response = crate::query_server_over(
+        let response = crate::authority::query_server_over(
             route.endpoint,
             &query("next.test"),
             Duration::from_secs(2),
@@ -1076,10 +1088,14 @@ mod tests {
             .route(server)
             .is_some()));
         let route = encryption.route(server).unwrap();
-        let pooled = (crate::outgoing_bind(endpoint), endpoint, Encryption::Doq);
+        let pooled = (
+            crate::connect::outgoing_bind(endpoint),
+            endpoint,
+            Encryption::Doq,
+        );
         drop(pool().take(&pooled));
 
-        let response = crate::query_server_over(
+        let response = crate::authority::query_server_over(
             route.endpoint,
             &query("resumed.test"),
             Duration::from_secs(2),

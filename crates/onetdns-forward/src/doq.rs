@@ -49,7 +49,7 @@ impl Drop for DoqConn {
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<(SocketAddr, String, crate::TlsCacheScope), DoqConn>> =
+    static POOL: RefCell<BoundedMap<(SocketAddr, String, crate::trust::TlsCacheScope), DoqConn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
 }
 
@@ -63,9 +63,13 @@ pub(crate) fn exchange(
     timeout: Duration,
     trust: &TrustStore,
 ) -> Result<Message, ForwardError> {
-    let deadline = super::deadline_after(timeout);
+    let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
-        let key = (addr, server_name.to_string(), crate::tls_cache_scope(trust));
+        let key = (
+            addr,
+            server_name.to_string(),
+            crate::trust::tls_cache_scope(trust),
+        );
 
         for attempt in 0..2 {
             let reused = { pool.borrow().contains_key(&key) };
@@ -382,8 +386,9 @@ mod tests {
     use onetdns_quic::params::TransportParams;
     use onetdns_tls::{signer_from_pkcs8_der, ServerConfig};
 
+    use crate::forwarder::Forwarder;
     use crate::quicdrive::random_cid;
-    use crate::{Forwarder, Upstream};
+    use crate::upstream::Upstream;
 
     fn doq_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
         let (addr, trust, _peers) = doq_server_ex(ip, false, "dns.test");
@@ -562,7 +567,7 @@ mod tests {
         .with_trust(trust);
         fwd.resolve(&q(0x8, "before-policy-change.test")).unwrap();
 
-        crate::set_revocation_hook(Box::new(|chain, host| {
+        crate::trust::set_revocation_hook(Box::new(|chain, host| {
             if host == "revoke.test" && !chain.is_empty() {
                 Err("폐기됨".to_string())
             } else {
@@ -570,7 +575,7 @@ mod tests {
             }
         }));
         let res = fwd.resolve(&q(0x9, "x.test"));
-        crate::clear_revocation_hook();
+        crate::trust::clear_revocation_hook();
         assert!(
             res.is_err(),
             "폐기 정책이 바뀌면 이전 QUIC 연결·세션을 버리고 새 훅을 적용해야"
@@ -746,7 +751,7 @@ mod tests {
     /// Goes out as a transport close carrying CRYPTO_ERROR, as when TLS rejects a certificate.
     fn doq_revocation_rejection_is_reported_to_the_server() {
         let (addr, trust, closes) = doq_close_recorder("revoked.test", answer_in_kind);
-        crate::set_revocation_hook(Box::new(|_, host| {
+        crate::trust::set_revocation_hook(Box::new(|_, host| {
             if host == "revoked.test" {
                 Err("폐기됨".to_string())
             } else {
@@ -759,7 +764,7 @@ mod tests {
         )
         .with_trust(trust);
         let res = fwd.resolve(&q(1, "x.test"));
-        crate::clear_revocation_hook();
+        crate::trust::clear_revocation_hook();
         assert!(
             res.is_err(),
             "폐기 확인이 거부한 서버의 답을 받아들였습니다"

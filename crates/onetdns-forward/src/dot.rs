@@ -4,11 +4,13 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
+use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::BoundedMap;
 use onetdns_proto::Message;
 use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsSession, TrustStore};
 
-use crate::{validate_response, DeadlineTcp, Endpoint, ForwardError};
+use crate::upstream::Endpoint;
+use crate::{validate_response, ForwardError};
 
 pub(crate) struct DotConn {
     tcp: DeadlineTcp,
@@ -22,7 +24,7 @@ pub(crate) struct DotConn {
 
 impl DotConn {
     pub(crate) fn open(&self) -> bool {
-        crate::peer_open(self.tcp.get_ref())
+        crate::idle::peer_open(self.tcp.get_ref())
     }
 
     pub(crate) fn new(tcp: DeadlineTcp, tls: TlsConnection) -> Self {
@@ -36,10 +38,10 @@ impl DotConn {
 }
 
 thread_local! {
-    static POOL: RefCell<BoundedMap<(Endpoint, String, crate::TlsCacheScope), DotConn>> =
+    static POOL: RefCell<BoundedMap<(Endpoint, String, crate::trust::TlsCacheScope), DotConn>> =
         RefCell::new(BoundedMap::new(MAX_POOLED_CONNECTIONS));
     /// Recent sessions for resuming dropped connections with PSK-DHE.
-    static SESSIONS: RefCell<BoundedMap<(Endpoint, String, crate::TlsCacheScope), TlsSession>> =
+    static SESSIONS: RefCell<BoundedMap<(Endpoint, String, crate::trust::TlsCacheScope), TlsSession>> =
         RefCell::new(BoundedMap::new(MAX_CACHED_SESSIONS));
 }
 
@@ -57,16 +59,16 @@ pub(crate) fn exchange(
     timeout: Duration,
     trust: &TrustStore,
 ) -> Result<Message, ForwardError> {
-    let deadline = super::deadline_after(timeout);
+    let deadline = crate::deadline::deadline_after(timeout);
     POOL.with(|pool| {
         let key = (
             endpoint.clone(),
             server_name.to_string(),
-            crate::tls_cache_scope(trust),
+            crate::trust::tls_cache_scope(trust),
         );
 
         let idle = { pool.borrow().peek(&key).map(|c| c.last_used.elapsed()) };
-        if idle.is_some_and(|idle| idle >= super::tcp_idle_reuse_max()) {
+        if idle.is_some_and(|idle| idle >= crate::deadline::tcp_idle_reuse_max()) {
             pool.borrow_mut().pop(&key);
             onetdns_core::debug!(event = "forward.conn_idle_closed",
                 transport = "dot",
@@ -84,7 +86,7 @@ pub(crate) fn exchange(
                 pool.borrow_mut().put(key.clone(), c);
             }
             let rt_deadline = if reused && attempt == 0 {
-                super::bounded_first_try(deadline)
+                crate::deadline::bounded_first_try(deadline)
             } else {
                 deadline
             };
@@ -132,7 +134,7 @@ fn connect(
     trust: &TrustStore,
     session: Option<TlsSession>,
 ) -> Result<DotConn, ForwardError> {
-    let mut tcp = crate::connect_stream(endpoint, deadline)?;
+    let mut tcp = crate::connect::connect_stream(endpoint, deadline)?;
     let cfg = ClientConfig {
         server_name: server_name.to_string(),
         verify_name: true,
@@ -146,7 +148,7 @@ fn connect(
         ForwardError::Io(format!("DoT handshake failed: {e}"))
     })?;
     if !tls.is_resumed() {
-        crate::check_revocation(tls.verified_chain(), server_name)
+        crate::trust::check_revocation(tls.verified_chain(), server_name)
             .inspect_err(|_| tls.reject_peer_certificate(&mut tcp))?;
     }
     Ok(DotConn::new(tcp, tls))
@@ -210,8 +212,10 @@ mod tests {
     use onetdns_tls::ServerResumption;
     use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig as TlsServerConfig};
 
+    use crate::forwarder::Forwarder;
     use crate::socks5::test_proxy::{self, Mode, Request};
-    use crate::{Forwarder, Socks5Proxy, Upstream};
+    use crate::upstream::Upstream;
+    use crate::Socks5Proxy;
 
     fn dot_server(ip: Ipv4Addr) -> (SocketAddr, Arc<TrustStore>) {
         let (addr, trust, _accepts, _signatures) = dot_server_ex(ip);
@@ -332,7 +336,10 @@ mod tests {
 
     #[test]
     fn dot_drops_idle_pooled_connection() {
-        crate::set_reuse_caps_for_test(Duration::from_millis(1500), Duration::from_millis(30));
+        crate::deadline::set_reuse_caps_for_test(
+            Duration::from_millis(1500),
+            Duration::from_millis(30),
+        );
         let (addr, trust, accepts, signatures) = dot_server_ex(Ipv4Addr::new(7, 7, 7, 7));
         let fwd = Forwarder::with_upstreams(
             vec![Upstream::dot(addr, "dns.test")],
@@ -354,15 +361,15 @@ mod tests {
             1,
             "두 번째 연결은 TLS 1.3 PSK-DHE 재개라 인증서 서명이 없어야 함"
         );
-        crate::clear_reuse_caps_for_test();
+        crate::deadline::clear_reuse_caps_for_test();
     }
 
     #[test]
     /// Closing TCP without an alert leaves the server unable to tell a rejection from a connection
     /// cut on the way.
     fn dot_revocation_rejection_is_reported_to_the_server() {
-        let (addr, trust, reads) = crate::tls_first_read_recorder(b"dot");
-        crate::set_revocation_hook(Box::new(|_, host| {
+        let (addr, trust, reads) = crate::testing::tls_first_read_recorder(b"dot");
+        crate::trust::set_revocation_hook(Box::new(|_, host| {
             if host == "dns.test" {
                 Err("폐기됨".to_string())
             } else {
@@ -375,7 +382,7 @@ mod tests {
         )
         .with_trust(trust);
         let res = fwd.resolve(&q(1, "x.test"));
-        crate::clear_revocation_hook();
+        crate::trust::clear_revocation_hook();
         assert!(
             res.is_err(),
             "폐기 확인이 거부한 서버의 답을 받아들였습니다"
@@ -544,7 +551,10 @@ mod tests {
 
     #[test]
     fn dot_through_socks5_reconnects_with_session_resumption() {
-        crate::set_reuse_caps_for_test(Duration::from_millis(1500), Duration::from_millis(30));
+        crate::deadline::set_reuse_caps_for_test(
+            Duration::from_millis(1500),
+            Duration::from_millis(30),
+        );
         let (addr, trust, accepts, signatures) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 4));
         let proxy = test_proxy::spawn(Mode::Open, &named(addr));
         let fwd = Forwarder::with_upstreams(
@@ -556,7 +566,7 @@ mod tests {
         fwd.resolve(&q(1, "a.test")).unwrap();
         std::thread::sleep(Duration::from_millis(45));
         assert_eq!(fwd.resolve(&q(2, "b.test")).unwrap().answers.len(), 1);
-        crate::clear_reuse_caps_for_test();
+        crate::deadline::clear_reuse_caps_for_test();
         assert_eq!(
             proxy.requests().len(),
             2,
