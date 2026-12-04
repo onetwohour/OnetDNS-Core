@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use onetdns_config::Config;
 use onetdns_tls::revoke::{build_ocsp_request, check_ocsp_response, Crl, RevocationStatus};
 use onetdns_tls::X509;
 
@@ -325,6 +326,29 @@ fn status_json(s: Option<RevocationStatus>) -> &'static str {
         Some(RevocationStatus::Unknown) => "\"unknown\"",
         None => "\"unavailable\"",
     }
+}
+
+/// A policy change bumps the forward layer's generation, so pooled connections and session
+/// tickets verified under the old policy are not used from the next query.
+pub(crate) fn install_revocation_policy(cfg: &Config, resolver: http::HostResolver) {
+    let mode = RevocationMode::parse(&cfg.tls_revocation);
+    if mode == RevocationMode::Off {
+        onetdns_forward::clear_revocation_hook();
+        return;
+    }
+    let checker =
+        RevocationChecker::new(mode, cfg.tls_revocation_softfail, Duration::from_secs(10))
+            .with_resolver(resolver);
+    onetdns_forward::set_revocation_hook(Box::new(move |chain, _host| {
+        checker
+            .check_chain(chain, crate::unix_now() as i64)
+            .map(|_| ())
+    }));
+    onetdns_core::info!(event = "tls.revocation_check_enabled",
+        mode = ?mode,
+        softfail = cfg.tls_revocation_softfail,
+        "Checking revocation of upstream TLS server certificates (OCSP/CRL)"
+    );
 }
 
 #[cfg(test)]

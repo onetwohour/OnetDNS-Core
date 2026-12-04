@@ -971,4 +971,142 @@ mod tests {
             .collect();
         assert_eq!(cold, ["run_as_user", "run_as_group"]);
     }
+
+    #[test]
+    /// The listen certificate group only rereads the certificate slot; there, the value would be
+    /// saved but upstream connections still verified under the old policy.
+    fn revocation_keys_reinstall_the_upstream_hook() {
+        for key in ["tls_revocation", "tls_revocation_softfail"] {
+            assert!(is_hot(key), "{key}");
+            assert_eq!(hot_group(key), Some(ApplyGroup::Revocation), "{key}");
+        }
+    }
+
+    #[test]
+    fn cluster_local_keys_cover_identity_secrets_and_paths_only() {
+        for key in [
+            "listen",
+            "listen_doh",
+            "control_token",
+            "control_admin_tokens",
+            "users",
+            "tsig_keys",
+            "cluster_raft_secret",
+            "cachedb_redis_secret",
+            "cachedb_redis_password",
+            "upstream_proxy",
+            "upstream_proxy_password",
+            "cluster_node_id",
+            "tls_cert",
+            "acme_domains",
+            "dhcp_enable",
+            "dhcp6_range_start",
+            "ra_prefix",
+            "tftp_root",
+            "zones",
+            "zones_postgres",
+            "blocklists",
+            "querylog_file",
+            "nsid",
+        ] {
+            assert!(node_local(key), "{key}");
+        }
+        for key in [
+            "mode",
+            "block_rules",
+            "blocklist_urls",
+            "clients",
+            "local_zones",
+            "rewrites",
+            "upstreams",
+            "safe_browsing",
+            "block_response",
+            "acl_allow",
+        ] {
+            assert!(!node_local(key), "{key}");
+        }
+    }
+
+    #[test]
+    /// Left out of the group, changing such a key at runtime would keep resolving list and
+    /// revocation names through the old servers.
+    fn blocklist_resolver_inputs_rebuild_the_resolver_when_changed() {
+        for key in [
+            "backend",
+            "upstreams",
+            "upstream_urls",
+            "upstream_strategy",
+            "upstream_concurrency",
+            "query_timeout_secs",
+            "bootstrap",
+            "split_default",
+            "split_recurse",
+            "split_forward",
+            "root_hints",
+            "max_ttl",
+        ] {
+            assert!(
+                matches!(
+                    hot_group(key),
+                    Some(ApplyGroup::Chain | ApplyGroup::Forward)
+                ),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn hot_reload_key_classification() {
+        assert!(is_hot("block_rules"));
+        assert!(is_hot("clients"));
+        assert!(is_hot("acl_allow"));
+        assert!(is_hot("querylog"));
+        assert!(is_hot("listen"));
+        assert!(is_hot("upstream_urls"));
+        for key in [
+            "block_aaaa",
+            "dns64_prefix",
+            "policy",
+            "views",
+            "querylog_file",
+            "stats_file",
+        ] {
+            assert!(is_hot(key), "{key} must remain hot-reloadable");
+        }
+        let mut cold_keys: Vec<_> = onetdns_config::KEYS
+            .iter()
+            .map(|key| key.name)
+            .filter(|key| !is_hot(key))
+            .collect();
+        cold_keys.sort_unstable();
+        assert_eq!(cold_keys, ["run_as_group", "run_as_user"]);
+        assert!(is_hot("tls_cert"));
+    }
+
+    #[test]
+    fn subscription_source_changes_stay_hot() {
+        for key in [
+            "blocklist_urls",
+            "blocklist_titles",
+            "disabled_blocklist_urls",
+            "list_refresh_secs",
+            "rpz_urls",
+            "safe_browsing",
+            "parental_control",
+        ] {
+            assert!(is_hot(key), "{key}는 무중단이어야 합니다");
+            assert_eq!(hot_group(key), Some(ApplyGroup::Subscriptions));
+        }
+    }
+
+    #[test]
+    fn unrelated_hot_reload_groups_remain_independently_classified() {
+        let mut groups = ["block_rules", "acl_allow"]
+            .iter()
+            .filter_map(|key| hot_group(key))
+            .collect::<Vec<_>>();
+        groups.sort_unstable();
+        groups.dedup();
+        assert_eq!(groups, [ApplyGroup::Acl, ApplyGroup::Filter]);
+    }
 }

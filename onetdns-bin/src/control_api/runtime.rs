@@ -186,3 +186,202 @@ pub(super) fn metrics_extra() -> String {
     }
     s
 }
+
+/// Runs one query through this server's query handler, so the answer passes access control,
+/// filters, cache and backends as a client of the first plain listen address would get it, or a
+/// loopback client when there is none; explain only describes the decision. It stays in process because software that intercepts
+/// port 53, such as a VPN, also catches this server's queries to itself. Returns JSON with the
+/// rcode and answers, or an error message.
+fn resolve_probe(
+    handler: &native::NativeServer,
+    listeners: &[SocketAddr],
+    body: &str,
+) -> Result<String, String> {
+    let esc = onetdns_core::json::escape;
+    let j = onetdns_core::json::parse(body)
+        .map_err(|error| format!("Invalid JSON request body: {error}"))?;
+    let qname = j
+        .get("qname")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or("`qname` must contain the domain to look up")?;
+    let name = onetdns_proto::Name::from_str(qname)
+        .map_err(|_| format!("Invalid domain name: {qname}"))?;
+    let qtype_text = j
+        .get("qtype")
+        .and_then(|v| v.as_str())
+        .unwrap_or("A")
+        .to_string();
+    let qtype = onetdns_proto::RecordType(
+        *qtype_numbers(&[qtype_text.clone()])
+            .first()
+            .ok_or("Unknown query type")?,
+    );
+
+    // 0.0.0.0 and :: mean every address; a local client reaches them through loopback.
+    let target = match listeners.first() {
+        Some(addr) => match addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
+            }
+            IpAddr::V6(ip) if ip.is_unspecified() => {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), addr.port())
+            }
+            _ => *addr,
+        },
+        None => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53),
+    };
+
+    let request = onetdns_proto::Message::query(
+        u16::from_be_bytes(onetdns_core::ephemeral_random_array::<2>()),
+        name,
+        qtype,
+    );
+    let wire = request
+        .try_encode()
+        .map_err(|_| "Could not encode the query".to_string())?;
+    // A query this host sends to its own address arrives from that address. A stream transport
+    // never truncates the answer.
+    let ctx = onetdns_runtime::RequestCtx {
+        src: SocketAddr::new(target.ip(), 0),
+        transport: onetdns_runtime::Transport::Do53Tcp,
+        raw: Some(&wire),
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let started = std::time::Instant::now();
+    let response = onetdns_runtime::Handler::handle(handler, &request, &ctx)
+        .ok_or("This server dropped the query without answering")?;
+    let elapsed_ms = started.elapsed().as_millis();
+
+    let record_json = |record: &onetdns_proto::Record| {
+        // The root name lowercases to an empty string; show it as a dot.
+        let owner = record.name.to_ascii_lower();
+        let owner = if owner.is_empty() {
+            ".".to_string()
+        } else {
+            owner
+        };
+        format!(
+            "{{\"name\":{},\"type\":{},\"ttl\":{},\"data\":{}}}",
+            esc(&owner),
+            esc(record.rtype.name()),
+            record.ttl,
+            esc(&native::rdata_brief(&record.rdata))
+        )
+    };
+    let answers: Vec<String> = response.answers.iter().map(record_json).collect();
+    let authorities: Vec<String> = response.authorities.iter().map(record_json).collect();
+    Ok(format!(
+        "{{\"qname\":{},\"qtype\":{},\"rcode\":{},\"authentic_data\":{},\"truncated\":{},\"elapsed_ms\":{},\"server\":{},\"answers\":[{}],\"authorities\":[{}]}}",
+        esc(qname),
+        esc(&qtype_text),
+        esc(&native::rcode_str(onetdns_proto::ResponseCode(
+            response.header.rcode
+        ))),
+        response.header.authentic_data,
+        response.header.truncated,
+        elapsed_ms,
+        esc(&target.to_string()),
+        answers.join(","),
+        authorities.join(",")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    /// Blocks `blocked.test` and has no upstream, so every answer comes from the handler itself.
+    fn probe_handler(acl: onetdns_security::IpAcl) -> native::NativeServer {
+        let engine = onetdns_filter::build_from_str(
+            "||blocked.test^\n",
+            "",
+            onetdns_core::BlockResponse::NxDomain,
+        );
+        native::NativeServer::new(
+            Arc::new(SharedFilter::from_pointee(engine)),
+            Arc::new(acl),
+            vec![],
+            Arc::new(native::NativeBackend::Forward(
+                onetdns_forward::Forwarder::new(vec![], Duration::from_secs(1)),
+            )),
+            60,
+        )
+    }
+
+    fn probe_field(body: &str, key: &str) -> Option<String> {
+        let json = onetdns_core::json::parse(body).ok()?;
+        json.get(key).and_then(|v| v.as_str()).map(str::to_string)
+    }
+
+    #[test]
+    /// Nothing listens on the listen address, so only an answer that stays in the process passes.
+    fn resolve_probe_answers_without_a_network_round_trip() {
+        let idle = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let handler = probe_handler(onetdns_security::IpAcl::allow_all());
+        let body = resolve_probe(&handler, &[idle], r#"{"qname":"blocked.test"}"#)
+            .expect("확인 질의가 실패했습니다");
+        assert_eq!(
+            probe_field(&body, "rcode").as_deref(),
+            Some("NXDOMAIN"),
+            "{body}"
+        );
+        assert_eq!(
+            probe_field(&body, "server"),
+            Some(idle.to_string()),
+            "{body}"
+        );
+    }
+
+    #[test]
+    /// Encrypted-only servers have no plain listener; the query is then asked as from loopback.
+    fn resolve_probe_answers_without_a_plain_listener() {
+        let handler = probe_handler(onetdns_security::IpAcl::allow_all());
+        let body = resolve_probe(&handler, &[], r#"{"qname":"blocked.test"}"#)
+            .expect("평문 수신 주소가 없어도 답해야 합니다");
+        assert_eq!(
+            probe_field(&body, "rcode").as_deref(),
+            Some("NXDOMAIN"),
+            "{body}"
+        );
+        assert_eq!(
+            probe_field(&body, "server").as_deref(),
+            Some("127.0.0.1:53")
+        );
+    }
+
+    #[test]
+    fn resolve_probe_goes_through_access_control() {
+        let idle = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let refusing = probe_handler(onetdns_security::IpAcl::new(
+            vec![],
+            vec!["127.0.0.0/8".parse().unwrap()],
+            true,
+        ));
+        let body = resolve_probe(&refusing, &[idle], r#"{"qname":"blocked.test"}"#)
+            .expect("거부도 응답이어야 합니다");
+        assert_eq!(
+            probe_field(&body, "rcode").as_deref(),
+            Some("REFUSED"),
+            "{body}"
+        );
+
+        let dropping = probe_handler(
+            onetdns_security::IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]),
+        );
+        assert!(
+            resolve_probe(&dropping, &[idle], r#"{"qname":"blocked.test"}"#).is_err(),
+            "버리는 주소에서 온 확인 질의가 답을 받았습니다"
+        );
+    }
+}

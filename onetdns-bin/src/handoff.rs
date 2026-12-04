@@ -398,7 +398,7 @@ pub(crate) struct Handoff {
     pub(crate) recorder: Recorder,
     pub(crate) stats: Stats,
     pub(crate) auth: Arc<onetdns_control::Auth>,
-    pub(crate) jobs: Arc<crate::JobRegistry>,
+    pub(crate) jobs: Arc<crate::control_api::JobRegistry>,
     pub(crate) tls_slots: Arc<Mutex<Option<Arc<TlsSlots>>>>,
     pub(crate) forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     /// What the forwarding resolver was seeded with from the saved upstream statistics.

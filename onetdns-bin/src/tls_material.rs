@@ -696,6 +696,7 @@ impl AcmeRenewal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listeners::tls_configs_from;
 
     #[test]
     fn the_self_signed_certificate_is_kept_while_its_host_stays() {
@@ -847,5 +848,26 @@ mod tests {
         let saved = std::fs::read_to_string(dir.join("tls-cert.pem")).unwrap();
         assert_eq!(saved.trim(), cert.trim());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// Clients pin a self-signed certificate; if transports differed, a certificate taken from one
+    /// would not work on another, which shows when DDR advertises several encrypted addresses.
+    fn every_encrypted_transport_presents_the_same_self_signed_certificate() {
+        let cfg = Config {
+            tls_self_signed_host: Some("localhost".to_string()),
+            ..Config::default()
+        };
+        let material = native_tls_material(&cfg, None).expect("TLS 인증서를 읽지 못했습니다");
+        let (dot, doh, doq, doh3) =
+            tls_configs_from(&cfg, &material, crate::listeners::TicketKeys::default())
+                .expect("TLS 설정을 만들지 못했습니다");
+        assert!(!dot.cert_chain.is_empty(), "인증서 체인이 비었습니다");
+        assert_eq!(dot.cert_chain, doh.cert_chain, "DoH가 다른 인증서를 냅니다");
+        assert_eq!(dot.cert_chain, doq.cert_chain, "DoQ가 다른 인증서를 냅니다");
+        assert_eq!(
+            dot.cert_chain, doh3.cert_chain,
+            "DoH3가 다른 인증서를 냅니다"
+        );
     }
 }

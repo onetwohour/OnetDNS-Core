@@ -1172,7 +1172,7 @@ pub(crate) fn reconcile_dnscrypt(
             "relay {:?} {:?} {:?}",
             cfg.dnscrypt_relay_ports,
             cfg.dnscrypt_relay_allow_targets,
-            crate::dns_listeners(cfg)
+            crate::upstream::dns_listeners(cfg)
         )
     } else {
         String::new()

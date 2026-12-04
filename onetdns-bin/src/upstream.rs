@@ -1,12 +1,14 @@
-//! Turns configured upstream URLs into connect targets. An upstream that points back at this server
-//! is rejected, since queries would loop.
+//! Turns configured upstreams into connect targets and the forwarders that ask them. An upstream
+//! that points back at this server is rejected, since queries would loop.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_config::Config;
+use onetdns_config::{Config, UpstreamStrategy};
 use onetdns_forward::{Endpoint, Socks5Proxy, Transport, Upstream};
+
+use crate::{mac, native};
 
 pub(crate) const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -342,6 +344,131 @@ pub fn resolve_host_via_bootstrap(host: &str, bootstrap: &[IpAddr]) -> Option<Ip
             .flatten()
             .map(|(address, _ttl)| address)
     })
+}
+
+pub(crate) fn dns_listeners(cfg: &Config) -> Vec<SocketAddr> {
+    cfg.listen
+        .iter()
+        .chain(cfg.listen_dot.iter())
+        .chain(cfg.listen_doh.iter())
+        .chain(cfg.listen_doq.iter())
+        .chain(cfg.listen_doh3.iter())
+        .chain(cfg.listen_dnscrypt.iter())
+        .copied()
+        .collect()
+}
+
+/// An upstream pointing at this server's listeners would loop queries forever.
+fn ensure_upstreams_not_self(
+    cfg: &Config,
+    upstreams: &[Upstream],
+    label: &str,
+) -> Result<(), String> {
+    ensure_not_listener(upstreams, &dns_listeners(cfg), label)
+}
+
+pub(crate) fn ensure_resolution_sources_not_self(cfg: &Config) -> Result<(), String> {
+    for (label, addresses) in [
+        ("bootstrap", cfg.bootstrap.as_slice()),
+        ("root_hints", cfg.root_hints.as_slice()),
+        ("upstreams", cfg.upstreams.as_slice()),
+    ] {
+        let upstreams: Vec<_> = addresses
+            .iter()
+            .map(|ip| Upstream::udp(SocketAddr::new(*ip, 53)))
+            .collect();
+        ensure_upstreams_not_self(cfg, &upstreams, label)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn build_client_upstream_routes(
+    cfg: &Config,
+    timeout: Duration,
+) -> Result<Vec<native::ClientUpstream>, String> {
+    let mut routes = Vec::new();
+    let route = UpstreamRoute::forwarding(cfg);
+    for c in &cfg.clients {
+        if c.upstreams.is_empty() {
+            continue;
+        }
+        let ups = servers_to_upstreams(&c.upstreams, &route);
+        if ups.is_empty() {
+            return Err(format!(
+                "Client '{}' has no usable dedicated upstream DNS servers",
+                c.name
+            ));
+        }
+        ensure_upstreams_not_self(
+            cfg,
+            &ups,
+            &format!("dedicated upstream DNS servers for client '{}'", c.name),
+        )?;
+        let mut ids = c.client_ids.clone();
+        ids.extend(c.mac.iter().map(|m| mac::normalize_mac(m)));
+        let fwd = onetdns_forward::Forwarder::with_upstreams(ups, timeout)
+            .with_strategy(forward_strategy(cfg.upstream_strategy))
+            .with_parallel_limit(cfg.upstream_concurrency);
+        let backend: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::Forward(fwd));
+        routes.push(native::ClientUpstream::new(
+            c.ids.clone(),
+            ids,
+            c.upstreams.clone(),
+            backend,
+        ));
+    }
+    Ok(routes)
+}
+
+pub(crate) fn build_forward_backend(
+    cfg: &Config,
+) -> Result<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats), String> {
+    ensure_resolution_sources_not_self(cfg)?;
+    let upstreams = native_upstreams(
+        &cfg.upstreams,
+        &cfg.upstream_urls,
+        &UpstreamRoute::forwarding(cfg),
+    );
+    if upstreams.is_empty() {
+        let configured = cfg.upstreams.len() + cfg.upstream_urls.len();
+        if configured > 0 {
+            let has_hostname = cfg.upstream_urls.iter().any(|u| url_uses_hostname(u));
+            let hint = if cfg.upstream_proxy.is_some() {
+                " (only tls:// and https:// upstream DNS servers can go through `upstream_proxy`)"
+            } else if has_hostname && cfg.bootstrap.is_empty() {
+                " (upstream DNS servers given by host name need bootstrap, or give an IP address together with the TLS server name, for example h3://1.1.1.1/dns-query#cloudflare-dns.com)"
+            } else if has_hostname {
+                " (could not resolve the upstream DNS server host name; check that `bootstrap` is reachable, or give an IP address together with the TLS server name, for example h3://1.1.1.1/dns-query#cloudflare-dns.com)"
+            } else {
+                " (check the upstream DNS server address format)"
+            };
+            return Err(format!(
+                "None of the {configured} configured upstream DNS servers could be resolved{hint}"
+            ));
+        }
+        return Err(
+            "Forwarding and split resolution need at least one upstream DNS server".to_string(),
+        );
+    }
+    ensure_upstreams_not_self(cfg, &upstreams, "upstreams")?;
+    let forwarder = onetdns_forward::Forwarder::with_upstreams(
+        upstreams,
+        Duration::from_secs(cfg.query_timeout_secs),
+    )
+    .with_strategy(forward_strategy(cfg.upstream_strategy))
+    .with_parallel_limit(cfg.upstream_concurrency);
+    let stats = forwarder.stats_handle();
+    Ok((Arc::new(native::NativeBackend::Forward(forwarder)), stats))
+}
+
+pub(crate) fn forward_strategy(s: UpstreamStrategy) -> onetdns_forward::Strategy {
+    match s {
+        UpstreamStrategy::RoundRobin => onetdns_forward::Strategy::RoundRobin,
+        UpstreamStrategy::Parallel => onetdns_forward::Strategy::Parallel,
+
+        UpstreamStrategy::QueryStatistics => onetdns_forward::Strategy::QueryStatistics,
+        UpstreamStrategy::UserOrder => onetdns_forward::Strategy::Sequential,
+    }
 }
 
 #[cfg(test)]
@@ -758,5 +885,17 @@ mod tests {
         }
         assert!(native_upstreams(&["192.0.2.1".parse().unwrap()], &[], &route).is_empty());
         assert!(servers_to_upstreams(&["192.0.2.1".to_string()], &route).is_empty());
+    }
+
+    #[test]
+    fn invalid_client_route_cannot_leak_to_default_upstream() {
+        let mut cfg = Config::default();
+        cfg.clients.push(onetdns_config::ClientConfig {
+            name: "restricted".to_string(),
+            ids: vec!["192.0.2.1/32".parse().unwrap()],
+            upstreams: vec!["invalid-upstream".to_string()],
+            ..Default::default()
+        });
+        assert!(build_client_upstream_routes(&cfg, Duration::from_secs(1)).is_err());
     }
 }

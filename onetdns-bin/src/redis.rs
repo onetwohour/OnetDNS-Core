@@ -9,7 +9,7 @@
 //! cache is skipped for a while.
 
 use std::io::{BufReader, Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -843,6 +843,19 @@ pub(crate) mod fake {
         }
         (!args.is_empty()).then_some(args)
     }
+}
+
+/// Resolved again for every chain build; resolving once would keep using the old server after
+/// an address change.
+pub(crate) fn cachedb_redis_addr(
+    host: &str,
+    port: u16,
+    bootstrap: &[IpAddr],
+) -> Result<SocketAddr, String> {
+    let ip = crate::upstream::resolve_host_via_bootstrap(host, bootstrap).ok_or_else(|| {
+        format!("Could not resolve cachedb_redis_host={host}; host names need bootstrap")
+    })?;
+    Ok(SocketAddr::new(ip, port))
 }
 
 #[cfg(test)]

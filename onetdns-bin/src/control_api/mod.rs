@@ -6,6 +6,7 @@ mod clients;
 mod config;
 mod dhcp;
 mod filter;
+mod jobs;
 mod runtime;
 mod subscriptions;
 mod system;
@@ -19,6 +20,7 @@ use crate::config_apply::{apply_config_edit_smart, ConfigApplyResult, HotConfigA
 use crate::filter_runtime::FilterState;
 use crate::listeners::TlsSlots;
 use crate::zones::ZoneState;
+pub(crate) use jobs::JobRegistry;
 use onetdns_control::FilterApply;
 
 /// State-changing management requests go through here. A successor taking over may already have
@@ -236,4 +238,12 @@ pub(crate) fn build(deps: ControlDeps) -> onetdns_control::Controls {
         config_status: bind!(deps.config_status()),
         config_reload: bind!(deps.config_reload()),
     }
+}
+
+fn json_str_array(items: &[String]) -> String {
+    let parts: Vec<String> = items
+        .iter()
+        .map(|s| onetdns_core::json::escape(s))
+        .collect();
+    format!("[{}]", parts.join(","))
 }

@@ -74,7 +74,7 @@ pub(crate) fn relay(cfg: &Config) -> Option<Arc<Relay>> {
     }
     let ports = cfg.dnscrypt_relay_ports.clone();
     let allowed = cfg.dnscrypt_relay_allow_targets.clone();
-    let listeners = crate::dns_listeners(cfg);
+    let listeners = crate::upstream::dns_listeners(cfg);
     let relay = Relay::new(move |target: SocketAddr| {
         ports.contains(&target.port())
             && (allowed.iter().any(|net| net.contains(&target.ip()))

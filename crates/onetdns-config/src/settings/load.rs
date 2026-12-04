@@ -309,4 +309,16 @@ blocked_services = ["youtube"]
         let oversized = " ".repeat(MAX_CONFIG_BYTES as usize + 1);
         assert!(Config::from_toml_str(&oversized).is_err());
     }
+
+    #[test]
+    fn config_diff_top_level_keys() {
+        let cur = "cache_size = 1000\nmin_ttl = 5\n";
+        let new = "cache_size = 2000\nmax_ttl = 60\n";
+        let (added, removed, changed) = Config::diff_toml(cur, new).unwrap();
+        assert_eq!(added, vec!["max_ttl".to_string()]);
+        assert_eq!(removed, vec!["min_ttl".to_string()]);
+        assert_eq!(changed, vec!["cache_size".to_string()]);
+
+        assert!(Config::diff_toml(cur, "no_such_key = 1").is_err());
+    }
 }

@@ -162,7 +162,7 @@ struct CacheDbPlan {
 impl CacheDbPlan {
     /// Resolves the host through `bootstrap` and reads the trust store when TLS is on.
     fn redis_options(&self) -> Result<redis::RedisOptions, String> {
-        let addr = cachedb_redis_addr(&self.host, self.port, &self.bootstrap)?;
+        let addr = crate::redis::cachedb_redis_addr(&self.host, self.port, &self.bootstrap)?;
         let tls = if self.tls {
             Some(redis::RedisTls {
                 server_name: self.host.clone(),
@@ -217,7 +217,7 @@ impl ChainPlan {
         let forwarder = |servers: &[String], route: upstream::UpstreamRoute| ForwarderPlan {
             servers: servers.to_vec(),
             route,
-            listeners: dns_listeners(cfg),
+            listeners: crate::upstream::dns_listeners(cfg),
             query_timeout_secs: cfg.query_timeout_secs,
             upstream_strategy: cfg.upstream_strategy,
             upstream_concurrency: cfg.upstream_concurrency,
@@ -303,7 +303,7 @@ impl ChainPlan {
             acme_challenge: cfg.acme_directory_url.is_some(),
             ddr: (!cfg.ddr_name.is_empty()).then(|| DdrPlan {
                 name: cfg.ddr_name.clone(),
-                endpoints: ddr_endpoints_from(cfg),
+                endpoints: crate::dnr::ddr_endpoints_from(cfg),
             }),
             dynamic_records: cfg.dynamic_records.clone(),
         }
@@ -704,7 +704,7 @@ impl ForwarderPlan {
             upstreams,
             Duration::from_secs(self.query_timeout_secs),
         )
-        .with_strategy(forward_strategy(self.upstream_strategy))
+        .with_strategy(crate::upstream::forward_strategy(self.upstream_strategy))
         .with_parallel_limit(self.upstream_concurrency)
     }
 }

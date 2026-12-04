@@ -21,6 +21,8 @@ use crate::native_config::{
 };
 use crate::notify::NotifyTargets;
 use crate::resolver_chain::PreparedChain;
+use crate::revoke::install_revocation_policy;
+use crate::upstream::build_forward_backend;
 use crate::zones::{build_zone_store, replace_zone_store, zone_source_specs, ZoneBuild, ZoneState};
 use onetdns_control::FilterApply;
 use std::sync::atomic::Ordering;
@@ -835,7 +837,7 @@ impl HotApplyDeps {
             onetdns_core::log::set_level_str(next.log_level.as_deref().unwrap_or("info"));
         }
         if groups.contains(&ApplyGroup::Revocation) {
-            install_revocation_policy(next, revocation_resolver_slot);
+            install_revocation_policy(next, slot_host_resolver(revocation_resolver_slot));
         }
         if let Some(targets) = notify_targets {
             zone_notify.replace_targets(targets);
@@ -955,6 +957,15 @@ impl HotApplyDeps {
             );
         }
     }
+}
+
+/// Asks whichever resolver is in `slot` at the time of the lookup.
+pub(crate) fn slot_host_resolver(slot: &Arc<Mutex<http::HostResolver>>) -> http::HostResolver {
+    let slot = slot.clone();
+    Arc::new(move |host: &str, timeout: Duration| {
+        let inner = slot.lock_recover().clone();
+        inner(host, timeout)
+    })
 }
 
 #[cfg(test)]

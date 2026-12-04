@@ -156,9 +156,11 @@ use config_apply::{
     backend_uses_forward, install_restart, ChainRebuild, RestartHooks, SecondaryRestart,
 };
 use config_edit::{rewrite_config_kv, toml_quote};
+use control_api::JobRegistry;
 use ctl::{ctl_add, ctl_reload, ctl_stats, ctl_top};
 use edge::{edge_service_preflight, lease_sync_restart, reconcile_edge_services, EdgeServices};
 use filters::{blocklist_host_resolver, revocation_host_resolver};
+use hot_apply::slot_host_resolver;
 use listeners::{
     reconcile_dnscrypt, reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots,
 };
@@ -169,7 +171,13 @@ use native_config::{
     NativeHotState,
 };
 use recursion::load_configured_trust_anchors;
+use redis::cachedb_redis_addr;
+use revoke::install_revocation_policy;
 use tls_material::{gen_cert, load_client_ca};
+use upstream::{
+    build_client_upstream_routes, build_forward_backend, ensure_resolution_sources_not_self,
+    forward_strategy,
+};
 use upstream_stats::{load_upstream_stats, upstream_stats_path};
 
 /// Program name shown to people and peers, and the executable name. Crate names cannot use it:
@@ -502,56 +510,6 @@ fn run_service(action: ServiceAction) -> BoxResult<()> {
         let _ = action;
         crate::bail!("The service command is not available on this platform")
     }
-}
-
-/// Encrypted transports DDR and DNR advertise, most widely supported first so upgrades succeed
-/// more often, one per open port with the addresses it listens on. Empty without encrypted
-/// listeners.
-fn encrypted_endpoints(cfg: &Config) -> Vec<(layers::DdrEndpoint, Vec<IpAddr>)> {
-    // The dohpath must be a URI template with the dns variable (RFC 9461).
-    let dohpath = format!("{}{{?dns}}", cfg.doh_path);
-    let mut out: Vec<(layers::DdrEndpoint, Vec<IpAddr>)> = Vec::new();
-    // The Oblivious HTTP gateway runs on the DoH listeners only.
-    for (priority, alpn, addrs, path, ohttp) in [
-        (
-            1u16,
-            &["h2"][..],
-            &cfg.listen_doh,
-            Some(dohpath.clone()),
-            cfg.ohttp_gateway,
-        ),
-        (2, &["h3"][..], &cfg.listen_doh3, Some(dohpath), false),
-        (3, &["dot"][..], &cfg.listen_dot, None, false),
-        (4, &["doq"][..], &cfg.listen_doq, None, false),
-    ] {
-        let transport = out.len();
-        for addr in addrs {
-            match out[transport..]
-                .iter_mut()
-                .find(|(endpoint, _)| endpoint.port == addr.port())
-            {
-                Some((_, ips)) => ips.push(addr.ip()),
-                None => out.push((
-                    layers::DdrEndpoint {
-                        priority,
-                        alpn,
-                        port: addr.port(),
-                        dohpath: path.clone(),
-                        ohttp,
-                    },
-                    vec![addr.ip()],
-                )),
-            }
-        }
-    }
-    out
-}
-
-fn ddr_endpoints_from(cfg: &Config) -> Vec<layers::DdrEndpoint> {
-    encrypted_endpoints(cfg)
-        .into_iter()
-        .map(|(endpoint, _)| endpoint)
-        .collect()
 }
 
 /// Set by the signal handler.
@@ -1687,7 +1645,7 @@ pub fn serve(
         )
         .map_err(std::io::Error::other)?;
 
-    install_revocation_policy(&cfg, &revocation_resolver_slot);
+    install_revocation_policy(&cfg, slot_host_resolver(&revocation_resolver_slot));
 
     let acl_state = Arc::new(DynamicAccessControl::new(runtime_access_control(&cfg)));
     let acl: Arc<dyn AccessControl> = acl_state.clone();
@@ -2400,130 +2358,6 @@ fn query(name: String, qtype: Option<String>) -> BoxResult<()> {
     Ok(())
 }
 
-/// Runs one query through this server's query handler, so the answer passes access control,
-/// filters, cache and backends as a client of the first plain listen address would get it, or a
-/// loopback client when there is none; explain only describes the decision. It stays in process because software that intercepts
-/// port 53, such as a VPN, also catches this server's queries to itself. Returns JSON with the
-/// rcode and answers, or an error message.
-fn resolve_probe(
-    handler: &native::NativeServer,
-    listeners: &[SocketAddr],
-    body: &str,
-) -> Result<String, String> {
-    let esc = onetdns_core::json::escape;
-    let j = onetdns_core::json::parse(body)
-        .map_err(|error| format!("Invalid JSON request body: {error}"))?;
-    let qname = j
-        .get("qname")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .ok_or("`qname` must contain the domain to look up")?;
-    let name = onetdns_proto::Name::from_str(qname)
-        .map_err(|_| format!("Invalid domain name: {qname}"))?;
-    let qtype_text = j
-        .get("qtype")
-        .and_then(|v| v.as_str())
-        .unwrap_or("A")
-        .to_string();
-    let qtype = onetdns_proto::RecordType(
-        *qtype_numbers(&[qtype_text.clone()])
-            .first()
-            .ok_or("Unknown query type")?,
-    );
-
-    // 0.0.0.0 and :: mean every address; a local client reaches them through loopback.
-    let target = match listeners.first() {
-        Some(addr) => match addr.ip() {
-            IpAddr::V4(ip) if ip.is_unspecified() => {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port())
-            }
-            IpAddr::V6(ip) if ip.is_unspecified() => {
-                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), addr.port())
-            }
-            _ => *addr,
-        },
-        None => SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53),
-    };
-
-    let request = onetdns_proto::Message::query(
-        u16::from_be_bytes(onetdns_core::ephemeral_random_array::<2>()),
-        name,
-        qtype,
-    );
-    let wire = request
-        .try_encode()
-        .map_err(|_| "Could not encode the query".to_string())?;
-    // A query this host sends to its own address arrives from that address. A stream transport
-    // never truncates the answer.
-    let ctx = onetdns_runtime::RequestCtx {
-        src: SocketAddr::new(target.ip(), 0),
-        transport: onetdns_runtime::Transport::Do53Tcp,
-        raw: Some(&wire),
-        client_id: None,
-        authenticated: false,
-        auth_identity: None,
-    };
-    let started = std::time::Instant::now();
-    let response = onetdns_runtime::Handler::handle(handler, &request, &ctx)
-        .ok_or("This server dropped the query without answering")?;
-    let elapsed_ms = started.elapsed().as_millis();
-
-    let record_json = |record: &onetdns_proto::Record| {
-        // The root name lowercases to an empty string; show it as a dot.
-        let owner = record.name.to_ascii_lower();
-        let owner = if owner.is_empty() {
-            ".".to_string()
-        } else {
-            owner
-        };
-        format!(
-            "{{\"name\":{},\"type\":{},\"ttl\":{},\"data\":{}}}",
-            esc(&owner),
-            esc(record.rtype.name()),
-            record.ttl,
-            esc(&native::rdata_brief(&record.rdata))
-        )
-    };
-    let answers: Vec<String> = response.answers.iter().map(record_json).collect();
-    let authorities: Vec<String> = response.authorities.iter().map(record_json).collect();
-    Ok(format!(
-        "{{\"qname\":{},\"qtype\":{},\"rcode\":{},\"authentic_data\":{},\"truncated\":{},\"elapsed_ms\":{},\"server\":{},\"answers\":[{}],\"authorities\":[{}]}}",
-        esc(qname),
-        esc(&qtype_text),
-        esc(&native::rcode_str(onetdns_proto::ResponseCode(
-            response.header.rcode
-        ))),
-        response.header.authentic_data,
-        response.header.truncated,
-        elapsed_ms,
-        esc(&target.to_string()),
-        answers.join(","),
-        authorities.join(",")
-    ))
-}
-
-fn dns_listeners(cfg: &Config) -> Vec<SocketAddr> {
-    cfg.listen
-        .iter()
-        .chain(cfg.listen_dot.iter())
-        .chain(cfg.listen_doh.iter())
-        .chain(cfg.listen_doq.iter())
-        .chain(cfg.listen_doh3.iter())
-        .chain(cfg.listen_dnscrypt.iter())
-        .copied()
-        .collect()
-}
-
-/// An upstream pointing at this server's listeners would loop queries forever.
-fn ensure_upstreams_not_self(
-    cfg: &Config,
-    upstreams: &[onetdns_forward::Upstream],
-    label: &str,
-) -> Result<(), String> {
-    upstream::ensure_not_listener(upstreams, &dns_listeners(cfg), label)
-}
-
 /// Catches configs that parse but would fail at startup: anchor files, policy modules, zone
 /// source addresses, shared cache addresses and blocked service names must be read or resolved
 /// to know. Shared by the config check command and control API validation. Returns the first
@@ -2591,162 +2425,6 @@ fn runtime_preflight(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_resolution_sources_not_self(cfg: &Config) -> Result<(), String> {
-    for (label, addresses) in [
-        ("bootstrap", cfg.bootstrap.as_slice()),
-        ("root_hints", cfg.root_hints.as_slice()),
-        ("upstreams", cfg.upstreams.as_slice()),
-    ] {
-        let upstreams: Vec<_> = addresses
-            .iter()
-            .map(|ip| onetdns_forward::Upstream::udp(SocketAddr::new(*ip, 53)))
-            .collect();
-        ensure_upstreams_not_self(cfg, &upstreams, label)?;
-    }
-    Ok(())
-}
-
-fn build_client_upstream_routes(
-    cfg: &Config,
-    timeout: Duration,
-) -> Result<Vec<native::ClientUpstream>, String> {
-    let mut routes = Vec::new();
-    let route = upstream::UpstreamRoute::forwarding(cfg);
-    for c in &cfg.clients {
-        if c.upstreams.is_empty() {
-            continue;
-        }
-        let ups = upstream::servers_to_upstreams(&c.upstreams, &route);
-        if ups.is_empty() {
-            return Err(format!(
-                "Client '{}' has no usable dedicated upstream DNS servers",
-                c.name
-            ));
-        }
-        ensure_upstreams_not_self(
-            cfg,
-            &ups,
-            &format!("dedicated upstream DNS servers for client '{}'", c.name),
-        )?;
-        let mut ids = c.client_ids.clone();
-        ids.extend(c.mac.iter().map(|m| mac::normalize_mac(m)));
-        let fwd = onetdns_forward::Forwarder::with_upstreams(ups, timeout)
-            .with_strategy(forward_strategy(cfg.upstream_strategy))
-            .with_parallel_limit(cfg.upstream_concurrency);
-        let backend: Arc<dyn native::Resolver> = Arc::new(native::NativeBackend::Forward(fwd));
-        routes.push(native::ClientUpstream::new(
-            c.ids.clone(),
-            ids,
-            c.upstreams.clone(),
-            backend,
-        ));
-    }
-    Ok(routes)
-}
-
-fn build_forward_backend(
-    cfg: &Config,
-) -> Result<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats), String> {
-    ensure_resolution_sources_not_self(cfg)?;
-    let upstreams = upstream::native_upstreams(
-        &cfg.upstreams,
-        &cfg.upstream_urls,
-        &upstream::UpstreamRoute::forwarding(cfg),
-    );
-    if upstreams.is_empty() {
-        let configured = cfg.upstreams.len() + cfg.upstream_urls.len();
-        if configured > 0 {
-            let has_hostname = cfg
-                .upstream_urls
-                .iter()
-                .any(|u| upstream::url_uses_hostname(u));
-            let hint = if cfg.upstream_proxy.is_some() {
-                " (only tls:// and https:// upstream DNS servers can go through `upstream_proxy`)"
-            } else if has_hostname && cfg.bootstrap.is_empty() {
-                " (upstream DNS servers given by host name need bootstrap, or give an IP address together with the TLS server name, for example h3://1.1.1.1/dns-query#cloudflare-dns.com)"
-            } else if has_hostname {
-                " (could not resolve the upstream DNS server host name; check that `bootstrap` is reachable, or give an IP address together with the TLS server name, for example h3://1.1.1.1/dns-query#cloudflare-dns.com)"
-            } else {
-                " (check the upstream DNS server address format)"
-            };
-            return Err(format!(
-                "None of the {configured} configured upstream DNS servers could be resolved{hint}"
-            ));
-        }
-        return Err(
-            "Forwarding and split resolution need at least one upstream DNS server".to_string(),
-        );
-    }
-    ensure_upstreams_not_self(cfg, &upstreams, "upstreams")?;
-    let forwarder = onetdns_forward::Forwarder::with_upstreams(
-        upstreams,
-        Duration::from_secs(cfg.query_timeout_secs),
-    )
-    .with_strategy(forward_strategy(cfg.upstream_strategy))
-    .with_parallel_limit(cfg.upstream_concurrency);
-    let stats = forwarder.stats_handle();
-    Ok((Arc::new(native::NativeBackend::Forward(forwarder)), stats))
-}
-
-fn forward_strategy(s: UpstreamStrategy) -> onetdns_forward::Strategy {
-    match s {
-        UpstreamStrategy::RoundRobin => onetdns_forward::Strategy::RoundRobin,
-        UpstreamStrategy::Parallel => onetdns_forward::Strategy::Parallel,
-
-        UpstreamStrategy::QueryStatistics => onetdns_forward::Strategy::QueryStatistics,
-        UpstreamStrategy::UserOrder => onetdns_forward::Strategy::Sequential,
-    }
-}
-
-/// Refuses any format other than the current one.
-fn parse_control_backup(
-    body: &str,
-) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>, bool), String> {
-    use onetdns_core::json::Json;
-
-    let root = onetdns_core::json::parse(body)
-        .map_err(|error| format!("Could not parse the backup JSON: {error}"))?;
-    let Json::Obj(fields) = &root else {
-        return Err("The top-level value of the backup JSON must be an object".to_string());
-    };
-    if fields.len() != 6
-        || fields.iter().any(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "version" | "block" | "allow" | "services" | "refused_domains" | "safe_search"
-            )
-        })
-    {
-        return Err("The backup JSON fields do not match the current format".to_string());
-    }
-    if root.get("version").and_then(Json::as_u64) != Some(1) {
-        return Err("The backup JSON version must be 1, the current format".to_string());
-    }
-    let strings = |key: &str| -> Result<Vec<String>, String> {
-        root.get(key)
-            .and_then(Json::as_array)
-            .ok_or_else(|| {
-                format!("The {key} field of the backup JSON must be an array of strings")
-            })?
-            .iter()
-            .map(|item| {
-                item.as_str().map(String::from).ok_or_else(|| {
-                    format!("The {key} field of the backup JSON must be an array of strings")
-                })
-            })
-            .collect()
-    };
-    let block = strings("block")?;
-    let allow = strings("allow")?;
-    let services = strings("services")?;
-    let refused_domains = strings("refused_domains")?;
-    let safe_search = root
-        .get("safe_search")
-        .and_then(Json::as_bool)
-        .ok_or_else(|| "The safe_search field of the backup JSON must be a boolean".to_string())?;
-    Ok((block, allow, services, refused_domains, safe_search))
-}
-
 const LOCAL_CA_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const LOCAL_KEY_MAX_BYTES: u64 = 1024 * 1024;
 const LOCAL_STATE_MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -2771,241 +2449,6 @@ fn read_text_limited(path: &std::path::Path, max_bytes: u64) -> std::io::Result<
     let bytes = read_bytes_limited(path, max_bytes)?;
     String::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-}
-
-/// Progress of long-running jobs.
-struct JobRegistry {
-    jobs: std::sync::Mutex<std::collections::HashMap<u64, Job>>,
-    next: std::sync::atomic::AtomicU64,
-    cap: usize,
-}
-
-#[derive(Clone)]
-struct Job {
-    id: u64,
-    kind: String,
-    status: &'static str,
-    created: u64,
-    /// `None` while running.
-    finished: Option<u64>,
-    result: String,
-}
-
-/// Jobs kept; the oldest finished one goes first when full.
-const JOB_HISTORY: usize = 64;
-
-/// Bumped with the handoff protocol version when the format changes.
-const JOBS_VERSION: u64 = 1;
-
-/// Result of a job that was running when its process handed over to a successor.
-const JOB_INTERRUPTED: &str = "Stopped when the service moved to a new process";
-
-impl Default for JobRegistry {
-    fn default() -> Self {
-        JobRegistry::new(JOB_HISTORY)
-    }
-}
-
-impl JobRegistry {
-    fn new(cap: usize) -> Self {
-        JobRegistry {
-            jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
-            next: std::sync::atomic::AtomicU64::new(1),
-            cap: cap.max(1),
-        }
-    }
-
-    /// `None` when one is already running.
-    fn create(&self, kind: &str) -> Option<u64> {
-        use std::sync::atomic::Ordering;
-        let mut g = self.jobs.lock_recover();
-        if g.len() >= self.cap {
-            if let Some(&oldest) = g
-                .iter()
-                .filter(|(_, j)| j.status != "running")
-                .map(|(k, _)| k)
-                .min()
-            {
-                g.remove(&oldest);
-            } else {
-                return None;
-            }
-        }
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        g.insert(
-            id,
-            Job {
-                id,
-                kind: kind.to_string(),
-                status: "running",
-                created: unix_now(),
-                finished: None,
-                result: String::new(),
-            },
-        );
-        Some(id)
-    }
-
-    fn finish(&self, id: u64, ok: bool, result: String) {
-        if let Some(j) = self.jobs.lock_recover().get_mut(&id) {
-            j.status = if ok { "done" } else { "failed" };
-            j.finished = Some(unix_now());
-            j.result = result;
-        }
-    }
-
-    fn job_json(j: &Job) -> String {
-        format!(
-            "{{\"id\":{},\"kind\":{},\"status\":\"{}\",\"created\":{},\"finished\":{},\"result\":{}}}",
-            j.id,
-            onetdns_core::json::escape(&j.kind),
-            j.status,
-            j.created,
-            j.finished.map(|f| f.to_string()).unwrap_or_else(|| "null".to_string()),
-            onetdns_core::json::escape(&j.result)
-        )
-    }
-
-    fn list_json(&self) -> String {
-        let g = self.jobs.lock_recover();
-        let mut items: Vec<&Job> = g.values().collect();
-        items.sort_by_key(|j| std::cmp::Reverse(j.id));
-        format!(
-            "[{}]",
-            items
-                .iter()
-                .map(|j| Self::job_json(j))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    }
-
-    fn get_json(&self, id: u64) -> Option<String> {
-        self.jobs.lock_recover().get(&id).map(Self::job_json)
-    }
-
-    /// The jobs and the next ID, for a successor process.
-    fn export(&self) -> String {
-        use std::sync::atomic::Ordering;
-        let g = self.jobs.lock_recover();
-        let mut items: Vec<&Job> = g.values().collect();
-        items.sort_by_key(|j| j.id);
-        format!(
-            "{{\"version\":{JOBS_VERSION},\"next\":{},\"jobs\":[{}]}}",
-            self.next.load(Ordering::Relaxed),
-            items
-                .iter()
-                .map(|j| Self::job_json(j))
-                .collect::<Vec<_>>()
-                .join(",")
-        )
-    }
-
-    /// Takes over a predecessor's jobs. The ones it was running stopped with it.
-    fn adopt(&self, state: &str) -> Result<(), String> {
-        use std::sync::atomic::Ordering;
-        let (next, jobs) = decode_jobs(state)?;
-        let now = unix_now();
-        let mut g = self.jobs.lock_recover();
-        for mut job in jobs {
-            if job.status == "running" {
-                job.status = "failed";
-                job.finished = Some(now);
-                job.result = JOB_INTERRUPTED.to_string();
-            }
-            g.entry(job.id).or_insert(job);
-        }
-        while g.len() > self.cap {
-            let Some(&oldest) = g.keys().min() else {
-                break;
-            };
-            g.remove(&oldest);
-        }
-        self.next.fetch_max(next, Ordering::Relaxed);
-        Ok(())
-    }
-}
-
-/// `JobRegistry::export`'s format; rejects the whole state on any deviation.
-fn decode_jobs(state: &str) -> Result<(u64, Vec<Job>), String> {
-    use onetdns_core::json::{self, Json};
-    let top = json::parse(state)?;
-    let Json::Obj(fields) = &top else {
-        return Err("The jobs must be an object".to_string());
-    };
-    if fields.len() != 3
-        || fields
-            .iter()
-            .any(|(key, _)| !matches!(key.as_str(), "version" | "next" | "jobs"))
-    {
-        return Err("The jobs do not match the current format".to_string());
-    }
-    if top.get("version").and_then(Json::as_u64) != Some(JOBS_VERSION) {
-        return Err(format!("The jobs format version must be {JOBS_VERSION}"));
-    }
-    let next = top
-        .get("next")
-        .and_then(Json::as_u64)
-        .ok_or("The next job ID must be an integer")?;
-    let entries = top
-        .get("jobs")
-        .and_then(Json::as_array)
-        .ok_or("The jobs must be an array")?;
-    let jobs = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let fail = |what: &str| format!("jobs[{index}]: {what}");
-            let Json::Obj(fields) = entry else {
-                return Err(fail("must be an object"));
-            };
-            if fields.len() != 6
-                || fields.iter().any(|(key, _)| {
-                    !matches!(
-                        key.as_str(),
-                        "id" | "kind" | "status" | "created" | "finished" | "result"
-                    )
-                })
-            {
-                return Err(fail("entries do not match the current format"));
-            }
-            let number = |key: &str| {
-                entry
-                    .get(key)
-                    .and_then(Json::as_u64)
-                    .ok_or_else(|| fail(&format!("{key} must be an integer")))
-            };
-            let text = |key: &str| {
-                entry
-                    .get(key)
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| fail(&format!("{key} must be a string")))
-            };
-            let status = match text("status")? {
-                "running" => "running",
-                "done" => "done",
-                "failed" => "failed",
-                _ => return Err(fail("unknown status")),
-            };
-            let finished = match entry.get("finished") {
-                Some(Json::Null) => None,
-                _ => Some(number("finished")?),
-            };
-            let id = number("id")?;
-            if id >= next {
-                return Err(fail("the ID must be below the next job ID"));
-            }
-            Ok(Job {
-                id,
-                kind: text("kind")?.to_string(),
-                status,
-                created: number("created")?,
-                finished,
-                result: text("result")?.to_string(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((next, jobs))
 }
 
 /// Returns early on shutdown.
@@ -3035,14 +2478,6 @@ fn sleep_or_retire(
         std::thread::sleep(Duration::from_millis(500));
     }
     shutdown.load(Ordering::Relaxed) || retire.load(Ordering::Relaxed)
-}
-
-fn json_str_array(items: &[String]) -> String {
-    let parts: Vec<String> = items
-        .iter()
-        .map(|s| onetdns_core::json::escape(s))
-        .collect();
-    format!("[{}]", parts.join(","))
 }
 
 /// Next to the config file.
@@ -3156,45 +2591,6 @@ fn build_user_creds(cfg: &Config) -> Result<Vec<onetdns_control::UserCred>, Stri
         .collect()
 }
 
-/// Resolved again for every chain build; resolving once would keep using the old server after
-/// an address change.
-fn cachedb_redis_addr(host: &str, port: u16, bootstrap: &[IpAddr]) -> Result<SocketAddr, String> {
-    let ip = upstream::resolve_host_via_bootstrap(host, bootstrap).ok_or_else(|| {
-        format!("Could not resolve cachedb_redis_host={host}; host names need bootstrap")
-    })?;
-    Ok(SocketAddr::new(ip, port))
-}
-
-/// Asks whichever resolver is in `slot` at the time of the lookup.
-fn slot_host_resolver(slot: &Arc<Mutex<http::HostResolver>>) -> http::HostResolver {
-    let slot = slot.clone();
-    Arc::new(move |host: &str, timeout: Duration| {
-        let inner = slot.lock_recover().clone();
-        inner(host, timeout)
-    })
-}
-
-/// A policy change bumps the forward layer's generation, so pooled connections and session
-/// tickets verified under the old policy are not used from the next query.
-fn install_revocation_policy(cfg: &Config, resolver_slot: &Arc<Mutex<http::HostResolver>>) {
-    let mode = revoke::RevocationMode::parse(&cfg.tls_revocation);
-    if mode == revoke::RevocationMode::Off {
-        onetdns_forward::clear_revocation_hook();
-        return;
-    }
-    let checker =
-        revoke::RevocationChecker::new(mode, cfg.tls_revocation_softfail, Duration::from_secs(10))
-            .with_resolver(slot_host_resolver(resolver_slot));
-    onetdns_forward::set_revocation_hook(Box::new(move |chain, _host| {
-        checker.check_chain(chain, unix_now() as i64).map(|_| ())
-    }));
-    onetdns_core::info!(event = "tls.revocation_check_enabled",
-        mode = ?mode,
-        softfail = cfg.tls_revocation_softfail,
-        "Checking revocation of upstream TLS server certificates (OCSP/CRL)"
-    );
-}
-
 /// Without a zone source the authority layer is not added, so zones added through the control
 /// API would not answer; the place adding the layer and the place reporting it must use this
 /// same check.
@@ -3267,122 +2663,9 @@ mod tests {
             "열린 파일 수 한도를 올리지 않았습니다"
         );
     }
-    use crate::listeners::tls_configs_from;
     use crate::notify::NotifySender;
     use crate::secondary::spawn_secondary_refresh_with_timeout;
-    use crate::tls_material::native_tls_material;
     use std::net::UdpSocket;
-
-    /// Blocks `blocked.test` and has no upstream, so every answer comes from the handler itself.
-    fn probe_handler(acl: onetdns_security::IpAcl) -> native::NativeServer {
-        let engine = onetdns_filter::build_from_str(
-            "||blocked.test^\n",
-            "",
-            onetdns_core::BlockResponse::NxDomain,
-        );
-        native::NativeServer::new(
-            Arc::new(SharedFilter::from_pointee(engine)),
-            Arc::new(acl),
-            vec![],
-            Arc::new(native::NativeBackend::Forward(
-                onetdns_forward::Forwarder::new(vec![], Duration::from_secs(1)),
-            )),
-            60,
-        )
-    }
-
-    fn probe_field(body: &str, key: &str) -> Option<String> {
-        let json = onetdns_core::json::parse(body).ok()?;
-        json.get(key).and_then(|v| v.as_str()).map(str::to_string)
-    }
-
-    #[test]
-    /// Nothing listens on the listen address, so only an answer that stays in the process passes.
-    fn resolve_probe_answers_without_a_network_round_trip() {
-        let idle = UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let handler = probe_handler(onetdns_security::IpAcl::allow_all());
-        let body = resolve_probe(&handler, &[idle], r#"{"qname":"blocked.test"}"#)
-            .expect("확인 질의가 실패했습니다");
-        assert_eq!(
-            probe_field(&body, "rcode").as_deref(),
-            Some("NXDOMAIN"),
-            "{body}"
-        );
-        assert_eq!(
-            probe_field(&body, "server"),
-            Some(idle.to_string()),
-            "{body}"
-        );
-    }
-
-    #[test]
-    /// Encrypted-only servers have no plain listener; the query is then asked as from loopback.
-    fn resolve_probe_answers_without_a_plain_listener() {
-        let handler = probe_handler(onetdns_security::IpAcl::allow_all());
-        let body = resolve_probe(&handler, &[], r#"{"qname":"blocked.test"}"#)
-            .expect("평문 수신 주소가 없어도 답해야 합니다");
-        assert_eq!(
-            probe_field(&body, "rcode").as_deref(),
-            Some("NXDOMAIN"),
-            "{body}"
-        );
-        assert_eq!(
-            probe_field(&body, "server").as_deref(),
-            Some("127.0.0.1:53")
-        );
-    }
-
-    #[test]
-    fn resolve_probe_goes_through_access_control() {
-        let idle = UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let refusing = probe_handler(onetdns_security::IpAcl::new(
-            vec![],
-            vec!["127.0.0.0/8".parse().unwrap()],
-            true,
-        ));
-        let body = resolve_probe(&refusing, &[idle], r#"{"qname":"blocked.test"}"#)
-            .expect("거부도 응답이어야 합니다");
-        assert_eq!(
-            probe_field(&body, "rcode").as_deref(),
-            Some("REFUSED"),
-            "{body}"
-        );
-
-        let dropping = probe_handler(
-            onetdns_security::IpAcl::allow_all().with_drop(vec!["127.0.0.0/8".parse().unwrap()]),
-        );
-        assert!(
-            resolve_probe(&dropping, &[idle], r#"{"qname":"blocked.test"}"#).is_err(),
-            "버리는 주소에서 온 확인 질의가 답을 받았습니다"
-        );
-    }
-
-    #[test]
-    /// Clients pin a self-signed certificate; if transports differed, a certificate taken from one
-    /// would not work on another, which shows when DDR advertises several encrypted addresses.
-    fn every_encrypted_transport_presents_the_same_self_signed_certificate() {
-        let cfg = Config {
-            tls_self_signed_host: Some("localhost".to_string()),
-            ..Config::default()
-        };
-        let material = native_tls_material(&cfg, None).expect("TLS 인증서를 읽지 못했습니다");
-        let (dot, doh, doq, doh3) =
-            tls_configs_from(&cfg, &material, crate::listeners::TicketKeys::default())
-                .expect("TLS 설정을 만들지 못했습니다");
-        assert!(!dot.cert_chain.is_empty(), "인증서 체인이 비었습니다");
-        assert_eq!(dot.cert_chain, doh.cert_chain, "DoH가 다른 인증서를 냅니다");
-        assert_eq!(dot.cert_chain, doq.cert_chain, "DoQ가 다른 인증서를 냅니다");
-        assert_eq!(
-            dot.cert_chain, doh3.cert_chain,
-            "DoH3가 다른 인증서를 냅니다"
-        );
-    }
 
     #[test]
     fn a_config_without_zone_sources_is_not_an_authority_server() {
@@ -3396,75 +2679,6 @@ mod tests {
             authority_sources_configured(&cfg),
             "zones_dir를 영역 원본으로 세지 않음"
         );
-    }
-
-    #[test]
-    fn ddr_endpoints_follow_the_configured_encrypted_listeners() {
-        let mut cfg = Config::default();
-        assert!(
-            ddr_endpoints_from(&cfg).is_empty(),
-            "열린 암호화 수신 주소가 없으면 알릴 것도 없습니다"
-        );
-
-        cfg.doh_path = "/q".to_string();
-        cfg.listen_doh = vec![
-            "127.0.0.1:443".parse().unwrap(),
-            "[::1]:443".parse().unwrap(),
-            "127.0.0.1:8443".parse().unwrap(),
-        ];
-        cfg.listen_dot = vec!["127.0.0.1:853".parse().unwrap()];
-        let endpoints = ddr_endpoints_from(&cfg);
-
-        // A port served on several addresses is advertised once, with those addresses for DNR.
-        let doh: Vec<_> = endpoints.iter().filter(|e| e.alpn == ["h2"]).collect();
-        assert_eq!(doh.len(), 2);
-        assert_eq!(doh[0].port, 443);
-        assert_eq!(doh[1].port, 8443);
-        let listening: Vec<Vec<IpAddr>> = encrypted_endpoints(&cfg)
-            .into_iter()
-            .filter(|(endpoint, _)| endpoint.alpn == ["h2"])
-            .map(|(_, addrs)| addrs)
-            .collect();
-        assert_eq!(
-            listening,
-            [
-                vec![
-                    IpAddr::from(Ipv4Addr::LOCALHOST),
-                    IpAddr::from(Ipv6Addr::LOCALHOST)
-                ],
-                vec![IpAddr::from(Ipv4Addr::LOCALHOST)],
-            ]
-        );
-        assert!(doh.iter().all(|e| e.dohpath.as_deref() == Some("/q{?dns}")));
-        assert!(
-            endpoints.iter().all(|e| !e.ohttp),
-            "ohttp is announced only with the gateway on"
-        );
-
-        let dot: Vec<_> = endpoints.iter().filter(|e| e.alpn == ["dot"]).collect();
-        assert_eq!(dot.len(), 1);
-        assert_eq!(dot[0].port, 853);
-        assert!(dot[0].dohpath.is_none(), "DoT에는 dohpath가 없습니다");
-
-        assert!(
-            endpoints.iter().all(|e| e.priority != 0),
-            "우선순위 0은 별칭 형식이라 승격 안내로 쓸 수 없습니다"
-        );
-        assert!(
-            doh[0].priority < dot[0].priority,
-            "지원 폭이 넓은 전송을 먼저 권합니다"
-        );
-
-        // DNSCrypt has no ALPN for SVCB, so it is not advertised.
-        cfg.listen_dnscrypt = vec!["127.0.0.1:5443".parse().unwrap()];
-        assert_eq!(ddr_endpoints_from(&cfg).len(), endpoints.len());
-
-        // The gateway answers on the DoH listeners, so only their records carry ohttp.
-        cfg.ohttp_gateway = true;
-        cfg.listen_doh3 = vec!["127.0.0.1:443".parse().unwrap()];
-        for endpoint in ddr_endpoints_from(&cfg) {
-            assert_eq!(endpoint.ohttp, endpoint.alpn == ["h2"], "{endpoint:?}");
-        }
     }
 
     #[test]
@@ -3544,18 +2758,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_client_route_cannot_leak_to_default_upstream() {
-        let mut cfg = Config::default();
-        cfg.clients.push(onetdns_config::ClientConfig {
-            name: "restricted".to_string(),
-            ids: vec!["192.0.2.1/32".parse().unwrap()],
-            upstreams: vec!["invalid-upstream".to_string()],
-            ..Default::default()
-        });
-        assert!(build_client_upstream_routes(&cfg, Duration::from_secs(1)).is_err());
-    }
-
-    #[test]
     fn invalid_user_role_cannot_become_admin() {
         let mut cfg = Config::default();
         cfg.users.push(onetdns_config::UserConfig {
@@ -3574,35 +2776,6 @@ mod tests {
             secret: "AAAAAAAAAAAAAAAAAAAAAA==".to_string().into(),
         });
         assert!(build_tsig_keys(&cfg).is_err());
-    }
-
-    #[test]
-    fn control_backup_accepts_only_the_complete_current_format() {
-        let current = r#"{"version":1,"block":["ads.example"],"allow":[],"services":["youtube"],"refused_domains":["internal.example"],"safe_search":true}"#;
-        let parsed = parse_control_backup(current).unwrap();
-        assert_eq!(parsed.0, ["ads.example"]);
-        assert!(parsed.1.is_empty());
-        assert_eq!(parsed.2, ["youtube"]);
-        assert_eq!(parsed.3, ["internal.example"]);
-        assert!(parsed.4);
-
-        assert!(
-            parse_control_backup(&current.replacen("\"version\":1", "\"version\":2", 1)).is_err()
-        );
-        assert!(parse_control_backup(&current.replacen(",\"allow\":[]", "", 1)).is_err());
-        assert!(parse_control_backup(&current.replacen(
-            ",\"refused_domains\":[\"internal.example\"]",
-            "",
-            1
-        ))
-        .is_err());
-        assert!(parse_control_backup(&current.replacen(
-            "\"block\":[\"ads.example\"]",
-            "\"block\":[1]",
-            1
-        ))
-        .is_err());
-        assert!(parse_control_backup(&current.replacen("}", ",\"extra\":0}", 1)).is_err());
     }
 
     #[test]
@@ -3636,33 +2809,6 @@ mod tests {
         assert!(late_finished.load(std::sync::atomic::Ordering::SeqCst));
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    #[test]
-    /// The listen certificate group only rereads the certificate slot; there, the value would be
-    /// saved but upstream connections still verified under the old policy.
-    fn revocation_keys_reinstall_the_upstream_hook() {
-        for key in ["tls_revocation", "tls_revocation_softfail"] {
-            assert!(config_keys::is_hot(key), "{key}");
-            assert_eq!(
-                config_keys::hot_group(key),
-                Some(ApplyGroup::Revocation),
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
-    fn config_wasm_fail_modes_parse_in_policy_crate() {
-        for mode in ["open", "closed-block", "closed-refuse"] {
-            let toml = format!(
-                "upstreams = [\"1.1.1.1\"]\nwasm_plugins = [{{ path = \"a.wasm\", fail_mode = \"{mode}\" }}]\n"
-            );
-            onetdns_config::Config::from_toml_str(&toml)
-                .unwrap_or_else(|e| panic!("config가 {mode} 거부: {e:?}"));
-            onetdns_policy::FailureMode::parse(mode)
-                .unwrap_or_else(|e| panic!("policy가 {mode} 거부: {e}"));
-        }
     }
 
     #[test]
@@ -4556,79 +3702,6 @@ mod tests {
     }
 
     #[test]
-    fn cluster_local_keys_cover_identity_secrets_and_paths_only() {
-        for key in [
-            "listen",
-            "listen_doh",
-            "control_token",
-            "control_admin_tokens",
-            "users",
-            "tsig_keys",
-            "cluster_raft_secret",
-            "cachedb_redis_secret",
-            "cachedb_redis_password",
-            "upstream_proxy",
-            "upstream_proxy_password",
-            "cluster_node_id",
-            "tls_cert",
-            "acme_domains",
-            "dhcp_enable",
-            "dhcp6_range_start",
-            "ra_prefix",
-            "tftp_root",
-            "zones",
-            "zones_postgres",
-            "blocklists",
-            "querylog_file",
-            "nsid",
-        ] {
-            assert!(config_keys::node_local(key), "{key}");
-        }
-        for key in [
-            "mode",
-            "block_rules",
-            "blocklist_urls",
-            "clients",
-            "local_zones",
-            "rewrites",
-            "upstreams",
-            "safe_browsing",
-            "block_response",
-            "acl_allow",
-        ] {
-            assert!(!config_keys::node_local(key), "{key}");
-        }
-    }
-
-    #[test]
-    /// Left out of the group, changing such a key at runtime would keep resolving list and
-    /// revocation names through the old servers.
-    fn blocklist_resolver_inputs_rebuild_the_resolver_when_changed() {
-        for key in [
-            "backend",
-            "upstreams",
-            "upstream_urls",
-            "upstream_strategy",
-            "upstream_concurrency",
-            "query_timeout_secs",
-            "bootstrap",
-            "split_default",
-            "split_recurse",
-            "split_forward",
-            "root_hints",
-            "max_ttl",
-        ] {
-            assert!(
-                matches!(
-                    config_keys::hot_group(key),
-                    Some(ApplyGroup::Chain | ApplyGroup::Forward)
-                ),
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
     fn bounded_text_reader_rejects_oversized_and_invalid_utf8_files() {
         let path = std::env::temp_dir().join(format!(
             "onetdns-bounded-text-{}-{}",
@@ -4641,65 +3714,6 @@ mod tests {
         std::fs::write(&path, [0xff]).unwrap();
         assert!(read_text_limited(&path, 5).is_err());
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn job_registry_lifecycle() {
-        let reg = JobRegistry::new(4);
-        let id = reg.create("refresh-lists").unwrap();
-
-        assert!(reg.get_json(id).unwrap().contains("\"status\":\"running\""));
-
-        reg.finish(id, true, "block=10".to_string());
-        let j = reg.get_json(id).unwrap();
-        assert!(j.contains("\"status\":\"done\""));
-        assert!(j.contains("block=10"));
-
-        assert!(reg.list_json().contains(&format!("\"id\":{id}")));
-        assert!(reg.get_json(9999).is_none());
-
-        for _ in 0..10 {
-            let x = reg.create("x").unwrap();
-            reg.finish(x, true, String::new());
-        }
-        assert!(reg.list_json().matches("\"id\":").count() <= 4);
-
-        let full = JobRegistry::new(2);
-        assert!(full.create("a").is_some());
-        assert!(full.create("b").is_some());
-        assert!(full.create("c").is_none());
-    }
-
-    #[test]
-    fn a_successor_keeps_the_jobs_and_fails_the_running_ones() {
-        let running = JobRegistry::new(4);
-        let done = running.create("refresh-lists").unwrap();
-        running.finish(done, true, "block=10".to_string());
-        let unfinished = running.create("update-check").unwrap();
-
-        let successor = JobRegistry::new(4);
-        successor.adopt(&running.export()).unwrap();
-        let kept = successor.get_json(done).unwrap();
-        assert!(kept.contains("\"status\":\"done\"") && kept.contains("block=10"));
-        let stopped = successor.get_json(unfinished).unwrap();
-        assert!(stopped.contains("\"status\":\"failed\"") && stopped.contains(JOB_INTERRUPTED));
-        assert!(successor.create("x").unwrap() > unfinished);
-    }
-
-    #[test]
-    fn handed_over_jobs_off_the_format_are_rejected_whole() {
-        let good = r#"{"version":1,"next":3,"jobs":[{"id":2,"kind":"x","status":"done","created":1,"finished":2,"result":""}]}"#;
-        assert_eq!(decode_jobs(good).unwrap().1.len(), 1);
-        for broken in [
-            good.replace(r#""version":1"#, r#""version":2"#),
-            good.replace(r#""next":3"#, r#""next":2"#),
-            good.replace(r#""done""#, r#""paused""#),
-            good.replace(r#""kind":"x""#, r#""kind":"x","extra":0"#),
-            good.replace(r#""finished":2"#, r#""finished":"2""#),
-            good.replace(r#""id":2"#, r#""id":-2"#),
-        ] {
-            assert!(decode_jobs(&broken).is_err(), "{broken}");
-        }
     }
 
     /// A TCP/UDP socket pair on one port. A port free for TCP may still fail for UDP: in use by
@@ -4896,72 +3910,5 @@ mod tests {
             server.join().unwrap();
         }
         fast_server.join().unwrap();
-    }
-
-    #[test]
-    fn hot_reload_key_classification() {
-        assert!(config_keys::is_hot("block_rules"));
-        assert!(config_keys::is_hot("clients"));
-        assert!(config_keys::is_hot("acl_allow"));
-        assert!(config_keys::is_hot("querylog"));
-        assert!(config_keys::is_hot("listen"));
-        assert!(config_keys::is_hot("upstream_urls"));
-        for key in [
-            "block_aaaa",
-            "dns64_prefix",
-            "policy",
-            "views",
-            "querylog_file",
-            "stats_file",
-        ] {
-            assert!(config_keys::is_hot(key), "{key} must remain hot-reloadable");
-        }
-        let mut cold_keys: Vec<_> = onetdns_config::KEYS
-            .iter()
-            .map(|key| key.name)
-            .filter(|key| !config_keys::is_hot(key))
-            .collect();
-        cold_keys.sort_unstable();
-        assert_eq!(cold_keys, ["run_as_group", "run_as_user"]);
-        assert!(config_keys::is_hot("tls_cert"));
-    }
-
-    #[test]
-    fn subscription_source_changes_stay_hot() {
-        for key in [
-            "blocklist_urls",
-            "blocklist_titles",
-            "disabled_blocklist_urls",
-            "list_refresh_secs",
-            "rpz_urls",
-            "safe_browsing",
-            "parental_control",
-        ] {
-            assert!(config_keys::is_hot(key), "{key}는 무중단이어야 합니다");
-            assert_eq!(config_keys::hot_group(key), Some(ApplyGroup::Subscriptions));
-        }
-    }
-
-    #[test]
-    fn unrelated_hot_reload_groups_remain_independently_classified() {
-        let mut groups = ["block_rules", "acl_allow"]
-            .iter()
-            .filter_map(|key| config_keys::hot_group(key))
-            .collect::<Vec<_>>();
-        groups.sort_unstable();
-        groups.dedup();
-        assert_eq!(groups, [ApplyGroup::Acl, ApplyGroup::Filter]);
-    }
-
-    #[test]
-    fn config_diff_top_level_keys() {
-        let cur = "cache_size = 1000\nmin_ttl = 5\n";
-        let new = "cache_size = 2000\nmax_ttl = 60\n";
-        let (added, removed, changed) = Config::diff_toml(cur, new).unwrap();
-        assert_eq!(added, vec!["max_ttl".to_string()]);
-        assert_eq!(removed, vec!["min_ttl".to_string()]);
-        assert_eq!(changed, vec!["cache_size".to_string()]);
-
-        assert!(Config::diff_toml(cur, "no_such_key = 1").is_err());
     }
 }

@@ -481,3 +481,86 @@ impl ControlDeps {
         Ok("{\"updated\":true}".to_string())
     }
 }
+
+/// Refuses any format other than the current one.
+fn parse_control_backup(
+    body: &str,
+) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>, bool), String> {
+    use onetdns_core::json::Json;
+
+    let root = onetdns_core::json::parse(body)
+        .map_err(|error| format!("Could not parse the backup JSON: {error}"))?;
+    let Json::Obj(fields) = &root else {
+        return Err("The top-level value of the backup JSON must be an object".to_string());
+    };
+    if fields.len() != 6
+        || fields.iter().any(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "version" | "block" | "allow" | "services" | "refused_domains" | "safe_search"
+            )
+        })
+    {
+        return Err("The backup JSON fields do not match the current format".to_string());
+    }
+    if root.get("version").and_then(Json::as_u64) != Some(1) {
+        return Err("The backup JSON version must be 1, the current format".to_string());
+    }
+    let strings = |key: &str| -> Result<Vec<String>, String> {
+        root.get(key)
+            .and_then(Json::as_array)
+            .ok_or_else(|| {
+                format!("The {key} field of the backup JSON must be an array of strings")
+            })?
+            .iter()
+            .map(|item| {
+                item.as_str().map(String::from).ok_or_else(|| {
+                    format!("The {key} field of the backup JSON must be an array of strings")
+                })
+            })
+            .collect()
+    };
+    let block = strings("block")?;
+    let allow = strings("allow")?;
+    let services = strings("services")?;
+    let refused_domains = strings("refused_domains")?;
+    let safe_search = root
+        .get("safe_search")
+        .and_then(Json::as_bool)
+        .ok_or_else(|| "The safe_search field of the backup JSON must be a boolean".to_string())?;
+    Ok((block, allow, services, refused_domains, safe_search))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_backup_accepts_only_the_complete_current_format() {
+        let current = r#"{"version":1,"block":["ads.example"],"allow":[],"services":["youtube"],"refused_domains":["internal.example"],"safe_search":true}"#;
+        let parsed = parse_control_backup(current).unwrap();
+        assert_eq!(parsed.0, ["ads.example"]);
+        assert!(parsed.1.is_empty());
+        assert_eq!(parsed.2, ["youtube"]);
+        assert_eq!(parsed.3, ["internal.example"]);
+        assert!(parsed.4);
+
+        assert!(
+            parse_control_backup(&current.replacen("\"version\":1", "\"version\":2", 1)).is_err()
+        );
+        assert!(parse_control_backup(&current.replacen(",\"allow\":[]", "", 1)).is_err());
+        assert!(parse_control_backup(&current.replacen(
+            ",\"refused_domains\":[\"internal.example\"]",
+            "",
+            1
+        ))
+        .is_err());
+        assert!(parse_control_backup(&current.replacen(
+            "\"block\":[\"ads.example\"]",
+            "\"block\":[1]",
+            1
+        ))
+        .is_err());
+        assert!(parse_control_backup(&current.replacen("}", ",\"extra\":0}", 1)).is_err());
+    }
+}

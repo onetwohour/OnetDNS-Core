@@ -1,5 +1,5 @@
-//! RFC 9463 DNR: announces the encrypted listeners DDR advertises through DHCPv4, DHCPv6 and router
-//! advertisements, at the DNS server addresses each of them already hands out.
+//! The encrypted listeners this server advertises: in RFC 9462 DDR answers, and as RFC 9463 DNR in
+//! DHCPv4, DHCPv6 and router advertisements, at the DNS server addresses each of them hands out.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -25,7 +25,7 @@ impl Source {
     pub(crate) fn new(cfg: &Config) -> Option<Self> {
         (!cfg.ddr_name.is_empty()).then(|| Source {
             adn: cfg.ddr_name.clone(),
-            endpoints: crate::encrypted_endpoints(cfg),
+            endpoints: encrypted_endpoints(cfg),
         })
     }
 
@@ -156,6 +156,56 @@ impl Instance<Ipv6Addr> {
         out.resize(units * 8, 0);
         Some(out)
     }
+}
+
+/// Encrypted transports DDR and DNR advertise, most widely supported first so upgrades succeed
+/// more often, one per open port with the addresses it listens on. Empty without encrypted
+/// listeners.
+pub(crate) fn encrypted_endpoints(cfg: &Config) -> Vec<(DdrEndpoint, Vec<IpAddr>)> {
+    // The dohpath must be a URI template with the dns variable (RFC 9461).
+    let dohpath = format!("{}{{?dns}}", cfg.doh_path);
+    let mut out: Vec<(DdrEndpoint, Vec<IpAddr>)> = Vec::new();
+    // The Oblivious HTTP gateway runs on the DoH listeners only.
+    for (priority, alpn, addrs, path, ohttp) in [
+        (
+            1u16,
+            &["h2"][..],
+            &cfg.listen_doh,
+            Some(dohpath.clone()),
+            cfg.ohttp_gateway,
+        ),
+        (2, &["h3"][..], &cfg.listen_doh3, Some(dohpath), false),
+        (3, &["dot"][..], &cfg.listen_dot, None, false),
+        (4, &["doq"][..], &cfg.listen_doq, None, false),
+    ] {
+        let transport = out.len();
+        for addr in addrs {
+            match out[transport..]
+                .iter_mut()
+                .find(|(endpoint, _)| endpoint.port == addr.port())
+            {
+                Some((_, ips)) => ips.push(addr.ip()),
+                None => out.push((
+                    DdrEndpoint {
+                        priority,
+                        alpn,
+                        port: addr.port(),
+                        dohpath: path.clone(),
+                        ohttp,
+                    },
+                    vec![addr.ip()],
+                )),
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn ddr_endpoints_from(cfg: &Config) -> Vec<DdrEndpoint> {
+    encrypted_endpoints(cfg)
+        .into_iter()
+        .map(|(endpoint, _)| endpoint)
+        .collect()
 }
 
 #[cfg(test)]
@@ -338,5 +388,74 @@ mod tests {
         let largest = instance(v6_addrs(123)).ra(0).unwrap();
         assert_eq!((largest.len(), largest[1]), (2_032, 254));
         assert!(instance(v6_addrs(124)).ra(0).is_none());
+    }
+
+    #[test]
+    fn ddr_endpoints_follow_the_configured_encrypted_listeners() {
+        let mut cfg = Config::default();
+        assert!(
+            ddr_endpoints_from(&cfg).is_empty(),
+            "열린 암호화 수신 주소가 없으면 알릴 것도 없습니다"
+        );
+
+        cfg.doh_path = "/q".to_string();
+        cfg.listen_doh = vec![
+            "127.0.0.1:443".parse().unwrap(),
+            "[::1]:443".parse().unwrap(),
+            "127.0.0.1:8443".parse().unwrap(),
+        ];
+        cfg.listen_dot = vec!["127.0.0.1:853".parse().unwrap()];
+        let endpoints = ddr_endpoints_from(&cfg);
+
+        // A port served on several addresses is advertised once, with those addresses for DNR.
+        let doh: Vec<_> = endpoints.iter().filter(|e| e.alpn == ["h2"]).collect();
+        assert_eq!(doh.len(), 2);
+        assert_eq!(doh[0].port, 443);
+        assert_eq!(doh[1].port, 8443);
+        let listening: Vec<Vec<IpAddr>> = encrypted_endpoints(&cfg)
+            .into_iter()
+            .filter(|(endpoint, _)| endpoint.alpn == ["h2"])
+            .map(|(_, addrs)| addrs)
+            .collect();
+        assert_eq!(
+            listening,
+            [
+                vec![
+                    IpAddr::from(Ipv4Addr::LOCALHOST),
+                    IpAddr::from(Ipv6Addr::LOCALHOST)
+                ],
+                vec![IpAddr::from(Ipv4Addr::LOCALHOST)],
+            ]
+        );
+        assert!(doh.iter().all(|e| e.dohpath.as_deref() == Some("/q{?dns}")));
+        assert!(
+            endpoints.iter().all(|e| !e.ohttp),
+            "ohttp is announced only with the gateway on"
+        );
+
+        let dot: Vec<_> = endpoints.iter().filter(|e| e.alpn == ["dot"]).collect();
+        assert_eq!(dot.len(), 1);
+        assert_eq!(dot[0].port, 853);
+        assert!(dot[0].dohpath.is_none(), "DoT에는 dohpath가 없습니다");
+
+        assert!(
+            endpoints.iter().all(|e| e.priority != 0),
+            "우선순위 0은 별칭 형식이라 승격 안내로 쓸 수 없습니다"
+        );
+        assert!(
+            doh[0].priority < dot[0].priority,
+            "지원 폭이 넓은 전송을 먼저 권합니다"
+        );
+
+        // DNSCrypt has no ALPN for SVCB, so it is not advertised.
+        cfg.listen_dnscrypt = vec!["127.0.0.1:5443".parse().unwrap()];
+        assert_eq!(ddr_endpoints_from(&cfg).len(), endpoints.len());
+
+        // The gateway answers on the DoH listeners, so only their records carry ohttp.
+        cfg.ohttp_gateway = true;
+        cfg.listen_doh3 = vec!["127.0.0.1:443".parse().unwrap()];
+        for endpoint in ddr_endpoints_from(&cfg) {
+            assert_eq!(endpoint.ohttp, endpoint.alpn == ["h2"], "{endpoint:?}");
+        }
     }
 }

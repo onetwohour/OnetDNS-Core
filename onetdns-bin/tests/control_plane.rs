@@ -152,7 +152,6 @@ fn bin_source() -> String {
 #[test]
 fn every_control_plane_safeguard_is_present() {
     let repo = root();
-    require(&bin_source(), BIN_REQUIRED, "onetdns-bin 관리 평면");
     // Some required items are test names, so the test files are read too.
     let sources = |base| {
         rust_sources(&[base])
@@ -161,6 +160,11 @@ fn every_control_plane_safeguard_is_present() {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    require(
+        &sources("onetdns-bin/src"),
+        BIN_REQUIRED,
+        "onetdns-bin 관리 평면",
+    );
     require(
         &sources("crates/onetdns-control/src/metrics.rs"),
         METRICS_REQUIRED,
