@@ -1,0 +1,774 @@
+//! Dynamic updates: prerequisites, update records, serials, zone files, and the IXFR after them.
+
+use super::*;
+
+#[test]
+fn ddns_update_applies_and_bumps_serial() {
+    let (store, srv, _file) = ddns_server(
+        "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n",
+        "example.com",
+    );
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+
+    let mut up = Message::default();
+    up.header.id = 0x77;
+    up.header.opcode = 5;
+    up.questions = vec![onetdns_proto::Question {
+        name: ApName::from_str("example.com").unwrap(),
+        qtype: ApRt::SOA,
+        qclass: DnsClass::IN,
+    }];
+
+    up.answers.push(ApRecord {
+        name: ApName::from_str("ns1.example.com").unwrap(),
+        rtype: ApRt::A,
+        class: DnsClass(255),
+        ttl: 0,
+        rdata: ApRData::Unknown(ApRt::A.0, vec![]),
+    });
+
+    up.authorities.push(ApRecord::new(
+        ApName::from_str("www.example.com").unwrap(),
+        120,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+    ));
+    let resp = srv.handle(&up, &tcp).unwrap();
+    assert_eq!(resp.header.rcode, ResponseCode::NoError.0, "UPDATE 성공");
+
+    let z = store.load();
+    let zone = z.zones().first().unwrap().clone();
+    assert_eq!(zone.soa().serial, 2, "serial+1");
+    let q = zone.query(&ApName::from_str("www.example.com").unwrap(), ApRt::A);
+    assert!(q
+        .answers
+        .iter()
+        .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(10, 0, 0, 9))));
+
+    let other = RequestCtx {
+        src: "192.168.1.9:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let resp = srv.handle(&up, &other).unwrap();
+    assert_eq!(resp.header.rcode, ResponseCode::Refused.0, "ACL 밖 거부");
+
+    let mut bad = up.clone();
+    bad.answers[0].name = ApName::from_str("nope.example.com").unwrap();
+    let resp = srv.handle(&bad, &tcp).unwrap();
+    assert_eq!(resp.header.rcode, 8, "전제 실패 NXRRSET");
+}
+
+#[test]
+/// A malformed one getting through would break the zone.
+fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
+    let (store, srv, file) = ddns_server(
+        "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nmulti IN A 10.0.0.2\nmulti IN A 10.0.0.3\n",
+        "example.com",
+    );
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let mut update = Message::default();
+    update.header.opcode = 5;
+    update.questions.push(onetdns_proto::Question {
+        name: ApName::from_str("example.com").unwrap(),
+        qtype: ApRt::SOA,
+        qclass: DnsClass::IN,
+    });
+    update.answers.push(ApRecord::new(
+        ApName::from_str("multi.example.com").unwrap(),
+        0,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 2)),
+    ));
+    assert_eq!(
+        srv.handle(&update, &tcp).unwrap().header.rcode,
+        8,
+        "부분집합은 value-dependent prerequisite를 만족하지 않음"
+    );
+
+    update.answers.push(ApRecord::new(
+        ApName::from_str("multi.example.com").unwrap(),
+        0,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 3)),
+    ));
+    assert_eq!(
+        srv.handle(&update, &tcp).unwrap().header.rcode,
+        ResponseCode::NoError.0
+    );
+    assert_eq!(store.load().zones()[0].soa().serial, 10, "무변경 UPDATE");
+
+    update.answers[0].name = ApName::from_str("outside.test").unwrap();
+    assert_eq!(srv.handle(&update, &tcp).unwrap().header.rcode, 10);
+
+    update.answers.clear();
+    update.authorities.push(ApRecord {
+        name: ApName::from_str("multi.example.com").unwrap(),
+        rtype: ApRt::A,
+        class: DnsClass(255),
+        ttl: 1,
+        rdata: ApRData::Unknown(ApRt::A.0, vec![]),
+    });
+    assert_eq!(
+        srv.handle(&update, &tcp).unwrap().header.rcode,
+        ResponseCode::FormErr.0,
+        "CLASS=ANY 삭제는 TTL=0이어야 함"
+    );
+    assert_eq!(store.load().zones()[0].soa().serial, 10);
+
+    update.authorities[0].ttl = 0;
+    update.authorities[0].rtype = ApRt(252);
+    update.authorities[0].rdata = ApRData::Unknown(252, vec![]);
+    assert_eq!(
+        srv.handle(&update, &tcp).unwrap().header.rcode,
+        ResponseCode::FormErr.0,
+        "QTYPE/meta-type은 UPDATE 레코드로 사용할 수 없습니다"
+    );
+
+    let secondary = server("")
+        .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()])
+        .with_ddns(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            false,
+            vec![UpdateTarget {
+                origin: ApName::from_str("primary-only.test").unwrap(),
+                file: file.dir.join("primary-only.test.zone"),
+            }],
+        );
+    update.answers.clear();
+    update.authorities.clear();
+    assert_eq!(
+        secondary.handle(&update, &tcp).unwrap().header.rcode,
+        9,
+        "secondary 복제 zone은 로컬 DDNS 수정 불가"
+    );
+}
+
+#[test]
+/// An update arriving before the watcher noticed a file change would write the old in-memory zone
+/// plus the update, losing the outside edit, and the watcher would later read the overwritten file.
+fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
+    let dir = std::env::temp_dir().join(format!(
+        "onetdns-ddns-digest-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("example.com.zone");
+    std::fs::write(
+        &path,
+        "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n",
+    )
+    .unwrap();
+    let mut zs = onetdns_authority::ZoneStore::new();
+    zs.add(onetdns_authority::source::load_zone_file(&path, "example.com").unwrap());
+    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
+    let origin = ApName::from_str("example.com").unwrap();
+    let srv = server("")
+        .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
+        .with_ddns(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            false,
+            vec![UpdateTarget {
+                origin: origin.clone(),
+                file: path.clone(),
+            }],
+        );
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let add = |name: &str, last: u8| {
+        let mut up = Message::default();
+        up.header.opcode = 5;
+        up.questions.push(onetdns_proto::Question {
+            name: origin.clone(),
+            qtype: ApRt::SOA,
+            qclass: DnsClass::IN,
+        });
+        up.authorities.push(ApRecord::new(
+            ApName::from_str(name).unwrap(),
+            120,
+            ApRData::A(Ipv4Addr::new(10, 0, 0, last)),
+        ));
+        up
+    };
+
+    let first = srv.handle(&add("www.example.com", 9), &tcp).unwrap();
+    assert_eq!(first.header.rcode, ResponseCode::NoError.0);
+    let second = srv.handle(&add("api.example.com", 10), &tcp).unwrap();
+    assert_eq!(
+        second.header.rcode,
+        ResponseCode::NoError.0,
+        "the server's own write must not count as an outside edit"
+    );
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("api.example.com"));
+
+    let edited = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 20 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nhand IN A 10.0.0.20\n";
+    std::fs::write(&path, edited).unwrap();
+    let refused = srv.handle(&add("late.example.com", 11), &tcp).unwrap();
+    assert_eq!(refused.header.rcode, ResponseCode::ServFail.0);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+    assert_eq!(store.load().zones()[0].soa().serial, 3);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Deletes the file on drop.
+struct UpdateZoneFile {
+    dir: std::path::PathBuf,
+    target: UpdateTarget,
+}
+
+impl UpdateZoneFile {
+    /// Writes the zone text to a temporary file and returns the zone read back from it.
+    fn new(text: &str, origin: &str) -> (Self, onetdns_authority::Zone) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "onetdns-ddns-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("{origin}.zone"));
+        std::fs::write(&file, text).unwrap();
+        let zone = onetdns_authority::source::load_zone_file(&file, origin).unwrap();
+        let target = UpdateTarget {
+            origin: ApName::from_str(origin).unwrap(),
+            file,
+        };
+        (Self { dir, target }, zone)
+    }
+}
+
+impl Drop for UpdateZoneFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn ddns_server(
+    text: &str,
+    origin: &str,
+) -> (
+    Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
+    NativeServer,
+    UpdateZoneFile,
+) {
+    let (file, zone) = UpdateZoneFile::new(text, origin);
+    let mut zs = onetdns_authority::ZoneStore::new();
+    zs.add(zone);
+    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
+    let srv = server("")
+        .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
+        .with_ddns(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            false,
+            vec![file.target.clone()],
+        );
+    (store, srv, file)
+}
+
+fn ddns_fixture() -> (
+    Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
+    NativeServer,
+    UpdateZoneFile,
+) {
+    ddns_server(
+        "$ORIGIN skip.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\nmulti IN A 10.0.0.2\nsub IN NS ns.sub\nns.sub IN A 10.0.0.5\n",
+        "skip.test",
+    )
+}
+
+fn ddns_update(records: Vec<ApRecord>) -> Message {
+    let mut m = Message::default();
+    m.header.opcode = 5;
+    m.questions.push(onetdns_proto::Question {
+        name: ApName::from_str("skip.test").unwrap(),
+        qtype: ApRt::SOA,
+        qclass: DnsClass::IN,
+    });
+    m.authorities = records;
+    m
+}
+
+fn ddns_count(
+    store: &Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
+    name: &str,
+    rtype: ApRt,
+) -> usize {
+    store.load().zones()[0]
+        .query(&ApName::from_str(name).unwrap(), rtype)
+        .answers
+        .iter()
+        .filter(|r| r.rtype == rtype)
+        .count()
+}
+
+#[test]
+/// RFC 2136 says an add that would make a CNAME coexist with other data, or a delete of the apex's
+/// last NS, skips only that RR, processes the rest, and answers NOERROR; failing the whole message
+/// would drop the valid updates with it.
+///
+/// The last NS of a delegation must be deletable; applying the apex rule would make a delegation
+/// impossible to remove.
+fn ddns_skips_only_the_conflicting_record() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+
+    let (store, srv, _file) = ddns_fixture();
+    let resp = srv
+        .handle(
+            &ddns_update(vec![
+                ApRecord::new(
+                    ApName::from_str("multi.skip.test").unwrap(),
+                    60,
+                    ApRData::Cname(ApName::from_str("t.skip.test").unwrap()),
+                ),
+                ApRecord::new(
+                    ApName::from_str("fresh.skip.test").unwrap(),
+                    60,
+                    ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+                ),
+            ]),
+            &tcp,
+        )
+        .unwrap();
+    assert_eq!(
+        resp.header.rcode,
+        ResponseCode::NoError.0,
+        "공존할 수 없는 CNAME 하나 때문에 메시지 전체를 실패시키지 않습니다"
+    );
+    assert_eq!(
+        ddns_count(&store, "multi.skip.test", ApRt::CNAME),
+        0,
+        "다른 데이터가 있는 이름에는 CNAME 을 넣지 않습니다"
+    );
+    assert_eq!(ddns_count(&store, "multi.skip.test", ApRt::A), 1);
+    assert_eq!(
+        ddns_count(&store, "fresh.skip.test", ApRt::A),
+        1,
+        "같은 메시지의 멀쩡한 갱신은 그대로 적용합니다"
+    );
+
+    let (store, srv, _file) = ddns_fixture();
+    let cname = ApRecord::new(
+        ApName::from_str("c1.skip.test").unwrap(),
+        60,
+        ApRData::Cname(ApName::from_str("t1.skip.test").unwrap()),
+    );
+    assert_eq!(
+        srv.handle(&ddns_update(vec![cname]), &tcp)
+            .unwrap()
+            .header
+            .rcode,
+        ResponseCode::NoError.0
+    );
+    let resp = srv
+        .handle(
+            &ddns_update(vec![
+                ApRecord::new(
+                    ApName::from_str("c1.skip.test").unwrap(),
+                    60,
+                    ApRData::A(Ipv4Addr::new(10, 0, 0, 8)),
+                ),
+                ApRecord::new(
+                    ApName::from_str("c1.skip.test").unwrap(),
+                    60,
+                    ApRData::Cname(ApName::from_str("t2.skip.test").unwrap()),
+                ),
+            ]),
+            &tcp,
+        )
+        .unwrap();
+    assert_eq!(resp.header.rcode, ResponseCode::NoError.0);
+    assert_eq!(
+        ddns_count(&store, "c1.skip.test", ApRt::A),
+        0,
+        "CNAME 이 있는 이름에는 다른 종류를 넣지 않습니다"
+    );
+    let cnames = store.load().zones()[0]
+        .query(&ApName::from_str("c1.skip.test").unwrap(), ApRt::CNAME)
+        .answers
+        .iter()
+        .filter_map(|r| match &r.rdata {
+            ApRData::Cname(target) => Some(target.to_ascii_lower()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cnames,
+        vec!["t2.skip.test".to_string()],
+        "CNAME 은 하나만 둘 수 있어 새 값이 이전 값을 대체합니다"
+    );
+
+    let (store, srv, _file) = ddns_fixture();
+    let drop_ns = |owner: &str, target: &str| ApRecord {
+        name: ApName::from_str(owner).unwrap(),
+        rtype: ApRt::NS,
+        class: DnsClass(254),
+        ttl: 0,
+        rdata: ApRData::Ns(ApName::from_str(target).unwrap()),
+    };
+    assert_eq!(
+        srv.handle(
+            &ddns_update(vec![drop_ns("skip.test", "ns.skip.test")]),
+            &tcp
+        )
+        .unwrap()
+        .header
+        .rcode,
+        ResponseCode::NoError.0,
+        "정점의 마지막 NS 삭제는 건너뛰되 실패로 답하지 않습니다"
+    );
+    assert_eq!(
+        ddns_count(&store, "skip.test", ApRt::NS),
+        1,
+        "정점에 권한 서버가 하나도 없는 영역을 만들지 않습니다"
+    );
+
+    assert_eq!(
+        srv.handle(
+            &ddns_update(vec![drop_ns("sub.skip.test", "ns.sub.skip.test")]),
+            &tcp
+        )
+        .unwrap()
+        .header
+        .rcode,
+        ResponseCode::NoError.0
+    );
+    assert_eq!(
+        store.load().zones()[0]
+            .query(&ApName::from_str("sub.skip.test").unwrap(), ApRt::NS)
+            .answers
+            .len(),
+        0,
+        "위임의 마지막 NS 는 지워야 위임을 걷을 수 있습니다"
+    );
+
+    let (store, srv, _file) = ddns_fixture();
+    let wks = |bitmap: u8| ApRecord {
+        name: ApName::from_str("wks.skip.test").unwrap(),
+        rtype: ApRt(11),
+        class: DnsClass::IN,
+        ttl: 60,
+        rdata: ApRData::Unknown(11, vec![10, 0, 0, 7, 6, 0, 0, 0, bitmap]),
+    };
+    assert_eq!(
+        srv.handle(&ddns_update(vec![wks(0x02)]), &tcp)
+            .unwrap()
+            .header
+            .rcode,
+        ResponseCode::NoError.0
+    );
+    assert_eq!(
+        srv.handle(&ddns_update(vec![wks(0x04)]), &tcp)
+            .unwrap()
+            .header
+            .rcode,
+        ResponseCode::NoError.0
+    );
+    assert_eq!(
+        ddns_count(&store, "wks.skip.test", ApRt(11)),
+        1,
+        "주소와 프로토콜이 같은 WKS 는 하나만 둘 수 있어 덧붙지 않습니다"
+    );
+}
+
+#[test]
+/// RFC 2136 treats only the zone count and ZTYPE as format errors, and answers NOTAUTH when ZCLASS
+/// differs from the zone this server serves; FORMERR would make the requester think its message was
+/// broken when it picked the wrong server. Prerequisites check TTL before zone scope, per the RFC
+/// 2136 pseudocode.
+fn ddns_reports_a_foreign_zone_class_as_notauth() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let (store, srv, _file) = ddns_fixture();
+
+    let mut foreign = ddns_update(vec![ApRecord::new(
+        ApName::from_str("x.skip.test").unwrap(),
+        60,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+    )]);
+    foreign.questions[0].qclass = DnsClass(3);
+    assert_eq!(
+        srv.handle(&foreign, &tcp).unwrap().header.rcode,
+        9,
+        "이 서버가 맡지 않은 클래스의 영역은 NOTAUTH 입니다"
+    );
+    assert_eq!(
+        ddns_count(&store, "x.skip.test", ApRt::A),
+        0,
+        "다른 클래스의 요청으로 IN 영역을 고치지 않습니다"
+    );
+
+    let outside = |ttl: u32| {
+        let mut m = ddns_update(vec![]);
+        m.answers.push(ApRecord {
+            name: ApName::from_str("x.other.test").unwrap(),
+            rtype: ApRt::A,
+            class: DnsClass(255),
+            ttl,
+            rdata: ApRData::Unknown(ApRt::A.0, vec![]),
+        });
+        m
+    };
+    assert_eq!(
+        srv.handle(&outside(0), &tcp).unwrap().header.rcode,
+        10,
+        "영역 밖 선행조건은 NOTZONE 입니다"
+    );
+    assert_eq!(
+        srv.handle(&outside(300), &tcp).unwrap().header.rcode,
+        ResponseCode::FormErr.0,
+        "TTL 을 영역 범위보다 먼저 보므로 둘 다 어긋나면 FORMERR 입니다"
+    );
+}
+
+#[test]
+/// RFC 2136 ignores only an SOA replacement that goes backward, and when an update sets the serial
+/// itself, the server must not bump it again. Comparison uses RFC 1982 serial arithmetic.
+fn ddns_keeps_an_explicit_soa_serial() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let soa_add = |serial: u32| {
+        let soa = onetdns_proto::Soa {
+            mname: ApName::from_str("ns.skip.test").unwrap(),
+            rname: ApName::from_str("admin.skip.test").unwrap(),
+            serial,
+            refresh: 300,
+            retry: 60,
+            expire: 86400,
+            minimum: 60,
+        };
+        ApRecord::new(
+            ApName::from_str("skip.test").unwrap(),
+            300,
+            ApRData::Soa(Box::new(soa)),
+        )
+    };
+
+    let (store, srv, _file) = ddns_fixture();
+    assert_eq!(
+        srv.handle(&ddns_update(vec![soa_add(500)]), &tcp)
+            .unwrap()
+            .header
+            .rcode,
+        ResponseCode::NoError.0
+    );
+    assert_eq!(
+        store.load().zones()[0].soa().serial,
+        500,
+        "갱신이 지정한 일련번호 위에 서버가 또 올리지 않습니다"
+    );
+
+    let (store, srv, _file) = ddns_fixture();
+    assert_eq!(
+        srv.handle(
+            &ddns_update(vec![
+                soa_add(500),
+                ApRecord::new(
+                    ApName::from_str("fresh.skip.test").unwrap(),
+                    60,
+                    ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+                ),
+            ]),
+            &tcp
+        )
+        .unwrap()
+        .header
+        .rcode,
+        ResponseCode::NoError.0
+    );
+    assert_eq!(
+        store.load().zones()[0].soa().serial,
+        500,
+        "다른 변경이 함께 와도 지정한 일련번호를 씁니다"
+    );
+
+    let (store, srv, _file) = ddns_fixture();
+    assert_eq!(
+        srv.handle(&ddns_update(vec![soa_add(1)]), &tcp)
+            .unwrap()
+            .header
+            .rcode,
+        ResponseCode::NoError.0
+    );
+    assert_eq!(
+        store.load().zones()[0].soa().serial,
+        10,
+        "되돌리는 일련번호는 조용히 무시합니다"
+    );
+}
+
+#[test]
+fn ixfr_returns_incremental_after_ddns() {
+    let zone_text = "$ORIGIN ix.test.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nold IN A 10.0.0.5\nkeep1 IN A 10.0.0.11\nkeep2 IN A 10.0.0.12\nkeep3 IN A 10.0.0.13\nkeep4 IN A 10.0.0.14\nkeep5 IN A 10.0.0.15\nkeep6 IN A 10.0.0.16\nkeep7 IN A 10.0.0.17\nkeep8 IN A 10.0.0.18\n";
+    let (file, zone) = UpdateZoneFile::new(zone_text, "ix.test");
+    let mut zs = onetdns_authority::ZoneStore::new();
+    zs.add(zone);
+    let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
+    let notified = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notified_sink = notified.clone();
+    let srv = server("")
+        .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
+        .with_ddns(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            false,
+            vec![file.target.clone()],
+        )
+        .with_update_notify(Arc::new(move |origin, serial| {
+            notified_sink
+                .lock_recover()
+                .push((origin.to_ascii_lower(), serial));
+        }));
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+
+    let mut up = Message::default();
+    up.header.opcode = 5;
+    up.questions = vec![onetdns_proto::Question {
+        name: ApName::from_str("ix.test").unwrap(),
+        qtype: ApRt::SOA,
+        qclass: DnsClass::IN,
+    }];
+    up.authorities.push(ApRecord::new(
+        ApName::from_str("new.ix.test").unwrap(),
+        120,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+    ));
+    assert_eq!(
+        srv.handle(&up, &tcp).unwrap().header.rcode,
+        ResponseCode::NoError.0
+    );
+    assert_eq!(
+        *notified.lock_recover(),
+        vec![("ix.test".to_string(), 11)],
+        "실제 변경을 적용한 DDNS 경로도 NOTIFY를 발행해야 함"
+    );
+
+    let mut ixfr = Message::query(5, ApName::from_str("ix.test").unwrap(), ApRt(251));
+    ixfr.authorities.push(ApRecord {
+        name: ApName::from_str("ix.test").unwrap(),
+        rtype: ApRt::SOA,
+        class: DnsClass::IN,
+        ttl: 300,
+        rdata: ApRData::soa(onetdns_proto::Soa {
+            mname: ApName::from_str("ns1.ix.test").unwrap(),
+            rname: ApName::from_str("admin.ix.test").unwrap(),
+            serial: 10,
+            refresh: 300,
+            retry: 60,
+            expire: 86400,
+            minimum: 60,
+        }),
+    });
+    let resp = srv.handle(&ixfr, &tcp).unwrap();
+
+    let soas = resp.answers.iter().filter(|r| r.rtype == ApRt::SOA).count();
+    assert_eq!(soas, 4, "증분 SOA 경계 4개(전 영역 AXFR 아님)");
+    assert!(
+        resp.answers
+            .iter()
+            .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(10, 0, 0, 9))),
+        "추가분 new A 포함"
+    );
+
+    assert!(
+        !resp
+            .answers
+            .iter()
+            .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(10, 0, 0, 5))),
+        "미변경 레코드(old)는 증분에 없습니다"
+    );
+
+    let mut ixfr0 = ixfr.clone();
+    if let ApRData::Soa(s) = &mut ixfr0.authorities[0].rdata {
+        s.serial = 1;
+    }
+    let resp = srv.handle(&ixfr0, &tcp).unwrap();
+    assert!(
+        resp.answers
+            .iter()
+            .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(10, 0, 0, 5))),
+        "미보유 serial → 전 영역 폴백(old 포함)"
+    );
+
+    let mut malformed = ixfr.clone();
+    malformed.authorities[0].name = ApName::from_str("other.test").unwrap();
+    assert_eq!(
+        srv.handle(&malformed, &tcp).unwrap().header.rcode,
+        ResponseCode::FormErr.0
+    );
+
+    let udp = RequestCtx {
+        transport: RtTransport::Do53Udp,
+        ..tcp
+    };
+    let stale = srv.handle(&ixfr, &udp).unwrap();
+    assert!(stale.header.truncated, "오래된 UDP IXFR은 TCP 재시도 지시");
+    assert_eq!(stale.answers.len(), 1);
+
+    let mut current = ixfr;
+    if let ApRData::Soa(soa) = &mut current.authorities[0].rdata {
+        soa.serial = 11;
+    }
+    let current = srv.handle(&current, &udp).unwrap();
+    assert!(!current.header.truncated);
+    assert_eq!(current.answers.len(), 1, "최신 client에는 SOA 하나만 반환");
+
+    let missing = Message::query(7, ApName::from_str("missing.test").unwrap(), ApRt(252));
+    let tcp = RequestCtx {
+        transport: RtTransport::Do53Tcp,
+        ..udp
+    };
+    assert_eq!(
+        srv.handle(&missing, &tcp).unwrap().header.rcode,
+        9,
+        "미보유 zone XFR은 timeout이 아니라 NOTAUTH"
+    );
+}

@@ -45,7 +45,6 @@ const OVER: &[(&str, usize)] = &[
     ("onetdns-bin/src/listeners.rs", 1981),
     ("onetdns-bin/src/main.rs", 4967),
     ("onetdns-bin/src/native/authority.rs", 1741),
-    ("onetdns-bin/src/native/tests.rs", 7172),
     ("onetdns-bin/src/native_config.rs", 1670),
     ("onetdns-bin/src/quic_listener.rs", 1713),
     ("onetdns-bin/src/resolver_chain.rs", 1672),

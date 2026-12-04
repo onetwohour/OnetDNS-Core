@@ -46,23 +46,41 @@ pub fn rust_sources(bases: &[&str]) -> Vec<PathBuf> {
     out
 }
 
-/// Files holding only tests, such as native/tests.rs, are not wrapped in mod tests, so
-/// production_prefix does not filter them; this checks the declaring module.
+/// A file of tests, such as native/tests.rs, has no `mod tests` wrapper for production_prefix to
+/// cut, so this asks whether it or a module above it is declared under `#[cfg(test)]`.
 pub fn is_test_module_file(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+    let (Some(stem), Some(dir)) = (
+        path.file_stem().and_then(|stem| stem.to_str()),
+        path.parent(),
+    ) else {
         return false;
     };
-    let Some(dir) = path.parent() else {
-        return false;
+    // x/mod.rs is module x, declared one directory up.
+    let (name, dir) = if stem == "mod" {
+        match (dir.file_name().and_then(|name| name.to_str()), dir.parent()) {
+            (Some(name), Some(up)) => (name, up),
+            _ => return false,
+        }
+    } else {
+        (stem, dir)
     };
-    let declaration = format!("mod {stem};");
-    [dir.join("mod.rs"), dir.with_extension("rs")]
-        .iter()
-        .filter_map(|parent| std::fs::read_to_string(parent).ok())
-        .any(|text| {
-            text.match_indices(&declaration)
-                .any(|(at, _)| text[..at].trim_end().ends_with("#[cfg(test)]"))
+    let declaration = format!("mod {name};");
+    [
+        dir.join("mod.rs"),
+        dir.with_extension("rs"),
+        dir.join("main.rs"),
+        dir.join("lib.rs"),
+    ]
+    .iter()
+    .filter(|parent| parent.as_path() != path)
+    .any(|parent| {
+        let Ok(text) = std::fs::read_to_string(parent) else {
+            return false;
+        };
+        text.match_indices(&declaration).any(|(at, _)| {
+            text[..at].trim_end().ends_with("#[cfg(test)]") || is_test_module_file(parent)
         })
+    })
 }
 
 pub fn production_files(bases: &[&str]) -> Vec<PathBuf> {

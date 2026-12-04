@@ -1,0 +1,1318 @@
+//! The reactor lane: which queries it takes, and answers and records that match the sync path.
+
+use super::*;
+
+#[test]
+fn reactor_lane_defers_dropped_clients_to_sync_path() {
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(
+            vec!["127.0.0.1:5399".parse().unwrap()],
+            std::time::Duration::from_millis(50),
+        )
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
+            "",
+            "",
+            BlockResponse::NxDomain,
+        ))),
+        Arc::new(IpAcl::allow_all().with_drop(vec!["127.0.0.1/32".parse().unwrap()])),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+    let packet = Message::query(0x7, ApName::from_str("ok.example").unwrap(), ApRt::A)
+        .try_encode()
+        .unwrap();
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(&packet, &ctx(), &mut out, Instant::now()),
+        onetdns_runtime::ReactorDisposition::Fallback,
+        "버린 클라이언트의 질의를 리액터가 맡았습니다"
+    );
+}
+
+#[test]
+fn reactor_lane_caps_pending_clients() {
+    use onetdns_runtime::ReactorDisposition;
+
+    // The thread-local lane may hold leftovers from an earlier test.
+    crate::native::lane::LANE.with(|slot| *slot.borrow_mut() = None);
+
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(
+            vec!["127.0.0.1:5399".parse().unwrap()],
+            std::time::Duration::from_millis(50),
+        )
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
+            "",
+            "",
+            BlockResponse::NxDomain,
+        ))),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+
+    let packet = Message::query(0x7, ApName::from_str("slow.example").unwrap(), ApRt::A)
+        .try_encode()
+        .unwrap();
+    let submit = || {
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.reactor_submit(&packet, &ctx(), &mut out, std::time::Instant::now())
+    };
+
+    // Repeated submits of one name take one slot, and the rest become singleflight followers that
+    // pile up in the pending map while nothing pumps. The lane accepts them up to the cap.
+    for _ in 0..crate::native::lane::MAX_LANE_PENDING {
+        assert_eq!(submit(), ReactorDisposition::Submitted);
+    }
+    crate::native::lane::LANE.with(|slot| {
+        assert_eq!(
+            slot.borrow().as_ref().unwrap().clients.len(),
+            crate::native::lane::MAX_LANE_PENDING,
+            "대기 맵은 상한까지 찬다"
+        );
+    });
+
+    assert_eq!(submit(), ReactorDisposition::Fallback);
+    crate::native::lane::LANE.with(|slot| {
+        assert_eq!(
+            slot.borrow().as_ref().unwrap().clients.len(),
+            crate::native::lane::MAX_LANE_PENDING,
+            "넘친 질의는 대기 맵을 늘리지 않는다"
+        );
+    });
+
+    // Leaving 1024 behind would block the lane in later tests.
+    crate::native::lane::LANE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+/// Otherwise answers would go out as if the feature did not exist. Which settings close the gate is
+/// checked by the config key table tests.
+fn reactor_lane_defers_closed_gate_and_ns_rpz_to_sync_path() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let lane_server = |engine: onetdns_filter::BlockEngine| {
+        let (backend, cache) = lane_backend_and_cache();
+        let recursor = Arc::new(
+            onetdns_recurse::Recursor::new(
+                vec!["127.0.0.1:5399".parse().unwrap()],
+                std::time::Duration::from_millis(50),
+            )
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+        );
+        NativeServer::new(
+            shared_filter(SnapshotCell::from_pointee(engine)),
+            Arc::new(IpAcl::allow_all()),
+            vec![],
+            backend,
+            60,
+        )
+        .with_reactor_lane(recursor, cache, 32)
+    };
+    let plain = || onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
+    let packet = Message::query(0x7, ApName::from_str("ok.example").unwrap(), ApRt::A)
+        .try_encode()
+        .unwrap();
+    let submit = |server: &NativeServer| {
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.reactor_submit(&packet, &ctx(), &mut out, std::time::Instant::now())
+    };
+
+    assert_eq!(
+        submit(&lane_server(plain())),
+        ReactorDisposition::Submitted,
+        "필터가 없으면 레인에 제출된다"
+    );
+
+    let closed = lane_server(plain());
+    update_features(&closed, |features| features.lanes.reactor = false);
+    assert_eq!(submit(&closed), ReactorDisposition::Fallback);
+
+    let mut parts = onetdns_filter::EngineParts::default();
+    parts.rpz_nsdname.push(
+        onetdns_filter::RpzNameRule::new(
+            "evil-ns.example",
+            FilterVerdict::Block(BlockResponse::NxDomain),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        submit(&lane_server(onetdns_filter::BlockEngine::new(
+            parts,
+            BlockResponse::NxDomain
+        ))),
+        ReactorDisposition::Fallback
+    );
+}
+
+#[test]
+fn chain_only_names_skip_the_reactor_lane_and_other_names_keep_it() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(
+            vec!["127.0.0.1:5399".parse().unwrap()],
+            std::time::Duration::from_millis(50),
+        )
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+    update_features(&server, |features| {
+        features.lease_names = Some(lan_lease_scope());
+        features.ipset_names = Some(video_names());
+    });
+
+    let submit = |name: &str, qtype: ApRt| {
+        let packet = Message::query(7, ApName::from_str(name).unwrap(), qtype)
+            .try_encode()
+            .unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.reactor_submit(&packet, &ctx(), &mut out, std::time::Instant::now())
+    };
+    assert_eq!(
+        submit("Printer.lan", ApRt::AAAA),
+        ReactorDisposition::Fallback
+    );
+    assert_eq!(
+        submit("9.1.168.192.in-addr.arpa", ApRt::PTR),
+        ReactorDisposition::Fallback
+    );
+    assert_eq!(
+        submit("cdn.video.example", ApRt::A),
+        ReactorDisposition::Fallback
+    );
+    assert_eq!(
+        submit("ordinary.example", ApRt::A),
+        ReactorDisposition::Submitted
+    );
+}
+
+#[test]
+fn ddr_only_preempts_its_owner_in_the_reactor_lane() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(
+            vec!["127.0.0.1:5399".parse().unwrap()],
+            std::time::Duration::from_millis(50),
+        )
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+    update_features(&server, |features| features.ddr_enabled = true);
+
+    let submit = |name: &str| {
+        let packet = Message::query(7, ApName::from_str(name).unwrap(), ApRt::A)
+            .try_encode()
+            .unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.reactor_submit(&packet, &ctx(), &mut out, std::time::Instant::now())
+    };
+    assert_eq!(submit("_DNS.Resolver.ARPA"), ReactorDisposition::Fallback);
+    assert_eq!(submit("ordinary.example"), ReactorDisposition::Submitted);
+}
+
+#[test]
+fn lenient_cookie_keeps_plain_reactor_and_defers_cookie_requests() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(
+            vec!["127.0.0.1:5399".parse().unwrap()],
+            std::time::Duration::from_millis(50),
+        )
+        .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+    update_features(&server, |features| {
+        features.cookies = CookiePolicy {
+            keeper: Some(Arc::new(CookieKeeper::from_secret(&[3; 16]))),
+            strict: false,
+        };
+    });
+
+    let mut with_cookie = q("cookie-reactor.example");
+    let mut edns = Edns::default();
+    edns.options.push((OPT_COOKIE, vec![1; 8]));
+    with_cookie.additionals.push(edns.try_to_record().unwrap());
+    let submit = |request: &Message| {
+        let packet = request.try_encode().unwrap();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        server.reactor_submit(&packet, &ctx(), &mut out, Instant::now())
+    };
+    assert_eq!(
+        submit(&with_cookie),
+        ReactorDisposition::Fallback,
+        "COOKIE 질의는 서버 쿠키를 발급하는 구조적 경로가 맡습니다"
+    );
+    assert_eq!(
+        submit(&q("plain-reactor.example")),
+        ReactorDisposition::Submitted,
+        "쿠키 없는 질의는 lenient 때문에 콜드 경로를 잃지 않습니다"
+    );
+}
+
+#[test]
+fn reactor_submit_charges_rate_limit_once_across_fallback() {
+    use onetdns_runtime::ReactorDisposition;
+
+    struct CountingLimiter(AtomicUsize);
+    impl RateLimiter for CountingLimiter {
+        fn check(&self, _client: &ClientInfo) -> RateDecision {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            RateDecision::Permit
+        }
+    }
+
+    let packet = Message::query(0x31, ApName::from_str("ok.example").unwrap(), ApRt::A)
+        .try_encode()
+        .unwrap();
+    let build = |engine: onetdns_filter::BlockEngine, limiter: Arc<CountingLimiter>| {
+        let (backend, cache) = lane_backend_and_cache();
+        let recursor = Arc::new(
+            onetdns_recurse::Recursor::new(
+                vec!["127.0.0.1:5399".parse().unwrap()],
+                std::time::Duration::from_millis(50),
+            )
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+        );
+        NativeServer::new(
+            shared_filter(SnapshotCell::from_pointee(engine)),
+            Arc::new(IpAcl::allow_all()),
+            vec![limiter],
+            backend,
+            60,
+        )
+        .with_reactor_lane(recursor, cache, 32)
+    };
+
+    let mut parts = onetdns_filter::EngineParts::default();
+    parts.rpz_nsdname.push(
+        onetdns_filter::RpzNameRule::new(
+            "evil-ns.example",
+            FilterVerdict::Block(BlockResponse::NxDomain),
+        )
+        .unwrap(),
+    );
+    let falling = Arc::new(CountingLimiter(AtomicUsize::new(0)));
+    let server = build(
+        onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain),
+        falling.clone(),
+    );
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(&packet, &ctx(), &mut out, std::time::Instant::now()),
+        ReactorDisposition::Fallback
+    );
+    assert_eq!(
+        falling.0.load(Ordering::Relaxed),
+        0,
+        "동기 경로로 넘기는 질의는 레인에서 토큰을 소비하지 않아야 한다"
+    );
+
+    let taking = Arc::new(CountingLimiter(AtomicUsize::new(0)));
+    let plain = build(
+        onetdns_filter::build_from_str("", "", BlockResponse::NxDomain),
+        taking.clone(),
+    );
+    let mut out2 = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        plain.reactor_submit(&packet, &ctx(), &mut out2, std::time::Instant::now()),
+        ReactorDisposition::Submitted
+    );
+    assert_eq!(
+        taking.0.load(Ordering::Relaxed),
+        1,
+        "떠맡을 때는 한 번 소비한다"
+    );
+}
+
+fn spawn_parity_authority() -> std::net::SocketAddr {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let Ok(req) = Message::parse(&buf[..n]) else {
+                continue;
+            };
+            let Some(q) = req.questions.first().cloned() else {
+                continue;
+            };
+            let mut resp = base_response(&req);
+            resp.header.authoritative = true;
+            resp.questions = vec![q.clone()];
+            let soa = || {
+                ApRecord::new(
+                    ApName::root(),
+                    60,
+                    ApRData::soa(onetdns_proto::Soa {
+                        mname: ApName::from_str("ns.").unwrap(),
+                        rname: ApName::from_str("hostmaster.").unwrap(),
+                        serial: 1,
+                        refresh: 3600,
+                        retry: 600,
+                        expire: 86_400,
+                        minimum: 60,
+                    }),
+                )
+            };
+            match q.name.to_ascii_lower().as_str() {
+                "dead" => continue,
+
+                "alias2" => resp.answers.push(ApRecord::new(
+                    q.name.clone(),
+                    60,
+                    ApRData::Cname(ApName::from_str("alias.").unwrap()),
+                )),
+                "nodata" => resp.authorities.push(soa()),
+                "nx" => {
+                    resp.header.rcode = ResponseCode::NXDomain.0;
+                    resp.authorities.push(soa());
+                }
+                "alias" => resp.answers.push(ApRecord::new(
+                    q.name.clone(),
+                    60,
+                    ApRData::Cname(ApName::from_str("ok.").unwrap()),
+                )),
+                "extra" => {
+                    resp.answers.push(ApRecord::new(
+                        q.name.clone(),
+                        60,
+                        ApRData::A(Ipv4Addr::new(192, 0, 2, 1)),
+                    ));
+
+                    resp.answers.push(ApRecord::new(
+                        ApName::from_str("bank.").unwrap(),
+                        60,
+                        ApRData::A(Ipv4Addr::new(198, 51, 100, 66)),
+                    ));
+                    resp.authorities.push(ApRecord::new(
+                        ApName::from_str("unrelated.").unwrap(),
+                        60,
+                        ApRData::Ns(ApName::from_str("ns.evil.").unwrap()),
+                    ));
+                    resp.additionals.push(ApRecord::new(
+                        ApName::from_str("ns.evil.").unwrap(),
+                        60,
+                        ApRData::A(Ipv4Addr::new(198, 51, 100, 67)),
+                    ));
+                }
+                "forgedad" => {
+                    resp.header.authentic_data = true;
+                    resp.answers.push(ApRecord::new(
+                        q.name.clone(),
+                        60,
+                        ApRData::A(Ipv4Addr::new(192, 0, 2, 1)),
+                    ));
+                }
+                _ => resp.answers.push(ApRecord::new(
+                    q.name.clone(),
+                    60,
+                    ApRData::A(Ipv4Addr::new(192, 0, 2, 1)),
+                )),
+            }
+            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
+        }
+    });
+    addr
+}
+
+fn parity_server_recording(
+    authority: std::net::SocketAddr,
+    with_lane: bool,
+) -> (NativeServer, onetdns_control::Stats) {
+    let (recorder, stats) = onetdns_control::channel(
+        64,
+        64,
+        3600,
+        onetdns_control::RecorderOpts {
+            querylog: true,
+            anonymize: None,
+            ignored: vec![],
+            stats_retention_secs: 3600,
+        },
+        onetdns_control::PersistOpts::default(),
+    );
+    let server = parity_server_with(authority, with_lane, Some(recorder.clone()));
+    (server.with_recorder(Some(recorder)), stats)
+}
+
+fn parity_server(authority: std::net::SocketAddr, with_lane: bool) -> NativeServer {
+    parity_server_with(authority, with_lane, None)
+}
+
+fn parity_server_with(
+    authority: std::net::SocketAddr,
+    with_lane: bool,
+    recorder: Option<onetdns_control::Recorder>,
+) -> NativeServer {
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(800))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let backend = Arc::new(NativeBackend::Recurse {
+        recursor: recursor.clone(),
+        ns_rpz: None,
+        block_ttl: Arc::new(AtomicU32::new(60)),
+        local_ttl: Arc::new(AtomicU32::new(60)),
+    });
+    let layer =
+        crate::cache::CacheLayer::new(backend, 64, 1, 0, 86_400, 0, 86_400).with_recorder(recorder);
+    let cache = layer.handle();
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(layer),
+        60,
+    );
+    if with_lane {
+        server.with_reactor_lane(recursor, cache, 32)
+    } else {
+        server
+    }
+}
+
+fn lane_answer(server: &NativeServer, request: &Message) -> Message {
+    use onetdns_runtime::ReactorDisposition;
+    let packet = request.try_encode().expect("질의 인코딩");
+    let mut w = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
+        ReactorDisposition::Submitted,
+        "레인이 받아야 대조가 의미 있다. Fallback이면 게이트가 막은 것"
+    );
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while out.is_empty() && std::time::Instant::now() < deadline {
+        let mut fds = Vec::new();
+        let mut map = Vec::new();
+        server.reactor_collect(&mut fds, &mut map);
+
+        if fds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        } else {
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+            server.reactor_pump(&fds, 0, &map, std::time::Instant::now(), &mut out);
+        }
+        server.reactor_tick(std::time::Instant::now(), &mut out);
+    }
+    assert_eq!(out.len(), 1, "레인 응답이 정확히 하나 나와야 한다");
+    Message::parse(&out[0].1).expect("레인 응답 파싱")
+}
+
+#[test]
+/// Otherwise answers would depend on which path took the query.
+fn reactor_lane_answers_match_the_sync_path() {
+    let authority = spawn_parity_authority();
+    for (name, qtype) in [
+        ("ok.", ApRt::A),
+        ("nodata.", ApRt::A),
+        ("nx.", ApRt::A),
+        ("alias.", ApRt::A),
+        ("alias2.", ApRt::A),
+        ("extra.", ApRt::A),
+        ("forgedad.", ApRt::A),
+        ("dead.", ApRt::A),
+    ] {
+        let mut request = Message::query(0x33, ApName::from_str(name).unwrap(), qtype);
+
+        request
+            .additionals
+            .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+        let sync = parity_server(authority, false)
+            .handle(&request, &ctx())
+            .unwrap_or_else(|| panic!("{name}: 동기 응답이 없다"));
+        let lane = lane_answer(&parity_server(authority, true), &request);
+
+        assert_eq!(lane.header.rcode, sync.header.rcode, "{name}: rcode 불일치");
+        assert_eq!(
+            (
+                lane.header.authentic_data,
+                lane.header.authoritative,
+                lane.header.truncated,
+                lane.header.recursion_available,
+            ),
+            (
+                sync.header.authentic_data,
+                sync.header.authoritative,
+                sync.header.truncated,
+                sync.header.recursion_available,
+            ),
+            "{name}: 헤더 비트 불일치(AD/AA/TC/RA)"
+        );
+        assert_eq!(
+            record_keys(&lane.answers),
+            record_keys(&sync.answers),
+            "{name}: 답변 구획 불일치"
+        );
+        if name == "alias2." {
+            assert_eq!(lane.answers.len(), 3, "2홉 추적의 답 누적이 어긋났다");
+        }
+        assert_eq!(
+            record_keys(&lane.authorities),
+            record_keys(&sync.authorities),
+            "{name}: 권한 구획 불일치"
+        );
+        assert_eq!(
+            record_keys(&lane.additionals),
+            record_keys(&sync.additionals),
+            "{name}: 부가 구획 불일치"
+        );
+
+        let ede_of = |m: &Message| {
+            m.opt()
+                .and_then(onetdns_proto::Edns::from_record)
+                .and_then(|e| e.ede())
+                .map(|(code, _)| code)
+        };
+        assert_eq!(ede_of(&lane), ede_of(&sync), "{name}: EDE 불일치");
+    }
+}
+
+fn drain_recent(stats: &onetdns_control::Stats) -> Vec<onetdns_control::QueryEvent> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let recent = stats.recent(8);
+        if !recent.is_empty() || std::time::Instant::now() >= deadline {
+            return recent;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn reactor_lane_records_query_events_like_the_sync_path() {
+    let authority = spawn_parity_authority();
+
+    for qname in ["ok.", "dead."] {
+        let request = Message::query(0x44, ApName::from_str(qname).unwrap(), ApRt::A);
+
+        let (sync_server, sync_stats) = parity_server_recording(authority, false);
+        let mut w = onetdns_proto::Writer::new();
+        let responded = sync_server.respond(
+            &request,
+            &ctx(),
+            &mut onetdns_runtime::Datagram::new(&request, &mut w),
+        );
+        assert!(responded, "동기 응답");
+        let sync_events = drain_recent(&sync_stats);
+
+        let (lane_server, lane_stats) = parity_server_recording(authority, true);
+        lane_answer(&lane_server, &request);
+        let lane_events = drain_recent(&lane_stats);
+
+        assert_eq!(sync_events.len(), 1, "동기: 질의당 이벤트 하나");
+        assert_eq!(
+            lane_events.len(),
+            1,
+            "레인: 질의당 이벤트 하나여야 한다(0이면 대시보드가 비고, 2면 이중 계상)"
+        );
+        let (s, l) = (&sync_events[0], &lane_events[0]);
+        assert_eq!(
+            (
+                l.action,
+                l.name.as_ref().map(ApName::to_string),
+                l.qtype.as_str(),
+                l.rcode.as_str()
+            ),
+            (
+                s.action,
+                s.name.as_ref().map(ApName::to_string),
+                s.qtype.as_str(),
+                s.rcode.as_str()
+            ),
+            "레인 이벤트가 동기 경로와 다르다"
+        );
+        assert_eq!(l.answers, s.answers, "답변 요약 불일치");
+        assert!(
+            s.response_size > 0,
+            "동기 경로가 보낸 응답 크기를 남기지 않았다"
+        );
+        assert_eq!(l.response_size, s.response_size, "응답 크기 불일치");
+        assert_eq!(
+            (l.reason.as_str(), l.stage.as_str(), l.detail.as_str()),
+            (s.reason.as_str(), s.stage.as_str(), s.detail.as_str()),
+            "진단(사유·단계·상세) 불일치"
+        );
+        assert!(
+            l.latency_us > 0,
+            "레인 처리시간이 0이다. 떠맡은 시각이 아니라 완료 시각으로 쟀다"
+        );
+
+        assert!(
+            sync_stats.metrics.snapshot().avg_latency_ms > 0.0,
+            "동기 기준선이 지연을 안 남겼다면 대조가 공허하다"
+        );
+        assert!(
+            lane_stats.metrics.snapshot().avg_latency_ms > 0.0,
+            "레인이 지연 지표를 남기지 않았다"
+        );
+
+        assert_eq!(
+            lane_stats.metrics.snapshot().cache_lookups,
+            sync_stats.metrics.snapshot().cache_lookups,
+            "캐시 조회 계상 불일치"
+        );
+        assert_eq!(
+            lane_stats.metrics.snapshot().cache_hits,
+            sync_stats.metrics.snapshot().cache_hits,
+            "캐시 적중 계상 불일치"
+        );
+    }
+}
+
+fn lane_backend_and_cache() -> (Arc<dyn Resolver>, crate::cache::CacheHandle) {
+    let layer = crate::cache::CacheLayer::new(Arc::new(FixedAnswer), 64, 1, 0, 86_400, 0, 86_400);
+    let handle = layer.handle();
+    (Arc::new(layer), handle)
+}
+
+fn spawn_truncating_authority() -> std::net::SocketAddr {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let Ok(req) = Message::parse(&buf[..n]) else {
+                continue;
+            };
+            let Some(q) = req.questions.first().cloned() else {
+                continue;
+            };
+            let mut resp = base_response(&req);
+            resp.header.authoritative = true;
+            resp.header.truncated = true;
+            resp.questions = vec![q.clone()];
+            resp.answers.push(ApRecord::new(
+                q.name.clone(),
+                60,
+                ApRData::A(Ipv4Addr::new(192, 0, 2, 7)),
+            ));
+            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
+        }
+    });
+    addr
+}
+
+fn spawn_mixed_truncating_authority() -> std::net::SocketAddr {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let Ok(req) = Message::parse(&buf[..n]) else {
+                continue;
+            };
+            let Some(q) = req.questions.first().cloned() else {
+                continue;
+            };
+            let mut resp = base_response(&req);
+            resp.header.authoritative = true;
+            resp.header.truncated = q.name.to_ascii_lower().starts_with("tc");
+            resp.questions = vec![q.clone()];
+            resp.answers.push(ApRecord::new(
+                q.name.clone(),
+                60,
+                ApRData::A(Ipv4Addr::new(192, 0, 2, 7)),
+            ));
+            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
+        }
+    });
+    addr
+}
+
+struct SlowAnswer(std::time::Duration);
+
+impl Resolver for SlowAnswer {
+    fn resolve(&self, request: &Message) -> Option<Message> {
+        std::thread::sleep(self.0);
+        let mut response = base_response(request);
+        let name = request.questions.first()?.name.clone();
+        response.answers.push(ApRecord::new(
+            name,
+            60,
+            ApRData::A(Ipv4Addr::new(9, 9, 9, 9)),
+        ));
+        Some(response)
+    }
+}
+
+#[test]
+#[ignore = "꼬리 지연 프로브: cargo test -p onetdns --release -- --ignored --nocapture"]
+/// One retried query must not delay those behind it.
+fn probe_lane_retry_fallback_head_of_line_delay() {
+    use onetdns_runtime::ReactorDisposition;
+
+    const FALLBACK: std::time::Duration = std::time::Duration::from_millis(400);
+    let authority = spawn_mixed_truncating_authority();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(800))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let layer =
+        crate::cache::CacheLayer::new(Arc::new(SlowAnswer(FALLBACK)), 64, 1, 0, 86_400, 0, 0);
+    let cache = layer.handle();
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(layer),
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+
+    let names = ["tc0.", "ok1.", "ok2.", "ok3.", "ok4."];
+    let start = std::time::Instant::now();
+    for name in names {
+        let packet = Message::query(0x60, ApName::from_str(name).unwrap(), ApRt::A)
+            .try_encode()
+            .unwrap();
+        let mut w = onetdns_proto::Writer::with_limit(1232);
+        assert_eq!(
+            server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
+            ReactorDisposition::Submitted,
+            "{name}: 레인이 받아야 프로브가 성립한다"
+        );
+    }
+
+    let mut done: Vec<(std::time::Duration, usize)> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while done.len() < names.len() && std::time::Instant::now() < deadline {
+        let mut fds = Vec::new();
+        let mut map = Vec::new();
+        server.reactor_collect(&mut fds, &mut map);
+        let mut out = Vec::new();
+        if !fds.is_empty() {
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 50) };
+        }
+        let now = std::time::Instant::now();
+        server.reactor_pump(&fds, 0, &map, now, &mut out);
+        server.reactor_tick(now, &mut out);
+        for (_, wire) in &out {
+            let parsed = Message::parse(wire).expect("응답 파싱");
+            let is_fallback = parsed
+                .answers
+                .iter()
+                .any(|record| matches!(record.rdata, ApRData::A(ip) if ip.octets()[0] == 9));
+            done.push((start.elapsed(), usize::from(is_fallback)));
+        }
+    }
+
+    assert_eq!(done.len(), names.len(), "전원 완료해야 한다");
+    let lane_max = done
+        .iter()
+        .filter(|(_, fallback)| *fallback == 0)
+        .map(|(at, _)| *at)
+        .max()
+        .expect("레인 응답이 있어야 한다");
+    println!(
+        "PROBE 동기 폴백 {:?} 동안 레인 질의 최대 지연 {:?} (완료 {}건)",
+        FALLBACK,
+        lane_max,
+        done.len()
+    );
+    println!(
+        "PROBE 인질 여부: 레인 최대 지연이 폴백 시간의 {:.0}%",
+        lane_max.as_secs_f64() / FALLBACK.as_secs_f64() * 100.0
+    );
+}
+
+#[test]
+/// Otherwise only that query would fail.
+fn reactor_lane_retry_is_resolved_by_the_sync_chain_not_servfail() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let authority = spawn_truncating_authority();
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(500))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+
+    let packet = Message::query(0x21, ApName::from_str("tcexample.").unwrap(), ApRt::A)
+        .try_encode()
+        .unwrap();
+    let mut w = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
+        ReactorDisposition::Submitted
+    );
+
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while out.is_empty() && std::time::Instant::now() < deadline {
+        let mut fds = Vec::new();
+        let mut map = Vec::new();
+        server.reactor_collect(&mut fds, &mut map);
+
+        if fds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        } else {
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+            server.reactor_pump(&fds, 0, &map, std::time::Instant::now(), &mut out);
+        }
+        server.reactor_tick(std::time::Instant::now(), &mut out);
+    }
+
+    assert_eq!(out.len(), 1, "레인이 응답을 냈다");
+    let resp = Message::parse(&out[0].1).expect("응답 파싱");
+    assert_eq!(
+        resp.header.rcode,
+        ResponseCode::NoError.0,
+        "동기 체인이 풀어야 한다. SERVFAIL이면 레인이 절단 응답을 실패로 종결한 것"
+    );
+    assert!(
+        resp.answers.iter().any(
+            |record| matches!(record.rdata, ApRData::A(ip) if ip == Ipv4Addr::new(1, 2, 3, 4))
+        ),
+        "동기 체인의 답이 나와야 한다: {:?}",
+        resp.answers
+    );
+}
+
+#[test]
+/// Folding the fallback result into None would make a permanent failure look like a transport
+/// failure, and the client would get a false network error reason.
+fn reactor_lane_fallback_failure_keeps_its_reason() {
+    use onetdns_runtime::ReactorDisposition;
+
+    struct PermanentFailure;
+    impl Resolver for PermanentFailure {
+        fn resolve(&self, _req: &Message) -> Option<Message> {
+            None
+        }
+        fn resolve_outcome(&self, _req: &Message) -> ResolveOutcome {
+            ResolveOutcome::Failure(ResolveFailure::Permanent(Some(
+                onetdns_proto::ede_code::NO_REACHABLE_AUTHORITY,
+            )))
+        }
+    }
+
+    let authority = spawn_truncating_authority();
+    let layer =
+        crate::cache::CacheLayer::new(Arc::new(PermanentFailure), 64, 1, 0, 86_400, 0, 86_400);
+    let cache = layer.handle();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(500))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(layer),
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+
+    let mut request = Message::query(0x22, ApName::from_str("tcfail.").unwrap(), ApRt::A);
+    request
+        .additionals
+        .push(onetdns_proto::Edns::default().try_to_record().unwrap());
+    let packet = request.try_encode().unwrap();
+    let mut w = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
+        ReactorDisposition::Submitted
+    );
+
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while out.is_empty() && std::time::Instant::now() < deadline {
+        let mut fds = Vec::new();
+        let mut map = Vec::new();
+        server.reactor_collect(&mut fds, &mut map);
+
+        if fds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        } else {
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+            server.reactor_pump(&fds, 0, &map, std::time::Instant::now(), &mut out);
+        }
+        server.reactor_tick(std::time::Instant::now(), &mut out);
+    }
+
+    assert_eq!(out.len(), 1, "레인이 응답을 냈다");
+    let resp = Message::parse(&out[0].1).expect("응답 파싱");
+    assert_eq!(resp.header.rcode, ResponseCode::ServFail.0);
+    let ede = resp
+        .opt()
+        .and_then(onetdns_proto::Edns::from_record)
+        .and_then(|edns| edns.ede())
+        .map(|(code, _)| code);
+    assert_eq!(
+        ede,
+        Some(onetdns_proto::ede_code::NO_REACHABLE_AUTHORITY),
+        "동기 체인이 알린 사유가 나가야 한다. 23이면 실패를 전송 실패로 뭉갠 것"
+    );
+}
+
+#[test]
+/// The lane builds the answer under the config at submit and stores it separately afterward;
+/// storing into a cache cleared in between would bring back an answer from the old config.
+fn reactor_lane_answer_does_not_land_in_a_cache_cleared_after_submit() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let authority = spawn_mixed_truncating_authority();
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(500))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache.clone(), 32);
+
+    let resolve = |name: &str, clear_after_submit: bool| {
+        let request = Message::query(0x31, ApName::from_str(name).unwrap(), ApRt::A);
+        let packet = request.try_encode().unwrap();
+        let mut w = onetdns_proto::Writer::with_limit(1232);
+        assert_eq!(
+            server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
+            ReactorDisposition::Submitted,
+            "{name}: 레인이 받아야 확인할 수 있습니다"
+        );
+        if clear_after_submit {
+            cache.clear();
+        }
+        assert_eq!(
+            pump_lane_until_answered(&server).len(),
+            1,
+            "{name}: 레인이 답해야 합니다"
+        );
+        request
+    };
+
+    let kept = resolve("okkept.", false);
+    assert!(
+        cache.lane_response(&kept).is_some(),
+        "비우지 않았으면 레인의 답이 담겨야 합니다"
+    );
+    let dropped = resolve("okdropped.", true);
+    assert!(
+        cache.lane_response(&dropped).is_none(),
+        "맡긴 뒤에 비운 캐시에 레인의 답이 담겼습니다"
+    );
+}
+
+/// Empty after 5 seconds without one.
+fn pump_lane_until_answered(server: &NativeServer) -> Vec<(std::net::SocketAddr, Vec<u8>)> {
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while out.is_empty() && std::time::Instant::now() < deadline {
+        let mut fds = Vec::new();
+        let mut map = Vec::new();
+        server.reactor_collect(&mut fds, &mut map);
+        if fds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        } else {
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+            server.reactor_pump(&fds, 0, &map, std::time::Instant::now(), &mut out);
+        }
+        server.reactor_tick(std::time::Instant::now(), &mut out);
+    }
+    out
+}
+
+#[test]
+/// The lane picks the answer with the feature set and filter at submit; tagging it with those at
+/// completion would serve an answer chosen under old conditions as a cache hit under the new config.
+fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
+    use onetdns_runtime::{ReactorDisposition, WireDisposition};
+
+    let authority = spawn_mixed_truncating_authority();
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(500))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_wire_fast_path(Some((
+        crate::wirecache::WireEntryFactory::new(0, 86_400),
+        cache.clone(),
+    )))
+    .with_reactor_lane(recursor, cache, 32);
+
+    let resolve = |name: &str, reload_after_submit: fn(&NativeServer)| {
+        let packet = Message::query(0x32, ApName::from_str(name).unwrap(), ApRt::A)
+            .try_encode()
+            .unwrap();
+        let mut w = onetdns_proto::Writer::with_limit(1232);
+        assert_eq!(
+            server.reactor_submit(&packet, &ctx(), &mut w, Instant::now()),
+            ReactorDisposition::Submitted,
+            "{name}: 레인이 받아야 확인할 수 있습니다"
+        );
+        reload_after_submit(&server);
+        assert_eq!(
+            pump_lane_until_answered(&server).len(),
+            1,
+            "{name}: 레인이 답해야 합니다"
+        );
+        let mut hit = onetdns_proto::Writer::with_limit(1232);
+        server.handle_udp_wire_hit(&packet, &ctx(), &mut hit, Instant::now())
+    };
+
+    assert_eq!(
+        resolve("okfresh.", |_| {}),
+        WireDisposition::Respond,
+        "같은 세대 안에서 끝난 레인의 답은 wire 항목으로 나가야 합니다"
+    );
+    assert_eq!(
+        resolve("okstale.", |server| update_features(server, |features| {
+            features.wire_epoch += 1
+        })),
+        WireDisposition::Fallback,
+        "맡긴 뒤 세대가 바뀌었는데 레인의 답이 새 세대의 wire 항목으로 나갔습니다"
+    );
+    assert_eq!(
+        resolve("okrefiltered.", |server| server.filter.store(Arc::new(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain)
+        ))),
+        WireDisposition::Fallback,
+        "맡긴 뒤 필터가 바뀌었는데 레인의 답이 새 필터의 wire 항목으로 나갔습니다"
+    );
+}
+
+fn spawn_cloaking_authority() -> std::net::SocketAddr {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let addr = sock.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let tracker = ApName::from_str("tracker.evil.example").unwrap();
+        let mut buf = [0u8; 1500];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let Ok(req) = Message::parse(&buf[..n]) else {
+                continue;
+            };
+            let Some(q) = req.questions.first().cloned() else {
+                continue;
+            };
+            let mut resp = base_response(&req);
+            resp.header.authoritative = true;
+            resp.questions = vec![q.clone()];
+            if q.name.eq_ignore_case(&tracker) {
+                resp.answers.push(ApRecord::new(
+                    q.name.clone(),
+                    60,
+                    ApRData::A(Ipv4Addr::new(203, 0, 113, 9)),
+                ));
+            } else {
+                resp.answers.push(ApRecord::new(
+                    q.name.clone(),
+                    60,
+                    ApRData::Cname(tracker.clone()),
+                ));
+            }
+            let _ = sock.send_to(&resp.try_encode().unwrap(), from);
+        }
+    });
+    addr
+}
+
+#[test]
+fn reactor_lane_applies_cname_uncloaking_to_resolved_answers() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let authority = spawn_cloaking_authority();
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(800))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
+            "||tracker.evil.example^",
+            "",
+            BlockResponse::NxDomain,
+        ))),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32);
+
+    let packet = Message::query(
+        0x11,
+        ApName::from_str("cdn.publisher.example").unwrap(),
+        ApRt::A,
+    )
+    .try_encode()
+    .unwrap();
+    let mut w = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
+        ReactorDisposition::Submitted,
+        "질의 이름 자체는 Allow라 레인에 제출된다"
+    );
+
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while out.is_empty() && std::time::Instant::now() < deadline {
+        let mut fds = Vec::new();
+        let mut map = Vec::new();
+        server.reactor_collect(&mut fds, &mut map);
+
+        if fds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        } else {
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+            server.reactor_pump(&fds, 0, &map, std::time::Instant::now(), &mut out);
+        }
+        server.reactor_tick(std::time::Instant::now(), &mut out);
+    }
+
+    assert_eq!(out.len(), 1, "레인이 응답을 냈다");
+    let resp = Message::parse(&out[0].1).expect("응답 파싱");
+    assert_eq!(
+        resp.header.rcode,
+        ResponseCode::NXDomain.0,
+        "클로킹 CNAME 대상이 차단이면 답이 아니라 차단 응답이 나가야 한다"
+    );
+}
+
+#[test]
+/// The lane accepts by the query name alone, so the hidden name shows only in the answer. No
+/// response alone cannot be told from one still in progress, so completion is checked through the
+/// log.
+fn reactor_lane_answers_nothing_when_a_cname_target_has_noresponse() {
+    use onetdns_runtime::ReactorDisposition;
+
+    let authority = spawn_cloaking_authority();
+    let (backend, cache) = lane_backend_and_cache();
+    let recursor = Arc::new(
+        onetdns_recurse::Recursor::new(vec![authority], std::time::Duration::from_millis(800))
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+    );
+    let (recorder, stats) = querylog_recorder();
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
+            "||tracker.evil.example^$dnsrewrite=NORESPONSE",
+            "",
+            BlockResponse::NxDomain,
+        ))),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_reactor_lane(recursor, cache, 32)
+    .with_recorder(Some(recorder));
+
+    let packet = Message::query(
+        0x12,
+        ApName::from_str("cdn.publisher.example").unwrap(),
+        ApRt::A,
+    )
+    .try_encode()
+    .unwrap();
+    let mut w = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        server.reactor_submit(&packet, &ctx(), &mut w, std::time::Instant::now()),
+        ReactorDisposition::Submitted,
+        "대조군이 무효입니다: 질의 이름 자체는 허용이라 레인에 제출돼야 합니다"
+    );
+
+    let dropped = || {
+        stats
+            .recent(8)
+            .iter()
+            .any(|event| event.action == "blocked" && event.rcode == "DROPPED")
+    };
+    let mut out = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while out.is_empty() && !dropped() && std::time::Instant::now() < deadline {
+        let mut fds = Vec::new();
+        let mut map = Vec::new();
+        server.reactor_collect(&mut fds, &mut map);
+
+        if fds.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        } else {
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 100) };
+            server.reactor_pump(&fds, 0, &map, std::time::Instant::now(), &mut out);
+        }
+        server.reactor_tick(std::time::Instant::now(), &mut out);
+    }
+
+    assert!(
+        out.is_empty(),
+        "별칭 뒤에 숨은 무응답 이름에 레인이 답했습니다"
+    );
+    assert!(dropped(), "레인이 무응답 처리를 마치지 않았습니다");
+}
