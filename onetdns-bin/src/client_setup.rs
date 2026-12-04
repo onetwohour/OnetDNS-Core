@@ -754,7 +754,7 @@ mod tests {
 
     fn serving(host: &str, kinds: &[(&'static str, &str)]) -> (Served, Vec<u8>) {
         let (chain, key) = onetdns_transport::self_signed_material(host).unwrap();
-        let (scheme, sign) = onetdns_tls::conn::signer_from_pkcs8_der(&key).unwrap();
+        let (scheme, sign) = onetdns_tls::signer_from_pkcs8_der(&key).unwrap();
         let leaf = chain[0].clone();
         let served = Served {
             listeners: kinds

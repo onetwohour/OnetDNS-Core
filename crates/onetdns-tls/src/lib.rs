@@ -1,11 +1,13 @@
-//! TLS 1.2 and 1.3. Two implementations share the wire primitives: conn reads and writes sockets
-//! directly and blocks, and engine is sans-IO for QUIC. They are not mixed.
+//! TLS 1.2 and 1.3 in two implementations: conn reads and writes sockets directly and blocks, and
+//! engine is sans-IO for QUIC. They share the wire primitives, config, and negotiate, but each
+//! keeps its own state machine and the two are not mixed.
 //!
 //! This code decides who the peer is. If certificate validation, signature checks, or name matching
 //! is loose anywhere, the connection is encrypted without checking whom it talks to.
 
 pub mod aead;
 pub mod cert;
+pub mod config;
 pub mod conn;
 pub mod der;
 pub mod engine;
@@ -14,11 +16,14 @@ pub mod hpke;
 pub mod keyschedule;
 pub mod kx;
 pub mod msg;
+pub mod negotiate;
 pub mod record;
 pub mod revoke;
 pub mod session;
 pub mod shared;
 pub mod sys;
+#[cfg(test)]
+mod testing;
 pub mod tls12;
 pub mod trust;
 pub mod wire;
@@ -27,10 +32,11 @@ pub mod x509;
 pub use aead::{Aead, RecordCrypto};
 pub use cert::CertificateRequestMsg;
 pub use cert::{certificate_verify_content, verify_signature, CertificateMsg, CertificateVerify};
-pub use conn::{
-    client_handshake, pkcs8_public_key, server_handshake, signer_from_pkcs8_der, ClientCert,
-    ClientConfig, InsecureVerifier, ServerConfig, TlsConnection, TlsStream,
+pub use config::{
+    pkcs8_public_key, signer_from_pkcs8_der, ClientCert, ClientConfig, InsecureVerifier,
+    ServerConfig, ServerResumption,
 };
+pub use conn::{client_handshake, server_handshake, TlsConnection, TlsStream};
 pub use engine::{
     ClientHandshake, Level, Secret, SecretPair, ServerHandshake, EXT_QUIC_TRANSPORT_PARAMETERS,
 };

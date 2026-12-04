@@ -98,7 +98,7 @@ mod tests {
     #[test]
     fn signed_data_carries_the_content_the_chain_and_a_valid_signature() {
         let (chain, key) = onetdns_transport::self_signed_material("dns.example").unwrap();
-        let (scheme, sign) = onetdns_tls::conn::signer_from_pkcs8_der(&key).unwrap();
+        let (scheme, sign) = onetdns_tls::signer_from_pkcs8_der(&key).unwrap();
         let out = signed_data(CONTENT, &chain, scheme, &*sign).unwrap();
         let leaf = X509::parse(&chain[0]).unwrap();
 

@@ -126,7 +126,7 @@ pub(crate) fn native_tls_config(
     }
 
     if cfg.tls_client_ca.is_none() {
-        let mut resumption = onetdns_tls::conn::ServerResumption::secure_default();
+        let mut resumption = onetdns_tls::ServerResumption::secure_default();
         if let Some(key) = ticket_key {
             resumption.ticketer = Arc::new(onetdns_tls::Ticketer::from_key(*key));
         }
@@ -143,7 +143,7 @@ pub(crate) fn control_tls_config(
     Ok(Arc::new(
         server_config(material)?
             .with_alpn(vec![b"http/1.1".to_vec()])
-            .with_resumption(onetdns_tls::conn::ServerResumption::secure_default()),
+            .with_resumption(onetdns_tls::ServerResumption::secure_default()),
     ))
 }
 

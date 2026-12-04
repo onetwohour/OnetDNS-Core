@@ -138,8 +138,8 @@ impl<S: Write> Write for SharedTlsStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conn::{client_handshake, server_handshake, ClientConfig, InsecureVerifier};
-    use crate::ServerConfig;
+    use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
+    use crate::conn::{client_handshake, server_handshake};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;
 

@@ -1,18 +1,15 @@
 //! Sans-IO handshake engine for QUIC: it never touches a socket. Handshake data goes in, the state
 //! advances, and outgoing data and derived secrets come out.
 //!
-//! Separate from the blocking implementation in conn; the two share only wire primitives and keep
-//! their own state machines.
+//! Separate from the blocking implementation in conn: the two share wire primitives, config, and
+//! negotiate but keep their own state machines.
 
 use crate::cert::{
     certificate_verify_content, tls13_signature_scheme_allowed, CertEntry, CertificateMsg,
     CertificateVerify, REQUESTED_SIGNATURE_SCHEMES,
 };
-use crate::conn::{
-    choose_server_key_share, choose_suite, client_config_wire_is_valid, client_key_shares,
-    client_shared_secret, new_key_exchange, respond_key_exchange, retry_key_share,
-    server_config_wire_is_valid, ClientConfig, ServerConfig, ServerKeyShare,
-    CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES,
+use crate::config::{
+    client_config_wire_is_valid, server_config_wire_is_valid, ClientConfig, ServerConfig,
 };
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::keyschedule::{
@@ -21,6 +18,11 @@ use crate::keyschedule::{
 use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
+use crate::negotiate::{
+    choose_server_key_share, choose_suite, client_key_shares, client_shared_secret,
+    new_key_exchange, respond_key_exchange, retry_key_share, ServerKeyShare,
+    CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES,
+};
 use crate::sys::{fill_random, now_epoch, random_32};
 use crate::wire::Writer;
 use crate::x509::X509;
@@ -1424,6 +1426,7 @@ impl ClientHandshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::insecure_test_client;
 
     #[test]
     fn kdig_gnutls_client_hello_produces_server_hello() {
@@ -1476,9 +1479,8 @@ mod tests {
             b"stp".to_vec(),
         );
         let client_cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             alpn: vec![b"doq".to_vec()],
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
         for (level, data) in client.take_crypto() {
@@ -1513,9 +1515,8 @@ mod tests {
                 b"stp".to_vec(),
             );
             let client_cfg = ClientConfig {
-                server_name: server_name.to_string(),
                 alpn: vec![b"doq".to_vec()],
-                ..insecure_test_client()
+                ..insecure_test_client(server_name)
             };
             let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
             let initial = client.take_crypto();
@@ -1566,9 +1567,8 @@ mod tests {
         let reply = |edit: &dyn Fn(&mut Vec<Extension>)| {
             let mut server = ServerHandshake::new(Arc::clone(&cfg), b"stp".to_vec());
             let client_cfg = ClientConfig {
-                server_name: "localhost".to_string(),
                 alpn: vec![b"doq".to_vec()],
-                ..insecure_test_client()
+                ..insecure_test_client("localhost")
             };
             let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
             for (level, data) in client.take_crypto() {
@@ -1637,9 +1637,8 @@ mod tests {
     /// at hand, as RFC 8446 allows.
     fn quic_server_answers_only_acceptable_client_hellos() {
         let client_cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             alpn: vec![b"doq".to_vec()],
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
         let initial = client.take_crypto();
@@ -1729,11 +1728,8 @@ mod tests {
     #[test]
     /// Each with the alert RFC 8446 sets.
     fn quic_client_rejects_redundant_hrr_and_suite_change() {
-        let normal_cfg = ClientConfig {
-            server_name: "localhost".to_string(),
-            ..insecure_test_client()
-        };
-        let mut normal = ClientHandshake::new(normal_cfg, b"tp".to_vec()).unwrap();
+        let mut normal =
+            ClientHandshake::new(insecure_test_client("localhost"), b"tp".to_vec()).unwrap();
         assert_eq!(
             normal.provide(Level::Initial, &test_hrr(TLS_AES_128_GCM_SHA256).encode()),
             Err(TlsError::IllegalParameter),
@@ -1742,9 +1738,8 @@ mod tests {
 
         let retried = || {
             let retry_cfg = ClientConfig {
-                server_name: "localhost".to_string(),
                 send_key_share: false,
-                ..insecure_test_client()
+                ..insecure_test_client("localhost")
             };
             let mut retry = ClientHandshake::new(retry_cfg, b"tp".to_vec()).unwrap();
             retry
@@ -1811,17 +1806,6 @@ mod tests {
         assert_eq!(Arc::strong_count(&config), 2);
     }
 
-    /// Test only; not on any production path.
-    fn insecure_test_client() -> ClientConfig {
-        ClientConfig {
-            roots: None,
-            insecure_verifier: Some(
-                crate::conn::InsecureVerifier::dangerously_disable_certificate_verification(),
-            ),
-            ..Default::default()
-        }
-    }
-
     fn pump(from: &mut Vec<(Level, Vec<u8>)>, to_provide: &mut dyn FnMut(Level, &[u8])) {
         for (lvl, data) in from.drain(..) {
             to_provide(lvl, &data);
@@ -1842,7 +1826,7 @@ mod tests {
             verify_name: true,
             roots: None,
             insecure_verifier: Some(
-                crate::conn::InsecureVerifier::dangerously_disable_certificate_verification(),
+                crate::config::InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             alpn: vec![b"doq".to_vec()],
             ..Default::default()
@@ -1920,7 +1904,7 @@ mod tests {
             verify_name: true,
             roots: None,
             insecure_verifier: Some(
-                crate::conn::InsecureVerifier::dangerously_disable_certificate_verification(),
+                crate::config::InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             alpn: vec![],
             ..Default::default()
@@ -1949,9 +1933,8 @@ mod tests {
     fn quic_engine_alpn_mismatch_is_no_application_protocol() {
         let client_hello = |alpn: Vec<Vec<u8>>| {
             let cfg = ClientConfig {
-                server_name: "localhost".to_string(),
                 alpn,
-                ..insecure_test_client()
+                ..insecure_test_client("localhost")
             };
             let mut client = ClientHandshake::new(cfg, b"c".to_vec()).unwrap();
             let (level, hello) = client.take_crypto().remove(0);
@@ -1991,7 +1974,7 @@ mod tests {
 
     #[test]
     fn quic_engine_mtls_client_auth() {
-        use crate::conn::ClientCert;
+        use crate::config::ClientCert;
         use crate::trust::TrustStore;
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 
@@ -2012,7 +1995,7 @@ mod tests {
             verify_name: true,
             roots: None,
             insecure_verifier: Some(
-                crate::conn::InsecureVerifier::dangerously_disable_certificate_verification(),
+                crate::config::InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             alpn: vec![b"doq".to_vec()],
             client_cert: Some(
@@ -2079,7 +2062,7 @@ mod tests {
             .to_vec();
 
         let (sign_scheme, sign) =
-            crate::conn::signer_from_pkcs8_der(&leaf_key.serialize_der()).unwrap();
+            crate::config::signer_from_pkcs8_der(&leaf_key.serialize_der()).unwrap();
         let scfg = ServerConfig {
             cert_chain: vec![leaf_der.clone(), impostor_der],
             sign_scheme,
@@ -2137,7 +2120,7 @@ mod tests {
             verify_name: true,
             roots: None,
             insecure_verifier: Some(
-                crate::conn::InsecureVerifier::dangerously_disable_certificate_verification(),
+                crate::config::InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             alpn: vec![],
             ..Default::default()
@@ -2184,7 +2167,7 @@ mod tests {
 
     #[test]
     fn quic_engine_psk_resumption_and_zero_rtt() {
-        use crate::conn::ServerResumption;
+        use crate::config::ServerResumption;
 
         let mut res = ServerResumption::secure_default();
         res.max_early_data = 0xffff_ffff;
@@ -2192,10 +2175,9 @@ mod tests {
 
         let mut server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
         let client_cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             verify_name: true,
             alpn: vec![b"doq".to_vec()],
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
         let (_, _, post) = run_handshake(&mut server, &mut client);
@@ -2217,12 +2199,11 @@ mod tests {
 
         let mut server2 = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
         let client_cfg2 = ClientConfig {
-            server_name: "localhost".to_string(),
             verify_name: true,
             alpn: vec![b"doq".to_vec()],
             session: Some(session),
             enable_early_data: true,
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client2 = ClientHandshake::new(client_cfg2, b"ctp".to_vec()).unwrap();
 
@@ -2252,7 +2233,7 @@ mod tests {
     #[test]
     /// The binder is recomputed after the retry, and a tampered second binder is rejected.
     fn quic_engine_psk_resumption_survives_hello_retry_request() {
-        use crate::conn::ServerResumption;
+        use crate::config::ServerResumption;
 
         let resumption = ServerResumption::secure_default();
         let make = || make_server_cfg(vec![b"doq".to_vec()]).with_resumption(resumption.clone());
@@ -2260,10 +2241,9 @@ mod tests {
         let mut first_server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
         let mut first_client = ClientHandshake::new(
             ClientConfig {
-                server_name: "localhost".to_string(),
                 verify_name: true,
                 alpn: vec![b"doq".to_vec()],
-                ..insecure_test_client()
+                ..insecure_test_client("localhost")
             },
             b"ctp".to_vec(),
         )
@@ -2278,12 +2258,11 @@ mod tests {
             let mut server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
             let mut client = ClientHandshake::new(
                 ClientConfig {
-                    server_name: "localhost".to_string(),
                     verify_name: true,
                     alpn: vec![b"doq".to_vec()],
                     session: Some(session),
                     send_key_share: false,
-                    ..insecure_test_client()
+                    ..insecure_test_client("localhost")
                 },
                 b"ctp".to_vec(),
             )
@@ -2339,17 +2318,16 @@ mod tests {
     #[test]
     /// Otherwise mimicking a ticket would resume.
     fn quic_engine_psk_forged_binder_rejected() {
-        use crate::conn::ServerResumption;
+        use crate::config::ServerResumption;
 
         let res = ServerResumption::secure_default();
         let make = || make_server_cfg(vec![b"doq".to_vec()]).with_resumption(res.clone());
 
         let mut server = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
         let client_cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             verify_name: true,
             alpn: vec![b"doq".to_vec()],
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
         let (_, _, post) = run_handshake(&mut server, &mut client);
@@ -2361,11 +2339,10 @@ mod tests {
         session.psk[0] ^= 0xFF;
         let mut server2 = ServerHandshake::new(Arc::new(make()), b"stp".to_vec());
         let client_cfg2 = ClientConfig {
-            server_name: "localhost".to_string(),
             verify_name: true,
             alpn: vec![b"doq".to_vec()],
             session: Some(session),
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client2 = ClientHandshake::new(client_cfg2, b"ctp".to_vec()).unwrap();
         let mut err = None;
@@ -2383,7 +2360,7 @@ mod tests {
 
     #[test]
     fn quic_engine_unknown_ticket_falls_back_to_full() {
-        use crate::conn::ServerResumption;
+        use crate::config::ServerResumption;
 
         let res_a = ServerResumption::secure_default();
         let mut server = ServerHandshake::new(
@@ -2391,10 +2368,9 @@ mod tests {
             b"stp".to_vec(),
         );
         let client_cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             verify_name: true,
             alpn: vec![b"doq".to_vec()],
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
         let (_, _, post) = run_handshake(&mut server, &mut client);
@@ -2409,11 +2385,10 @@ mod tests {
             b"stp".to_vec(),
         );
         let client_cfg2 = ClientConfig {
-            server_name: "localhost".to_string(),
             verify_name: true,
             alpn: vec![b"doq".to_vec()],
             session: Some(session),
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client2 = ClientHandshake::new(client_cfg2, b"ctp".to_vec()).unwrap();
         let (_, _, _) = run_handshake(&mut server2, &mut client2);
@@ -2433,11 +2408,10 @@ mod tests {
             b"stp".to_vec(),
         );
         let client_cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             verify_name: true,
             alpn: vec![b"doq".to_vec()],
             send_key_share: false,
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
 
@@ -2503,9 +2477,8 @@ mod tests {
 
     fn test_client(alpn: &[&[u8]]) -> ClientHandshake {
         let cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             alpn: alpn.iter().map(|protocol| protocol.to_vec()).collect(),
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         ClientHandshake::new(cfg, b"ctp".to_vec()).unwrap()
     }
@@ -2730,7 +2703,7 @@ mod tests {
         ticket_suite: u16,
         known: bool,
     ) -> (ServerConfig, crate::session::TlsSession) {
-        use crate::conn::ServerResumption;
+        use crate::config::ServerResumption;
         use crate::session::{ResumptionState, Ticketer};
 
         let now = crate::session::now_ms();
@@ -2777,11 +2750,10 @@ mod tests {
 
     fn resuming_client(session: crate::session::TlsSession, alpn: &[&[u8]]) -> ClientHandshake {
         let cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             alpn: alpn.iter().map(|protocol| protocol.to_vec()).collect(),
             session: Some(session),
             enable_early_data: true,
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         ClientHandshake::new(cfg, b"ctp".to_vec()).unwrap()
     }
@@ -2919,7 +2891,7 @@ mod tests {
         }
     }
 
-    fn mtls_pair() -> (ServerConfig, crate::conn::ClientCert) {
+    fn mtls_pair() -> (ServerConfig, crate::config::ClientCert) {
         use crate::trust::TrustStore;
         use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 
@@ -2934,7 +2906,7 @@ mod tests {
             client_ca: Some(TrustStore::from_ders([ca_cert.der().as_ref()])),
             ..make_server_cfg(vec![b"doq".to_vec()])
         };
-        let client_cert = crate::conn::ClientCert::from_pkcs8(
+        let client_cert = crate::config::ClientCert::from_pkcs8(
             vec![leaf_cert.der().to_vec()],
             &leaf_key.serialize_der(),
         )
@@ -2942,12 +2914,11 @@ mod tests {
         (server, client_cert)
     }
 
-    fn mtls_client(client_cert: crate::conn::ClientCert) -> ClientHandshake {
+    fn mtls_client(client_cert: crate::config::ClientCert) -> ClientHandshake {
         let cfg = ClientConfig {
-            server_name: "localhost".to_string(),
             alpn: vec![b"doq".to_vec()],
             client_cert: Some(client_cert),
-            ..insecure_test_client()
+            ..insecure_test_client("localhost")
         };
         ClientHandshake::new(cfg, b"ctp".to_vec()).unwrap()
     }
@@ -2972,7 +2943,7 @@ mod tests {
                 ..make_server_cfg(vec![b"doq".to_vec()])
             };
             let mut server = ServerHandshake::new(Arc::new(server_cfg), b"stp".to_vec());
-            let mut client = mtls_client(crate::conn::ClientCert {
+            let mut client = mtls_client(crate::config::ClientCert {
                 chain: vec![rsa_certificate.clone()],
                 sign_scheme: RSA_PSS_RSAE_SHA256,
                 sign: crate::cert::rsa_test_signer(rsa_key.clone(), scheme),
@@ -3005,7 +2976,7 @@ mod tests {
 
         let (server_cfg, _) = mtls_pair();
         let mut server = ServerHandshake::new(Arc::new(server_cfg), b"stp".to_vec());
-        let mut client = mtls_client(crate::conn::ClientCert {
+        let mut client = mtls_client(crate::config::ClientCert {
             sign_scheme: RSA_PKCS1_SHA256,
             sign: Arc::new(|_: &[u8]| -> Vec<u8> {
                 unreachable!("1.3 에서 쓸 수 없는 방식으로 서명하면 안 된다")

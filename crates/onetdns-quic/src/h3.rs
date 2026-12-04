@@ -2407,14 +2407,14 @@ mod tests {
     use crate::params::TransportParams;
 
     fn h3_pair_with(
-        resumption: Option<onetdns_tls::conn::ServerResumption>,
+        resumption: Option<onetdns_tls::ServerResumption>,
         session: Option<onetdns_tls::TlsSession>,
     ) -> (H3Client, H3Connection) {
         h3_pair_with_server_tp(resumption, session, TransportParams::server_defaults())
     }
 
     fn h3_pair_with_server_tp(
-        resumption: Option<onetdns_tls::conn::ServerResumption>,
+        resumption: Option<onetdns_tls::ServerResumption>,
         session: Option<onetdns_tls::TlsSession>,
         server_tp: TransportParams,
     ) -> (H3Client, H3Connection) {
@@ -3697,7 +3697,7 @@ mod tests {
     /// 0-RTT. If the server opened the acknowledgment stream only after the handshake, the
     /// acknowledgments would have nowhere to go and the connection would fail.
     fn zero_rtt_qpack_inserts_are_acknowledged_before_the_handshake_ends() {
-        let mut res = onetdns_tls::conn::ServerResumption::secure_default();
+        let mut res = onetdns_tls::ServerResumption::secure_default();
         res.max_early_data = 0xffff_ffff;
         let (mut c1, mut s1) = h3_pair_with(Some(res.clone()), None);
         pump_h3(&mut c1, &mut s1);
@@ -3818,7 +3818,7 @@ mod tests {
 
     #[test]
     fn h3_first_request_rides_zero_rtt() {
-        let mut res = onetdns_tls::conn::ServerResumption::secure_default();
+        let mut res = onetdns_tls::ServerResumption::secure_default();
         res.max_early_data = 0xffff_ffff;
 
         let (mut c1, mut s1) = h3_pair_with(Some(res.clone()), None);
@@ -3866,7 +3866,7 @@ mod tests {
 
     #[test]
     fn h3_zero_rtt_rejected_still_succeeds() {
-        let mut res_a = onetdns_tls::conn::ServerResumption::secure_default();
+        let mut res_a = onetdns_tls::ServerResumption::secure_default();
         res_a.max_early_data = 0xffff_ffff;
         let (mut c1, mut s1) = h3_pair_with(Some(res_a), None);
         pump_h3(&mut c1, &mut s1);
@@ -3886,7 +3886,7 @@ mod tests {
             .next()
             .unwrap();
 
-        let res_b = onetdns_tls::conn::ServerResumption::secure_default();
+        let res_b = onetdns_tls::ServerResumption::secure_default();
         let (mut c2, mut s2) = h3_pair_with(Some(res_b), Some(session));
         assert!(c2.can_send_early());
         let dns = b"\x00\x00 rejected early h3";

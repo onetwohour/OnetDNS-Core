@@ -404,7 +404,7 @@ mod tests {
             alpn: vec![b"doq".to_vec()],
             client_ca: None,
 
-            resumption: Some(onetdns_tls::conn::ServerResumption::secure_default()),
+            resumption: Some(onetdns_tls::ServerResumption::secure_default()),
         });
         (scfg, trust)
     }

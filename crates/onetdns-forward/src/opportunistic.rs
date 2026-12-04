@@ -711,7 +711,7 @@ mod tests {
     use onetdns_proto::{Name, RData, Record, RecordType};
     use onetdns_quic::params::TransportParams;
     use onetdns_quic::Connection;
-    use onetdns_tls::conn::ServerResumption;
+    use onetdns_tls::ServerResumption;
     use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig};
 
     use crate::quicdrive::random_cid;

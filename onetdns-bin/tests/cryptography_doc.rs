@@ -1,6 +1,6 @@
 //! `docs/cryptography.md` must list exactly the algorithms the code offers.
 
-use onetdns_tls::conn::{CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES};
+use onetdns_tls::negotiate::{CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES};
 use onetdns_tls::tls12;
 
 fn doc() -> String {

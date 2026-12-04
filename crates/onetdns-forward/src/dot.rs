@@ -207,7 +207,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use onetdns_proto::{Name, RData, Record, RecordType};
-    use onetdns_tls::conn::ServerResumption;
+    use onetdns_tls::ServerResumption;
     use onetdns_tls::{server_handshake, signer_from_pkcs8_der, ServerConfig as TlsServerConfig};
 
     use crate::socks5::test_proxy::{self, Mode, Request};

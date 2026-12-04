@@ -382,13 +382,13 @@ fn misplaced_preferred_address_is_a_transport_parameter_error() {
     );
 }
 
-fn server_cfg_resumable(res: &onetdns_tls::conn::ServerResumption) -> Arc<ServerConfig> {
+fn server_cfg_resumable(res: &onetdns_tls::ServerResumption) -> Arc<ServerConfig> {
     let mut config = server_cfg(vec![b"doq".to_vec()]);
     Arc::make_mut(&mut config).resumption = Some(res.clone());
     config
 }
 
-fn obtain_session(res: &onetdns_tls::conn::ServerResumption) -> onetdns_tls::TlsSession {
+fn obtain_session(res: &onetdns_tls::ServerResumption) -> onetdns_tls::TlsSession {
     let mut server = Connection::new_server(
         server_cfg_resumable(res),
         b"SERVERID".to_vec(),
@@ -410,7 +410,7 @@ fn obtain_session(res: &onetdns_tls::conn::ServerResumption) -> onetdns_tls::Tls
 
 #[test]
 fn zero_rtt_query_delivered_before_handshake_completes() {
-    let mut res = onetdns_tls::conn::ServerResumption::secure_default();
+    let mut res = onetdns_tls::ServerResumption::secure_default();
     res.max_early_data = 0xffff_ffff;
     let session = obtain_session(&res);
     assert_eq!(session.max_early_data, 0xffff_ffff);
@@ -469,11 +469,11 @@ fn zero_rtt_query_delivered_before_handshake_completes() {
 
 #[test]
 fn zero_rtt_rejected_replays_in_1rtt() {
-    let mut res_a = onetdns_tls::conn::ServerResumption::secure_default();
+    let mut res_a = onetdns_tls::ServerResumption::secure_default();
     res_a.max_early_data = 0xffff_ffff;
     let session = obtain_session(&res_a);
 
-    let res_b = onetdns_tls::conn::ServerResumption::secure_default();
+    let res_b = onetdns_tls::ServerResumption::secure_default();
     let mut server2 = Connection::new_server(
         server_cfg_resumable(&res_b),
         b"SERVERI3".to_vec(),
@@ -518,7 +518,7 @@ fn zero_rtt_rejected_replays_in_1rtt() {
 fn retry_keeps_packet_numbers_and_resends_early_data() {
     use crate::retry::{build_retry, parse_initial_header, RetryKey};
 
-    let mut res = onetdns_tls::conn::ServerResumption::secure_default();
+    let mut res = onetdns_tls::ServerResumption::secure_default();
     res.max_early_data = 0xffff_ffff;
     let mut cfg = client_cfg(vec![b"doq".to_vec()]);
     cfg.session = Some(obtain_session(&res));
@@ -589,7 +589,7 @@ fn retry_keeps_packet_numbers_and_resends_early_data() {
 
 #[test]
 fn resumed_connection_without_early_data() {
-    let res = onetdns_tls::conn::ServerResumption::secure_default();
+    let res = onetdns_tls::ServerResumption::secure_default();
     let session = obtain_session(&res);
 
     let mut server2 = Connection::new_server(
