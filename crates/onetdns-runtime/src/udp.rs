@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use onetdns_core::Sent;
 use onetdns_proto::{Edns, Message, Writer};
 
 use crate::{Handler, RequestCtx, Transmit, Transport};
@@ -684,7 +683,7 @@ impl<'a> Datagram<'a> {
 }
 
 impl Transmit for Datagram<'_> {
-    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+    fn send(&mut self, response: &Message) -> Option<&[u8]> {
         Some(encode_within(
             self.request,
             response,
@@ -697,12 +696,12 @@ impl Transmit for Datagram<'_> {
 /// Steps down a ladder: full, truncated with TC, without the additional section, without the
 /// question. The last resort is a minimal SERVFAIL, so encoding always succeeds. Public because the
 /// wire fast path reuses the same ladder; different truncation rules would give the same query
-/// different response sizes by path. `writer.buf` never exceeds the negotiated limit afterwards.
+/// different response sizes by path. Returns `writer.buf`, never larger than the negotiated limit.
 pub fn encode_limited<'w>(
     request: &Message,
     response: &Message,
     writer: &'w mut Writer,
-) -> Sent<'w> {
+) -> &'w [u8] {
     encode_within(request, response, writer, max_udp(request))
 }
 
@@ -711,39 +710,31 @@ fn encode_within<'w>(
     response: &Message,
     writer: &'w mut Writer,
     limit: usize,
-) -> Sent<'w> {
-    let truncated = if encode_response(response, writer) && writer.buf.len() <= limit {
-        false
-    } else {
-        encode_cut(request, response, writer, limit)
-    };
-    debug_assert!(writer.buf.len() <= limit);
-    Sent {
-        wire: &writer.buf,
-        truncated,
+) -> &'w [u8] {
+    if !encode_response(response, writer) || writer.buf.len() > limit {
+        encode_cut(request, response, writer, limit);
     }
+    debug_assert!(writer.buf.len() <= limit);
+    &writer.buf
 }
 
-/// The rungs below the full response. False when none encodes and the SERVFAIL, which has no TC,
-/// goes instead.
-fn encode_cut(request: &Message, response: &Message, writer: &mut Writer, limit: usize) -> bool {
+/// The rungs below the full response.
+fn encode_cut(request: &Message, response: &Message, writer: &mut Writer, limit: usize) {
     let mut response = truncated(request, response);
     if encode_response(&response, writer) && writer.buf.len() <= limit {
-        return true;
+        return;
     }
 
     response.additionals.clear();
     if encode_response(&response, writer) && writer.buf.len() <= limit {
-        return true;
+        return;
     }
 
     response.questions.clear();
-    if encode_response(&response, writer) {
-        return true;
+    if !encode_response(&response, writer) {
+        let encoded = encode_response(&crate::encoding_failure_response(request), writer);
+        debug_assert!(encoded, "The fixed minimal SERVFAIL must always encode");
     }
-    let encoded = encode_response(&crate::encoding_failure_response(request), writer);
-    debug_assert!(encoded, "The fixed minimal SERVFAIL must always encode");
-    false
 }
 
 fn encode_response(response: &Message, writer: &mut Writer) -> bool {
@@ -898,11 +889,10 @@ mod tests {
         response.header.response = true;
         response.answers = Vec::new();
         let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-        let sent = encode_limited(&request, &response, &mut writer);
+        let wire = encode_limited(&request, &response, &mut writer);
 
-        assert!(sent.truncated);
-        assert!(sent.wire.len() <= 512);
-        let parsed = Message::parse(sent.wire).unwrap();
+        assert!(wire.len() <= 512);
+        let parsed = Message::parse(wire).unwrap();
         assert!(parsed.header.truncated);
         assert!(parsed.questions.is_empty(), "과대 question section 제거");
     }
@@ -913,8 +903,8 @@ mod tests {
         let mut response = request.clone();
         response.header.response = true;
         let mut writer = Writer::with_limit(SERVER_UDP_MAX);
-        let sent = encode_limited(&request, &response, &mut writer);
-        assert_eq!(sent, Sent::whole(&response.try_encode().unwrap()));
+        let wire = encode_limited(&request, &response, &mut writer);
+        assert_eq!(wire, response.try_encode().unwrap());
     }
 
     #[test]
@@ -959,12 +949,11 @@ mod tests {
         response.header.rcode = 0x1fff;
         let mut writer = Writer::with_limit(SERVER_UDP_MAX);
 
-        let sent = encode_limited(&request, &response, &mut writer);
+        let wire = encode_limited(&request, &response, &mut writer);
 
-        assert!(!sent.truncated, "TC 가 없는 SERVFAIL 을 잘린 응답으로 봤다");
-        assert!(sent.wire.len() <= 512);
-        let parsed = Message::parse(sent.wire).unwrap();
-        assert!(parsed.header.response);
+        assert!(wire.len() <= 512);
+        let parsed = Message::parse(wire).unwrap();
+        assert!(parsed.header.response && !parsed.header.truncated);
         assert_eq!(parsed.header.rcode, onetdns_proto::ResponseCode::ServFail.0);
     }
 

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use onetdns_core::{json, MutexExt, Sent, SnapshotCell, Transport};
+use onetdns_core::{json, MutexExt, SnapshotCell, Transport};
 use onetdns_proto::suffix_map::SuffixMap;
 use onetdns_proto::{Name, RecordType};
 use std::sync::mpsc;
@@ -61,8 +61,7 @@ pub struct PendingResponse<'a> {
     /// None without a recorder, or inside another one, which then keeps the record.
     recorder: Option<&'a Recorder>,
     /// What went out so far; a zone transfer sends several messages.
-    bytes: usize,
-    truncated: bool,
+    sent: record::Delivery,
 }
 
 impl<'a> PendingResponse<'a> {
@@ -72,14 +71,13 @@ impl<'a> PendingResponse<'a> {
         });
         PendingResponse {
             recorder,
-            bytes: 0,
-            truncated: false,
+            sent: record::Delivery::default(),
         }
     }
 
-    pub fn sent(&mut self, sent: Sent<'_>) {
-        self.bytes = self.bytes.saturating_add(sent.wire.len());
-        self.truncated |= sent.truncated;
+    /// `wire` is the DNS message that went out, without the transport's framing or encryption.
+    pub fn sent(&mut self, wire: &[u8]) {
+        self.sent.add(wire);
     }
 }
 
@@ -97,7 +95,7 @@ impl Drop for PendingResponse<'_> {
             if pending.record.is_empty() {
                 return;
             }
-            record::add_response(&mut pending.record, self.bytes, self.truncated);
+            record::add_response(&mut pending.record, &self.sent);
             recorder.push(
                 &pending.record,
                 pending.transport,
@@ -5173,11 +5171,11 @@ mod tests {
             record("kept.example", 0);
             {
                 let mut inner = PendingResponse::open(Some(&recorder));
-                inner.sent(Sent::whole(&[0]));
+                inner.sent(&[0]);
             }
             record("second.example", 0);
             record("known.example", 77);
-            pending.sent(Sent::whole(&[0; 300]));
+            pending.sent(&[0; 300]);
         }
         {
             let _unsent = PendingResponse::open(Some(&recorder));

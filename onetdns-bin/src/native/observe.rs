@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use onetdns_control::{
     flag, Action, Answers, DnstapProtocol, DnstapWriter, EventDiag, QueryName, Rcode, Recorder,
 };
-use onetdns_core::{ClientInfo, DropReason, MatchStage, Sent};
+use onetdns_core::{ClientInfo, DropReason, MatchStage};
 use onetdns_forward::ResponseSource;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::RequestCtx;
@@ -146,9 +146,9 @@ impl<'a> Tap<'a> {
         })
     }
 
-    pub(crate) fn sent(&self, sent: Sent<'_>) {
+    pub(crate) fn sent(&self, wire: &[u8]) {
         self.writer
-            .log_client_response(self.client, self.protocol, self.received, sent.wire);
+            .log_client_response(self.client, self.protocol, self.received, wire);
     }
 }
 

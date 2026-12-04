@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ClientCounts;
 use onetdns_core::tcp::DRAIN_IDLE;
-use onetdns_core::{IpNet, Sent};
+use onetdns_core::IpNet;
 use onetdns_proto::{Message, Writer};
 
 use crate::{Handler, RequestCtx, Transmit, Transport, WireDisposition};
@@ -41,7 +41,7 @@ struct Frames<'a, S> {
 }
 
 impl<S: Write> Transmit for Frames<'_, S> {
-    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+    fn send(&mut self, response: &Message) -> Option<&[u8]> {
         self.writer.clear();
         if response.try_encode_into(self.writer).is_err() {
             self.writer.clear();
@@ -50,7 +50,7 @@ impl<S: Write> Transmit for Frames<'_, S> {
                 .ok()?;
         }
         write_dns_frame(self.stream, &self.writer.buf).ok()?;
-        Some(Sent::whole(&self.writer.buf))
+        Some(&self.writer.buf)
     }
 }
 
@@ -739,6 +739,37 @@ mod limit_tests {
             .expect_err("oversized DNS/TCP frame");
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
         assert!(writer.is_empty());
+    }
+
+    #[test]
+    fn an_unencodable_response_goes_out_as_servfail() {
+        let request = Message::query(
+            11,
+            onetdns_proto::Name::from_str("invalid.example").unwrap(),
+            onetdns_proto::RecordType::A,
+        );
+        let mut response = request.clone();
+        response.header.response = true;
+        response.header.rcode = 0x1fff;
+        let (mut writer, mut stream) = (Writer::new(), Vec::new());
+        let mut out = Frames {
+            request: &request,
+            writer: &mut writer,
+            stream: &mut stream,
+        };
+        let wire = out
+            .send(&response)
+            .expect("SERVFAIL 로 바꿔 보내지 않았습니다")
+            .to_vec();
+        assert_eq!(
+            Message::parse(&wire).unwrap().header.rcode,
+            onetdns_proto::ResponseCode::ServFail.0
+        );
+        assert_eq!(
+            &stream[2..],
+            wire.as_slice(),
+            "보낸 바이트와 처리기에 알린 바이트가 다릅니다"
+        );
     }
 
     #[test]

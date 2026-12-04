@@ -335,18 +335,52 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     out[start + LEN..start + LEN + 2].copy_from_slice(&len.to_le_bytes());
 }
 
-/// Completes `record`, the only record in it, encoded before the response was, with the `bytes`
-/// that went out. A response the transport `truncated` reached the client without its answers, so
-/// the record drops them. A full record goes without the size.
-pub(crate) fn add_response(record: &mut Vec<u8>, bytes: usize, truncated: bool) {
-    if truncated {
+/// The messages that went out for one query, as their headers tell.
+#[derive(Debug, Default)]
+pub(crate) struct Delivery {
+    bytes: usize,
+    truncated: bool,
+    answered: bool,
+    /// The first header rcode other than NOERROR. A header holds only the low four bits of an
+    /// extended rcode.
+    rcode: u8,
+}
+
+impl Delivery {
+    pub(crate) fn add(&mut self, wire: &[u8]) {
+        self.bytes = self.bytes.saturating_add(wire.len());
+        let Some(header) = wire.get(..12) else {
+            return;
+        };
+        self.truncated |= header[2] & 0x02 != 0;
+        self.answered |= header[6] | header[7] != 0;
+        if self.rcode == 0 {
+            self.rcode = header[3] & 0x0F;
+        }
+    }
+}
+
+/// Completes `record`, the only record in it, encoded before the response was, so that it shows
+/// what the client got. A response the transport cut or replaced lost its answers, a replaced one
+/// its rcode too, and a query that got nothing shows as dropped. A full record goes without the
+/// size.
+pub(crate) fn add_response(record: &mut Vec<u8>, sent: &Delivery) {
+    let rcode = match Rcode::from_bits(u16::from_le_bytes([record[RCODE], record[RCODE + 1]])) {
+        _ if sent.bytes == 0 => Rcode::Dropped,
+        Rcode::Code(code) if code & 0x0F != u16::from(sent.rcode) => Rcode::Code(sent.rcode.into()),
+        rcode => rcode,
+    };
+    record[RCODE..RCODE + 2].copy_from_slice(&rcode.to_bits().to_le_bytes());
+    if sent.truncated {
         let flags = u16::from_le_bytes([record[FLAGS], record[FLAGS + 1]]) | flag::TRUNCATED;
         record[FLAGS..FLAGS + 2].copy_from_slice(&flags.to_le_bytes());
+    }
+    if !sent.answered {
         if let Some(answers) = field_span(record, Tag::Answers) {
             record.drain(answers);
         }
     }
-    let size = u16::try_from(bytes).unwrap_or(u16::MAX);
+    let size = u16::try_from(sent.bytes).unwrap_or(u16::MAX);
     if size != 0 && room(record, 0) >= 5 {
         record.push(Tag::ResponseSize as u8);
         record.extend_from_slice(&2u16.to_le_bytes());
@@ -1009,36 +1043,91 @@ mod tests {
         assert_eq!(record.response_size(), 512);
     }
 
+    /// A response as it went out, with or without one answer.
+    fn wire(truncated: bool, rcode: u16, answered: bool) -> Vec<u8> {
+        let mut response = onetdns_proto::Message::default();
+        response.header.response = true;
+        response.header.truncated = truncated;
+        response.header.rcode = rcode;
+        if answered {
+            response.answers.push(Record::new(
+                Name::from_str("a.example").unwrap(),
+                60,
+                RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+            ));
+        }
+        response.try_encode().unwrap()
+    }
+
     #[test]
-    fn a_cut_response_leaves_the_record_truncated_without_answers() {
+    fn the_record_shows_the_response_the_client_got() {
         let answers = [Record::new(
             Name::from_str("a.example").unwrap(),
             60,
             RData::A(Ipv4Addr::new(192, 0, 2, 1)),
         )];
-        let before = EventDiag {
-            answers: Answers::Records(&answers),
-            response_size: 0,
-            ..diag()
-        };
-        for truncated in [false, true] {
+        let complete = |rcode: u16, sent: &[Vec<u8>]| {
+            let before = EventDiag {
+                rcode: Rcode::Code(rcode),
+                answers: Answers::Records(&answers),
+                response_size: 0,
+                ..diag()
+            };
             let mut bytes = encode_one("a.example", &before);
-            add_response(&mut bytes, 300, truncated);
+            let mut delivery = Delivery::default();
+            for wire in sent {
+                delivery.add(wire);
+            }
+            add_response(&mut bytes, &delivery);
             let record = RecordView::parse(&bytes).expect("고친 레코드를 읽지 못했다");
             assert_eq!(record.bytes().len(), bytes.len());
-            assert_eq!(record.response_size(), 300);
             assert_eq!(record.text(Tag::Rule), "||ads.example^");
             assert_eq!(
+                usize::from(record.response_size()),
+                sent.iter().map(Vec::len).sum::<usize>()
+            );
+            (
+                record.rcode(),
                 record.flags() & flag::TRUNCATED != 0,
-                truncated,
-                "TC 플래그가 보낸 응답과 다르다"
-            );
-            assert_eq!(
                 record.field(Tag::Answers).is_some(),
-                !truncated,
-                "클라이언트가 받은 답과 기록의 답이 다르다"
-            );
-        }
+            )
+        };
+        let nxdomain = Rcode::Code(3);
+        assert_eq!(
+            complete(3, &[wire(false, 3, true)]),
+            (nxdomain, false, true),
+            "그대로 나간 응답"
+        );
+        assert_eq!(
+            complete(3, &[wire(true, 3, false)]),
+            (nxdomain, true, false),
+            "잘려 나간 응답"
+        );
+        assert_eq!(
+            complete(3, &[wire(false, 2, false)]),
+            (Rcode::Code(2), false, false),
+            "SERVFAIL 로 바뀌어 나간 응답"
+        );
+        assert_eq!(
+            complete(3, &[]),
+            (Rcode::Dropped, false, false),
+            "나가지 못한 응답"
+        );
+        let transfer = [
+            wire(false, 0, true),
+            wire(false, 2, false),
+            wire(false, 0, true),
+        ];
+        assert_eq!(
+            complete(0, &transfer),
+            (Rcode::Code(2), false, true),
+            "메시지 하나가 SERVFAIL 로 바뀐 영역 전송"
+        );
+        assert_eq!(
+            complete(23, &[wire(false, 7, true)]),
+            (Rcode::Code(23), false, true),
+            "헤더에는 확장 rcode 의 하위 4비트만 실린다"
+        );
     }
 
     #[test]

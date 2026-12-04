@@ -8,7 +8,7 @@ use std::sync::Arc;
 use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
 
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
-use onetdns_core::{AclDecision, FilterVerdict, RateDecision, Sent};
+use onetdns_core::{AclDecision, FilterVerdict, RateDecision};
 #[cfg(unix)]
 use onetdns_proto::Edns;
 use onetdns_proto::{DnsClass, Message, Name as ApName, RecordType as ApRt, ResponseCode};
@@ -274,7 +274,7 @@ impl Handler for NativeServer {
             if postprocess(&f, &mut resp, &request, ctx).is_err() {
                 return R::Fallback;
             }
-            let truncated = onetdns_runtime::encode_limited(&request, &resp, out).truncated;
+            onetdns_runtime::encode_limited(&request, &resp, out);
             if out.buf.is_empty() {
                 return R::Fallback;
             }
@@ -293,10 +293,7 @@ impl Handler for NativeServer {
                 let qname = &request.questions[0].name;
                 let mut pending = PendingResponse::open(Some(recorder));
                 self.rec_final_answer(&client, &request, qname, qtype, &resp);
-                pending.sent(Sent {
-                    wire: &out.buf,
-                    truncated,
-                });
+                pending.sent(&out.buf);
                 self.rec_latency(&client, Some(qname), timer.elapsed_us());
             }
             let qname = &request.questions[0].name;
@@ -762,7 +759,7 @@ impl NativeServer {
                             Rcode::Code(block_rcode(&block, qtype).0),
                             rule.as_match(),
                         );
-                        pending.sent(Sent::whole(&out.buf));
+                        pending.sent(&out.buf);
                         self.rec_latency(&client, Some(&qname), timer.elapsed_us());
                     }
                     return Wire::Respond;

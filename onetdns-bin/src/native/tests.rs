@@ -272,13 +272,13 @@ impl Stream {
 }
 
 impl onetdns_runtime::Transmit for Stream {
-    fn send(&mut self, response: &Message) -> Option<onetdns_core::Sent<'_>> {
+    fn send(&mut self, response: &Message) -> Option<&[u8]> {
         self.offered += 1;
         if self.offered > self.room {
             return None;
         }
         self.wire = response.try_encode().ok()?;
-        Some(onetdns_core::Sent::whole(&self.wire))
+        Some(&self.wire)
     }
 }
 

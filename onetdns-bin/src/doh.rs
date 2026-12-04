@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
-use onetdns_core::Sent;
 use onetdns_proto::Message;
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 use onetdns_tls::{server_handshake, ServerConfig, TlsStream};
@@ -116,9 +115,9 @@ fn doh_answer(response: &Message) -> Result<onetdns_http2::DohAnswer, &'static s
 struct Body(Option<Result<onetdns_http2::DohAnswer, &'static str>>);
 
 impl Transmit for Body {
-    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+    fn send(&mut self, response: &Message) -> Option<&[u8]> {
         let answer = self.0.insert(doh_answer(response)).as_ref().ok()?;
-        Some(Sent::whole(&answer.body))
+        Some(&answer.body)
     }
 }
 

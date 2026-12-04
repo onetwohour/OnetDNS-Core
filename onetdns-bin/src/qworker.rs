@@ -11,7 +11,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use onetdns_core::Sent;
 use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
@@ -58,12 +57,12 @@ pub struct ResolvedAnswer {
 struct Reply(Option<ResolvedAnswer>);
 
 impl Transmit for Reply {
-    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+    fn send(&mut self, response: &Message) -> Option<&[u8]> {
         let answer = self.0.insert(ResolvedAnswer {
             wire: response.try_encode().ok()?,
             max_age: crate::doh::http_freshness_secs(response),
         });
-        Some(Sent::whole(&answer.wire))
+        Some(&answer.wire)
     }
 }
 

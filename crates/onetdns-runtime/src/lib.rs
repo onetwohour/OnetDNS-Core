@@ -19,19 +19,34 @@ pub use sys::{bind_tcp, bind_udp};
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use onetdns_core::{IpNet, Sent};
+use onetdns_core::IpNet;
 
 pub use onetdns_proto::Message;
 
 /// Minimal SERVFAIL for when the response cannot be encoded, used only at the transport boundary.
 /// Staying silent would leave the client waiting for its timeout. It has no question section, so
-/// encoding always succeeds.
+/// encoding always succeeds. Called per query, so only powers of two are logged.
 fn encoding_failure_response(request: &Message) -> Message {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        let qname = request
+            .questions
+            .first()
+            .map(|question| question.name.to_ascii_lower())
+            .unwrap_or_default();
+        onetdns_core::error!(
+            event = "dns.response_encode_failed",
+            qname = %qname,
+            count,
+            "Could not encode the response; answered SERVFAIL"
+        );
+    }
     let mut response = Message::default();
     response.header.id = request.header.id;
     response.header.response = true;
@@ -132,8 +147,9 @@ pub enum ReactorDisposition {
 
 /// How a transport puts responses on the wire.
 pub trait Transmit {
-    /// Encodes `response` and sends it; None when it could not.
-    fn send(&mut self, response: &Message) -> Option<Sent<'_>>;
+    /// Encodes `response` and sends it. Returns the DNS message that went out, without the
+    /// transport's framing or encryption, or None when nothing did.
+    fn send(&mut self, response: &Message) -> Option<&[u8]>;
 }
 
 /// Every default method means "this optimisation is not used", so an implementation only needs

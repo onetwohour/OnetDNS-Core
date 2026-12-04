@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
-use onetdns_core::Sent;
 use onetdns_proto::{Message, Writer};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 use onetdns_tls::{server_handshake, ServerConfig, TlsConnection, TlsError};
@@ -259,12 +258,12 @@ impl Frames<'_> {
 }
 
 impl Transmit for Frames<'_> {
-    fn send(&mut self, response: &Message) -> Option<Sent<'_>> {
+    fn send(&mut self, response: &Message) -> Option<&[u8]> {
         if let Err(error) = self.write(response) {
             self.error = Some(error);
             return None;
         }
-        Some(Sent::whole(&self.writer.buf))
+        Some(&self.writer.buf)
     }
 }
 
