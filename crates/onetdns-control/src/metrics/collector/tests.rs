@@ -1,0 +1,446 @@
+use super::*;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use onetdns_core::Transport;
+use onetdns_proto::{Name, RecordType};
+
+use crate::metrics::testing::{ask, logged_names, replayed};
+use crate::metrics::{
+    channel, now_ms, Action, PersistOpts, QueryName, QuerySubscription, Recorder, RecorderOpts,
+};
+use crate::querylog::record::{self, Entry, EventDiag, Rcode};
+
+fn history_queries(recorder: &Recorder) -> u64 {
+    let (_, points) = recorder.metrics().history(3_600, 60);
+    points.iter().map(|point| point.queries).sum()
+}
+
+#[test]
+/// The successor's totals, top lists, graph and query log go on from the predecessor's: nothing
+/// counted twice, nothing lost, the predecessor's log IDs kept and its own numbered after them.
+fn a_successor_goes_on_counting_from_the_predecessor_state() {
+    let (old, _) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    ask(&old, "a1.example", Action::Resolved, true);
+    ask(&old, "a2.example", Action::Blocked, true);
+    ask(&old, "a3.example", Action::Resolved, true);
+    ask(&old, "s1.example", Action::Resolved, false);
+    ask(&old, "s2.example", Action::Resolved, false);
+    // Exported at once: what is still queued is counted first.
+    let state = old.export_state().unwrap();
+
+    let (new, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    ask(&new, "b1.example", Action::Resolved, true);
+    ask(&new, "a1.example", Action::Resolved, true);
+    new.merge_state(&state).unwrap();
+
+    let snapshot = new.metrics().snapshot();
+    assert_eq!(snapshot.total, 7);
+    assert_eq!(snapshot.blocked, 1);
+    assert_eq!(snapshot.resolved, 6);
+    let udp = snapshot
+        .by_transport
+        .iter()
+        .find(|(name, _)| *name == Transport::Do53Udp.name())
+        .unwrap();
+    assert_eq!(udp.1, 7);
+    let top = stats.top(10);
+    assert_eq!(top.domains[0], ("a1.example.".to_string(), 2));
+    assert_eq!(top.blocked, [("a2.example.".to_string(), 1)]);
+    assert_eq!(top.clients, [("192.0.2.1".to_string(), 7)]);
+
+    let names = |list: &[&str]| -> Vec<(u64, String)> {
+        list.iter()
+            .enumerate()
+            .map(|(index, name)| (index as u64 + 1, format!("{name}.")))
+            .collect()
+    };
+    assert_eq!(
+        logged_names(&stats),
+        names(&[
+            "a1.example",
+            "a2.example",
+            "a3.example",
+            "b1.example",
+            "a1.example"
+        ])
+    );
+    ask(&new, "b2.example", Action::Resolved, true);
+    for _ in 0..200 {
+        if stats.recent(10).len() == 6 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        logged_names(&stats).last(),
+        Some(&(6, "b2.example.".to_string()))
+    );
+
+    assert_eq!(
+        history_queries(&new),
+        8,
+        "the graph lost or doubled queries"
+    );
+    std::thread::sleep(Duration::from_millis(1_100));
+    assert_eq!(
+        history_queries(&new),
+        8,
+        "the merged totals showed up as a spike"
+    );
+}
+
+#[test]
+/// A predecessor that ended without handing over its state still saved it; the successor adds
+/// those files instead.
+fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
+    let dir = std::env::temp_dir().join(format!(
+        "onetdns-carried-saved-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = PersistOpts {
+        querylog_file: Some(dir.join("querylog.jsonl")),
+        stats_file: Some(dir.join("stats.json")),
+        flush_secs: 3_600,
+        querylog_store: None,
+    };
+    let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), saved.clone());
+    ask(&old, "a1.example", Action::Resolved, true);
+    ask(&old, "a2.example", Action::Blocked, true);
+    // Turning persistence off saves the last state, as a predecessor does when it lets go.
+    old.export_state().unwrap();
+    old_stats
+        .reconfigure_persist(PersistOpts::default())
+        .unwrap();
+
+    let (new, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    ask(&new, "b1.example", Action::Resolved, true);
+    new.merge_saved(&saved).unwrap();
+
+    assert_eq!(new.metrics().snapshot().total, 3);
+    assert_eq!(
+        logged_names(&stats),
+        [
+            (1, "a1.example.".to_string()),
+            (2, "a2.example.".to_string()),
+            (3, "b1.example.".to_string())
+        ]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+#[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_record_path -- --ignored --nocapture"]
+/// What one record call costs a worker while the collector keeps up, alone and with others on
+/// their own shards, and what the collector spends on each record it takes.
+fn bench_record_path() {
+    const ROUNDS: usize = 200;
+    // Well inside a shard's cap, so the rounds measure the push and not the drop.
+    const PER_ROUND: usize = 2_000;
+    let name = Name::from_str("bench.example.com").unwrap();
+    let answers: Vec<onetdns_proto::Record> = (1..=2)
+        .map(|i| {
+            onetdns_proto::Record::new(
+                name.clone(),
+                60,
+                onetdns_proto::RData::A(Ipv4Addr::new(192, 0, 2, i)),
+            )
+        })
+        .collect();
+    let diag = || EventDiag {
+        rcode: Rcode::Code(0),
+        answers: crate::querylog::Answers::Records(&answers),
+        upstream: "192.0.2.53:53",
+        flags: flag::RD | flag::EDNS,
+        ..Default::default()
+    };
+    let call = |recorder: &Recorder, i: usize| {
+        recorder.record_detailed(
+            Transport::Do53Udp,
+            Action::Resolved,
+            IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
+            QueryName::Wire(name.as_uncompressed_wire()),
+            Some(RecordType::A),
+            true,
+            true,
+            diag(),
+        );
+    };
+    for threads in [1, 4] {
+        for querylog in [false, true] {
+            let (recorder, _stats) = channel(
+                64,
+                200,
+                0,
+                RecorderOpts {
+                    querylog,
+                    ..RecorderOpts::default()
+                },
+                PersistOpts::default(),
+            );
+            let busy_ns = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| {
+                        let shard = recorder.metrics().shard();
+                        for _ in 0..ROUNDS {
+                            let started = Instant::now();
+                            for i in 0..PER_ROUND {
+                                call(&recorder, i);
+                            }
+                            busy_ns
+                                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            // Untimed: the collector empties the shard before the next round.
+                            while shard.holds_records() {
+                                std::thread::yield_now();
+                            }
+                        }
+                    });
+                }
+            });
+            let calls = (threads * ROUNDS * PER_ROUND) as f64;
+            let snapshot = recorder.metrics().snapshot();
+            eprintln!(
+                "record call: threads={threads} querylog={querylog} {:.0}ns, dropped log={} stat={}",
+                busy_ns.load(Ordering::Relaxed) as f64 / calls,
+                snapshot.dropped_log_events,
+                snapshot.dropped_stat_events
+            );
+        }
+    }
+
+    // `live` adds a subscriber reading every record on its own thread.
+    for (querylog, live) in [(false, false), (true, false), (true, true)] {
+        let metrics = Arc::new(Metrics::default());
+        let top = Mutex::new(TopCounters::default());
+        let recent = Arc::new(Mutex::new(RecentLog::default()));
+        let arrived = Arc::new(Condvar::new());
+        let mut subscriber = QuerySubscription::after(&recent, &arrived, &metrics, None);
+        // The next ID the subscriber reads; 0 once it fell behind.
+        let read_to = AtomicU64::new(1);
+        let stop = AtomicBool::new(false);
+        let disk = Mutex::new(None);
+        let anonymize = AnonymizeState::new(Some(AnonymizePrefixes { v4: 24, v6: 56 }));
+        let retention_ms = AtomicU64::new(0);
+        let log_cap = AtomicUsize::new(2 * PER_ROUND);
+        let collect = Collect {
+            metrics: &metrics,
+            top: &top,
+            recent: &recent,
+            arrived: &arrived,
+            disk: &disk,
+            anonymize: &anonymize,
+            retention_ms: &retention_ms,
+            log_cap: &log_cap,
+        };
+        let mut spare = (Vec::new(), Vec::new());
+        let mut encoded = Vec::new();
+        let bare = EventDiag::default();
+        let full = diag();
+        let mut spent = Duration::ZERO;
+        std::thread::scope(|scope| {
+            if live {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(events) = subscriber.read(Duration::from_millis(10)) else {
+                            read_to.store(0, Ordering::Release);
+                            return;
+                        };
+                        events.for_each(|event| drop(std::hint::black_box(event)));
+                        read_to.store(subscriber.next_id(), Ordering::Release);
+                    }
+                });
+            }
+            for round in 0..ROUNDS {
+                let shard = metrics.shard();
+                for i in 0..PER_ROUND {
+                    encoded.clear();
+                    record::encode(
+                        &mut encoded,
+                        &Entry {
+                            ts_us: 1,
+                            latency_us: 1,
+                            transport: Transport::Do53Udp,
+                            action: Action::Resolved,
+                            client: IpAddr::V4(Ipv4Addr::new(10, 0, (i >> 8) as u8, i as u8)),
+                            qname: Some(name.as_uncompressed_wire()),
+                            qtype: Some(RecordType::A),
+                            stat: true,
+                            diag: if querylog { &full } else { &bare },
+                        },
+                    );
+                    shard
+                        .push(
+                            &encoded,
+                            Transport::Do53Udp,
+                            Action::Resolved,
+                            querylog,
+                            true,
+                        )
+                        .expect("한 라운드가 샤드에 다 들어가야 한다");
+                }
+                let started = Instant::now();
+                assert!(collect.drain(&mut spare));
+                spent += started.elapsed();
+                // Untimed: the subscriber reads the round before the next one comes.
+                let next = (PER_ROUND * (round + 1) + 1) as u64;
+                while live && (1..next).contains(&read_to.load(Ordering::Acquire)) {
+                    std::thread::yield_now();
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        eprintln!(
+            "collector: querylog={querylog} live={live} {:.0}ns per record{}",
+            spent.as_nanos() as f64 / (ROUNDS * PER_ROUND) as f64,
+            if read_to.load(Ordering::Relaxed) == 0 {
+                ", subscriber fell behind"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+#[test]
+fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
+    let querylog = std::env::temp_dir().join(format!(
+        "onetdns-metrics-drain-{}-{}.jsonl",
+        std::process::id(),
+        now_ms()
+    ));
+    let (recorder, stats) = channel(
+        8,
+        8,
+        60,
+        RecorderOpts::default(),
+        PersistOpts {
+            querylog_file: Some(querylog.clone()),
+            flush_secs: 3_600,
+            ..PersistOpts::default()
+        },
+    );
+    let runtime = Arc::downgrade(&recorder._runtime);
+    let name = Name::from_str("drain.example").unwrap();
+    recorder.record(
+        Transport::Do53Udp,
+        Action::Resolved,
+        "127.0.0.1".parse().unwrap(),
+        Some(&name),
+        Some(RecordType::A),
+        true,
+        true,
+    );
+    let clone = recorder.clone();
+    drop(recorder);
+    assert!(runtime.upgrade().is_some());
+
+    let started = Instant::now();
+    drop(clone);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(runtime.upgrade().is_none());
+    assert_eq!(
+        stats.recent(1)[0].name.as_ref().map(Name::to_string),
+        Some("drain.example.".to_string())
+    );
+    let persisted = std::fs::read_to_string(&querylog).unwrap();
+    assert!(persisted.contains("drain.example."));
+    std::fs::remove_file(querylog).unwrap();
+}
+
+#[test]
+/// What is still queued when the process stops reaches the files without waiting for the period.
+fn save_now_writes_what_is_still_queued() {
+    let dir = std::env::temp_dir().join(format!(
+        "onetdns-save-now-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let persist = PersistOpts {
+        querylog_file: Some(dir.join("querylog.jsonl")),
+        stats_file: Some(dir.join("stats.json")),
+        flush_secs: 3_600,
+        querylog_store: None,
+    };
+    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
+    ask(&recorder, "logged.example", Action::Resolved, true);
+    ask(&recorder, "counted.example", Action::Blocked, false);
+    recorder.save_now().unwrap();
+
+    let log = std::fs::read_to_string(dir.join("querylog.jsonl")).unwrap();
+    assert_eq!(
+        log.lines().count(),
+        1,
+        "큐에 있던 질의 로그가 파일에 없다: {log}"
+    );
+    let saved = std::fs::read_to_string(dir.join("stats.json")).unwrap();
+    assert!(
+        saved.contains("\"total\":\"2\""),
+        "총계가 저장되지 않았다: {saved}"
+    );
+    assert!(
+        saved.contains("counted.example"),
+        "슬롯에 남은 통계 이벤트가 상위 목록에 저장되지 않았다: {saved}"
+    );
+    // The last recorder saves once more as it stops, recreating the directory.
+    drop((recorder, stats));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+/// A gap would make subscribers think they missed something.
+fn non_log_events_do_not_gap_log_ids() {
+    let (rec, stats) = channel(32, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    rec.record(
+        Transport::Do53Udp,
+        Action::Resolved,
+        "192.0.2.1".parse().unwrap(),
+        Some(&Name::from_str("a.example").unwrap()),
+        Some(RecordType::A),
+        true,
+        true,
+    );
+
+    rec.record(
+        Transport::Do53Udp,
+        Action::Resolved,
+        "192.0.2.2".parse().unwrap(),
+        Some(&Name::from_str("stat-only.example").unwrap()),
+        Some(RecordType::A),
+        false,
+        true,
+    );
+    rec.record(
+        Transport::Do53Udp,
+        Action::Resolved,
+        "192.0.2.3".parse().unwrap(),
+        Some(&Name::from_str("b.example").unwrap()),
+        Some(RecordType::A),
+        true,
+        true,
+    );
+    for _ in 0..100 {
+        if stats.recent(10).len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let mut ordered = stats.recent(usize::MAX);
+    ordered.reverse();
+    assert_eq!(ordered.len(), 2, "로그 이벤트만 recent에 로드되어야");
+    assert_eq!(
+        ordered[1].id,
+        ordered[0].id + 1,
+        "로그 ID는 연속이어야: 비로그/드롭 이벤트가 틈을 만들면 안 됨"
+    );
+    let mut subscription = stats.subscribe_after(Some(ordered[0].id));
+    assert!(
+        !subscription.replay_gap,
+        "연속 ID이므로 replay_gap이 없어야"
+    );
+    assert_eq!(replayed(&mut subscription).len(), 1);
+}

@@ -10,7 +10,10 @@
 
 mod common;
 
-use common::{collect, is_test_module_file, production_files, production_prefix, read, rel, root};
+use common::{
+    collect, is_test_module_file, production_files, production_prefix, read, rel, root,
+    rust_sources,
+};
 use std::path::PathBuf;
 
 const MIN_LOG_CALLS: usize = 400;
@@ -404,9 +407,11 @@ fn the_structured_logger_keeps_its_fixed_fields() {
         );
     }
 
-    let metrics = read(&root().join("crates/onetdns-control/src/metrics.rs"));
+    let metrics = rust_sources(&["crates/onetdns-control/src/metrics.rs"]);
     assert!(
-        metrics.contains("event = \"metrics.minute_summary\""),
+        metrics
+            .iter()
+            .any(|path| read(path).contains("event = \"metrics.minute_summary\"")),
         "주기 운영 요약 기록이 사라졌습니다"
     );
 }

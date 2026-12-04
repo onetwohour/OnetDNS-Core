@@ -153,17 +153,24 @@ fn bin_source() -> String {
 fn every_control_plane_safeguard_is_present() {
     let repo = root();
     require(&bin_source(), BIN_REQUIRED, "onetdns-bin 관리 평면");
+    // Some required items are test names, so the test files are read too.
+    let sources = |base| {
+        rust_sources(&[base])
+            .iter()
+            .map(|path| read(path))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     require(
-        &read(&repo.join("crates/onetdns-control/src/metrics.rs")),
+        &sources("crates/onetdns-control/src/metrics.rs"),
         METRICS_REQUIRED,
         "통계 수명 주기",
     );
-    // Some required items are test names, so the test files are read too.
-    let api: Vec<String> = rust_sources(&["crates/onetdns-control/src/api.rs"])
-        .iter()
-        .map(|path| read(path))
-        .collect();
-    require(&api.join("\n"), API_REQUIRED, "관리 API");
+    require(
+        &sources("crates/onetdns-control/src/api.rs"),
+        API_REQUIRED,
+        "관리 API",
+    );
     require(
         &read(&repo.join("crates/onetdns-control/src/persist.rs")),
         PERSIST_REQUIRED,

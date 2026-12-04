@@ -1,0 +1,513 @@
+//! The data path's side: recording a query in this worker's shard without blocking, timing the
+//! request, and completing a record with the response size.
+
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Instant;
+
+use onetdns_core::{MutexExt, SnapshotCell, Transport};
+use onetdns_proto::{Name, RecordType};
+
+use super::anonymize::{AnonymizePrefixes, AnonymizeState};
+use super::collector::CollectorEvent;
+use super::ignored::IgnoredNames;
+use super::save::PersistOpts;
+use super::totals::Metrics;
+use super::{now_ms, now_us, retention_cutoff_us, Action, RecorderRuntime};
+use crate::querylog::recent::RecentLog;
+use crate::querylog::record::{self, Entry, EventDiag, Rcode};
+
+thread_local! {
+    static REQUEST_START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static HOLDING_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A shard got its first record while this thread held the wakeup back.
+    static WAKE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Encoding happens here, outside the shard lock.
+    static ENCODED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING: std::cell::RefCell<Pending> = const {
+        std::cell::RefCell::new(Pending {
+            open: false,
+            record: Vec::new(),
+            transport: Transport::Do53Udp,
+            action: Action::Resolved,
+            stat: false,
+        })
+    };
+}
+
+/// The query log record kept by a [`PendingResponse`] on this thread.
+struct Pending {
+    open: bool,
+    /// Empty when none is kept.
+    record: Vec<u8>,
+    transport: Transport,
+    action: Action,
+    stat: bool,
+}
+
+/// Keeps the first query log record this thread makes without a response size until dropped, then
+/// completes it with what [`PendingResponse::sent`] says went out. The structured path records a
+/// query before a transport encodes the response, so the record could not carry it otherwise.
+pub struct PendingResponse<'a> {
+    /// None without a recorder, or inside another one, which then keeps the record.
+    recorder: Option<&'a Recorder>,
+    /// What went out so far; a zone transfer sends several messages.
+    sent: record::Delivery,
+}
+
+impl<'a> PendingResponse<'a> {
+    pub fn open(recorder: Option<&'a Recorder>) -> Self {
+        let recorder = recorder.filter(|_| {
+            PENDING.with_borrow_mut(|pending| !std::mem::replace(&mut pending.open, true))
+        });
+        PendingResponse {
+            recorder,
+            sent: record::Delivery::default(),
+        }
+    }
+
+    /// `wire` is the DNS message that went out, without the transport's framing or encryption.
+    pub fn sent(&mut self, wire: &[u8]) {
+        self.sent.add(wire);
+    }
+}
+
+impl Drop for PendingResponse<'_> {
+    fn drop(&mut self) {
+        let Some(recorder) = self.recorder else {
+            return;
+        };
+        // Drop must not panic, not even at thread exit.
+        let _ = PENDING.try_with(|pending| {
+            let Ok(mut pending) = pending.try_borrow_mut() else {
+                return;
+            };
+            pending.open = false;
+            if pending.record.is_empty() {
+                return;
+            }
+            record::add_response(&mut pending.record, &self.sent);
+            recorder.push(
+                &pending.record,
+                pending.transport,
+                pending.action,
+                true,
+                pending.stat,
+            );
+            pending.record.clear();
+        });
+    }
+}
+
+/// 0 without a running timer.
+fn current_request_latency_us() -> u64 {
+    REQUEST_START
+        .with(|c| c.get())
+        .map(|start| start.elapsed().as_micros().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+/// Scope guard timing a request: sets the thread-local start and restores the previous value on
+/// drop, so nested requests keep the outer start.
+pub struct RequestTimer {
+    prev: Option<Instant>,
+}
+
+impl RequestTimer {
+    pub fn start() -> Self {
+        Self::start_at(Instant::now())
+    }
+
+    /// For passing the exact time the request arrived.
+    pub fn start_at(start: Instant) -> Self {
+        let prev = REQUEST_START.with(|c| c.replace(Some(start)));
+        RequestTimer { prev }
+    }
+
+    pub fn elapsed_us(&self) -> u64 {
+        current_request_latency_us()
+    }
+}
+
+impl Drop for RequestTimer {
+    fn drop(&mut self) {
+        REQUEST_START.with(|c| c.set(self.prev));
+    }
+}
+
+/// The question name, parsed or as the request carried it.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum QueryName<'a> {
+    #[default]
+    None,
+    Name(&'a Name),
+    /// Uncompressed wire form, in any case.
+    Wire(&'a [u8]),
+}
+
+impl QueryName<'_> {
+    fn wire(&self) -> Option<&[u8]> {
+        match self {
+            QueryName::None => None,
+            QueryName::Name(name) => Some(name.as_uncompressed_wire()),
+            QueryName::Wire(wire) => Some(wire),
+        }
+    }
+}
+
+impl<'a> From<Option<&'a Name>> for QueryName<'a> {
+    fn from(name: Option<&'a Name>) -> Self {
+        name.map_or(QueryName::None, QueryName::Name)
+    }
+}
+
+impl<'a> From<&'a Name> for QueryName<'a> {
+    fn from(name: &'a Name) -> Self {
+        QueryName::Name(name)
+    }
+}
+
+#[derive(Clone)]
+pub struct RecorderOpts {
+    pub querylog: bool,
+
+    /// `None` keeps whole addresses.
+    pub anonymize: Option<AnonymizePrefixes>,
+
+    pub ignored: Vec<String>,
+
+    pub stats_retention_secs: u64,
+}
+
+impl Default for RecorderOpts {
+    fn default() -> Self {
+        Self {
+            querylog: true,
+            anonymize: None,
+            ignored: vec![],
+            stats_retention_secs: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+/// The data path's recorder. record calls never block: on a full shard they drop the record and
+/// return.
+pub struct Recorder {
+    pub(super) metrics: Arc<Metrics>,
+    /// Shard wakeups and requests to the collector. A send makes a wakeup system call even with no
+    /// waiter, so only a record entering an empty shard while the collector idles sends one, and
+    /// sustained load touches the channel at most once per drain.
+    pub(super) log_tx: mpsc::SyncSender<CollectorEvent>,
+    /// Set while the collector idles, so the first record must wake it.
+    pub(super) collector_idle: Arc<AtomicBool>,
+    pub(super) querylog: Arc<AtomicBool>,
+
+    /// Whether anything can read what is collected. With neither a management listener nor stats or
+    /// log files, nothing can, and building an event per query is pure waste for a headless
+    /// deployment.
+    ///
+    /// Defaults to true: unless told otherwise, collect.
+    ///
+    /// A live update that adds a management address must set it true. Some update paths do not
+    /// rebuild the generation, so they must set it again in place.
+    pub(super) collecting: Arc<AtomicBool>,
+    /// The collector applies it to every event it takes in.
+    pub(super) anonymize: Arc<AnonymizeState>,
+    pub(super) ignored: Arc<SnapshotCell<IgnoredNames>>,
+
+    /// Whether the ignore list is non-empty; when empty, the list is not even loaded.
+    pub(super) ignored_active: Arc<AtomicBool>,
+    pub(super) log_cap: Arc<AtomicUsize>,
+    pub(super) retention_ms: Arc<AtomicU64>,
+    /// The dashboard reads from here.
+    pub(super) recent: Arc<Mutex<RecentLog>>,
+    /// Background threads, stopped when the last recorder drops.
+    pub(super) _runtime: Arc<RecorderRuntime>,
+}
+
+impl Recorder {
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
+    }
+
+    /// Cumulative stats are kept.
+    pub fn reconfigure(
+        &self,
+        querylog: bool,
+        anonymize: Option<AnonymizePrefixes>,
+        ignored: Vec<String>,
+        log_cap: usize,
+        retention_secs: u64,
+        stats_retention_secs: u64,
+    ) {
+        self.querylog.store(querylog, Ordering::Release);
+        let previous = self.anonymize.swap(anonymize);
+        if let Some(prefixes) = anonymize.filter(|_| previous != anonymize) {
+            let _ = self.log_tx.send(CollectorEvent::Anonymize(prefixes));
+        }
+        let ignored_active = !ignored.is_empty();
+        self.ignored.store(Arc::new(IgnoredNames::new(&ignored)));
+
+        self.ignored_active.store(ignored_active, Ordering::Release);
+        self.log_cap.store(log_cap.max(1), Ordering::Release);
+        let retention_ms = retention_secs.saturating_mul(1000);
+        self.retention_ms.store(retention_ms, Ordering::Release);
+        self.metrics.set_history_retention(stats_retention_secs);
+        self.recent
+            .lock_recover()
+            .trim(log_cap.max(1), retention_cutoff_us(retention_ms));
+    }
+
+    /// Lets callers skip building values only the query log uses; strings built while it is off are
+    /// just thrown away.
+    pub fn querylog_enabled(&self) -> bool {
+        self.querylog.load(Ordering::Acquire)
+    }
+
+    /// `on` when a management listener or a stats or log file exists.
+    pub fn set_collecting(&self, on: bool) {
+        self.collecting.store(on, Ordering::Release);
+    }
+
+    /// Lets callers skip building values only the record uses: naming and reading the clock cost
+    /// something per query, so skip them when nothing can read the result.
+    pub fn collecting(&self) -> bool {
+        self.collecting.load(Ordering::Acquire)
+    }
+
+    /// Counts what is still queued, then returns what a successor process needs to go on counting
+    /// from here: the totals and top lists, the graph history and the query log. The successor
+    /// numbers query log records from here on, so the store takes no more from this process.
+    pub fn export_state(&self) -> Result<Vec<u8>, String> {
+        let (reply, state) = mpsc::sync_channel(1);
+        self.log_tx
+            .send(CollectorEvent::Export(reply))
+            .map_err(|_| COLLECTOR_GONE.to_string())?;
+        state.recv().map_err(|_| COLLECTOR_GONE.to_string())
+    }
+
+    /// Adds a predecessor's `export_state` to what this recorder counted. The recorder must have
+    /// started without saved statistics, or they would be counted twice.
+    pub fn merge_state(&self, state: &[u8]) -> Result<(), String> {
+        let carried = crate::persist::decode_carried(state, Transport::COUNT)?;
+        self.merge(carried)
+    }
+
+    /// Adds the saved statistics and query log, for a predecessor that ended without handing over
+    /// its state. Same precondition as `merge_state`.
+    pub fn merge_saved(&self, persist: &PersistOpts) -> Result<(), String> {
+        let carried = crate::persist::read_saved(
+            persist,
+            self.log_cap.load(Ordering::Acquire).max(1),
+            self.retention_ms.load(Ordering::Acquire),
+            now_ms(),
+            Transport::COUNT,
+        );
+        self.merge(carried)
+    }
+
+    /// Counts what is still queued and writes the files, for a process about to exit: the periodic
+    /// save alone loses up to `persist_flush_secs` of records.
+    pub fn save_now(&self) -> Result<(), String> {
+        let (reply, done) = mpsc::sync_channel(1);
+        self.log_tx
+            .send(CollectorEvent::Save(reply))
+            .map_err(|_| COLLECTOR_GONE.to_string())?;
+        done.recv().map_err(|_| COLLECTOR_GONE.to_string())
+    }
+
+    fn merge(&self, carried: crate::persist::CarriedStats) -> Result<(), String> {
+        let (reply, done) = mpsc::sync_channel(1);
+        self.log_tx
+            .send(CollectorEvent::Merge(Box::new(carried), reply))
+            .map_err(|_| COLLECTOR_GONE.to_string())?;
+        done.recv().map_err(|_| COLLECTOR_GONE.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Derives the rcode and reason from the action and passes on to record_detailed.
+    pub fn record<'n>(
+        &self,
+        transport: Transport,
+        action: Action,
+        client: IpAddr,
+        name: impl Into<QueryName<'n>>,
+        qtype: Option<RecordType>,
+        log_client: bool,
+        stat_client: bool,
+    ) {
+        let (rcode, reason) = match action {
+            Action::ServFail => (Rcode::Code(2), "UNSPECIFIED_SERVFAIL"),
+            Action::Refused | Action::Denied => (Rcode::Code(5), "POLICY_REFUSED"),
+            Action::Blocked => (Rcode::Code(3), "FILTER_BLOCKED"),
+            Action::Throttled => (Rcode::Dropped, "RATE_LIMITED"),
+            _ => (Rcode::Code(0), ""),
+        };
+        self.record_detailed(
+            transport,
+            action,
+            client,
+            name,
+            qtype,
+            log_client,
+            stat_client,
+            EventDiag {
+                rcode,
+                reason,
+                ..Default::default()
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Encodes the query into this worker's shard and returns at once; on a full shard it drops
+    /// the record and counts the drop. Waiting here would turn metric collection into an outage.
+    pub fn record_detailed<'n>(
+        &self,
+        transport: Transport,
+        action: Action,
+        client: IpAddr,
+        name: impl Into<QueryName<'n>>,
+        qtype: Option<RecordType>,
+        log_client: bool,
+        stat_client: bool,
+        diag: EventDiag,
+    ) {
+        // With nothing to read it, do not even count: cumulative metrics are read only through the
+        // management listener, so anything added here would vanish unread.
+        if !self.collecting.load(Ordering::Acquire) {
+            return;
+        }
+        let name = name.into();
+        let ignored = self.is_ignored(name);
+        let log = self.querylog.load(Ordering::Acquire) && log_client && !ignored;
+        let stat = stat_client && !ignored;
+        if !log && !stat {
+            return;
+        }
+        ENCODED.with_borrow_mut(|encoded| {
+            encoded.clear();
+            // The top lists read only the client, the name and the action, so a stats-only record
+            // reads no clock and formats nothing.
+            let bare = EventDiag::default();
+            record::encode(
+                encoded,
+                &Entry {
+                    ts_us: if log { now_us() } else { 0 },
+                    latency_us: if log { current_request_latency_us() } else { 0 },
+                    transport,
+                    action,
+                    client,
+                    qname: name.wire(),
+                    qtype,
+                    stat,
+                    diag: if log { &diag } else { &bare },
+                },
+            );
+            let kept = log
+                && diag.response_size == 0
+                && PENDING.with_borrow_mut(|pending| {
+                    if !pending.open || !pending.record.is_empty() {
+                        return false;
+                    }
+                    std::mem::swap(&mut pending.record, encoded);
+                    pending.transport = transport;
+                    pending.action = action;
+                    pending.stat = stat;
+                    true
+                });
+            if !kept {
+                self.push(encoded, transport, action, log, stat);
+            }
+        });
+    }
+
+    fn push(&self, record: &[u8], transport: Transport, action: Action, log: bool, stat: bool) {
+        let pushed = self
+            .metrics
+            .shard()
+            .push(record, transport, action, log, stat);
+        match pushed {
+            Ok(true) => self.wake(),
+            Ok(false) => {}
+            Err(dropped) => Self::note_full(log, dropped),
+        }
+    }
+
+    /// `dropped` counts one shard, so each shard warns on its own powers of two.
+    fn note_full(log: bool, dropped: u64) {
+        if !dropped.is_power_of_two() {
+            return;
+        }
+        if log {
+            onetdns_core::warn!(
+                event = "querylog.queue_full",
+                dropped,
+                "Query log records are arriving faster than they are collected; some were not recorded"
+            );
+        } else {
+            onetdns_core::warn!(
+                event = "stats.slot_full",
+                dropped,
+                "Statistics are arriving faster than they are collected; some top domain and client counts were lost, but total query counts are intact"
+            );
+        }
+    }
+
+    /// Wakes an idle collector, or leaves that to `release_log` while this thread holds it.
+    fn wake(&self) {
+        if HOLDING_LOG.get() {
+            WAKE_HELD.set(true);
+        } else if self.collector_idle.swap(false, Ordering::AcqRel) {
+            // A full channel means the collector already has work and drains the shards on its
+            // next loop.
+            let _ = self.log_tx.try_send(CollectorEvent::Ready);
+        }
+    }
+
+    /// Until `release_log` on this thread, records still enter the shard but do not wake the
+    /// collector. Waking it is a system call, which a worker holding responses it has yet to send
+    /// should not wait for.
+    pub fn hold_log(&self) {
+        HOLDING_LOG.set(true);
+    }
+
+    /// Stops holding, and wakes the collector if a record arrived meanwhile.
+    pub fn release_log(&self) {
+        HOLDING_LOG.set(false);
+        if WAKE_HELD.replace(false) {
+            self.wake();
+        }
+    }
+
+    pub fn record_latency_for<'n>(
+        &self,
+        micros: u64,
+        stat_client: bool,
+        name: impl Into<QueryName<'n>>,
+    ) {
+        if !stat_client || self.is_ignored(name.into()) {
+            return;
+        }
+        self.metrics.shard().add_latency(micros);
+    }
+
+    /// A missing name never matches.
+    fn is_ignored(&self, name: QueryName<'_>) -> bool {
+        self.ignored_active.load(Ordering::Acquire)
+            && name
+                .wire()
+                .is_some_and(|wire| self.ignored.load().matches(wire))
+    }
+
+    pub fn record_cache(&self, hit: bool) {
+        self.metrics.shard().count_cache(hit);
+    }
+}
+
+const COLLECTOR_GONE: &str = "The statistics thread is not running";
+
+#[cfg(test)]
+mod tests;
