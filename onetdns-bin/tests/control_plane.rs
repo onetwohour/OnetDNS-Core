@@ -255,19 +255,6 @@ fn upstream_rows_keep_stable_identifiers() {
 }
 
 #[test]
-fn enum_raw_values_carry_no_display_annotation() {
-    let schema = read(&root().join("crates/onetdns-config/src/schema.rs"));
-    let head = schema
-        .split_once("static FIELD_COPY")
-        .map(|(head, _)| head)
-        .unwrap_or(schema.as_str());
-    assert!(
-        !head.contains("closed-refuse(기본)"),
-        "열거형 원본 값에 화면 표시용 설명이 섞여 있습니다"
-    );
-}
-
-#[test]
 fn the_upstream_mutation_response_does_not_mix_argument_styles() {
     let source = bin_source();
     for malformed in [

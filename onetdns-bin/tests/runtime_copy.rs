@@ -54,7 +54,7 @@ const TERSE_DIAGNOSTICS: &[&str] = &[
 ];
 
 /// Its Korean is translation data for the dashboard, not server text.
-const LOCALIZATION_SOURCES: &[&str] = &["crates/onetdns-config/src/schema.rs"];
+const LOCALIZATION_SOURCES: &[&str] = &["crates/onetdns-config/src/schema/copy.rs"];
 
 /// Messages that are only a value, with nothing saying what it is.
 const DYNAMIC_ONLY: &[&str] = &["{label}", "{warning}", "{error}"];

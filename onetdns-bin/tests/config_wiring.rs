@@ -23,7 +23,7 @@ fn dead_fields<'a>(fields: &[&'a str], external: &str, logic: &str) -> Vec<&'a s
 fn every_config_key_is_wired_to_behavior() {
     let config = root().join("crates/onetdns-config/src");
     let settings = rust_sources(&["crates/onetdns-config/src/settings.rs"]);
-    let table: Vec<_> = ["key.rs", "keys.rs", "schema.rs"]
+    let table: Vec<_> = ["key.rs", "keys.rs", "schema.rs", "schema/copy.rs"]
         .into_iter()
         .map(|file| config.join(file))
         .chain(settings.iter().cloned())

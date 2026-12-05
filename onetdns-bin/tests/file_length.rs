@@ -13,7 +13,6 @@ const LIMIT: usize = 1500;
 const OVER: &[(&str, usize)] = &[
     ("crates/onetdns-cluster/src/raft.rs", 3401),
     ("crates/onetdns-cluster/src/transport.rs", 2973),
-    ("crates/onetdns-config/src/schema.rs", 3602),
     ("crates/onetdns-control/dashboard/app.js", 3041),
     ("crates/onetdns-dnssec/src/sign.rs", 1796),
     ("crates/onetdns-filter/src/cache.rs", 2299),
@@ -38,8 +37,9 @@ const OVER: &[(&str, usize)] = &[
     ("onetdns-bin/tests/live_matrix/main.rs", 2261),
 ];
 
-/// Dictionaries, one entry per line.
+/// Dictionaries: the settings editor's copy and the dashboard's strings.
 const DATA: &[&str] = &[
+    "crates/onetdns-config/src/schema/copy.rs",
     "crates/onetdns-control/dashboard/i18n/en.js",
     "crates/onetdns-control/dashboard/i18n/ja.js",
     "crates/onetdns-control/dashboard/i18n/ko.js",

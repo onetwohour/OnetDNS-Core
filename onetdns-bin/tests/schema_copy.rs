@@ -88,8 +88,8 @@ const GENERATED_JA: &[&str] = &[
     "querylog",
 ];
 
-fn schema() -> String {
-    read(&root().join("crates/onetdns-config/src/schema.rs"))
+fn copy_source() -> String {
+    read(&root().join("crates/onetdns-config/src/schema/copy.rs"))
 }
 
 /// Reads a string literal from just after its opening quote. Returns the contents and the position
@@ -199,7 +199,7 @@ fn has_word(text: &str, words: &[&str]) -> bool {
 
 #[test]
 fn every_field_has_exactly_one_copy_entry() {
-    let source = schema();
+    let source = copy_source();
     let keys: Vec<&str> = onetdns_config::KEYS.iter().map(|key| key.name).collect();
     let entries = copies(&source);
     assert!(
@@ -235,7 +235,7 @@ fn every_field_has_exactly_one_copy_entry() {
 
 #[test]
 fn every_copy_is_specific_enough() {
-    let source = schema();
+    let source = copy_source();
     let mut bad = Vec::new();
     for entry in copies(&source) {
         for (index, language) in [(0, "ko"), (1, "en"), (2, "ja"), (3, "zh")] {
@@ -291,7 +291,7 @@ fn every_copy_is_specific_enough() {
 
 #[test]
 fn no_description_is_pasted_across_many_fields() {
-    let source = schema();
+    let source = copy_source();
     let entries = copies(&source);
     let mut repeated = Vec::new();
     for (index, language) in [(0, "ko"), (1, "en"), (2, "ja"), (3, "zh")] {
@@ -328,10 +328,10 @@ fn every_enum_value_has_a_label() {
     }
 
     // The arms of `enum_label_i18n`, so a label left for a value no key takes is found too.
-    let source = schema();
+    let source = copy_source();
     let start = source
         .find("fn enum_label_i18n")
-        .expect("schema.rs 에서 enum_label_i18n 을 찾지 못했습니다");
+        .expect("copy.rs 에서 enum_label_i18n 을 찾지 못했습니다");
     let end = source[start..]
         .find("\n}\n")
         .map_or(source.len(), |offset| start + offset);
