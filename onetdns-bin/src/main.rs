@@ -215,7 +215,11 @@ fn main() -> BoxResult<()> {
             let _ = no_supervisor;
             serve_directly(config, no_web)
         }
-        Command::Query { name, qtype } => query(name, qtype),
+        Command::Query {
+            name,
+            qtype,
+            config,
+        } => query(name, qtype, config.or_else(existing_auto_config)),
         Command::Cert {
             host,
             cert_out,

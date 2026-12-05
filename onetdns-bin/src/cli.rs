@@ -13,6 +13,7 @@ pub(crate) enum Command {
     Query {
         name: String,
         qtype: Option<String>,
+        config: Option<PathBuf>,
     },
     Cert {
         host: String,
@@ -92,7 +93,7 @@ Usage:
   OnetDNS run [--config PATH] [--no-web]   # Same as the default, stated explicitly
 
 Management commands (require --cli):
-  OnetDNS --cli query NAME [--type TYPE]
+  OnetDNS --cli query NAME [--type TYPE] [--config PATH]
   OnetDNS --cli cert --host HOST [--cert-out PATH] [--key-out PATH]
   OnetDNS --cli stats|reload|top [--config PATH] [--url URL] [--token TOKEN]
   OnetDNS --cli block DOMAIN [ctl options]
@@ -108,11 +109,11 @@ Notes:
              systemd unit, or a launchd daemon. Windows asks for administrator
              rights. Linux and macOS need sudo and --config. run is for the
              Windows service manager only.
-  query      Asks the configured upstream directly, not the running server.
+  query      Asks the configured upstreams directly, not the running server.
              It skips access control, filters, and the cache, so the answer can
              differ from what the server would return.
-  --config   Without it, check, update, and the commands that call the running
-             server read the config file OnetDNS uses without --config.
+  --config   Without it, check, query, update, and the commands that call the
+             running server read the config file OnetDNS uses without --config.
   --no-web   Start only the DNS server, without the default web dashboard (headless).
              A control_listen setting in the config always takes precedence.
   --no-supervisor  Run the server without its supervisor process, which restarts it
@@ -138,11 +139,11 @@ const VALUE_FLAGS: &[&str] = &[
 
 const CTL_FLAGS: &[&str] = &["--config", "--url", "--token"];
 
-/// Every long flag each command accepts. Unknown flags are rejected: a mistyped `query` option
-/// would otherwise pass the default upstream's answer off as this server's.
+/// Every long flag each command accepts. Unknown flags are rejected: a mistyped `--config` would
+/// otherwise run the command against another config without a word.
 const COMMAND_FLAGS: &[(&str, &[&str])] = &[
     ("run", &["--config", "--no-web", "--no-supervisor"]),
-    ("query", &["--type"]),
+    ("query", &["--type", "--config"]),
     ("cert", &["--host", "--cert-out", "--key-out"]),
     ("stats", CTL_FLAGS),
     ("reload", CTL_FLAGS),
@@ -292,6 +293,7 @@ fn parse_subcommand(sub: &str, rest: &[String]) -> Result<Command, String> {
         "query" => Ok(Command::Query {
             name: positional(rest).ok_or("query needs a domain to look up")?,
             qtype: opt_val(rest, "--type"),
+            config: opt_path(rest, "--config"),
         }),
         "cert" => Ok(Command::Cert {
             host: opt_val(rest, "--host").ok_or("cert needs the --host option")?,

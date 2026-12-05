@@ -20,10 +20,10 @@ OnetDNS normally starts a supervisor and DNS worker. `--no-supervisor` is a life
 ```sh
 OnetDNS --cli check --config /etc/OnetDNS/OnetDNS.toml
 OnetDNS --cli services
-OnetDNS --cli query example.com --type AAAA
+OnetDNS --cli query example.com --type AAAA --config /etc/OnetDNS/OnetDNS.toml
 ```
 
-`--cli query` bypasses the running server’s filters, ACLs, client policy, and cache. Use `dig @SERVER NAME TYPE` to exercise its DNS listener.
+`--cli query` asks the upstreams in the config file, or in the file OnetDNS uses by default when `--config` is omitted. It bypasses the running server’s filters, ACLs, client policy, and cache. Use `dig @SERVER NAME TYPE` to exercise its DNS listener.
 
 ## Commands that contact the running control server
 

@@ -267,11 +267,11 @@ pub(crate) fn list_services() -> BoxResult<()> {
     Ok(())
 }
 
-/// Asks the configured upstreams directly, not the running server, so access control, filters,
+/// Asks the upstreams in `config` directly, not the running server, so access control, filters,
 /// cache and backends are bypassed; send a real query to the listen address to see what the
 /// server answers. `qtype` defaults to A.
-pub(crate) fn query(name: String, qtype: Option<String>) -> BoxResult<()> {
-    let cfg = Config::default();
+pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>) -> BoxResult<()> {
+    let cfg = Config::load_or_default(config.as_deref())?;
     let ups = upstream::native_upstreams(
         &cfg.upstreams,
         &cfg.upstream_urls,
@@ -306,4 +306,49 @@ pub(crate) fn query(name: String, qtype: Option<String>) -> BoxResult<()> {
         println!("{}\t{}\t{:?}\t{:?}", r.name, r.ttl, r.rtype, r.rdata);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::UdpSocket;
+
+    use super::*;
+
+    #[test]
+    /// The defaults are public resolvers, so a query that reaches this upstream read the file.
+    fn query_asks_the_upstreams_in_the_config_file() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        upstream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "onetdns-query-{}-{:016x}.toml",
+            std::process::id(),
+            u64::from_le_bytes(onetdns_core::random_array())
+        ));
+        let addr = upstream.local_addr().unwrap();
+        std::fs::write(&path, format!("upstream_urls = [\"udp://{addr}\"]\n")).unwrap();
+        let asked = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, from) = upstream.recv_from(&mut buf).ok()?;
+            let request = onetdns_proto::Message::parse(&buf[..n]).ok()?;
+            let mut reply = onetdns_proto::Message::default();
+            reply.header.id = request.header.id;
+            reply.header.response = true;
+            reply.questions = request.questions.clone();
+            upstream.send_to(&reply.try_encode().ok()?, from).ok()?;
+            let name = request.questions.first()?.name.to_string();
+            Some(name.to_ascii_lowercase())
+        });
+
+        let result = query("asked.test".to_string(), None, Some(path.clone()));
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(result.is_ok(), "질의가 실패했습니다: {result:?}");
+        assert_eq!(
+            asked.join().unwrap().as_deref(),
+            Some("asked.test."),
+            "설정 파일의 upstream 에 묻지 않았습니다"
+        );
+    }
 }
