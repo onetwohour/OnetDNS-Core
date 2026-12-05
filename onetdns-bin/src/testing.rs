@@ -11,11 +11,9 @@ use onetdns_core::MutexExt;
 /// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;
 
-/// A TCP/UDP socket pair on one port. A port free for TCP may still fail for UDP: in use by
-/// someone else, or on Windows a permission error inside a Hyper-V reserved range; either way
-/// the next number is tried. Mismatched TCP sockets are held until success, or the OS would
-/// hand out the same number again. Ephemeral ports come in order and reserved ranges are
-/// contiguous, so the attempts must outnumber the longest range.
+/// A TCP/UDP socket pair on one port. A port may be taken for either protocol, or on Windows
+/// fall in a Hyper-V reserved range that spans hundreds of ports. Ports are drawn at random,
+/// so such a range costs one attempt rather than its length.
 pub(crate) fn tcp_udp_test_listeners() -> (
     std::net::TcpListener,
     std::net::UdpSocket,
@@ -23,23 +21,23 @@ pub(crate) fn tcp_udp_test_listeners() -> (
 ) {
     use std::io::ErrorKind;
 
-    // Enough attempts to walk past a contiguous reserved range.
-    const ATTEMPTS: usize = 512;
-
-    let mut taken = Vec::new();
-    for _ in 0..ATTEMPTS {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        match std::net::UdpSocket::bind(address) {
+    let taken = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+        )
+    };
+    for _ in 0..64 {
+        let port = 49152 + u16::from_ne_bytes(onetdns_core::random_array()) % 16384;
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let listener = match std::net::TcpListener::bind(address) {
+            Ok(listener) => listener,
+            Err(error) if taken(&error) => continue,
+            Err(error) => panic!("테스트용 TCP 소켓을 열지 못했습니다: {error}"),
+        };
+        match UdpSocket::bind(address) {
             Ok(udp) => return (listener, udp, address),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::AddrInUse | ErrorKind::PermissionDenied
-                ) =>
-            {
-                taken.push(listener)
-            }
+            Err(error) if taken(&error) => continue,
             Err(error) => panic!("TCP와 함께 쓸 UDP 소켓을 열지 못했습니다: {error}"),
         }
     }

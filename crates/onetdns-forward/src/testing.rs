@@ -142,36 +142,39 @@ pub(crate) fn query(name: &str) -> Message {
     Message::query(0xBEEF, Name::from_str(name).unwrap(), RecordType::A)
 }
 
-/// Fake upstream answering over UDP and TCP on one port. A port free for TCP may still fail for
-/// UDP: on Windows, ranges reserved by Hyper-V give permission denied, and those ranges differ
-/// per protocol. Ephemeral ports come out in order, so the mismatched TCP sockets are held
-/// while walking past the range. `udp_reply` builds the UDP answer; TCP always gives a full
-/// answer with 9.9.9.9.
-pub(crate) fn spawn_udp_tcp_upstream(udp_reply: fn(&Message) -> Vec<u8>) -> SocketAddr {
-    /// Enough to walk past a contiguous reserved range.
-    const ATTEMPTS: usize = 512;
+/// A TCP/UDP socket pair on one port. A port may be taken for either protocol, or on Windows
+/// fall in a Hyper-V reserved range that spans hundreds of ports. Ports are drawn at random,
+/// so such a range costs one attempt rather than its length.
+fn tcp_udp_listeners() -> (TcpListener, UdpSocket, SocketAddr) {
+    use std::io::ErrorKind;
 
-    let mut pair = None;
-    let mut last_error = None;
-    let mut taken = Vec::new();
-    for _ in 0..ATTEMPTS {
-        let tcp = TcpListener::bind("127.0.0.1:0").expect("TCP 바인딩");
-        let addr = tcp.local_addr().expect("TCP 주소");
+    let taken = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            ErrorKind::AddrInUse | ErrorKind::PermissionDenied
+        )
+    };
+    for _ in 0..64 {
+        let port = 49152 + u16::from_ne_bytes(onetdns_core::random_array()) % 16384;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let tcp = match TcpListener::bind(addr) {
+            Ok(tcp) => tcp,
+            Err(error) if taken(&error) => continue,
+            Err(error) => panic!("TCP 바인딩 실패: {error}"),
+        };
         match UdpSocket::bind(addr) {
-            Ok(udp) => {
-                pair = Some((tcp, udp, addr));
-                break;
-            }
-            Err(error) => {
-                last_error = Some(error);
-                taken.push(tcp);
-            }
+            Ok(udp) => return (tcp, udp, addr),
+            Err(error) if taken(&error) => continue,
+            Err(error) => panic!("TCP 와 같은 포트의 UDP 바인딩 실패: {error}"),
         }
     }
-    let (tcp, udp, addr) = pair
-        .unwrap_or_else(|| panic!("같은 포트 UDP/TCP 바인딩 {ATTEMPTS}회 실패: {last_error:?}"));
-    drop(taken);
+    panic!("TCP 와 UDP 가 함께 비어 있는 포트를 찾지 못했다");
+}
 
+/// Fake upstream answering over UDP and TCP on one port. `udp_reply` builds the UDP answer; TCP
+/// always gives a full answer with 9.9.9.9.
+pub(crate) fn spawn_udp_tcp_upstream(udp_reply: fn(&Message) -> Vec<u8>) -> SocketAddr {
+    let (tcp, udp, addr) = tcp_udp_listeners();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
