@@ -3142,10 +3142,7 @@ mod tests {
             key_tag: 59829,
             algorithm: 18,
             digest_type: 2,
-            digest: (0..digest.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&digest[i..i + 2], 16).unwrap())
-                .collect(),
+            digest: onetdns_core::from_hex(digest).unwrap(),
         };
         assert_eq!(verify_ds(&ds, &key, &owner), Ok(()));
 
