@@ -581,12 +581,7 @@ impl NativeServer {
             let Some(key_name) = onetdns_dnssec::tsig::peek_key_name(request) else {
                 return Err(edns_error_resp(request, ResponseCode::FormErr, edns_buffer));
             };
-            let key = authority
-                .tsig_keys
-                .iter()
-                .find(|key| key.name.eq_ignore_case(&key_name))
-                .cloned();
-            let Some(key) = key else {
+            let Some(key) = crate::tsig::find_name(&authority.tsig_keys, &key_name).cloned() else {
                 let request_tsig = match onetdns_dnssec::tsig::request_data(request) {
                     Ok(data) => data,
                     Err(_) => {

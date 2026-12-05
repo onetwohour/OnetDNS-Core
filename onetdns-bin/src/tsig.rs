@@ -1,7 +1,8 @@
-//! The config's TSIG keys, found by the name a secondary zone, catalog or NOTIFY target gives.
+//! The config's TSIG keys, and finding one by name.
 
 use onetdns_config::Config;
 use onetdns_dnssec::tsig::TsigKey;
+use onetdns_proto::Name;
 
 pub(crate) fn keys(cfg: &Config) -> Result<Vec<TsigKey>, String> {
     let mut keys = Vec::new();
@@ -13,9 +14,14 @@ pub(crate) fn keys(cfg: &Config) -> Result<Vec<TsigKey>, String> {
     Ok(keys)
 }
 
+/// [`find_name`] for a name a secondary zone, catalog or NOTIFY target writes in the config.
 pub(crate) fn find<'a>(keys: &'a [TsigKey], name: Option<&str>) -> Option<&'a TsigKey> {
-    let name = onetdns_proto::Name::from_str(name?.trim()).ok()?;
-    keys.iter().find(|key| key.name.eq_ignore_case(&name))
+    find_name(keys, &Name::from_str(name?.trim()).ok()?)
+}
+
+/// The key called `name`; names compare without case.
+pub(crate) fn find_name<'a>(keys: &'a [TsigKey], name: &Name) -> Option<&'a TsigKey> {
+    keys.iter().find(|key| key.name.eq_ignore_case(name))
 }
 
 #[cfg(test)]
