@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use onetdns_http2::server::get_dns_param;
 use onetdns_http2::valid_header_field;
 
 use crate::conn::{ClosePeriod, Connection, QuicError, Role};
@@ -587,36 +588,6 @@ fn send_critical(conn: &mut Connection, id: u64, data: &[u8]) -> Result<(), Quic
     }
 }
 
-fn base64url_decode(input: &[u8]) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'-' => Some(62),
-            b'_' => Some(63),
-            _ => None,
-        }
-    }
-    if input.is_empty() || input.len() % 4 == 1 || input.contains(&b'=') {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for &c in input {
-        let v = val(c)? as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1u32 << bits).wrapping_sub(1);
-        }
-    }
-    (acc == 0).then_some(out)
-}
-
 #[derive(Default)]
 struct ReqBuf {
     buf: Vec<u8>,
@@ -848,24 +819,15 @@ fn extract_dns_request(dec: &mut qpack::Decoder, sid: u64, buf: &[u8]) -> Extrac
             if !body.is_empty() || content_length.is_some_and(|length| length != 0) {
                 return Extracted::Bad;
             }
-            let p = path;
-            let Some(query) = p.split(|&c| c == b'?').nth(1) else {
-                return Extracted::Bad;
-            };
-            for kv in query.split(|&c| c == b'&') {
-                if let Some(v) = kv.strip_prefix(b"dns=") {
-                    return match base64url_decode(v) {
-                        Some(d) if d.len() <= MAX_DNS_BODY => Extracted::Done(H3DnsRequest {
-                            stream_id: sid,
-                            wire: d,
-                            path: p,
-                            client_id,
-                        }),
-                        Some(_) | None => Extracted::Bad,
-                    };
-                }
+            match get_dns_param(&path) {
+                Some(wire) if wire.len() <= MAX_DNS_BODY => Extracted::Done(H3DnsRequest {
+                    stream_id: sid,
+                    wire,
+                    path,
+                    client_id,
+                }),
+                _ => Extracted::Bad,
             }
-            Extracted::Bad
         }
         _ => Extracted::Refused(b"405"),
     }
@@ -1750,6 +1712,47 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn get_carries_the_query_in_the_dns_parameter() {
+        let get = |path: &[u8], body: &[u8]| {
+            let mut buf = Vec::new();
+            let headers: [(&[u8], &[u8]); 4] = [
+                (b":method", b"GET"),
+                (b":scheme", b"https"),
+                (b":authority", b"dns.test"),
+                (b":path", path),
+            ];
+            encode_frame(&mut buf, FRAME_HEADERS, &encoded_headers(&headers));
+            if !body.is_empty() {
+                encode_frame(&mut buf, FRAME_DATA, body);
+            }
+            extract_dns_request(&mut qpack::Decoder::new(4096), 0, &buf)
+        };
+        let path = b"/dns-query/kids?ct&dns=AAABAAAB";
+        let Extracted::Done(request) = get(path, b"") else {
+            panic!("dns 매개변수로 온 질의를 받지 않았습니다");
+        };
+        assert_eq!(request.wire, [0, 0, 1, 0, 0, 1]);
+        assert_eq!(request.path, path);
+        assert_eq!(request.client_id.as_deref(), Some("kids"));
+
+        for path in [
+            &b"/dns-query"[..],
+            b"/dns-query?name=x",
+            b"/dns-query?dns=A==",
+        ] {
+            assert!(
+                matches!(get(path, b""), Extracted::Bad),
+                "{}",
+                String::from_utf8_lossy(path)
+            );
+        }
+        assert!(
+            matches!(get(b"/dns-query?dns=AAABAAAB", b"body"), Extracted::Bad),
+            "GET 에 본문이 붙었습니다"
+        );
+    }
+
     fn encoded_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
         qpack::Encoder::new().encode_field_section(headers).0
     }
@@ -2370,19 +2373,6 @@ mod tests {
             }
         }
         assert!(rejected);
-    }
-
-    #[test]
-    fn base64url_roundtrip_known() {
-        assert_eq!(base64url_decode(b"YWJj").unwrap(), b"abc");
-
-        assert_eq!(base64url_decode(b"YQ").unwrap(), b"a");
-
-        assert_eq!(base64url_decode(b"-_8").unwrap(), vec![0xfb, 0xff]);
-
-        assert!(base64url_decode(b"YQ==").is_none());
-        assert!(base64url_decode(b"A").is_none());
-        assert!(base64url_decode(b"YR").is_none());
     }
 
     #[test]

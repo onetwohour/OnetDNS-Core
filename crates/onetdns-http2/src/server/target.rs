@@ -22,8 +22,8 @@ pub fn match_doh_path(path_only: &[u8], expected: &str) -> Option<Option<String>
     Some(Some(std::str::from_utf8(segment).ok()?.to_string()))
 }
 
-/// Decoded value of the `dns` query parameter.
-pub(crate) fn get_dns_param(path: &[u8]) -> Option<Vec<u8>> {
+/// Decoded value of the `dns` query parameter; DoH3 reads GET requests through it too.
+pub fn get_dns_param(path: &[u8]) -> Option<Vec<u8>> {
     let q = path.split(|&b| b == b'?').nth(1)?;
     for kv in q.split(|&b| b == b'&') {
         if let Some(v) = kv.strip_prefix(b"dns=") {
@@ -94,6 +94,9 @@ mod tests {
         let data = vec![0u8, 1, 2, 250, 255, 128, 64];
         let enc = base64url_encode(&data);
         assert_eq!(base64url_decode(enc.as_bytes()).unwrap(), data);
+        assert_eq!(base64url_decode(b"YWJj").unwrap(), b"abc");
+        assert_eq!(base64url_decode(b"YQ").unwrap(), b"a");
+        assert_eq!(base64url_decode(b"-_8").unwrap(), [0xfb, 0xff]);
         assert!(base64url_decode(b"YQ==").is_none());
         assert!(base64url_decode(b"A").is_none());
         assert!(base64url_decode(b"YR").is_none());

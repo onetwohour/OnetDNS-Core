@@ -17,8 +17,7 @@ pub use oblivious::{
     ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE,
     OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
-pub(crate) use target::get_dns_param;
-pub use target::match_doh_path;
+pub use target::{get_dns_param, match_doh_path};
 pub use web::Web;
 
 use std::borrow::Cow;
