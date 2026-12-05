@@ -1,0 +1,343 @@
+//! Incremental zone transfer (RFC 1995): telling a change list from a full zone, and applying the
+//! changes.
+
+use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo, MAX_AXFR_RECORDS};
+use crate::zones::serial_gt;
+
+pub(super) enum IxfrFetchResult {
+    Unchanged,
+    Incremental(onetdns_authority::Zone),
+    Full(onetdns_authority::Zone),
+}
+
+#[derive(Clone, Copy)]
+enum IxfrWireMode {
+    Undecided,
+    Full,
+    Delete,
+    /// Carries the serial of that change.
+    Add(u32),
+}
+
+/// Tracks only the shape, continuity, and end of the IXFR stream.
+pub(super) struct IxfrSequence {
+    origin: onetdns_proto::Name,
+    client_serial: u32,
+    record_count: usize,
+    mode: IxfrWireMode,
+    server_serial: Option<u32>,
+    /// A single SOA saying nothing changed.
+    unchanged: bool,
+    opening_soa: Option<onetdns_proto::Record>,
+}
+
+impl IxfrSequence {
+    pub(super) fn new(current: &onetdns_authority::Zone) -> Self {
+        Self {
+            origin: current.origin().clone(),
+            client_serial: current.soa().serial,
+            record_count: 0,
+            mode: IxfrWireMode::Undecided,
+            server_serial: None,
+            unchanged: false,
+            opening_soa: None,
+        }
+    }
+
+    /// Whether the IXFR stream has ended.
+    pub(super) fn accept(&mut self, message: &onetdns_proto::Message) -> Result<bool, String> {
+        use onetdns_proto::{DnsClass, RecordType};
+
+        let answer_count = message.answers.len();
+        for (index, record) in message.answers.iter().enumerate() {
+            if self.record_count >= MAX_AXFR_RECORDS {
+                return Err("IXFR response has too many records".to_string());
+            }
+            let last_in_message = index + 1 == answer_count;
+            let is_apex_soa = record.rtype == RecordType::SOA
+                && record.class == DnsClass::IN
+                && record.name.eq_ignore_case(&self.origin);
+            if record.rtype == RecordType::SOA && !is_apex_soa {
+                return Err("IXFR contains an SOA outside the apex".to_string());
+            }
+            if self.record_count == 0 {
+                if !is_apex_soa {
+                    return Err(
+                        "The first record of an IXFR response must be the zone apex SOA"
+                            .to_string(),
+                    );
+                }
+                let serial = record_soa_serial(record).ok_or_else(|| {
+                    "Could not parse the first SOA of the IXFR response".to_string()
+                })?;
+                if serial != self.client_serial && !serial_gt(serial, self.client_serial) {
+                    return Err(
+                        "The IXFR response serial is older than the requesting client's serial"
+                            .to_string(),
+                    );
+                }
+                self.server_serial = Some(serial);
+                self.opening_soa = Some(record.clone());
+                self.record_count += 1;
+                continue;
+            }
+
+            match self.mode {
+                IxfrWireMode::Undecided => {
+                    if is_apex_soa {
+                        let serial = record_soa_serial(record).ok_or_else(|| {
+                            "Could not parse an SOA in the IXFR response".to_string()
+                        })?;
+                        if serial == self.client_serial
+                            && self
+                                .server_serial
+                                .is_some_and(|current| current != self.client_serial)
+                        {
+                            self.mode = IxfrWireMode::Delete;
+                        } else {
+                            self.mode = IxfrWireMode::Full;
+                        }
+                    } else {
+                        self.mode = IxfrWireMode::Full;
+                    }
+                }
+                IxfrWireMode::Full => {}
+                IxfrWireMode::Delete => {
+                    if is_apex_soa {
+                        let serial = record_soa_serial(record).ok_or_else(|| {
+                            "Could not parse the new SOA in the IXFR response".to_string()
+                        })?;
+                        self.mode = IxfrWireMode::Add(serial);
+                    }
+                }
+                IxfrWireMode::Add(latest) => {
+                    if is_apex_soa {
+                        let serial = record_soa_serial(record).ok_or_else(|| {
+                            "Could not parse the SOA of an IXFR change section".to_string()
+                        })?;
+                        if Some(latest) == self.server_serial {
+                            let opening = self
+                                .opening_soa
+                                .as_ref()
+                                .expect("The first IXFR record was stored above");
+                            if Some(serial) != self.server_serial
+                                || !xfr_rr_equal(record, opening)
+                                || !last_in_message
+                            {
+                                return Err(
+                                    "The last SOA of the IXFR response does not match the opening SOA"
+                                        .to_string(),
+                                );
+                            }
+                            self.record_count += 1;
+                            return Ok(true);
+                        }
+                        if serial != latest {
+                            return Err(
+                                "The serial of an IXFR change does not follow the previous change"
+                                    .to_string(),
+                            );
+                        }
+                        self.mode = IxfrWireMode::Delete;
+                    }
+                }
+            }
+
+            if matches!(self.mode, IxfrWireMode::Full) && is_apex_soa {
+                let opening = self
+                    .opening_soa
+                    .as_ref()
+                    .expect("The first IXFR record was stored above");
+                if xfr_rr_equal(record, opening) {
+                    if !last_in_message {
+                        return Err("Records remain after the last SOA of an IXFR response that fell back to a full transfer".to_string());
+                    }
+                    self.record_count += 1;
+                    return Ok(true);
+                }
+            }
+            self.record_count += 1;
+        }
+
+        if self.record_count == 1 && self.server_serial == Some(self.client_serial) {
+            self.unchanged = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn record_soa_serial(record: &onetdns_proto::Record) -> Option<u32> {
+    match &record.rdata {
+        onetdns_proto::RData::Soa(soa) => Some(soa.serial),
+        _ => None,
+    }
+}
+
+pub(super) fn ixfr_fetch_prepared(
+    current: &onetdns_authority::Zone,
+    tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
+    prepared: PreparedXfrIo,
+) -> Result<IxfrFetchResult, String> {
+    collect_ixfr(current, |accept| {
+        xfr_exchange_prepared(prepared, tsig, accept)
+    })
+}
+
+pub(super) fn build_ixfr_query(
+    current: &onetdns_authority::Zone,
+) -> Result<onetdns_proto::Message, String> {
+    use onetdns_proto::{DnsClass, Message, Question, RecordType};
+
+    let origin = current.origin();
+    let mut query = Message::default();
+    query.header.id = 0x4946;
+    query.questions.push(Question {
+        name: origin.clone(),
+        qtype: RecordType(251),
+        qclass: DnsClass::IN,
+    });
+    let client_soa = current
+        .axfr_records_iter()
+        .next()
+        .ok_or_else(|| "The IXFR request has no client SOA record".to_string())?;
+    query.authorities.push(client_soa);
+    Ok(query)
+}
+
+/// The primary may send the whole zone instead of changes; the shape tells which.
+fn collect_ixfr(
+    current: &onetdns_authority::Zone,
+    exchange: impl FnOnce(
+        &mut dyn FnMut(&onetdns_proto::Message) -> Result<bool, String>,
+    ) -> Result<(), String>,
+) -> Result<IxfrFetchResult, String> {
+    let origin = current.origin();
+    let mut records = Vec::new();
+    let mut sequence = IxfrSequence::new(current);
+    exchange(&mut |message| {
+        let complete = sequence.accept(message)?;
+        records.extend(message.answers.iter().cloned());
+        Ok(complete)
+    })?;
+
+    if sequence.unchanged {
+        return Ok(IxfrFetchResult::Unchanged);
+    }
+    if matches!(sequence.mode, IxfrWireMode::Full) {
+        let zone = onetdns_authority::Zone::from_records(records)
+            .map_err(|error| format!("Zone data was invalid while handling the IXFR response as a full transfer: {error}"))?;
+        if !zone.origin().eq_ignore_case(origin)
+            || zone.soa().serial != sequence.server_serial.unwrap_or(0)
+        {
+            return Err("The zone name or serial of an IXFR response that fell back to a full transfer does not match the request".to_string());
+        }
+        return Ok(IxfrFetchResult::Full(zone));
+    }
+    apply_ixfr_records(current, &records).map(IxfrFetchResult::Incremental)
+}
+
+/// Applies the changes in order. A delete of a record that does not exist is refused: it means this
+/// zone has drifted from the primary, and applying the rest would widen the drift.
+fn apply_ixfr_records(
+    current: &onetdns_authority::Zone,
+    transfer: &[onetdns_proto::Record],
+) -> Result<onetdns_authority::Zone, String> {
+    use onetdns_proto::{RData, RecordType};
+
+    let current_soa = transfer
+        .first()
+        .and_then(record_soa_serial)
+        .ok_or_else(|| "IXFR response has no current SOA".to_string())?;
+    if transfer.len() < 4
+        || !xfr_rr_equal(
+            &transfer[0],
+            transfer
+                .last()
+                .expect("The response length was checked above"),
+        )
+    {
+        return Err("The opening and closing SOA of the IXFR response do not match".to_string());
+    }
+    let mut records = current.axfr_records();
+    records.pop();
+    let mut working_serial = current.soa().serial;
+    let mut index = 1usize;
+    while index + 1 < transfer.len() {
+        let old_serial = record_soa_serial(&transfer[index])
+            .ok_or_else(|| "An IXFR change section has no old SOA".to_string())?;
+        if old_serial != working_serial {
+            return Err(
+                "IXFR changes do not continue from the client's current serial".to_string(),
+            );
+        }
+        index += 1;
+        while index + 1 < transfer.len() && transfer[index].rtype != RecordType::SOA {
+            let deleted = &transfer[index];
+            let Some(position) = records
+                .iter()
+                .position(|record| xfr_rr_equal(record, deleted))
+            else {
+                return Err("IXFR asks to delete an RR that does not exist".to_string());
+            };
+            records.remove(position);
+            index += 1;
+        }
+        if index + 1 >= transfer.len() {
+            return Err("An IXFR change section has no new SOA".to_string());
+        }
+        let new_soa = transfer[index].clone();
+        let new_serial = record_soa_serial(&new_soa)
+            .ok_or_else(|| "The new SOA of an IXFR change section is invalid".to_string())?;
+        if !serial_gt(new_serial, working_serial) {
+            return Err("The serial of an IXFR change section did not increase".to_string());
+        }
+        let soa_position = records
+            .iter()
+            .position(|record| record.rtype == RecordType::SOA)
+            .ok_or_else(|| "The client DNS zone has no SOA record".to_string())?;
+        records[soa_position] = new_soa;
+        working_serial = new_serial;
+        index += 1;
+        while index + 1 < transfer.len() && transfer[index].rtype != RecordType::SOA {
+            let added = transfer[index].clone();
+            if matches!(added.rdata, RData::Soa(_)) {
+                return Err("The SOA of an IXFR addition section is misplaced".to_string());
+            }
+            if let Some(existing) = records
+                .iter_mut()
+                .find(|record| xfr_rr_equal(record, &added))
+            {
+                existing.ttl = added.ttl;
+            } else {
+                records.push(added);
+            }
+            index += 1;
+        }
+        if working_serial == current_soa {
+            if index + 1 != transfer.len() {
+                return Err("IXFR response has extra changes after the current serial".to_string());
+            }
+            break;
+        }
+    }
+    if working_serial != current_soa {
+        return Err(
+            "After applying IXFR, the zone serial does not match the final serial of the response"
+                .to_string(),
+        );
+    }
+    let zone = onetdns_authority::Zone::from_records(records).map_err(|error| {
+        format!("Zone data validation failed after applying IXFR changes: {error}")
+    })?;
+    if !zone.origin().eq_ignore_case(current.origin()) || zone.soa().serial != current_soa {
+        return Err(
+            "After applying IXFR, the zone name or serial does not match the expected values"
+                .to_string(),
+        );
+    }
+    Ok(zone)
+}
+
+#[cfg(test)]
+mod tests;

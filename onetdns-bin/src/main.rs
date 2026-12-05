@@ -277,20 +277,10 @@ fn init_tracing() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use onetdns_config::Config;
-
-    use crate::notify::NotifySender;
-    use crate::secondary::spawn_secondary_refresh_with_timeout;
-    use crate::testing::secondary_xfr_admission_test_server;
-
     #[cfg(unix)]
     #[test]
     fn run_raises_the_open_file_limit_to_the_hard_limit() {
-        raise_descriptor_limit();
+        super::raise_descriptor_limit();
         let mut limit = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -308,98 +298,5 @@ mod tests {
             limit.rlim_cur, wanted,
             "열린 파일 수 한도를 올리지 않았습니다"
         );
-    }
-
-    #[test]
-    fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
-        let zone = |origin: &str| {
-            onetdns_authority::parse_zone(
-                &format!(
-                    "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
-                ),
-                origin,
-            )
-            .unwrap()
-        };
-        let secondary =
-            |origin: &str, address: std::net::SocketAddr| onetdns_config::SecondaryZone {
-                origin: origin.to_string(),
-                file: None,
-                primary: Some(address.ip()),
-                primary_port: Some(address.port()),
-                tsig_key: None,
-            };
-        let (observed_tx, observed_rx) = std::sync::mpsc::channel();
-        let mut zones = onetdns_authority::ZoneStore::new();
-        let mut config = Config::default();
-        let mut servers = Vec::new();
-        for index in 0..8 {
-            let origin = format!("tcp-stall-{index}.secondary.test");
-            let (address, server) = secondary_xfr_admission_test_server(
-                origin.clone(),
-                true,
-                observed_tx.clone(),
-                None,
-            );
-            zones.add(zone(&origin));
-            config.secondary.push(secondary(&origin, address));
-            servers.push(server);
-        }
-        let fast_origin = "tcp-fast.secondary.test";
-        let (fast_address, fast_server) =
-            secondary_xfr_admission_test_server(fast_origin.to_string(), false, observed_tx, None);
-        zones.add(zone(fast_origin));
-        config.secondary.push(secondary(fast_origin, fast_address));
-
-        let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let kick = Arc::new(native::NotifyKick::default());
-        let started = std::time::Instant::now();
-        let coordinator = spawn_secondary_refresh_with_timeout(
-            config,
-            Vec::new(),
-            store.clone(),
-            Arc::default(),
-            kick.clone(),
-            NotifySender::disabled(),
-            shutdown.clone(),
-            Duration::from_millis(1_500),
-        )
-        .unwrap();
-
-        let mut observed = Vec::new();
-        for _ in 0..9 {
-            observed.push(observed_rx.recv_timeout(Duration::from_secs(1)).unwrap());
-        }
-        assert!(
-            observed
-                .iter()
-                .all(|(_, at)| at.duration_since(started) < Duration::from_millis(750)),
-            "8개 TCP 무응답 원본 뒤의 정상 원본까지 즉시 admission되어야 합니다"
-        );
-        let fast_name = onetdns_proto::Name::from_str(fast_origin).unwrap();
-        let deadline = started + Duration::from_millis(750);
-        loop {
-            if store
-                .load()
-                .zone_exact(&fast_name)
-                .is_some_and(|zone| zone.soa().serial == 2)
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "TCP에서 멈춘 8개 원본이 정상 영역 전송을 막았습니다"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-
-        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-        kick.push(fast_origin.to_string());
-        coordinator.join().unwrap();
-        for server in servers {
-            server.join().unwrap();
-        }
-        fast_server.join().unwrap();
     }
 }

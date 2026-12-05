@@ -1,0 +1,99 @@
+//! The copy of a secondary zone saved by its last transfer, and when that transfer happened.
+
+use onetdns_config::Config;
+use onetdns_core::fs::read_text_limited;
+use onetdns_core::unix_now;
+
+use super::xfr::MAX_AXFR_WIRE_BYTES;
+use crate::atomic_file::atomic_write;
+use crate::zones::{zonemd_ok, ZonemdPolicy};
+
+/// Reads the copy saved by the last transfer, so the zone is served before the first transfer
+/// succeeds. None when the copy is past its SOA expire, belongs to another origin, or fails ZONEMD.
+pub(crate) fn load_secondary_cache(
+    config: &onetdns_config::SecondaryZone,
+    global: &Config,
+    origin: &onetdns_proto::Name,
+) -> Option<onetdns_authority::Zone> {
+    let path = config.file.as_ref()?;
+    let last_ok = secondary_last_refresh(path)?;
+    let age = unix_now().checked_sub(last_ok)?;
+    let text = read_text_limited(path, MAX_AXFR_WIRE_BYTES as u64).ok()?;
+    let zone = onetdns_authority::parse_zone(&text, &config.origin).ok()?;
+    if !zone.origin().eq_ignore_case(origin)
+        || age > zone.soa().expire as u64
+        || !zonemd_ok(&zone, ZonemdPolicy::of(global))
+    {
+        return None;
+    }
+    Some(zone)
+}
+
+fn secondary_refresh_state_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(".state");
+    std::path::PathBuf::from(value)
+}
+
+pub(super) fn secondary_last_refresh(path: &std::path::Path) -> Option<u64> {
+    let now = unix_now();
+    let text = read_text_limited(&secondary_refresh_state_path(path), 64).ok()?;
+    let timestamp = text.trim().parse::<u64>().ok()?;
+    (timestamp <= now).then_some(timestamp)
+}
+
+pub(super) fn mark_secondary_refresh(
+    path: &std::path::Path,
+    timestamp: u64,
+) -> std::io::Result<()> {
+    atomic_write(
+        &secondary_refresh_state_path(path),
+        timestamp.to_string().as_bytes(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_cache_restores_only_with_unexpired_refresh_state() {
+        let path = std::env::temp_dir().join(format!(
+            "onetdns-secondary-cache-{}-{}.zone",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let zone = onetdns_authority::parse_zone(
+            "$ORIGIN cached-secondary.test.\n@ IN SOA ns admin 7 300 60 120 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
+            "cached-secondary.test",
+        )
+        .unwrap();
+        atomic_write(&path, zone.to_master_file().as_bytes()).unwrap();
+        mark_secondary_refresh(&path, unix_now().saturating_sub(30)).unwrap();
+        let config = onetdns_config::SecondaryZone {
+            origin: "cached-secondary.test".into(),
+            file: Some(path.clone()),
+            primary: Some("192.0.2.53".parse().unwrap()),
+            primary_port: Some(53),
+            tsig_key: None,
+        };
+        let origin = onetdns_proto::Name::from_str("cached-secondary.test").unwrap();
+        assert_eq!(
+            load_secondary_cache(&config, &Config::default(), &origin)
+                .unwrap()
+                .soa()
+                .serial,
+            7
+        );
+
+        std::fs::remove_file(secondary_refresh_state_path(&path)).unwrap();
+        assert!(load_secondary_cache(&config, &Config::default(), &origin).is_none());
+        mark_secondary_refresh(&path, unix_now().saturating_sub(121)).unwrap();
+        assert!(load_secondary_cache(&config, &Config::default(), &origin).is_none());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(secondary_refresh_state_path(&path));
+    }
+}

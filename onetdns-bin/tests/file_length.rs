@@ -34,7 +34,6 @@ const OVER: &[(&str, usize)] = &[
     ("onetdns-bin/src/layers/aggressive_nsec.rs", 1899),
     ("onetdns-bin/src/native/authority.rs", 1736),
     ("onetdns-bin/src/quic_listener.rs", 1708),
-    ("onetdns-bin/src/secondary.rs", 3818),
     ("onetdns-bin/src/zones.rs", 1817),
     ("onetdns-bin/tests/live_matrix/main.rs", 2261),
 ];
