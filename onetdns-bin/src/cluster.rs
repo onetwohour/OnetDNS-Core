@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::{to_hex, MutexExt};
+use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
 use crate::config_apply::{
@@ -174,17 +174,6 @@ impl Drop for RaftProcessCleanup {
     }
 }
 
-fn hex32(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
 /// Starts the cluster node, or reuses the one already running.
 pub(crate) fn ensure_raft_runtime(
     cfg: &Config,
@@ -205,7 +194,8 @@ pub(crate) fn ensure_raft_runtime(
     for p in &cfg.cluster_raft_peers {
         if let Some((id_s, rest)) = p.split_once('@') {
             if let Some((addr, pubkey)) = rest.split_once('#') {
-                if let (Ok(id), Some(pk)) = (id_s.trim().parse::<u64>(), hex32(pubkey.trim())) {
+                let key = from_hex_array::<32>(pubkey.trim());
+                if let (Ok(id), Some(pk)) = (id_s.trim().parse::<u64>(), key) {
                     peers.insert(id, addr.trim().to_string());
                     peer_keys.insert(id, pk);
                     ids.push(id);
@@ -213,7 +203,7 @@ pub(crate) fn ensure_raft_runtime(
             }
         }
     }
-    let node_seed = hex32(cfg.cluster_raft_node_key.trim()).ok_or(
+    let node_seed = from_hex_array::<32>(cfg.cluster_raft_node_key.trim()).ok_or(
         "cluster_raft_node_key must be a 32-byte Ed25519 seed written as 64 hexadecimal digits",
     )?;
     let state_path = path
@@ -970,7 +960,7 @@ fn apply_raft_patch(
 /// signing key or with a malformed one.
 pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
     use onetdns_core::json::Json;
-    let public_key = hex32(config.cluster_raft_node_key.trim())
+    let public_key = from_hex_array::<32>(config.cluster_raft_node_key.trim())
         .map(|seed| to_hex(&onetdns_cluster::transport::node_public_key(&seed)));
     let peer_entry = match (&public_key, &config.cluster_raft_listen) {
         (Some(key), Some(listen)) => {

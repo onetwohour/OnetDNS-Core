@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cache::KeyCounts;
-use onetdns_core::{push_hex, to_hex, unix_now};
+use onetdns_core::{from_hex, from_hex_array, push_hex, to_hex, unix_now};
 
 /// The DHCP magic cookie, which starts the options.
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
@@ -412,13 +412,14 @@ impl ClientIdentity {
 
     pub fn from_text(text: &str) -> Option<Self> {
         if let Some(value) = text.strip_prefix("mac:") {
-            return mac_from_hex(value).map(Self::Hardware);
+            return from_hex_array(value).map(Self::Hardware);
         }
         let value = text.strip_prefix("id:")?;
-        let bytes = bytes_from_hex(value)?;
-        (2..=255)
-            .contains(&bytes.len())
-            .then(|| Self::Opaque(std::sync::Arc::from(bytes)))
+        // Option 61 carries 2 to 255 bytes.
+        if !(4..=510).contains(&value.len()) {
+            return None;
+        }
+        from_hex(value).map(|bytes| Self::Opaque(std::sync::Arc::from(bytes)))
     }
 
     pub fn hardware(&self) -> Option<[u8; 6]> {
@@ -1826,32 +1827,6 @@ pub fn read_reservations(
     Ok(out)
 }
 
-fn mac_from_hex(s: &str) -> Option<[u8; 6]> {
-    if s.len() != 12 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut mac = [0u8; 6];
-    for (i, m) in mac.iter_mut().enumerate() {
-        *m = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(mac)
-}
-
-/// Even-length hex up to the option 61 size.
-fn bytes_from_hex(text: &str) -> Option<Vec<u8>> {
-    if !(4..=510).contains(&text.len())
-        || text.len() % 2 != 0
-        || !text.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for index in (0..text.len()).step_by(2) {
-        out.push(u8::from_str_radix(&text[index..index + 2], 16).ok()?);
-    }
-    Some(out)
-}
-
 /// Drops the whole file on any malformed line: a partial read loses which addresses are out,
 /// and the same address goes to two clients.
 fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lease> {
@@ -1880,7 +1855,7 @@ fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lease> {
         };
         let (Some(identity), Some(mac), Ok(ip), Ok(expiry)) = (
             ClientIdentity::from_text(identity_s),
-            mac_from_hex(mac_s),
+            from_hex_array(mac_s),
             ip_s.parse::<Ipv4Addr>(),
             exp_s.parse::<u64>(),
         ) else {
@@ -3720,14 +3695,6 @@ mod tests {
     }
 
     #[test]
-    fn mac_hex_roundtrip() {
-        let mac = [0x00, 0x1a, 0x2b, 0xff, 0xcc, 0x01];
-        assert_eq!(to_hex(&mac), "001a2bffcc01");
-        assert_eq!(mac_from_hex("001a2bffcc01"), Some(mac));
-        assert!(mac_from_hex("zz").is_none());
-    }
-
-    #[test]
     fn client_identity_text_roundtrip_and_namespaces_are_distinct() {
         let hardware = ClientIdentity::from_text("mac:001a2bffcc01").unwrap();
         let opaque = ClientIdentity::from_text("id:001a2bffcc01").unwrap();
@@ -3938,15 +3905,12 @@ mod tests {
                 .as_nanos()
         ));
         let expiry = unix_now() + 3_600;
-        std::fs::write(
-            &path,
-            format!(
-                "{LEASE_HEADER}mac:aabbccddee01 aabbccddee01 192.168.1.100 {expiry}\n\
-                 mac:aabbccddee02 aabbccddee02 192.168.1.100 {expiry}\n"
-            ),
-        )
-        .unwrap();
+        let first = format!("{LEASE_HEADER}mac:aabbccddee01 aabbccddee01 192.168.1.100 {expiry}\n");
+        std::fs::write(&path, &first).unwrap();
+        assert_eq!(load_leases(&path).len(), 1, "첫 줄은 유효한 임대여야 한다");
 
+        let duplicate = format!("{first}mac:aabbccddee02 aabbccddee02 192.168.1.100 {expiry}\n");
+        std::fs::write(&path, duplicate).unwrap();
         assert!(load_leases(&path).is_empty());
         std::fs::remove_file(path).unwrap();
     }

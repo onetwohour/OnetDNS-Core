@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hmac::{Hmac, Mac};
-use onetdns_core::{json, push_hex, MutexExt, SecretString};
+use onetdns_core::{from_lower_hex_array, json, push_hex, MutexExt, SecretString};
 use sha2::Sha256;
 
 use crate::metrics::now_ms;
@@ -120,7 +120,7 @@ fn decode_sessions(state: &[u8]) -> Result<Vec<([u8; 32], Session)>, String> {
                 .filter(|values| values.len() == 6)
                 .ok_or_else(|| fail("must be an array of six entries"))?;
             let text = |at: usize, what: &str| values[at].as_str().ok_or_else(|| fail(what));
-            let digest = parse_hex32(text(0, "the key must be a string")?)
+            let digest = from_lower_hex_array(text(0, "the key must be a string")?)
                 .ok_or_else(|| fail("the key must be 64 lowercase hex digits"))?;
             let role = Role::from_name(text(1, "the role must be a string")?)
                 .ok_or_else(|| fail("unknown role"))?;
@@ -882,23 +882,6 @@ fn credential_fingerprint_from_digest(prefix: &str, digest: &[u8; 32]) -> String
     id.push('-');
     push_hex(&mut id, &digest[..10]);
     id
-}
-
-fn parse_hex32(text: &str) -> Option<[u8; 32]> {
-    let digit = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        _ => None,
-    };
-    let bytes = text.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (slot, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-        *slot = (digit(pair[0])? << 4) | digit(pair[1])?;
-    }
-    Some(out)
 }
 
 pub(super) fn credential_fingerprint(prefix: &str, parts: &[&str]) -> String {

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
-use onetdns_core::MutexExt;
+use onetdns_core::{from_hex, MutexExt};
 
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
@@ -321,8 +321,7 @@ fn load_or_create_server_duid6(lease_file: Option<&str>) -> Result<Vec<u8>, Stri
     let path = std::path::PathBuf::from(format!("{lease_file}.duid"));
     match read_text_limited(&path, 4096) {
         Ok(text) => {
-            if let Some(duid) = parse_hex_bytes(text.trim()).filter(|duid| dhcp6::valid_duid(duid))
-            {
+            if let Some(duid) = from_hex(text.trim()).filter(|duid| dhcp6::valid_duid(duid)) {
                 return Ok(duid);
             }
             onetdns_core::warn!(event = "dhcp6.duid_regenerated", path = %path.display(), "DHCPv6 DUID file was corrupted; created a new identifier");
@@ -343,15 +342,6 @@ fn load_or_create_server_duid6(lease_file: Option<&str>) -> Result<Vec<u8>, Stri
         )
     })?;
     Ok(duid)
-}
-
-pub(crate) fn parse_hex_bytes(s: &str) -> Option<Vec<u8>> {
-    if s.is_empty() || s.len() % 2 != 0 {
-        return None;
-    }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
-        .collect()
 }
 
 /// Keeps finite leases and wire infinity apart in JSON.

@@ -2,6 +2,8 @@
 
 use std::net::{IpAddr, SocketAddr};
 
+use onetdns_core::from_hex_array;
+
 use super::load::ConfigError;
 use crate::keys::Config;
 
@@ -33,7 +35,7 @@ impl Config {
                     "With Raft, set `cluster_raft_secret` to at least 32 bytes".into(),
                 ));
             }
-            if !is_hex_len(&self.cluster_raft_node_key, 64) {
+            if from_hex_array::<32>(&self.cluster_raft_node_key).is_none() {
                 return Err(ConfigError::Invalid(
                     "cluster_raft needs a 64-digit hex Ed25519 seed in cluster_raft_node_key"
                         .into(),
@@ -65,7 +67,7 @@ impl Config {
                         "Write `cluster_raft_peers` entries as `node-number@numeric-IP:port#public-key`, which needs no operating system DNS lookup: '{peer}'"
                     )));
                 }
-                if !is_hex_len(pubkey.trim(), 64) {
+                if from_hex_array::<32>(pubkey.trim()).is_none() {
                     return Err(ConfigError::Invalid(format!(
                         "The public key in `cluster_raft_peers` must be a 64-digit hex Ed25519 public key: '{peer}'"
                     )));
@@ -86,10 +88,6 @@ impl Config {
 
         Ok(())
     }
-}
-
-fn is_hex_len(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn validate_cluster_peer_url(raw: &str) -> Result<(), ConfigError> {

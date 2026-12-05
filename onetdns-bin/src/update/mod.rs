@@ -31,22 +31,7 @@ pub(crate) const RELEASE_TARGET: Option<&str> = option_env!("ONETDNS_RELEASE_TAR
 /// Lowercase only, so each value has one spelling and comparing record and manifest text compares
 /// values.
 pub(crate) fn decode_sha256(text: &str) -> Option<[u8; 32]> {
-    fn nibble(digit: u8) -> Option<u8> {
-        match digit {
-            b'0'..=b'9' => Some(digit - b'0'),
-            b'a'..=b'f' => Some(digit - b'a' + 10),
-            _ => None,
-        }
-    }
-    let digits = text.as_bytes();
-    if digits.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = (nibble(pair[0])? << 4) | nibble(pair[1])?;
-    }
-    Some(out)
+    onetdns_core::from_lower_hex_array(text)
 }
 
 #[cfg(test)]

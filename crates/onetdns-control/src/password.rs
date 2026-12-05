@@ -5,7 +5,7 @@
 //! otherwise login attempts alone could stall the server.
 
 use hmac::{Hmac, Mac};
-use onetdns_core::to_hex;
+use onetdns_core::{from_hex, to_hex};
 use sha2::Sha256;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -182,10 +182,10 @@ fn verify_password_with_acquire(
     if parts.next().is_some() {
         return VerifyResult::Mismatch;
     }
-    let Some(salt) = unhex(salt_hex) else {
+    let Some(salt) = from_hex(salt_hex) else {
         return VerifyResult::Mismatch;
     };
-    let Some(expect) = unhex(expect_hex) else {
+    let Some(expect) = from_hex(expect_hex) else {
         return VerifyResult::Mismatch;
     };
     let Some(_guard) = acquire() else {
@@ -212,26 +212,6 @@ pub fn verify_password(pw: &str, stored: &str) -> bool {
 /// From the RNG, so it cannot be predicted.
 pub(crate) fn new_session_token() -> String {
     to_hex(&onetdns_core::rng::random_array::<32>())
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        return None;
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let val = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    for pair in b.chunks(2) {
-        out.push((val(pair[0])? << 4) | val(pair[1])?);
-    }
-    Some(out)
 }
 
 /// Constant-time. Do not add an early return: timing would reveal the right hash byte by byte.
@@ -343,15 +323,6 @@ mod tests {
             to_hex(&dk),
             "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
         );
-    }
-
-    #[test]
-    fn hex_unhex_roundtrip() {
-        let b = [0x00u8, 0x1f, 0xa0, 0xff];
-        assert_eq!(to_hex(&b), "001fa0ff");
-        assert_eq!(unhex("001fa0ff").unwrap(), b);
-        assert!(unhex("0").is_none());
-        assert!(unhex("zz").is_none());
     }
 
     #[test]

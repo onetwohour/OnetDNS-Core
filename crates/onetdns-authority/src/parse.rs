@@ -7,6 +7,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use onetdns_core::from_hex;
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
 use crate::{Zone, MAX_ZONE_RECORDS};
@@ -205,7 +206,7 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
                 usage: toks[0].parse().map_err(|_| "Invalid TLSA usage")?,
                 selector: toks[1].parse().map_err(|_| "Invalid TLSA selector")?,
                 matching: toks[2].parse().map_err(|_| "Invalid TLSA matching type")?,
-                data: hex_decode(&toks[3..].join("")).ok_or("Invalid TLSA hex data")?,
+                data: from_hex(&toks[3..].join("")).ok_or("Invalid TLSA hex data")?,
             }
         }
         "SSHFP" => {
@@ -215,7 +216,7 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
                 fp_type: toks[1]
                     .parse()
                     .map_err(|_| "Invalid SSHFP fingerprint type")?,
-                fingerprint: hex_decode(&toks[2..].join(""))
+                fingerprint: from_hex(&toks[2..].join(""))
                     .ok_or("Invalid SSHFP hex fingerprint")?,
             }
         }
@@ -301,7 +302,7 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
             let key_tag: u16 = toks[0].parse().map_err(|_| "Invalid DS key tag")?;
             let algorithm: u8 = toks[1].parse().map_err(|_| "Invalid DS algorithm")?;
             let digest_type: u8 = toks[2].parse().map_err(|_| "Invalid DS digest type")?;
-            let digest = hex_decode(&toks[3..].join("")).ok_or("Invalid DS hex digest")?;
+            let digest = from_hex(&toks[3..].join("")).ok_or("Invalid DS hex digest")?;
             let mut wire = Vec::with_capacity(4 + digest.len());
             wire.extend_from_slice(&key_tag.to_be_bytes());
             wire.push(algorithm);
@@ -323,7 +324,7 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
             let hash_alg: u8 = toks[2]
                 .parse()
                 .map_err(|_| "Invalid ZONEMD hash algorithm")?;
-            let digest = hex_decode(&toks[3..].join("")).ok_or("Invalid ZONEMD hex digest")?;
+            let digest = from_hex(&toks[3..].join("")).ok_or("Invalid ZONEMD hex digest")?;
             if digest.len() < ZONEMD_MIN_DIGEST {
                 return Err(format!(
                     "ZONEMD digest must be at least {ZONEMD_MIN_DIGEST} bytes"
@@ -394,7 +395,7 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
                         .parse()
                         .map_err(|_| "Invalid \\# length".to_string())?;
                     let hex: String = toks[2..].concat();
-                    let bytes = hex_decode(&hex).ok_or("Invalid RFC 3597 hex data")?;
+                    let bytes = from_hex(&hex).ok_or("Invalid RFC 3597 hex data")?;
                     if bytes.len() != len {
                         return Err(format!(
                             "\\# length mismatch: declared {len}, actual {}",
@@ -416,22 +417,6 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
     rd.validate()
         .map_err(|error| format!("Invalid {rtype} RDATA: {error}"))?;
     Ok(rd)
-}
-
-/// Works on bytes, so multibyte characters cannot push an index off a character boundary; to_digit
-/// rejects them. None for odd length or non-hex characters.
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if b.len() % 2 != 0 {
-        return None;
-    }
-    (0..b.len() / 2)
-        .map(|i| {
-            let hi = (b[2 * i] as char).to_digit(16)?;
-            let lo = (b[2 * i + 1] as char).to_digit(16)?;
-            Some((hi * 16 + lo) as u8)
-        })
-        .collect()
 }
 
 /// @ is the origin, a trailing dot means absolute, and anything else gets the origin appended.
@@ -671,7 +656,7 @@ fn nsec3_head(
     let salt = if salt == "-" {
         Vec::new()
     } else {
-        hex_decode(salt).ok_or_else(|| format!("{rtype} salt is not hex"))?
+        from_hex(salt).ok_or_else(|| format!("{rtype} salt is not hex"))?
     };
     let salt_len = u8::try_from(salt.len()).map_err(|_| format!("{rtype} salt is too long"))?;
     let mut wire = Vec::with_capacity(5 + salt.len());
@@ -968,14 +953,6 @@ mod tests {
     fn tokenize_quoted_txt() {
         let t = tokenize(r#"@ IN TXT "hello world" "more""#);
         assert_eq!(t, vec!["@", "IN", "TXT", "hello world", "more"]);
-    }
-
-    #[test]
-    fn hex_decode_no_panic_on_multibyte() {
-        assert!(hex_decode("€a").is_none());
-        assert!(hex_decode("€€").is_none());
-        assert_eq!(hex_decode("ff00").unwrap(), vec![0xff, 0x00]);
-        assert!(hex_decode("fff").is_none());
     }
 
     #[test]

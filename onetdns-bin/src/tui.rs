@@ -243,15 +243,7 @@ impl ChildConsole {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn decode(text: &str) -> Option<Self> {
-        let digits = text.as_bytes();
-        if digits.len() % 2 != 0 || !digits.iter().all(u8::is_ascii_hexdigit) {
-            return None;
-        }
-        let bytes = digits
-            .chunks(2)
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-            .collect::<Option<Vec<u8>>>()?;
-        term::Saved::from_bytes(&bytes).map(Self)
+        term::Saved::from_bytes(&onetdns_core::from_hex(text)?).map(Self)
     }
 }
 

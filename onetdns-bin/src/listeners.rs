@@ -13,7 +13,6 @@ use zeroize::Zeroizing;
 
 use crate::atomic_file::atomic_write_private;
 use crate::connection_limit::EncryptedTcpListener;
-use crate::edge::parse_hex_bytes;
 use crate::handoff::{ListeningSocket, SocketPool, SocketRole};
 use crate::odoh::{ObliviousDoh, OdohProxy, OdohTarget};
 use crate::ohttp::OhttpRelays;
@@ -209,7 +208,7 @@ fn load_or_create_key_seed(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>
     match read_text_limited(path, 4096) {
         Ok(text) => {
             let text = Zeroizing::new(text);
-            let bytes = parse_hex_bytes(text.trim())
+            let bytes = onetdns_core::from_hex(text.trim())
                 .map(Zeroizing::new)
                 .filter(|bytes| bytes.len() == 32)
                 .ok_or(KeyFileError::Corrupt)?;

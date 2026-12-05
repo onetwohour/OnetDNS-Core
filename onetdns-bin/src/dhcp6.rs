@@ -4,7 +4,7 @@
 //! The protocol has no authentication, so limits are the whole defense: without caps on client ID
 //! length and lease count, made-up IDs could exhaust every address and all memory.
 
-use onetdns_core::{push_hex, to_hex, unix_now};
+use onetdns_core::{from_hex, from_hex_array, push_hex, to_hex, unix_now};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -1311,15 +1311,6 @@ pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) {
     }
 }
 
-fn bytes_from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.is_empty() || s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
-        .collect()
-}
-
 /// One malformed line discards the whole file: reading half would lose track of which addresses are
 /// out and give one address to two clients.
 fn load_leases6(path: &std::path::Path) -> IaMap {
@@ -1346,16 +1337,16 @@ fn load_leases6(path: &std::path::Path) -> IaMap {
             malformed = malformed.saturating_add(1);
             continue;
         };
-        let (Some(duid), Ok(iaid), Ok(ip), Ok(expiry)) = (
-            bytes_from_hex(duid_s),
-            u32::from_str_radix(iaid_s, 16).map(u32::to_be_bytes),
+        let (Some(duid), Some(iaid), Ok(ip), Ok(expiry)) = (
+            from_hex(duid_s),
+            from_hex_array::<4>(iaid_s),
             ip_s.parse::<Ipv6Addr>(),
             exp_s.parse::<u64>(),
         ) else {
             malformed = malformed.saturating_add(1);
             continue;
         };
-        if !valid_duid(&duid) || iaid_s.len() != 8 {
+        if !valid_duid(&duid) {
             malformed = malformed.saturating_add(1);
             continue;
         }
@@ -2758,15 +2749,15 @@ mod tests {
                 .as_nanos()
         ));
         let expiry = unix_now() + 3_600;
+        let first = format!("{LEASE_HEADER}010101 00000001 2001:db8::100 {expiry}\n");
+        std::fs::write(&path, &first).unwrap();
+        assert_eq!(load_leases6(&path).len(), 1, "첫 줄은 유효한 임대여야 한다");
+
         std::fs::write(
             &path,
-            format!(
-                "{LEASE_HEADER}0101 00000001 2001:db8::100 {expiry}\n\
-                 0202 00000002 2001:db8::100 {expiry}\n"
-            ),
+            format!("{first}020202 00000002 2001:db8::100 {expiry}\n"),
         )
         .unwrap();
-
         assert!(load_leases6(&path).is_empty());
         std::fs::remove_file(path).unwrap();
     }
@@ -2899,14 +2890,6 @@ mod tests {
         .unwrap();
         assert!(Lease6Pool::new(&c).snapshot().is_empty());
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn hex_bytes_roundtrip() {
-        assert_eq!(to_hex(&[0x00, 0x03, 0xff]), "0003ff");
-        assert_eq!(bytes_from_hex("0003ff"), Some(vec![0x00, 0x03, 0xff]));
-        assert!(bytes_from_hex("abc").is_none());
-        assert!(bytes_from_hex("zz").is_none());
     }
 
     #[test]
