@@ -1409,15 +1409,6 @@ impl H3Client {
         std::mem::take(&mut self.ready)
     }
 
-    pub fn send_status(&mut self, id: u64, status: &[u8]) -> Result<(), QuicError> {
-        self.maybe_send_setup()?;
-        let headers: [(&[u8], &[u8]); 1] = [(b":status", status)];
-        let section = self.qp.encode_headers(&mut self.conn, &headers)?;
-        let mut payload = Vec::new();
-        encode_frame(&mut payload, FRAME_HEADERS, &section);
-        self.conn.send_stream(id, &payload, true)
-    }
-
     pub fn next_datagram(&mut self) -> Option<Vec<u8>> {
         self.conn.next_datagram()
     }

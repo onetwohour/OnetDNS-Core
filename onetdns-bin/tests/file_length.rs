@@ -22,7 +22,7 @@ const OVER: &[(&str, usize)] = &[
     ("crates/onetdns-filter/src/loader.rs", 3301),
     ("crates/onetdns-policy/src/wasmrt/exec.rs", 1611),
     ("crates/onetdns-policy/src/wasmrt/validate.rs", 1689),
-    ("crates/onetdns-quic/src/h3.rs", 3866),
+    ("crates/onetdns-quic/src/h3.rs", 3857),
     ("crates/onetdns-recurse/src/reactor.rs", 2494),
     ("crates/onetdns-tls/src/engine.rs", 3029),
     ("crates/onetdns-tls/src/msg.rs", 1675),
