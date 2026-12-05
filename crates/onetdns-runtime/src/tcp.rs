@@ -350,8 +350,16 @@ pub(crate) fn accept_worker(
         }
         match listener.accept() {
             Ok((stream, peer)) => {
-                if let Some(guard) = limiter.try_acquire(peer.ip()) {
-                    let _ = tx.try_send((stream, peer, guard));
+                let Some(guard) = limiter.try_acquire(peer.ip()) else {
+                    note_tcp_drop(
+                        "connection_limit",
+                        peer,
+                        "maximum concurrent connections reached",
+                    );
+                    continue;
+                };
+                if tx.try_send((stream, peer, guard)).is_err() {
+                    note_tcp_drop("connection_queue", peer, "no connection thread can take it");
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -502,8 +510,8 @@ fn handle_conn<H: Handler>(
     }
 }
 
-/// The reason a connection was closed right after accept. A misconfigured front proxy drops every
-/// connection here, so this is logged, sampled at powers of two.
+/// The reason a connection was closed right after accept, logged sampled at powers of two: a
+/// misconfigured front proxy or a client over its limit loses every connection here.
 fn note_tcp_drop(reason: &'static str, peer: SocketAddr, detail: &str) {
     use std::sync::atomic::AtomicU64;
     static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -805,6 +813,45 @@ mod limit_tests {
         shutdown.store(true, Ordering::Relaxed);
         let _wake = TcpStream::connect(address);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_over_the_limit_is_closed_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let limiter = ConnectionLimiter::new(1, 1);
+        let held = limiter.try_acquire(address.ip()).unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker_shutdown = shutdown.clone();
+        let worker = std::thread::spawn(move || {
+            accept_worker(
+                listener,
+                worker_shutdown,
+                Duration::from_millis(50),
+                limiter,
+                tx,
+            )
+        });
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let closed = client.read(&mut [0u8; 1]).is_ok_and(|read| read == 0);
+        shutdown.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        drop(held);
+
+        assert!(
+            closed,
+            "A connection over the limit must be closed, not left waiting"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "A connection over the limit must not be queued"
+        );
     }
 
     #[test]
