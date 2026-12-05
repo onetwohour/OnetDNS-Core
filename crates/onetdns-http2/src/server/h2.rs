@@ -1,0 +1,838 @@
+//! HTTP/2 connections (RFC 9113): the frame loop, flow control, stream and buffer limits, and
+//! graceful shutdown.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::headers::{valid_doh_request_headers, MAX_H2_BODY};
+use super::oblivious::{route_oblivious, route_ohttp, Oblivious, ObliviousHttp, Route};
+use super::target::{get_dns_param, match_doh_path};
+use super::web::{h2_serves_dns, web_reply, web_request, Web};
+use super::{
+    AppResponse, DohAnswer, HttpReply, Media, ALLOWED_METHODS, MAX_H2_RESPONSE, STATUS_BAD_GATEWAY,
+    STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
+};
+use crate::frame::{self, error_code, flags, frame_type, settings, DEFAULT_MAX_FRAME};
+use crate::hpack::{self, Decoder};
+use crate::wire::{read_exact, read_frame, send_frame, strip_headers, strip_padding};
+use crate::H2Error;
+
+struct StreamState {
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    body: Vec<u8>,
+    have_headers: bool,
+    end_stream: bool,
+    /// Receive window left on this stream; consumed bytes are returned with WINDOW_UPDATE.
+    recv_window: i64,
+    /// Goes to the web server; set when the headers are complete.
+    web: bool,
+}
+
+impl Default for StreamState {
+    fn default() -> Self {
+        Self {
+            headers: Vec::new(),
+            body: Vec::new(),
+            have_headers: false,
+            end_stream: false,
+            recv_window: INITIAL_WINDOW,
+            web: false,
+        }
+    }
+}
+
+/// Response body the peer's flow-control window has not let through yet; the rest goes out when the
+/// window opens.
+struct PendingBody {
+    body: Vec<u8>,
+    /// Bytes of `body` already sent.
+    offset: usize,
+}
+
+const MAX_H2_STREAMS: usize = 128;
+
+const MAX_H2_HEADER_BLOCK: usize = 32 * 1024;
+
+/// Header bytes buffered across the whole connection. A per-stream cap is not enough: many streams
+/// each filling a little would grow without bound.
+const MAX_H2_BUFFERED_HEADERS: usize = 1024 * 1024;
+
+const MAX_H2_BUFFERED_REQUESTS: usize = 1024 * 1024;
+
+/// Unsent response bytes across the connection; stops a client that never opens its window.
+const MAX_H2_BUFFERED_RESPONSES: usize = 1024 * 1024;
+
+const INITIAL_WINDOW: i64 = 65_535;
+
+/// Exceeding it is FLOW_CONTROL_ERROR.
+const MAX_WINDOW: i64 = 0x7fff_ffff;
+/// The highest stream ID, named by the GOAWAY that announces a shutdown before the last stream is
+/// known.
+const MAX_STREAM_ID: u32 = 0x7fff_ffff;
+/// Sent with that GOAWAY. Its acknowledgement comes after every stream the client opened before it
+/// read the GOAWAY.
+const DRAIN_PING: [u8; 8] = *b"draining";
+
+/// Open streams: those still receiving plus those with a response pending.
+fn concurrent_streams(
+    streams: &HashMap<u32, StreamState>,
+    pending: &HashMap<u32, PendingBody>,
+) -> usize {
+    streams.len().saturating_add(pending.len())
+}
+
+/// Serves one DoH connection over HTTP/2. Path segments under `expected_path` become the client ID.
+///
+/// `handler` turns the query wire and client ID into a response. `None` means no answer: the
+/// connection closes without sending anything, since a 5xx would make the client resend the query.
+pub fn serve_doh<S, H>(stream: &mut S, expected_path: &str, handler: H) -> Result<(), H2Error>
+where
+    S: Read + Write,
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+{
+    serve_doh_with_deadline_reset(
+        stream,
+        expected_path,
+        handler,
+        |_| {},
+        &AtomicBool::new(false),
+        None,
+        None,
+    )
+}
+
+/// Calls `reset_deadline` after each complete request, so idle connections time out while busy ones
+/// stay open.
+///
+/// Once `draining` is set, the next frame boundary starts the graceful shutdown of RFC 9113: a
+/// GOAWAY naming the highest stream ID and a PING. Streams the client opened before it read that
+/// GOAWAY arrive before the PING acknowledgement, and are taken. The acknowledgement brings a second
+/// GOAWAY naming the last stream taken; later streams are refused, and the connection closes when
+/// the streams it took are answered. A read that fails while draining, which is how an idle
+/// connection ends then, sends that second GOAWAY first, so the client knows which requests were
+/// not processed and can send them elsewhere.
+///
+/// Without `oblivious` or `ohttp`, Oblivious DoH or Oblivious HTTP requests get the status of any
+/// unsupported media type.
+pub fn serve_doh_with_deadline_reset<S, H, R>(
+    stream: &mut S,
+    expected_path: &str,
+    handler: H,
+    reset_deadline: R,
+    draining: &AtomicBool,
+    oblivious: Option<&dyn Oblivious>,
+    ohttp: Option<&dyn ObliviousHttp>,
+) -> Result<(), H2Error>
+where
+    S: Read + Write,
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+    R: FnMut(&mut S),
+{
+    serve_h2(
+        stream,
+        expected_path,
+        handler,
+        reset_deadline,
+        draining,
+        oblivious,
+        ohttp,
+        None,
+    )
+}
+
+/// `serve_doh_with_deadline_reset`, with non-DNS requests sent to `web` on this thread.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_shared_with_deadline_reset<S, H, R>(
+    stream: &mut S,
+    expected_path: &str,
+    handler: H,
+    reset_deadline: R,
+    draining: &AtomicBool,
+    oblivious: Option<&dyn Oblivious>,
+    ohttp: Option<&dyn ObliviousHttp>,
+    web: &dyn Web,
+) -> Result<(), H2Error>
+where
+    S: Read + Write,
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+    R: FnMut(&mut S),
+{
+    serve_h2(
+        stream,
+        expected_path,
+        handler,
+        reset_deadline,
+        draining,
+        oblivious,
+        ohttp,
+        Some(web),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_h2<S, H, R>(
+    stream: &mut S,
+    expected_path: &str,
+    handler: H,
+    mut reset_deadline: R,
+    draining: &AtomicBool,
+    oblivious: Option<&dyn Oblivious>,
+    ohttp: Option<&dyn ObliviousHttp>,
+    web: Option<&dyn Web>,
+) -> Result<(), H2Error>
+where
+    S: Read + Write,
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+    R: FnMut(&mut S),
+{
+    reset_deadline(stream);
+    let mut pf = [0u8; 24];
+    read_exact(stream, &mut pf)?;
+    if pf != frame::PREFACE {
+        return Err(H2Error::Protocol);
+    }
+
+    let mut settings_payload = Vec::with_capacity(18);
+    settings_payload.extend_from_slice(&settings::MAX_CONCURRENT_STREAMS.to_be_bytes());
+    settings_payload.extend_from_slice(&(MAX_H2_STREAMS as u32).to_be_bytes());
+    settings_payload.extend_from_slice(&settings::MAX_HEADER_LIST_SIZE.to_be_bytes());
+    settings_payload.extend_from_slice(&(MAX_H2_HEADER_BLOCK as u32).to_be_bytes());
+    settings_payload.extend_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
+    settings_payload.extend_from_slice(&0u32.to_be_bytes());
+    send_frame(stream, frame_type::SETTINGS, 0, 0, &settings_payload)?;
+
+    let mut dec = Decoder::new(4096);
+    let mut streams: HashMap<u32, StreamState> = HashMap::new();
+    let mut cont_block: Vec<u8> = Vec::new();
+    let mut cont_stream: Option<u32> = None;
+    let mut last_client_stream = 0u32;
+    let mut peer_settings_seen = false;
+
+    let mut recv_conn_window = INITIAL_WINDOW;
+    let mut send_conn_window = INITIAL_WINDOW;
+    let mut peer_initial_window = INITIAL_WINDOW;
+    let mut peer_max_frame = DEFAULT_MAX_FRAME;
+    let mut send_stream_windows: HashMap<u32, i64> = HashMap::new();
+    let mut pending: HashMap<u32, PendingBody> = HashMap::new();
+    let mut shutdown_announced = false;
+    // The GOAWAY naming the last stream taken.
+    let mut goaway_sent = false;
+
+    loop {
+        flush_pending(
+            stream,
+            &mut pending,
+            &mut send_stream_windows,
+            &mut send_conn_window,
+            peer_max_frame,
+        )?;
+
+        if !shutdown_announced && draining.load(Ordering::Relaxed) {
+            send_goaway(stream, MAX_STREAM_ID, error_code::NO_ERROR)?;
+            send_frame(stream, frame_type::PING, 0, 0, &DRAIN_PING)?;
+            shutdown_announced = true;
+        }
+        if goaway_sent && streams.is_empty() && pending.is_empty() && cont_stream.is_none() {
+            return Ok(());
+        }
+
+        let (h, payload) = match read_frame(stream) {
+            Ok(v) => v,
+            Err(H2Error::Closed) => return Ok(()),
+            Err(H2Error::Io) if draining.load(Ordering::Relaxed) => {
+                if !goaway_sent {
+                    let _ = send_goaway(stream, last_client_stream, error_code::NO_ERROR);
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if !peer_settings_seen {
+            if h.frame_type != frame_type::SETTINGS || h.has_flag(flags::ACK) {
+                return Err(H2Error::Protocol);
+            }
+            peer_settings_seen = true;
+        }
+        if cont_stream.is_some()
+            && !(h.frame_type == frame_type::CONTINUATION && cont_stream == Some(h.stream_id))
+        {
+            return Err(H2Error::Protocol);
+        }
+        match h.frame_type {
+            frame_type::SETTINGS if !h.has_flag(flags::ACK) => {
+                if h.stream_id != 0 || payload.len() % 6 != 0 {
+                    return Err(H2Error::Protocol);
+                }
+                for setting in payload.chunks_exact(6) {
+                    let id = u16::from_be_bytes([setting[0], setting[1]]);
+                    let value =
+                        u32::from_be_bytes([setting[2], setting[3], setting[4], setting[5]]);
+                    match id {
+                        settings::ENABLE_PUSH if value > 1 => return Err(H2Error::Protocol),
+                        settings::INITIAL_WINDOW_SIZE => {
+                            if value > MAX_WINDOW as u32 {
+                                return Err(H2Error::Protocol);
+                            }
+                            let next = i64::from(value);
+                            let delta = next - peer_initial_window;
+                            for window in send_stream_windows.values_mut() {
+                                *window = window.checked_add(delta).ok_or(H2Error::Protocol)?;
+                                if *window > MAX_WINDOW {
+                                    return Err(H2Error::Protocol);
+                                }
+                            }
+                            peer_initial_window = next;
+                        }
+                        settings::MAX_FRAME_SIZE => {
+                            if !(16_384..=16_777_215).contains(&value) {
+                                return Err(H2Error::Protocol);
+                            }
+                            peer_max_frame = value as usize;
+                        }
+
+                        settings::HEADER_TABLE_SIZE
+                        | settings::MAX_CONCURRENT_STREAMS
+                        | settings::MAX_HEADER_LIST_SIZE => {}
+                        _ => {}
+                    }
+                }
+                send_frame(stream, frame_type::SETTINGS, flags::ACK, 0, &[])?;
+            }
+            frame_type::SETTINGS if (h.stream_id != 0 || !payload.is_empty()) => {
+                return Err(H2Error::Protocol);
+            }
+            frame_type::PING if !h.has_flag(flags::ACK) => {
+                if h.stream_id != 0 || payload.len() != 8 {
+                    return Err(H2Error::Protocol);
+                }
+                send_frame(stream, frame_type::PING, flags::ACK, 0, &payload)?;
+            }
+            frame_type::PING if (h.stream_id != 0 || payload.len() != 8) => {
+                return Err(H2Error::Protocol);
+            }
+            frame_type::PING if shutdown_announced && !goaway_sent && payload == DRAIN_PING => {
+                send_goaway(stream, last_client_stream, error_code::NO_ERROR)?;
+                goaway_sent = true;
+            }
+            frame_type::GOAWAY => {
+                if h.stream_id != 0 || payload.len() < 8 {
+                    return Err(H2Error::Protocol);
+                }
+                return Ok(());
+            }
+            frame_type::RST_STREAM => {
+                if h.stream_id == 0 || payload.len() != 4 {
+                    return Err(H2Error::Protocol);
+                }
+                streams.remove(&h.stream_id);
+                pending.remove(&h.stream_id);
+                send_stream_windows.remove(&h.stream_id);
+                if cont_stream == Some(h.stream_id) {
+                    cont_stream = None;
+                    cont_block.clear();
+                }
+            }
+            frame_type::WINDOW_UPDATE => {
+                if payload.len() != 4 {
+                    return Err(H2Error::Protocol);
+                }
+                let increment = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
+                if increment == 0 {
+                    return Err(H2Error::Protocol);
+                }
+                if h.stream_id == 0 {
+                    send_conn_window = add_window(send_conn_window, increment)?;
+                } else if let Some(window) = send_stream_windows.get_mut(&h.stream_id) {
+                    *window = add_window(*window, increment)?;
+                }
+            }
+            frame_type::PRIORITY if (h.stream_id == 0 || payload.len() != 5) => {
+                return Err(H2Error::Protocol);
+            }
+            frame_type::PUSH_PROMISE => return Err(H2Error::Protocol),
+            frame_type::HEADERS => {
+                if h.stream_id == 0 || h.stream_id & 1 == 0 || h.stream_id <= last_client_stream {
+                    return Err(H2Error::Protocol);
+                }
+                last_client_stream = h.stream_id;
+                if goaway_sent || concurrent_streams(&streams, &pending) >= MAX_H2_STREAMS {
+                    // Decoded all the same: HPACK state belongs to the connection. A block that
+                    // continues is collected for a stream that is not kept, then dropped.
+                    let block = strip_headers(&payload, h.flags)?;
+                    if h.has_flag(flags::END_HEADERS) {
+                        dec.decode(block).ok_or(H2Error::Protocol)?;
+                    } else {
+                        cont_block = block.to_vec();
+                        cont_stream = Some(h.stream_id);
+                    }
+                    send_rst_stream(stream, h.stream_id, error_code::REFUSED_STREAM)?;
+                    continue;
+                }
+                let block = strip_headers(&payload, h.flags)?;
+                if block.len() > MAX_H2_HEADER_BLOCK {
+                    return undecoded_header_block(stream, last_client_stream);
+                }
+
+                reset_deadline(stream);
+                send_stream_windows.insert(h.stream_id, peer_initial_window);
+                streams.entry(h.stream_id).or_default().end_stream = h.has_flag(flags::END_STREAM);
+                if h.has_flag(flags::END_HEADERS) {
+                    let headers = dec.decode(block).ok_or(H2Error::Protocol)?;
+                    let header_size = header_list_size(&headers);
+                    let buffered_headers = streams
+                        .iter()
+                        .filter(|(stream_id, _)| **stream_id != h.stream_id)
+                        .fold(0usize, |size, (_, stream)| {
+                            size.saturating_add(header_list_size(&stream.headers))
+                        });
+                    if header_size > MAX_H2_HEADER_BLOCK
+                        || buffered_headers.saturating_add(header_size) > MAX_H2_BUFFERED_HEADERS
+                    {
+                        streams.remove(&h.stream_id);
+                        send_stream_windows.remove(&h.stream_id);
+                        send_rst_stream(stream, h.stream_id, error_code::CANCEL)?;
+                        continue;
+                    }
+                    if let Some(st) = streams.get_mut(&h.stream_id) {
+                        st.web = web.is_some() && !h2_serves_dns(&headers, expected_path, ohttp);
+                        st.headers = headers;
+                        st.have_headers = true;
+                    }
+                } else {
+                    cont_block = block.to_vec();
+                    cont_stream = Some(h.stream_id);
+                }
+                if h.has_flag(flags::END_HEADERS) && h.has_flag(flags::END_STREAM) {
+                    if let Some(st) = streams.remove(&h.stream_id) {
+                        let Some(response) =
+                            process_request(st, expected_path, &handler, oblivious, ohttp, web)?
+                        else {
+                            return Ok(());
+                        };
+                        reset_deadline(stream);
+                        queue_response(
+                            stream,
+                            h.stream_id,
+                            response,
+                            &mut pending,
+                            &mut send_stream_windows,
+                        )?;
+                    }
+                }
+            }
+            frame_type::CONTINUATION => {
+                if cont_stream != Some(h.stream_id) {
+                    return Err(H2Error::Protocol);
+                }
+                if cont_block.len().saturating_add(payload.len()) > MAX_H2_HEADER_BLOCK {
+                    return undecoded_header_block(stream, last_client_stream);
+                }
+                cont_block.extend_from_slice(&payload);
+                if h.has_flag(flags::END_HEADERS) {
+                    let hdrs = dec.decode(&cont_block).ok_or(H2Error::Protocol)?;
+                    let header_size = header_list_size(&hdrs);
+                    let buffered_headers = streams
+                        .iter()
+                        .filter(|(stream_id, _)| **stream_id != h.stream_id)
+                        .fold(0usize, |size, (_, stream)| {
+                            size.saturating_add(header_list_size(&stream.headers))
+                        });
+                    if header_size > MAX_H2_HEADER_BLOCK
+                        || buffered_headers.saturating_add(header_size) > MAX_H2_BUFFERED_HEADERS
+                    {
+                        streams.remove(&h.stream_id);
+                        send_stream_windows.remove(&h.stream_id);
+                        cont_stream = None;
+                        cont_block.clear();
+                        send_rst_stream(stream, h.stream_id, error_code::CANCEL)?;
+                        continue;
+                    }
+                    if let Some(st) = streams.get_mut(&h.stream_id) {
+                        st.web = web.is_some() && !h2_serves_dns(&hdrs, expected_path, ohttp);
+                        st.headers = hdrs;
+                        st.have_headers = true;
+                    }
+                    cont_stream = None;
+                    cont_block.clear();
+                    let end_stream = streams
+                        .get(&h.stream_id)
+                        .map(|st| st.end_stream)
+                        .unwrap_or(false);
+                    if end_stream {
+                        if let Some(st) = streams.remove(&h.stream_id) {
+                            let Some(response) = process_request(
+                                st,
+                                expected_path,
+                                &handler,
+                                oblivious,
+                                ohttp,
+                                web,
+                            )?
+                            else {
+                                return Ok(());
+                            };
+                            reset_deadline(stream);
+                            queue_response(
+                                stream,
+                                h.stream_id,
+                                response,
+                                &mut pending,
+                                &mut send_stream_windows,
+                            )?;
+                        }
+                    }
+                }
+            }
+            frame_type::DATA => {
+                if h.stream_id == 0 {
+                    return Err(H2Error::Protocol);
+                }
+                let flow = i64::try_from(payload.len()).map_err(|_| H2Error::Protocol)?;
+                recv_conn_window -= flow;
+                if recv_conn_window < 0 {
+                    return Err(H2Error::Protocol);
+                }
+                let buffered_requests = streams.values().fold(0usize, |size, stream| {
+                    size.saturating_add(stream.body.len())
+                });
+                let Some(st) = streams.get_mut(&h.stream_id) else {
+                    if h.stream_id & 1 == 0 || h.stream_id > last_client_stream {
+                        return Err(H2Error::Protocol);
+                    }
+                    restore_receive_credit(stream, 0, flow, &mut recv_conn_window)?;
+                    pending.remove(&h.stream_id);
+                    send_stream_windows.remove(&h.stream_id);
+                    send_rst_stream(stream, h.stream_id, error_code::STREAM_CLOSED)?;
+                    continue;
+                };
+                st.recv_window -= flow;
+                if st.recv_window < 0 {
+                    return Err(H2Error::Protocol);
+                }
+                let data = strip_padding(&payload, h.flags)?;
+                let web_body = web.map_or(0, Web::max_body);
+                let max_body = if st.web { web_body } else { MAX_H2_BODY };
+                // Per connection: the DNS buffer plus one web body.
+                let too_large = st.body.len().saturating_add(data.len()) > max_body
+                    || buffered_requests.saturating_add(data.len())
+                        > MAX_H2_BUFFERED_REQUESTS + web_body;
+                if !too_large {
+                    st.body.extend_from_slice(data);
+                }
+                restore_receive_credit(stream, 0, flow, &mut recv_conn_window)?;
+                restore_receive_credit(stream, h.stream_id, flow, &mut st.recv_window)?;
+                if too_large {
+                    streams.remove(&h.stream_id);
+                    pending.remove(&h.stream_id);
+                    send_stream_windows.remove(&h.stream_id);
+                    send_rst_stream(stream, h.stream_id, error_code::CANCEL)?;
+                    continue;
+                }
+                if h.has_flag(flags::END_STREAM) {
+                    if let Some(st) = streams.remove(&h.stream_id) {
+                        let Some(response) =
+                            process_request(st, expected_path, &handler, oblivious, ohttp, web)?
+                        else {
+                            return Ok(());
+                        };
+                        reset_deadline(stream);
+                        queue_response(
+                            stream,
+                            h.stream_id,
+                            response,
+                            &mut pending,
+                            &mut send_stream_windows,
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Exceeding `MAX_WINDOW` is FLOW_CONTROL_ERROR; letting it through would wrap the window and
+/// defeat flow control.
+fn add_window(current: i64, increment: u32) -> Result<i64, H2Error> {
+    let next = current
+        .checked_add(i64::from(increment))
+        .ok_or(H2Error::Protocol)?;
+    if next > MAX_WINDOW {
+        return Err(H2Error::Protocol);
+    }
+    Ok(next)
+}
+
+/// Returns consumed receive window to both the connection and the stream.
+fn restore_receive_credit<S: Write>(
+    stream: &mut S,
+    sid: u32,
+    amount: i64,
+    window: &mut i64,
+) -> Result<(), H2Error> {
+    if amount <= 0 {
+        return Ok(());
+    }
+    let increment = u32::try_from(amount).map_err(|_| H2Error::Protocol)?;
+    *window = add_window(*window, increment)?;
+    send_frame(
+        stream,
+        frame_type::WINDOW_UPDATE,
+        0,
+        sid,
+        &increment.to_be_bytes(),
+    )
+}
+
+/// Sends pending responses as far as the windows allow: the smaller of the connection and stream
+/// windows, in frames of at most the max frame size. Only fully sent streams leave the list.
+fn flush_pending<S: Write>(
+    stream: &mut S,
+    pending: &mut HashMap<u32, PendingBody>,
+    stream_windows: &mut HashMap<u32, i64>,
+    conn_window: &mut i64,
+    peer_max_frame: usize,
+) -> Result<(), H2Error> {
+    loop {
+        let action = pending.iter().find_map(|(sid, body)| {
+            let stream_window = *stream_windows.get(sid)?;
+            let available = (*conn_window).min(stream_window);
+            if available <= 0 {
+                return None;
+            }
+            let remaining = body.body.len().saturating_sub(body.offset);
+            if remaining == 0 {
+                return Some((*sid, Vec::new(), true));
+            }
+            let len = remaining
+                .min(peer_max_frame)
+                .min(usize::try_from(available).ok()?);
+            if len == 0 {
+                return None;
+            }
+            let end = body.offset + len;
+            Some((
+                *sid,
+                body.body[body.offset..end].to_vec(),
+                end == body.body.len(),
+            ))
+        });
+        let Some((sid, chunk, last)) = action else {
+            break;
+        };
+        let flags = if last { flags::END_STREAM } else { 0 };
+        send_frame(stream, frame_type::DATA, flags, sid, &chunk)?;
+        let used = i64::try_from(chunk.len()).map_err(|_| H2Error::Protocol)?;
+        *conn_window -= used;
+        if let Some(window) = stream_windows.get_mut(&sid) {
+            *window -= used;
+        }
+        if last {
+            pending.remove(&sid);
+            stream_windows.remove(&sid);
+        } else if let Some(body) = pending.get_mut(&sid) {
+            body.offset += chunk.len();
+        }
+    }
+    Ok(())
+}
+
+/// Header list size as the protocol counts it, with 32 bytes of overhead per entry.
+fn header_list_size(headers: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    headers
+        .iter()
+        .fold(0usize, |n, (k, v)| n.saturating_add(k.len() + v.len() + 32))
+}
+
+fn send_goaway<S: Write>(stream: &mut S, last_stream: u32, code: u32) -> Result<(), H2Error> {
+    let mut payload = [0u8; 8];
+    payload[..4].copy_from_slice(&(last_stream & 0x7fff_ffff).to_be_bytes());
+    payload[4..].copy_from_slice(&code.to_be_bytes());
+    send_frame(stream, frame_type::GOAWAY, 0, 0, &payload)
+}
+
+/// A header block left undecoded leaves the HPACK table out of step with the client's, so RFC 9113
+/// ends the connection rather than the stream.
+fn undecoded_header_block<S: Write>(stream: &mut S, last_stream: u32) -> Result<(), H2Error> {
+    send_goaway(stream, last_stream, error_code::COMPRESSION_ERROR)?;
+    Err(H2Error::Protocol)
+}
+
+/// Resets one stream; the connection stays up.
+fn send_rst_stream<S: Write>(stream: &mut S, sid: u32, code: u32) -> Result<(), H2Error> {
+    send_frame(stream, frame_type::RST_STREAM, 0, sid, &code.to_be_bytes())
+}
+
+/// GET decodes the base64url `dns` parameter; POST uses the body as is. `None` means the handler
+/// chose not to answer.
+fn process_request<H>(
+    st: StreamState,
+    expected_path: &str,
+    handler: &H,
+    oblivious: Option<&dyn Oblivious>,
+    ohttp: Option<&dyn ObliviousHttp>,
+    web: Option<&dyn Web>,
+) -> Result<Option<AppResponse>, H2Error>
+where
+    H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
+{
+    if !st.have_headers {
+        return Err(H2Error::Protocol);
+    }
+    if let Some(web) = web.filter(|_| st.web) {
+        return Ok(Some(
+            match web_request(&st.headers, &st.body, web.max_body()) {
+                Ok(request) => match web_reply(&web.answer(request)) {
+                    Some(reply) => AppResponse::Web(reply),
+                    None => AppResponse::Status(STATUS_BAD_GATEWAY),
+                },
+                Err(status) => AppResponse::Status(status),
+            },
+        ));
+    }
+    let (method, path, media) = match valid_doh_request_headers(&st.headers, st.body.len()) {
+        Ok(head) => head,
+        Err(status) => return Ok(Some(AppResponse::Status(status))),
+    };
+    let path_only = path.split(|&b| b == b'?').next().unwrap_or(b"");
+    let body_of = |kind| (media == Some(kind)).then_some(st.body.as_slice());
+    match route_ohttp(method, path, body_of(Media::OhttpRequest), ohttp) {
+        Route::Doh => {}
+        Route::Respond(response) => return Ok(Some(response)),
+        Route::Drop => return Ok(None),
+    }
+    match route_oblivious(
+        method,
+        path,
+        body_of(Media::Oblivious),
+        expected_path,
+        oblivious,
+    ) {
+        Route::Doh => {}
+        Route::Respond(response) => return Ok(Some(response)),
+        Route::Drop => return Ok(None),
+    }
+    let client_id = match match_doh_path(path_only, expected_path) {
+        Some(cid) => cid,
+        None => return Ok(Some(AppResponse::Status("404"))),
+    };
+    let query = match method {
+        b"POST" => Some(st.body),
+        b"GET" => get_dns_param(path),
+        _ => None,
+    };
+    Ok(Some(match query {
+        Some(q) if !q.is_empty() => match handler(&q, client_id.as_deref()) {
+            Ok(Some(answer)) if answer.body.len() <= MAX_H2_RESPONSE => AppResponse::Dns(answer),
+            // An answer that cannot be sent is a server problem, so it stays 5xx.
+            Ok(Some(_)) => AppResponse::Status(STATUS_BAD_GATEWAY),
+            Ok(None) => return Ok(None),
+            Err(status) => AppResponse::Status(status),
+        },
+        _ => AppResponse::Status(STATUS_BAD_REQUEST),
+    }))
+}
+
+/// Sends the response headers and as much body as the windows allow; the rest stays pending.
+fn queue_response<S: Write>(
+    stream: &mut S,
+    sid: u32,
+    response: AppResponse,
+    pending: &mut HashMap<u32, PendingBody>,
+    stream_windows: &mut HashMap<u32, i64>,
+) -> Result<(), H2Error> {
+    match response {
+        AppResponse::Status(status) => {
+            // A 405 must list the accepted methods, or the client cannot know what to retry with.
+            let block = if status == STATUS_METHOD_NOT_ALLOWED {
+                hpack::encode_response(&[(":status", status), ("allow", ALLOWED_METHODS)])
+            } else {
+                hpack::encode_response(&[(":status", status)])
+            };
+            send_frame(
+                stream,
+                frame_type::HEADERS,
+                flags::END_HEADERS | flags::END_STREAM,
+                sid,
+                &block,
+            )?;
+            pending.remove(&sid);
+            stream_windows.remove(&sid);
+        }
+        AppResponse::Dns(answer) => {
+            let reply = HttpReply {
+                status: "200".to_string(),
+                fields: vec![
+                    ("content-type".into(), "application/dns-message".to_string()),
+                    (
+                        "cache-control".into(),
+                        format!("max-age={}", answer.max_age),
+                    ),
+                ],
+                body: answer.body,
+            };
+            return queue_reply(stream, sid, reply, false, pending, stream_windows);
+        }
+        AppResponse::Http(reply) => {
+            return queue_reply(stream, sid, reply, false, pending, stream_windows);
+        }
+        AppResponse::Web(reply) => {
+            return queue_reply(stream, sid, reply, true, pending, stream_windows);
+        }
+        AppResponse::Reset => {
+            send_rst_stream(stream, sid, error_code::CANCEL)?;
+            pending.remove(&sid);
+            stream_windows.remove(&sid);
+        }
+    }
+    Ok(())
+}
+
+/// `alone_any_size`: a web response may exceed the buffer limit, so it is refused only when other
+/// responses are queued.
+fn queue_reply<S: Write>(
+    stream: &mut S,
+    sid: u32,
+    reply: HttpReply,
+    alone_any_size: bool,
+    pending: &mut HashMap<u32, PendingBody>,
+    stream_windows: &mut HashMap<u32, i64>,
+) -> Result<(), H2Error> {
+    let body = reply.body;
+    let buffered_responses = pending.values().fold(0usize, |size, response| {
+        size.saturating_add(response.body.len().saturating_sub(response.offset))
+    });
+    if buffered_responses.saturating_add(body.len()) > MAX_H2_BUFFERED_RESPONSES
+        && !(alone_any_size && buffered_responses == 0)
+    {
+        pending.remove(&sid);
+        stream_windows.remove(&sid);
+        return send_rst_stream(stream, sid, error_code::REFUSED_STREAM);
+    }
+    let content_length = body.len().to_string();
+    let mut fields: Vec<(&str, &str)> = vec![(":status", &reply.status)];
+    fields.extend(
+        reply
+            .fields
+            .iter()
+            .map(|(name, value)| (name.as_ref(), value.as_str())),
+    );
+    fields.push(("content-length", &content_length));
+    let block = hpack::encode_response(&fields);
+    let flags = if body.is_empty() {
+        flags::END_HEADERS | flags::END_STREAM
+    } else {
+        flags::END_HEADERS
+    };
+    send_frame(stream, frame_type::HEADERS, flags, sid, &block)?;
+    if body.is_empty() {
+        stream_windows.remove(&sid);
+    } else {
+        pending.insert(sid, PendingBody { body, offset: 0 });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
