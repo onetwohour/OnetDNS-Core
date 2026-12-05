@@ -427,7 +427,7 @@ fn endpoint_parts(endpoint: &str) -> Result<EndpointParts, HttpError> {
         )));
     }
     let default_port = if https { 443 } else { 80 };
-    let (host, port) = crate::split_host_port(authority, default_port)
+    let (host, port) = crate::endpoint::split_host_port(authority, default_port)
         .ok_or_else(|| HttpError::Other(format!("Invalid etcd endpoint: {endpoint}")))?;
     Ok(EndpointParts {
         https,

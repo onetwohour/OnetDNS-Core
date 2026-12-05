@@ -58,7 +58,7 @@ impl MysqlZoneSource {
     /// Reports, at config time, what can be checked without connecting: an address that connect
     /// would refuse and a table name that cannot go into the query.
     pub fn check(&self) -> Result<(), String> {
-        crate::loopback_socket_addr(&self.host, self.port, "MySQL")?;
+        crate::endpoint::loopback_socket_addr(&self.host, self.port, "MySQL")?;
         sanitize_table(&self.table).map(|_| ())
     }
 
@@ -79,7 +79,7 @@ impl MysqlZoneSource {
             },
             None => ("root".to_string(), String::new()),
         };
-        let (host, port) = crate::split_host_port(hostport, 3306)?;
+        let (host, port) = crate::endpoint::split_host_port(hostport, 3306)?;
         Some(MysqlZoneSource {
             host,
             port,
@@ -154,7 +154,7 @@ impl MyConn {
     /// Loopback addresses only: a remote database would receive credentials in the clear.
     fn connect(host: &str, port: u16, timeout: Duration) -> Result<MyConn, String> {
         let deadline = Instant::now() + timeout;
-        let addr = crate::loopback_socket_addr(host, port, "MySQL")?;
+        let addr = crate::endpoint::loopback_socket_addr(host, port, "MySQL")?;
         let stream = DeadlineTcp::connect(addr, deadline).map_err(|e| e.to_string())?;
         Ok(MyConn { stream, seq: 0 })
     }

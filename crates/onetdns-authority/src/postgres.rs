@@ -56,7 +56,7 @@ impl PostgresZoneSource {
     /// Reports what fails before connecting: an address the connection would refuse, and a table
     /// name that cannot go into the query.
     pub fn check(&self) -> Result<(), String> {
-        crate::loopback_socket_addr(&self.host, self.port, "PostgreSQL")?;
+        crate::endpoint::loopback_socket_addr(&self.host, self.port, "PostgreSQL")?;
         sanitize_table(&self.table).map(|_| ())
     }
 
@@ -77,7 +77,7 @@ impl PostgresZoneSource {
             },
             None => ("postgres".to_string(), String::new()),
         };
-        let (host, port) = crate::split_host_port(hostport, 5432)?;
+        let (host, port) = crate::endpoint::split_host_port(hostport, 5432)?;
         Some(PostgresZoneSource {
             host,
             port,
@@ -151,7 +151,7 @@ impl PgConn {
     /// Loopback only: there is no TLS, so zone data would cross the network in the clear.
     fn connect(host: &str, port: u16, timeout: Duration) -> Result<PgConn, String> {
         let deadline = Instant::now() + timeout;
-        let addr = crate::loopback_socket_addr(host, port, "PostgreSQL")?;
+        let addr = crate::endpoint::loopback_socket_addr(host, port, "PostgreSQL")?;
         let stream = DeadlineTcp::connect(addr, deadline).map_err(|e| e.to_string())?;
         Ok(PgConn { stream })
     }

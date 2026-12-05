@@ -1,0 +1,419 @@
+use super::*;
+use std::net::Ipv4Addr;
+
+use crate::parse::parse_zone;
+use crate::testing::{n, zone};
+use crate::ZoneStore;
+
+#[test]
+fn root_zone_refers_below_tld_delegation() {
+    let root_text = "$TTL 3600\n. IN SOA ns.root. host.root. 1 3600 900 604800 3600\n. IN NS ns.root.\nns.root. IN A 127.0.1.1\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\n";
+    let zone = parse_zone(root_text, ".").unwrap();
+    let mut store = ZoneStore::new();
+    store.add(zone);
+    let r = store.query(&n("a00.z0007.test"), RecordType::A).unwrap();
+    assert_eq!(r.rcode, 0, "위임 아래 이름은 SERVFAIL이 아니라 리퍼럴");
+    assert!(!r.authoritative, "리퍼럴 AA=0");
+    assert!(
+        r.authority
+            .iter()
+            .any(|a| matches!(&a.rdata, RData::Ns(t) if t.eq_ignore_case(&n("ns.test")))),
+        "test. NS 리퍼럴"
+    );
+}
+
+#[test]
+fn tld_zone_refers_below_second_level_delegation() {
+    let tld_text = "$TTL 3600\ntest. IN SOA ns.test. host.test. 1 3600 900 604800 3600\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\nz0007.test. IN NS ns-leaf.test.\nns-leaf.test. IN A 127.0.3.1\n";
+    let zone = parse_zone(tld_text, "test").unwrap();
+    let mut store = ZoneStore::new();
+    store.add(zone);
+    let r = store.query(&n("a00.z0007.test"), RecordType::A).unwrap();
+    assert_eq!(r.rcode, 0, "위임 아래 이름은 리퍼럴");
+    assert!(!r.authoritative);
+    assert!(
+        r.additional
+            .iter()
+            .any(|a| matches!(a.rdata, RData::A(ip) if ip == Ipv4Addr::new(127, 0, 3, 1))),
+        "ns-leaf 글루"
+    );
+}
+
+#[test]
+fn wildcard_owner_preserves_raw_parent_octets() {
+    let parent = Name::from_labels(vec![vec![0xff], b"test".to_vec()]).unwrap();
+    let wildcard = prepend_wildcard(&parent);
+    let labels: Vec<&[u8]> = wildcard.labels().collect();
+    assert_eq!(labels[0], b"*");
+    assert_eq!(labels[1], [0xff]);
+    assert_eq!(labels[2], b"test");
+}
+
+#[test]
+fn exact_a_answer_is_authoritative() {
+    let r = zone().query(&n("www.example.com"), RecordType::A);
+    assert_eq!(r.rcode, 0);
+    assert!(r.authoritative);
+    assert_eq!(r.answers.len(), 1);
+    assert!(matches!(r.answers[0].rdata, RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 2)));
+}
+
+#[test]
+fn nodata_returns_soa_no_answer() {
+    let r = zone().query(&n("www.example.com"), RecordType::MX);
+    assert_eq!(r.rcode, 0);
+    assert!(r.answers.is_empty());
+    assert_eq!(r.authority.len(), 1);
+    assert!(matches!(r.authority[0].rdata, RData::Soa(_)));
+}
+
+/// Its TTL sets the negative cache time.
+#[test]
+fn nxdomain_returns_soa() {
+    let r = zone().query(&n("nope.example.com"), RecordType::A);
+    assert_eq!(r.rcode, 3);
+    assert!(r.authoritative);
+    assert!(matches!(r.authority[0].rdata, RData::Soa(_)));
+}
+
+#[test]
+fn cname_is_chased_in_zone() {
+    let r = zone().query(&n("ftp.example.com"), RecordType::A);
+    assert_eq!(r.rcode, 0);
+
+    assert!(
+        matches!(&r.answers[0].rdata, RData::Cname(t) if t.eq_ignore_case(&n("www.example.com")))
+    );
+    assert!(r
+        .answers
+        .iter()
+        .any(|a| matches!(a.rdata, RData::A(ip) if ip == Ipv4Addr::new(192,0,2,2))));
+}
+
+#[test]
+/// Merging the endings would send absence as NOERROR and drop the negative SOA, so nothing is
+/// cached negatively and the same query repeats.
+fn a_cname_chain_reports_where_it_stopped() {
+    let zone = crate::parse::parse_zone(
+        concat!(
+            "$TTL 3600
+",
+            "@ IN SOA ns.chase.test. h.chase.test. 1 7200 3600 1209600 300
+",
+            "@ IN NS ns.chase.test.
+",
+            "ns IN A 127.0.0.1
+",
+            "*.wild IN A 192.0.2.9
+",
+            "deleg IN NS ns.deleg.chase.test.
+",
+            "ns.deleg IN A 192.0.2.60
+",
+            "hastxt IN TXT \"only text\"
+",
+            "gone IN CNAME nowhere.chase.test.
+",
+            "notype IN CNAME hastxt.chase.test.
+",
+            "away IN CNAME outside.example.net.
+",
+            "below IN CNAME under.deleg.chase.test.
+",
+            "star IN CNAME deep.wild.chase.test.
+",
+        ),
+        "chase.test",
+    )
+    .expect("영역 로드");
+
+    let soa_count = |r: &Response| {
+        r.authority
+            .iter()
+            .filter(|record| record.rtype == RecordType::SOA)
+            .count()
+    };
+
+    let gone = zone.query(&n("gone.chase.test"), RecordType::A);
+    assert_eq!(gone.rcode, 3, "대상이 없으면 NXDOMAIN이다");
+    assert_eq!(gone.answers.len(), 1, "이미 담은 CNAME은 그대로 둔다");
+    assert_eq!(soa_count(&gone), 1, "부정 캐시하려면 SOA가 있어야 한다");
+
+    let notype = zone.query(&n("notype.chase.test"), RecordType::A);
+    assert_eq!(notype.rcode, 0, "이름이 있으면 NODATA다");
+    assert_eq!(notype.answers.len(), 1);
+    assert_eq!(soa_count(&notype), 1, "NODATA도 SOA가 있어야 한다");
+
+    let away = zone.query(&n("away.chase.test"), RecordType::A);
+    assert_eq!(away.rcode, 0);
+    assert!(
+        away.authority.is_empty(),
+        "zone 밖은 이 서버가 부재를 증언할 수 없다"
+    );
+
+    let below = zone.query(&n("below.chase.test"), RecordType::A);
+    assert_eq!(below.rcode, 0);
+    assert_eq!(soa_count(&below), 0, "위임은 부정 응답이 아니다");
+    assert!(
+        below
+            .authority
+            .iter()
+            .any(|record| record.rtype == RecordType::NS),
+        "질의자가 이어 갈 위임을 담아야 한다"
+    );
+
+    let star = zone.query(&n("star.chase.test"), RecordType::A);
+    assert_eq!(star.rcode, 0);
+    assert_eq!(star.answers.len(), 2, "와일드카드가 덮으면 답이 나온다");
+    assert!(
+        star.answers[1]
+            .name
+            .eq_ignore_case(&n("deep.wild.chase.test")),
+        "합성한 답의 소유자는 대상 이름이다"
+    );
+}
+
+#[test]
+fn wildcard_synthesizes_owner() {
+    let r = zone().query(&n("anything.wild.example.com"), RecordType::A);
+    assert_eq!(r.rcode, 0);
+    assert_eq!(r.answers.len(), 1);
+    assert!(
+        r.answers[0]
+            .name
+            .eq_ignore_case(&n("anything.wild.example.com")),
+        "owner는 qname으로 합성"
+    );
+    assert!(matches!(r.answers[0].rdata, RData::A(ip) if ip == Ipv4Addr::new(192,0,2,99)));
+}
+
+#[test]
+fn empty_nonterminal_is_nodata_and_blocks_parent_wildcard() {
+    let source = r#"
+$ORIGIN example.
+@ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60
+@ 60 IN NS ns.example.
+ns 60 IN A 192.0.2.1
+* 60 IN A 192.0.2.99
+leaf.empty 60 IN A 192.0.2.2
+"#;
+    let zone = parse_zone(source, "example").unwrap();
+    let empty = zone.query(&n("empty.example"), RecordType::A);
+    assert_eq!(empty.rcode, 0);
+    assert!(empty.answers.is_empty());
+    assert!(matches!(empty.authority[0].rdata, RData::Soa(_)));
+
+    let wildcard = zone.query(&n("other.example"), RecordType::A);
+    assert_eq!(wildcard.answers.len(), 1);
+    assert!(
+        matches!(wildcard.answers[0].rdata, RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 99))
+    );
+}
+
+#[test]
+fn delegation_returns_referral_with_glue() {
+    let r = zone().query(&n("host.sub.example.com"), RecordType::A);
+    assert_eq!(r.rcode, 0);
+    assert!(!r.authoritative, "위임 리퍼럴은 AA=0");
+    assert!(r.answers.is_empty());
+    assert!(r
+        .authority
+        .iter()
+        .any(|a| matches!(&a.rdata, RData::Ns(t) if t.eq_ignore_case(&n("ns1.sub.example.com")))));
+    assert!(r
+        .authority
+        .iter()
+        .any(|record| record.rtype == RecordType::DS));
+    assert!(
+        r.additional
+            .iter()
+            .any(|a| matches!(a.rdata, RData::A(ip) if ip == Ipv4Addr::new(192,0,2,20))),
+        "글루 A"
+    );
+}
+
+/// The DS at a cut belongs to the parent.
+#[test]
+fn delegation_cut_serves_parent_ds_authoritatively() {
+    let r = zone().query(&n("sub.example.com"), RecordType::DS);
+    assert_eq!(r.rcode, 0);
+    assert!(r.authoritative);
+    assert_eq!(r.answers.len(), 1);
+    assert_eq!(r.answers[0].rtype, RecordType::DS);
+}
+
+/// Glue below a delegation is child zone data.
+#[test]
+fn cname_chase_never_promotes_glue_below_delegation_to_answer() {
+    let response = zone().query(&n("aliascut.example.com"), RecordType::A);
+    assert_eq!(response.rcode, 0);
+    assert_eq!(response.answers.len(), 1);
+    assert!(matches!(response.answers[0].rdata, RData::Cname(_)));
+    assert!(!response
+        .answers
+        .iter()
+        .any(|record| matches!(record.rdata, RData::A(_))));
+}
+
+#[test]
+fn dname_rewrites_descendants_but_not_the_owner() {
+    let z = zone();
+    let response = z.query(&n("www.old.example.com"), RecordType::A);
+    assert_eq!(response.rcode, 0);
+    assert!(response.authoritative);
+    assert!(response.answers.iter().any(|record| {
+        record.name.eq_ignore_case(&n("old.example.com"))
+            && matches!(&record.rdata, RData::Dname(target) if target.eq_ignore_case(&n("target.example.net")))
+    }));
+    assert!(response.answers.iter().any(|record| {
+        record.name.eq_ignore_case(&n("www.old.example.com"))
+            && matches!(&record.rdata, RData::Cname(target) if target.eq_ignore_case(&n("www.target.example.net")))
+    }));
+
+    let owner = z.query(&n("old.example.com"), RecordType::A);
+    assert_eq!(owner.rcode, 0);
+    assert!(owner.answers.is_empty());
+    assert!(matches!(owner.authority[0].rdata, RData::Soa(_)));
+}
+
+#[test]
+fn dname_chases_an_in_zone_terminal_rrset() {
+    let source = "$ORIGIN example.\n\
+            @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
+            @ 60 IN NS ns.example.\n\
+            ns 60 IN A 192.0.2.1\n\
+            old 60 IN DNAME target.example.\n\
+            www.target 60 IN A 192.0.2.80\n";
+    let zone = parse_zone(source, "example").unwrap();
+    let response = zone.query(&n("www.old.example"), RecordType::A);
+
+    assert_eq!(response.rcode, 0);
+    assert_eq!(response.answers.len(), 3);
+    assert_eq!(response.answers[0].rtype, RecordType::DNAME);
+    assert_eq!(response.answers[1].rtype, RecordType::CNAME);
+    assert!(matches!(
+        response.answers[2].rdata,
+        RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 80)
+    ));
+}
+
+#[test]
+fn cname_terminal_rrset_contributes_additional_records() {
+    let source = "$ORIGIN example.\n\
+            @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
+            @ 60 IN NS ns.example.\n\
+            ns 60 IN A 192.0.2.1\n\
+            alias 60 IN CNAME mail.example.\n\
+            mail 60 IN MX 10 mx.example.\n\
+            mx 60 IN A 192.0.2.25\n";
+    let zone = parse_zone(source, "example").unwrap();
+    let response = zone.query(&n("alias.example"), RecordType::MX);
+
+    assert_eq!(response.answers.len(), 2);
+    assert_eq!(response.answers[0].rtype, RecordType::CNAME);
+    assert_eq!(response.answers[1].rtype, RecordType::MX);
+    assert_eq!(response.additional.len(), 1);
+    assert!(matches!(
+        response.additional[0].rdata,
+        RData::A(ip) if ip == Ipv4Addr::new(192, 0, 2, 25)
+    ));
+}
+
+#[test]
+fn apex_soa_and_ns() {
+    let z = zone();
+    let soa = z.query(&n("example.com"), RecordType::SOA);
+    assert_eq!(soa.answers.len(), 1);
+    assert!(matches!(soa.answers[0].rdata, RData::Soa(_)));
+    let ns = z.query(&n("example.com"), RecordType::NS);
+    assert_eq!(ns.answers.len(), 2);
+}
+
+#[test]
+fn mx_includes_target_glue() {
+    let r = zone().query(&n("mail.example.com"), RecordType::MX);
+    assert_eq!(r.answers.len(), 1);
+    assert!(
+        r.additional
+            .iter()
+            .any(|a| matches!(a.rdata, RData::A(ip) if ip == Ipv4Addr::new(192,0,2,3))),
+        "mailhost 글루"
+    );
+}
+
+#[test]
+/// Without them the client has to ask again.
+fn service_binding_includes_in_zone_target_records_and_addresses() {
+    let source = "$ORIGIN example.\n\
+            @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
+            @ 60 IN NS ns.example.\n\
+            ns 60 IN A 192.0.2.1\n\
+            web 60 IN HTTPS 0 svc.example.\n\
+            svc 60 IN HTTPS 1 . port=443\n\
+            svc 60 IN A 192.0.2.80\n\
+            svc 60 IN AAAA 2001:db8::80\n";
+    let zone = parse_zone(source, "example").unwrap();
+
+    let alias = zone.query(&n("web.example"), RecordType::HTTPS);
+    assert_eq!(alias.answers.len(), 1);
+    assert!(alias.additional.iter().any(|record| {
+        record.name.eq_ignore_case(&n("svc.example")) && record.rtype == RecordType::HTTPS
+    }));
+    assert!(alias
+        .additional
+        .iter()
+        .any(|record| record.rtype == RecordType::A));
+    assert!(alias
+        .additional
+        .iter()
+        .any(|record| record.rtype == RecordType::AAAA));
+
+    let service = zone.query(&n("svc.example"), RecordType::HTTPS);
+    assert_eq!(
+        service
+            .additional
+            .iter()
+            .filter(|record| record.rtype == RecordType::HTTPS)
+            .count(),
+        0,
+        "TargetName '.'에서 answer RRset을 Additional에 중복하지 않음"
+    );
+    assert_eq!(service.additional.len(), 2, "A와 AAAA 주소 힌트 포함");
+}
+
+#[test]
+fn repeated_service_binding_target_does_not_amplify_additional_rrsets() {
+    let mut source = "$ORIGIN example.\n\
+            @ 60 IN SOA ns.example. hostmaster.example. 1 60 60 3600 60\n\
+            @ 60 IN NS ns.example.\n\
+            ns 60 IN A 192.0.2.1\n\
+            svc 60 IN HTTPS 1 . port=443\n\
+            svc 60 IN A 192.0.2.80\n"
+        .to_string();
+    for priority in 1..=1024 {
+        source.push_str(&format!(
+            "web 60 IN HTTPS {priority} svc.example. port=443\n"
+        ));
+    }
+    let zone = parse_zone(&source, "example").unwrap();
+    let response = zone.query(&n("web.example"), RecordType::HTTPS);
+
+    assert_eq!(response.answers.len(), 1024);
+    assert_eq!(response.additional.len(), 2, "target RRset은 한 번만 포함");
+    assert_eq!(
+        response
+            .additional
+            .iter()
+            .filter(|record| record.rtype == RecordType::A)
+            .count(),
+        1
+    );
+    assert_eq!(
+        response
+            .additional
+            .iter()
+            .filter(|record| record.rtype == RecordType::HTTPS)
+            .count(),
+        1
+    );
+}
