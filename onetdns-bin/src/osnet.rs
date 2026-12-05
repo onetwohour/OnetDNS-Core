@@ -20,19 +20,6 @@ use std::process::Command;
 #[cfg(any(test, windows, target_os = "linux"))]
 const MAX_OS_NETWORK_FILE: u64 = 1024 * 1024;
 
-#[cfg(any(test, windows, target_os = "linux"))]
-fn read_text_limited(path: &Path) -> std::io::Result<String> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_OS_NETWORK_FILE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_OS_NETWORK_FILE {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
-    String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
-}
-
 pub struct Adapter {
     pub name: String,
     pub dns: Vec<String>,
@@ -206,7 +193,7 @@ fn backup_blob(adapter: &str, data: &[u8]) -> Vec<u8> {
 /// The adapter recorded inside must match the requested one; restoring another adapter's settings
 /// would cut the network.
 fn read_backup(path: &Path, adapter: &str) -> Result<String, String> {
-    let text = read_text_limited(path)
+    let text = onetdns_core::fs::read_text_limited(path, MAX_OS_NETWORK_FILE)
         .map_err(|error| format!("Could not read the DNS backup file to restore: {error}"))?;
     let Some(rest) = text.strip_prefix("ONETDNS-DNS-BACKUP\n") else {
         return Err("DNS backup file is malformed".to_string());
@@ -262,7 +249,7 @@ pub fn list_adapters() -> Result<Vec<Adapter>, String> {
         "powershell",
         &["-NoProfile", "-NonInteractive", "-Command", &script],
     )?;
-    let out = read_text_limited(&tmp)
+    let out = onetdns_core::fs::read_text_limited(&tmp, MAX_OS_NETWORK_FILE)
         .map_err(|e| format!("Could not read the adapter temporary file: {e}"));
     let _ = std::fs::remove_file(&tmp);
     parse_windows_adapters(&out?)
@@ -492,7 +479,7 @@ pub fn firewall_remove(port: u16) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn resolv_conf_dns() -> Vec<String> {
-    read_text_limited(Path::new("/etc/resolv.conf"))
+    onetdns_core::fs::read_text_limited(Path::new("/etc/resolv.conf"), MAX_OS_NETWORK_FILE)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
@@ -549,9 +536,10 @@ pub fn set_dns(adapter: &str, servers: &[String], backup_dir: &Path) -> Result<(
     }
 
     let path = "/etc/resolv.conf";
-    let cur = read_text_limited(Path::new(path)).map_err(|error| {
-        format!("Could not read the current /etc/resolv.conf, so the DNS settings were not changed: {error}")
-    })?;
+    let cur = onetdns_core::fs::read_text_limited(Path::new(path), MAX_OS_NETWORK_FILE)
+        .map_err(|error| {
+            format!("Could not read the current /etc/resolv.conf, so the DNS settings were not changed: {error}")
+        })?;
 
     ensure_backup(&backup_file(backup_dir, "system"), "system", cur.as_bytes())?;
     let body: String = servers

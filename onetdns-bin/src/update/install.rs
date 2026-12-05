@@ -204,17 +204,12 @@ impl Install {
     /// None when absent. Oversized or non-UTF-8 text reads as empty, which is handled as a stale
     /// record.
     pub(crate) fn read_record(&self) -> io::Result<Option<String>> {
-        let file = match File::open(self.record_path()) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_RECORD_BYTES {
-            return Ok(Some(String::new()));
+        match onetdns_core::fs::read_bytes_limited(&self.record_path(), MAX_RECORD_BYTES) {
+            Ok(bytes) => Ok(Some(String::from_utf8(bytes).unwrap_or_default())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => Ok(Some(String::new())),
+            Err(error) => Err(error),
         }
-        Ok(Some(String::from_utf8(bytes).unwrap_or_default()))
     }
 
     pub(crate) fn write_record(&self, _lock: &UpdateLock, record: &Record) -> io::Result<()> {

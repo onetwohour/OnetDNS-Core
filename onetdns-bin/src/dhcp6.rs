@@ -6,7 +6,6 @@
 
 use onetdns_core::{from_hex, from_hex_array, push_hex, to_hex, unix_now};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -519,26 +518,27 @@ fn read_persist_text(path: &std::path::Path) -> Option<String> {
             return None;
         }
     };
-    let mut bytes = Vec::new();
-    if let Err(error) = file.take(MAX_PERSIST_FILE + 1).read_to_end(&mut bytes) {
-        onetdns_core::warn!(
-            event = "dhcp6.restore_read_failed",
-            path = %path.display(),
-            %error,
-            "Could not read saved DHCP state; starting empty"
-        );
-        return None;
-    }
-    if bytes.len() as u64 > MAX_PERSIST_FILE {
-        onetdns_core::warn!(
-            event = "dhcp6.restore_too_large",
-            path = %path.display(),
-            bytes = bytes.len(),
-            limit = MAX_PERSIST_FILE,
-            "Saved DHCP file exceeds the size limit; not restoring it"
-        );
-        return None;
-    }
+    let bytes = match onetdns_core::fs::read_limited(file, MAX_PERSIST_FILE) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            onetdns_core::warn!(
+                event = "dhcp6.restore_too_large",
+                path = %path.display(),
+                limit = MAX_PERSIST_FILE,
+                "Saved DHCP file exceeds the size limit; not restoring it"
+            );
+            return None;
+        }
+        Err(error) => {
+            onetdns_core::warn!(
+                event = "dhcp6.restore_read_failed",
+                path = %path.display(),
+                %error,
+                "Could not read saved DHCP state; starting empty"
+            );
+            return None;
+        }
+    };
     match String::from_utf8(bytes) {
         Ok(text) => Some(text),
         Err(error) => {

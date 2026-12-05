@@ -209,16 +209,22 @@ pub fn replaced_before_error(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<Replaced>())
 }
 
-/// Reads a whole file, failing with `InvalidData` when it holds more than `max_bytes`.
+/// Reads a whole file, failing with `FileTooLarge` when it holds more than `max_bytes`.
 pub fn read_bytes_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    read_limited(File::open(path)?, max_bytes)
+}
+
+/// [`read_bytes_limited`] for a file the caller opened, so a failed open can be told apart.
+pub fn read_limited(file: File, max_bytes: u64) -> io::Result<Vec<u8>> {
     use std::io::Read;
 
-    let file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    let size = file.metadata().map_or(0, |meta| meta.len()).min(max_bytes);
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+            io::ErrorKind::FileTooLarge,
             "File exceeds the size limit",
         ));
     }
@@ -1126,8 +1132,10 @@ mod tests {
     fn bounded_text_reader_rejects_oversized_and_invalid_utf8_files() {
         let path = scratch("bounded-text");
         std::fs::write(&path, b"12345").unwrap();
-        assert!(read_text_limited(&path, 4).is_err());
+        let error = read_text_limited(&path, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
         assert_eq!(read_text_limited(&path, 5).unwrap(), "12345");
+        assert_eq!(read_bytes_limited(&path, u64::MAX).unwrap(), b"12345");
         std::fs::write(&path, [0xff]).unwrap();
         assert!(read_text_limited(&path, 5).is_err());
         let _ = std::fs::remove_file(path);

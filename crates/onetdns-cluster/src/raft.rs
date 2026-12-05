@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1903,17 +1903,13 @@ fn load_wal(path: &Path, base_digest: &[u8; 32], state: &mut StableState) -> Res
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(format!("Could not open {}: {error}", path.display())),
     };
-    let len = file
-        .metadata()
-        .map_err(|error| format!("Could not read Raft WAL metadata: {error}"))?
-        .len();
-    if len > MAX_WAL_BYTES as u64 {
-        return Err("Raft WAL file is too large".into());
-    }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(MAX_WAL_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Could not read the Raft WAL: {error}"))?;
+    let bytes = onetdns_core::fs::read_limited(file, MAX_WAL_BYTES as u64).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::FileTooLarge {
+            "Raft WAL file is too large".to_string()
+        } else {
+            format!("Could not read the Raft WAL: {error}")
+        }
+    })?;
 
     if bytes.len() < WAL_HEADER_LEN || &bytes[..WAL_MAGIC.len()] != WAL_MAGIC {
         return Err("Raft WAL header is corrupted".into());
@@ -1973,17 +1969,13 @@ fn load_state(path: &Path) -> Result<LoadedState, String> {
         }
         Err(error) => return Err(format!("Could not open {}: {error}", path.display())),
     };
-    let len = file
-        .metadata()
-        .map_err(|error| format!("Could not read Raft state file metadata: {error}"))?
-        .len();
-    if len > MAX_STATE_BYTES as u64 {
-        return Err("Raft state file exceeds the size limit".into());
-    }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(MAX_STATE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Could not read the Raft state file: {error}"))?;
+    let bytes = onetdns_core::fs::read_limited(file, MAX_STATE_BYTES as u64).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::FileTooLarge {
+            "Raft state file exceeds the size limit".to_string()
+        } else {
+            format!("Could not read the Raft state file: {error}")
+        }
+    })?;
     let mut state = decode_state(&bytes)?;
     let base_digest: [u8; 32] = bytes[bytes.len() - 32..]
         .try_into()

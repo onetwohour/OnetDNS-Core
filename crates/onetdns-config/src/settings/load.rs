@@ -1,7 +1,5 @@
 //! Reading a config from a file or TOML text, and the errors that stop it.
 
-use std::io::Read;
-
 use onetdns_core::SecretString;
 
 use super::nested::validate_nested_config;
@@ -72,26 +70,13 @@ impl Config {
 
     /// Checks the size limit before parsing.
     pub fn read_text(path: &std::path::Path) -> Result<String, ConfigError> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-        let len = file
-            .metadata()
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?
-            .len();
-        if len > MAX_CONFIG_BYTES {
-            return Err(ConfigError::Invalid(
-                "The configuration file exceeds the size limit".into(),
-            ));
-        }
-        let mut bytes = Vec::with_capacity(len as usize);
-        file.take(MAX_CONFIG_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
-        if bytes.len() as u64 > MAX_CONFIG_BYTES {
-            return Err(ConfigError::Invalid(
-                "The configuration file exceeds the size limit".into(),
-            ));
-        }
+        let bytes = onetdns_core::fs::read_bytes_limited(path, MAX_CONFIG_BYTES).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::FileTooLarge {
+                ConfigError::Invalid("The configuration file exceeds the size limit".into())
+            } else {
+                ConfigError::Io(format!("{}: {e}", path.display()))
+            }
+        })?;
         String::from_utf8(bytes)
             .map_err(|_| ConfigError::Parse("The configuration file is not valid UTF-8".into()))
     }

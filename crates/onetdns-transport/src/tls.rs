@@ -346,31 +346,24 @@ const MAX_CERT_PEM: u64 = 4 * 1024 * 1024;
 
 const MAX_KEY_PEM: u64 = 1024 * 1024;
 
-/// Checks the metadata size and also caps the read: a pipe or device reports size 0.
+/// Regular files only: a device or FIFO has no real length, and opening a FIFO blocks.
 fn read_pem_limited(path: &Path, max: u64) -> Result<String, TlsError> {
-    use std::io::Read;
-    let meta =
-        std::fs::metadata(path).map_err(|e| TlsError::Io(format!("{}: {e}", path.display())))?;
-    if !meta.is_file() || meta.len() > max {
-        return Err(TlsError::Io(format!(
-            "{}: PEM file size or format is out of range",
-            path.display()
-        )));
+    let shown = path.display();
+    let io = |message: String| TlsError::Io(format!("{shown}: {message}"));
+    if !std::fs::metadata(path)
+        .map_err(|e| io(e.to_string()))?
+        .is_file()
+    {
+        return Err(io("PEM file is not a regular file".into()));
     }
-    let file =
-        std::fs::File::open(path).map_err(|e| TlsError::Io(format!("{}: {e}", path.display())))?;
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| TlsError::Io(format!("{}: {e}", path.display())))?;
-    if bytes.len() as u64 > max {
-        return Err(TlsError::Io(format!(
-            "{}: PEM file is too large",
-            path.display()
-        )));
-    }
-    String::from_utf8(bytes)
-        .map_err(|_| TlsError::Io(format!("{}: PEM is not valid UTF-8", path.display())))
+    let bytes = onetdns_core::fs::read_bytes_limited(path, max).map_err(|e| {
+        io(if e.kind() == std::io::ErrorKind::FileTooLarge {
+            "PEM file is too large".into()
+        } else {
+            e.to_string()
+        })
+    })?;
+    String::from_utf8(bytes).map_err(|_| io("PEM is not valid UTF-8".into()))
 }
 
 pub fn load_pem(cert_path: &Path, key_path: &Path) -> Result<(Vec<Vec<u8>>, Vec<u8>), TlsError> {

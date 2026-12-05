@@ -1,34 +1,27 @@
 //! Where zone data comes from. Files, directories, memory, and the database backends all implement
 //! one trait. Text-based sources end in parse_zone, so guarding the parser guards every input path.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 const MAX_ZONE_FILE: u64 = 64 * 1024 * 1024;
 const MAX_ZONE_FILES: usize = 100_000;
 
-/// Checks the metadata size first, then the bytes actually read: the file can grow between check
-/// and read, and special files report no real length.
+/// Regular files only: a device or FIFO has no real length, and opening a FIFO blocks.
 pub(crate) fn read_file_limited(path: &Path, max: u64, kind: &str) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() || meta.len() > max {
-        return Err(format!(
-            "{}: {kind} file size or format is out of range",
-            path.display()
-        ));
+    let shown = path.display();
+    if !std::fs::metadata(path)
+        .map_err(|e| format!("{shown}: {e}"))?
+        .is_file()
+    {
+        return Err(format!("{shown}: {kind} file is not a regular file"));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut bytes = Vec::with_capacity(meta.len().min(1024 * 1024) as usize);
-    file.take(max + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() as u64 > max {
-        return Err(format!(
-            "{}: {kind} file exceeds the size limit",
-            path.display()
-        ));
-    }
-    Ok(bytes)
+    onetdns_core::fs::read_bytes_limited(path, max).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::FileTooLarge {
+            format!("{shown}: {kind} file exceeds the size limit")
+        } else {
+            format!("{shown}: {e}")
+        }
+    })
 }
 
 /// Rejects non-UTF-8.

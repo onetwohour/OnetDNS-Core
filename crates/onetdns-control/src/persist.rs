@@ -4,7 +4,7 @@
 //! because half-applied statistics are worse than none.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use onetdns_core::json::{self, Json};
@@ -366,7 +366,6 @@ pub(crate) fn load_stats(path: &Path, m: &Metrics, top: &mut TopCounters) {
 
 /// The saved statistics, if the whole file parses. Top lists over their cap keep the largest counts.
 fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnapshot> {
-    let mut bytes = Vec::new();
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -380,28 +379,27 @@ fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnaps
             return None;
         }
     };
-    if let Err(error) = file
-        .take((MAX_STATS_FILE + 1) as u64)
-        .read_to_end(&mut bytes)
-    {
-        onetdns_core::warn!(
-            event = "stats.restore_read_failed",
-            path = %path.display(),
-            %error,
-            "Could not read the existing statistics file; starting statistics fresh"
-        );
-        return None;
-    }
-    if bytes.len() > MAX_STATS_FILE {
-        onetdns_core::warn!(
-            event = "stats.restore_too_large",
-            path = %path.display(),
-            bytes = bytes.len(),
-            limit = MAX_STATS_FILE,
-            "Existing statistics file exceeds the size limit; not restoring it"
-        );
-        return None;
-    }
+    let bytes = match onetdns_core::fs::read_limited(file, MAX_STATS_FILE as u64) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            onetdns_core::warn!(
+                event = "stats.restore_too_large",
+                path = %path.display(),
+                limit = MAX_STATS_FILE,
+                "Existing statistics file exceeds the size limit; not restoring it"
+            );
+            return None;
+        }
+        Err(error) => {
+            onetdns_core::warn!(
+                event = "stats.restore_read_failed",
+                path = %path.display(),
+                %error,
+                "Could not read the existing statistics file; starting statistics fresh"
+            );
+            return None;
+        }
+    };
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => {

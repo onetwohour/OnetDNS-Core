@@ -2,7 +2,6 @@
 //! another client owns or that this server did not hand out.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,26 +58,27 @@ fn read_persist_text(path: &std::path::Path) -> Option<String> {
             return None;
         }
     };
-    let mut bytes = Vec::new();
-    if let Err(error) = file.take(MAX_PERSIST_FILE + 1).read_to_end(&mut bytes) {
-        onetdns_core::warn!(
-            event = "dhcp4.restore_read_failed",
-            path = %path.display(),
-            %error,
-            "Could not read saved DHCP state; starting empty"
-        );
-        return None;
-    }
-    if bytes.len() as u64 > MAX_PERSIST_FILE {
-        onetdns_core::warn!(
-            event = "dhcp4.restore_too_large",
-            path = %path.display(),
-            bytes = bytes.len(),
-            limit = MAX_PERSIST_FILE,
-            "Saved DHCP file exceeds the size limit; not restoring it"
-        );
-        return None;
-    }
+    let bytes = match onetdns_core::fs::read_limited(file, MAX_PERSIST_FILE) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            onetdns_core::warn!(
+                event = "dhcp4.restore_too_large",
+                path = %path.display(),
+                limit = MAX_PERSIST_FILE,
+                "Saved DHCP file exceeds the size limit; not restoring it"
+            );
+            return None;
+        }
+        Err(error) => {
+            onetdns_core::warn!(
+                event = "dhcp4.restore_read_failed",
+                path = %path.display(),
+                %error,
+                "Could not read saved DHCP state; starting empty"
+            );
+            return None;
+        }
+    };
     match String::from_utf8(bytes) {
         Ok(text) => Some(text),
         Err(error) => {
@@ -1760,28 +1760,21 @@ pub fn read_reservations(
     path: &std::path::Path,
 ) -> Result<HashMap<ClientIdentity, (u32, Option<String>)>, String> {
     let shown = path.display();
-    let bytes = match std::fs::File::open(path) {
-        Ok(file) => {
-            let mut bytes = Vec::new();
-            file.take(MAX_PERSIST_FILE + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|error| {
-                    format!("Could not read the DHCP static assignment file ({shown}): {error}")
-                })?;
-            bytes
-        }
+    let bytes = match onetdns_core::fs::read_bytes_limited(path, MAX_PERSIST_FILE) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            return Err(format!(
+                "DHCP static assignment file exceeds the {} MiB limit ({shown})",
+                MAX_PERSIST_FILE / (1024 * 1024)
+            ));
+        }
         Err(error) => {
             return Err(format!(
-                "Could not open the DHCP static assignment file ({shown}): {error}"
+                "Could not read the DHCP static assignment file ({shown}): {error}"
             ));
         }
     };
-    if bytes.len() as u64 > MAX_PERSIST_FILE {
-        return Err(format!(
-            "DHCP static assignment file exceeds the {MAX_PERSIST_FILE}-byte limit ({shown})"
-        ));
-    }
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("DHCP static assignment file is not UTF-8 text ({shown})"))?;
     let body = text.strip_prefix(RESERVATION_HEADER).ok_or_else(|| {

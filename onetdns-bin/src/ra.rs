@@ -237,20 +237,10 @@ fn parse_link_layer_address(text: &str) -> Option<[u8; 6]> {
 #[cfg(target_os = "linux")]
 /// With a size cap.
 fn read_sysfs_entry(path: &std::path::Path) -> Option<String> {
-    use std::io::Read;
-
     /// Neither an interface index nor an address is longer.
     const MAX_SYSFS_ENTRY: u64 = 128;
 
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SYSFS_ENTRY + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_SYSFS_ENTRY {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    onetdns_core::fs::read_text_limited(path, MAX_SYSFS_ENTRY).ok()
 }
 
 #[cfg(target_os = "linux")]

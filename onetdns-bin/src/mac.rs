@@ -4,27 +4,18 @@
 //! Failures only leave a device unnamed; query handling is unaffected.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::fs::read_text_limited;
 use onetdns_core::{from_hex_array, SnapshotCell};
 
 const MAX_VENDOR_DB_FILE: u64 = 16 * 1024 * 1024;
 const MAX_VENDOR_ENTRIES: usize = 200_000;
 /// Bounds memory on large networks.
 const MAX_NEIGHBORS: usize = 65_536;
-
-fn read_text_limited(path: impl AsRef<std::path::Path>, max: u64) -> std::io::Result<String> {
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
-    String::from_utf8(bytes).map_err(|_| std::io::ErrorKind::InvalidData.into())
-}
 
 pub struct NeighborCache {
     /// Swapped as a whole on refresh.
@@ -164,7 +155,7 @@ impl VendorDb {
     pub fn load(path: Option<&str>) -> Self {
         let mut db = Self::builtin();
         let Some(p) = path else { return db };
-        match read_text_limited(p, MAX_VENDOR_DB_FILE) {
+        match read_text_limited(Path::new(p), MAX_VENDOR_DB_FILE) {
             Ok(text) => {
                 let mut n = 0usize;
                 for line in text.lines() {
@@ -274,7 +265,7 @@ fn read_arp_a() -> std::io::Result<HashMap<IpAddr, String>> {
 #[cfg(not(windows))]
 fn read_proc_arp() -> std::io::Result<HashMap<IpAddr, String>> {
     let mut out = HashMap::new();
-    let text = read_text_limited("/proc/net/arp", 8 * 1024 * 1024)?;
+    let text = read_text_limited(Path::new("/proc/net/arp"), 8 * 1024 * 1024)?;
 
     for line in text.lines().skip(1) {
         let toks: Vec<&str> = line.split_whitespace().collect();
