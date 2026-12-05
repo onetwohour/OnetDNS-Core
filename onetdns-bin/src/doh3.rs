@@ -39,9 +39,10 @@ pub fn serve_doh3(
     )
 }
 
-fn match_doh_path(path: &[u8], expected: &str) -> bool {
+/// The HTTP/1.1 and HTTP/2 rule, so one client gets the same path identity on every transport.
+fn match_doh_path(path: &[u8], expected: &str) -> Option<Option<String>> {
     let path_only = path.split(|&b| b == b'?').next().unwrap_or(path);
-    onetdns_http2::server::match_doh_path(path_only, expected).is_some()
+    onetdns_http2::server::match_doh_path(path_only, expected)
 }
 
 pub(crate) struct Doh3 {
@@ -54,12 +55,12 @@ impl QuicService for Doh3 {
 
     fn dispatch(&self, h3: &mut H3Connection, intake: &mut Intake<'_>) {
         for r in h3.take_requests_meta() {
-            if !match_doh_path(&r.path, &self.doh_path) {
+            let Some(path_identity) = match_doh_path(&r.path, &self.doh_path) else {
                 if !send_status(h3, intake.peer(), r.stream_id, b"404") {
                     return;
                 }
                 continue;
-            }
+            };
             let req = match Message::parse(&r.wire) {
                 Ok(req) if !req.header.response => req,
                 Ok(_) => {
@@ -93,7 +94,7 @@ impl QuicService for Doh3 {
             let authenticated = h3.client_authenticated();
             let auth_identity = h3.client_auth_identity().map(str::to_string);
             let client_id = match crate::doh::authenticated_path_identity(
-                r.client_id.as_deref(),
+                path_identity.as_deref(),
                 authenticated,
                 auth_identity.as_deref(),
             ) {
@@ -101,7 +102,7 @@ impl QuicService for Doh3 {
                 Err(()) => {
                     onetdns_core::warn!(event = "doh3.client_id_mismatch",
                         peer = %intake.peer(),
-                        path_identity = %r.client_id.as_deref().unwrap_or(""),
+                        path_identity = %path_identity.as_deref().unwrap_or(""),
                         auth_identity = %auth_identity.as_deref().unwrap_or(""),
                         "Client ID in the DoH3 URL does not match the client ID in the mTLS certificate"
                     );
@@ -228,6 +229,16 @@ mod tests {
 
     fn memory_budget() -> Arc<QuicMemoryBudget> {
         Arc::new(QuicMemoryBudget::default())
+    }
+
+    #[test]
+    fn the_path_identity_comes_from_the_configured_doh_path() {
+        let kids = Some(Some("kids".to_string()));
+        assert_eq!(match_doh_path(b"/q/kids?dns=AAAB", "/q"), kids);
+        assert_eq!(match_doh_path(b"/q/kids/extra", "/q"), kids);
+        assert_eq!(match_doh_path(b"/q?client_id=kids", "/q"), Some(None));
+        assert_eq!(match_doh_path(b"/?client=kids", "/q"), Some(None));
+        assert_eq!(match_doh_path(b"/dns-query/kids", "/q"), None);
     }
 
     #[test]

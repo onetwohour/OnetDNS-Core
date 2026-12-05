@@ -33,8 +33,6 @@ const MAX_H3_CONNECTION_BUFFER: usize = 1024 * 1024;
 const MAX_H3_UNI_STREAMS: usize = 16;
 const MAX_H3_UNI_BUFFER: usize = 64 * 1024;
 const MAX_DNS_BODY: usize = 64 * 1024;
-/// For the client ID taken from the path.
-const MAX_CLIENT_ID: usize = 256;
 /// Sent in the Allow header of a 405.
 const ALLOWED_METHODS: &[u8] = b"GET, POST";
 
@@ -616,30 +614,8 @@ pub struct H3DnsRequest {
     pub stream_id: u64,
     /// The DNS query.
     pub wire: Vec<u8>,
+    /// The request target; the listener reads the DoH path and the client ID from it.
     pub path: Vec<u8>,
-    pub client_id: Option<String>,
-}
-
-/// None when malformed or too long.
-fn client_id_from_path(path: &[u8]) -> Option<String> {
-    let p = std::str::from_utf8(path).ok()?;
-    let base = p.split('?').next().unwrap_or(p).trim_end_matches('/');
-    if let Some(id) = base.strip_prefix("/dns-query/") {
-        if !id.is_empty() && id.len() <= MAX_CLIENT_ID {
-            return Some(id.to_string());
-        }
-    }
-    for kv in p.split('?').nth(1).unwrap_or("").split('&') {
-        if let Some(id) = kv
-            .strip_prefix("client_id=")
-            .or_else(|| kv.strip_prefix("client="))
-        {
-            if !id.is_empty() && id.len() <= MAX_CLIENT_ID {
-                return Some(id.to_string());
-            }
-        }
-    }
-    None
 }
 
 /// TE is allowed only in request headers with the value trailers; the caller checks it.
@@ -799,7 +775,6 @@ fn extract_dns_request(dec: &mut qpack::Decoder, sid: u64, buf: &[u8]) -> Extrac
     {
         return Extracted::Bad;
     }
-    let client_id = client_id_from_path(&path);
     match method.as_deref() {
         Some(b"POST") => {
             if content_type != Some(true) {
@@ -812,7 +787,6 @@ fn extract_dns_request(dec: &mut qpack::Decoder, sid: u64, buf: &[u8]) -> Extrac
                 stream_id: sid,
                 wire: body,
                 path,
-                client_id,
             })
         }
         Some(b"GET") => {
@@ -824,7 +798,6 @@ fn extract_dns_request(dec: &mut qpack::Decoder, sid: u64, buf: &[u8]) -> Extrac
                     stream_id: sid,
                     wire,
                     path,
-                    client_id,
                 }),
                 _ => Extracted::Bad,
             }
@@ -925,7 +898,6 @@ impl H3Connection {
                 total
                     .saturating_add(request.wire.capacity())
                     .saturating_add(request.path.capacity())
-                    .saturating_add(request.client_id.as_ref().map_or(0, String::capacity))
             }));
         self.conn
             .retained_payload_bytes()
@@ -1734,7 +1706,6 @@ mod tests {
         };
         assert_eq!(request.wire, [0, 0, 1, 0, 0, 1]);
         assert_eq!(request.path, path);
-        assert_eq!(request.client_id.as_deref(), Some("kids"));
 
         for path in [
             &b"/dns-query"[..],
@@ -2326,7 +2297,6 @@ mod tests {
             stream_id: 100,
             wire: vec![0; MAX_H3_CONNECTION_BUFFER - 512],
             path: b"/dns-query".to_vec(),
-            client_id: None,
         });
 
         client
