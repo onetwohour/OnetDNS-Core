@@ -111,7 +111,7 @@ fn load_or_create_odoh_target(
         "Oblivious DoH target",
     )?);
     onetdns_core::info!(event = "odoh.target_key_loaded",
-        public_key = %crate::update::hex(&target.public_key()),
+        public_key = %onetdns_core::to_hex(&target.public_key()),
         "Loaded the Oblivious DoH target key"
     );
     Ok(Arc::new(target))
@@ -127,7 +127,7 @@ fn load_or_create_ohttp_gateway(
         "Oblivious HTTP gateway",
     )?);
     onetdns_core::info!(event = "ohttp.gateway_key_loaded",
-        public_key = %crate::update::hex(&gateway.public_key()),
+        public_key = %onetdns_core::to_hex(&gateway.public_key()),
         "Loaded the Oblivious HTTP gateway key"
     );
     Ok(gateway)
@@ -223,12 +223,9 @@ fn load_or_create_key_seed(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>
 
     let mut seed = Zeroizing::new([0u8; 32]);
     onetdns_core::fill_random(&mut *seed);
+    // Sized up front: growing would leave a copy of the key in freed memory.
     let mut hex = Zeroizing::new(String::with_capacity(64));
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &byte in seed.iter() {
-        hex.push(HEX[(byte >> 4) as usize] as char);
-        hex.push(HEX[(byte & 0x0f) as usize] as char);
-    }
+    onetdns_core::push_hex(&mut hex, &*seed);
     atomic_write_private(path, hex.as_bytes()).map_err(KeyFileError::Write)?;
     Ok(seed)
 }

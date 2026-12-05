@@ -5,6 +5,7 @@
 //! otherwise login attempts alone could stall the server.
 
 use hmac::{Hmac, Mac};
+use onetdns_core::to_hex;
 use sha2::Sha256;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -147,8 +148,8 @@ fn derive_password_hash(pw: &str) -> String {
     format!(
         "pbkdf2-sha256${}${}${}",
         DEFAULT_ITERS,
-        hex(&salt),
-        hex(&dk)
+        to_hex(&salt),
+        to_hex(&dk)
     )
 }
 
@@ -210,17 +211,7 @@ pub fn verify_password(pw: &str, stored: &str) -> bool {
 
 /// From the RNG, so it cannot be predicted.
 pub(crate) fn new_session_token() -> String {
-    hex(&onetdns_core::rng::random_array::<32>())
-}
-
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(H[(b >> 4) as usize] as char);
-        s.push(H[(b & 0xf) as usize] as char);
-    }
-    s
+    to_hex(&onetdns_core::rng::random_array::<32>())
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -349,7 +340,7 @@ mod tests {
         let mut dk = [0u8; 32];
         pbkdf2(b"password", b"salt", 1, &mut dk);
         assert_eq!(
-            hex(&dk),
+            to_hex(&dk),
             "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
         );
     }
@@ -357,7 +348,7 @@ mod tests {
     #[test]
     fn hex_unhex_roundtrip() {
         let b = [0x00u8, 0x1f, 0xa0, 0xff];
-        assert_eq!(hex(&b), "001fa0ff");
+        assert_eq!(to_hex(&b), "001fa0ff");
         assert_eq!(unhex("001fa0ff").unwrap(), b);
         assert!(unhex("0").is_none());
         assert!(unhex("zz").is_none());

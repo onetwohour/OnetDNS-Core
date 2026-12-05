@@ -28,16 +28,6 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// a custom build with chosen features is never replaced by an official one.
 pub(crate) const RELEASE_TARGET: Option<&str> = option_env!("ONETDNS_RELEASE_TARGET");
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[usize::from(byte >> 4)] as char);
-        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
-    }
-    out
-}
-
 /// Lowercase only, so each value has one spelling and comparing record and manifest text compares
 /// values.
 pub(crate) fn decode_sha256(text: &str) -> Option<[u8; 32]> {
@@ -117,10 +107,12 @@ reason=The new version did not become ready before the trial deadline
         .expect("계약 1 의 매니페스트");
         assert_eq!(opened.assets.len(), 2);
         assert_eq!(
-            hex(&opened
-                .asset_for("x86_64-unknown-linux-musl")
-                .expect("Linux 자산")
-                .sha256),
+            onetdns_core::to_hex(
+                &opened
+                    .asset_for("x86_64-unknown-linux-musl")
+                    .expect("Linux 자산")
+                    .sha256
+            ),
             "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
         );
         assert_eq!(manifest::MANIFEST_FILE, "OnetDNS-release.toml");

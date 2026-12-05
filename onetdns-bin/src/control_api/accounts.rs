@@ -36,7 +36,7 @@ impl ControlDeps {
         let bytes = onetdns_core::rng::try_random_array::<24>().map_err(|error| {
             format!("Could not get random bytes for the security token: {error}")
         })?;
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let token = onetdns_core::to_hex(&bytes);
         let key = if readonly {
             "control_readonly_tokens"
         } else {

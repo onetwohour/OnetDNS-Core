@@ -252,7 +252,7 @@ mod tests {
             "format = 1\nproduct = \"OnetDNS\"\nversion = \"{version}\"\n\n[[asset]]\ntarget = \"{target}\"\nfile = \"{}\"\nsize = {}\nsha256 = \"{}\"\n",
             manifest::asset_file_name(version, target),
             executable.len(),
-            super::super::hex(&Sha256::digest(executable))
+            onetdns_core::to_hex(&Sha256::digest(executable))
         )
     }
 

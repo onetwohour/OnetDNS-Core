@@ -97,6 +97,12 @@ pub fn normalize_mac(s: &str) -> String {
     s.trim().to_ascii_lowercase().replace('-', ":")
 }
 
+/// The spelling `normalize_mac` gives.
+pub fn mac_text(mac: [u8; 6]) -> String {
+    let [a, b, c, d, e, f] = mac;
+    format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}")
+}
+
 pub struct VendorDb {
     /// Keyed by OUI.
     map: HashMap<u32, String>,
@@ -301,6 +307,10 @@ mod tests {
     fn normalize() {
         assert_eq!(normalize_mac("AA-BB-CC-DD-EE-FF"), "aa:bb:cc:dd:ee:ff");
         assert_eq!(normalize_mac("aa:bb:cc:dd:ee:ff"), "aa:bb:cc:dd:ee:ff");
+        assert_eq!(
+            mac_text([0xaa, 0xbb, 0x0c, 0xdd, 0xee, 0x0f]),
+            normalize_mac("AA-BB-0C-DD-EE-0F")
+        );
     }
 
     #[test]

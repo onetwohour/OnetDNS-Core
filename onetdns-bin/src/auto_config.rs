@@ -183,13 +183,7 @@ fn hold_console_window(message: &str) {
 }
 
 pub(crate) fn gen_token() -> String {
-    use std::fmt::Write;
-    let bytes: [u8; 32] = onetdns_core::random_array();
-    let mut s = String::with_capacity(64);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
+    onetdns_core::to_hex(&onetdns_core::random_array::<32>())
 }
 
 #[cfg(test)]

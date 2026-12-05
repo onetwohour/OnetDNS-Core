@@ -4,7 +4,7 @@
 //! The protocol has no authentication, so limits are the whole defense: without caps on client ID
 //! length and lease count, made-up IDs could exhaust every address and all memory.
 
-use onetdns_core::unix_now;
+use onetdns_core::{push_hex, to_hex, unix_now};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::net::{Ipv6Addr, SocketAddr};
@@ -403,7 +403,7 @@ impl IaMap {
             if valid {
                 return true;
             }
-            onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %hex_bytes(duid), iaid = %hex_bytes(&primary.iaid), ip = %Ipv6Addr::from(primary.ip), "Removed saved leases outside the current DHCPv6 address range");
+            onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&primary.iaid), ip = %Ipv6Addr::from(primary.ip), "Removed saved leases outside the current DHCPv6 address range");
             if primary.link == primary.iaid {
                 return false;
             }
@@ -448,7 +448,7 @@ impl IaMap {
                     && value.ip <= end
                     && used.insert(value.ip);
                 if !valid {
-                    onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %hex_bytes(duid), iaid = %hex_bytes(&value.iaid), ip = %Ipv6Addr::from(value.ip), "Removed saved leases outside the current DHCPv6 address range");
+                    onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&value.iaid), ip = %Ipv6Addr::from(value.ip), "Removed saved leases outside the current DHCPv6 address range");
                     let mut storage = [0; SECONDARY_IA_KEY_LEN];
                     let key = secondary_ia_key(duid, current, &mut storage)
                         .expect("The DUID must already be validated");
@@ -1309,20 +1309,6 @@ pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) {
             onetdns_core::warn!(event = "dhcp6.lease_save_failed", path = ?save.path(), error = %e, "Could not save DHCPv6 leases to file");
         }
     }
-}
-
-fn push_hex(out: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-}
-
-fn hex_bytes(b: &[u8]) -> String {
-    let mut out = String::with_capacity(b.len().saturating_mul(2));
-    push_hex(&mut out, b);
-    out
 }
 
 fn bytes_from_hex(s: &str) -> Option<Vec<u8>> {
@@ -2917,7 +2903,7 @@ mod tests {
 
     #[test]
     fn hex_bytes_roundtrip() {
-        assert_eq!(hex_bytes(&[0x00, 0x03, 0xff]), "0003ff");
+        assert_eq!(to_hex(&[0x00, 0x03, 0xff]), "0003ff");
         assert_eq!(bytes_from_hex("0003ff"), Some(vec![0x00, 0x03, 0xff]));
         assert!(bytes_from_hex("abc").is_none());
         assert!(bytes_from_hex("zz").is_none());

@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn key_list_rejects_malformed_lines() {
         let key = signing_key(7).verifying_key();
-        let hex = super::super::hex(key.as_bytes());
+        let hex = onetdns_core::to_hex(key.as_bytes());
         let parsed = parse_keys(&format!("# 주석\n\n{hex}\n")).expect("올바른 목록");
         assert_eq!(parsed, vec![key]);
         assert!(parse_keys(&format!("{}\n", hex.to_uppercase())).is_err());

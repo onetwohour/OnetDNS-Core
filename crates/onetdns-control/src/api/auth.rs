@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hmac::{Hmac, Mac};
-use onetdns_core::{json, MutexExt, SecretString};
+use onetdns_core::{json, push_hex, MutexExt, SecretString};
 use sha2::Sha256;
 
 use crate::metrics::now_ms;
@@ -882,14 +882,6 @@ fn credential_fingerprint_from_digest(prefix: &str, digest: &[u8; 32]) -> String
     id.push('-');
     push_hex(&mut id, &digest[..10]);
     id
-}
-
-fn push_hex(out: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
 }
 
 fn parse_hex32(text: &str) -> Option<[u8; 32]> {

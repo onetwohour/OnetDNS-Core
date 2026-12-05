@@ -186,21 +186,13 @@ fn backup_file(dir: &Path, adapter: &str) -> PathBuf {
     if safe.is_empty() {
         safe.push_str("adapter");
     }
-    let digest = Sha256::digest(adapter.as_bytes());
-    let suffix = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let suffix = onetdns_core::to_hex(&Sha256::digest(adapter.as_bytes()));
     dir.join(format!("dns-backup-{safe}-{suffix}.txt"))
 }
 
 #[cfg(any(test, windows, target_os = "linux"))]
 fn backup_adapter_id(adapter: &str) -> String {
-    adapter
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    onetdns_core::to_hex(adapter.as_bytes())
 }
 
 #[cfg(any(test, windows, target_os = "linux"))]

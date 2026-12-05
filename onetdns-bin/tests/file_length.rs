@@ -11,7 +11,7 @@ const LIMIT: usize = 1500;
 
 /// Files longer than `LIMIT`, at their length.
 const OVER: &[(&str, usize)] = &[
-    ("crates/onetdns-authority/src/lib.rs", 4154),
+    ("crates/onetdns-authority/src/lib.rs", 4151),
     ("crates/onetdns-cluster/src/raft.rs", 3416),
     ("crates/onetdns-cluster/src/transport.rs", 2973),
     ("crates/onetdns-config/src/schema.rs", 3602),
@@ -32,9 +32,9 @@ const OVER: &[(&str, usize)] = &[
     ("crates/onetdns-tls/src/msg.rs", 1675),
     ("crates/onetdns-tls/src/x509.rs", 1589),
     ("onetdns-bin/src/cache.rs", 2765),
-    ("onetdns-bin/src/cluster.rs", 1528),
-    ("onetdns-bin/src/dhcp.rs", 4371),
-    ("onetdns-bin/src/dhcp6.rs", 2941),
+    ("onetdns-bin/src/cluster.rs", 1524),
+    ("onetdns-bin/src/dhcp.rs", 4352),
+    ("onetdns-bin/src/dhcp6.rs", 2927),
     ("onetdns-bin/src/filters.rs", 2286),
     ("onetdns-bin/src/http.rs", 1618),
     ("onetdns-bin/src/layers/aggressive_nsec.rs", 1899),

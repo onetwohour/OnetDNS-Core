@@ -438,7 +438,7 @@ mod tests {
                 ds.key_tag,
                 ds.algorithm,
                 ds.digest_type,
-                crate::update::hex(&ds.digest).to_uppercase()
+                onetdns_core::to_hex(&ds.digest).to_uppercase()
             )
         };
 

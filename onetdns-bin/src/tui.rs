@@ -238,7 +238,7 @@ impl ChildConsole {
     /// already be in the console's state.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn encode(&self) -> String {
-        crate::update::hex(&self.0.to_bytes())
+        onetdns_core::to_hex(&self.0.to_bytes())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

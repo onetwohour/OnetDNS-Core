@@ -336,8 +336,7 @@ fn load_or_create_server_duid6(lease_file: Option<&str>) -> Result<Vec<u8>, Stri
         }
     }
     let duid = generate();
-    let hex: String = duid.iter().map(|byte| format!("{byte:02x}")).collect();
-    atomic_write(&path, hex.as_bytes()).map_err(|error| {
+    atomic_write(&path, onetdns_core::to_hex(&duid).as_bytes()).map_err(|error| {
         format!(
             "Could not save the DHCPv6 DUID to a file ({}): {error}. DHCPv6 is not started because the server identifier could not be kept across restarts",
             path.display()
@@ -380,8 +379,7 @@ pub(crate) fn leases_json(
             .iter()
             .map(|l| {
                 let identity = onetdns_core::json::escape(&l.identity.to_text());
-                let mac =
-                    l.mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
+                let mac = mac::mac_text(l.mac);
                 let vn =
                     vendor.lookup(l.mac).map(esc).unwrap_or_else(|| "null".to_string());
                 let host =
@@ -401,16 +399,8 @@ pub(crate) fn leases_json(
             .snapshot()
             .iter()
             .map(|l| {
-                let duid = l
-                    .duid
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
-                let iaid = l
-                    .iaid
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>();
+                let duid = onetdns_core::to_hex(&l.duid);
+                let iaid = onetdns_core::to_hex(&l.iaid);
                 let time = lease_time_json(l.expiry_unix, now);
                 format!(
                     "{{\"ip\":\"{}\",\"duid\":\"{duid}\",\"iaid\":\"{iaid}\",{time}}}",
@@ -554,12 +544,7 @@ pub(crate) fn spawn_lease_sync(
                 .iter()
                 .map(|l| {
                     let identity = onetdns_core::json::escape(&l.identity.to_text());
-                    let mac = l
-                        .mac
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<Vec<_>>()
-                        .join(":");
+                    let mac = mac::mac_text(l.mac);
                     let host = l
                         .hostname
                         .as_deref()

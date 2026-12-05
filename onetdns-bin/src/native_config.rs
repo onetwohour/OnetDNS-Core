@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use onetdns_config::{AclUnlisted, BackendKind, BlockResponseKind, Config, EcsMode};
 use onetdns_core::fs::read_bytes_limited;
-use onetdns_core::{AccessControl, BlockResponse, RateLimiter};
+use onetdns_core::{to_hex, AccessControl, BlockResponse, RateLimiter};
 use onetdns_security::{CookieKeeper, IpAcl, KeyedRateLimiter, SubnetRateLimiter};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -460,11 +460,7 @@ pub(crate) fn stable_resource_id(namespace: &str, value: &str) -> String {
     digest.update([0]);
     digest.update(value.as_bytes());
     let digest = digest.finalize();
-    let short = digest[..12]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("{namespace}-{short}")
+    format!("{namespace}-{}", to_hex(&digest[..12]))
 }
 
 /// Tells secret resources apart within the process without logging the plaintext.
@@ -478,11 +474,7 @@ pub(crate) fn private_resource_id(namespace: &str, value: &str) -> String {
     digest.update((value.len() as u64).to_le_bytes());
     digest.update(value.as_bytes());
     let digest = digest.finalize();
-    let short = digest[..12]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("{namespace}-{short}")
+    format!("{namespace}-{}", to_hex(&digest[..12]))
 }
 
 /// Accepts every mnemonic `RecordType::name` produces. A missing mnemonic is filtered out, and

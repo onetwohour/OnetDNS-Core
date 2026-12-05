@@ -49,7 +49,7 @@ const DIALECT: Dialect = Dialect {
     digest: "SHA2(zone, 256)",
     literal: |sql, text| {
         sql.push_str("X'");
-        sql::push_hex(sql, text);
+        onetdns_core::push_hex(sql, text.as_bytes());
         sql.push('\'');
     },
 };

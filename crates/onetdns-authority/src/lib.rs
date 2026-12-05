@@ -16,6 +16,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 
+use onetdns_core::to_hex;
 use onetdns_proto::{DnsClass, Message, Name, ProtoError, RData, Record, RecordType, Soa, Writer};
 
 pub use parse::{parse_records, parse_zone};
@@ -1987,10 +1988,6 @@ pub struct SimpleRequest<'a> {
     pub edns: Option<u16>,
 }
 
-fn hex_str(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// Parameters are written by number, not name, so keys this server does not interpret survive the
 /// round trip.
 fn svcb_text(priority: u16, target: &Name, params: &[(u16, Box<[u8]>)]) -> String {
@@ -2186,7 +2183,7 @@ pub fn record_to_master_line(r: &Record) -> String {
             data,
         } => (
             "TLSA".to_string(),
-            format!("{usage} {selector} {matching} {}", hex_str(data)),
+            format!("{usage} {selector} {matching} {}", to_hex(data)),
         ),
         RData::Sshfp {
             algorithm,
@@ -2194,7 +2191,7 @@ pub fn record_to_master_line(r: &Record) -> String {
             fingerprint,
         } => (
             "SSHFP".to_string(),
-            format!("{algorithm} {fp_type} {}", hex_str(fingerprint)),
+            format!("{algorithm} {fp_type} {}", to_hex(fingerprint)),
         ),
         RData::Naptr(naptr) => (
             "NAPTR".to_string(),
@@ -2228,7 +2225,7 @@ pub fn record_to_master_line(r: &Record) -> String {
         } => ("HTTPS".to_string(), svcb_text(*priority, target, params)),
         RData::Unknown(t, raw) => (
             format!("TYPE{t}"),
-            format!("\\# {} {}", raw.len(), hex_str(raw)),
+            format!("\\# {} {}", raw.len(), to_hex(raw)),
         ),
     };
     format!("{owner} {} IN {} {}\n", r.ttl, ty, rd)

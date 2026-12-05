@@ -3,7 +3,9 @@
 //! way is stale and removed. A new version reads records an older one wrote, so the format is part
 //! of the update contract.
 
-use super::{decode_sha256, hex, version::Version, CONTRACT};
+use onetdns_core::to_hex;
+
+use super::{decode_sha256, version::Version, CONTRACT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
@@ -121,8 +123,8 @@ impl Record {
             self.state.name(),
             self.from,
             self.to,
-            hex(&self.from_sha256),
-            hex(&self.to_sha256)
+            to_hex(&self.from_sha256),
+            to_hex(&self.to_sha256)
         );
         if let Some(reason) = &self.reason {
             text.push_str("reason=");

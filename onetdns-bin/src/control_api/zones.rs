@@ -262,10 +262,12 @@ impl ControlDeps {
         }
         let ds_json = match signer.ds() {
             Some(ds) => {
-                let hex: String = ds.digest.iter().map(|b| format!("{b:02x}")).collect();
                 format!(
                     "{{\"key_tag\":{},\"algorithm\":{},\"digest_type\":{},\"digest\":\"{}\"}}",
-                    ds.key_tag, ds.algorithm, ds.digest_type, hex
+                    ds.key_tag,
+                    ds.algorithm,
+                    ds.digest_type,
+                    onetdns_core::to_hex(&ds.digest)
                 )
             }
             None => "null".to_string(),

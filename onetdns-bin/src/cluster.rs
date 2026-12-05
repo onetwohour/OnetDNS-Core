@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::MutexExt;
+use onetdns_core::{to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
 use crate::config_apply::{
@@ -971,7 +971,7 @@ fn apply_raft_patch(
 pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
     use onetdns_core::json::Json;
     let public_key = hex32(config.cluster_raft_node_key.trim())
-        .map(|seed| hex_lower(&onetdns_cluster::transport::node_public_key(&seed)));
+        .map(|seed| to_hex(&onetdns_cluster::transport::node_public_key(&seed)));
     let peer_entry = match (&public_key, &config.cluster_raft_listen) {
         (Some(key), Some(listen)) => {
             Json::Str(format!("{}@{listen}#{key}", config.cluster_node_id))
@@ -993,10 +993,6 @@ pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
         }
         _ => status.to_string(),
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(crate) fn standalone_cluster_status_json(backend: &str, listeners: usize) -> String {

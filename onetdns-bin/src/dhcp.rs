@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cache::KeyCounts;
-use onetdns_core::unix_now;
+use onetdns_core::{push_hex, to_hex, unix_now};
 
 /// The DHCP magic cookie, which starts the options.
 const MAGIC: [u8; 4] = [99, 130, 83, 99];
@@ -1826,10 +1826,6 @@ pub fn read_reservations(
     Ok(out)
 }
 
-fn mac_hex(mac: &[u8; 6]) -> String {
-    bytes_hex(mac)
-}
-
 fn mac_from_hex(s: &str) -> Option<[u8; 6]> {
     if s.len() != 12 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -1839,21 +1835,6 @@ fn mac_from_hex(s: &str) -> Option<[u8; 6]> {
         *m = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(mac)
-}
-
-/// Lossless lowercase hex.
-fn bytes_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    push_hex(&mut out, bytes);
-    out
-}
-
-fn push_hex(out: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
 }
 
 /// Even-length hex up to the option 61 size.
@@ -2349,7 +2330,7 @@ fn send_reply(
             || {
                 crate::dhcp_l2::send_initial_unicast(sock, cfg.server_ip, port, ip, mac, &wire)
                     .map_err(|error| {
-                        onetdns_core::warn!(event = "dhcp4.initial_unicast_fallback", ip = %ip, mac = %mac_hex(&mac), %error, "Cannot send L2 unicast to a client without an address; resending as broadcast");
+                        onetdns_core::warn!(event = "dhcp4.initial_unicast_fallback", ip = %ip, mac = %to_hex(&mac), %error, "Cannot send L2 unicast to a client without an address; resending as broadcast");
                         error
                     })
             },
@@ -2357,7 +2338,7 @@ fn send_reply(
         ),
     };
     if let Err(error) = sent {
-        onetdns_core::warn!(event = "dhcp4.send_failed", target = ?target, mac = %mac_hex(&req.chaddr), %error, "Failed to send a DHCP reply; the device will not get an address");
+        onetdns_core::warn!(event = "dhcp4.send_failed", target = ?target, mac = %to_hex(&req.chaddr), %error, "Failed to send a DHCP reply; the device will not get an address");
     }
 }
 
@@ -3741,7 +3722,7 @@ mod tests {
     #[test]
     fn mac_hex_roundtrip() {
         let mac = [0x00, 0x1a, 0x2b, 0xff, 0xcc, 0x01];
-        assert_eq!(mac_hex(&mac), "001a2bffcc01");
+        assert_eq!(to_hex(&mac), "001a2bffcc01");
         assert_eq!(mac_from_hex("001a2bffcc01"), Some(mac));
         assert!(mac_from_hex("zz").is_none());
     }

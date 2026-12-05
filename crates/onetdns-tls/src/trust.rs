@@ -139,11 +139,7 @@ fn load_system_store(ssl_cert_file: Option<OsString>) -> TrustStore {
             Ok(certificate) => store.add(certificate),
             Err(error) => {
                 skipped += 1;
-                let sha256: String = crate::keyschedule::Hash::Sha256
-                    .digest(der)
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect();
+                let sha256 = onetdns_core::to_hex(&crate::keyschedule::Hash::Sha256.digest(der));
                 onetdns_core::debug!(event = "tls.system_root_skipped", sha256 = %sha256, error = %error, "Skipped a system root certificate that could not be parsed; servers that chain only to it fail verification");
             }
         }
@@ -269,14 +265,10 @@ pub fn verify_client_chain(chain: &[X509], store: &TrustStore, now: i64) -> Resu
 /// The name a verified client certificate gives its connection: `mtls:` and the hex of the first
 /// 32 bytes of the public key.
 pub(crate) fn client_identity(certificate: &X509) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let key = &certificate.public_key[..certificate.public_key.len().min(32)];
     let mut out = String::with_capacity(5 + key.len() * 2);
     out.push_str("mtls:");
-    for &b in key {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
+    onetdns_core::push_hex(&mut out, key);
     out
 }
 

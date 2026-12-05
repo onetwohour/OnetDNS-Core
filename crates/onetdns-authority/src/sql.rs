@@ -2,7 +2,6 @@
 //! hash changed are fetched and parsed again.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -177,12 +176,6 @@ fn named_query(dialect: &Dialect, table: &str, origins: &[&str]) -> Option<Strin
     Some(sql)
 }
 
-pub(crate) fn push_hex(sql: &mut String, text: &str) {
-    for byte in text.bytes() {
-        let _ = write!(sql, "{byte:02x}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,7 +185,7 @@ mod tests {
         digest: "DIGEST(zone)",
         literal: |sql, text| {
             sql.push('<');
-            push_hex(sql, text);
+            onetdns_core::push_hex(sql, text.as_bytes());
             sql.push('>');
         },
     };
@@ -233,7 +226,7 @@ mod tests {
                 .filter(|(origin, _)| {
                     named.is_none_or(|list| {
                         let mut literal = String::from("<");
-                        push_hex(&mut literal, origin);
+                        onetdns_core::push_hex(&mut literal, origin.as_bytes());
                         literal.push('>');
                         list.contains(&literal)
                     })

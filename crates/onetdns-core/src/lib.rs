@@ -9,6 +9,7 @@ pub mod admission;
 pub mod bounded_map;
 pub mod client;
 pub mod fs;
+mod hex;
 pub mod ipnet;
 /// Confines a panic to the query that caused it.
 pub mod isolation;
@@ -45,6 +46,7 @@ mod winsock;
 
 pub use bounded_map::BoundedMap;
 pub use client::{ClientInfo, Transport};
+pub use hex::{push_hex, to_hex};
 pub use ipnet::{is_globally_routable, IpNet, NetIndex};
 pub use origin::{dashboard_path_overlap, HttpsOrigin, DASHBOARD_PATHS};
 pub use policy::{

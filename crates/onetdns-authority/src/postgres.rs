@@ -47,7 +47,7 @@ const DIALECT: Dialect = Dialect {
     digest: "encode(sha256(convert_to(zone, 'UTF8')), 'hex')",
     literal: |sql, text| {
         sql.push_str("convert_from(decode('");
-        sql::push_hex(sql, text);
+        onetdns_core::push_hex(sql, text.as_bytes());
         sql.push_str("', 'hex'), 'UTF8')");
     },
 };
