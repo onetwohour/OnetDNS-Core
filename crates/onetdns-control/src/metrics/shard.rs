@@ -54,7 +54,7 @@ impl StatCounters {
     }
 }
 
-/// Workers use different shards, so no lock or counter is shared by every core.
+/// Threads take shards in turn, so no lock or counter is shared by every core.
 const SHARDS: usize = 16;
 /// Past this, a shard drops query log records until the collector empties it.
 const SHARD_LOG_CAP: usize = 512 * 1024;
