@@ -288,7 +288,7 @@ impl Recursor {
     }
 
     pub fn with_dnssec(self) -> Self {
-        self.with_trust_anchors(onetdns_dnssec::root_trust_anchors())
+        self.with_trust_anchors(onetdns_dnssec::anchor::root_trust_anchors())
     }
 
     /// 0 is ignored.

@@ -235,7 +235,7 @@ pub(crate) fn forward_trust_anchors(
 ) -> BoxResult<Vec<onetdns_dnssec::Ds>> {
     match anchor_file {
         Some(path) => load_configured_trust_anchors(path),
-        None => Ok(onetdns_dnssec::root_trust_anchors()),
+        None => Ok(onetdns_dnssec::anchor::root_trust_anchors()),
     }
 }
 
@@ -442,7 +442,7 @@ mod tests {
             )
         };
 
-        let builtin = onetdns_dnssec::root_trust_anchors();
+        let builtin = onetdns_dnssec::anchor::root_trust_anchors();
         let text: String = builtin.iter().map(|ds| ds_line(".", ds)).collect();
         assert_eq!(
             load(format!("; root anchors\n$TTL 86400\n{text}")).expect("DS 앵커"),
@@ -500,7 +500,7 @@ mod tests {
             ta_signal_label(&[anchor(0x1234), anchor(0x00ab), anchor(0x1234)]).as_deref(),
             Some("_ta-00ab-1234")
         );
-        let builtin = onetdns_dnssec::root_trust_anchors();
+        let builtin = onetdns_dnssec::anchor::root_trust_anchors();
         assert_ne!(
             ta_signal_label(&[anchor(0x1234)]),
             ta_signal_label(&builtin),

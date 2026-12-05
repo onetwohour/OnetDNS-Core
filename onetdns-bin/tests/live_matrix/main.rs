@@ -251,7 +251,7 @@ fn anchor_record() -> String {
 
 /// The real root's DS records.
 fn root_ds() -> String {
-    onetdns_dnssec::root_trust_anchors()
+    onetdns_dnssec::anchor::root_trust_anchors()
         .iter()
         .map(|ds| {
             format!(

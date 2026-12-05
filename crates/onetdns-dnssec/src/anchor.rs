@@ -10,6 +10,35 @@ use onetdns_proto::{Name, Record, RecordType};
 
 use crate::{validate_rrset_in_zone, Dnskey, Ds, Rrsig};
 
+/// The start of all validation: a wrong value makes every answer bogus or, worse, lets forgeries
+/// through.
+pub fn root_trust_anchors() -> Vec<Ds> {
+    const KSK_2017_DIGEST: [u8; 32] = [
+        0xe0, 0x6d, 0x44, 0xb8, 0x0b, 0x8f, 0x1d, 0x39, 0xa9, 0x5c, 0x0b, 0x0d, 0x7c, 0x65, 0xd0,
+        0x84, 0x58, 0xe8, 0x80, 0x40, 0x9b, 0xbc, 0x68, 0x34, 0x57, 0x10, 0x42, 0x37, 0xc7, 0xf8,
+        0xec, 0x8d,
+    ];
+    const KSK_2024_DIGEST: [u8; 32] = [
+        0x68, 0x3d, 0x2d, 0x0a, 0xcb, 0x8c, 0x9b, 0x71, 0x2a, 0x19, 0x48, 0xb2, 0x7f, 0x74, 0x12,
+        0x19, 0x29, 0x8d, 0x0a, 0x45, 0x0d, 0x61, 0x2c, 0x48, 0x3a, 0xf4, 0x44, 0xa4, 0xc0, 0xfb,
+        0x2b, 0x16,
+    ];
+    vec![
+        Ds {
+            key_tag: 20326,
+            algorithm: 8,
+            digest_type: 2,
+            digest: KSK_2017_DIGEST.to_vec(),
+        },
+        Ds {
+            key_tag: 38696,
+            algorithm: 8,
+            digest_type: 2,
+            digest: KSK_2024_DIGEST.to_vec(),
+        },
+    ]
+}
+
 /// RFC 5011 recommends 30 days.
 pub const DEFAULT_HOLD_DOWN_SECS: u64 = 30 * 86_400;
 
@@ -334,6 +363,20 @@ mod tests {
         let sig = signer.sign_rrset(&recs, now).unwrap();
         recs.push(sig);
         recs
+    }
+
+    #[test]
+    fn root_trust_anchors_match_iana_ksk_2017_and_2024() {
+        let anchors = root_trust_anchors();
+        assert_eq!(anchors.len(), 2);
+        assert_eq!(anchors[0].key_tag, 20326, "IANA 루트 KSK-2017 key tag");
+        assert_eq!(anchors[1].key_tag, 38696, "IANA 루트 KSK-2024 key tag");
+        assert_eq!(anchors[0].digest.len(), 32);
+        assert_eq!(anchors[1].digest.len(), 32);
+        assert_eq!(anchors[0].digest[0], 0xe0);
+        assert_eq!(anchors[0].digest[31], 0x8d);
+        assert_eq!(anchors[1].digest[0], 0x68);
+        assert_eq!(anchors[1].digest[31], 0x16);
     }
 
     #[test]

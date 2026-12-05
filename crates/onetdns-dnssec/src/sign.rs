@@ -747,7 +747,7 @@ fn build_nsec_chain(ordered: &[(Name, Vec<u16>)], ttl: u32) -> Vec<Record> {
         all_types.push(46);
         all_types.push(47);
         let mut rdata = Vec::new();
-        crate::canonical_name_into(next, &mut rdata);
+        crate::canonical::canonical_name_into(next, &mut rdata);
         rdata.extend_from_slice(&type_bitmap(&all_types));
         nsecs.push(Record {
             name: owner.clone(),
@@ -1529,12 +1529,10 @@ mod tests {
             .filter(|record| record.rtype == RecordType::NSEC3)
             .collect();
         let empty_hash = crate::nsec3_hash(&empty, &params.salt, params.iterations);
-        assert!(
-            nsec3s
-                .iter()
-                .any(|record| crate::nsec3_owner_hash(record)
-                    .is_some_and(|owner| owner == empty_hash))
-        );
+        assert!(nsec3s
+            .iter()
+            .any(|record| crate::nsec3::nsec3_owner_hash(record)
+                .is_some_and(|owner| owner == empty_hash)));
         assert!(crate::prove_nodata_nsec3(
             &nsec3s,
             &empty,
@@ -1617,7 +1615,7 @@ mod tests {
         let hashes: Vec<Vec<u8>> = nsec3_signed
             .iter()
             .filter(|record| record.rtype == RecordType::NSEC3)
-            .filter_map(crate::nsec3_owner_hash)
+            .filter_map(crate::nsec3::nsec3_owner_hash)
             .collect();
         assert!(hashes.contains(&child_hash));
         assert!(!hashes.contains(&glue_hash));

@@ -1,0 +1,191 @@
+use super::*;
+use crate::testing::{nsec3_record, nsec_record};
+use crate::verify::owner_for_signing;
+use crate::Nsec3;
+
+#[test]
+fn wildcard_construction_preserves_raw_name_octets() {
+    let parent = Name::from_labels(vec![vec![0xff], b"test".to_vec()]).unwrap();
+    let wildcard = wildcard_name(&parent).unwrap();
+    let wildcard_labels: Vec<&[u8]> = wildcard.labels().collect();
+    assert_eq!(wildcard_labels[0], b"*");
+    assert_eq!(wildcard_labels[1], [0xff]);
+
+    let source = Name::from_labels(vec![b"host".to_vec(), vec![0xff], b"test".to_vec()]).unwrap();
+    let owner = owner_for_signing(&source, 2);
+    let owner_labels: Vec<&[u8]> = owner.labels().collect();
+    assert_eq!(owner_labels[0], b"*");
+    assert_eq!(owner_labels[1], [0xff]);
+}
+
+#[test]
+fn nsec_bitmap_and_canonical_order() {
+    let rec = nsec_record("a.test", "c.test", &[1, 28, 46, 47]);
+    let nsec = Nsec::from_record(&rec).unwrap();
+    assert_eq!(nsec.next.to_ascii_lower(), "c.test");
+    assert!(nsec.has_type(1) && nsec.has_type(28) && nsec.has_type(47));
+    assert!(!nsec.has_type(15));
+
+    let cmp = |a: &str, b: &str| {
+        canonical_name_cmp(&Name::from_str(a).unwrap(), &Name::from_str(b).unwrap())
+    };
+    assert_eq!(cmp("example.com", "a.example.com"), Ordering::Less);
+    assert_eq!(cmp("a.example.com", "b.example.com"), Ordering::Less);
+    assert_eq!(cmp("a.com", "a.net"), Ordering::Less);
+    assert_eq!(cmp("example.com", "example.com"), Ordering::Equal);
+}
+
+#[test]
+fn type_bitmap_lookup_stays_inside_its_window() {
+    let two_windows = [0, 1, 0x40, 1, 1, 0x80];
+    assert!(type_bitmap_has(&two_windows, 1));
+    assert!(type_bitmap_has(&two_windows, 256));
+    for absent in [15, 8, 9, 257, 43, 65] {
+        assert!(
+            !type_bitmap_has(&two_windows, absent),
+            "타입 {absent} 는 다음 window 의 머리를 읽어 있다고 나오면 안 됩니다"
+        );
+    }
+
+    let last_bit = [
+        0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1,
+    ];
+    assert!(type_bitmap_has(&last_bit, 255));
+    assert!(!type_bitmap_has(&last_bit, 254));
+    assert!(!type_bitmap_has(&last_bit, 256));
+}
+
+#[test]
+fn type_bitmap_lookup_matches_the_decoded_type_set() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for _ in 0..2_000 {
+        let mut windows = [[0u8; 32]; 4];
+        let window_ids = [0u8, 1, 2, 255];
+        for _ in 0..next() % 12 {
+            let pick = next();
+            let (window, bit) = ((pick % 4) as usize, (pick >> 8) as usize % 256);
+            windows[window][bit / 8] |= 0x80 >> (bit % 8);
+        }
+        let mut bitmap = Vec::new();
+        for (window, bits) in window_ids.iter().zip(&windows) {
+            if let Some(last) = bits.iter().rposition(|&byte| byte != 0) {
+                bitmap.extend_from_slice(&[*window, last as u8 + 1]);
+                bitmap.extend_from_slice(&bits[..=last]);
+            }
+        }
+        let types = parse_type_bitmaps(&bitmap).expect("정규 인코딩");
+        for window in window_ids {
+            for low in 0..=255u16 {
+                let rtype = u16::from(window) << 8 | low;
+                assert_eq!(
+                    type_bitmap_has(&bitmap, rtype),
+                    types.contains(&rtype),
+                    "{bitmap:02x?} 에서 타입 {rtype}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn denial_type_bitmaps_reject_noncanonical_and_truncated_encodings() {
+    assert_eq!(
+        parse_type_bitmaps(&[0, 1, 0x40, 1, 1, 0x80]),
+        Some(vec![1, 256])
+    );
+
+    for invalid in [
+        vec![0],
+        vec![0, 0],
+        vec![0, 33],
+        vec![0, 2, 0x80],
+        vec![0, 2, 0x80, 0],
+        vec![1, 1, 0x80, 0, 1, 0x80],
+        vec![0, 1, 0x80, 0, 1, 0x40],
+    ] {
+        assert_eq!(parse_type_bitmaps(&invalid), None, "{invalid:02x?}");
+    }
+
+    let mut malformed_nsec = nsec_record("host.test", "next.test", &[1, 46]);
+    if let RData::Unknown(_, raw) = &mut malformed_nsec.rdata {
+        raw.push(0);
+    }
+    assert!(Nsec::from_record(&malformed_nsec).is_none());
+
+    let mut malformed_nsec3 = nsec3_record(&[0x11; 20], "test", &[], 0, &[0x22; 20], &[1, 46]);
+    if let RData::Unknown(_, raw) = &mut malformed_nsec3.rdata {
+        raw.push(0);
+    }
+    assert!(Nsec3::from_record(&malformed_nsec3).is_none());
+}
+
+#[test]
+fn nsec_proves_nodata_and_nonexistence() {
+    let nd = nsec_record("host.test", "next.test", &[28, 46]);
+    let host = Name::from_str("host.test").unwrap();
+    assert!(prove_nodata(&[nd.clone()], &host, 1));
+    assert_eq!(nsec_nodata_proof(&[nd.clone()], &host, 1).unwrap().len(), 1);
+    assert!(!prove_nodata(&[nd.clone()], &host, 28));
+
+    let nd_cname = nsec_record("host.test", "next.test", &[5, 46]);
+    assert!(!prove_nodata(&[nd_cname], &host, 1));
+
+    let cover_name = nsec_record("a.test", "c.test", &[1, 46]);
+    let cover_wild = nsec_record("test", "a.test", &[6, 46, 47]);
+    let proof = [cover_wild.clone(), cover_name.clone()];
+    let missing = Name::from_str("b.test").unwrap();
+    assert!(prove_name_nonexistent(&proof, &missing));
+    let selected = nsec_name_nonexistent_proof(&proof, &missing).unwrap();
+    assert!(selected.len() <= 3);
+    assert!(prove_name_nonexistent(&selected, &missing));
+
+    assert!(!prove_name_nonexistent(
+        &[cover_name.clone()],
+        &Name::from_str("b.test").unwrap()
+    ));
+
+    assert!(!prove_name_nonexistent(
+        &proof,
+        &Name::from_str("z.test").unwrap()
+    ));
+
+    let wild_exists = nsec_record("*.test", "a.test", &[1, 46]);
+    assert!(!prove_name_nonexistent(
+        &[wild_exists, cover_name],
+        &Name::from_str("b.test").unwrap()
+    ));
+
+    let inferred_only = [
+        nsec_record("!.test", "a.test", &[1, 46]),
+        nsec_record("a.test", "c.test", &[1, 46]),
+    ];
+    assert!(!prove_name_nonexistent(
+        &inferred_only,
+        &Name::from_str("b.test").unwrap()
+    ));
+
+    let wildcard_nodata = [
+        nsec_record("test", "a.test", &[6, 46, 47]),
+        nsec_record("a.test", "c.test", &[1, 46]),
+        nsec_record("*.test", "a.test", &[28, 46]),
+    ];
+    assert!(prove_nodata(
+        &wildcard_nodata,
+        &Name::from_str("b.test").unwrap(),
+        RecordType::A.0
+    ));
+    let selected = nsec_nodata_proof(
+        &wildcard_nodata,
+        &Name::from_str("b.test").unwrap(),
+        RecordType::A.0,
+    )
+    .unwrap();
+    assert!(selected.len() <= 3);
+}
