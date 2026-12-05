@@ -1,0 +1,731 @@
+use super::*;
+use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, Transport};
+
+use crate::engine::BlockEngine;
+use crate::loader::build_from_str;
+use crate::loader::testing::verdict;
+
+#[test]
+/// Counting them as errors would make the report useless.
+fn network_modifiers_classified_not_applicable() {
+    let text = "\
+||ads.example.com^$third-party
+||cdn.example.com^$script,image
+||x.example.com^$domain=foo.com
+||real.example.com^$app=org.example
+||good.example.com^
+";
+    let eng = build_from_str(text, "", BlockResponse::NxDomain);
+    let r = eng.load_report();
+    assert_eq!(r.rules_total, 5);
+    assert_eq!(r.not_applicable, 3, "third-party·script,image·domain은 N/A");
+
+    assert_eq!(r.unsupported_modifier.get("app"), Some(&1));
+    assert_eq!(r.rules_applied(), 1, "good.example.com만 적용");
+    assert!(r.to_json().contains("\"not_applicable\":3"));
+}
+
+#[test]
+fn dnstype_negation_blocks_except_listed() {
+    let eng = build_from_str("||tracker.test^$dnstype=~A\n", "", BlockResponse::NxDomain);
+    let q = |name: &str, qt: RecordType| {
+        let client = ClientInfo {
+            source_ip: "127.0.0.1".parse().unwrap(),
+            client_id: None,
+            transport: Transport::Do53Udp,
+            authenticated: false,
+        };
+        eng.verdict(&Name::from_str(name).unwrap(), qt, &client)
+    };
+    assert!(
+        matches!(q("tracker.test.", RecordType::A), FilterVerdict::Allow),
+        "A 제외→통과"
+    );
+    assert!(
+        matches!(
+            q("tracker.test.", RecordType::AAAA),
+            FilterVerdict::Block(_)
+        ),
+        "AAAA 차단"
+    );
+    assert!(
+        matches!(q("tracker.test.", RecordType(15)), FilterVerdict::Block(_)),
+        "MX 차단"
+    );
+    assert!(
+        matches!(q("clean.test.", RecordType::AAAA), FilterVerdict::Allow),
+        "무관 도메인 통과"
+    );
+}
+
+#[test]
+fn parses_mixed_formats() {
+    let block = "\
+# comment
+0.0.0.0 ads.example.com
+127.0.0.1 tracking.test localhost
+||doubleclick.net^
+analytics.bad
+";
+    let allow = "@@||ads.example.com^\n";
+    let eng = build_from_str(block, allow, BlockResponse::NxDomain);
+
+    assert!(matches!(
+        verdict(&eng, "ads.example.com."),
+        FilterVerdict::Allow
+    ));
+    assert!(matches!(
+        verdict(&eng, "tracking.test."),
+        FilterVerdict::Block(_)
+    ));
+    assert!(matches!(
+        verdict(&eng, "x.doubleclick.net."),
+        FilterVerdict::Block(_)
+    ));
+    assert!(matches!(
+        verdict(&eng, "analytics.bad."),
+        FilterVerdict::Block(_)
+    ));
+    assert!(matches!(verdict(&eng, "safe.org."), FilterVerdict::Allow));
+}
+
+#[test]
+fn important_modifier() {
+    let eng = build_from_str(
+        "||ads.example.com^$important\n",
+        "@@||example.com^\n",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "ads.example.com."),
+        FilterVerdict::Block(_)
+    ));
+    assert!(matches!(
+        verdict(&eng, "www.example.com."),
+        FilterVerdict::Allow
+    ));
+}
+
+#[test]
+fn badfilter_disables_rule() {
+    let eng = build_from_str(
+        "||example.com^\n||example.com^$badfilter\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "example.com."),
+        FilterVerdict::Allow
+    ));
+}
+
+#[test]
+/// A badfilter rule names one rule by its text; removing every rule for the name took out
+/// important, typed, and allow rules that the list author meant to keep.
+fn badfilter_cancels_only_the_rule_written_the_same_way() {
+    let rules = "\
+||imp.example^$important
+||imp.example^$badfilter
+||typed.example^$dnstype=AAAA
+||typed.example^$badfilter
+||gone-typed.example^$dnstype=AAAA
+||gone-typed.example^$dnstype=AAAA,badfilter
+/^re\\./$important
+/^re\\./$badfilter
+||both.example^
+@@||both.example^
+@@||both.example^$badfilter
+||cl.example^$client=10.0.0.0/8
+||cl.example^$client=10.0.0.0/8,badfilter
+||only-bad.example^$dnsrewrite=192.0.2.1,badfilter
+";
+    let eng = build_from_str(rules, "", BlockResponse::NxDomain);
+    let ask = |name: &str, qtype: RecordType, source: &str| {
+        let client = ClientInfo {
+            source_ip: source.parse().unwrap(),
+            client_id: None,
+            transport: Transport::Do53Udp,
+            authenticated: false,
+        };
+        eng.verdict(&Name::from_str(name).unwrap(), qtype, &client)
+    };
+    let local = "127.0.0.1";
+    let blocked = |v: FilterVerdict| matches!(v, FilterVerdict::Block(_));
+    let allowed = |v: FilterVerdict| matches!(v, FilterVerdict::Allow);
+
+    assert!(blocked(ask("imp.example.", RecordType::A, local)));
+    assert!(blocked(ask("typed.example.", RecordType::AAAA, local)));
+    assert!(allowed(ask("gone-typed.example.", RecordType::AAAA, local)));
+    assert!(blocked(ask("re.example.", RecordType::A, local)));
+    assert!(
+        blocked(ask("both.example.", RecordType::A, local)),
+        "the allow rule was cancelled, so the block rule applies"
+    );
+    assert!(allowed(ask("cl.example.", RecordType::A, "10.1.2.3")));
+    assert!(
+        allowed(ask("only-bad.example.", RecordType::A, local)),
+        "a badfilter rule must not add a rule of its own"
+    );
+}
+
+#[test]
+fn dnsrewrite_to_ip() {
+    let eng = build_from_str(
+        "||rw.example.com^$dnsrewrite=1.2.3.4\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "rw.example.com."),
+        FilterVerdict::Rewrite(_)
+    ));
+}
+
+#[test]
+fn regex_dnsrewrite_to_ip() {
+    let eng = build_from_str(
+        "/^[a-z0-9]{32}\\.t\\.e\\.s\\.t\\.onetwohour\\.com$/$dnsrewrite=158.247.221.46\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    match verdict(
+        &eng,
+        "0123456789abcdef0123456789abcdef.t.e.s.t.onetwohour.com.",
+    ) {
+        FilterVerdict::Rewrite(RewriteTarget::Records(rs)) => {
+            assert_eq!(
+                rs,
+                vec![onetdns_proto::RData::A("158.247.221.46".parse().unwrap())]
+            )
+        }
+        o => panic!("Rewrite 기대, {o:?}"),
+    }
+    assert!(
+        matches!(
+            verdict(&eng, "short.t.e.s.t.onetwohour.com."),
+            FilterVerdict::Allow
+        ),
+        "패턴이 일치하지 않으면 통과"
+    );
+}
+
+fn verdict_for(engine: &BlockEngine, q: &str, rtype: RecordType) -> FilterVerdict {
+    let client = ClientInfo {
+        source_ip: "127.0.0.1".parse().unwrap(),
+        client_id: None,
+        transport: Transport::Do53Udp,
+        authenticated: false,
+    };
+    engine.verdict(&Name::from_str(q).unwrap(), rtype, &client)
+}
+
+fn rewrites_to(verdict: FilterVerdict, ip: &str) -> bool {
+    matches!(verdict, FilterVerdict::Rewrite(t) if t == RewriteTarget::ip(ip.parse().unwrap()))
+}
+
+#[test]
+/// An allow rule with `$dnsrewrite` lifts the `$dnsrewrite` rules with its value for the names
+/// it covers, and never answers by itself.
+fn allow_dnsrewrite_lifts_rules_with_its_value() {
+    let eng = build_from_str(
+        "||example.com^$dnsrewrite=192.0.2.1\n||sub.example.com^$dnsrewrite=192.0.2.2\n",
+        "||sub.example.com^$dnsrewrite=192.0.2.2\n\
+             ||only-allow.example^$dnsrewrite=192.0.2.3\n\
+             ||only-allow.example^$dnsrewrite=NXDOMAIN\n",
+        BlockResponse::NxDomain,
+    );
+    assert!(rewrites_to(verdict(&eng, "example.com."), "192.0.2.1"));
+    assert!(
+        rewrites_to(verdict(&eng, "deep.sub.example.com."), "192.0.2.1"),
+        "the rule for the parent still applies"
+    );
+    assert!(matches!(
+        verdict(&eng, "only-allow.example."),
+        FilterVerdict::Allow
+    ));
+}
+
+#[test]
+fn allow_dnsrewrite_without_value_lifts_every_rewrite_below_it() {
+    let eng = build_from_str(
+        "||example.org^$dnsrewrite=192.0.2.1\n\
+             ||refused.example^$dnsrewrite=REFUSED\n\
+             ||refused.example^\n\
+             192.0.2.7 keep.example.org\n",
+        "@@||keep.example.org^$dnsrewrite\n@@||refused.example^$dnsrewrite\n",
+        BlockResponse::NxDomain,
+    );
+    assert!(rewrites_to(verdict(&eng, "example.org."), "192.0.2.1"));
+    assert!(rewrites_to(
+        verdict(&eng, "other.example.org."),
+        "192.0.2.1"
+    ));
+    assert!(
+        rewrites_to(verdict(&eng, "keep.example.org."), "192.0.2.7"),
+        "a hosts line is not a $dnsrewrite rule"
+    );
+    assert!(matches!(
+        verdict(&eng, "deep.keep.example.org."),
+        FilterVerdict::Allow
+    ));
+    assert!(
+        matches!(
+            verdict(&eng, "refused.example."),
+            FilterVerdict::Block(BlockResponse::NxDomain)
+        ),
+        "a plain block rule still applies"
+    );
+}
+
+#[test]
+fn allow_dnsrewrite_lifts_response_codes() {
+    let eng = build_from_str(
+        "||quiet.example^$dnsrewrite=NORESPONSE\n\
+             /^nx[0-9]\\./$dnsrewrite=NXDOMAIN\n\
+             ||nd.example^$dnsrewrite=NODATA\n\
+             ||both.example^\n\
+             ||both.example^$dnsrewrite=NXDOMAIN\n\
+             ||both.example^$badfilter\n",
+        "||quiet.example^$dnsrewrite=NORESPONSE\n\
+             /^nx1\\./$dnsrewrite=NXDOMAIN\n\
+             ||nd.example^$dnsrewrite=REFUSED\n",
+        BlockResponse::Refused,
+    );
+    assert!(matches!(
+        verdict(&eng, "quiet.example."),
+        FilterVerdict::Allow
+    ));
+    assert!(matches!(
+        verdict(&eng, "nx1.example."),
+        FilterVerdict::Allow
+    ));
+    assert!(matches!(
+        verdict(&eng, "nx2.example."),
+        FilterVerdict::Block(BlockResponse::Refused)
+    ));
+    assert!(
+        matches!(
+            verdict(&eng, "nd.example."),
+            FilterVerdict::Block(BlockResponse::NoData)
+        ),
+        "another value is not lifted"
+    );
+    assert!(
+        matches!(verdict(&eng, "both.example."), FilterVerdict::Block(_)),
+        "$badfilter cancels only the rule written the same way"
+    );
+}
+
+#[test]
+fn allow_rules_with_dnstype_allow_only_those_types() {
+    let eng = build_from_str(
+        "||typed.example^\n||except.example^\n/^rx\\./\n",
+        "||typed.example^$dnstype=TXT\n@@||except.example^$dnstype=~A\n/^rx\\./$dnstype=MX\n",
+        BlockResponse::NxDomain,
+    );
+    let blocked = |q: &str, rtype| matches!(verdict_for(&eng, q, rtype), FilterVerdict::Block(_));
+    assert!(blocked("typed.example.", RecordType::A));
+    assert!(!blocked("sub.typed.example.", RecordType::TXT));
+    assert!(blocked("except.example.", RecordType::A));
+    assert!(!blocked("except.example.", RecordType::AAAA));
+    assert!(blocked("rx.example.", RecordType::A));
+    assert!(!blocked("rx.example.", RecordType::MX));
+}
+
+#[test]
+fn hosts_line_in_an_allow_list_only_exempts_the_name() {
+    let eng = build_from_str(
+        "||hosts-allow.example^\n",
+        "192.0.2.8 hosts-allow.example\n",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "hosts-allow.example."),
+        FilterVerdict::Allow
+    ));
+    assert!(matches!(
+        verdict(&eng, "sub.hosts-allow.example."),
+        FilterVerdict::Block(_)
+    ));
+}
+
+#[test]
+fn dnsrewrite_full_form_without_value_answers_with_the_code() {
+    let eng = build_from_str(
+        "||rf.example^$dnsrewrite=REFUSED;;\n||nx.example^$dnsrewrite=NXDOMAIN;;\n",
+        "",
+        BlockResponse::ZeroIp,
+    );
+    assert!(matches!(
+        verdict(&eng, "rf.example."),
+        FilterVerdict::Block(BlockResponse::Refused)
+    ));
+    assert!(matches!(
+        verdict(&eng, "nx.example."),
+        FilterVerdict::Block(BlockResponse::ZeroIp)
+    ));
+}
+
+#[test]
+fn regex_dnsrewrite_status_values() {
+    let eng = build_from_str(
+        "/^rf\\./$dnsrewrite=REFUSED\n/^nd\\./$dnsrewrite=NODATA\n/^nx\\./$dnsrewrite=NXDOMAIN\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "rf.example.com."),
+        FilterVerdict::Block(BlockResponse::Refused)
+    ));
+    assert!(matches!(
+        verdict(&eng, "nd.example.com."),
+        FilterVerdict::Block(BlockResponse::NoData)
+    ));
+    assert!(matches!(
+        verdict(&eng, "nx.example.com."),
+        FilterVerdict::Block(_)
+    ));
+}
+
+#[test]
+fn regex_allow_rule_with_at_at() {
+    let eng = build_from_str(
+        "||metrics.example.com^\n",
+        "@@/^metrics\\.example\\.com$/\n",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "metrics.example.com."),
+        FilterVerdict::Allow
+    ));
+
+    let eng = build_from_str(
+        "||metrics.example.com^\n@@/^metrics\\.example\\.com$/\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "metrics.example.com."),
+        FilterVerdict::Allow
+    ));
+}
+
+#[test]
+fn regex_important_beats_plain_allow() {
+    let eng = build_from_str(
+        "/banner\\./$important\n",
+        "@@||banner.example.com^\n",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "banner.example.com."),
+        FilterVerdict::Block(_)
+    ));
+}
+
+#[test]
+fn regex_dnstype_blocks_only_listed() {
+    let eng = build_from_str("/^svc\\./$dnstype=HTTPS\n", "", BlockResponse::NxDomain);
+    let client = ClientInfo {
+        source_ip: "127.0.0.1".parse().unwrap(),
+        client_id: None,
+        transport: Transport::Do53Udp,
+        authenticated: false,
+    };
+    let q = |qt: RecordType| eng.verdict(&Name::from_str("svc.example.com.").unwrap(), qt, &client);
+    assert!(matches!(q(RecordType::HTTPS), FilterVerdict::Block(_)));
+    assert!(matches!(q(RecordType::A), FilterVerdict::Allow));
+}
+
+#[test]
+fn regex_dnstype_negation() {
+    let eng = build_from_str("/^svc\\./$dnstype=~A\n", "", BlockResponse::NxDomain);
+    let client = ClientInfo {
+        source_ip: "127.0.0.1".parse().unwrap(),
+        client_id: None,
+        transport: Transport::Do53Udp,
+        authenticated: false,
+    };
+    let q = |qt: RecordType| eng.verdict(&Name::from_str("svc.example.com.").unwrap(), qt, &client);
+    assert!(matches!(q(RecordType::A), FilterVerdict::Allow));
+    assert!(matches!(q(RecordType::AAAA), FilterVerdict::Block(_)));
+}
+
+#[test]
+fn regex_client_modifier_with_cidr_slash() {
+    let eng = build_from_str("/^cam\\./$client=10.0.0.0/8\n", "", BlockResponse::NxDomain);
+    let q = |ip: &str| {
+        let client = ClientInfo {
+            source_ip: ip.parse().unwrap(),
+            client_id: None,
+            transport: Transport::Do53Udp,
+            authenticated: false,
+        };
+        eng.verdict(
+            &Name::from_str("cam.example.com.").unwrap(),
+            RecordType::A,
+            &client,
+        )
+    };
+    assert!(matches!(q("10.1.2.3"), FilterVerdict::Block(_)));
+    assert!(matches!(q("192.168.1.1"), FilterVerdict::Allow));
+}
+
+#[test]
+fn regex_badfilter_cancels_rule() {
+    let eng = build_from_str(
+        "/^ads\\./\n/^ads\\./$badfilter\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "ads.example.com."),
+        FilterVerdict::Allow
+    ));
+}
+
+#[test]
+fn regex_unsupported_modifier_reported() {
+    let eng = build_from_str("/^x\\./$removeparam=id\n", "", BlockResponse::NxDomain);
+    let r = eng.load_report();
+    assert_eq!(r.rules_skipped, 1);
+    assert_eq!(r.not_applicable, 1, "웹 필터 수식어는 N/A로 집계");
+    assert!(matches!(
+        verdict(&eng, "x.example.com."),
+        FilterVerdict::Allow
+    ));
+}
+
+#[test]
+fn validate_rule_reports_reasons() {
+    assert!(validate_rule("||ads.example.com^", false).is_ok());
+    assert!(validate_rule("@@||example.com^$important", false).is_ok());
+    assert!(validate_rule(
+        "/^[a-z0-9]{32}\\.t\\.e\\.s\\.t\\.onetwohour\\.com$/$dnsrewrite=158.247.221.46",
+        false
+    )
+    .is_ok());
+    assert!(validate_rule("0.0.0.0 ads.example.com", false).is_ok());
+
+    assert!(validate_rule("", false).is_err(), "빈 규칙");
+    assert!(validate_rule("! comment", false).is_err(), "주석");
+    assert!(
+        validate_rule("/unclosed", false).is_err(),
+        "닫는 슬래시 없음"
+    );
+    assert!(
+        validate_rule("/(*bad/", false).is_err(),
+        "정규식 컴파일 실패"
+    );
+    let e = validate_rule("||x.example.com^$app=org.example", false).unwrap_err();
+    assert!(e.contains("app"), "지원하지 않는 수식어 이름 포함: {e}");
+    assert!(
+        validate_rule("||x.example.com^$third-party", false).is_err(),
+        "웹 필터 수식어"
+    );
+    assert!(
+        validate_rule("not a domain !!", false).is_err(),
+        "잘못된 패턴"
+    );
+    assert!(validate_rule("||x.example^$dnsrewrite", true).is_ok());
+    assert!(validate_rule("@@||x.example^$dnsrewrite=1.2.3.4", false).is_ok());
+    assert!(
+        validate_rule("||x.example^$dnsrewrite", false).is_err(),
+        "a block rule needs a value"
+    );
+    assert!(validate_rule("||x.example^$dnstype=A", true).is_ok());
+    assert!(validate_rule("@@||x.example^$dnstype=~A", false).is_ok());
+    assert!(
+        validate_rule("||rw.example.com^$dnsrewrite=???", false).is_err(),
+        "해석 불가 dnsrewrite 값"
+    );
+}
+
+#[test]
+fn dnsrewrite_nodata_is_empty_noerror() {
+    for rule in [
+        "$dnsrewrite=NODATA",
+        "$dnsrewrite=NOERROR",
+        "$dnsrewrite=NODATA;A;",
+    ] {
+        let eng = build_from_str(
+            &format!("||nd.example.com^{rule}\n"),
+            "",
+            BlockResponse::NxDomain,
+        );
+        assert!(
+            matches!(
+                verdict(&eng, "nd.example.com."),
+                FilterVerdict::Block(BlockResponse::NoData)
+            ),
+            "{rule} → NODATA 기대"
+        );
+    }
+}
+
+#[test]
+/// The value is case-insensitive like the other response codes. If rule validation rejected it,
+/// the dashboard could not add the rule; if badfilter could not remove it, a rule in a
+/// subscribed list could not be turned off.
+fn dnsrewrite_noresponse_drops_names_and_patterns() {
+    let rules = "\
+||quiet.example^$dnsrewrite=NORESPONSE
+/^scan[0-9]+\\.example$/$dnsrewrite=noresponse
+||gone.example^$dnsrewrite=NORESPONSE
+||gone.example^$dnsrewrite=NORESPONSE,badfilter
+";
+    let eng = build_from_str(rules, "", BlockResponse::NxDomain);
+    for name in ["quiet.example.", "www.quiet.example.", "scan42.example."] {
+        assert!(
+            matches!(verdict(&eng, name), FilterVerdict::Drop),
+            "{name} 이 무응답 판정을 받지 않았습니다"
+        );
+    }
+    assert!(
+        matches!(verdict(&eng, "gone.example."), FilterVerdict::Allow),
+        "badfilter 가 무응답 규칙을 빼지 못했습니다"
+    );
+    assert!(
+        matches!(verdict(&eng, "scan.example."), FilterVerdict::Allow),
+        "대조군이 무효입니다: 규칙에 없는 이름이 막혔습니다"
+    );
+    assert!(validate_rule("||quiet.example^$dnsrewrite=NORESPONSE", false).is_ok());
+    assert!(validate_rule("/^scan[0-9]+\\.example$/$dnsrewrite=NORESPONSE", false).is_ok());
+}
+
+#[test]
+/// A `$client` rule does not block other clients.
+fn client_modifier_skipped() {
+    let eng = build_from_str(
+        "||x.example.com^$client=10.0.0.0/8\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "x.example.com."),
+        FilterVerdict::Allow
+    ));
+}
+
+fn verdict_from(engine: &BlockEngine, q: &str, ip: &str, id: Option<&str>) -> FilterVerdict {
+    let client = ClientInfo {
+        source_ip: ip.parse().unwrap(),
+        client_id: id.map(String::from),
+        transport: Transport::Do53Udp,
+        authenticated: false,
+    };
+    engine.verdict(&Name::from_str(q).unwrap(), RecordType::A, &client)
+}
+
+#[test]
+fn client_modifier_targets_matching_client() {
+    let eng = build_from_str(
+        "||ads.example.com^$client=10.0.0.0/8\n||t.example.com^$client=~10.1.1.1\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict_from(&eng, "ads.example.com.", "10.2.3.4", None),
+        FilterVerdict::Block(_)
+    ));
+    assert!(matches!(
+        verdict_from(&eng, "ads.example.com.", "192.168.1.5", None),
+        FilterVerdict::Allow
+    ));
+
+    assert!(matches!(
+        verdict_from(&eng, "t.example.com.", "10.1.1.1", None),
+        FilterVerdict::Allow
+    ));
+    assert!(matches!(
+        verdict_from(&eng, "t.example.com.", "10.1.1.2", None),
+        FilterVerdict::Block(_)
+    ));
+}
+
+#[test]
+fn client_modifier_matches_client_id() {
+    let eng = build_from_str(
+        "||g.example.com^$client=kids-tablet\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict_from(&eng, "g.example.com.", "10.0.0.1", Some("kids-tablet")),
+        FilterVerdict::Block(_)
+    ));
+    assert!(matches!(
+        verdict_from(&eng, "g.example.com.", "10.0.0.1", None),
+        FilterVerdict::Allow
+    ));
+}
+
+#[test]
+fn denyallow_modifier_excepts_domains() {
+    let eng = build_from_str(
+        "||example.org^$denyallow=safe.example.org\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict(&eng, "ads.example.org."),
+        FilterVerdict::Block(_)
+    ));
+    assert!(matches!(
+        verdict(&eng, "safe.example.org."),
+        FilterVerdict::Allow
+    ));
+    assert!(matches!(
+        verdict(&eng, "www.safe.example.org."),
+        FilterVerdict::Allow
+    ));
+}
+
+#[test]
+fn ctag_modifier_matches_client_tags() {
+    let eng = build_from_str(
+        "||game.example.com^$ctag=kids\n",
+        "",
+        BlockResponse::NxDomain,
+    )
+    .with_clients(vec![crate::engine::ClientPolicy::with_options(
+        vec!["10.0.0.5/32".parse().unwrap()],
+        vec![],
+        vec!["kids".to_string()],
+        &[],
+        &[],
+        false,
+        None,
+    )]);
+    assert!(
+        matches!(
+            verdict_from(&eng, "game.example.com.", "10.0.0.5", None),
+            FilterVerdict::Block(_)
+        ),
+        "kids 태그 클라 차단"
+    );
+    assert!(
+        matches!(
+            verdict_from(&eng, "game.example.com.", "10.0.0.9", None),
+            FilterVerdict::Allow
+        ),
+        "태그 없는 클라 통과"
+    );
+}
+
+#[test]
+fn client_rule_exception_wins() {
+    let eng = build_from_str(
+        "||news.example.com^\n@@||news.example.com^$client=10.0.0.5\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    assert!(matches!(
+        verdict_from(&eng, "news.example.com.", "10.0.0.5", None),
+        FilterVerdict::Allow
+    ));
+    assert!(matches!(
+        verdict_from(&eng, "news.example.com.", "10.0.0.6", None),
+        FilterVerdict::Block(_)
+    ));
+}
