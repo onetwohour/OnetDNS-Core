@@ -1,0 +1,245 @@
+//! Leader election with pre-vote: the election timer, the vote handlers, and taking office.
+
+use std::collections::HashSet;
+
+use super::{LogEntry, Msg, NodeId, Output, RaftNode, Role, MAX_LOG_ENTRIES};
+
+impl RaftNode {
+    /// The jitter is required: nodes that start elections together split the vote, and terms climb
+    /// without a leader.
+    pub(super) fn reset_election_timeout(&mut self) {
+        let base = self.cfg.election_base.max(2);
+        let jitter = (self.next_random() % u64::from(base)) as u32;
+        self.election_timeout = base.saturating_add(jitter).max(2);
+        self.election_elapsed = 0;
+    }
+
+    /// Raises the term only once a majority says an election could win. A node cut off from the
+    /// others would otherwise raise it every timeout and unseat the leader when it comes back.
+    pub(super) fn start_pre_vote(&mut self) -> Vec<Output> {
+        if self.quorum() == 1 {
+            return self.start_election();
+        }
+        let Some(term) = self.current_term.checked_add(1) else {
+            self.fail_stop("Raft term overflowed");
+            return Vec::new();
+        };
+        if let Some(leader) = self.leader_id.take() {
+            onetdns_core::info!(
+                event = "raft.leader_lost",
+                node = self.id,
+                leader = leader,
+                term = self.current_term,
+                "Lost contact with the Raft leader; checking whether an election can win"
+            );
+        }
+        self.reset_election_timeout();
+        self.pre_votes = Some((term, HashSet::from([self.id])));
+        let msg = Msg::PreVote {
+            term,
+            candidate: self.id,
+            last_log_index: self.last_index(),
+            last_log_term: self.last_log_term(),
+        };
+        self.peers
+            .iter()
+            .map(|peer| Output {
+                to: *peer,
+                msg: msg.clone(),
+            })
+            .collect()
+    }
+
+    /// Persists the new term and self-vote before asking: otherwise a restarted node could vote for
+    /// another candidate in the same term.
+    fn start_election(&mut self) -> Vec<Output> {
+        let Some(next_term) = self.current_term.checked_add(1) else {
+            self.fail_stop("Raft term overflowed");
+            return Vec::new();
+        };
+        self.pre_votes = None;
+        self.current_term = next_term;
+        self.role = Role::Candidate;
+        onetdns_core::info!(
+            event = "raft.election_started",
+            node = self.id,
+            term = self.current_term,
+            "Starting Raft leader election"
+        );
+        self.voted_for = Some(self.id);
+        self.leader_id = None;
+        self.votes.clear();
+        self.votes.insert(self.id);
+        self.reset_election_timeout();
+        if !self.persist() {
+            return Vec::new();
+        }
+
+        if self.quorum() == 1 {
+            self.become_leader();
+            return self.broadcast_append();
+        }
+        let msg = Msg::RequestVote {
+            term: self.current_term,
+            candidate: self.id,
+            last_log_index: self.last_index(),
+            last_log_term: self.last_log_term(),
+        };
+        self.peers
+            .iter()
+            .map(|peer| Output {
+                to: *peer,
+                msg: msg.clone(),
+            })
+            .collect()
+    }
+
+    fn become_leader(&mut self) {
+        self.role = Role::Leader;
+        onetdns_core::info!(
+            event = "raft.leader_elected",
+            node = self.id,
+            term = self.current_term,
+            "Elected Raft leader"
+        );
+        self.leader_id = Some(self.id);
+        self.heartbeat_elapsed = self.cfg.heartbeat.max(1);
+        if self.log.len() >= MAX_LOG_ENTRIES {
+            self.fail_stop("The Raft log limit prevents writing the leader no-op entry");
+            return;
+        }
+        let Some(noop_index) = self.last_index().checked_add(1) else {
+            self.fail_stop("Raft leader no-op index overflowed");
+            return;
+        };
+
+        self.log.push(LogEntry {
+            term: self.current_term,
+            index: noop_index,
+            data: Vec::new(),
+        });
+        self.advance_commit();
+        if !self.persist() {
+            return;
+        }
+        let next = self.last_index().saturating_add(1);
+        self.next_index.clear();
+        self.match_index.clear();
+        self.snapshot_offsets.clear();
+        for peer in &self.peers {
+            self.next_index.insert(*peer, next);
+            self.match_index.insert(*peer, 0);
+        }
+    }
+
+    /// Votes only for a candidate whose log is at least as up to date; this keeps committed entries
+    /// from being lost.
+    pub(super) fn handle_request_vote(
+        &mut self,
+        term: u64,
+        candidate: NodeId,
+        last_log_index: u64,
+        last_log_term: u64,
+    ) -> Vec<Output> {
+        let mut granted = false;
+        if term == self.current_term
+            && self.voted_for.is_none_or(|voted| voted == candidate)
+            && log_up_to_date(
+                last_log_term,
+                last_log_index,
+                self.last_log_term(),
+                self.last_index(),
+            )
+        {
+            granted = true;
+            self.voted_for = Some(candidate);
+            self.reset_election_timeout();
+            if !self.persist() {
+                return Vec::new();
+            }
+        }
+        vec![Output {
+            to: candidate,
+            msg: Msg::RequestVoteResp {
+                term: self.current_term,
+                granted,
+            },
+        }]
+    }
+
+    pub(super) fn handle_vote_resp(
+        &mut self,
+        from: NodeId,
+        term: u64,
+        granted: bool,
+    ) -> Vec<Output> {
+        if self.role != Role::Candidate || term != self.current_term {
+            return Vec::new();
+        }
+        if granted {
+            self.votes.insert(from);
+            if self.votes.len() >= self.quorum() {
+                self.become_leader();
+                return self.broadcast_append();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Changes no state. Refused while this node still hears a leader, so a node that lost only
+    /// its own link to the leader cannot unseat it.
+    pub(super) fn handle_pre_vote(
+        &self,
+        term: u64,
+        candidate: NodeId,
+        last_log_index: u64,
+        last_log_term: u64,
+    ) -> Vec<Output> {
+        let hears_leader = self.role == Role::Leader
+            || (self.leader_id.is_some() && self.election_elapsed < self.cfg.election_base);
+        let granted = term > self.current_term
+            && !hears_leader
+            && log_up_to_date(
+                last_log_term,
+                last_log_index,
+                self.last_log_term(),
+                self.last_index(),
+            );
+        vec![Output {
+            to: candidate,
+            msg: Msg::PreVoteResp {
+                term: if granted { term } else { self.current_term },
+                granted,
+            },
+        }]
+    }
+
+    pub(super) fn handle_pre_vote_resp(
+        &mut self,
+        from: NodeId,
+        term: u64,
+        granted: bool,
+    ) -> Vec<Output> {
+        let quorum = self.quorum();
+        let Some((asked, grants)) = self.pre_votes.as_mut() else {
+            return Vec::new();
+        };
+        if !granted || term != *asked || self.role == Role::Leader {
+            return Vec::new();
+        }
+        grants.insert(from);
+        if grants.len() >= quorum {
+            return self.start_election();
+        }
+        Vec::new()
+    }
+}
+
+/// Compares terms first, then length; the other order would call a short log with a newer term
+/// out of date.
+fn log_up_to_date(candidate_term: u64, candidate_index: u64, my_term: u64, my_index: u64) -> bool {
+    candidate_term > my_term || (candidate_term == my_term && candidate_index >= my_index)
+}
+
+#[cfg(test)]
+mod tests;
