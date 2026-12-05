@@ -11,9 +11,9 @@ use onetdns_core::{MutexExt, SnapshotCell};
 use super::ServeShared;
 use crate::config_apply::SecondaryRestart;
 use crate::doh;
-use crate::edge::EdgeServices;
 use crate::error::BoxResult;
 use crate::listeners::TlsSlots;
+use crate::threads::JobGroup;
 
 /// Takes over the previous generation's control listener only for the same address; otherwise
 /// it is left in place. Taking it and then dropping it would leave nothing if the next bind
@@ -158,7 +158,7 @@ impl ControlListener {
 
 /// With the address removed, only stops the listener; there is nothing to restart.
 fn close_control_listener(
-    jobs: &EdgeServices,
+    jobs: &JobGroup,
     slot: &Mutex<Option<TcpListener>>,
     kind: ControlListener,
 ) {
@@ -181,7 +181,7 @@ fn close_control_listener(
 /// Serves `control_listen_https` through the DoH listener on that address: closes the dashboard's
 /// own listener and hands this generation's server to DoH. Retiring the group retires it.
 fn share_control_listener(
-    jobs: &EdgeServices,
+    jobs: &JobGroup,
     slot: &Mutex<Option<TcpListener>>,
     dashboard: &doh::DashboardSlot,
     addr: SocketAddr,
@@ -190,12 +190,7 @@ fn share_control_listener(
 ) {
     let name = ControlListener::Https.name();
     let key = format!("{name}|shared@{addr}#{generation}");
-    if jobs
-        .running
-        .lock_recover()
-        .iter()
-        .any(|(have, _)| have == &key)
-    {
+    if jobs.lock().contains(&key) {
         return;
     }
     jobs.retire(name);
@@ -205,13 +200,13 @@ fn share_control_listener(
         addr,
         Arc::new(onetdns_control::SharedWeb::new(state, retired.clone())),
     )));
-    jobs.running.lock_recover().push((key, retired));
+    jobs.lock().register(key, retired);
     onetdns_core::info!(event = "control.started", %addr, "Serving the HTTPS dashboard and API on the DoH listener at the same address");
 }
 
 /// `serve` runs on a new thread and returns once `stop` is set and it no longer accepts.
 fn open_control_listener(
-    jobs: &EdgeServices,
+    jobs: &JobGroup,
     slot: &Arc<Mutex<Option<TcpListener>>>,
     kind: ControlListener,
     addr: SocketAddr,
@@ -224,12 +219,7 @@ fn open_control_listener(
         + 'static,
 ) -> Result<(), String> {
     let key = format!("{}|{addr}#{generation}", kind.name());
-    if jobs
-        .running
-        .lock_recover()
-        .iter()
-        .any(|(have, _)| have == &key)
-    {
+    if jobs.lock().contains(&key) {
         return Ok(());
     }
     if matches!(kind, ControlListener::Http) && !addr.ip().is_loopback() {
@@ -266,15 +256,9 @@ fn open_control_listener(
         .map_err(|error| format!("Could not start the dashboard thread: {error}"))?;
     {
         let prefix = format!("{}|", kind.name());
-        let mut running = jobs.running.lock_recover();
-        running.retain(|(have, old)| {
-            let same_listener = have.starts_with(&prefix);
-            if same_listener {
-                old.store(true, std::sync::atomic::Ordering::Release);
-            }
-            !same_listener
-        });
-        running.push((key, stop));
+        let mut running = jobs.lock();
+        running.stop_where(|have| have.starts_with(&prefix));
+        running.register(key, stop);
     }
     // The group waits for this thread when it retires, so a process handing the socket over has
     // stopped accepting before the successor serves it. This first waits for the previous

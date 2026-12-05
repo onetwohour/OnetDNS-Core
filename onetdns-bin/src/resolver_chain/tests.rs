@@ -51,7 +51,7 @@ fn preparing_a_chain_leaves_the_running_one_alone() {
     let chain = default_chain();
     let cfg = forward_config();
     let running = chain.install(chain.prepare(&ChainPlan::new(&cfg)).unwrap());
-    let old_jobs = chain.recursor_jobs.restart_all();
+    let old_jobs = chain.recursor_jobs.restart();
 
     let mut broken = cfg.clone();
     broken.fallback_upstreams = vec!["127.0.0.1:5399".to_string()];
@@ -337,7 +337,7 @@ fn discarded_recursor_jobs_stop_and_adopted_ones_run() {
     drop(PendingJobs(Some(discarded.clone())));
     assert!(discarded.load(Ordering::Acquire));
 
-    let jobs = EdgeServices::default();
+    let jobs = JobGroup::default();
     let adopted = Arc::new(AtomicBool::new(false));
     PendingJobs(Some(adopted.clone())).adopt(&jobs);
     assert!(!adopted.load(Ordering::Acquire));

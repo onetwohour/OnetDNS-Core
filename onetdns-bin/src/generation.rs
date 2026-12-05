@@ -21,7 +21,7 @@ use crate::auto_config::{apply_web_defaults, ensure_auto_config};
 use crate::cluster::{raft_restart, RaftProcessCleanup};
 use crate::config_apply::{backend_uses_forward, install_restart, RestartHooks, SecondaryRestart};
 use crate::control_api::{issue_setup_code, JobRegistry};
-use crate::edge::{lease_sync_restart, reconcile_edge_services, EdgeServices};
+use crate::edge::{lease_sync_restart, reconcile_edge_services};
 use crate::error::{BoxResult, Context};
 use crate::filters::{blocklist_host_resolver, revocation_host_resolver};
 use crate::hot_apply::slot_host_resolver;
@@ -35,7 +35,7 @@ use crate::native_config::{
 use crate::revoke::install_revocation_policy;
 use crate::secondary::refresh_restart;
 use crate::shutdown::install_shutdown_handler;
-use crate::threads::ServiceCleanup;
+use crate::threads::{JobGroup, ServiceCleanup};
 use crate::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
 use crate::upstream_stats::{load_upstream_stats, upstream_stats_path};
 use crate::zone_signing::rollover_restart;
@@ -198,7 +198,7 @@ pub(crate) struct ServeShared {
     /// Dashboard threads that span generations; recreating them per generation would leave nobody
     /// accepting connections while lists load. The old thread stops after the next generation
     /// starts its own.
-    control_jobs: Arc<EdgeServices>,
+    control_jobs: Arc<JobGroup>,
     /// Long-running job progress across generations. Update jobs run to the end regardless of
     /// generation; a per-generation registry would strand their results and restart job numbers at
     /// 1, so the dashboard would read another job's result.

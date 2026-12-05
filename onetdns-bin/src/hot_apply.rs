@@ -14,7 +14,7 @@ use crate::config_apply::{
 };
 use crate::config_apply::{ChainRebuild, RestartHooks, SecondaryRestart};
 use crate::config_keys::ApplyGroup;
-use crate::edge::{reconcile_edge_services, EdgeServices};
+use crate::edge::reconcile_edge_services;
 use crate::filter_runtime::FilterState;
 use crate::filters::{
     blocklist_host_resolver, build_filter_engine_for_config, preset_list_urls,
@@ -31,6 +31,7 @@ use crate::native_config::{
 use crate::notify::NotifyTargets;
 use crate::resolver_chain::PreparedChain;
 use crate::revoke::install_revocation_policy;
+use crate::threads::JobGroup;
 use crate::upstream::build_forward_backend;
 use crate::zones::{build_zone_store, replace_zone_store, zone_source_specs, ZoneBuild, ZoneState};
 use crate::{cache, dhcp, dhcp6, http, mac, native, resolver_chain, wirecache};
@@ -131,7 +132,7 @@ pub(crate) struct HotApplyDeps {
     pub(crate) zone_shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// Threads to join when this generation ends.
     pub(crate) zone_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
-    pub(crate) edge_services: Arc<EdgeServices>,
+    pub(crate) edge_services: Arc<JobGroup>,
     /// `None` while DHCPv4 is off.
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     /// `None` while DHCPv6 is off.

@@ -8,12 +8,12 @@ use onetdns_config::Config;
 use onetdns_core::{AccessControl, MutexExt, RateLimiter};
 
 use crate::config_apply::ChainRebuild;
-use crate::edge::EdgeServices;
 use crate::error::BoxResult;
 use crate::native_config::{
     build_authority_settings, build_native_features, build_views, evaluate_lane_gates,
     recursion_offered_by, LaneFacts, NativeHotState,
 };
+use crate::threads::JobGroup;
 use crate::upstream::build_client_upstream_routes;
 use crate::zones::ZoneState;
 use crate::{cache, dhcp, filter_runtime, layers, mac, native, resolver_chain, wirecache};
@@ -30,7 +30,7 @@ pub(super) struct NativeDeps<'a> {
     pub(super) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     /// Filled when the default chain is installed.
     pub(super) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
-    pub(super) recursor_jobs: Arc<EdgeServices>,
+    pub(super) recursor_jobs: Arc<JobGroup>,
     pub(super) recorder: Option<onetdns_control::Recorder>,
     pub(super) acl: Arc<dyn AccessControl>,
     pub(super) rate_limiters: Vec<Arc<dyn RateLimiter>>,

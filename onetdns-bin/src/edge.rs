@@ -1,6 +1,7 @@
 //! Builds DHCP, RA and PXE services from config, and syncs leases with the control API and the
 //! cluster.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use onetdns_core::MutexExt;
 
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
-use crate::threads::sleep_or_shutdown;
+use crate::threads::{sleep_or_shutdown, JobGroup};
 use crate::{dhcp, dhcp6, dnr, http, mac, ra, tftp};
 
 /// Most leases accepted in one sync.
@@ -533,7 +534,7 @@ pub(crate) fn spawn_lease_sync(
     peers: Vec<String>,
     token: onetdns_core::SecretString,
     resolver: http::HostResolver,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     if peers.is_empty() || token.is_empty() {
         return Ok(None);
@@ -603,13 +604,12 @@ pub(crate) fn spawn_lease_sync(
 /// Runs only with a DHCPv4 pool, cluster peers and a control token; a config change stops and joins
 /// the previous job, then starts a new one.
 pub(crate) fn lease_sync_restart(
-    jobs: Arc<EdgeServices>,
+    jobs: Arc<JobGroup>,
     dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     resolver: http::HostResolver,
 ) -> SecondaryRestart {
     Arc::new(move |next: &Config| -> Result<(), String> {
-        jobs.retire_all();
-        let stop = jobs.restart_all();
+        let stop = jobs.restart();
         let Some(pool) = dhcp_slot.lock_recover().clone() else {
             return Ok(());
         };
@@ -729,84 +729,6 @@ pub(crate) fn apply_lease_sync(
     Ok(format!("{{\"synced\":{changed}}}"))
 }
 
-/// Running DHCP, DHCPv6, router advertisement and TFTP services, each with its own stop signal.
-/// A config change restarts only the services it touches; DNS sockets and workers are left
-/// alone. When a generation ends, every registered signal is sent; a service left unregistered
-/// keeps its port.
-#[derive(Default)]
-pub(crate) struct EdgeServices {
-    pub(crate) running: Mutex<Vec<(String, Arc<std::sync::atomic::AtomicBool>)>>,
-    /// Held to join a service before its port is opened again.
-    threads: Mutex<std::collections::HashMap<String, std::thread::JoinHandle<()>>>,
-}
-
-impl EdgeServices {
-    /// Stops every registered service and waits for the threads handed over by name. Nothing is
-    /// left registered, so starting the services again starts every one.
-    pub(crate) fn retire_all(&self) {
-        for (_, stop) in self.running.lock_recover().drain(..) {
-            stop.store(true, std::sync::atomic::Ordering::Release);
-        }
-        let threads: Vec<_> = self.threads.lock_recover().drain().collect();
-        for (_, thread) in threads {
-            let _ = thread.join();
-        }
-    }
-
-    /// Stops the services whose key starts with `name|` and waits for the thread kept as `name`.
-    /// Returns whether any was registered.
-    pub(crate) fn retire(&self, name: &str) -> bool {
-        let prefix = format!("{name}|");
-        let mut had = false;
-        self.running.lock_recover().retain(|(key, stop)| {
-            let mine = key.starts_with(&prefix);
-            if mine {
-                stop.store(true, std::sync::atomic::Ordering::Release);
-                had = true;
-            }
-            !mine
-        });
-        self.join_service(name);
-        had
-    }
-
-    /// Joins `thread` when the group retires, after any earlier thread under the same name.
-    pub(crate) fn keep(&self, name: &str, thread: std::thread::JoinHandle<()>) {
-        self.join_service(name);
-        self.threads.lock_recover().insert(name.to_string(), thread);
-    }
-
-    /// The caller sends the signal.
-    fn join_service(&self, key: &str) {
-        let thread = self.threads.lock_recover().remove(key);
-        if let Some(thread) = thread {
-            let _ = thread.join();
-        }
-    }
-
-    /// Returns the stop signal for the jobs started next. Jobs attached to the recursive resolver
-    /// hold its anchor handle, so a new resolver must stop the old jobs, which would keep updating
-    /// the old handle.
-    pub(crate) fn restart_all(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.replace_all(Some(stop.clone()));
-        stop
-    }
-
-    /// Jobs for a new recursive resolver start before it is chosen; this swaps them in at that
-    /// moment. `None` only stops the old jobs.
-    pub(crate) fn replace_all(&self, stop: Option<Arc<std::sync::atomic::AtomicBool>>) {
-        let mut running = self.running.lock_recover();
-        for (_, old) in running.iter() {
-            old.store(true, std::sync::atomic::Ordering::Release);
-        }
-        running.clear();
-        if let Some(stop) = stop {
-            running.push(("recursor-jobs".to_string(), stop));
-        }
-    }
-}
-
 /// One key per enabled service. Any setting change alters the key, which restarts that service;
 /// an unchanged key leaves it running.
 pub(crate) fn edge_service_keys(cfg: &Config) -> Vec<String> {
@@ -873,18 +795,13 @@ pub(crate) fn edge_service_keys(cfg: &Config) -> Vec<String> {
 /// layer see the same pool.
 pub(crate) fn reconcile_edge_services(
     cfg: &Config,
-    services: &EdgeServices,
+    services: &JobGroup,
     dhcp_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     dhcp6_slot: &Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>>,
 ) -> Result<(), String> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let wanted = edge_service_keys(cfg);
-    let mut running = services.running.lock_recover();
-    let starting: Vec<&String> = wanted
-        .iter()
-        .filter(|key| !running.iter().any(|(have, _)| have == *key))
-        .collect();
+    let mut running = services.lock();
+    let starting: Vec<&String> = wanted.iter().filter(|key| !running.contains(key)).collect();
     for key in &starting {
         match key.split(':').next().unwrap_or("") {
             "dhcp4" => {
@@ -905,17 +822,8 @@ pub(crate) fn reconcile_edge_services(
         }
     }
 
-    let mut retired = Vec::new();
-    running.retain(|(key, stop)| {
-        let keep = wanted.contains(key);
-        if !keep {
-            stop.store(true, Ordering::Release);
-            retired.push(key.clone());
-        }
-        keep
-    });
-    for key in retired {
-        services.join_service(&key);
+    for key in running.stop_where(|key| !wanted.iter().any(|want| want == key)) {
+        running.join(&key);
         onetdns_core::info!(
             event = "edge.service_retired",
             service = %key.split(':').next().unwrap_or(&key),
@@ -930,7 +838,7 @@ pub(crate) fn reconcile_edge_services(
     }
 
     for key in wanted {
-        if running.iter().any(|(have, _)| have == &key) {
+        if running.contains(&key) {
             continue;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -999,13 +907,13 @@ pub(crate) fn reconcile_edge_services(
             }
             _ => continue,
         };
-        services.threads.lock_recover().insert(key.clone(), thread);
+        running.keep(&key, thread);
         onetdns_core::info!(
             event = "edge.service_started",
             service = %kind,
             "Started edge service"
         );
-        running.push((key, stop));
+        running.register(key, stop);
     }
     Ok(())
 }
@@ -1013,55 +921,11 @@ pub(crate) fn reconcile_edge_services(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use onetdns_config::Config;
 
     use crate::dhcp;
-
-    /// A job that keeps running for a while after its stop signal, then marks itself done.
-    fn slow_job(stop: Arc<AtomicBool>, done: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            std::thread::sleep(Duration::from_millis(200));
-            done.store(true, Ordering::Release);
-        })
-    }
-
-    #[test]
-    /// Restart hooks retire the group and keep the new thread by name, so a job never overlaps the
-    /// one it replaces, and retiring the group returns only once its jobs have ended.
-    fn a_group_stops_and_waits_for_the_jobs_it_keeps() {
-        let jobs = EdgeServices::default();
-        let first = Arc::new(AtomicBool::new(false));
-        jobs.keep("job", slow_job(jobs.restart_all(), first.clone()));
-
-        jobs.retire_all();
-        assert!(
-            first.load(Ordering::Acquire),
-            "retiring returned before the job ended"
-        );
-
-        let second = Arc::new(AtomicBool::new(false));
-        let stop = jobs.restart_all();
-        jobs.keep("job", slow_job(stop.clone(), second.clone()));
-        stop.store(true, Ordering::Release);
-        let third = Arc::new(AtomicBool::new(false));
-        jobs.keep("job", slow_job(jobs.restart_all(), third.clone()));
-        assert!(
-            second.load(Ordering::Acquire),
-            "the replaced job was still running"
-        );
-
-        jobs.retire_all();
-        assert!(
-            third.load(Ordering::Acquire),
-            "retiring returned before the job ended"
-        );
-    }
 
     #[test]
     fn dhcp_range_excludes_server_and_router_addresses() {

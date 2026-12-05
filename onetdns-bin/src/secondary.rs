@@ -9,8 +9,8 @@ use onetdns_core::{fs::read_text_limited, unix_now, MutexExt};
 
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
-use crate::edge::EdgeServices;
 use crate::notify::NotifySender;
+use crate::threads::JobGroup;
 use crate::zones::{
     catalog_members, remove_zone, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
     ZonemdPolicy,
@@ -1769,7 +1769,7 @@ pub(crate) fn spawn_secondary_refresh(
 /// Stops the previous task, waiting for a transfer in progress, and starts one on the new config;
 /// with no secondaries or catalogs, only stops.
 pub(crate) fn refresh_restart(
-    jobs: Arc<EdgeServices>,
+    jobs: Arc<JobGroup>,
     zones: &ZoneState,
     kick: Arc<native::NotifyKick>,
 ) -> SecondaryRestart {
@@ -1777,8 +1777,7 @@ pub(crate) fn refresh_restart(
     let journal = zones.journal.clone();
     let sender = zones.notify.clone();
     Arc::new(move |next: &Config| -> Result<(), String> {
-        jobs.retire_all();
-        let stop = jobs.restart_all();
+        let stop = jobs.restart();
         if next.secondary.is_empty() && next.catalog.is_empty() {
             return Ok(());
         }

@@ -8,8 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
 use crate::config_apply::SecondaryRestart;
-use crate::edge::EdgeServices;
-use crate::threads::sleep_or_shutdown;
+use crate::threads::{sleep_or_shutdown, JobGroup};
 use crate::{rollover, LOCAL_KEY_MAX_BYTES, LOCAL_STATE_MAX_BYTES};
 
 pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBuf {
@@ -130,13 +129,12 @@ pub(crate) fn spawn_zsk_rollover(
 /// Only split-key signed zones roll. A changed zone list or period stops and joins the old job, then
 /// starts a new one.
 pub(crate) fn rollover_restart(
-    jobs: Arc<EdgeServices>,
+    jobs: Arc<JobGroup>,
     store: ZoneStoreHandle,
     reload_keys: ZoneKeyReload,
 ) -> SecondaryRestart {
     Arc::new(move |next: &Config| -> Result<(), String> {
-        jobs.retire_all();
-        let stop = jobs.restart_all();
+        let stop = jobs.restart();
         let zones = next
             .zones
             .iter()

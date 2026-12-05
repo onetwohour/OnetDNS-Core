@@ -13,14 +13,13 @@ use onetdns_config::{BackendKind, Config, EcsMode, SplitTarget, UpstreamStrategy
 use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_filter::SharedFilter;
 
-use crate::edge::EdgeServices;
 use crate::error::{BoxResult, Context};
 use crate::native_config::{ipset_layer_active, recursion_offered_by};
 use crate::recursion::{
     detect_dns53_interception, forward_trust_anchors, load_configured_trust_anchors, new_recursor,
     recursor_roots, spawn_rfc5011, spawn_ta_signaling,
 };
-use crate::threads::track_service_thread;
+use crate::threads::{track_service_thread, JobGroup};
 use crate::{cache, dhcp, dnssecfwd, layers, native, redis, tls_material, upstream};
 
 /// Config values the chain assembly needs; assembly takes this instead of `Config`, so every
@@ -726,7 +725,7 @@ pub(crate) struct PendingJobs(Option<Arc<std::sync::atomic::AtomicBool>>);
 
 impl PendingJobs {
     /// Stops the previous tasks and registers these; with no signal, only stops the previous ones.
-    fn adopt(mut self, jobs: &EdgeServices) {
+    fn adopt(mut self, jobs: &JobGroup) {
         jobs.replace_all(self.0.take());
     }
 }
@@ -947,7 +946,7 @@ pub(crate) struct DefaultChain {
     pub(crate) layers: ChainLayers,
     /// The default chain's response cache; read by the wire fast path.
     pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
-    pub(crate) recursor_jobs: Arc<EdgeServices>,
+    pub(crate) recursor_jobs: Arc<JobGroup>,
 }
 
 /// Built but not installed; dropping it stops its tasks too.

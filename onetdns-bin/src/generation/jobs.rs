@@ -9,7 +9,7 @@ use onetdns_config::Config;
 
 use crate::cluster::spawn_resign_timer;
 use crate::config_apply::SecondaryRestart;
-use crate::edge::EdgeServices;
+use crate::threads::JobGroup;
 use crate::zones::{configured_zone_files, ZoneState};
 use crate::{filter_runtime, tls_material, upstream_stats};
 
@@ -17,7 +17,7 @@ use crate::{filter_runtime, tls_material, upstream_stats};
 /// joining the ones started before. `jobs` joins them when it retires, so once that returns no
 /// download, signature or statistics write of theirs is still running.
 pub(super) fn singletons_restart(
-    jobs: Arc<EdgeServices>,
+    jobs: Arc<JobGroup>,
     filters: filter_runtime::FilterState,
     zones: ZoneState,
     forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
@@ -25,8 +25,7 @@ pub(super) fn singletons_restart(
     acme_renewal: tls_material::AcmeRenewal,
 ) -> SecondaryRestart {
     Arc::new(move |next: &Config| -> Result<(), String> {
-        jobs.retire_all();
-        let stop = jobs.restart_all();
+        let stop = jobs.restart();
         for (name, thread) in filters
             .spawn_refresh(&stop)
             .map_err(|error| error.to_string())?
@@ -73,24 +72,24 @@ pub(super) fn singletons_restart(
 #[derive(Clone)]
 pub(crate) struct GenerationJobs {
     /// DHCP, DHCPv6, router advertisements and TFTP.
-    pub(crate) edge: Arc<EdgeServices>,
+    pub(crate) edge: Arc<JobGroup>,
     /// Jobs attached to the recursive resolver; rebuilding it stops the old ones.
-    pub(super) recursor: Arc<EdgeServices>,
+    pub(super) recursor: Arc<JobGroup>,
     /// Dashboard listener; restarted when its address changes. It spans generations, so the old
     /// thread keeps accepting connections during a restart.
-    pub(crate) control: Arc<EdgeServices>,
-    pub(crate) secondary: Arc<EdgeServices>,
-    pub(crate) lease_sync: Arc<EdgeServices>,
+    pub(crate) control: Arc<JobGroup>,
+    pub(crate) secondary: Arc<JobGroup>,
+    pub(crate) lease_sync: Arc<JobGroup>,
     /// Restarted when the zone list or interval changes.
-    pub(crate) zsk_rollover: Arc<EdgeServices>,
+    pub(crate) zsk_rollover: Arc<JobGroup>,
     /// Jobs only one process may run, so a handoff stops them before the next process starts its
     /// own.
-    pub(crate) singletons: Arc<EdgeServices>,
+    pub(crate) singletons: Arc<JobGroup>,
 }
 
 impl GenerationJobs {
     /// Only the control listener jobs carry over from the previous generation.
-    pub(super) fn new(control: Arc<EdgeServices>) -> Self {
+    pub(super) fn new(control: Arc<JobGroup>) -> Self {
         Self {
             edge: Arc::default(),
             recursor: Arc::default(),
@@ -112,7 +111,7 @@ impl GenerationJobs {
         use std::sync::atomic::Ordering;
         let jobs = self.clone();
         std::thread::Builder::new()
-            .name("edge-retire".into())
+            .name("generation-retire".into())
             .spawn(move || {
                 while !shutdown.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(200));
