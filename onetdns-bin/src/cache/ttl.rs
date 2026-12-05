@@ -1,8 +1,6 @@
 //! DNSSEC lifetime caps for the cache. Signature expiry and the received TTL of the covered RRset
 //! together keep a signature that will expire from being cached as a validated answer.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use onetdns_proto::{Record, RecordType};
 
 /// Caching past signature expiry would serve expired signatures as validated.
@@ -11,7 +9,7 @@ pub(crate) fn dnssec_ttl_cap(
     authorities: &[Record],
     additionals: &[Record],
 ) -> Option<u32> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as u32;
+    let now = onetdns_core::unix_now() as u32;
     answers
         .iter()
         .chain(authorities)
@@ -52,20 +50,13 @@ fn rrsig_record_ttl_cap(
 ) -> (bool, Option<u32>) {
     let mut has_rrsig = false;
     let mut cap: Option<u32> = None;
-    let mut observed_now: Option<Option<u32>> = None;
+    let mut observed_now: Option<u32> = None;
     for record in answers.iter().chain(authorities).chain(additionals) {
         if record.rtype != RecordType::RRSIG {
             continue;
         }
         has_rrsig = true;
-        let Some(now) = *observed_now.get_or_insert_with(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .map(|duration| duration.as_secs() as u32)
-        }) else {
-            continue;
-        };
+        let now = *observed_now.get_or_insert_with(|| onetdns_core::unix_now() as u32);
         let Some(signature) = onetdns_dnssec::Rrsig::from_record(record) else {
             continue;
         };

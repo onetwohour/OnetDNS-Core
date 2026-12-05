@@ -192,7 +192,7 @@ fn reconfigure_trims_recent_log_immediately() {
                 &mut recent,
                 QueryEvent {
                     id: index + 1,
-                    ts_ms: now_ms(),
+                    ts_ms: unix_now_ms(),
                     client: "127.0.0.1".parse().expect("테스트용 주소"),
                     name: Some(
                         Name::from_str(&format!("{index}.example.")).expect("테스트용 이름"),

@@ -3,12 +3,11 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use onetdns_core::{json, MutexExt};
+use onetdns_core::{json, unix_now_ms, MutexExt};
 
 use super::auth::{credential_fingerprint, Auth};
 use super::failures::{repeated_failure_count, should_log_repeated_failure};
 use super::route::is_state_changing_request;
-use crate::metrics::now_ms;
 
 fn audit_action(method: &str) -> &'static str {
     match method {
@@ -177,7 +176,7 @@ impl AuditLog {
             q.pop_front();
         }
         q.push_back(AuditEntry {
-            ts_ms: now_ms(),
+            ts_ms: unix_now_ms(),
             actor: actor.to_string(),
             role,
             method: method.to_string(),

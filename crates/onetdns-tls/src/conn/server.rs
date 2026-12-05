@@ -336,7 +336,7 @@ fn run_server_handshake<S: Read + Write>(
                 suite,
                 psk: session_psk,
                 alpn: negotiated_alpn.clone(),
-                issued_ms: crate::session::now_ms(),
+                issued_ms: onetdns_core::unix_now_ms(),
                 age_add,
                 lifetime_secs: resumption.lifetime_secs,
                 max_early_data: 0,

@@ -50,10 +50,10 @@ impl AnonymizeState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onetdns_core::MutexExt;
+    use onetdns_core::{unix_now_ms, MutexExt};
 
     use crate::metrics::testing::ask;
-    use crate::metrics::{channel, now_ms, Action, PersistOpts, RecorderOpts};
+    use crate::metrics::{channel, Action, PersistOpts, RecorderOpts};
 
     #[test]
     fn anonymizing_keeps_the_configured_leading_bits() {
@@ -112,7 +112,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "onetdns-anonymize-{}-{}",
             std::process::id(),
-            now_ms()
+            unix_now_ms()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let persist = PersistOpts {

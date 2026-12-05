@@ -1,9 +1,9 @@
 use super::*;
-use onetdns_core::{MutexExt, Transport};
+use onetdns_core::{unix_now_ms, MutexExt, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{push_event, replayed, wait_collected};
-use crate::metrics::{channel, now_ms, Action, PersistOpts, Recorder, RecorderOpts};
+use crate::metrics::{channel, Action, PersistOpts, Recorder, RecorderOpts};
 
 #[test]
 fn subscribe_receives_broadcast_events() {
@@ -111,7 +111,7 @@ fn subscribe_after_reports_internal_id_gap() {
             &mut recent,
             QueryEvent {
                 id: 10,
-                ts_ms: now_ms(),
+                ts_ms: unix_now_ms(),
                 client: "192.0.2.1".parse().expect("테스트용 주소"),
                 name: Some(Name::from_str("one.example.").expect("테스트용 이름")),
                 qtype: "A".into(),
@@ -137,7 +137,7 @@ fn subscribe_after_reports_internal_id_gap() {
             &mut recent,
             QueryEvent {
                 id: 12,
-                ts_ms: now_ms(),
+                ts_ms: unix_now_ms(),
                 client: "192.0.2.1".parse().expect("테스트용 주소"),
                 name: Some(Name::from_str("three.example.").expect("테스트용 이름")),
                 qtype: "A".into(),

@@ -154,9 +154,7 @@ fn generate_der(hostname: &str) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
     let serial = der_positive_integer(&rnd);
 
     let validity = {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
+        let now = onetdns_core::unix_now() as i64;
         let not_before = now - 3600;
         let mut c = onetdns_tls::x509::encode_time(not_before);
         c.extend(onetdns_tls::x509::encode_time(

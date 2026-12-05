@@ -2,11 +2,11 @@ use super::*;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::AtomicU64;
 
-use onetdns_core::Transport;
+use onetdns_core::{unix_now_ms, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{ask, logged_names, replayed};
-use crate::metrics::{channel, now_ms, Action, QueryName, Recorder, RecorderOpts};
+use crate::metrics::{channel, Action, QueryName, Recorder, RecorderOpts};
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
 fn history_queries(recorder: &Recorder) -> u64 {
@@ -95,7 +95,7 @@ fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
     let dir = std::env::temp_dir().join(format!(
         "onetdns-carried-saved-{}-{}",
         std::process::id(),
-        now_ms()
+        unix_now_ms()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let saved = PersistOpts {
@@ -295,7 +295,7 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
     let querylog = std::env::temp_dir().join(format!(
         "onetdns-metrics-drain-{}-{}.jsonl",
         std::process::id(),
-        now_ms()
+        unix_now_ms()
     ));
     let (recorder, stats) = channel(
         8,
@@ -342,7 +342,7 @@ fn save_now_writes_what_is_still_queued() {
     let dir = std::env::temp_dir().join(format!(
         "onetdns-save-now-{}-{}",
         std::process::id(),
-        now_ms()
+        unix_now_ms()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let persist = PersistOpts {

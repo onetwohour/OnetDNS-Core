@@ -341,8 +341,7 @@ impl ServerHandshake {
             return Err(TlsError::BadSignature);
         }
 
-        let now = crate::session::now_ms();
-        let server_age = now.saturating_sub(state.issued_ms);
+        let server_age = onetdns_core::unix_now_ms().saturating_sub(state.issued_ms);
         let client_age = obf_age.wrapping_sub(state.age_add) as u64;
         if server_age > state.lifetime_secs as u64 * 1000
             || client_age.abs_diff(server_age) > 10_000
@@ -663,7 +662,7 @@ impl ServerHandshake {
                     suite: self.suite,
                     psk,
                     alpn: self.alpn.clone(),
-                    issued_ms: crate::session::now_ms(),
+                    issued_ms: onetdns_core::unix_now_ms(),
                     age_add,
                     lifetime_secs: res.lifetime_secs,
                     max_early_data: res.max_early_data,
@@ -821,10 +820,11 @@ impl ClientHandshake {
             return Err(TlsError::Internal);
         }
         let shares = client_key_shares(cfg.send_key_share)?;
+        let now = onetdns_core::unix_now_ms();
         let session = cfg
             .session
             .clone()
-            .filter(|s| s.is_fresh(crate::session::now_ms()) && suite_params(s.suite).is_some());
+            .filter(|s| s.is_fresh(now) && suite_params(s.suite).is_some());
 
         let key_shares: Vec<(u16, Vec<u8>)> = shares
             .iter()
@@ -859,7 +859,7 @@ impl ClientHandshake {
             let (h, _) = suite_params(s.suite).ok_or(TlsError::Internal)?;
             extensions.push(Extension::pre_shared_key_client(
                 &s.ticket,
-                s.obfuscated_age(crate::session::now_ms()),
+                s.obfuscated_age(now),
                 h.len(),
             ));
         }
@@ -1029,7 +1029,7 @@ impl ClientHandshake {
         if let Some(session) = &self.psk_session {
             extensions.push(Extension::pre_shared_key_client(
                 &session.ticket,
-                session.obfuscated_age(crate::session::now_ms()),
+                session.obfuscated_age(onetdns_core::unix_now_ms()),
                 hash.len(),
             ));
         }
@@ -1364,7 +1364,7 @@ impl ClientHandshake {
                     max_early_data: nst.max_early_data(),
                     alpn: self.alpn.clone(),
                     server_transport_params: self.peer_tp.clone().unwrap_or_default(),
-                    obtained_at_ms: crate::session::now_ms(),
+                    obtained_at_ms: onetdns_core::unix_now_ms(),
                 });
                 Ok(())
             }
@@ -2700,7 +2700,7 @@ mod tests {
         use crate::config::ServerResumption;
         use crate::session::{ResumptionState, Ticketer};
 
-        let now = crate::session::now_ms();
+        let now = onetdns_core::unix_now_ms();
         let age_add = 0x0102_0304;
         let lifetime_secs = 60;
         let max_early_data = 0xffff_ffff;

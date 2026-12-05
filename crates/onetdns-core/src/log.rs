@@ -329,12 +329,8 @@ fn fallback_event_code(target: &str, level: Level) -> String {
 
 /// ISO 8601 UTC with milliseconds.
 fn utc_timestamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = dur.as_secs();
-    let millis = dur.subsec_millis();
+    let now = crate::unix_now_ms();
+    let (secs, millis) = (now / 1000, now % 1000);
     let days = secs / 86_400;
     let tod = secs % 86_400;
     let (hour, min, sec) = (tod / 3600, (tod % 3600) / 60, tod % 60);

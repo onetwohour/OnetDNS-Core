@@ -3,10 +3,8 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hmac::{Hmac, Mac};
-use onetdns_core::{from_lower_hex_array, json, push_hex, MutexExt, SecretString};
+use onetdns_core::{from_lower_hex_array, json, push_hex, unix_now_ms, MutexExt, SecretString};
 use sha2::Sha256;
-
-use crate::metrics::now_ms;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -306,7 +304,7 @@ impl Auth {
     /// Drops sessions of users whose credential was removed or changed, which would otherwise keep
     /// access.
     fn reconcile_sessions(&self) {
-        let now = now_ms();
+        let now = unix_now_ms();
         let users = self.users.lock_recover().clone();
         let mut valid = std::collections::HashMap::<String, Role>::new();
         for digest in self.admin.lock_recover().iter() {
@@ -334,7 +332,7 @@ impl Auth {
     /// The sessions still valid, for a successor process. They are keyed by digests under this
     /// process's credential key, so only a process sharing that key can use them.
     pub fn export_sessions(&self) -> Vec<u8> {
-        let now = now_ms();
+        let now = unix_now_ms();
         let sessions = self.sessions.0.lock_recover();
         let entries: Vec<String> = sessions
             .iter()
@@ -452,7 +450,7 @@ impl Auth {
         if token.is_empty() {
             return None;
         }
-        let now = now_ms();
+        let now = unix_now_ms();
         let mut map = self.sessions.0.lock_recover();
 
         map.retain(|_, s| s.idle_expires_ms > now && s.absolute_expires_ms > now);
@@ -468,7 +466,7 @@ impl Auth {
     fn issue_session(&self, role: Role, name: String, credential_id: String) -> String {
         let token = crate::password::new_session_token();
         let token_digest = credential_digest("session", &[&token]);
-        let now = now_ms();
+        let now = unix_now_ms();
         let mut sessions = self.sessions.0.lock_recover();
         sessions.retain(|_, session| {
             session.idle_expires_ms > now && session.absolute_expires_ms > now
@@ -570,7 +568,7 @@ impl Auth {
         proxy: Option<&str>,
         user: &str,
     ) -> Option<u64> {
-        let now = now_ms();
+        let now = unix_now_ms();
         let mut attempts = self.login_attempts.lock_recover();
         attempts.retain(|_, attempt| {
             attempt.blocked_until_ms > now
@@ -683,7 +681,7 @@ impl Auth {
         user: &str,
         success: bool,
     ) {
-        let now = now_ms();
+        let now = unix_now_ms();
         if success {
             self.login_attempts
                 .lock_recover()
@@ -1179,7 +1177,11 @@ mod tests {
         let auth = Auth::default();
         auth.record_login_result("192.0.2.1", None, "admin", true);
         auth.record_login_result("192.0.2.2", None, "ops", true);
-        auth.remember_login_network("192.0.2.3", "admin", now_ms() - KNOWN_LOGIN_NETWORK_MS - 1);
+        auth.remember_login_network(
+            "192.0.2.3",
+            "admin",
+            unix_now_ms() - KNOWN_LOGIN_NETWORK_MS - 1,
+        );
         for i in 0..ACCOUNT_LOGIN_FAILURE_BURST {
             auth.record_login_result(&format!("198.51.100.{i}"), None, "admin", false);
         }

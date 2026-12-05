@@ -23,7 +23,7 @@ fn blocking_tls13_hrr_resumption_skips_certificate_flight() {
     let signatures = Arc::new(AtomicUsize::new(0));
     let sign_counter = Arc::clone(&signatures);
     let ticketer = Arc::new(crate::session::Ticketer::from_key([0x5a; 32]));
-    let now = crate::session::now_ms();
+    let now = onetdns_core::unix_now_ms();
     let psk = vec![0x33; Hash::Sha256.len()];
     let age_add = 0x1020_3040;
     let lifetime_secs = 60;
@@ -154,7 +154,7 @@ fn blocking_tls13_ticket_issue_and_resume_roundtrip() {
 fn blocking_tls13_ticket_is_bound_to_server_name() {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let ticketer = Arc::new(crate::session::Ticketer::from_key([0x7c; 32]));
-    let now = crate::session::now_ms();
+    let now = onetdns_core::unix_now_ms();
     let psk = vec![0x44; Hash::Sha256.len()];
     let ticket = ticketer
         .seal(&crate::session::ResumptionState {
@@ -255,7 +255,7 @@ fn blocking_tls13_ticket_is_bound_to_server_name() {
 fn resumption_does_not_need_the_certificate_signature_scheme() {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let ticketer = Arc::new(crate::session::Ticketer::from_key([0x5b; 32]));
-    let now = crate::session::now_ms();
+    let now = onetdns_core::unix_now_ms();
     let psk = vec![0x33; Hash::Sha256.len()];
     let age_add = 0x1020_3040;
     let lifetime_secs = 60;
@@ -329,7 +329,7 @@ fn tcp_resumption_needs_only_the_same_hash() {
     ] {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let ticketer = Arc::new(crate::session::Ticketer::from_key([0x5b; 32]));
-        let now = crate::session::now_ms();
+        let now = onetdns_core::unix_now_ms();
         let (hash, _) = suite_params(ticket_suite).unwrap();
         let psk = vec![0x33; hash.len()];
         let age_add = 0x1020_3040;

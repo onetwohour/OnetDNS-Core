@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -293,10 +292,7 @@ impl RaftNode {
         storage_path: Option<PathBuf>,
         stable: StableState,
     ) -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
-
+        let now = onetdns_core::unix_now_ns();
         peers.retain(|peer| *peer != id);
         peers.sort_unstable();
         peers.dedup();
@@ -629,12 +625,9 @@ impl RaftNode {
     /// The transport's replay window keys on this number; it must never go back across restarts,
     /// or frames from an old session would be accepted again.
     pub fn next_boot_session(&mut self) -> Result<u64, String> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
         let next = self
             .boot_counter
-            .max(now)
+            .max(onetdns_core::unix_now_ns())
             .checked_add(1)
             .ok_or("Raft session counter overflowed")?;
         self.boot_counter = next;

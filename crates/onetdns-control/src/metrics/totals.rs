@@ -5,10 +5,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use onetdns_core::{MutexExt, Transport};
+use onetdns_core::{unix_now, MutexExt, Transport};
 
 use super::history::{MetricBucket, MetricHistory, MetricPoint};
-use super::now_ms;
 use super::shard::{Shard, Shards};
 
 #[derive(Default)]
@@ -93,7 +92,7 @@ impl Metrics {
     /// Reads the totals under the history lock, so a total added while merging cannot fall between
     /// the read and the sample and show up as a spike.
     pub(super) fn sample_now(&self) {
-        let now_sec = now_ms() / 1_000;
+        let now_sec = unix_now();
         let mut history = self.history.lock_recover();
         history.sample(self.counters(), now_sec);
     }
@@ -103,7 +102,7 @@ impl Metrics {
     }
 
     pub(super) fn reset_history_baseline(&self) {
-        let now_sec = now_ms() / 1_000;
+        let now_sec = unix_now();
         let mut history = self.history.lock_recover();
         history.reset_baseline(self.counters(), now_sec);
     }
@@ -154,13 +153,13 @@ impl Metrics {
             cache_lookups: saved.cache_lookups,
             ..MetricBucket::default()
         };
-        history.merge(totals, seconds, minutes, now_ms() / 1_000);
+        history.merge(totals, seconds, minutes, unix_now());
     }
 
     /// The bin width in seconds and the points, oldest first.
     pub fn history(&self, range_secs: u64, point_count: usize) -> (u64, Vec<MetricPoint>) {
         self.sample_now();
-        let now_sec = now_ms() / 1_000;
+        let now_sec = unix_now();
         self.history
             .lock_recover()
             .points(now_sec, range_secs, point_count)

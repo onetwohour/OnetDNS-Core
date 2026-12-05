@@ -384,7 +384,7 @@ impl TlsConnection {
                                     max_early_data,
                                     alpn: self.alpn.clone(),
                                     server_transport_params: Vec::new(),
-                                    obtained_at_ms: crate::session::now_ms(),
+                                    obtained_at_ms: onetdns_core::unix_now_ms(),
                                 });
                             }
                         }

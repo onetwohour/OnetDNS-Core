@@ -324,9 +324,7 @@ fn ipv6_route_available() -> bool {
     /// The last check time (Unix seconds) in the upper bits, the result in the lowest bit; 0 means
     /// not checked yet.
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+    let now = onetdns_core::unix_now();
     let last = LAST.load(Ordering::Relaxed);
     if last != 0 && now.saturating_sub(last >> 1) < RECHECK_SECS {
         return last & 1 == 1;

@@ -39,7 +39,6 @@ pub use totals::{Metrics, MetricsSnapshot};
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::querylog::record::RecordView;
 use collector::CollectorEvent;
@@ -127,7 +126,7 @@ fn retention_cutoff_us(retention_ms: u64) -> u64 {
     if retention_ms == 0 {
         return 0;
     }
-    now_us().saturating_sub(retention_ms.saturating_mul(1_000))
+    onetdns_core::unix_now_us().saturating_sub(retention_ms.saturating_mul(1_000))
 }
 
 /// The records back to back in `bytes`, up to the first that does not parse.
@@ -173,18 +172,4 @@ pub fn channel(
     });
     let recorder = Recorder::new(&stats, &opts, tx, idle, log_cap, runtime);
     (recorder, stats)
-}
-
-pub(crate) fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn now_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_micros() as u64)
-        .unwrap_or(0)
 }

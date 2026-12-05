@@ -98,7 +98,24 @@ impl<T: ?Sized> MutexExt<T> for std::sync::Mutex<T> {
 
 /// Seconds since 1970; 0 when the clock reads earlier.
 pub fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
+    since_epoch().as_secs()
+}
+
+/// [`unix_now`] in milliseconds.
+pub fn unix_now_ms() -> u64 {
+    since_epoch().as_millis() as u64
+}
+
+/// [`unix_now`] in microseconds.
+pub fn unix_now_us() -> u64 {
+    since_epoch().as_micros() as u64
+}
+
+/// [`unix_now`] in nanoseconds.
+pub fn unix_now_ns() -> u64 {
+    since_epoch().as_nanos() as u64
+}
+
+fn since_epoch() -> std::time::Duration {
+    std::time::UNIX_EPOCH.elapsed().unwrap_or_default()
 }

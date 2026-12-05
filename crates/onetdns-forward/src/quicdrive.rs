@@ -34,7 +34,7 @@ pub(crate) fn cached_session(
         alpn.to_vec(),
         crate::trust::tls_cache_scope(trust),
     );
-    let now_ms = onetdns_tls::session::now_ms();
+    let now_ms = onetdns_core::unix_now_ms();
     if map.get(&key).is_some_and(|s| !s.is_fresh(now_ms)) {
         map.remove(&key);
         return None;
@@ -85,7 +85,7 @@ pub(crate) fn harvest_sessions(
                     crate::trust::tls_cache_scope(trust),
                 ),
                 last,
-                onetdns_tls::session::now_ms(),
+                onetdns_core::unix_now_ms(),
             );
         }
     }

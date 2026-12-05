@@ -12,7 +12,7 @@ use crate::TlsError;
 pub(super) fn fresh_client_session(cfg: &ClientConfig) -> Option<&crate::session::TlsSession> {
     cfg.session.as_ref().filter(|session| {
         session.server_name == cfg.server_name
-            && session.is_fresh(crate::session::now_ms())
+            && session.is_fresh(onetdns_core::unix_now_ms())
             && suite_params(session.suite).is_some()
             && session
                 .alpn
@@ -106,7 +106,7 @@ pub(super) fn accept_client_psk(
         return Err(TlsError::BadSignature);
     }
 
-    let now = crate::session::now_ms();
+    let now = onetdns_core::unix_now_ms();
     let server_age = now.saturating_sub(state.issued_ms);
     let client_age = obfuscated_age.wrapping_sub(state.age_add) as u64;
     if server_age > state.lifetime_secs as u64 * 1000 || client_age.abs_diff(server_age) > 10_000 {

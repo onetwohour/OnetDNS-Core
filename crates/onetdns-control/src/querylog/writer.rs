@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use onetdns_core::MutexExt;
+use onetdns_core::{unix_now_us, MutexExt};
 
 use super::store::{Limits, Store};
 use crate::metrics::{AnonymizePrefixes, Metrics};
@@ -285,7 +285,7 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
                     // Skip the records if the mask marker cannot be updated first.
                     let result = store
                         .update_mask_marker(masked)
-                        .and_then(|()| store.append(first_id, records, count, now_us()));
+                        .and_then(|()| store.append(first_id, records, count, unix_now_us()));
                     report(result, "append");
                 }
                 Item::Mask(prefixes) => report(store.mask_clients(prefixes), "mask"),
@@ -303,19 +303,13 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
                 max_bytes: shared.max_bytes.load(Ordering::Relaxed),
                 retention_us: retention_ms.load(Ordering::Relaxed).saturating_mul(1_000),
             });
-            report(store.tick(now_us()), "sync");
+            report(store.tick(unix_now_us()), "sync");
             last_sync = Instant::now();
         }
         if closing {
             return;
         }
     }
-}
-
-fn now_us() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_micros() as u64)
 }
 
 #[cfg(test)]

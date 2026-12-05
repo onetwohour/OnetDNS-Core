@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use onetdns_core::{MutexExt, Transport};
+use onetdns_core::{unix_now_ms, MutexExt, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::{
-    now_ms, Action, PersistOpts, QueryEvent, QuerySubscription, Recorder, Stats, StoreOpts,
+    Action, PersistOpts, QueryEvent, QuerySubscription, Recorder, Stats, StoreOpts,
 };
 use crate::querylog::recent::RecentLog;
 
@@ -36,7 +36,7 @@ pub(super) fn store_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "onetdns-store-{name}-{}-{}",
         std::process::id(),
-        now_ms()
+        unix_now_ms()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     dir

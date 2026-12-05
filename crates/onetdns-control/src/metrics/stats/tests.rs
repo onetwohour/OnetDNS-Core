@@ -1,11 +1,11 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-use onetdns_core::{json, Transport};
+use onetdns_core::{json, unix_now_ms, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::testing::{ask, store_dir, with_store};
-use crate::metrics::{channel, now_ms, Action, RecorderOpts};
+use crate::metrics::{channel, Action, RecorderOpts};
 
 #[test]
 /// The store and the recent log give the same page, newest first, and the cursor goes on
@@ -47,7 +47,7 @@ fn a_search_pages_through_the_store_and_the_recent_log() {
 
 #[test]
 fn persistence_paths_can_change_without_resetting_stats() {
-    let suffix = format!("{}-{}", std::process::id(), now_ms());
+    let suffix = format!("{}-{}", std::process::id(), unix_now_ms());
     let querylog = std::env::temp_dir().join(format!("onetdns-metrics-reconfigure-{suffix}.jsonl"));
     let stats_file = std::env::temp_dir().join(format!("onetdns-stats-reconfigure-{suffix}.json"));
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
@@ -90,7 +90,7 @@ fn persistence_paths_can_change_without_resetting_stats() {
 
 #[test]
 fn disabling_persistence_flushes_the_previous_files() {
-    let suffix = format!("{}-{}", std::process::id(), now_ms());
+    let suffix = format!("{}-{}", std::process::id(), unix_now_ms());
     let querylog =
         std::env::temp_dir().join(format!("onetdns-metrics-disable-persist-{suffix}.jsonl"));
     let stats_file =
@@ -139,7 +139,7 @@ fn disabling_persistence_flushes_the_previous_files() {
 #[test]
 /// Clearing only one would bring them back at restart.
 fn clear_recent_keeps_memory_when_persistent_clear_fails() {
-    let suffix = format!("{}-{}", std::process::id(), now_ms());
+    let suffix = format!("{}-{}", std::process::id(), unix_now_ms());
     let querylog =
         std::env::temp_dir().join(format!("onetdns-querylog-clear-failure-{suffix}.jsonl"));
     let (recorder, stats) = channel(

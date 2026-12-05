@@ -420,7 +420,7 @@ fn tickets() -> &'static Mutex<BoundedMap<SocketAddr, Vec<TlsSession>>> {
 
 /// Each ticket is used once (RFC 9539), newest first.
 fn take_ticket(endpoint: SocketAddr) -> Option<TlsSession> {
-    let now = onetdns_tls::session::now_ms();
+    let now = onetdns_core::unix_now_ms();
     let mut tickets = tickets()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

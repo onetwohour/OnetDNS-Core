@@ -126,7 +126,7 @@ pub(super) fn build_client_hello(
         let (hash, _) = suite_params(session.suite).expect("Validated TLS 1.3 session suite");
         extensions.push(Extension::pre_shared_key_client(
             &session.ticket,
-            session.obfuscated_age(crate::session::now_ms()),
+            session.obfuscated_age(onetdns_core::unix_now_ms()),
             hash.len(),
         ));
     }

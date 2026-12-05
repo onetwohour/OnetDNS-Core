@@ -361,9 +361,7 @@ fn millis(timeout: Option<Duration>) -> u64 {
 /// is that client, so no other process can have connected to it.
 pub(crate) fn pair() -> io::Result<(Pipe, Pipe)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
+    let nanos = onetdns_core::unix_now_ns();
     let name: Vec<u16> = format!(
         r"\\.\pipe\onetdns-handoff-{}-{nanos}-{}",
         std::process::id(),

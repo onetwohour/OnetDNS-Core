@@ -7,7 +7,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use onetdns_core::{SecretString, Snapshot, SnapshotCell};
@@ -237,8 +236,7 @@ impl CacheDbLayer {
     /// storage. Rejects a storage time in the future: a value stored by a server whose clock runs
     /// ahead would otherwise live longer by the difference.
     fn decode_value(stored_at: u64, wire: &[u8], max_ttl: u32) -> Option<(Message, u64)> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        let elapsed = now.checked_sub(stored_at)?;
+        let elapsed = onetdns_core::unix_now().checked_sub(stored_at)?;
         let remaining_cap = u64::from(max_ttl).checked_sub(elapsed)?;
         if remaining_cap == 0 {
             return None;
@@ -342,12 +340,7 @@ impl CacheDbLayer {
         if ttl == 0 {
             return false;
         }
-        let Ok(stored_at) = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-        else {
-            return false;
-        };
+        let stored_at = onetdns_core::unix_now();
         let Ok(wire) = stored.try_encode() else {
             return false;
         };

@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use onetdns_core::SnapshotCell;
+use onetdns_core::{unix_now_us, SnapshotCell};
 
 use super::event::{recent_from_events, QueryEvent};
-use super::{now_us, retention_cutoff_us};
+use super::retention_cutoff_us;
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::RecordView;
 use crate::querylog::store::{Catalog, Limits, Store};
@@ -80,7 +80,7 @@ pub(super) fn initial_log(
             run.extend_from_slice(bytes);
             run_count += 1;
             if ids.peek().is_none_or(|(next, _)| *next != id + 1) {
-                if let Err(error) = store.append(run_first, &run, run_count, now_us()) {
+                if let Err(error) = store.append(run_first, &run, run_count, unix_now_us()) {
                     onetdns_core::warn!(event = "querylog.import_failed", %error, "Could not import the saved query log file into the query log directory");
                     break;
                 }

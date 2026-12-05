@@ -4,11 +4,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_core::{unix_now_ms, MutexExt, SnapshotCell};
 
 use super::anonymize::AnonymizeState;
 use super::event::{events, QueryEvent};
-use super::now_ms;
 use super::recorder::RecorderOpts;
 use super::save::PersistOpts;
 use super::store::{initial_log, open_store, warn_store_unusable, StoreOpts};
@@ -62,7 +61,7 @@ impl Stats {
                 path,
                 log_cap,
                 retention_ms.load(Ordering::Relaxed),
-                now_ms(),
+                unix_now_ms(),
             );
         }
         let mut top = TopCounters::default();

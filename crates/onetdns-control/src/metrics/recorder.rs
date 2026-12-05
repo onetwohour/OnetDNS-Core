@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
-use onetdns_core::{MutexExt, SnapshotCell, Transport};
+use onetdns_core::{unix_now_ms, unix_now_us, MutexExt, SnapshotCell, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use super::anonymize::{AnonymizePrefixes, AnonymizeState};
@@ -15,7 +15,7 @@ use super::ignored::IgnoredNames;
 use super::save::PersistOpts;
 use super::stats::Stats;
 use super::totals::Metrics;
-use super::{now_ms, now_us, retention_cutoff_us, Action, RecorderRuntime};
+use super::{retention_cutoff_us, Action, RecorderRuntime};
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
@@ -328,7 +328,7 @@ impl Recorder {
             persist,
             self.log_cap.load(Ordering::Acquire).max(1),
             self.retention_ms.load(Ordering::Acquire),
-            now_ms(),
+            unix_now_ms(),
             Transport::COUNT,
         );
         self.merge(carried)
@@ -421,7 +421,7 @@ impl Recorder {
             record::encode(
                 encoded,
                 &Entry {
-                    ts_us: if log { now_us() } else { 0 },
+                    ts_us: if log { unix_now_us() } else { 0 },
                     latency_us: if log { current_request_latency_us() } else { 0 },
                     transport,
                     action,
