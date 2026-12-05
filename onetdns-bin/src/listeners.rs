@@ -1336,4 +1336,4 @@ pub(crate) fn reconcile_dnscrypt(
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

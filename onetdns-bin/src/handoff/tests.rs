@@ -63,7 +63,9 @@ fn a_wait_ends_with_the_message_the_deadline_the_abort_or_the_other_side_leaving
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::testing::{wait_until, QueryLoad};
 
 const OLD_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const NEW_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -128,14 +130,6 @@ fn start_successor(
     start(cfg, config_path, shared)
 }
 
-fn wait_until(failure: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !done() {
-        assert!(Instant::now() < deadline, "{failure}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// Each TCP query leaves a client port in TIME_WAIT for a minute or two; without a pause, a few
 /// runs use up the machine's dynamic ports.
 const PACE: Duration = Duration::from_millis(10);
@@ -145,80 +139,6 @@ const PACE: Duration = Duration::from_millis(10);
 fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());
     SERIAL.lock_recover()
-}
-
-/// Clients asking over UDP and TCP until stopped, counting who answered.
-struct Load {
-    stop: Arc<AtomicBool>,
-    clients: Vec<std::thread::JoinHandle<()>>,
-    failed_udp: Arc<AtomicUsize>,
-    failed_tcp: Arc<AtomicUsize>,
-    by_old: Arc<AtomicUsize>,
-    by_new: Arc<AtomicUsize>,
-}
-
-impl Load {
-    fn start(dns: SocketAddr) -> Self {
-        use crate::listeners::tests::{ask_tcp, ask_udp};
-        let stop = Arc::new(AtomicBool::new(false));
-        let [failed_udp, failed_tcp, by_old, by_new] =
-            std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
-        let clients = (0..4u16)
-            .map(|client| {
-                let (stop, by_old, by_new) = (stop.clone(), by_old.clone(), by_new.clone());
-                let (failed_udp, failed_tcp) = (failed_udp.clone(), failed_tcp.clone());
-                std::thread::spawn(move || {
-                    let mut sent = 0u16;
-                    while !stop.load(Ordering::Acquire) {
-                        sent = sent.wrapping_add(1);
-                        let id = client * 10_000 + sent % 10_000;
-                        let name = format!("q{id}.handover.test");
-                        let over_udp = sent % 2 == 0;
-                        let answer = if over_udp {
-                            ask_udp(dns, id, &name)
-                        } else {
-                            ask_tcp(dns, id, &name)
-                        };
-                        let counter = match answer {
-                            Some(OLD_ANSWER) => &by_old,
-                            Some(NEW_ANSWER) => &by_new,
-                            _ if over_udp => &failed_udp,
-                            _ => &failed_tcp,
-                        };
-                        counter.fetch_add(1, Ordering::Relaxed);
-                        std::thread::sleep(PACE);
-                    }
-                })
-            })
-            .collect();
-        let load = Self {
-            stop,
-            clients,
-            failed_udp,
-            failed_tcp,
-            by_old,
-            by_new,
-        };
-        load.wait_for_more(&load.by_old, "the running generation did not answer");
-        load
-    }
-
-    fn wait_for_more(&self, counter: &AtomicUsize, failure: &str) {
-        let before = counter.load(Ordering::Relaxed);
-        wait_until(failure, || counter.load(Ordering::Relaxed) > before);
-    }
-
-    /// Stops the clients; returns the failed UDP and TCP queries.
-    fn finish(self) -> (usize, usize) {
-        self.stop.store(true, Ordering::Release);
-        for client in self.clients {
-            client.join().unwrap();
-        }
-        (
-            self.failed_udp.load(Ordering::Relaxed),
-            self.failed_tcp.load(Ordering::Relaxed),
-        )
-    }
 }
 
 /// Free for both UDP and TCP, and released at once for the server to bind.
@@ -261,7 +181,7 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
-    let load = Load::start(dns);
+    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER], PACE);
 
     let new = start_successor(
         config(dns, NEW_ANSWER, ""),
@@ -286,12 +206,15 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
         !reload,
         "the running generation asked for a reload instead of ending"
     );
-    load.wait_for_more(&load.by_new, "the successor did not answer");
+    load.wait_for_more(NEW_ANSWER, "the successor did not answer");
 
-    let failed = load.finish();
+    let unanswered = load.finish();
     new.stop.store(true, Ordering::SeqCst);
     new.thread.join().unwrap().expect("the successor failed");
-    assert_eq!(failed, (0, 0), "queries went unanswered (UDP, TCP)");
+    assert!(
+        unanswered.is_empty(),
+        "queries went unanswered: {unanswered}"
+    );
 }
 
 #[test]
@@ -304,7 +227,7 @@ fn a_failed_successor_hands_the_service_back() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
-    let load = Load::start(dns);
+    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER], PACE);
 
     let failing = format!("control_listen = \"{}\"\n", busy.local_addr().unwrap());
     let new = start_successor(
@@ -316,15 +239,18 @@ fn a_failed_successor_hands_the_service_back() {
     wait_until("the successor did not end", || new.thread.is_finished());
     assert!(new.thread.join().unwrap().is_err(), "the successor started");
     assert!(!old.thread.is_finished(), "the running generation ended");
-    load.wait_for_more(&load.by_old, "the running generation did not serve again");
+    load.wait_for_more(OLD_ANSWER, "the running generation did not serve again");
 
-    let failed = load.finish();
+    let unanswered = load.finish();
     old.stop.store(true, Ordering::SeqCst);
     old.thread
         .join()
         .unwrap()
         .expect("the running generation failed");
-    assert_eq!(failed, (0, 0), "queries went unanswered (UDP, TCP)");
+    assert!(
+        unanswered.is_empty(),
+        "queries went unanswered: {unanswered}"
+    );
 }
 
 /// One TCP connection asking until closed, so the generation that accepted it has a busy
@@ -342,7 +268,7 @@ impl AskingConnection {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let mut ask = move |id: u16| -> std::io::Result<()> {
-            let wire = crate::listeners::tests::query(id, "asking.handover.test");
+            let wire = crate::testing::query(id, "asking.handover.test");
             let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
             framed.extend_from_slice(&wire);
             stream.write_all(&framed)?;
@@ -395,7 +321,7 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
     );
     wait_until("the successor did not end", || new.thread.is_finished());
     let asked = Instant::now();
-    let answer = crate::listeners::tests::ask_udp(dns, 1, "q1.handover.test");
+    let answer = crate::testing::ask_udp(dns, 1, "q1.handover.test");
     let waited = asked.elapsed();
 
     asking.close();
@@ -405,7 +331,7 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
         .join()
         .unwrap()
         .expect("the running generation failed");
-    assert_eq!(answer, Some(OLD_ANSWER));
+    assert_eq!(answer, Ok(OLD_ANSWER));
     assert!(
         waited < onetdns_core::tcp::DRAIN_LIMIT / 2,
         "the running generation answered only after {waited:?}"
@@ -435,7 +361,7 @@ fn the_statistics_carry_over_to_the_successor() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(dns, OLD_ANSWER, &files), None, old_shared);
-    let load = Load::start(dns);
+    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER], PACE);
     // A successor that also loaded the saved statistics would count them twice; make sure there
     // are some.
     wait_until("the running generation did not save its statistics", || {
@@ -457,10 +383,13 @@ fn the_statistics_carry_over_to_the_successor() {
         .join()
         .unwrap()
         .expect("the running generation failed");
-    load.wait_for_more(&load.by_new, "the successor did not answer");
-    let (by_old, by_new) = (load.by_old.clone(), load.by_new.clone());
-    assert_eq!(load.finish(), (0, 0), "queries went unanswered (UDP, TCP)");
-    let answered = (by_old.load(Ordering::Relaxed) + by_new.load(Ordering::Relaxed)) as u64;
+    load.wait_for_more(NEW_ANSWER, "the successor did not answer");
+    let unanswered = load.finish();
+    assert!(
+        unanswered.is_empty(),
+        "queries went unanswered: {unanswered}"
+    );
+    let answered = (load.answered(OLD_ANSWER) + load.answered(NEW_ANSWER)) as u64;
 
     let (_, stats) = new_shared.metrics.lock_recover().clone().unwrap();
     wait_until(
@@ -507,7 +436,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
         onetdns_core::unix_now()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let upstream = crate::listeners::tests::upstream_answering(OLD_ANSWER);
+    let upstream = crate::testing::upstream_answering(OLD_ANSWER);
     let _serial = one_at_a_time();
     let dns = dns_addr();
     let text = format!(
@@ -522,7 +451,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(), Some(config_path.clone()), old_shared);
-    let load = Load::start(dns);
+    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER], PACE);
     // A successor that added the whole handed-over state on top of its seed would count the
     // saved queries twice; make sure there are some.
     wait_until(
@@ -550,10 +479,13 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
         .unwrap()
         .expect("the running generation failed");
     // Both forward to the same upstream; only the successor answers from here on.
-    load.wait_for_more(&load.by_old, "the successor did not answer");
-    let answered = load.by_old.clone();
-    assert_eq!(load.finish(), (0, 0), "queries went unanswered (UDP, TCP)");
-    let answered = answered.load(Ordering::Relaxed) as u64;
+    load.wait_for_more(OLD_ANSWER, "the successor did not answer");
+    let unanswered = load.finish();
+    assert!(
+        unanswered.is_empty(),
+        "queries went unanswered: {unanswered}"
+    );
+    let answered = load.answered(OLD_ANSWER) as u64;
 
     let forward = new_shared
         .console
@@ -718,7 +650,7 @@ fn ask_dot(
         ..Default::default()
     };
     let mut conn = onetdns_tls::client_handshake(&mut socket, &client).unwrap();
-    let wire = crate::listeners::tests::query(7, "dot.handover.test");
+    let wire = crate::testing::query(7, "dot.handover.test");
     let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
     framed.extend_from_slice(&wire);
     conn.write_app(&mut socket, &framed).unwrap();
@@ -757,7 +689,7 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
     let ticket = tickets
         .pop()
         .expect("the running generation sent no ticket");
-    let served = crate::listeners::tests::dnscrypt_resolver_key(dnscrypt, &provider_name);
+    let served = crate::testing::dnscrypt_resolver_key(dnscrypt, &provider_name);
 
     let new = start_successor(
         config(),
@@ -778,7 +710,7 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
         "the successor did not resume the ticket"
     );
     assert_eq!(
-        crate::listeners::tests::dnscrypt_resolver_key(dnscrypt, &provider_name),
+        crate::testing::dnscrypt_resolver_key(dnscrypt, &provider_name),
         served,
         "the successor serves another resolver key"
     );

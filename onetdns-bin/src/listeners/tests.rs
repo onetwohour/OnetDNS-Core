@@ -1,38 +1,10 @@
 use super::*;
 use onetdns_config::Config;
-use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::testing::{dnscrypt_resolver_key, upstream_answering, QueryLoad};
 use crate::CONFIG_FILE_NAME;
-
-/// Answers every A query with `answer`, so a reply shows which handler produced it.
-pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let addr = socket.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok((n, from)) = socket.recv_from(&mut buf) {
-            let Ok(request) = onetdns_proto::Message::parse(&buf[..n]) else {
-                continue;
-            };
-            let mut reply = onetdns_proto::Message::default();
-            reply.header.id = request.header.id;
-            reply.header.response = true;
-            reply.header.recursion_available = true;
-            reply.questions = request.questions.clone();
-            if let Some(question) = request.questions.first() {
-                reply.answers.push(onetdns_proto::Record::new(
-                    question.name.clone(),
-                    60,
-                    onetdns_proto::RData::A(answer),
-                ));
-            }
-            let _ = socket.send_to(&reply.try_encode().unwrap(), from);
-        }
-    });
-    addr
-}
 
 fn handler_answering(answer: Ipv4Addr) -> Arc<native::NativeServer> {
     let engine = onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain);
@@ -48,52 +20,6 @@ fn handler_answering(answer: Ipv4Addr) -> Arc<native::NativeServer> {
         )),
         60,
     ))
-}
-
-pub(crate) fn query(id: u16, name: &str) -> Vec<u8> {
-    onetdns_proto::Message::query(
-        id,
-        onetdns_proto::Name::from_str(name).unwrap(),
-        onetdns_proto::RecordType::A,
-    )
-    .try_encode()
-    .unwrap()
-}
-
-fn answered_address(wire: &[u8], id: u16) -> Option<Ipv4Addr> {
-    let reply = onetdns_proto::Message::parse(wire).ok()?;
-    if reply.header.id != id {
-        return None;
-    }
-    reply.answers.iter().find_map(|record| match record.rdata {
-        onetdns_proto::RData::A(addr) => Some(addr),
-        _ => None,
-    })
-}
-
-pub(crate) fn ask_udp(server: SocketAddr, id: u16, name: &str) -> Option<Ipv4Addr> {
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    client.send_to(&query(id, name), server).ok()?;
-    let mut buf = [0u8; 4096];
-    let (n, _) = client.recv_from(&mut buf).ok()?;
-    answered_address(&buf[..n], id)
-}
-
-pub(crate) fn ask_tcp(server: SocketAddr, id: u16, name: &str) -> Option<Ipv4Addr> {
-    let mut stream = TcpStream::connect_timeout(&server, Duration::from_secs(5)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    let wire = query(id, name);
-    let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
-    framed.extend_from_slice(&wire);
-    stream.write_all(&framed).ok()?;
-    let mut len = [0u8; 2];
-    stream.read_exact(&mut len).ok()?;
-    let mut reply = vec![0u8; u16::from_be_bytes(len) as usize];
-    stream.read_exact(&mut reply).ok()?;
-    answered_address(&reply, id)
 }
 
 struct Generation {
@@ -156,74 +82,35 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
     let new_answer = Ipv4Addr::new(192, 0, 2, 2);
     let old = Generation::new(old_answer);
     old.open(&cfg, first_pool);
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let failed_udp = Arc::new(AtomicUsize::new(0));
-    let failed_tcp = Arc::new(AtomicUsize::new(0));
-    let by_new = Arc::new(AtomicUsize::new(0));
-    let clients: Vec<_> = (0..4u16)
-        .map(|client| {
-            let (stop, by_new) = (stop.clone(), by_new.clone());
-            let (failed_udp, failed_tcp) = (failed_udp.clone(), failed_tcp.clone());
-            std::thread::spawn(move || {
-                let mut sent = 0u16;
-                while !stop.load(Ordering::Acquire) {
-                    sent = sent.wrapping_add(1);
-                    let id = client * 10_000 + sent % 10_000;
-                    let name = format!("q{id}.handover.test");
-                    let over_udp = sent % 2 == 0;
-                    let answer = if over_udp {
-                        ask_udp(addr, id, &name)
-                    } else {
-                        ask_tcp(addr, id, &name)
-                    };
-                    match answer {
-                        Some(answer) if answer == new_answer => {
-                            by_new.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Some(_) => {}
-                        None if over_udp => {
-                            failed_udp.fetch_add(1, Ordering::Relaxed);
-                        }
-                        None => {
-                            failed_tcp.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            })
-        })
-        .collect();
+    // Unpaced, so queries are in flight whenever the sockets change hands.
+    let mut load = QueryLoad::start(addr, [old_answer, new_answer], Duration::ZERO);
 
     std::thread::sleep(Duration::from_millis(300));
+    let exporting = load.elapsed();
     let handed = old.set.export().expect("소켓 복제");
     let new = Generation::new(new_answer);
     if cfg!(windows) {
         old.set.stop_reading();
         // Nobody reads meanwhile; queries sent now must wait on the socket, not be refused.
         std::thread::sleep(Duration::from_millis(200));
-        new.open(&cfg, handed);
-    } else {
-        new.open(&cfg, handed);
     }
+    let opening = load.elapsed();
+    new.open(&cfg, handed);
+    let closing = load.elapsed();
     old.close();
+    let closed = load.elapsed();
     std::thread::sleep(Duration::from_millis(500));
-    stop.store(true, Ordering::Release);
-    for client in clients {
-        client.join().unwrap();
-    }
+    let unanswered = load.finish();
     new.close();
 
-    let failed = (
-        failed_udp.load(Ordering::Relaxed),
-        failed_tcp.load(Ordering::Relaxed),
-    );
-    assert_eq!(
-        failed,
-        (0, 0),
-        "넘기는 동안 답을 받지 못한 질의가 있습니다 (UDP, TCP)"
+    assert!(
+        unanswered.is_empty(),
+        "넘기는 동안 답을 받지 못한 질의가 있습니다: {unanswered}\n\
+         부하 시작 후 소켓 복제 {exporting:?}, 새 쪽 열기 {opening:?}, \
+         옛 쪽 닫기 {closing:?}~{closed:?}"
     );
     assert!(
-        by_new.load(Ordering::Relaxed) > 0,
+        load.answered(new_answer) > 0,
         "넘겨받은 쪽이 답하지 않았습니다"
     );
 }
@@ -371,28 +258,6 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The resolver public key and client magic in the certificate served at `addr`.
-pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Vec<u8> {
-    let mut question = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for label in provider_name.split('.') {
-        question.push(label.len() as u8);
-        question.extend_from_slice(label.as_bytes());
-    }
-    question.extend_from_slice(&[0, 0, 16, 0, 1]);
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    client.send_to(&question, addr).unwrap();
-    let mut reply = [0u8; 4096];
-    let (n, _) = client.recv_from(&mut reply).expect("no certificate");
-    // The answer repeats the question, then a name pointer, type, class, TTL, length and the
-    // string length come before the certificate; its signed part starts 72 bytes in.
-    let signed = question.len() + 13 + 72;
-    assert!(n >= signed + 40, "the certificate is cut short");
-    reply[signed..signed + 40].to_vec()
 }
 
 #[test]
