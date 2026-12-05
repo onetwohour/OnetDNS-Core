@@ -31,7 +31,7 @@ impl Proof {
     fn new(records: Vec<(Record, Instant)>, signatures: Vec<(Record, Instant)>) -> Option<Self> {
         let first = &records.first()?.0;
         let hash = if first.rtype == RecordType::NSEC3 {
-            onetdns_dnssec::base32hex_decode_pub(first.name.labels().next()?)?.into()
+            onetdns_dnssec::base32hex_decode(first.name.labels().next()?)?.into()
         } else {
             Box::default()
         };
@@ -294,7 +294,7 @@ impl NsecZoneEntry {
         let proof = self.nsec3.before(|kept| kept.hash.as_ref().cmp(hash))?;
         let (record, _) = proof.records.first()?;
         let nsec3 = onetdns_dnssec::Nsec3::from_record(record)?;
-        onetdns_dnssec::hash_covers_pub(&proof.hash, &nsec3.next_hashed, hash).then_some(proof)
+        onetdns_dnssec::hash_covers(&proof.hash, &nsec3.next_hashed, hash).then_some(proof)
     }
 
     /// The NSEC and NSEC3 RRsets that may prove `qname` absent.

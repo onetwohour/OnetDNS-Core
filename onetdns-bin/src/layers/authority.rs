@@ -271,9 +271,9 @@ fn indexed_nsec3_proof(
             .name
             .labels()
             .first()
-            .and_then(onetdns_dnssec::base32hex_decode_pub)?;
+            .and_then(onetdns_dnssec::base32hex_decode)?;
         let nsec3 = onetdns_dnssec::Nsec3::from_record(record)?;
-        onetdns_dnssec::hash_covers_pub(&owner_hash, &nsec3.next_hashed, &hash).then_some(record)
+        onetdns_dnssec::hash_covers(&owner_hash, &nsec3.next_hashed, &hash).then_some(record)
     };
 
     if !nxdomain {

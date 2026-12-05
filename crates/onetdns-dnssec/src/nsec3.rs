@@ -87,7 +87,7 @@ pub fn base32hex_encode(data: &[u8]) -> String {
 
 /// Case-insensitive. Rejects five or more leftover bits (a wrong length) and nonzero leftover
 /// bits; otherwise one hash would have several spellings and owner comparison could be fooled.
-fn base32hex_decode(s: &[u8]) -> Option<Vec<u8>> {
+pub fn base32hex_decode(s: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 5 / 8);
     let mut acc = 0u64;
     let mut nbits = 0u32;
@@ -208,14 +208,6 @@ impl<'a> Nsec3Ref<'a> {
     }
 }
 
-pub fn base32hex_decode_pub(s: &[u8]) -> Option<Vec<u8>> {
-    base32hex_decode(s)
-}
-
-pub fn hash_covers_pub(owner: &[u8], next: &[u8], q: &[u8]) -> bool {
-    hash_covers(owner, next, q)
-}
-
 /// The first label decoded from base32hex; the rest is the zone name.
 fn nsec3_owner_hash_fixed(rec: &Record) -> Option<[u8; 20]> {
     let label = rec.name.labels().first()?;
@@ -245,7 +237,7 @@ pub(crate) fn nsec3_owner_hash(rec: &Record) -> Option<Vec<u8>> {
 
 /// Exclusive at both ends; the last NSEC3 wraps (next <= owner), and then either bound alone
 /// covers.
-fn hash_covers(owner: &[u8], next: &[u8], q: &[u8]) -> bool {
+pub fn hash_covers(owner: &[u8], next: &[u8], q: &[u8]) -> bool {
     if owner < next {
         owner < q && q < next
     } else {

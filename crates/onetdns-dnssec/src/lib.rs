@@ -30,7 +30,7 @@ pub use nsec::{
     prove_name_nonexistent, prove_nodata, prove_wildcard_expansion, Nsec,
 };
 pub use nsec3::{
-    base32hex_decode_pub, base32hex_encode, hash_covers_pub, nsec3_denial_relies_on_opt_out,
+    base32hex_decode, base32hex_encode, hash_covers, nsec3_denial_relies_on_opt_out,
     nsec3_ds_absence_proof, nsec3_hash, nsec3_max_iterations, nsec3_name_nonexistent_proof,
     nsec3_name_nonexistent_proof_status, nsec3_nodata_proof, nsec3_wildcard_expansion_proof,
     prove_ds_absence_nsec3, prove_name_nonexistent_nsec3, prove_nodata_nsec3,
