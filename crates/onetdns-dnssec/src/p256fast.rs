@@ -97,8 +97,8 @@ fn fe_is_zero(a: &[u64; 4]) -> bool {
     a == &[0u64; 4]
 }
 
-/// Montgomery multiplication (CIOS). P has n0' = 1, so each round's m is t[0] itself and needs no
-/// multiplication.
+/// Montgomery multiplication (CIOS). P has n0' = 1, so each round's m is `t[0]` itself and needs
+/// no multiplication.
 fn fe_mul(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
     let mut t = [0u64; 6];
     for &ai in a.iter() {

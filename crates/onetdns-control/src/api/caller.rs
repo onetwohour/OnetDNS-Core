@@ -177,7 +177,7 @@ fn control_authority(value: &str, local_port: u16) -> Option<LoopbackAuthority> 
         .then_some(authority)
 }
 
-/// Parses host[:port] and returns it only for a loopback host.
+/// Parses `host[:port]` and returns it only for a loopback host.
 fn parse_loopback_authority(value: &str) -> Option<LoopbackAuthority> {
     if let Ok(address) = value.parse::<SocketAddr>() {
         return address.ip().is_loopback().then(|| LoopbackAuthority {
