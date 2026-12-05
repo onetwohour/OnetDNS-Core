@@ -407,19 +407,6 @@ pub(crate) fn leases_json(
     )
 }
 
-/// Reads a colon-separated hardware address.
-fn parse_mac_colon(s: &str) -> Option<[u8; 6]> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 6 {
-        return None;
-    }
-    let mut mac = [0u8; 6];
-    for (i, p) in parts.iter().enumerate() {
-        mac[i] = u8::from_str_radix(p, 16).ok()?;
-    }
-    Some(mac)
-}
-
 /// Static reservations, and whether one can be added now. Reservations live only in the running
 /// DHCPv4 pool; returning just an empty list without a pool would not tell no reservations from
 /// nowhere to put one, so the dashboard would take input it cannot store and fail on submit.
@@ -666,7 +653,7 @@ pub(crate) fn apply_lease_sync(
                 "hostname must be 1 to 255 bytes and cannot contain spaces or control characters",
             ));
         }
-        let mac = parse_mac_colon(mac_s).ok_or_else(|| at("mac is malformed"))?;
+        let mac = mac::parse_mac(mac_s).ok_or_else(|| at("mac is malformed"))?;
         let identity = dhcp::ClientIdentity::from_text(identity_s).ok_or_else(|| {
             at("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")
         })?;

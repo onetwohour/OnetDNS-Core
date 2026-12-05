@@ -230,22 +230,8 @@ fn valid_router_solicitation_context(
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 /// Option 1 holds only a 6-byte Ethernet address, so devices with other lengths are filtered here.
 /// An all-zero address means none and is left out.
-///
-/// `text` is colon-separated hex. None on a wrong digit or group count, or all zeros.
 fn parse_link_layer_address(text: &str) -> Option<[u8; 6]> {
-    let mut out = [0u8; 6];
-    let mut groups = text.trim().split(':');
-    for slot in out.iter_mut() {
-        let group = groups.next()?;
-        if group.len() != 2 || !group.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        *slot = u8::from_str_radix(group, 16).ok()?;
-    }
-    if groups.next().is_some() || out == [0u8; 6] {
-        return None;
-    }
-    Some(out)
+    crate::mac::parse_mac(text.trim()).filter(|mac| *mac != [0; 6])
 }
 
 #[cfg(target_os = "linux")]
