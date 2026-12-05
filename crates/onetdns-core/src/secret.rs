@@ -49,6 +49,17 @@ impl AsRef<str> for SecretString {
     }
 }
 
+/// Splits what follows `scheme://` into the credentials and the rest. The credentials end at the
+/// last '@' before the first '/', so a '?' or '#' left unencoded in a password stays in it. Both
+/// reading a password and hiding one split with this, so they agree on where it ends.
+pub fn split_url_credentials(rest: &str) -> (Option<&str>, &str) {
+    let authority = rest.find('/').map_or(rest, |end| &rest[..end]);
+    match authority.rfind('@') {
+        Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+        None => (None, rest),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,5 +71,15 @@ mod tests {
 
         assert_eq!(secret.as_ptr(), clone.as_ptr());
         assert_eq!(format!("{secret:?}"), "<redacted>");
+    }
+
+    #[test]
+    fn url_credentials_end_at_the_last_at_sign_before_the_path() {
+        let split = split_url_credentials;
+        assert_eq!(split("u:p@h:1/db?x=1"), (Some("u:p"), "h:1/db?x=1"));
+        assert_eq!(split("u:p?q#r@h/db"), (Some("u:p?q#r"), "h/db"));
+        assert_eq!(split("u:p@q@h"), (Some("u:p@q"), "h"));
+        assert_eq!(split("h/db?a=b@c"), (None, "h/db?a=b@c"));
+        assert_eq!(split("u:p/q@h/db"), (None, "u:p/q@h/db"));
     }
 }

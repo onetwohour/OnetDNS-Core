@@ -65,13 +65,10 @@ impl PostgresZoneSource {
         let rest = url
             .strip_prefix("postgres://")
             .or_else(|| url.strip_prefix("postgresql://"))?;
-        let (creds_host, database) = match rest.split_once('/') {
+        let (creds, rest) = onetdns_core::split_url_credentials(rest);
+        let (hostport, database) = match rest.split_once('/') {
             Some((a, b)) => (a, b.split(['?', '&']).next().unwrap_or(b)),
             None => (rest, "postgres"),
-        };
-        let (creds, hostport) = match creds_host.rsplit_once('@') {
-            Some((c, h)) => (Some(c), h),
-            None => (None, creds_host),
         };
         let (user, password) = match creds {
             Some(c) => match c.split_once(':') {
@@ -611,6 +608,10 @@ mod tests {
         assert_eq!(d.user, "postgres");
         assert_eq!(d.port, 5432);
         assert_eq!(d.host, "host");
+
+        let q = PostgresZoneSource::from_url("postgres://dns:pa?ss@db/zones", "z").unwrap();
+        assert_eq!(q.password.as_str(), "pa?ss");
+        assert_eq!(q.host, "db");
     }
 
     /// -1 must read as NULL.

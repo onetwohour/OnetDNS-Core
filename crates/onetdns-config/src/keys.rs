@@ -420,7 +420,6 @@ fn show_upstream_proxy(config: &Config, out: &mut Shown) {
     }
 }
 
-/// The address stays, which diagnostics need; the user name and password do not.
 fn show_redacted_url(key: &str, url: &Option<SecretString>, out: &mut Shown) {
     match url {
         Some(url) => out.text(key, &redact_url_credentials(url.as_str())),

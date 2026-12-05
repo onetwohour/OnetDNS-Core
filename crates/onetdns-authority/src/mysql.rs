@@ -67,13 +67,10 @@ impl MysqlZoneSource {
         let rest = url
             .strip_prefix("mysql://")
             .or_else(|| url.strip_prefix("mariadb://"))?;
-        let (creds_host, database) = match rest.split_once('/') {
+        let (creds, rest) = onetdns_core::split_url_credentials(rest);
+        let (hostport, database) = match rest.split_once('/') {
             Some((a, b)) => (a, b.split(['?', '&']).next().unwrap_or(b)),
             None => (rest, ""),
-        };
-        let (creds, hostport) = match creds_host.rsplit_once('@') {
-            Some((c, h)) => (Some(c), h),
-            None => (None, creds_host),
         };
         let (user, password) = match creds {
             Some(c) => match c.split_once(':') {

@@ -19,31 +19,21 @@ pub(crate) const DEFAULT_UPSTREAM_URLS: [&str; 2] = [
     "h3://1.0.0.1/dns-query#cloudflare-dns.com",
 ];
 
-/// Keeps the address, which diagnostics need; only the user name and password are hidden.
+/// Hides the password and keeps the user and address, which diagnostics need. An '@' left over
+/// when no credentials split off, as in `user:pa/ss@host`, may follow a password, so then nothing
+/// is shown.
 pub fn redact_url_credentials(input: &str) -> String {
-    let Some(scheme_end) = input.find("://") else {
+    let Some((scheme, rest)) = input.split_once("://") else {
         return "<redacted-url>".to_string();
     };
-    let authority_start = scheme_end + 3;
-    let authority_end = input[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(input.len(), |offset| authority_start + offset);
-    let authority = &input[authority_start..authority_end];
-    let Some(at) = authority.rfind('@') else {
-        return input.to_string();
-    };
-    let userinfo = &authority[..at];
-    let Some(colon) = userinfo.find(':') else {
-        return input.to_string();
-    };
-
-    let mut out = String::with_capacity(input.len().min(256));
-    out.push_str(&input[..authority_start]);
-    out.push_str(&userinfo[..colon]);
-    out.push_str(":***@");
-    out.push_str(&authority[at + 1..]);
-    out.push_str(&input[authority_end..]);
-    out
+    match onetdns_core::split_url_credentials(rest) {
+        (Some(credentials), address) => match credentials.split_once(':') {
+            Some((user, _)) => format!("{scheme}://{user}:***@{address}"),
+            None => input.to_string(),
+        },
+        (None, _) if rest.contains('@') => "<redacted-url>".to_string(),
+        (None, _) => input.to_string(),
+    }
 }
 
 impl Config {

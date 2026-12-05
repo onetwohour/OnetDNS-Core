@@ -370,6 +370,27 @@ fn url_credentials_are_redacted_without_hiding_endpoint() {
 }
 
 #[test]
+/// The zone sources read a '?', '#' or '@' left unencoded as part of the password.
+fn url_passwords_are_hidden_where_the_zone_sources_end_them() {
+    assert_eq!(
+        redact_url_credentials("postgres://dns:pa?ss@db:5432/zones"),
+        "postgres://dns:***@db:5432/zones"
+    );
+    assert_eq!(
+        redact_url_credentials("mysql://dns:pa#ss@db/zones"),
+        "mysql://dns:***@db/zones"
+    );
+    assert_eq!(
+        redact_url_credentials("mysql://dns:p@ss@db/zones"),
+        "mysql://dns:***@db/zones"
+    );
+    assert_eq!(
+        redact_url_credentials("postgres://dns:pa/ss@db/zones"),
+        "<redacted-url>"
+    );
+}
+
+#[test]
 /// Queries would loop forever.
 fn rejects_direct_dns_self_reference() {
     assert!(

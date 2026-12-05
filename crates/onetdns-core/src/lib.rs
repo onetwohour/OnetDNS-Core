@@ -57,7 +57,7 @@ pub use rng::{
     ephemeral_random_array, fill_ephemeral_random, fill_random, random_array, try_fill_random,
     try_random_array,
 };
-pub use secret::{SecretBytes, SecretString};
+pub use secret::{split_url_credentials, SecretBytes, SecretString};
 pub use sharded::{Hashed, HashedMap, Sharded};
 pub use snapshot::{thread_slot, Snapshot, SnapshotCell};
 
