@@ -17,8 +17,8 @@ fn stable_state_roundtrip_and_checksum() {
         node.tick();
     }
     node.propose(b"persisted".to_vec()).unwrap();
-    node.mark_applied(1).unwrap();
-    node.mark_applied(2).unwrap();
+    node.mark_applied(1, 1).unwrap();
+    node.mark_applied(2, 2).unwrap();
     drop(node);
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     assert_eq!(restored.last_index(), 2);
@@ -126,8 +126,8 @@ fn commit_only_progress_is_recovered_from_the_leader_after_restart() {
     );
     assert_eq!(restored.commit_index(), 0, "commit-only 진전은 재통지된다");
     restored.step(2, commit);
-    assert_eq!(restored.next_committed().unwrap().data, b"change");
-    restored.mark_applied(1).unwrap();
+    assert_eq!(restored.next_committed(1)[0].data, b"change");
+    restored.mark_applied(1, 1).unwrap();
     drop(restored);
 
     let applied = RaftNode::new_persistent(1, vec![1, 2], Config::default(), path.clone()).unwrap();
@@ -205,10 +205,14 @@ fn wal_replays_conflict_truncation() {
     drop(node);
     let mut restored = RaftNode::new_persistent(1, vec![1, 2, 3], Config::default(), path).unwrap();
     assert_eq!(restored.last_index(), 1);
-    let committed = restored.next_committed().expect("committed entry");
-    assert_eq!(committed.data, b"new", "충돌로 덮인 항목이 재생돼야 한다");
-    restored.mark_applied(committed.index).unwrap();
-    assert!(restored.next_committed().is_none());
+    let committed = restored.next_committed(8);
+    assert_eq!(committed.len(), 1);
+    assert_eq!(
+        committed[0].data, b"new",
+        "충돌로 덮인 항목이 재생돼야 한다"
+    );
+    restored.mark_applied(1, 1).unwrap();
+    assert!(restored.next_committed(8).is_empty());
     let _ = fs::remove_dir_all(dir);
 }
 

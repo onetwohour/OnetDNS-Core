@@ -28,12 +28,9 @@ impl RaftNode {
         }
         let prev_log_index = next.saturating_sub(1);
         let prev_log_term = self.term_at(prev_log_index);
-        let start = usize::try_from(prev_log_index - self.snapshot_index()).unwrap_or(usize::MAX);
         let mut bytes = 0;
         let entries = self
-            .log
-            .get(start..)
-            .unwrap_or_default()
+            .log_after(prev_log_index)
             .iter()
             .take(MAX_APPEND_ENTRIES)
             .take_while(|entry| {
@@ -91,12 +88,7 @@ impl RaftNode {
             data,
         });
         self.advance_commit();
-        if !self.persist() {
-            return Err(self
-                .fatal
-                .clone()
-                .unwrap_or_else(|| "Could not save Raft state to disk".into()));
-        }
+        self.persist()?;
         Ok(index)
     }
 
@@ -185,7 +177,7 @@ impl RaftNode {
         }
         // Entries past the covered ones may still conflict with the leader's.
         self.commit_index = self.commit_index.max(leader_commit.min(last_covered));
-        if log_changed && !self.persist() {
+        if log_changed && self.persist().is_err() {
             return Vec::new();
         }
         vec![self.append_response(leader, true, last_covered)]
@@ -238,68 +230,40 @@ impl RaftNode {
     /// Only an entry from the current term commits by count: counting replicas of an older term's
     /// entry can commit something a later leader overwrites.
     pub(super) fn advance_commit(&mut self) {
-        for index in (self.commit_index.saturating_add(1)..=self.last_index()).rev() {
-            if self.term_at(index) != self.current_term {
-                continue;
-            }
-            let replicated = 1 + self
-                .peers
-                .iter()
-                .filter(|peer| self.match_index.get(peer).copied().unwrap_or(0) >= index)
-                .count();
-            if replicated >= self.quorum() {
-                self.commit_index = index;
-                break;
-            }
+        let mut held: Vec<u64> = self
+            .peers
+            .iter()
+            .map(|peer| self.match_index.get(peer).copied().unwrap_or(0))
+            .collect();
+        held.push(self.last_index());
+        held.sort_unstable();
+        // The last entry a majority holds. Terms never go down along the log, so when this one is
+        // from an earlier term, so is every entry before it.
+        let index = held[held.len() - self.quorum()];
+        if index > self.commit_index && self.term_at(index) == self.current_term {
+            self.commit_index = index;
         }
     }
 
-    pub fn next_committed(&self) -> Option<LogEntry> {
-        if self.last_applied >= self.commit_index {
-            return None;
-        }
-        let index = self.last_applied.checked_add(1)?;
-        let base = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index);
-        usize::try_from(index.checked_sub(base)?.checked_sub(1)?)
-            .ok()
-            .and_then(|offset| self.log.get(offset))
+    /// Committed entries that are not applied yet.
+    pub fn next_committed(&self, limit: usize) -> Vec<LogEntry> {
+        let committed = self.commit_index.saturating_sub(self.last_applied);
+        self.log_after(self.last_applied)
+            .iter()
+            .take(usize::try_from(committed).unwrap_or(usize::MAX))
+            .take(limit)
             .cloned()
-    }
-
-    pub fn next_committed_batch(&self, limit: usize) -> Vec<LogEntry> {
-        if limit == 0 || self.last_applied >= self.commit_index {
-            return Vec::new();
-        }
-        let base = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index);
-        let Ok(start) = usize::try_from(self.last_applied.saturating_sub(base)) else {
-            return Vec::new();
-        };
-        let committed = self.commit_index - self.last_applied;
-        let count = usize::try_from(committed).unwrap_or(usize::MAX).min(limit);
-        self.log
-            .get(start..start.saturating_add(count))
-            .unwrap_or_default()
-            .to_vec()
-    }
-
-    pub fn mark_applied(&mut self, index: u64) -> Result<(), String> {
-        self.mark_applied_batch(index, index)
+            .collect()
     }
 
     /// Persists once for the range.
-    pub fn mark_applied_batch(&mut self, first: u64, last: u64) -> Result<(), String> {
+    pub fn mark_applied(&mut self, first: u64, last: u64) -> Result<(), String> {
         if first != self.last_applied.saturating_add(1) || last < first || last > self.commit_index
         {
             return Err("Raft applied index went backwards".into());
         }
         self.last_applied = last;
-        if !self.persist() {
-            return Err(self
-                .fatal
-                .clone()
-                .unwrap_or_else(|| "Could not save Raft state to disk".into()));
-        }
-        Ok(())
+        self.persist()
     }
 }
 

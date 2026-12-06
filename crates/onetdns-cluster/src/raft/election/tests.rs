@@ -167,9 +167,9 @@ fn new_leader_noop_commits_inherited_entry_without_client_proposal() {
     assert!(candidate.is_leader());
     assert_eq!(candidate.last_index(), 2);
     assert_eq!(candidate.commit_index(), 2);
-    assert_eq!(candidate.next_committed().unwrap().data, b"inherited");
-    candidate.mark_applied(1).unwrap();
-    assert!(candidate.next_committed().unwrap().data.is_empty());
+    assert_eq!(candidate.next_committed(1)[0].data, b"inherited");
+    candidate.mark_applied(1, 1).unwrap();
+    assert!(candidate.next_committed(1)[0].data.is_empty());
 }
 
 #[test]
@@ -212,7 +212,7 @@ fn compacted_nodes_compare_logs_by_snapshot_term() {
             committed,
             "다수파는 모든 항목을 커밋했다"
         );
-        node.mark_applied_batch(node.last_applied() + 1, committed)
+        node.mark_applied(node.last_applied() + 1, committed)
             .unwrap();
         node.compact(b"state".to_vec()).unwrap();
         assert_eq!(node.retained_log_len(), 0, "적용한 항목을 모두 압축했다");

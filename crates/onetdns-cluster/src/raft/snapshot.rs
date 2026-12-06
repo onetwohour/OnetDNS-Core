@@ -20,17 +20,17 @@ pub(super) struct IncomingSnapshot {
 impl RaftNode {
     /// Whether entries applied since the snapshot passed the threshold.
     pub fn snapshot_due(&self) -> bool {
-        let base = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index);
-        self.last_applied.saturating_sub(base) >= SNAPSHOT_LOG_THRESHOLD
+        self.last_applied.saturating_sub(self.snapshot_index()) >= SNAPSHOT_LOG_THRESHOLD
     }
 
     /// Entries applied since the snapshot; the caller builds the next snapshot from them.
     pub fn applied_entries_after_snapshot(&self) -> Vec<LogEntry> {
-        let base = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index);
-        let count = usize::try_from(self.last_applied.saturating_sub(base))
-            .unwrap_or(usize::MAX)
-            .min(self.log.len());
-        self.log[..count].to_vec()
+        let count = self.last_applied.saturating_sub(self.snapshot_index());
+        self.log
+            .iter()
+            .take(usize::try_from(count).unwrap_or(usize::MAX))
+            .cloned()
+            .collect()
     }
 
     /// Compacts the log into `data`, the caller's snapshot of the applied state. The snapshot point
@@ -41,7 +41,7 @@ impl RaftNode {
                 "Raft snapshot size must be 1..={MAX_SNAPSHOT_BYTES} bytes"
             ));
         }
-        let previous = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index);
+        let previous = self.snapshot_index();
         let included_index = self.last_applied;
         if included_index <= previous || included_index > self.commit_index {
             return Err("Raft snapshot index is outside the applied range".into());
@@ -64,13 +64,7 @@ impl RaftNode {
         self.snapshot_offsets.clear();
         self.durable_log_len = 0;
         self.snapshot_dirty = true;
-        if !self.persist() {
-            return Err(self
-                .fatal
-                .clone()
-                .unwrap_or_else(|| "Could not save the Raft snapshot to disk".into()));
-        }
-        Ok(())
+        self.persist()
     }
 
     /// Tracks progress per node.
@@ -241,12 +235,7 @@ impl RaftNode {
         self.last_applied = index;
         self.durable_log_len = 0;
         self.snapshot_dirty = true;
-        if !self.persist() {
-            return Err(self
-                .fatal
-                .clone()
-                .unwrap_or_else(|| "Could not save the Raft snapshot install state".into()));
-        }
+        self.persist()?;
         let incoming = self
             .incoming_snapshot
             .take_if(|incoming| incoming.index == index && incoming.term == term);

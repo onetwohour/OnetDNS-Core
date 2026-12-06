@@ -290,10 +290,9 @@ impl RaftNode {
 
     /// After full compaction, the snapshot index.
     pub fn last_index(&self) -> u64 {
-        self.log.last().map_or_else(
-            || self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index),
-            |entry| entry.index,
-        )
+        self.log
+            .last()
+            .map_or_else(|| self.snapshot_index(), |entry| entry.index)
     }
 
     pub fn commit_index(&self) -> u64 {
@@ -362,24 +361,24 @@ impl RaftNode {
         x
     }
 
+    /// The entries after `index`; empty when the snapshot covers some of them.
+    fn log_after(&self, index: u64) -> &[LogEntry] {
+        index
+            .checked_sub(self.snapshot_index())
+            .and_then(|skip| usize::try_from(skip).ok())
+            .and_then(|skip| self.log.get(skip..))
+            .unwrap_or_default()
+    }
+
     /// 0 for a compacted index, meaning unknown.
     fn term_at(&self, index: u64) -> u64 {
-        if index == 0 {
-            return 0;
+        match &self.snapshot {
+            Some(snapshot) if snapshot.index == index => snapshot.term,
+            _ => index
+                .checked_sub(1)
+                .and_then(|previous| self.log_after(previous).first())
+                .map_or(0, |entry| entry.term),
         }
-        if let Some(snapshot) = &self.snapshot {
-            if index == snapshot.index {
-                return snapshot.term;
-            }
-            if index < snapshot.index {
-                return 0;
-            }
-        }
-        let base = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index);
-        usize::try_from(index.saturating_sub(base).saturating_sub(1))
-            .ok()
-            .and_then(|offset| self.log.get(offset))
-            .map_or(0, |entry| entry.term)
     }
 
     pub fn entry_term(&self, index: u64) -> u64 {
@@ -460,7 +459,7 @@ impl RaftNode {
             self.pre_votes = None;
             self.incoming_snapshot = None;
             self.reset_election_timeout();
-            if !self.persist() {
+            if self.persist().is_err() {
                 return Vec::new();
             }
         }

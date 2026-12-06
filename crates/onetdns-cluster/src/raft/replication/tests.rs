@@ -111,12 +111,12 @@ fn applied_index_only_moves_after_mark() {
     for _ in 0..20 {
         node.tick();
     }
-    assert!(node.next_committed().unwrap().data.is_empty());
-    node.mark_applied(1).unwrap();
+    assert!(node.next_committed(1)[0].data.is_empty());
+    node.mark_applied(1, 1).unwrap();
     node.propose(b"x".to_vec()).unwrap();
-    assert_eq!(node.next_committed().unwrap().data, b"x");
+    assert_eq!(node.next_committed(1)[0].data, b"x");
     assert_eq!(node.last_applied(), 1);
-    node.mark_applied(2).unwrap();
+    node.mark_applied(2, 2).unwrap();
     assert_eq!(node.last_applied(), 2);
 }
 
@@ -126,21 +126,21 @@ fn proposed_entries_are_handed_out_and_marked_in_order() {
     for _ in 0..20 {
         node.tick();
     }
-    node.mark_applied(1).unwrap();
+    node.mark_applied(1, 1).unwrap();
 
     let entries = [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
     for (entry, index) in entries.iter().zip(2..) {
         assert_eq!(node.propose(entry.clone()), Ok(index));
     }
-    let committed = node.next_committed_batch(8);
+    let committed = node.next_committed(8);
     assert_eq!(committed.len(), 3);
     for (entry, (index, expected)) in committed.iter().zip((2..).zip(&entries)) {
         assert_eq!(entry.index, index);
         assert_eq!(&entry.data, expected);
     }
-    node.mark_applied_batch(2, 4).unwrap();
+    node.mark_applied(2, 4).unwrap();
     assert_eq!(node.last_applied(), 4);
-    assert!(node.mark_applied_batch(6, 6).is_err());
+    assert!(node.mark_applied(6, 6).is_err());
 
     let before = node.last_index();
     assert!(node.propose(Vec::new()).is_err());
@@ -500,7 +500,7 @@ fn an_append_commits_only_the_entries_it_covers() {
 fn appends_that_start_behind_the_snapshot_are_accepted() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     assert_eq!(matched(&mut node, append(1, 0, 0, 10, 10)), Some(10));
-    node.mark_applied_batch(1, 10).unwrap();
+    node.mark_applied(1, 10).unwrap();
     node.compact(b"state".to_vec()).unwrap();
 
     for (prev_log_index, count, expected) in [(8, 2, 10), (0, 4, 10), (5, 0, 10), (8, 4, 12)] {

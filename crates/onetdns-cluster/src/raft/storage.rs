@@ -78,17 +78,16 @@ pub(super) struct LoadedState {
 }
 
 impl RaftNode {
-    /// On failure stops the node and returns false: a node that cannot keep its state must not
-    /// take part.
-    pub(super) fn persist(&mut self) -> bool {
+    /// On failure also stops the node: one that cannot keep its state must not take part.
+    pub(super) fn persist(&mut self) -> Result<(), String> {
         let Some(path) = self.storage_path.clone() else {
-            return true;
+            return Ok(());
         };
-        if let Err(error) = self.persist_at(&path) {
-            self.fail_stop(format!("Could not save Raft state to disk: {error}"));
-            return false;
-        }
-        true
+        self.persist_at(&path).map_err(|error| {
+            let error = format!("Could not save Raft state to disk: {error}");
+            self.fail_stop(error.clone());
+            error
+        })
     }
 
     fn stable_view(&self) -> StableView<'_> {
@@ -186,12 +185,7 @@ impl RaftNode {
             .checked_add(1)
             .ok_or("Raft session counter overflowed")?;
         self.boot_counter = next;
-        if !self.persist() {
-            return Err(self
-                .fatal
-                .clone()
-                .unwrap_or_else(|| "Could not save the Raft session counter to disk".into()));
-        }
+        self.persist()?;
         Ok(next)
     }
 }

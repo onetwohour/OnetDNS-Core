@@ -59,7 +59,7 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, Str
     let entries = shared
         .node
         .lock_recover()
-        .next_committed_batch(MAX_APPEND_ENTRIES);
+        .next_committed(MAX_APPEND_ENTRIES);
     let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
         return Ok(false);
     };
@@ -71,6 +71,6 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, Str
     shared
         .node
         .lock_recover()
-        .mark_applied_batch(first.index, last.index)?;
+        .mark_applied(first.index, last.index)?;
     Ok(true)
 }

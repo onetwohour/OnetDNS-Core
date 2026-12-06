@@ -18,10 +18,10 @@ fn state_machine_snapshot_compacts_prefix_and_survives_restart() {
         node.tick();
     }
     assert!(node.is_leader());
-    node.mark_applied(1).unwrap();
+    node.mark_applied(1, 1).unwrap();
     for value in [b"one".as_slice(), b"two", b"three"] {
         let index = node.propose(value.to_vec()).unwrap();
-        node.mark_applied(index).unwrap();
+        node.mark_applied(index, index).unwrap();
     }
     let included_index = node.last_applied();
     let included_term = node.entry_term(included_index);
@@ -38,7 +38,7 @@ fn state_machine_snapshot_compacts_prefix_and_survives_restart() {
 
     let next = node.propose(b"after-snapshot".to_vec()).unwrap();
     assert_eq!(next, included_index + 1);
-    node.mark_applied(next).unwrap();
+    node.mark_applied(next, next).unwrap();
     drop(node);
 
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
@@ -190,10 +190,10 @@ fn a_snapshot_behind_the_applied_index_is_not_installed() {
             leader_commit: 5,
         },
     );
-    follower.mark_applied_batch(1, 3).unwrap();
+    follower.mark_applied(1, 3).unwrap();
     follower.step(1, whole_snapshot(4));
     let snapshot = follower.pending_snapshot().unwrap();
-    follower.mark_applied_batch(4, 5).unwrap();
+    follower.mark_applied(4, 5).unwrap();
 
     assert!(follower.pending_snapshot().is_none());
     assert!(follower.finish_snapshot_install(snapshot).is_err());

@@ -71,7 +71,7 @@ impl RaftNode {
         self.votes.clear();
         self.votes.insert(self.id);
         self.reset_election_timeout();
-        if !self.persist() {
+        if self.persist().is_err() {
             return Vec::new();
         }
 
@@ -121,7 +121,7 @@ impl RaftNode {
             data: Vec::new(),
         });
         self.advance_commit();
-        if !self.persist() {
+        if self.persist().is_err() {
             return Vec::new();
         }
         self.heartbeat_elapsed = 0;
@@ -150,7 +150,7 @@ impl RaftNode {
             granted = true;
             self.voted_for = Some(candidate);
             self.reset_election_timeout();
-            if !self.persist() {
+            if self.persist().is_err() {
                 return Vec::new();
             }
         }
