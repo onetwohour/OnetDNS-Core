@@ -76,8 +76,8 @@ fn validate_tls12_client_hello(ch: &ClientHello, sign_scheme: u16) -> Result<(),
 
 /// A failure sends a fatal alert under the current write protection. A retry is requested only
 /// when the retried hello can finish the handshake; since it cannot change the supported groups, a
-/// hello without X25519 is refused at once. In 1.3 the handshake proceeds with this side's chain
-/// even if the client did not list its scheme, as RFC 8446 suggests; the client decides.
+/// hello with no common group is refused at once. In 1.3 the handshake proceeds with this side's
+/// chain even if the client did not list its scheme, as RFC 8446 suggests; the client decides.
 /// `Internal` when the configuration does not fit the wire, and then nothing is sent.
 pub fn server_handshake<S: Read + Write>(
     s: &mut S,
