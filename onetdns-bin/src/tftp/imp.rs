@@ -607,7 +607,7 @@ pub fn spawn_tftp(
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let root = Arc::new(RootHandle::open(&root)?);
-    let sock = UdpSocket::bind(listen)?;
+    let sock = onetdns_core::listen::udp(listen)?;
     sock.set_read_timeout(Some(Duration::from_millis(500)))?;
     let transfer_bind = SocketAddr::new(sock.local_addr()?.ip(), 0);
     let active = Arc::new(AtomicUsize::new(0));
@@ -665,7 +665,7 @@ pub fn spawn_tftp(
                 continue;
             }
 
-            let xfer = match UdpSocket::bind(transfer_bind) {
+            let xfer = match onetdns_core::listen::udp(transfer_bind) {
                 Ok(s) => s,
                 Err(error) => {
                     onetdns_core::warn!(event = "tftp.transfer_bind_failed", %client, %error, "Could not open a transfer socket; TFTP request not handled");
