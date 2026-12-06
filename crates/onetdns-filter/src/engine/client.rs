@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use onetdns_core::{ClientInfo, IpNet};
 
 use super::domain_set::DomainSet;
-use super::name::name_matches_suffix;
+use super::name::covers;
 use super::BlockEngine;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,8 +58,8 @@ impl ClientRuleIndex {
         index
     }
 
-    /// In no particular order. A rule's domain matches `key` exactly when it is `key` or what
-    /// follows one of its dots, which is what `name_matches_suffix` tests.
+    /// In no particular order. A rule's domain covers `key` exactly when it is `key` or what follows
+    /// one of its dots.
     pub(super) fn candidates<'a>(&'a self, key: &'a str) -> impl Iterator<Item = usize> + 'a {
         let mut rest = Some(key);
         std::iter::from_fn(move || {
@@ -76,11 +76,11 @@ impl ClientRuleIndex {
 
 impl ClientRule {
     pub(super) fn applies(&self, key: &str, client: &ClientInfo, tags: &[String]) -> bool {
-        if !self.domain.is_empty() && !name_matches_suffix(key, &self.domain) {
+        if !self.domain.is_empty() && !covers(&self.domain, key) {
             return false;
         }
 
-        if self.denyallow.iter().any(|d| name_matches_suffix(key, d)) {
+        if self.denyallow.iter().any(|d| covers(d, key)) {
             return false;
         }
 
@@ -168,9 +168,7 @@ impl ClientPolicy {
         Self::with_options(nets, vec![], vec![], block, allow, disable_filtering, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Otherwise the fast path can skip it.
-    pub(crate) fn affects_verdict(&self) -> bool {
+    pub(super) fn affects_verdict(&self) -> bool {
         !self.block.is_empty() || !self.allow.is_empty() || self.disable_filtering
     }
 

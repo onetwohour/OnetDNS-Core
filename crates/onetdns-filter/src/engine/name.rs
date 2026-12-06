@@ -6,7 +6,7 @@ use onetdns_proto::Name;
 
 pub(super) const MAX_NAME: usize = 256;
 
-/// Into a stack buffer, so queries do not allocate; only names that do not fit allocate.
+/// Into a stack buffer, so only a name that is not UTF-8 allocates.
 pub(super) fn normalize_into<'a>(name: &Name, buf: &'a mut [u8; MAX_NAME]) -> Option<Cow<'a, str>> {
     let mut len = 0usize;
     for label in name.labels() {
@@ -39,16 +39,6 @@ pub fn normalize_str(domain: &str) -> String {
         s = s[2..].to_string();
     }
     s
-}
-
-/// Only at label boundaries.
-pub(super) fn name_matches_suffix(name: &str, suf: &str) -> bool {
-    if name == suf {
-        return true;
-    }
-    name.len() > suf.len()
-        && name.ends_with(suf)
-        && name.as_bytes()[name.len() - suf.len() - 1] == b'.'
 }
 
 /// Whether the normalized `name` is `key` or a parent of it.

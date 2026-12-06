@@ -5,6 +5,7 @@ use super::name::normalize_str;
 use crate::compact::{CompactDomainMap, CompactMatch};
 use crate::table::DomainTable;
 
+/// The source of a rule that came from no list.
 pub const NO_SOURCE: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]

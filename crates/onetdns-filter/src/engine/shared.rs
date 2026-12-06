@@ -41,7 +41,8 @@ impl SharedFilter {
     }
 
     /// Updates the fast-path gate in the same step; updated apart, there would be a window where
-    /// the new engine blocks while the gate is still open.
+    /// the new engine blocks while the gate is still open. Calls must not overlap, or one engine's
+    /// gate could stay with the other.
     pub fn store(&self, engine: Arc<BlockEngine>) {
         let wire_blocked = Self::blocks_wire(&engine);
         if wire_blocked {
