@@ -156,13 +156,13 @@ class Component extends DCLogic {
     'dnscrypt':{label:'DNSCrypt',desc:'UDP · TCP',color:'var(--tr-dnscrypt)'}
   };
 
-  state = {
+  freshState(){ return {
     theme: this.initialTheme(),
     lang: this.normalizeLang((typeof localStorage!=='undefined' && localStorage.getItem('onetdns_lang')) || (typeof navigator!=='undefined'?navigator.language:'ko')),
     view: 'dashboard',
     quickSettingsOpen:true,
     mode: 'personal',
-    loggedIn:false, authPending:true, loginEnabled:true, authRole:'none', connectionState:'connecting', restOnline:false, streamOnline:false, helpOpen:false, accountOpen:false, dropdown:null, ddRect:{x:0,y:0,w:160}, ddOptions:[],
+    loggedIn:false, authPending:true, loginEnabled:true, loginNotice:'', setupCodeFile:'', authRoute:'local', authRole:'none', connectionState:'connecting', restOnline:false, streamOnline:false, helpOpen:false, accountOpen:false, dropdown:null, ddRect:{x:0,y:0,w:160}, ddOptions:[],
     // 폭 0은 "좁은 화면"이 아니라 "아직 배치되지 않음"이다. 숨은 탭이나 표시되지 않은
     // 틀에서 마운트되면 0이 오는데, 그것을 모바일로 읽으면 데스크톱에서 사이드바가
     // 사라진 채 고착된다.
@@ -177,6 +177,7 @@ class Component extends DCLogic {
     schema: [], schemaHot:[], schemaConditional:[], cfgRaw: {}, cfgApplied:{}, unitPick:{}, unitText:{},
     configStatus:{in_sync:true,source:'runtime',changed_keys:[],error:null},
     log: [],
+    qlSearch: null,
     audit: [],
     m: { total:0, resolved:0, blocked:0, rewritten:0, denied:0, throttled:0, servfail:0, refused:0,
          byTransport:{}, avgLatency:0, cacheHit:0, clients:0, droppedLog:0, droppedStream:0, droppedStore:0, persistFailures:0 },
@@ -217,9 +218,10 @@ class Component extends DCLogic {
     rewrites:[],filterPlugins:[],filterReport:null,topRules:null,filterSources:null,access:null,revocation:null,zoneDnssec:null,
     cluster: { self:{role:'standalone',listeners:0}, peers:[] },
     security: { anonymize:false, querylog:false },
-    reservations: [],
+    reservations: [], reservationsAvailable: null,
     confirm:null, lnEdit:null, diff:null, configValid:null, pageExplain:null, listsUpdating:false, pendingItems:{}, filterApplying:false, mutationPending:{}, tokenSecret:null, configDraft:{}, configDraftDirty:{}
-  };
+  }; }
+  state = this.freshState();
 
   componentDidMount(){
     if(typeof document!=='undefined') document.documentElement.lang=this.state.lang;
@@ -338,14 +340,10 @@ class Component extends DCLogic {
     this._requestControllers.clear();
   }
   sessionResetPatch(connectionState,notice){
-    const f=this.state.forms||{};
-    return {loggedIn:false,authRole:'none',authPending:false,restOnline:false,streamOnline:false,connectionState:connectionState||'offline',loginNotice:notice||'',
-      accountOpen:false,helpOpen:false,navOpen:false,dropdown:null,ddOptions:[],drawer:null,toasts:[],confirm:null,lnEdit:null,mutationPending:{},pendingItems:{},filterApplying:false,listsUpdating:false,
-      account:{user:'',display:''},tokenSecret:null,configDraft:{},configDraftDirty:{},diff:null,configValid:null,pageExplain:null,
-      log:[],audit:[],clients:[],upstreams:[],zones:[],tokens:[],jobs:[],update:null,updateBusy:null,reservations:[],reservationsAvailable:null,listeners:[],listenerStatus:[],sysAdapters:[],clientSetup:null,
-      rewrites:[],filterPlugins:[],filterReport:null,topRules:null,filterSources:null,access:null,revocation:null,zoneDnssec:null,
-      blocklists:[],pendingSubs:[],blockRules:[],allowRules:[],services:[],leases:{v4:[],v6:[]},schema:[],schemaHot:[],schemaConditional:[],cfgRaw:{},cfgApplied:{},configStatus:{in_sync:true,source:'runtime',changed_keys:[],error:null},
-      forms:{...f,loginPassword:'',currentPassword:'',newPassword:'',confirmPassword:'',config:'',certPem:'',keyPem:'',revocationPem:'',cpKey:'',cpVal:'',rewriteDomain:'',rewriteAnswer:'',
+    const {theme,lang,view,vw,quickSettingsOpen,qpsRange,loginEnabled,setupCodeFile,authRoute,forms}=this.state;
+    return {...this.freshState(),theme,lang,view,vw,quickSettingsOpen,qpsRange,loginEnabled,setupCodeFile,authRoute,
+      authPending:false,connectionState:connectionState||'offline',loginNotice:notice||'',
+      forms:{...forms,loginPassword:'',currentPassword:'',newPassword:'',confirmPassword:'',config:'',certPem:'',keyPem:'',revocationPem:'',cpKey:'',cpVal:'',rewriteDomain:'',rewriteAnswer:'',
         certFileName:'fullchain.pem 선택…',keyFileName:'privkey.pem 선택…',revocationFileName:'fullchain.pem 선택…',restoreFileName:'백업 파일 선택…'}};
   }
   clearSession(reason){
@@ -356,6 +354,7 @@ class Component extends DCLogic {
     this._socketClosed=true;
     if(this._ws){this._ws.onclose=null;try{this._ws.close();}catch(e){}this._ws=null;}
     this._mutationRequests={};this._writes={};this._filterWatch=false;this._filterItems=[];this.releaseFilterWaiters();this._booted=false;this._lastSeq=0;this._resyncPending=false;this._restoreBackup=null;this._filterDiagnosticsLoading=false;this._updateWatch=null;
+    this.tally={domains:{},blocked:{},clients:{}};this.qps.fill(0);this.qpsBlocked.fill(0);this._qWin=0;this._bWin=0;
     try{localStorage.removeItem('onetdns_token');}catch(e){}
     if(typeof document!=='undefined')document.querySelectorAll('input[type="file"]').forEach(input=>{try{input.value='';}catch(e){}});
     const state=reason==='auth-expired'?'auth-expired':'offline';
