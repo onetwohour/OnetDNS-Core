@@ -444,3 +444,124 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limits() {
     node.next_index.insert(2, 11);
     assert_eq!(sent(&node), (10, 1), "머리까지 더하면 둘은 들어가지 않는다");
 }
+
+/// An append from node 3 with entries of `term` after `prev_log_index`.
+fn append(term: u64, prev_log_index: u64, prev_log_term: u64, count: u64, commit: u64) -> Msg {
+    Msg::AppendEntries {
+        term,
+        leader: 3,
+        prev_log_index,
+        prev_log_term,
+        entries: (prev_log_index + 1..=prev_log_index + count)
+            .map(|index| LogEntry {
+                term,
+                index,
+                data: vec![index as u8],
+            })
+            .collect(),
+        leader_commit: commit,
+    }
+}
+
+/// The index `node` says it matches after `message` from node 3, or `None` when it refuses.
+fn matched(node: &mut RaftNode, message: Msg) -> Option<u64> {
+    match node.step(3, message).as_slice() {
+        [Output {
+            msg:
+                Msg::AppendEntriesResp {
+                    success,
+                    match_index,
+                    ..
+                },
+            ..
+        }] => success.then_some(*match_index),
+        output => panic!("{output:?}"),
+    }
+}
+
+#[test]
+/// What follows may still conflict with the leader's log.
+fn an_append_commits_only_the_entries_it_covers() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    assert_eq!(matched(&mut node, append(1, 0, 0, 5, 0)), Some(5));
+    let mut covered = append(1, 0, 0, 3, 5);
+    let Msg::AppendEntries { term, .. } = &mut covered else {
+        unreachable!();
+    };
+    *term = 2;
+    assert_eq!(matched(&mut node, covered), Some(3));
+    assert_eq!(node.commit_index(), 3);
+    assert_eq!(node.last_index(), 5);
+}
+
+#[test]
+/// The follower would refuse every append otherwise: the leader steps back on each refusal, away
+/// from the entries the follower still holds.
+fn appends_that_start_behind_the_snapshot_are_accepted() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    assert_eq!(matched(&mut node, append(1, 0, 0, 10, 10)), Some(10));
+    node.mark_applied_batch(1, 10).unwrap();
+    node.compact(b"state".to_vec()).unwrap();
+
+    for (prev_log_index, count, expected) in [(8, 2, 10), (0, 4, 10), (5, 0, 10), (8, 4, 12)] {
+        let message = append(1, prev_log_index, 1, count, 10);
+        assert_eq!(
+            matched(&mut node, message),
+            Some(expected),
+            "{prev_log_index}"
+        );
+    }
+    assert_eq!(node.last_index(), 12);
+    assert_eq!(node.retained_log_len(), 2);
+    assert_eq!(node.commit_index(), 10);
+}
+
+#[test]
+/// Its peers may have replaced the entries they acknowledged then.
+fn a_leader_elected_again_forgets_its_earlier_progress() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    assert_eq!(matched(&mut node, append(1, 0, 0, 5, 0)), Some(5));
+    win_election(&mut node, 2);
+    node.step(
+        2,
+        Msg::AppendEntriesResp {
+            term: node.term(),
+            success: true,
+            match_index: 5,
+        },
+    );
+    assert_eq!(
+        node.commit_index(),
+        0,
+        "앞 term의 항목은 세어서 커밋하지 않는다"
+    );
+
+    let replacing = append(node.term() + 1, 0, 0, 1, 0);
+    assert_eq!(matched(&mut node, replacing), Some(1));
+    assert_eq!(node.last_index(), 1, "다른 리더가 나머지를 잘라 냈다");
+    win_election(&mut node, 2);
+    assert_eq!(node.commit_index(), 0);
+}
+
+#[test]
+/// Waiting for the first refusal would cost every election a round trip.
+fn a_new_leader_sends_its_no_op_at_once() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    let Msg::RequestVote { term, .. } = tick_until_vote_request(&mut node) else {
+        unreachable!();
+    };
+    let output = node.step(
+        2,
+        Msg::RequestVoteResp {
+            term,
+            granted: true,
+        },
+    );
+    assert_eq!(output.len(), 2);
+    for Output { msg, .. } in output {
+        assert!(
+            matches!(&msg, Msg::AppendEntries { prev_log_index: 0, entries, .. } if entries.len() == 1),
+            "{msg:?}"
+        );
+    }
+}

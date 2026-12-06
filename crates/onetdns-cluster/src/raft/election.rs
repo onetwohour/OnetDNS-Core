@@ -76,8 +76,7 @@ impl RaftNode {
         }
 
         if self.quorum() == 1 {
-            self.become_leader();
-            return self.broadcast_append();
+            return self.become_leader();
         }
         let msg = Msg::RequestVote {
             term: self.current_term,
@@ -94,7 +93,8 @@ impl RaftNode {
             .collect()
     }
 
-    fn become_leader(&mut self) {
+    /// Appends a no-op, which commits what earlier leaders left once it is replicated, and sends it.
+    fn become_leader(&mut self) -> Vec<Output> {
         self.role = Role::Leader;
         onetdns_core::info!(
             event = "raft.leader_elected",
@@ -103,16 +103,18 @@ impl RaftNode {
             "Elected Raft leader"
         );
         self.leader_id = Some(self.id);
-        self.heartbeat_elapsed = self.cfg.heartbeat.max(1);
         if self.log.len() >= MAX_LOG_ENTRIES {
             self.fail_stop("The Raft log limit prevents writing the leader no-op entry");
-            return;
+            return Vec::new();
         }
         let Some(noop_index) = self.last_index().checked_add(1) else {
             self.fail_stop("Raft leader no-op index overflowed");
-            return;
+            return Vec::new();
         };
-
+        // Peers may have replaced what they acknowledged in an earlier term of this node.
+        self.match_index.clear();
+        self.snapshot_offsets.clear();
+        self.next_index = self.peers.iter().map(|peer| (*peer, noop_index)).collect();
         self.log.push(LogEntry {
             term: self.current_term,
             index: noop_index,
@@ -120,16 +122,10 @@ impl RaftNode {
         });
         self.advance_commit();
         if !self.persist() {
-            return;
+            return Vec::new();
         }
-        let next = self.last_index().saturating_add(1);
-        self.next_index.clear();
-        self.match_index.clear();
-        self.snapshot_offsets.clear();
-        for peer in &self.peers {
-            self.next_index.insert(*peer, next);
-            self.match_index.insert(*peer, 0);
-        }
+        self.heartbeat_elapsed = 0;
+        self.broadcast_append()
     }
 
     /// Votes only for a candidate whose log is at least as up to date; this keeps committed entries
@@ -179,8 +175,7 @@ impl RaftNode {
         if granted {
             self.votes.insert(from);
             if self.votes.len() >= self.quorum() {
-                self.become_leader();
-                return self.broadcast_append();
+                return self.become_leader();
             }
         }
         Vec::new()

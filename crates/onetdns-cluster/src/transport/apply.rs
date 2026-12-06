@@ -45,8 +45,8 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, Str
         let response = shared
             .node
             .lock_recover()
-            .finish_snapshot_install(snapshot.index)?;
-        shared.send(vec![response]);
+            .finish_snapshot_install(snapshot)?;
+        shared.send(response.into_iter().collect());
         return Ok(true);
     }
     if shared.proposals.pending() == 0 && shared.node.lock_recover().snapshot_due() {

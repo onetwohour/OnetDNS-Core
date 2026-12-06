@@ -203,15 +203,12 @@ impl RaftNode {
         }
     }
 
-    /// Fully received but not yet applied; the caller applies it and then reports back.
+    /// Fully received and ahead of what was applied from the log since; the caller installs it and
+    /// then reports back.
     pub fn pending_snapshot(&self) -> Option<Snapshot> {
         self.incoming_snapshot
             .as_ref()
-            .filter(|incoming| {
-                incoming.complete
-                    && incoming.leader_term == self.current_term
-                    && self.leader_id == Some(incoming.leader)
-            })
+            .filter(|incoming| incoming.complete && incoming.index > self.last_applied)
             .map(|incoming| Snapshot {
                 index: incoming.index,
                 term: incoming.term,
@@ -219,41 +216,29 @@ impl RaftNode {
             })
     }
 
-    /// Discards the log up to the snapshot and moves the applied index only now: moving them before
-    /// the caller applies the snapshot would leave it unapplied after a crash.
-    pub fn finish_snapshot_install(&mut self, index: u64) -> Result<Output, String> {
-        let incoming = self
-            .incoming_snapshot
-            .as_ref()
-            .filter(|incoming| {
-                incoming.complete
-                    && incoming.index == index
-                    && incoming.leader_term == self.current_term
-                    && self.leader_id == Some(incoming.leader)
-            })
-            .cloned()
-            .ok_or_else(|| "No completed Raft snapshot receive state".to_string())?;
-
-        let retain_suffix = self.term_at(incoming.index) == incoming.term;
-        let old_base = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index);
-        if retain_suffix {
-            let remove = usize::try_from(incoming.index.saturating_sub(old_base))
-                .map_err(|_| "Could not compute the Raft snapshot suffix range")?;
-            if remove <= self.log.len() {
-                self.log.drain(..remove);
-            } else {
-                self.log.clear();
-            }
-        } else {
-            self.log.clear();
+    /// Discards the log up to `snapshot` and moves the applied index only now: moving them before
+    /// the caller installs the snapshot would leave it unapplied after a crash. What it covers is
+    /// committed, so it counts even when its leader is gone; only a leader still sending it hears
+    /// back.
+    pub fn finish_snapshot_install(
+        &mut self,
+        snapshot: Snapshot,
+    ) -> Result<Option<Output>, String> {
+        let (index, term) = (snapshot.index, snapshot.term);
+        if index <= self.last_applied {
+            return Err("Raft snapshot index is behind the applied range".into());
         }
-        self.snapshot = Some(Snapshot {
-            index: incoming.index,
-            term: incoming.term,
-            data: incoming.data,
-        });
-        self.commit_index = self.commit_index.max(incoming.index);
-        self.last_applied = incoming.index;
+        let covered = if self.term_at(index) == term {
+            usize::try_from(index - self.snapshot_index())
+                .map_err(|_| "Could not compute the Raft snapshot suffix range")?
+                .min(self.log.len())
+        } else {
+            self.log.len()
+        };
+        self.log.drain(..covered);
+        self.snapshot = Some(snapshot);
+        self.commit_index = self.commit_index.max(index);
+        self.last_applied = index;
         self.durable_log_len = 0;
         self.snapshot_dirty = true;
         if !self.persist() {
@@ -262,8 +247,10 @@ impl RaftNode {
                 .clone()
                 .unwrap_or_else(|| "Could not save the Raft snapshot install state".into()));
         }
-        self.incoming_snapshot = None;
-        Ok(self.snapshot_response(incoming.leader, incoming.index, 0, true))
+        let incoming = self
+            .incoming_snapshot
+            .take_if(|incoming| incoming.index == index && incoming.term == term);
+        Ok(incoming.map(|incoming| self.snapshot_response(incoming.leader, index, 0, true)))
     }
 
     pub(super) fn handle_install_snapshot_resp(

@@ -88,7 +88,8 @@ fn lagging_follower_installs_chunked_snapshot_before_log_suffix() {
             if let Some(snapshot) = follower.pending_snapshot() {
                 assert_eq!(snapshot.data, snapshot_data);
                 let response = follower
-                    .finish_snapshot_install(snapshot.index)
+                    .finish_snapshot_install(snapshot)
+                    .unwrap()
                     .expect("상태머신 적용 뒤 설치 완료 ACK");
                 next.extend(leader.step(2, response.msg));
                 installed = true;
@@ -114,41 +115,102 @@ fn lagging_follower_installs_chunked_snapshot_before_log_suffix() {
     assert_eq!(follower.entry_term(4), 3);
 }
 
+/// A complete snapshot of `index` from node 1, in one chunk.
+fn whole_snapshot(index: u64) -> Msg {
+    Msg::InstallSnapshot {
+        term: 1,
+        leader: 1,
+        last_included_index: index,
+        last_included_term: 1,
+        offset: 0,
+        data: b"state".to_vec(),
+        done: true,
+    }
+}
+
+/// Node 3 leads in term 2.
+fn heartbeat_from_a_later_leader() -> Msg {
+    Msg::AppendEntries {
+        term: 2,
+        leader: 3,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: Vec::new(),
+        leader_commit: 0,
+    }
+}
+
 #[test]
 /// Mixing chunks from two snapshots would corrupt the state.
 fn pending_snapshot_is_discarded_when_a_new_term_leader_arrives() {
     let mut follower = RaftNode::new(2, vec![1, 2, 3], Config::default());
-    let responses = follower.step(
-        1,
-        Msg::InstallSnapshot {
-            term: 1,
-            leader: 1,
-            last_included_index: 10,
-            last_included_term: 1,
-            offset: 0,
-            data: b"old-leader-state".to_vec(),
-            done: true,
-        },
-    );
+    let responses = follower.step(1, whole_snapshot(10));
     assert!(responses.is_empty(), "상태머신 설치 전에는 ACK하지 않음");
     assert!(follower.pending_snapshot().is_some());
 
-    follower.step(
-        3,
-        Msg::AppendEntries {
-            term: 2,
-            leader: 3,
-            prev_log_index: 0,
-            prev_log_term: 0,
-            entries: Vec::new(),
-            leader_commit: 0,
-        },
-    );
+    follower.step(3, heartbeat_from_a_later_leader());
 
     assert!(follower.pending_snapshot().is_none());
-    assert!(follower.finish_snapshot_install(10).is_err());
     assert_eq!(follower.term(), 2);
     assert_eq!(follower.leader(), Some(3));
+}
+
+#[test]
+/// The state machine holds it by then, and what a snapshot covers is committed.
+fn an_install_under_way_finishes_after_its_leader_is_gone() {
+    let mut follower = RaftNode::new(2, vec![1, 2, 3], Config::default());
+    follower.step(1, whole_snapshot(10));
+    let snapshot = follower.pending_snapshot().unwrap();
+    follower.step(3, heartbeat_from_a_later_leader());
+
+    assert_eq!(follower.finish_snapshot_install(snapshot), Ok(None));
+    assert_eq!(follower.last_applied(), 10);
+    assert_eq!(follower.commit_index(), 10);
+    assert_eq!(follower.last_index(), 10);
+}
+
+#[test]
+/// Installing it would take the state machine back.
+fn a_snapshot_behind_the_applied_index_is_not_installed() {
+    let mut follower = RaftNode::new(2, vec![1, 2, 3], Config::default());
+    follower.step(
+        1,
+        Msg::AppendEntries {
+            term: 1,
+            leader: 1,
+            prev_log_index: 0,
+            prev_log_term: 0,
+            entries: (1..=5)
+                .map(|index| LogEntry {
+                    term: 1,
+                    index,
+                    data: vec![index as u8],
+                })
+                .collect(),
+            leader_commit: 5,
+        },
+    );
+    follower.mark_applied_batch(1, 3).unwrap();
+    follower.step(1, whole_snapshot(4));
+    let snapshot = follower.pending_snapshot().unwrap();
+    follower.mark_applied_batch(4, 5).unwrap();
+
+    assert!(follower.pending_snapshot().is_none());
+    assert!(follower.finish_snapshot_install(snapshot).is_err());
+    assert_eq!(follower.last_applied(), 5);
+    assert!(
+        matches!(
+            follower.step(1, whole_snapshot(4)).as_slice(),
+            [Output {
+                msg: Msg::InstallSnapshotResp {
+                    installed: true,
+                    ..
+                },
+                ..
+            }]
+        ),
+        "리더는 그 뒤부터 보내면 된다"
+    );
 }
 
 #[test]

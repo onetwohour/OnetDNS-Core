@@ -113,18 +113,12 @@ impl RaftNode {
         entries: Vec<LogEntry>,
         leader_commit: u64,
     ) -> Vec<Output> {
-        if term < self.current_term {
-            return vec![self.append_response(leader, false, self.last_index())];
-        }
-        if term != self.current_term || entries.len() > MAX_APPEND_ENTRIES {
-            return vec![self.append_response(leader, false, self.last_index())];
-        }
-        if entries
-            .iter()
-            .any(|entry| entry.data.len() > MAX_ENTRY_BYTES)
-            || entries.iter().fold(0usize, |total, entry| {
-                total.saturating_add(entry.data.len())
-            }) > MAX_APPEND_BYTES
+        if term != self.current_term
+            || entries.len() > MAX_APPEND_ENTRIES
+            || entries
+                .iter()
+                .any(|entry| entry.data.len() > MAX_ENTRY_BYTES)
+            || entries.iter().map(|entry| entry.data.len()).sum::<usize>() > MAX_APPEND_BYTES
         {
             return vec![self.append_response(leader, false, self.last_index())];
         }
@@ -149,61 +143,52 @@ impl RaftNode {
         self.pre_votes = None;
         self.reset_election_timeout();
 
-        if prev_log_index > self.last_index() || self.term_at(prev_log_index) != prev_log_term {
+        // What the snapshot covers is committed, so the leader holds the same entries.
+        let base = self.snapshot_index();
+        let agrees = prev_log_index < base
+            || (prev_log_index <= self.last_index()
+                && self.term_at(prev_log_index) == prev_log_term);
+        if !agrees
+            || !entries
+                .iter()
+                .zip((1..).map(|step| prev_log_index.saturating_add(step)))
+                .all(|(entry, index)| entry.index == index)
+        {
             return vec![self.append_response(leader, false, self.last_index())];
         }
-        let mut expected = prev_log_index.saturating_add(1);
-        for entry in &entries {
-            if entry.index != expected {
-                return vec![self.append_response(leader, false, self.last_index())];
-            }
-            expected = expected.saturating_add(1);
-        }
 
+        let last_covered = base.max(prev_log_index.saturating_add(entries.len() as u64));
         let mut log_changed = false;
-        let base = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.index);
-        for entry in entries.iter().cloned() {
-            let Some(relative) = entry.index.checked_sub(base.saturating_add(1)) else {
-                return vec![self.append_response(leader, false, self.last_index())];
-            };
-            let Ok(offset) = usize::try_from(relative) else {
-                return vec![self.append_response(leader, false, self.last_index())];
-            };
-            if offset < self.log.len() {
-                if self.log[offset].term != entry.term || self.log[offset].data != entry.data {
-                    if entry.index <= self.commit_index {
-                        self.fail_stop(format!(
-                            "Raft committed log rewrite attempt at index {}",
-                            entry.index
-                        ));
-                        return Vec::new();
-                    }
-                    self.log.truncate(offset);
-
-                    self.durable_log_len = self.durable_log_len.min(offset);
-                    self.log.push(entry);
-                    log_changed = true;
+        for entry in entries.into_iter().filter(|entry| entry.index > base) {
+            let offset = (entry.index - base - 1) as usize;
+            match self.log.get(offset) {
+                Some(held) if *held == entry => continue,
+                Some(_) if entry.index <= self.commit_index => {
+                    self.fail_stop(format!(
+                        "Raft committed log rewrite attempt at index {}",
+                        entry.index
+                    ));
+                    return Vec::new();
                 }
-            } else if offset == self.log.len() {
-                self.log.push(entry);
-                log_changed = true;
-            } else {
-                return vec![self.append_response(leader, false, self.last_index())];
+                Some(_) => {
+                    self.log.truncate(offset);
+                    self.durable_log_len = self.durable_log_len.min(offset);
+                }
+                None => {}
             }
+            self.log.push(entry);
+            log_changed = true;
         }
         if self.log.len() > MAX_LOG_ENTRIES {
             self.fail_stop("Too many Raft log entries");
             return Vec::new();
         }
-        if leader_commit > self.commit_index {
-            self.commit_index = leader_commit.min(self.last_index());
-        }
-
+        // Entries past the covered ones may still conflict with the leader's.
+        self.commit_index = self.commit_index.max(leader_commit.min(last_covered));
         if log_changed && !self.persist() {
             return Vec::new();
         }
-        let last_new = entries.last().map_or(prev_log_index, |entry| entry.index);
-        vec![self.append_response(leader, true, last_new)]
+        vec![self.append_response(leader, true, last_covered)]
     }
 
     fn append_response(&self, leader: NodeId, success: bool, match_index: u64) -> Output {
