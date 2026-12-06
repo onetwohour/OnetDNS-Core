@@ -61,6 +61,32 @@ fn an_isolated_node_rejoins_without_unseating_the_leader() {
 }
 
 #[test]
+/// Its heartbeats would keep the others from electing a leader that can commit.
+fn a_leader_that_no_majority_answers_steps_down() {
+    let mut cluster = Cluster::new(3);
+    let leader = elect(&mut cluster);
+    let others: Vec<NodeId> = (1..=3).filter(|id| *id != leader).collect();
+    for _ in 0..100 {
+        cluster.step(|_| true, |from, to| (from, to) != (others[0], leader));
+        assert!(
+            cluster.node(leader).is_leader(),
+            "한 노드만 답해도 과반이다"
+        );
+    }
+    for _ in 0..100 {
+        cluster.step(|_| true, |_, to| to != leader);
+    }
+    assert!(!cluster.node(leader).is_leader());
+    assert_eq!(cluster.leaders_in(&others).len(), 1);
+
+    let none = HashSet::new();
+    for _ in 0..100 {
+        cluster.step_all(&none);
+    }
+    assert_eq!(cluster.leader(), cluster.node(leader).leader());
+}
+
+#[test]
 fn a_follower_that_hears_its_leader_refuses_pre_votes() {
     let mut cluster = Cluster::new(3);
     let leader = elect(&mut cluster);

@@ -179,6 +179,7 @@ impl RaftNode {
         let Some(peer) = self.peer_mut(from) else {
             return Vec::new();
         };
+        peer.heard = true;
         let due = if success {
             let known = peer.matched;
             peer.matched = match_index.min(last).max(known);

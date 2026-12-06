@@ -248,13 +248,14 @@ impl RaftNode {
         if self.role != Role::Leader || term != self.current_term {
             return Vec::new();
         }
-        if self.snapshot_index() != last_included_index {
-            return Vec::new();
-        }
-        let last = self.last_index();
+        let (covered, last) = (self.snapshot_index(), self.last_index());
         let Some(peer) = self.peer_mut(from) else {
             return Vec::new();
         };
+        peer.heard = true;
+        if last_included_index != covered {
+            return Vec::new();
+        }
         let due = if installed {
             peer.snapshot_offset = 0;
             peer.matched = last_included_index.max(peer.matched);

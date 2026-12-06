@@ -128,8 +128,32 @@ impl RaftNode {
         if self.persist().is_err() {
             return Vec::new();
         }
+        self.election_elapsed = 0;
         self.heartbeat_elapsed = 0;
         self.broadcast_append()
+    }
+
+    /// A leader that no majority answers cannot commit, and its heartbeats would keep the others
+    /// from electing one that can.
+    pub(super) fn check_quorum(&mut self) {
+        let heard = self.peers.iter().filter(|peer| peer.heard).count() + 1;
+        if heard < self.quorum() {
+            onetdns_core::warn!(
+                event = "raft.quorum_lost",
+                node = self.id,
+                term = self.current_term,
+                heard = heard,
+                "Too few nodes answer; stepping down as Raft leader"
+            );
+            self.role = Role::Follower;
+            self.leader_id = None;
+            self.reset_election_timeout();
+            return;
+        }
+        self.election_elapsed = 0;
+        for peer in &mut self.peers {
+            peer.heard = false;
+        }
     }
 
     /// Votes only for a candidate whose log is at least as up to date; this keeps committed entries

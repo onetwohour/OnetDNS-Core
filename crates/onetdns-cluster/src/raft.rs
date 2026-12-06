@@ -163,6 +163,8 @@ struct Peer {
     matched: u64,
     /// How much of the snapshot it has received.
     snapshot_offset: u64,
+    /// Answered since the last quorum check.
+    heard: bool,
 }
 
 impl Peer {
@@ -172,6 +174,7 @@ impl Peer {
             next: 1,
             matched: 0,
             snapshot_offset: 0,
+            heard: false,
         }
     }
 }
@@ -192,7 +195,7 @@ pub struct RaftNode {
     /// The term a pre-vote round asks about, and who granted it.
     pre_votes: Option<(u64, HashSet<NodeId>)>,
 
-    /// Ticks since the leader was last heard from.
+    /// Ticks since the leader was last heard from; on the leader, since its last quorum check.
     election_elapsed: u32,
     heartbeat_elapsed: u32,
     /// Randomized per node so nodes do not all stand at once.
@@ -430,6 +433,13 @@ impl RaftNode {
         }
         match self.role {
             Role::Leader => {
+                self.election_elapsed = self.election_elapsed.saturating_add(1);
+                if self.election_elapsed >= self.election_timeout_ceiling() {
+                    self.check_quorum();
+                    if self.role != Role::Leader {
+                        return Vec::new();
+                    }
+                }
                 self.heartbeat_elapsed = self.heartbeat_elapsed.saturating_add(1);
                 if self.heartbeat_elapsed >= self.cfg.heartbeat.max(1) {
                     self.heartbeat_elapsed = 0;

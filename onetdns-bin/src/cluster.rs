@@ -431,7 +431,7 @@ fn cluster_not_leader_message(leader: Option<u64>) -> String {
         Some(id) => format!(
             "This node is not the Raft leader, so cluster-wide settings cannot be changed here; make the change on the dashboard of node {id}, the current leader"
         ),
-        None => "A Raft leader election is in progress, so cluster-wide settings cannot be changed; try again shortly".to_string(),
+        None => "The cluster has no Raft leader, so cluster-wide settings cannot be changed; a majority of its nodes must be connected to elect one".to_string(),
     }
 }
 

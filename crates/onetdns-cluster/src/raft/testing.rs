@@ -24,11 +24,25 @@ impl Cluster {
     }
 
     pub(super) fn step_all(&mut self, dropped: &HashSet<NodeId>) {
+        let up = |id| !dropped.contains(&id);
+        self.step(up, |from, to| up(from) && up(to));
+    }
+
+    pub(super) fn step_partitioned(&mut self, groups: &[Vec<NodeId>]) {
+        let group_of = |id: NodeId| groups.iter().position(|g| g.contains(&id));
+        self.step(|_| true, |from, to| group_of(from) == group_of(to));
+    }
+
+    /// Ticks the nodes that are `up`, then delivers what `passes` from one node to another until
+    /// nothing is left to send.
+    pub(super) fn step(
+        &mut self,
+        up: impl Fn(NodeId) -> bool,
+        passes: impl Fn(NodeId, NodeId) -> bool,
+    ) {
         let mut queue = Vec::new();
-        for node in &mut self.nodes {
-            if !dropped.contains(&node.id()) {
-                queue.extend(node.tick().into_iter().map(|out| (node.id(), out)));
-            }
+        for node in self.nodes.iter_mut().filter(|node| up(node.id())) {
+            queue.extend(node.tick().into_iter().map(|out| (node.id(), out)));
         }
         for _ in 0..100 {
             if queue.is_empty() {
@@ -36,7 +50,7 @@ impl Cluster {
             }
             let mut next = Vec::new();
             for (from, output) in queue.drain(..) {
-                if dropped.contains(&from) || dropped.contains(&output.to) {
+                if !passes(from, output.to) {
                     continue;
                 }
                 let index = self.idx(output.to);
@@ -62,33 +76,6 @@ impl Cluster {
             Some(leaders[0])
         } else {
             None
-        }
-    }
-
-    pub(super) fn step_partitioned(&mut self, groups: &[Vec<NodeId>]) {
-        let group_of = |id: NodeId| groups.iter().position(|g| g.contains(&id));
-        let mut queue = Vec::new();
-        for node in &mut self.nodes {
-            queue.extend(node.tick().into_iter().map(|out| (node.id(), out)));
-        }
-        for _ in 0..100 {
-            if queue.is_empty() {
-                break;
-            }
-            let mut next = Vec::new();
-            for (from, output) in queue.drain(..) {
-                if group_of(from) != group_of(output.to) {
-                    continue;
-                }
-                let index = self.idx(output.to);
-                next.extend(
-                    self.nodes[index]
-                        .step(from, output.msg)
-                        .into_iter()
-                        .map(|out| (output.to, out)),
-                );
-            }
-            queue = next;
         }
     }
 
