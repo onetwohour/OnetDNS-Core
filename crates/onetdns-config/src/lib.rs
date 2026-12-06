@@ -21,7 +21,7 @@ pub use settings::{
     dns_endpoint_conflicts, parse_oblivious_upstream_path, parse_update_rtype,
     redact_url_credentials, AclUnlisted, BackendKind, BlockResponseKind, ClientConfig, ConfigError,
     CookieMode, DynamicRecord, EcsMode, LocalAnswer, LocalZone, LocalZoneKind, NotifyTarget,
-    ObliviousUpstreamPath, OhttpRelay, PolicyRule, Rewrite, ScheduleWindow, SecondaryZone,
-    SplitTarget, StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule, UpstreamStrategy,
-    UserConfig, ViewConfig, WasmPluginConfig, ZoneConfig,
+    ObliviousUpstreamPath, OhttpRelay, PolicyRule, RaftPeer, Rewrite, ScheduleWindow,
+    SecondaryZone, SplitTarget, StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule,
+    UpstreamStrategy, UserConfig, ViewConfig, WasmPluginConfig, ZoneConfig,
 };

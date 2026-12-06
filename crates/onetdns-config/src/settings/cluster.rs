@@ -1,5 +1,6 @@
 //! Cluster keys: peers and Raft.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 
 use onetdns_core::from_hex_array;
@@ -7,7 +8,68 @@ use onetdns_core::from_hex_array;
 use super::load::ConfigError;
 use crate::keys::Config;
 
+/// Another Raft node, as a `cluster_raft_peers` entry names it.
+pub struct RaftPeer {
+    pub id: u64,
+    pub address: SocketAddr,
+    pub public_key: [u8; 32],
+}
+
+impl RaftPeer {
+    fn parse(entry: &str) -> Result<Self, ConfigError> {
+        let Some((id, rest)) = entry.split_once('@') else {
+            return Err(ConfigError::Invalid(format!(
+                "Write each `cluster_raft_peers` entry as `node-number@IP-address:port#public-key`: '{entry}'"
+            )));
+        };
+        let Some((address, public_key)) = rest.split_once('#') else {
+            return Err(ConfigError::Invalid(format!(
+                "Each cluster_raft_peers entry needs a 64-digit hex public key for node authentication: '{entry}'"
+            )));
+        };
+        let Ok(id) = id.trim().parse() else {
+            return Err(ConfigError::Invalid(format!(
+                "Invalid node ID in cluster_raft_peers: '{entry}'"
+            )));
+        };
+        let Ok(address) = address.trim().parse() else {
+            return Err(ConfigError::Invalid(format!(
+                "Write `cluster_raft_peers` entries as `node-number@numeric-IP:port#public-key`, which needs no operating system DNS lookup: '{entry}'"
+            )));
+        };
+        let Some(public_key) = from_hex_array(public_key.trim()) else {
+            return Err(ConfigError::Invalid(format!(
+                "The public key in `cluster_raft_peers` must be a 64-digit hex Ed25519 public key: '{entry}'"
+            )));
+        };
+        Ok(Self {
+            id,
+            address,
+            public_key,
+        })
+    }
+}
+
 impl Config {
+    pub fn raft_listen(&self) -> Result<SocketAddr, ConfigError> {
+        self.cluster_raft_listen
+            .as_deref()
+            .and_then(|address| address.trim().parse().ok())
+            .ok_or_else(|| {
+                ConfigError::Invalid(
+                    "Set `cluster_raft_listen` to a numeric IP address and port that need no operating system DNS lookup"
+                        .into(),
+                )
+            })
+    }
+
+    pub fn raft_peers(&self) -> Result<Vec<RaftPeer>, ConfigError> {
+        self.cluster_raft_peers
+            .iter()
+            .map(|entry| RaftPeer::parse(entry))
+            .collect()
+    }
+
     pub(super) fn check_cluster(&self) -> Result<(), ConfigError> {
         for peer in &self.cluster_peers {
             validate_cluster_peer_url(peer)?;
@@ -19,17 +81,7 @@ impl Config {
                     "With Raft, set `cluster_node_id` to a nonzero node number".into(),
                 ));
             }
-            if self
-                .cluster_raft_listen
-                .as_deref()
-                .and_then(|address| address.trim().parse::<SocketAddr>().ok())
-                .is_none()
-            {
-                return Err(ConfigError::Invalid(
-                    "Set `cluster_raft_listen` to a numeric IP address and port that need no operating system DNS lookup"
-                        .into(),
-                ));
-            }
+            self.raft_listen()?;
             if self.cluster_raft_secret.len() < 32 {
                 return Err(ConfigError::Invalid(
                     "With Raft, set `cluster_raft_secret` to at least 32 bytes".into(),
@@ -41,46 +93,22 @@ impl Config {
                         .into(),
                 ));
             }
-            let mut peer_ids = std::collections::HashSet::new();
-            let mut peer_pubkeys = std::collections::HashSet::new();
-            for peer in &self.cluster_raft_peers {
-                let Some((id, rest)) = peer.split_once('@') else {
+            let mut ids = HashSet::new();
+            let mut public_keys = HashSet::new();
+            for RaftPeer { id, public_key, .. } in self.raft_peers()? {
+                if id == 0 || id == self.cluster_node_id {
                     return Err(ConfigError::Invalid(format!(
-                        "Write each `cluster_raft_peers` entry as `node-number@IP-address:port#public-key`: '{peer}'"
-                    )));
-                };
-                let Some((addr, pubkey)) = rest.split_once('#') else {
-                    return Err(ConfigError::Invalid(format!(
-                        "Each cluster_raft_peers entry needs a 64-digit hex public key for node authentication: '{peer}'"
-                    )));
-                };
-                let Ok(id) = id.trim().parse::<u64>() else {
-                    return Err(ConfigError::Invalid(format!(
-                        "Invalid node ID in cluster_raft_peers: '{peer}'"
-                    )));
-                };
-                if id == 0
-                    || id == self.cluster_node_id
-                    || addr.trim().parse::<SocketAddr>().is_err()
-                {
-                    return Err(ConfigError::Invalid(format!(
-                        "Write `cluster_raft_peers` entries as `node-number@numeric-IP:port#public-key`, which needs no operating system DNS lookup: '{peer}'"
+                        "The node number in a `cluster_raft_peers` entry cannot be 0 or this node's own: {id}"
                     )));
                 }
-                if from_hex_array::<32>(pubkey.trim()).is_none() {
-                    return Err(ConfigError::Invalid(format!(
-                        "The public key in `cluster_raft_peers` must be a 64-digit hex Ed25519 public key: '{peer}'"
-                    )));
-                }
-                if !peer_ids.insert(id) {
+                if !ids.insert(id) {
                     return Err(ConfigError::Invalid(format!(
                         "The same node ID appears twice in cluster_raft_peers: {id}"
                     )));
                 }
-
-                if !peer_pubkeys.insert(pubkey.trim().to_ascii_lowercase()) {
+                if !public_keys.insert(public_key) {
                     return Err(ConfigError::Invalid(format!(
-                        "Several nodes in cluster_raft_peers use the same public key: '{peer}'"
+                        "Several nodes in cluster_raft_peers use the same public key: node {id}"
                     )));
                 }
             }

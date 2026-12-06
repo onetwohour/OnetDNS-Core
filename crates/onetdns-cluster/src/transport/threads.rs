@@ -1,81 +1,79 @@
-//! The threads a running node owns and what they wait on.
+//! The threads of a running node and what they wait on.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Condvar, Mutex};
+use std::thread::{Builder, JoinHandle};
+use std::time::Duration;
 
-pub(super) type RuntimeThreads = Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>;
+use onetdns_core::MutexExt;
 
-pub(super) fn track_thread(threads: &RuntimeThreads, thread: std::thread::JoinHandle<()>) {
-    let mut guard = lock(threads);
+#[derive(Default)]
+pub(super) struct Threads(Mutex<Vec<JoinHandle<()>>>);
 
-    guard.retain(|handle| !handle.is_finished());
-    guard.push(thread);
-}
-
-/// Must finish on reload: a thread left behind keeps the next generation from opening the same
-/// port.
-pub(super) fn join_threads(threads: &RuntimeThreads) {
-    loop {
-        let batch = {
-            let mut threads = lock(threads);
-            std::mem::take(&mut *threads)
-        };
-        if batch.is_empty() {
-            break;
-        }
-        for thread in batch {
-            let _ = thread.join();
-        }
+impl Threads {
+    pub(super) fn spawn(
+        &self,
+        name: &str,
+        body: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
+        let thread = Builder::new()
+            .name(name.into())
+            .spawn(body)
+            .map_err(|error| format!("Could not start the {name} thread: {error}"))?;
+        let mut threads = self.0.lock_recover();
+        threads.retain(|thread| !thread.is_finished());
+        threads.push(thread);
+        Ok(())
     }
-}
 
-/// Cleans up threads already started when startup fails. Call `disarm` on success, or cleanup runs
-/// after a good start too.
-pub(super) struct RuntimeStartupGuard {
-    pub(super) shutdown: Arc<AtomicBool>,
-    pub(super) threads: RuntimeThreads,
-    pub(super) armed: bool,
-}
-
-impl RuntimeStartupGuard {
-    pub(super) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for RuntimeStartupGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.shutdown.store(true, Ordering::Relaxed);
-            join_threads(&self.threads);
+    /// Must finish on reload: a thread left behind keeps the next generation from opening the same
+    /// port.
+    pub(super) fn join(&self) {
+        loop {
+            let threads = std::mem::take(&mut *self.0.lock_recover());
+            if threads.is_empty() {
+                return;
+            }
+            for thread in threads {
+                let _ = thread.join();
+            }
         }
     }
 }
 
-/// Recovers poisoned locks so one thread's panic does not stall the cluster.
-pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|error| error.into_inner())
+/// Counts the signals that the node moved. A thread reads the count before it looks at the node,
+/// so a signal that comes between the look and the wait is not lost.
+#[derive(Default)]
+pub(super) struct Progress {
+    signals: Mutex<u64>,
+    signalled: Condvar,
 }
 
-/// Sleeps in short steps so shutdown is noticed promptly. Returns true when shutdown was requested.
-pub(super) fn wait_for_shutdown(duration: Duration, shutdown: &AtomicBool) -> bool {
-    let deadline = Instant::now().checked_add(duration);
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return true;
-        }
-        let Some(remaining) = deadline.and_then(|end| end.checked_duration_since(Instant::now()))
-        else {
-            return false;
-        };
-        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+impl Progress {
+    pub(super) fn signal(&self) {
+        let mut signals = self.signals.lock_recover();
+        *signals = signals.wrapping_add(1);
+        self.signalled.notify_all();
     }
-}
 
-pub(super) fn signal_progress(progress: &Arc<(Mutex<u64>, Condvar)>) {
-    let (generation, condition) = &**progress;
-    let mut value = lock(generation);
-    *value = value.wrapping_add(1);
-    condition.notify_all();
+    pub(super) fn count(&self) -> u64 {
+        *self.signals.lock_recover()
+    }
+
+    /// Returns on the first signal after `seen`.
+    pub(super) fn wait_past(&self, seen: u64) {
+        let signals = self.signals.lock_recover();
+        drop(
+            self.signalled
+                .wait_while(signals, |signals| *signals == seen),
+        );
+    }
+
+    /// Like `wait_past`, for at most `timeout`.
+    pub(super) fn wait_past_within(&self, seen: u64, timeout: Duration) {
+        let signals = self.signals.lock_recover();
+        drop(
+            self.signalled
+                .wait_timeout_while(signals, timeout, |signals| *signals == seen),
+        );
+    }
 }

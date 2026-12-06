@@ -1,10 +1,13 @@
 //! Raft cluster runtime and config writes routed through the cluster.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_config::Config;
+use onetdns_cluster::transport::{Peer, RaftHandle, RaftServer, StateMachine};
+use onetdns_config::{Config, RaftPeer};
 use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
@@ -23,9 +26,8 @@ use crate::{config_keys, generation::ConfigTextSlot, http, native, threads};
 #[derive(Clone, PartialEq, Eq)]
 struct RaftRuntimeIdentity {
     node_id: u64,
-    listen: String,
-    /// Node ID, address, and public key of each other node.
-    peers: Vec<(u64, String, [u8; 32])>,
+    listen: SocketAddr,
+    peers: HashMap<u64, Peer>,
     /// Must differ per node.
     node_seed: [u8; 32],
     /// Fingerprint of the cluster secret, for spotting config changes.
@@ -132,10 +134,34 @@ impl RaftApplyContext {
     }
 }
 
+/// The config keys the cluster agreed on, applied to this node's config file.
+struct ReplicatedConfig {
+    context: Arc<RaftApplyContext>,
+    snapshot: RaftConfigSnapshot,
+}
+
+impl StateMachine for ReplicatedConfig {
+    fn apply(&mut self, entry: &[u8]) -> Result<(), String> {
+        self.context.apply_command(entry)?;
+        self.snapshot.merge_command(entry)
+    }
+
+    fn snapshot(&self) -> Result<Vec<u8>, String> {
+        self.snapshot.encode()
+    }
+
+    fn install(&mut self, snapshot: &[u8]) -> Result<(), String> {
+        let next = RaftConfigSnapshot::decode(snapshot)?;
+        self.context.apply_patch(&next.patch())?;
+        self.snapshot = next;
+        Ok(())
+    }
+}
+
 struct RaftRuntime {
     identity: RaftRuntimeIdentity,
     apply: Arc<RaftApplyContext>,
-    handle: onetdns_cluster::transport::RaftHandle,
+    handle: RaftHandle,
 }
 
 static RAFT: std::sync::OnceLock<Mutex<Option<RaftRuntime>>> = std::sync::OnceLock::new();
@@ -145,7 +171,7 @@ fn raft_slot() -> &'static Mutex<Option<RaftRuntime>> {
 }
 
 /// None when not running.
-pub fn raft_handle() -> Option<onetdns_cluster::transport::RaftHandle> {
+pub fn raft_handle() -> Option<RaftHandle> {
     raft_slot()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -184,24 +210,21 @@ pub(crate) fn ensure_raft_runtime(
     reload: Arc<std::sync::atomic::AtomicBool>,
     hot_apply: HotConfigApply,
 ) -> Result<(), String> {
-    let listen = cfg
-        .cluster_raft_listen
-        .clone()
-        .ok_or("Raft is enabled but no listen address (cluster_raft_listen) is set")?;
-    let mut peers: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
-    let mut peer_keys: std::collections::HashMap<u64, [u8; 32]> = std::collections::HashMap::new();
-    let mut ids = vec![cfg.cluster_node_id];
-    for p in &cfg.cluster_raft_peers {
-        if let Some((id_s, rest)) = p.split_once('@') {
-            if let Some((addr, pubkey)) = rest.split_once('#') {
-                let key = from_hex_array::<32>(pubkey.trim());
-                if let (Ok(id), Some(pk)) = (id_s.trim().parse::<u64>(), key) {
-                    peers.insert(id, addr.trim().to_string());
-                    peer_keys.insert(id, pk);
-                    ids.push(id);
-                }
-            }
-        }
+    let listen = cfg.raft_listen().map_err(|error| error.to_string())?;
+    let mut peers = HashMap::new();
+    for peer in cfg.raft_peers().map_err(|error| error.to_string())? {
+        let RaftPeer {
+            id,
+            address,
+            public_key,
+        } = peer;
+        peers.insert(
+            id,
+            Peer {
+                address,
+                public_key,
+            },
+        );
     }
     let node_seed = from_hex_array::<32>(cfg.cluster_raft_node_key.trim()).ok_or(
         "cluster_raft_node_key must be a 32-byte Ed25519 seed written as 64 hexadecimal digits",
@@ -218,15 +241,10 @@ pub(crate) fn ensure_raft_runtime(
         .unwrap_or_else(|| {
             std::path::PathBuf::from(format!("onetdns.raft-{}.state", cfg.cluster_node_id))
         });
-    let mut identity_peers = peers
-        .iter()
-        .filter_map(|(id, address)| peer_keys.get(id).map(|key| (*id, address.clone(), *key)))
-        .collect::<Vec<_>>();
-    identity_peers.sort_unstable_by_key(|(id, _, _)| *id);
     let identity = RaftRuntimeIdentity {
         node_id: cfg.cluster_node_id,
-        listen: listen.clone(),
-        peers: identity_peers,
+        listen,
+        peers: peers.clone(),
         node_seed,
         secret_digest: Sha256::digest(cfg.cluster_raft_secret.as_bytes()).into(),
         state_path: state_path.clone(),
@@ -255,17 +273,16 @@ pub(crate) fn ensure_raft_runtime(
         previous.handle.shutdown();
     }
 
-    let apply_context = Arc::new(RaftApplyContext::new(
+    let context = Arc::new(RaftApplyContext::new(
         path.clone(),
         prev,
         applied,
         generation.clone(),
     ));
-    let changed_during_start =
-        apply_context.install_generation(expected_text, generation.clone())?;
+    let changed_during_start = context.install_generation(expected_text, generation.clone())?;
     let node = onetdns_cluster::RaftNode::new_persistent(
         cfg.cluster_node_id,
-        ids,
+        peers.keys().copied().collect(),
         onetdns_cluster::Config {
             election_base: 10,
             heartbeat: 3,
@@ -278,73 +295,34 @@ pub(crate) fn ensure_raft_runtime(
             state_path.display()
         )
     })?;
-    let mut initial_snapshot = if let Some(snapshot) = node.snapshot() {
-        RaftConfigSnapshot::decode(&snapshot.data)?
-    } else {
-        RaftConfigSnapshot::default()
+    let mut snapshot = match node.snapshot() {
+        Some(snapshot) => RaftConfigSnapshot::decode(&snapshot.data)?,
+        None => RaftConfigSnapshot::default(),
     };
     for entry in node.applied_entries_after_snapshot() {
         if !entry.data.is_empty() {
-            initial_snapshot.merge_command(&entry.data)?;
+            snapshot.merge_command(&entry.data)?;
         }
     }
-    let snapshot_state = Arc::new(Mutex::new(initial_snapshot));
-
-    let apply_state = snapshot_state.clone();
-    let apply_context_for_entry = apply_context.clone();
-    let apply: Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync> = Box::new(move |data| {
-        apply_context_for_entry.apply_command(data)?;
-        apply_state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .merge_command(data)
-    });
-    let snapshot_for_create = snapshot_state.clone();
-    let create_snapshot: Box<dyn Fn() -> Result<Vec<u8>, String> + Send + Sync> =
-        Box::new(move || {
-            snapshot_for_create
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .encode()
-        });
-    let install_state = snapshot_state.clone();
-    let apply_context_for_snapshot = apply_context.clone();
-    let install_snapshot: Box<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync> =
-        Box::new(move |data| {
-            let next = RaftConfigSnapshot::decode(data)?;
-            apply_context_for_snapshot.apply_patch(&next.patch())?;
-            *install_state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()) = next;
-            Ok(())
-        });
-    let listener = listen
-        .parse::<std::net::SocketAddr>()
-        .map_err(|_| format!("Invalid Raft listen address (numeric IP:port required): {listen}"))
-        .and_then(|address| {
-            std::net::TcpListener::bind(address).map_err(|error| {
-                format!("Could not open the Raft listening address {address}: {error}")
-            })
-        })
-        .map_err(|error| format!("Could not start Raft: {error}"))?;
-    let handle = onetdns_cluster::transport::RaftServer::spawn(
-        cfg.cluster_node_id,
-        crate::update::VERSION,
+    let listener = std::net::TcpListener::bind(listen)
+        .map_err(|error| format!("Could not open the Raft listening address {listen}: {error}"))?;
+    let handle = RaftServer {
+        version: crate::update::VERSION,
         listener,
         peers,
         node,
-        50,
-        cfg.cluster_raft_secret.as_bytes().to_vec(),
-        node_seed,
-        peer_keys,
-        apply,
-        create_snapshot,
-        install_snapshot,
-    )
+        tick: Duration::from_millis(50),
+        secret: cfg.cluster_raft_secret.as_bytes(),
+        seed: &node_seed,
+    }
+    .spawn(ReplicatedConfig {
+        context: context.clone(),
+        snapshot,
+    })
     .map_err(|error| format!("Could not start Raft: {error}"))?;
     *raft_slot().lock_recover() = Some(RaftRuntime {
         identity,
-        apply: apply_context,
+        apply: context,
         handle,
     });
     onetdns_core::info!(event = "raft.consensus_started",

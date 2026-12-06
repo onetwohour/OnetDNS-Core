@@ -20,7 +20,6 @@ const OVER: &[(&str, usize)] = &[
     ("crates/onetdns-tls/src/msg.rs", 1675),
     ("crates/onetdns-tls/src/x509.rs", 1589),
     ("onetdns-bin/src/cache.rs", 2765),
-    ("onetdns-bin/src/cluster.rs", 1514),
     ("onetdns-bin/src/dhcp6.rs", 2910),
     ("onetdns-bin/src/filters.rs", 2286),
     ("onetdns-bin/src/http.rs", 1618),

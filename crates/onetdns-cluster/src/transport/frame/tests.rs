@@ -1,86 +1,115 @@
 use super::*;
-use chacha20poly1305::aead::Aead;
-use ed25519_dalek::{Signature, Verifier};
 
 use crate::raft::Msg;
 use crate::transport::encode_msg;
-use crate::transport::testing::TEST_VERSION;
+use crate::transport::testing::{peer, seed, TEST_VERSION};
 
-#[test]
-/// Senders must not copy the AEAD and private key bytes once per node.
-fn frame_sealer_shares_cipher_and_signing_key() {
-    let cipher = Arc::new(raft_cipher(&[7u8; 32]).unwrap());
-    let signing = Arc::new(SigningKey::from_bytes(&[5u8; 32]));
-    let sealer =
-        FrameSealer::new(cipher.clone(), signing.clone(), [3u8; 32], 77, TEST_VERSION).unwrap();
+const SECRET: [u8; 32] = [7; 32];
 
-    assert!(Arc::ptr_eq(&cipher, &sealer.cipher));
-    assert!(Arc::ptr_eq(&signing, &sealer.signing_key));
+/// The keys of node `id` in the cluster of `members`.
+fn keys(id: NodeId, members: &[NodeId]) -> FrameKeys {
+    FrameKeys::new(id, &SECRET, &seed(id), &others(id, members)).unwrap()
+}
+
+fn others(id: NodeId, members: &[NodeId]) -> HashMap<NodeId, Peer> {
+    members
+        .iter()
+        .filter(|member| **member != id)
+        .map(|&member| (member, peer(member, "127.0.0.1:1".parse().unwrap())))
+        .collect()
+}
+
+fn sealer(keys: FrameKeys) -> FrameSealer {
+    FrameSealer::new(Arc::new(keys), TEST_VERSION, 77).unwrap()
+}
+
+fn opens(keys: &FrameKeys, mut framed: &[u8]) -> Option<(NodeId, String, Vec<u8>)> {
+    let mut buffer = Vec::new();
+    let frame = keys.read(&mut framed, &mut buffer)?;
+    Some((frame.from, frame.version.into(), frame.message.into()))
 }
 
 #[test]
 fn raft_frame_encrypts_and_authenticates_payload() {
-    let secret = [7u8; 32];
-    let signing = SigningKey::from_bytes(&[5u8; 32]);
-    let verifying = signing.verifying_key();
-    let sealer = FrameSealer::new(
-        Arc::new(raft_cipher(&secret).unwrap()),
-        Arc::new(signing),
-        [3u8; 32],
-        77,
-        TEST_VERSION,
-    )
-    .unwrap();
     let message = encode_msg(&Msg::RequestVoteResp {
         term: 3,
         granted: true,
     });
-    let framed = sealer.frame(9, 10, &message).unwrap();
-    assert!(!framed
-        .windows(message.len())
-        .any(|window| window == message));
-    assert!(
-        !framed
-            .windows(TEST_VERSION.len())
-            .any(|window| window == TEST_VERSION.as_bytes()),
-        "제품 버전은 봉한 본문 안에만 있어야 합니다"
-    );
+    let framed = sealer(keys(9, &[9, 10])).seal(10, &message).unwrap();
+    for secret in [message.as_slice(), TEST_VERSION.as_bytes()] {
+        assert!(
+            !framed.windows(secret.len()).any(|window| window == secret),
+            "메시지와 제품 버전은 봉한 본문 안에만 있어야 합니다"
+        );
+    }
 
     let length = u32::from_be_bytes(framed[..4].try_into().unwrap()) as usize;
     assert_eq!(length, framed.len() - 4);
-    let body = &framed[4..];
-    assert_eq!(body[0], RAFT_FRAME_VERSION);
-    let sender: [u8; 8] = body[1..9].try_into().unwrap();
-    let receiver: [u8; 8] = body[9..17].try_into().unwrap();
-    assert_eq!(u64::from_be_bytes(sender), 9);
-    assert_eq!(u64::from_be_bytes(receiver), 10);
-    let nonce: [u8; RAFT_NONCE_LEN] = body[17..17 + RAFT_NONCE_LEN].try_into().unwrap();
-
-    let sig_start = body.len() - RAFT_SIG_LEN;
-    let sig: [u8; RAFT_SIG_LEN] = body[sig_start..].try_into().unwrap();
-    let mut signature_input = Vec::from([3u8; 32]);
-    signature_input.extend_from_slice(&body[..sig_start]);
-    verifying
-        .verify(&signature_input, &Signature::from_bytes(&sig))
-        .expect("노드 서명이 유효해야");
-
-    let header_end = 17 + RAFT_NONCE_LEN;
-    let aad = frame_aad(&[3u8; 32], &body[..header_end]);
-    let cipher = raft_cipher(&secret).unwrap();
-    let plain = cipher
-        .decrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: &body[header_end..sig_start],
-                aad: &aad,
-            },
-        )
-        .unwrap();
-    assert_eq!(usize::from(plain[0]), TEST_VERSION.len());
+    assert_eq!(framed[4], RAFT_FRAME_VERSION);
+    assert_eq!(framed[5..13], 9u64.to_be_bytes());
+    assert_eq!(framed[13..21], 10u64.to_be_bytes());
     assert_eq!(
-        split_versioned(&plain),
-        Some((TEST_VERSION, message.as_slice()))
+        opens(&keys(10, &[9, 10]), &framed),
+        Some((9, TEST_VERSION.into(), message))
     );
+}
+
+#[test]
+fn a_frame_changed_anywhere_is_refused() {
+    let framed = sealer(keys(9, &[9, 10])).seal(10, b"message").unwrap();
+    let receiver = keys(10, &[9, 10]);
+    assert!(opens(&receiver, &framed).is_some());
+    for position in 0..framed.len() {
+        let mut changed = framed.clone();
+        changed[position] ^= 1;
+        assert_eq!(opens(&receiver, &changed), None, "바이트 {position}");
+    }
+    for length in 0..framed.len() {
+        assert_eq!(opens(&receiver, &framed[..length]), None, "{length}바이트");
+    }
+}
+
+#[test]
+fn a_frame_is_refused_by_other_nodes_and_clusters() {
+    let framed = sealer(keys(9, &[9, 10, 11])).seal(10, b"message").unwrap();
+    assert!(opens(&keys(10, &[9, 10, 11]), &framed).is_some());
+    assert_eq!(opens(&keys(11, &[9, 10, 11]), &framed), None, "받는 노드");
+    assert_eq!(
+        opens(&keys(10, &[9, 10, 12]), &framed),
+        None,
+        "비밀이 같아도 구성원이 다른 클러스터"
+    );
+    let other_secret = FrameKeys::new(10, &[8; 32], &seed(10), &others(10, &[9, 10, 11])).unwrap();
+    assert_eq!(opens(&other_secret, &framed), None, "비밀이 다른 클러스터");
+}
+
+#[test]
+/// Holding the cluster secret is not enough to pose as a node.
+fn raft_frame_signature_rejects_impersonation() {
+    let mut attacker = keys(9, &[9, 10]);
+    attacker.signing = SigningKey::from_bytes(&[1; 32]);
+    let framed = sealer(attacker).seal(10, b"message").unwrap();
+    assert_eq!(opens(&keys(10, &[9, 10]), &framed), None);
+}
+
+#[test]
+fn keys_refuse_a_weak_secret_and_shared_identities() {
+    let refused = |secret: &[u8], peers: &HashMap<NodeId, Peer>| {
+        FrameKeys::new(9, secret, &seed(9), peers).is_err()
+    };
+    let peers = others(9, &[9, 10]);
+    assert!(!refused(&SECRET, &peers));
+    assert!(refused(&SECRET[..31], &peers), "32바이트보다 짧은 비밀");
+
+    let mut own_id = peers.clone();
+    own_id.insert(9, peer(11, "127.0.0.1:1".parse().unwrap()));
+    assert!(refused(&SECRET, &own_id), "자기 노드 번호");
+    let mut own_key = peers.clone();
+    own_key.insert(11, peer(9, "127.0.0.1:1".parse().unwrap()));
+    assert!(refused(&SECRET, &own_key), "자기 공개 키");
+    let mut same_key = peers.clone();
+    same_key.insert(11, peer(10, "127.0.0.1:1".parse().unwrap()));
+    assert!(refused(&SECRET, &same_key), "다른 노드와 같은 공개 키");
 }
 
 #[test]
@@ -109,44 +138,15 @@ fn versioned_plaintext_rejects_malformed_versions() {
 }
 
 #[test]
-fn raft_frame_signature_rejects_impersonation() {
-    let secret = [7u8; 32];
-    let attacker = SigningKey::from_bytes(&[1u8; 32]);
-    let victim_vk = SigningKey::from_bytes(&[2u8; 32]).verifying_key();
-
-    let sealer = FrameSealer::new(
-        Arc::new(raft_cipher(&secret).unwrap()),
-        Arc::new(attacker),
-        [3u8; 32],
-        77,
-        TEST_VERSION,
-    )
-    .unwrap();
-    let framed = sealer
-        .frame(
-            9,
-            10,
-            &encode_msg(&Msg::RequestVoteResp {
-                term: 1,
-                granted: true,
-            }),
-        )
-        .unwrap();
-    let body = &framed[4..];
-    let sig_start = body.len() - RAFT_SIG_LEN;
-    let sig: [u8; RAFT_SIG_LEN] = body[sig_start..].try_into().unwrap();
-
-    let mut signature_input = Vec::from([3u8; 32]);
-    signature_input.extend_from_slice(&body[..sig_start]);
-    assert!(victim_vk
-        .verify(&signature_input, &Signature::from_bytes(&sig))
-        .is_err());
-}
-
-#[test]
 fn session_ids_preserve_the_epoch_and_randomize_the_suffix() {
-    let first = new_session_id(0x0102_0304_0506_0708).expect("OS CSPRNG");
-    let second = new_session_id(0x1112_1314_1516_1718).expect("OS CSPRNG");
+    let keys = Arc::new(keys(9, &[9, 10]));
+    let session = |boot| {
+        FrameSealer::new(keys.clone(), TEST_VERSION, boot)
+            .expect("OS CSPRNG")
+            .session
+    };
+    let first = session(0x0102_0304_0506_0708);
+    let second = session(0x1112_1314_1516_1718);
 
     assert_eq!(&first[..8], &0x0102_0304_0506_0708u64.to_be_bytes());
     assert_eq!(&second[..8], &0x1112_1314_1516_1718u64.to_be_bytes());
@@ -156,52 +156,18 @@ fn session_ids_preserve_the_epoch_and_randomize_the_suffix() {
 #[test]
 /// Wrapping around would let earlier frames be reused.
 fn frame_seq_exhaustion_is_permanent() {
-    let sealer = FrameSealer::new(
-        Arc::new(raft_cipher(&[7u8; 32]).unwrap()),
-        Arc::new(SigningKey::from_bytes(&[5u8; 32])),
-        [3u8; 32],
-        77,
-        TEST_VERSION,
-    )
-    .unwrap();
-    sealer.sequence.store(u64::MAX, Ordering::Relaxed);
+    let mut sealer = sealer(keys(9, &[9, 10]));
+    sealer.sequence = u64::MAX;
 
-    assert!(sealer.frame(1, 2, b"x").is_none());
-    assert!(sealer.frame(1, 2, b"x").is_none());
+    assert!(sealer.seal(10, b"x").is_none());
+    assert!(sealer.seal(10, b"x").is_none());
 }
 
 #[test]
-fn frame_signature_binds_destination_and_cluster_context() {
-    let secret = [7u8; 32];
-    let signing = SigningKey::from_bytes(&[5u8; 32]);
-    let verifying = signing.verifying_key();
-    let sealer = FrameSealer::new(
-        Arc::new(raft_cipher(&secret).unwrap()),
-        Arc::new(signing),
-        [3u8; 32],
-        77,
-        TEST_VERSION,
-    )
-    .unwrap();
-    let mut framed = sealer.frame(9, 10, b"message").unwrap();
-
-    framed[4 + 9 + 7] ^= 1;
-    let body = &framed[4..];
-    let sig_start = body.len() - RAFT_SIG_LEN;
-    let sig: [u8; RAFT_SIG_LEN] = body[sig_start..].try_into().unwrap();
-    let mut signature_input = Vec::from([3u8; 32]);
-    signature_input.extend_from_slice(&body[..sig_start]);
-    assert!(verifying
-        .verify(&signature_input, &Signature::from_bytes(&sig))
-        .is_err());
-
-    let original = sealer.frame(9, 10, b"message2").unwrap();
-    let body = &original[4..];
-    let sig_start = body.len() - RAFT_SIG_LEN;
-    let sig: [u8; RAFT_SIG_LEN] = body[sig_start..].try_into().unwrap();
-    let mut wrong_context = Vec::from([4u8; 32]);
-    wrong_context.extend_from_slice(&body[..sig_start]);
-    assert!(verifying
-        .verify(&wrong_context, &Signature::from_bytes(&sig))
-        .is_err());
+fn a_message_over_the_frame_limit_is_not_sealed() {
+    let mut sealer = sealer(keys(9, &[9, 10]));
+    let room = MAX_FRAME - MIN_FRAME - 1 - TEST_VERSION.len();
+    let framed = sealer.seal(10, &vec![0; room]).unwrap();
+    assert!(opens(&keys(10, &[9, 10]), &framed).is_some());
+    assert!(sealer.seal(10, &vec![0; room + 1]).is_none());
 }

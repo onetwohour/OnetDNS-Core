@@ -2,15 +2,12 @@
 
 use std::collections::HashMap;
 
-use super::frame::RAFT_NONCE_LEN;
+use super::frame::NONCE_LEN;
 use crate::raft::NodeId;
 
 /// Frames reordered within this many sequence numbers are still accepted; without a window, network
 /// reordering alone would drop good frames.
 const REPLAY_WINDOW_BITS: u64 = 128;
-
-pub(super) static REPLAY_REJECTS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 
 /// A new session (the peer restarted) opens a fresh window; within a session the sequence number
 /// and bitmap filter out frames already seen.
@@ -29,7 +26,7 @@ pub(super) struct ReplayCache {
 impl ReplayCache {
     /// Allowing a replay would let an old AppendEntries be pushed again and roll back committed
     /// entries, so anything older than the window or already seen is rejected.
-    pub(super) fn accept(&mut self, sender: NodeId, nonce: [u8; RAFT_NONCE_LEN]) -> bool {
+    pub(super) fn accept(&mut self, sender: NodeId, nonce: [u8; NONCE_LEN]) -> bool {
         let mut session = [0u8; 16];
         session.copy_from_slice(&nonce[..16]);
         let sequence = u64::from_be_bytes(nonce[16..].try_into().expect("Fixed nonce length"));
@@ -86,8 +83,8 @@ impl ReplayCache {
 mod tests {
     use super::*;
 
-    fn replay_nonce(session: u128, sequence: u64) -> [u8; RAFT_NONCE_LEN] {
-        let mut nonce = [0u8; RAFT_NONCE_LEN];
+    fn replay_nonce(session: u128, sequence: u64) -> [u8; NONCE_LEN] {
+        let mut nonce = [0u8; NONCE_LEN];
         nonce[..16].copy_from_slice(&session.to_be_bytes());
         nonce[16..].copy_from_slice(&sequence.to_be_bytes());
         nonce

@@ -1,25 +1,60 @@
 //! Proposals from this node until they commit.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::threads::{lock, signal_progress};
+use onetdns_core::MutexExt;
+
+use super::threads::Progress;
 use super::RaftHandle;
 
 pub(super) const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Counts a proposal in flight and releases it on every path, failures included.
-struct PendingProposal {
-    count: Arc<AtomicUsize>,
-    progress: Arc<(Mutex<u64>, Condvar)>,
+/// The callers waiting for their proposals. SeqCst on both fields: either a caller sees the node
+/// closed, or the node that closed sees the caller waiting.
+pub(super) struct Proposals {
+    open: AtomicBool,
+    pending: AtomicUsize,
 }
 
-impl Drop for PendingProposal {
+impl Proposals {
+    pub(super) fn new() -> Self {
+        Self {
+            open: AtomicBool::new(true),
+            pending: AtomicUsize::new(0),
+        }
+    }
+
+    /// `None` once closed.
+    fn begin<'a>(&'a self, progress: &'a Progress) -> Option<PendingProposal<'a>> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let pending = PendingProposal {
+            proposals: self,
+            progress,
+        };
+        self.open.load(Ordering::SeqCst).then_some(pending)
+    }
+
+    pub(super) fn close(&self) {
+        self.open.store(false, Ordering::SeqCst);
+    }
+
+    pub(super) fn pending(&self) -> usize {
+        self.pending.load(Ordering::SeqCst)
+    }
+}
+
+/// Counts a proposal in flight and releases it on every path, failures included.
+struct PendingProposal<'a> {
+    proposals: &'a Proposals,
+    progress: &'a Progress,
+}
+
+impl Drop for PendingProposal<'_> {
     /// The last one wakes the apply thread.
     fn drop(&mut self) {
-        if self.count.fetch_sub(1, Ordering::SeqCst) == 1 {
-            signal_progress(&self.progress);
+        if self.proposals.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.progress.signal();
         }
     }
 }
@@ -57,22 +92,17 @@ impl RaftHandle {
     /// Waits until the entry commits and returns its index. On failure the error says whether the
     /// entry might still apply.
     pub fn propose(&self, data: Vec<u8>) -> Result<u64, ProposalError> {
+        let shared = &*self.shared;
         let undetermined = |reason: &str| Err(ProposalError::Undetermined(reason.to_string()));
         let deadline = Instant::now() + PROPOSAL_TIMEOUT;
-        // SeqCst, as in `shutdown`: either this sees the node closed or the node sees this pending.
-        self.pending_proposals.fetch_add(1, Ordering::SeqCst);
-        let _pending = PendingProposal {
-            count: self.pending_proposals.clone(),
-            progress: self.progress.clone(),
-        };
-        if !self.accepting_proposals.load(Ordering::SeqCst) {
+        let Some(_pending) = shared.proposals.begin(&shared.progress) else {
             return Err(ProposalError::Rejected(
                 "Cannot propose a change to a stopped Raft node".into(),
             ));
-        }
+        };
 
-        let (index, proposal_term, outputs) = {
-            let mut node = lock(&self.node);
+        let (index, term, outputs) = {
+            let mut node = shared.node.lock_recover();
             let failed_before = node.fatal_error().is_some();
             match node.propose(data) {
                 Ok(index) => (index, node.term(), node.force_replicate()),
@@ -83,16 +113,15 @@ impl RaftHandle {
                 Err(error) => return Err(ProposalError::Rejected(error)),
             }
         };
-        self.dispatcher.dispatch(outputs);
-        signal_progress(&self.progress);
+        shared.send(outputs);
+        shared.progress.signal();
 
-        let (guard, condition) = &*self.progress;
-        let mut generation = lock(guard);
         loop {
+            let seen = shared.progress.count();
             {
-                let node = lock(&self.node);
+                let node = shared.node.lock_recover();
                 if node.last_applied() >= index {
-                    if node.entry_term(index) == proposal_term {
+                    if node.entry_term(index) == term {
                         return Ok(index);
                     }
                     return Err(ProposalError::Discarded);
@@ -104,19 +133,10 @@ impl RaftHandle {
                     return undetermined("Lost leadership before the proposal was committed");
                 }
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 return undetermined("The Raft change request was not agreed and applied in time");
-            }
-            let timeout = deadline.saturating_duration_since(now);
-            let observed = *generation;
-            let result = condition
-                .wait_timeout_while(generation, timeout, |value| *value == observed)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            generation = result.0;
-            if result.1.timed_out() {
-                return undetermined("The Raft change request was not agreed and applied in time");
-            }
+            };
+            shared.progress.wait_past_within(seen, left);
         }
     }
 }
@@ -127,22 +147,20 @@ mod tests {
 
     #[test]
     fn last_pending_proposal_wakes_apply_progress() {
-        let count = Arc::new(AtomicUsize::new(2));
-        let progress = Arc::new((Mutex::new(0), Condvar::new()));
-        let first = PendingProposal {
-            count: count.clone(),
-            progress: progress.clone(),
-        };
-        let last = PendingProposal {
-            count: count.clone(),
-            progress: progress.clone(),
-        };
+        let proposals = Proposals::new();
+        let progress = Progress::default();
+        let first = proposals.begin(&progress).unwrap();
+        let last = proposals.begin(&progress).unwrap();
 
         drop(first);
-        assert_eq!(count.load(Ordering::Acquire), 1);
-        assert_eq!(*lock(&progress.0), 0, "아직 제안이 남으면 깨우지 않습니다");
+        assert_eq!(proposals.pending(), 1);
+        assert_eq!(progress.count(), 0, "아직 제안이 남으면 깨우지 않습니다");
         drop(last);
-        assert_eq!(count.load(Ordering::Acquire), 0);
-        assert_eq!(*lock(&progress.0), 1, "마지막 제안이 apply를 깨웁니다");
+        assert_eq!(proposals.pending(), 0);
+        assert_eq!(progress.count(), 1, "마지막 제안이 apply를 깨웁니다");
+
+        proposals.close();
+        assert!(proposals.begin(&progress).is_none());
+        assert_eq!(proposals.pending(), 0);
     }
 }

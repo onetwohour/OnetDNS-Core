@@ -1,6 +1,6 @@
 //! Raft messages as bytes.
 
-use super::frame::MAX_RAFT_FRAME;
+use super::frame::MAX_FRAME;
 use crate::raft::{LogEntry, Msg, SNAPSHOT_CHUNK_BYTES};
 
 const MAX_RAFT_ENTRIES: usize = 4096;
@@ -91,7 +91,7 @@ pub(super) fn try_encode_msg(message: &Msg) -> Option<Vec<u8>> {
                 put_u64(&mut out, entry.index);
                 out.extend_from_slice(&u32::try_from(entry.data.len()).ok()?.to_be_bytes());
                 out.extend_from_slice(&entry.data);
-                if out.len() > MAX_RAFT_FRAME.saturating_sub(64) {
+                if out.len() > MAX_FRAME.saturating_sub(64) {
                     return None;
                 }
             }
@@ -148,7 +148,7 @@ pub(super) fn try_encode_msg(message: &Msg) -> Option<Vec<u8>> {
 /// secret may be faulty or compromised. Every count and size limit is checked and trailing bytes
 /// are rejected.
 pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
-    if bytes.len() > MAX_RAFT_FRAME {
+    if bytes.len() > MAX_FRAME {
         return None;
     }
     let tag = *bytes.first()?;

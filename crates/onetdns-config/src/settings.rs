@@ -25,6 +25,7 @@ pub use choices::{
     AclUnlisted, BackendKind, BlockResponseKind, CookieMode, EcsMode, SplitTarget, UpdateChannel,
     UpstreamStrategy,
 };
+pub use cluster::RaftPeer;
 pub(crate) use entries::WASM_FAIL_MODE_VALUES;
 pub use entries::{
     ClientConfig, DynamicRecord, LocalAnswer, LocalZone, LocalZoneKind, NotifyTarget, OhttpRelay,
