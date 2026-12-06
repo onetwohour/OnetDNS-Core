@@ -11,6 +11,7 @@ mod store;
 #[cfg(test)]
 mod testing;
 
+pub(crate) use addresses::FreeAddresses;
 pub use message::{valid_hostname, ClientIdentity};
 pub(crate) use names::hostname_key;
 pub use names::LeaseNameIndex;

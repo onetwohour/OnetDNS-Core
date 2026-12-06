@@ -4,6 +4,8 @@
 //! The protocol has no authentication, so limits are the whole defense: without caps on client ID
 //! length and lease count, made-up IDs could exhaust every address and all memory.
 
+use crate::dhcp::FreeAddresses;
+use onetdns_core::admission::shrink_if_sparse;
 use onetdns_core::{from_hex, from_hex_array, push_hex, to_hex, unix_now};
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv6Addr, SocketAddr};
@@ -34,9 +36,8 @@ const MAX_RESPONSE_IA_COUNT: usize =
     (MAX_STANDARD_IPV6_UDP_PAYLOAD - 4) / IA_NA_ADDRESS_RESPONSE_WIRE_LEN;
 /// Link-local group where directly attached clients find relays and servers.
 const DHCP6_CLIENT_MULTICAST: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2);
-/// Fixed-length key for the second and later IAs; longer than any valid DUID, so it never collides
-/// with one.
-const SECONDARY_IA_KEY_LEN: usize = 1 + MAX_DUID_LEN + 4;
+/// How long an advertised address is kept for the IA.
+const OFFER_SECS: u64 = 60;
 
 /// Type plus identifier length within the RFC 9915 range.
 pub(super) fn valid_duid(duid: &[u8]) -> bool {
@@ -48,462 +49,42 @@ fn standard_dhcp6_datagram_len(received: usize) -> Option<usize> {
     (received <= MAX_STANDARD_IPV6_UDP_PAYLOAD).then_some(received)
 }
 
-#[derive(Clone, Copy)]
-/// The IAID sits in what was alignment padding, so it costs no space.
-struct IaValue {
-    ip: u128,
-    expiry: u64,
-    iaid: [u8; 4],
-    /// On a first value, the head of the additional IAs; on an additional value, the next IAID. Its
-    /// own IAID marks the end.
-    link: [u8; 4],
+/// An identity association (IA) as the key of its binding: the client's DUID, then the IAID.
+struct Ia {
+    bytes: [u8; MAX_DUID_LEN + 4],
+    len: usize,
 }
 
-impl IaValue {
-    /// Unlinked.
-    fn new(ip: u128, expiry: u64, iaid: [u8; 4]) -> Self {
-        Self {
-            ip,
-            expiry,
-            iaid,
-            link: iaid,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-/// Also holds the previous IAID, so removing any one relinks in O(1).
-struct AdditionalIaValue {
-    value: IaValue,
-    /// At the head, its own IAID marks it.
-    previous: [u8; 4],
-}
-
-/// Unambiguous borrowed map key for a DUID's second and later IAs.
-fn secondary_ia_key<'a>(
-    duid: &[u8],
-    iaid: [u8; 4],
-    storage: &'a mut [u8; SECONDARY_IA_KEY_LEN],
-) -> Option<&'a [u8]> {
-    if duid.is_empty() || duid.len() > MAX_DUID_LEN {
-        return None;
-    }
-    storage[0] = u8::try_from(duid.len()).ok()?;
-    storage[1..1 + duid.len()].copy_from_slice(duid);
-    storage[1 + MAX_DUID_LEN..].copy_from_slice(&iaid);
-    Some(storage)
-}
-
-/// Back to the DUID and IAID.
-fn split_secondary_ia_key(key: &[u8]) -> Option<(&[u8], [u8; 4])> {
-    if key.len() != SECONDARY_IA_KEY_LEN {
-        return None;
-    }
-    let duid_len = usize::from(*key.first()?);
-    if duid_len == 0 || duid_len > MAX_DUID_LEN {
-        return None;
-    }
-    Some((
-        &key[1..1 + duid_len],
-        key[1 + MAX_DUID_LEN..].try_into().ok()?,
-    ))
-}
-
-#[derive(Default)]
-/// A DUID's first IA lives in one map and takes one lookup; only further IAs of the same DUID go in
-/// a second map.
-struct IaMap {
-    primary: HashMap<Vec<u8>, IaValue>,
-    additional: HashMap<Vec<u8>, AdditionalIaValue>,
-}
-
-impl IaMap {
-    /// One lookup for the first IA; one more, by secondary key, only for further IAs.
-    fn get(&self, duid: &[u8], iaid: [u8; 4]) -> Option<&IaValue> {
-        let primary = self.primary.get(duid)?;
-        if primary.iaid == iaid {
-            return Some(primary);
-        }
-        let mut storage = [0; SECONDARY_IA_KEY_LEN];
-        self.additional
-            .get(secondary_ia_key(duid, iaid, &mut storage)?)
-            .map(|additional| &additional.value)
-    }
-
-    fn get_mut(&mut self, duid: &[u8], iaid: [u8; 4]) -> Option<&mut IaValue> {
-        let primary_iaid = self.primary.get(duid)?.iaid;
-        if primary_iaid == iaid {
-            return self.primary.get_mut(duid);
-        }
-        let mut storage = [0; SECONDARY_IA_KEY_LEN];
-        self.additional
-            .get_mut(secondary_ia_key(duid, iaid, &mut storage)?)
-            .map(|additional| &mut additional.value)
-    }
-
-    /// The first IA keys by raw DUID, further ones by linked secondary keys.
-    fn insert(&mut self, duid: &[u8], mut value: IaValue) -> Option<IaValue> {
-        if duid.is_empty() || duid.len() > MAX_DUID_LEN {
+impl Ia {
+    /// `None` unless the DUID is valid.
+    fn new(duid: &[u8], iaid: [u8; 4]) -> Option<Self> {
+        if !valid_duid(duid) {
             return None;
         }
-        match self.primary.entry(duid.to_vec()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                value.link = value.iaid;
-                entry.insert(value);
-                return None;
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry)
-                if entry.get().iaid == value.iaid =>
-            {
-                value.link = entry.get().link;
-                return Some(entry.insert(value));
-            }
-            std::collections::hash_map::Entry::Occupied(_) => {}
-        }
-
-        let mut storage = [0; SECONDARY_IA_KEY_LEN];
-        let key = secondary_ia_key(duid, value.iaid, &mut storage)?;
-        if let Some(additional) = self.additional.get_mut(key) {
-            value.link = additional.value.link;
-            return Some(std::mem::replace(&mut additional.value, value));
-        }
-
-        let new_iaid = value.iaid;
-        let (primary_iaid, old_head) = {
-            let primary = self
-                .primary
-                .get_mut(duid)
-                .expect("The first IA must be present");
-            let old_head = primary.link;
-            primary.link = new_iaid;
-            (primary.iaid, old_head)
-        };
-        if old_head != primary_iaid {
-            let mut old_storage = [0; SECONDARY_IA_KEY_LEN];
-            let old_key = secondary_ia_key(duid, old_head, &mut old_storage)
-                .expect("The DUID must already be validated");
-            self.additional
-                .get_mut(old_key)
-                .expect("Additional IA links must be intact")
-                .previous = new_iaid;
-            value.link = old_head;
-        } else {
-            value.link = new_iaid;
-        }
-        self.additional.insert(
-            key.to_vec(),
-            AdditionalIaValue {
-                value,
-                previous: new_iaid,
-            },
-        );
-        None
+        let len = duid.len() + iaid.len();
+        let mut bytes = [0; MAX_DUID_LEN + 4];
+        bytes[..duid.len()].copy_from_slice(duid);
+        bytes[duid.len()..len].copy_from_slice(&iaid);
+        Some(Self { bytes, len })
     }
 
-    /// Removes any IA in O(1); removing the first promotes the next to the raw DUID key.
-    fn remove(&mut self, duid: &[u8], iaid: [u8; 4]) -> Option<IaValue> {
-        let primary_iaid = self.primary.get(duid)?.iaid;
-        if primary_iaid == iaid {
-            let removed = self.primary.remove(duid)?;
-            if removed.link != removed.iaid {
-                let mut head_storage = [0; SECONDARY_IA_KEY_LEN];
-                let head_key = secondary_ia_key(duid, removed.link, &mut head_storage)?;
-                let promoted = self
-                    .additional
-                    .remove(head_key)
-                    .expect("The additional IA head must be present")
-                    .value;
-                if promoted.link != promoted.iaid {
-                    let mut next_storage = [0; SECONDARY_IA_KEY_LEN];
-                    let next_key = secondary_ia_key(duid, promoted.link, &mut next_storage)?;
-                    let next = self
-                        .additional
-                        .get_mut(next_key)
-                        .expect("The next additional IA must be present");
-                    next.previous = next.value.iaid;
-                }
-                self.primary.insert(duid.to_vec(), promoted);
-            }
-            return Some(removed);
-        }
-
-        let mut storage = [0; SECONDARY_IA_KEY_LEN];
-        let key = secondary_ia_key(duid, iaid, &mut storage)?;
-        let removed = self.additional.remove(key)?;
-        let next = removed.value.link;
-        if removed.previous == iaid {
-            let primary = self
-                .primary
-                .get_mut(duid)
-                .expect("The first IA must be present");
-            primary.link = if next == iaid { primary.iaid } else { next };
-        } else {
-            let mut previous_storage = [0; SECONDARY_IA_KEY_LEN];
-            let previous_key = secondary_ia_key(duid, removed.previous, &mut previous_storage)?;
-            let previous = self
-                .additional
-                .get_mut(previous_key)
-                .expect("The previous additional IA must be present");
-            previous.value.link = if next == iaid {
-                previous.value.iaid
-            } else {
-                next
-            };
-        }
-        if next != iaid {
-            let mut next_storage = [0; SECONDARY_IA_KEY_LEN];
-            let next_key = secondary_ia_key(duid, next, &mut next_storage)?;
-            let next_value = self
-                .additional
-                .get_mut(next_key)
-                .expect("The next additional IA must be present");
-            next_value.previous = if removed.previous == iaid {
-                next_value.value.iaid
-            } else {
-                removed.previous
-            };
-        }
-        Some(removed.value)
+    fn key(&self) -> &[u8] {
+        &self.bytes[..self.len]
     }
+}
 
-    fn len(&self) -> usize {
-        self.primary.len().saturating_add(self.additional.len())
-    }
+/// The DUID and the IAID of a key.
+fn split_key(key: &[u8]) -> (&[u8], [u8; 4]) {
+    let (duid, iaid) = key.split_last_chunk().expect("a key ends with an IAID");
+    (duid, *iaid)
+}
 
-    fn is_empty(&self) -> bool {
-        self.primary.is_empty()
-    }
-
-    /// For tests checking high-water reclamation.
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        self.primary
-            .capacity()
-            .saturating_add(self.additional.capacity())
-    }
-
-    fn values(&self) -> impl Iterator<Item = &IaValue> {
-        self.primary
-            .values()
-            .chain(self.additional.values().map(|entry| &entry.value))
-    }
-
-    /// With the original DUID.
-    fn entries(&self) -> impl Iterator<Item = (&[u8], &IaValue)> {
-        self.primary
-            .iter()
-            .map(|(duid, value)| (duid.as_slice(), value))
-            .chain(self.additional.iter().filter_map(|(key, entry)| {
-                let (duid, iaid) = split_secondary_ia_key(key)?;
-                (iaid == entry.value.iaid).then_some((duid, &entry.value))
-            }))
-    }
-
-    fn next_expiry(&self) -> u64 {
-        self.values()
-            .map(|value| value.expiry)
-            .min()
-            .unwrap_or(u64::MAX)
-    }
-
-    /// Removes expired first and further IAs, keeping the links, without allocating.
-    fn remove_expired(&mut self, now: u64, used: &mut HashSet<u128>) {
-        let additional = &mut self.additional;
-        self.primary.retain(|duid, primary| loop {
-            if primary.expiry > now {
-                return true;
-            }
-            used.remove(&primary.ip);
-            if primary.link == primary.iaid {
-                return false;
-            }
-            let mut head_storage = [0; SECONDARY_IA_KEY_LEN];
-            let head_key = secondary_ia_key(duid, primary.link, &mut head_storage)
-                .expect("The DUID must already be validated");
-            let promoted = additional
-                .remove(head_key)
-                .expect("The additional IA head must be present")
-                .value;
-            if promoted.link != promoted.iaid {
-                let mut next_storage = [0; SECONDARY_IA_KEY_LEN];
-                let next_key = secondary_ia_key(duid, promoted.link, &mut next_storage)
-                    .expect("The DUID must already be validated");
-                let next = additional
-                    .get_mut(next_key)
-                    .expect("The next additional IA must be present");
-                next.previous = next.value.iaid;
-            }
-            *primary = promoted;
-        });
-
-        for (duid, primary) in &mut self.primary {
-            if primary.link == primary.iaid {
-                continue;
-            }
-            let mut previous = None;
-            let mut current = primary.link;
-            loop {
-                let (expiry, ip, next) = {
-                    let mut storage = [0; SECONDARY_IA_KEY_LEN];
-                    let key = secondary_ia_key(duid, current, &mut storage)
-                        .expect("The DUID must already be validated");
-                    let entry = additional
-                        .get(key)
-                        .expect("Additional IA links must be intact");
-                    (entry.value.expiry, entry.value.ip, entry.value.link)
-                };
-                let has_next = next != current;
-                if expiry <= now {
-                    let mut storage = [0; SECONDARY_IA_KEY_LEN];
-                    let key = secondary_ia_key(duid, current, &mut storage)
-                        .expect("The DUID must already be validated");
-                    additional.remove(key);
-                    used.remove(&ip);
-                    if let Some(previous_iaid) = previous {
-                        let mut previous_storage = [0; SECONDARY_IA_KEY_LEN];
-                        let previous_key =
-                            secondary_ia_key(duid, previous_iaid, &mut previous_storage)
-                                .expect("The DUID must already be validated");
-                        let previous_value = additional
-                            .get_mut(previous_key)
-                            .expect("The previous additional IA must be present");
-                        previous_value.value.link = if has_next { next } else { previous_iaid };
-                    } else {
-                        primary.link = if has_next { next } else { primary.iaid };
-                    }
-                    if !has_next {
-                        break;
-                    }
-                    let mut next_storage = [0; SECONDARY_IA_KEY_LEN];
-                    let next_key = secondary_ia_key(duid, next, &mut next_storage)
-                        .expect("The DUID must already be validated");
-                    let next_value = additional
-                        .get_mut(next_key)
-                        .expect("The next additional IA must be present");
-                    next_value.previous = previous.unwrap_or(next);
-                    current = next;
-                } else {
-                    if !has_next {
-                        break;
-                    }
-                    previous = Some(current);
-                    current = next;
-                }
-            }
-        }
-    }
-
-    /// On restore, drops expired, out-of-range, and duplicate addresses, keeping the links.
-    fn retain_valid(&mut self, now: u64, start: u128, end: u128, used: &mut HashSet<u128>) {
-        let additional = &mut self.additional;
-        self.primary.retain(|duid, primary| loop {
-            let valid = primary.expiry > now
-                && start <= end
-                && primary.ip >= start
-                && primary.ip <= end
-                && used.insert(primary.ip);
-            if valid {
-                return true;
-            }
-            onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&primary.iaid), ip = %Ipv6Addr::from(primary.ip), "Removed saved leases outside the current DHCPv6 address range");
-            if primary.link == primary.iaid {
-                return false;
-            }
-            let mut head_storage = [0; SECONDARY_IA_KEY_LEN];
-            let head_key = secondary_ia_key(duid, primary.link, &mut head_storage)
-                .expect("The DUID must already be validated");
-            let promoted = additional
-                .remove(head_key)
-                .expect("The additional IA head must be present")
-                .value;
-            if promoted.link != promoted.iaid {
-                let mut next_storage = [0; SECONDARY_IA_KEY_LEN];
-                let next_key = secondary_ia_key(duid, promoted.link, &mut next_storage)
-                    .expect("The DUID must already be validated");
-                let next = additional
-                    .get_mut(next_key)
-                    .expect("The next additional IA must be present");
-                next.previous = next.value.iaid;
-            }
-            *primary = promoted;
-        });
-
-        for (duid, primary) in &mut self.primary {
-            if primary.link == primary.iaid {
-                continue;
-            }
-            let mut previous = None;
-            let mut current = primary.link;
-            loop {
-                let (value, next) = {
-                    let mut storage = [0; SECONDARY_IA_KEY_LEN];
-                    let key = secondary_ia_key(duid, current, &mut storage)
-                        .expect("The DUID must already be validated");
-                    let entry = *additional
-                        .get(key)
-                        .expect("Additional IA links must be intact");
-                    (entry.value, entry.value.link)
-                };
-                let has_next = next != current;
-                let valid = value.expiry > now
-                    && value.ip >= start
-                    && value.ip <= end
-                    && used.insert(value.ip);
-                if !valid {
-                    onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&value.iaid), ip = %Ipv6Addr::from(value.ip), "Removed saved leases outside the current DHCPv6 address range");
-                    let mut storage = [0; SECONDARY_IA_KEY_LEN];
-                    let key = secondary_ia_key(duid, current, &mut storage)
-                        .expect("The DUID must already be validated");
-                    additional.remove(key);
-                    if let Some(previous_iaid) = previous {
-                        let mut previous_storage = [0; SECONDARY_IA_KEY_LEN];
-                        let previous_key =
-                            secondary_ia_key(duid, previous_iaid, &mut previous_storage)
-                                .expect("The DUID must already be validated");
-                        let previous_value = additional
-                            .get_mut(previous_key)
-                            .expect("The previous additional IA must be present");
-                        previous_value.value.link = if has_next { next } else { previous_iaid };
-                    } else {
-                        primary.link = if has_next { next } else { primary.iaid };
-                    }
-                    if !has_next {
-                        break;
-                    }
-                    let mut next_storage = [0; SECONDARY_IA_KEY_LEN];
-                    let next_key = secondary_ia_key(duid, next, &mut next_storage)
-                        .expect("The DUID must already be validated");
-                    let next_value = additional
-                        .get_mut(next_key)
-                        .expect("The next additional IA must be present");
-                    next_value.previous = previous.unwrap_or(next);
-                    current = next;
-                } else {
-                    if !has_next {
-                        break;
-                    }
-                    previous = Some(current);
-                    current = next;
-                }
-            }
-        }
-    }
-
-    /// Returns every bucket when empty, and shrinks the rarer additional map under the same
-    /// high-water rule.
-    fn release_excess_capacity(&mut self) {
-        if self.is_empty() {
-            *self = Self::default();
-            return;
-        }
-        if self.primary.capacity() > self.primary.len().saturating_mul(4).max(16) {
-            self.primary.shrink_to(self.primary.len().saturating_mul(2));
-        }
-        if self.additional.capacity() > self.additional.len().saturating_mul(4).max(16) {
-            self.additional
-                .shrink_to(self.additional.len().saturating_mul(2));
-        }
-    }
+/// The address an IA holds.
+struct Binding {
+    ip: u128,
+    expiry: u64,
+    /// Until a Request leases the address, it is only offered.
+    leased: bool,
 }
 
 /// `None` when there is nothing to restore.
@@ -826,75 +407,69 @@ pub struct Lease6Info {
 }
 
 pub struct Lease6Pool {
-    start: u128,
-    end: u128,
+    start: Ipv6Addr,
+    end: Ipv6Addr,
     lease_secs: u32,
-    /// Committed leases: the first IA by raw DUID, further ones by fixed secondary key.
-    leases: IaMap,
-    /// Advertised but not yet committed addresses, keyed the same way.
-    offers: IaMap,
-    /// Addresses held by a lease or an offer, so a new allocation does not copy the whole table.
-    used: HashSet<u128>,
+    /// By the key of the IA. At most `MAX_LEASES`, since any client can add to them.
+    bindings: HashMap<Box<[u8]>, Binding>,
+    /// The addresses of the range that no binding holds.
+    free: FreeAddresses,
+    /// No binding expires before it.
+    next_expiry: u64,
     persist: Option<std::sync::Arc<crate::atomic_file::OrderedFile>>,
     /// Lease changes not yet taken by `take_save`.
     unsaved: bool,
     /// Whether exhaustion was already reported, so each request does not repeat the warning.
     exhausted: bool,
-    /// Where the next search for a free address starts.
-    allocation_cursor: u128,
-    next_expiry: u64,
 }
 
 impl Lease6Pool {
-    /// Committed leases plus pending offers, both created by remote DUIDs.
-    fn dynamic_entries(&self) -> usize {
-        self.leases.len().saturating_add(self.offers.len())
-    }
-
-    /// Leases outside the configured range are dropped; still handing out old addresses after a
-    /// config change would give out addresses that reach nowhere.
     pub fn new(cfg: &Dhcp6Config) -> Self {
-        let start = u128::from(cfg.range_start);
-        let end = u128::from(cfg.range_end);
-        let now = unix_now();
-        let mut leases = cfg
-            .lease_file
-            .as_deref()
-            .map(load_leases6)
-            .unwrap_or_default();
-        let mut used = HashSet::with_capacity(leases.len());
-        leases.retain_valid(now, start, end, &mut used);
-        let next_expiry = leases.next_expiry();
-        let mut pool = Lease6Pool {
-            start,
-            end,
+        let mut pool = Self {
+            start: cfg.range_start,
+            end: cfg.range_end,
             lease_secs: cfg.lease_secs,
-            leases,
-            offers: IaMap::default(),
-            used,
-            persist: cfg
+            bindings: cfg
                 .lease_file
-                .clone()
-                .map(crate::atomic_file::OrderedFile::new),
+                .as_deref()
+                .map(load_leases6)
+                .unwrap_or_default(),
+            free: FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into()),
+            next_expiry: u64::MAX,
+            persist: None,
             unsaved: false,
             exhausted: false,
-            allocation_cursor: start,
-            next_expiry,
         };
-        pool.seek_cursor_to_available();
+        pool.reconfigure(cfg);
+        pool.unsaved = false;
         pool
     }
 
-    /// Keeps the table across a service restart and fits it to the new config; a fresh table would
-    /// give addresses already out to other devices. Only leases outside the new range and
-    /// uncommitted offers are dropped.
+    /// Keeps the leases across a service restart; a fresh table would give addresses already out to
+    /// other devices. Offers go, and so do leases outside the new range, whose addresses reach
+    /// nowhere.
     pub fn reconfigure(&mut self, cfg: &Dhcp6Config) {
-        let start = u128::from(cfg.range_start);
-        let end = u128::from(cfg.range_end);
-        let mut used = HashSet::with_capacity(self.leases.len());
-        self.leases.retain_valid(unix_now(), start, end, &mut used);
-        self.start = start;
-        self.end = end;
+        let now = unix_now();
+        let mut free = FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into());
+        let mut next_expiry = u64::MAX;
+        self.bindings.retain(|key, binding| {
+            if !binding.leased || binding.expiry <= now {
+                return false;
+            }
+            let fits = free.take(binding.ip);
+            if fits {
+                next_expiry = next_expiry.min(binding.expiry);
+            } else {
+                let (duid, iaid) = split_key(key);
+                onetdns_core::warn!(event = "dhcp6.stale_lease_dropped", duid = %to_hex(duid), iaid = %to_hex(&iaid), ip = %Ipv6Addr::from(binding.ip), "Removed saved leases outside the current DHCPv6 address range");
+            }
+            fits
+        });
+        shrink_if_sparse(&mut self.bindings);
+        self.free = free;
+        self.next_expiry = next_expiry;
+        self.start = cfg.range_start;
+        self.end = cfg.range_end;
         self.lease_secs = cfg.lease_secs;
         if self.persist.as_ref().map(|file| file.path()) != cfg.lease_file.as_deref() {
             self.persist = cfg
@@ -902,333 +477,130 @@ impl Lease6Pool {
                 .clone()
                 .map(crate::atomic_file::OrderedFile::new);
         }
-        self.offers = IaMap::default();
-        self.used = used;
-        self.next_expiry = self.leases.next_expiry();
         self.exhausted = false;
-        self.allocation_cursor = start;
-        self.seek_cursor_to_available();
         self.unsaved = true;
     }
 
-    #[cfg(test)]
-    /// Rebuilds the address index and the next expiry, including state tests load directly.
-    fn rebuild_runtime(&mut self) {
-        self.used = self
-            .leases
-            .values()
-            .chain(self.offers.values())
-            .map(|value| value.ip)
-            .collect();
-        self.next_expiry = self.leases.next_expiry().min(self.offers.next_expiry());
-        self.seek_cursor_to_available();
-    }
-
-    /// Moves the cursor past the filled front at start and restore, so the first request does not
-    /// walk it.
-    fn seek_cursor_to_available(&mut self) {
-        if self.start > self.end {
-            return;
-        }
-        let mut candidate = self.start;
-        for _ in 0..self.used.len().saturating_add(1) {
-            if !self.used.contains(&candidate) {
-                self.allocation_cursor = candidate;
-                return;
-            }
-            candidate = if candidate == self.end {
-                self.start
-            } else {
-                candidate + 1
-            };
-            if candidate == self.start {
-                return;
-            }
-        }
-    }
-
-    /// O(1) before the earliest expiry; cleans up only once it is reached.
+    /// Drops expired bindings once the earliest of them expires.
     fn cleanup_expired(&mut self, now: u64) {
         if now < self.next_expiry {
             return;
         }
-        self.leases.remove_expired(now, &mut self.used);
-        self.offers.remove_expired(now, &mut self.used);
-        self.next_expiry = self.leases.next_expiry().min(self.offers.next_expiry());
-        if self.leases.is_empty() && self.offers.is_empty() {
-            self.leases = IaMap::default();
-            self.offers = IaMap::default();
-            self.used = HashSet::new();
-        } else {
-            self.leases.release_excess_capacity();
-            self.offers.release_excess_capacity();
-            if self.used.capacity() > self.used.len().saturating_mul(4).max(16) {
-                self.used.shrink_to(self.used.len().saturating_mul(2));
+        let mut next_expiry = u64::MAX;
+        self.bindings.retain(|_, binding| {
+            let live = binding.expiry > now;
+            if live {
+                next_expiry = next_expiry.min(binding.expiry);
+            } else {
+                self.free.give_back(binding.ip);
             }
-        }
+            live
+        });
+        self.next_expiry = next_expiry;
+        shrink_if_sparse(&mut self.bindings);
     }
 
     /// Reports only when exhaustion changes; clients keep asking after failures, so reporting per
     /// request would pile up the same warning.
-    fn note_availability(&mut self, picked: Option<u128>) -> Option<u128> {
-        match (picked, self.exhausted) {
-            (None, false) => {
-                self.exhausted = true;
-                onetdns_core::warn!(event = "dhcp6.pool_exhausted", range_start = %Ipv6Addr::from(self.start), range_end = %Ipv6Addr::from(self.end), entries = self.dynamic_entries(), "DHCPv6 address range is full; new devices cannot get an address");
+    fn note_availability(&mut self, available: bool) {
+        match (available, self.exhausted) {
+            (false, false) => {
+                onetdns_core::warn!(event = "dhcp6.pool_exhausted", range_start = %self.start, range_end = %self.end, entries = self.bindings.len(), "DHCPv6 address range is full; new devices cannot get an address");
             }
-            (Some(_), true) => {
-                self.exhausted = false;
-                onetdns_core::info!(event = "dhcp6.pool_available", range_start = %Ipv6Addr::from(self.start), range_end = %Ipv6Addr::from(self.end), "DHCPv6 address range has free addresses again");
+            (true, true) => {
+                onetdns_core::info!(event = "dhcp6.pool_available", range_start = %self.start, range_end = %self.end, "DHCPv6 address range has free addresses again");
             }
             _ => {}
         }
-        picked
+        self.exhausted = !available;
     }
 
-    /// A live address already held is given again. A narrow range is scanned from the front, a wide
-    /// one tried randomly a few times, since scanning a wide range would never finish. None at the
-    /// cap or with no free slot.
-    pub fn allocate(&mut self, duid: &[u8], iaid: [u8; 4]) -> Option<u128> {
-        if duid.is_empty() || duid.len() > MAX_DUID_LEN {
-            return None;
-        }
+    /// The address to advertise to the IA: the one it holds, or a free one kept for it from now
+    /// on. `None` at the cap or with no free address.
+    fn offer(&mut self, ia: &Ia) -> Option<u128> {
         let now = unix_now();
         self.cleanup_expired(now);
-        let mut has_binding = false;
-        if let Some(value) = self.leases.get(duid, iaid) {
-            has_binding = true;
-            if value.expiry > now {
-                return Some(value.ip);
+        let expiry = now.saturating_add(OFFER_SECS);
+        if let Some(binding) = self.bindings.get_mut(ia.key()) {
+            if !binding.leased {
+                binding.expiry = expiry;
             }
+            return Some(binding.ip);
         }
-        if let Some(value) = self.offers.get(duid, iaid) {
-            has_binding = true;
-            if value.expiry > now {
-                return Some(value.ip);
-            }
-        }
-
-        if !has_binding && self.dynamic_entries() >= MAX_LEASES {
-            return self.note_availability(None);
-        }
-        if self.start > self.end {
-            return self.note_availability(None);
-        }
-        let mut candidate =
-            if self.allocation_cursor >= self.start && self.allocation_cursor <= self.end {
-                self.allocation_cursor
-            } else {
-                self.start
-            };
-        let initial = candidate;
-        let mut picked = None;
-        for _ in 0..self.used.len().saturating_add(1) {
-            let next = if candidate == self.end {
-                self.start
-            } else {
-                candidate + 1
-            };
-            if !self.used.contains(&candidate) {
-                self.allocation_cursor = next;
-                picked = Some(candidate);
-                break;
-            }
-            candidate = next;
-            if candidate == initial {
-                break;
-            }
-        }
-        self.note_availability(picked)
-    }
-
-    /// Holds the address advertised in a SOLICIT for a while, so it is not advertised to another
-    /// DUID.
-    fn hold_offer(&mut self, duid: &[u8], iaid: [u8; 4], ip: u128) -> bool {
-        if duid.is_empty() || duid.len() > MAX_DUID_LEN {
-            return false;
-        }
-        if ip < self.start || ip > self.end {
-            return false;
-        }
-        let now = unix_now();
-        self.cleanup_expired(now);
-        if self
-            .leases
-            .get(duid, iaid)
-            .is_some_and(|value| value.ip == ip && value.expiry > now)
-        {
-            return true;
-        }
-        let own_offer = self.offers.get(duid, iaid).map(|value| value.ip);
-        if self.used.contains(&ip) && own_offer != Some(ip) {
-            return false;
-        }
-        if own_offer.is_none() && self.dynamic_entries() >= MAX_LEASES {
-            return false;
-        }
-        let expiry = now.saturating_add(60);
-        if let Some(old) = self.offers.insert(duid, IaValue::new(ip, expiry, iaid)) {
-            if old.ip != ip {
-                self.used.remove(&old.ip);
-            }
-        }
-        self.used.insert(ip);
-        self.next_expiry = self.next_expiry.min(expiry);
-        true
-    }
-
-    /// A REQUEST must have a live offer for the same IA.
-    fn commit_inner(
-        &mut self,
-        duid: &[u8],
-        iaid: [u8; 4],
-        ip: u128,
-        require_offer: bool,
-        persist: bool,
-    ) -> bool {
-        if duid.is_empty() || duid.len() > MAX_DUID_LEN {
-            return false;
-        }
-        let now = unix_now();
-        self.cleanup_expired(now);
-        if ip < self.start || ip > self.end {
-            return false;
-        }
-        let own_ip = self.leases.get(duid, iaid).map(|value| value.ip);
-        let offered_ip = self
-            .offers
-            .get(duid, iaid)
-            .filter(|value| value.expiry > now)
-            .map(|value| value.ip);
-        if require_offer && offered_ip != Some(ip) && own_ip != Some(ip) {
-            return false;
-        }
-        if self.used.contains(&ip) && own_ip != Some(ip) && offered_ip != Some(ip) {
-            return false;
-        }
-        if own_ip.is_none() && offered_ip.is_none() && self.dynamic_entries() >= MAX_LEASES {
-            return false;
-        }
-        let exp = lease_expiry(now, self.lease_secs);
-        if offered_ip.is_some() {
-            if let Some(offer) = self.offers.remove(duid, iaid) {
-                self.used.remove(&offer.ip);
-            }
-        }
-        if let Some(old) = self.leases.insert(duid, IaValue::new(ip, exp, iaid)) {
-            if old.ip != ip {
-                self.used.remove(&old.ip);
-            }
-        }
-        self.used.insert(ip);
-        self.next_expiry = self.next_expiry.min(exp);
-        if persist {
-            self.unsaved = true;
-        }
-        true
-    }
-
-    /// For tests and restore.
-    #[cfg(test)]
-    pub fn commit(&mut self, duid: &[u8], iaid: [u8; 4], ip: u128) -> bool {
-        self.commit_inner(duid, iaid, ip, false, true)
-    }
-
-    /// Only the exact address advertised to that IA.
-    fn commit_offer(&mut self, duid: &[u8], iaid: [u8; 4], ip: u128) -> bool {
-        self.commit_inner(duid, iaid, ip, true, false)
-    }
-
-    /// Only the IA's exact live address.
-    fn renew(&mut self, duid: &[u8], iaid: [u8; 4], ip: u128) -> bool {
-        if duid.is_empty() || duid.len() > MAX_DUID_LEN {
-            return false;
-        }
-        let now = unix_now();
-        self.cleanup_expired(now);
-        let Some(value) = self.leases.get_mut(duid, iaid) else {
-            return false;
-        };
-        if value.ip != ip || value.expiry <= now {
-            return false;
-        }
-        let new_expiry = lease_expiry(now, self.lease_secs);
-        value.expiry = new_expiry;
-        self.next_expiry = self.next_expiry.min(new_expiry);
-        true
-    }
-
-    /// The IA's live offer, or its existing lease.
-    fn offered_address(&self, duid: &[u8], iaid: [u8; 4], now: u64) -> Option<u128> {
-        self.offers
-            .get(duid, iaid)
-            .filter(|value| value.expiry > now)
-            .map(|value| value.ip)
-            .or_else(|| {
-                self.leases
-                    .get(duid, iaid)
-                    .filter(|value| value.expiry > now)
-                    .map(|value| value.ip)
-            })
-    }
-
-    fn leased_address(&self, duid: &[u8], iaid: [u8; 4], now: u64) -> Option<u128> {
-        self.leases
-            .get(duid, iaid)
-            .filter(|value| value.expiry > now)
-            .map(|value| value.ip)
-    }
-
-    /// Only the exact address the IA holds.
-    fn release_address(&mut self, duid: &[u8], iaid: [u8; 4], ip: u128) -> bool {
-        if duid.is_empty() || duid.len() > MAX_DUID_LEN {
-            return false;
-        }
-        let now = unix_now();
-        if !self
-            .leases
-            .get(duid, iaid)
-            .is_some_and(|value| value.ip == ip && value.expiry > now)
-        {
-            return false;
-        }
-        let Some(released) = self.leases.remove(duid, iaid) else {
-            return false;
-        };
-        self.used.remove(&released.ip);
-        if self.leases.is_empty() && self.offers.is_empty() {
-            self.leases = IaMap::default();
-            self.offers = IaMap::default();
-            self.used = HashSet::new();
+        let ip = if self.bindings.len() < MAX_LEASES {
+            self.free.find()
         } else {
-            self.leases.release_excess_capacity();
-            if self.used.capacity() > self.used.len().saturating_mul(4).max(16) {
-                self.used.shrink_to(self.used.len().saturating_mul(2));
-            }
+            None
+        };
+        self.note_availability(ip.is_some());
+        let ip = ip?;
+        self.free.take(ip);
+        self.bindings.insert(
+            ia.key().into(),
+            Binding {
+                ip,
+                expiry,
+                leased: false,
+            },
+        );
+        self.next_expiry = self.next_expiry.min(expiry);
+        Some(ip)
+    }
+
+    /// Leases the IA the address it holds, for a full lease from now, if `may` allows it.
+    fn lease(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> Option<u128> {
+        let now = unix_now();
+        self.cleanup_expired(now);
+        let binding = self
+            .bindings
+            .get_mut(ia.key())
+            .filter(|binding| may(binding))?;
+        binding.leased = true;
+        binding.expiry = lease_expiry(now, self.lease_secs);
+        self.next_expiry = self.next_expiry.min(binding.expiry);
+        self.unsaved = true;
+        Some(binding.ip)
+    }
+
+    /// Frees the address the IA holds, if `may` allows it.
+    fn release(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> bool {
+        self.cleanup_expired(unix_now());
+        if !self.bindings.get(ia.key()).is_some_and(may) {
+            return false;
         }
+        if let Some(binding) = self.bindings.remove(ia.key()) {
+            self.free.give_back(binding.ip);
+        }
+        shrink_if_sparse(&mut self.bindings);
+        self.unsaved = true;
         true
+    }
+
+    /// Live leases by the key of their IA, without offers.
+    fn leases(&self) -> impl Iterator<Item = (&[u8], &Binding)> {
+        let now = unix_now();
+        self.bindings
+            .iter()
+            .filter(move |(_, binding)| binding.leased && binding.expiry > now)
+            .map(|(key, binding)| (&**key, binding))
     }
 
     pub fn active(&self) -> usize {
-        let now = unix_now();
-        self.leases
-            .values()
-            .filter(|value| value.expiry > now)
-            .count()
+        self.leases().count()
     }
 
     /// For the dashboard.
     pub fn snapshot(&self) -> Vec<Lease6Info> {
-        let now = unix_now();
         let mut out: Vec<Lease6Info> = self
-            .leases
-            .entries()
-            .filter(|(_, value)| value.expiry > now)
-            .map(|(duid, value)| Lease6Info {
-                duid: duid.to_vec(),
-                iaid: value.iaid,
-                ip: Ipv6Addr::from(value.ip),
-                expiry_unix: value.expiry,
+            .leases()
+            .map(|(key, binding)| {
+                let (duid, iaid) = split_key(key);
+                Lease6Info {
+                    duid: duid.to_vec(),
+                    iaid,
+                    ip: Ipv6Addr::from(binding.ip),
+                    expiry_unix: binding.expiry,
+                }
             })
             .collect();
         out.sort_by_key(|i| u128::from(i.ip));
@@ -1245,21 +617,16 @@ impl Lease6Pool {
         Some(file.stage(self.lease_file_text()))
     }
 
-    /// Leaves out expired leases.
     fn lease_file_text(&self) -> String {
         use std::fmt::Write;
-        let now = unix_now();
-        let mut text = String::with_capacity(LEASE_HEADER.len() + self.leases.len() * 80);
+        let mut text = String::with_capacity(LEASE_HEADER.len() + self.bindings.len() * 80);
         text.push_str(LEASE_HEADER);
-        for (duid, value) in self
-            .leases
-            .entries()
-            .filter(|(_, value)| value.expiry > now)
-        {
+        for (key, binding) in self.leases() {
+            let (duid, iaid) = split_key(key);
             push_hex(&mut text, duid);
             text.push(' ');
-            push_hex(&mut text, &value.iaid);
-            let _ = writeln!(text, " {} {}", Ipv6Addr::from(value.ip), value.expiry);
+            push_hex(&mut text, &iaid);
+            let _ = writeln!(text, " {} {}", Ipv6Addr::from(binding.ip), binding.expiry);
         }
         text
     }
@@ -1278,8 +645,8 @@ pub fn save_unlocked(pool: &std::sync::Mutex<Lease6Pool>) {
 
 /// One malformed line discards the whole file: reading half would lose track of which addresses are
 /// out and give one address to two clients.
-fn load_leases6(path: &std::path::Path) -> IaMap {
-    let mut out = IaMap::default();
+fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding> {
+    let mut out = HashMap::new();
     let mut seen_ips = HashSet::new();
     let Some(text) = read_persist_text(path) else {
         return out;
@@ -1311,10 +678,10 @@ fn load_leases6(path: &std::path::Path) -> IaMap {
             malformed = malformed.saturating_add(1);
             continue;
         };
-        if !valid_duid(&duid) {
+        let Some(ia) = Ia::new(&duid, iaid) else {
             malformed = malformed.saturating_add(1);
             continue;
-        }
+        };
         if toks.next().is_some() {
             malformed = malformed.saturating_add(1);
             continue;
@@ -1323,12 +690,14 @@ fn load_leases6(path: &std::path::Path) -> IaMap {
             continue;
         }
         let ip = u128::from(ip);
-        if out.get(&duid, iaid).is_some() || !seen_ips.insert(ip) {
+        let binding = Binding {
+            ip,
+            expiry,
+            leased: true,
+        };
+        if !seen_ips.insert(ip) || out.insert(ia.key().into(), binding).is_some() {
             malformed = malformed.saturating_add(1);
-            continue;
         }
-        let previous = out.insert(&duid, IaValue::new(ip, expiry, iaid));
-        debug_assert!(previous.is_none());
     }
     if malformed > 0 {
         onetdns_core::warn!(
@@ -1337,7 +706,7 @@ fn load_leases6(path: &std::path::Path) -> IaMap {
             malformed,
             "DHCPv6 lease file is corrupted; starting empty"
         );
-        return IaMap::default();
+        return HashMap::new();
     }
     out
 }
@@ -1417,9 +786,6 @@ pub fn handle(
         return information_reply(req, cfg);
     }
     let client_id = req.option(OPT_CLIENT_ID)?;
-    if !valid_duid(client_id) {
-        return None;
-    }
     match req.msg_type {
         SOLICIT if req.options.iter().any(|(code, _)| *code == OPT_SERVER_ID) => return None,
         SOLICIT => {}
@@ -1444,68 +810,28 @@ pub fn handle(
     options.push((OPT_SERVER_ID, cfg.server_duid.clone()));
     let lease = cfg.lease_secs;
     let (t1, t2) = renewal_timers(lease);
-    let now = unix_now();
-    let mut changed = false;
 
     for (_, data) in req.options.iter().filter(|(code, _)| *code == OPT_IA_NA) {
         let ia = parse_ia_na(data)?;
-        let response_ia = match req.msg_type {
-            SOLICIT => {
-                let Some(ip) = pool.allocate(client_id, ia.iaid) else {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_ADDRS_AVAIL));
-                    continue;
-                };
-                if !pool.hold_offer(client_id, ia.iaid, ip) {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_ADDRS_AVAIL));
-                    continue;
-                }
-                ia_na_option(ia.iaid, t1, t2, Ipv6Addr::from(ip), lease)
-            }
-            REQUEST => {
-                let Some(offered) = pool.offered_address(client_id, ia.iaid, now) else {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_ADDRS_AVAIL));
-                    continue;
-                };
-                // Addresses in a Request are hints, and a client may send none.
-                let hinted = ia.first_address().is_none() || ia.contains_address(offered);
-                if !hinted || !pool.commit_offer(client_id, ia.iaid, offered) {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_ADDRS_AVAIL));
-                    continue;
-                }
-                changed = true;
-                ia_na_option(ia.iaid, t1, t2, Ipv6Addr::from(offered), lease)
-            }
-            RENEW => {
-                let Some(leased) = pool.leased_address(client_id, ia.iaid, now) else {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_BINDING));
-                    continue;
-                };
-                if !ia.contains_address(leased) || !pool.renew(client_id, ia.iaid, leased) {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_BINDING));
-                    continue;
-                }
-                changed = true;
-                ia_na_option(ia.iaid, t1, t2, Ipv6Addr::from(leased), lease)
-            }
-            RELEASE => {
-                let Some(leased) = pool.leased_address(client_id, ia.iaid, now) else {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_BINDING));
-                    continue;
-                };
-                if !ia.contains_address(leased) || !pool.release_address(client_id, ia.iaid, leased)
-                {
-                    options.push(ia_na_status_option(ia.iaid, STATUS_NO_BINDING));
-                    continue;
-                }
-                changed = true;
-                continue;
-            }
+        let holder = Ia::new(client_id, ia.iaid)?;
+        let named = |held: &Binding| ia.contains_address(held.ip);
+        let answer = match req.msg_type {
+            SOLICIT => pool.offer(&holder).ok_or(STATUS_NO_ADDRS_AVAIL),
+            // Addresses in a Request are hints, and a client may send none.
+            REQUEST => pool
+                .lease(&holder, |held| ia.first_address().is_none() || named(held))
+                .ok_or(STATUS_NO_ADDRS_AVAIL),
+            RENEW => pool
+                .lease(&holder, |held| held.leased && named(held))
+                .ok_or(STATUS_NO_BINDING),
+            RELEASE if pool.release(&holder, |held| held.leased && named(held)) => continue,
+            RELEASE => Err(STATUS_NO_BINDING),
             _ => return None,
         };
-        options.push(response_ia);
-    }
-    if changed {
-        pool.unsaved = true;
+        options.push(match answer {
+            Ok(ip) => ia_na_option(ia.iaid, t1, t2, Ipv6Addr::from(ip), lease),
+            Err(status) => ia_na_status_option(ia.iaid, status),
+        });
     }
     if req.msg_type == RELEASE {
         options.push(status_option(STATUS_SUCCESS));
@@ -1694,17 +1020,16 @@ mod tests {
         (index as u64).to_be_bytes().to_vec()
     }
 
-    /// Uses the real two-level key contract even when tests fill state directly.
-    fn insert_test_binding(map: &mut IaMap, duid: &[u8], iaid: [u8; 4], ip: u128, expiry: u64) {
-        assert!(map.insert(duid, IaValue::new(ip, expiry, iaid)).is_none());
+    fn ia(duid: &[u8], iaid: [u8; 4]) -> Ia {
+        Ia::new(duid, iaid).expect("올바른 DUID")
     }
 
-    #[test]
-    fn ia_value_uses_existing_alignment_padding() {
-        assert_eq!(
-            std::mem::size_of::<IaValue>(),
-            std::mem::size_of::<(u128, u64)>()
-        );
+    /// As if the IA had been given the address.
+    fn bind(pool: &mut Lease6Pool, ia: &Ia, ip: u128, expiry: u64, leased: bool) {
+        assert!(pool.free.take(ip));
+        let binding = Binding { ip, expiry, leased };
+        assert!(pool.bindings.insert(ia.key().into(), binding).is_none());
+        pool.next_expiry = pool.next_expiry.min(expiry);
     }
 
     fn cfg() -> Dhcp6Config {
@@ -1970,11 +1295,11 @@ mod tests {
         let mut fitting_pool = Lease6Pool::new(&c);
         let fitting = handle(&request_with(capacity), &mut fitting_pool, &c).unwrap();
         assert!(fitting.encode().len() <= MAX_STANDARD_IPV6_UDP_PAYLOAD);
-        assert_eq!(fitting_pool.dynamic_entries(), capacity);
+        assert_eq!(fitting_pool.bindings.len(), capacity);
 
         let mut oversized_pool = Lease6Pool::new(&c);
         assert!(handle(&request_with(capacity + 1), &mut oversized_pool, &c).is_none());
-        assert_eq!(oversized_pool.dynamic_entries(), 0);
+        assert_eq!(oversized_pool.bindings.len(), 0);
 
         // Requested DNR options count against the same budget.
         c.dnr = vec![vec![0; 4_000]];
@@ -1990,7 +1315,7 @@ mod tests {
         assert!(fitting.encode().len() <= MAX_STANDARD_IPV6_UDP_PAYLOAD);
         let mut pool = Lease6Pool::new(&c);
         assert!(handle(&asking(with_dnr + 1), &mut pool, &c).is_none());
-        assert_eq!(pool.dynamic_entries(), 0);
+        assert!(pool.bindings.is_empty());
     }
 
     #[test]
@@ -2324,6 +1649,35 @@ mod tests {
     }
 
     #[test]
+    fn an_address_that_is_only_offered_cannot_be_renewed_or_released() {
+        let c = cfg();
+        let mut pool = Lease6Pool::new(&c);
+        let advertised = handle(&solicit(b"duid-offered", [7, 0, 0, 1]), &mut pool, &c).unwrap();
+        let [(iaid, address)] = assigned_ias(&advertised)[..] else {
+            panic!("IA 하나를 광고해야 합니다");
+        };
+        let mut request = solicit(b"duid-offered", iaid);
+        request.options = vec![
+            (OPT_CLIENT_ID, b"duid-offered".to_vec()),
+            ia_na_option(iaid, 0, 0, address, 0),
+            (OPT_SERVER_ID, c.server_duid.clone()),
+        ];
+        for kind in [RENEW, RELEASE] {
+            request.msg_type = kind;
+            let reply = handle(&request, &mut pool, &c).unwrap();
+            assert_eq!(
+                ia_status(reply.option(OPT_IA_NA).unwrap()),
+                Some(STATUS_NO_BINDING)
+            );
+            assert_eq!(pool.active(), 0);
+        }
+        request.msg_type = REQUEST;
+        let reply = handle(&request, &mut pool, &c).unwrap();
+        assert_eq!(assigned_ias(&reply), [(iaid, address)]);
+        assert_eq!(pool.active(), 1);
+    }
+
+    #[test]
     /// Missing, truncated, or repeated IA_NA is refused.
     fn address_messages_require_one_well_formed_ia_na() {
         let c = cfg();
@@ -2432,45 +1786,27 @@ mod tests {
     }
 
     #[test]
-    /// Links and address ownership survive removing the middle of three IAs and promotion on
-    /// expiry.
-    fn additional_ia_links_survive_middle_removal_and_expiry_promotion() {
+    fn the_ias_of_a_client_end_independently() {
         let mut c = cfg();
         c.range_end = "2001:db8::110".parse().unwrap();
         let mut pool = Lease6Pool::new(&c);
-        let duid = b"three-ia-client";
+        let ia = |id: u8| ia(b"four-ia-client", [0, 0, 0, id]);
         let first = u128::from(c.range_start);
         let now = unix_now();
-        for (offset, iaid) in [[0, 0, 0, 1], [0, 0, 0, 2], [0, 0, 0, 3]]
-            .into_iter()
-            .enumerate()
-        {
-            insert_test_binding(
-                &mut pool.leases,
-                duid,
-                iaid,
-                first + offset as u128,
-                now + 3_600,
-            );
+        for id in 1..=4 {
+            let expiry = if id == 3 { now } else { now + 3_600 };
+            bind(&mut pool, &ia(id), first + u128::from(id), expiry, true);
         }
-        pool.rebuild_runtime();
 
-        assert!(pool.release_address(duid, [0, 0, 0, 2], first + 1));
-        assert!(pool.leases.get(duid, [0, 0, 0, 1]).is_some());
-        assert!(pool.leases.get(duid, [0, 0, 0, 2]).is_none());
-        assert!(pool.leases.get(duid, [0, 0, 0, 3]).is_some());
-        assert!(pool.release_address(duid, [0, 0, 0, 1], first));
-        assert_eq!(pool.leases.get(duid, [0, 0, 0, 3]).unwrap().ip, first + 2);
-
-        pool.leases.get_mut(duid, [0, 0, 0, 3]).unwrap().expiry = now;
-        insert_test_binding(&mut pool.leases, duid, [0, 0, 0, 4], first + 3, now + 3_600);
-        pool.rebuild_runtime();
-        pool.cleanup_expired(now);
-
-        assert!(pool.leases.get(duid, [0, 0, 0, 3]).is_none());
-        assert_eq!(pool.leases.get(duid, [0, 0, 0, 4]).unwrap().ip, first + 3);
+        assert!(pool.release(&ia(2), |_| true));
+        assert!(pool.release(&ia(1), |_| true));
+        assert!(!pool.release(&ia(3), |_| true), "만료된 임대");
         assert_eq!(pool.active(), 1);
-        assert_eq!(pool.used.len(), 1);
+        assert_eq!(pool.snapshot()[0].iaid, [0, 0, 0, 4]);
+        for id in 1..=3 {
+            assert!(pool.free.take(first + id), "돌려받은 주소는 비어 있다");
+        }
+        assert!(!pool.free.take(first + 4));
     }
 
     #[test]
@@ -2623,7 +1959,7 @@ mod tests {
         request.options.push((OPT_SERVER_ID, c.server_duid.clone()));
 
         assert!(handle(&request, &mut pool, &c).is_none());
-        assert_eq!(pool.dynamic_entries(), 0);
+        assert!(pool.bindings.is_empty());
     }
 
     #[test]
@@ -2634,72 +1970,101 @@ mod tests {
         c.range_end = "2001:db8::ffff:ffff".parse().unwrap();
         let mut pool = Lease6Pool::new(&c);
         let first = u128::from(c.range_start);
-        let now = unix_now();
-        let half = MAX_LEASES / 2;
-        for index in 0..half {
-            insert_test_binding(
-                &mut pool.leases,
-                &duid_for(index),
-                [0; 4],
+        for index in 0..MAX_LEASES {
+            bind(
+                &mut pool,
+                &ia(&duid_for(index), [0; 4]),
                 first + u128::try_from(index).unwrap(),
                 u64::MAX,
+                index % 2 == 0,
             );
         }
-        for index in half..MAX_LEASES {
-            insert_test_binding(
-                &mut pool.offers,
-                &duid_for(index),
-                [0; 4],
-                first + u128::try_from(index).unwrap(),
-                u64::MAX,
-            );
-        }
-        pool.rebuild_runtime();
-        assert_eq!(pool.dynamic_entries(), MAX_LEASES);
-        assert!(pool.allocate(&duid_for(MAX_LEASES), [0; 4]).is_none());
+        assert!(pool.offer(&ia(&duid_for(MAX_LEASES), [0; 4])).is_none());
+        assert!(pool.offer(&ia(&duid_for(0), [0; 4])).is_some());
 
         let mut small = cfg();
         small.range_end = small.range_start;
         let mut small_pool = Lease6Pool::new(&small);
-        assert!(handle(&solicit(b"first", [1, 0, 0, 1]), &mut small_pool, &small).is_some());
-        small_pool
-            .offers
-            .get_mut(b"first", [1, 0, 0, 1])
-            .unwrap()
-            .expiry = now;
-        small_pool.next_expiry = now;
-        assert!(handle(&solicit(b"second", [2, 0, 0, 2]), &mut small_pool, &small).is_some());
-        assert!(small_pool.offers.get(b"first", [1, 0, 0, 1]).is_none());
-        assert!(small_pool.offers.get(b"second", [2, 0, 0, 2]).is_some());
+        let ip = u128::from(small.range_start);
+        bind(
+            &mut small_pool,
+            &ia(b"first", [0; 4]),
+            ip,
+            unix_now(),
+            false,
+        );
+        assert_eq!(small_pool.offer(&ia(b"second", [0; 4])), Some(ip));
+        assert_eq!(small_pool.bindings.len(), 1);
     }
 
     #[test]
     fn pool_distinct_and_exhaustion() {
         let c = cfg();
         let mut pool = Lease6Pool::new(&c);
-        for (i, duid) in [b"a".as_slice(), b"b", b"c"].iter().enumerate() {
-            let ip = pool.allocate(duid, [0; 4]).unwrap();
-            assert!(pool.commit(duid, [0; 4], ip));
-            assert_eq!(
-                ip,
-                u128::from("2001:db8::100".parse::<Ipv6Addr>().unwrap()) + i as u128
-            );
+        let first = u128::from(c.range_start);
+        for (duid, ip) in [b"aaa", b"bbb", b"ccc"].into_iter().zip(first..) {
+            let ia = ia(duid, [0; 4]);
+            assert_eq!(pool.offer(&ia), Some(ip));
+            assert_eq!(pool.lease(&ia, |_| true), Some(ip));
         }
-        assert!(pool.allocate(b"d", [0; 4]).is_none());
-        assert!(pool.allocate(b"a", [0; 4]).is_some());
+        assert_eq!(pool.offer(&ia(b"ddd", [0; 4])), None);
+        assert_eq!(pool.offer(&ia(b"aaa", [0; 4])), Some(first));
     }
 
     #[test]
-    fn commit_rejects_duplicate_and_out_of_range_ip() {
+    fn soliciting_again_extends_an_offer_but_not_a_lease() {
         let c = cfg();
         let mut pool = Lease6Pool::new(&c);
-        let ip = u128::from(c.range_start);
-        assert!(pool.commit(b"first", [0; 4], ip));
-        assert!(!pool.commit(b"second", [0; 4], ip));
-        assert!(!pool.commit(b"outside", [0; 4], ip - 1));
+        let ia = ia(b"client", [0; 4]);
+        let ip = pool.offer(&ia);
+        let expiry = |pool: &Lease6Pool| pool.bindings[ia.key()].expiry;
 
-        assert_eq!(pool.active(), 1);
-        assert_eq!(pool.snapshot()[0].duid, b"first".to_vec());
+        let soon = unix_now() + 1;
+        pool.bindings.get_mut(ia.key()).unwrap().expiry = soon;
+        assert_eq!(pool.offer(&ia), ip);
+        assert!(expiry(&pool) > soon);
+
+        pool.lease(&ia, |_| true);
+        let leased_until = expiry(&pool);
+        assert_eq!(pool.offer(&ia), ip);
+        assert_eq!(expiry(&pool), leased_until);
+    }
+
+    #[test]
+    fn bindings_end_when_they_expire() {
+        let mut c = cfg();
+        c.lease_secs = 5;
+        assert!(u64::from(c.lease_secs) < OFFER_SECS);
+        let mut pool = Lease6Pool::new(&c);
+        let ia = ia(b"client", [0; 4]);
+
+        pool.offer(&ia);
+        pool.cleanup_expired(unix_now() + OFFER_SECS);
+        assert!(pool.bindings.is_empty());
+
+        pool.offer(&ia);
+        pool.lease(&ia, |_| true);
+        pool.cleanup_expired(unix_now() + u64::from(c.lease_secs));
+        assert!(pool.bindings.is_empty());
+    }
+
+    #[test]
+    fn a_narrower_range_drops_the_leases_outside_it() {
+        let mut c = cfg();
+        let mut pool = Lease6Pool::new(&c);
+        let first = u128::from(c.range_start);
+        let expiry = unix_now() + 3_600;
+        bind(&mut pool, &ia(b"inside", [0; 4]), first + 1, expiry, true);
+        bind(&mut pool, &ia(b"outside", [0; 4]), first, expiry, true);
+        bind(&mut pool, &ia(b"offer", [0; 4]), first + 2, expiry, false);
+
+        c.range_start = Ipv6Addr::from(first + 1);
+        pool.reconfigure(&c);
+
+        assert_eq!(pool.bindings.len(), 1);
+        assert_eq!(pool.snapshot()[0].duid, b"inside");
+        assert_eq!(pool.offer(&ia(b"new", [0; 4])), Some(first + 2));
+        assert_eq!(pool.offer(&ia(b"full", [0; 4])), None);
     }
 
     #[test]
@@ -2731,9 +2096,9 @@ mod tests {
     fn a_lease_file_with_every_entry_is_read_back() {
         let mut c = cfg();
         c.range_end = Ipv6Addr::from(u128::MAX);
-        c.lease_secs = u32::MAX;
         let mut pool = Lease6Pool::new(&c);
-        assert!(pool.commit(&[0xff; MAX_DUID_LEN], [0xff; 4], u128::MAX));
+        let longest = ia(&[0xff; MAX_DUID_LEN], [0xff; 4]);
+        bind(&mut pool, &longest, u128::MAX, u64::MAX, true);
         let line = pool.lease_file_text().len() - LEASE_HEADER.len();
         assert!(MAX_PERSIST_FILE >= (LEASE_HEADER.len() + MAX_LEASES * line) as u64);
     }
@@ -2748,23 +2113,21 @@ mod tests {
         let first = u128::from(c.range_start);
         let now = unix_now();
         for index in 0..20_000 {
-            insert_test_binding(
-                &mut pool.leases,
-                &duid_for(index),
-                [0; 4],
+            bind(
+                &mut pool,
+                &ia(&duid_for(index), [0; 4]),
                 first + u128::try_from(index).unwrap(),
                 now,
+                true,
             );
         }
-        pool.rebuild_runtime();
-        assert!(pool.used.capacity() >= 20_000);
+        assert!(pool.bindings.capacity() >= 20_000);
 
         pool.cleanup_expired(now);
 
-        assert!(pool.leases.is_empty());
-        assert_eq!(pool.leases.capacity(), 0);
-        assert!(pool.used.is_empty());
-        assert_eq!(pool.used.capacity(), 0);
+        assert!(pool.bindings.is_empty());
+        assert_eq!(pool.bindings.capacity(), 0);
+        assert_eq!(pool.offer(&ia(b"new", [0; 4])), Some(first));
     }
 
     #[test]
@@ -2783,21 +2146,20 @@ mod tests {
                 let first = u128::from(c.range_start);
                 let expiry = unix_now() + 3_600;
                 for index in 0..preload {
-                    insert_test_binding(
-                        &mut pool.leases,
-                        &duid_for(index),
-                        [0; 4],
+                    bind(
+                        &mut pool,
+                        &ia(&duid_for(index), [0; 4]),
                         first + u128::try_from(index).unwrap(),
                         expiry,
+                        true,
                     );
                 }
-                pool.rebuild_runtime();
 
                 let started = std::time::Instant::now();
                 for index in preload..preload + OPS {
-                    let duid = duid_for(index);
-                    let ip = std::hint::black_box(pool.allocate(&duid, [0; 4]).unwrap());
-                    assert!(pool.commit(&duid, [0; 4], ip));
+                    let ia = ia(&duid_for(index), [0; 4]);
+                    let ip = std::hint::black_box(pool.offer(&ia));
+                    assert_eq!(pool.lease(&ia, |_| true), ip);
                 }
                 let ns_per_op = started.elapsed().as_nanos() / OPS as u128;
                 println!(
@@ -2812,17 +2174,16 @@ mod tests {
     fn allocate_prunes_expired_leases() {
         let c = cfg();
         let mut pool = Lease6Pool::new(&c);
-        insert_test_binding(
-            &mut pool.leases,
-            b"expired",
-            [0; 4],
+        bind(
+            &mut pool,
+            &ia(b"expired", [0; 4]),
             u128::from(c.range_start),
             unix_now(),
+            true,
         );
-        pool.rebuild_runtime();
 
-        assert!(pool.allocate(b"new-client", [0; 4]).is_some());
-        assert!(pool.leases.is_empty());
+        assert!(pool.offer(&ia(b"new-client", [0; 4])).is_some());
+        assert_eq!(pool.bindings.len(), 1);
     }
 
     #[test]
@@ -2834,10 +2195,11 @@ mod tests {
         c.lease_file = Some(path.clone());
         {
             let mut pool = Lease6Pool::new(&c);
-            let first = pool.allocate(b"duid-x", [1, 2, 3, 4]).unwrap();
-            assert!(pool.commit(b"duid-x", [1, 2, 3, 4], first));
-            let second = pool.allocate(b"duid-x", [5, 6, 7, 8]).unwrap();
-            assert!(pool.commit(b"duid-x", [5, 6, 7, 8], second));
+            for iaid in [[1, 2, 3, 4], [5, 6, 7, 8]] {
+                let ia = ia(b"duid-x", iaid);
+                let ip = pool.offer(&ia);
+                assert_eq!(pool.lease(&ia, |_| true), ip);
+            }
             pool.take_save().unwrap().write().unwrap();
             let snap = pool.snapshot();
             assert_eq!(snap.len(), 2);
@@ -2849,7 +2211,7 @@ mod tests {
             assert_eq!(snap[1].ip, "2001:db8::101".parse::<Ipv6Addr>().unwrap());
         }
 
-        let pool2 = Lease6Pool::new(&c);
+        let mut pool2 = Lease6Pool::new(&c);
         let snap = pool2.snapshot();
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0].duid, b"duid-x".to_vec());
@@ -2858,6 +2220,8 @@ mod tests {
         assert_eq!(snap[1].duid, b"duid-x".to_vec());
         assert_eq!(snap[1].iaid, [5, 6, 7, 8]);
         assert_eq!(snap[1].ip, "2001:db8::101".parse::<Ipv6Addr>().unwrap());
+        pool2.cleanup_expired(snap[1].expiry_unix);
+        assert!(pool2.bindings.is_empty());
 
         std::fs::write(
             &path,
