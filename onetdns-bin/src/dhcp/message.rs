@@ -315,6 +315,9 @@ pub enum ClientIdentity {
     Opaque(std::sync::Arc<[u8]>),
 }
 
+/// Length of the text of the longest identity, an option 61 of 255 bytes.
+pub(super) const MAX_IDENTITY_TEXT: usize = "id:".len() + 2 * 255;
+
 impl ClientIdentity {
     /// Lossless form shared by the state files, HA and the management API.
     pub fn to_text(&self) -> String {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::dhcp::message::{DISCOVER, OFFER, OPT_MSG_TYPE};
+use crate::dhcp::names::MAX_HOSTNAME;
 use crate::dhcp::reply::handle;
 use crate::dhcp::testing::{cfg, discover, identity_for, mac_for};
 use crate::dhcp::LeasePool;
@@ -134,6 +135,20 @@ fn persisted_duplicate_ip_rejects_the_whole_lease_file() {
     std::fs::write(&path, duplicate).unwrap();
     assert!(load_leases(&path).is_empty());
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_lease_file_with_every_entry_is_read_back() {
+    let longest = Lease {
+        mac: [0xff; 6],
+        ip: u32::MAX,
+        expiry: u64::MAX,
+        hostname: Some("h".repeat(MAX_HOSTNAME)),
+    };
+    let identity = ClientIdentity::Opaque([0xff; 255].into());
+    let text = lease_file_text(&HashMap::from([(identity, longest)]));
+    let line = text.len() - LEASE_HEADER.len();
+    assert!(MAX_PERSIST_FILE >= (LEASE_HEADER.len() + MAX_STATE_ENTRIES * line) as u64);
 }
 
 #[test]

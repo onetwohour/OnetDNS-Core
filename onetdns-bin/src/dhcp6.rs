@@ -10,9 +10,12 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const MAX_PERSIST_FILE: u64 = 16 * 1024 * 1024;
 /// A file with another first line is not read.
 const LEASE_HEADER: &str = "ONETDNS-DHCP6-LEASES-V1\n";
+/// DUID, IAID, IP address and expiry, each with the byte after it.
+const MAX_LINE: usize = (2 * MAX_DUID_LEN + 1) + 9 + 40 + 21;
+/// A full lease file can be read back.
+const MAX_PERSIST_FILE: u64 = (LEASE_HEADER.len() + MAX_LEASES * MAX_LINE) as u64;
 
 const MAX_LEASES: usize = 100_000;
 
@@ -503,51 +506,13 @@ impl IaMap {
     }
 }
 
-/// With a size cap; an unreadable file starts empty.
+/// `None` when there is nothing to restore.
 fn read_persist_text(path: &std::path::Path) -> Option<String> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            onetdns_core::warn!(
-                event = "dhcp6.restore_open_failed",
-                path = %path.display(),
-                %error,
-                "Could not open saved DHCP state; starting empty"
-            );
-            return None;
-        }
-    };
-    let bytes = match onetdns_core::fs::read_limited(file, MAX_PERSIST_FILE) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-            onetdns_core::warn!(
-                event = "dhcp6.restore_too_large",
-                path = %path.display(),
-                limit = MAX_PERSIST_FILE,
-                "Saved DHCP file exceeds the size limit; not restoring it"
-            );
-            return None;
-        }
-        Err(error) => {
-            onetdns_core::warn!(
-                event = "dhcp6.restore_read_failed",
-                path = %path.display(),
-                %error,
-                "Could not read saved DHCP state; starting empty"
-            );
-            return None;
-        }
-    };
-    match String::from_utf8(bytes) {
+    match onetdns_core::fs::read_text_limited(path, MAX_PERSIST_FILE) {
         Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            onetdns_core::warn!(
-                event = "dhcp6.restore_invalid_utf8",
-                path = %path.display(),
-                %error,
-                "Saved DHCP file is not valid text; not restoring it"
-            );
+            onetdns_core::warn!(event = "dhcp6.restore_failed", path = %path.display(), %error, "Could not read saved DHCPv6 leases; starting empty");
             None
         }
     }
@@ -2760,6 +2725,17 @@ mod tests {
         .unwrap();
         assert!(load_leases6(&path).is_empty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_lease_file_with_every_entry_is_read_back() {
+        let mut c = cfg();
+        c.range_end = Ipv6Addr::from(u128::MAX);
+        c.lease_secs = u32::MAX;
+        let mut pool = Lease6Pool::new(&c);
+        assert!(pool.commit(&[0xff; MAX_DUID_LEN], [0xff; 4], u128::MAX));
+        let line = pool.lease_file_text().len() - LEASE_HEADER.len();
+        assert!(MAX_PERSIST_FILE >= (LEASE_HEADER.len() + MAX_LEASES * line) as u64);
     }
 
     #[test]

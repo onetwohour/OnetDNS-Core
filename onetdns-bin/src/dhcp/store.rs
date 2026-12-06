@@ -5,60 +5,26 @@ use std::net::Ipv4Addr;
 
 use onetdns_core::{from_hex_array, push_hex, unix_now};
 
-use super::message::{valid_hostname, ClientIdentity};
+use super::message::{valid_hostname, ClientIdentity, MAX_IDENTITY_TEXT};
+use super::names::MAX_HOSTNAME;
 use super::{Lease, MAX_STATE_ENTRIES};
-
-const MAX_PERSIST_FILE: u64 = 16 * 1024 * 1024;
 
 /// A lease file that does not start with this line is not read.
 const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V1\n";
 pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V1\n";
 
-/// On failure the pool starts empty.
+/// Identity, hardware address, IP address, expiry and hostname, each with the byte after it.
+const MAX_LINE: usize = (MAX_IDENTITY_TEXT + 1) + 13 + 16 + 21 + (MAX_HOSTNAME + 1);
+/// A full state file can be read back.
+const MAX_PERSIST_FILE: u64 = (RESERVATION_HEADER.len() + MAX_STATE_ENTRIES * MAX_LINE) as u64;
+
+/// `None` when there is nothing to restore.
 fn read_persist_text(path: &std::path::Path) -> Option<String> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            onetdns_core::warn!(
-                event = "dhcp4.restore_open_failed",
-                path = %path.display(),
-                %error,
-                "Could not open saved DHCP state; starting empty"
-            );
-            return None;
-        }
-    };
-    let bytes = match onetdns_core::fs::read_limited(file, MAX_PERSIST_FILE) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-            onetdns_core::warn!(
-                event = "dhcp4.restore_too_large",
-                path = %path.display(),
-                limit = MAX_PERSIST_FILE,
-                "Saved DHCP file exceeds the size limit; not restoring it"
-            );
-            return None;
-        }
-        Err(error) => {
-            onetdns_core::warn!(
-                event = "dhcp4.restore_read_failed",
-                path = %path.display(),
-                %error,
-                "Could not read saved DHCP state; starting empty"
-            );
-            return None;
-        }
-    };
-    match String::from_utf8(bytes) {
+    match onetdns_core::fs::read_text_limited(path, MAX_PERSIST_FILE) {
         Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            onetdns_core::warn!(
-                event = "dhcp4.restore_invalid_utf8",
-                path = %path.display(),
-                %error,
-                "Saved DHCP file is not valid text; not restoring it"
-            );
+            onetdns_core::warn!(event = "dhcp4.restore_failed", path = %path.display(), %error, "Could not read saved DHCP leases; starting empty");
             None
         }
     }
