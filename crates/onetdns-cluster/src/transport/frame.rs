@@ -14,6 +14,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::codec::MAX_MESSAGE;
 use super::Peer;
 use crate::raft::NodeId;
 
@@ -35,16 +36,15 @@ const BODY_AT: usize = CONTEXT_LEN + HEADER_LEN;
 
 const MIN_FRAME: usize = HEADER_LEN + TAG_LEN + SIGNATURE_LEN;
 
-/// Snapshot chunks fit inside it too.
-pub(super) const MAX_FRAME: usize = 1024 * 1024;
+const MAX_FRAME: usize = MIN_FRAME + 1 + MAX_VERSION_LEN + MAX_MESSAGE;
 
 /// Bump when the header or sealed body layout changes. Frames with another number are dropped
 /// before authentication, so nodes on different numbers cannot even see each other's product
 /// version.
 const RAFT_FRAME_VERSION: u8 = 2;
 
-/// The length is one byte, so it cannot exceed 255.
-pub(super) const MAX_PRODUCT_VERSION_LEN: usize = 64;
+/// Its length is one byte.
+pub(super) const MAX_VERSION_LEN: usize = u8::MAX as usize;
 
 /// Other nodes list this key in `cluster_raft_peers`; the management API shows it so operators need
 /// no external tool.
@@ -251,12 +251,11 @@ impl FrameSealer {
     }
 }
 
-/// ASCII without spaces or control characters, 1 to 64 bytes. Received versions go into logs and
-/// status responses as they are. The sender checks the same rule, so it never starts with a version
-/// receivers would refuse.
+/// ASCII without spaces or control characters. Received versions go into logs and status responses
+/// as they are. The sender checks the same rule, so it never starts with a version receivers would
+/// refuse.
 pub(super) fn product_version_valid(version: &[u8]) -> bool {
-    (1..=MAX_PRODUCT_VERSION_LEN).contains(&version.len())
-        && version.iter().all(u8::is_ascii_graphic)
+    (1..=MAX_VERSION_LEN).contains(&version.len()) && version.iter().all(u8::is_ascii_graphic)
 }
 
 fn split_versioned(body: &[u8]) -> Option<(&str, &[u8])> {

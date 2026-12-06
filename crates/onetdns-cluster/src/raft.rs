@@ -36,7 +36,11 @@ pub(crate) const MAX_ENTRY_BYTES: usize = 256 * 1024;
 
 pub(crate) const MAX_APPEND_ENTRIES: usize = 256;
 
+/// Entry headers included.
 pub(crate) const MAX_APPEND_BYTES: usize = 512 * 1024;
+
+/// The term, index and length before an entry's data in a message.
+pub(crate) const ENTRY_HEADER_LEN: usize = 8 + 8 + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {

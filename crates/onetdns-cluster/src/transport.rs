@@ -29,7 +29,7 @@ use onetdns_core::MutexExt;
 
 use crate::raft::{NodeId, Output, RaftNode};
 use contact::Contacts;
-use frame::{product_version_valid, FrameKeys, FrameSealer, MAX_PRODUCT_VERSION_LEN};
+use frame::{product_version_valid, FrameKeys, FrameSealer, MAX_VERSION_LEN};
 use listener::Inbound;
 use proposal::{Proposals, PROPOSAL_TIMEOUT};
 use sender::{Outbox, Queues};
@@ -88,7 +88,7 @@ impl RaftServer<'_> {
         }
         if !product_version_valid(version.as_bytes()) {
             return Err(format!(
-                "The product version must be 1..={MAX_PRODUCT_VERSION_LEN} visible ASCII characters"
+                "The product version must be 1..={MAX_VERSION_LEN} visible ASCII characters"
             ));
         }
         if let Some(error) = node.fatal_error() {

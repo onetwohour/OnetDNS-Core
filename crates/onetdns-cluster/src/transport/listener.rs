@@ -1,6 +1,6 @@
 //! Connections from peers: who may connect and what one connection may send.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,10 +15,9 @@ use super::replay::ReplayCache;
 use super::Shared;
 use crate::raft::NodeId;
 
-const MAX_CONNECTIONS: usize = 64;
-
-/// So one node cannot take every slot.
-const MAX_CONNECTIONS_PER_ADDRESS: usize = 8;
+/// A peer keeps one connection. When it opens the next one, this end may not have seen the last one
+/// close yet.
+const CONNECTIONS_PER_PEER: usize = 2;
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -26,36 +25,30 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct Inbound {
     shared: Arc<Shared>,
     keys: Arc<FrameKeys>,
-    addresses: HashSet<IpAddr>,
     replay: Mutex<ReplayCache>,
-    open: Mutex<OpenConnections>,
-}
-
-#[derive(Default)]
-struct OpenConnections {
-    total: usize,
-    per_address: HashMap<IpAddr, usize>,
+    /// How many more connections each peer address may open.
+    room: Mutex<HashMap<IpAddr, usize>>,
 }
 
 impl Inbound {
     pub(super) fn new(shared: Arc<Shared>, keys: Arc<FrameKeys>) -> Self {
+        let mut room = HashMap::new();
+        for peer in shared.peers.values() {
+            *room.entry(peer.address.ip().to_canonical()).or_default() += CONNECTIONS_PER_PEER;
+        }
         Self {
-            addresses: shared
-                .peers
-                .values()
-                .map(|peer| peer.address.ip())
-                .collect(),
             shared,
             keys,
             replay: Mutex::default(),
-            open: Mutex::default(),
+            room: Mutex::new(room),
         }
     }
 
     pub(super) fn run(self: &Arc<Self>, listener: &TcpListener) {
         while !self.shared.stopped() {
             match listener.accept() {
-                Ok((stream, remote)) => self.admit(stream, remote.ip()),
+                // An IPv4 peer reaches an IPv6 listener under a mapped address.
+                Ok((stream, remote)) => self.admit(stream, remote.ip().to_canonical()),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -86,24 +79,17 @@ struct Slot {
 
 impl Slot {
     fn take(inbound: &Arc<Inbound>, ip: IpAddr) -> Result<Self, &'static str> {
-        if !inbound.addresses.contains(&ip) {
-            return Err("not_a_peer");
+        match inbound.room.lock_recover().get_mut(&ip) {
+            None => Err("not_a_peer"),
+            Some(0) => Err("per_ip_limit"),
+            Some(room) => {
+                *room -= 1;
+                Ok(Self {
+                    inbound: inbound.clone(),
+                    ip,
+                })
+            }
         }
-        let mut open = inbound.open.lock_recover();
-        if open.total >= MAX_CONNECTIONS {
-            return Err("connection_limit");
-        }
-        let from_address = open.per_address.entry(ip).or_default();
-        if *from_address >= MAX_CONNECTIONS_PER_ADDRESS {
-            return Err("per_ip_limit");
-        }
-        *from_address += 1;
-        open.total += 1;
-        drop(open);
-        Ok(Self {
-            inbound: inbound.clone(),
-            ip,
-        })
     }
 
     /// Hands each frame's message to the state machine until the connection fails or sends a frame
@@ -143,10 +129,8 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut open = self.inbound.open.lock_recover();
-        open.total -= 1;
-        if let Some(from_address) = open.per_address.get_mut(&self.ip) {
-            *from_address -= 1;
+        if let Some(room) = self.inbound.room.lock_recover().get_mut(&self.ip) {
+            *room += 1;
         }
     }
 }

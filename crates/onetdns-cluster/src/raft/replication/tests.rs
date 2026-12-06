@@ -2,7 +2,7 @@ use super::*;
 use std::collections::HashSet;
 
 use crate::raft::testing::{tick_until_vote_request, Cluster};
-use crate::raft::Config;
+use crate::raft::{Config, Snapshot};
 
 #[test]
 /// A minority committing would give two answers.
@@ -350,4 +350,97 @@ fn stale_success_response_cannot_regress_peer_progress() {
 
     assert_eq!(node.match_index.get(&2), Some(&2));
     assert_eq!(node.next_index.get(&2), Some(&3));
+}
+
+#[test]
+fn malformed_appends_leave_the_log_alone() {
+    let entry = |index, len| LogEntry {
+        term: 1,
+        index,
+        data: vec![0; len],
+    };
+    let cases = [
+        ("첫 항목이 이어지지 않음", vec![entry(2, 1)]),
+        ("번호를 건너뜀", vec![entry(1, 1), entry(3, 1)]),
+        ("번호가 겹침", vec![entry(1, 1), entry(1, 1)]),
+        (
+            "항목이 너무 많음",
+            (1..=MAX_APPEND_ENTRIES as u64 + 1)
+                .map(|index| entry(index, 1))
+                .collect(),
+        ),
+        ("항목이 너무 큼", vec![entry(1, MAX_ENTRY_BYTES + 1)]),
+        (
+            "합이 너무 큼",
+            (1..=3).map(|index| entry(index, MAX_ENTRY_BYTES)).collect(),
+        ),
+    ];
+    for (case, entries) in cases {
+        let mut node = RaftNode::new(1, vec![1, 2], Config::default());
+        let output = node.step(
+            2,
+            Msg::AppendEntries {
+                term: 1,
+                leader: 2,
+                prev_log_index: 0,
+                prev_log_term: 0,
+                entries,
+                leader_commit: 0,
+            },
+        );
+        assert!(
+            matches!(
+                output.as_slice(),
+                [Output {
+                    msg: Msg::AppendEntriesResp { success: false, .. },
+                    ..
+                }]
+            ),
+            "{case}: {output:?}"
+        );
+        assert_eq!(node.last_index(), 0, "{case}");
+    }
+}
+
+#[test]
+/// A follower far behind catches up in several messages.
+fn appends_start_after_the_snapshot_and_stop_at_the_limits() {
+    let mut node = RaftNode::new(1, vec![1, 2], Config::default());
+    node.snapshot = Some(Snapshot {
+        index: 10,
+        term: 1,
+        data: b"state".to_vec(),
+    });
+    let sent = |node: &RaftNode| {
+        let Msg::AppendEntries {
+            prev_log_index,
+            entries,
+            ..
+        } = node.append_for(2).msg
+        else {
+            panic!("스냅샷 뒤의 항목은 로그로 보낸다");
+        };
+        (prev_log_index, entries.len())
+    };
+    node.log = (11..=10 + 2 * MAX_APPEND_ENTRIES as u64)
+        .map(|index| LogEntry {
+            term: 1,
+            index,
+            data: vec![1],
+        })
+        .collect();
+    node.next_index.insert(2, 11);
+    assert_eq!(sent(&node), (10, MAX_APPEND_ENTRIES));
+    node.next_index
+        .insert(2, 10 + 2 * MAX_APPEND_ENTRIES as u64);
+    assert_eq!(sent(&node), (9 + 2 * MAX_APPEND_ENTRIES as u64, 1));
+    node.next_index
+        .insert(2, 11 + 2 * MAX_APPEND_ENTRIES as u64);
+    assert_eq!(sent(&node), (10 + 2 * MAX_APPEND_ENTRIES as u64, 0));
+
+    for entry in &mut node.log {
+        entry.data = vec![1; MAX_ENTRY_BYTES];
+    }
+    node.next_index.insert(2, 11);
+    assert_eq!(sent(&node), (10, 1), "머리까지 더하면 둘은 들어가지 않는다");
 }

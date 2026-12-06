@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::Duration;
 
-use super::codec::try_encode_msg;
+use super::codec::encode_msg;
 use super::frame::FrameSealer;
 use super::{Peer, Shared};
 use crate::raft::{Msg, NodeId, Output};
@@ -90,19 +90,10 @@ pub(super) fn run(shared: &Shared, outbox: Outbox) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let Some(encoded) = try_encode_msg(&message) else {
-            onetdns_core::warn!(
-                event = "raft.message_too_large",
-                peer,
-                "Cluster message exceeds the size limit and was not sent; replication to this node falls behind"
-            );
-            continue;
-        };
-        let Some(framed) = sealer.seal(peer, &encoded) else {
+        let Some(framed) = sealer.seal(peer, &encode_msg(&message)) else {
             onetdns_core::warn!(
                 event = "raft.frame_seal_failed",
                 peer,
-                bytes = encoded.len(),
                 "Could not seal a cluster message; not sent"
             );
             continue;

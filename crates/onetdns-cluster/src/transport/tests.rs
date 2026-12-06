@@ -1,3 +1,5 @@
+use std::io::{ErrorKind, Read};
+use std::net::TcpStream;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Barrier;
 
@@ -386,11 +388,55 @@ fn proposal_after_shutdown_is_rejected_immediately() {
 
 #[test]
 fn spawn_rejects_versions_peers_would_refuse() {
-    let long: &'static str = "1".repeat(65).leak();
+    let long: &'static str = "1".repeat(256).leak();
     for version in ["", "1.0 0", "1.0\n0", "1.0.0é", long] {
         let started = Cluster::new(1, QUICK_ELECTION).start(1, version, Record::default());
         assert!(started.is_err(), "{version:?} 로는 시작하지 않아야 합니다");
     }
+}
+
+/// Whether the node keeps the connection. It closes a refused one right after accepting it and
+/// sends nothing on the others.
+fn held(stream: &mut TcpStream) -> bool {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    matches!(
+        stream.read(&mut [0]),
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    )
+}
+
+#[test]
+fn an_address_holds_two_connections_for_each_peer_there() {
+    let mut cluster = Cluster::new(3, QUICK_ELECTION);
+    let (_, address) = cluster.members.iter().find(|(id, _)| *id == 1).unwrap();
+    let address = *address;
+    cluster.start(1, TEST_VERSION, Record::default()).unwrap();
+    let connect = || TcpStream::connect(address).unwrap();
+
+    let mut streams: Vec<_> = (0..5).map(|_| connect()).collect();
+    assert!(!held(&mut streams[4]), "두 피어의 자리를 넘은 연결");
+    assert!(streams[..4].iter_mut().all(held));
+    drop(streams);
+    assert!(
+        wait_until(|| held(&mut connect())),
+        "닫힌 연결의 자리는 다시 쓴다"
+    );
+}
+
+#[test]
+fn an_ipv4_peer_may_connect_to_an_ipv6_listener() {
+    // Hosts without IPv6 cannot open the listener at all.
+    let Ok(listener) = onetdns_core::listen::tcp("[::]:0".parse().unwrap()) else {
+        return;
+    };
+    let port = listener.local_addr().unwrap().port();
+    let mut cluster = Cluster::new(2, QUICK_ELECTION);
+    cluster.listeners.insert(1, listener);
+    cluster.start(1, TEST_VERSION, Record::default()).unwrap();
+
+    assert!(held(&mut TcpStream::connect(("127.0.0.1", port)).unwrap()));
 }
 
 #[test]

@@ -304,7 +304,7 @@ pub(crate) fn ensure_raft_runtime(
             snapshot.merge_command(&entry.data)?;
         }
     }
-    let listener = std::net::TcpListener::bind(listen)
+    let listener = onetdns_core::listen::tcp(listen)
         .map_err(|error| format!("Could not open the Raft listening address {listen}: {error}"))?;
     let handle = RaftServer {
         version: crate::update::VERSION,

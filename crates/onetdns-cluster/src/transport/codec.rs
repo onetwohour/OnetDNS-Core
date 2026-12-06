@@ -1,37 +1,11 @@
 //! Raft messages as bytes.
 
-use super::frame::MAX_FRAME;
-use crate::raft::{LogEntry, Msg, SNAPSHOT_CHUNK_BYTES};
+use crate::raft::{LogEntry, Msg, ENTRY_HEADER_LEN, MAX_APPEND_BYTES};
 
-const MAX_RAFT_ENTRIES: usize = 4096;
+/// An AppendEntries that is full. A snapshot chunk is shorter.
+pub(super) const MAX_MESSAGE: usize = 1 + 8 * 5 + 4 + MAX_APPEND_BYTES;
 
-const MAX_RAFT_ENTRY_BYTES: usize = 256 * 1024;
-
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_be_bytes());
-}
-
-fn get_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
-    let end = pos.checked_add(8)?;
-    let slice = bytes.get(*pos..end)?;
-    *pos = end;
-    Some(u64::from_be_bytes(slice.try_into().ok()?))
-}
-
-fn get_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
-    let end = pos.checked_add(4)?;
-    let slice = bytes.get(*pos..end)?;
-    *pos = end;
-    Some(u32::from_be_bytes(slice.try_into().ok()?))
-}
-
-/// Empty when the message cannot be represented.
 pub fn encode_msg(message: &Msg) -> Vec<u8> {
-    try_encode_msg(message).unwrap_or_default()
-}
-
-/// `None` over the size limits.
-pub(super) fn try_encode_msg(message: &Msg) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match message {
         Msg::RequestVote {
@@ -51,10 +25,9 @@ pub(super) fn try_encode_msg(message: &Msg) -> Option<Vec<u8>> {
             } else {
                 1
             });
-            put_u64(&mut out, *term);
-            put_u64(&mut out, *candidate);
-            put_u64(&mut out, *last_log_index);
-            put_u64(&mut out, *last_log_term);
+            for value in [term, candidate, last_log_index, last_log_term] {
+                put_u64(&mut out, *value);
+            }
         }
         Msg::RequestVoteResp { term, granted } | Msg::PreVoteResp { term, granted } => {
             out.push(if matches!(message, Msg::PreVoteResp { .. }) {
@@ -73,27 +46,16 @@ pub(super) fn try_encode_msg(message: &Msg) -> Option<Vec<u8>> {
             entries,
             leader_commit,
         } => {
-            if entries.len() > MAX_RAFT_ENTRIES {
-                return None;
-            }
             out.push(3);
-            put_u64(&mut out, *term);
-            put_u64(&mut out, *leader);
-            put_u64(&mut out, *prev_log_index);
-            put_u64(&mut out, *prev_log_term);
-            put_u64(&mut out, *leader_commit);
-            out.extend_from_slice(&u32::try_from(entries.len()).ok()?.to_be_bytes());
+            for value in [term, leader, prev_log_index, prev_log_term, leader_commit] {
+                put_u64(&mut out, *value);
+            }
+            put_len(&mut out, entries.len());
             for entry in entries {
-                if entry.data.len() > MAX_RAFT_ENTRY_BYTES {
-                    return None;
-                }
                 put_u64(&mut out, entry.term);
                 put_u64(&mut out, entry.index);
-                out.extend_from_slice(&u32::try_from(entry.data.len()).ok()?.to_be_bytes());
+                put_len(&mut out, entry.data.len());
                 out.extend_from_slice(&entry.data);
-                if out.len() > MAX_FRAME.saturating_sub(64) {
-                    return None;
-                }
             }
         }
         Msg::AppendEntriesResp {
@@ -115,17 +77,18 @@ pub(super) fn try_encode_msg(message: &Msg) -> Option<Vec<u8>> {
             data,
             done,
         } => {
-            if data.len() > SNAPSHOT_CHUNK_BYTES {
-                return None;
-            }
             out.push(5);
-            put_u64(&mut out, *term);
-            put_u64(&mut out, *leader);
-            put_u64(&mut out, *last_included_index);
-            put_u64(&mut out, *last_included_term);
-            put_u64(&mut out, *offset);
+            for value in [
+                term,
+                leader,
+                last_included_index,
+                last_included_term,
+                offset,
+            ] {
+                put_u64(&mut out, *value);
+            }
             out.push(u8::from(*done));
-            out.extend_from_slice(&u32::try_from(data.len()).ok()?.to_be_bytes());
+            put_len(&mut out, data.len());
             out.extend_from_slice(data);
         }
         Msg::InstallSnapshotResp {
@@ -135,88 +98,57 @@ pub(super) fn try_encode_msg(message: &Msg) -> Option<Vec<u8>> {
             installed,
         } => {
             out.push(6);
-            put_u64(&mut out, *term);
-            put_u64(&mut out, *last_included_index);
-            put_u64(&mut out, *next_offset);
+            for value in [term, last_included_index, next_offset] {
+                put_u64(&mut out, *value);
+            }
             out.push(u8::from(*installed));
         }
     }
-    Some(out)
+    out
 }
 
 /// The bytes come from an authenticated frame but are still untrusted: a node holding the cluster
-/// secret may be faulty or compromised. Every count and size limit is checked and trailing bytes
-/// are rejected.
+/// secret may be faulty or compromised. Trailing bytes are refused, and what a message makes this
+/// allocate stays in proportion to its length; the node checks entry counts and sizes.
 pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
-    if bytes.len() > MAX_FRAME {
-        return None;
-    }
-    let tag = *bytes.first()?;
-    let mut pos = 1usize;
-    let message = match tag {
-        1 | 7 => {
-            let term = get_u64(bytes, &mut pos)?;
-            let candidate = get_u64(bytes, &mut pos)?;
-            let last_log_index = get_u64(bytes, &mut pos)?;
-            let last_log_term = get_u64(bytes, &mut pos)?;
-            if tag == 1 {
-                Msg::RequestVote {
-                    term,
-                    candidate,
-                    last_log_index,
-                    last_log_term,
-                }
-            } else {
-                Msg::PreVote {
-                    term,
-                    candidate,
-                    last_log_index,
-                    last_log_term,
-                }
-            }
-        }
-        2 | 8 => {
-            let term = get_u64(bytes, &mut pos)?;
-            let raw = *bytes.get(pos)?;
-            pos += 1;
-            let granted = match raw {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
-            if tag == 2 {
-                Msg::RequestVoteResp { term, granted }
-            } else {
-                Msg::PreVoteResp { term, granted }
-            }
-        }
+    let mut body = Body(bytes);
+    let message = match body.u8()? {
+        1 => Msg::RequestVote {
+            term: body.u64()?,
+            candidate: body.u64()?,
+            last_log_index: body.u64()?,
+            last_log_term: body.u64()?,
+        },
+        7 => Msg::PreVote {
+            term: body.u64()?,
+            candidate: body.u64()?,
+            last_log_index: body.u64()?,
+            last_log_term: body.u64()?,
+        },
+        2 => Msg::RequestVoteResp {
+            term: body.u64()?,
+            granted: body.flag()?,
+        },
+        8 => Msg::PreVoteResp {
+            term: body.u64()?,
+            granted: body.flag()?,
+        },
         3 => {
-            let term = get_u64(bytes, &mut pos)?;
-            let leader = get_u64(bytes, &mut pos)?;
-            let prev_log_index = get_u64(bytes, &mut pos)?;
-            let prev_log_term = get_u64(bytes, &mut pos)?;
-            let leader_commit = get_u64(bytes, &mut pos)?;
-            let count = get_u32(bytes, &mut pos)? as usize;
-            if count > MAX_RAFT_ENTRIES || count > bytes.len().saturating_sub(pos) / 20 {
+            let term = body.u64()?;
+            let leader = body.u64()?;
+            let prev_log_index = body.u64()?;
+            let prev_log_term = body.u64()?;
+            let leader_commit = body.u64()?;
+            let count = body.len()?;
+            if count > body.0.len() / ENTRY_HEADER_LEN {
                 return None;
             }
-            let mut entries = Vec::with_capacity(count.min(256));
-            let mut expected = prev_log_index.checked_add(1)?;
+            let mut entries = Vec::with_capacity(count);
             for _ in 0..count {
-                let entry_term = get_u64(bytes, &mut pos)?;
-                let index = get_u64(bytes, &mut pos)?;
-                let len = get_u32(bytes, &mut pos)? as usize;
-                if len > MAX_RAFT_ENTRY_BYTES || index != expected {
-                    return None;
-                }
-                expected = expected.checked_add(1)?;
-                let end = pos.checked_add(len)?;
-                let data = bytes.get(pos..end)?.to_vec();
-                pos = end;
                 entries.push(LogEntry {
-                    term: entry_term,
-                    index,
-                    data,
+                    term: body.u64()?,
+                    index: body.u64()?,
+                    data: body.data()?,
                 });
             }
             Msg::AppendEntries {
@@ -228,72 +160,78 @@ pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
                 leader_commit,
             }
         }
-        4 => {
-            let term = get_u64(bytes, &mut pos)?;
-            let raw = *bytes.get(pos)?;
-            pos += 1;
-            let success = match raw {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
-            Msg::AppendEntriesResp {
-                term,
-                success,
-                match_index: get_u64(bytes, &mut pos)?,
-            }
-        }
-        5 => {
-            let term = get_u64(bytes, &mut pos)?;
-            let leader = get_u64(bytes, &mut pos)?;
-            let last_included_index = get_u64(bytes, &mut pos)?;
-            let last_included_term = get_u64(bytes, &mut pos)?;
-            let offset = get_u64(bytes, &mut pos)?;
-            let raw_done = *bytes.get(pos)?;
-            pos += 1;
-            let done = match raw_done {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
-            let len = get_u32(bytes, &mut pos)? as usize;
-            if len > SNAPSHOT_CHUNK_BYTES {
-                return None;
-            }
-            let end = pos.checked_add(len)?;
-            let data = bytes.get(pos..end)?.to_vec();
-            pos = end;
-            Msg::InstallSnapshot {
-                term,
-                leader,
-                last_included_index,
-                last_included_term,
-                offset,
-                data,
-                done,
-            }
-        }
-        6 => {
-            let term = get_u64(bytes, &mut pos)?;
-            let last_included_index = get_u64(bytes, &mut pos)?;
-            let next_offset = get_u64(bytes, &mut pos)?;
-            let raw_installed = *bytes.get(pos)?;
-            pos += 1;
-            let installed = match raw_installed {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
-            Msg::InstallSnapshotResp {
-                term,
-                last_included_index,
-                next_offset,
-                installed,
-            }
-        }
+        4 => Msg::AppendEntriesResp {
+            term: body.u64()?,
+            success: body.flag()?,
+            match_index: body.u64()?,
+        },
+        5 => Msg::InstallSnapshot {
+            term: body.u64()?,
+            leader: body.u64()?,
+            last_included_index: body.u64()?,
+            last_included_term: body.u64()?,
+            offset: body.u64()?,
+            done: body.flag()?,
+            data: body.data()?,
+        },
+        6 => Msg::InstallSnapshotResp {
+            term: body.u64()?,
+            last_included_index: body.u64()?,
+            next_offset: body.u64()?,
+            installed: body.flag()?,
+        },
         _ => return None,
     };
-    (pos == bytes.len()).then_some(message)
+    body.0.is_empty().then_some(message)
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_len(out: &mut Vec<u8>, len: usize) {
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+}
+
+/// What is left of a message.
+struct Body<'a>(&'a [u8]);
+
+impl Body<'_> {
+    fn take(&mut self, len: usize) -> Option<&[u8]> {
+        let (taken, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.array().map(u8::from_be_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_be_bytes)
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn len(&mut self) -> Option<usize> {
+        self.array()
+            .and_then(|len| usize::try_from(u32::from_be_bytes(len)).ok())
+    }
+
+    fn data(&mut self) -> Option<Vec<u8>> {
+        let len = self.len()?;
+        Some(self.take(len)?.to_vec())
+    }
 }
 
 #[cfg(test)]

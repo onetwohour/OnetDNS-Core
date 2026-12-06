@@ -129,12 +129,9 @@ fn versioned_plaintext_rejects_malformed_versions() {
         None,
         "ASCII 밖의 글자"
     );
-    let mut longest = vec![64u8];
-    longest.extend([b'1'; 64]);
+    let mut longest = vec![u8::MAX];
+    longest.extend([b'1'; MAX_VERSION_LEN]);
     assert!(split_versioned(&longest).is_some());
-    let mut long = vec![65u8];
-    long.extend([b'1'; 65]);
-    assert_eq!(split_versioned(&long), None, "64바이트를 넘는 버전");
 }
 
 #[test]

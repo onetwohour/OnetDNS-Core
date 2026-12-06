@@ -2,8 +2,8 @@
 //! entries to the state machine.
 
 use super::{
-    LogEntry, Msg, NodeId, Output, RaftNode, Role, MAX_APPEND_BYTES, MAX_APPEND_ENTRIES,
-    MAX_ENTRY_BYTES, MAX_LOG_ENTRIES,
+    LogEntry, Msg, NodeId, Output, RaftNode, Role, ENTRY_HEADER_LEN, MAX_APPEND_BYTES,
+    MAX_APPEND_ENTRIES, MAX_ENTRY_BYTES, MAX_LOG_ENTRIES,
 };
 
 impl RaftNode {
@@ -28,25 +28,20 @@ impl RaftNode {
         }
         let prev_log_index = next.saturating_sub(1);
         let prev_log_term = self.term_at(prev_log_index);
-        let mut entries = Vec::new();
-        let mut bytes = 0usize;
-        for entry in self.log.iter().filter(|entry| entry.index >= next) {
-            let encoded = 8usize
-                .saturating_add(8)
-                .saturating_add(4)
-                .saturating_add(entry.data.len());
-            if !entries.is_empty()
-                && (entries.len() >= MAX_APPEND_ENTRIES
-                    || bytes.saturating_add(encoded) > MAX_APPEND_BYTES)
-            {
-                break;
-            }
-            if encoded > MAX_APPEND_BYTES {
-                break;
-            }
-            bytes = bytes.saturating_add(encoded);
-            entries.push(entry.clone());
-        }
+        let start = usize::try_from(prev_log_index - self.snapshot_index()).unwrap_or(usize::MAX);
+        let mut bytes = 0;
+        let entries = self
+            .log
+            .get(start..)
+            .unwrap_or_default()
+            .iter()
+            .take(MAX_APPEND_ENTRIES)
+            .take_while(|entry| {
+                bytes += ENTRY_HEADER_LEN + entry.data.len();
+                bytes <= MAX_APPEND_BYTES
+            })
+            .cloned()
+            .collect();
         Output {
             to: peer,
             msg: Msg::AppendEntries {
