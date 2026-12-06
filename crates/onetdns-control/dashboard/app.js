@@ -65,7 +65,7 @@ function clientSetupForms(){
 // 접속할 때 새 릴리스를 다시 확인하려면 마지막 확인에서 이만큼(초) 지나야 한다. 새로고침할 때마다
 // 확인하면 출발 주소당 요청 수가 제한된 GitHub API 를 그 한도까지 부를 수 있다.
 const UPDATE_VISIT_CHECK_AGE = 60*60;
-// Query log entries kept in the browser, live and paused alike.
+// Query log entries kept in the browser.
 const LOG_CAP = 5000;
 // Query log filters. A range is milliseconds back from now.
 const QL_RANGES = [['1h','최근 1시간',3600e3],['24h','최근 24시간',86400e3],['7d','최근 7일',7*86400e3]];
@@ -111,7 +111,6 @@ class Component extends DCLogic {
   localizeDom=()=>{
     if(typeof document==='undefined')return;
     const root=document.querySelector('#dc-root')||document.querySelector('x-dc');if(!root)return;
-    const lang=this.state.lang;
     const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);let node;
     while((node=walker.nextNode())){
       const owner=node.parentElement;
@@ -144,8 +143,6 @@ class Component extends DCLogic {
   _refCbs = {};
   _flipReady = false;
   tally = { domains:{}, blocked:{}, clients:{} };
-  _streamRetryMs = 1000;
-  _confirmed = {};
   _sessionGeneration = 0;
   _requestControllers = new Set();
   _lastOverlayTrigger = null;
@@ -174,14 +171,13 @@ class Component extends DCLogic {
     lang: this.normalizeLang((typeof localStorage!=='undefined' && localStorage.getItem('onetdns_lang')) || (typeof navigator!=='undefined'?navigator.language:'ko')),
     view: 'dashboard',
     quickSettingsOpen:true,
-    feedPaused: false,
     mode: 'personal',
-    loggedIn:false, authPending:true, loginEnabled:true, authRole:'none', connectionState:'connecting', restOnline:false, streamOnline:false, connectionAt:0, helpOpen:false, accountOpen:false, dropdown:null, ddRect:{x:0,y:0,w:160}, ddOptions:[],
+    loggedIn:false, authPending:true, loginEnabled:true, authRole:'none', connectionState:'connecting', restOnline:false, streamOnline:false, helpOpen:false, accountOpen:false, dropdown:null, ddRect:{x:0,y:0,w:160}, ddOptions:[],
     // 폭 0은 "좁은 화면"이 아니라 "아직 배치되지 않음"이다. 숨은 탭이나 표시되지 않은
     // 틀에서 마운트되면 0이 오는데, 그것을 모바일로 읽으면 데스크톱에서 사이드바가
     // 사라진 채 고착된다.
     vw: (typeof window!=='undefined'&&window.innerWidth>0?window.innerWidth:1280), navOpen: false,
-    account:{user:'',display:'',tokenReveal:false},
+    account:{user:'',display:''},
     qpsRange: 60,
     historyByRange: {},
 
@@ -195,15 +191,14 @@ class Component extends DCLogic {
     m: { total:0, resolved:0, blocked:0, rewritten:0, denied:0, throttled:0, servfail:0, refused:0,
          byTransport:{}, avgLatency:0, cacheHit:0, clients:0, droppedLog:0, droppedStream:0, droppedStore:0, persistFailures:0 },
     qlWindow: 100,
-    hover: null,
     drawer: null,
     toasts: [],
     forms: { qlText:'', qlAction:'all', qlTransport:'all', qlRcode:'all', qlQtype:'all', qlFlag:'all', qlRange:'all', qlSince:'', qlUntil:'', qlClientId:'',
-             block:'', allowD:'', ruleText:'', ruleType:'block', subName:'', subUrl:'',
+             ruleText:'', ruleType:'block', subName:'', subUrl:'',
              clName:'', clId:'', exQname:'', exQtype:'A', exClient:'',
              upAddr:'', zoneName:'', zoneOrigin:'', zoneText:'', recName:'', recType:'A', recVal:'', config:'', acmeMethod:'DNS-01',
              acmeDomain:'', certPem:'', keyPem:'', certFileName:'fullchain.pem 선택…', keyFileName:'privkey.pem 선택…', revocationPem:'', revocationFileName:'fullchain.pem 선택…',
-             resIdentity:'', resIp:'', resHost:'', rootAddr:'', cpKey:'', cpVal:'', cfgSearch:'', setupUser:'admin',setupPassword:'',setupConfirm:'',setupCode:'', loginUser:'',loginPassword:'',currentPassword:'',newPassword:'',confirmPassword:'',tokRole:'readonly',
+             resIdentity:'', resIp:'', resHost:'', cpKey:'', cpVal:'', cfgSearch:'', setupUser:'admin',setupPassword:'',setupConfirm:'',setupCode:'', loginUser:'',loginPassword:'',currentPassword:'',newPassword:'',confirmPassword:'',tokRole:'readonly',
              rewriteDomain:'',rewriteAnswer:'',restoreFileName:'백업 파일 선택…',
              ...clientSetupForms() },
 
@@ -231,9 +226,9 @@ class Component extends DCLogic {
     update: null, updateBusy: null,
     rewrites:[],filterPlugins:[],filterReport:null,topRules:null,filterSources:null,access:null,revocation:null,zoneDnssec:null,
     cluster: { self:{role:'standalone',listeners:0}, peers:[] },
-    security: { rateLimit:0, anonymize:false, querylog:false, aclAllow:'', aclDeny:'' },
+    security: { anonymize:false, querylog:false },
     reservations: [],
-    confirm:null, lnEdit:null, diff:null, configValid:null, pageExplain:null, listsUpdating:false, pendingItems:{}, filterApplying:false, pausedEvents:[], pausedDropped:0, mutationPending:{}, tokenSecret:null, configDraft:{}, configDraftDirty:{}
+    confirm:null, lnEdit:null, diff:null, configValid:null, pageExplain:null, listsUpdating:false, pendingItems:{}, filterApplying:false, mutationPending:{}, tokenSecret:null, configDraft:{}, configDraftDirty:{}
   };
 
   componentDidMount(){
@@ -308,9 +303,6 @@ class Component extends DCLogic {
     clearInterval(this._fallbackPoll);
     clearTimeout(this._socketRetry);
     clearTimeout(this._resyncT);
-    clearTimeout(this._bootSubsT);
-    clearTimeout(this._cfgFlush);
-    clearTimeout(this._reverify);
     this.clearToastTimers();
     this._socketClosed=true;
     if(this._ws){this._ws.onclose=null;this._ws.close();}
@@ -357,20 +349,20 @@ class Component extends DCLogic {
   }
   sessionResetPatch(connectionState,notice){
     const f=this.state.forms||{};
-    return {loggedIn:false,authRole:'none',authPending:false,restOnline:false,streamOnline:false,connectionState:connectionState||'offline',connectionAt:0,loginNotice:notice||'',
+    return {loggedIn:false,authRole:'none',authPending:false,restOnline:false,streamOnline:false,connectionState:connectionState||'offline',loginNotice:notice||'',
       accountOpen:false,helpOpen:false,navOpen:false,dropdown:null,ddOptions:[],drawer:null,toasts:[],confirm:null,lnEdit:null,mutationPending:{},pendingItems:{},filterApplying:false,listsUpdating:false,
-      account:{user:'',display:'',tokenReveal:false},tokenSecret:null,configDraft:{},configDraftDirty:{},diff:null,configValid:null,pageExplain:null,
+      account:{user:'',display:''},tokenSecret:null,configDraft:{},configDraftDirty:{},diff:null,configValid:null,pageExplain:null,
       log:[],audit:[],clients:[],upstreams:[],zones:[],tokens:[],jobs:[],update:null,updateBusy:null,reservations:[],reservationsAvailable:null,listeners:[],listenerStatus:[],sysAdapters:[],clientSetup:null,
       rewrites:[],filterPlugins:[],filterReport:null,topRules:null,filterSources:null,access:null,revocation:null,zoneDnssec:null,
-      blocklists:[],pendingSubs:[],blockRules:[],allowRules:[],services:[],leases:{v4:[],v6:[]},pausedEvents:[],pausedDropped:0,schema:[],schemaHot:[],schemaConditional:[],cfgRaw:{},cfgApplied:{},configStatus:{in_sync:true,source:'runtime',changed_keys:[],error:null},
+      blocklists:[],pendingSubs:[],blockRules:[],allowRules:[],services:[],leases:{v4:[],v6:[]},schema:[],schemaHot:[],schemaConditional:[],cfgRaw:{},cfgApplied:{},configStatus:{in_sync:true,source:'runtime',changed_keys:[],error:null},
       forms:{...f,loginPassword:'',currentPassword:'',newPassword:'',confirmPassword:'',config:'',certPem:'',keyPem:'',revocationPem:'',cpKey:'',cpVal:'',rewriteDomain:'',rewriteAnswer:'',
         certFileName:'fullchain.pem 선택…',keyFileName:'privkey.pem 선택…',revocationFileName:'fullchain.pem 선택…',restoreFileName:'백업 파일 선택…'}};
   }
   clearSession(reason){
     this._sessionGeneration+=1;
     this.abortRequests();
-    clearTimeout(this._socketRetry);clearTimeout(this._resyncT);clearTimeout(this._bootSubsT);clearTimeout(this._cfgFlush);clearTimeout(this._reverify);
-    clearTimeout(this._flushT);this._flushT=null;this._pendingEvents=[];this._pendingDropped=0;
+    clearTimeout(this._socketRetry);clearTimeout(this._resyncT);
+    clearTimeout(this._flushT);this._flushT=null;this._pendingEvents=[];
     this._socketClosed=true;
     if(this._ws){this._ws.onclose=null;try{this._ws.close();}catch(e){}this._ws=null;}
     this._mutationRequests={};this._writes={};this._filterWatch=false;this._filterItems=[];this.releaseFilterWaiters();this._booted=false;this._lastSeq=0;this._resyncPending=false;this._restoreBackup=null;this._filterDiagnosticsLoading=false;this._updateWatch=null;
@@ -406,7 +398,7 @@ class Component extends DCLogic {
       else{const t=await r.text();try{body=t?JSON.parse(t):null;}catch(e){body=t;}}
       if(generation!==this._sessionGeneration)return {ok:false,status:499,body:null,stale:true};
       if(r.status===401&&path!=='/v1/auth'&&path!=='/v1/login'){this.authExpired();return {ok:false,status:401,body,stale:true};}
-      if(r.ok){const streamOnline=!!(this._ws&&this._ws.readyState===WebSocket.OPEN);this.setState({restOnline:true,streamOnline,connectionState:streamOnline||!this.state.loggedIn?'online':'degraded',connectionAt:Date.now()});}
+      if(r.ok){const streamOnline=!!(this._ws&&this._ws.readyState===WebSocket.OPEN);this.setState({restOnline:true,streamOnline,connectionState:streamOnline||!this.state.loggedIn?'online':'degraded'});}
       else if(r.status>=500)this.setState({restOnline:true,connectionState:'degraded'});
       if(!r.ok)this.noteLoadFailure(method,path,{ok:false,status:r.status,body});
       return {ok:r.ok,status:r.status,body};
@@ -536,7 +528,7 @@ class Component extends DCLogic {
     const role=String(a.role||'none');
     const logged=!!a.authenticated;
     const user=String(a.user||'');
-    this.setState({authPending:false,loginEnabled:a.login_enabled!==false,setupCodeFile:a.setup_code_file||'',authRoute:String(a.route||'local'),loggedIn:logged,authRole:role,restOnline:true,account:{user,display:user,tokenReveal:false},connectionState:'degraded'},()=>{ if(logged) this.bootLoad(); });
+    this.setState({authPending:false,loginEnabled:a.login_enabled!==false,setupCodeFile:a.setup_code_file||'',authRoute:String(a.route||'local'),loggedIn:logged,authRole:role,restOnline:true,account:{user,display:user},connectionState:'degraded'},()=>{ if(logged) this.bootLoad(); });
     return logged;
   }
   bootLoad(){
@@ -618,7 +610,7 @@ class Component extends DCLogic {
     socket.onopen=()=>{
       if(this._ws!==socket||generation!==this._sessionGeneration)return;
       this._socketRetryMs=1000;this._restartUntil=0;
-      this.setState({streamOnline:true,connectionState:'online',connectionAt:Date.now()});
+      this.setState({streamOnline:true,connectionState:'online'});
       this.sendSocket({type:'history',range:this.state.qpsRange});
     };
     socket.onmessage=(event)=>{if(this._ws!==socket||generation!==this._sessionGeneration)return;try{this.handleSocketMessage(JSON.parse(event.data));}catch(e){}};
@@ -669,15 +661,14 @@ class Component extends DCLogic {
       stage:String(ev.stage||''), detail:String(ev.detail||''),
       answers:String(ev.answers||''), upstream:String(ev.upstream||''), rule:String(ev.rule||''), list:String(ev.list||''),
       flags:Array.isArray(ev.flags)?ev.flags.map(String):[], clientId:String(ev.client_id||''), responseSize:Number(ev.response_size)||0 }; }
-  mergeLog(items,cap){
-    cap=cap||LOG_CAP;
+  mergeLog(items){
     const seen=new Set(), out=[];
     for(const item of items){
       if(item.serverId!=null){ if(seen.has(item.serverId)) continue; seen.add(item.serverId); }
       out.push(item);
     }
     out.sort((a,b)=>(b.tsMs-a.tsMs)||((b.serverId||0)-(a.serverId||0)));
-    return out.slice(0,cap);
+    return out.slice(0,LOG_CAP);
   }
   detectGap(id){
     const value=Number(id);
@@ -711,42 +702,29 @@ class Component extends DCLogic {
     }
     const pending=this._pendingEvents||(this._pendingEvents=[]);
     pending.push(e);
-    if(pending.length>LOG_CAP){this._pendingDropped=(this._pendingDropped||0)+pending.length-LOG_CAP;pending.splice(0,pending.length-LOG_CAP);}
+    if(pending.length>LOG_CAP)pending.splice(0,pending.length-LOG_CAP);
     if(!this._flushT) this._flushT=setTimeout(this.flushEvents,250);
   }
   flushEvents=()=>{
     this._flushT=null;
-    const batch=(this._pendingEvents||[]).reverse(),dropped=this._pendingDropped||0;
-    this._pendingEvents=[];this._pendingDropped=0;
-    if(!batch.length) return;
-    if(this.state.feedPaused){
-      this.setState(s=>{
-        const merged=this.prependLog(batch,s.pausedEvents,LOG_CAP+1);
-        const over=Math.max(0,merged.length-LOG_CAP)+dropped;
-        return over?{pausedEvents:merged.slice(0,LOG_CAP),pausedDropped:(s.pausedDropped||0)+over}:{pausedEvents:merged};
-      });
-      return;
-    }
-    this.setState(s=>({log:this.prependLog(batch,s.log)}));
+    const batch=(this._pendingEvents||[]).reverse();
+    this._pendingEvents=[];
+    if(batch.length) this.setState(s=>({log:this.prependLog(batch,s.log)}));
   };
   // `batch` is newest first. When it already sorts above the whole log, as live stream events
   // do, it goes on top without re-sorting the log; anything else takes the full merge.
-  prependLog(batch,log,cap){
-    cap=cap||LOG_CAP;
+  prependLog(batch,log){
     const after=(a,b)=>a.serverId!=null&&b.serverId!=null&&a.serverId>b.serverId&&a.tsMs>=b.tsMs;
     const ordered=batch.every((e,i)=>i===0||after(batch[i-1],e));
-    if(batch.length&&ordered&&(!log.length||after(batch[batch.length-1],log[0]))) return batch.concat(log).slice(0,cap);
-    return this.mergeLog([...batch,...log],cap);
+    if(batch.length&&ordered&&(!log.length||after(batch[batch.length-1],log[0]))) return batch.concat(log).slice(0,LOG_CAP);
+    return this.mergeLog([...batch,...log]);
   }
   applyRecentEvents(items){
     if(!Array.isArray(items))return false;
     const events=items.map(event=>this.transform(event));
     const newest=events.reduce((max,event)=>Math.max(max,Number(event.serverId)||0),0);
     this._lastSeq=Math.max(Number(this._lastSeq)||0,newest);
-    this.setState(state=>state.feedPaused
-      ? {pausedEvents:this.mergeLog([...events,...state.pausedEvents])}
-      : {log:this.mergeLog([...events,...state.log])}
-    );
+    this.setState(state=>({log:this.mergeLog([...events,...state.log])}));
     return true;
   }
   async resyncRecent(){
@@ -1140,15 +1118,14 @@ class Component extends DCLogic {
         serveStaleRefresh:bl(c.serve_stale_refresh),cacheEnabled:(c.cache_enabled==null?true:bl(c.cache_enabled)),shardedCache:bl(c.sharded_cache),rrsetRoundrobin:bl(c.rrset_roundrobin),aggressiveNsec:bl(c.aggressive_nsec),
         dnssecStrict:bl(c.dnssec_strict),denyAny:bl(c.deny_any),minimalResponses:bl(c.minimal_responses),hardenBelowNx:bl(c.harden_below_nxdomain),
         rebindProtection:bl(c.rebind_protection),hideIdentity:bl(c.hide_identity),hideVersion:bl(c.hide_version),trackRuleHits:bl(c.track_rule_hits)},
-      security:{...s.security,rateLimit:num(c.rate_limit_per_sec,s.security.rateLimit),anonymize:bl(c.anonymize_client_ip),querylog:bl(c.querylog),
-        aclAllow:arr(c.acl_allow).join(String.fromCharCode(10)),aclDeny:arr(c.acl_deny).join(String.fromCharCode(10))},
+      security:{anonymize:bl(c.anonymize_client_ip),querylog:bl(c.querylog)},
       safeSearch:bl(c.safe_search),safeBrowsing:bl(c.safe_browsing),parental:bl(c.parental_control),
       strategy:({parallel:'parallel',querystatistics:'fastest',userorder:'sequential',roundrobin:'roundrobin'}[String(c.upstream_strategy||'').replace(/_/g,'').toLowerCase()]||s.strategy),
       backend:({forward:'forwarding',recurse:'recursive',split:'split'}[c.backend]||s.backend),dnssec:bl(c.dnssec),authEnc:bl(c.recurse_opportunistic_encryption),
       mode:(String(c.mode).toLowerCase()==='public'?'public':'personal'),cfgRaw:Object.keys(s.configDraftDirty||{}).length?{...d,...s.configDraft}:d,cfgApplied:c,configStatus:status,
       ...this.restartClassFrom(s,status)
     }));
-    const listeners=[];let lid=1;const addL=(values,proto,key)=>{arr(values).forEach(value=>listeners.push({id:`${key}-${String(value)}`,proto,key,addr:String(value),savedAddr:String(value),enabled:true,conns:null}));};
+    const listeners=[];const addL=(values,proto,key)=>{arr(values).forEach(value=>listeners.push({id:`${key}-${String(value)}`,proto,key,addr:String(value),savedAddr:String(value),enabled:true,conns:null}));};
     addL(c.listen,'Do53','listen');addL(c.listen_dot,'DoT','listen_dot');addL(c.listen_doh,'DoH','listen_doh');addL(c.listen_doq,'DoQ','listen_doq');addL(c.listen_doh3,'DoH3','listen_doh3');addL(c.listen_dnscrypt,'DNSCrypt','listen_dnscrypt');
     this.setState({listeners});
     this.applyRoots(c.root_hints);
@@ -1251,13 +1228,6 @@ class Component extends DCLogic {
     }
     return d;
   }
-  _resample(src,n){
-    if(!src||!src.length) return new Array(n).fill(0);
-    if(src.length===1) return new Array(n).fill(src[0]);
-    const out=new Array(n), L=src.length-1;
-    for(let i=0;i<n;i++){ const t=i/(n-1)*L, lo=Math.floor(t), hi=Math.min(L,lo+1), fr=t-lo; out[i]=src[lo]*(1-fr)+src[hi]*fr; }
-    return out;
-  }
   topListEl(listId, rows, color, mono, empty='아직 집계된 질의가 없습니다.'){
     const R=React.createElement;
     // 갓 설치한 서버는 이 목록이 비어 있다. 제목만 남기면 고장인지 빈 것인지 알 수 없다.
@@ -1288,7 +1258,7 @@ class Component extends DCLogic {
   }
   _scrollChart(){
     const g=this._scrollG&&this._scrollG.current; if(!g) return;
-    if(!this._chartLive || this._colKey==null){ g.style.transition='none'; g.style.transform='none'; this._lastColKey=this._colKey; return; }
+    if(this._colKey==null){ g.style.transition='none'; g.style.transform='none'; this._lastColKey=this._colKey; return; }
     if(this._colKey===this._lastColKey) return;
     this._lastColKey=this._colKey;
     // 미끄러지는 시간은 다음 구간이 올 때까지의 시간과 같아야 이어져 보인다. 짧게 잡으면
@@ -1425,11 +1395,6 @@ class Component extends DCLogic {
       ? React.createElement('svg',{width:17,height:17,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','strokeWidth':1.7,'strokeLinecap':'round','strokeLinejoin':'round'},React.createElement('circle',{cx:12,cy:12,r:4}),React.createElement('path',{d:'M12 2v2m0 16v2M4 12H2m20 0h-2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19'}))
       : React.createElement('svg',{width:17,height:17,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','strokeWidth':1.7,'strokeLinecap':'round','strokeLinejoin':'round'},React.createElement('path',{d:'M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z'}));
   }
-  playPauseEl(){
-    return this.state.feedPaused
-      ? React.createElement('svg',{width:15,height:15,viewBox:'0 0 24 24',fill:'currentColor'},React.createElement('path',{d:'M7 4v16l13-8z'}))
-      : React.createElement('svg',{width:15,height:15,viewBox:'0 0 24 24',fill:'currentColor'},React.createElement('path',{d:'M6 4h4v16H6zM14 4h4v16h-4z'}));
-  }
 
   themeTokens(theme){
     if((theme||this.state.theme)==='dark') return {
@@ -1530,12 +1495,6 @@ class Component extends DCLogic {
     return {theme:next};
   });
   toggleQuickSettings=()=>this.setState(s=>({quickSettingsOpen:!s.quickSettingsOpen}));
-  toggleFeed=()=>{
-    if(!this.state.feedPaused){this.setState({feedPaused:true});return;}
-    const dropped=this.state.pausedDropped||0;
-    this.setState(s=>({feedPaused:false,log:this.mergeLog([...s.pausedEvents,...s.log]),pausedEvents:[],pausedDropped:0}));
-    if(dropped>0)this.toastMsg(this.tr('일시정지 중 저장 한도를 넘어 이벤트 {count}개를 표시하지 못했습니다.',{count:dropped.toLocaleString(this.locale())}),true);
-  };
 
 
 
@@ -1612,7 +1571,6 @@ class Component extends DCLogic {
     exQtype:this.mkDropdown('exQtype',f.exQtype,[['A','A'],['AAAA','AAAA'],['HTTPS','HTTPS'],['MX','MX'],['TXT','TXT']],v=>this.setForm('exQtype',v)),
     acmeMethod:this.mkDropdown('acmeMethod',f.acmeMethod,[['HTTP-01','HTTP-01'],['DNS-01','DNS-01']],v=>this.setForm('acmeMethod',v))
   }; }
-  toggleDropdown=(id)=>(e)=>{ let rect=this.state.ddRect; if(e&&e.currentTarget){ const r=e.currentTarget.getBoundingClientRect(); rect={x:r.left,y:r.bottom,w:r.width}; } this.setState(s=>({dropdown:s.dropdown===id?null:id, ddRect:rect})); };
   closeDropdown=()=>this.setState({dropdown:null,ddOptions:[]},()=>{const t=this._dropdownTrigger;this._dropdownTrigger=null;if(t&&document.contains(t))try{t.focus();}catch(e){}});
   mkDropdown(id,value,pairs,onPick){
     const open=this.state.dropdown===id;
@@ -1628,18 +1586,6 @@ class Component extends DCLogic {
   }
 
 
-  addRoot=async()=>{
-    const value=(this.state.forms.rootAddr||'').trim();
-    if(!value)return this.toastMsg('루트 서버 IP를 입력하세요',true);
-    if(!this.validIp(value))return this.toastMsg('유효한 IPv4 또는 IPv6 주소를 입력하세요',true);
-    const current=this.state.rootServers.filter(row=>row.enabled).map(row=>row.ip);
-    if(current.includes(value))return this.toastMsg('이미 활성화된 루트 서버입니다',true);
-    const next=[...current,value];
-    this.stageConfig({root_hints:next});
-    this.applyRoots(next);
-    this.setState(st=>({forms:{...st.forms,rootAddr:''}}));
-    this.toastMsg('루트 서버 변경을 미적용 목록에 추가했습니다');
-  };
 
   // 사용자가 넣은 루트는 목록에서 아예 뺄 수 있어야 한다. 끄기만 되면 다음 조회에서
   // 행이 사라져 지운 것인지 꺼 둔 것인지 알 수 없다.
@@ -1741,8 +1687,6 @@ class Component extends DCLogic {
   schemaCommitStr=(key)=>(e)=>{if(e.target.value!=='')this.stageConfig({[key]:e.target.value});};
   schemaSetArr=(key,ints)=>(e)=>{this.stageConfig({[key]:e.target.value.split(String.fromCharCode(10)).map(x=>ints&&/^\d+$/.test(x)?Number(x):x)});};
   schemaCommitArr=(key,ints)=>(e)=>{const lines=e.target.value.split(String.fromCharCode(10)).map(x=>x.trim()).filter(Boolean);if(!ints)return this.stageConfig({[key]:lines});const nums=lines.map(Number);if(!nums.every(Number.isSafeInteger))return this.toastMsg('정수를 입력하세요',true);this.stageConfig({[key]:nums});};
-  schemaCommit(key,value){this.stageConfig({[key]:value});return Promise.resolve(true);}
-  schemaSetEnum=(key)=>(e)=>{const v=e.target.value;this.stageConfig({[key]:v});};
   setSplitDefault=(v)=>()=>{this.stageConfig({split_default:v});};
   discardConfigDraft=()=>{this.setState({cfgRaw:{...(this.state.cfgApplied||{})},configDraft:{},configDraftDirty:{}},()=>this.loadConfigState());};
   applyConfigDraft=async()=>{const draft={...(this.state.configDraft||{})};if(!Object.keys(draft).length)return;
@@ -1799,8 +1743,6 @@ class Component extends DCLogic {
     if(route!=='local'&&has('control_public_origins')&&!listed(location.origin))return {message:this.t('현재 주소를 공개 주소에서 뺄까요?')};
     return null;
   }
-  setCfgCat=(name)=>()=>this.setState({cfgCat:name});
-  onCfgCat=(e)=>this.setState({cfgCat:e.target.value});
   fieldText(fd,name){ const map=fd&&fd[name+'_i18n']; return (map&&map[this.state.lang])||(fd&&fd[name])||''; }
   enumText(fd,value){ const maps=fd&&fd.enum_labels_i18n,lang=this.state.lang; return (maps&&maps[lang]&&maps[lang][value])||String(value); }
   unitLabel(unit){ const u=String(unit||''); const map={seconds:{ko:'초',en:'seconds',ja:'秒',zh:'秒'},ms:{ko:'밀리초',en:'ms',ja:'ミリ秒',zh:'毫秒'},bytes:{ko:'바이트',en:'bytes',ja:'バイト',zh:'字节'},entries:{ko:'항목',en:'entries',ja:'件',zh:'项'},hits:{ko:'적중',en:'hits',ja:'ヒット',zh:'次命中'},hops:{ko:'단계',en:'hops',ja:'段階',zh:'跳'},threads:{ko:'스레드',en:'threads',ja:'スレッド',zh:'线程'},qps:{ko:'초당 건수',en:'queries/sec',ja:'件/秒',zh:'次/秒'},queries:{ko:'질의',en:'queries',ja:'クエリ',zh:'次查询'},shards:{ko:'분할',en:'partitions',ja:'分割',zh:'分区'},referrals:{ko:'단계',en:'referrals',ja:'段階',zh:'次委派'},'%':{ko:'%',en:'%',ja:'%',zh:'%'}}; return (map[u]&&map[u][this.state.lang])||u; }
@@ -1874,9 +1816,6 @@ class Component extends DCLogic {
       onGo:quick?this.openQuickSettings:this.go(home)};
   }
   openQuickSettings=()=>this.setState({quickSettingsOpen:true});
-  revealToken=()=>this.toastMsg('현재 세션은 HttpOnly 쿠키로 보호되어 원문 토큰을 표시하지 않습니다');
-  copyToken=async()=>this.toastMsg('현재 세션 토큰은 브라우저 스크립트에서 읽을 수 없습니다');
-  maskToken(){return 'HttpOnly 세션 쿠키로 보호됨';}
   changePw=async()=>{const f=this.state.forms;const current=f.currentPassword||'',next=f.newPassword||'',confirm=f.confirmPassword||'';if(!current)return this.toastMsg('현재 비밀번호를 입력하세요',true);if([...next].length<12)return this.toastMsg('비밀번호는 12자 이상이어야 합니다',true);if(next!==confirm)return this.toastMsg('두 비밀번호가 서로 다릅니다',true);const r=await this.apiSend('/v1/password','POST',{current_password:current,new_password:next});if(r.ok){this.setState(s=>({forms:{...s.forms,currentPassword:'',newPassword:'',confirmPassword:''}}));this.clearSession('password-changed');}else this.toastMsg('변경 실패: '+this.errorText(r),true);};
   validIpv6(value){
     let v=String(value||'').trim().replace(/%.+$/,'');
@@ -1924,7 +1863,6 @@ class Component extends DCLogic {
     if(t==='TXT')return v.length<=4096&&!/[\r\n]/.test(v);
     return true;
   }
-  validMac(value){return /^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(String(value||'').trim());}
   validUpstream(value){
     const v=String(value||'').trim();
     if(!v) return false;
@@ -2028,9 +1966,7 @@ class Component extends DCLogic {
     const rows=(r.body.queries||[]).map(ev=>this.transform(ev)),next=r.body.next_before==null?null:r.body.next_before;
     this.setState(s=>({qlSearch:{key,params,rows:(more&&s.qlSearch?s.qlSearch.rows:[]).concat(rows),next}}));
   }
-  clearLog=async()=>{if(!await this.confirmDestructive('서버의 최근 질의 로그를 모두 삭제하시겠습니까?'))return;const r=await this.apiSend('/v1/querylog/clear','POST');if(r.ok){this.setState({log:[],pausedEvents:[],qlSearch:null});this.toastMsg('서버의 최근 질의 로그를 비웠습니다');}else this.toastMsg('로그 삭제 실패: '+this.errorText(r),true);};
-  hoverOn=(e)=>{ e.currentTarget.style.background='var(--surface2)'; };
-  hoverOff=(e)=>{ e.currentTarget.style.background='none'; };
+  clearLog=async()=>{if(!await this.confirmDestructive('서버의 최근 질의 로그를 모두 삭제하시겠습니까?'))return;const r=await this.apiSend('/v1/querylog/clear','POST');if(r.ok){this.setState({log:[],qlSearch:null});this.toastMsg('서버의 최근 질의 로그를 비웠습니다');}else this.toastMsg('로그 삭제 실패: '+this.errorText(r),true);};
 
   async explainData(qname,qtype,client){
     const r=await this.apiSend('/v1/explain','POST',{qname,qtype,client:client||'127.0.0.1'});
@@ -2067,7 +2003,7 @@ class Component extends DCLogic {
   openExplainFor=(ev)=>{
     if(!ev) return;
     const key=ev.action||'resolved',a=this.ACT[key]||this.ACT.resolved;
-    const failed=key==='servfail',refused=key==='refused'||key==='denied',dropped=key==='throttled'&&ev.rcode==='DROPPED';
+    const failed=key==='servfail',refused=key==='refused'||key==='denied';
     const inferredRcode=failed?'SERVFAIL':refused?'REFUSED':key==='blocked'?'NXDOMAIN':key==='throttled'?'DROPPED':'NOERROR';
     const rcode=ev.rcode||inferredRcode;
     const stages=[];
@@ -2179,7 +2115,6 @@ class Component extends DCLogic {
     apply:s=>{had={blockRules:s.blockRules.includes(rule),allowRules:s.allowRules.includes(rule)};if(add)return had[target]?null:{[target]:[...s[target],rule]};return {blockRules:s.blockRules.filter(x=>x!==rule),allowRules:s.allowRules.filter(x=>x!==rule)};},
     revert:s=>{if(add)return had[target]?null:{[target]:s[target].filter(x=>x!==rule)};const back=name=>had[name]&&!s[name].includes(rule)?[...s[name],rule]:s[name];return {blockRules:back('blockRules'),allowRules:back('allowRules')};},
     send:()=>this.apiSend('/v1/filter/rules',action,{kind,rule},{background:true}),reload:()=>this.loadRuleState(),failure:'규칙 변경 실패: '});};
-  addBlockRule=async()=>{const v=(this.state.forms.block||'').trim();if(!v)return;this.setState(s=>({forms:{...s.forms,block:''}}));if(!await this.mutateRule('POST','block',v))this.setState(s=>s.forms.block?null:{forms:{...s.forms,block:v}});};
   setRuleType=(t)=>()=>this.setState(s=>({forms:{...s.forms,ruleType:t}}));
   addCustomRule=async()=>{const f=this.state.forms,v=(f.ruleText||'').trim();if(!v)return this.toastMsg('규칙을 입력하세요',true);this.setState(s=>({forms:{...s.forms,ruleText:''}}));if(!await this.mutateRule('POST',f.ruleType==='allow'?'allow':'block',v))this.setState(s=>s.forms.ruleText?null:{forms:{...s.forms,ruleText:v}});};
   // 규칙은 목록을 정리하며 여러 개를 연달아 지우는 일이 많아 확인창 대신 되돌리기를 준다.
@@ -2187,7 +2122,6 @@ class Component extends DCLogic {
     this.toastMsg(this.tr(kind==='allow'?'허용 규칙을 삭제했습니다: {rule}':'차단 규칙을 삭제했습니다: {rule}',{rule}),false,
       {label:this.t('실행 취소'),run:async()=>{if(await this.mutateRule('POST',kind,rule))this.toastMsg('규칙을 되돌렸습니다');}});};
   rmBlockRule=(r)=>()=>this.removeRuleWithUndo('block',r);
-  addAllowRule=async()=>{const v=(this.state.forms.allowD||'').trim();if(!v)return;if(await this.mutateRule('POST','allow',v))this.setState(s=>({forms:{...s.forms,allowD:''}}));};
   rmAllowRule=(r)=>()=>this.removeRuleWithUndo('allow',r);
   toggleBlockDomain=(d,action)=>()=>this.domainAction(d,action).run();
   // 클라이언트 차단은 '*$client=<주소>' 차단 규칙으로 건다. refused_domain 종류는 REFUSED로
@@ -2198,7 +2132,6 @@ class Component extends DCLogic {
   // 남으면 차단했는데 "정상 응답"이 그대로 보인다.
   refreshExplainPanel=async()=>{const d=this.state.pageExplain;if(!d)return;const x=await this.explainData(d.qname,d.qtype,d.client);if(x)this.setState({pageExplain:x});};
   runDomainAction=(qname,action)=>async()=>{if(await this.domainAction(qname,action).run()){await this.filterSettled();await this.refreshExplainPanel();}};
-  domainBlocked(d){return this.state.blockRules.includes('||'+d+'^');}
   // 목록 때문에 막힌 질의에 '차단'을 내밀면 이미 막힌 이름에 같은 규칙만 하나 더 생긴다.
   // 직접 넣은 규칙이 있으면 그것을 거두고, 없는데 막혔으면 허용 규칙으로 목록을 넘어선다.
   domainAction(name,action){
@@ -2321,7 +2254,6 @@ class Component extends DCLogic {
   setBootService=(action)=>async()=>{ const r=await this.apiSend('/v1/system/service','POST',{action}); if(r.ok){ this.toastMsg(String((r.body&&r.body.message)||this.t('부팅 서비스 등록을 바꿨습니다'))); await this.loadBootService(); } else this.toastMsg(this.t('부팅 서비스 변경 실패: ')+this.errorText(r),true); };
   async loadAdapters(){ const r=await this.apiGet('/v1/system/network-adapters'); if(r.ok&&r.body&&Array.isArray(r.body.adapters)){ this.setState({sysAdapters:r.body.adapters,sysPlatform:String(r.body.platform||'')}); } else this.toastMsg('어댑터 조회 실패: '+this.errorText(r),true); }
   addListenerRow=(key)=>async()=>{ const f=this.state.forms,addr=this.joinSocketAddress(f.lnHost,f.lnPort); if(!this.validSocketAddress(addr)) return this.toastMsg('주소와 포트를 확인하세요 (예: 0.0.0.0 / 53)',true); const raw=this.state.cfgRaw||{}; const cur=Array.isArray(raw[key])?raw[key].slice():[]; if(cur.includes(addr)) return this.toastMsg('이미 등록된 서비스 주소입니다',true); cur.push(addr); const ok=await this.cset({[key]:cur},{successMessage:'서비스 주소를 추가하고 네트워크 서비스를 다시 시작했습니다',errorPrefix:'서비스 주소 추가 실패'}); if(ok){this.setState(s=>({forms:{...s.forms,lnHost:'',lnPort:''}}));await this.loadListenerStatus();} };
-  fwAllow=(port)=>async()=>{ const r=await this.apiSend('/v1/system/firewall','POST',{port:Number(port),udp:true,tcp:true,action:'allow'}); this.toastMsg(r.ok?this.tr('{port}번 포트의 방화벽 수신을 허용했습니다',{port:Number(port).toLocaleString(this.locale())}):'방화벽 설정 실패: '+this.errorText(r),!r.ok); };
   fwPortNum(){ const p=Number(String(this.state.forms.fwPort||'').trim()); return Number.isInteger(p)&&p>=1&&p<=65535?p:null; }
   fwAllowPort=async()=>{ const p=this.fwPortNum(); if(p==null)return this.toastMsg('1–65535 사이 포트를 입력하세요',true); const r=await this.apiSend('/v1/system/firewall','POST',{port:p,udp:true,tcp:true,action:'allow'}); this.toastMsg(r.ok?this.tr('{port}번 포트의 수신을 허용했습니다',{port:p.toLocaleString(this.locale())}):'방화벽 설정 실패: '+this.errorText(r),!r.ok); };
   fwRemovePort=async()=>{ const p=this.fwPortNum(); if(p==null)return this.toastMsg('1–65535 사이 포트를 입력하세요',true); const r=await this.apiSend('/v1/system/firewall','POST',{port:p,udp:true,tcp:true,action:'remove'}); this.toastMsg(r.ok?this.tr('{port}번 포트의 방화벽 규칙을 삭제했습니다',{port:p.toLocaleString(this.locale())}):'방화벽 설정 실패: '+this.errorText(r),!r.ok); };
@@ -2349,10 +2281,6 @@ class Component extends DCLogic {
   copyNewToken=async()=>{if(!this.state.tokenSecret)return;try{await navigator.clipboard.writeText(this.state.tokenSecret);this.toastMsg('새 토큰을 복사했습니다');}catch(e){this.toastMsg('클립보드 복사 권한이 없습니다',true);}};
   addToken=async()=>{const role=this.state.forms.tokRole==='admin'?'admin':'readonly';const r=await this.apiSend('/v1/tokens','POST',{role});if(r.ok&&r.body&&r.body.token){this.setState({tokenSecret:r.body.token});this.toastMsg('토큰을 발급했습니다. 전체 값은 이번 화면에서만 확인할 수 있습니다.');await this.loadTokens();}else this.toastMsg('발급 실패: '+this.errorText(r),true);};
   removeToken=(id)=>async()=>{const token=this.state.tokens.find(x=>x.id===id);if(!await this.confirmDestructive(this.tr('{name} 토큰을 회수하시겠습니까?',{name:token&&token.name||id})))return;let index=-1,row=null;if(await this.optimistic('tokens',{apply:s=>{index=s.tokens.findIndex(x=>x.id===id);row=s.tokens[index]||null;return {tokens:s.tokens.filter(x=>x.id!==id)};},revert:s=>row?{tokens:this.listInsert(s.tokens,index,row)}:null,send:()=>this.apiSend('/v1/tokens','DELETE',{id}),reload:()=>this.loadTokens(),failure:'회수 실패: '}))this.toastMsg('토큰을 회수했습니다');};
-  SEC_CFG_KEYS={querylog:'querylog',anonymize:'anonymize_client_ip',rateLimit:'rate_limit_per_sec',aclAllow:'acl_allow',aclDeny:'acl_deny'};
-  setSecurity=(k)=>(e)=>{const isCheck=e.target.type==='checkbox';const raw=isCheck?e.target.checked:e.target.value;this.setState(s=>({security:{...s.security,[k]:raw}}));if(isCheck)this.cfgQueue({[this.SEC_CFG_KEYS[k]]:raw});};
-  commitSecurity=(k)=>(e)=>{const raw=e.target.value;const out=(k==='aclAllow'||k==='aclDeny')?String(raw).split(/\n/).map(x=>x.trim()).filter(Boolean):(k==='rateLimit'?Math.max(0,Number(raw)||0):raw);this.schemaCommit(this.SEC_CFG_KEYS[k],out);};
-  toggleSecBool=(k)=>()=>{const en=!this.state.security[k],key=k==='querylog'?'querylog':'anonymize_client_ip';this.setState(s=>({security:{...s.security,[k]:en}}));this.stageConfig({[key]:en});};
 
   /**
    * 질의 로그가 비어 있는 이유는 셋이고 대응이 다르다. 아무 말도 없으면 로그가 꺼진
@@ -2400,7 +2328,6 @@ class Component extends DCLogic {
     const rangeSec=s.qpsRange;
     const liveSec={60:48,300:300,3600:3600,86400:86400,604800:604800}[rangeSec]||60;
     const useHistory=rangeSec>300;
-    const live=!s.feedPaused;
     const nowMs=Date.now();
     const step=W/(VIS-1);
     let cols=[],bs=1,lastB=0;
@@ -2433,14 +2360,14 @@ class Component extends DCLogic {
       }
     }
     this._colKey=lastB;this._chartBs=bs;
-    this._chartStep=step;this._chartLive=live;
+    this._chartStep=step;
     const dataMax=Math.max(4,...cols.map(c=>c.q));
     if(this._yMax==null||this._snapY){this._yMax=dataMax;this._snapY=false;}
     this._yMaxTarget=dataMax;
     const yFracs=[1,0.75,0.5,0.25,0];
     const yMax=this.niceAxisMax(Math.max(this._yMax,dataMax),yFracs.length-1);
     const cyAt=(v)=>H-(v/yMax)*(H-3)-1.5;
-    const xAtK=(k)=>live?(k-1)*step:(k*(W/(cols.length-1)));
+    const xAtK=(k)=>(k-1)*step;
     const qpts=cols.map((c,k)=>[xAtK(k),cyAt(c.q)]),bpts=cols.map((c,k)=>[xAtK(k),cyAt(c.b)]);
     // cyAt이 값을 [1.5, H-1.5]로 옮기므로 곡선도 그 띠 안에 있어야 한다.
     const cyLo=cyAt(yMax),cyHi=cyAt(0);
@@ -2450,7 +2377,7 @@ class Component extends DCLogic {
     const qpsBlockedArea=qpsBlockedPath+` L ${rx} ${H} L ${lx} ${H} Z`;
     const yTicks=yFracs.map(f=>this.fmt(yMax*f));
     const gridYs=yFracs.map(f=>cyAt(yMax*f).toFixed(1));
-    const visCols=live?cols.slice(1):cols;
+    const visCols=cols.slice(1);
     const xTicks=[];for(let t=0;t<5;t++){const idx=Math.round(t/4*(visCols.length-1));xTicks.push(this.fmtAxisTime(visCols[idx].t,rangeSec));}
     this._chartCols=visCols.map((c,vi)=>({qv:Math.round(c.q),bv:Math.round(c.b),xPct:(vi/(visCols.length-1))*100,qyPct:cyAt(c.q),label:this.fmtAxisTime(c.t,rangeSec)}));
     this._guideRef=this._guideRef||React.createRef();this._dotRef=this._dotRef||React.createRef();this._tipRef=this._tipRef||React.createRef();this._scrollG=this._scrollG||React.createRef();
@@ -2514,8 +2441,6 @@ class Component extends DCLogic {
     const topRulesEl=this.topListEl('rul', ruleArr.map(r=>({name:String(r.rule||''),count:this.fmt(Number(r.hits)||0),pct:((Number(r.hits)||0)/ruleMax*100).toFixed(0)})), 'var(--violet)', true, '집계된 규칙 적중 기록이 없습니다.');
 
 
-    const feed=s.log.slice(0,16).map((r,i)=>({...r, onClick:()=>this.openExplainFor(r),
-      rowStyle:`display:flex;gap:9px;width:100%;padding:9px 16px;border:0;border-bottom:1px solid var(--border);background:${i===0?'var(--accent-bg)':'none'};cursor:pointer;text-align:left;font:inherit;align-items:flex-start`}));
 
 
     const f=s.forms;
@@ -2531,7 +2456,6 @@ class Component extends DCLogic {
     const qlFiltered=!!qlKey,serverDropped=(s.m&&s.m.droppedLog)||0,diskDropped=(s.m&&s.m.droppedStore)||0;
     const qlCountLabel=[
       qlFiltered?this.tr('{count}개 일치',{count:qlMatched.length.toLocaleString(this.locale())+(qlSearch&&qlSearch.next!=null?'+':'')}):'',
-      s.feedPaused&&s.pausedDropped?this.tr('일시정지 중 표시하지 못한 질의 {count}개',{count:s.pausedDropped.toLocaleString(this.locale())}):'',
       serverDropped>0?this.tr('서버가 기록하지 못한 질의 {count}개',{count:serverDropped.toLocaleString(this.locale())}):'',
       qlSearch&&diskDropped>0?this.tr('디스크에 저장하지 못한 질의 {count}개',{count:diskDropped.toLocaleString(this.locale())}):''
     ].filter(Boolean).join(' · ');
@@ -2551,7 +2475,6 @@ class Component extends DCLogic {
       React.createElement('path',{d:s.mode==='personal'?'M5 21V10l7-5 7 5v11M9 21v-6h6v6':'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM3 12h18'}));
 
 
-    const scanBar = null;
 
     const [vt,vs]=this.titleFor(s.view);
 
@@ -2596,7 +2519,6 @@ class Component extends DCLogic {
       mainPad: mobile?'18px 16px 36px':'30px 34px 40px',
       titleSize: mobile?'18px':'23px',
       statGap: mobile?'16px 16px':'0',
-      certBtnMt: mobile?'16px':'auto',
       chartHeadWrap: mobile?'wrap':'nowrap', chartTitleBasis: mobile?'100%':'auto',
       helpPopPos: mobile?'position:fixed;top:56px;left:12px;right:12px;width:auto':'position:fixed;top:84px;left:282px;width:388px;max-width:calc(100vw - 60px)',
       headerPad: mobile?'0 16px':'0 34px',
@@ -2605,16 +2527,12 @@ class Component extends DCLogic {
       g2: mobile?'1fr':'1fr 1fr',
       g3: mobile?'1fr':'repeat(3,minmax(0,1fr))',
       g2cat: mobile?'1fr':'repeat(2,1fr)',
-      gUp: mobile?'1fr':'1.3fr 1fr',
       gEx: mobile?'1fr':'minmax(0,1fr) 120px minmax(0,1fr) auto',
       nav:this.navModel(),
       isDashboard:s.view==='dashboard', isQuerylog:s.view==='querylog',
-      view:s.view, viewTitle:vt, viewSub:vs,
+      viewTitle:vt, viewSub:vs,
       toggleTheme:this.toggleTheme, themeIcon:this.themeIconEl(), themeTitle:this.t('테마 전환'),
       langDD:this.mkDropdown('lang',s.lang,LANGUAGES,this.setLang), langLabel:({ko:'KO',en:'EN',ja:'JA',zh:'ZH'})[s.lang]||'KO', langTitle:this.t('언어 전환'),
-      toggleFeed:this.toggleFeed, feedToggleIcon:this.playPauseEl(),
-      feedToggleLabel:s.feedPaused?this.t('재개'):this.t('일시정지'),
-      feedDot:s.feedPaused?'var(--faint)':'var(--ok)',
       toggleMode:this.toggleMode, modeBg, modeIcon,
       confirmOpen:!!s.confirm,confirmMessage:s.confirm?s.confirm.message:'',confirmDetail:s.confirm?s.confirm.detail:'',
       onConfirmOk:this.confirmOk,onConfirmCancel:this.confirmCancel,
@@ -2623,29 +2541,25 @@ class Component extends DCLogic {
       helpIcon:this.ic(this.navIconFor(s.view)),
       toggleAccount:this.toggleAccount,closeAccount:this.closeAccount, accountOpen:s.accountOpen, accountName:s.account.display||this.t('계정'),
       goAccount:this.goAccount, goTokens:this.goTokens, logout:this.logout, login:this.login, loggedOut:!s.loggedIn,
-      stats, qpsPath, qpsArea, qpsNow, qpsRanges, qpsRangeLabel,
+      stats, qpsPath, qpsArea, qpsRanges, qpsRangeLabel,
       qpsBlockedPath, qpsBlockedArea, yTicks, gridYs, xTicks,
       onChartHover:this.onChartHover,onChartLeave:this.onChartLeave,onChartKeyDown:this.onChartKeyDown,chartSummary:this.tr('실시간 처리량 차트. 마지막 {bucket} 동안 질의 {qps}, 차단 {blocked}. 방향키로 시점을 탐색할 수 있습니다.',{bucket:bucketLabel,qps:this.fmt(qpsNow),blocked:this.fmt(visCols.length?(visCols[visCols.length-1].b||0):0)}),
       guideRef:this._guideRef, dotRef:this._dotRef, tipRef:this._tipRef, scrollG:this._scrollG,
       actionRows, actionPetals, transportRows, topDomainsEl, topBlockedEl, topClientsEl, topRulesEl, showTopRules, topListCols:mobile?'1fr':showTopRules?'repeat(2,minmax(0,1fr))':'repeat(3,minmax(0,1fr))',
-      feed, scanBar,
-      filteredLog, qlRows:this.qlRowsEl(filteredLog), qlCountLabel, actionFilters, forms:localizedForms,
+      qlRows:this.qlRowsEl(filteredLog), qlCountLabel, actionFilters, forms:localizedForms,
       qlDropdowns:this.qlDropdowns(), qlCustomRange:f.qlRange==='custom',
       qlMoreBtn: qlHasMore?React.createElement('button',{onClick:qlLoadMore,'data-readonly-safe':'',style:{margin:'8px auto',display:'block',padding:'7px 18px',borderRadius:'2px',border:'1px solid var(--border)',background:'var(--surface)',color:'var(--accent)',font:'inherit',fontSize:'12px',fontWeight:600,cursor:'pointer'}},qlMoreLabel):null,
-      onForm:this.onForm, onConfigText:this.onConfigText, clearLog:this.clearLog, hoverOn:this.hoverOn, hoverOff:this.hoverOff,
-      drawerOpen:!!s.drawer, drawer:s.drawer, closeDrawer:this.closeDrawer,
+      onForm:this.onForm, onConfigText:this.onConfigText, clearLog:this.clearLog,
+      drawerOpen:!!s.drawer, closeDrawer:this.closeDrawer,
       drawerBody:this.drawerBodyEl(),
       toasts, hasToasts:toasts.length>0, toastStackStyle,
       ...this.viewVals()
     };
   }
 
-  swTrack(on){ return `width:38px;height:22px;border-radius:999px;border:0;cursor:pointer;padding:0;position:relative;flex:0 0 38px;transition:background .16s;background:${on?'var(--accent)':'var(--surface3,#d4dbe6)'}`; }
-  swKnob(on){ return `position:absolute;top:2px;left:${on?'18px':'2px'};width:18px;height:18px;border-radius:50%;background:#fff;transition:left .16s;box-shadow:0 1px 3px rgba(0,0,0,.25)`; }
-  card(){ return 'background:var(--surface);border-radius:4px'; }
 
   viewVals(){
-    const s=this.state, R=React.createElement;
+    const s=this.state;
     const localizedForms={...s.forms,certFileName:this.t(s.forms.certFileName),keyFileName:this.t(s.forms.keyFileName),revocationFileName:this.t(s.forms.revocationFileName),restoreFileName:this.t(s.forms.restoreFileName)};
     const v=s.view;
     const SW3='var(--surface3,#d8dee9)';
@@ -2684,7 +2598,6 @@ class Component extends DCLogic {
     const lrSecs=Number((s.cfgRaw||{}).list_refresh_secs)||0;
     const lrPresets=[[0,'자동 갱신 끔'],[3600,'1시간마다'],[21600,'6시간마다'],[43200,'12시간마다'],[86400,'24시간마다']].map(([v,label])=>[v,this.t(label)]);
     if(!lrPresets.some(([v])=>v===lrSecs)) lrPresets.push([lrSecs,lrSecs%3600===0?this.tr('{n}시간',{n:(lrSecs/3600).toLocaleString(this.locale())}):lrSecs%60===0?this.tr('{n}분',{n:(lrSecs/60).toLocaleString(this.locale())}):this.tr('{n}초',{n:lrSecs.toLocaleString(this.locale())})]);
-    const listRefreshOpts=lrPresets.map(([v,t])=>({v:String(v),t}));
 
 
     const serviceGroups={ai:'AI',cdn:'CDN',dating:'데이트',gambling:'도박',gaming:'게임',hosting:'호스팅',messenger:'메신저',privacy:'개인정보',shopping:'쇼핑',social_network:'소셜 네트워크',software:'소프트웨어',streaming:'스트리밍',other:'기타'};
@@ -2810,7 +2723,6 @@ class Component extends DCLogic {
     const updateView=this.updateModel();
     const jobs=s.jobs.map(j=>{const st=jobStatus[j.status]||[j.status||this.t('알 수 없음'),'var(--muted)','var(--surface2)'];return {...j,kindLabel:jobKinds[j.kind]||j.kind,createdLabel:this.relTime(j.created),stLabel:st[0],stColor:st[1],stBg:st[2]};});
     const diff=s.diff;
-    const sec=s.security;
     const c=s.cfg;
     const numSpec=[
       ['cacheSize','cache_size','캐시 항목 수','entries'],
@@ -2875,7 +2787,6 @@ class Component extends DCLogic {
     const _searching=(s.forms.cfgSearch||'').trim().length>0;
     const _cats=_sg.map(g=>g.name);
     let _activeCat=s.cfgCat; if(_cats.indexOf(_activeCat)<0)_activeCat=_cats[0]||'';
-    const schemaCats=_sg.map(g=>({name:g.name,optLabel:this.tr('{name} · {count}개',{name:g.name,count:g.fields.length.toLocaleString(this.locale())})}));
     const schemaShown=(_searching?_sg:_sg.filter(g=>g.name===_activeCat)).map(g=>({name:g.name,fields:g.fields,showHeader:_searching}));
     const schemaCount=_sg.reduce((a,g)=>a+g.fields.length,0);
     const schemaHasElsewhere=schemaElsewhere.length>0;
@@ -2917,14 +2828,13 @@ class Component extends DCLogic {
       hasLeasesV4:leasesV4.length>0, hasLeasesV6:leasesV6.length>0, reservationsAvailable:s.reservationsAvailable===true, reservationsUnavailable:s.reservationsAvailable===false, reservationsEmpty:s.reservationsAvailable===true&&s.reservations.length===0,
       leaseV4Empty:dhcpOff?this.t('이 서버의 DHCP가 꺼져 있습니다.'):this.t('임대 중인 IPv4 주소가 없습니다.'),
       leaseV6Empty:dhcpOff?this.t('이 서버의 DHCP가 꺼져 있습니다.'):this.t('임대 중인 IPv6 주소가 없습니다.'),
-      addSub:this.addSub, addBlockRule:this.addBlockRule, addAllowRule:this.addAllowRule,
+      addSub:this.addSub,
       addCustomRule:this.addCustomRule,
       ruleSegBlock:`padding:8px 14px;border-radius:3px;border:0;cursor:pointer;font:inherit;font-size:12.5px;font-weight:${s.forms.ruleType==='block'?'700':'500'};background:${s.forms.ruleType==='block'?'var(--block)':'transparent'};color:${s.forms.ruleType==='block'?'var(--on-accent)':'var(--muted)'}`,
       ruleSegAllow:`padding:8px 14px;border-radius:3px;border:0;cursor:pointer;font:inherit;font-size:12.5px;font-weight:${s.forms.ruleType==='allow'?'700':'500'};background:${s.forms.ruleType==='allow'?'var(--ok)':'transparent'};color:${s.forms.ruleType==='allow'?'var(--on-accent)':'var(--muted)'}`,
       setRuleBlock:this.setRuleType('block'), setRuleAllow:this.setRuleType('allow'),
       rulePlaceholder:s.forms.ruleType==='allow'?'@@||cdn.example.com^':'||ads.example.com^',
       refreshLists:this.refreshLists,
-      listRefreshOpts, listRefreshSel:String(lrSecs), setListRefresh:this.schemaSetNum('list_refresh_secs'),
       listRefreshDD:this.mkDropdown('listRefresh',String(lrSecs),lrPresets.map(([v,t])=>[String(v),t]),(v)=>{this.setCfgRaw('list_refresh_secs',Number(v));this.cfgQueue({list_refresh_secs:Number(v)});}),
       tokRoleDD:this.mkDropdown('tokRole',s.forms.tokRole||'readonly',[['readonly','읽기 전용'],['admin','관리자']],(v)=>this.setForm('tokRole',v)),
       listBtnLabel:this.t(s.listsUpdating?'업데이트 중…':'전체 업데이트'),
@@ -2937,7 +2847,7 @@ class Component extends DCLogic {
       upstreams, strategies, backends, dnssec:s.dnssec, dnssecTrack, dnssecKnob, toggleDnssec:this.toggleDnssec, authEnc:s.authEnc, authEncTrack, authEncKnob, toggleAuthEnc:this.toggleAuthEnc, addUpstream:this.addUpstream,testUpstreams:this.testUpstreams,
 
       rootServers:s.rootServers.map(r=>{const sw=mkRootSw(r.enabled);return {...r,enc:encByIp[r.ip]||'',onToggle:this.toggleRoot(r.id),toggleLabel:this.tr(r.enabled?'{name} 비활성화':'{name} 활성화',{name:r.name}),track:sw.track,knob:sw.knob,canRemove:!r.canonical,onRemove:this.removeRoot(r.id),removeLabel:this.tr('{addr} 주소 지우기',{addr:r.ip})};}),
-      rootActiveLabel:this.tr('{count}개 활성',{count:s.rootServers.filter(r=>r.enabled).length}), addRoot:this.addRoot, isRecursive:s.backend==='recursive'||s.backend==='split', isForwarding:s.backend==='forwarding'||s.backend==='split',
+      rootActiveLabel:this.tr('{count}개 활성',{count:s.rootServers.filter(r=>r.enabled).length}), isRecursive:s.backend==='recursive'||s.backend==='split', isForwarding:s.backend==='forwarding'||s.backend==='split',
       isSplit:s.backend==='split', splitDefaultBtns, splitRecurseValue, splitForwardValue, onSplitRecurse:this.schemaSetArr('split_recurse'), onSplitForward:this.schemaSetArr('split_forward'), onSplitRecurseBlur:this.schemaCommitArr('split_recurse'), onSplitForwardBlur:this.schemaCommitArr('split_forward'),
 
       listeners, lnAddDd, addListener:this.addListener, onListenerHost, onListenerPort, saveListenerEdit:this.saveListenerEdit, cancelListenerEdit:this.cancelListenerEdit,
@@ -2950,32 +2860,23 @@ class Component extends DCLogic {
       cert:{...s.cert,domain:this.t(s.cert.domain),daysLeftLabel:this.t(s.cert.daysLeftLabel)}, uploadCert:this.uploadCert, requestAcme:this.requestAcme, onCertFile:this.onCertFile,
       clientSetup:this.clientSetupView(s.clientSetup),makeStamps:this.makeStamps,appleProfileDoh:this.appleProfileDoh,appleProfileDot:this.appleProfileDot,
 
-      zones, addRecord:this.addRecord,createZone:this.createZone,
+      zones,createZone:this.createZone,
 
       leasesV4, leasesV6,
       reservations: s.reservations.map(r=>({...r, hostLabel:(r.hostname||'—'), onRemove:this.removeReservation(r.identity),removeLabel:this.tr('{name} DHCP 예약 삭제',{name:r.identity})})), addReservation:this.addReservation,
 
       runExplain:this.runExplain, exPanel, hasExPanel,
 
-      cself, peers, clusterPropose:this.clusterPropose,hasRaftKey:!!(s.cluster.identity&&s.cluster.identity.public_key),raftKey:(s.cluster.identity&&s.cluster.identity.public_key)||'',hasRaftPeerEntry:!!(s.cluster.identity&&s.cluster.identity.peer_entry),raftPeerEntry:(s.cluster.identity&&s.cluster.identity.peer_entry)||'',copyRaftPeerEntry:this.copyRaftPeerEntry,clusterSelfDetail,clusterHealthy,clusterHealthLabel:this.t(clusterHealthy?'정상':'상태 불명'),clusterHealthColor:clusterHealthy?'var(--ok)':'var(--muted)',clusterCanPropose,clusterProposeStyle:`padding:8px 15px;border-radius:3px;border:0;background:${clusterCanPropose?'var(--violet)':'var(--surface3)'};color:${clusterCanPropose?'var(--on-accent)':'var(--muted)'};font:inherit;font-size:12.5px;font-weight:700;cursor:${clusterCanPropose?'pointer':'not-allowed'}`,
+      cself, peers, clusterPropose:this.clusterPropose,hasRaftKey:!!(s.cluster.identity&&s.cluster.identity.public_key),raftKey:(s.cluster.identity&&s.cluster.identity.public_key)||'',hasRaftPeerEntry:!!(s.cluster.identity&&s.cluster.identity.peer_entry),raftPeerEntry:(s.cluster.identity&&s.cluster.identity.peer_entry)||'',copyRaftPeerEntry:this.copyRaftPeerEntry,clusterSelfDetail,clusterHealthLabel:this.t(clusterHealthy?'정상':'상태 불명'),clusterHealthColor:clusterHealthy?'var(--ok)':'var(--muted)',clusterCanPropose,clusterProposeStyle:`padding:8px 15px;border-radius:3px;border:0;background:${clusterCanPropose?'var(--violet)':'var(--surface3)'};color:${clusterCanPropose?'var(--on-accent)':'var(--muted)'};font:inherit;font-size:12.5px;font-weight:700;cursor:${clusterCanPropose?'pointer':'not-allowed'}`,
 
       cfgNums, blockModes, cfgToggles,hasConfigDraft:Object.keys(s.configDraft||{}).length>0,configDraftCount:Object.keys(s.configDraft||{}).length.toLocaleString(this.locale()),configDraftNames:this.configLabels(Object.keys(s.configDraft||{})).join(', '),applyConfigDraft:this.applyConfigDraft,discardConfigDraft:this.discardConfigDraft,
       schemaShown, schemaCount, schemaElsewhere, schemaHasElsewhere, schemaNoMatch,
       cfgCatDD:this.mkDropdown('cfgCat',_activeCat,_cats.map(c=>[c,c]),(v)=>this.setState({cfgCat:v})),
-      revealToken:this.revealToken, tokenReveal:s.account.tokenReveal,
-      tokenValue:this.maskToken(),
-      copyToken:this.copyToken, changePw:this.changePw, accountUser:s.account.user,
+      changePw:this.changePw, accountUser:s.account.user,
       tokens,addToken:this.addToken,jobs,hasTokenSecret:!!s.tokenSecret,tokenSecret:s.tokenSecret||'',copyNewToken:this.copyNewToken,
       auditRows,hasAudit:auditRows.length>0,refreshAudit:()=>this.loadAudit(),
       validateConfig:this.validateConfig, diffConfig:this.diffConfig, applyConfig:this.applyConfig, rollbackConfig:this.rollbackConfig,
-      configValid:s.configValid,diff,sec,secRate:String(sec.rateLimit),secAclAllow:String(sec.aclAllow),secAclDeny:String(sec.aclDeny),
-      setSecRate:this.setSecurity('rateLimit'), setAclAllow:this.setSecurity('aclAllow'), setAclDeny:this.setSecurity('aclDeny'),
-      commitSecRate:this.commitSecurity('rateLimit'), commitAclAllow:this.commitSecurity('aclAllow'), commitAclDeny:this.commitSecurity('aclDeny'),
-      toggleAnon:this.toggleSecBool('anonymize'), toggleQl:this.toggleSecBool('querylog'),
-      secAnon:!!sec.anonymize,secQl:!!sec.querylog,anonTrack:`width:38px;height:22px;border-radius:999px;border:0;cursor:pointer;padding:0;position:relative;flex:0 0 38px;background:${sec.anonymize?'var(--accent)':SW3}`,
-      anonKnob:`position:absolute;top:2px;left:${sec.anonymize?'18px':'2px'};width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)`,
-      qlTrack:`width:38px;height:22px;border-radius:999px;border:0;cursor:pointer;padding:0;position:relative;flex:0 0 38px;background:${sec.querylog?'var(--accent)':SW3}`,
-      qlKnob:`position:absolute;top:2px;left:${sec.querylog?'18px':'2px'};width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25)`
+      configValid:s.configValid,diff,
     };
   }
   drawerBodyEl(){ return this.explainEl(this.state.drawer); }
