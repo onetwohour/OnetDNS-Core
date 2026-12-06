@@ -72,67 +72,29 @@ impl RaftNode {
 
     /// Leader only. Returns the assigned index.
     pub fn propose(&mut self, data: Vec<u8>) -> Result<u64, String> {
-        Ok(self.propose_batch(vec![data])?[0])
-    }
-
-    /// Persists once for the whole batch: an fsync per entry ties throughput to disk latency.
-    /// Rejects the whole batch if any entry is over the limit, so a caller never has to guess how
-    /// much went in.
-    pub fn propose_batch(&mut self, entries: Vec<Vec<u8>>) -> Result<Vec<u64>, String> {
         if !self.is_leader() {
             return Err(self
                 .fatal
                 .clone()
                 .unwrap_or_else(|| "This node is not the leader".to_string()));
         }
-        if entries.is_empty() || entries.len() > MAX_APPEND_ENTRIES {
-            return Err(format!(
-                "A Raft proposal batch must have 1..={MAX_APPEND_ENTRIES} entries"
-            ));
-        }
-        if entries
-            .iter()
-            .any(|data| data.is_empty() || data.len() > MAX_ENTRY_BYTES)
-        {
+        if data.is_empty() || data.len() > MAX_ENTRY_BYTES {
             return Err(format!("A Raft entry must be 1..={MAX_ENTRY_BYTES} bytes"));
         }
-        let encoded_bytes = entries.iter().fold(0usize, |total, data| {
-            total
-                .saturating_add(8)
-                .saturating_add(8)
-                .saturating_add(4)
-                .saturating_add(data.len())
-        });
-        if encoded_bytes > MAX_APPEND_BYTES {
-            return Err(format!(
-                "The encoded size of a Raft proposal batch must be at most {MAX_APPEND_BYTES} bytes"
-            ));
-        }
-        if self.log.len().saturating_add(entries.len()) > MAX_LOG_ENTRIES {
+        if self.log.len() >= MAX_LOG_ENTRIES {
             return Err(
                 "Raft log limit reached; a snapshot or operator compaction is needed".into(),
             );
         }
-        let first_index = self
+        let index = self
             .last_index()
             .checked_add(1)
-            .ok_or_else(|| "Raft log index overflowed".to_string())?;
-        let last_offset = u64::try_from(entries.len() - 1)
-            .map_err(|_| "Raft proposal batch size overflowed".to_string())?;
-        first_index
-            .checked_add(last_offset)
-            .ok_or_else(|| "Raft log index overflowed".to_string())?;
-
-        let mut indexes = Vec::with_capacity(entries.len());
-        for (offset, data) in entries.into_iter().enumerate() {
-            let index = first_index + offset as u64;
-            indexes.push(index);
-            self.log.push(LogEntry {
-                term: self.current_term,
-                index,
-                data,
-            });
-        }
+            .ok_or("Raft log index overflowed")?;
+        self.log.push(LogEntry {
+            term: self.current_term,
+            index,
+            data,
+        });
         self.advance_commit();
         if !self.persist() {
             return Err(self
@@ -140,7 +102,7 @@ impl RaftNode {
                 .clone()
                 .unwrap_or_else(|| "Could not save Raft state to disk".into()));
         }
-        Ok(indexes)
+        Ok(index)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -121,34 +121,30 @@ fn applied_index_only_moves_after_mark() {
 }
 
 #[test]
-fn proposal_batch_appends_contiguous_entries_atomically() {
+fn proposed_entries_are_handed_out_and_marked_in_order() {
     let mut node = RaftNode::new(1, vec![1], Config::default());
     for _ in 0..20 {
         node.tick();
     }
     node.mark_applied(1).unwrap();
 
-    let indexes = node
-        .propose_batch(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()])
-        .unwrap();
-    assert_eq!(indexes, vec![2, 3, 4]);
+    let entries = [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+    for (entry, index) in entries.iter().zip(2..) {
+        assert_eq!(node.propose(entry.clone()), Ok(index));
+    }
     let committed = node.next_committed_batch(8);
     assert_eq!(committed.len(), 3);
-    for (entry, (index, expected)) in committed
-        .iter()
-        .zip(indexes.into_iter().zip([b"a", b"b", b"c"]))
-    {
+    for (entry, (index, expected)) in committed.iter().zip((2..).zip(&entries)) {
         assert_eq!(entry.index, index);
-        assert_eq!(entry.data, expected);
+        assert_eq!(&entry.data, expected);
     }
     node.mark_applied_batch(2, 4).unwrap();
     assert_eq!(node.last_applied(), 4);
     assert!(node.mark_applied_batch(6, 6).is_err());
 
     let before = node.last_index();
-    assert!(node
-        .propose_batch(vec![b"valid".to_vec(), Vec::new()])
-        .is_err());
+    assert!(node.propose(Vec::new()).is_err());
+    assert!(node.propose(vec![0; MAX_ENTRY_BYTES + 1]).is_err());
     assert_eq!(node.last_index(), before);
 }
 

@@ -20,7 +20,6 @@ pub use proposal::ProposalError;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,7 +33,7 @@ use listener::{
     handle_conn, reject_raft_connection, release_ip_slot, MAX_RAFT_CONNECTIONS,
     MAX_RAFT_CONNS_PER_IP,
 };
-use proposal::{run_proposal_worker, ProposalRequest, PROPOSAL_QUEUE, PROPOSAL_TIMEOUT};
+use proposal::PROPOSAL_TIMEOUT;
 use replay::ReplayCache;
 use sender::Dispatcher;
 use threads::{
@@ -56,7 +55,7 @@ pub struct RaftHandle {
     shutdown: Arc<AtomicBool>,
     progress: Arc<(Mutex<u64>, Condvar)>,
     accepting_proposals: Arc<AtomicBool>,
-    proposal_tx: SyncSender<ProposalRequest>,
+    dispatcher: Dispatcher,
     pending_proposals: Arc<AtomicUsize>,
     threads: RuntimeThreads,
 }
@@ -136,10 +135,10 @@ impl RaftHandle {
     /// Stops new proposals first, finishes those in flight, then stops the threads; in another
     /// order a waiting proposal would never get an answer.
     pub fn shutdown(&self) {
-        self.accepting_proposals.store(false, Ordering::Release);
+        self.accepting_proposals.store(false, Ordering::SeqCst);
         let deadline = Instant::now() + PROPOSAL_TIMEOUT;
         loop {
-            let pending = self.pending_proposals.load(Ordering::Acquire);
+            let pending = self.pending_proposals.load(Ordering::SeqCst);
             let (log_drained, fatal, applied, last) = {
                 let node = lock(&self.node);
                 (
@@ -275,7 +274,6 @@ impl RaftServer {
         let progress = Arc::new((Mutex::new(0), Condvar::new()));
         let accepting_proposals = Arc::new(AtomicBool::new(true));
         let pending_proposals = Arc::new(AtomicUsize::new(0));
-        let (proposal_tx, proposal_rx) = mpsc::sync_channel(PROPOSAL_QUEUE);
         let threads: RuntimeThreads = Arc::new(Mutex::new(Vec::new()));
         let mut startup = RuntimeStartupGuard {
             shutdown: shutdown.clone(),
@@ -307,7 +305,7 @@ impl RaftServer {
             shutdown: shutdown.clone(),
             progress: progress.clone(),
             accepting_proposals,
-            proposal_tx,
+            dispatcher: dispatcher.clone(),
             pending_proposals: pending_proposals.clone(),
             threads: threads.clone(),
         };
@@ -315,20 +313,6 @@ impl RaftServer {
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("Could not make the Raft socket non-blocking: {error}"))?;
-
-        {
-            let node = node.clone();
-            let dispatcher = dispatcher.clone();
-            let progress = progress.clone();
-            let shutdown = shutdown.clone();
-            let proposal_thread = std::thread::Builder::new()
-                .name("raft-propose".into())
-                .spawn(move || {
-                    run_proposal_worker(proposal_rx, node, dispatcher, progress, shutdown);
-                })
-                .map_err(|error| error.to_string())?;
-            track_thread(&threads, proposal_thread);
-        }
 
         let peer_ips: Arc<std::collections::HashSet<IpAddr>> = Arc::new(
             peers

@@ -1,29 +1,13 @@
 //! Proposals from this node until they commit.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, TrySendError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::sender::Dispatcher;
 use super::threads::{lock, signal_progress};
 use super::RaftHandle;
-use crate::raft::{RaftNode, MAX_APPEND_BYTES, MAX_APPEND_ENTRIES, MAX_ENTRY_BYTES};
-
-pub(super) const PROPOSAL_QUEUE: usize = 64;
-
-/// Short enough not to add latency; proposals arriving within it share one fsync.
-const PROPOSAL_BATCH_WINDOW: Duration = Duration::from_millis(2);
-
-/// Term (8), index (8) and length (4).
-const LOG_ENTRY_WIRE_OVERHEAD: usize = 8 + 8 + 4;
 
 pub(super) const PROPOSAL_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub(super) struct ProposalRequest {
-    data: Vec<u8>,
-    response: mpsc::Sender<Result<(u64, u64), String>>,
-}
 
 /// Counts a proposal in flight and releases it on every path, failures included.
 struct PendingProposal {
@@ -34,85 +18,8 @@ struct PendingProposal {
 impl Drop for PendingProposal {
     /// The last one wakes the apply thread.
     fn drop(&mut self) {
-        if self.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.count.fetch_sub(1, Ordering::SeqCst) == 1 {
             signal_progress(&self.progress);
-        }
-    }
-}
-
-/// Batches proposals that arrive within a short window into one log append: an fsync per proposal
-/// would tie throughput to disk latency.
-pub(super) fn run_proposal_worker(
-    receiver: Receiver<ProposalRequest>,
-    node: Arc<Mutex<RaftNode>>,
-    dispatcher: Dispatcher,
-    progress: Arc<(Mutex<u64>, Condvar)>,
-    shutdown: Arc<AtomicBool>,
-) {
-    let mut carry = None;
-    loop {
-        let first = match carry.take() {
-            Some(request) => request,
-            None => match receiver.recv_timeout(Duration::from_millis(50)) {
-                Ok(request) => request,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if shutdown.load(Ordering::Acquire) {
-                        break;
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            },
-        };
-        let mut bytes = LOG_ENTRY_WIRE_OVERHEAD + first.data.len();
-        let mut batch = vec![first];
-        let batch_deadline = Instant::now() + PROPOSAL_BATCH_WINDOW;
-
-        while batch.len() < MAX_APPEND_ENTRIES {
-            let Some(remaining) = batch_deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            match receiver.recv_timeout(remaining) {
-                Ok(request) => {
-                    let request_bytes = LOG_ENTRY_WIRE_OVERHEAD + request.data.len();
-                    if bytes + request_bytes > MAX_APPEND_BYTES {
-                        carry = Some(request);
-                        break;
-                    }
-                    bytes += request_bytes;
-                    batch.push(request);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected) => {
-                    break;
-                }
-            }
-        }
-
-        let data = batch
-            .iter_mut()
-            .map(|request| std::mem::take(&mut request.data))
-            .collect();
-        let result = {
-            let mut node = lock(&node);
-            node.propose_batch(data).map(|indexes| {
-                let term = node.term();
-                (indexes, term, node.force_replicate())
-            })
-        };
-        match result {
-            Ok((indexes, term, outputs)) => {
-                dispatcher.dispatch(outputs);
-
-                signal_progress(&progress);
-                for (request, index) in batch.into_iter().zip(indexes) {
-                    let _ = request.response.send(Ok((index, term)));
-                }
-            }
-            Err(error) => {
-                for request in batch {
-                    let _ = request.response.send(Err(error.clone()));
-                }
-            }
         }
     }
 }
@@ -150,58 +57,34 @@ impl RaftHandle {
     /// Waits until the entry commits and returns its index. On failure the error says whether the
     /// entry might still apply.
     pub fn propose(&self, data: Vec<u8>) -> Result<u64, ProposalError> {
-        let rejected = |reason: &str| Err(ProposalError::Rejected(reason.to_string()));
         let undetermined = |reason: &str| Err(ProposalError::Undetermined(reason.to_string()));
-        if data.is_empty() || data.len() > MAX_ENTRY_BYTES {
-            return Err(ProposalError::Rejected(format!(
-                "A Raft entry must be 1..={MAX_ENTRY_BYTES} bytes"
-            )));
-        }
-        if self.shutdown.load(Ordering::Acquire)
-            || !self.accepting_proposals.load(Ordering::Acquire)
-        {
-            return rejected("Cannot propose a change to a stopped Raft node");
-        }
         let deadline = Instant::now() + PROPOSAL_TIMEOUT;
-        self.pending_proposals.fetch_add(1, Ordering::AcqRel);
+        // SeqCst, as in `shutdown`: either this sees the node closed or the node sees this pending.
+        self.pending_proposals.fetch_add(1, Ordering::SeqCst);
         let _pending = PendingProposal {
             count: self.pending_proposals.clone(),
             progress: self.progress.clone(),
         };
-        if self.shutdown.load(Ordering::Acquire)
-            || !self.accepting_proposals.load(Ordering::Acquire)
-        {
-            return rejected("Cannot propose a change to a stopped Raft node");
+        if !self.accepting_proposals.load(Ordering::SeqCst) {
+            return Err(ProposalError::Rejected(
+                "Cannot propose a change to a stopped Raft node".into(),
+            ));
         }
 
-        let (response, result) = mpsc::channel();
-        match self
-            .proposal_tx
-            .try_send(ProposalRequest { data, response })
-        {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                return rejected("The Raft proposal queue is full; try again shortly");
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                return rejected("The Raft proposal handler has stopped");
-            }
-        }
-        // Once handed to the handler it may already be in the log, so any later failure is
-        // undetermined.
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return undetermined("The Raft change request timed out");
-        };
-        let (index, proposal_term) = match result.recv_timeout(remaining) {
-            Ok(Ok(appended)) => appended,
-            Ok(Err(reason)) => return Err(ProposalError::Rejected(reason)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return undetermined("The Raft change request timed out");
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return undetermined("The Raft proposal handler stopped before replying");
+        let (index, proposal_term, outputs) = {
+            let mut node = lock(&self.node);
+            let failed_before = node.fatal_error().is_some();
+            match node.propose(data) {
+                Ok(index) => (index, node.term(), node.force_replicate()),
+                // The entry may have reached the disk before the write failed.
+                Err(error) if !failed_before && node.fatal_error().is_some() => {
+                    return Err(ProposalError::Undetermined(error));
+                }
+                Err(error) => return Err(ProposalError::Rejected(error)),
             }
         };
+        self.dispatcher.dispatch(outputs);
+        signal_progress(&self.progress);
 
         let (guard, condition) = &*self.progress;
         let mut generation = lock(guard);

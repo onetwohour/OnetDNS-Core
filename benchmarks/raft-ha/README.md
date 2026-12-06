@@ -67,11 +67,10 @@ skipping configuration writes and runtime replacement. This diagnostic mode
 separates Raft bookkeeping cost from state-machine mutation cost; it is not a
 substitute for either production workload above.
 
-The runtime uses a bounded 64-request proposal queue and groups simultaneous
-requests under the Raft transport's existing 256-entry / 512-KiB batch limits.
-Every request still owns a distinct ordered log entry and completes only after
-its own index is durably applied. A saturated queue fails fast instead of
-growing memory without a bound.
+Proposals run one at a time. Each is checked against the configuration the one
+before it left, because an entry that fails to apply stops Raft on every node.
+Concurrent requests wait their turn, and each completes once its own entry is
+durably applied.
 
 The control listener admits 128 total connections and no more than 64
 long-lived streams. This deliberately leaves 64 ordinary HTTP slots for the
