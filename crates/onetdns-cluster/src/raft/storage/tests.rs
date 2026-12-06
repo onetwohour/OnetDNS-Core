@@ -256,8 +256,9 @@ fn stale_wal_from_interrupted_compaction_is_discarded() {
     node.propose(b"b".to_vec()).unwrap();
     drop(node);
 
-    let loaded = load_state(&path).unwrap();
-    store_state(&path, &loaded.state.view()).unwrap();
+    let interrupted =
+        RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
+    interrupted.store_state(&path).unwrap();
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     assert_eq!(restored.last_index(), 3, "베이스가 상위집합이므로 무손실");
     assert_eq!(restored.commit_index(), 3);
@@ -276,7 +277,7 @@ fn torn_wal_tail_is_ignored_and_repaired() {
     }
     node.propose(b"a".to_vec()).unwrap();
     node.propose(b"b".to_vec()).unwrap();
-    let torn_frame = encode_wal_frame(&node.stable_view(), node.log.len()).unwrap();
+    let torn_frame = node.encode_wal_frame().unwrap();
     drop(node);
 
     let mut wal_file = OpenOptions::new()
@@ -341,24 +342,98 @@ fn corrupted_wal_frame_before_a_valid_frame_is_rejected() {
 
 #[test]
 fn non_current_state_version_is_rejected() {
-    let state = StableState {
-        current_term: 7,
-        voted_for: Some(2),
-        log: vec![LogEntry {
-            term: 7,
-            index: 1,
-            data: b"entry".to_vec(),
-        }],
-        commit_index: 1,
-        last_applied: 1,
-        boot_counter: 0,
-        snapshot: None,
-    };
-    let mut bytes = encode_state(&state.view()).unwrap();
-
-    bytes.truncate(bytes.len() - 32);
+    let mut bytes = RaftNode::new(1, vec![1], Config::default())
+        .encode_state()
+        .unwrap();
+    let sealed = |bytes: &[u8]| [bytes, &Sha256::digest(bytes)].concat();
+    assert!(decode_state(&sealed(&bytes)).is_ok());
     bytes[STATE_MAGIC.len() - 1] = 2;
-    let digest = Sha256::digest(&bytes);
-    bytes.extend_from_slice(&digest);
-    assert!(decode_state(&bytes).is_err());
+    assert!(decode_state(&sealed(&bytes)).is_err());
+}
+
+#[test]
+/// A release reads the files an earlier one wrote.
+fn state_and_wal_files_keep_their_format() {
+    let dir = std::env::temp_dir().join(format!("onetdns-raft-format-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("node.state");
+    let mut node =
+        RaftNode::new_persistent(1, vec![1, 2], Config::default(), path.clone()).unwrap();
+    let entry = |index, data: &[u8]| LogEntry {
+        term: 3,
+        index,
+        data: data.to_vec(),
+    };
+    node.current_term = 3;
+    node.voted_for = Some(2);
+    node.commit_index = 6;
+    node.last_applied = 5;
+    node.boot_counter = 9;
+    node.snapshot = Some(Snapshot {
+        index: 5,
+        term: 2,
+        data: b"state".to_vec(),
+    });
+    node.log = vec![entry(6, b"x")];
+    node.persist().unwrap();
+    node.log.push(entry(7, b"yz"));
+    node.persist().unwrap();
+
+    let progress = [
+        3u64.to_be_bytes().as_slice(),
+        &[1],
+        &2u64.to_be_bytes(),
+        &6u64.to_be_bytes(),
+        &5u64.to_be_bytes(),
+        &9u64.to_be_bytes(),
+    ]
+    .concat();
+    let mut state = [
+        b"ONETRAFT\0\0\0\x01".as_slice(),
+        &progress,
+        &5u64.to_be_bytes(),
+        &2u64.to_be_bytes(),
+        &5u32.to_be_bytes(),
+        b"state",
+        &1u32.to_be_bytes(),
+        &3u64.to_be_bytes(),
+        &6u64.to_be_bytes(),
+        &1u32.to_be_bytes(),
+        b"x",
+    ]
+    .concat();
+    let state_digest = Sha256::digest(&state);
+    state.extend_from_slice(&state_digest);
+    assert_eq!(fs::read(&path).unwrap(), state);
+
+    let frame = [
+        progress.as_slice(),
+        &1u64.to_be_bytes(),
+        &1u32.to_be_bytes(),
+        &3u64.to_be_bytes(),
+        &7u64.to_be_bytes(),
+        &2u32.to_be_bytes(),
+        b"yz",
+    ]
+    .concat();
+    let wal = [
+        b"ONETRAFTWAL1".as_slice(),
+        &state_digest,
+        &(frame.len() as u32).to_be_bytes(),
+        &frame,
+        &Sha256::digest(&frame),
+    ]
+    .concat();
+    assert_eq!(fs::read(wal_path(&path)).unwrap(), wal);
+
+    let restored = RaftNode::new_persistent(1, vec![1, 2], Config::default(), path).unwrap();
+    assert_eq!(restored.current_term, 3);
+    assert_eq!(restored.voted_for, Some(2));
+    assert_eq!(restored.commit_index, 6);
+    assert_eq!(restored.last_applied, 5);
+    assert_eq!(restored.boot_counter, 9);
+    assert_eq!(restored.snapshot, node.snapshot);
+    assert_eq!(restored.log, node.log);
+    let _ = fs::remove_dir_all(dir);
 }

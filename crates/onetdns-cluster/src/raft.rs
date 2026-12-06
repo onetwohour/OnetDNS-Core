@@ -2,6 +2,7 @@
 //! WAL: votes and terms must reach disk before any reply goes out, or after a restart the node
 //! could vote twice in one term and the cluster could elect two leaders.
 
+pub(crate) mod bytes;
 mod election;
 mod replication;
 mod snapshot;
@@ -39,9 +40,6 @@ pub(crate) const MAX_APPEND_ENTRIES: usize = 256;
 /// Entry headers included.
 pub(crate) const MAX_APPEND_BYTES: usize = 512 * 1024;
 
-/// The term, index and length before an entry's data in a message.
-pub(crate) const ENTRY_HEADER_LEN: usize = 8 + 8 + 4;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Follower,
@@ -54,6 +52,14 @@ pub struct LogEntry {
     pub term: u64,
     pub index: u64,
     pub data: Vec<u8>,
+}
+
+/// Whether `entries` go on after `index` without a gap, and none is too large.
+fn follows(index: u64, entries: &[LogEntry]) -> bool {
+    entries
+        .iter()
+        .zip((1..).map(|step| index.saturating_add(step)))
+        .all(|(entry, index)| entry.index == index && entry.data.len() <= MAX_ENTRY_BYTES)
 }
 
 /// State applied up to a point; the result of log compaction.

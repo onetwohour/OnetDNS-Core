@@ -1,5 +1,5 @@
 use super::*;
-use crate::raft::{MAX_APPEND_ENTRIES, SNAPSHOT_CHUNK_BYTES};
+use crate::raft::{LogEntry, MAX_APPEND_ENTRIES, SNAPSHOT_CHUNK_BYTES};
 
 #[test]
 fn codec_roundtrip_all_variants() {
@@ -140,15 +140,14 @@ fn an_entry_count_the_message_cannot_hold_is_refused() {
 #[test]
 /// The frame limit is derived from it.
 fn a_full_append_is_the_longest_message() {
-    let data = vec![0; MAX_APPEND_BYTES / MAX_APPEND_ENTRIES - ENTRY_HEADER_LEN];
-    let entries = (1..=MAX_APPEND_ENTRIES as u64)
-        .map(|index| LogEntry {
-            term: 1,
-            index,
-            data: data.clone(),
-        })
-        .collect();
-    assert_eq!(encode_msg(&append(entries)).len(), MAX_MESSAGE);
+    let mut entry = LogEntry {
+        term: 1,
+        index: 1,
+        data: Vec::new(),
+    };
+    entry.data = vec![0; MAX_APPEND_BYTES / MAX_APPEND_ENTRIES - entry.encoded_len()];
+    let full = encode_msg(&append(vec![entry; MAX_APPEND_ENTRIES]));
+    assert_eq!(full.len(), MAX_MESSAGE);
 
     let chunk = encode_msg(&Msg::InstallSnapshot {
         term: 1,

@@ -2,8 +2,8 @@
 //! entries to the state machine.
 
 use super::{
-    LogEntry, Msg, NodeId, Output, RaftNode, Role, ENTRY_HEADER_LEN, MAX_APPEND_BYTES,
-    MAX_APPEND_ENTRIES, MAX_ENTRY_BYTES, MAX_LOG_ENTRIES,
+    follows, LogEntry, Msg, NodeId, Output, RaftNode, Role, MAX_APPEND_BYTES, MAX_APPEND_ENTRIES,
+    MAX_ENTRY_BYTES, MAX_LOG_ENTRIES,
 };
 
 impl RaftNode {
@@ -34,7 +34,7 @@ impl RaftNode {
             .iter()
             .take(MAX_APPEND_ENTRIES)
             .take_while(|entry| {
-                bytes += ENTRY_HEADER_LEN + entry.data.len();
+                bytes += entry.encoded_len();
                 bytes <= MAX_APPEND_BYTES
             })
             .cloned()
@@ -107,9 +107,6 @@ impl RaftNode {
     ) -> Vec<Output> {
         if term != self.current_term
             || entries.len() > MAX_APPEND_ENTRIES
-            || entries
-                .iter()
-                .any(|entry| entry.data.len() > MAX_ENTRY_BYTES)
             || entries.iter().map(|entry| entry.data.len()).sum::<usize>() > MAX_APPEND_BYTES
         {
             return vec![self.append_response(leader, false, self.last_index())];
@@ -140,12 +137,7 @@ impl RaftNode {
         let agrees = prev_log_index < base
             || (prev_log_index <= self.last_index()
                 && self.term_at(prev_log_index) == prev_log_term);
-        if !agrees
-            || !entries
-                .iter()
-                .zip((1..).map(|step| prev_log_index.saturating_add(step)))
-                .all(|(entry, index)| entry.index == index)
-        {
+        if !agrees || !follows(prev_log_index, &entries) {
             return vec![self.append_response(leader, false, self.last_index())];
         }
 
