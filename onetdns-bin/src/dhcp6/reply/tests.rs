@@ -342,8 +342,13 @@ fn information_request_gets_dns_servers() {
     info.options.push((OPT_SERVER_ID, b"someone-else".to_vec()));
     assert!(handle(&info, &mut pool, &c).is_none());
     info.options.pop();
-    info.options.push((OPT_IA_NA, vec![0; 12]));
-    assert!(handle(&info, &mut pool, &c).is_none());
+    assert!(handle(&info, &mut pool, &c).is_some());
+    for code in [OPT_IA_NA, OPT_IA_TA, OPT_IA_PD] {
+        info.options.push((code, vec![0; 12]));
+        let received = Dhcp6Message::parse(&info.encode()).unwrap();
+        assert!(handle(&received, &mut pool, &c).is_none(), "{code}");
+        info.options.pop();
+    }
 }
 
 #[test]

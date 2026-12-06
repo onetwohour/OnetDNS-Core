@@ -69,6 +69,7 @@ impl Dhcp6Message {
         let mut seen_client_id = false;
         let mut seen_server_id = false;
         let mut requests_dnr = false;
+        let mut other_ia = false;
         let mut i = 4;
         while i < buf.len() {
             if buf.len() - i < 4 {
@@ -102,6 +103,10 @@ impl Dhcp6Message {
                         return None;
                     }
                     options.push((code, buf[i..end].to_vec()));
+                }
+                OPT_IA_TA | OPT_IA_PD if !other_ia => {
+                    other_ia = true;
+                    options.push((code, Vec::new()));
                 }
                 // Kept only as far as a reply reads it, and once, so a flood of them allocates
                 // once.
