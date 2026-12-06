@@ -101,11 +101,14 @@ impl RaftHandle {
             ));
         };
 
-        let (index, term, outputs) = {
+        let (index, term) = {
             let mut node = shared.node.lock_recover();
             let failed_before = node.fatal_error().is_some();
             match node.propose(data) {
-                Ok(index) => (index, node.term(), node.force_replicate()),
+                Ok(index) => {
+                    shared.send(node.force_replicate());
+                    (index, node.term())
+                }
                 // The entry may have reached the disk before the write failed.
                 Err(error) if !failed_before && node.fatal_error().is_some() => {
                     return Err(ProposalError::Undetermined(error));
@@ -113,7 +116,6 @@ impl RaftHandle {
                 Err(error) => return Err(ProposalError::Rejected(error)),
             }
         };
-        shared.send(outputs);
         shared.progress.signal();
 
         loop {

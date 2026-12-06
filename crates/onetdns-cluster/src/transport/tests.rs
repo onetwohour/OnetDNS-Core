@@ -425,6 +425,21 @@ fn an_address_holds_two_connections_for_each_peer_there() {
 }
 
 #[test]
+/// What a node sends on a dead connection is lost without an error.
+fn a_connection_to_a_silent_peer_is_replaced() {
+    let mut cluster = Cluster::new(2, QUICK_ELECTION);
+    let silent = cluster.listeners.remove(&2).unwrap();
+    cluster.start(1, TEST_VERSION, Record::default()).unwrap();
+    let first = silent.accept().unwrap();
+    silent.set_nonblocking(true).unwrap();
+    assert!(
+        wait_until(|| silent.accept().is_ok()),
+        "대답이 없으면 새로 연결한다"
+    );
+    drop(first);
+}
+
+#[test]
 fn an_ipv4_peer_may_connect_to_an_ipv6_listener() {
     // Hosts without IPv6 cannot open the listener at all.
     let Ok(listener) = onetdns_core::listen::tcp("[::]:0".parse().unwrap()) else {

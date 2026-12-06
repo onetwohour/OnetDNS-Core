@@ -1,96 +1,80 @@
-//! The thread and queue that send to each peer.
+//! What waits for each peer, and the thread that sends it.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io::Write;
+use std::mem::discriminant;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use onetdns_core::MutexExt;
 
 use super::codec::encode_msg;
 use super::frame::FrameSealer;
-use super::{Peer, Shared};
+use super::Shared;
 use crate::raft::{Msg, NodeId, Output};
 
-/// When full, new messages are dropped.
-const PEER_QUEUE: usize = 256;
-
-/// One queue and thread per peer: with a single one, a slow peer would also hold up heartbeats to
-/// the others.
-pub(super) struct Queues(HashMap<NodeId, SyncSender<Msg>>);
-
-/// The other end of a peer's queue, with what seals the frames to that peer.
+/// The newest message of each kind for one peer. An older one would say nothing more, and a peer
+/// that is slow or gone does not pile them up.
+#[derive(Default)]
 pub(super) struct Outbox {
-    pub(super) peer: NodeId,
-    address: SocketAddr,
-    messages: Receiver<Msg>,
-    sealer: FrameSealer,
+    waiting: Mutex<VecDeque<Msg>>,
+    filled: Condvar,
 }
 
-impl Queues {
-    pub(super) fn new(
-        peers: &HashMap<NodeId, Peer>,
-        sealer: impl Fn() -> std::io::Result<FrameSealer>,
-    ) -> std::io::Result<(Self, Vec<Outbox>)> {
-        let mut queues = HashMap::new();
-        let mut outboxes = Vec::new();
-        for (&peer, &Peer { address, .. }) in peers {
-            let (queue, messages) = mpsc::sync_channel(PEER_QUEUE);
-            queues.insert(peer, queue);
-            outboxes.push(Outbox {
-                peer,
-                address,
-                messages,
-                sealer: sealer()?,
-            });
+impl Outbox {
+    fn put(&self, message: Msg) {
+        let mut waiting = self.waiting.lock_recover();
+        let kind = discriminant(&message);
+        match waiting.iter_mut().find(|held| discriminant(*held) == kind) {
+            Some(held) => *held = message,
+            None => waiting.push_back(message),
         }
-        Ok((Self(queues), outboxes))
+        drop(waiting);
+        self.filled.notify_one();
+    }
+
+    /// Waits for a message. `None` once `stopped`.
+    fn take(&self, stopped: &AtomicBool) -> Option<Msg> {
+        let mut waiting = self
+            .filled
+            .wait_while(self.waiting.lock_recover(), |waiting| {
+                waiting.is_empty() && !stopped.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        waiting.pop_front()
+    }
+
+    /// Lets the thread see that it is stopped.
+    pub(super) fn wake(&self) {
+        drop(self.waiting.lock_recover());
+        self.filled.notify_one();
     }
 }
 
 impl Shared {
-    /// A full queue drops the message: Raft already expects lost messages and retries, while
-    /// waiting here would block the thread that drives the state machine.
+    /// Called with the node locked, so that messages are handed over in the order it made them.
     pub(super) fn send(&self, outputs: Vec<Output>) {
-        for output in outputs {
-            let Some(queue) = self.queues.0.get(&output.to) else {
-                onetdns_core::warn!(
-                    event = "raft.unknown_peer",
-                    peer = output.to,
-                    "Dropped a message addressed to a node not in the configuration"
-                );
-                continue;
-            };
-            match queue.try_send(output.msg) {
-                Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => {
-                    onetdns_core::error!(
-                        event = "raft.sender_gone",
-                        peer = output.to,
-                        "Sender thread for this node has exited; no more messages can be sent to it"
-                    );
-                }
+        for Output { to, msg } in outputs {
+            if let Some(outbox) = self.outboxes.get(&to) {
+                outbox.put(msg);
             }
         }
     }
 }
 
-/// Reconnects whenever the connection drops.
-pub(super) fn run(shared: &Shared, outbox: Outbox) {
-    let Outbox {
-        peer,
-        address,
-        messages,
-        mut sealer,
-    } = outbox;
-    let mut stream = None;
+pub(super) fn run(shared: &Shared, peer: NodeId, mut sealer: FrameSealer) {
+    let window = shared.contact_window;
+    let outbox = &shared.outboxes[&peer];
+    let address = shared.peers[&peer].address;
+    let mut link: Option<Link> = None;
     let mut reachable = true;
-    while !shared.stopped() {
-        let message = match messages.recv_timeout(Duration::from_millis(200)) {
-            Ok(message) => message,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
-        };
-        let Some(framed) = sealer.seal(peer, &encode_msg(&message)) else {
+    while let Some(message) = outbox.take(&shared.stopped) {
+        let Some(frame) = sealer.seal(peer, &encode_msg(&message)) else {
             onetdns_core::warn!(
                 event = "raft.frame_seal_failed",
                 peer,
@@ -98,8 +82,16 @@ pub(super) fn run(shared: &Shared, outbox: Outbox) {
             );
             continue;
         };
-        let delivered = deliver(&mut stream, peer, address, &framed);
-        match (delivered, reachable) {
+        // A write does not tell that the other end is gone; the silence of the peer does.
+        let silent = shared
+            .contacts
+            .since(peer)
+            .is_none_or(|silence| silence > window);
+        link = link
+            .filter(|link| !silent || link.opened.elapsed() <= window)
+            .and_then(|link| link.write(&frame))
+            .or_else(|| Link::open(peer, address, window)?.write(&frame));
+        match (link.is_some(), reachable) {
             (false, true) => {
                 onetdns_core::warn!(event = "raft.peer_unreachable", peer, address = %address, "Cannot reach cluster node; it falls behind in replication");
             }
@@ -108,39 +100,68 @@ pub(super) fn run(shared: &Shared, outbox: Outbox) {
             }
             _ => {}
         }
-        reachable = delivered;
+        reachable = link.is_some();
     }
 }
 
-/// Sends on the open connection, or on a new one when it has failed.
-fn deliver(
-    stream: &mut Option<TcpStream>,
-    peer: NodeId,
-    address: SocketAddr,
-    framed: &[u8],
-) -> bool {
-    for _ in 0..2 {
-        if stream.is_none() {
-            *stream = connect(peer, address);
-        }
-        let Some(open) = stream else {
-            return false;
-        };
-        if open.write_all(framed).is_ok() {
-            return true;
-        }
-        *stream = None;
-    }
-    false
+/// A connection to a peer.
+struct Link {
+    stream: TcpStream,
+    opened: Instant,
 }
 
-fn connect(peer: NodeId, address: SocketAddr) -> Option<TcpStream> {
-    let stream = TcpStream::connect_timeout(&address, Duration::from_millis(300)).ok()?;
-    if let Err(error) = stream
-        .set_write_timeout(Some(Duration::from_millis(300)))
-        .and_then(|()| stream.set_nodelay(true))
-    {
-        onetdns_core::warn!(event = "raft.socket_options_failed", peer, %error, "Could not set a timeout on the cluster connection");
+impl Link {
+    /// Waiting longer than `window`, the longest election timeout, would not help: by then the peer
+    /// has lost touch anyway.
+    fn open(peer: NodeId, address: SocketAddr, window: Duration) -> Option<Self> {
+        let stream = TcpStream::connect_timeout(&address, window).ok()?;
+        if let Err(error) = stream
+            .set_write_timeout(Some(window))
+            .and_then(|()| stream.set_nodelay(true))
+        {
+            onetdns_core::warn!(event = "raft.socket_options_failed", peer, %error, "Could not set a timeout on the cluster connection");
+        }
+        Some(Self {
+            stream,
+            opened: Instant::now(),
+        })
     }
-    Some(stream)
+
+    fn write(mut self, frame: &[u8]) -> Option<Self> {
+        self.stream.write_all(frame).is_ok().then_some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vote(term: u64) -> Msg {
+        Msg::RequestVoteResp {
+            term,
+            granted: true,
+        }
+    }
+
+    fn acknowledged(match_index: u64) -> Msg {
+        Msg::AppendEntriesResp {
+            term: 1,
+            success: true,
+            match_index,
+        }
+    }
+
+    #[test]
+    fn the_newest_message_of_each_kind_waits() {
+        let outbox = Outbox::default();
+        let stopped = AtomicBool::new(false);
+        for message in [vote(1), acknowledged(4), vote(2), acknowledged(5)] {
+            outbox.put(message);
+        }
+        assert_eq!(outbox.take(&stopped), Some(vote(2)));
+        assert_eq!(outbox.take(&stopped), Some(acknowledged(5)));
+        outbox.put(vote(3));
+        stopped.store(true, Ordering::Release);
+        assert_eq!(outbox.take(&stopped), None);
+    }
 }

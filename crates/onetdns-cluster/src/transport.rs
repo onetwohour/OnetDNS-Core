@@ -32,7 +32,7 @@ use contact::Contacts;
 use frame::{product_version_valid, FrameKeys, FrameSealer, MAX_VERSION_LEN};
 use listener::Inbound;
 use proposal::{Proposals, PROPOSAL_TIMEOUT};
-use sender::{Outbox, Queues};
+use sender::Outbox;
 use threads::{Progress, Threads};
 
 /// Another node of the cluster.
@@ -98,9 +98,11 @@ impl RaftServer<'_> {
         let session = node
             .next_boot_session()
             .map_err(|error| format!("Could not prepare the Raft session counter: {error}"))?;
-        let (queues, outboxes) =
-            Queues::new(&peers, || FrameSealer::new(keys.clone(), version, session))
-                .map_err(|error| format!("Could not prepare a Raft session: {error}"))?;
+        let sealers = peers
+            .keys()
+            .map(|&peer| Ok((peer, FrameSealer::new(keys.clone(), version, session)?)))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| format!("Could not prepare a Raft session: {error}"))?;
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("Could not make the Raft socket non-blocking: {error}"))?;
@@ -109,15 +111,18 @@ impl RaftServer<'_> {
             version,
             contacts: Contacts::new(peers.keys().copied()),
             contact_window: tick.saturating_mul(node.election_timeout_ceiling()),
+            outboxes: peers
+                .keys()
+                .map(|&peer| (peer, Outbox::default()))
+                .collect(),
             peers,
             node: Mutex::new(node),
-            queues,
             proposals: Proposals::new(),
             progress: Progress::default(),
             stopped: Arc::default(),
             threads: Threads::default(),
         });
-        match shared.start(listener, keys, outboxes, machine, tick) {
+        match shared.start(listener, keys, sealers, machine, tick) {
             Ok(()) => Ok(RaftHandle { shared }),
             Err(error) => {
                 shared.stop();
@@ -162,7 +167,7 @@ struct Shared {
     /// A frame within this time means the peer is alive. Equal to the longest wait before a
     /// follower starts an election.
     contact_window: Duration,
-    queues: Queues,
+    outboxes: HashMap<NodeId, Outbox>,
     proposals: Proposals,
     progress: Progress,
     stopped: Arc<AtomicBool>,
@@ -174,16 +179,15 @@ impl Shared {
         self: &Arc<Self>,
         listener: TcpListener,
         keys: Arc<FrameKeys>,
-        outboxes: Vec<Outbox>,
+        sealers: Vec<(NodeId, FrameSealer)>,
         mut machine: impl StateMachine,
         tick: Duration,
     ) -> Result<(), String> {
-        for outbox in outboxes {
+        for (peer, sealer) in sealers {
             let shared = self.clone();
-            self.threads
-                .spawn(&format!("raft-send-{}", outbox.peer), move || {
-                    sender::run(&shared, outbox);
-                })?;
+            self.threads.spawn(&format!("raft-send-{peer}"), move || {
+                sender::run(&shared, peer, sealer);
+            })?;
         }
         let inbound = Arc::new(Inbound::new(self.clone(), keys));
         self.threads
@@ -208,8 +212,9 @@ impl Shared {
 
     /// Moves the node, sends what it asks to send, and wakes whoever waits for it to move.
     fn drive(&self, step: impl FnOnce(&mut RaftNode) -> Vec<Output>) {
-        let outputs = step(&mut self.node.lock_recover());
-        self.send(outputs);
+        let mut node = self.node.lock_recover();
+        self.send(step(&mut node));
+        drop(node);
         self.progress.signal();
     }
 
@@ -247,6 +252,9 @@ impl Shared {
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.progress.signal();
+        for outbox in self.outboxes.values() {
+            outbox.wake();
+        }
         self.threads.join();
     }
 }

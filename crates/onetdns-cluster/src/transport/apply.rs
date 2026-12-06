@@ -41,10 +41,8 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, Str
                 snapshot.index
             )
         })?;
-        let response = shared
-            .node
-            .lock_recover()
-            .finish_snapshot_install(snapshot)?;
+        let mut node = shared.node.lock_recover();
+        let response = node.finish_snapshot_install(snapshot)?;
         shared.send(response.into_iter().collect());
         return Ok(true);
     }
