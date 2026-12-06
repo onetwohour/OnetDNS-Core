@@ -177,7 +177,7 @@
 
     <main id="main-content" data-readonly="{{ readOnly }}" aria-busy="{{ mutationBusy }}" style="flex:1;overflow-x:hidden;overflow-y:auto;padding:{{ mainPad }}">
 
-      <sc-if value="{{ readOnly }}"><div role="status" style="max-width:1120px;margin:0 auto 16px;padding:11px 14px;border:1px solid var(--accent-bd);border-left:4px solid var(--accent);border-radius:4px;background:var(--accent-bg);font-size:12px;color:var(--fg2)"><strong style="color:var(--fg)">읽기 전용 세션</strong> · 조회와 진단만 사용할 수 있으며 변경 컨트롤은 비활성화됩니다.</div></sc-if>
+      <sc-if value="{{ readOnly }}"><div role="status" style="max-width:1120px;margin:0 auto 16px;padding:11px 14px;border:1px solid var(--accent-bd);border-left:4px solid var(--accent);border-radius:4px;background:var(--accent-bg);font-size:12px;color:var(--fg2)"><strong style="color:var(--fg)">읽기 전용 세션</strong> · 조회와 진단만 가능</div></sc-if>
 
       <sc-if value="{{ hasConfigDraft }}"><div role="status" style="position:sticky;top:0;z-index:12;max-width:1120px;margin:0 auto 16px;display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--accent-bd);border-radius:4px;background:var(--accent-bg);box-shadow:0 8px 24px rgba(15,17,21,.12)"><strong style="font-size:12.5px;color:var(--fg);flex:0 0 auto">미적용 변경 {{ configDraftCount }}개</strong><span style="flex:1;min-width:0;font-size:12px;color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ configDraftNames }}</span><button onClick="{{ discardConfigDraft }}" style="padding:8px 12px;border:1px solid var(--border);border-radius:3px;background:var(--surface);color:var(--fg2);font:inherit;font-size:12px;font-weight:600;cursor:pointer">취소</button><button onClick="{{ applyConfigDraft }}" style="padding:8px 15px;border:0;border-radius:3px;background:var(--accent);color:var(--on-accent);font:inherit;font-size:12px;font-weight:700;cursor:pointer">변경 적용</button></div></sc-if>
 
@@ -575,7 +575,6 @@
 
         <sc-if value="{{ isRecursive }}"><section class="od-card">
           <div class="od-head"><span class="od-title">루트 서버</span><span class="od-desc">{{ rootActiveLabel }}</span></div>
-          <div class="od-note">표준 루트 서버는 삭제 대신 활성화 여부를 변경합니다.</div>
           <div style="overflow-x:auto;overflow-y:hidden">
             <sc-for list="{{ rootServers }}" as="r" hint-placeholder-count="3">
               <div class="od-row" style="animation:odRowGrow .42s cubic-bezier(.4,0,.2,1)">
@@ -600,7 +599,7 @@
               <div style="display:flex;gap:8px">
                 <sc-for list="{{ splitDefaultBtns }}" as="b" hint-placeholder-count="2"><button onClick="{{ b.onClick }}" style="{{ b.style }}">{{ b.label }}</button></sc-for>
               </div>
-              <div class="od-sub" style="margin-top:6px">아래 두 목록에 없는 도메인을 처리할 방식입니다.</div>
+              <div class="od-sub" style="margin-top:6px">두 목록에 없는 도메인</div>
             </div>
             <div class="od-cols">
               <label style="display:flex;flex-direction:column;gap:6px"><span class="od-label">직접 조회할 도메인</span>
@@ -808,8 +807,8 @@
           </div>
         </section>
         <section class="od-card">
-          <div class="od-head"><span class="od-title">고정 할당</span><span class="od-desc">지정한 클라이언트 식별자에 항상 같은 IP 주소를 할당합니다.</span></div>
-          <sc-if value="{{ reservationsUnavailable }}"><div class="od-note">DHCPv4 서버가 실행 중이 아니어서 고정 할당을 추가할 수 없습니다. 설정에서 DHCPv4 서버 사용을 켜면 추가할 수 있습니다.</div></sc-if>
+          <div class="od-head"><span class="od-title">고정 할당</span><span class="od-desc">클라이언트별 고정 IP 주소</span></div>
+          <sc-if value="{{ reservationsUnavailable }}"><div class="od-note">DHCPv4 서버가 꺼져 있습니다.</div></sc-if>
           <sc-if value="{{ reservationsAvailable }}">
           <div class="od-band" data-mform="" data-submit-enter="">
             <input class="od-input od-mono" aria-label="DHCP 예약 클라이언트 식별자" data-k="resIdentity" value="{{ forms.resIdentity }}" onInput="{{ onForm }}" placeholder="mac:aabbccddeeff 또는 id:0102" style="flex:2 1 220px">
@@ -868,12 +867,12 @@
             <sc-if value="{{ hasRaftKey }}"><div style="display:flex;flex-direction:column;gap:10px">
               <div class="od-mono" style="font-size:12.5px;color:var(--fg);word-break:break-all">{{ raftKey }}</div>
               <sc-if value="{{ hasRaftPeerEntry }}"><div style="display:flex;flex-direction:column;gap:6px">
-                <div class="od-sub">다른 노드의 Raft 클러스터 노드 설정에 아래 항목을 추가하십시오.</div>
+                <div class="od-sub">다른 노드에 추가할 항목</div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><code class="od-mono" style="flex:1;min-width:0;padding:8px 11px;border:1px solid var(--border);border-radius:4px;background:var(--surface2);font-size:12.5px;color:var(--fg);word-break:break-all">{{ raftPeerEntry }}</code><span data-readonly-safe=""><button onClick="{{ copyRaftPeerEntry }}" class="od-btn">복사</button></span></div>
               </div></sc-if>
-              <sc-if value="{{ !hasRaftPeerEntry }}"><div class="od-sub">Raft 통신 수신 주소를 설정하면 다른 노드에 붙여 넣을 항목도 함께 표시합니다.</div></sc-if>
+              <sc-if value="{{ !hasRaftPeerEntry }}"><div class="od-sub">Raft 통신 수신 주소가 설정되어 있지 않습니다.</div></sc-if>
             </div></sc-if>
-            <sc-if value="{{ !hasRaftKey }}"><div class="od-sub">이 노드의 Raft 서명 키가 설정되어 있지 않습니다. 설정에서 서명 키를 입력하면 공개 키를 표시합니다.</div></sc-if>
+            <sc-if value="{{ !hasRaftKey }}"><div class="od-sub">Raft 서명 키가 설정되어 있지 않습니다.</div></sc-if>
           </div>
         </section>
         <section class="od-card">
@@ -894,7 +893,7 @@
         </section>
         <section class="od-card">
           <div class="od-head"><span class="od-title">클러스터 설정 동기화</span></div>
-          <div class="od-note">설정 키 하나를 리더 노드에서 모든 노드에 적용합니다. 다른 화면에서 바꾼 설정도 자동으로 모든 노드에 적용됩니다.</div>
+          <div class="od-note">설정 키 하나를 모든 노드에 적용합니다.</div>
           <div class="od-band" data-mform="" style="border-bottom:0">
             <input class="od-input od-mono" aria-label="동기화할 설정 항목" data-k="cpKey" value="{{ forms.cpKey }}" onInput="{{ onForm }}" placeholder="설정 키 (예: prefetch)" style="flex:1 1 200px">
             <input class="od-input od-mono" aria-label="적용할 설정 값" data-k="cpVal" value="{{ forms.cpVal }}" onInput="{{ onForm }}" placeholder="값 (예: true)" style="flex:2 1 200px">
@@ -1094,8 +1093,8 @@ rate_limit_per_sec = 200" class="od-input od-mono" style="width:100%;height:150p
                 <div style="font-weight:700;color:var(--fg2);margin:10px 0 6px">현재 실행 중인 설정과 비교</div>
                 <sc-if value="{{ diff.hasEffectiveChanges }}"><div style="font-family:var(--font-mono)"><sc-for list="{{ diff.effectiveLabels }}" as="c" hint-placeholder-count="1"><div style="color:var(--warn)">~ {{ c }}</div></sc-for></div></sc-if>
                 <sc-if value="{{ diff.noEffectiveChanges }}"><div style="color:var(--muted)">현재 실행 중인 설정과 차이가 없습니다.</div></sc-if>
-                <sc-if value="{{ diff.hotOnly }}"><div style="margin-top:8px;color:var(--ok)">DNS 서비스를 다시 시작하지 않고 바로 적용됩니다.</div></sc-if>
-                <sc-if value="{{ diff.restartRequired }}"><div style="margin-top:8px;color:var(--warn)">수신 주소나 질의 처리 방식이 바뀌므로 DNS 서비스를 다시 시작합니다.</div></sc-if>
+                <sc-if value="{{ diff.hotOnly }}"><div style="margin-top:8px;color:var(--ok)">바로 적용됩니다.</div></sc-if>
+                <sc-if value="{{ diff.restartRequired }}"><div style="margin-top:8px;color:var(--warn)">DNS 서비스를 다시 시작합니다.</div></sc-if>
               </div></sc-if>
               <div style="display:flex;gap:8px;margin-top:14px">
                 <button onClick="{{ validateConfig }}" class="od-btn">검증</button>
@@ -1247,7 +1246,6 @@ rate_limit_per_sec = 200" class="od-input od-mono" style="width:100%;height:150p
         <input id="login-password" type="password" autocomplete="current-password" data-k="loginPassword" value="{{ forms.loginPassword }}" onInput="{{ onForm }}" onKeyDown="{{ loginKeyDown }}" placeholder="비밀번호" style="width:100%;padding:11px 13px;border-radius:3px;border:1px solid var(--border);background:var(--surface2);color:var(--fg);font:inherit;font-size:14px;margin-bottom:20px">
         </sc-if>
         <sc-if value="{{ noAccounts }}">
-        <div style="font-size:12.5px;color:var(--fg2);line-height:1.6;margin-bottom:16px">이 콘솔을 쓸 관리자 계정을 지금 만듭니다.</div>
         <label for="setup-user" style="display:block;font-size:12px;font-weight:600;color:var(--fg2);margin-bottom:6px">아이디</label>
         <input id="setup-user" autocomplete="username" data-k="setupUser" value="{{ forms.setupUser }}" onInput="{{ onForm }}" placeholder="admin" style="width:100%;padding:11px 13px;border-radius:3px;border:1px solid var(--border);background:var(--surface2);color:var(--fg);font:inherit;font-size:14px;margin-bottom:14px">
         <label for="setup-password" style="display:block;font-size:12px;font-weight:600;color:var(--fg2);margin-bottom:6px">비밀번호</label>

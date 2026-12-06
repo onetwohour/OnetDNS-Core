@@ -170,7 +170,7 @@ The relay always talks to the server over UDP, also for queries that arrived ove
 | Client | Select |
 | --- | --- |
 | Android Private DNS | The hostname of your DoT endpoint, not a bare `https://` URL |
-| iPhone, iPad, Mac | A configuration profile from the dashboard's client setup (`POST /v1/client-setup/apple-profile`). With a certificate this machine trusts, such as one from ACME, the profile is signed and shows as verified on the device |
+| iPhone, iPad, Mac | A configuration profile from the dashboard's client setup (`POST /v1/client-setup/apple-profile`). With a certificate this machine trusts, such as one from ACME, the profile is signed and shows as verified on the device. Install it on an iPhone or iPad in Settings > General > VPN & Device Management; with any other certificate, also turn it on in Settings > General > About > Certificate Trust Settings |
 | Browser encrypted DNS | Full DoH URL and a certificate the browser trusts |
 | DoQ-capable app | Matching host, UDP port and protocol support |
 | DNSCrypt client | Configured provider identity, resolver stamp and port |

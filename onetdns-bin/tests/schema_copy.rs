@@ -197,6 +197,11 @@ fn has_word(text: &str, words: &[&str]) -> bool {
         .any(|word| words.contains(&word))
 }
 
+fn is_one_sentence(text: &str) -> bool {
+    let body = text.trim_end_matches(['.', '。']);
+    !body.contains(". ") && !body.contains('。')
+}
+
 #[test]
 fn every_field_has_exactly_one_copy_entry() {
     let source = copy_source();
@@ -246,6 +251,12 @@ fn every_copy_is_specific_enough() {
             }
             if description.chars().count() < 12 {
                 bad.push(format!("{} {language}: 설명이 너무 짧습니다", entry.key));
+            }
+            if !is_one_sentence(description) {
+                bad.push(format!(
+                    "{} {language}: 설명이 한 문장을 넘습니다",
+                    entry.key
+                ));
             }
             if GENERIC_PHRASES
                 .iter()

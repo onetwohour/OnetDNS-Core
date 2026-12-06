@@ -1039,8 +1039,8 @@ class Component extends DCLogic {
     // 이 컴퓨터가 믿지 않는 인증서면 프로필에 루트 인증서가 들어가고, 기기에서 따로 신뢰를 켜야 한다.
     // A signed profile carries the plist as is, so the same search reads both forms.
     this.toastMsg(new TextDecoder().decode(r.body).includes('com.apple.security.root')
-      ?'프로필을 내려받았습니다. 기기의 설정 > 일반 > VPN 및 기기 관리에서 설치한 뒤, 설정 > 일반 > 정보 > 인증서 신뢰 설정에서 이 인증서를 켜세요.'
-      :'프로필을 내려받았습니다. 기기의 설정 > 일반 > VPN 및 기기 관리에서 설치하세요.');
+      ?'프로필을 내려받았습니다. 설치한 뒤 인증서 신뢰 설정도 켜세요'
+      :'프로필을 내려받았습니다');
   };
   appleProfileDoh=()=>this.appleProfile('doh');
   appleProfileDot=()=>this.appleProfile('dot');
@@ -1054,7 +1054,7 @@ class Component extends DCLogic {
     });
     const cert=c.certificate;
     const notice=!rows.length?this.t('만들 수 있는 스탬프가 없습니다')
-      :cert&&cert.changes_on_restart?this.t('tls_self_signed_host 인증서는 시작할 때마다 바뀝니다. 다시 시작한 뒤에는 DoH, DoT, DoQ 스탬프를 새로 만들어야 합니다.'):'';
+      :cert&&cert.changes_on_restart?this.t('다시 시작한 뒤에는 DoH, DoT, DoQ 스탬프를 새로 만들어야 합니다.'):'';
     return {notice,rows};
   }
   async loadRuleState(){
@@ -1783,7 +1783,6 @@ class Component extends DCLogic {
         row.value=secret?String((this.state.configDraft||{})[fd.key]??''):(cur==null||cur==='null'?'':String(cur));
         row.onInput=secret?this.schemaSetSecret(fd.key):this.schemaSetStr(fd);
         row.onBlur=this.schemaCommitStr(fd.key);
-        if(secret)row.help=help+' '+this.t('기존 비밀값은 표시하지 않습니다. 변경할 때만 새 값을 입력하세요.');
       }
       else if(fd.kind==='enum'){ const opts=Array.isArray(fd.enum_values)?fd.enum_values:String(fd.meta||'').split('|').filter(Boolean); const cv=norm(cur); const sel=(opts.find(o=>norm(o)===cv)||opts[0]||''); row.dd=this.mkDropdown('cfgenum_'+fd.key,sel,opts.map(o=>[o,this.enumText(fd,o)]),(v)=>{this.setCfgRaw(fd.key,v);this.cfgQueue({[fd.key]:v});}); }
       else if(fd.kind==='array'&&editable){row.value=(Array.isArray(cur)?cur.join(String.fromCharCode(10)):'');const ints=fd.items==='int';row.onInput=this.schemaSetArr(fd.key,ints);row.onBlur=this.schemaCommitArr(fd.key,ints);}else if(fd.kind==='table'||!editable){row.readonlyValue=this.t('여기서는 바꿀 수 없습니다');}
@@ -2269,7 +2268,7 @@ class Component extends DCLogic {
   rollbackConfig=()=>{ this.apiSend('/v1/config/rollback','POST').then(r=>{const m=r.body&&r.body.mode;if(r.ok&&m==='service_restart')this.expectRestart();this.toastMsg(r.ok?(m==='hot_reload'?'직전 설정으로 바로 되돌렸습니다':m==='service_restart'?'이전 설정으로 되돌리고 DNS 서비스를 다시 시작했습니다':'직전 저장본으로 되돌렸습니다'):'되돌리기 실패',!r.ok);}); };
   copyRaftPeerEntry=async()=>{const id=this.state.cluster.identity;if(!id||!id.peer_entry)return;try{await navigator.clipboard.writeText(id.peer_entry);this.toastMsg('피어 항목을 복사했습니다');}catch(e){this.toastMsg('클립보드 복사 권한이 없습니다',true);}};
   copyNewToken=async()=>{if(!this.state.tokenSecret)return;try{await navigator.clipboard.writeText(this.state.tokenSecret);this.toastMsg('새 토큰을 복사했습니다');}catch(e){this.toastMsg('클립보드 복사 권한이 없습니다',true);}};
-  addToken=async()=>{const role=this.state.forms.tokRole==='admin'?'admin':'readonly';const r=await this.apiSend('/v1/tokens','POST',{role});if(r.ok&&r.body&&r.body.token){this.setState({tokenSecret:r.body.token});this.toastMsg('토큰을 발급했습니다. 전체 값은 이번 화면에서만 확인할 수 있습니다.');await this.loadTokens();}else this.toastMsg('발급 실패: '+this.errorText(r),true);};
+  addToken=async()=>{const role=this.state.forms.tokRole==='admin'?'admin':'readonly';const r=await this.apiSend('/v1/tokens','POST',{role});if(r.ok&&r.body&&r.body.token){this.setState({tokenSecret:r.body.token});this.toastMsg('토큰을 발급했습니다');await this.loadTokens();}else this.toastMsg('발급 실패: '+this.errorText(r),true);};
   removeToken=(id)=>async()=>{const token=this.state.tokens.find(x=>x.id===id);if(!await this.confirmDestructive(this.tr('{name} 토큰을 회수하시겠습니까?',{name:token&&token.name||id})))return;let index=-1,row=null;if(await this.optimistic('tokens',{apply:s=>{index=s.tokens.findIndex(x=>x.id===id);row=s.tokens[index]||null;return {tokens:s.tokens.filter(x=>x.id!==id)};},revert:s=>row?{tokens:this.listInsert(s.tokens,index,row)}:null,send:()=>this.apiSend('/v1/tokens','DELETE',{id}),reload:()=>this.loadTokens(),failure:'회수 실패: '}))this.toastMsg('토큰을 회수했습니다');};
 
   /**
@@ -2280,7 +2279,7 @@ class Component extends DCLogic {
     const R=React.createElement,f=this.state.forms;
     const filtering=!!this.qlSearchKey(f);
     const text=!this.state.security.querylog
-      ? this.t('질의 로그가 꺼져 있습니다. 설정에서 켜면 여기에 질의가 쌓입니다.')
+      ? this.t('질의 로그가 꺼져 있습니다.')
       : filtering?this.t('필터와 일치하는 질의가 없습니다.'):this.t('아직 기록된 질의가 없습니다.');
     return R('div',{style:{padding:'34px 18px',textAlign:'center',color:'var(--muted)',fontSize:12.5}},text);
   }
@@ -2752,11 +2751,11 @@ class Component extends DCLogic {
       ['serveStaleRefresh','만료 응답 제공 후 즉시 갱신','만료 응답을 먼저 제공하고 별도 작업으로 갱신','serve_stale_refresh'],
       ['shardedCache','분할 캐시','응답 캐시를 여러 구역으로 나눠 동시 처리 성능 향상','sharded_cache'],
       ['rrsetRoundrobin','RRSet 순환 분배','응답 레코드 순서 회전','rrset_roundrobin'],
-      ['aggressiveNsec','NSEC 기반 부재 응답 재사용','검증한 NSEC 범위를 이용해 존재하지 않는 이름에 즉시 응답','aggressive_nsec'],
+      ['aggressiveNsec','NSEC 기반 부재 응답 재사용','검증한 NSEC 범위로 없는 이름에 즉시 응답','aggressive_nsec'],
       ['dnssecStrict','엄격한 DNSSEC 검증','서명 검증에 실패한 응답을 SERVFAIL로 거부','dnssec_strict'],
       ['denyAny','ANY 질의 거부','ANY 타입 질의 차단','deny_any'],
       ['minimalResponses','최소 응답','부가 섹션 최소화','minimal_responses'],
-      ['hardenBelowNx','존재하지 않는 이름의 하위 질의 차단','존재하지 않는 것으로 확인된 이름 아래의 질의를 업스트림 서버로 보내지 않음','harden_below_nxdomain'],
+      ['hardenBelowNx','존재하지 않는 이름의 하위 질의 차단','없는 이름의 하위 질의를 업스트림 서버로 보내지 않음','harden_below_nxdomain'],
       ['rebindProtection','DNS 리바인딩 보호','공개 도메인의 응답에 포함된 사설·루프백 주소 제거','rebind_protection'],
       ['hideIdentity','신원 숨김','CHAOS id.server 차단','hide_identity'],
       ['hideVersion','버전 숨김','CHAOS version.bind 차단','hide_version'],
