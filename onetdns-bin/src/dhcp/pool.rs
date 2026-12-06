@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use onetdns_core::unix_now;
 
+use super::addresses::AddressUse;
 use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, NameMap, MAX_HOSTNAME};
 use super::store::{
@@ -123,9 +124,7 @@ pub struct LeasePool {
 
     reservations: HashMap<ClientIdentity, (u32, Option<String>)>,
     reserved_names: NameMap<ClientIdentity>,
-    /// References per address from leases, offers, declines and static assignments, so picking a
-    /// free address does not copy the tables.
-    address_use: HashMap<u32, u32>,
+    address_use: AddressUse,
     static_persist: Option<PathBuf>,
 
     subnet_mask: u32,
@@ -137,8 +136,6 @@ pub struct LeasePool {
     dynamic_limited: bool,
     /// Whether reaching the static assignment cap was logged.
     reservations_limited: bool,
-    /// Where the next free-address search starts.
-    allocation_cursor: u32,
     /// Earliest expiry among leases, offers and declines.
     next_expiry: u64,
 }
@@ -176,7 +173,7 @@ impl LeasePool {
             declined: HashMap::new(),
             reservations,
             reserved_names: NameMap::default(),
-            address_use: HashMap::new(),
+            address_use: AddressUse::new(0, 0, 0),
             static_persist,
             subnet_mask: u32::from(cfg.subnet_mask),
             server_ip: u32::from(cfg.server_ip),
@@ -184,7 +181,6 @@ impl LeasePool {
             exhausted: false,
             dynamic_limited: false,
             reservations_limited: false,
-            allocation_cursor: u32::from(cfg.range_start),
             next_expiry: u64::MAX,
         };
         pool.revalidate_loaded_state();
@@ -222,7 +218,6 @@ impl LeasePool {
         self.router = u32::from(cfg.router);
         self.offers.clear();
         self.exhausted = false;
-        self.allocation_cursor = self.start;
         self.revalidate_loaded_state();
         self.rebuild_indexes();
         self.save_static();
@@ -271,22 +266,6 @@ impl LeasePool {
         Self::admit_state(&mut self.dynamic_limited, "dynamic", entries)
     }
 
-    fn occupy_in(address_use: &mut HashMap<u32, u32>, ip: u32) {
-        let count = address_use.entry(ip).or_insert(0);
-        *count = count.saturating_add(1);
-    }
-
-    fn vacate_in(address_use: &mut HashMap<u32, u32>, ip: u32) {
-        let Some(count) = address_use.get_mut(&ip) else {
-            return;
-        };
-        if *count <= 1 {
-            address_use.remove(&ip);
-        } else {
-            *count -= 1;
-        }
-    }
-
     /// How many of this client's leases, offers and static assignments point at `ip`.
     fn own_address_references(&self, identity: &ClientIdentity, ip: u32) -> u32 {
         u32::from(
@@ -308,7 +287,7 @@ impl LeasePool {
 
     /// Expects the caller to have cleaned up expired state.
     fn address_used_by_other_inner(&self, identity: &ClientIdentity, ip: u32) -> bool {
-        self.address_use.get(&ip).copied().unwrap_or(0) > self.own_address_references(identity, ip)
+        self.address_use.references(ip) > self.own_address_references(identity, ip)
     }
 
     pub(super) fn has_record(&mut self, identity: &ClientIdentity) -> bool {
@@ -326,7 +305,9 @@ impl LeasePool {
     }
 
     fn rebuild_indexes(&mut self) {
-        let mut address_use = HashMap::with_capacity(
+        let mut address_use = AddressUse::new(
+            self.start,
+            self.end,
             self.dynamic_entries()
                 .saturating_add(self.reservations.len())
                 .saturating_add(4),
@@ -335,21 +316,21 @@ impl LeasePool {
         let bcast = net | !self.subnet_mask;
         for ip in [self.server_ip, self.router, net, bcast] {
             if self.in_dynamic_range(ip) {
-                Self::occupy_in(&mut address_use, ip);
+                address_use.occupy(ip);
             }
         }
         for lease in self.leases.values() {
-            Self::occupy_in(&mut address_use, lease.ip);
+            address_use.occupy(lease.ip);
         }
         for (ip, _, _) in self.offers.values() {
-            Self::occupy_in(&mut address_use, *ip);
+            address_use.occupy(*ip);
         }
         for ip in self.declined.keys() {
-            Self::occupy_in(&mut address_use, *ip);
+            address_use.occupy(*ip);
         }
         let mut reserved_names = NameMap::default();
         for (identity, (ip, hostname)) in &self.reservations {
-            Self::occupy_in(&mut address_use, *ip);
+            address_use.occupy(*ip);
             if let Some(name) = hostname {
                 reserved_names.add(name, identity.clone());
             }
@@ -375,7 +356,7 @@ impl LeasePool {
         let address_use = &mut self.address_use;
         self.leases.retain(|_, lease| {
             if lease.expiry <= now {
-                Self::vacate_in(address_use, lease.ip);
+                address_use.vacate(lease.ip);
                 false
             } else {
                 next_expiry = next_expiry.min(lease.expiry);
@@ -384,7 +365,7 @@ impl LeasePool {
         });
         self.offers.retain(|_, (ip, _, expiry)| {
             if *expiry <= now {
-                Self::vacate_in(address_use, *ip);
+                address_use.vacate(*ip);
                 false
             } else {
                 next_expiry = next_expiry.min(*expiry);
@@ -393,7 +374,7 @@ impl LeasePool {
         });
         self.declined.retain(|ip, expiry| {
             if *expiry <= now {
-                Self::vacate_in(address_use, *ip);
+                address_use.vacate(*ip);
                 false
             } else {
                 next_expiry = next_expiry.min(*expiry);
@@ -404,36 +385,7 @@ impl LeasePool {
         self.leases.shrink_if_sparse();
         shrink_map_if_sparse(&mut self.offers);
         shrink_map_if_sparse(&mut self.declined);
-        shrink_map_if_sparse(&mut self.address_use);
-    }
-
-    /// Picks a free address from the use index and a rotating cursor.
-    fn pick_available(&mut self) -> Option<u32> {
-        if self.start > self.end {
-            return None;
-        }
-        let span = u64::from(self.end) - u64::from(self.start) + 1;
-        let probes = span.min(self.address_use.len().saturating_add(1) as u64);
-        let mut candidate =
-            if self.allocation_cursor >= self.start && self.allocation_cursor <= self.end {
-                self.allocation_cursor
-            } else {
-                self.start
-            };
-        for _ in 0..probes {
-            let next = if candidate == self.end {
-                self.start
-            } else {
-                candidate + 1
-            };
-            if !self.address_use.contains_key(&candidate) {
-                self.allocation_cursor = next;
-                return Some(candidate);
-            }
-            candidate = next;
-        }
-        self.allocation_cursor = candidate;
-        None
+        self.address_use.shrink_if_sparse();
     }
 
     /// Refuses addresses outside the subnet, the network and broadcast addresses, and the server
@@ -527,10 +479,10 @@ impl LeasePool {
         let expiry = now.saturating_add(60);
         match self.offers.insert(identity.clone(), (ip, xid, expiry)) {
             Some((old_ip, _, _)) if old_ip != ip => {
-                Self::vacate_in(&mut self.address_use, old_ip);
-                Self::occupy_in(&mut self.address_use, ip);
+                self.address_use.vacate(old_ip);
+                self.address_use.occupy(ip);
             }
-            None => Self::occupy_in(&mut self.address_use, ip),
+            None => self.address_use.occupy(ip),
             _ => {}
         }
         self.next_expiry = self.next_expiry.min(expiry);
@@ -548,7 +500,7 @@ impl LeasePool {
         );
         if valid {
             if let Some((removed_ip, _, _)) = self.offers.remove(identity) {
-                Self::vacate_in(&mut self.address_use, removed_ip);
+                self.address_use.vacate(removed_ip);
             }
         }
         valid
@@ -575,16 +527,16 @@ impl LeasePool {
             }
         }
         if let Some(lease) = self.leases.remove(identity) {
-            Self::vacate_in(&mut self.address_use, lease.ip);
+            self.address_use.vacate(lease.ip);
             self.unsaved = true;
         }
         if let Some((removed_ip, _, _)) = self.offers.remove(identity) {
-            Self::vacate_in(&mut self.address_use, removed_ip);
+            self.address_use.vacate(removed_ip);
         }
         if owns && self.in_dynamic_range(ip) {
             let expiry = now.saturating_add(600);
             if self.declined.insert(ip, expiry).is_none() {
-                Self::occupy_in(&mut self.address_use, ip);
+                self.address_use.occupy(ip);
             }
             self.next_expiry = self.next_expiry.min(expiry);
         }
@@ -612,7 +564,7 @@ impl LeasePool {
             return None;
         }
 
-        let picked = self.pick_available();
+        let picked = self.address_use.find_free();
         match (picked, self.exhausted) {
             (None, false) => {
                 self.exhausted = true;
@@ -681,7 +633,7 @@ impl LeasePool {
         let freed = !stale.is_empty();
         for owner in stale {
             if let Some(lease) = self.leases.remove(&owner) {
-                Self::vacate_in(&mut self.address_use, lease.ip);
+                self.address_use.vacate(lease.ip);
             }
         }
         let previous = self
@@ -695,10 +647,10 @@ impl LeasePool {
         }
         match previous {
             Some((old_ip, _)) if old_ip != ip => {
-                Self::vacate_in(&mut self.address_use, old_ip);
-                Self::occupy_in(&mut self.address_use, ip);
+                self.address_use.vacate(old_ip);
+                self.address_use.occupy(ip);
             }
-            None => Self::occupy_in(&mut self.address_use, ip),
+            None => self.address_use.occupy(ip),
             _ => {}
         }
         self.save_static();
@@ -714,9 +666,9 @@ impl LeasePool {
             if let Some(name) = hostname {
                 self.reserved_names.remove(&name, identity);
             }
-            Self::vacate_in(&mut self.address_use, ip);
+            self.address_use.vacate(ip);
             shrink_map_if_sparse(&mut self.reservations);
-            shrink_map_if_sparse(&mut self.address_use);
+            self.address_use.shrink_if_sparse();
             self.save_static();
             true
         } else {
@@ -798,7 +750,7 @@ impl LeasePool {
         }
         let expiry = lease_expiry(now, self.lease_secs);
         if let Some((offer_ip, _, _)) = self.offers.remove(identity) {
-            Self::vacate_in(&mut self.address_use, offer_ip);
+            self.address_use.vacate(offer_ip);
         }
         match self.leases.insert(
             identity.clone(),
@@ -810,10 +762,10 @@ impl LeasePool {
             },
         ) {
             Some(old) if old.ip != ip => {
-                Self::vacate_in(&mut self.address_use, old.ip);
-                Self::occupy_in(&mut self.address_use, ip);
+                self.address_use.vacate(old.ip);
+                self.address_use.occupy(ip);
             }
-            None => Self::occupy_in(&mut self.address_use, ip),
+            None => self.address_use.occupy(ip),
             _ => {}
         }
         self.next_expiry = self.next_expiry.min(expiry);
@@ -924,7 +876,7 @@ impl LeasePool {
             }
         }
         if let Some((offer_ip, _, _)) = self.offers.remove(identity) {
-            Self::vacate_in(&mut self.address_use, offer_ip);
+            self.address_use.vacate(offer_ip);
         }
         match self.leases.insert(
             identity.clone(),
@@ -936,10 +888,10 @@ impl LeasePool {
             },
         ) {
             Some(old) if old.ip != ip => {
-                Self::vacate_in(&mut self.address_use, old.ip);
-                Self::occupy_in(&mut self.address_use, ip);
+                self.address_use.vacate(old.ip);
+                self.address_use.occupy(ip);
             }
-            None => Self::occupy_in(&mut self.address_use, ip),
+            None => self.address_use.occupy(ip),
             _ => {}
         }
         self.next_expiry = self.next_expiry.min(expiry_unix);
@@ -955,9 +907,9 @@ impl LeasePool {
             .is_some_and(|lease| lease.ip == ip)
         {
             if let Some(lease) = self.leases.remove(identity) {
-                Self::vacate_in(&mut self.address_use, lease.ip);
+                self.address_use.vacate(lease.ip);
                 self.leases.shrink_if_sparse();
-                shrink_map_if_sparse(&mut self.address_use);
+                self.address_use.shrink_if_sparse();
                 self.unsaved = true;
             }
         }

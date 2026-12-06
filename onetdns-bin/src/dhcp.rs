@@ -1,6 +1,7 @@
 //! DHCPv4 server. The protocol has no authentication, so a request never binds an address that
 //! another client owns or that this server did not hand out.
 
+mod addresses;
 mod message;
 mod names;
 mod pool;
