@@ -1,5 +1,5 @@
 use super::*;
-use crate::dhcp6::testing::{solicit, unknown_option_flood_wire};
+use crate::dhcp6::testing::{empty_ia_na, solicit};
 
 /// Repeats a singleton identifier to fill a standard datagram.
 fn singleton_identifier_flood_wire(code: u16, count: usize) -> Vec<u8> {
@@ -14,84 +14,90 @@ fn singleton_identifier_flood_wire(code: u16, count: usize) -> Vec<u8> {
 }
 
 #[test]
-fn wire_roundtrip() {
-    let m = solicit(b"client-duid", [9, 9, 9, 9]);
-    let back = Dhcp6Message::parse(&m.encode()).unwrap();
-    assert_eq!(back.msg_type, SOLICIT);
-    assert_eq!(back.txid, [1, 2, 3]);
-    assert_eq!(back.option(OPT_CLIENT_ID), Some(b"client-duid".as_slice()));
+fn a_request_is_read_from_its_datagram() {
+    let mut message = solicit(b"client-duid", [9, 9, 9, 9]);
+    message.options.push(empty_ia_na([8, 8, 8, 8]));
+    let wire = message.encode();
+    let request = Request::parse(&wire).unwrap();
+    assert!(request.kind == Kind::Solicit);
+    assert_eq!(request.txid, [1, 2, 3]);
+    assert_eq!(request.client_id, Some(b"client-duid".as_slice()));
+    assert_eq!(request.server_id, None);
+    let iaids: Vec<_> = request.ias().map(|ia| ia.iaid).collect();
+    assert_eq!(iaids, [[9; 4], [8; 4]]);
+    assert_eq!(request.ia_count, 2);
 }
 
 #[test]
-/// The parser stops before owning thousands of Vecs.
 fn duplicate_singleton_flood_is_rejected_during_parse() {
-    assert!(Dhcp6Message::parse(&singleton_identifier_flood_wire(OPT_CLIENT_ID, 8_000)).is_none());
-    assert!(Dhcp6Message::parse(&singleton_identifier_flood_wire(OPT_SERVER_ID, 8_000)).is_none());
+    assert!(Request::parse(&singleton_identifier_flood_wire(OPT_CLIENT_ID, 8_000)).is_none());
+    assert!(Request::parse(&singleton_identifier_flood_wire(OPT_SERVER_ID, 8_000)).is_none());
 }
 
 #[test]
 /// Enforced on the wire: 2-byte type and 1 to 128 identifier bytes.
 fn duid_wire_length_is_bounded_before_state_changes() {
-    assert!(Dhcp6Message::parse(&solicit(&[0; 2], [0; 4]).encode()).is_none());
-    assert!(Dhcp6Message::parse(&solicit(&[0; 3], [0; 4]).encode()).is_some());
-    assert!(Dhcp6Message::parse(&solicit(&[0; MAX_DUID_LEN], [0; 4]).encode()).is_some());
-    assert!(Dhcp6Message::parse(&solicit(&[0; MAX_DUID_LEN + 1], [0; 4]).encode()).is_none());
+    let accepted = |len: usize| Request::parse(&solicit(&vec![0; len], [0; 4]).encode()).is_some();
+    assert!(!accepted(2));
+    assert!(accepted(3));
+    assert!(accepted(MAX_DUID_LEN));
+    assert!(!accepted(MAX_DUID_LEN + 1));
 }
 
 #[test]
-/// IA counts no response could carry are rejected in the parser, at bounded cost.
-fn impossible_ia_count_is_rejected_during_parse() {
-    let absolute_response_capacity =
-        (MAX_STANDARD_IPV6_UDP_PAYLOAD - 4) / IA_NA_ADDRESS_RESPONSE_WIRE_LEN;
-    let mut wire = vec![SOLICIT, 1, 2, 3];
-    for iaid in 0..=absolute_response_capacity as u32 {
-        wire.extend_from_slice(&OPT_IA_NA.to_be_bytes());
-        wire.extend_from_slice(&12u16.to_be_bytes());
-        wire.extend_from_slice(&iaid.to_be_bytes());
-        wire.extend_from_slice(&[0; 8]);
-    }
-    assert!(wire.len() <= MAX_STANDARD_IPV6_UDP_PAYLOAD);
-
-    assert!(Dhcp6Message::parse(&wire).is_none());
+fn an_oversized_datagram_is_rejected() {
+    let mut message = solicit(b"padded", [0, 0, 0, 1]);
+    let filler = MAX_STANDARD_IPV6_UDP_PAYLOAD - message.encode().len() - 4;
+    message.options.push((65_000, vec![0; filler]));
+    assert!(Request::parse(&message.encode()).is_some());
+    message.options[2].1.push(0);
+    assert_eq!(message.encode().len(), DHCP6_RECV_CAPACITY);
+    assert!(Request::parse(&message.encode()).is_none());
 }
 
 #[test]
-#[ignore = "마이크로벤치: cargo test -p onetdns --release bench_dhcp6_unknown_option_flood_parse -- --ignored --nocapture"]
-fn bench_dhcp6_unknown_option_flood_parse() {
+#[ignore = "마이크로벤치: cargo test -p onetdns --release bench_dhcp6_request_parse -- --ignored --nocapture"]
+/// The largest datagrams of options to ignore, and of IAs whose IAIDs must differ.
+fn bench_dhcp6_request_parse() {
     const OPS: usize = 64;
-    const ROUNDS: usize = 6;
-    let wire = unknown_option_flood_wire(16_000);
+    let mut unknown = solicit(b"unknown-flood", [0, 0, 0, 1]);
+    unknown
+        .options
+        .extend((0..16_000).map(|_| (65_000, Vec::new())));
+    let mut ias = solicit(b"many-ias", [0; 4]);
+    ias.options
+        .extend((1..1_400u32).map(|iaid| empty_ia_na(iaid.to_be_bytes())));
 
-    for round in 0..ROUNDS {
-        let started = std::time::Instant::now();
-        for _ in 0..OPS {
-            let parsed = Dhcp6Message::parse(std::hint::black_box(&wire)).unwrap();
-            std::hint::black_box(parsed);
+    for (name, message) in [("unknown", unknown), ("ias", ias)] {
+        let wire = message.encode();
+        for round in 1..=6 {
+            let started = std::time::Instant::now();
+            for _ in 0..OPS {
+                let request = Request::parse(std::hint::black_box(&wire)).unwrap();
+                std::hint::black_box(request);
+            }
+            let ns_per_parse = started.elapsed().as_nanos() / OPS as u128;
+            println!("dhcp6_parse {name} round={round} ns_per_parse={ns_per_parse}");
         }
-        let ns_per_parse = started.elapsed().as_nanos() / OPS as u128;
-        println!(
-            "dhcp6_unknown_flood round={} ns_per_parse={ns_per_parse}",
-            round + 1
-        );
     }
 }
 
 #[test]
-/// An ORO is kept only as whether it asks for DNR, so repeating it allocates nothing more, and
-/// a malformed one is ignored rather than refused.
+/// However often it comes, and a malformed one is ignored rather than refused.
 fn oro_is_reduced_to_the_dnr_request() {
-    let mut wire = solicit(b"oro-flood", [0, 0, 0, 1]).encode();
-    for _ in 0..1_000 {
-        wire.extend_from_slice(&[0, 6, 0, 4, 0, 23, 0, 144]);
-    }
-    let parsed = Dhcp6Message::parse(&wire).unwrap();
-    assert_eq!(parsed.options.len(), 3);
-    assert_eq!(parsed.option(OPT_ORO), Some(&[0, 144][..]));
-
-    let mut odd = solicit(b"oro-odd", [0, 0, 0, 1]).encode();
-    odd.extend_from_slice(&[0, 6, 0, 3, 0, 144, 0]);
-    let parsed = Dhcp6Message::parse(&odd).expect("잘못된 ORO가 있어도 메시지는 받음");
-    assert!(parsed.option(OPT_ORO).is_none());
+    let wants_dnr = |oro: &[u8], times: usize| {
+        let mut message = solicit(b"oro-client", [0, 0, 0, 1]);
+        message
+            .options
+            .extend((0..times).map(|_| (OPT_ORO, oro.to_vec())));
+        Request::parse(&message.encode())
+            .expect("잘못된 ORO가 있어도 메시지는 받음")
+            .wants_dnr
+    };
+    assert!(wants_dnr(&[0, 23, 0, 144], 1));
+    assert!(wants_dnr(&[0, 23, 0, 144], 1_000));
+    assert!(!wants_dnr(&[0, 23], 1));
+    assert!(!wants_dnr(&[0, 144, 0], 1));
 }
 
 #[test]
@@ -101,11 +107,11 @@ fn malformed_option_is_rejected_instead_of_partially_applied() {
 
     let mut truncated = encoded.clone();
     truncated.pop();
-    assert!(Dhcp6Message::parse(&truncated).is_none());
+    assert!(Request::parse(&truncated).is_none());
 
     let mut trailing = encoded;
     trailing.push(0xff);
-    assert!(Dhcp6Message::parse(&trailing).is_none());
+    assert!(Request::parse(&trailing).is_none());
 }
 
 #[test]
@@ -120,6 +126,11 @@ fn parse_never_panics_on_malformed_bytes() {
         } else {
             havoc(&mut rng, &seed)
         };
-        let _ = Dhcp6Message::parse(&bytes);
+        if let Some(request) = Request::parse(&bytes) {
+            assert_eq!(request.ias().count(), request.ia_count);
+            for ia in request.ias() {
+                let _ = ia.addresses().count();
+            }
+        }
     }
 }

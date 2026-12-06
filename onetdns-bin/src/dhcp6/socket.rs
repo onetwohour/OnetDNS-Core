@@ -3,10 +3,7 @@
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use super::message::{
-    parse_ia_na, standard_dhcp6_datagram_len, Dhcp6Message, DHCP6_RECV_CAPACITY, OPT_IA_NA, RENEW,
-    REQUEST,
-};
+use super::message::{Request, DHCP6_RECV_CAPACITY};
 use super::pool::{save_unlocked, Lease6Pool};
 use super::reply::handle;
 use super::Dhcp6Config;
@@ -52,22 +49,9 @@ pub fn spawn_dhcp6(
         .name("dhcp6".into())
         .spawn(move || {
             let mut buf = vec![0u8; DHCP6_RECV_CAPACITY];
-            let answer = |packet: &[u8], peer: SocketAddr| -> Option<(SocketAddr, Dhcp6Message)> {
-                let n = standard_dhcp6_datagram_len(packet.len())?;
-                let req = Dhcp6Message::parse(&packet[..n])?;
-                let reply = handle(&req, &mut pool.lock_recover(), &cfg)?;
-                let issued = matches!(req.msg_type, REQUEST | RENEW)
-                    && reply.options.iter().any(|(code, data)| {
-                        *code == OPT_IA_NA
-                            && parse_ia_na(data).is_some_and(|ia| ia.first_address().is_some())
-                    });
-                if issued {
-                    onetdns_core::debug!(
-                        event = "dhcp6.lease_issued",
-                        active = pool.lock_recover().active(),
-                        "Issued a DHCPv6 lease"
-                    );
-                }
+            let answer = |packet: &[u8], peer: SocketAddr| -> Option<(SocketAddr, Vec<u8>)> {
+                let request = Request::parse(packet)?;
+                let reply = handle(&request, &mut pool.lock_recover(), &cfg)?;
                 Some((direct_client_destination(peer), reply))
             };
             let mut replies = Vec::new();
@@ -97,7 +81,7 @@ pub fn spawn_dhcp6(
                 }
                 save_unlocked(&pool);
                 for (destination, reply) in replies.drain(..) {
-                    if let Err(error) = sock.send_to(&reply.encode(), destination) {
+                    if let Err(error) = sock.send_to(&reply, destination) {
                         onetdns_core::warn!(event = "dhcp6.send_failed", peer = %destination, %error, "Failed to send a DHCPv6 reply; the device will not get an address");
                     }
                 }

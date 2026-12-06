@@ -1,20 +1,60 @@
 //! Config, clients and messages that the tests of several modules share.
 
-use crate::dhcp6::message::{
-    Dhcp6Message, MAX_STANDARD_IPV6_UDP_PAYLOAD, OPT_CLIENT_ID, OPT_IA_NA, SOLICIT,
-};
-use crate::dhcp6::pool::Ia;
-use crate::dhcp6::{make_server_duid, Dhcp6Config};
+use std::net::Ipv6Addr;
 
-/// Request filled to near the maximum datagram with small options the RFC says to ignore.
-pub(super) fn unknown_option_flood_wire(count: usize) -> Vec<u8> {
-    let mut wire = solicit(b"unknown-flood", [0, 0, 0, 1]).encode();
-    for _ in 0..count {
-        wire.extend_from_slice(&65_000u16.to_be_bytes());
-        wire.extend_from_slice(&0u16.to_be_bytes());
+use crate::dhcp6::message::{Options, Request, OPT_CLIENT_ID, OPT_IA_ADDR, OPT_IA_NA, SOLICIT};
+use crate::dhcp6::pool::Ia;
+use crate::dhcp6::{make_server_duid, reply, Dhcp6Config, Lease6Pool};
+
+#[derive(Clone)]
+pub(super) struct Message {
+    pub(super) msg_type: u8,
+    pub(super) txid: [u8; 3],
+    pub(super) options: Vec<(u16, Vec<u8>)>,
+}
+
+impl Message {
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut wire = vec![self.msg_type];
+        wire.extend_from_slice(&self.txid);
+        for (code, data) in &self.options {
+            wire.extend_from_slice(&code.to_be_bytes());
+            wire.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+            wire.extend_from_slice(data);
+        }
+        wire
     }
-    assert!(wire.len() <= MAX_STANDARD_IPV6_UDP_PAYLOAD);
-    wire
+
+    pub(super) fn decode(wire: &[u8]) -> Self {
+        Self {
+            msg_type: wire[0],
+            txid: wire[1..4].try_into().unwrap(),
+            options: Options(&wire[4..])
+                .map(|option| {
+                    let (code, data) = option.expect("온전한 옵션");
+                    (code, data.to_vec())
+                })
+                .collect(),
+        }
+    }
+
+    /// `None` when absent or repeated.
+    pub(super) fn option(&self, code: u16) -> Option<&[u8]> {
+        let mut matching = self.options.iter().filter(|(c, _)| *c == code);
+        let value = matching.next()?.1.as_slice();
+        matching.next().is_none().then_some(value)
+    }
+}
+
+/// The reply to the message as it arrives.
+pub(super) fn answer(
+    message: &Message,
+    pool: &mut Lease6Pool,
+    cfg: &Dhcp6Config,
+) -> Option<Message> {
+    let wire = message.encode();
+    let request = Request::parse(&wire)?;
+    reply::handle(&request, pool, cfg).map(|reply| Message::decode(&reply))
 }
 
 pub(super) fn ia(duid: &[u8], iaid: [u8; 4]) -> Ia {
@@ -34,13 +74,30 @@ pub(super) fn cfg() -> Dhcp6Config {
     }
 }
 
-pub(super) fn solicit(duid: &[u8], iaid: [u8; 4]) -> Dhcp6Message {
-    let mut ia = Vec::new();
-    ia.extend_from_slice(&iaid);
-    ia.extend_from_slice(&[0u8; 8]);
-    Dhcp6Message {
+pub(super) fn empty_ia_na(iaid: [u8; 4]) -> (u16, Vec<u8>) {
+    let mut ia = iaid.to_vec();
+    ia.extend_from_slice(&[0; 8]);
+    (OPT_IA_NA, ia)
+}
+
+pub(super) fn ia_addr_option(address: Ipv6Addr) -> Vec<u8> {
+    let mut option = OPT_IA_ADDR.to_be_bytes().to_vec();
+    option.extend_from_slice(&24u16.to_be_bytes());
+    option.extend_from_slice(&address.octets());
+    option.extend_from_slice(&[0; 8]);
+    option
+}
+
+pub(super) fn ia_na_option(iaid: [u8; 4], address: Ipv6Addr) -> (u16, Vec<u8>) {
+    let (code, mut ia) = empty_ia_na(iaid);
+    ia.extend_from_slice(&ia_addr_option(address));
+    (code, ia)
+}
+
+pub(super) fn solicit(duid: &[u8], iaid: [u8; 4]) -> Message {
+    Message {
         msg_type: SOLICIT,
         txid: [1, 2, 3],
-        options: vec![(OPT_CLIENT_ID, duid.to_vec()), (OPT_IA_NA, ia)],
+        options: vec![(OPT_CLIENT_ID, duid.to_vec()), empty_ia_na(iaid)],
     }
 }
