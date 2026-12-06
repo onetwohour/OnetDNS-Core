@@ -485,6 +485,54 @@ fn slow_state_machine_application_does_not_starve_heartbeats() {
 }
 
 #[test]
+/// Retrying would apply the entries before it again and could pass once the cause is gone, on a
+/// node that already reported itself stopped.
+fn an_entry_that_fails_to_apply_is_not_applied_again() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_callback = calls.clone();
+    let handle = RaftServer::spawn(
+        1,
+        TEST_VERSION,
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        HashMap::new(),
+        RaftNode::new(
+            1,
+            vec![1],
+            crate::raft::Config {
+                election_base: 2,
+                heartbeat: 1,
+            },
+        ),
+        10,
+        vec![7; 32],
+        [9; 32],
+        HashMap::new(),
+        Box::new(move |_| {
+            calls_in_callback.fetch_add(1, Ordering::Relaxed);
+            Err("refused".into())
+        }),
+        Box::new(|| Ok(b"test-snapshot".to_vec())),
+        Box::new(|_| Ok(())),
+    )
+    .unwrap();
+    let election_deadline = Instant::now() + Duration::from_secs(1);
+    while !handle.is_leader() && Instant::now() < election_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let proposal = handle.propose(b"change".to_vec());
+    std::thread::sleep(Duration::from_millis(200));
+    handle.shutdown();
+
+    assert_eq!(
+        proposal,
+        Err(ProposalError::Undetermined(
+            "Could not apply Raft log entry 2: refused".into()
+        ))
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn proposal_after_shutdown_is_rejected_immediately() {
     let handle = RaftServer::spawn(
         1,

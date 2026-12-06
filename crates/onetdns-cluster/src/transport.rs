@@ -468,6 +468,9 @@ impl RaftServer {
                     let mut observed = *lock(generation);
                     loop {
                         'apply: loop {
+                            if lock(&node).fatal_error().is_some() {
+                                break;
+                            }
                             let pending_snapshot = { lock(&node).pending_snapshot() };
                             if let Some(snapshot) = pending_snapshot {
                                 if let Err(error) = on_install_snapshot(&snapshot.data) {
