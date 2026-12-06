@@ -485,7 +485,7 @@ def check_restart_verdict_is_confirmed(logic: str) -> None:
         writeGuard: () => () => true, serialWrite: (_, send) => send(), watchFilterApply() {},
       },
       stream: { expectRestart() {} },
-      views: { encryption: { loadListenerStatus() {} }, operations: { loadAdapters() {}, loadBootService() {} } },
+      openView: () => ({ configRead() {} }),
       parts: [],
     };
     app.config = new Config(app);

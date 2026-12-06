@@ -39,7 +39,7 @@ class Config extends Part {
       mode:(String(c.mode).toLowerCase()==='public'?'public':'personal'),cfgRaw:Object.keys(s.configDraftDirty||{}).length?{...d,...s.configDraft}:d,cfgApplied:c,configStatus:status,
       ...this.restartClassFrom(s,status)
     }));
-    this.app.views.encryption.loadListenerStatus();this.app.views.operations.loadAdapters();this.app.views.operations.loadBootService();
+    this.app.openView().configRead();
     return true;
   }
   async loadConfigStatus(){

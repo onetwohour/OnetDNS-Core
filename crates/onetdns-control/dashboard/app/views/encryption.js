@@ -29,6 +29,8 @@ class EncryptionView extends View {
   }
   load(){ return [this.loadTls()]; }
   loadOpen(){ if(this.state.authRole==='admin')return this.loadClientSetup(true); }
+  opened(){ this.loadListenerStatus();this.loadOpen(); }
+  configRead(){ this.loadListenerStatus(); }
   fromConfig(c){
     const kinds=[['listen','Do53'],['listen_dot','DoT'],['listen_doh','DoH'],['listen_doq','DoQ'],['listen_doh3','DoH3'],['listen_dnscrypt','DNSCrypt']];
     return {listeners:kinds.flatMap(([key,proto])=>settingList(c[key]).map(value=>({id:`${key}-${String(value)}`,proto,key,addr:String(value),savedAddr:String(value),enabled:true,conns:null})))};
@@ -137,17 +139,15 @@ class EncryptionView extends View {
     }
     this.setState({lnEdit:null});
     await this.app.config.cset(patch,{successMessage:'서비스 주소를 바꿨습니다',errorPrefix:'서비스 주소 변경 실패'});
-    await this.loadListenerStatus();
   };
   removeListenerRow=(id)=>async()=>{
     const l=this.listenerRow(id); if(!l||!l.key) return;
     const addr=String(l.savedAddr||'');
     if(!await this.app.confirmDestructive(this.tr('{addr} 주소를 지울까요?',{addr}))) return;
     await this.app.config.cset({[l.key]:this.listenerArray(l.key).filter(x=>x!==addr)},{successMessage:'서비스 주소를 지웠습니다',errorPrefix:'서비스 주소 삭제 실패'});
-    await this.loadListenerStatus();
   };
   async loadListenerStatus(){ const r=await this.apiGet('/v1/listeners'); if(r.ok&&Array.isArray(r.body)) this.setState({listenerStatus:r.body}); }
-  addListenerRow=(key)=>async()=>{ const f=this.state.forms,addr=joinSocketAddress(f.lnHost,f.lnPort); if(!validSocketAddress(addr)) return this.toastMsg('주소와 포트를 확인하세요 (예: 0.0.0.0 / 53)',true); const raw=this.state.cfgRaw||{}; const cur=Array.isArray(raw[key])?raw[key].slice():[]; if(cur.includes(addr)) return this.toastMsg('이미 등록된 서비스 주소입니다',true); cur.push(addr); const ok=await this.app.config.cset({[key]:cur},{successMessage:'서비스 주소를 추가하고 네트워크 서비스를 다시 시작했습니다',errorPrefix:'서비스 주소 추가 실패'}); if(ok){this.setState(s=>({forms:{...s.forms,lnHost:'',lnPort:''}}));await this.loadListenerStatus();} };
+  addListenerRow=(key)=>async()=>{ const f=this.state.forms,addr=joinSocketAddress(f.lnHost,f.lnPort); if(!validSocketAddress(addr)) return this.toastMsg('주소와 포트를 확인하세요 (예: 0.0.0.0 / 53)',true); const raw=this.state.cfgRaw||{}; const cur=Array.isArray(raw[key])?raw[key].slice():[]; if(cur.includes(addr)) return this.toastMsg('이미 등록된 서비스 주소입니다',true); cur.push(addr); const ok=await this.app.config.cset({[key]:cur},{successMessage:'서비스 주소를 추가하고 네트워크 서비스를 다시 시작했습니다',errorPrefix:'서비스 주소 추가 실패'}); if(ok)this.setState(s=>({forms:{...s.forms,lnHost:'',lnPort:''}})); };
   vals(){
     const s=this.state;
     const lprotoColor={Do53:'var(--muted)',DoH:'var(--accent)',DoH3:'var(--accent)',DoT:'var(--accent)',DoQ:'var(--violet)',DNSCrypt:'var(--violet)'};

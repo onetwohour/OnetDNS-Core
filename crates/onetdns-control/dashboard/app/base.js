@@ -70,6 +70,8 @@ class View extends Part {
   /** Reads what only the open view shows. */
   loadOpen(){}
   opened(){ this.loadOpen(); }
+  /** Called after the settings were read while the view is open. */
+  configRead(){}
   /** Called after each render of the open view. */
   updated(prevState){}
   /** What the template shows of it. */

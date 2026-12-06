@@ -386,6 +386,7 @@ I18N.en = {
   "분할": "Split",
   "도메인별로 전달 또는 직접 해석": "Forward or resolve recursively by domain",
   "관리 작업 기록": "Administrative activity",
+  "관리 작업 기록 조회 실패: ": "Administrative activity lookup failed: ",
   "사용자": "Actor",
   "동작": "Method",
   "경로": "Path",
