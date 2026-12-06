@@ -1,0 +1,96 @@
+class OperationsView extends View {
+  icon='cache';
+  reads=['/v1/audit'];
+  title(){ return this.t('유지보수'); }
+  subtitle(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
+  help(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
+  initial(){ return {audit:[],sysAdapters:[],sysPlatform:'',bootService:{supported:false,installed:false,running:false},forms:{restoreFileName:'백업 파일 선택…'}}; }
+  start(){ this.app.every(10000,()=>{if(this.state.loggedIn)this.loadAudit();}); }
+  load(){ return [this.loadAudit()]; }
+  opened(){ if(!this.app.updates._updateWatch)this.app.updates.loadUpdate(); }
+  reset(){ this._restoreBackup=null; }
+  auditDetailText(raw){
+    const text=String(raw||'').trim();
+    if(!text)return this.t('변경 내용 없음');
+    const labels={changed_keys:'변경 항목',request_keys:'요청 항목',name:'이름',id:'식별자',service:'서비스',kind:'종류',mac:'MAC 주소',adapter:'네트워크 어댑터',port:'포트',body_bytes:'요청 크기'};
+    const matches=[];
+    const re=/(?:^|\s)(changed_keys|request_keys|name|id|service|kind|mac|adapter|port|body_bytes)=/g;
+    let match;
+    while((match=re.exec(text))!==null)matches.push({key:match[1],start:match.index+(match[0].startsWith(' ')?1:0),valueStart:re.lastIndex});
+    if(!matches.length)return text;
+    return matches.map((item,index)=>{
+      const end=index+1<matches.length?matches[index+1].start:text.length;
+      let value=text.slice(item.valueStart,end).trim();
+      if(item.key==='changed_keys'||item.key==='request_keys'){
+        value=value.split(',').filter(Boolean).map(key=>{
+          const field=(this.state.schema||[]).find(candidate=>candidate.key===key);
+          return field?(this.app.config.fieldText(field,'label')||key):key;
+        }).join(', ');
+      }else if(item.key==='body_bytes'){
+        const number=Number(value);
+        if(Number.isFinite(number))value=number.toLocaleString(this.app.language.locale())+' '+this.t('바이트');
+      }
+      return this.t(labels[item.key]||item.key)+': '+value;
+    }).join(' · ');
+  }
+  async loadAudit(){
+    const r=await this.apiGet('/v1/audit');
+    if(!(r.ok&&r.body&&Array.isArray(r.body.entries))) return false;
+    const entries=r.body.entries.slice().reverse().map((e,index)=>({
+      id:String(e.ts_ms||0)+'-'+index,
+      ts_ms:Number(e.ts_ms)||0,
+      time:e.ts_ms?new Date(Number(e.ts_ms)).toLocaleString(this.app.language.locale()):'—',
+      actor:String(e.actor||'system')||'system',
+      actorTitle:(String(e.actor||'system')||'system')+' · '+(String(e.peer||'—')||'—'),
+      role:String(e.role||'none'),
+      roleLabel:this.t(String(e.role||'none')==='admin'?'관리자':String(e.role||'none')==='readonly'?'읽기 전용':'인증되지 않음'),
+      method:String(e.method||'GET').toUpperCase(),
+      action:String(e.action||'read'),
+      actionLabel:this.t(({create_or_run:'요청 실행',replace:'전체 변경',update:'일부 변경',delete:'삭제',read:'읽기'}[String(e.action||'read')])||'읽기'),
+      path:String(e.path||''),
+      peer:String(e.peer||'—')||'—',
+      detail:this.auditDetailText(e.detail),
+      detailTitle:this.auditDetailText(e.detail),
+      status:Number(e.status)||0,
+      ok:Number(e.status)>=200&&Number(e.status)<400,
+      statusColor:Number(e.status)>=400?'var(--block)':'var(--ok)',
+      statusBg:Number(e.status)>=400?'var(--block-bg)':'var(--ok-bg)'
+    }));
+    this.setState({audit:entries});
+    return true;
+  }
+  flushCache=async()=>{if(!await this.app.confirmDestructive('응답 캐시를 모두 비우시겠습니까?'))return;const r=await this.apiSend('/v1/cache/flush','POST',{});if(r.ok)this.toastMsg(this.tr('캐시 항목 {count}개를 비웠습니다',{count:Number(r.body&&r.body.flushed||0).toLocaleString(this.app.language.locale())}));else this.toastMsg(this.t('캐시 비우기 실패')+': '+this.errorText(r),true);};
+  downloadBackup=async()=>{const r=await this.apiGet('/v1/backup');if(!r.ok)return this.toastMsg(this.t('백업 생성 실패')+': '+this.errorText(r),true);try{const blob=new Blob([JSON.stringify(r.body,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='onetdns-backup-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);this.toastMsg('백업 파일을 생성했습니다');}catch(e){this.toastMsg('백업 파일을 만들지 못했습니다',true);}};
+  onRestoreFile=(e)=>{const input=e.target,file=input.files&&input.files[0];if(!file)return;if(file.size>1024*1024){input.value='';return this.toastMsg('백업 파일은 1MB 이하여야 합니다',true);}const reader=new FileReader();reader.onload=()=>{try{const value=JSON.parse(String(reader.result||''));if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('shape');this._restoreBackup=value;this.setState(state=>({forms:{...state.forms,restoreFileName:file.name}}));}catch(err){this._restoreBackup=null;input.value='';this.setState(state=>({forms:{...state.forms,restoreFileName:'백업 파일 선택…'}}));this.toastMsg('올바른 OnetDNS JSON 백업 파일을 선택하세요',true);}};reader.onerror=()=>this.toastMsg('백업 파일을 읽지 못했습니다',true);reader.readAsText(file);};
+  restoreBackup=async()=>{if(!this._restoreBackup)return this.toastMsg('복원할 백업 파일을 먼저 선택하세요',true);if(!await this.app.confirmDestructive('차단·허용 규칙, 차단 서비스, 거절 도메인, 세이프서치를 선택한 백업으로 전체 교체하시겠습니까?'))return;const r=await this.apiSend('/v1/restore','POST',this._restoreBackup);if(!r.ok)return this.toastMsg(this.t('백업 복원 실패')+': '+this.errorText(r),true);this._restoreBackup=null;this.setState(state=>({forms:{...state.forms,restoreFileName:'백업 파일 선택…'}}));await this.app.session.loadCollections();this.toastMsg('백업을 복원했습니다');};
+  async loadBootService(){ const r=await this.apiGet('/v1/system/service'); if(r.ok&&r.body) this.setState({bootService:{supported:!!r.body.supported,installed:!!r.body.installed,running:!!r.body.running}}); }
+  setBootService=(action)=>async()=>{ const r=await this.apiSend('/v1/system/service','POST',{action}); if(r.ok){ this.toastMsg(String((r.body&&r.body.message)||this.t('부팅 서비스 등록을 바꿨습니다'))); await this.loadBootService(); } else this.toastMsg(this.t('부팅 서비스 변경 실패: ')+this.errorText(r),true); };
+  async loadAdapters(){ const r=await this.apiGet('/v1/system/network-adapters'); if(r.ok&&r.body&&Array.isArray(r.body.adapters)){ this.setState({sysAdapters:r.body.adapters,sysPlatform:String(r.body.platform||'')}); } else this.toastMsg('어댑터 조회 실패: '+this.errorText(r),true); }
+  fwPortNum(){ const p=Number(String(this.state.forms.fwPort||'').trim()); return Number.isInteger(p)&&p>=1&&p<=65535?p:null; }
+  fwAllowPort=async()=>{ const p=this.fwPortNum(); if(p==null)return this.toastMsg('1–65535 사이 포트를 입력하세요',true); const r=await this.apiSend('/v1/system/firewall','POST',{port:p,udp:true,tcp:true,action:'allow'}); this.toastMsg(r.ok?this.tr('{port}번 포트의 수신을 허용했습니다',{port:p.toLocaleString(this.app.language.locale())}):'방화벽 설정 실패: '+this.errorText(r),!r.ok); };
+  fwRemovePort=async()=>{ const p=this.fwPortNum(); if(p==null)return this.toastMsg('1–65535 사이 포트를 입력하세요',true); const r=await this.apiSend('/v1/system/firewall','POST',{port:p,udp:true,tcp:true,action:'remove'}); this.toastMsg(r.ok?this.tr('{port}번 포트의 방화벽 규칙을 삭제했습니다',{port:p.toLocaleString(this.app.language.locale())}):'방화벽 설정 실패: '+this.errorText(r),!r.ok); };
+  setAdapterDns=(adapter)=>async()=>{ const r=await this.apiSend('/v1/system/dns-client','POST',{adapter,servers:['127.0.0.1']}); if(r.ok){ this.toastMsg(this.tr('{name} DNS를 127.0.0.1로 설정(이전 값 백업)',{name:'"'+adapter+'"'})); await this.loadAdapters(); } else this.toastMsg(this.t('DNS 설정 실패: ')+this.errorText(r),true); };
+  restoreAdapterDns=(adapter)=>async()=>{ const r=await this.apiSend('/v1/system/dns-client/restore','POST',{adapter}); if(r.ok){ this.toastMsg(this.tr('{name} DNS를 이전 값으로 복원',{name:'"'+adapter+'"'})); await this.loadAdapters(); } else this.toastMsg(this.t('DNS 복원 실패: ')+this.errorText(r),true); };
+  vals(){
+    const s=this.state;
+    const bs=s.bootService||{};
+    const bootSvc={supported:!!bs.supported,
+      label:bs.installed?(bs.running?this.t('등록됨 · 실행 중'):this.t('등록됨 · 멈춤')):this.t('등록되지 않음'),
+      installed:!!bs.installed,
+      onInstall:this.setBootService('install'),onUninstall:this.setBootService('uninstall')};
+    const sysAdapters=(Array.isArray(s.sysAdapters)?s.sysAdapters:[]).map(a=>({name:String(a.name||''),dnsLabel:(Array.isArray(a.dns)&&a.dns.length?a.dns.join(', '):this.t('(자동/DHCP)')),onSetLocal:this.setAdapterDns(String(a.name||'')),onRestore:this.restoreAdapterDns(String(a.name||''))}));
+    const jobStatus={done:[this.t('완료'),'var(--ok)','var(--ok-bg)'],running:[this.t('진행 중'),'var(--accent)','var(--accent-bg)'],failed:[this.t('실패'),'var(--block)','var(--block-bg)']};
+    const jobKinds={'refresh-lists':this.t('필터 목록 전체 갱신'),'refresh-list':this.t('필터 목록 개별 갱신'),'add-list':this.t('필터 목록 추가'),'update-check':this.t('업데이트 확인'),'update-apply':this.t('업데이트 설치'),'update-rollback':this.t('이전 버전으로 되돌리기')};
+    const updateView=this.app.updates.updateModel();
+    const jobs=s.jobs.map(j=>{const st=jobStatus[j.status]||[j.status||this.t('알 수 없음'),'var(--muted)','var(--surface2)'];return {...j,kindLabel:jobKinds[j.kind]||j.kind,createdLabel:this.app.language.relTime(j.created),stLabel:st[0],stColor:st[1],stBg:st[2]};});
+    const auditRows=(s.audit||[]).slice(0,100);
+    return {
+      isOperations:true,
+      sysAdapters, bootSvc, sysPlatform:String(s.sysPlatform||''), refreshAdapters:()=>{this.loadAdapters();this.loadBootService();}, fwAllowPort:this.fwAllowPort, fwRemovePort:this.fwRemovePort,
+      upd:updateView.upd,
+      flushCache:this.flushCache, downloadBackup:this.downloadBackup, onRestoreFile:this.onRestoreFile, restoreBackup:this.restoreBackup, restoreReady:!!this._restoreBackup, restoreFileName:this.t(s.forms.restoreFileName),
+      jobs,
+      auditRows, hasAudit:auditRows.length>0, refreshAudit:()=>this.loadAudit()
+    };
+  }
+}

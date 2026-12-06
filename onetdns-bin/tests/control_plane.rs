@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{production_files, read, root, rust_sources};
+use common::{dashboard_logic, production_files, read, root, rust_sources};
 
 const BIN_REQUIRED: &[&str] = &[
     "metrics: tui::MetricsSlot,",
@@ -181,7 +181,7 @@ fn every_control_plane_safeguard_is_present() {
         "통계 복구",
     );
     require(
-        &read(&repo.join("crates/onetdns-control/dashboard/app.js")),
+        &dashboard_logic(),
         DASHBOARD_REQUIRED,
         "대시보드 상태 동기화",
     );
@@ -222,7 +222,7 @@ fn session_rollback_comes_after_its_checkpoint() {
 
 #[test]
 fn upstream_rows_keep_stable_identifiers() {
-    let dashboard = read(&root().join("crates/onetdns-control/dashboard/app.js"));
+    let dashboard = dashboard_logic();
 
     let mut from = 0usize;
     while let Some(at) = dashboard[from..].find("upstreams") {

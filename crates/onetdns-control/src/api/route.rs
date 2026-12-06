@@ -83,6 +83,37 @@ pub fn clear_acme_http01(token: &str) {
 #[cfg(feature = "dashboard")]
 const JAVASCRIPT: &str = "application/javascript; charset=utf-8";
 
+/// The dashboard's logic as one script. base.js comes first, since the others extend its classes.
+#[cfg(feature = "dashboard")]
+const APP: &str = concat!(
+    include_str!("../../dashboard/app/base.js"),
+    include_str!("../../dashboard/app/validate.js"),
+    include_str!("../../dashboard/app/language.js"),
+    include_str!("../../dashboard/app/api.js"),
+    include_str!("../../dashboard/app/session.js"),
+    include_str!("../../dashboard/app/stream.js"),
+    include_str!("../../dashboard/app/config.js"),
+    include_str!("../../dashboard/app/rules.js"),
+    include_str!("../../dashboard/app/updates.js"),
+    include_str!("../../dashboard/app/detail.js"),
+    include_str!("../../dashboard/app/views/dashboard.js"),
+    include_str!("../../dashboard/app/views/querylog.js"),
+    include_str!("../../dashboard/app/views/lists.js"),
+    include_str!("../../dashboard/app/views/services.js"),
+    include_str!("../../dashboard/app/views/clients.js"),
+    include_str!("../../dashboard/app/views/upstreams.js"),
+    include_str!("../../dashboard/app/views/encryption.js"),
+    include_str!("../../dashboard/app/views/zones.js"),
+    include_str!("../../dashboard/app/views/dhcp.js"),
+    include_str!("../../dashboard/app/views/explain.js"),
+    include_str!("../../dashboard/app/views/cluster.js"),
+    include_str!("../../dashboard/app/views/operations.js"),
+    include_str!("../../dashboard/app/views/settings.js"),
+    include_str!("../../dashboard/app/views/account.js"),
+    include_str!("../../dashboard/app/views/tokens.js"),
+    include_str!("../../dashboard/app/component.js"),
+);
+
 /// Served before authentication: the dashboard page and every file it loads, since the login
 /// screen is part of the page, and the tab icon. Browsers request the icon on their own, and a 401
 /// would make admins read their own browser's requests as break-in attempts.
@@ -93,11 +124,7 @@ const PAGE_FILES: &[(&str, &str, &[u8])] = &[
         "text/html; charset=utf-8",
         include_bytes!("../../dashboard/index.html"),
     ),
-    (
-        "/app.js",
-        JAVASCRIPT,
-        include_bytes!("../../dashboard/app.js"),
-    ),
+    ("/app.js", JAVASCRIPT, APP.as_bytes()),
     (
         "/i18n/en.js",
         JAVASCRIPT,

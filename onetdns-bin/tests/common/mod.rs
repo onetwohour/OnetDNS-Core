@@ -28,6 +28,22 @@ pub fn collect(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The files the server joins into the dashboard's `/app.js`.
+pub fn dashboard_scripts() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    collect(
+        &root().join("crates/onetdns-control/dashboard/app"),
+        "js",
+        &mut out,
+    );
+    out.sort();
+    out
+}
+
+pub fn dashboard_logic() -> String {
+    dashboard_scripts().iter().map(|path| read(path)).collect()
+}
+
 /// A base is a directory, or a module file such as `api.rs` together with its submodules under
 /// `api/`.
 pub fn rust_sources(bases: &[&str]) -> Vec<PathBuf> {

@@ -13,7 +13,9 @@
 
 mod common;
 
-use common::{production_files, production_prefix, read, rel, root};
+use common::{
+    dashboard_logic, dashboard_scripts, production_files, production_prefix, read, rel, root,
+};
 use onetdns_core::json::{parse, Json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -406,7 +408,7 @@ fn every_korean_string_the_dashboard_shows_has_a_translation() {
     // Template attributes can span lines, and dictionary keys hold LF; a CRLF checkout would make
     // equal strings differ.
     let page = read(&root().join(format!("{DASHBOARD}/index.html"))).replace("\r\n", "\n");
-    let script = read(&root().join(format!("{DASHBOARD}/app.js"))).replace("\r\n", "\n");
+    let script = dashboard_logic().replace("\r\n", "\n");
     let script = script.as_str();
     let english = dictionary("en");
     let japanese = dictionary("ja");
@@ -427,7 +429,6 @@ fn every_korean_string_the_dashboard_shows_has_a_translation() {
     let template = &page[open..close];
 
     let translating = translating_spans(script);
-    let rendering = rendering_spans(script);
     let wanted = wanted_strings(template, script, &translating);
     assert!(
         wanted.len() > 400,
@@ -435,10 +436,18 @@ fn every_korean_string_the_dashboard_shows_has_a_translation() {
         wanted.len()
     );
 
-    let mut problems: Vec<String> = untranslated_render_strings(script, &translating, &rendering)
-        .into_iter()
-        .map(|item| format!("React 렌더 문자열가 t 를 거치지 않습니다 (app.js {item})"))
-        .collect();
+    let mut problems: Vec<String> = Vec::new();
+    for path in dashboard_scripts() {
+        let file = read(&path).replace("\r\n", "\n");
+        for item in
+            untranslated_render_strings(&file, &translating_spans(&file), &rendering_spans(&file))
+        {
+            problems.push(format!(
+                "React 렌더 문자열이 t 를 거치지 않습니다 ({} {item})",
+                rel(&path)
+            ));
+        }
+    }
 
     let pinned: BTreeSet<(String, String)> = RENDER_DATA_LITERALS
         .iter()

@@ -106,7 +106,42 @@ def scan_js_string_literals(source: str) -> list[str]:
     return values
 
 
-def check_live_chart_buckets_are_time_anchored(source: str) -> None:
+def app_files() -> list[Path]:
+    """The logic's files, in the order route.rs joins them into /app.js."""
+    route = (ROOT / "crates/onetdns-control/src/api/route.rs").read_text(encoding="utf-8")
+    joined = re.findall(r'include_str!\("\.\./\.\./dashboard/app/([^"]+)"\)', route)
+    app = DASHBOARD / "app"
+    listed = Counter(joined)
+    written = Counter(path.relative_to(app).as_posix() for path in app.rglob("*.js"))
+    if listed != written:
+        fail(
+            "route.rs must join every file of dashboard/app once: "
+            + str(sorted((listed - written) | (written - listed)))
+        )
+    return [app / name for name in joined]
+
+
+def run_logic(logic: str, script: str):
+    """Run `script`, the body of an async function, after the logic and return its result."""
+    with tempfile.TemporaryDirectory(prefix="onetdns-dashboard-") as td:
+        path = Path(td) / "run.js"
+        path.write_text(
+            logic
+            + "\n(async () => {\n"
+            + script
+            + "\n})().then((out) => process.stdout.write(JSON.stringify(out), () => process.exit(0)));\n",
+            encoding="utf-8",
+        )
+        return json.loads(
+            subprocess.check_output(["node", str(path)], text=True, encoding="utf-8")
+        )
+
+
+def classes_of(logic: str) -> dict[str, str]:
+    return dict(re.findall(r"^class (\w+)[^\n]*\{\n(.*?)^\}", logic, re.S | re.M))
+
+
+def check_live_chart_buckets_are_time_anchored(logic: str) -> None:
     """Old chart columns must not change while their data does not.
 
     The per-second samples live in a ring that drops from the front once it is
@@ -117,52 +152,46 @@ def check_live_chart_buckets_are_time_anchored(source: str) -> None:
     one second apart inside the same bucket, and requires the settled columns to
     come out identical.
     """
-    begin = source.find("      bs=Math.max(1,Math.round((liveSec/tickSec)/VIS));")
+    begin = logic.find("      bs=Math.max(1,Math.round((liveSec/tickSec)/VIS));")
     if begin < 0:
         fail("live chart bucketing not found; the throughput chart cannot be checked")
-    end = source.find(chr(10) + "    }" + chr(10) + "    this._colKey=lastB;", begin)
+    end = logic.find("\n    }\n    this._colKey=lastB;", begin)
     if end < 0:
         fail("live chart bucketing not delimited as expected")
-    block = source[begin:end]
 
-    harness = (
-        "function build(qps, qpsBlocked, qpsT, nowMs) {" + chr(10)
-        + "  const VIS = 58, tickSec = 1, liveSec = 300;" + chr(10)
-        + "  const self = { qps, qpsBlocked, qpsT };" + chr(10)
-        + "  let cols = [], bs = 1, lastB = 0;" + chr(10)
-        + "  (function () {" + chr(10)
-        + block + chr(10)
-        + "  }).call(self);" + chr(10)
-        + "  return { cols, bs, lastB };" + chr(10)
-        + "}" + chr(10)
-        + "const N = 1300, t0 = 1700000000000;" + chr(10)
-        + "const qps = [], blocked = [], ts = [];" + chr(10)
-        + "for (let i = 0; i < N; i++) { qps.push((i % 17) + 1); blocked.push(i % 3); ts.push(t0 + i * 1000); }" + chr(10)
-        + "let prev = null, pairs = 0, moved = 0, advanced = false, bs = 0;" + chr(10)
-        + "for (let k = 0; k < 20; k++) {" + chr(10)
-        + "  const now = t0 + (N - 1 + k) * 1000;" + chr(10)
-        + "  const cur = build(qps, blocked, ts, now);" + chr(10)
-        + "  bs = cur.bs;" + chr(10)
-        + "  if (prev && prev.lastB === cur.lastB) {" + chr(10)
-        + "    pairs++;" + chr(10)
-        + "    for (let i = 0; i < cur.cols.length - 1; i++) {" + chr(10)
-        + "      if (Math.abs(prev.cols[i].q - cur.cols[i].q) > 1e-9) moved++;" + chr(10)
-        + "    }" + chr(10)
-        + "  }" + chr(10)
-        + "  if (prev && cur.lastB > prev.lastB) advanced = true;" + chr(10)
-        + "  prev = cur;" + chr(10)
-        + "  qps.shift(); blocked.shift(); ts.shift();" + chr(10)
-        + "  qps.push((k % 11) + 1); blocked.push(k % 2); ts.push(t0 + (N + k) * 1000);" + chr(10)
-        + "}" + chr(10)
-        + "process.stdout.write(JSON.stringify({ pairs, moved, bs, advanced }));" + chr(10)
+    got = run_logic(
+        logic,
+        """
+  function build(qps, qpsBlocked, qpsT, nowMs) {
+    const VIS = 58, tickSec = 1, liveSec = 300;
+    let cols = [], bs = 1, lastB = 0;
+    (function () {
+"""
+        + logic[begin:end]
+        + """
+    }).call({ app: { stream: { qps, qpsBlocked, qpsT } } });
+    return { cols, bs, lastB };
+  }
+  const N = 1300, t0 = 1700000000000;
+  const qps = [], blocked = [], ts = [];
+  for (let i = 0; i < N; i++) { qps.push((i % 17) + 1); blocked.push(i % 3); ts.push(t0 + i * 1000); }
+  let prev = null, pairs = 0, moved = 0, advanced = false;
+  for (let k = 0; k < 20; k++) {
+    const cur = build(qps, blocked, ts, t0 + (N - 1 + k) * 1000);
+    if (prev && prev.lastB === cur.lastB) {
+      pairs++;
+      for (let i = 0; i < cur.cols.length - 1; i++) {
+        if (Math.abs(prev.cols[i].q - cur.cols[i].q) > 1e-9) moved++;
+      }
+    }
+    if (prev && cur.lastB > prev.lastB) advanced = true;
+    prev = cur;
+    qps.shift(); blocked.shift(); ts.shift();
+    qps.push((k % 11) + 1); blocked.push(k % 2); ts.push(t0 + (N + k) * 1000);
+  }
+  return { pairs, moved, advanced };
+""",
     )
-
-    with tempfile.TemporaryDirectory(prefix="onetdns-buckets-") as td:
-        script = Path(td) / "buckets.js"
-        script.write_text(harness, encoding="utf-8")
-        got = json.loads(
-            subprocess.check_output(["node", str(script)], text=True, encoding="utf-8")
-        )
 
     if got["pairs"] < 2:
         fail(
@@ -182,7 +211,8 @@ def check_live_chart_buckets_are_time_anchored(source: str) -> None:
             "chart redraws instead of sliding. Derive it from the clock."
         )
 
-def check_chart_curve_stays_in_band(source: str) -> None:
+
+def check_chart_curve_stays_in_band(logic: str) -> None:
     """The throughput curve must not spill outside the drawable band.
 
     `smoothPath` fits Catmull-Rom tangents, which overshoot at local extrema.
@@ -192,33 +222,19 @@ def check_chart_curve_stays_in_band(source: str) -> None:
     control points, so clamping the control-point y is what keeps the whole
     curve in range. This runs the real function on a deliberately spiky series.
     """
-    start = source.find("  smoothPath(pts")
-    if start < 0:
-        fail("smoothPath not found; the throughput chart cannot be checked")
-    end = source.find(chr(10) + "  }", start)
-    if end < 0:
-        fail("smoothPath body not delimited as expected")
-    body = source[start : end + 4].strip()
-
     lo, hi = 1.5, 98.5
     # 봉우리와 골이 번갈아만 하면 접선이 0이 되어 부풀지 않는다. 실제로 부푸는 모양은
     # 계단 뒤에 평평한 구간이 오는 것이다 -- 트래픽이 뛰어올라 그 수준을 유지할 때다.
     spiky = [[i * 15.0, lo if (i // 2) % 2 else hi] for i in range(40)]
 
-    with tempfile.TemporaryDirectory(prefix="onetdns-chart-") as td:
-        script = Path(td) / "curve.js"
-        js = (
-            "const o = { " + body + " };" + chr(10)
-            + "const pts = " + json.dumps(spiky) + ";" + chr(10)
-            + "const d = o.smoothPath(pts, " + repr(lo) + ", " + repr(hi) + ");" + chr(10)
-            + "const nums = d.match(/-?\\d+\\.?\\d*/g).map(Number);" + chr(10)
-            + "const ys = nums.filter((_, i) => i % 2 === 1);" + chr(10)
-            + "process.stdout.write(JSON.stringify({min: Math.min(...ys), max: Math.max(...ys)}));" + chr(10)
-        )
-        script.write_text(js, encoding="utf-8")
-        span = json.loads(
-            subprocess.check_output(["node", str(script)], text=True, encoding="utf-8")
-        )
+    span = run_logic(
+        logic,
+        f"""
+  const d = new DashboardView({{}}).smoothPath({json.dumps(spiky)}, {lo}, {hi});
+  const ys = d.match(/-?\\d+\\.?\\d*/g).map(Number).filter((_, i) => i % 2 === 1);
+  return {{ min: Math.min(...ys), max: Math.max(...ys) }};
+""",
+    )
 
     slack = 0.01
     if span["min"] < lo - slack or span["max"] > hi + slack:
@@ -228,7 +244,8 @@ def check_chart_curve_stays_in_band(source: str) -> None:
             "Clamp the Bezier control points, or the chart clips peaks flat."
         )
 
-def check_chart_axis_labels_are_evenly_spaced(source: str) -> None:
+
+def check_chart_axis_labels_are_evenly_spaced(logic: str) -> None:
     """Grid lines are drawn at equal distances, so their labels must step equally.
 
     The axis maximum used to be the data maximum plus 6% padding, and the labels
@@ -238,15 +255,7 @@ def check_chart_axis_labels_are_evenly_spaced(source: str) -> None:
     be read off its own axis. This runs the real function over the range a
     resolver actually reports, from an idle link to a saturated one.
     """
-    start = source.find("  niceAxisMax(value,steps)")
-    if start < 0:
-        fail("niceAxisMax not found; the throughput axis cannot be checked")
-    end = source.find(chr(10) + "  }", start)
-    if end < 0:
-        fail("niceAxisMax body not delimited as expected")
-    body = source[start : end + 4].strip()
-
-    fracs = re.search(r"const yFracs=\[([\d.,]+)\];", source)
+    fracs = re.search(r"const yFracs=\[([\d.,]+)\];", logic)
     if not fracs:
         fail("yFracs not found; the throughput axis cannot be checked")
     steps = [float(value) for value in fracs.group(1).split(",")]
@@ -259,21 +268,16 @@ def check_chart_axis_labels_are_evenly_spaced(source: str) -> None:
         )
 
     samples = [4, 4.2, 7, 9, 13, 17, 26, 44, 97, 140, 321, 999, 1500, 4800, 23000, 150000]
-    with tempfile.TemporaryDirectory(prefix="onetdns-axis-") as td:
-        script = Path(td) / "axis.js"
-        js = (
-            "const o = { " + body + " };" + chr(10)
-            + "const fracs = " + json.dumps(steps) + ";" + chr(10)
-            + "const out = " + json.dumps(samples) + ".map(v => {" + chr(10)
-            + "  const max = o.niceAxisMax(v, fracs.length - 1);" + chr(10)
-            + "  return {v, max, ticks: fracs.map(f => Math.round(max * f))};" + chr(10)
-            + "});" + chr(10)
-            + "process.stdout.write(JSON.stringify(out));" + chr(10)
-        )
-        script.write_text(js, encoding="utf-8")
-        rows = json.loads(
-            subprocess.check_output(["node", str(script)], text=True, encoding="utf-8")
-        )
+    rows = run_logic(
+        logic,
+        f"""
+  const view = new DashboardView({{}}), fracs = {json.dumps(steps)};
+  return {json.dumps(samples)}.map((v) => {{
+    const max = view.niceAxisMax(v, fracs.length - 1);
+    return {{ v, max, ticks: fracs.map((f) => Math.round(max * f)) }};
+  }});
+""",
+    )
 
     for row in rows:
         ticks = row["ticks"]
@@ -303,7 +307,7 @@ def check_chart_axis_labels_are_evenly_spaced(source: str) -> None:
             )
 
 
-def check_cleared_fields_remove_their_key(source: str) -> None:
+def check_cleared_fields_remove_their_key(logic: str) -> None:
     """Clearing a settings field must remove the key, not store an empty string.
 
     A setting without a default (the schema marks it nullable) has no meaningful
@@ -314,34 +318,20 @@ def check_cleared_fields_remove_their_key(source: str) -> None:
     empty value can mean "off" (an empty DHCP local domain turns the option off).
     This runs the shipped handlers and checks what they stage.
     """
-    handlers = {}
-    for name in ("schemaSetStr", "schemaSetNum"):
-        match = re.search(r"\n  " + name + r"=(\(.*?\};)\n", source)
-        if not match:
-            fail(name + " not found; the cleared-field check cannot run")
-        handlers[name] = match.group(1).rstrip(";")
-
-    harness = (
-        "const staged = [];" + chr(10)
-        + "const self = { stageConfig(obj) { staged.push(obj); } };" + chr(10)
-        + "const h = (function () { return {" + chr(10)
-        + "  schemaSetStr: " + handlers["schemaSetStr"] + "," + chr(10)
-        + "  schemaSetNum: " + handlers["schemaSetNum"] + "," + chr(10)
-        + "}; }).call(self);" + chr(10)
-        + "const input = (value) => ({ target: { value } });" + chr(10)
-        + "h.schemaSetStr({ key: 'host', nullable: true })(input(''));" + chr(10)
-        + "h.schemaSetStr({ key: 'host', nullable: true })(input('redis.lan'));" + chr(10)
-        + "h.schemaSetStr({ key: 'domain', nullable: false })(input(''));" + chr(10)
-        + "h.schemaSetNum('port')(input(''));" + chr(10)
-        + "h.schemaSetNum('port')(input('6380'));" + chr(10)
-        + "process.stdout.write(JSON.stringify(staged));" + chr(10)
+    got = run_logic(
+        logic,
+        """
+  const staged = [];
+  const settings = new SettingsView({ config: { stageConfig(obj) { staged.push(obj); } } });
+  const input = (value) => ({ target: { value } });
+  settings.schemaSetStr({ key: 'host', nullable: true })(input(''));
+  settings.schemaSetStr({ key: 'host', nullable: true })(input('redis.lan'));
+  settings.schemaSetStr({ key: 'domain', nullable: false })(input(''));
+  settings.schemaSetNum('port')(input(''));
+  settings.schemaSetNum('port')(input('6380'));
+  return staged;
+""",
     )
-    with tempfile.TemporaryDirectory(prefix="onetdns-cleared-") as td:
-        script = Path(td) / "cleared.js"
-        script.write_text(harness, encoding="utf-8")
-        got = json.loads(
-            subprocess.check_output(["node", str(script)], text=True, encoding="utf-8")
-        )
 
     want = [
         {"host": None},
@@ -362,19 +352,13 @@ def check_cleared_fields_remove_their_key(source: str) -> None:
         )
 
 
-def check_integer_arrays_are_sent_as_numbers(source: str) -> None:
+def check_integer_arrays_are_sent_as_numbers(logic: str) -> None:
     """Lines of an array the schema marks `items: "int"` must be staged as numbers.
 
     The editor reads every array as lines of text. A port list staged as strings is
     saved as ["443"], which the server rejects as not an integer.
     """
-    handlers = {}
-    for name in ("schemaSetArr", "schemaCommitArr"):
-        match = re.search(r"\n  " + name + r"=(\(.*?\};)\n", source)
-        if not match:
-            fail(name + " not found; the integer array check cannot run")
-        handlers[name] = match.group(1).rstrip(";")
-    if "this.schemaCommitArr(fd.key,ints)" not in source or "fd.items==='int'" not in source:
+    if ".schemaCommitArr(fd.key,ints)" not in logic or "fd.items==='int'" not in logic:
         fail("the settings editor no longer passes the schema's items to the array handlers")
 
     calls = [
@@ -383,26 +367,16 @@ def check_integer_arrays_are_sent_as_numbers(source: str) -> None:
         ("schemaSetArr", "ports", True, "443\n"),
         ("schemaCommitArr", "ports", True, "443\nabc"),
     ]
-    harness = (
-        "const staged = [];" + chr(10)
-        + "const self = { stageConfig(obj) { staged.push(obj); }, toastMsg(text) { staged.push({ toast: text }); } };" + chr(10)
-        + "const h = (function () { return {" + chr(10)
-        + "  schemaSetArr: " + handlers["schemaSetArr"] + "," + chr(10)
-        + "  schemaCommitArr: " + handlers["schemaCommitArr"] + "," + chr(10)
-        + "}; }).call(self);" + chr(10)
-        + "".join(
-            "h." + name + "(" + json.dumps(key) + ", " + ("true" if ints else "false") + ")"
-            + "({ target: { value: " + json.dumps(text) + " } });" + chr(10)
-            for name, key, ints, text in calls
-        )
-        + "process.stdout.write(JSON.stringify(staged));" + chr(10)
+    got = run_logic(
+        logic,
+        f"""
+  const staged = [];
+  const config = new Config({{ toastMsg(text) {{ staged.push({{ toast: text }}); }} }});
+  config.stageConfig = (obj) => staged.push(obj);
+  for (const [handler, key, ints, value] of {json.dumps(calls)}) config[handler](key, ints)({{ target: {{ value }} }});
+  return staged;
+""",
     )
-    with tempfile.TemporaryDirectory(prefix="onetdns-intarray-") as td:
-        script = Path(td) / "intarray.js"
-        script.write_text(harness, encoding="utf-8")
-        got = json.loads(
-            subprocess.check_output(["node", str(script)], text=True, encoding="utf-8")
-        )
 
     want = [
         {"ports": [443, 5443]},
@@ -421,17 +395,12 @@ def check_integer_arrays_are_sent_as_numbers(source: str) -> None:
         )
 
 
-def check_cluster_proposals_follow_the_schema(source: str) -> None:
+def check_cluster_proposals_follow_the_schema(logic: str) -> None:
     """The cluster sync form must type each value by the schema, not by how the text looks.
 
     A string setting written as digits is still a string, and a list is sent as one; a value of
     the wrong type is refused by the server and the proposal fails.
     """
-    match = re.search(r"\n  clusterPropose=(\(\)=>\{.*?\};)\n  onForm=", source, re.S)
-    if not match:
-        fail("clusterPropose not found; the cluster proposal check cannot run")
-    handler = match.group(1).rstrip(";")
-
     schema = [
         {"key": "prefetch", "kind": "bool"},
         {"key": "cache_size", "kind": "int"},
@@ -447,28 +416,22 @@ def check_cluster_proposals_follow_the_schema(source: str) -> None:
         ("ports", "443, 5443"),
         ("bootstrap", "1.1.1.1, 8.8.8.8"),
     ]
-    harness = (
-        "const sent = [];" + chr(10)
-        + "const self = {" + chr(10)
-        + "  state: { cluster: { self: { role: 'leader' } }, authRole: 'admin', forms: {}, schema: "
-        + json.dumps(schema) + " }," + chr(10)
-        + "  apiSend(path, method, body) { sent.push(body.patch); return Promise.resolve({ ok: true, body: { index: 1 } }); }," + chr(10)
-        + "  toastMsg(text, error) { if (error) sent.push({ toast: text }); }," + chr(10)
-        + "  tr() { return ''; }, t(text) { return text; }, errorText() { return ''; }," + chr(10)
-        + "};" + chr(10)
-        + "const propose = (function () { return " + handler + "; }).call(self);" + chr(10)
-        + "".join(
-            "self.state.forms = { cpKey: " + json.dumps(key) + ", cpVal: " + json.dumps(value) + " }; propose();" + chr(10)
-            for key, value in calls
-        )
-        + "setTimeout(() => process.stdout.write(JSON.stringify(sent)), 0);" + chr(10)
+    got = run_logic(
+        logic,
+        f"""
+  const sent = [];
+  const app = {{
+    state: {{ cluster: {{ self: {{ role: 'leader' }} }}, authRole: 'admin', schema: {json.dumps(schema)} }},
+    api: {{ apiSend(path, method, body) {{ sent.push(body.patch); return Promise.resolve({{ ok: true, body: {{ index: 1 }} }}); }} }},
+    language: {{ t: (text) => text, tr: (text) => text }},
+    toastMsg(text, error) {{ if (error) sent.push({{ toast: text }}); }},
+  }};
+  const cluster = new ClusterView(app);
+  for (const [cpKey, cpVal] of {json.dumps(calls)}) {{ app.state.forms = {{ cpKey, cpVal }}; cluster.clusterPropose(); }}
+  await new Promise((done) => setTimeout(done, 0));
+  return sent;
+""",
     )
-    with tempfile.TemporaryDirectory(prefix="onetdns-propose-") as td:
-        script = Path(td) / "propose.js"
-        script.write_text(harness, encoding="utf-8")
-        got = json.loads(
-            subprocess.check_output(["node", str(script)], text=True, encoding="utf-8")
-        )
 
     want = [
         {"prefetch": True},
@@ -487,7 +450,7 @@ def check_cluster_proposals_follow_the_schema(source: str) -> None:
         )
 
 
-def check_restart_verdict_is_confirmed(source: str) -> None:
+def check_restart_verdict_is_confirmed(logic: str) -> None:
     """Every way of applying settings must confirm whenever the server says it restarts.
 
     The per-setting classification from /v1/config/schema assumes one setting
@@ -505,95 +468,64 @@ def check_restart_verdict_is_confirmed(source: str) -> None:
     re-partitions the settings, so the restart badges follow the current
     configuration.
     """
-    patterns = {
-        "applyConfig": r"\n  applyConfig=(async\(\)=>\{.*?\};)\n",
-        "applyDiskConfig": r"\n  applyDiskConfig=(async\(\)=>\{.*?\n  \};)\n",
-        "cset": r"\n  (async cset\(obj,options\)\{.*?\n  \})\n",
-        "unitWire": r"\n  (unitWire\(obj\)\{.*?\n  \})\n",
-        "confirmServiceRestart": r"\n  (confirmServiceRestart\(keys\)\{.*?\})\n",
-        "restartClassFrom": r"\n  (restartClassFrom\(s,status\)\{.*?\})\n",
-        "loadConfigState": r"\n  (async loadConfigState\(\)\{.*?\n  \})\n",
-        "loadConfigStatus": r"\n  (async loadConfigStatus\(\)\{.*?\n  \})\n",
-    }
-    found = {}
-    for name, pattern in patterns.items():
-        match = re.search(pattern, source, re.S)
-        if not match:
-            fail(name + " not found; the restart-confirmation check cannot run")
-        found[name] = match.group(1)
-
-    harness = (
-        "function host(server, state) {" + chr(10)
-        + "  const record = { asked: 0, calls: [] };" + chr(10)
-        + "  const self = {" + chr(10)
-        + "    state: { forms: { config: 'min_ttl = 120' }, schemaHot: ['min_ttl'], schemaConditional: [], configDraft: {}, configDraftDirty: {}, cfg: {}, security: {}, ...state }," + chr(10)
-        + "    t(text) { return text; }," + chr(10)
-        + "    configLabels(keys) { return keys; }," + chr(10)
-        + "    askConfirm() { record.asked += 1; return Promise.resolve(false); }," + chr(10)
-        + "    apiGet(path) { record.calls.push(path); return Promise.resolve(server[path] || { ok: true, body: {} }); }," + chr(10)
-        + "    apiSend(path) { record.calls.push(path); return Promise.resolve(server[path] || { ok: true, body: { mode: 'hot_reload' } }); }," + chr(10)
-        + "    setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); }," + chr(10)
-        + "    expectRestart() {}, toastMsg() {}, errorText() { return ''; }," + chr(10)
-        + "    writeGuard() { return () => true; }, serialWrite(_, send) { return send(); }, watchFilterApply() {}," + chr(10)
-        + "    applyRoots() {}, loadListenerStatus() {}, loadAdapters() {}, loadBootService() {}," + chr(10)
-        + "    loadConfigState() { return Promise.resolve(); }," + chr(10)
-        + "    " + found["confirmServiceRestart"] + "," + chr(10)
-        + "    " + found["cset"] + "," + chr(10)
-        + "    " + found["unitWire"] + "," + chr(10)
-        + "    " + found["restartClassFrom"] + "," + chr(10)
-        + "  };" + chr(10)
-        + "  return { self, record };" + chr(10)
-        + "}" + chr(10)
-        + "const verdict = (restarts) => ({ ok: true, body: { restart_required: restarts, service_restart: restarts ? ['min_ttl'] : [] } });" + chr(10)
-        + "async function raw(restarts) {" + chr(10)
-        + "  const { self, record } = host({ '/v1/config/diff': verdict(restarts) });" + chr(10)
-        + "  await (function () { return " + found["applyConfig"].rstrip(";") + "; }).call(self)();" + chr(10)
-        + "  return { asked: record.asked, applied: record.calls.includes('/v1/config/apply') };" + chr(10)
-        + "}" + chr(10)
-        + "async function form(preview) {" + chr(10)
-        + "  const { self, record } = host({ '/v1/config/set/diff': preview });" + chr(10)
-        + "  await self.cset({ min_ttl: 120 });" + chr(10)
-        + "  return { asked: record.asked, applied: record.calls.includes('/v1/config/set') };" + chr(10)
-        + "}" + chr(10)
-        + "async function disk(restarts) {" + chr(10)
-        + "  const { self, record } = host({ '/v1/config/status': verdict(restarts) });" + chr(10)
-        + "  await (function () { return " + found["applyDiskConfig"].rstrip(";") + "; }).call(self)();" + chr(10)
-        + "  return { asked: record.asked, applied: record.calls.includes('/v1/config/reload') };" + chr(10)
-        + "}" + chr(10)
-        + "const loaded = { schemaHot: ['min_ttl', 'block_rules'], schemaConditional: ['clients'] };" + chr(10)
-        + "const status = { ok: true, body: { in_sync: true, changed_keys: [], conditional_hot_reload_keys: ['clients', 'min_ttl'] } };" + chr(10)
-        + "const badges = (state) => ({ schemaConditional: state.schemaConditional, schemaHot: state.schemaHot });" + chr(10)
-        + "async function polled() {" + chr(10)
-        + "  const { self } = host({ '/v1/config/status': status }, { ...loaded, loggedIn: true, configStatus: status.body });" + chr(10)
-        + "  await ({ " + found["loadConfigStatus"] + " }).loadConfigStatus.call(self);" + chr(10)
-        + "  return badges(self.state);" + chr(10)
-        + "}" + chr(10)
-        + "async function reloaded() {" + chr(10)
-        + "  const { self } = host({ '/v1/config/status': status }, loaded);" + chr(10)
-        + "  await ({ " + found["loadConfigState"] + " }).loadConfigState.call(self);" + chr(10)
-        + "  return badges(self.state);" + chr(10)
-        + "}" + chr(10)
-        + "(async () => {" + chr(10)
-        + "  const { self } = host({}, loaded);" + chr(10)
-        + "  const got = {" + chr(10)
-        + "    raw: [await raw(true), await raw(false)]," + chr(10)
-        + "    form: [await form(verdict(true)), await form(verdict(false)), await form({ ok: false, body: { error: 'unknown key' } })]," + chr(10)
-        + "    disk: [await disk(true), await disk(false)]," + chr(10)
-        + "    classified: self.restartClassFrom(loaded, status.body)," + chr(10)
-        + "    unclassified: self.restartClassFrom(loaded, { in_sync: true })," + chr(10)
-        + "    polled: await polled()," + chr(10)
-        + "    reloaded: await reloaded()," + chr(10)
-        + "  };" + chr(10)
-        + "  process.stdout.write(JSON.stringify(got));" + chr(10)
-        + "  process.exit(0);" + chr(10)
-        + "})();" + chr(10)
+    got = run_logic(
+        logic,
+        """
+  function host(server, state) {
+    const record = { asked: 0, calls: [] };
+    const answer = (otherwise) => (path) => { record.calls.push(path); return Promise.resolve(server[path] || { ok: true, body: otherwise }); };
+    const app = {
+      state: { forms: { config: 'min_ttl = 120' }, schemaHot: ['min_ttl'], schemaConditional: [], configDraft: {}, configDraftDirty: {}, ...state },
+      setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); },
+      language: { t: (text) => text, tr: (text) => text },
+      toastMsg() {},
+      askConfirm() { record.asked += 1; return Promise.resolve(false); },
+      api: {
+        apiGet: answer({}), apiSend: answer({ mode: 'hot_reload' }), errorText: () => '',
+        writeGuard: () => () => true, serialWrite: (_, send) => send(), watchFilterApply() {},
+      },
+      stream: { expectRestart() {} },
+      views: { encryption: { loadListenerStatus() {} }, operations: { loadAdapters() {}, loadBootService() {} } },
+      parts: [],
+    };
+    app.config = new Config(app);
+    return { app, record, settings: new SettingsView(app) };
+  }
+  const verdict = (restarts) => ({ ok: true, body: { restart_required: restarts, service_restart: restarts ? ['min_ttl'] : [] } });
+  async function raw(restarts) {
+    const { settings, record } = host({ '/v1/config/diff': verdict(restarts) });
+    await settings.applyConfig();
+    return { asked: record.asked, applied: record.calls.includes('/v1/config/apply') };
+  }
+  async function form(preview) {
+    const { app, record } = host({ '/v1/config/set/diff': preview });
+    await app.config.cset({ min_ttl: 120 });
+    return { asked: record.asked, applied: record.calls.includes('/v1/config/set') };
+  }
+  async function disk(restarts) {
+    const { app, record } = host({ '/v1/config/status': verdict(restarts) });
+    await app.config.applyDiskConfig();
+    return { asked: record.asked, applied: record.calls.includes('/v1/config/reload') };
+  }
+  const loaded = { schemaHot: ['min_ttl', 'block_rules'], schemaConditional: ['clients'] };
+  const status = { ok: true, body: { in_sync: true, changed_keys: [], conditional_hot_reload_keys: ['clients', 'min_ttl'] } };
+  async function read(reader, state) {
+    const { app } = host({ '/v1/config/status': status }, { ...loaded, ...state });
+    await app.config[reader]();
+    return { schemaConditional: app.state.schemaConditional, schemaHot: app.state.schemaHot };
+  }
+  const { config } = host({}, loaded).app;
+  return {
+    raw: [await raw(true), await raw(false)],
+    form: [await form(verdict(true)), await form(verdict(false)), await form({ ok: false, body: { error: 'unknown key' } })],
+    disk: [await disk(true), await disk(false)],
+    classified: config.restartClassFrom(loaded, status.body),
+    unclassified: config.restartClassFrom(loaded, { in_sync: true }),
+    polled: await read('loadConfigStatus', { loggedIn: true, configStatus: status.body }),
+    reloaded: await read('loadConfigState'),
+  };
+""",
     )
-    with tempfile.TemporaryDirectory(prefix="onetdns-restart-") as td:
-        script = Path(td) / "restart.js"
-        script.write_text(harness, encoding="utf-8")
-        got = json.loads(
-            subprocess.check_output(["node", str(script)], text=True, encoding="utf-8")
-        )
 
     asked_and_stopped = {"asked": 1, "applied": False}
     applied_quietly = {"asked": 0, "applied": True}
@@ -620,7 +552,7 @@ def check_restart_verdict_is_confirmed(source: str) -> None:
         )
 
 
-def check_writes_show_first_and_undo_on_failure(source: str) -> None:
+def check_writes_show_first_and_undo_on_failure(logic: str) -> None:
     """A change appears at once, goes out in order, and is undone if the server rejects it.
 
     Runs the shipped write queue against answers the test controls. A read that
@@ -629,99 +561,75 @@ def check_writes_show_first_and_undo_on_failure(source: str) -> None:
     until the build ends, and an error left by an earlier build is not reported
     for a change that built nothing.
     """
-    patterns = {
-        "writeQueue": r"\n  (writeQueue\(resource\)\{[^\n]*\})\n",
-        "writeGuard": r"\n  (writeGuard\(resource\)\{[^\n]*\})\n",
-        "serialWrite": r"\n  (serialWrite\(resource,send\)\{.*?\n  \})\n",
-        "clearPendingItems": r"\n  (clearPendingItems\(keys\)\{.*?\n  \})\n",
-        "optimistic": r"\n  (async optimistic\(resource,.*?\n  \})\n",
-        "watchFilterApply": r"\n  (watchFilterApply\(\)\{.*?\n  \})\n",
-        "filterSettled": r"\n  (filterSettled\(\)\{[^\n]*\})\n",
-        "releaseFilterWaiters": r"\n  (releaseFilterWaiters\(\)\{[^\n]*\})\n",
-    }
-    members = []
-    for name, pattern in patterns.items():
-        match = re.search(pattern, source, re.S)
-        if not match:
-            fail(name + " not found; the write-queue check cannot run")
-        members.append("    " + match.group(1) + ",")
-    harness = "\n".join(
-        [
-            "function host(statuses) {",
-            "  const record = { toasts: [], reloads: 0 };",
-            "  const self = {",
-            "    _sessionGeneration: 1,",
-            "    state: { items: [], pendingItems: {}, filterApplying: false, view: 'lists' },",
-            "    t(text) { return text; }, errorText(r) { return r.body; },",
-            "    toastMsg(text) { record.toasts.push(text); },",
-            "    setState(update) { const patch = typeof update === 'function' ? update(this.state) : update; if (patch) Object.assign(this.state, patch); },",
-            "    reloadSubs() {}, loadOperations() {},",
-            "    apiGet() { return Promise.resolve(statuses.shift()); },",
-            *members,
-            "  };",
-            "  return { self, record };",
-            "}",
-            "const open = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };",
-            "const tick = () => new Promise((done) => setTimeout(done, 0));",
-            "const built = (pending, error) => ({ ok: true, body: { pending, error } });",
-            "(async () => {",
-            "  const got = {};",
-            "  {",
-            "    const { self, record } = host([]);",
-            "    const first = open(), second = open(), sent = [];",
-            "    const write = (name, answer) => self.optimistic('items', { item: name,",
-            "      apply: (s) => ({ items: [...s.items, name] }),",
-            "      revert: (s) => ({ items: s.items.filter((x) => x !== name) }),",
-            "      send: () => { sent.push(name); return answer.promise; },",
-            "      reload: () => { record.reloads += 1; }, failure: 'failed: ' });",
-            "    const one = write('one', first), two = write('two', second);",
-            "    await tick();",
-            "    got.shown = [...self.state.items];",
-            "    got.markers = Object.keys(self.state.pendingItems).sort();",
-            "    got.sentFirst = [...sent];",
-            "    got.readDuringWrite = self.writeGuard('items')();",
-            "    const overlapping = self.writeGuard('items');",
-            "    first.resolve({ ok: false, status: 400, body: 'nope' });",
-            "    got.oneResult = await one;",
-            "    await tick();",
-            "    got.undone = [...self.state.items];",
-            "    got.toasts = [...record.toasts];",
-            "    got.sentAfter = [...sent];",
-            "    got.reloadsQueued = record.reloads;",
-            "    second.resolve({ ok: true, status: 200, body: {} });",
-            "    got.twoResult = await two;",
-            "    got.reloadsDrained = record.reloads;",
-            "    got.markersAfter = Object.keys(self.state.pendingItems);",
-            "    got.overlapping = overlapping();",
-            "    got.readIdle = self.writeGuard('items')();",
-            "  }",
-            "  {",
-            "    const { self, record } = host([built(true, null), built(false, 'bad list')]);",
-            "    await self.optimistic('items', { item: 'x', background: true, send: () => Promise.resolve({ ok: true, body: {} }), failure: '' });",
-            "    got.markerBuilding = Object.keys(self.state.pendingItems);",
-            "    await self.filterSettled();",
-            "    got.markerBuilt = Object.keys(self.state.pendingItems);",
-            "    got.applying = self.state.filterApplying;",
-            "    got.buildToasts = record.toasts;",
-            "  }",
-            "  {",
-            "    const { self, record } = host([built(false, 'old')]);",
-            "    self.watchFilterApply();",
-            "    await self.filterSettled();",
-            "    got.oldErrorToasts = record.toasts;",
-            "  }",
-            "  process.stdout.write(JSON.stringify(got));",
-            "  process.exit(0);",
-            "})();",
-            "",
-        ]
+    got = run_logic(
+        logic,
+        """
+  function host(statuses) {
+    const record = { toasts: [], reloads: 0 };
+    const app = {
+      state: { items: [], pendingItems: {}, filterApplying: false, view: 'lists' },
+      setState(update) { Object.assign(this.state, typeof update === 'function' ? update(this.state) : update); },
+      language: { t: (text) => text },
+      toastMsg(text) { record.toasts.push(text); },
+      rules: { reloadSubs() {} },
+      views: { lists: { loadFilterDiagnostics() {} } },
+    };
+    const api = new Api(app);
+    api.errorText = (r) => r.body;
+    api.apiGet = () => Promise.resolve(statuses.shift());
+    return { api, record, state: app.state };
+  }
+  const open = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
+  const tick = () => new Promise((done) => setTimeout(done, 0));
+  const built = (pending, error) => ({ ok: true, body: { pending, error } });
+  const got = {};
+  {
+    const { api, record, state } = host([]);
+    const first = open(), second = open(), sent = [];
+    const write = (name, answer) => api.optimistic('items', { item: name,
+      apply: (s) => ({ items: [...s.items, name] }),
+      revert: (s) => ({ items: s.items.filter((x) => x !== name) }),
+      send: () => { sent.push(name); return answer.promise; },
+      reload: () => { record.reloads += 1; }, failure: 'failed: ' });
+    const one = write('one', first), two = write('two', second);
+    await tick();
+    got.shown = [...state.items];
+    got.markers = Object.keys(state.pendingItems).sort();
+    got.sentFirst = [...sent];
+    got.readDuringWrite = api.writeGuard('items')();
+    const overlapping = api.writeGuard('items');
+    first.resolve({ ok: false, status: 400, body: 'nope' });
+    got.oneResult = await one;
+    await tick();
+    got.undone = [...state.items];
+    got.toasts = [...record.toasts];
+    got.sentAfter = [...sent];
+    got.reloadsQueued = record.reloads;
+    second.resolve({ ok: true, status: 200, body: {} });
+    got.twoResult = await two;
+    got.reloadsDrained = record.reloads;
+    got.markersAfter = Object.keys(state.pendingItems);
+    got.overlapping = overlapping();
+    got.readIdle = api.writeGuard('items')();
+  }
+  {
+    const { api, record, state } = host([built(true, null), built(false, 'bad list')]);
+    await api.optimistic('items', { item: 'x', background: true, send: () => Promise.resolve({ ok: true, body: {} }), failure: '' });
+    got.markerBuilding = Object.keys(state.pendingItems);
+    await api.filterSettled();
+    got.markerBuilt = Object.keys(state.pendingItems);
+    got.applying = state.filterApplying;
+    got.buildToasts = record.toasts;
+  }
+  {
+    const { api, record } = host([built(false, 'old')]);
+    api.watchFilterApply();
+    await api.filterSettled();
+    got.oldErrorToasts = record.toasts;
+  }
+  return got;
+""",
     )
-    with tempfile.TemporaryDirectory(prefix="onetdns-writes-") as td:
-        script = Path(td) / "writes.js"
-        script.write_text(harness, encoding="utf-8")
-        got = json.loads(
-            subprocess.check_output(["node", str(script)], text=True, encoding="utf-8")
-        )
     want = {
         "shown": ["one", "two"],
         "markers": ["items:one", "items:two"],
@@ -811,47 +719,59 @@ def check_hidden_row_controls_keep_their_slot(source: str) -> None:
 
 
 def check_template_names_are_exposed(page: str, logic: str) -> None:
-    """Every bare name the template reads must be a key of the view object.
+    """Every bare name the template reads must come from the shell or the view that holds it.
 
-    The template only sees what renderVals() returns, together with the methods it
-    spreads in with `...this.name()`. A name missing from that object is not an
-    error at runtime: an event binding silently gets no handler and a condition is
-    simply false. A textarea bound to `value="{{ forms.config }}"` whose handler was
-    defined as a method but never exposed kept resetting to empty on every render,
-    so typed text vanished while every other check stayed green.
+    The template sees what Component.renderVals() returns, which ends with the vals() of the open
+    view. A name missing from both is not an error at runtime: an event binding silently gets no
+    handler and a condition is simply false. A textarea bound to `value="{{ forms.config }}"` whose
+    handler was defined as a method but never exposed kept resetting to empty on every render, so
+    typed text vanished while every other check stayed green.
     """
+
+    def exposed(body: str, method: str) -> set[str]:
+        values = re.search(r"\n  " + method + r"\(\)\{\n(.*?)\n  \}\n", body, re.S)
+        if not values:
+            return set()
+        return set(re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)(?=\s*[:,}\n])", values.group(1)))
+
+    classes = classes_of(logic)
+    shell = exposed(classes["Component"], "renderVals")
+    views = {}
+    for body in classes.values():
+        flag = re.search(r"^      (is[A-Z]\w*):true", body, re.M)
+        if flag:
+            views[flag.group(1)] = exposed(body, "vals")
+    if not shell or not views:
+        fail("renderVals() or vals() not found; the template binding check cannot run")
+
     template = re.sub(r"<script(?:\s[^>]*)?>.*?</script>", "", page, flags=re.S | re.I)
-    next_member = re.compile(r"\n  [A-Za-z_$][\w$]*\s*(?:=|\()")
-    bodies: list[str] = []
-    pending, seen = ["renderVals"], set()
-    while pending:
-        name = pending.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        start = logic.find("\n  " + name + "(){")
-        if start < 0:
-            fail(name + "() not found; the template binding check cannot run")
-        end = next_member.search(logic, start + 5)
-        body = logic[start : end.start() if end else len(logic)]
-        bodies.append(body)
-        pending += re.findall(r"\.\.\.this\.([A-Za-z_$][\w$]*)\(\)", body)
-    view = "\n".join(bodies)
+    blocks: list[tuple[int, int, str]] = []
+    stack: list[tuple[str, int]] = []
+    for tag in re.finditer(r"<sc-if\b[^>]*>|</sc-if>", template):
+        if tag.group().startswith("</"):
+            condition, start = stack.pop()
+            if condition in views:
+                blocks.append((start, tag.end(), condition))
+        else:
+            condition = re.search(r'value="\{\{\s*(\w+)\s*\}\}"', tag.group())
+            stack.append((condition.group(1) if condition else "", tag.start()))
+    unused = sorted(set(views) - {flag for _, _, flag in blocks})
+    if unused:
+        fail("no template block shows: " + ", ".join(unused))
+
     loop_vars = set(re.findall(r'<sc-for[^>]*\bas="([A-Za-z_]\w*)"', template))
-    names: set[str] = set()
-    for expr in re.findall(r"\{\{(.*?)\}\}", template):
-        expr = re.sub(r"'[^']*'|\"[^\"]*\"", "", expr)
-        names.update(re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)", expr))
-    missing = sorted(
-        name
-        for name in names - loop_vars
-        if not re.search(r"(?<![\w$.])" + re.escape(name) + r"(?=\s*[:,}\n])", view)
-    )
+    missing: set[str] = set()
+    for binding in re.finditer(r"\{\{(.*?)\}\}", template):
+        expr = re.sub(r"'[^']*'|\"[^\"]*\"", "", binding.group(1))
+        names = set(re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)", expr)) - loop_vars
+        view = next((v for a, b, v in blocks if a <= binding.start() < b), None)
+        for name in names - shell - views.get(view, set()):
+            missing.add(name + (f" (in {view})" if view else ""))
     if missing:
         fail(
-            "the template reads names that the view object does not expose: "
-            + ", ".join(missing)
-            + ". Add them to renderVals() or a method it spreads in."
+            "the template reads names that neither the shell nor the view exposes: "
+            + ", ".join(sorted(missing))
+            + ". Add them to renderVals() or to the view's vals()."
         )
 
 
@@ -863,7 +783,7 @@ def check_conditions_use_only_supported_operators(source: str) -> None:
     for an expression like `a && b`, so the block renders as if the condition were
     false. Nothing throws and no other check notices, which is how a panel that was
     supposed to explain a disabled feature silently showed nothing at all. Compose
-    the flag in renderVals() and bind the single name instead.
+    the flag in renderVals() or the view's vals() and bind the single name instead.
     """
     template = re.sub(r"<script(?:\s[^>]*)?>.*?</script>", "", source, flags=re.S | re.I)
     unsupported = re.compile(r"&&|\|\||[?+\-*/%<>]|(?<![!=<>])=(?![=])")
@@ -878,7 +798,7 @@ def check_conditions_use_only_supported_operators(source: str) -> None:
             "sc-if conditions use operators that support.js resolve() cannot parse, "
             "so they always render as false: "
             + ", ".join(offenders)
-            + ". Compute the value in renderVals() and bind its name."
+            + ". Compute the value in renderVals() or the view's vals() and bind its name."
         )
 
 
@@ -900,7 +820,8 @@ def check_dictionary_shape(lang: str, text: str) -> None:
 
 def main() -> None:
     page = (DASHBOARD / "index.html").read_text(encoding="utf-8")
-    logic = (DASHBOARD / "app.js").read_text(encoding="utf-8")
+    files = {path: path.read_text(encoding="utf-8") for path in app_files()}
+    logic = "".join(files.values())
     sources = {lang: DASHBOARD / "i18n" / (lang + ".js") for lang in LANGUAGES}
     texts = {lang: path.read_text(encoding="utf-8") for lang, path in sources.items()}
     for lang, text in texts.items():
@@ -913,35 +834,14 @@ def main() -> None:
         temp = Path(td)
         inline = temp / "inline.js"
         inline.write_text("\n".join(scripts), encoding="utf-8")
-        for path in [inline, DASHBOARD / "app.js", *sources.values()]:
+        joined = temp / "app.js"
+        joined.write_text(logic, encoding="utf-8")
+        for path in [inline, *files, joined, *sources.values()]:
             subprocess.run(["node", "--check", str(path)], check=True)
 
-        module = temp / "i18n.js"
-        module.write_text(
-            "const I18N = {};\n"
-            + "\n".join(texts.values())
-            + "\nprocess.stdout.write(JSON.stringify(I18N));\n",
-            encoding="utf-8",
-        )
-        dictionaries = json.loads(
-            subprocess.check_output(["node", str(module)], text=True, encoding="utf-8")
-        )
-
-        home_start = logic.find("const DEDICATED_HOME = {")
-        home_end = logic.find("\n};", home_start)
-        if home_start < 0 or home_end < 0:
-            fail("DEDICATED_HOME map not found; the settings search cannot point anywhere")
-        home_module = temp / "dedicated.js"
-        home_module.write_text(
-            logic[home_start : home_end + 3]
-            + "\nprocess.stdout.write(JSON.stringify(DEDICATED_HOME));\n",
-            encoding="utf-8",
-        )
-        dedicated_home = json.loads(
-            subprocess.check_output(["node", str(home_module)], text=True, encoding="utf-8")
-        )
-
-    views = set(re.findall(r"'([a-z]+)'", re.search(r"validViews\(\)\{return new Set\(\[([^\]]*)\]", logic).group(1)))
+    dictionaries = run_logic("\n".join([logic, *texts.values()]), "return I18N;")
+    dedicated_home = run_logic(logic, "return DEDICATED_HOME;")
+    views = set(re.findall(r"(\w+):new \w+View\(this\)", logic))
     unknown_homes = sorted(
         {home for home in dedicated_home.values() if home != "settings-quick"} - views
     )
@@ -1010,11 +910,11 @@ def main() -> None:
     if duplicate_ids:
         fail(f"duplicate HTML ids: {duplicate_ids}")
 
-    component = logic[logic.find("class Component") :]
-    methods = re.findall(r"^  (?:async\s+)?([A-Za-z_$][\w$]*)\s*\(", component, re.M)
-    duplicate_methods = sorted(key for key, count in Counter(methods).items() if count > 1)
-    if duplicate_methods:
-        fail(f"duplicate class methods: {duplicate_methods}")
+    for name, body in classes_of(logic).items():
+        members = re.findall(r"^  (?:async\s+)?([A-Za-z_$][\w$]*)\s*[=(]", body, re.M)
+        duplicates = sorted(key for key, count in Counter(members).items() if count > 1)
+        if duplicates:
+            fail(f"duplicate members of {name}: {duplicates}")
 
     runtime_scripts = "\n".join([*scripts, logic])
     direct_style_strings = re.findall(
@@ -1105,24 +1005,16 @@ def main() -> None:
     # 대화상자가 뜨는 것과 동시에 지우는 동작이 실행된다 -- 실제로 그렇게 나갔었다.
     if "window.confirm" in dashboard or "window.alert" in dashboard:
         fail("browser native dialogs are back; use the in-app confirm instead")
-    for asker in (
-        "confirmDestructive",
-        "confirmServiceRestart",
-        "askConfirm",
-    ):
-        pattern = "(?<!await )this\\." + asker + "\\("
-        for hit in re.finditer(pattern, logic):
-            head = logic[max(0, hit.start() - 40) : hit.start()].rstrip()
-            if head.endswith("return"):
+    asker = re.compile(r"(?<![\w.])this(?:\.\w+)*\.(?:confirmDestructive|confirmServiceRestart|askConfirm)\(")
+    for path, source in files.items():
+        for hit in asker.finditer(source):
+            if source[: hit.start()].endswith(("await ", "return ")):
                 continue
-            line = logic.count("\n", 0, hit.start()) + 1
+            line = source.count("\n", 0, hit.start()) + 1
             fail(
-                "app.js line "
-                + str(line)
-                + ": this."
-                + asker
-                + "() is called without await; the confirm resolves later, so the"
-                " action would run while the dialog is still open"
+                f"{path.relative_to(DASHBOARD).as_posix()} line {line}: {hit.group()}) is called without"
+                " await; the confirm resolves later, so the action would run while the dialog is"
+                " still open"
             )
 
     check_chart_curve_stays_in_band(logic)

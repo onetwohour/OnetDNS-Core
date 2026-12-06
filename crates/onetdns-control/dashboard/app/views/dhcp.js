@@ -1,0 +1,34 @@
+class DhcpView extends View {
+  icon='dhcp';
+  reads=['/v1/dhcp'];
+  title(){ return this.t('DHCP'); }
+  subtitle(){ return this.t('임대 현황'); }
+  help(){ return this.t('임대 현황과 고정 할당'); }
+  initial(){ return {leases:{ v4:[], v6:[] },reservations:[],reservationsAvailable:null,forms:{resIdentity:'',resIp:'',resHost:''}}; }
+  load(){ return [this.loadLeases(),this.loadReservations()]; }
+  // 임대와 고정 할당은 실시간 스트림으로 오지 않는다. 화면에 들어올 때 다시 읽지 않으면
+  // 처음 연 뒤에 나간 임대나 DHCP를 켠 사실이 새로 고칠 때까지 보이지 않는다.
+  opened(){ this.loadLeases();this.loadReservations(); }
+  async loadLeases(){
+    const r=await this.apiGet('/v1/dhcp/leases');if(!(r.ok&&r.body))return false;const rem=l=>l.infinite===true?this.t('무기한'):(l.remaining==null?'—':this.app.language.duration(l.remaining));
+    this.setState({leases:{v4:(Array.isArray(r.body.v4)?r.body.v4:[]).map(l=>({ip:l.ip,identity:l.identity||'',mac:l.mac||'',vendor:l.vendor||'',hostname:l.hostname||'',remaining:rem(l)})),v6:(Array.isArray(r.body.v6)?r.body.v6:[]).map(l=>({ip:l.ip,duid:l.duid||'',iaid:l.iaid||'',remaining:rem(l)}))}});return true;
+  }
+  async loadReservations(){const fresh=this.app.api.writeGuard('reservations');const r=await this.apiGet('/v1/dhcp/static');if(!(r.ok&&r.body&&Array.isArray(r.body.reservations))||!fresh())return false;this.setState({reservationsAvailable:r.body.available===true,reservations:r.body.reservations.map(x=>({identity:x.identity||'',ip:x.ip||'',hostname:x.hostname||''}))});return true;}
+  addReservation=()=>{ const f=this.state.forms; const identity=(f.resIdentity||'').trim().toLowerCase(), ip=(f.resIp||'').trim(); if(!(/^(?:mac:[0-9a-f]{12}|id:(?:[0-9a-f]{2}){2,255})$/.test(identity))||!validIp(ip)) return this.toastMsg('유효한 클라이언트 식별자와 IP를 입력하세요',true);
+    const host=(f.resHost||'').trim();if(host&&!validDomain(host))return this.toastMsg('유효한 호스트 이름을 입력하세요',true); const body={identity,ip}; if(host) body.hostname=host;
+    this.apiSend('/v1/dhcp/static','POST',body).then(r=>{ if(r.ok){ this.setState(s=>({reservations:[...s.reservations.filter(x=>x.identity!==identity),{identity,ip,hostname:host}],forms:{...s.forms,resIdentity:'',resIp:'',resHost:''}})); this.toastMsg('고정 할당을 추가했습니다'); } else this.toastMsg(this.t('추가 실패: ')+this.errorText(r),true); }); };
+  removeReservation=(identity)=>async()=>{if(!await this.app.confirmDestructive(this.tr('{name} 예약을 삭제하시겠습니까?',{name:identity})))return;let index=-1,row=null;if(await this.app.api.optimistic('reservations',{apply:s=>{index=s.reservations.findIndex(x=>x.identity===identity);row=s.reservations[index]||null;return {reservations:s.reservations.filter(x=>x.identity!==identity)};},revert:s=>row?{reservations:this.app.api.listInsert(s.reservations,index,row)}:null,send:()=>this.apiSend('/v1/dhcp/static','DELETE',{identity}),failure:'삭제 실패: '}))this.toastMsg('예약을 삭제했습니다');};
+  vals(){
+    const s=this.state;
+    const leasesV4=s.leases.v4,leasesV6=s.leases.v6;
+    const dhcpOff=(s.cfgRaw||{}).dhcp_enable===false;
+    return {
+      isDhcp:true,
+      hasLeasesV4:leasesV4.length>0, hasLeasesV6:leasesV6.length>0, reservationsAvailable:s.reservationsAvailable===true, reservationsUnavailable:s.reservationsAvailable===false, reservationsEmpty:s.reservationsAvailable===true&&s.reservations.length===0,
+      leaseV4Empty:dhcpOff?this.t('이 서버의 DHCP가 꺼져 있습니다.'):this.t('임대 중인 IPv4 주소가 없습니다.'),
+      leaseV6Empty:dhcpOff?this.t('이 서버의 DHCP가 꺼져 있습니다.'):this.t('임대 중인 IPv6 주소가 없습니다.'),
+      leasesV4, leasesV6,
+      reservations: s.reservations.map(r=>({...r, hostLabel:(r.hostname||'—'), onRemove:this.removeReservation(r.identity),removeLabel:this.tr('{name} DHCP 예약 삭제',{name:r.identity})})), addReservation:this.addReservation
+    };
+  }
+}

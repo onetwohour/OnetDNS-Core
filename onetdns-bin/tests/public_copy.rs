@@ -57,7 +57,7 @@ const DASHBOARD: &str = "crates/onetdns-control/dashboard";
 /// original. Each text is in the dashboard file named next to it.
 const REQUIRED_DASHBOARD: &[(&str, &str)] = &[
     (
-        "app.js",
+        "app/api.js",
         "if(this.state.lang==='en'||translated!==raw)return translated;",
     ),
     (
@@ -217,7 +217,7 @@ fn the_dashboard_localizes_unmatched_server_errors() {
         "서버 오류의 언어별 대비가 빠졌습니다: {missing:?}"
     );
 
-    let logic = dashboard_file("app.js");
+    let logic = dashboard_file("app/api.js");
     let start = logic
         .find("\n  errorText(r){")
         .expect("errorText 를 찾지 못했습니다");
