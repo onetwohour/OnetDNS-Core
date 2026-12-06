@@ -84,20 +84,10 @@ class Component extends DCLogic {
     const key=String(s==null?'':s),lang=this.state&&this.state.lang,d=I18N[lang];
     if(!d)return key;
     if(Object.prototype.hasOwnProperty.call(d,key))return d[key];
-    // 오류 원문·서버명·수치가 뒤나 앞에 붙는 동적 문장도 번역한다. 가장 긴
-    // 접두/접미사부터 적용해 "삭제 실패: 상세" 같은 문장이 일부만 매칭되지 않게 한다.
-    this._i18nAffix=this._i18nAffix||{};
-    let affix=this._i18nAffix[lang];
-    if(!affix){
-      const all=Object.keys(d);
-      affix={
-        prefix:all.filter(k=>!k.startsWith(' ')&&k.endsWith(' ')).sort((a,b)=>b.length-a.length),
-        suffix:all.filter(k=>(k.startsWith(' ')||k.startsWith('개 ')||k.startsWith('개를 ')||k.startsWith('번 ')||k.startsWith('" DNS'))).sort((a,b)=>b.length-a.length)
-      };
-      this._i18nAffix[lang]=affix;
-    }
-    for(const source of affix.prefix)if(key.startsWith(source))return d[source]+key.slice(source.length);
-    for(const source of affix.suffix)if(key.endsWith(source))return key.slice(0,key.length-source.length)+d[source];
+    // A key that ends with a space translates the start of a text that goes on with a detail.
+    this._i18nPrefixes=this._i18nPrefixes||{};
+    const prefixes=this._i18nPrefixes[lang]||(this._i18nPrefixes[lang]=Object.keys(d).filter(k=>k.endsWith(' ')).sort((a,b)=>b.length-a.length));
+    for(const source of prefixes)if(key.startsWith(source))return d[source]+key.slice(source.length);
     return key;
   }
   tr(s,vars){let out=this.t(s);Object.entries(vars||{}).forEach(([key,value])=>{out=out.split('{'+key+'}').join(String(value));});return out;}

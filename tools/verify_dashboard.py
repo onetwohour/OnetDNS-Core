@@ -1023,13 +1023,12 @@ def main() -> None:
     if direct_style_strings:
         fail("React elements must receive style objects, not CSS strings")
 
-    internal_suffixes = {"개 ", "개를 ", "번 "}
     # The language menu names each language in that language.
     endonyms = {"한국어"}
     dynamic_missing: list[str] = []
     dynamic_awkward: list[str] = []
     for literal in sorted(set(scan_js_string_literals(runtime_scripts))):
-        if literal in internal_suffixes or literal in endonyms:
+        if literal in endonyms:
             continue
         if literal not in en and "this.t(" not in literal and "this.tr(" not in literal:
             dynamic_missing.append(literal)

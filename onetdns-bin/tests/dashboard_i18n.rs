@@ -19,9 +19,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const DASHBOARD: &str = "crates/onetdns-control/dashboard";
 
-/// Where a suffix match may start; must match the runtime rule in t.
-const SUFFIX_STARTS: &[&str] = &[" ", "개 ", "개를 ", "번 ", "\" DNS"];
-
 /// Render data keys whose values are shown as is.
 const RENDER_DATA_KEYS: &[&str] = &[
     "label",
@@ -198,19 +195,12 @@ fn dictionary(lang: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Exactly, or by the prefix and suffix matches t uses.
+/// Exactly, or by the prefix match t uses.
 fn resolvable(key: &str, keys: &BTreeSet<String>) -> bool {
-    if keys.contains(key) {
-        return true;
-    }
-    keys.iter().any(|source| {
-        if !source.starts_with(' ') && source.ends_with(' ') && key.starts_with(source.as_str()) {
-            return true;
-        }
-        SUFFIX_STARTS
+    keys.contains(key)
+        || keys
             .iter()
-            .any(|head| source.starts_with(head) && key.ends_with(source.as_str()))
-    })
+            .any(|source| source.ends_with(' ') && key.starts_with(source.as_str()))
 }
 
 /// Test modules are skipped; their responses are mocks.
@@ -531,11 +521,11 @@ fn the_scanning_helpers_behave() {
     );
     assert_eq!(entry_key("I18N.en = {"), None);
 
-    // Prefix and suffix matches.
+    // Prefix matches.
     let keys: BTreeSet<String> = ["삭제 실패: ".to_string(), "개 항목".to_string()]
         .into_iter()
         .collect();
     assert!(resolvable("삭제 실패: 무엇", &keys));
-    assert!(resolvable("세 개 항목", &keys));
+    assert!(!resolvable("세 개 항목", &keys));
     assert!(!resolvable("알 수 없음", &keys));
 }
