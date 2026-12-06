@@ -74,11 +74,9 @@ fn lagging_follower_installs_chunked_snapshot_before_log_suffix() {
     leader.last_applied = 3;
     let snapshot_data = vec![0x5a; SNAPSHOT_CHUNK_BYTES * 2 + 17];
     leader.compact(snapshot_data.clone()).unwrap();
-    leader.next_index.insert(2, 1);
-    leader.match_index.insert(2, 0);
 
     let mut follower = RaftNode::new(2, vec![1, 2], Config::default());
-    let mut outbound = vec![leader.append_for(2)];
+    let mut outbound = vec![leader.append_for(leader.peer(2).unwrap())];
     let mut installed = false;
     for _ in 0..16 {
         let mut next = Vec::new();

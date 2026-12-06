@@ -344,13 +344,14 @@ fn stale_success_response_cannot_regress_peer_progress() {
             data: vec![2],
         },
     ]);
-    node.match_index.insert(2, 2);
-    node.next_index.insert(2, 3);
+    let peer = node.peer_mut(2).unwrap();
+    peer.matched = 2;
+    peer.next = 3;
 
     node.handle_append_resp(2, 1, true, 1);
 
-    assert_eq!(node.match_index.get(&2), Some(&2));
-    assert_eq!(node.next_index.get(&2), Some(&3));
+    let peer = node.peer(2).unwrap();
+    assert_eq!((peer.matched, peer.next), (2, 3));
 }
 
 #[test]
@@ -407,7 +408,7 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
             prev_log_index,
             entries,
             ..
-        } = node.append_for(2).msg
+        } = node.append_for(node.peer(2).unwrap()).msg
         else {
             panic!("스냅샷 뒤의 항목은 로그로 보낸다");
         };
@@ -424,12 +425,12 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
     };
     node.log = Log::stored(entries(1));
     for (next, expected) in [(11, (10, 3)), (13, (12, 1)), (14, (13, 0))] {
-        node.next_index.insert(2, next);
+        node.peer_mut(2).unwrap().next = next;
         assert_eq!(sent(&node), expected);
     }
 
     node.log = Log::stored(entries(MAX_ENTRY_BYTES));
-    node.next_index.insert(2, 11);
+    node.peer_mut(2).unwrap().next = 11;
     assert_eq!(sent(&node), (10, 1), "머리까지 더하면 둘은 들어가지 않는다");
 }
 

@@ -1,31 +1,28 @@
 //! Log replication: proposals, AppendEntries both ways, the commit index, and handing committed
 //! entries to the state machine.
 
-use super::{follows, LogEntry, Msg, NodeId, Output, RaftNode, Role, MAX_ENTRY_BYTES};
+use super::{follows, LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, MAX_ENTRY_BYTES};
 
 impl RaftNode {
     /// Heartbeats when there is nothing to send.
     pub(super) fn broadcast_append(&self) -> Vec<Output> {
         self.peers
             .iter()
-            .map(|peer| self.append_for(*peer))
+            .map(|peer| self.append_for(peer))
             .collect()
     }
 
     /// Falls back to a snapshot when the follower needs compacted entries.
-    pub(super) fn append_for(&self, peer: NodeId) -> Output {
-        let next = self.next_index.get(&peer).copied().unwrap_or(1);
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| next <= snapshot.index)
-        {
-            return self.snapshot_for(peer);
+    pub(super) fn append_for(&self, peer: &Peer) -> Output {
+        if let Some(snapshot) = &self.snapshot {
+            if peer.next <= snapshot.index {
+                return self.snapshot_for(peer, snapshot);
+            }
         }
-        let prev_log_index = next.saturating_sub(1);
+        let prev_log_index = peer.next - 1;
         let prev_log_term = self.term_at(prev_log_index);
         Output {
-            to: peer,
+            to: peer.id,
             msg: Msg::AppendEntries {
                 term: self.current_term,
                 leader: self.id,
@@ -178,35 +175,30 @@ impl RaftNode {
         if self.role != Role::Leader || term != self.current_term {
             return Vec::new();
         }
-        if success {
-            let known = self.match_index.get(&from).copied().unwrap_or(0);
-            let held = match_index.min(self.last_index()).max(known);
-            self.match_index.insert(from, held);
-            self.next_index.insert(from, held.saturating_add(1));
-            self.advance_commit();
-            if held > known && held < self.last_index() {
-                vec![self.append_for(from)]
-            } else {
-                Vec::new()
-            }
+        let last = self.last_index();
+        let Some(peer) = self.peer_mut(from) else {
+            return Vec::new();
+        };
+        let due = if success {
+            let known = peer.matched;
+            peer.matched = match_index.min(last).max(known);
+            peer.next = peer.matched.saturating_add(1);
+            peer.matched > known && peer.matched < last
         } else {
-            let next = self.next_index.get(&from).copied().unwrap_or(1);
-
-            let fallback = next.saturating_sub(1).max(1);
-            let hinted = match_index.saturating_add(1).max(1);
-            self.next_index.insert(from, fallback.min(hinted));
-            vec![self.append_for(from)]
+            peer.next = match_index.saturating_add(1).min(peer.next - 1).max(1);
+            true
+        };
+        let peer = *peer;
+        if success {
+            self.advance_commit();
         }
+        due.then(|| self.append_for(&peer)).into_iter().collect()
     }
 
     /// Only an entry from the current term commits by count: counting replicas of an older term's
     /// entry can commit something a later leader overwrites.
     pub(super) fn advance_commit(&mut self) {
-        let mut held: Vec<u64> = self
-            .peers
-            .iter()
-            .map(|peer| self.match_index.get(peer).copied().unwrap_or(0))
-            .collect();
+        let mut held: Vec<u64> = self.peers.iter().map(|peer| peer.matched).collect();
         held.push(self.last_index());
         held.sort_unstable();
         // The last entry a majority holds. Terms never go down along the log, so when this one is

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::{LogEntry, Msg, NodeId, Output, RaftNode, Role};
+use super::{LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role};
 
 impl RaftNode {
     /// The jitter is required: nodes that start elections together split the vote, and terms climb
@@ -44,7 +44,7 @@ impl RaftNode {
         self.peers
             .iter()
             .map(|peer| Output {
-                to: *peer,
+                to: peer.id,
                 msg: msg.clone(),
             })
             .collect()
@@ -87,7 +87,7 @@ impl RaftNode {
         self.peers
             .iter()
             .map(|peer| Output {
-                to: *peer,
+                to: peer.id,
                 msg: msg.clone(),
             })
             .collect()
@@ -117,9 +117,12 @@ impl RaftNode {
             return Vec::new();
         }
         // Peers may have replaced what they acknowledged in an earlier term of this node.
-        self.match_index.clear();
-        self.snapshot_offsets.clear();
-        self.next_index = self.peers.iter().map(|peer| (*peer, noop_index)).collect();
+        for peer in &mut self.peers {
+            *peer = Peer {
+                next: noop_index,
+                ..Peer::new(peer.id)
+            };
+        }
         self.log.push(no_op);
         self.advance_commit();
         if self.persist().is_err() {

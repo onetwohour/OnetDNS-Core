@@ -11,7 +11,7 @@ mod storage;
 #[cfg(test)]
 mod testing;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::PathBuf;
 
@@ -153,11 +153,33 @@ impl Default for Config {
     }
 }
 
+/// Another node. All but its id is what this node learned of it as the leader of this term.
+#[derive(Clone, Copy)]
+struct Peer {
+    id: NodeId,
+    /// The next entry to send.
+    next: u64,
+    /// The last entry its log is known to share.
+    matched: u64,
+    /// How much of the snapshot it has received.
+    snapshot_offset: u64,
+}
+
+impl Peer {
+    fn new(id: NodeId) -> Self {
+        Self {
+            id,
+            next: 1,
+            matched: 0,
+            snapshot_offset: 0,
+        }
+    }
+}
+
 /// Invariant: `commit_index >= last_applied`, and committed entries are on a majority.
 pub struct RaftNode {
     id: NodeId,
-    /// Other nodes, not this one.
-    peers: Vec<NodeId>,
+    peers: Vec<Peer>,
     role: Role,
     current_term: u64,
     voted_for: Option<NodeId>,
@@ -166,8 +188,6 @@ pub struct RaftNode {
     last_applied: u64,
     leader_id: Option<NodeId>,
 
-    next_index: HashMap<NodeId, u64>,
-    match_index: HashMap<NodeId, u64>,
     votes: HashSet<NodeId>,
     /// The term a pre-vote round asks about, and who granted it.
     pre_votes: Option<(u64, HashSet<NodeId>)>,
@@ -186,8 +206,6 @@ pub struct RaftNode {
     boot_counter: u64,
     snapshot: Option<Snapshot>,
     incoming_snapshot: Option<IncomingSnapshot>,
-    /// How far the snapshot has been sent to each node.
-    snapshot_offsets: HashMap<NodeId, u64>,
     snapshot_dirty: bool,
 
     /// Hash of the current state file, which the WAL names.
@@ -231,7 +249,7 @@ impl RaftNode {
         peers.dedup();
         let mut node = Self {
             id,
-            peers,
+            peers: peers.into_iter().map(Peer::new).collect(),
             role: Role::Follower,
             current_term: stable.current_term,
             voted_for: stable.voted_for,
@@ -239,8 +257,6 @@ impl RaftNode {
             commit_index: stable.commit_index,
             last_applied: stable.last_applied,
             leader_id: None,
-            next_index: HashMap::new(),
-            match_index: HashMap::new(),
             votes: HashSet::new(),
             pre_votes: None,
             election_elapsed: 0,
@@ -253,7 +269,6 @@ impl RaftNode {
             boot_counter: stable.boot_counter,
             snapshot: stable.snapshot,
             incoming_snapshot: None,
-            snapshot_offsets: HashMap::new(),
             snapshot_dirty: false,
             base_digest: None,
             wal_len: 0,
@@ -340,6 +355,14 @@ impl RaftNode {
         self.fatal = Some(error);
         self.role = Role::Follower;
         self.leader_id = None;
+    }
+
+    fn peer(&self, id: NodeId) -> Option<&Peer> {
+        self.peers.iter().find(|peer| peer.id == id)
+    }
+
+    fn peer_mut(&mut self, id: NodeId) -> Option<&mut Peer> {
+        self.peers.iter_mut().find(|peer| peer.id == id)
     }
 
     /// A majority of the nodes, this one included.
@@ -430,7 +453,7 @@ impl RaftNode {
     /// candidate is refused, or any node could impersonate the leader. A higher term turns this
     /// node into a follower, which is also how a partitioned old leader steps down.
     pub fn step(&mut self, from: NodeId, msg: Msg) -> Vec<Output> {
-        if self.fatal.is_some() || !self.peers.contains(&from) {
+        if self.fatal.is_some() || self.peer(from).is_none() {
             return Vec::new();
         }
         if matches!(&msg, Msg::RequestVote { candidate, .. } if *candidate != from)

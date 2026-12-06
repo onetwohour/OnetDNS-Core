@@ -2,7 +2,7 @@
 
 use super::bytes::encoded_len;
 use super::{
-    LogEntry, Msg, NodeId, Output, RaftNode, Role, Snapshot, MAX_SNAPSHOT_BYTES,
+    LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, Snapshot, MAX_SNAPSHOT_BYTES,
     SNAPSHOT_CHUNK_BYTES, SNAPSHOT_LOG_BYTES,
 };
 
@@ -60,35 +60,33 @@ impl RaftNode {
             term: included_term,
             data,
         });
-        self.snapshot_offsets.clear();
+        for peer in &mut self.peers {
+            peer.snapshot_offset = 0;
+        }
         self.snapshot_dirty = true;
         self.persist()
     }
 
-    /// Tracks progress per node.
-    pub(super) fn snapshot_for(&self, peer: NodeId) -> Output {
-        let snapshot = self
-            .snapshot
-            .as_ref()
-            .expect("A snapshot exists for replication before the snapshot index");
-        let requested = self.snapshot_offsets.get(&peer).copied().unwrap_or(0);
-        let offset = usize::try_from(requested)
+    /// The chunk of `snapshot` that `peer` is at.
+    pub(super) fn snapshot_for(&self, peer: &Peer, snapshot: &Snapshot) -> Output {
+        let rest = usize::try_from(peer.snapshot_offset)
             .ok()
-            .filter(|offset| *offset <= snapshot.data.len())
-            .unwrap_or(0);
-        let end = offset
-            .saturating_add(SNAPSHOT_CHUNK_BYTES)
-            .min(snapshot.data.len());
+            .and_then(|offset| snapshot.data.get(offset..));
+        let (offset, rest) = match rest {
+            Some(rest) => (peer.snapshot_offset, rest),
+            None => (0, snapshot.data.as_slice()),
+        };
+        let chunk = &rest[..rest.len().min(SNAPSHOT_CHUNK_BYTES)];
         Output {
-            to: peer,
+            to: peer.id,
             msg: Msg::InstallSnapshot {
                 term: self.current_term,
                 leader: self.id,
                 last_included_index: snapshot.index,
                 last_included_term: snapshot.term,
-                offset: offset as u64,
-                data: snapshot.data[offset..end].to_vec(),
-                done: end == snapshot.data.len(),
+                offset,
+                data: chunk.to_vec(),
+                done: chunk.len() == rest.len(),
             },
         }
     }
@@ -250,32 +248,27 @@ impl RaftNode {
         if self.role != Role::Leader || term != self.current_term {
             return Vec::new();
         }
-        let Some(snapshot) = self.snapshot.as_ref() else {
+        if self.snapshot_index() != last_included_index {
+            return Vec::new();
+        }
+        let last = self.last_index();
+        let Some(peer) = self.peer_mut(from) else {
             return Vec::new();
         };
-        if snapshot.index != last_included_index {
-            return Vec::new();
-        }
+        let due = if installed {
+            peer.snapshot_offset = 0;
+            peer.matched = last_included_index.max(peer.matched);
+            peer.next = peer.matched.saturating_add(1);
+            peer.matched < last
+        } else {
+            peer.snapshot_offset = next_offset;
+            true
+        };
+        let peer = *peer;
         if installed {
-            self.snapshot_offsets.remove(&from);
-            let bounded = last_included_index
-                .min(self.last_index())
-                .max(self.match_index.get(&from).copied().unwrap_or(0));
-            self.match_index.insert(from, bounded);
-            self.next_index.insert(from, bounded.saturating_add(1));
             self.advance_commit();
-            return (bounded < self.last_index())
-                .then(|| self.append_for(from))
-                .into_iter()
-                .collect();
         }
-
-        let offset = usize::try_from(next_offset)
-            .ok()
-            .filter(|offset| *offset <= snapshot.data.len())
-            .unwrap_or(0);
-        self.snapshot_offsets.insert(from, offset as u64);
-        vec![self.snapshot_for(from)]
+        due.then(|| self.append_for(&peer)).into_iter().collect()
     }
 }
 
