@@ -266,6 +266,7 @@ fn stale_wal_from_interrupted_compaction_is_discarded() {
 }
 
 #[test]
+/// A crash before the sync leaves the last frame short, or its room in the file unwritten.
 fn torn_wal_tail_is_ignored_and_repaired() {
     let dir = std::env::temp_dir().join(format!("onetdns-raft-torn-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -277,29 +278,30 @@ fn torn_wal_tail_is_ignored_and_repaired() {
     }
     node.propose(b"a".to_vec()).unwrap();
     node.propose(b"b".to_vec()).unwrap();
-    let torn_frame = node.encode_wal_frame().unwrap();
+    let frame = node.encode_wal_frame().unwrap();
+    let mut last_index = node.last_index();
     drop(node);
 
-    let mut wal_file = OpenOptions::new()
-        .append(true)
-        .open(wal_path(&path))
-        .unwrap();
-    wal_file.write_all(&torn_frame[..10]).unwrap();
-    drop(wal_file);
-    let mut restored =
-        RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
-    assert_eq!(restored.last_index(), 3, "잘린 끝부분은 무시된다");
-    for _ in 0..20 {
-        restored.tick();
+    let unwritten = vec![0; frame.len()];
+    let half_written = [&frame[..frame.len() / 2], &unwritten[frame.len() / 2..]].concat();
+    for tail in [frame[..10].to_vec(), half_written, unwritten] {
+        let mut wal_file = OpenOptions::new()
+            .append(true)
+            .open(wal_path(&path))
+            .unwrap();
+        wal_file.write_all(&tail).unwrap();
+        drop(wal_file);
+        let mut restored =
+            RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
+        assert_eq!(restored.last_index(), last_index, "쓰다 만 끝은 무시된다");
+        for _ in 0..20 {
+            restored.tick();
+        }
+        last_index = restored.propose(b"c".to_vec()).unwrap();
+        drop(restored);
+        let after = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
+        assert_eq!(after.last_index(), last_index, "잘라 낸 자리에 이어 쓴다");
     }
-    restored.propose(b"c".to_vec()).unwrap();
-    drop(restored);
-    let after = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
-    assert_eq!(
-        after.last_index(),
-        5,
-        "끝부분 절단 복구 후 append가 이어진다"
-    );
     let _ = fs::remove_dir_all(dir);
 }
 

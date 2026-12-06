@@ -339,8 +339,8 @@ fn apply_wal_frame(state: &mut StableState, body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Stops at a frame a crash cut short; the caller cuts off what follows the returned length. Damage
-/// anywhere else is an error. A WAL of another state file is ignored.
+/// Stops at a frame a crash cut short or left unwritten; the caller cuts off what follows the
+/// returned length. Damage anywhere else is an error. A WAL of another state file is ignored.
 fn load_wal(
     path: &Path,
     base_digest: &[u8; DIGEST_LEN],
@@ -366,6 +366,9 @@ fn load_wal(
         return Ok(0);
     }
     while let Some((length, rest)) = frames.split_first_chunk() {
+        if frames.iter().all(|byte| *byte == 0) {
+            break;
+        }
         let length = u32::from_be_bytes(*length) as usize;
         if !(MIN_WAL_FRAME_BODY..=MAX_WAL_BYTES).contains(&length) {
             return Err("Invalid Raft WAL frame length".into());

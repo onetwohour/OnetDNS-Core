@@ -194,7 +194,7 @@ pub struct RaftNode {
     /// Log length known to be on disk.
     durable_log_len: usize,
 
-    /// Fingerprint of the current state file; WAL frames must chain from it.
+    /// Hash of the current state file, which the WAL names.
     base_digest: Option<[u8; 32]>,
     /// Valid length of the WAL.
     wal_len: u64,
