@@ -1,6 +1,7 @@
 use super::*;
 use std::fs;
 
+use crate::raft::log::Log;
 use crate::raft::Config;
 
 #[test]
@@ -63,13 +64,12 @@ fn lagging_follower_installs_chunked_snapshot_before_log_suffix() {
     leader.current_term = 3;
     leader.role = Role::Leader;
     leader.leader_id = Some(1);
-    leader.log = (1..=4)
-        .map(|index| LogEntry {
-            term: 3,
-            index,
-            data: vec![index as u8],
-        })
-        .collect();
+    let entries = (1..=4).map(|index| LogEntry {
+        term: 3,
+        index,
+        data: vec![index as u8],
+    });
+    leader.log = Log::stored(entries.collect());
     leader.commit_index = 4;
     leader.last_applied = 3;
     let snapshot_data = vec![0x5a; SNAPSHOT_CHUNK_BYTES * 2 + 17];

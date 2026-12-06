@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Barrier;
 
 use super::*;
-use crate::raft::{Config, SNAPSHOT_LOG_THRESHOLD};
+use crate::raft::Config;
 use crate::transport::testing::{peer, seed, TEST_VERSION};
 
 const QUICK_ELECTION: Config = Config {
@@ -247,7 +247,6 @@ fn applied_state_is_snapshotted_and_log_prefix_is_reclaimed() {
 
     let raft = node.shared.node.lock_recover();
     let snapshot = raft.snapshot().unwrap();
-    assert!(snapshot.index >= SNAPSHOT_LOG_THRESHOLD);
     assert!(!snapshot.data.is_empty());
     assert!(
         raft.retained_log_len() < raft.last_index() as usize,

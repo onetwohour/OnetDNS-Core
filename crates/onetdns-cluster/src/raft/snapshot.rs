@@ -1,8 +1,9 @@
 //! Log compaction: taking a snapshot, sending it in chunks, and installing one.
 
+use super::bytes::encoded_len;
 use super::{
     LogEntry, Msg, NodeId, Output, RaftNode, Role, Snapshot, MAX_SNAPSHOT_BYTES,
-    SNAPSHOT_CHUNK_BYTES, SNAPSHOT_LOG_THRESHOLD,
+    SNAPSHOT_CHUNK_BYTES, SNAPSHOT_LOG_BYTES,
 };
 
 /// A snapshot arriving in chunks. Remembers the leader and term so chunks from different
@@ -18,19 +19,17 @@ pub(super) struct IncomingSnapshot {
 }
 
 impl RaftNode {
-    /// Whether entries applied since the snapshot passed the threshold.
+    /// Whether the entries applied since the snapshot are worth a new one.
     pub fn snapshot_due(&self) -> bool {
-        self.last_applied.saturating_sub(self.snapshot_index()) >= SNAPSHOT_LOG_THRESHOLD
+        self.log.bytes() > SNAPSHOT_LOG_BYTES
+            && encoded_len(self.applied_entries_after_snapshot()) > SNAPSHOT_LOG_BYTES
     }
 
     /// Entries applied since the snapshot; the caller builds the next snapshot from them.
-    pub fn applied_entries_after_snapshot(&self) -> Vec<LogEntry> {
+    pub fn applied_entries_after_snapshot(&self) -> &[LogEntry] {
         let count = self.last_applied.saturating_sub(self.snapshot_index());
-        self.log
-            .iter()
-            .take(usize::try_from(count).unwrap_or(usize::MAX))
-            .cloned()
-            .collect()
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        &self.log[..count.min(self.log.len())]
     }
 
     /// Compacts the log into `data`, the caller's snapshot of the applied state. The snapshot point
@@ -55,14 +54,13 @@ impl RaftNode {
         if remove > self.log.len() {
             return Err("Raft snapshot log range is outside the retained log".into());
         }
-        self.log.drain(..remove);
+        self.log.drop_covered(remove);
         self.snapshot = Some(Snapshot {
             index: included_index,
             term: included_term,
             data,
         });
         self.snapshot_offsets.clear();
-        self.durable_log_len = 0;
         self.snapshot_dirty = true;
         self.persist()
     }
@@ -229,11 +227,10 @@ impl RaftNode {
         } else {
             self.log.len()
         };
-        self.log.drain(..covered);
+        self.log.drop_covered(covered);
         self.snapshot = Some(snapshot);
         self.commit_index = self.commit_index.max(index);
         self.last_applied = index;
-        self.durable_log_len = 0;
         self.snapshot_dirty = true;
         self.persist()?;
         let incoming = self

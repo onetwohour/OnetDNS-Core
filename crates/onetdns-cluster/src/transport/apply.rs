@@ -3,7 +3,6 @@
 use onetdns_core::MutexExt;
 
 use super::{Shared, StateMachine};
-use crate::raft::MAX_APPEND_ENTRIES;
 
 pub(super) fn run(shared: &Shared, machine: &mut impl StateMachine) {
     loop {
@@ -56,10 +55,7 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, Str
         shared.node.lock_recover().compact(snapshot)?;
         return Ok(true);
     }
-    let entries = shared
-        .node
-        .lock_recover()
-        .next_committed(MAX_APPEND_ENTRIES);
+    let entries = shared.node.lock_recover().next_committed();
     let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
         return Ok(false);
     };

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::bytes::{put_bytes, put_entries, put_u64, Reader};
-use super::{follows, LogEntry, NodeId, RaftNode, Snapshot, MAX_LOG_ENTRIES, MAX_SNAPSHOT_BYTES};
+use super::{follows, LogEntry, NodeId, RaftNode, Snapshot, MAX_SNAPSHOT_BYTES};
 
 /// The last byte versions the format.
 const STATE_MAGIC: &[u8; 12] = b"ONETRAFT\0\0\0\x01";
@@ -20,14 +20,21 @@ const DIGEST_LEN: usize = 32;
 /// Magic, then the hash of the state file.
 const WAL_HEADER_LEN: usize = WAL_MAGIC.len() + DIGEST_LEN;
 
+/// Term, vote, commit index, applied index and boot counter.
+const PROGRESS_LEN: usize = 8 + (1 + 8) + 8 + 8 + 8;
+
 /// A shorter frame body is truncated.
-const MIN_WAL_FRAME_BODY: usize = 8 + 1 + 8 + 8 + 8 + 8 + 8 + 4;
+const MIN_WAL_FRAME_BODY: usize = PROGRESS_LEN + 8 + 4;
+
+/// What a state file takes beside its snapshot data and entries.
+pub(super) const STATE_OVERHEAD: usize =
+    STATE_MAGIC.len() + PROGRESS_LEN + (8 + 8 + 4) + 4 + DIGEST_LEN;
 
 /// Past this the WAL folds into the state file.
 const MAX_WAL_BYTES: usize = 4 * 1024 * 1024;
 
-/// Keeps a damaged file from forcing a huge allocation.
-const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
+/// Keeps a damaged file from forcing a huge allocation. Released versions wrote files this large.
+pub(super) const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// State that must survive a restart.
 #[derive(Default)]
@@ -85,7 +92,7 @@ impl RaftNode {
                 self.snapshot_dirty = false;
             }
         }
-        self.durable_log_len = self.log.len();
+        self.log.set_durable();
         Ok(())
     }
 
@@ -181,11 +188,9 @@ impl RaftNode {
 
     /// Only the entries that are not on disk yet go into the frame.
     fn encode_wal_frame(&self) -> Result<Vec<u8>, String> {
-        let kept = self.durable_log_len.min(self.log.len());
+        let kept = self.log.durable();
         let entries = &self.log[kept..];
-        if self.log.len() > MAX_LOG_ENTRIES
-            || !follows(self.snapshot_index().saturating_add(kept as u64), entries)
-        {
+        if !follows(self.snapshot_index().saturating_add(kept as u64), entries) {
             return Err("Invalid Raft WAL entry index or size".into());
         }
         let mut body = Vec::new();
@@ -254,8 +259,7 @@ fn consistent(
         snapshot.index != 0
             && snapshot.term != 0
             && (1..=MAX_SNAPSHOT_BYTES).contains(&snapshot.data.len())
-    }) && log.len() <= MAX_LOG_ENTRIES
-        && follows(base, log)
+    }) && follows(base, log)
         && base <= last_applied
         && last_applied <= commit_index
         && commit_index <= base.saturating_add(log.len() as u64)
@@ -328,7 +332,7 @@ fn apply_wal_frame(state: &mut StableState, body: &[u8]) -> Result<(), String> {
     let mut log = std::mem::take(&mut state.log);
     log.truncate(kept as usize);
     log.extend(entries);
-    if log.len() > MAX_LOG_ENTRIES || next.commit_index > base.saturating_add(log.len() as u64) {
+    if next.commit_index > base.saturating_add(log.len() as u64) {
         return Err("Invalid Raft WAL log range".into());
     }
     *state = StableState {

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use super::{LogEntry, Msg, NodeId, Output, RaftNode, Role, MAX_LOG_ENTRIES};
+use super::{LogEntry, Msg, NodeId, Output, RaftNode, Role};
 
 impl RaftNode {
     /// The jitter is required: nodes that start elections together split the vote, and terms climb
@@ -103,23 +103,24 @@ impl RaftNode {
             "Elected Raft leader"
         );
         self.leader_id = Some(self.id);
-        if self.log.len() >= MAX_LOG_ENTRIES {
-            self.fail_stop("The Raft log limit prevents writing the leader no-op entry");
-            return Vec::new();
-        }
         let Some(noop_index) = self.last_index().checked_add(1) else {
             self.fail_stop("Raft leader no-op index overflowed");
             return Vec::new();
         };
+        let no_op = LogEntry {
+            term: self.current_term,
+            index: noop_index,
+            data: Vec::new(),
+        };
+        if !self.log.has_room(&no_op) {
+            self.fail_stop("The Raft log has no room for the leader no-op entry");
+            return Vec::new();
+        }
         // Peers may have replaced what they acknowledged in an earlier term of this node.
         self.match_index.clear();
         self.snapshot_offsets.clear();
         self.next_index = self.peers.iter().map(|peer| (*peer, noop_index)).collect();
-        self.log.push(LogEntry {
-            term: self.current_term,
-            index: noop_index,
-            data: Vec::new(),
-        });
+        self.log.push(no_op);
         self.advance_commit();
         if self.persist().is_err() {
             return Vec::new();

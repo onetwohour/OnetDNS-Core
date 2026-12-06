@@ -1,6 +1,7 @@
 use super::*;
 use std::fs;
 
+use crate::raft::log::Log;
 use crate::raft::testing::{tick_until_vote_request, Cluster};
 use crate::raft::Config;
 
@@ -96,13 +97,12 @@ fn a_follower_that_hears_its_leader_refuses_pre_votes() {
 fn a_refused_pre_vote_passes_on_the_higher_term() {
     let mut cluster = Cluster::new(3);
     let entries = |count: u64| {
-        (1..=count)
-            .map(|index| LogEntry {
-                term: 5,
-                index,
-                data: Vec::new(),
-            })
-            .collect::<Vec<_>>()
+        let entries = (1..=count).map(|index| LogEntry {
+            term: 5,
+            index,
+            data: Vec::new(),
+        });
+        Log::stored(entries.collect())
     };
     cluster.node_mut(1).current_term = 5;
     cluster.node_mut(1).log = entries(3);
@@ -167,9 +167,9 @@ fn new_leader_noop_commits_inherited_entry_without_client_proposal() {
     assert!(candidate.is_leader());
     assert_eq!(candidate.last_index(), 2);
     assert_eq!(candidate.commit_index(), 2);
-    assert_eq!(candidate.next_committed(1)[0].data, b"inherited");
+    assert_eq!(candidate.next_committed()[0].data, b"inherited");
     candidate.mark_applied(1, 1).unwrap();
-    assert!(candidate.next_committed(1)[0].data.is_empty());
+    assert!(candidate.next_committed()[0].data.is_empty());
 }
 
 #[test]
@@ -259,13 +259,12 @@ fn restarted_compacted_node_requests_votes_with_snapshot_term() {
     let mut node =
         RaftNode::new_persistent(1, vec![1, 2, 3], Config::default(), path.clone()).unwrap();
     node.current_term = 3;
-    node.log = (1..=4)
-        .map(|index| LogEntry {
-            term: 3,
-            index,
-            data: vec![index as u8],
-        })
-        .collect();
+    let entries = (1..=4).map(|index| LogEntry {
+        term: 3,
+        index,
+        data: vec![index as u8],
+    });
+    node.log = Log::stored(entries.collect());
     node.commit_index = 4;
     node.last_applied = 4;
     node.compact(b"state".to_vec()).unwrap();

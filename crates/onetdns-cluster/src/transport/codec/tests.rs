@@ -1,5 +1,5 @@
 use super::*;
-use crate::raft::{LogEntry, MAX_APPEND_ENTRIES, SNAPSHOT_CHUNK_BYTES};
+use crate::raft::{LogEntry, SNAPSHOT_CHUNK_BYTES};
 
 #[test]
 fn codec_roundtrip_all_variants() {
@@ -145,8 +145,8 @@ fn a_full_append_is_the_longest_message() {
         index: 1,
         data: Vec::new(),
     };
-    entry.data = vec![0; MAX_APPEND_BYTES / MAX_APPEND_ENTRIES - entry.encoded_len()];
-    let full = encode_msg(&append(vec![entry; MAX_APPEND_ENTRIES]));
+    entry.data = vec![0; MAX_APPEND_BYTES / 2 - entry.encoded_len()];
+    let full = encode_msg(&append(vec![entry; 2]));
     assert_eq!(full.len(), MAX_MESSAGE);
 
     let chunk = encode_msg(&Msg::InstallSnapshot {

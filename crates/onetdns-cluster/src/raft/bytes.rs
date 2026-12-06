@@ -12,6 +12,10 @@ impl LogEntry {
     }
 }
 
+pub(crate) fn encoded_len(entries: &[LogEntry]) -> usize {
+    entries.iter().map(LogEntry::encoded_len).sum()
+}
+
 pub(crate) fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_be_bytes());
 }

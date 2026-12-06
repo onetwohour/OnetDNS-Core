@@ -4,6 +4,7 @@
 
 pub(crate) mod bytes;
 mod election;
+mod log;
 mod replication;
 mod snapshot;
 mod storage;
@@ -14,18 +15,18 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 
+use log::Log;
 use snapshot::IncomingSnapshot;
 use storage::{load_state, StableState};
 
 pub type NodeId = u64;
 
-const MAX_LOG_ENTRIES: usize = 100_000;
-
-/// Log length at which a snapshot is taken; small under test to exercise compaction.
+/// Applied entries that make a snapshot due: what the largest snapshot takes, so writing it never
+/// costs more than the log it replaces. Small under test to exercise compaction.
 #[cfg(not(test))]
-pub(crate) const SNAPSHOT_LOG_THRESHOLD: u64 = 4_096;
+const SNAPSHOT_LOG_BYTES: usize = MAX_SNAPSHOT_BYTES;
 #[cfg(test)]
-pub(crate) const SNAPSHOT_LOG_THRESHOLD: u64 = 8;
+const SNAPSHOT_LOG_BYTES: usize = 256;
 
 /// Keeps a large snapshot from going out as one message.
 pub(crate) const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
@@ -34,8 +35,6 @@ pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Checked when an entry is proposed.
 pub(crate) const MAX_ENTRY_BYTES: usize = 256 * 1024;
-
-pub(crate) const MAX_APPEND_ENTRIES: usize = 256;
 
 /// Entry headers included.
 pub(crate) const MAX_APPEND_BYTES: usize = 512 * 1024;
@@ -162,7 +161,7 @@ pub struct RaftNode {
     role: Role,
     current_term: u64,
     voted_for: Option<NodeId>,
-    log: Vec<LogEntry>,
+    log: Log,
     commit_index: u64,
     last_applied: u64,
     leader_id: Option<NodeId>,
@@ -191,9 +190,6 @@ pub struct RaftNode {
     snapshot_offsets: HashMap<NodeId, u64>,
     snapshot_dirty: bool,
 
-    /// Log length known to be on disk.
-    durable_log_len: usize,
-
     /// Hash of the current state file, which the WAL names.
     base_digest: Option<[u8; 32]>,
     /// Valid length of the WAL.
@@ -216,9 +212,7 @@ impl RaftNode {
         storage_path: PathBuf,
     ) -> Result<Self, String> {
         let loaded = load_state(&storage_path)?;
-        let durable_log_len = loaded.state.log.len();
         let mut node = Self::from_stable(id, peers, cfg, Some(storage_path), loaded.state);
-        node.durable_log_len = durable_log_len;
         node.base_digest = loaded.base_digest;
         node.wal_len = loaded.wal_len;
         Ok(node)
@@ -241,7 +235,7 @@ impl RaftNode {
             role: Role::Follower,
             current_term: stable.current_term,
             voted_for: stable.voted_for,
-            log: stable.log,
+            log: Log::stored(stable.log),
             commit_index: stable.commit_index,
             last_applied: stable.last_applied,
             leader_id: None,
@@ -261,7 +255,6 @@ impl RaftNode {
             incoming_snapshot: None,
             snapshot_offsets: HashMap::new(),
             snapshot_dirty: false,
-            durable_log_len: 0,
             base_digest: None,
             wal_len: 0,
             wal_file: None,
@@ -374,6 +367,15 @@ impl RaftNode {
             .and_then(|skip| usize::try_from(skip).ok())
             .and_then(|skip| self.log.get(skip..))
             .unwrap_or_default()
+    }
+
+    /// The entries after `index` that one message takes.
+    fn batch_after(&self, index: u64) -> impl Iterator<Item = &LogEntry> {
+        let mut bytes = 0;
+        self.log_after(index).iter().take_while(move |entry| {
+            bytes += entry.encoded_len();
+            bytes <= MAX_APPEND_BYTES
+        })
     }
 
     /// 0 for a compacted index, meaning unknown.

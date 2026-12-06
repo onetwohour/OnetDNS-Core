@@ -1,10 +1,7 @@
 //! Log replication: proposals, AppendEntries both ways, the commit index, and handing committed
 //! entries to the state machine.
 
-use super::{
-    follows, LogEntry, Msg, NodeId, Output, RaftNode, Role, MAX_APPEND_BYTES, MAX_APPEND_ENTRIES,
-    MAX_ENTRY_BYTES, MAX_LOG_ENTRIES,
-};
+use super::{follows, LogEntry, Msg, NodeId, Output, RaftNode, Role, MAX_ENTRY_BYTES};
 
 impl RaftNode {
     /// Heartbeats when there is nothing to send.
@@ -15,8 +12,7 @@ impl RaftNode {
             .collect()
     }
 
-    /// Falls back to a snapshot when the follower needs compacted entries. Caps entries and bytes
-    /// per message so catching up a lagging follower does not build a huge one.
+    /// Falls back to a snapshot when the follower needs compacted entries.
     pub(super) fn append_for(&self, peer: NodeId) -> Output {
         let next = self.next_index.get(&peer).copied().unwrap_or(1);
         if self
@@ -28,17 +24,6 @@ impl RaftNode {
         }
         let prev_log_index = next.saturating_sub(1);
         let prev_log_term = self.term_at(prev_log_index);
-        let mut bytes = 0;
-        let entries = self
-            .log_after(prev_log_index)
-            .iter()
-            .take(MAX_APPEND_ENTRIES)
-            .take_while(|entry| {
-                bytes += entry.encoded_len();
-                bytes <= MAX_APPEND_BYTES
-            })
-            .cloned()
-            .collect();
         Output {
             to: peer,
             msg: Msg::AppendEntries {
@@ -46,7 +31,7 @@ impl RaftNode {
                 leader: self.id,
                 prev_log_index,
                 prev_log_term,
-                entries,
+                entries: self.batch_after(prev_log_index).cloned().collect(),
                 leader_commit: self.commit_index,
             },
         }
@@ -73,20 +58,19 @@ impl RaftNode {
         if data.is_empty() || data.len() > MAX_ENTRY_BYTES {
             return Err(format!("A Raft entry must be 1..={MAX_ENTRY_BYTES} bytes"));
         }
-        if self.log.len() >= MAX_LOG_ENTRIES {
-            return Err(
-                "Raft log limit reached; a snapshot or operator compaction is needed".into(),
-            );
-        }
         let index = self
             .last_index()
             .checked_add(1)
             .ok_or("Raft log index overflowed")?;
-        self.log.push(LogEntry {
+        let entry = LogEntry {
             term: self.current_term,
             index,
             data,
-        });
+        };
+        if !self.log.has_room(&entry) {
+            return Err("The Raft log is full; earlier changes are not applied yet".into());
+        }
+        self.log.push(entry);
         self.advance_commit();
         self.persist()?;
         Ok(index)
@@ -105,10 +89,7 @@ impl RaftNode {
         entries: Vec<LogEntry>,
         leader_commit: u64,
     ) -> Vec<Output> {
-        if term != self.current_term
-            || entries.len() > MAX_APPEND_ENTRIES
-            || entries.iter().map(|entry| entry.data.len()).sum::<usize>() > MAX_APPEND_BYTES
-        {
+        if term != self.current_term {
             return vec![self.append_response(leader, false, self.last_index())];
         }
         if self.leader_id != Some(leader) {
@@ -141,31 +122,30 @@ impl RaftNode {
             return vec![self.append_response(leader, false, self.last_index())];
         }
 
-        let last_covered = base.max(prev_log_index.saturating_add(entries.len() as u64));
+        let mut last_covered = base.max(prev_log_index);
         let mut log_changed = false;
         for entry in entries.into_iter().filter(|entry| entry.index > base) {
-            let offset = (entry.index - base - 1) as usize;
-            match self.log.get(offset) {
-                Some(held) if *held == entry => continue,
-                Some(_) if entry.index <= self.commit_index => {
+            let index = entry.index;
+            let offset = (index - base - 1) as usize;
+            if self.log.get(offset).is_some_and(|held| *held != entry) {
+                if index <= self.commit_index {
                     self.fail_stop(format!(
-                        "Raft committed log rewrite attempt at index {}",
-                        entry.index
+                        "Raft committed log rewrite attempt at index {index}"
                     ));
                     return Vec::new();
                 }
-                Some(_) => {
-                    self.log.truncate(offset);
-                    self.durable_log_len = self.durable_log_len.min(offset);
-                }
-                None => {}
+                self.log.truncate(offset);
+                log_changed = true;
             }
-            self.log.push(entry);
-            log_changed = true;
-        }
-        if self.log.len() > MAX_LOG_ENTRIES {
-            self.fail_stop("Too many Raft log entries");
-            return Vec::new();
+            if offset == self.log.len() {
+                // The leader keeps offering what does not fit yet.
+                if !self.log.has_room(&entry) {
+                    break;
+                }
+                self.log.push(entry);
+                log_changed = true;
+            }
+            last_covered = index;
         }
         // Entries past the covered ones may still conflict with the leader's.
         self.commit_index = self.commit_index.max(leader_commit.min(last_covered));
@@ -186,7 +166,8 @@ impl RaftNode {
         }
     }
 
-    /// On success moves the follower's progress forward and recomputes the commit index.
+    /// On success moves the follower's progress forward and recomputes the commit index. A follower
+    /// that took nothing new waits for the next heartbeat.
     pub(super) fn handle_append_resp(
         &mut self,
         from: NodeId,
@@ -198,13 +179,12 @@ impl RaftNode {
             return Vec::new();
         }
         if success {
-            let bounded = match_index
-                .min(self.last_index())
-                .max(self.match_index.get(&from).copied().unwrap_or(0));
-            self.match_index.insert(from, bounded);
-            self.next_index.insert(from, bounded.saturating_add(1));
+            let known = self.match_index.get(&from).copied().unwrap_or(0);
+            let held = match_index.min(self.last_index()).max(known);
+            self.match_index.insert(from, held);
+            self.next_index.insert(from, held.saturating_add(1));
             self.advance_commit();
-            if bounded < self.last_index() {
+            if held > known && held < self.last_index() {
                 vec![self.append_for(from)]
             } else {
                 Vec::new()
@@ -237,13 +217,10 @@ impl RaftNode {
         }
     }
 
-    /// Committed entries that are not applied yet.
-    pub fn next_committed(&self, limit: usize) -> Vec<LogEntry> {
-        let committed = self.commit_index.saturating_sub(self.last_applied);
-        self.log_after(self.last_applied)
-            .iter()
-            .take(usize::try_from(committed).unwrap_or(usize::MAX))
-            .take(limit)
+    /// Committed entries that are not applied yet, as many as one message takes.
+    pub fn next_committed(&self) -> Vec<LogEntry> {
+        self.batch_after(self.last_applied)
+            .take_while(|entry| entry.index <= self.commit_index)
             .cloned()
             .collect()
     }

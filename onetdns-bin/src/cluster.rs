@@ -283,10 +283,7 @@ pub(crate) fn ensure_raft_runtime(
     let node = onetdns_cluster::RaftNode::new_persistent(
         cfg.cluster_node_id,
         peers.keys().copied().collect(),
-        onetdns_cluster::Config {
-            election_base: 10,
-            heartbeat: 3,
-        },
+        onetdns_cluster::Config::default(),
         state_path.clone(),
     )
     .map_err(|error| {

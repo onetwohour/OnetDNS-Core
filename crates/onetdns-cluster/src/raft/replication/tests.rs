@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::HashSet;
 
+use crate::raft::log::Log;
 use crate::raft::testing::{tick_until_vote_request, Cluster};
 use crate::raft::{Config, Snapshot};
 
@@ -111,10 +112,10 @@ fn applied_index_only_moves_after_mark() {
     for _ in 0..20 {
         node.tick();
     }
-    assert!(node.next_committed(1)[0].data.is_empty());
+    assert!(node.next_committed()[0].data.is_empty());
     node.mark_applied(1, 1).unwrap();
     node.propose(b"x".to_vec()).unwrap();
-    assert_eq!(node.next_committed(1)[0].data, b"x");
+    assert_eq!(node.next_committed()[0].data, b"x");
     assert_eq!(node.last_applied(), 1);
     node.mark_applied(2, 2).unwrap();
     assert_eq!(node.last_applied(), 2);
@@ -132,7 +133,7 @@ fn proposed_entries_are_handed_out_and_marked_in_order() {
     for (entry, index) in entries.iter().zip(2..) {
         assert_eq!(node.propose(entry.clone()), Ok(index));
     }
-    let committed = node.next_committed(8);
+    let committed = node.next_committed();
     assert_eq!(committed.len(), 3);
     for (entry, (index, expected)) in committed.iter().zip((2..).zip(&entries)) {
         assert_eq!(entry.index, index);
@@ -331,7 +332,7 @@ fn stale_success_response_cannot_regress_peer_progress() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
     node.role = Role::Leader;
     node.current_term = 1;
-    node.log = vec![
+    node.log = Log::stored(vec![
         LogEntry {
             term: 1,
             index: 1,
@@ -342,7 +343,7 @@ fn stale_success_response_cannot_regress_peer_progress() {
             index: 2,
             data: vec![2],
         },
-    ];
+    ]);
     node.match_index.insert(2, 2);
     node.next_index.insert(2, 3);
 
@@ -363,17 +364,7 @@ fn malformed_appends_leave_the_log_alone() {
         ("첫 항목이 이어지지 않음", vec![entry(2, 1)]),
         ("번호를 건너뜀", vec![entry(1, 1), entry(3, 1)]),
         ("번호가 겹침", vec![entry(1, 1), entry(1, 1)]),
-        (
-            "항목이 너무 많음",
-            (1..=MAX_APPEND_ENTRIES as u64 + 1)
-                .map(|index| entry(index, 1))
-                .collect(),
-        ),
         ("항목이 너무 큼", vec![entry(1, MAX_ENTRY_BYTES + 1)]),
-        (
-            "합이 너무 큼",
-            (1..=3).map(|index| entry(index, MAX_ENTRY_BYTES)).collect(),
-        ),
     ];
     for (case, entries) in cases {
         let mut node = RaftNode::new(1, vec![1, 2], Config::default());
@@ -404,7 +395,7 @@ fn malformed_appends_leave_the_log_alone() {
 
 #[test]
 /// A follower far behind catches up in several messages.
-fn appends_start_after_the_snapshot_and_stop_at_the_limits() {
+fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
     let mut node = RaftNode::new(1, vec![1, 2], Config::default());
     node.snapshot = Some(Snapshot {
         index: 10,
@@ -422,27 +413,128 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limits() {
         };
         (prev_log_index, entries.len())
     };
-    node.log = (11..=10 + 2 * MAX_APPEND_ENTRIES as u64)
-        .map(|index| LogEntry {
-            term: 1,
-            index,
-            data: vec![1],
-        })
-        .collect();
-    node.next_index.insert(2, 11);
-    assert_eq!(sent(&node), (10, MAX_APPEND_ENTRIES));
-    node.next_index
-        .insert(2, 10 + 2 * MAX_APPEND_ENTRIES as u64);
-    assert_eq!(sent(&node), (9 + 2 * MAX_APPEND_ENTRIES as u64, 1));
-    node.next_index
-        .insert(2, 11 + 2 * MAX_APPEND_ENTRIES as u64);
-    assert_eq!(sent(&node), (10 + 2 * MAX_APPEND_ENTRIES as u64, 0));
-
-    for entry in &mut node.log {
-        entry.data = vec![1; MAX_ENTRY_BYTES];
+    let entries = |len| {
+        (11..=13)
+            .map(|index| LogEntry {
+                term: 1,
+                index,
+                data: vec![1; len],
+            })
+            .collect()
+    };
+    node.log = Log::stored(entries(1));
+    for (next, expected) in [(11, (10, 3)), (13, (12, 1)), (14, (13, 0))] {
+        node.next_index.insert(2, next);
+        assert_eq!(sent(&node), expected);
     }
+
+    node.log = Log::stored(entries(MAX_ENTRY_BYTES));
     node.next_index.insert(2, 11);
     assert_eq!(sent(&node), (10, 1), "머리까지 더하면 둘은 들어가지 않는다");
+}
+
+/// Fills an empty log with the largest changes, then smaller ones, down to `smallest` bytes.
+fn fill(node: &mut RaftNode, smallest: usize) {
+    let mut entry = LogEntry {
+        term: 1,
+        index: 1,
+        data: vec![0; MAX_ENTRY_BYTES],
+    };
+    while entry.data.len() >= smallest {
+        while node.log.has_room(&entry) {
+            node.log.push(entry.clone());
+            entry.index += 1;
+        }
+        entry.data.truncate(entry.data.len() / 2);
+    }
+}
+
+#[test]
+/// Its changes stay refused until earlier ones are applied, but a new leader can still commit them.
+fn a_full_log_refuses_changes_and_takes_the_no_op() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    node.current_term = 1;
+    fill(&mut node, 1);
+    let full = node.last_index();
+    win_election(&mut node, 2);
+    assert_eq!(node.last_index(), full + 1, "no-op은 들어간다");
+    assert!(node.propose(b"x".to_vec()).is_err());
+    assert!(node.fatal_error().is_none());
+
+    node.step(
+        2,
+        Msg::AppendEntriesResp {
+            term: node.term(),
+            success: true,
+            match_index: full + 1,
+        },
+    );
+    let entries = node.next_committed();
+    node.mark_applied(1, entries.last().unwrap().index).unwrap();
+    node.compact(b"state".to_vec()).unwrap();
+    assert!(node.propose(b"x".to_vec()).is_ok());
+}
+
+#[test]
+/// Stopping instead would take down a node that only applies slowly.
+fn a_follower_takes_what_its_log_has_room_for() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    fill(&mut node, MAX_ENTRY_BYTES);
+    let full = node.last_index();
+    node.log.truncate(full as usize - 1);
+    let entry = |index| LogEntry {
+        term: 1,
+        index,
+        data: vec![0; MAX_ENTRY_BYTES],
+    };
+    let offer = |prev_log_index, entries| Msg::AppendEntries {
+        term: 1,
+        leader: 3,
+        prev_log_index,
+        prev_log_term: 1,
+        entries,
+        leader_commit: 0,
+    };
+    let both = offer(full - 1, vec![entry(full), entry(full + 1)]);
+    assert_eq!(matched(&mut node, both), Some(full));
+    let rest = offer(full, vec![entry(full + 1)]);
+    assert_eq!(matched(&mut node, rest.clone()), Some(full));
+    assert!(node.fatal_error().is_none());
+
+    node.commit_index = full;
+    node.mark_applied(1, full).unwrap();
+    node.compact(b"state".to_vec()).unwrap();
+    assert_eq!(matched(&mut node, rest), Some(full + 1));
+}
+
+#[test]
+/// The two would exchange the same refused entries as fast as the network allows.
+fn a_leader_waits_for_the_heartbeat_when_nothing_new_was_taken() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    win_election(&mut node, 2);
+    node.propose(b"a".to_vec()).unwrap();
+    node.propose(b"b".to_vec()).unwrap();
+    let acknowledged = |node: &mut RaftNode, match_index| {
+        node.step(
+            3,
+            Msg::AppendEntriesResp {
+                term: node.term(),
+                success: true,
+                match_index,
+            },
+        )
+        .len()
+    };
+    assert_eq!(
+        acknowledged(&mut node, 2),
+        1,
+        "나아갔으면 나머지를 바로 보낸다"
+    );
+    assert_eq!(acknowledged(&mut node, 2), 0);
+    let heartbeat = node.force_replicate();
+    assert!(heartbeat.iter().any(
+        |output| matches!(&output.msg, Msg::AppendEntries { prev_log_index: 2, entries, .. } if entries.len() == 1)
+    ));
 }
 
 /// An append from node 3 with entries of `term` after `prev_log_index`.

@@ -4,6 +4,8 @@ use std::io::Write;
 
 use sha2::Digest;
 
+use crate::raft::bytes::encoded_len;
+use crate::raft::log::Log;
 use crate::raft::{Config, Msg, Output};
 
 #[test]
@@ -126,7 +128,7 @@ fn commit_only_progress_is_recovered_from_the_leader_after_restart() {
     );
     assert_eq!(restored.commit_index(), 0, "commit-only 진전은 재통지된다");
     restored.step(2, commit);
-    assert_eq!(restored.next_committed(1)[0].data, b"change");
+    assert_eq!(restored.next_committed()[0].data, b"change");
     restored.mark_applied(1, 1).unwrap();
     drop(restored);
 
@@ -205,14 +207,14 @@ fn wal_replays_conflict_truncation() {
     drop(node);
     let mut restored = RaftNode::new_persistent(1, vec![1, 2, 3], Config::default(), path).unwrap();
     assert_eq!(restored.last_index(), 1);
-    let committed = restored.next_committed(8);
+    let committed = restored.next_committed();
     assert_eq!(committed.len(), 1);
     assert_eq!(
         committed[0].data, b"new",
         "충돌로 덮인 항목이 재생돼야 한다"
     );
     restored.mark_applied(1, 1).unwrap();
-    assert!(restored.next_committed(8).is_empty());
+    assert!(restored.next_committed().is_empty());
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -377,7 +379,7 @@ fn state_and_wal_files_keep_their_format() {
         term: 2,
         data: b"state".to_vec(),
     });
-    node.log = vec![entry(6, b"x")];
+    node.log = Log::stored(vec![entry(6, b"x")]);
     node.persist().unwrap();
     node.log.push(entry(7, b"yz"));
     node.persist().unwrap();
@@ -408,6 +410,10 @@ fn state_and_wal_files_keep_their_format() {
     let state_digest = Sha256::digest(&state);
     state.extend_from_slice(&state_digest);
     assert_eq!(fs::read(&path).unwrap(), state);
+    assert_eq!(
+        state.len(),
+        STATE_OVERHEAD + b"state".len() + encoded_len(&node.log[..1])
+    );
 
     let frame = [
         progress.as_slice(),
@@ -436,6 +442,6 @@ fn state_and_wal_files_keep_their_format() {
     assert_eq!(restored.last_applied, 5);
     assert_eq!(restored.boot_counter, 9);
     assert_eq!(restored.snapshot, node.snapshot);
-    assert_eq!(restored.log, node.log);
+    assert_eq!(*restored.log, *node.log);
     let _ = fs::remove_dir_all(dir);
 }

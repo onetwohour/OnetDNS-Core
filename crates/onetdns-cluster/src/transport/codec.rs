@@ -102,8 +102,7 @@ pub fn encode_msg(message: &Msg) -> Vec<u8> {
 }
 
 /// The bytes come from an authenticated frame but are still untrusted: a node holding the cluster
-/// secret may be faulty or compromised. Trailing bytes are refused; the node checks entry counts
-/// and sizes.
+/// secret may be faulty or compromised. Trailing bytes are refused; the node checks the entries.
 pub fn decode_msg(bytes: &[u8]) -> Option<Msg> {
     let mut body = Reader::new(bytes);
     let message = match body.u8()? {
