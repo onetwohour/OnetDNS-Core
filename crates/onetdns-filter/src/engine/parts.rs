@@ -87,12 +87,10 @@ pub struct EngineParts {
 }
 
 impl EngineParts {
-    pub(super) fn domain_sets(&self) -> Vec<&DomainSet> {
+    pub(super) fn block_sets(&self) -> Vec<&DomainSet> {
         let mut sets = vec![
             &self.block,
-            &self.allow,
             &self.block_important,
-            &self.allow_important,
             &self.refuse,
             &self.nodata,
             &self.no_response,
@@ -102,8 +100,19 @@ impl EngineParts {
         ];
         sets.extend(self.typed_block.iter().map(|(_, set)| set));
         sets.extend(self.typed_block_except.iter().map(|(_, set)| set));
+        sets
+    }
+
+    pub(super) fn allow_sets(&self) -> Vec<&DomainSet> {
+        let mut sets = vec![&self.allow, &self.allow_important];
         sets.extend(self.typed_allow.iter().map(|(_, set)| set));
         sets.extend(self.typed_allow_except.iter().map(|(_, set)| set));
+        sets
+    }
+
+    pub(super) fn domain_sets(&self) -> Vec<&DomainSet> {
+        let mut sets = self.block_sets();
+        sets.extend(self.allow_sets());
         sets
     }
 

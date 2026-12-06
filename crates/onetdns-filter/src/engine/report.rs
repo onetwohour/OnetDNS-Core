@@ -125,28 +125,19 @@ impl BlockEngine {
     }
 
     pub fn block_count(&self) -> usize {
-        self.parts.block.len()
-            + self.parts.block_important.len()
-            + self.parts.refuse.len()
-            + self.parts.nodata.len()
-            + self.parts.no_response.len()
-            + self.parts.rewrite_refuse.len()
-            + self.parts.rewrite_nodata.len()
-            + self.parts.rewrite_nxdomain.len()
-            + self.parts.regex_block.len()
-            + self.parts.regex_block_important.len()
-            + self.parts.regex_refuse.len()
-            + self.parts.regex_nodata.len()
-            + self.parts.regex_no_response.len()
-            + self.parts.regex_nxdomain.len()
-            + self.parts.regex_typed_block.len()
-            + self.parts.regex_typed_block_except.len()
-            + self
-                .parts
-                .typed_block
-                .iter()
-                .map(|(_, s)| s.len())
-                .sum::<usize>()
+        let p = &self.parts;
+        p.block_sets()
+            .into_iter()
+            .map(DomainSet::len)
+            .sum::<usize>()
+            + p.regex_block.len()
+            + p.regex_block_important.len()
+            + p.regex_refuse.len()
+            + p.regex_nodata.len()
+            + p.regex_no_response.len()
+            + p.regex_nxdomain.len()
+            + p.regex_typed_block.len()
+            + p.regex_typed_block_except.len()
     }
 
     pub fn domain_storage_bytes(&self) -> usize {
@@ -164,15 +155,12 @@ impl BlockEngine {
 
     pub fn allow_count(&self) -> usize {
         let p = &self.parts;
-        p.allow.len()
-            + p.allow_important.len()
+        p.allow_sets()
+            .into_iter()
+            .map(DomainSet::len)
+            .sum::<usize>()
             + p.regex_allow.len()
             + p.regex_allow_important.len()
-            + p.typed_allow.iter().map(|(_, s)| s.len()).sum::<usize>()
-            + p.typed_allow_except
-                .iter()
-                .map(|(_, s)| s.len())
-                .sum::<usize>()
             + p.regex_typed_allow.len()
             + p.regex_typed_allow_except.len()
     }
@@ -184,11 +172,21 @@ impl BlockEngine {
 
 #[cfg(test)]
 mod tests {
-    use onetdns_core::FilterEngine;
+    use onetdns_core::{BlockResponse, FilterEngine};
     use onetdns_proto::RecordType;
 
     use crate::engine::testing::{client, engine_with, name};
     use crate::engine::EngineParts;
+
+    #[test]
+    fn counts_include_rules_limited_to_record_types() {
+        let eng = crate::build_from_str(
+            "||a.example^\n||b.example^$dnstype=A\n||c.example^$dnstype=~A\n",
+            "||d.example^\n||e.example^$dnstype=A\n||f.example^$dnstype=~A\n",
+            BlockResponse::NxDomain,
+        );
+        assert_eq!((eng.block_count(), eng.allow_count()), (3, 3));
+    }
 
     #[test]
     fn per_rule_hit_counting() {
