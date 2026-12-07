@@ -43,6 +43,35 @@ fn zone_records() -> Vec<Record> {
 }
 
 #[test]
+/// RFC 9077: an aggressive resolver would otherwise deny names for the whole MINIMUM after the SOA
+/// itself expired.
+fn denial_records_take_the_lower_of_the_soa_ttl_and_minimum() {
+    let signer = ZoneSigner::generate(n("example.com"), [5u8; 32]);
+    let nsec3 = DenialMode::Nsec3(Nsec3Params::default());
+    for (soa_ttl, minimum) in [(900, 86_400), (86_400, 900)] {
+        let mut records = zone_records();
+        records[0].ttl = soa_ttl;
+        let RData::Soa(soa) = &mut records[0].rdata else {
+            unreachable!("첫 레코드는 SOA");
+        };
+        soa.minimum = minimum;
+        for mode in [DenialMode::Nsec, nsec3.clone()] {
+            let signed = sign_zone_with(&records, &signer, 1_700_000_000, &mode);
+            let ttls: Vec<u32> = signed
+                .iter()
+                .filter(|record| matches!(record.rtype.0, 47 | 50))
+                .map(|record| record.ttl)
+                .collect();
+            assert!(!ttls.is_empty(), "부정 응답 레코드가 없음");
+            assert!(
+                ttls.iter().all(|&ttl| ttl == 900),
+                "SOA TTL {soa_ttl}, MINIMUM {minimum}: {ttls:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn cds_cdnskey_published_and_signed() {
     let signer = ZoneSigner::generate_split(n("example.com"), [3u8; 32], [9u8; 32]);
     let now = 1_700_000_000u64;

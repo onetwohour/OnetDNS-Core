@@ -89,12 +89,13 @@ pub fn sign_zone_reusing(
     out
 }
 
-/// The TTL of the zone's NSEC, NSEC3 and NSEC3PARAM records.
+/// The TTL of the zone's NSEC, NSEC3 and NSEC3PARAM records: the lower of the SOA's TTL and its
+/// MINIMUM (RFC 9077), so a denial is not cached longer than the SOA that comes with it.
 fn denial_ttl(records: &[Record]) -> u32 {
     records
         .iter()
         .find_map(|r| match &r.rdata {
-            RData::Soa(s) => Some(s.minimum),
+            RData::Soa(s) => Some(r.ttl.min(s.minimum)),
             _ => None,
         })
         .unwrap_or(300)
