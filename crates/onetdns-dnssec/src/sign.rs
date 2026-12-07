@@ -10,6 +10,8 @@ pub use denial_chain::{DenialMode, Nsec3Params};
 pub use proof::{pick_denial_nsec3, pick_denial_nsecs};
 pub use signer::{zsk_dnskey_from_pkcs8_pem, SignAlgorithm, ZoneSigner};
 
+use std::collections::{BTreeMap, HashSet};
+
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 use denial_chain::{build_nsec3_chain, build_nsec_chain, nsec3param_record};
@@ -46,15 +48,6 @@ pub fn sign_zone_reusing(
     mode: &DenialMode,
     previous: &[Record],
 ) -> Vec<Record> {
-    use std::collections::{BTreeMap, HashSet};
-    let soa_min = records
-        .iter()
-        .find_map(|r| match &r.rdata {
-            RData::Soa(s) => Some(s.minimum),
-            _ => None,
-        })
-        .unwrap_or(300);
-
     let mut out: Vec<Record> = records
         .iter()
         .filter(|r| !matches!(r.rtype.0, 46 | 47 | 48 | 50 | 51 | 59 | 60))
@@ -63,94 +56,151 @@ pub fn sign_zone_reusing(
     out.extend(signer.dnskey_records(DNSKEY_TTL));
     out.extend(signer.cds_cdnskey_records(3_600));
 
-    let origin_labels = signer.owner.num_labels();
-    let mut delegation_names: Vec<Name> = out
-        .iter()
-        .filter(|record| {
-            record.rtype == RecordType::NS && !record.name.eq_ignore_case(&signer.owner)
-        })
-        .map(|record| record.name.clone())
-        .collect();
-    delegation_names.sort_by_key(Name::num_labels);
-    let mut delegation_keys = HashSet::<Vec<Vec<u8>>>::new();
-    for name in delegation_names {
-        let below_existing_cut = ((origin_labels + 1)..name.num_labels())
-            .any(|labels| delegation_keys.contains(&canonical_key(&name.suffix(labels))));
-        if !below_existing_cut {
-            delegation_keys.insert(canonical_key(&name));
+    let delegations = Delegations::new(&out, &signer.owner);
+    let owners = chain_owners(&out, &signer.owner, &delegations);
+    let ttl = denial_ttl(records);
+    match mode {
+        DenialMode::Nsec => out.extend(build_nsec_chain(&owners, ttl)),
+        DenialMode::Nsec3(params) => {
+            out.push(nsec3param_record(&signer.owner, params, ttl));
+            out.extend(build_nsec3_chain(&signer.owner, &owners, params, ttl));
         }
     }
-    let delegation_scope = |name: &Name| -> u8 {
-        if delegation_keys.contains(&canonical_key(name)) {
-            return 1;
+
+    let mut rrsets: BTreeMap<(Vec<Vec<u8>>, u16), Vec<Record>> = BTreeMap::new();
+    for record in &out {
+        rrsets
+            .entry((canonical_key(&record.name), record.rtype.0))
+            .or_default()
+            .push(record.clone());
+    }
+    let reusable = ReusableSignatures::new(previous, signer, now);
+    let mut unsigned = Vec::new();
+    for rrset in rrsets
+        .values()
+        .filter(|rrset| delegations.signed(&rrset[0]))
+    {
+        match reusable.take(rrset) {
+            Some(signature) => out.push(signature),
+            None => unsigned.push(rrset),
         }
-        for labels in (origin_labels + 1)..name.num_labels() {
-            if delegation_keys.contains(&canonical_key(&name.suffix(labels))) {
-                return 2;
+    }
+    sign_rrsets_into(&mut out, &unsigned, signer, now);
+    out
+}
+
+/// The TTL of the zone's NSEC, NSEC3 and NSEC3PARAM records.
+fn denial_ttl(records: &[Record]) -> u32 {
+    records
+        .iter()
+        .find_map(|r| match &r.rdata {
+            RData::Soa(s) => Some(s.minimum),
+            _ => None,
+        })
+        .unwrap_or(300)
+}
+
+/// Where a name stands against the zone's delegations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Authoritative data of this zone.
+    Zone,
+    /// A delegation point.
+    Cut,
+    /// Below a delegation point: the child zone's data, glue included.
+    Child,
+}
+
+/// The zone's delegation points; an NS set below one is the child's, not another cut.
+struct Delegations {
+    apex_labels: usize,
+    cuts: HashSet<Vec<Vec<u8>>>,
+}
+
+impl Delegations {
+    fn new(records: &[Record], apex: &Name) -> Self {
+        let mut names: Vec<&Name> = records
+            .iter()
+            .filter(|record| record.rtype == RecordType::NS && !record.name.eq_ignore_case(apex))
+            .map(|record| &record.name)
+            .collect();
+        names.sort_by_key(|name| name.num_labels());
+        let mut delegations = Delegations {
+            apex_labels: apex.num_labels(),
+            cuts: HashSet::new(),
+        };
+        for name in names {
+            if delegations.place(name) != Place::Child {
+                delegations.cuts.insert(canonical_key(name));
             }
         }
-        0
-    };
+        delegations
+    }
 
-    let mut owners: BTreeMap<Vec<Vec<u8>>, (Name, Vec<u16>)> = BTreeMap::new();
-    for r in &out {
-        let scope = delegation_scope(&r.name);
-        if scope == 2 || scope == 1 && !matches!(r.rtype, RecordType::NS | RecordType::DS) {
-            continue;
+    fn place(&self, name: &Name) -> Place {
+        if self.cuts.contains(&canonical_key(name)) {
+            return Place::Cut;
         }
-        let key = canonical_key(&r.name);
-        let e = owners
-            .entry(key)
-            .or_insert_with(|| (r.name.clone(), Vec::new()));
-        if !e.1.contains(&r.rtype.0) {
-            e.1.push(r.rtype.0);
+        let below = (self.apex_labels + 1..name.num_labels())
+            .any(|labels| self.cuts.contains(&canonical_key(&name.suffix(labels))));
+        if below {
+            Place::Child
+        } else {
+            Place::Zone
         }
     }
-    let owner_names: Vec<Name> = owners.values().map(|(name, _)| name.clone()).collect();
-    for name in owner_names {
-        if name.num_labels() < origin_labels
-            || !name.suffix(origin_labels).eq_ignore_case(&signer.owner)
-        {
+
+    /// Whether the denial chain lists the record's type at its owner. At a delegation point it
+    /// lists NS and DS only.
+    fn chained(&self, record: &Record) -> bool {
+        match self.place(&record.name) {
+            Place::Zone => true,
+            Place::Cut => matches!(record.rtype, RecordType::NS | RecordType::DS),
+            Place::Child => false,
+        }
+    }
+
+    /// Whether this zone signs the record's RRset. At a delegation point it signs DS and NSEC only:
+    /// the NS set there is the child's.
+    fn signed(&self, record: &Record) -> bool {
+        match self.place(&record.name) {
+            Place::Zone => true,
+            Place::Cut => matches!(record.rtype, RecordType::DS | RecordType::NSEC),
+            Place::Child => false,
+        }
+    }
+}
+
+/// The names the denial chain covers, in canonical order, with the types each has. Empty
+/// non-terminals are among them: they exist, so their NODATA answer needs a record that matches.
+fn chain_owners(
+    records: &[Record],
+    apex: &Name,
+    delegations: &Delegations,
+) -> Vec<(Name, Vec<u16>)> {
+    let mut owners: BTreeMap<Vec<Vec<u8>>, (Name, Vec<u16>)> = BTreeMap::new();
+    for record in records.iter().filter(|record| delegations.chained(record)) {
+        let (_, types) = owners
+            .entry(canonical_key(&record.name))
+            .or_insert_with(|| (record.name.clone(), Vec::new()));
+        if !types.contains(&record.rtype.0) {
+            types.push(record.rtype.0);
+        }
+    }
+    let apex_labels = apex.num_labels();
+    let names: Vec<Name> = owners.values().map(|(name, _)| name.clone()).collect();
+    for name in names {
+        if name.num_labels() < apex_labels || !name.suffix(apex_labels).eq_ignore_case(apex) {
             continue;
         }
-        for labels in origin_labels..name.num_labels() {
+        for labels in apex_labels..name.num_labels() {
             let ancestor = name.suffix(labels);
             owners
                 .entry(canonical_key(&ancestor))
                 .or_insert_with(|| (ancestor, Vec::new()));
         }
     }
-    let ordered: Vec<(Name, Vec<u16>)> = owners.into_values().collect();
-
-    match mode {
-        DenialMode::Nsec => out.extend(build_nsec_chain(&ordered, soa_min)),
-        DenialMode::Nsec3(params) => {
-            out.push(nsec3param_record(&signer.owner, params, soa_min));
-            out.extend(build_nsec3_chain(&signer.owner, &ordered, params, soa_min));
-        }
-    }
-
-    let mut sets: BTreeMap<(Vec<Vec<u8>>, u16), Vec<Record>> = BTreeMap::new();
-    for r in &out {
-        sets.entry((canonical_key(&r.name), r.rtype.0))
-            .or_default()
-            .push(r.clone());
-    }
-    let mut signable: Vec<&Vec<Record>> = Vec::new();
-    let reusable = ReusableSignatures::new(previous, signer, now);
-    for rrset in sets.values() {
-        let first = &rrset[0];
-        let scope = delegation_scope(&first.name);
-        if scope == 2 || scope == 1 && !matches!(first.rtype, RecordType::DS | RecordType::NSEC) {
-            continue;
-        }
-        match reusable.take(rrset) {
-            Some(sig) => out.push(sig),
-            None => signable.push(rrset),
-        }
-    }
-    sign_rrsets_into(&mut out, &signable, signer, now);
-    out
+    owners.into_values().collect()
 }
 
 /// Below this, starting threads costs more than signing in parallel.
