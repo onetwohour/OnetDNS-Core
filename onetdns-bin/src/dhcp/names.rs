@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use super::{shrink_map_if_sparse, Lease};
+use onetdns_core::shrink_if_sparse;
+
+use super::Lease;
 use crate::cache::KeyCounts;
 
 /// Longest hostname `valid_hostname` accepts.
@@ -208,8 +210,8 @@ impl LeaseNames {
     }
 
     pub(super) fn shrink_if_sparse(&mut self) {
-        shrink_map_if_sparse(&mut self.by_name.0);
-        shrink_map_if_sparse(&mut self.by_ip);
+        shrink_if_sparse(&mut self.by_name.0);
+        shrink_if_sparse(&mut self.by_ip);
     }
 }
 

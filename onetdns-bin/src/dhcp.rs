@@ -20,22 +20,11 @@ pub use socket::spawn_dhcp;
 pub(crate) use socket::MAX_REQUEST_BATCH;
 pub use store::read_reservations;
 
-use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 /// Cap on entries held in memory and in the state files.
 const MAX_STATE_ENTRIES: usize = 100_000;
-
-/// Shrinks a map left sparse by mass expiry or release.
-fn shrink_map_if_sparse<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
-    let len = map.len();
-    if len == 0 {
-        *map = HashMap::new();
-    } else if map.capacity() > len.saturating_mul(4).max(16) {
-        map.shrink_to(len.saturating_mul(2));
-    }
-}
 
 #[derive(Clone)]
 struct Lease {

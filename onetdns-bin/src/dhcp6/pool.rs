@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
 
-use onetdns_core::admission::shrink_if_sparse;
+use onetdns_core::shrink_if_sparse;
 use onetdns_core::{to_hex, unix_now};
 
 use super::message::{valid_duid, MAX_DUID_LEN};

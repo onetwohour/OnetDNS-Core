@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use onetdns_core::admission::{shrink_if_sparse, ClientCounts};
+use onetdns_core::admission::ClientCounts;
+use onetdns_core::shrink_if_sparse;
 use onetdns_core::tcp::DRAIN_LIMIT;
 use onetdns_core::udp::RecvWait;
 use onetdns_proto::Message;
@@ -465,9 +466,8 @@ impl<S: QuicService> ConnTable<S> {
         let now = Instant::now();
         self.conns
             .retain(|_, entry| now.duration_since(entry.last) < IDLE_TIMEOUT);
-        let conns = &self.conns;
         self.aliases
-            .retain(|_, primary| conns.contains_key(primary));
+            .retain(|_, primary| self.conns.contains_key(primary));
         self.clients.clear();
         for entry in self.conns.values() {
             self.clients.add(entry.peer.ip());

@@ -61,6 +61,9 @@ pub use secret::{split_url_credentials, SecretBytes, SecretString};
 pub use sharded::{Hashed, HashedMap, Sharded};
 pub use snapshot::{thread_slot, Snapshot, SnapshotCell};
 
+use std::collections::HashMap;
+use std::hash::Hash;
+
 /// Size classes of the thread-local allocator. A request is rounded up to one of these so that
 /// freed blocks of the same class can be reused.
 pub const ALLOC_SIZE_CLASSES: [usize; 12] =
@@ -96,6 +99,18 @@ impl<T: ?Sized> MutexExt<T> for std::sync::Mutex<T> {
     }
 }
 
+/// Returns bucket memory after a peak, shrinking only when sparse so it does not churn.
+pub fn shrink_if_sparse<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() {
+        map.shrink_to_fit();
+        return;
+    }
+    let target = map.len().saturating_mul(2).saturating_add(1);
+    if map.capacity() > target.saturating_mul(2) {
+        map.shrink_to(target);
+    }
+}
+
 /// Seconds since 1970; 0 when the clock reads earlier.
 pub fn unix_now() -> u64 {
     since_epoch().as_secs()
@@ -118,4 +133,26 @@ pub fn unix_now_ns() -> u64 {
 
 fn since_epoch() -> std::time::Duration {
     std::time::UNIX_EPOCH.elapsed().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_maps_release_reserved_buckets() {
+        let mut map = HashMap::new();
+        for key in 0..1024 {
+            map.insert(key, key);
+        }
+        let high_water = map.capacity();
+        map.retain(|key, _| *key == 0);
+        shrink_if_sparse(&mut map);
+        assert_eq!(map.get(&0), Some(&0));
+        assert!(map.capacity() < high_water);
+
+        map.clear();
+        shrink_if_sparse(&mut map);
+        assert_eq!(map.capacity(), 0);
+    }
 }

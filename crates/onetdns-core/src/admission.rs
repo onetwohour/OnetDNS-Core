@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};
 
+use crate::shrink_if_sparse;
+
 /// Concurrent connections per client, limited per address and per IPv6 /64. One IPv6 host usually
 /// holds a whole /64, so with only a per-address limit it could take every slot by changing
 /// addresses. A /64 is held to half the capacity rather than to the per-address limit, since the
@@ -61,18 +63,6 @@ impl ClientCounts {
     pub fn shrink(&mut self) {
         shrink_if_sparse(&mut self.addresses);
         shrink_if_sparse(&mut self.prefixes);
-    }
-}
-
-/// Returns bucket memory after a peak, shrinking only when sparse so it does not churn.
-pub fn shrink_if_sparse<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
-    if map.is_empty() {
-        map.shrink_to_fit();
-        return;
-    }
-    let target = map.len().saturating_mul(2).saturating_add(1);
-    if map.capacity() > target.saturating_mul(2) {
-        map.shrink_to(target);
     }
 }
 
@@ -180,22 +170,5 @@ mod tests {
             client_network(ip("192.0.2.1")),
             client_network(ip("192.0.2.2"))
         );
-    }
-
-    #[test]
-    fn sparse_maps_release_reserved_buckets() {
-        let mut map = HashMap::new();
-        for key in 0..1024 {
-            map.insert(key, key);
-        }
-        let high_water = map.capacity();
-        map.retain(|key, _| *key == 0);
-        shrink_if_sparse(&mut map);
-        assert_eq!(map.get(&0), Some(&0));
-        assert!(map.capacity() < high_water);
-
-        map.clear();
-        shrink_if_sparse(&mut map);
-        assert_eq!(map.capacity(), 0);
     }
 }

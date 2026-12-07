@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::shrink_map_if_sparse;
+use onetdns_core::shrink_if_sparse;
 
 /// The free addresses of a range, kept as runs so that finding one does not walk the used ones.
 pub(crate) struct FreeAddresses {
@@ -132,7 +132,7 @@ impl AddressUse {
     }
 
     pub(super) fn shrink_if_sparse(&mut self) {
-        shrink_map_if_sparse(&mut self.references);
+        shrink_if_sparse(&mut self.references);
     }
 
     #[cfg(test)]

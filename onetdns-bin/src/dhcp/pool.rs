@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-use onetdns_core::unix_now;
+use onetdns_core::{shrink_if_sparse, unix_now};
 
 use super::addresses::AddressUse;
 use super::message::{valid_hostname, ClientIdentity};
@@ -13,7 +13,7 @@ use super::names::{hostname_key, LeaseNameIndex, NameMap, MAX_HOSTNAME};
 use super::store::{
     lease_file_text, load_leases, read_reservations, write_leases, write_reservations,
 };
-use super::{shrink_map_if_sparse, DhcpConfig, Lease, MAX_STATE_ENTRIES};
+use super::{DhcpConfig, Lease, MAX_STATE_ENTRIES};
 
 /// An infinite lease on the wire stays infinite here.
 fn lease_expiry(now: u64, lease: u32) -> u64 {
@@ -86,7 +86,7 @@ impl Leases {
     }
 
     fn shrink_if_sparse(&mut self) {
-        shrink_map_if_sparse(&mut self.map);
+        shrink_if_sparse(&mut self.map);
         self.names.write().shrink_if_sparse();
     }
 }
@@ -383,8 +383,8 @@ impl LeasePool {
         });
         self.next_expiry = next_expiry;
         self.leases.shrink_if_sparse();
-        shrink_map_if_sparse(&mut self.offers);
-        shrink_map_if_sparse(&mut self.declined);
+        shrink_if_sparse(&mut self.offers);
+        shrink_if_sparse(&mut self.declined);
         self.address_use.shrink_if_sparse();
     }
 
@@ -667,7 +667,7 @@ impl LeasePool {
                 self.reserved_names.remove(&name, identity);
             }
             self.address_use.vacate(ip);
-            shrink_map_if_sparse(&mut self.reservations);
+            shrink_if_sparse(&mut self.reservations);
             self.address_use.shrink_if_sparse();
             self.save_static();
             true
