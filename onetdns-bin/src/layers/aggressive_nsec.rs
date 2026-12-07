@@ -17,7 +17,7 @@ use super::{
 };
 use crate::cache::ReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
-use proof::signed_proofs;
+use proof::{signed_proofs, Proof};
 use zone::{NsecZone, NsecZoneEntry};
 
 /// Written only with the store lock held.
@@ -62,61 +62,80 @@ impl AggressiveNsecLayer {
         }
     }
 
-    /// Stores validated denial proofs, skipping records with TTL 0, which would synthesize from an
-    /// already expired proof.
+    /// Stores the proofs of a validated denial so they answer for other names.
     fn maybe_cache(&self, response: &Message) {
-        if !response.header.authentic_data {
+        let Some((soa, negative_ttl)) = self.validated_denial(response) else {
             return;
+        };
+        let Some(records) = self.denial_records(response, soa, negative_ttl) else {
+            return;
+        };
+        let mut zone_name = [0u8; 257];
+        let Some(zone_name) = name_class_key(&soa.name, soa.class, &mut zone_name) else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(proofs) = signed_proofs(records, now) {
+            self.add_proofs(zone_name, &proofs, now);
+        }
+    }
+
+    /// The zone's SOA in a validated negative answer, and how long the denial may answer: its
+    /// negative TTL within the configured bounds, cut to the signatures' lifetime. None for any
+    /// other response, or when that time is zero.
+    fn validated_denial<'a>(&self, response: &'a Message) -> Option<(&'a Record, u32)> {
+        if !response.header.authentic_data {
+            return None;
         }
         let rcode = response.header.rcode;
         let negative = rcode == ResponseCode::NXDomain.0
             || (rcode == ResponseCode::NoError.0
                 && !crate::cache::has_requested_answer(response, &response.answers));
         if !negative {
-            return;
+            return None;
         }
-        let Some(signature_ttl) = crate::cache::dnssec_ttl_cap(
+        let signature_ttl = crate::cache::dnssec_ttl_cap(
             &response.answers,
             &response.authorities,
             &response.additionals,
-        ) else {
-            return;
-        };
-        if signature_ttl == 0 {
-            return;
-        }
-        let Some(qclass) = response.questions.first().map(|question| question.qclass) else {
-            return;
-        };
+        )?;
+        let qclass = response.questions.first()?.qclass;
         let mut soa_records = response
             .authorities
             .iter()
             .filter(|record| record.class == qclass && record.rtype == RecordType::SOA);
-        let Some(soa_record) = soa_records.next() else {
-            return;
-        };
+        let soa_record = soa_records.next()?;
         if soa_records.next().is_some() {
-            return;
+            return None;
         }
         let RData::Soa(soa) = &soa_record.rdata else {
-            return;
+            return None;
         };
         let negative_ttl = soa_record
             .ttl
             .min(soa.minimum)
             .clamp(self.neg_min_ttl, self.neg_max_ttl)
             .min(signature_ttl);
-        if negative_ttl == 0 {
-            return;
-        }
+        (negative_ttl != 0).then_some((soa_record, negative_ttl))
+    }
+
+    /// The SOA, NSEC and NSEC3 records of `soa`'s zone with the signatures over them, TTLs cut to
+    /// `negative_ttl`. None unless they prove this denial by themselves, or when one has TTL 0,
+    /// which would synthesize from an already expired proof.
+    fn denial_records(
+        &self,
+        response: &Message,
+        soa: &Record,
+        negative_ttl: u32,
+    ) -> Option<Vec<Record>> {
         let eligible: Vec<Record> = response
             .authorities
             .iter()
             .filter(|record| {
-                record.class == qclass
-                    && is_zone_ancestor(&soa_record.name, &record.name)
+                record.class == soa.class
+                    && is_zone_ancestor(&soa.name, &record.name)
                     && match record.rtype {
-                        RecordType::SOA => record.name.eq_ignore_case(&soa_record.name),
+                        RecordType::SOA => record.name.eq_ignore_case(&soa.name),
                         RecordType::NSEC | RecordType::NSEC3 => true,
                         RecordType::RRSIG => onetdns_dnssec::Rrsig::from_record(record)
                             .is_some_and(|signature| {
@@ -141,12 +160,10 @@ impl AggressiveNsecLayer {
             || eligible.len() > self.per_zone
             || eligible.iter().any(|record| record.ttl == 0)
         {
-            return;
+            return None;
         }
-        let Some(denied_name) = crate::cache::terminal_answer_name(response, &response.answers)
-        else {
-            return;
-        };
+        let denied_name = crate::cache::terminal_answer_name(response, &response.answers)?;
+        let qtype = response.questions.first()?.qtype;
         let nsec: Vec<Record> = eligible
             .iter()
             .filter(|record| record.rtype == RecordType::NSEC)
@@ -157,33 +174,24 @@ impl AggressiveNsecLayer {
             .filter(|record| record.rtype == RecordType::NSEC3)
             .cloned()
             .collect();
-        let denial_is_replayable = if rcode == ResponseCode::NXDomain.0 {
+        let replayable = if response.header.rcode == ResponseCode::NXDomain.0 {
             onetdns_dnssec::prove_name_nonexistent(&nsec, &denied_name)
                 || !nsec3_has_optout(&nsec3)
                     && onetdns_dnssec::prove_name_nonexistent_nsec3(&nsec3, &denied_name)
         } else {
-            onetdns_dnssec::prove_nodata(&nsec, &denied_name, response.questions[0].qtype.0)
-                || onetdns_dnssec::prove_nodata_nsec3(
-                    &nsec3,
-                    &denied_name,
-                    response.questions[0].qtype.0,
-                )
+            onetdns_dnssec::prove_nodata(&nsec, &denied_name, qtype.0)
+                || onetdns_dnssec::prove_nodata_nsec3(&nsec3, &denied_name, qtype.0)
         };
-        if !denial_is_replayable {
-            return;
-        }
-        let mut zone_name = [0u8; 257];
-        let Some(zone_name) = name_class_key(&soa_record.name, qclass, &mut zone_name) else {
-            return;
-        };
-        let now = Instant::now();
-        let Some(proofs) = signed_proofs(eligible, now) else {
-            return;
-        };
+        replayable.then_some(eligible)
+    }
+
+    /// Adds `proofs` to their zone, then keeps the zone within `per_zone` and the store within
+    /// `cap`.
+    fn add_proofs(&self, zone_name: &[u8], proofs: &[Arc<Proof>], now: Instant) {
         let build = |stored: Option<&NsecZone>| {
             let mut zone =
                 stored.map_or_else(NsecZoneEntry::default, |stored| stored.entry.clone());
-            for proof in &proofs {
+            for proof in proofs {
                 zone.put(proof.clone(), now);
             }
             if zone.records() > self.per_zone {
