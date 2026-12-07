@@ -685,6 +685,70 @@ fn ddns_deletes_keep_the_apex_soa_and_ns() {
 }
 
 #[test]
+/// With a policy, every update RR needs a rule that grants it, the SOA included: a key allowed to
+/// change some names must not rewrite the zone's serial and timers.
+fn ddns_policy_covers_every_update_record() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let (store, srv, _file) = ddns_fixture();
+    srv.edit_authority(|authority| {
+        authority.update_policy =
+            vec![UpdateRule::new(true, "*", "*.skip.test", vec![ApRt::A.0]).unwrap()];
+    });
+    let rcode = |records: Vec<ApRecord>| {
+        srv.handle(&ddns_update(records), &tcp)
+            .unwrap()
+            .header
+            .rcode
+    };
+    let host =
+        |rdata: ApRData| ApRecord::new(ApName::from_str("host.skip.test").unwrap(), 60, rdata);
+
+    assert_eq!(
+        rcode(vec![host(ApRData::A(Ipv4Addr::new(10, 0, 0, 9)))]),
+        ResponseCode::NoError.0,
+        "규칙이 허용한 갱신은 적용합니다"
+    );
+    assert_eq!(ddns_count(&store, "host.skip.test", ApRt::A), 1);
+    assert_eq!(
+        rcode(vec![host(ApRData::Txt(vec![b"host".to_vec()]))]),
+        ResponseCode::Refused.0,
+        "허용하지 않은 종류는 거부합니다"
+    );
+    assert_eq!(ddns_count(&store, "host.skip.test", ApRt::TXT), 0);
+
+    let serial = store.load().zones()[0].soa().serial;
+    let mut soa = store.load().zones()[0].axfr_records()[0].clone();
+    if let ApRData::Soa(s) = &mut soa.rdata {
+        s.serial = serial + 5;
+    }
+    assert_eq!(
+        rcode(vec![soa.clone()]),
+        ResponseCode::Refused.0,
+        "허용받지 않은 SOA 도 바꾸지 못합니다"
+    );
+    assert_eq!(store.load().zones()[0].soa().serial, serial);
+
+    srv.edit_authority(|authority| {
+        authority
+            .update_policy
+            .push(UpdateRule::new(true, "*", "skip.test", vec![ApRt::SOA.0]).unwrap());
+    });
+    assert_eq!(
+        rcode(vec![soa]),
+        ResponseCode::NoError.0,
+        "SOA 를 허용하는 규칙이 있으면 바꿀 수 있습니다"
+    );
+    assert_eq!(store.load().zones()[0].soa().serial, serial + 5);
+}
+
+#[test]
 /// RFC 2136 treats only the zone count and ZTYPE as format errors, and answers NOTAUTH when ZCLASS
 /// differs from the zone this server serves; FORMERR would make the requester think its message was
 /// broken when it picked the wrong server. Prerequisites check TTL before zone scope, per the RFC

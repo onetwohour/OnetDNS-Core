@@ -536,7 +536,7 @@ impl Change<'_> {
     }
 }
 
-/// The first update RR, other than an SOA, that the policy refuses. An empty policy refuses none.
+/// The first update RR the policy refuses. An empty policy refuses none.
 fn refused_by_policy<'a>(
     policy: &[UpdateRule],
     identity: Option<&ApName>,
@@ -547,7 +547,7 @@ fn refused_by_policy<'a>(
     }
     updates
         .iter()
-        .find(|u| u.rtype != ApRt::SOA && !update_granted(policy, identity, &u.name, u.rtype.0))
+        .find(|u| !update_granted(policy, identity, &u.name, u.rtype.0))
 }
 
 #[cfg(test)]
