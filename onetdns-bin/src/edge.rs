@@ -362,44 +362,35 @@ pub(crate) fn leases_json(
     use onetdns_core::MutexExt;
     let now = onetdns_core::unix_now();
     let esc = onetdns_core::json::escape;
-    let v4_items: Vec<String> = match v4 {
-        Some(p) => p
-            .lock_recover()
-            .snapshot()
-            .iter()
-            .map(|l| {
-                let identity = onetdns_core::json::escape(&l.identity.to_text());
-                let mac = mac::mac_text(l.mac);
-                let vn =
-                    vendor.lookup(l.mac).map(esc).unwrap_or_else(|| "null".to_string());
-                let host =
-                    l.hostname.as_deref().map(esc).unwrap_or_else(|| "null".to_string());
-                let time = lease_time_json(l.expiry_unix, now);
-                format!(
-                    "{{\"ip\":\"{}\",\"identity\":{identity},\"mac\":\"{mac}\",\"vendor\":{vn},\"hostname\":{host},{time}}}",
-                    l.ip
-                )
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    let v6_items: Vec<String> = match v6 {
-        Some(p) => p
-            .lock_recover()
-            .snapshot()
-            .iter()
-            .map(|l| {
-                let duid = onetdns_core::to_hex(&l.duid);
-                let iaid = onetdns_core::to_hex(&l.iaid);
-                let time = lease_time_json(l.expiry_unix, now);
-                format!(
-                    "{{\"ip\":\"{}\",\"duid\":\"{duid}\",\"iaid\":\"{iaid}\",{time}}}",
-                    l.ip
-                )
-            })
-            .collect(),
-        None => Vec::new(),
-    };
+    // The pools answer clients while their leases are formatted.
+    let v4 = v4.map_or_else(Vec::new, |pool| pool.lock_recover().snapshot());
+    let v6 = v6.map_or_else(Vec::new, |pool| pool.lock_recover().snapshot());
+    let v4_items: Vec<String> = v4
+        .iter()
+        .map(|l| {
+            let identity = esc(&l.identity.to_text());
+            let mac = mac::mac_text(l.mac);
+            let vn = vendor.lookup(l.mac).map(esc).unwrap_or_else(|| "null".to_string());
+            let host = l.hostname.as_deref().map(esc).unwrap_or_else(|| "null".to_string());
+            let time = lease_time_json(l.expiry_unix, now);
+            format!(
+                "{{\"ip\":\"{}\",\"identity\":{identity},\"mac\":\"{mac}\",\"vendor\":{vn},\"hostname\":{host},{time}}}",
+                l.ip
+            )
+        })
+        .collect();
+    let v6_items: Vec<String> = v6
+        .iter()
+        .map(|l| {
+            let duid = onetdns_core::to_hex(&l.duid);
+            let iaid = onetdns_core::to_hex(&l.iaid);
+            let time = lease_time_json(l.expiry_unix, now);
+            format!(
+                "{{\"ip\":\"{}\",\"duid\":\"{duid}\",\"iaid\":\"{iaid}\",{time}}}",
+                l.ip
+            )
+        })
+        .collect();
     format!(
         "{{\"v4\":[{}],\"v6\":[{}]}}",
         v4_items.join(","),
@@ -416,9 +407,8 @@ pub(crate) fn static_reservations_json(pool: Option<&Arc<Mutex<dhcp::LeasePool>>
         return "{\"available\":false,\"reservations\":[]}".to_string();
     };
     let esc = onetdns_core::json::escape;
-    let items: Vec<String> = pool
-        .lock_recover()
-        .reservations()
+    let reservations = pool.lock_recover().reservations();
+    let items: Vec<String> = reservations
         .iter()
         .map(|r| {
             let identity = esc(&r.identity.to_text());
