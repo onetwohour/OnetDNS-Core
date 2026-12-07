@@ -502,6 +502,189 @@ fn ddns_skips_only_the_conflicting_record() {
 }
 
 #[test]
+/// Each RFC 2136 prerequisite fails with its own rcode, and a malformed one is a format error.
+/// Either way the zone stays as it was.
+fn ddns_prerequisites_fail_with_their_own_rcode() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let (store, srv, _file) = ddns_fixture();
+    let pre = |owner: &str, class: u16, rtype: ApRt| ApRecord {
+        name: ApName::from_str(owner).unwrap(),
+        rtype,
+        class: DnsClass(class),
+        ttl: 0,
+        rdata: ApRData::Unknown(rtype.0, vec![]),
+    };
+    let any = ApRt(255);
+    let mut timed = pre("multi.skip.test", 255, ApRt::A);
+    timed.ttl = 1;
+    let mut valued = pre("multi.skip.test", 255, ApRt::A);
+    valued.rdata = ApRData::A(Ipv4Addr::new(10, 0, 0, 2));
+    let ok = ResponseCode::NoError.0;
+    let form = ResponseCode::FormErr.0;
+    let cases = [
+        ("있는 RRset", vec![pre("multi.skip.test", 255, ApRt::A)], ok),
+        (
+            "없는 RRset 은 NXRRSET",
+            vec![pre("multi.skip.test", 255, ApRt::AAAA)],
+            8,
+        ),
+        ("있는 이름", vec![pre("multi.skip.test", 255, any)], ok),
+        (
+            "없는 이름은 NXDOMAIN",
+            vec![pre("absent.skip.test", 255, any)],
+            3,
+        ),
+        (
+            "없어야 할 이름",
+            vec![pre("absent.skip.test", 254, any)],
+            ok,
+        ),
+        (
+            "있는 이름은 YXDOMAIN",
+            vec![pre("multi.skip.test", 254, any)],
+            6,
+        ),
+        (
+            "없어야 할 RRset",
+            vec![pre("multi.skip.test", 254, ApRt::AAAA)],
+            ok,
+        ),
+        (
+            "있는 RRset 은 YXRRSET",
+            vec![pre("multi.skip.test", 254, ApRt::A)],
+            7,
+        ),
+        ("TTL 이 0 이 아님", vec![timed], form),
+        ("ANY 선행조건에 RDATA", vec![valued], form),
+        (
+            "IN 선행조건에 ANY 종류",
+            vec![pre("multi.skip.test", 1, any)],
+            form,
+        ),
+        (
+            "알 수 없는 클래스",
+            vec![pre("multi.skip.test", 3, ApRt::A)],
+            form,
+        ),
+        (
+            "금지된 종류",
+            vec![pre("multi.skip.test", 255, ApRt(250))],
+            form,
+        ),
+        (
+            "한 RRset 에 서로 다른 클래스",
+            vec![
+                pre("multi.skip.test", 255, ApRt::A),
+                pre("multi.skip.test", 254, ApRt::A),
+            ],
+            form,
+        ),
+    ];
+    for (label, prerequisites, rcode) in cases {
+        let mut update = ddns_update(vec![]);
+        update.answers = prerequisites;
+        assert_eq!(
+            srv.handle(&update, &tcp).unwrap().header.rcode,
+            rcode,
+            "{label}"
+        );
+        assert_eq!(
+            store.load().zones()[0].soa().serial,
+            10,
+            "{label}: 영역은 그대로입니다"
+        );
+    }
+}
+
+#[test]
+/// RFC 2136 deletes leave the apex SOA and NS in place, since a zone without them cannot be served.
+/// Elsewhere a delete removes the whole name, one RRset, or one RR.
+fn ddns_deletes_keep_the_apex_soa_and_ns() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let (store, srv, _file) = ddns_server(
+        "$ORIGIN skip.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\n@ IN TXT \"apex\"\nns IN A 10.0.0.1\nmulti IN A 10.0.0.2\nmulti IN A 10.0.0.3\nhost IN A 10.0.0.4\nhost IN TXT \"host\"\n",
+        "skip.test",
+    );
+    let delete = |owner: &str, class: u16, rtype: ApRt, rdata: ApRData| ApRecord {
+        name: ApName::from_str(owner).unwrap(),
+        rtype,
+        class: DnsClass(class),
+        ttl: 0,
+        rdata,
+    };
+    let empty = |rtype: ApRt| ApRData::Unknown(rtype.0, vec![]);
+    let apply = |record: ApRecord| {
+        assert_eq!(
+            srv.handle(&ddns_update(vec![record]), &tcp)
+                .unwrap()
+                .header
+                .rcode,
+            ResponseCode::NoError.0
+        );
+    };
+    let soa = store.load().zones()[0].axfr_records()[0].rdata.clone();
+
+    for record in [
+        delete("skip.test", 255, ApRt::SOA, empty(ApRt::SOA)),
+        delete("skip.test", 255, ApRt::NS, empty(ApRt::NS)),
+        delete("skip.test", 254, ApRt::SOA, soa),
+    ] {
+        apply(record);
+        assert_eq!(
+            store.load().zones()[0].soa().serial,
+            10,
+            "정점의 SOA 와 NS 를 지우는 요청은 건너뜁니다"
+        );
+    }
+
+    apply(delete("skip.test", 255, ApRt(255), empty(ApRt(255))));
+    assert_eq!(
+        ddns_count(&store, "skip.test", ApRt::TXT),
+        0,
+        "정점의 다른 데이터는 지웁니다"
+    );
+    assert_eq!(ddns_count(&store, "skip.test", ApRt::SOA), 1);
+    assert_eq!(ddns_count(&store, "skip.test", ApRt::NS), 1);
+
+    apply(delete("multi.skip.test", 255, ApRt::A, empty(ApRt::A)));
+    assert_eq!(
+        ddns_count(&store, "multi.skip.test", ApRt::A),
+        0,
+        "RRset 을 통째로 지웁니다"
+    );
+
+    let host_a = ApRData::A(Ipv4Addr::new(10, 0, 0, 4));
+    apply(delete("host.skip.test", 254, ApRt::A, host_a));
+    assert_eq!(
+        ddns_count(&store, "host.skip.test", ApRt::A),
+        0,
+        "지정한 RR 을 지웁니다"
+    );
+    assert_eq!(ddns_count(&store, "host.skip.test", ApRt::TXT), 1);
+
+    apply(delete("host.skip.test", 255, ApRt(255), empty(ApRt(255))));
+    assert_eq!(
+        ddns_count(&store, "host.skip.test", ApRt::TXT),
+        0,
+        "이름의 RRset 을 모두 지웁니다"
+    );
+}
+
+#[test]
 /// RFC 2136 treats only the zone count and ZTYPE as format errors, and answers NOTAUTH when ZCLASS
 /// differs from the zone this server serves; FORMERR would make the requester think its message was
 /// broken when it picked the wrong server. Prerequisites check TTL before zone scope, per the RFC
