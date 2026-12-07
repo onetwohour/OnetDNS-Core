@@ -1,5 +1,7 @@
 //! Catalog zones (RFC 9432): the one this server publishes, and the members of one it follows.
 
+use onetdns_core::unix_now;
+
 pub(crate) fn catalog_members(records: &[onetdns_proto::Record], catalog: &str) -> Vec<String> {
     let catalog = catalog.trim_end_matches('.').to_ascii_lowercase();
     let zones_suffix = format!(".zones.{catalog}");
@@ -17,6 +19,35 @@ pub(crate) fn catalog_members(records: &[onetdns_proto::Record], catalog: &str) 
     out
 }
 
+/// The catalog zone this server publishes as `catalog`, listing every other zone in `store`. None
+/// when it cannot be built.
+pub(super) fn catalog_zone(
+    store: &onetdns_authority::ZoneStore,
+    catalog: &str,
+) -> Option<onetdns_authority::Zone> {
+    let Ok(origin) = onetdns_proto::Name::from_str(catalog) else {
+        onetdns_core::error!(event = "authority.catalog_name_invalid", catalog = %catalog, "Invalid catalog zone name");
+        return None;
+    };
+    let apex = origin.to_ascii_lower();
+    let members: Vec<String> = store
+        .zones()
+        .iter()
+        .map(|zone| zone.origin().to_ascii_lower())
+        .filter(|member| *member != apex)
+        .collect();
+    match build_catalog_zone(&origin, &members, catalog_serial(unix_now())) {
+        Ok(zone) => {
+            onetdns_core::info!(event = "authority.catalog_published", catalog = %catalog, members = members.len(), "Published catalog DNS zone");
+            Some(zone)
+        }
+        Err(error) => {
+            onetdns_core::error!(event = "authority.catalog_build_failed", catalog = %catalog, %error, "Could not build the catalog DNS zone");
+            None
+        }
+    }
+}
+
 /// Must not change between builds: a consumer resets a member whose ID changes. Zero keys and the
 /// 0xff terminator keep the IDs earlier releases published.
 fn catalog_member_id(member: &str) -> String {
@@ -29,11 +60,11 @@ fn catalog_member_id(member: &str) -> String {
 /// The catalog is rebuilt with every zone store rebuild. With an unchanged serial, consumers
 /// checking only the SOA would not fetch new members, so the serial comes from the clock and keeps
 /// rising.
-pub(crate) fn catalog_serial(now: u64) -> u32 {
+fn catalog_serial(now: u64) -> u32 {
     (now & u64::from(u32::MAX)) as u32
 }
 
-pub(super) fn build_catalog_zone(
+fn build_catalog_zone(
     origin: &onetdns_proto::Name,
     members: &[String],
     serial: u32,
@@ -77,6 +108,7 @@ pub(super) fn build_catalog_zone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zones::testing::tiny_zone;
 
     #[test]
     /// Values earlier releases published; a consumer resets every member whose ID changes.
@@ -104,6 +136,20 @@ mod tests {
             r.name.to_ascii_lower() == "version.catalog.example"
                 && matches!(&r.rdata, onetdns_proto::RData::Txt(t) if t == &vec![b"2".to_vec()])
         }));
+    }
+
+    #[test]
+    /// A zone named like the catalog is not its own member.
+    fn the_published_catalog_lists_every_other_zone() {
+        let mut store = onetdns_authority::ZoneStore::new();
+        for origin in ["b.test", "a.test", "catalog.test"] {
+            store.add(tiny_zone(origin, 1));
+        }
+        let catalog = catalog_zone(&store, "Catalog.Test.").unwrap();
+        assert_eq!(
+            catalog_members(&catalog.axfr_records(), "catalog.test"),
+            ["a.test", "b.test"]
+        );
     }
 
     #[test]

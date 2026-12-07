@@ -3,9 +3,8 @@
 
 use onetdns_authority::source::SourceDigest;
 use onetdns_config::Config;
-use onetdns_core::unix_now;
 
-use super::catalog::{build_catalog_zone, catalog_serial};
+use super::catalog::catalog_zone;
 use super::sources::{zone_source_specs, ZoneSourceSpec};
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 use crate::secondary::load_secondary_cache;
@@ -26,128 +25,105 @@ pub(crate) fn build_zone_store(
     zone_signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
     current: Option<&onetdns_authority::ZoneStore>,
 ) -> Result<ZoneBuild, String> {
-    let mut store = onetdns_authority::ZoneStore::new();
-    for z in &cfg.zones {
-        let path = z
-            .file
-            .as_ref()
-            .ok_or_else(|| format!("DNS zone '{}' has no file setting", z.origin))?;
-        let text = onetdns_authority::source::read_zone_text(path).map_err(|error| {
-            format!("Could not read DNS zone file '{}': {error}", path.display())
-        })?;
-        let origin = if z.origin.is_empty() { "." } else { &z.origin };
-        let zone = onetdns_authority::parse_zone(&text, origin).map_err(|error| {
-            format!(
-                "Could not parse DNS zone file '{}': {error}",
-                path.display()
-            )
-        })?;
-        let zone = if z.dnssec_sign {
-            let signer = zone_signers
-                .iter()
-                .find(|(signer_origin, _)| signer_origin.eq_ignore_case(zone.origin()))
-                .map(|(_, signer)| signer)
-                .ok_or_else(|| {
-                    format!(
-                        "Could not prepare the signing keys for DNS zone '{}'",
-                        z.origin
-                    )
-                })?;
-            sign_authority_zone(zone, signer)
-                .ok_or_else(|| format!("Could not sign DNS zone '{}'", z.origin))?
-        } else {
-            zone
-        };
-        if !zonemd_ok(&zone, ZonemdPolicy::of(cfg)) {
-            return Err(format!(
-                "ZONEMD verification failed for DNS zone '{}'",
-                z.origin
-            ));
-        }
-        onetdns_core::info!(event = "authority.zones_loaded_config", origin = %zone.origin().to_ascii_lower(), "Loaded authoritative DNS zone from the configuration file");
-        // Signing builds a new zone, so the source digest is attached after it.
-        store.add(zone.with_source_digest(SourceDigest::of(text.as_bytes())));
-    }
-
     let zonemd = ZonemdPolicy::of(cfg);
+    let mut store = onetdns_authority::ZoneStore::new();
+    for zone in &cfg.zones {
+        store.add(configured_zone(zone, zone_signers, zonemd)?);
+    }
     let mut sources = zone_source_specs(cfg);
     for spec in &mut sources {
-        let Some(source) = &spec.source else {
-            continue;
-        };
-        let read_at = std::time::SystemTime::now();
-        match source.load() {
-            Ok(read) => {
-                spec.read_at = Some(read_at);
-                for zone in read.zones().iter().filter(|zone| zonemd_ok(zone, zonemd)) {
-                    onetdns_core::info!(event = "authority.zones_loaded_source", origin = %zone.origin().to_ascii_lower(), source = %source.describe(), "Loaded authoritative DNS zone");
-                    store.add(zone.clone().with_source_name(spec.name.clone()));
-                }
-            }
-            Err(error) => {
-                onetdns_core::error!(event = "authority.source_read_failed", source = %source.describe(), %error, "Could not read DNS zones; keeping the zones this source gave before and retrying");
-                let kept = current
-                    .into_iter()
-                    .flat_map(|current| current.zones())
-                    .filter(|zone| zone.source_name() == Some(&*spec.name));
-                for zone in kept.filter(|zone| zonemd_ok(zone, zonemd)) {
-                    store.add(zone.clone());
-                }
-            }
-        }
+        spec.load_into(&mut store, zonemd, current);
     }
-
-    for s in &cfg.secondary {
-        let Some(primary) = s.primary else {
-            onetdns_core::warn!(event = "authority.secondary_no_primary", origin = %s.origin, "Skipped a secondary zone that has no primary server");
-            continue;
-        };
-        let origin = match onetdns_proto::Name::from_str(&s.origin) {
-            Ok(n) => n,
-            Err(_) => {
-                onetdns_core::error!(event = "authority.secondary_name_invalid", origin = %s.origin, "Invalid secondary DNS zone name");
-                continue;
-            }
-        };
-        let key = tsig::find(tsig_keys, s.tsig_key.as_deref());
-        if s.tsig_key.is_some() && key.is_none() {
-            onetdns_core::error!(event = "authority.secondary_tsig_missing", origin = %s.origin, "Skipped a secondary zone whose TSIG key was not found");
-            continue;
-        }
-        if let Some(zone) = load_secondary_cache(s, cfg, &origin) {
-            onetdns_core::info!(event = "authority.secondary_cache_path_missing", origin = %s.origin, file = %s.file.as_ref().expect("The secondary DNS zone cache path must be set").display(), "Restored saved secondary DNS zone and scheduled its refresh");
+    for secondary in &cfg.secondary {
+        if let Some(zone) = saved_secondary_zone(secondary, cfg, tsig_keys) {
             store.add(zone);
-            continue;
         }
-        onetdns_core::info!(event = "authority.secondary_initial_transfer_scheduled", origin = %s.origin, %primary, "Scheduled the first transfer of secondary DNS zone in the background");
     }
-
-    if let Some(cat) = &cfg.catalog_serve {
-        match onetdns_proto::Name::from_str(cat) {
-            Ok(cat_origin) => {
-                let cat_lc = cat_origin.to_ascii_lower();
-                let members: Vec<String> = store
-                    .zones()
-                    .iter()
-                    .map(|z| z.origin().to_ascii_lower())
-                    .filter(|o| o != &cat_lc)
-                    .collect();
-                match build_catalog_zone(&cat_origin, &members, catalog_serial(unix_now())) {
-                    Ok(z) => {
-                        onetdns_core::info!(event = "authority.catalog_published", catalog = %cat, members = members.len(), "Published catalog DNS zone");
-                        store.add(z);
-                    }
-                    Err(e) => {
-                        onetdns_core::error!(event = "authority.catalog_build_failed", catalog = %cat, error = %e, "Could not build the catalog DNS zone")
-                    }
-                }
-            }
-            Err(_) => {
-                onetdns_core::error!(event = "authority.catalog_name_invalid", catalog = %cat, "Invalid catalog zone name")
-            }
-        }
+    // The catalog lists every zone added above, so it comes last.
+    let catalog = cfg.catalog_serve.as_deref();
+    if let Some(zone) = catalog.and_then(|name| catalog_zone(&store, name)) {
+        store.add(zone);
     }
     Ok(ZoneBuild { store, sources })
+}
+
+/// A zone file the config names, signed when the config asks for it. Unlike a zone source, a file
+/// that cannot be loaded fails the build, so a configured zone never disappears silently.
+fn configured_zone(
+    config: &onetdns_config::ZoneConfig,
+    zone_signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
+    zonemd: ZonemdPolicy,
+) -> Result<onetdns_authority::Zone, String> {
+    let path = config
+        .file
+        .as_ref()
+        .ok_or_else(|| format!("DNS zone '{}' has no file setting", config.origin))?;
+    let text = onetdns_authority::source::read_zone_text(path)
+        .map_err(|error| format!("Could not read DNS zone file '{}': {error}", path.display()))?;
+    let origin = if config.origin.is_empty() {
+        "."
+    } else {
+        &config.origin
+    };
+    let zone = onetdns_authority::parse_zone(&text, origin).map_err(|error| {
+        format!(
+            "Could not parse DNS zone file '{}': {error}",
+            path.display()
+        )
+    })?;
+    let zone = if config.dnssec_sign {
+        let signer = zone_signers
+            .iter()
+            .find(|(signer_origin, _)| signer_origin.eq_ignore_case(zone.origin()))
+            .map(|(_, signer)| signer)
+            .ok_or_else(|| {
+                format!(
+                    "Could not prepare the signing keys for DNS zone '{}'",
+                    config.origin
+                )
+            })?;
+        sign_authority_zone(zone, signer)
+            .ok_or_else(|| format!("Could not sign DNS zone '{}'", config.origin))?
+    } else {
+        zone
+    };
+    if !zonemd_ok(&zone, zonemd) {
+        return Err(format!(
+            "ZONEMD verification failed for DNS zone '{}'",
+            config.origin
+        ));
+    }
+    onetdns_core::info!(event = "authority.zones_loaded_config", origin = %zone.origin().to_ascii_lower(), "Loaded authoritative DNS zone from the configuration file");
+    // Signing builds a new zone, so the source digest is attached after it.
+    Ok(zone.with_source_digest(SourceDigest::of(text.as_bytes())))
+}
+
+/// The saved copy of a secondary zone, served until its refresh replaces it. None when no usable
+/// copy is saved, or when a setting rules the zone out.
+fn saved_secondary_zone(
+    secondary: &onetdns_config::SecondaryZone,
+    cfg: &Config,
+    tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+) -> Option<onetdns_authority::Zone> {
+    let Some(primary) = secondary.primary else {
+        onetdns_core::warn!(event = "authority.secondary_no_primary", origin = %secondary.origin, "Skipped a secondary zone that has no primary server");
+        return None;
+    };
+    let Ok(origin) = onetdns_proto::Name::from_str(&secondary.origin) else {
+        onetdns_core::error!(event = "authority.secondary_name_invalid", origin = %secondary.origin, "Invalid secondary DNS zone name");
+        return None;
+    };
+    let key = tsig::find(tsig_keys, secondary.tsig_key.as_deref());
+    if secondary.tsig_key.is_some() && key.is_none() {
+        onetdns_core::error!(event = "authority.secondary_tsig_missing", origin = %secondary.origin, "Skipped a secondary zone whose TSIG key was not found");
+        return None;
+    }
+    if let Some(zone) = load_secondary_cache(secondary, cfg, &origin) {
+        onetdns_core::info!(event = "authority.secondary_cache_path_missing", origin = %secondary.origin, file = %secondary.file.as_ref().expect("The secondary DNS zone cache path must be set").display(), "Restored saved secondary DNS zone and scheduled its refresh");
+        return Some(zone);
+    }
+    onetdns_core::info!(event = "authority.secondary_initial_transfer_scheduled", origin = %secondary.origin, %primary, "Scheduled the first transfer of secondary DNS zone in the background");
+    None
 }
 
 #[cfg(test)]

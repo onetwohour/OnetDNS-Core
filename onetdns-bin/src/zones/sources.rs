@@ -205,6 +205,41 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
     Some(src)
 }
 
+impl ZoneSourceSpec {
+    /// Reads the source into a store being built and records when the read began, so its watcher
+    /// continues from there. A source that cannot be read keeps the zones it gave `current`.
+    pub(super) fn load_into(
+        &mut self,
+        store: &mut onetdns_authority::ZoneStore,
+        zonemd: ZonemdPolicy,
+        current: Option<&onetdns_authority::ZoneStore>,
+    ) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let read_at = std::time::SystemTime::now();
+        match source.load() {
+            Ok(read) => {
+                self.read_at = Some(read_at);
+                for zone in read.zones().iter().filter(|zone| zonemd_ok(zone, zonemd)) {
+                    onetdns_core::info!(event = "authority.zones_loaded_source", origin = %zone.origin().to_ascii_lower(), source = %source.describe(), "Loaded authoritative DNS zone");
+                    store.add(zone.clone().with_source_name(self.name.clone()));
+                }
+            }
+            Err(error) => {
+                onetdns_core::error!(event = "authority.source_read_failed", source = %source.describe(), %error, "Could not read DNS zones; keeping the zones this source gave before and retrying");
+                let kept = current
+                    .into_iter()
+                    .flat_map(|current| current.zones())
+                    .filter(|zone| zone.source_name() == Some(&*self.name));
+                for zone in kept.filter(|zone| zonemd_ok(zone, zonemd)) {
+                    store.add(zone.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Rereads one source when it changes and applies the difference to the store.
 struct SourceWatch {
     name: Arc<str>,
