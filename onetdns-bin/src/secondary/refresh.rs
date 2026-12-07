@@ -16,7 +16,7 @@ use super::cache::{mark_secondary_refresh, secondary_last_refresh};
 use super::ixfr::{ixfr_fetch_prepared, IxfrFetchResult};
 use super::probe::SecondarySoaProber;
 use super::xfr::{xfr_error_is_notimp, PreparedXfrIo};
-use super::{secondary_entry_is_current, SecondaryRefreshJob, XferEntry};
+use super::{secondary_entry_is_current, SecondaryRefreshJob, XferEntry, XferRole};
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
 use crate::notify::NotifySender;
@@ -44,6 +44,7 @@ enum SecondaryXferOutcome {
     Zone(Box<onetdns_authority::Zone>, SecondaryXferKind),
     Catalog {
         serial: u32,
+        /// Sorted, without duplicates.
         members: Vec<String>,
     },
 
@@ -76,7 +77,7 @@ fn run_prepared_secondary_transfer(
     if entry.tsig_key.is_some() && key.is_none() {
         return Err("Could not find the TSIG key for the secondary zone".to_string());
     }
-    if entry.is_catalog {
+    if entry.is_catalog() {
         let records = axfr_fetch_prepared(&origin, key, prepared)?;
         return Ok(SecondaryXferOutcome::Catalog {
             serial: remote_serial,
@@ -124,7 +125,7 @@ fn complete_secondary_refresh(
     result: Result<SecondaryXferOutcome, String>,
     entries: &mut Vec<XferEntry>,
     sched: &mut std::collections::HashMap<String, (u64, u64)>,
-    cat_state: &mut std::collections::HashMap<String, (u32, Vec<String>)>,
+    cat_state: &mut std::collections::HashMap<String, u32>,
     ready: &mut std::collections::VecDeque<(SecondaryRefreshJob, u32)>,
     xfr_origins: &mut std::collections::HashSet<String>,
     urgent: &mut std::collections::HashSet<String>,
@@ -196,44 +197,52 @@ fn complete_secondary_refresh(
             }
         }
         Ok(SecondaryXferOutcome::Catalog { serial, members }) => {
-            let old = cat_state
-                .get(&job.entry.origin)
-                .map(|(_, members)| members.clone())
-                .unwrap_or_default();
-            for gone in old.iter().filter(|member| !members.contains(member)) {
-                entries.retain(|entry| entry.origin != *gone);
-                sched.remove(gone);
-                urgent.remove(gone);
-                xfr_origins.remove(gone);
-                ready.retain(|(ready_job, _)| ready_job.entry.origin != *gone);
-                if let Ok(origin) = onetdns_proto::Name::from_str(gone) {
-                    remove_zone(store, &mut journal.lock_recover(), &origin);
+            let catalog = &job.entry.origin;
+            let mut gone = std::collections::HashSet::new();
+            entries.retain(|entry| {
+                let leaves = matches!(&entry.role, XferRole::Member(owner) if owner == catalog)
+                    && members.binary_search(&entry.origin).is_err();
+                if leaves {
+                    gone.insert(entry.origin.clone());
                 }
-                onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %job.entry.origin, member = %gone, "Removed a DNS zone that left the catalog");
+                !leaves
+            });
+            ready.retain(|(ready_job, _)| !gone.contains(&ready_job.entry.origin));
+            for origin in &gone {
+                sched.remove(origin);
+                urgent.remove(origin);
+                xfr_origins.remove(origin);
+                if let Ok(name) = onetdns_proto::Name::from_str(origin) {
+                    remove_zone(store, &mut journal.lock_recover(), &name);
+                }
+                onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %catalog, member = %origin, "Removed a DNS zone that left the catalog");
             }
-            for added in members.iter().filter(|member| !old.contains(member)) {
-                if entries.iter().any(|entry| entry.origin == *added) {
-                    continue;
-                }
+            let known: std::collections::HashSet<&str> =
+                entries.iter().map(|entry| entry.origin.as_str()).collect();
+            let added: Vec<String> = members
+                .into_iter()
+                .filter(|member| !known.contains(member.as_str()))
+                .collect();
+            for origin in added {
+                onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %catalog, member = %origin, "Found a new DNS zone in the catalog");
+                sched.insert(origin.clone(), (completed, completed));
                 entries.push(XferEntry {
-                    origin: added.clone(),
+                    origin,
                     file: None,
                     primary: job.entry.primary,
                     port: job.entry.port,
                     tsig_key: job.entry.tsig_key.clone(),
-                    is_catalog: false,
+                    role: XferRole::Member(catalog.clone()),
                 });
-                sched.insert(added.clone(), (completed, completed));
-                onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %job.entry.origin, member = %added, "Found a new DNS zone in the catalog");
             }
-            cat_state.insert(job.entry.origin.clone(), (serial, members));
+            cat_state.insert(catalog.clone(), serial);
             ok = true;
         }
         Ok(SecondaryXferOutcome::NeedsFullTransfer { .. }) => {
             onetdns_core::warn!(event = "authority.secondary_axfr_refused", origin = %job.entry.origin, primary = %job.entry.primary, "AXFR retry was also refused with NOTIMP; retrying next refresh");
         }
         Err(error) => {
-            let event = if job.entry.is_catalog {
+            let event = if job.entry.is_catalog() {
                 "authority.catalog_axfr_failed"
             } else {
                 "authority.secondary_transfer_failed"
@@ -336,11 +345,11 @@ fn spawn_secondary_refresh_with_timeout(
     let entries: Vec<XferEntry> = cfg
         .secondary
         .iter()
-        .filter_map(|secondary| XferEntry::from_cfg(secondary, false))
+        .filter_map(|secondary| XferEntry::from_cfg(secondary, XferRole::Zone))
         .chain(
             cfg.catalog
                 .iter()
-                .filter_map(|catalog| XferEntry::from_cfg(catalog, true)),
+                .filter_map(|catalog| XferEntry::from_cfg(catalog, XferRole::Catalog)),
         )
         .collect();
     let prober = SecondarySoaProber::new(&entries)?;
@@ -351,7 +360,7 @@ fn spawn_secondary_refresh_with_timeout(
         let mut entries = entries;
         let mut prober = prober;
         let mut sched: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut cat_state: HashMap<String, (u32, Vec<String>)> = HashMap::new();
+        let mut cat_state: HashMap<String, u32> = HashMap::new();
         let mut active: Vec<ActiveSecondaryXfer> = Vec::new();
         let mut admission = SecondaryXfrAdmission::default();
         let mut prepared = std::collections::VecDeque::<PreparedSecondaryXfr>::new();
@@ -465,8 +474,8 @@ fn spawn_secondary_refresh_with_timeout(
                         )
                     })
                     .unwrap_or((300, 60, 86_400));
-                let catalog_serial = cat_state.get(&entry.origin).map(|(serial, _)| *serial);
-                let current_serial = if entry.is_catalog {
+                let catalog_serial = cat_state.get(&entry.origin).copied();
+                let current_serial = if entry.is_catalog() {
                     catalog_serial
                 } else {
                     current.map(|zone| zone.soa().serial)
@@ -550,15 +559,13 @@ fn spawn_secondary_refresh_with_timeout(
                         continue;
                     }
                 };
-                let current = if job.entry.is_catalog {
+                let current = if job.entry.is_catalog() {
                     None
                 } else {
                     store.load().zone_exact(&origin).cloned()
                 };
-                job.current_serial = if job.entry.is_catalog {
-                    cat_state
-                        .get(&job.entry.origin)
-                        .map(|(serial, _)| *serial)
+                job.current_serial = if job.entry.is_catalog() {
+                    cat_state.get(&job.entry.origin).copied()
                 } else {
                     current.as_ref().map(|zone| zone.soa().serial)
                 };
@@ -648,15 +655,13 @@ fn spawn_secondary_refresh_with_timeout(
                         continue;
                     }
                 };
-                let latest_current = if job.entry.is_catalog {
+                let latest_current = if job.entry.is_catalog() {
                     None
                 } else {
                     store.load().zone_exact(&origin).cloned()
                 };
-                let latest_serial = if job.entry.is_catalog {
-                    cat_state
-                        .get(&job.entry.origin)
-                        .map(|(serial, _)| *serial)
+                let latest_serial = if job.entry.is_catalog() {
+                    cat_state.get(&job.entry.origin).copied()
                 } else {
                     latest_current.as_ref().map(|zone| zone.soa().serial)
                 };

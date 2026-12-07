@@ -94,7 +94,7 @@ fn axfr_progress_extends_the_total_deadline() {
         primary: address.ip(),
         port: address.port(),
         tsig_key: None,
-        is_catalog: false,
+        role: XferRole::Zone,
     };
     let job = SecondaryRefreshJob {
         entry,
@@ -220,7 +220,7 @@ fn ixfr_notimp_asks_the_coordinator_for_a_full_transfer() {
         primary: address.ip(),
         port: address.port(),
         tsig_key: None,
-        is_catalog: false,
+        role: XferRole::Zone,
     };
     let (prepared, reservation) = prepared_xfr_io(address, build_ixfr_query(&current).unwrap());
     let outcome =
@@ -951,4 +951,112 @@ fn secondary_xfr_admission_test_server(
         stream.write_all(&response_wire).unwrap();
     });
     (address, server)
+}
+
+#[test]
+fn catalog_removes_only_the_members_it_configured() {
+    let entry = |origin: &str, role: XferRole| XferEntry {
+        origin: origin.to_string(),
+        file: None,
+        primary: "192.0.2.53".parse().unwrap(),
+        port: 53,
+        tsig_key: None,
+        role,
+    };
+    let configured = entry("static.test", XferRole::Zone);
+    let catalog_a = entry("a.catalog.test", XferRole::Catalog);
+    let catalog_b = entry("b.catalog.test", XferRole::Catalog);
+    let mut entries = vec![configured, catalog_a.clone(), catalog_b.clone()];
+    let mut zones = onetdns_authority::ZoneStore::new();
+    for origin in ["static.test", "own.test", "shared.test"] {
+        zones.add(
+            onetdns_authority::parse_zone(
+                &format!("$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"),
+                origin,
+            )
+            .unwrap(),
+        );
+    }
+    let store = onetdns_core::SnapshotCell::from_pointee(zones);
+    let journal = ZoneJournals::default();
+    let config = Config::default();
+    let (mut sched, mut cat_state, mut ready) = Default::default();
+    let (mut xfr_origins, mut urgent) = Default::default();
+    let mut apply =
+        |entries: &mut Vec<XferEntry>, catalog: &XferEntry, serial, members: &[&str]| {
+            let job = SecondaryRefreshJob {
+                entry: catalog.clone(),
+                current_serial: None,
+                had_zone: false,
+                last_ok: unix_now(),
+                refresh: 300,
+                retry: 60,
+                expire: 86_400,
+                priority: false,
+                force_axfr: false,
+            };
+            let members = members.iter().map(|member| member.to_string()).collect();
+            complete_secondary_refresh(
+                job,
+                Ok(SecondaryXferOutcome::Catalog { serial, members }),
+                entries,
+                &mut sched,
+                &mut cat_state,
+                &mut ready,
+                &mut xfr_origins,
+                &mut urgent,
+                &store,
+                &journal,
+                &NotifySender::disabled(),
+                &config,
+            );
+        };
+    let origins = |entries: &[XferEntry]| {
+        let mut origins: Vec<String> = entries.iter().map(|entry| entry.origin.clone()).collect();
+        origins.sort();
+        origins
+    };
+    let served = |origin: &str| {
+        store
+            .load()
+            .zone_exact(&onetdns_proto::Name::from_str(origin).unwrap())
+            .is_some()
+    };
+
+    apply(
+        &mut entries,
+        &catalog_a,
+        1,
+        &["own.test", "shared.test", "static.test"],
+    );
+    apply(&mut entries, &catalog_b, 1, &["shared.test"]);
+    assert_eq!(
+        origins(&entries),
+        [
+            "a.catalog.test",
+            "b.catalog.test",
+            "own.test",
+            "shared.test",
+            "static.test"
+        ],
+        "이미 있는 영역은 카탈로그가 다시 설정하지 않습니다"
+    );
+
+    apply(&mut entries, &catalog_b, 2, &[]);
+    assert!(
+        served("shared.test") && origins(&entries).contains(&"shared.test".to_string()),
+        "다른 카탈로그가 설정한 영역은 이 카탈로그에서 빠져도 남아야 합니다(RFC 9432)"
+    );
+
+    apply(&mut entries, &catalog_a, 2, &[]);
+    assert_eq!(
+        origins(&entries),
+        ["a.catalog.test", "b.catalog.test", "static.test"],
+        "카탈로그가 설정한 영역만 카탈로그와 함께 빠집니다"
+    );
+    assert!(
+        served("static.test"),
+        "설정 파일의 세컨더리 영역은 카탈로그에서 빠져도 지우지 않습니다(RFC 9432)"
+    );
+    assert!(!served("own.test") && !served("shared.test"));
 }

@@ -453,13 +453,13 @@ impl SecondaryXfrAdmission {
 
         let current = if job.force_axfr { None } else { current };
         let boundary = match current.as_ref() {
-            Some(current) if !job.entry.is_catalog => {
+            Some(current) if !job.entry.is_catalog() => {
                 SecondaryXfrBoundary::Ixfr(IxfrSequence::new(current))
             }
             _ => SecondaryXfrBoundary::Axfr(AxfrSequence::new(&origin)),
         };
         let mut query = match current.as_ref() {
-            Some(current) if !job.entry.is_catalog => match build_ixfr_query(current) {
+            Some(current) if !job.entry.is_catalog() => match build_ixfr_query(current) {
                 Ok(query) => query,
                 Err(error) => return Err(Box::new((job, error))),
             },

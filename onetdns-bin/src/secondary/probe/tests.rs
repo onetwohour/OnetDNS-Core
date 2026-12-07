@@ -1,4 +1,5 @@
 use super::*;
+use crate::secondary::XferRole;
 
 /// Uses the real serial prober.
 fn probe_soa_serial(
@@ -12,7 +13,7 @@ fn probe_soa_serial(
         primary: address.ip(),
         port: address.port(),
         tsig_key: key.as_ref().map(|key| key.name.to_ascii_lower()),
-        is_catalog: false,
+        role: XferRole::Zone,
     };
     let keys: Vec<_> = key.into_iter().collect();
     let mut prober = SecondarySoaProber::new(std::slice::from_ref(&entry)).unwrap();
@@ -173,7 +174,7 @@ fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
         primary: address.ip(),
         port: address.port(),
         tsig_key: None,
-        is_catalog: false,
+        role: XferRole::Zone,
     };
     let mut prober = SecondarySoaProber::new(std::slice::from_ref(&entry)).unwrap();
     let started = prober.start(

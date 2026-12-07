@@ -21,13 +21,21 @@ struct XferEntry {
     primary: std::net::IpAddr,
     port: u16,
     tsig_key: Option<String>,
+    role: XferRole,
+}
 
-    /// Holds the member zones.
-    is_catalog: bool,
+#[derive(Clone, PartialEq, Eq)]
+enum XferRole {
+    /// A secondary zone from the config.
+    Zone,
+    /// A catalog zone from the config; it lists member zones instead of being served.
+    Catalog,
+    /// A zone the named catalog listed. RFC 9432: it leaves with that catalog only.
+    Member(String),
 }
 
 impl XferEntry {
-    fn from_cfg(s: &onetdns_config::SecondaryZone, is_catalog: bool) -> Option<XferEntry> {
+    fn from_cfg(s: &onetdns_config::SecondaryZone, role: XferRole) -> Option<XferEntry> {
         Some(XferEntry {
             origin: onetdns_proto::Name::from_str(&s.origin)
                 .ok()?
@@ -36,8 +44,12 @@ impl XferEntry {
             primary: s.primary?,
             port: s.primary_port.unwrap_or(53),
             tsig_key: s.tsig_key.clone(),
-            is_catalog,
+            role,
         })
+    }
+
+    fn is_catalog(&self) -> bool {
+        self.role == XferRole::Catalog
     }
 }
 
@@ -75,7 +87,7 @@ mod tests {
             tsig_key: None,
         };
         assert_eq!(
-            XferEntry::from_cfg(&config, false).unwrap().origin,
+            XferEntry::from_cfg(&config, XferRole::Zone).unwrap().origin,
             "mixed.secondary.test"
         );
     }
@@ -88,7 +100,7 @@ mod tests {
             primary: "192.0.2.53".parse().unwrap(),
             port: 53,
             tsig_key: Some("transfer-key".to_string()),
-            is_catalog: false,
+            role: XferRole::Zone,
         };
         let job = SecondaryRefreshJob {
             entry: entry.clone(),

@@ -7,7 +7,7 @@ use onetdns_core::unix_now;
 use crate::secondary::admission::SecondaryXfrAdmission;
 use crate::secondary::axfr::axfr_fetch_prepared;
 use crate::secondary::xfr::PreparedXfrIo;
-use crate::secondary::{SecondaryRefreshJob, XferEntry};
+use crate::secondary::{SecondaryRefreshJob, XferEntry, XferRole};
 
 /// Uses the real nonblocking listener; a test-only receive path would test only itself and
 /// leave the real listener's deadlines and checks untested.
@@ -24,7 +24,7 @@ pub(super) fn admitted_xfr(
             primary: address.ip(),
             port: address.port(),
             tsig_key: None,
-            is_catalog: false,
+            role: XferRole::Zone,
         },
         current_serial: None,
         had_zone: current.is_some(),

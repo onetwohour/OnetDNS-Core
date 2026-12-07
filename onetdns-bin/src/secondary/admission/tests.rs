@@ -2,6 +2,7 @@ use super::*;
 use onetdns_core::unix_now;
 
 use crate::secondary::testing::{axfr_fetch, axfr_test_server};
+use crate::secondary::XferRole;
 
 #[test]
 fn axfr_slow_drip_cannot_extend_transfer_deadline() {
@@ -41,7 +42,7 @@ fn forced_axfr_retry_ignores_the_ixfr_base_zone() {
         primary: address.ip(),
         port: address.port(),
         tsig_key: None,
-        is_catalog: false,
+        role: XferRole::Zone,
     };
     let job = |force_axfr| SecondaryRefreshJob {
         entry: entry.clone(),
