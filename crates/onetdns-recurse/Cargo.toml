@@ -13,6 +13,7 @@ onetdns-core.workspace = true
 
 [dev-dependencies]
 p256 = { workspace = true }
+onetdns-dnssec = { workspace = true, features = ["denial-test-proofs"] }
 onetdns-tls.workspace = true
 rcgen = "0.13"
 

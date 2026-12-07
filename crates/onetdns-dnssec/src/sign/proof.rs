@@ -1,4 +1,6 @@
-//! Picks from a signed zone's chain the NSEC or NSEC3 records that prove one negative answer.
+//! Picks from a signed zone's chain the NSEC or NSEC3 records that prove one negative answer, so
+//! tests can check a signed zone the way a validator would. Answers take their proofs from the
+//! zone's denial index in `onetdns_authority`.
 
 use onetdns_proto::{Name, Record, RecordType};
 

@@ -2,11 +2,13 @@
 //! the validator uses, so the two cannot drift apart.
 
 mod denial_chain;
+#[cfg(any(test, feature = "denial-test-proofs"))]
 mod proof;
 mod reuse;
 mod signer;
 
 pub use denial_chain::{DenialMode, Nsec3Params};
+#[cfg(any(test, feature = "denial-test-proofs"))]
 pub use proof::{pick_denial_nsec3, pick_denial_nsecs};
 pub use signer::{zsk_dnskey_from_pkcs8_pem, SignAlgorithm, ZoneSigner};
 
