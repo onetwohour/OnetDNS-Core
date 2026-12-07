@@ -5,8 +5,9 @@ use std::sync::{Barrier, Mutex};
 use std::time::Duration;
 
 use onetdns_core::MutexExt;
-use onetdns_proto::{Name, RData, Record, RecordType};
+use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 
+use crate::cache::flight::MAX_CLIENT_FLIGHTS;
 use crate::cache::testing::{rec, soa};
 use crate::cache::{FlightKey, MAX_CACHED_REQUEST_WIRE};
 
@@ -90,6 +91,27 @@ impl Resolver for ReferralAnswer {
     }
 }
 
+/// A positive answer that also carries its zone's SOA.
+struct AnswerWithSoa;
+
+impl Resolver for AnswerWithSoa {
+    fn resolve(&self, request: &Message) -> Option<Message> {
+        let question = request.questions.first()?;
+        let mut response = Message::default();
+        response.header.id = request.header.id;
+        response.header.response = true;
+        response.header.recursion_available = true;
+        response.questions = request.questions.clone();
+        response.answers.push(Record::new(
+            question.name.clone(),
+            86_400,
+            RData::A(Ipv4Addr::new(203, 0, 113, 10)),
+        ));
+        response.authorities.push(soa("example", 86_400, 86_400));
+        Some(response)
+    }
+}
+
 /// NODATA after a CNAME, with the SOA that proves it.
 struct CnameNodataAnswer;
 
@@ -169,6 +191,17 @@ fn cname_to_nodata_uses_negative_ttl_cap_for_proof() {
 }
 
 #[test]
+/// An SOA beside the answer does not make it negative.
+fn answer_with_soa_uses_positive_ttl_cap() {
+    let layer = CacheLayer::new(Arc::new(AnswerWithSoa), 128, 1, 0, 120, 0, 5);
+    let request = Message::query(12, Name::from_str("www.example").unwrap(), RecordType::A);
+
+    let response = layer.resolve(&request).expect("SOA가 붙은 응답");
+    assert_eq!(response.answers[0].ttl, 120);
+    assert_eq!(response.authorities[0].ttl, 120);
+}
+
+#[test]
 fn concurrent_identical_client_queries_share_one_resolution() {
     let calls = Arc::new(AtomicUsize::new(0));
     let layer = Arc::new(
@@ -188,28 +221,84 @@ fn concurrent_identical_client_queries_share_one_resolution() {
     let start = Arc::new(Barrier::new(3));
     let mut handles = Vec::new();
 
-    for id in [0x1001, 0x1002] {
+    for (id, name) in [(0x1001, "shared.example"), (0x1002, "SHARED.example")] {
         let layer = layer.clone();
         let start = start.clone();
         handles.push(std::thread::spawn(move || {
-            let request =
-                Message::query(id, Name::from_str("shared.example").unwrap(), RecordType::A);
+            let mut request = Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
+            request.header.checking_disabled = true;
             start.wait();
-            layer.resolve(&request).expect("shared response")
+            let response = layer.resolve(&request).expect("shared response");
+            (request, response)
         }));
     }
 
     start.wait();
-    let responses: Vec<Message> = handles
+    let exchanges: Vec<(Message, Message)> = handles
         .into_iter()
         .map(|handle| handle.join().expect("client worker"))
         .collect();
 
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(responses[0].header.id, 0x1001);
-    assert_eq!(responses[1].header.id, 0x1002);
-    assert_eq!(responses[0].answers.len(), 1);
-    assert_eq!(responses[1].answers.len(), 1);
+    for (request, response) in &exchanges {
+        assert_eq!(response.header.id, request.header.id);
+        assert_eq!(
+            response.questions[0].name, request.questions[0].name,
+            "질문은 대소문자까지 요청과 같아야 합니다"
+        );
+        assert!(
+            response.header.recursion_desired && response.header.checking_disabled,
+            "RD와 CD는 요청에서 와야 합니다"
+        );
+        assert_eq!(response.answers.len(), 1);
+    }
+}
+
+#[test]
+fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
+    let (recorder, stats) = onetdns_control::channel(
+        64,
+        64,
+        3600,
+        onetdns_control::RecorderOpts {
+            querylog: false,
+            anonymize: None,
+            ignored: vec![],
+            stats_retention_secs: 3600,
+        },
+        onetdns_control::PersistOpts::default(),
+    );
+    let layer = CacheLayer::new(Arc::new(LongTtlAnswer), 128, 1, 0, 120, 0, 60)
+        .with_recorder(Some(recorder));
+    let mut first = Message::query(1, Name::from_str("shape.example").unwrap(), RecordType::A);
+    first.header.checking_disabled = true;
+    layer.resolve(&first).expect("첫 응답");
+    let mut second = Message::query(
+        0x2222,
+        Name::from_str("ShApE.example").unwrap(),
+        RecordType::A,
+    );
+    second.header.checking_disabled = true;
+
+    let hit = layer.resolve(&second).expect("캐시 응답");
+
+    let snapshot = stats.metrics.snapshot();
+    assert_eq!(
+        (snapshot.cache_lookups, snapshot.cache_hits),
+        (2, 1),
+        "미스 하나와 적중 하나로 세야 합니다"
+    );
+    let header = hit.header;
+    assert_eq!(header.id, 0x2222);
+    assert_eq!(
+        hit.questions[0].name, second.questions[0].name,
+        "질문은 대소문자까지 요청과 같아야 합니다"
+    );
+    assert!(header.response && header.recursion_available && !header.authoritative);
+    assert!(
+        header.recursion_desired && header.checking_disabled,
+        "RD와 CD는 요청에서 와야 합니다"
+    );
 }
 
 #[test]
@@ -230,12 +319,10 @@ fn same_thread_leader_flight_is_bypassed_not_joined() {
     .with_positive_cache(false);
 
     let request = Message::query(7, Name::from_str("nest.example").unwrap(), RecordType::A);
-    let key = layer
-        .flights
-        .hashed(FlightKey::from_request(&request).unwrap());
-
-    let leader_flight = Arc::new(ClientFlight::new());
-    layer.flights.lock_for(&key).map.insert(key, leader_flight);
+    let key = FlightKey::from_request(&request).unwrap();
+    let Joined::Leader(_leader) = layer.flights.join(key) else {
+        panic!("첫 질의는 리더여야 합니다");
+    };
 
     let response = layer.resolve(&request).expect("bypassed resolution");
     assert_eq!(response.answers.len(), 1);
@@ -264,7 +351,7 @@ fn oversized_or_malformed_cache_keys_bypass_cache_but_still_resolve() {
     ));
     assert!(layer.resolve(&oversized).is_some());
     assert_eq!(layer.cache.len(), 0);
-    assert!(layer.flights.each().all(|flights| flights.map.is_empty()));
+    assert_eq!(layer.flights.len(), 0);
 
     let mut malformed = Message::query(2, Name::from_str("bad.example").unwrap(), RecordType::A);
     malformed.header.rcode = 0x1000;
@@ -299,7 +386,7 @@ fn non_query_envelopes_bypass_cache_state() {
     assert!(layer.resolve(&request).is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(layer.cache.len(), 0);
-    assert!(layer.flights.each().all(|flights| flights.map.is_empty()));
+    assert_eq!(layer.flights.len(), 0);
 }
 
 #[test]
@@ -317,20 +404,7 @@ fn client_singleflight_table_is_bounded_and_overflow_bypasses_it() {
         60,
     )
     .with_positive_cache(false);
-    let mut index = 0usize;
-    for mut flights in layer.flights.each() {
-        while flights.map.len() < flights.cap {
-            flights.map.insert(
-                layer
-                    .flights
-                    .hashed(FlightKey::from_normalized_bytes(Box::new(
-                        index.to_be_bytes(),
-                    ))),
-                Arc::new(ClientFlight::new()),
-            );
-            index += 1;
-        }
-    }
+    let _leaders = layer.flights.fill();
 
     let request = Message::query(
         7,
@@ -339,14 +413,7 @@ fn client_singleflight_table_is_bounded_and_overflow_bypasses_it() {
     );
     assert!(layer.resolve(&request).is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        layer
-            .flights
-            .each()
-            .map(|flights| flights.map.len())
-            .sum::<usize>(),
-        MAX_CLIENT_FLIGHTS
-    );
+    assert_eq!(layer.flights.len(), MAX_CLIENT_FLIGHTS);
 }
 
 #[test]

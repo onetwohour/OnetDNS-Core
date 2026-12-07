@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use onetdns_proto::{Message, Name, RData, Record, RecordType, Soa};
 
-use super::key::NormalizedRequestKey;
+use super::answer::reply;
+use super::key::{FlightKey, NormalizedRequestKey};
 use super::store::NativeCache;
 
 pub(super) fn rec(name: &str, ttl: u32) -> Record {
@@ -57,15 +58,11 @@ pub(super) fn soa(name: &str, ttl: u32, minimum: u32) -> Record {
 
 /// Reads and writes as a test names them: by request, under the current generation.
 impl NativeCache {
-    pub(super) fn get(
-        &self,
-        request: &Message,
-    ) -> Option<(u16, Vec<Record>, Vec<Record>, Vec<Record>, bool)> {
+    pub(super) fn get(&self, request: &Message) -> Option<Message> {
         let key = NormalizedRequestKey::from_request(request)?;
-        self.get_by_key(key.as_slice())
+        self.answer(key.as_slice(), request)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn put(
         &self,
         request: &Message,
@@ -74,21 +71,12 @@ impl NativeCache {
         authorities: &[Record],
         additionals: &[Record],
         authentic: bool,
-        neg_soa_min: Option<u32>,
     ) {
-        let Some(key) = Self::key(request) else {
+        let Some(key) = FlightKey::from_request(request) else {
             return;
         };
-        self.put_by_key(
-            self.epoch(),
-            &key,
-            request,
-            rcode,
-            answers,
-            authorities,
-            additionals,
-            authentic,
-            neg_soa_min,
-        );
+        let sections = [answers.to_vec(), authorities.to_vec(), additionals.to_vec()];
+        let response = reply(request, rcode, authentic, sections);
+        self.store(self.epoch(), &key, request, &response);
     }
 }

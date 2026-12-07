@@ -6,9 +6,8 @@ use std::time::Instant;
 use onetdns_core::MutexExt;
 use onetdns_proto::Message;
 
-use super::answer::{cached_message, neg_soa_minimum};
 use super::entry::{Entry, LocalWireMarker};
-use super::key::NormalizedRequestKey;
+use super::key::{FlightKey, NormalizedRequestKey};
 use super::store::{CacheEpoch, NativeCache};
 
 #[derive(Clone)]
@@ -138,7 +137,7 @@ impl CacheHandle {
 
     /// Marks the slot as answered by a fixed address, so promotion can tell it from other answers.
     pub(crate) fn ensure_local_wire_candidate(&self, request: &Message) {
-        let Some(key) = NativeCache::key(request) else {
+        let Some(key) = FlightKey::from_request(request) else {
             return;
         };
         let (shard, hash) = self.cache.place(key.as_slice());
@@ -169,7 +168,7 @@ impl CacheHandle {
         request: &Message,
         wire: crate::wirecache::WireEntry,
     ) -> bool {
-        let Some(key) = NativeCache::key(request) else {
+        let Some(key) = FlightKey::from_request(request) else {
             return false;
         };
         self.cache
@@ -184,31 +183,14 @@ impl CacheHandle {
     /// For other lanes, which look up only the cache.
     pub(crate) fn lane_response(&self, request: &Message) -> Option<Message> {
         let key = NormalizedRequestKey::from_request(request)?;
-        let (rcode, answers, authorities, additionals, ad) =
-            self.cache.get_by_key(key.as_slice())?;
-        Some(cached_message(
-            request,
-            rcode,
-            answers,
-            authorities,
-            additionals,
-            ad,
-        ))
+        self.cache.answer(key.as_slice(), request)
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
     /// For other lanes, which look up only remembered failures.
     pub(crate) fn lane_failure(&self, request: &Message) -> Option<Message> {
         let key = NormalizedRequestKey::from_request(request)?;
-        let rcode = self.cache.failure_hit(key.as_slice())?;
-        Some(cached_message(
-            request,
-            rcode,
-            vec![],
-            vec![],
-            vec![],
-            false,
-        ))
+        self.cache.failure(key.as_slice(), request)
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -220,20 +202,9 @@ impl CacheHandle {
 
     /// `epoch` is taken before the resolution that built `response` started.
     pub fn store(&self, epoch: CacheEpoch, request: &Message, response: &Message) {
-        let Some(key) = NativeCache::key(request) else {
-            return;
-        };
-        self.cache.put_by_key(
-            epoch,
-            &key,
-            request,
-            response.header.rcode,
-            &response.answers,
-            &response.authorities,
-            &response.additionals,
-            response.header.authentic_data,
-            neg_soa_minimum(request, response),
-        );
+        if let Some(key) = FlightKey::from_request(request) {
+            self.cache.store(epoch, &key, request, response);
+        }
     }
 }
 

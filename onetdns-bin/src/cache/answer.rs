@@ -3,12 +3,13 @@
 //! name. Responses are built from cached content, and a shared result gets this request's ID and
 //! question.
 
-use std::collections::HashSet;
+use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
 
-use onetdns_proto::{Message, Name, RData, Record, RecordType};
+/// A longer alias chain counts as unanswered, and so does a loop.
+const MAX_ALIASES: usize = 16;
 
 /// Subtracts the elapsed time and drops expired records.
-pub(crate) fn age_records(records: &mut Vec<Record>, elapsed_secs: u64) {
+pub(super) fn age_records(records: &mut Vec<Record>, elapsed_secs: u64) {
     records.retain_mut(|record| {
         let remaining = u64::from(record.ttl).saturating_sub(elapsed_secs);
         if remaining == 0 {
@@ -28,29 +29,16 @@ pub(crate) fn has_requested_answer(request: &Message, answers: &[Record]) -> boo
         return false;
     };
     let mut current = question.name.clone();
-    let mut seen = HashSet::new();
-    for _ in 0..16 {
-        let alias = match next_alias(&current, question.qclass, answers) {
-            Ok(alias) => alias,
-            Err(()) => return false,
+    for _ in 0..MAX_ALIASES {
+        let Ok(alias) = next_alias(&current, question.qclass, answers) else {
+            return false;
         };
-        let at_current = |record: &Record| record.name.eq_ignore_case(&current);
-        if question.qtype == RecordType::ANY {
-            if answers
-                .iter()
-                .any(|record| record.class == question.qclass && at_current(record))
-            {
-                return true;
-            }
-        } else if answers.iter().any(|record| {
+        if answers.iter().any(|record| {
             record.class == question.qclass
                 && record.name.eq_ignore_case(&current)
-                && record.rtype == question.qtype
+                && (question.qtype == RecordType::ANY || record.rtype == question.qtype)
         }) {
             return true;
-        }
-        if !seen.insert(current.canonical_key()) {
-            return false;
         }
         let Some(next) = alias else {
             return false;
@@ -63,11 +51,7 @@ pub(crate) fn has_requested_answer(request: &Message, answers: &[Record]) -> boo
 pub(crate) fn terminal_answer_name(request: &Message, answers: &[Record]) -> Option<Name> {
     let question = request.questions.first()?;
     let mut current = question.name.clone();
-    let mut seen = HashSet::new();
-    for _ in 0..16 {
-        if !seen.insert(current.canonical_key()) {
-            return None;
-        }
+    for _ in 0..MAX_ALIASES {
         match next_alias(&current, question.qclass, answers) {
             Ok(Some(next)) => current = next,
             Ok(None) => return Some(current),
@@ -84,35 +68,32 @@ fn next_alias(
     qclass: onetdns_proto::DnsClass,
     answers: &[Record],
 ) -> Result<Option<Name>, ()> {
-    let mut cname: Option<Name> = None;
+    let mut cname: Option<&Name> = None;
     for record in answers {
         if record.class != qclass || !record.name.eq_ignore_case(current) {
             continue;
         }
         if let RData::Cname(target) = &record.rdata {
-            if cname
-                .as_ref()
-                .is_some_and(|existing| !existing.eq_ignore_case(target))
-            {
+            if cname.is_some_and(|existing| !existing.eq_ignore_case(target)) {
                 return Err(());
             }
-            cname = Some(target.clone());
+            cname = Some(target);
         }
     }
-    if cname.is_some()
-        && answers.iter().any(|record| {
+    if let Some(target) = cname {
+        let beside_the_alias = answers.iter().any(|record| {
             record.class == qclass
                 && record.name.eq_ignore_case(current)
                 && !matches!(
                     record.rtype,
                     RecordType::CNAME | RecordType::RRSIG | RecordType::NSEC
                 )
-        })
-    {
-        return Err(());
-    }
-    if cname.is_some() {
-        return Ok(cname);
+        });
+        return if beside_the_alias {
+            Err(())
+        } else {
+            Ok(Some(target.clone()))
+        };
     }
 
     let Some(record) = answers
@@ -154,7 +135,7 @@ fn next_alias(
 
 /// Only authority records covering the queried name count; accepting unrelated ones would let
 /// anyone plant a nonexistence answer in this cache.
-pub(crate) fn relevant_negative_soa_minimum(
+pub(super) fn negative_soa_minimum(
     request: &Message,
     answers: &[Record],
     authorities: &[Record],
@@ -178,40 +159,42 @@ pub(crate) fn relevant_negative_soa_minimum(
         .min()
 }
 
-pub(crate) fn neg_soa_minimum(request: &Message, msg: &Message) -> Option<u32> {
-    relevant_negative_soa_minimum(request, &msg.answers, &msg.authorities)
-}
-
 /// Without this request's ID and question, the client would not recognize the answer as its own.
-pub(crate) fn retarget_response(mut response: Message, request: &Message) -> Message {
+pub(super) fn retarget(response: &mut Message, request: &Message) {
     response.header.id = request.header.id;
     response.header.opcode = request.header.opcode;
     response.header.recursion_desired = request.header.recursion_desired;
     response.header.checking_disabled = request.header.checking_disabled;
-    response.questions = request.questions.clone();
-    response
+    response.questions.clone_from(&request.questions);
 }
 
-pub(crate) fn cached_message(
-    req: &Message,
+/// A response to `request` carrying `rcode` and the answer, authority and additional records.
+pub(super) fn reply(
+    request: &Message,
     rcode: u16,
-    answers: Vec<Record>,
-    authorities: Vec<Record>,
-    additionals: Vec<Record>,
     authentic: bool,
+    [answers, authorities, additionals]: [Vec<Record>; 3],
 ) -> Message {
-    let mut m = Message::default();
-    m.header.id = req.header.id;
-    m.header.response = true;
-    m.header.opcode = req.header.opcode;
-    m.header.recursion_desired = req.header.recursion_desired;
-    m.header.recursion_available = true;
-    m.header.checking_disabled = req.header.checking_disabled;
-    m.header.rcode = rcode;
-    m.header.authentic_data = authentic;
-    m.questions = req.questions.clone();
-    m.answers = answers;
-    m.authorities = authorities;
-    m.additionals = additionals;
-    m
+    Message {
+        header: Header {
+            id: request.header.id,
+            response: true,
+            opcode: request.header.opcode,
+            authoritative: false,
+            truncated: false,
+            recursion_desired: request.header.recursion_desired,
+            recursion_available: true,
+            authentic_data: authentic,
+            checking_disabled: request.header.checking_disabled,
+            rcode,
+        },
+        questions: request.questions.clone(),
+        answers,
+        authorities,
+        additionals,
+    }
+}
+
+pub(super) fn servfail(request: &Message) -> Message {
+    reply(request, ResponseCode::ServFail.0, false, Default::default())
 }

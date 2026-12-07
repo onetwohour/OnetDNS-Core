@@ -3,24 +3,28 @@ use onetdns_proto::{Name, RData};
 
 use crate::cache::testing::{rec, rrsig, soa};
 
+/// Moves the stored answer for `request` `secs` seconds into the past.
+fn backdate(cache: &NativeCache, request: &Message, secs: u64) {
+    let key = CacheKey::from_request(request).unwrap();
+    let mut shard = cache.place(key.as_slice()).0.lock_recover();
+    let Entry::Structured(entry) = shard.get_mut(&key).unwrap() else {
+        panic!("직접 삽입한 응답은 구조화 항목이어야 합니다");
+    };
+    Arc::get_mut(entry).unwrap().inserted = Instant::now() - Duration::from_secs(secs);
+}
+
 #[test]
 fn positive_hit_decrements_ttl() {
     let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
     let name = Name::from_str("example.com").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
-    c.put(
-        &request,
-        0,
-        &[rec("example.com", 100)],
-        &[],
-        &[],
-        false,
-        None,
-    );
-    let (rcode, answers, _, _, _) = c
+    c.put(&request, 0, &[rec("example.com", 100)], &[], &[], false);
+    let Message {
+        header, answers, ..
+    } = c
         .get(&Message::query(1, name.clone(), RecordType::A))
         .expect("적중");
-    assert_eq!(rcode, 0);
+    assert_eq!(header.rcode, 0);
     assert_eq!(answers.len(), 1);
     assert!(answers[0].ttl <= 100 && answers[0].ttl >= 1);
 }
@@ -33,7 +37,7 @@ fn shard_count_and_total_entries_never_exceed_configured_capacity() {
             let name = format!("entry-{index}.capacity.test");
             let request =
                 Message::query(index as u16, Name::from_str(&name).unwrap(), RecordType::A);
-            cache.put(&request, 0, &[rec(&name, 300)], &[], &[], false, None);
+            cache.put(&request, 0, &[rec(&name, 300)], &[], &[], false);
         }
     }
 
@@ -60,11 +64,16 @@ fn negative_cached() {
     let name = Name::from_str("nx.test").unwrap();
     let authority = vec![soa("nx.test", 60, 60)];
     let request = Message::query(1, name.clone(), RecordType::A);
-    c.put(&request, 3, &[], &authority, &[], false, Some(60));
-    let (rcode, answers, authorities, _, _) = c
+    c.put(&request, 3, &[], &authority, &[], false);
+    let Message {
+        header,
+        answers,
+        authorities,
+        ..
+    } = c
         .get(&Message::query(1, name.clone(), RecordType::A))
         .expect("음성 적중");
-    assert_eq!(rcode, 3);
+    assert_eq!(header.rcode, 3);
     assert!(answers.is_empty());
     assert_eq!(authorities.len(), 1, "음성 SOA 보존");
 }
@@ -86,7 +95,6 @@ fn authenticated_cache_is_capped_by_rrsig_expiration() {
         &[],
         &[],
         true,
-        None,
     );
     assert!(
         cache.get(&request).is_none(),
@@ -98,16 +106,26 @@ fn authenticated_cache_is_capped_by_rrsig_expiration() {
         &request,
         ResponseCode::NoError.0,
         &[answer, signature],
-        &[],
-        &[],
+        &[rec("ns.example.test", 3600)],
+        &[rec("glue.example.test", 3600)],
         true,
-        None,
     );
-    let (_, answers, _, _, authentic) = cache.get(&request).expect("서명 AD 응답 캐시");
-    assert!(authentic);
+    let Message {
+        header,
+        answers,
+        authorities,
+        additionals,
+        ..
+    } = cache.get(&request).expect("서명 AD 응답 캐시");
+    assert!(header.authentic_data);
+    let records: Vec<_> = answers
+        .iter()
+        .chain(&authorities)
+        .chain(&additionals)
+        .collect();
     assert!(
-        answers.iter().all(|record| record.ttl <= 5),
-        "min_ttl도 RRSIG 만료를 연장하면 안 됨: {answers:?}"
+        records.iter().all(|record| record.ttl <= 5),
+        "min_ttl도 RRSIG 만료를 연장하면 안 됨: {records:?}"
     );
 }
 
@@ -130,11 +148,12 @@ fn unauthenticated_signed_cache_is_capped_by_rrsig_expiration() {
         &[],
         &[],
         false,
-        None,
     );
 
-    let (_, answers, _, _, authentic) = cache.get(&request).expect("AD=0 서명 응답 캐시");
-    assert!(!authentic);
+    let Message {
+        header, answers, ..
+    } = cache.get(&request).expect("AD=0 서명 응답 캐시");
+    assert!(!header.authentic_data);
     assert!(
         answers.iter().all(|record| record.ttl <= 5),
         "min_ttl이 AD=0 RRSIG 수명을 연장하면 안 됨: {answers:?}"
@@ -161,10 +180,9 @@ fn direct_rrsig_query_is_cacheable_only_when_not_authenticated() {
         &[],
         &[],
         false,
-        None,
     );
 
-    let (_, answers, _, _, _) = cache.get(&request).expect("직접 RRSIG 응답 캐시");
+    let Message { answers, .. } = cache.get(&request).expect("직접 RRSIG 응답 캐시");
     assert_eq!(answers.len(), 1);
     assert!(answers[0].ttl <= 5, "RRSIG 자체 수명 상한: {answers:?}");
 
@@ -176,7 +194,6 @@ fn direct_rrsig_query_is_cacheable_only_when_not_authenticated() {
         &[],
         &[],
         true,
-        None,
     );
     assert!(
         cache.get(&request).is_none(),
@@ -189,7 +206,7 @@ fn servfail_not_cached() {
     let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
     let name = Name::from_str("sf.test").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
-    c.put(&request, 2, &[rec("sf.test", 100)], &[], &[], false, None);
+    c.put(&request, 2, &[rec("sf.test", 100)], &[], &[], false);
     assert!(c
         .get(&Message::query(1, name.clone(), RecordType::A))
         .is_none());
@@ -203,7 +220,7 @@ fn repeated_failures_increase_backoff_after_expiry() {
         Name::from_str("backoff.failure.test").unwrap(),
         RecordType::A,
     );
-    let key = FlightKey::from_request(&request).unwrap();
+    let key = FailureKey::from_request(&request).unwrap();
 
     cache.remember_failure(cache.epoch(), key.clone());
     {
@@ -212,7 +229,7 @@ fn repeated_failures_increase_backoff_after_expiry() {
         assert_eq!(entry.attempts, 1);
         entry.expiry = Instant::now() - Duration::from_secs(1);
     }
-    assert_eq!(cache.failure_hit(key.as_slice()), None);
+    assert!(cache.failure(key.as_slice(), &request).is_none());
 
     cache.remember_failure(cache.epoch(), key.clone());
     let mut failures = cache.failures.lock(key.as_slice());
@@ -226,8 +243,8 @@ fn min_ttl_clamp() {
     let c = NativeCache::new(1024, 16, 60, 86400, 0, 60);
     let name = Name::from_str("x.test").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
-    c.put(&request, 0, &[rec("x.test", 5)], &[], &[], false, None);
-    let (_, answers, _, _, _) = c
+    c.put(&request, 0, &[rec("x.test", 5)], &[], &[], false);
+    let Message { answers, .. } = c
         .get(&Message::query(1, name.clone(), RecordType::A))
         .unwrap();
     assert!(answers[0].ttl > 5, "min_ttl 클램프로 5보다 커야");
@@ -244,7 +261,6 @@ fn zero_max_ttl_disables_positive_and_negative_storage() {
         &[],
         &[],
         false,
-        None,
     );
     assert!(
         cache.get(&positive).is_none(),
@@ -261,7 +277,6 @@ fn zero_max_ttl_disables_positive_and_negative_storage() {
         &[authority],
         &[],
         false,
-        Some(300),
     );
     assert!(
         cache.get(&negative).is_none(),
@@ -283,22 +298,41 @@ fn cached_sections_age_independently_without_extending_glue() {
         &[],
         &[glue],
         false,
-        None,
     );
 
-    let key = NativeCache::key(&request).unwrap();
-    let mut shard = c.place(key.as_slice()).0.lock_recover();
-    let Entry::Structured(entry) = shard.get_mut(&key).unwrap() else {
-        panic!("직접 삽입한 응답은 구조화 항목이어야 합니다");
-    };
-    let entry = Arc::get_mut(entry).unwrap();
-    entry.inserted = Instant::now() - Duration::from_secs(2);
-    drop(shard);
+    backdate(&c, &request, 2);
 
-    let (_, answers, _, additionals, _) = c.get(&request).unwrap();
+    let Message {
+        answers,
+        additionals,
+        ..
+    } = c.get(&request).unwrap();
     assert_eq!(answers.len(), 1);
     assert!(answers[0].ttl <= 98);
     assert!(additionals.is_empty(), "만료된 glue를 연장해서는 안 됨");
+}
+
+#[test]
+/// Served, it would read as an empty NOERROR: NODATA for a name that has the record.
+fn an_expired_answer_is_removed_instead_of_served() {
+    let c = NativeCache::new(16, 1, 0, 86400, 0, 60);
+    let request = Message::query(
+        1,
+        Name::from_str("expired.ttl.test").unwrap(),
+        RecordType::A,
+    );
+    c.put(
+        &request,
+        ResponseCode::NoError.0,
+        &[rec("expired.ttl.test", 1)],
+        &[],
+        &[],
+        false,
+    );
+    backdate(&c, &request, 2);
+
+    assert!(c.get(&request).is_none(), "수명이 다한 응답을 내보냈습니다");
+    assert_eq!(c.len(), 0, "수명이 다한 항목이 남았습니다");
 }
 
 #[test]
@@ -313,10 +347,14 @@ fn max_ttl_caps_every_cached_response_section() {
         &[rec("authority.ttl.test", 300)],
         &[rec("additional.ttl.test", 300)],
         false,
-        None,
     );
 
-    let (_, answers, authorities, additionals, _) = cache.get(&request).unwrap();
+    let Message {
+        answers,
+        authorities,
+        additionals,
+        ..
+    } = cache.get(&request).unwrap();
     assert!(answers.iter().all(|record| record.ttl <= 5));
     assert!(authorities.iter().all(|record| record.ttl <= 5));
     assert!(additionals.iter().all(|record| record.ttl <= 5));
@@ -327,7 +365,7 @@ fn qtype_separated() {
     let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
     let name = Name::from_str("a.test").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
-    c.put(&request, 0, &[rec("a.test", 100)], &[], &[], false, None);
+    c.put(&request, 0, &[rec("a.test", 100)], &[], &[], false);
     assert!(c
         .get(&Message::query(1, name.clone(), RecordType::A))
         .is_some());
@@ -344,7 +382,7 @@ fn negative_ttl_clamped_to_neg_min() {
     let name = Name::from_str("nx2.test").unwrap();
     let authority = vec![soa("nx2.test", 5, 5)];
     let request = Message::query(1, name.clone(), RecordType::A);
-    c.put(&request, 3, &[], &authority, &[], false, Some(5));
+    c.put(&request, 3, &[], &authority, &[], false);
 
     assert!(
         c.get(&Message::query(1, name.clone(), RecordType::A))
@@ -363,15 +401,7 @@ fn cname_only_partial_answer_is_not_cached_as_address() {
         RData::Cname(Name::from_str("target.test").unwrap()),
     );
     let request = Message::query(1, name.clone(), RecordType::A);
-    c.put(
-        &request,
-        ResponseCode::NoError.0,
-        &[cname],
-        &[],
-        &[],
-        false,
-        None,
-    );
+    c.put(&request, ResponseCode::NoError.0, &[cname], &[], &[], false);
     assert!(c
         .get(&Message::query(1, name.clone(), RecordType::A))
         .is_none());
@@ -388,7 +418,6 @@ fn unrelated_rrset_cannot_make_lame_response_cacheable() {
         &[],
         &[],
         false,
-        None,
     );
     assert!(c.get(&request).is_none());
 }
@@ -406,7 +435,6 @@ fn mismatched_class_cannot_complete_or_pollute_cache_entry() {
         &[],
         &[],
         false,
-        None,
     );
     assert!(c.get(&request).is_none());
 
@@ -417,9 +445,13 @@ fn mismatched_class_cannot_complete_or_pollute_cache_entry() {
         &[wrong_class.clone()],
         &[wrong_class],
         false,
-        None,
     );
-    let (_, answers, authorities, additionals, _) = c.get(&request).unwrap();
+    let Message {
+        answers,
+        authorities,
+        additionals,
+        ..
+    } = c.get(&request).unwrap();
     assert_eq!(answers.len(), 1);
     assert!(answers
         .iter()
@@ -439,7 +471,6 @@ fn unrelated_soa_cannot_prove_negative_answer() {
         &[soa("attacker.example", 300, 300)],
         &[],
         false,
-        Some(300),
     );
     assert!(c.get(&request).is_none());
 }
@@ -455,7 +486,6 @@ fn nxdomain_with_terminal_positive_rrset_is_not_cached() {
         &[soa("example", 300, 300)],
         &[],
         false,
-        Some(300),
     );
     assert!(c.get(&request).is_none());
 }
@@ -476,7 +506,6 @@ fn cname_terminal_rrset_remains_cacheable() {
         &[],
         &[],
         false,
-        None,
     );
     assert!(c.get(&request).is_some());
 }
@@ -498,7 +527,6 @@ fn conflicting_alias_rrsets_are_never_cached() {
         &[],
         &[],
         false,
-        None,
     );
     assert!(cache.get(&request).is_none());
 
@@ -514,7 +542,6 @@ fn conflicting_alias_rrsets_are_never_cached() {
         &[],
         &[],
         false,
-        None,
     );
     assert!(cache.get(&request).is_none());
 }
@@ -524,15 +551,7 @@ fn unproven_empty_noerror_is_not_cached() {
     let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
     let name = Name::from_str("lame.test").unwrap();
     let request = Message::query(1, name.clone(), RecordType::A);
-    c.put(
-        &request,
-        ResponseCode::NoError.0,
-        &[],
-        &[],
-        &[],
-        false,
-        None,
-    );
+    c.put(&request, ResponseCode::NoError.0, &[], &[], &[], false);
     assert!(c
         .get(&Message::query(1, name.clone(), RecordType::A))
         .is_none());
