@@ -222,3 +222,6 @@ impl NormalizedRequestKey {
 
 pub(crate) type CacheKey = FlightKey;
 pub(crate) type FailureKey = FlightKey;
+
+#[cfg(test)]
+mod tests;
