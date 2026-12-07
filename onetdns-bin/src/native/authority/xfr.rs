@@ -1,0 +1,369 @@
+//! Zone transfers (AXFR and IXFR) and the messages they are sent in.
+
+use std::sync::atomic::AtomicU64;
+
+use onetdns_control::Action;
+use onetdns_core::log::sampled;
+use onetdns_core::{unix_now, AclDecision, ClientInfo, MutexExt};
+use onetdns_proto::{
+    DnsClass, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
+    ResponseCode,
+};
+use onetdns_runtime::{RequestCtx, Transport as RtTransport};
+
+use super::journal::soa_with_serial;
+use super::tsig::TsigContext;
+use crate::native::response::{base_response, error_resp};
+use crate::native::NativeServer;
+
+impl NativeServer {
+    /// Sends the pre-encoded zone transfer as is, instead of encoding the zone each time.
+    pub(crate) fn handle_cached_axfr_wire(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx,
+        out: &mut onetdns_proto::Writer,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Option<bool> {
+        let authority = self.authority.load();
+        if request.header.opcode != 0
+            || request.questions.len() != 1
+            || !request.authorities.is_empty()
+            || request.questions[0].qtype != ApRt(252)
+            || request.questions[0].qclass != DnsClass::IN
+            || !ctx.transport.supports_xfr()
+            || self.rate_limiters.iter().any(|limiter| limiter.is_active())
+        {
+            return None;
+        }
+        let features = self.features.load();
+        // dnstap needs one entry per envelope, which pre-built bytes cannot provide. Stats record
+        // no successful transfer on either path, so they give no reason to fall back here.
+        if features.dnstap.is_some() {
+            return None;
+        }
+        let client = self.identify(ctx);
+        if self.acl.check(&client) != AclDecision::Allow
+            || !authority
+                .xfr_allow
+                .iter()
+                .any(|network| network.contains(&ctx.src.ip()))
+        {
+            return None;
+        }
+
+        let tsig_ctx = if onetdns_dnssec::tsig::contains_tsig(request) {
+            match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required, false) {
+                Ok(Some(context)) => Some(context),
+                Ok(None) | Err(_) => return None,
+            }
+        } else if authority.xfr_tsig_required {
+            return None;
+        } else {
+            None
+        };
+
+        let store = self.xfr_store.as_ref()?.load();
+        let question = &request.questions[0];
+        let zone = store
+            .zones()
+            .iter()
+            .find(|zone| zone.origin().eq_ignore_case(&question.name))?;
+        let templates = zone.axfr_wire_templates().ok()?;
+        let question_wire = question.name.as_uncompressed_wire();
+        let now = unix_now();
+        let mut previous_mac = None;
+        for (index, template) in templates.iter().enumerate() {
+            out.clear();
+            out.push_bytes(template);
+            out.buf[0..2].copy_from_slice(&request.header.id.to_be_bytes());
+            if request.header.recursion_desired {
+                out.buf[2] |= 0x01;
+            } else {
+                out.buf[2] &= !0x01;
+            }
+            if index == 0 {
+                let name_end = 12 + question_wire.len();
+                let target = out.buf.get_mut(12..name_end)?;
+                if target.len() != question_wire.len() {
+                    return None;
+                }
+                target.copy_from_slice(question_wire);
+            }
+            if let Some((key, request_tsig)) = &tsig_ctx {
+                let mac = if index == 0 {
+                    onetdns_dnssec::tsig::sign_response_wire(out, key, now, request_tsig)
+                } else {
+                    onetdns_dnssec::tsig::sign_response_wire_subsequent(
+                        out,
+                        key,
+                        now,
+                        previous_mac.as_deref().unwrap_or(&[]),
+                        request_tsig,
+                    )
+                }
+                .expect("A 60 KiB AXFR wire template leaves room for TSIG");
+                previous_mac = Some(mac);
+            }
+            if !emit(&out.buf) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    /// The client must be in `xfr_allow` and pass TSIG: a full transfer hands out every name in
+    /// the zone at once.
+    pub(crate) fn handle_axfr(
+        &self,
+        request: &Message,
+        ctx: &RequestCtx,
+        qname: &ApName,
+        client: &ClientInfo,
+        emit: &mut dyn FnMut(Message) -> bool,
+    ) -> Option<()> {
+        let authority = self.authority.load();
+        let qtype = request
+            .questions
+            .first()
+            .map(|q| q.qtype)
+            .unwrap_or(ApRt(252));
+        let axfr = qtype;
+        let is_ixfr = qtype == ApRt(251);
+
+        let store = self.xfr_store.as_ref()?.load();
+        if !authority
+            .xfr_allow
+            .iter()
+            .any(|net| net.contains(&ctx.src.ip()))
+        {
+            static NOT_ALLOWED: AtomicU64 = AtomicU64::new(0);
+            if let Some(count) = sampled(&NOT_ALLOWED) {
+                onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "not_in_xfr_allow", count = count, "Refused zone transfer from an address that is not allowed");
+            }
+            self.rec(client, Action::Refused, Some(qname), Some(axfr));
+            return emit(error_resp(request, ResponseCode::Refused)).then_some(());
+        }
+
+        let tsig_ctx = match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required, false) {
+            Ok(t) => t,
+            Err(response) => {
+                static TSIG_FAILED: AtomicU64 = AtomicU64::new(0);
+                if let Some(count) = sampled(&TSIG_FAILED) {
+                    onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "tsig", count = count, "Refused zone transfer because TSIG verification failed");
+                }
+                self.rec(client, Action::Refused, Some(qname), Some(axfr));
+                return emit(response).then_some(());
+            }
+        };
+        let zone = store
+            .zones()
+            .iter()
+            .find(|z| z.origin().eq_ignore_case(qname));
+        let Some(zone) = zone else {
+            static UNKNOWN_ZONE: AtomicU64 = AtomicU64::new(0);
+            if let Some(count) = sampled(&UNKNOWN_ZONE) {
+                onetdns_core::warn!(event = "xfr.unknown_zone", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), count = count, "Refused transfer of a zone this server is not authoritative for");
+            }
+            return emit(xfr_single_response(
+                request,
+                ResponseCode(9),
+                None,
+                false,
+                tsig_ctx.as_ref(),
+            ))
+            .then_some(());
+        };
+
+        let client_serial = if is_ixfr {
+            match request.authorities.as_slice() {
+                [record]
+                    if record.name.eq_ignore_case(qname)
+                        && record.rtype == ApRt::SOA
+                        && record.class == DnsClass::IN =>
+                {
+                    match &record.rdata {
+                        ApRData::Soa(soa) => Some(soa.serial),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            Some(0)
+        };
+        if client_serial.is_none() {
+            return emit(xfr_single_response(
+                request,
+                ResponseCode::FormErr,
+                None,
+                false,
+                tsig_ctx.as_ref(),
+            ))
+            .then_some(());
+        }
+
+        if !ctx.transport.supports_xfr() {
+            if is_ixfr && ctx.transport == RtTransport::Do53Udp {
+                let soa = zone.axfr_records_iter().next()?;
+                let stale = client_serial != Some(zone.soa().serial);
+                let m = xfr_single_response(
+                    request,
+                    ResponseCode::NoError,
+                    Some(soa),
+                    stale,
+                    tsig_ctx.as_ref(),
+                );
+                self.rec(client, Action::Resolved, Some(qname), Some(axfr));
+                return emit(m).then_some(());
+            }
+            self.rec(client, Action::Refused, Some(qname), Some(axfr));
+            return emit(xfr_single_response(
+                request,
+                ResponseCode::Refused,
+                None,
+                false,
+                tsig_ctx.as_ref(),
+            ))
+            .then_some(());
+        }
+
+        if is_ixfr {
+            let client_serial = client_serial.expect("The IXFR serial was checked above");
+            let cur_serial = zone.soa().serial;
+            if client_serial == cur_serial {
+                let soa = zone.axfr_records_iter().next()?;
+                self.rec(client, Action::Resolved, Some(qname), Some(axfr));
+                return xfr_envelopes_stream(request, std::iter::once(soa), tsig_ctx, emit)
+                    .then_some(());
+            }
+            {
+                let jr = self.journal.lock_recover();
+                if let Some(path) = jr
+                    .get(&apex_key(qname))
+                    .and_then(|j| j.path_from(client_serial, cur_serial))
+                {
+                    let soa_rec = zone.axfr_records_iter().next()?;
+                    let mut recs = Vec::new();
+                    recs.push(soa_rec.clone());
+                    for d in &path {
+                        recs.push(soa_with_serial(&soa_rec, d.from));
+                        recs.extend(d.deleted.iter().cloned());
+                        recs.push(soa_with_serial(&soa_rec, d.to));
+                        recs.extend(d.added.iter().cloned());
+                    }
+                    recs.push(soa_rec);
+                    drop(jr);
+                    self.rec(client, Action::Resolved, Some(qname), Some(axfr));
+                    return xfr_envelopes_stream(request, recs, tsig_ctx, emit).then_some(());
+                }
+            }
+        }
+
+        self.rec(client, Action::Resolved, Some(qname), Some(axfr));
+        xfr_envelopes_stream(request, zone.axfr_records_iter(), tsig_ctx, emit).then_some(())
+    }
+}
+
+fn apex_key(name: &ApName) -> Vec<u8> {
+    name.canonical_key()
+}
+
+const XFR_CHUNK_BUDGET: usize = onetdns_authority::XFR_CHUNK_BUDGET;
+
+fn xfr_single_response(
+    request: &Message,
+    rcode: ResponseCode,
+    answer: Option<ApRecord>,
+    truncated: bool,
+    tsig_ctx: Option<&TsigContext>,
+) -> Message {
+    let mut response = base_response(request);
+    response.additionals.clear();
+    response.header.authoritative = true;
+    response.header.rcode = rcode.0;
+    response.header.truncated = truncated;
+    response.answers.extend(answer);
+    if let Some((key, request_tsig)) = tsig_ctx {
+        onetdns_dnssec::tsig::sign_response_message(&mut response, key, unix_now(), request_tsig)
+            .expect("A size-limited single XFR response can be encoded before TSIG signing");
+    }
+    response
+}
+
+fn xfr_envelopes_stream<I>(
+    request: &Message,
+    records: I,
+    tsig_ctx: Option<TsigContext>,
+    emit: &mut dyn FnMut(Message) -> bool,
+) -> bool
+where
+    I: IntoIterator<Item = ApRecord>,
+{
+    let mut chunk = Vec::new();
+    let mut size = 0usize;
+    let mut index = 0usize;
+    let mut prev_mac = None;
+
+    let mut estimate_writer = onetdns_proto::Writer::new();
+    for r in records {
+        estimate_writer.clear();
+        r.encode(&mut estimate_writer);
+        let est = estimate_writer.buf.len();
+        if size + est > XFR_CHUNK_BUDGET && !chunk.is_empty() {
+            let message = xfr_envelope(
+                request,
+                std::mem::take(&mut chunk),
+                index,
+                &tsig_ctx,
+                &mut prev_mac,
+            );
+            if !emit(message) {
+                return false;
+            }
+            index += 1;
+            size = 0;
+        }
+        size += est;
+        chunk.push(r);
+    }
+    emit(xfr_envelope(
+        request,
+        chunk,
+        index,
+        &tsig_ctx,
+        &mut prev_mac,
+    ))
+}
+
+fn xfr_envelope(
+    request: &Message,
+    answers: Vec<ApRecord>,
+    index: usize,
+    tsig_ctx: &Option<TsigContext>,
+    prev_mac: &mut Option<Vec<u8>>,
+) -> Message {
+    let mut message = base_response(request);
+    message.additionals.clear();
+    message.header.authoritative = true;
+    if index > 0 {
+        message.questions.clear();
+    }
+    message.answers = answers;
+    if let Some((key, request_tsig)) = tsig_ctx {
+        let mac = if index == 0 {
+            onetdns_dnssec::tsig::sign_response_message(&mut message, key, unix_now(), request_tsig)
+        } else {
+            onetdns_dnssec::tsig::sign_response_subsequent(
+                &mut message,
+                key,
+                unix_now(),
+                prev_mac.as_deref().unwrap_or(&[]),
+                request_tsig,
+            )
+        }
+        .expect("An XFR message capped at 16 KiB always encodes before TSIG signing");
+        *prev_mac = Some(mac);
+    }
+    message
+}
