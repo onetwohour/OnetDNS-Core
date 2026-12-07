@@ -1,5 +1,7 @@
 //! The zone change journal that IXFR answers from.
 
+use std::collections::HashSet;
+
 use onetdns_proto::{RData as ApRData, Record as ApRecord, RecordType as ApRt};
 
 #[derive(Clone)]
@@ -28,16 +30,8 @@ impl ZoneJournal {
     const MAX: usize = 64;
 
     pub fn record(&mut self, from: u32, to: u32, old: &[ApRecord], new: &[ApRecord]) {
-        let deleted: Vec<ApRecord> = old
-            .iter()
-            .filter(|r| r.rtype != ApRt::SOA && !new.contains(r))
-            .cloned()
-            .collect();
-        let added: Vec<ApRecord> = new
-            .iter()
-            .filter(|r| r.rtype != ApRt::SOA && !old.contains(r))
-            .cloned()
-            .collect();
+        let deleted = difference(old, new);
+        let added = difference(new, old);
         if deleted.is_empty() && added.is_empty() {
             if from != to {
                 self.deltas.clear();
@@ -114,6 +108,15 @@ impl ZoneJournal {
         }
         Some(path)
     }
+}
+
+/// The records of `a` that `b` lacks, SOA aside.
+fn difference(a: &[ApRecord], b: &[ApRecord]) -> Vec<ApRecord> {
+    let b: HashSet<&ApRecord> = b.iter().collect();
+    a.iter()
+        .filter(|r| r.rtype != ApRt::SOA && !b.contains(r))
+        .cloned()
+        .collect()
 }
 
 fn journal_records_wire_bytes(records: &[ApRecord]) -> usize {

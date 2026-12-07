@@ -78,7 +78,7 @@ impl RecordType {
 
 /// OPT uses this field for the UDP payload size, and UPDATE (RFC 2136) uses 254 and 255 as
 /// operators.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DnsClass(pub u16);
 
 #[allow(non_upper_case_globals)]
@@ -91,7 +91,7 @@ impl DnsClass {
 ///
 /// record_type() always matches the variant; the message encoder compares it with each record's
 /// TYPE field and refuses to encode on a mismatch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[repr(C)]
 pub enum RData {
     A(Ipv4Addr),
@@ -163,7 +163,7 @@ pub enum RData {
 }
 
 /// NAPTR RDATA (RFC 3403); boxed in RData because of its size.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Naptr {
     pub order: u16,
     pub preference: u16,
@@ -175,7 +175,7 @@ pub struct Naptr {
 
 /// Compare `serial` with RFC 1982 serial arithmetic; a plain comparison would keep a wrapped serial
 /// newest forever.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Soa {
     pub mname: Name,
     pub rname: Name,
@@ -604,7 +604,7 @@ impl RData {
 
 /// `rtype` must equal `rdata.record_type()`; the message encoder checks this and refuses mismatched
 /// records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Record {
     pub name: Name,
     pub rtype: RecordType,
