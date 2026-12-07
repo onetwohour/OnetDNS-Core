@@ -225,14 +225,7 @@ pub fn external_trust_file(fixtures: &Fixtures) -> PathBuf {
     let path = fixtures.dir.join("external-roots.pem");
     std::fs::write(
         &path,
-        [
-            bundle,
-            b"
-"
-            .to_vec(),
-            fixtures.upstream_pem.clone(),
-        ]
-        .concat(),
+        [bundle, b"\n".to_vec(), fixtures.upstream_pem.clone()].concat(),
     )
     .unwrap();
     path

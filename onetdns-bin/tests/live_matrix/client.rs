@@ -158,8 +158,6 @@ pub fn plain_exchange(
     }
 }
 
-/// Reads one file by TFTP (RFC 1350), octet mode.
-/// An unknown opcode, which a listening server answers with an error and no transfer.
 /// Whether a socket holds `addr`. A closed loopback port refuses at once; a row's ACL or rate
 /// limit may leave the probe unanswered, so silence counts as bound.
 pub fn udp_bound(addr: SocketAddr, packet: &[u8]) -> bool {
@@ -178,6 +176,7 @@ pub fn udp_bound(addr: SocketAddr, packet: &[u8]) -> bool {
         }
 }
 
+/// Reads one file by TFTP (RFC 1350), octet mode.
 pub fn tftp_read(server: SocketAddr, file: &str) -> Result<Vec<u8>, String> {
     let bind = if server.is_ipv6() {
         "[::1]:0"

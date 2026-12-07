@@ -127,19 +127,26 @@ impl Env<'_> {
         if let Some(port) = name.strip_prefix("u:") {
             return self.upstream.ports[port].to_string();
         }
-        match name {
-            "dir" => toml_path(dir),
-            "socks" => self.socks.to_string(),
-            "tok" => self.secrets.token.clone(),
-            "tok2" => self.secrets.token2.clone(),
-            "ro" => self.secrets.readonly.clone(),
-            "pwhash" => self.secrets.password_hash.clone(),
-            "raftkey" => self.secrets.raft_key.clone(),
-            "raftpeer" => self.secrets.raft_peer.clone(),
-            "src4" => outgoing_source(PUBLIC_V4),
-            "src6" => outgoing_source(PUBLIC_V6),
-            other => panic!("모르는 자리표시자 {{{other}}}"),
+        if name == "socks" {
+            return self.socks.to_string();
         }
+        serverless_var(name, dir, self.secrets)
+    }
+}
+
+/// A placeholder that names no server, so planning and running fill it alike.
+fn serverless_var(name: &str, dir: &Path, secrets: &Secrets) -> String {
+    match name {
+        "dir" => toml_path(dir),
+        "tok" => secrets.token.clone(),
+        "tok2" => secrets.token2.clone(),
+        "ro" => secrets.readonly.clone(),
+        "pwhash" => secrets.password_hash.clone(),
+        "raftkey" => secrets.raft_key.clone(),
+        "raftpeer" => secrets.raft_peer.clone(),
+        "src4" => outgoing_source(PUBLIC_V4),
+        "src6" => outgoing_source(PUBLIC_V6),
+        other => panic!("모르는 자리표시자 {{{other}}}"),
     }
 }
 
@@ -184,19 +191,10 @@ fn validation_env_var(name: &str, fixtures: &Path, secrets: &Secrets) -> String 
     if let Some(name) = name.strip_prefix("u:") {
         return port(&format!("upstream-{name}"));
     }
-    match name {
-        "dir" => toml_path(fixtures),
-        "socks" => port("socks"),
-        "tok" => secrets.token.clone(),
-        "tok2" => secrets.token2.clone(),
-        "ro" => secrets.readonly.clone(),
-        "pwhash" => secrets.password_hash.clone(),
-        "raftkey" => secrets.raft_key.clone(),
-        "raftpeer" => secrets.raft_peer.clone(),
-        "src4" => outgoing_source(PUBLIC_V4),
-        "src6" => outgoing_source(PUBLIC_V6),
-        other => panic!("모르는 자리표시자 {{{other}}}"),
+    if name == "socks" {
+        return port("socks");
     }
+    serverless_var(name, fixtures, secrets)
 }
 
 pub fn plan(external: bool, fixtures: &Path, secrets: &Secrets) -> Matrix {

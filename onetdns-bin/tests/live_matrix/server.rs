@@ -157,7 +157,9 @@ impl Server {
                         .unwrap(),
                 )
             });
-            if tcp_up && udp_up && tftp.is_none_or(|addr| udp_bound(addr, &[0, 9])) {
+            // TFTP has no opcode 9: a listening server answers with an error and starts no transfer.
+            let tftp_up = tftp.is_none_or(|addr| udp_bound(addr, &[0, 9]));
+            if tcp_up && udp_up && tftp_up {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(100));

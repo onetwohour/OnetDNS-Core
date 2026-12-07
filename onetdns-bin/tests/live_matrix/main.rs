@@ -24,7 +24,7 @@ mod server;
 mod values;
 
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 use client::http;
 use fixtures::{external_trust_file, Fixtures, Secrets};
 use probe::Probe;
-use rows::{control_port, describe_pair, params, plan, random_plan, row_config, Env};
+use rows::{
+    control_port, describe_pair, params, plan, random_plan, row_config, Env, Matrix, RowConfig,
+};
 use server::{serve_socks, unexpected_lines, Server, UpstreamServer};
 use values::{DOMAINS, EXCLUDED, UNIX_ONLY};
 
@@ -93,40 +95,7 @@ fn run_matrix(mode: Mode) {
         }
         _ => (plan(external, &fixtures.dir, &secrets), None),
     };
-    eprintln!(
-        "live matrix: 키 {} 개, 행 {} 개, 성립하지 않는 쌍 {} 개",
-        matrix.params.len(),
-        matrix.rows.len(),
-        matrix.infeasible.len()
-    );
-    for excluded in EXCLUDED {
-        if !(external && excluded.external.is_some()) {
-            eprintln!("  제외: {}: {}", excluded.key, excluded.reason);
-        }
-    }
-    if !cfg!(unix) {
-        for (key, value, reason) in UNIX_ONLY {
-            eprintln!("  이 플랫폼에서 제외: {key} = {value}: {reason}");
-        }
-    }
-    // One line per validation rule, with one pair it rejected.
-    let mut by_reason: Vec<(&str, usize, &pairwise::Infeasible)> = Vec::new();
-    for pair in &matrix.infeasible {
-        match by_reason
-            .iter_mut()
-            .find(|(reason, _, _)| *reason == pair.reason)
-        {
-            Some(entry) => entry.1 += 1,
-            None => by_reason.push((&pair.reason, 1, pair)),
-        }
-    }
-    for (reason, count, pair) in by_reason {
-        eprintln!(
-            "  성립하지 않음 {count} 쌍: {reason} (예: {} + {})",
-            describe_pair(&matrix.params, pair.first),
-            describe_pair(&matrix.params, pair.second),
-        );
-    }
+    print_plan(&matrix, external);
     // Comma-separated row numbers.
     let only: Option<Vec<usize>> = std::env::var("ONETDNS_LIVE_ROW").ok().map(|rows| {
         rows.split(',')
@@ -199,43 +168,17 @@ fn run_matrix(mode: Mode) {
                     let next = row_config(&matrix.params, &matrix.rows[next_index], &env, &dir);
                     std::fs::write(&config_path, &next.text).unwrap();
                     reloaded = Some((next_index, next.text.clone()));
-                    match http(
-                        port,
-                        "POST",
-                        "/v1/config/reload",
-                        &secrets.token,
-                        "",
-                        RELOAD_TIMEOUT,
-                    ) {
-                        Ok((200, body)) => {
-                            let restarted = body.contains("\"service_restart\"");
-                            // The supervisor logs the new child whatever `log_level` says.
-                            let ready = if restarted {
-                                server
-                                    .wait_for("supervisor.child_started")
-                                    .and_then(|_| server.wait_ready(&next.cfg))
+                    match reload(&mut server, port, &secrets.token, &next) {
+                        Ok(()) => {
+                            let probed = probe.run(&next, &dir).into_iter().map(|failure| {
+                                format!("행 {next_index} 로 다시 읽은 뒤 {failure}")
+                            });
+                            if traffic_rng.is_some() {
+                                row_notes.extend(probed);
                             } else {
-                                Ok(())
-                            };
-                            match ready {
-                                Ok(()) => {
-                                    let probed =
-                                        probe.run(&next, &dir).into_iter().map(|failure| {
-                                            format!("행 {next_index} 로 다시 읽은 뒤 {failure}")
-                                        });
-                                    if traffic_rng.is_some() {
-                                        row_notes.extend(probed);
-                                    } else {
-                                        row_failures.extend(probed);
-                                    }
-                                }
-                                Err(error) => row_failures
-                                    .push(format!("행 {next_index} 로 다시 읽기: {error}")),
+                                row_failures.extend(probed);
                             }
                         }
-                        Ok((status, body)) => row_failures.push(format!(
-                            "행 {next_index} 로 다시 읽기: 상태 {status} {body:.300}"
-                        )),
                         Err(error) => {
                             row_failures.push(format!("행 {next_index} 로 다시 읽기: {error}"))
                         }
@@ -273,48 +216,14 @@ fn run_matrix(mode: Mode) {
             &row_failures
         };
         if !reported.is_empty() {
-            let log = server.log_text();
-            let tail: Vec<&str> = log.lines().rev().take(40).collect();
-            let shown = |line: &str| {
-                !line.contains("token")
-                    && !line.contains("password")
-                    && !line.contains("secret")
-                    && !line.contains("key =")
-            };
-            // A failure after the reload depends on what the reload changed.
-            let changes = reloaded
-                .map(|(next_index, next): (usize, String)| {
-                    let before: Vec<&str> = current.text.lines().collect();
-                    let after: Vec<&str> = next.lines().collect();
-                    let removed = before.iter().filter(|line| !after.contains(line));
-                    let added = after.iter().filter(|line| !before.contains(line));
-                    let lines: Vec<String> = removed
-                        .filter(|line| shown(line))
-                        .map(|line| format!("- {line}"))
-                        .chain(
-                            added
-                                .filter(|line| shown(line))
-                                .map(|line| format!("+ {line}")),
-                        )
-                        .collect();
-                    format!(
-                        "\n  --- 행 {next_index} 로 바뀐 줄 ---\n{}",
-                        lines.join("\n")
-                    )
-                })
-                .unwrap_or_default();
-            let report = format!(
-                "행 {index:03} ({}):\n  {}\n  --- 설정 ---\n{}{changes}\n  --- 기록 끝 ---\n{}\n  --- 이 행 동안의 상류 서버 기록 ---\n{}",
-                dir.display(),
-                reported.join("\n  "),
-                current
-                    .text
-                    .lines()
-                    .filter(|line| shown(line))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
-                upstream.server.log_after(upstream_log_start, 40)
+            let report = row_report(
+                index,
+                &dir,
+                reported,
+                &current.text,
+                reloaded,
+                &server.log_text(),
+                &upstream.server.log_after(upstream_log_start, 40),
             );
             if row_failures.is_empty() {
                 notes.push(report);
@@ -343,6 +252,111 @@ fn run_matrix(mode: Mode) {
     while root.exists() && std::fs::remove_dir_all(&root).is_err() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// The plan's size, the keys left out and why, and one line per validation rule with one pair it
+/// rejected.
+fn print_plan(matrix: &Matrix, external: bool) {
+    eprintln!(
+        "live matrix: 키 {} 개, 행 {} 개, 성립하지 않는 쌍 {} 개",
+        matrix.params.len(),
+        matrix.rows.len(),
+        matrix.infeasible.len()
+    );
+    for excluded in EXCLUDED {
+        if !(external && excluded.external.is_some()) {
+            eprintln!("  제외: {}: {}", excluded.key, excluded.reason);
+        }
+    }
+    if !cfg!(unix) {
+        for (key, value, reason) in UNIX_ONLY {
+            eprintln!("  이 플랫폼에서 제외: {key} = {value}: {reason}");
+        }
+    }
+    let mut by_reason: Vec<(&str, usize, &pairwise::Infeasible)> = Vec::new();
+    for pair in &matrix.infeasible {
+        match by_reason
+            .iter_mut()
+            .find(|(reason, _, _)| *reason == pair.reason)
+        {
+            Some(entry) => entry.1 += 1,
+            None => by_reason.push((&pair.reason, 1, pair)),
+        }
+    }
+    for (reason, count, pair) in by_reason {
+        eprintln!(
+            "  성립하지 않음 {count} 쌍: {reason} (예: {} + {})",
+            describe_pair(&matrix.params, pair.first),
+            describe_pair(&matrix.params, pair.second),
+        );
+    }
+}
+
+/// Reloads the server into `next` and waits until it serves again.
+fn reload(server: &mut Server, port: u16, token: &str, next: &RowConfig) -> Result<(), String> {
+    let (status, body) = http(port, "POST", "/v1/config/reload", token, "", RELOAD_TIMEOUT)?;
+    if status != 200 {
+        return Err(format!("상태 {status} {body:.300}"));
+    }
+    // The supervisor logs the new child whatever `log_level` says.
+    if body.contains("\"service_restart\"") {
+        server.wait_for("supervisor.child_started")?;
+        server.wait_ready(&next.cfg)?;
+    }
+    Ok(())
+}
+
+/// A row's findings with what a person needs to judge them: the config without secrets, what the
+/// reload changed, and the last lines both servers logged.
+fn row_report(
+    index: usize,
+    dir: &Path,
+    findings: &[String],
+    config: &str,
+    reloaded: Option<(usize, String)>,
+    log: &str,
+    upstream_log: &str,
+) -> String {
+    let shown = |line: &str| {
+        !line.contains("token")
+            && !line.contains("password")
+            && !line.contains("secret")
+            && !line.contains("key =")
+    };
+    // A failure after the reload depends on what the reload changed.
+    let changes = reloaded
+        .map(|(next_index, next)| {
+            let before: Vec<&str> = config.lines().collect();
+            let after: Vec<&str> = next.lines().collect();
+            let removed = before.iter().filter(|line| !after.contains(line));
+            let added = after.iter().filter(|line| !before.contains(line));
+            let lines: Vec<String> = removed
+                .filter(|line| shown(line))
+                .map(|line| format!("- {line}"))
+                .chain(
+                    added
+                        .filter(|line| shown(line))
+                        .map(|line| format!("+ {line}")),
+                )
+                .collect();
+            format!(
+                "\n  --- 행 {next_index} 로 바뀐 줄 ---\n{}",
+                lines.join("\n")
+            )
+        })
+        .unwrap_or_default();
+    let tail: Vec<&str> = log.lines().rev().take(40).collect();
+    format!(
+        "행 {index:03} ({}):\n  {}\n  --- 설정 ---\n{}{changes}\n  --- 기록 끝 ---\n{}\n  --- 이 행 동안의 상류 서버 기록 ---\n{upstream_log}",
+        dir.display(),
+        findings.join("\n  "),
+        config
+            .lines()
+            .filter(|line| shown(line))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n"),
+    )
 }
 
 #[test]
