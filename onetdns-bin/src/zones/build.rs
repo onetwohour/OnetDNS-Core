@@ -118,8 +118,9 @@ fn saved_secondary_zone(
         onetdns_core::error!(event = "authority.secondary_tsig_missing", origin = %secondary.origin, "Skipped a secondary zone whose TSIG key was not found");
         return None;
     }
-    if let Some(zone) = load_secondary_cache(secondary, cfg, &origin) {
-        onetdns_core::info!(event = "authority.secondary_cache_path_missing", origin = %secondary.origin, file = %secondary.file.as_ref().expect("The secondary DNS zone cache path must be set").display(), "Restored saved secondary DNS zone and scheduled its refresh");
+    let saved = load_secondary_cache(secondary, cfg, &origin);
+    if let (Some(zone), Some(file)) = (saved, &secondary.file) {
+        onetdns_core::info!(event = "authority.secondary_cache_restored", origin = %secondary.origin, file = %file.display(), "Restored saved secondary DNS zone and scheduled its refresh");
         return Some(zone);
     }
     onetdns_core::info!(event = "authority.secondary_initial_transfer_scheduled", origin = %secondary.origin, %primary, "Scheduled the first transfer of secondary DNS zone in the background");
