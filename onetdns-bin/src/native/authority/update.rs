@@ -1,5 +1,7 @@
 //! Dynamic updates (RFC 2136): access rules, prerequisite checks and applying the change.
 
+use std::collections::{HashMap, HashSet};
+
 use onetdns_control::Action;
 use onetdns_core::{unix_now, ClientInfo, MutexExt};
 use onetdns_proto::{
@@ -9,6 +11,7 @@ use onetdns_proto::{
 use onetdns_runtime::RequestCtx;
 
 use super::name_ends_with;
+use super::tsig::TsigContext;
 use crate::native::response::base_response;
 use crate::native::NativeServer;
 
@@ -171,13 +174,7 @@ impl NativeServer {
         client: &ClientInfo,
     ) -> Option<Message> {
         let authority = self.authority.load();
-        let reply = |rcode: u16| {
-            let mut m = base_response(request);
-            m.header.opcode = 5;
-            m.header.rcode = rcode;
-            m.additionals.clear();
-            Some(m)
-        };
+        let reply = |rcode: u16| Some(update_response(request, rcode, None));
 
         // RFC 2136 treats only the zone count and ZTYPE as format errors. A wrong ZCLASS names a
         // zone this server does not hold, which gets NOTAUTH below.
@@ -202,22 +199,9 @@ impl NativeServer {
                 return Some(response);
             }
         };
-        let reply = |rcode: u16| {
-            let mut m = base_response(request);
-            m.header.opcode = 5;
-            m.header.rcode = rcode;
-            m.additionals.clear();
-            if let Some((key, request_tsig)) = &tsig_ctx {
-                onetdns_dnssec::tsig::sign_response_message(&mut m, key, unix_now(), request_tsig)
-                    .expect("A minimal UPDATE response can always be encoded before TSIG signing");
-            }
-            Some(m)
-        };
+        let reply = |rcode: u16| Some(update_response(request, rcode, tsig_ctx.as_ref()));
 
-        let zq = request.questions.first();
-        let Some(zq) = zq.filter(|q| q.qtype == ApRt::SOA) else {
-            return reply(ResponseCode::FormErr.0);
-        };
+        let zq = &request.questions[0];
         let Some(store_swap) = self.xfr_store.as_ref() else {
             return reply(9);
         };
@@ -244,198 +228,31 @@ impl NativeServer {
 
         let mut recs = zone.axfr_records();
         recs.pop();
-        let old_recs = recs.clone();
         let old_serial = zone.soa().serial;
-
-        let mut present_names = std::collections::HashSet::new();
-        let mut present_sets: std::collections::HashMap<(Vec<u8>, u16), Vec<Vec<u8>>> =
-            std::collections::HashMap::new();
-        for record in &recs {
-            let name = record.name.canonical_key();
-            present_names.insert(name.clone());
-            present_sets
-                .entry((name, record.rtype.0))
-                .or_default()
-                .push(update_rdata_key(record));
+        if let Err(rcode) = check_prerequisites(zone, &recs, &request.answers) {
+            return reply(rcode);
         }
-        for values in present_sets.values_mut() {
-            values.sort_unstable();
-            values.dedup();
-        }
-        let mut prerequisite_classes = std::collections::HashMap::new();
-        let mut required_sets: std::collections::HashMap<(Vec<u8>, u16), Vec<Vec<u8>>> =
-            std::collections::HashMap::new();
-
-        for p in &request.answers {
-            // RFC 2136's pseudocode checks TTL before the zone range, which decides the error for a
-            // request wrong on both.
-            if p.ttl != 0 {
-                return reply(ResponseCode::FormErr.0);
-            }
-            if !zone.contains(&p.name) {
-                return reply(10);
-            }
-            if prohibited_update_type(p.rtype) {
-                return reply(ResponseCode::FormErr.0);
-            }
-            if matches!(p.class.0, 254 | 255) && !update_rdata_is_empty(p) {
-                return reply(ResponseCode::FormErr.0);
-            }
-            if p.class == DnsClass::IN && (p.rtype == ApRt(255) || p.rdata.record_type() != p.rtype)
-            {
-                return reply(ResponseCode::FormErr.0);
-            }
-            let name = p.name.canonical_key();
-            let key = (name.clone(), p.rtype.0);
-            if prerequisite_classes
-                .insert(key.clone(), p.class.0)
-                .is_some_and(|class| class != p.class.0)
-            {
-                return reply(ResponseCode::FormErr.0);
-            }
-            let exists_name = present_names.contains(&name);
-            let exists_type = present_sets.contains_key(&key);
-            match p.class.0 {
-                255 if p.rtype == ApRt(255) => {
-                    if !exists_name {
-                        return reply(ResponseCode::NXDomain.0);
-                    }
-                }
-                255 => {
-                    if !exists_type {
-                        return reply(8);
-                    }
-                }
-                254 if p.rtype == ApRt(255) => {
-                    if exists_name {
-                        return reply(6);
-                    }
-                }
-                254 => {
-                    if exists_type {
-                        return reply(7);
-                    }
-                }
-                1 => {
-                    required_sets
-                        .entry(key)
-                        .or_default()
-                        .push(update_rdata_key(p));
-                }
-                _ => return reply(ResponseCode::FormErr.0),
-            }
-        }
-        for (key, required) in &mut required_sets {
-            required.sort_unstable();
-            required.dedup();
-            if present_sets.get(key) != Some(required) {
-                return reply(8);
-            }
+        let changes = match read_changes(zone, &request.authorities) {
+            Ok(changes) => changes,
+            Err(rcode) => return reply(rcode),
+        };
+        let identity = tsig_ctx.as_ref().map(|(key, _)| &key.name);
+        if let Some(refused) =
+            refused_by_policy(&authority.update_policy, identity, &request.authorities)
+        {
+            self.rec(
+                client,
+                Action::Refused,
+                Some(&refused.name),
+                Some(refused.rtype),
+            );
+            return reply(ResponseCode::Refused.0);
         }
 
         let apex = zone.origin().clone();
-
-        for u in &request.authorities {
-            if !zone.contains(&u.name) {
-                return reply(10);
-            }
-            if prohibited_update_type(u.rtype) {
-                return reply(ResponseCode::FormErr.0);
-            }
-            match u.class.0 {
-                1 if u.rtype != ApRt(255)
-                    && !update_rdata_is_empty(u)
-                    && u.rdata.record_type() == u.rtype => {}
-                255 if u.ttl == 0 && update_rdata_is_empty(u) => {}
-                254 if u.ttl == 0
-                    && u.rtype != ApRt(255)
-                    && !update_rdata_is_empty(u)
-                    && u.rdata.record_type() == u.rtype => {}
-                _ => return reply(ResponseCode::FormErr.0),
-            }
-        }
-
-        if !authority.update_policy.is_empty() {
-            let identity = tsig_ctx.as_ref().map(|(k, _)| &k.name);
-            for u in &request.authorities {
-                if u.rtype == ApRt::SOA {
-                    continue;
-                }
-                if !update_granted(&authority.update_policy, identity, &u.name, u.rtype.0) {
-                    self.rec(client, Action::Refused, Some(&u.name), Some(u.rtype));
-                    return reply(ResponseCode::Refused.0);
-                }
-            }
-        }
-
-        for u in &request.authorities {
-            match u.class.0 {
-                1 => {
-                    // CNAME cannot coexist with other data, either way round: skip only this RR.
-                    // Failing the whole message would lose the valid updates with it; RFC 2136
-                    // processes the rest and answers NOERROR.
-                    let conflicting_cname = if u.rtype == ApRt::CNAME {
-                        recs.iter()
-                            .any(|r| r.name.eq_ignore_case(&u.name) && r.rtype != ApRt::CNAME)
-                    } else {
-                        recs.iter()
-                            .any(|r| r.name.eq_ignore_case(&u.name) && r.rtype == ApRt::CNAME)
-                    };
-                    if conflicting_cname {
-                        continue;
-                    }
-                    if u.rtype == ApRt::SOA && !soa_update_moves_forward(&recs, u) {
-                        continue;
-                    }
-                    if let Some(ex) = recs.iter_mut().find(|r| {
-                        r.name.eq_ignore_case(&u.name)
-                            && r.rtype == u.rtype
-                            && update_replaces(u, r)
-                    }) {
-                        *ex = u.clone();
-                    } else {
-                        recs.push(u.clone());
-                    }
-                }
-                255 if u.rtype == ApRt(255) => {
-                    recs.retain(|r| {
-                        !r.name.eq_ignore_case(&u.name)
-                            || (r.name.eq_ignore_case(&apex)
-                                && (r.rtype == ApRt::SOA || r.rtype == ApRt::NS))
-                    });
-                }
-                255 => {
-                    if u.name.eq_ignore_case(&apex) && (u.rtype == ApRt::SOA || u.rtype == ApRt::NS)
-                    {
-                        continue;
-                    }
-                    recs.retain(|r| !(r.name.eq_ignore_case(&u.name) && r.rtype == u.rtype));
-                }
-                254 => {
-                    if u.rtype == ApRt::SOA {
-                        continue;
-                    }
-                    // Deleting the apex's last NS would leave the zone without an authoritative
-                    // server, so RFC 2136 skips this RR. Below the apex an NS is a delegation, and
-                    // removing the last one is normal.
-                    if u.rtype == ApRt::NS
-                        && u.name.eq_ignore_case(&apex)
-                        && !recs.iter().any(|r| {
-                            r.name.eq_ignore_case(&apex)
-                                && r.rtype == ApRt::NS
-                                && r.rdata != u.rdata
-                        })
-                    {
-                        continue;
-                    }
-                    recs.retain(|r| {
-                        !(r.name.eq_ignore_case(&u.name)
-                            && r.rtype == u.rtype
-                            && r.rdata == u.rdata)
-                    });
-                }
-                _ => return reply(ResponseCode::FormErr.0),
-            }
+        let old_recs = recs.clone();
+        for change in changes {
+            change.apply(&mut recs, &apex);
         }
 
         if recs == old_recs {
@@ -495,6 +312,242 @@ impl NativeServer {
         self.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
         reply(ResponseCode::NoError.0)
     }
+}
+
+/// The UPDATE response with `rcode`, signed with the request's key when it had one.
+fn update_response(request: &Message, rcode: u16, tsig: Option<&TsigContext>) -> Message {
+    let mut m = base_response(request);
+    m.header.opcode = 5;
+    m.header.rcode = rcode;
+    m.additionals.clear();
+    if let Some((key, request_tsig)) = tsig {
+        onetdns_dnssec::tsig::sign_response_message(&mut m, key, unix_now(), request_tsig)
+            .expect("A minimal UPDATE response can always be encoded before TSIG signing");
+    }
+    m
+}
+
+/// Checks the prerequisite section against the zone's records (RFC 2136). The error is the rcode
+/// of the first prerequisite that fails.
+fn check_prerequisites(
+    zone: &onetdns_authority::Zone,
+    records: &[ApRecord],
+    prerequisites: &[ApRecord],
+) -> Result<(), u16> {
+    let mut present_names = HashSet::new();
+    let mut present_sets: HashMap<(Vec<u8>, u16), Vec<Vec<u8>>> = HashMap::new();
+    for record in records {
+        let name = record.name.canonical_key();
+        present_names.insert(name.clone());
+        present_sets
+            .entry((name, record.rtype.0))
+            .or_default()
+            .push(update_rdata_key(record));
+    }
+    for values in present_sets.values_mut() {
+        values.sort_unstable();
+        values.dedup();
+    }
+    let mut prerequisite_classes = HashMap::new();
+    let mut required_sets: HashMap<(Vec<u8>, u16), Vec<Vec<u8>>> = HashMap::new();
+
+    for p in prerequisites {
+        // RFC 2136's pseudocode checks TTL before the zone range, which decides the error for a
+        // request wrong on both.
+        if p.ttl != 0 {
+            return Err(ResponseCode::FormErr.0);
+        }
+        if !zone.contains(&p.name) {
+            return Err(10);
+        }
+        if prohibited_update_type(p.rtype) {
+            return Err(ResponseCode::FormErr.0);
+        }
+        if matches!(p.class.0, 254 | 255) && !update_rdata_is_empty(p) {
+            return Err(ResponseCode::FormErr.0);
+        }
+        if p.class == DnsClass::IN && (p.rtype == ApRt(255) || p.rdata.record_type() != p.rtype) {
+            return Err(ResponseCode::FormErr.0);
+        }
+        let name = p.name.canonical_key();
+        let key = (name.clone(), p.rtype.0);
+        if prerequisite_classes
+            .insert(key.clone(), p.class.0)
+            .is_some_and(|class| class != p.class.0)
+        {
+            return Err(ResponseCode::FormErr.0);
+        }
+        let exists_name = present_names.contains(&name);
+        let exists_type = present_sets.contains_key(&key);
+        match p.class.0 {
+            255 if p.rtype == ApRt(255) => {
+                if !exists_name {
+                    return Err(ResponseCode::NXDomain.0);
+                }
+            }
+            255 => {
+                if !exists_type {
+                    return Err(8);
+                }
+            }
+            254 if p.rtype == ApRt(255) => {
+                if exists_name {
+                    return Err(6);
+                }
+            }
+            254 => {
+                if exists_type {
+                    return Err(7);
+                }
+            }
+            1 => {
+                required_sets
+                    .entry(key)
+                    .or_default()
+                    .push(update_rdata_key(p));
+            }
+            _ => return Err(ResponseCode::FormErr.0),
+        }
+    }
+    for (key, required) in &mut required_sets {
+        required.sort_unstable();
+        required.dedup();
+        if present_sets.get(key) != Some(required) {
+            return Err(8);
+        }
+    }
+    Ok(())
+}
+
+/// What one RR of the update section does (RFC 2136).
+enum Change<'a> {
+    /// Class IN: adds the RR, or replaces the one it supersedes.
+    Add(&'a ApRecord),
+    /// Class ANY, type ANY: deletes every RRset at the name.
+    DeleteName(&'a ApName),
+    /// Class ANY: deletes the RRset.
+    DeleteRrset(&'a ApName, ApRt),
+    /// Class NONE: deletes the RR.
+    DeleteRr(&'a ApRecord),
+}
+
+/// Reads the whole update section before any of it is applied, so a bad RR changes nothing.
+fn read_changes<'a>(
+    zone: &onetdns_authority::Zone,
+    updates: &'a [ApRecord],
+) -> Result<Vec<Change<'a>>, u16> {
+    updates
+        .iter()
+        .map(|u| {
+            if !zone.contains(&u.name) {
+                return Err(10);
+            }
+            if prohibited_update_type(u.rtype) {
+                return Err(ResponseCode::FormErr.0);
+            }
+            match u.class.0 {
+                1 if u.rtype != ApRt(255)
+                    && !update_rdata_is_empty(u)
+                    && u.rdata.record_type() == u.rtype =>
+                {
+                    Ok(Change::Add(u))
+                }
+                255 if u.ttl == 0 && update_rdata_is_empty(u) => Ok(if u.rtype == ApRt(255) {
+                    Change::DeleteName(&u.name)
+                } else {
+                    Change::DeleteRrset(&u.name, u.rtype)
+                }),
+                254 if u.ttl == 0
+                    && u.rtype != ApRt(255)
+                    && !update_rdata_is_empty(u)
+                    && u.rdata.record_type() == u.rtype =>
+                {
+                    Ok(Change::DeleteRr(u))
+                }
+                _ => Err(ResponseCode::FormErr.0),
+            }
+        })
+        .collect()
+}
+
+impl Change<'_> {
+    /// RFC 2136 skips some changes instead of failing the message; those leave `records` as they
+    /// were.
+    fn apply(self, records: &mut Vec<ApRecord>, apex: &ApName) {
+        match self {
+            Change::Add(u) => {
+                // CNAME cannot coexist with other data, either way round: skip only this RR.
+                // Failing the whole message would lose the valid updates with it; RFC 2136
+                // processes the rest and answers NOERROR.
+                let conflicting_cname = if u.rtype == ApRt::CNAME {
+                    records
+                        .iter()
+                        .any(|r| r.name.eq_ignore_case(&u.name) && r.rtype != ApRt::CNAME)
+                } else {
+                    records
+                        .iter()
+                        .any(|r| r.name.eq_ignore_case(&u.name) && r.rtype == ApRt::CNAME)
+                };
+                if conflicting_cname {
+                    return;
+                }
+                if u.rtype == ApRt::SOA && !soa_update_moves_forward(records, u) {
+                    return;
+                }
+                if let Some(ex) = records.iter_mut().find(|r| {
+                    r.name.eq_ignore_case(&u.name) && r.rtype == u.rtype && update_replaces(u, r)
+                }) {
+                    *ex = u.clone();
+                } else {
+                    records.push(u.clone());
+                }
+            }
+            Change::DeleteName(name) => records.retain(|r| {
+                !r.name.eq_ignore_case(name)
+                    || (r.name.eq_ignore_case(apex)
+                        && (r.rtype == ApRt::SOA || r.rtype == ApRt::NS))
+            }),
+            Change::DeleteRrset(name, rtype) => {
+                if name.eq_ignore_case(apex) && (rtype == ApRt::SOA || rtype == ApRt::NS) {
+                    return;
+                }
+                records.retain(|r| !(r.name.eq_ignore_case(name) && r.rtype == rtype));
+            }
+            Change::DeleteRr(u) => {
+                if u.rtype == ApRt::SOA {
+                    return;
+                }
+                // Deleting the apex's last NS would leave the zone without an authoritative
+                // server, so RFC 2136 skips this RR. Below the apex an NS is a delegation, and
+                // removing the last one is normal.
+                if u.rtype == ApRt::NS
+                    && u.name.eq_ignore_case(apex)
+                    && !records.iter().any(|r| {
+                        r.name.eq_ignore_case(apex) && r.rtype == ApRt::NS && r.rdata != u.rdata
+                    })
+                {
+                    return;
+                }
+                records.retain(|r| {
+                    !(r.name.eq_ignore_case(&u.name) && r.rtype == u.rtype && r.rdata == u.rdata)
+                });
+            }
+        }
+    }
+}
+
+/// The first update RR, other than an SOA, that the policy refuses. An empty policy refuses none.
+fn refused_by_policy<'a>(
+    policy: &[UpdateRule],
+    identity: Option<&ApName>,
+    updates: &'a [ApRecord],
+) -> Option<&'a ApRecord> {
+    if policy.is_empty() {
+        return None;
+    }
+    updates
+        .iter()
+        .find(|u| u.rtype != ApRt::SOA && !update_granted(policy, identity, &u.name, u.rtype.0))
 }
 
 #[cfg(test)]
