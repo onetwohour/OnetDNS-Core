@@ -6,7 +6,7 @@ use onetdns_config::Config;
 
 use crate::cli::CtlArgs;
 use crate::error::BoxResult;
-use crate::filters::blocklist_host_resolver;
+use crate::host_resolver::blocklist_host_resolver;
 use crate::http;
 
 /// Without `--config` or `--url`, reads the config a server started without `--config` uses.

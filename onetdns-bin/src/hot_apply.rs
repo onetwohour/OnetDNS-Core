@@ -17,11 +17,11 @@ use crate::config_keys::ApplyGroup;
 use crate::edge::reconcile_edge_services;
 use crate::filter_runtime::FilterState;
 use crate::filters::{
-    blocklist_host_resolver, build_filter_engine_for_config, preset_list_urls,
-    release_subscription_lines, revocation_host_resolver, validate_filter_config,
-    FilterBuildInputs,
+    build_filter_engine_for_config, preset_list_urls, release_subscription_lines,
+    validate_filter_config, FilterBuildInputs,
 };
 use crate::generation::build_user_creds;
+use crate::host_resolver::{blocklist_host_resolver, revocation_host_resolver};
 use crate::listeners::{PreparedTls, TlsSlots};
 use crate::native_config::{
     build_authority_settings, build_native_features, build_policy_engine, build_views,

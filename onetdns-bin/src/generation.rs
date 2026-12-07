@@ -23,7 +23,7 @@ use crate::config_apply::{backend_uses_forward, install_restart, RestartHooks, S
 use crate::control_api::{issue_setup_code, JobRegistry};
 use crate::edge::{lease_sync_restart, reconcile_edge_services};
 use crate::error::{BoxResult, Context};
-use crate::filters::{blocklist_host_resolver, revocation_host_resolver};
+use crate::host_resolver::{blocklist_host_resolver, revocation_host_resolver};
 use crate::hot_apply::slot_host_resolver;
 use crate::listeners::{
     reconcile_dnscrypt, reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots,

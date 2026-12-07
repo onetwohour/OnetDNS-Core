@@ -369,7 +369,7 @@ fn run_schedule(mut due: Instant) {
 pub(crate) fn run_cli(action: UpdateAction, config: Option<&Path>) -> Result<(), String> {
     let cfg = onetdns_config::Config::load_or_default(config)
         .map_err(|error| format!("Could not read the configuration: {error}"))?;
-    let resolver = crate::filters::blocklist_host_resolver(&cfg);
+    let resolver = crate::host_resolver::blocklist_host_resolver(&cfg);
     match action {
         UpdateAction::Check => {
             let _running = begin(Task::Check)?;

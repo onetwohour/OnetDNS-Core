@@ -51,6 +51,7 @@ mod fuzzutil;
 /// The serving loop and one generation of the server.
 mod generation;
 mod handoff;
+mod host_resolver;
 /// Config swaps without restart.
 mod hot_apply;
 mod http;
