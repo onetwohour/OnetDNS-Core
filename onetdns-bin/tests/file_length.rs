@@ -13,7 +13,6 @@ const LIMIT: usize = 1500;
 const OVER: &[(&str, usize)] = &[
     ("crates/onetdns-dnssec/src/sign.rs", 1796),
     ("crates/onetdns-filter/src/cache.rs", 2299),
-    ("crates/onetdns-filter/src/compact.rs", 2562),
     ("crates/onetdns-policy/src/wasmrt/exec.rs", 1611),
     ("crates/onetdns-policy/src/wasmrt/validate.rs", 1689),
     ("crates/onetdns-recurse/src/reactor.rs", 2494),
