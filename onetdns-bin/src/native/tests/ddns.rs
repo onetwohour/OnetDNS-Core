@@ -1012,6 +1012,15 @@ fn ixfr_returns_incremental_after_ddns() {
         1,
         "최신 client에는 TCP 로도 SOA 하나만 반환"
     );
+    let mut ahead = ixfr.clone();
+    if let ApRData::Soa(soa) = &mut ahead.authorities[0].rdata {
+        soa.serial = 12;
+    }
+    assert_eq!(
+        srv.handle(&ahead, &tcp).unwrap().answers.len(),
+        1,
+        "serial 이 서버보다 새로운 client에도 RFC 1995 대로 SOA 하나만 반환"
+    );
 
     let udp = RequestCtx {
         transport: RtTransport::Do53Udp,
@@ -1028,6 +1037,10 @@ fn ixfr_returns_incremental_after_ddns() {
     let current = srv.handle(&current, &udp).unwrap();
     assert!(!current.header.truncated);
     assert_eq!(current.answers.len(), 1, "최신 client에는 SOA 하나만 반환");
+    assert!(
+        !srv.handle(&ahead, &udp).unwrap().header.truncated,
+        "serial 이 더 새로운 client는 받을 변경이 없으므로 TCP 로 다시 묻게 하지 않습니다"
+    );
 
     let missing = Message::query(7, ApName::from_str("missing.test").unwrap(), ApRt(252));
     let tcp = RequestCtx {

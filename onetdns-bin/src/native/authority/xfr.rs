@@ -189,14 +189,17 @@ impl NativeServer {
             None
         };
 
+        // RFC 1995: an IXFR client at the zone's serial or past it gets the SOA alone. Only one
+        // behind it has changes to fetch, and over UDP it is told to retry over TCP.
+        let behind = |serial: u32| crate::zones::serial_gt(zone.soa().serial, serial);
+
         if !ctx.transport.supports_xfr() {
             if let Some(serial) = ixfr_serial.filter(|_| ctx.transport == RtTransport::Do53Udp) {
-                let stale = serial != zone.soa().serial;
                 let m = xfr_single_response(
                     request,
                     ResponseCode::NoError,
                     Some(zone.soa_record()),
-                    stale,
+                    behind(serial),
                     tsig_ctx.as_ref(),
                 );
                 self.rec(client, Action::Resolved, Some(qname), Some(qtype));
@@ -215,7 +218,7 @@ impl NativeServer {
 
         if let Some(serial) = ixfr_serial {
             let soa = zone.soa_record();
-            let records = if serial == zone.soa().serial {
+            let records = if !behind(serial) {
                 Some(vec![soa])
             } else {
                 self.journal
