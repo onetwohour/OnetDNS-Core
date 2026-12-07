@@ -954,7 +954,7 @@ fn secondary_xfr_admission_test_server(
 }
 
 #[test]
-fn catalog_removes_only_the_members_it_configured() {
+fn catalog_configures_and_removes_only_its_own_members() {
     let entry = |origin: &str, role: XferRole| XferEntry {
         origin: origin.to_string(),
         file: None,
@@ -967,16 +967,19 @@ fn catalog_removes_only_the_members_it_configured() {
     let catalog_a = entry("a.catalog.test", XferRole::Catalog);
     let catalog_b = entry("b.catalog.test", XferRole::Catalog);
     let mut entries = vec![configured, catalog_a.clone(), catalog_b.clone()];
+    let zone = |origin: &str| {
+        onetdns_authority::parse_zone(
+            &format!(
+                "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
+            ),
+            origin,
+        )
+        .unwrap()
+    };
+    // A transferred secondary and a primary zone; neither came from a catalog.
     let mut zones = onetdns_authority::ZoneStore::new();
-    for origin in ["static.test", "own.test", "shared.test"] {
-        zones.add(
-            onetdns_authority::parse_zone(
-                &format!("$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"),
-                origin,
-            )
-            .unwrap(),
-        );
-    }
+    zones.add(zone("static.test"));
+    zones.add(zone("local.test"));
     let store = onetdns_core::SnapshotCell::from_pointee(zones);
     let journal = ZoneJournals::default();
     let config = Config::default();
@@ -1027,7 +1030,7 @@ fn catalog_removes_only_the_members_it_configured() {
         &mut entries,
         &catalog_a,
         1,
-        &["own.test", "shared.test", "static.test"],
+        &["local.test", "own.test", "shared.test", "static.test"],
     );
     apply(&mut entries, &catalog_b, 1, &["shared.test"]);
     assert_eq!(
@@ -1039,7 +1042,22 @@ fn catalog_removes_only_the_members_it_configured() {
             "shared.test",
             "static.test"
         ],
-        "이미 있는 영역은 카탈로그가 다시 설정하지 않습니다"
+        "이미 있는 영역과 이름이 겹치는 구성원은 무시합니다(RFC 9432)"
+    );
+    for origin in ["own.test", "shared.test"] {
+        swap_zone(&store, &mut journal.lock_recover(), zone(origin));
+    }
+    let before = origins(&entries);
+    apply(
+        &mut entries,
+        &catalog_a,
+        2,
+        &["local.test", "own.test", "shared.test", "static.test"],
+    );
+    assert_eq!(
+        origins(&entries),
+        before,
+        "같은 구성원을 다시 받아도 항목은 그대로입니다"
     );
 
     apply(&mut entries, &catalog_b, 2, &[]);
@@ -1048,15 +1066,15 @@ fn catalog_removes_only_the_members_it_configured() {
         "다른 카탈로그가 설정한 영역은 이 카탈로그에서 빠져도 남아야 합니다(RFC 9432)"
     );
 
-    apply(&mut entries, &catalog_a, 2, &[]);
+    apply(&mut entries, &catalog_a, 3, &[]);
     assert_eq!(
         origins(&entries),
         ["a.catalog.test", "b.catalog.test", "static.test"],
         "카탈로그가 설정한 영역만 카탈로그와 함께 빠집니다"
     );
     assert!(
-        served("static.test"),
-        "설정 파일의 세컨더리 영역은 카탈로그에서 빠져도 지우지 않습니다(RFC 9432)"
+        served("static.test") && served("local.test"),
+        "다른 곳에서 설정한 영역은 카탈로그에서 빠져도 지우지 않습니다(RFC 9432)"
     );
     assert!(!served("own.test") && !served("shared.test"));
 }

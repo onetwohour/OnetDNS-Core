@@ -217,12 +217,30 @@ fn complete_secondary_refresh(
                 }
                 onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %catalog, member = %origin, "Removed a DNS zone that left the catalog");
             }
-            let known: std::collections::HashSet<&str> =
-                entries.iter().map(|entry| entry.origin.as_str()).collect();
-            let added: Vec<String> = members
-                .into_iter()
-                .filter(|member| !known.contains(member.as_str()))
+            // RFC 9432: a member named like a zone configured elsewhere is ignored. The store is
+            // rebuilt whenever this task restarts, so a zone there without an entry is not ours.
+            let roles: std::collections::HashMap<&str, &XferRole> = entries
+                .iter()
+                .map(|entry| (entry.origin.as_str(), &entry.role))
                 .collect();
+            let zones = store.load();
+            let served = |origin: &str| {
+                onetdns_proto::Name::from_str(origin)
+                    .is_ok_and(|name| zones.zone_exact(&name).is_some())
+            };
+            let mut added = Vec::new();
+            let mut clashes = Vec::new();
+            for member in members {
+                match roles.get(member.as_str()) {
+                    Some(XferRole::Member(owner)) if owner == catalog => {}
+                    Some(_) => clashes.push(member),
+                    None if served(&member) => clashes.push(member),
+                    None => added.push(member),
+                }
+            }
+            if let Some(first) = clashes.first() {
+                onetdns_core::warn!(event = "authority.catalog_member_clash", catalog = %catalog, member = %first, count = clashes.len(), "Ignored catalog members named like zones configured elsewhere");
+            }
             for origin in added {
                 onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %catalog, member = %origin, "Found a new DNS zone in the catalog");
                 sched.insert(origin.clone(), (completed, completed));
