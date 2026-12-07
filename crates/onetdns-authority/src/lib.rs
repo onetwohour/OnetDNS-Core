@@ -122,8 +122,8 @@ impl Zone {
         &self.soa
     }
 
-    /// With its own TTL.
-    fn soa_record(&self) -> Record {
+    /// The SOA as a record, with its own TTL.
+    pub fn soa_record(&self) -> Record {
         Record::new(
             self.origin.clone(),
             self.soa_ttl,

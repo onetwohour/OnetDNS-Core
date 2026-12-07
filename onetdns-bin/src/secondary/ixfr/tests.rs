@@ -141,7 +141,7 @@ fn ixfr_client_handles_unchanged_and_full_fallback() {
         "ix-fallback.test",
     )
     .unwrap();
-    let current_soa = current.axfr_records()[0].clone();
+    let current_soa = current.soa_record();
     let (address, server) = xfr_record_server(vec![current_soa]);
     assert!(matches!(
         ixfr_fetch(address, &current, Duration::from_secs(1)).unwrap(),

@@ -371,9 +371,7 @@ fn ixfr_notimp_primary(
         soa_response.header.response = true;
         soa_response.header.authoritative = true;
         soa_response.questions = soa_request.questions;
-        soa_response
-            .answers
-            .push(zone.axfr_records_iter().next().unwrap());
+        soa_response.answers.push(zone.soa_record());
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
 
@@ -434,9 +432,7 @@ fn stalls_after_first_frame_primary(
         soa_response.header.response = true;
         soa_response.header.authoritative = true;
         soa_response.questions = soa_request.questions;
-        soa_response
-            .answers
-            .push(zone.axfr_records_iter().next().unwrap());
+        soa_response.answers.push(zone.soa_record());
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
 
@@ -452,7 +448,7 @@ fn stalls_after_first_frame_primary(
         response.header.response = true;
         response.header.authoritative = true;
         response.questions = query.questions;
-        response.answers = vec![zone.axfr_records_iter().next().unwrap()];
+        response.answers = vec![zone.soa_record()];
         let response_wire = response.try_encode().unwrap();
         stream
             .write_all(&(response_wire.len() as u16).to_be_bytes())
@@ -497,9 +493,7 @@ fn signed_secondary_xfr_primary(
         soa_response.header.response = true;
         soa_response.header.authoritative = true;
         soa_response.questions = soa_request.questions;
-        soa_response
-            .answers
-            .push(zone.axfr_records_iter().next().unwrap());
+        soa_response.answers.push(zone.soa_record());
         tsig::sign_message(&mut soa_response, &key, unix_now(), Some(&soa_request_mac)).unwrap();
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
@@ -919,9 +913,7 @@ fn secondary_xfr_admission_test_server(
         soa_response.header.response = true;
         soa_response.header.authoritative = true;
         soa_response.questions = soa_request.questions;
-        soa_response
-            .answers
-            .push(zone.axfr_records_iter().next().unwrap());
+        soa_response.answers.push(zone.soa_record());
         if let Some(gate) = soa_gate {
             gate.recv_timeout(Duration::from_secs(3)).unwrap();
         }

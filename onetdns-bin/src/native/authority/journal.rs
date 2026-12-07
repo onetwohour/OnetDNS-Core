@@ -4,13 +4,13 @@ use onetdns_proto::{RData as ApRData, Record as ApRecord, RecordType as ApRt};
 
 #[derive(Clone)]
 /// What changed from one zone serial to the next.
-pub struct ZoneDelta {
-    pub from: u32,
-    pub to: u32,
+struct ZoneDelta {
+    from: u32,
+    to: u32,
 
-    pub deleted: Vec<ApRecord>,
+    deleted: Vec<ApRecord>,
 
-    pub added: Vec<ApRecord>,
+    added: Vec<ApRecord>,
 
     /// Encoded size; a delta larger than the full zone is dropped.
     wire_bytes: usize,
@@ -21,7 +21,7 @@ pub struct ZoneDelta {
 /// more than the full zone they are dropped, since a full transfer is then cheaper.
 pub struct ZoneJournal {
     /// Oldest first.
-    pub deltas: std::collections::VecDeque<ZoneDelta>,
+    deltas: std::collections::VecDeque<ZoneDelta>,
 }
 
 impl ZoneJournal {
@@ -78,8 +78,27 @@ impl ZoneJournal {
         }
     }
 
+    /// The IXFR answer for a client behind the zone's current `soa` (RFC 1995): `soa`, then each
+    /// change as its old SOA, the deleted records, its new SOA and the added records, then `soa`
+    /// again. `None` when the journal no longer reaches back to the client's serial `from`.
+    pub fn ixfr_records(&self, from: u32, soa: &ApRecord) -> Option<Vec<ApRecord>> {
+        let ApRData::Soa(current) = &soa.rdata else {
+            return None;
+        };
+        let path = self.path_from(from, current.serial)?;
+        let mut records = vec![soa.clone()];
+        for delta in path {
+            records.push(soa_with_serial(soa, delta.from));
+            records.extend(delta.deleted.iter().cloned());
+            records.push(soa_with_serial(soa, delta.to));
+            records.extend(delta.added.iter().cloned());
+        }
+        records.push(soa.clone());
+        Some(records)
+    }
+
     /// `None` when the chain from `client_serial` is broken.
-    pub fn path_from(&self, client_serial: u32, current: u32) -> Option<Vec<&ZoneDelta>> {
+    fn path_from(&self, client_serial: u32, current: u32) -> Option<Vec<&ZoneDelta>> {
         if client_serial == current {
             return Some(vec![]);
         }
@@ -106,7 +125,7 @@ fn journal_records_wire_bytes(records: &[ApRecord]) -> usize {
     })
 }
 
-pub(super) fn soa_with_serial(soa: &ApRecord, serial: u32) -> ApRecord {
+fn soa_with_serial(soa: &ApRecord, serial: u32) -> ApRecord {
     let mut r = soa.clone();
     if let ApRData::Soa(s) = &mut r.rdata {
         s.serial = serial;

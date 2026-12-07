@@ -11,7 +11,6 @@ use onetdns_proto::{
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
-use super::journal::soa_with_serial;
 use super::tsig::TsigContext;
 use crate::native::response::{base_response, error_resp};
 use crate::native::NativeServer;
@@ -128,8 +127,6 @@ impl NativeServer {
             .first()
             .map(|q| q.qtype)
             .unwrap_or(ApRt(252));
-        let axfr = qtype;
-        let is_ixfr = qtype == ApRt(251);
 
         let store = self.xfr_store.as_ref()?.load();
         if !authority
@@ -141,7 +138,7 @@ impl NativeServer {
             if let Some(count) = sampled(&NOT_ALLOWED) {
                 onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "not_in_xfr_allow", count = count, "Refused zone transfer from an address that is not allowed");
             }
-            self.rec(client, Action::Refused, Some(qname), Some(axfr));
+            self.rec(client, Action::Refused, Some(qname), Some(qtype));
             return emit(error_resp(request, ResponseCode::Refused)).then_some(());
         }
 
@@ -152,7 +149,7 @@ impl NativeServer {
                 if let Some(count) = sampled(&TSIG_FAILED) {
                     onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "tsig", count = count, "Refused zone transfer because TSIG verification failed");
                 }
-                self.rec(client, Action::Refused, Some(qname), Some(axfr));
+                self.rec(client, Action::Refused, Some(qname), Some(qtype));
                 return emit(response).then_some(());
             }
         };
@@ -175,49 +172,37 @@ impl NativeServer {
             .then_some(());
         };
 
-        let client_serial = if is_ixfr {
-            match request.authorities.as_slice() {
-                [record]
-                    if record.name.eq_ignore_case(qname)
-                        && record.rtype == ApRt::SOA
-                        && record.class == DnsClass::IN =>
-                {
-                    match &record.rdata {
-                        ApRData::Soa(soa) => Some(soa.serial),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
+        // AXFR carries no serial; an IXFR without one is malformed.
+        let ixfr_serial = if qtype == ApRt(251) {
+            let Some(serial) = ixfr_client_serial(request, qname) else {
+                return emit(xfr_single_response(
+                    request,
+                    ResponseCode::FormErr,
+                    None,
+                    false,
+                    tsig_ctx.as_ref(),
+                ))
+                .then_some(());
+            };
+            Some(serial)
         } else {
-            Some(0)
+            None
         };
-        if client_serial.is_none() {
-            return emit(xfr_single_response(
-                request,
-                ResponseCode::FormErr,
-                None,
-                false,
-                tsig_ctx.as_ref(),
-            ))
-            .then_some(());
-        }
 
         if !ctx.transport.supports_xfr() {
-            if is_ixfr && ctx.transport == RtTransport::Do53Udp {
-                let soa = zone.axfr_records_iter().next()?;
-                let stale = client_serial != Some(zone.soa().serial);
+            if let Some(serial) = ixfr_serial.filter(|_| ctx.transport == RtTransport::Do53Udp) {
+                let stale = serial != zone.soa().serial;
                 let m = xfr_single_response(
                     request,
                     ResponseCode::NoError,
-                    Some(soa),
+                    Some(zone.soa_record()),
                     stale,
                     tsig_ctx.as_ref(),
                 );
-                self.rec(client, Action::Resolved, Some(qname), Some(axfr));
+                self.rec(client, Action::Resolved, Some(qname), Some(qtype));
                 return emit(m).then_some(());
             }
-            self.rec(client, Action::Refused, Some(qname), Some(axfr));
+            self.rec(client, Action::Refused, Some(qname), Some(qtype));
             return emit(xfr_single_response(
                 request,
                 ResponseCode::Refused,
@@ -228,45 +213,42 @@ impl NativeServer {
             .then_some(());
         }
 
-        if is_ixfr {
-            let client_serial = client_serial.expect("The IXFR serial was checked above");
-            let cur_serial = zone.soa().serial;
-            if client_serial == cur_serial {
-                let soa = zone.axfr_records_iter().next()?;
-                self.rec(client, Action::Resolved, Some(qname), Some(axfr));
-                return xfr_envelopes_stream(request, std::iter::once(soa), tsig_ctx, emit)
-                    .then_some(());
-            }
-            {
-                let jr = self.journal.lock_recover();
-                if let Some(path) = jr
-                    .get(&apex_key(qname))
-                    .and_then(|j| j.path_from(client_serial, cur_serial))
-                {
-                    let soa_rec = zone.axfr_records_iter().next()?;
-                    let mut recs = Vec::new();
-                    recs.push(soa_rec.clone());
-                    for d in &path {
-                        recs.push(soa_with_serial(&soa_rec, d.from));
-                        recs.extend(d.deleted.iter().cloned());
-                        recs.push(soa_with_serial(&soa_rec, d.to));
-                        recs.extend(d.added.iter().cloned());
-                    }
-                    recs.push(soa_rec);
-                    drop(jr);
-                    self.rec(client, Action::Resolved, Some(qname), Some(axfr));
-                    return xfr_envelopes_stream(request, recs, tsig_ctx, emit).then_some(());
-                }
+        if let Some(serial) = ixfr_serial {
+            let soa = zone.soa_record();
+            let records = if serial == zone.soa().serial {
+                Some(vec![soa])
+            } else {
+                self.journal
+                    .lock_recover()
+                    .get(&qname.canonical_key())
+                    .and_then(|journal| journal.ixfr_records(serial, &soa))
+            };
+            if let Some(records) = records {
+                self.rec(client, Action::Resolved, Some(qname), Some(qtype));
+                return xfr_envelopes_stream(request, records, tsig_ctx, emit).then_some(());
             }
         }
 
-        self.rec(client, Action::Resolved, Some(qname), Some(axfr));
+        self.rec(client, Action::Resolved, Some(qname), Some(qtype));
         xfr_envelopes_stream(request, zone.axfr_records_iter(), tsig_ctx, emit).then_some(())
     }
 }
 
-fn apex_key(name: &ApName) -> Vec<u8> {
-    name.canonical_key()
+/// The serial an IXFR client has: the SOA it puts in the authority section (RFC 1995).
+fn ixfr_client_serial(request: &Message, qname: &ApName) -> Option<u32> {
+    match request.authorities.as_slice() {
+        [record]
+            if record.name.eq_ignore_case(qname)
+                && record.rtype == ApRt::SOA
+                && record.class == DnsClass::IN =>
+        {
+            match &record.rdata {
+                ApRData::Soa(soa) => Some(soa.serial),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 const XFR_CHUNK_BUDGET: usize = onetdns_authority::XFR_CHUNK_BUDGET;

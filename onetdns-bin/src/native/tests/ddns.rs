@@ -636,7 +636,7 @@ fn ddns_deletes_keep_the_apex_soa_and_ns() {
             ResponseCode::NoError.0
         );
     };
-    let soa = store.load().zones()[0].axfr_records()[0].rdata.clone();
+    let soa = store.load().zones()[0].soa_record().rdata;
 
     for record in [
         delete("skip.test", 255, ApRt::SOA, empty(ApRt::SOA)),
@@ -724,7 +724,7 @@ fn ddns_policy_covers_every_update_record() {
     assert_eq!(ddns_count(&store, "host.skip.test", ApRt::TXT), 0);
 
     let serial = store.load().zones()[0].soa().serial;
-    let mut soa = store.load().zones()[0].axfr_records()[0].clone();
+    let mut soa = store.load().zones()[0].soa_record();
     if let ApRData::Soa(s) = &mut soa.rdata {
         s.serial = serial + 5;
     }
@@ -956,13 +956,24 @@ fn ixfr_returns_incremental_after_ddns() {
     });
     let resp = srv.handle(&ixfr, &tcp).unwrap();
 
-    let soas = resp.answers.iter().filter(|r| r.rtype == ApRt::SOA).count();
-    assert_eq!(soas, 4, "증분 SOA 경계 4개(전 영역 AXFR 아님)");
-    assert!(
-        resp.answers
-            .iter()
-            .any(|r| r.rdata == ApRData::A(Ipv4Addr::new(10, 0, 0, 9))),
-        "추가분 new A 포함"
+    let serials: Vec<u32> = resp
+        .answers
+        .iter()
+        .filter_map(|r| match &r.rdata {
+            ApRData::Soa(soa) => Some(soa.serial),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        serials,
+        vec![11, 10, 11, 11],
+        "현재 SOA, 변경 전 SOA, 변경 후 SOA, 현재 SOA 순서입니다(전 영역 AXFR 아님)"
+    );
+    assert_eq!(resp.answers.len(), 5, "추가분 하나만 실립니다");
+    assert_eq!(
+        resp.answers[3].rdata,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+        "추가분은 변경 후 SOA 뒤에 옵니다"
     );
 
     assert!(
@@ -990,6 +1001,16 @@ fn ixfr_returns_incremental_after_ddns() {
     assert_eq!(
         srv.handle(&malformed, &tcp).unwrap().header.rcode,
         ResponseCode::FormErr.0
+    );
+
+    let mut up_to_date = ixfr.clone();
+    if let ApRData::Soa(soa) = &mut up_to_date.authorities[0].rdata {
+        soa.serial = 11;
+    }
+    assert_eq!(
+        srv.handle(&up_to_date, &tcp).unwrap().answers.len(),
+        1,
+        "최신 client에는 TCP 로도 SOA 하나만 반환"
     );
 
     let udp = RequestCtx {
