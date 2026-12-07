@@ -1,0 +1,9 @@
+//! Fixtures the tests of several modules share.
+
+pub(super) fn tiny_zone_text(origin: &str, serial: u32) -> String {
+    format!("$ORIGIN {origin}.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n")
+}
+
+pub(super) fn tiny_zone(origin: &str, serial: u32) -> onetdns_authority::Zone {
+    onetdns_authority::parse_zone(&tiny_zone_text(origin, serial), origin).unwrap()
+}
