@@ -1,12 +1,10 @@
 //! Changing one zone while serving: signing the change, saving the zone file, swapping the zone in
 //! and recording the IXFR difference.
 
-use std::sync::{Arc, Mutex};
-
 use onetdns_authority::source::SourceDigest;
+use onetdns_core::MutexExt;
 
-use super::{serial_gt, swap_zone};
-use crate::native;
+use super::{serial_gt, swap_zone, ZoneJournalMap, ZoneJournals};
 use crate::notify::NotifySender;
 use crate::zone_signing::ZoneSigningCtx;
 
@@ -80,12 +78,12 @@ pub(crate) fn apply_zone_mutation(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     zone: onetdns_authority::Zone,
     signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
-    journal: &Arc<Mutex<std::collections::HashMap<Vec<u8>, native::ZoneJournal>>>,
+    journal: &ZoneJournals,
     persist_path: Option<&std::path::Path>,
     notify: &NotifySender,
     source: &str,
 ) -> Result<ZoneApplyResult, String> {
-    let mut journals = journal.lock().unwrap_or_else(|e| e.into_inner());
+    let mut journals = journal.lock_recover();
     apply_zone_mutation_locked(
         store,
         zone,
@@ -103,7 +101,7 @@ pub(crate) fn apply_zone_mutation_locked(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     zone: onetdns_authority::Zone,
     signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
-    journals: &mut std::collections::HashMap<Vec<u8>, native::ZoneJournal>,
+    journals: &mut ZoneJournalMap,
     persist_path: Option<&std::path::Path>,
     notify: &NotifySender,
     source: &str,
@@ -165,10 +163,11 @@ pub(crate) fn apply_zone_mutation_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onetdns_core::{unix_now, MutexExt};
+    use std::sync::{Arc, Mutex};
+
+    use onetdns_core::unix_now;
 
     use crate::zones::testing::tiny_zone;
-    use crate::zones::ZoneJournals;
 
     #[test]
     /// Otherwise the file and memory would disagree.

@@ -18,10 +18,11 @@ use crate::config_edit::{
     json_to_raft_toml_literal, materialize_mode_acl_patch, remove_config_key, rewrite_config_kv,
     toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
 };
+use crate::generation::ConfigTextSlot;
 use crate::notify::NotifySender;
 use crate::zone_signing::SharedZoneSigners;
-use crate::zones::apply_zone_mutation_locked;
-use crate::{config_keys, generation::ConfigTextSlot, http, native, threads};
+use crate::zones::{apply_zone_mutation_locked, ZoneJournals};
+use crate::{config_keys, http, threads};
 
 #[derive(Clone, PartialEq, Eq)]
 struct RaftRuntimeIdentity {
@@ -1035,7 +1036,7 @@ pub(crate) fn peer_cluster_status_json(
 pub(crate) fn spawn_resign_timer(
     zone_signers: SharedZoneSigners,
     store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
-    journal: Arc<Mutex<std::collections::HashMap<Vec<u8>, native::ZoneJournal>>>,
+    journal: ZoneJournals,
     zone_files: Vec<(onetdns_proto::Name, std::path::PathBuf)>,
     notify: NotifySender,
     shutdown: Arc<std::sync::atomic::AtomicBool>,

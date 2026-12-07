@@ -947,7 +947,7 @@ pub struct NativeServer {
     pub notify_kick: Arc<NotifyKick>,
 
     /// Recent changes per zone.
-    pub journal: Arc<std::sync::Mutex<std::collections::HashMap<Vec<u8>, ZoneJournal>>>,
+    pub journal: crate::zones::ZoneJournals,
 
     /// Per-client answer views.
     pub views: Arc<GatedSwap<Vec<NativeView>>>,
@@ -1136,10 +1136,7 @@ impl NativeServer {
         self
     }
 
-    pub fn with_journal(
-        mut self,
-        journal: Arc<std::sync::Mutex<std::collections::HashMap<Vec<u8>, ZoneJournal>>>,
-    ) -> Self {
+    pub fn with_journal(mut self, journal: crate::zones::ZoneJournals) -> Self {
         self.journal = journal;
         self
     }
