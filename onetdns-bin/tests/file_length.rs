@@ -11,7 +11,6 @@ const LIMIT: usize = 1500;
 
 /// Files longer than `LIMIT`, at their length.
 const OVER: &[(&str, usize)] = &[
-    ("crates/onetdns-dnssec/src/sign.rs", 1796),
     ("crates/onetdns-policy/src/wasmrt/exec.rs", 1611),
     ("crates/onetdns-policy/src/wasmrt/validate.rs", 1689),
     ("crates/onetdns-tls/src/msg.rs", 1675),

@@ -1,0 +1,797 @@
+use super::reuse::REUSE_MIN_REMAINING;
+use super::signer::{INCEPTION_SKEW, VALIDITY};
+use super::*;
+use std::net::Ipv4Addr;
+
+use onetdns_proto::{DnsClass, Soa};
+
+use crate::Rrsig;
+
+fn n(s: &str) -> Name {
+    Name::from_str(s).unwrap()
+}
+
+fn zone_records() -> Vec<Record> {
+    vec![
+        Record {
+            name: n("example.com"),
+            rtype: RecordType::SOA,
+            class: DnsClass::IN,
+            ttl: 300,
+            rdata: RData::soa(Soa {
+                mname: n("ns1.example.com"),
+                rname: n("admin.example.com"),
+                serial: 1,
+                refresh: 300,
+                retry: 60,
+                expire: 86_400,
+                minimum: 60,
+            }),
+        },
+        Record::new(n("example.com"), 300, RData::Ns(n("ns1.example.com"))),
+        Record::new(
+            n("ns1.example.com"),
+            300,
+            RData::A(Ipv4Addr::new(10, 0, 0, 1)),
+        ),
+        Record::new(
+            n("www.example.com"),
+            300,
+            RData::A(Ipv4Addr::new(10, 0, 0, 2)),
+        ),
+    ]
+}
+
+#[test]
+fn cds_cdnskey_published_and_signed() {
+    let signer = ZoneSigner::generate_split(n("example.com"), [3u8; 32], [9u8; 32]);
+    let now = 1_700_000_000u64;
+    let signed = sign_zone(&zone_records(), &signer, now);
+    let apex = n("example.com");
+
+    let cds: Vec<&Record> = signed
+        .iter()
+        .filter(|r| r.rtype.0 == 59 && r.name.eq_ignore_case(&apex))
+        .collect();
+    let cdnskey: Vec<&Record> = signed
+        .iter()
+        .filter(|r| r.rtype.0 == 60 && r.name.eq_ignore_case(&apex))
+        .collect();
+    assert_eq!(cds.len(), 1, "CDS 1건");
+    assert_eq!(cdnskey.len(), 1, "CDNSKEY 1건");
+
+    let ds = signer.ds().unwrap();
+    let ksk = signer.ksk_dnskey().unwrap();
+    assert_eq!(cds[0].rdata, RData::Unknown(59, ds.rdata_bytes()));
+    assert_eq!(cdnskey[0].rdata, RData::Unknown(60, ksk.rdata_bytes()));
+
+    let covers = |tc: u16| {
+        signed.iter().any(|r| {
+            r.rtype.0 == 46
+                && r.name.eq_ignore_case(&apex)
+                && Rrsig::from_record(r)
+                    .map(|s| s.type_covered == tc)
+                    .unwrap_or(false)
+        })
+    };
+    assert!(covers(59), "CDS RRSIG");
+    assert!(covers(60), "CDNSKEY RRSIG");
+
+    let resigned = sign_zone(&signed, &signer, now);
+    assert_eq!(
+        resigned.iter().filter(|r| r.rtype.0 == 59).count(),
+        1,
+        "재서명 CDS 1건"
+    );
+    assert_eq!(
+        resigned.iter().filter(|r| r.rtype.0 == 60).count(),
+        1,
+        "재서명 CDNSKEY 1건"
+    );
+}
+
+#[test]
+fn pre_published_zsk_in_signed_dnskey_rrset() {
+    let next_key = ZoneSigner::generate(n("example.com"), [88u8; 32]).dnskey();
+    let signer = ZoneSigner::generate_split(n("example.com"), [3u8; 32], [9u8; 32])
+        .with_published_keys(vec![next_key.clone()]);
+    let now = 1_700_000_000u64;
+    let signed = sign_zone(&zone_records(), &signer, now);
+    let apex = n("example.com");
+
+    let keyset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&apex) && r.rtype.0 == 48)
+        .cloned()
+        .collect();
+    assert_eq!(keyset.len(), 3, "ZSK+KSK+차기ZSK");
+    assert!(
+        keyset
+            .iter()
+            .any(|r| r.rdata == RData::Unknown(48, next_key.rdata_bytes())),
+        "차기 ZSK 게시"
+    );
+
+    let keysigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&apex) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == 48)
+        .collect();
+    let ksk = signer.ksk_dnskey().unwrap();
+    crate::validate_rrset(&keyset, &keysigs, &[ksk], now as u32)
+        .expect("DNSKEY 검증(차기 키 포함)");
+
+    let next_tag = next_key.key_tag();
+    assert!(
+        !signed
+            .iter()
+            .filter(|r| r.rtype.0 == 46)
+            .filter_map(Rrsig::from_record)
+            .any(|s| s.key_tag == next_tag),
+        "차기 ZSK는 서명에 미사용"
+    );
+}
+
+#[test]
+fn ed25519_signed_zone_validates_and_persists() {
+    let signer = ZoneSigner::generate_with(n("example.com"), [31u8; 32], SignAlgorithm::Ed25519);
+    let now = 1_700_000_000u64;
+    assert_eq!(signer.algorithm(), SignAlgorithm::Ed25519);
+    assert_eq!(signer.dnskey().algorithm, 15);
+    assert_eq!(
+        signer.dnskey().public_key.len(),
+        32,
+        "Ed25519 공개 키는 32옥텟입니다"
+    );
+
+    let signed = sign_zone(&zone_records(), &signer, now);
+    let rrset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype == RecordType::A)
+        .cloned()
+        .collect();
+    let sigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == RecordType::A.0)
+        .collect();
+    assert!(sigs.iter().all(|s| s.algorithm == 15));
+    crate::validate_rrset(&rrset, &sigs, &[signer.dnskey()], now as u32)
+        .expect("알고리즘 15 서명이 이 서버의 검증기를 통과해야 합니다");
+
+    // The DNSKEY RRset must validate too, or the chain of trust breaks.
+    let keyset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("example.com")) && r.rtype.0 == 48)
+        .cloned()
+        .collect();
+    let keysigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == 48)
+        .collect();
+    crate::validate_rrset(&keyset, &keysigs, &[signer.dnskey()], now as u32)
+        .expect("DNSKEY RRset 자기 서명도 검증되어야 합니다");
+    assert!(signer.ds().is_some(), "부모에 올릴 DS가 나와야 합니다");
+
+    // The key must survive a restart through PEM.
+    let pem = signer.to_pkcs8_pem().expect("Ed25519 PEM 내보내기");
+    let restored = ZoneSigner::from_pkcs8_pem(&pem, n("example.com")).expect("Ed25519 PEM 읽기");
+    assert_eq!(restored.algorithm(), SignAlgorithm::Ed25519);
+    assert_eq!(restored.dnskey().public_key, signer.dnskey().public_key);
+    assert_eq!(restored.dnskey().key_tag(), signer.dnskey().key_tag());
+
+    // A stored key says which algorithm it is.
+    let p256_pem = ZoneSigner::generate(n("example.com"), [7u8; 32])
+        .to_pkcs8_pem()
+        .expect("P-256 PEM");
+    let back = ZoneSigner::from_pkcs8_pem(&p256_pem, n("example.com")).expect("P-256 PEM 읽기");
+    assert_eq!(back.algorithm(), SignAlgorithm::EcdsaP256);
+    assert_eq!(back.dnskey().algorithm, 13);
+}
+
+#[test]
+fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
+    use std::net::Ipv4Addr;
+
+    let signer = ZoneSigner::generate(n("example.com"), [11u8; 32]);
+    let now = 1_700_000_000u64;
+    let mut records = zone_records();
+    for index in 0..64 {
+        records.push(Record::new(
+            n(&format!("h{index:03}.example.com")),
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, (index % 250 + 1) as u8)),
+        ));
+    }
+    let first = sign_zone(&records, &signer, now);
+
+    // With no change every signature is reused, byte for byte.
+    let again = sign_zone_reusing(&records, &signer, now + 60, &DenialMode::Nsec, &first);
+    let sigs = |zone: &[Record]| -> Vec<Vec<u8>> {
+        let mut v: Vec<Vec<u8>> = zone
+            .iter()
+            .filter(|r| r.rtype.0 == 46)
+            .filter_map(|r| Rrsig::from_record(r).map(|s| s.signature))
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        sigs(&first),
+        sigs(&again),
+        "내용이 그대로면 지난 서명을 그대로 써야 합니다"
+    );
+
+    // Changing one address re-signs only that RRset.
+    let mut changed = records.clone();
+    for record in &mut changed {
+        if record.name.eq_ignore_case(&n("h007.example.com")) {
+            record.rdata = RData::A(Ipv4Addr::new(203, 0, 113, 9));
+        }
+    }
+    let after = sign_zone_reusing(&changed, &signer, now + 60, &DenialMode::Nsec, &first);
+    let target_sig = |zone: &[Record]| -> Option<Vec<u8>> {
+        zone.iter()
+            .filter(|r| r.name.eq_ignore_case(&n("h007.example.com")) && r.rtype.0 == 46)
+            .filter_map(Rrsig::from_record)
+            .find(|s| s.type_covered == RecordType::A.0)
+            .map(|s| s.signature)
+    };
+    assert_ne!(
+        target_sig(&first),
+        target_sig(&after),
+        "바뀐 RRset은 새로 서명해야 합니다"
+    );
+    let untouched = |zone: &[Record]| -> Option<Vec<u8>> {
+        zone.iter()
+            .filter(|r| r.name.eq_ignore_case(&n("h008.example.com")) && r.rtype.0 == 46)
+            .filter_map(Rrsig::from_record)
+            .find(|s| s.type_covered == RecordType::A.0)
+            .map(|s| s.signature)
+    };
+    assert_eq!(
+        untouched(&first),
+        untouched(&after),
+        "안 바뀐 이웃은 지난 서명을 유지해야 합니다"
+    );
+    // Reused signatures must still validate.
+    let rrset: Vec<Record> = after
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("h008.example.com")) && r.rtype == RecordType::A)
+        .cloned()
+        .collect();
+    let rrsigs: Vec<Rrsig> = after
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("h008.example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == RecordType::A.0)
+        .collect();
+    crate::validate_rrset(&rrset, &rrsigs, &[signer.dnskey()], (now + 60) as u32)
+        .expect("물려받은 서명도 검증되어야 합니다");
+
+    // No reuse close to expiry.
+    let late = now + VALIDITY - REUSE_MIN_REMAINING / 2;
+    let refreshed = sign_zone_reusing(&records, &signer, late, &DenialMode::Nsec, &first);
+    assert_ne!(
+        sigs(&first),
+        sigs(&refreshed),
+        "만료가 가까운 서명은 새로 만들어야 합니다"
+    );
+
+    // No reuse across keys.
+    let other = ZoneSigner::generate(n("example.com"), [22u8; 32]);
+    let foreign = sign_zone_reusing(&records, &other, now + 60, &DenialMode::Nsec, &first);
+    assert_ne!(
+        sigs(&first),
+        sigs(&foreign),
+        "다른 키가 만든 서명을 물려받으면 안 됩니다"
+    );
+    let foreign_rrset: Vec<Record> = foreign
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("h008.example.com")) && r.rtype == RecordType::A)
+        .cloned()
+        .collect();
+    let foreign_sigs: Vec<Rrsig> = foreign
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("h008.example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == RecordType::A.0)
+        .collect();
+    crate::validate_rrset(
+        &foreign_rrset,
+        &foreign_sigs,
+        &[other.dnskey()],
+        (now + 60) as u32,
+    )
+    .expect("새 키로 다시 서명한 결과가 그 키로 검증되어야 합니다");
+}
+
+#[test]
+fn parallel_signing_matches_the_sequential_order_and_signs_everything() {
+    use std::net::Ipv4Addr;
+
+    // Large enough to cross the parallel threshold.
+    let owners = PARALLEL_SIGN_MIN_RRSETS * 4;
+    let signer = ZoneSigner::generate(n("example.com"), [9u8; 32]);
+    let now = 1_700_000_000u64;
+    let mut records = zone_records();
+    for index in 0..owners {
+        records.push(Record::new(
+            n(&format!("h{index:05}.example.com")),
+            60,
+            RData::A(Ipv4Addr::new(192, 0, 2, (index % 250 + 1) as u8)),
+        ));
+    }
+
+    let signed = sign_zone(&records, &signer, now);
+    assert!(
+        signed.iter().filter(|r| r.rtype.0 == 46).count() > PARALLEL_SIGN_MIN_RRSETS,
+        "병렬 경로를 실제로 태우는 크기여야 합니다"
+    );
+
+    // Signatures follow the sorted RRset order whatever the core count.
+    let sig_keys: Vec<(Vec<Vec<u8>>, u16)> = signed
+        .iter()
+        .filter(|r| r.rtype.0 == 46)
+        .filter_map(|r| Rrsig::from_record(r).map(|s| (canonical_key(&r.name), s.type_covered)))
+        .collect();
+    let mut sorted = sig_keys.clone();
+    sorted.sort();
+    assert_eq!(sig_keys, sorted, "서명이 정규 순서를 벗어났습니다");
+
+    // No RRset may be left unsigned.
+    let mut unsigned: Vec<String> = Vec::new();
+    let signed_set: std::collections::HashSet<(Vec<Vec<u8>>, u16)> = sig_keys.into_iter().collect();
+    for record in signed.iter().filter(|r| r.rtype.0 != 46) {
+        if !signed_set.contains(&(canonical_key(&record.name), record.rtype.0)) {
+            unsigned.push(format!("{} {}", record.name, record.rtype.0));
+        }
+    }
+    assert!(unsigned.is_empty(), "서명이 빠진 RRset: {unsigned:?}");
+
+    // The signatures must also validate.
+    let target = n("h00000.example.com");
+    let rrset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&target) && r.rtype == RecordType::A)
+        .cloned()
+        .collect();
+    let sigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&target) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == RecordType::A.0)
+        .collect();
+    crate::validate_rrset(&rrset, &sigs, &[signer.dnskey()], now as u32)
+        .expect("병렬로 만든 서명도 검증되어야 합니다");
+}
+
+#[test]
+fn signed_zone_validates_with_own_verifier() {
+    let signer = ZoneSigner::generate(n("example.com"), [7u8; 32]);
+    let now = 1_700_000_000u64;
+    let signed = sign_zone(&zone_records(), &signer, now);
+
+    let dnskey = signer.dnskey();
+
+    let rrset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype == RecordType::A)
+        .cloned()
+        .collect();
+    let sigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == RecordType::A.0)
+        .collect();
+    assert!(!sigs.is_empty(), "www A RRSIG 존재");
+    crate::validate_rrset(&rrset, &sigs, &[dnskey.clone()], now as u32).expect("양성 검증");
+
+    let keyset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("example.com")) && r.rtype.0 == 48)
+        .cloned()
+        .collect();
+    let keysigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == 48)
+        .collect();
+    crate::validate_rrset(&keyset, &keysigs, &[dnskey.clone()], now as u32).expect("DNSKEY 검증");
+    let ds = signer.ds().expect("DS");
+    crate::verify_ds(&ds, &dnskey, &n("example.com")).expect("DS 일치");
+
+    let nsecs: Vec<Record> = signed.iter().filter(|r| r.rtype.0 == 47).cloned().collect();
+    assert!(!nsecs.is_empty(), "NSEC 체인 존재");
+    assert!(
+        crate::prove_name_nonexistent(&nsecs, &n("nope.example.com")),
+        "NXDOMAIN 부재증명"
+    );
+
+    assert!(!crate::prove_name_nonexistent(
+        &nsecs,
+        &n("www.example.com")
+    ));
+
+    assert!(
+        crate::prove_nodata(&nsecs, &n("www.example.com"), 28),
+        "NODATA 증명"
+    );
+    assert!(
+        !crate::prove_nodata(&nsecs, &n("www.example.com"), 1),
+        "A는 있음"
+    );
+}
+
+#[test]
+fn nsec3_signed_zone_validates() {
+    let signer = ZoneSigner::generate(n("example.com"), [21u8; 32]);
+    let now = 1_700_000_000u64;
+    let salt = vec![0xab, 0xcd];
+    let mode = DenialMode::Nsec3(Nsec3Params {
+        iterations: 0,
+        salt: salt.clone(),
+    });
+    let mut source = zone_records();
+    source.push(Record::new(
+        n("deep.example.com"),
+        300,
+        RData::A(Ipv4Addr::new(10, 0, 0, 3)),
+    ));
+    let signed = sign_zone_with(&source, &signer, now, &mode);
+
+    let nsec3s: Vec<Record> = signed.iter().filter(|r| r.rtype.0 == 50).cloned().collect();
+    assert!(nsec3s.len() >= 3, "owner마다 NSEC3");
+    assert!(signed.iter().any(|r| r.rtype.0 == 51), "NSEC3PARAM 부착");
+
+    let denial = pick_denial_nsec3(&nsec3s, &n("nope.example.com"), true);
+    assert!(!denial.is_empty(), "부재증명 NSEC3 선택");
+    assert!(
+        crate::prove_name_nonexistent_nsec3(&denial, &n("nope.example.com")),
+        "NSEC3 NXDOMAIN 증명"
+    );
+
+    let nd = pick_denial_nsec3(&nsec3s, &n("www.example.com"), false);
+    assert!(
+        crate::prove_nodata_nsec3(&nd, &n("www.example.com"), 28),
+        "NSEC3 NODATA"
+    );
+    assert!(
+        !crate::prove_nodata_nsec3(&nd, &n("www.example.com"), 1),
+        "A는 있음"
+    );
+
+    let deep_query = n("missing.deep.example.com");
+    let deep_denial = pick_denial_nsec3(&nsec3s, &deep_query, true);
+    let deep_hash = crate::nsec3_hash(&n("deep.example.com"), &salt, 0);
+    assert!(deep_denial.iter().any(|record| {
+        record
+            .name
+            .labels()
+            .first()
+            .and_then(crate::base32hex_decode)
+            .is_some_and(|hash| hash == deep_hash)
+    }));
+
+    let owner = &nsec3s[0].name;
+    let set: Vec<Record> = nsec3s
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(owner))
+        .cloned()
+        .collect();
+    let sigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(owner) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == 50)
+        .collect();
+    assert!(!sigs.is_empty(), "RRSIG(NSEC3)");
+    crate::validate_rrset(&set, &sigs, &[signer.dnskey()], now as u32).expect("NSEC3 RRSIG 검증");
+}
+
+/// An empty non-terminal has no records but exists in the tree; leaving it out would prove it
+/// absent.
+#[test]
+fn denial_chains_include_empty_nonterminals() {
+    let signer = ZoneSigner::generate(n("example.com"), [31u8; 32]);
+    let now = 1_700_000_000u64;
+    let mut source = zone_records();
+    source.push(Record::new(
+        n("leaf.empty.example.com"),
+        300,
+        RData::A(Ipv4Addr::new(10, 0, 0, 4)),
+    ));
+    let empty = n("empty.example.com");
+
+    let nsec_signed = sign_zone_with(&source, &signer, now, &DenialMode::Nsec);
+    let nsecs: Vec<Record> = nsec_signed
+        .into_iter()
+        .filter(|record| record.rtype == RecordType::NSEC)
+        .collect();
+    assert!(nsecs
+        .iter()
+        .any(|record| record.name.eq_ignore_case(&empty)));
+    assert!(crate::prove_nodata(&nsecs, &empty, RecordType::AAAA.0));
+
+    let params = Nsec3Params {
+        iterations: 0,
+        salt: vec![0xab, 0xcd],
+    };
+    let nsec3_signed = sign_zone_with(&source, &signer, now, &DenialMode::Nsec3(params.clone()));
+    let nsec3s: Vec<Record> = nsec3_signed
+        .into_iter()
+        .filter(|record| record.rtype == RecordType::NSEC3)
+        .collect();
+    let empty_hash = crate::nsec3_hash(&empty, &params.salt, params.iterations);
+    assert!(nsec3s
+        .iter()
+        .any(|record| crate::nsec3::nsec3_owner_hash(record)
+            .is_some_and(|owner| owner == empty_hash)));
+    assert!(crate::prove_nodata_nsec3(
+        &nsec3s,
+        &empty,
+        RecordType::AAAA.0
+    ));
+}
+
+#[test]
+fn delegation_ns_and_glue_are_not_zone_signed() {
+    let signer = ZoneSigner::generate(n("example.com"), [32u8; 32]);
+    let now = 1_700_000_000u64;
+    let child = n("child.example.com");
+    let glue = n("ns.child.example.com");
+    let nested = n("deep.child.example.com");
+    let mut source = zone_records();
+    source.push(Record::new(child.clone(), 300, RData::Ns(glue.clone())));
+    source.push(Record::new(
+        child.clone(),
+        300,
+        RData::Unknown(43, vec![0, 1, 13, 2]),
+    ));
+    source.push(Record::new(
+        glue.clone(),
+        300,
+        RData::A(Ipv4Addr::new(10, 0, 0, 53)),
+    ));
+    source.push(Record::new(
+        n("host.child.example.com"),
+        300,
+        RData::A(Ipv4Addr::new(10, 0, 0, 54)),
+    ));
+    source.push(Record::new(
+        nested.clone(),
+        300,
+        RData::Ns(n("ns.deep.child.example.com")),
+    ));
+    source.push(Record::new(
+        nested.clone(),
+        300,
+        RData::Unknown(43, vec![0, 2, 13, 2]),
+    ));
+
+    let signed = sign_zone_with(&source, &signer, now, &DenialMode::Nsec);
+    let signatures = |owner: &Name, covered: RecordType| {
+        signed
+            .iter()
+            .filter(|record| record.name.eq_ignore_case(owner))
+            .filter_map(Rrsig::from_record)
+            .filter(|signature| signature.type_covered == covered.0)
+            .count()
+    };
+    assert_eq!(signatures(&child, RecordType::NS), 0);
+    assert_eq!(signatures(&child, RecordType::DS), 1);
+    assert_eq!(signatures(&glue, RecordType::A), 0);
+    assert_eq!(signatures(&nested, RecordType::DS), 0);
+    let child_nsec = signed
+        .iter()
+        .find(|record| record.rtype == RecordType::NSEC && record.name.eq_ignore_case(&child))
+        .and_then(crate::Nsec::from_record)
+        .expect("delegation NSEC");
+    assert!(child_nsec.has_type(RecordType::NS.0));
+    assert!(child_nsec.has_type(RecordType::DS.0));
+    assert!(!child_nsec.has_type(RecordType::A.0));
+    assert!(!signed
+        .iter()
+        .any(|record| record.rtype == RecordType::NSEC && record.name.eq_ignore_case(&glue)));
+    assert!(!signed
+        .iter()
+        .any(|record| record.rtype == RecordType::NSEC && record.name.eq_ignore_case(&nested)));
+
+    let params = Nsec3Params {
+        iterations: 0,
+        salt: vec![0xab, 0xcd],
+    };
+    let nsec3_signed = sign_zone_with(&source, &signer, now, &DenialMode::Nsec3(params.clone()));
+    let child_hash = crate::nsec3_hash(&child, &params.salt, params.iterations);
+    let glue_hash = crate::nsec3_hash(&glue, &params.salt, params.iterations);
+    let nested_hash = crate::nsec3_hash(&nested, &params.salt, params.iterations);
+    let hashes: Vec<Vec<u8>> = nsec3_signed
+        .iter()
+        .filter(|record| record.rtype == RecordType::NSEC3)
+        .filter_map(crate::nsec3::nsec3_owner_hash)
+        .collect();
+    assert!(hashes.contains(&child_hash));
+    assert!(!hashes.contains(&glue_hash));
+    assert!(!hashes.contains(&nested_hash));
+}
+
+#[test]
+fn dnssec_negative_proof_corpus() {
+    let signer = ZoneSigner::generate(n("example.com"), [42u8; 32]);
+    let now = 1_700_000_000u64;
+    let nowu = now as u32;
+    let signed = sign_zone_with(&zone_records(), &signer, now, &DenialMode::Nsec);
+    let dnskey = signer.dnskey();
+
+    let rrset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype == RecordType::A)
+        .cloned()
+        .collect();
+    let sigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == RecordType::A.0)
+        .collect();
+    assert!(!rrset.is_empty() && !sigs.is_empty());
+
+    crate::validate_rrset(&rrset, &sigs, &[dnskey.clone()], nowu).expect("기준 양성");
+
+    let expired_at = (now + VALIDITY + 100) as u32;
+    assert!(
+        crate::validate_rrset(&rrset, &sigs, &[dnskey.clone()], expired_at).is_err(),
+        "만료 서명 거부"
+    );
+
+    let before = (now - INCEPTION_SKEW - 100) as u32;
+    assert!(
+        crate::validate_rrset(&rrset, &sigs, &[dnskey.clone()], before).is_err(),
+        "미도래 서명 거부"
+    );
+
+    let mut tampered = rrset.clone();
+    if let RData::A(ip) = &mut tampered[0].rdata {
+        *ip = Ipv4Addr::new(6, 6, 6, 6);
+    }
+    assert!(
+        crate::validate_rrset(&tampered, &sigs, &[dnskey.clone()], nowu).is_err(),
+        "변조 rrset 거부"
+    );
+
+    let mut badsig = sigs.clone();
+    badsig[0].signature[0] ^= 0xff;
+    assert!(
+        crate::validate_rrset(&rrset, &badsig, &[dnskey.clone()], nowu).is_err(),
+        "변조 서명 거부"
+    );
+
+    let other = ZoneSigner::generate(n("example.com"), [7u8; 32]);
+    assert!(
+        crate::validate_rrset(&rrset, &sigs, &[other.dnskey()], nowu).is_err(),
+        "타 키 거부"
+    );
+
+    let mut ds = signer.ds().expect("DS");
+    ds.digest[0] ^= 0xff;
+    assert!(
+        crate::verify_ds(&ds, &dnskey, &n("example.com")).is_err(),
+        "변조 DS 거부"
+    );
+
+    let keyset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("example.com")) && r.rtype.0 == 48)
+        .cloned()
+        .collect();
+    let keysigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == 48)
+        .collect();
+    assert!(
+        crate::validate_dnskey_set(
+            &keyset,
+            &keysigs,
+            &[other.ds().unwrap()],
+            &n("example.com"),
+            nowu
+        )
+        .is_err(),
+        "비매칭 DS → 매칭 KSK 없음으로 거부"
+    );
+    crate::validate_dnskey_set(
+        &keyset,
+        &keysigs,
+        &[signer.ds().unwrap()],
+        &n("example.com"),
+        nowu,
+    )
+    .expect("정상 DNSKEY 검증");
+
+    let nsecs: Vec<Record> = signed.iter().filter(|r| r.rtype.0 == 47).cloned().collect();
+    assert!(
+        crate::prove_name_nonexistent(&nsecs, &n("nope.example.com")),
+        "NXDOMAIN 부재증명"
+    );
+    let owner = nsecs[0].name.clone();
+    let nset: Vec<Record> = nsecs
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&owner))
+        .cloned()
+        .collect();
+    let nsigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&owner) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == 47)
+        .collect();
+    crate::validate_rrset(&nset, &nsigs, &[dnskey.clone()], nowu).expect("NSEC RRSIG 검증");
+    assert!(
+        crate::validate_rrset(&nset, &nsigs, &[dnskey.clone()], expired_at).is_err(),
+        "만료 NSEC 거부(denial도 시간유효 필요)"
+    );
+}
+
+#[test]
+fn signer_key_persists_via_pem() {
+    let s1 = ZoneSigner::generate(n("example.com"), [7u8; 32]);
+    let pem = s1.to_pkcs8_pem().expect("pem");
+    let s2 = ZoneSigner::from_pkcs8_pem(&pem, n("example.com")).expect("load");
+    assert_eq!(
+        s1.dnskey().key_tag(),
+        s2.dnskey().key_tag(),
+        "키 영속화 → 같은 key_tag/DS"
+    );
+    assert_eq!(s1.ds().unwrap().digest, s2.ds().unwrap().digest);
+}
+
+#[test]
+fn ksk_zsk_split_signs_and_validates() {
+    let signer = ZoneSigner::generate_split(n("example.com"), [31u8; 32], [32u8; 32]);
+    assert!(signer.is_split());
+    let now = 1_700_000_000u64;
+    let signed = sign_zone(&zone_records(), &signer, now);
+    let keys = signer.dnskeys();
+    assert_eq!(keys.len(), 2, "ZSK+KSK 게시");
+    assert_eq!(signer.dnskey().flags, 256, "ZSK flags 256");
+    assert_eq!(signer.ksk_dnskey().unwrap().flags, 257, "KSK flags 257 SEP");
+
+    let ds = signer.ds().unwrap();
+    assert_eq!(
+        ds.key_tag,
+        signer.ksk_dnskey().unwrap().key_tag(),
+        "DS는 KSK"
+    );
+
+    let keyset: Vec<Record> = signed.iter().filter(|r| r.rtype.0 == 48).cloned().collect();
+    assert_eq!(keyset.len(), 2);
+    let keysigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == 48)
+        .collect();
+    crate::validate_rrset(&keyset, &keysigs, &keys, now as u32).expect("DNSKEY(KSK) 검증");
+
+    let rrset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype.0 == 1)
+        .cloned()
+        .collect();
+    let asigs: Vec<Rrsig> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype.0 == 46)
+        .filter_map(Rrsig::from_record)
+        .filter(|s| s.type_covered == 1)
+        .collect();
+    assert_eq!(asigs[0].key_tag, signer.dnskey().key_tag(), "A는 ZSK 서명");
+    crate::validate_rrset(&rrset, &asigs, &keys, now as u32).expect("A(ZSK) 검증");
+}
