@@ -13,8 +13,9 @@ use std::time::Duration;
 use onetdns_config::{Config, Kind};
 use onetdns_proto::{Message, Name, RecordType};
 
+use super::client::tcp_exchange;
 use super::pairwise::Row;
-use super::{named_keys, tcp_exchange, Param};
+use super::rows::{named_keys, Param};
 
 /// Deterministic from its seed.
 pub struct Rng(u64);
