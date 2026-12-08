@@ -742,8 +742,8 @@ fn chain_status_secure_insecure_bogus() {
 
 #[test]
 /// A name that does not exist has nothing below it, so no cut can follow; below an empty
-/// non-terminal names exist and a cut may.
-fn a_nonexistent_name_rules_out_cuts_below_it() {
+/// non-terminal names exist and a cut may. Below a cut or a DNAME the parent's chain says nothing.
+fn names_at_any_depth_are_placed_by_the_parent_chain() {
     use crate::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
     let now: u32 = 1_700_000_000;
     let name = |text: &str| Name::from_str(text).unwrap();
@@ -766,6 +766,12 @@ fn a_nonexistent_name_rules_out_cuts_below_it() {
         Record::new(apex.clone(), 3600, RData::Ns(name("ns.example"))),
         Record::new(name("ns.example"), 3600, RData::A([192, 0, 2, 1].into())),
         Record::new(name("a.b.example"), 3600, RData::A([192, 0, 2, 2].into())),
+        Record::new(
+            name("insecure.example"),
+            3600,
+            RData::Ns(name("ns.elsewhere")),
+        ),
+        Record::new(name("moved.example"), 3600, RData::Dname(name("elsewhere"))),
     ];
     for mode in [DenialMode::Nsec, DenialMode::Nsec3(Nsec3Params::default())] {
         let signed = sign_zone_with(&zone, &signer, u64::from(now), &mode);
@@ -809,6 +815,19 @@ fn a_nonexistent_name_rules_out_cuts_below_it() {
                 classify(child),
                 DsAbsence::Nonexistent,
                 "{mode:?}: {child} 는 없는 이름입니다"
+            );
+        }
+        assert_eq!(
+            classify("a.b.example"),
+            DsAbsence::NotACut,
+            "{mode:?}: 두 라벨 아래의 이름도 부모 영역 안에 있습니다"
+        );
+        assert_eq!(classify("insecure.example"), DsAbsence::InsecureDelegation);
+        for below in ["x.y.insecure.example", "x.moved.example"] {
+            assert_eq!(
+                classify(below),
+                DsAbsence::Unproven,
+                "{mode:?}: {below} 는 위임이나 DNAME 아래라서 부모의 체인이 말해 주지 않습니다"
             );
         }
     }

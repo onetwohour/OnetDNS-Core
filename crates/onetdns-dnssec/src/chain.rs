@@ -440,12 +440,13 @@ pub enum DsAbsence {
     Unproven,
 }
 
-/// Reads the type bitmap of the NSEC or NSEC3 matching the name (RFC 4035, RFC 5155). NS without
-/// DS or SOA is an unsigned delegation; no NS is an ordinary name in the parent zone. A name only
-/// covered by an interval has no RRsets, so it cannot be a cut, and unless the interval ends below
-/// it, as at an empty non-terminal, no name below it exists either. An NSEC3 opt-out interval may
-/// hide an unsigned delegation, so it counts as one. Deciding from the DS bit alone would let an
-/// answer stripped of its signatures pass as an unsigned delegation.
+/// Reads the type bitmap of the NSEC or NSEC3 matching `child`, which may lie several labels below
+/// `parent_zone` (RFC 4035, RFC 5155). NS without DS or SOA is an unsigned delegation; no NS is an
+/// ordinary name in the parent zone. A name only covered by an interval has no RRsets, so it cannot
+/// be a cut, and unless the interval ends below it, as at an empty non-terminal, no name below it
+/// exists either. Below a cut or a DNAME the parent's records prove nothing (RFC 6840). An NSEC3
+/// opt-out interval may hide an unsigned delegation, so it counts as one. Deciding from the DS bit
+/// alone would let an answer stripped of its signatures pass as an unsigned delegation.
 pub fn classify_ds_absence(
     parent_zone: &Name,
     parent_keys: &[Dnskey],

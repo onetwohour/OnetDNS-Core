@@ -117,6 +117,110 @@ impl Verdict {
     }
 }
 
+/// The deepest zone a chain walk has entered.
+struct Reached {
+    apex: Name,
+    keys: Arc<[Dnskey]>,
+    /// Unix seconds; no later than any zone above.
+    expires: u32,
+}
+
+impl Reached {
+    fn verdict(&self) -> ChainVerdict {
+        ChainVerdict::Secure {
+            keys: self.keys.clone(),
+            apex: self.apex.clone(),
+        }
+    }
+}
+
+/// Where a name lies, judged with the keys of the zone the walk has reached.
+enum Placement {
+    /// Inside the reached zone, which may now start at the name.
+    Inside,
+    /// At or below an unsigned delegation.
+    Insecure,
+    /// The name does not exist, so no cut lies below it.
+    Nonexistent,
+}
+
+/// Which zone a DS answer came from, by the signers and SOA owners it names above the asked name.
+enum Source {
+    /// The zone the walk has reached, whose keys judge the answer.
+    Reached,
+    /// A zone below the deepest name placed, which must be placed first.
+    Below(Name),
+    /// A name the walk has placed inside the reached zone.
+    NotAZone(Name),
+    /// None below the reached zone, as when the answer is an alias.
+    Unknown,
+}
+
+/// The upstream's answer to a DS query: the DS and its signatures, or the records denying it.
+struct DsAnswer {
+    ds: Vec<Record>,
+    ds_rrsigs: Vec<onetdns_dnssec::Rrsig>,
+    nsec: Vec<Record>,
+    nsec_rrsigs: Vec<onetdns_dnssec::Rrsig>,
+    nsec3: Vec<Record>,
+    nsec3_rrsigs: Vec<onetdns_dnssec::Rrsig>,
+    /// Label count of the deepest signer or SOA owner above the asked name; only a claim.
+    zone_labels: Option<usize>,
+}
+
+impl DsAnswer {
+    fn read(response: &Message, name: &Name) -> Self {
+        let ds_rrsigs = onetdns_dnssec::rrsigs_over(&response.answers, name, RecordType::DS);
+        let nsec_rrsigs = rrsigs_covering_type(&response.authorities, RecordType::NSEC);
+        let nsec3_rrsigs = rrsigs_covering_type(&response.authorities, RecordType::NSEC3);
+        let soa_owners = response
+            .authorities
+            .iter()
+            .filter(|record| record.class == DnsClass::IN && record.rtype == RecordType::SOA)
+            .map(|record| &record.name);
+        let zone_labels = ds_rrsigs
+            .iter()
+            .chain(&nsec_rrsigs)
+            .chain(&nsec3_rrsigs)
+            .map(|rrsig| &rrsig.signer)
+            .chain(soa_owners)
+            .filter(|zone| {
+                zone.num_labels() < name.num_labels() && name.ends_with_ignore_case(zone)
+            })
+            .map(Name::num_labels)
+            .max();
+        DsAnswer {
+            ds: section_records(&response.answers, name, RecordType::DS),
+            ds_rrsigs,
+            nsec: records_of_type(&response.authorities, RecordType::NSEC),
+            nsec_rrsigs,
+            nsec3: records_of_type(&response.authorities, RecordType::NSEC3),
+            nsec3_rrsigs,
+            zone_labels,
+        }
+    }
+
+    /// Where the answer for `name` came from, given the reached zone and the label count of the
+    /// deepest name placed.
+    fn source(&self, name: &Name, reached: &Name, placed: usize) -> Source {
+        match self.zone_labels {
+            Some(labels) if labels > placed => Source::Below(name.suffix(labels)),
+            Some(labels) if labels > reached.num_labels() => Source::NotAZone(name.suffix(labels)),
+            Some(labels) if labels == reached.num_labels() => Source::Reached,
+            _ => Source::Unknown,
+        }
+    }
+
+    fn denial(&self) -> onetdns_dnssec::DenialEvidence<'_> {
+        onetdns_dnssec::DenialEvidence {
+            nsec: &self.nsec,
+            nsec_rrsigs: &self.nsec_rrsigs,
+            nsec3: &self.nsec3,
+            nsec3_rrsigs: &self.nsec3_rrsigs,
+        }
+    }
+}
+
 impl ForwardValidateLayer {
     /// `inner` must include the fallback upstreams.
     pub fn new(
@@ -268,22 +372,15 @@ impl ForwardValidateLayer {
         }
     }
 
-    /// Builds the chain of trust from the root to the zone containing `name`. After confirming the
-    /// root DNSKEY against the anchors, it walks down one label at a time asking for DS. A DS means
-    /// a signed delegation: its DNSKEY is confirmed and the walk continues. Without a DS, the
-    /// parent-signed proof tells an unsigned delegation from an ordinary name, and an ordinary name
-    /// continues with the same zone keys.
-    ///
-    /// Assuming every label is a delegation would read the DS denial for an ordinary name in a
-    /// signed zone as proof of an unsigned delegation: a stripped answer would then go out
-    /// unvalidated, and a forged signature naming the name itself as signer would pass.
-    ///
-    /// Every name walked is cached with its verdict, so names sharing ancestors share the walk: the
-    /// next one resumes below the deepest cached ancestor, and an insecure ancestor decides it at
-    /// once. An entry expires no later than the ancestors it was derived from.
-    ///
-    /// The walk asks one DS per label and one DNSKEY per signed zone, so the name's length bounds
-    /// its upstream queries. A name proven not to exist ends it: no cut can lie below.
+    /// Builds the chain of trust from the root, or from the deepest cached name above `name`, to
+    /// the zone containing `name`, judging each DS answer with the keys of the zone it came from.
+    /// Below a zone apex the next label is asked, since cuts are usually there; below an ordinary
+    /// name, the name sought is asked directly. When that answer comes from a deeper zone, the
+    /// zone is placed first from the zone above, so a false one costs a query instead of passing.
+    /// An answer naming no zone, as an alias does, is walked toward one label at a time. Each name
+    /// is asked at most once, so the name's length bounds the upstream queries, and an honest chain
+    /// costs about one DS per cut. Every name placed is cached with its verdict, which expires no
+    /// later than the zones it was derived from.
     ///
     /// `name` is a signer, the apex an SOA names, or the name whose records came unsigned. None
     /// when the chain cannot be built, which counts as a validation failure.
@@ -292,109 +389,154 @@ impl ForwardValidateLayer {
         if anchors.is_empty() {
             return None;
         }
-        let labels = name.num_labels();
         let anchor_tag = Self::anchor_tag(&anchors);
-
-        let (mut examined, mut keys, mut apex, mut expires) =
-            match self.deepest_cached(name, now, anchor_tag) {
-                Some((_, ChainVerdict::Insecure, _)) => return Some(ChainVerdict::Insecure),
-                Some((walked, ChainVerdict::Secure { keys, apex }, expires)) => {
-                    (walked, keys, apex, expires)
-                }
-                None => {
-                    let root = Name::root();
-                    let (keys, ttl) = self.zone_keys(&root, &anchors, now)?;
-                    let expires = Self::expiry(now, ttl);
-                    let verdict = ChainVerdict::Secure {
-                        keys: keys.clone(),
-                        apex: root.clone(),
-                    };
-                    self.remember(&root, &verdict, expires, anchor_tag);
-                    (0, keys, root, expires)
-                }
-            };
-
-        while examined < labels {
-            examined += 1;
-            let child = name.suffix(examined);
-            let Some((ds_records, ds_rrsigs, nsec, nsec_rrsigs, nsec3, nsec3_rrsigs)) =
-                self.delegation_evidence(&child)
-            else {
-                onetdns_core::debug!(
-                    event = "dnssec.forward_no_ds",
-                    zone = %child.to_ascii_lower(),
-                    "Could not get a DS response; cannot build the chain"
+        let (mut placed, mut reached) = match self.deepest_cached(name, now, anchor_tag) {
+            Some((_, ChainVerdict::Insecure, _)) => return Some(ChainVerdict::Insecure),
+            Some((labels, ChainVerdict::Secure { keys, apex }, expires)) => (
+                labels,
+                Reached {
+                    apex,
+                    keys,
+                    expires,
+                },
+            ),
+            None => {
+                let (keys, ttl) = self.zone_keys(&Name::root(), &anchors, now)?;
+                let reached = Reached {
+                    apex: Name::root(),
+                    keys,
+                    expires: Self::expiry(now, ttl),
+                };
+                self.remember(
+                    &reached.apex,
+                    &reached.verdict(),
+                    reached.expires,
+                    anchor_tag,
                 );
-                return None;
+                (0, reached)
+            }
+        };
+
+        // Each goal lies below the one pushed after it, and keeps its DS answer once asked.
+        let mut goals: Vec<(Name, Option<DsAnswer>)> = Vec::new();
+        if placed < name.num_labels() {
+            goals.push((name.clone(), None));
+        }
+        while let Some((goal, answer)) = goals.pop() {
+            let next = goal.suffix(placed + 1);
+            let far = next.num_labels() < goal.num_labels();
+            let answer = match answer {
+                Some(answer) => answer,
+                None if far && placed == reached.apex.num_labels() => {
+                    goals.push((goal, None));
+                    goals.push((next, None));
+                    continue;
+                }
+                None => self.ds_answer(&goal)?,
             };
-            let secure = if !ds_records.is_empty() {
-                if onetdns_dnssec::validate_rrset_in_zone(
-                    &ds_records,
-                    &ds_rrsigs,
-                    &keys,
-                    &apex,
-                    now,
-                )
-                .is_err()
-                {
+            match answer.source(&goal, &reached.apex, placed) {
+                Source::Below(zone) => {
+                    goals.push((goal, Some(answer)));
+                    goals.push((zone, None));
+                    continue;
+                }
+                Source::Unknown if far => {
+                    goals.push((goal, Some(answer)));
+                    goals.push((next, None));
+                    continue;
+                }
+                Source::NotAZone(zone) => {
                     onetdns_core::debug!(
-                        event = "dnssec.forward_ds_bogus",
-                        zone = %child.to_ascii_lower(),
-                        "Delegation's DS signature does not verify with the parent key"
+                        event = "dnssec.forward_not_a_zone",
+                        name = %goal.to_ascii_lower(),
+                        zone = %zone.to_ascii_lower(),
+                        "A DS answer came from a name the chain shows is not a zone apex"
                     );
                     return None;
                 }
-                let supported: Vec<onetdns_dnssec::Ds> = ds_records
-                    .iter()
-                    .filter_map(onetdns_dnssec::Ds::from_record)
-                    .filter(onetdns_dnssec::ds_is_supported)
-                    .collect();
-                if supported.is_empty() {
-                    false
-                } else {
-                    let (child_keys, ttl) = self.zone_keys(&child, &supported, now)?;
-                    expires = expires.min(Self::expiry(now, ttl));
-                    keys = child_keys;
-                    apex = child.clone();
-                    true
-                }
-            } else {
-                let evidence = onetdns_dnssec::DenialEvidence {
-                    nsec: &nsec,
-                    nsec_rrsigs: &nsec_rrsigs,
-                    nsec3: &nsec3,
-                    nsec3_rrsigs: &nsec3_rrsigs,
-                };
-                match onetdns_dnssec::classify_ds_absence(&apex, &keys, &evidence, &child, now) {
-                    onetdns_dnssec::DsAbsence::InsecureDelegation => false,
-                    onetdns_dnssec::DsAbsence::NotACut => true,
-                    onetdns_dnssec::DsAbsence::Nonexistent => {
-                        let verdict = ChainVerdict::Secure { keys, apex };
-                        self.remember(&child, &verdict, expires, anchor_tag);
-                        return Some(verdict);
-                    }
-                    onetdns_dnssec::DsAbsence::Unproven if self.policy.strict => {
-                        onetdns_core::debug!(
-                            event = "dnssec.forward_ds_unproven",
-                            zone = %child.to_ascii_lower(),
-                            "No signed proof that the DS is absent"
-                        );
-                        return None;
-                    }
-                    onetdns_dnssec::DsAbsence::Unproven => false,
-                }
-            };
-            if !secure {
-                self.remember(&child, &ChainVerdict::Insecure, expires, anchor_tag);
-                return Some(ChainVerdict::Insecure);
+                Source::Reached | Source::Unknown => {}
             }
-            let verdict = ChainVerdict::Secure {
-                keys: keys.clone(),
-                apex: apex.clone(),
-            };
-            self.remember(&child, &verdict, expires, anchor_tag);
+            match self.place(&mut reached, &goal, &answer, now)? {
+                Placement::Inside => {
+                    placed = goal.num_labels();
+                    self.remember(&goal, &reached.verdict(), reached.expires, anchor_tag);
+                }
+                Placement::Insecure => {
+                    self.remember(&goal, &ChainVerdict::Insecure, reached.expires, anchor_tag);
+                    return Some(ChainVerdict::Insecure);
+                }
+                Placement::Nonexistent => {
+                    let verdict = reached.verdict();
+                    self.remember(&goal, &verdict, reached.expires, anchor_tag);
+                    return Some(verdict);
+                }
+            }
         }
-        Some(ChainVerdict::Secure { keys, apex })
+        Some(reached.verdict())
+    }
+
+    /// Places `name` by its DS answer with the reached zone's keys; a valid DS enters the zone at
+    /// `name`. Without a DS, the parent-signed proof tells an unsigned delegation from an ordinary
+    /// name. Taking every missing DS for a delegation would read the denial for an ordinary name in
+    /// a signed zone as proof of an unsigned delegation: a stripped answer would then go out
+    /// unvalidated, and a forged signature naming the name itself as signer would pass.
+    fn place(
+        &self,
+        reached: &mut Reached,
+        name: &Name,
+        answer: &DsAnswer,
+        now: u32,
+    ) -> Option<Placement> {
+        if !answer.ds.is_empty() {
+            if onetdns_dnssec::validate_rrset_in_zone(
+                &answer.ds,
+                &answer.ds_rrsigs,
+                &reached.keys,
+                &reached.apex,
+                now,
+            )
+            .is_err()
+            {
+                onetdns_core::debug!(
+                    event = "dnssec.forward_ds_bogus",
+                    zone = %name.to_ascii_lower(),
+                    "Delegation's DS signature does not verify with the parent key"
+                );
+                return None;
+            }
+            let supported: Vec<onetdns_dnssec::Ds> = answer
+                .ds
+                .iter()
+                .filter_map(onetdns_dnssec::Ds::from_record)
+                .filter(onetdns_dnssec::ds_is_supported)
+                .collect();
+            if supported.is_empty() {
+                return Some(Placement::Insecure);
+            }
+            let (keys, ttl) = self.zone_keys(name, &supported, now)?;
+            *reached = Reached {
+                apex: name.clone(),
+                keys,
+                expires: reached.expires.min(Self::expiry(now, ttl)),
+            };
+            return Some(Placement::Inside);
+        }
+        let denial = answer.denial();
+        match onetdns_dnssec::classify_ds_absence(&reached.apex, &reached.keys, &denial, name, now)
+        {
+            onetdns_dnssec::DsAbsence::InsecureDelegation => Some(Placement::Insecure),
+            onetdns_dnssec::DsAbsence::NotACut => Some(Placement::Inside),
+            onetdns_dnssec::DsAbsence::Nonexistent => Some(Placement::Nonexistent),
+            onetdns_dnssec::DsAbsence::Unproven if self.policy.strict => {
+                onetdns_core::debug!(
+                    event = "dnssec.forward_ds_unproven",
+                    zone = %name.to_ascii_lower(),
+                    "No signed proof that the DS is absent"
+                );
+                None
+            }
+            onetdns_dnssec::DsAbsence::Unproven => Some(Placement::Insecure),
+        }
     }
 
     /// None unless both the DNSKEY set and its signatures are present.
@@ -408,53 +550,16 @@ impl ForwardValidateLayer {
         Some((dnskeys, dnskey_rrsigs))
     }
 
-    /// The DS for this name, or the proof that it has none. Returns (DS, DS signatures, NSEC, NSEC
-    /// signatures, NSEC3, NSEC3 signatures).
-    #[allow(clippy::type_complexity)]
-    fn delegation_evidence(
-        &self,
-        child: &Name,
-    ) -> Option<(
-        Vec<Record>,
-        Vec<onetdns_dnssec::Rrsig>,
-        Vec<Record>,
-        Vec<onetdns_dnssec::Rrsig>,
-        Vec<Record>,
-        Vec<onetdns_dnssec::Rrsig>,
-    )> {
-        let response = self.ask(child, RecordType::DS)?;
-        let ds_records = section_records(&response.answers, child, RecordType::DS);
-        let ds_rrsigs = onetdns_dnssec::rrsigs_over(&response.answers, child, RecordType::DS);
-        if !ds_records.is_empty() {
-            return Some((
-                ds_records,
-                ds_rrsigs,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ));
-        }
-        onetdns_core::debug!(
-            event = "dnssec.forward_ds_empty",
-            zone = %child.to_ascii_lower(),
-            rcode = response.header.rcode,
-            answers = response.answers.len(),
-            authorities = response.authorities.len(),
-            "Delegation has no DS; treating it as proven absent"
-        );
-        let nsec = records_of_type(&response.authorities, RecordType::NSEC);
-        let nsec3 = records_of_type(&response.authorities, RecordType::NSEC3);
-        let nsec_rrsigs = rrsigs_covering_type(&response.authorities, RecordType::NSEC);
-        let nsec3_rrsigs = rrsigs_covering_type(&response.authorities, RecordType::NSEC3);
-        Some((
-            Vec::new(),
-            Vec::new(),
-            nsec,
-            nsec_rrsigs,
-            nsec3,
-            nsec3_rrsigs,
-        ))
+    fn ds_answer(&self, name: &Name) -> Option<DsAnswer> {
+        let Some(response) = self.ask(name, RecordType::DS) else {
+            onetdns_core::debug!(
+                event = "dnssec.forward_no_ds",
+                zone = %name.to_ascii_lower(),
+                "Could not get a DS response; cannot build the chain"
+            );
+            return None;
+        };
+        Some(DsAnswer::read(&response, name))
     }
 
     /// Follows the aliases from the question to the answer or the denial at the end. NXDOMAIN is

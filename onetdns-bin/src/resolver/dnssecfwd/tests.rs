@@ -221,11 +221,15 @@ fn existing_opt_keeps_its_payload_size() {
 }
 
 /// Signed root and `com`. `com` delegates `signed.com` with a DS and `example.com` and
-/// `other.com` without one. DNSKEY and DS queries are answered from the signed zones, other
-/// queries from the responses set with `answer`, and A queries otherwise with an unsigned record.
+/// `other.com` without one. `signed.com` holds a name five labels below its apex, and next to it
+/// delegates `lab.c.d.e.deep.signed.com` without a DS and `sec.c.d.e.deep.signed.com` with one.
+/// DNSKEY and DS queries are answered from the signed zones, except that a DS query for a name in
+/// an unsigned zone gets that zone's unsigned SOA, as from a real upstream. Other queries are
+/// answered from the responses set with `answer`, and A queries otherwise with an unsigned record.
 /// Every query is recorded.
 struct SignedTree {
     zones: Vec<(Name, Vec<Record>)>,
+    unsigned: Vec<Name>,
     anchor: onetdns_dnssec::Ds,
     canned: Mutex<std::collections::HashMap<(String, RecordType), Message>>,
     asked: Mutex<Vec<(String, RecordType)>>,
@@ -256,6 +260,7 @@ impl SignedTree {
         let root = ZoneSigner::generate(Name::root(), [81; 32]);
         let com = ZoneSigner::generate(name("com"), [82; 32]);
         let signed = ZoneSigner::generate(name("signed.com"), [83; 32]);
+        let sec = ZoneSigner::generate(name("sec.c.d.e.deep.signed.com"), [84; 32]);
         let zones = vec![
             (
                 Name::root(),
@@ -293,14 +298,32 @@ impl SignedTree {
                             RecordType::DNAME,
                             RData::Dname(name("signed.com")),
                         ),
+                        a("a.b.c.d.e.deep.signed.com"),
+                        ns("lab.c.d.e.deep.signed.com"),
+                        ns("sec.c.d.e.deep.signed.com"),
+                        ds("sec.c.d.e.deep.signed.com", &sec),
                     ],
                     &signed,
+                    now,
+                ),
+            ),
+            (
+                name("sec.c.d.e.deep.signed.com"),
+                sign_zone(
+                    &[
+                        soa_record("sec.c.d.e.deep.signed.com"),
+                        a("host.sec.c.d.e.deep.signed.com"),
+                    ],
+                    &sec,
                     now,
                 ),
             ),
         ];
         Arc::new(SignedTree {
             zones,
+            unsigned: ["example.com", "other.com", "lab.c.d.e.deep.signed.com"]
+                .map(name)
+                .to_vec(),
             anchor: root.ds().unwrap(),
             canned: Mutex::new(std::collections::HashMap::new()),
             asked: Mutex::new(Vec::new()),
@@ -308,12 +331,16 @@ impl SignedTree {
     }
 
     fn layer(self: &Arc<Self>) -> ForwardValidateLayer {
+        self.layer_with(strict_policy())
+    }
+
+    fn layer_with(self: &Arc<Self>, policy: ForwardValidationPolicy) -> ForwardValidateLayer {
         ForwardValidateLayer::new(
             self.clone(),
             Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![self
                 .anchor
                 .clone()]))),
-            strict_policy(),
+            policy,
         )
     }
 
@@ -406,14 +433,24 @@ impl Resolver for SignedTree {
                 response.answers = Self::signed_rrset(records, &question.name, RecordType::DNSKEY);
             }
             RecordType::DS => {
+                let above = |apex: &Name| {
+                    !apex.eq_ignore_case(&question.name)
+                        && question.name.ends_with_ignore_case(apex)
+                };
                 let (apex, records) = self
                     .zones
                     .iter()
-                    .filter(|(apex, _)| {
-                        !apex.eq_ignore_case(&question.name)
-                            && question.name.ends_with_ignore_case(apex)
-                    })
+                    .filter(|(apex, _)| above(apex))
                     .max_by_key(|(apex, _)| apex.num_labels())?;
+                if let Some(unsigned) = self
+                    .unsigned
+                    .iter()
+                    .filter(|zone| above(zone) && zone.num_labels() > apex.num_labels())
+                    .max_by_key(|zone| zone.num_labels())
+                {
+                    response.authorities = vec![soa_record(&unsigned.to_ascii_lower())];
+                    return Some(response);
+                }
                 response.answers = Self::signed_rrset(records, &question.name, RecordType::DS);
                 if response.answers.is_empty() {
                     response.authorities =
@@ -464,6 +501,11 @@ fn authenticated(outcome: ResolveOutcome) -> Message {
 fn bogus(outcome: &ResolveOutcome) -> bool {
     matches!(outcome, ResolveOutcome::Failure(ResolveFailure::Permanent(Some(code)))
         if *code == ede_code::DNSSEC_BOGUS)
+}
+
+/// The unsigned record went out without AD.
+fn passed_unsigned(outcome: &ResolveOutcome) -> bool {
+    matches!(outcome, ResolveOutcome::Response(r) if r.answers.len() == 1 && !r.header.authentic_data)
 }
 
 #[test]
@@ -590,6 +632,194 @@ fn a_nonexistent_name_ends_the_walk() {
             ("nowhere.signed.com", RecordType::DS),
         ]),
         "없는 이름 아래의 라벨까지 DS 를 물었습니다"
+    );
+}
+
+#[test]
+/// Below an ordinary name the name itself is asked, so a deep name costs one DS query there instead
+/// of one per label, and a name next to it resumes from the ordinary name.
+fn a_deep_name_is_asked_directly_below_an_ordinary_name() {
+    let tree = SignedTree::new();
+    let layer = tree.layer();
+    let deep = "a.b.c.d.e.deep.signed.com";
+    assert!(
+        bogus(&layer.resolve_outcome(&a_query(deep))),
+        "서명된 영역에서 서명이 떼인 답을 내보냈습니다"
+    );
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[
+            (deep, RecordType::A),
+            ("", RecordType::DNSKEY),
+            ("com", RecordType::DS),
+            ("com", RecordType::DNSKEY),
+            ("signed.com", RecordType::DS),
+            ("signed.com", RecordType::DNSKEY),
+            ("deep.signed.com", RecordType::DS),
+            (deep, RecordType::DS),
+        ]),
+        "평범한 이름 아래에서 라벨마다 DS 를 물었습니다"
+    );
+
+    let nearby = "x.c.d.e.deep.signed.com";
+    assert!(bogus(&layer.resolve_outcome(&a_query(nearby))));
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[(nearby, RecordType::A), (nearby, RecordType::DS)]),
+        "캐시한 평범한 이름에서 이어 가지 않았습니다"
+    );
+}
+
+#[test]
+/// The zone a DS answer comes from is checked from the zone above before the answer counts, and
+/// an unsigned one then decides every name below it.
+fn an_unsigned_zone_named_by_a_ds_answer_is_checked_from_above() {
+    let tree = SignedTree::new();
+    let layer = tree.layer();
+    let below = "x.lab.c.d.e.deep.signed.com";
+    assert!(
+        passed_unsigned(&layer.resolve_outcome(&a_query(below))),
+        "서명 없는 위임 아래 이름을 막았습니다"
+    );
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[
+            (below, RecordType::A),
+            ("", RecordType::DNSKEY),
+            ("com", RecordType::DS),
+            ("com", RecordType::DNSKEY),
+            ("signed.com", RecordType::DS),
+            ("signed.com", RecordType::DNSKEY),
+            ("deep.signed.com", RecordType::DS),
+            (below, RecordType::DS),
+            ("lab.c.d.e.deep.signed.com", RecordType::DS),
+        ])
+    );
+
+    let sibling = "y.lab.c.d.e.deep.signed.com";
+    assert!(passed_unsigned(&layer.resolve_outcome(&a_query(sibling))));
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[(sibling, RecordType::A)]),
+        "서명 없는 위임을 다시 확인했습니다"
+    );
+}
+
+#[test]
+/// A signed zone found the same way is entered with its own keys, and stays usable for its
+/// signatures afterwards.
+fn a_signed_zone_named_by_a_ds_answer_is_entered() {
+    let tree = SignedTree::new();
+    let layer = tree.layer();
+    assert!(bogus(&layer.resolve_outcome(&a_query("deep.signed.com"))));
+    tree.take_asked();
+
+    let missing = "x.sec.c.d.e.deep.signed.com";
+    assert!(
+        bogus(&layer.resolve_outcome(&a_query(missing))),
+        "서명된 하위 영역에서 서명이 떼인 답을 내보냈습니다"
+    );
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[
+            (missing, RecordType::A),
+            (missing, RecordType::DS),
+            ("sec.c.d.e.deep.signed.com", RecordType::DS),
+            ("sec.c.d.e.deep.signed.com", RecordType::DNSKEY),
+        ])
+    );
+
+    let host = "host.sec.c.d.e.deep.signed.com";
+    let zone = tree.zone("sec.c.d.e.deep.signed.com");
+    tree.answer(
+        host,
+        RecordType::A,
+        ResponseCode::NoError,
+        SignedTree::signed_rrset(zone, &name(host), RecordType::A),
+        Vec::new(),
+    );
+    authenticated(layer.resolve_outcome(&do_query(host, RecordType::A)));
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[(host, RecordType::A)]),
+        "들어간 영역의 키를 다시 받았습니다"
+    );
+}
+
+#[test]
+/// A DS answer whose zone turns out to be an ordinary name fails, even where an unproven DS
+/// absence would pass as insecure.
+fn a_ds_answer_from_a_name_that_is_no_zone_fails() {
+    let tree = SignedTree::new();
+    let deep = "a.b.c.d.e.deep.signed.com";
+    tree.answer(
+        deep,
+        RecordType::DS,
+        ResponseCode::NoError,
+        Vec::new(),
+        vec![soa_record("c.d.e.deep.signed.com")],
+    );
+    let layer = tree.layer_with(ForwardValidationPolicy {
+        strict: false,
+        ..strict_policy()
+    });
+    assert!(
+        bogus(&layer.resolve_outcome(&a_query(deep))),
+        "영역이 아닌 이름을 영역으로 내세운 답을 믿었습니다"
+    );
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[
+            (deep, RecordType::A),
+            ("", RecordType::DNSKEY),
+            ("com", RecordType::DS),
+            ("com", RecordType::DNSKEY),
+            ("signed.com", RecordType::DS),
+            ("signed.com", RecordType::DNSKEY),
+            ("deep.signed.com", RecordType::DS),
+            (deep, RecordType::DS),
+            ("c.d.e.deep.signed.com", RecordType::DS),
+        ])
+    );
+}
+
+#[test]
+/// A DS answer that names no zone, as one for a CNAME owner does, is walked toward one label at
+/// a time, so the unsigned delegation above the name is still found.
+fn an_answer_naming_no_zone_is_walked_one_label_at_a_time() {
+    let tree = SignedTree::new();
+    let below = "x.lab.c.d.e.deep.signed.com";
+    tree.answer(
+        below,
+        RecordType::DS,
+        ResponseCode::NoError,
+        vec![Record::new(
+            name(below),
+            3600,
+            RData::Cname(name("target.example.com")),
+        )],
+        vec![soa_record("example.com")],
+    );
+    assert!(
+        passed_unsigned(&tree.layer().resolve_outcome(&a_query(below))),
+        "DS 응답이 별칭이라고 서명 없는 위임 아래 이름을 막았습니다"
+    );
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[
+            (below, RecordType::A),
+            ("", RecordType::DNSKEY),
+            ("com", RecordType::DS),
+            ("com", RecordType::DNSKEY),
+            ("signed.com", RecordType::DS),
+            ("signed.com", RecordType::DNSKEY),
+            ("deep.signed.com", RecordType::DS),
+            (below, RecordType::DS),
+            ("e.deep.signed.com", RecordType::DS),
+            ("d.e.deep.signed.com", RecordType::DS),
+            ("c.d.e.deep.signed.com", RecordType::DS),
+            ("lab.c.d.e.deep.signed.com", RecordType::DS),
+        ])
     );
 }
 
