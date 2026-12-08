@@ -16,7 +16,6 @@ const OVER: &[(&str, usize)] = &[
     ("crates/onetdns-tls/src/msg.rs", 1675),
     ("crates/onetdns-tls/src/x509.rs", 1589),
     ("onetdns-bin/src/http.rs", 1618),
-    ("onetdns-bin/src/quic_listener.rs", 1708),
 ];
 
 /// Dictionaries: the settings editor's copy and the dashboard's strings.
