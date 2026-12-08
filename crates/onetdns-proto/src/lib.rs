@@ -19,6 +19,15 @@ pub use name::Name;
 pub use rdata::{normalize_ttls, DnsClass, Naptr, RData, Record, RecordType, Soa, MAX_TTL};
 pub use wire::{Reader, Writer};
 
+/// What an allocation of `bytes` takes from the heap: allocators round it up to 16 bytes and add a
+/// header.
+pub(crate) fn heap_block(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        _ => bytes.next_multiple_of(16) + 16,
+    }
+}
+
 /// Callers usually map all of these to FORMERR; they stay distinct so logs and tests show which
 /// layer refused.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -14,6 +14,57 @@ fn backdate(cache: &NativeCache, request: &Message, secs: u64) {
 }
 
 #[test]
+/// An authority can answer with thousands of records. Counted as one entry each, a few thousand such
+/// answers held gigabytes.
+fn answers_of_thousands_of_records_cannot_grow_the_cache_past_its_budget() {
+    let query =
+        |id: u16, name: &str| Message::query(id, Name::from_str(name).unwrap(), RecordType::A);
+    let cache = NativeCache::new(64, 1, 0, 86400, 0, 60);
+    let kept = query(1, "kept.weight.test");
+    cache.put(&kept, 0, &[rec("kept.weight.test", 300)], &[], &[], false);
+
+    for index in 0..20u16 {
+        let name = format!("huge-{index}.weight.test");
+        let records = vec![rec(&name, 300); 4_000];
+        cache.put(&query(index, &name), 0, &records, &[], &[], false);
+    }
+    let modest = query(2, "modest.weight.test");
+    let records = vec![rec("modest.weight.test", 300); 40];
+    cache.put(&modest, 0, &records, &[], &[], false);
+
+    let held: usize = cache.shards[0]
+        .lock_recover()
+        .iter()
+        .map(|(key, entry)| key.as_slice().len() + entry.footprint())
+        .sum();
+    assert!(
+        held <= 64 * ENTRY_ALLOWANCE,
+        "캐시가 예산 {}바이트를 넘어 {held}바이트를 담았습니다",
+        64 * ENTRY_ALLOWANCE
+    );
+    assert!(
+        cache.get(&kept).is_some(),
+        "큰 응답이 작은 응답을 밀어냈습니다"
+    );
+    assert!(
+        cache.get(&modest).is_some(),
+        "small 큐의 몫 안에 드는 응답까지 거절했습니다"
+    );
+}
+
+#[test]
+/// A tenth of a one-entry shard's budget is less than any answer weighs.
+fn a_cache_of_one_entry_still_holds_an_answer() {
+    let cache = NativeCache::new(1, 16, 0, 86400, 0, 60);
+    let request = Message::query(1, Name::from_str("one.weight.test").unwrap(), RecordType::A);
+    cache.put(&request, 0, &[rec("one.weight.test", 300)], &[], &[], false);
+    assert!(
+        cache.get(&request).is_some(),
+        "항목이 하나뿐인 캐시가 응답을 담지 못했습니다"
+    );
+}
+
+#[test]
 fn positive_hit_decrements_ttl() {
     let c = NativeCache::new(1024, 16, 0, 86400, 0, 60);
     let name = Name::from_str("example.com").unwrap();

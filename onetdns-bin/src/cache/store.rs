@@ -18,6 +18,20 @@ use super::ttl::cache_dnssec_ttl_cap;
 const FAILURE_CACHE_BASE_TTL: Duration = Duration::from_secs(5);
 const FAILURE_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
 
+/// What an entry may hold on average: the largest answer one datagram brings. Most answers are far
+/// smaller, so `cache_size` still counts answers.
+const ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
+
+/// Weights count units of this size, so the heaviest entry a 65,535-byte answer can build fits in
+/// sixteen bits.
+const WEIGHT_UNIT: usize = 64;
+
+/// What a slot is charged against its shard's budget, key and entry together, or None when that
+/// does not fit in sixteen bits.
+pub(super) fn slot_weight(key: &[u8], entry: &Entry) -> Option<u16> {
+    u16::try_from((key.len() + entry.footprint()).div_ceil(WEIGHT_UNIT)).ok()
+}
+
 #[derive(Clone, Copy)]
 struct FailureEntry {
     expiry: Instant,
@@ -69,7 +83,8 @@ impl NativeCache {
         let shards = (0..nshards)
             .map(|index| {
                 let part = base + usize::from(index < remainder);
-                Mutex::new(BoundedMap::with_hasher(part, hasher.clone()))
+                let budget = part.saturating_mul(ENTRY_ALLOWANCE) / WEIGHT_UNIT;
+                Mutex::new(BoundedMap::weighted(part, budget, hasher.clone()))
             })
             .collect();
         Self {
@@ -251,7 +266,7 @@ impl NativeCache {
         for record in authorities.iter_mut().chain(additionals.iter_mut()) {
             record.ttl = record.ttl.min(section_cap).min(dnssec_cap);
         }
-        let entry = StructuredEntry {
+        let entry = Entry::Structured(Arc::new(StructuredEntry {
             rcode,
             answers: answers.into_boxed_slice(),
             authorities: authorities.into_boxed_slice(),
@@ -259,10 +274,13 @@ impl NativeCache {
             authentic,
             inserted: Instant::now(),
             lifetime_secs: ttl,
+        }));
+        let Some(weight) = slot_weight(key.as_slice(), &entry) else {
+            return;
         };
         let mut shard = self.place(key.as_slice()).0.lock_recover();
         if self.is_current(epoch) {
-            shard.put(key.clone(), Entry::Structured(Arc::new(entry)));
+            shard.put_weighted(key.clone(), entry, weight);
         }
     }
 

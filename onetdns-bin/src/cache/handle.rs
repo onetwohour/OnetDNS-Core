@@ -8,7 +8,7 @@ use onetdns_proto::Message;
 
 use super::entry::{Entry, LocalWireMarker};
 use super::key::{FlightKey, NormalizedRequestKey};
-use super::store::{CacheEpoch, NativeCache};
+use super::store::{slot_weight, CacheEpoch, NativeCache};
 
 #[derive(Clone)]
 pub struct CacheHandle {
@@ -121,18 +121,18 @@ impl CacheHandle {
         if !self.cache.is_current(epoch) {
             return false;
         }
-        let Some(current) = shard.get_mut_hashed(hash, key) else {
-            return false;
-        };
-        if !current.same_allocation(&candidate.entry) {
-            return false;
-        }
-        *current = if candidate.fixed_local_ttl {
-            Entry::LocalWire(wire)
-        } else {
-            Entry::Wire(wire)
-        };
-        true
+        shard.replace_hashed(hash, key, |current| {
+            if !current.same_allocation(&candidate.entry) {
+                return None;
+            }
+            let entry = if candidate.fixed_local_ttl {
+                Entry::LocalWire(wire)
+            } else {
+                Entry::Wire(wire)
+            };
+            let weight = slot_weight(key, &entry)?;
+            Some((entry, weight))
+        })
     }
 
     /// Marks the slot as answered by a fixed address, so promotion can tell it from other answers.
@@ -148,7 +148,11 @@ impl CacheHandle {
         ) {
             return;
         }
-        shard.put(key, Entry::LocalWireMarker(Arc::new(LocalWireMarker)));
+        let marker = Entry::LocalWireMarker(Arc::new(LocalWireMarker));
+        let Some(weight) = slot_weight(key.as_slice(), &marker) else {
+            return;
+        };
+        shard.put_weighted(key, marker, weight);
     }
 
     #[cfg(test)]
@@ -171,11 +175,15 @@ impl CacheHandle {
         let Some(key) = FlightKey::from_request(request) else {
             return false;
         };
+        let entry = Entry::LocalWire(wire);
+        let Some(weight) = slot_weight(key.as_slice(), &entry) else {
+            return false;
+        };
         self.cache
             .place(key.as_slice())
             .0
             .lock_recover()
-            .put(key, Entry::LocalWire(wire));
+            .put_weighted(key, entry, weight);
         true
     }
 

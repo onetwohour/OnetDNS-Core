@@ -152,6 +152,11 @@ impl Name {
         self.wire.len() == 1
     }
 
+    /// Its allocation's size, counted whole even when other names share it.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        crate::heap_block(2 * std::mem::size_of::<usize>() + self.wire.len())
+    }
+
     /// Excludes the trailing root label.
     pub fn labels(&self) -> Labels<'_> {
         Labels {

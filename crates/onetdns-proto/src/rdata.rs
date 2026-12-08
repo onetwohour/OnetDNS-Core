@@ -298,6 +298,47 @@ impl RData {
         Self::Soa(Box::new(soa))
     }
 
+    /// What its allocations take from the heap. Character strings cost their `Vec` header each,
+    /// which a TXT record of empty strings has many of.
+    fn heap_bytes(&self) -> usize {
+        use crate::heap_block as block;
+        use std::mem::size_of;
+        fn blocks(sizes: impl Iterator<Item = usize>) -> usize {
+            sizes.map(block).sum()
+        }
+        match self {
+            RData::A(_) | RData::Aaaa(_) => 0,
+            RData::Ns(name) | RData::Cname(name) | RData::Dname(name) | RData::Ptr(name) => {
+                name.heap_bytes()
+            }
+            RData::Mx { exchange, .. } => exchange.heap_bytes(),
+            RData::Txt(chunks) => {
+                block(chunks.capacity() * size_of::<Vec<u8>>())
+                    + blocks(chunks.iter().map(Vec::capacity))
+            }
+            RData::Soa(soa) => {
+                block(size_of::<Soa>()) + soa.mname.heap_bytes() + soa.rname.heap_bytes()
+            }
+            RData::Srv { target, .. } => target.heap_bytes(),
+            RData::Caa { tag, value, .. } => block(tag.len()) + block(value.len()),
+            RData::Tlsa { data, .. } => block(data.capacity()),
+            RData::Sshfp { fingerprint, .. } => block(fingerprint.capacity()),
+            RData::Naptr(naptr) => {
+                let strings = [&naptr.flags, &naptr.services, &naptr.regexp];
+                block(size_of::<Naptr>())
+                    + blocks(strings.into_iter().map(Vec::capacity))
+                    + naptr.replacement.heap_bytes()
+            }
+            RData::Uri { target, .. } => block(target.capacity()),
+            RData::Svcb { target, params, .. } | RData::Https { target, params, .. } => {
+                target.heap_bytes()
+                    + block(params.len() * size_of::<(u16, Box<[u8]>)>())
+                    + blocks(params.iter().map(|(_, value)| value.len()))
+            }
+            RData::Unknown(_, bytes) => block(bytes.capacity()),
+        }
+    }
+
     /// The encoder checks this against the TYPE field.
     pub fn record_type(&self) -> RecordType {
         match self {
@@ -625,6 +666,13 @@ impl Record {
         }
     }
 
+    /// Bytes the record holds in memory, itself and its allocations. Caches charge an answer the
+    /// sum, so one of thousands of records counts for what it holds. A name shared with another
+    /// record is counted in each.
+    pub fn footprint(&self) -> usize {
+        std::mem::size_of::<Record>() + self.name.heap_bytes() + self.rdata.heap_bytes()
+    }
+
     /// Empty RDATA is accepted only where the type allows it.
     pub fn parse(r: &mut Reader) -> Result<Record, ProtoError> {
         Self::parse_inner(r, None)
@@ -798,6 +846,22 @@ mod typed_rdata_tests {
         );
         assert_eq!(std::mem::size_of::<Record>(), 72);
         assert_eq!(std::mem::size_of::<(u16, Box<[u8]>)>(), 24);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    /// Caches bound their memory by these figures, so they must follow what records hold.
+    fn footprint_counts_what_a_record_holds() {
+        let name = Name::from_str("n1234.big.test").unwrap();
+        let address = Record::new(name.clone(), 300, RData::A(Ipv4Addr::LOCALHOST));
+        // The record, and its 16-byte name behind two reference counts in a 48-byte block.
+        assert_eq!(address.footprint(), 120);
+
+        let empty_strings = Record::new(name, 300, RData::Txt(vec![Vec::new(); 1000]));
+        assert!(
+            empty_strings.footprint() >= 1000 * std::mem::size_of::<Vec<u8>>(),
+            "each empty TXT string costs a Vec header"
+        );
     }
 
     #[test]

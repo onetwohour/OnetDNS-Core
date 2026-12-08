@@ -492,7 +492,9 @@ Synthesizes DNS64 addresses from A records even when AAAA records already exist.
 cache_size = 4096
 ```
 
-Maximum number of DNS responses kept in memory. Zero disables the response cache.
+Maximum number of DNS responses kept in memory. Zero disables the response cache. The responses
+together use at most about `cache_size` × 1,232 bytes, so a response of thousands of records takes
+the room of many small ones.
 
 **Unit:** entries.
 

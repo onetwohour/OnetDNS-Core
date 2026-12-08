@@ -35,6 +35,13 @@ impl StructuredEntry {
         let remaining = self.lifetime_secs.saturating_sub(elapsed);
         (remaining > 0).then_some(remaining)
     }
+
+    fn footprint(&self) -> usize {
+        let records = [&self.answers, &self.authorities, &self.additionals]
+            .into_iter()
+            .flat_map(|section| section.iter());
+        std::mem::size_of::<Self>() + records.map(Record::footprint).sum::<usize>()
+    }
 }
 
 #[derive(Clone)]
@@ -75,6 +82,15 @@ impl Entry {
             Self::Wire(entry) => entry.remaining_lifetime(now),
             Self::LocalWire(_) => Some(u32::MAX),
             Self::LocalWireMarker(_) => Some(u32::MAX),
+        }
+    }
+
+    /// Bytes the slot holds besides its key.
+    pub(super) fn footprint(&self) -> usize {
+        match self {
+            Self::Structured(entry) => entry.footprint(),
+            Self::Wire(wire) | Self::LocalWire(wire) => wire.footprint(),
+            Self::LocalWireMarker(_) => std::mem::size_of::<LocalWireMarker>(),
         }
     }
 

@@ -360,6 +360,11 @@ impl WireEntry {
         unsafe { self.0.as_ref() }
     }
 
+    /// Bytes its block takes.
+    pub(crate) fn footprint(&self) -> usize {
+        std::mem::size_of::<WireAllocation>() + self.header().storage_len as usize
+    }
+
     fn storage(&self) -> &[u8] {
         let len = self.header().storage_len as usize;
 
