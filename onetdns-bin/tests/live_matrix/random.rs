@@ -11,32 +11,12 @@ use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
 use onetdns_config::{Config, Kind};
+use onetdns_core::fuzz::Rng;
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::client::tcp_exchange;
 use super::pairwise::Row;
 use super::rows::{named_keys, Param};
-
-/// Deterministic from its seed.
-pub struct Rng(u64);
-
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        Rng(seed)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-}
 
 /// Every order of magnitude about as likely as the next, and the edges a parser or a timer can
 /// trip on.
@@ -48,7 +28,7 @@ fn integer(rng: &mut Rng) -> String {
         3 => i64::MAX.to_string(),
         k => {
             let low = 10u64.pow(k as u32 - 4);
-            (low + rng.next() % (low * 9)).to_string()
+            (low + rng.next_u64() % (low * 9)).to_string()
         }
     }
 }
@@ -195,7 +175,7 @@ fn random_type(rng: &mut Rng) -> RecordType {
         255, 257, 65280,
     ];
     if rng.below(4) == 0 {
-        RecordType(rng.next() as u16)
+        RecordType(rng.next_u64() as u16)
     } else {
         RecordType(COMMON[rng.below(COMMON.len())])
     }
@@ -225,7 +205,7 @@ pub fn traffic(cfg: &Config, rng: &mut Rng) -> Traffic {
             let Ok(name) = Name::from_str(&random_name(rng)) else {
                 continue;
             };
-            let mut request = Message::query(rng.next() as u16, name, random_type(rng));
+            let mut request = Message::query(rng.next_u64() as u16, name, random_type(rng));
             request.header.recursion_desired = rng.below(2) == 0;
             let proxied = cfg.proxy_protocol_ports.contains(&addr.port());
             let result = if i % 4 == 3 && cfg.do_tcp && !proxied {
@@ -264,10 +244,10 @@ pub fn traffic(cfg: &Config, rng: &mut Rng) -> Traffic {
             for _ in 0..1 + rng.below(6) {
                 let at = rng.below(packet.len());
                 match rng.below(4) {
-                    0 => packet[at] = rng.next() as u8,
+                    0 => packet[at] = rng.next_u64() as u8,
                     1 => packet[at] ^= 1 << rng.below(8),
                     2 => packet.truncate(at.max(1)),
-                    _ => packet.extend((0..rng.below(64)).map(|_| rng.next() as u8)),
+                    _ => packet.extend((0..rng.below(64)).map(|_| rng.next_u64() as u8)),
                 }
             }
             let _ = udp_query(*addr, &packet, Duration::from_millis(200));

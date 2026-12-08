@@ -144,7 +144,7 @@ impl AddressUse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fuzzutil::Rng;
+    use onetdns_core::fuzz::Rng;
     use std::collections::BTreeSet;
 
     /// At both ends of the address space, where the neighbor of an address does not exist.

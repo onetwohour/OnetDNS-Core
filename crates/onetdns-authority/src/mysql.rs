@@ -634,7 +634,7 @@ mod tests {
 #[cfg(test)]
 mod fuzz_tests {
     use super::*;
-    use crate::fuzzutil::{havoc, Rng};
+    use onetdns_core::fuzz::{havoc, Rng};
 
     #[test]
     fn wire_parsers_never_panic_on_malformed_bytes() {

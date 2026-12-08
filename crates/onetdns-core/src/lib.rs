@@ -9,6 +9,8 @@ pub mod admission;
 pub mod bounded_map;
 pub mod client;
 pub mod fs;
+#[cfg(feature = "fuzz")]
+pub mod fuzz;
 mod hex;
 pub mod ipnet;
 /// Confines a panic to the query that caused it.

@@ -903,7 +903,7 @@ mod fuzz_tests {
 
     #[test]
     fn router_solicitation_parsing_never_panics_on_malformed_bytes() {
-        use crate::fuzzutil::{havoc, Rng};
+        use onetdns_core::fuzz::{havoc, Rng};
 
         let seed = [
             133u8, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01,

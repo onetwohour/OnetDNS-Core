@@ -9,8 +9,6 @@ mod build;
 mod denial;
 mod endpoint;
 pub mod etcd;
-#[cfg(test)]
-mod fuzzutil;
 mod layout;
 pub mod lmdb;
 pub mod mysql;

@@ -1159,7 +1159,7 @@ mod tests {
 
     #[test]
     fn resp_reader_survives_mutated_replies() {
-        use crate::fuzzutil::{havoc, Rng};
+        use onetdns_core::fuzz::{havoc, Rng};
         let seeds: [&[u8]; 5] = [
             b"+OK\r\n",
             b"-ERR wrong\r\n",

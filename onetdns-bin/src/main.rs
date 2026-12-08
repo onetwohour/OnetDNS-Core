@@ -15,9 +15,6 @@ mod control_api;
 mod edge;
 /// Blocklist collection and filter engine setup.
 mod filters;
-#[cfg(test)]
-/// Parser sweep helpers for tests.
-mod fuzzutil;
 /// The serving loop and one generation of the server.
 mod generation;
 mod http;

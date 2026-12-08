@@ -1151,7 +1151,7 @@ mod tests {
 
     #[test]
     fn scan_and_store_never_panic_on_malformed_bytes() {
-        use crate::fuzzutil::{havoc, Rng};
+        use onetdns_core::fuzz::{havoc, Rng};
 
         let query_seed = query_wire("host.example", RecordType::A, true);
         let response_seed = {

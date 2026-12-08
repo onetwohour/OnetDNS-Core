@@ -934,7 +934,7 @@ mod fuzz_tests {
 
     #[test]
     fn request_parsing_never_panics_on_malformed_bytes() {
-        use crate::fuzzutil::{havoc, Rng};
+        use onetdns_core::fuzz::{havoc, Rng};
 
         let mut seed = vec![0u8, 1];
 

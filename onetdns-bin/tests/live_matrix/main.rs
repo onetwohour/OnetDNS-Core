@@ -90,7 +90,7 @@ fn run_matrix(mode: Mode) {
             eprintln!("live matrix: 무작위 시드 {seed} (ONETDNS_LIVE_SEED 로 다시 돌립니다)");
             (
                 random_plan(&fixtures.dir, &secrets, seed, rows),
-                Some(random::Rng::new(!seed)),
+                Some(onetdns_core::fuzz::Rng::new(!seed)),
             )
         }
         _ => (plan(external, &fixtures.dir, &secrets), None),

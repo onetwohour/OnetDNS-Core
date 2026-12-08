@@ -1,16 +1,15 @@
-//! Deterministic RNG and mutator for sweeping crate-private parsers. Integration tests cannot reach
-//! crate internals, so private paths such as the database wire parsers are swept per module with
-//! these. The same seed gives the same result, so the seed alone reproduces a panic.
+//! Deterministic RNG and mutator for tests that sweep parsers or draw random cases. The same seed
+//! gives the same sequence, so the seed alone reproduces a failure.
 
 /// SplitMix64.
-pub(crate) struct Rng(u64);
+pub struct Rng(u64);
 
 impl Rng {
-    pub(crate) fn new(seed: u64) -> Self {
+    pub fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -19,7 +18,7 @@ impl Rng {
     }
 
     /// 0 when n is 0, so an empty buffer does not divide by zero.
-    pub(crate) fn below(&mut self, n: usize) -> usize {
+    pub fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
         } else {
@@ -27,11 +26,12 @@ impl Rng {
         }
     }
 
-    pub(crate) fn byte(&mut self) -> u8 {
+    pub fn byte(&mut self) -> u8 {
         (self.next_u64() & 0xff) as u8
     }
 
-    pub(crate) fn rand_bytes(&mut self, max: usize) -> Vec<u8> {
+    /// Fewer than `max` random bytes.
+    pub fn rand_bytes(&mut self, max: usize) -> Vec<u8> {
         let count = self.below(max);
         (0..count).map(|_| self.byte()).collect()
     }
@@ -40,7 +40,7 @@ impl Rng {
 /// Mixes substitution, bit flips, insertion, deletion, truncation, and appending. Truncation
 /// produces inputs whose length fields disagree with their real length, which actually exercises
 /// the bounds checks.
-pub(crate) fn havoc(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
+pub fn havoc(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
     let mut bytes = seed.to_vec();
     for _ in 0..1 + rng.below(10) {
         if bytes.is_empty() {

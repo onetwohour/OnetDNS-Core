@@ -42,7 +42,7 @@ zeroize.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["fs-test-faults"] }
+onetdns-core = { workspace = true, features = ["fs-test-faults", "fuzz"] }
 wat = "1"
 
 [lints]

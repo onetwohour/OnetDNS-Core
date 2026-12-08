@@ -7,40 +7,19 @@
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 
+use onetdns_core::fuzz::{havoc, Rng};
+
 /// The input being fed, printed if it panics.
 static CAP: Mutex<String> = Mutex::new(String::new());
 
-/// Deterministic from its seed.
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-    fn below(&mut self, n: usize) -> usize {
-        if n == 0 {
-            0
-        } else {
-            (self.next() % n as u64) as usize
-        }
-    }
-    fn byte(&mut self) -> u8 {
-        (self.next() & 0xff) as u8
-    }
-    fn len(&mut self) -> usize {
-        match self.below(10) {
-            0..=5 => self.below(64),
-            6..=8 => self.below(256),
-            _ => self.below(1500),
-        }
-    }
-    fn rand_bytes(&mut self) -> Vec<u8> {
-        let n = self.len();
-        (0..n).map(|_| self.byte()).collect()
-    }
+/// Mostly short, sometimes as long as an Ethernet payload.
+fn random_bytes(rng: &mut Rng) -> Vec<u8> {
+    let max = match rng.below(10) {
+        0..=5 => 64,
+        6..=8 => 256,
+        _ => 1500,
+    };
+    rng.rand_bytes(max)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -71,39 +50,6 @@ impl Rec {
     }
 }
 
-fn havoc(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
-    let mut b = seed.to_vec();
-    for _ in 0..1 + rng.below(10) {
-        if b.is_empty() {
-            break;
-        }
-        match rng.below(6) {
-            0 => {
-                let i = rng.below(b.len());
-                b[i] = rng.byte();
-            }
-            1 => {
-                let i = rng.below(b.len());
-                b[i] ^= 1 << rng.below(8);
-            }
-            2 => {
-                let i = rng.below(b.len());
-                b.insert(i, rng.byte());
-            }
-            3 => {
-                let i = rng.below(b.len());
-                b.remove(i);
-            }
-            4 => {
-                let i = rng.below(b.len());
-                b.truncate(i);
-            }
-            _ => b.push(rng.byte()),
-        }
-    }
-    b
-}
-
 fn dns_query_seed() -> Vec<u8> {
     vec![
         0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 3, b'w', b'w',
@@ -122,7 +68,7 @@ fn dns_response_seed() -> Vec<u8> {
 
 /// Valid shape, wrong values.
 fn dns_structured(rng: &mut Rng) -> Vec<u8> {
-    let mut b = rng.next().to_be_bytes()[..4].to_vec();
+    let mut b = rng.next_u64().to_be_bytes()[..4].to_vec();
     for _ in 0..4 {
         let c = if rng.below(4) == 0 {
             rng.below(0x4000)
@@ -190,7 +136,7 @@ fn http2_frame(rng: &mut Rng) -> Vec<u8> {
         rng.byte(),
         rng.byte(),
     ];
-    b.extend_from_slice(&rng.next().to_be_bytes()[..4]);
+    b.extend_from_slice(&rng.next_u64().to_be_bytes()[..4]);
     for _ in 0..rng.below(300) {
         b.push(rng.byte());
     }
@@ -259,7 +205,7 @@ fn proxy_prologue(rng: &mut Rng) -> Vec<u8> {
         }
 
         3 => PROXY_V2_SIG[..rng.below(PROXY_V2_SIG.len())].to_vec(),
-        _ => rng.rand_bytes(),
+        _ => random_bytes(rng),
     }
 }
 
@@ -400,7 +346,7 @@ fn parsers_never_panic_on_malformed_input() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(25_000);
-    let mut rng = Rng(0xDEAD_BEEF_CAFE_F00D);
+    let mut rng = Rng::new(0xDEAD_BEEF_CAFE_F00D);
     let mut rec = Rec { fails: Vec::new() };
     let (q_seed, r_seed) = (dns_query_seed(), dns_response_seed());
     let wasm3_seed = wat::parse_str(WASM3_SEED).unwrap();
@@ -433,7 +379,7 @@ fn parsers_never_panic_on_malformed_input() {
 
     for i in 0..iters {
         let dns = match i % 4 {
-            0 => rng.rand_bytes(),
+            0 => random_bytes(&mut rng),
             1 => dns_structured(&mut rng),
             2 => havoc(&mut rng, &q_seed),
             _ => havoc(&mut rng, &r_seed),
@@ -449,7 +395,7 @@ fn parsers_never_panic_on_malformed_input() {
         });
 
         let tls = match i % 3 {
-            0 => rng.rand_bytes(),
+            0 => random_bytes(&mut rng),
             1 => tls_record(&mut rng),
             _ => tls_handshake(&mut rng),
         };
@@ -479,7 +425,7 @@ fn parsers_never_panic_on_malformed_input() {
         }
 
         let q = if i % 2 == 0 {
-            rng.rand_bytes()
+            random_bytes(&mut rng)
         } else {
             quic_frame(&mut rng)
         };
@@ -497,7 +443,7 @@ fn parsers_never_panic_on_malformed_input() {
         }
 
         let h = if i % 2 == 0 {
-            rng.rand_bytes()
+            random_bytes(&mut rng)
         } else {
             http2_frame(&mut rng)
         };
@@ -521,7 +467,7 @@ fn parsers_never_panic_on_malformed_input() {
         }
 
         let z = if i % 3 == 0 {
-            rng.rand_bytes()
+            random_bytes(&mut rng)
         } else {
             havoc(&mut rng, ZONE_SEED.as_bytes())
         };
@@ -532,7 +478,7 @@ fn parsers_never_panic_on_malformed_input() {
         });
 
         let c = if i % 3 == 0 {
-            rng.rand_bytes()
+            random_bytes(&mut rng)
         } else {
             havoc(&mut rng, CONFIG_SEED.as_bytes())
         };
@@ -542,7 +488,7 @@ fn parsers_never_panic_on_malformed_input() {
         });
 
         let r = if i % 3 == 0 {
-            rng.rand_bytes()
+            random_bytes(&mut rng)
         } else {
             havoc(&mut rng, RULES_SEED.as_bytes())
         };
@@ -556,7 +502,7 @@ fn parsers_never_panic_on_malformed_input() {
         });
 
         let rpz = if i % 3 == 1 {
-            rng.rand_bytes()
+            random_bytes(&mut rng)
         } else {
             havoc(&mut rng, RPZ_SEED.as_bytes())
         };
@@ -568,7 +514,7 @@ fn parsers_never_panic_on_malformed_input() {
         });
 
         let dc = match i % 3 {
-            0 => rng.rand_bytes(),
+            0 => random_bytes(&mut rng),
             1 => havoc(&mut rng, &q_seed),
             _ => havoc(&mut rng, &r_seed),
         };
@@ -595,7 +541,7 @@ fn parsers_never_panic_on_malformed_input() {
         }
 
         let wasm = match i % 3 {
-            0 => rng.rand_bytes(),
+            0 => random_bytes(&mut rng),
             1 => havoc(&mut rng, WASM_SEED),
             _ if rng.below(2) == 0 => havoc(&mut rng, &wasm3_seed),
             // One byte changed in place keeps every length intact, so more mutants validate and run.
@@ -615,7 +561,7 @@ fn parsers_never_panic_on_malformed_input() {
         }
 
         let raft = if i % 3 == 1 {
-            rng.rand_bytes()
+            random_bytes(&mut rng)
         } else {
             havoc(&mut rng, &raft_seed)
         };

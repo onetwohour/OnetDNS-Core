@@ -231,7 +231,7 @@ fn client_identity_text_roundtrip_and_namespaces_are_distinct() {
 
 #[test]
 fn parse_never_panics_on_malformed_bytes() {
-    use crate::fuzzutil::{havoc, Rng};
+    use onetdns_core::fuzz::{havoc, Rng};
 
     let seed = discover([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]).encode();
     let mut rng = Rng::new(0xD11C_0DE5_1234_5678);

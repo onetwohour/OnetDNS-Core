@@ -267,7 +267,7 @@ fn server_check(
 
 pub fn random_plan(fixtures: &Path, secrets: &Secrets, seed: u64, count: usize) -> Matrix {
     let mut params = params(false);
-    let mut rng = random::Rng::new(seed);
+    let mut rng = onetdns_core::fuzz::Rng::new(seed);
     let rows = random::plan(
         &mut params,
         count,

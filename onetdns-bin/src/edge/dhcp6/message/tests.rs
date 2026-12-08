@@ -116,7 +116,7 @@ fn malformed_option_is_rejected_instead_of_partially_applied() {
 
 #[test]
 fn parse_never_panics_on_malformed_bytes() {
-    use crate::fuzzutil::{havoc, Rng};
+    use onetdns_core::fuzz::{havoc, Rng};
 
     let seed = solicit(b"client-duid", [9, 9, 9, 9]).encode();
     let mut rng = Rng::new(0x6D0C_F00D_9876_5432);
