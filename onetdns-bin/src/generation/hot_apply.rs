@@ -34,7 +34,8 @@ use crate::tls_material::revoke::install_revocation_policy;
 use crate::transport::{PreparedTls, TlsSlots};
 use crate::zones::notify::NotifyTargets;
 use crate::zones::{build_zone_store, replace_zone_store, zone_source_specs, ZoneBuild, ZoneState};
-use crate::{cache, edge::dhcp, edge::dhcp6, http, native, os::mac, resolver};
+use crate::{cache, http, native, os::mac, resolver};
+use onetdns_edge::{dhcp, dhcp6};
 
 /// Steps that undo effects already applied. Register a step before causing its effect: one
 /// that fails midway may have half-applied it.

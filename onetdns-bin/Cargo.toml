@@ -31,6 +31,7 @@ onetdns-filter.workspace = true
 onetdns-policy.workspace = true
 onetdns-authority.workspace = true
 onetdns-cluster.workspace = true
+onetdns-edge.workspace = true
 onetdns-dnssec.workspace = true
 ed25519-dalek.workspace = true
 hmac.workspace = true

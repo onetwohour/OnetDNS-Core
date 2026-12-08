@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use onetdns_config::{AclUnlisted, Config};
 use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
+use onetdns_edge::{dhcp, dhcp6};
 
 use crate::atomic_file::atomic_write;
 use crate::cluster::{raft_restart, RaftProcessCleanup};
@@ -43,8 +44,8 @@ use crate::zones::secondary::refresh_restart;
 use crate::zones::signing::rollover_restart;
 use crate::zones::{spawn_zone_file_watch, ZoneState};
 use crate::{
-    cache, control_api, edge::dhcp, edge::dhcp6, filters, native, os::mac, supervisor,
-    tls_material, transport, transport::doh, transport::odoh, tui, update, zones::tsig,
+    cache, control_api, filters, native, os::mac, supervisor, tls_material, transport,
+    transport::doh, transport::odoh, tui, update, zones::tsig,
 };
 use handler::{build_native_server, NativeDeps};
 use hot_apply::slot_host_resolver;

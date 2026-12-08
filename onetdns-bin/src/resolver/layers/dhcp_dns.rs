@@ -7,8 +7,8 @@ use std::sync::Arc;
 use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, outcome_to_option};
-use crate::edge::dhcp::{hostname_key, LeaseNameIndex};
 use crate::native::{ResolveOutcome, Resolver};
+use onetdns_edge::dhcp::{hostname_key, LeaseNameIndex, MAX_HOSTNAME};
 
 /// A question lease data can answer.
 enum LeaseQuestion<'a> {
@@ -129,7 +129,7 @@ impl DhcpDnsLayer {
             domain.as_uncompressed_wire(),
         )? {
             LeaseQuestion::Host(host) => {
-                let mut buf = [0u8; 255];
+                let mut buf = [0u8; MAX_HOSTNAME];
                 let key = hostname_key(host, &mut buf)?;
                 if !self.names.may_hold_name(key) {
                     return None;
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn dhcp_dns_forward_reverse_and_delegate() {
-        use crate::edge::dhcp::{ClientIdentity, DhcpConfig, LeasePool};
+        use onetdns_edge::dhcp::{ClientIdentity, DhcpConfig, LeasePool};
         let dc = DhcpConfig {
             server_ip: Ipv4Addr::new(192, 168, 1, 1),
             range_start: Ipv4Addr::new(192, 168, 1, 100),

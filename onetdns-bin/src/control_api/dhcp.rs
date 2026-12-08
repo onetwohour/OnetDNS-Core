@@ -1,10 +1,10 @@
 //! Management API: DHCP leases and static reservations.
 
 use super::*;
-use crate::edge::dhcp::LeasePool;
 use crate::edge::{
     apply_lease_sync, apply_static_add, apply_static_remove, leases_json, static_reservations_json,
 };
+use onetdns_edge::dhcp::LeasePool;
 
 impl ControlDeps {
     pub(super) fn dhcp_leases(&self) -> String {

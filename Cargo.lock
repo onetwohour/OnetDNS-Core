@@ -941,6 +941,7 @@ dependencies = [
  "onetdns-core",
  "onetdns-dnscrypt",
  "onetdns-dnssec",
+ "onetdns-edge",
  "onetdns-filter",
  "onetdns-forward",
  "onetdns-http2",
@@ -1043,6 +1044,14 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "zeroize",
+]
+
+[[package]]
+name = "onetdns-edge"
+version = "0.1.7"
+dependencies = [
+ "libc",
+ "onetdns-core",
 ]
 
 [[package]]

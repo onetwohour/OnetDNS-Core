@@ -12,67 +12,6 @@ use crate::LOCAL_CA_MAX_BYTES;
 #[cfg(windows)]
 pub(crate) use onetdns_core::fs::restrict_to_owner as harden_windows_secret_acl;
 
-/// A file several threads replace whole, each with contents decided under a lock that orders
-/// them. A write that reaches the file after newer contents is skipped, so the file never goes
-/// back.
-pub(crate) struct OrderedFile {
-    path: std::path::PathBuf,
-    staged: std::sync::atomic::AtomicU64,
-    written: std::sync::Mutex<u64>,
-}
-
-impl OrderedFile {
-    pub(crate) fn new(path: std::path::PathBuf) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            path,
-            staged: std::sync::atomic::AtomicU64::new(0),
-            written: std::sync::Mutex::new(0),
-        })
-    }
-
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    /// Call it under the lock that decided `contents`, so the order of calls is the order of
-    /// the states.
-    pub(crate) fn stage(self: &std::sync::Arc<Self>, contents: String) -> StagedWrite {
-        let seq = self
-            .staged
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        StagedWrite {
-            file: self.clone(),
-            seq,
-            contents,
-        }
-    }
-}
-
-pub(crate) struct StagedWrite {
-    file: std::sync::Arc<OrderedFile>,
-    seq: u64,
-    contents: String,
-}
-
-impl StagedWrite {
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.file.path
-    }
-
-    /// Ok once these contents or newer ones are on disk.
-    pub(crate) fn write(&self) -> std::io::Result<()> {
-        use onetdns_core::MutexExt;
-        let mut written = self.file.written.lock_recover();
-        if *written >= self.seq {
-            return Ok(());
-        }
-        atomic_write(&self.file.path, self.contents.as_bytes())?;
-        *written = self.seq;
-        Ok(())
-    }
-}
-
 #[derive(Clone)]
 /// A file as it was before a change, to put back if the change fails.
 pub(crate) struct FileBackup {

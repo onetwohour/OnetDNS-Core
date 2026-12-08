@@ -1,13 +1,6 @@
 //! Builds DHCP, RA and PXE services from config, and syncs leases with the control API and the
 //! cluster.
 
-pub(crate) mod dhcp;
-pub(crate) mod dhcp6;
-/// IPv6 router advertisements.
-mod ra;
-/// TFTP server for PXE boot.
-mod tftp;
-
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +9,8 @@ use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::mac::{mac_text, parse_mac};
 use onetdns_core::{from_hex, MutexExt};
+use onetdns_edge::dnr::Instance;
+use onetdns_edge::{dhcp, dhcp6, ra, tftp};
 
 use crate::atomic_file::atomic_write;
 use crate::config::SecondaryRestart;
@@ -118,7 +113,7 @@ pub(crate) fn build_dhcp_config(cfg: &Config) -> Result<dhcp::DhcpConfig, String
     };
     let dnr = dnr_instances(cfg, &dns)?
         .iter()
-        .filter_map(dnr::Instance::dhcp4)
+        .filter_map(Instance::dhcp4)
         .collect();
     Ok(dhcp::DhcpConfig {
         server_ip,
@@ -139,7 +134,7 @@ pub(crate) fn build_dhcp_config(cfg: &Config) -> Result<dhcp::DhcpConfig, String
 }
 
 /// DNR instances for the DNS servers a service hands out; none without `ddr_name`.
-fn dnr_instances<A>(cfg: &Config, dns: &[A]) -> Result<Vec<dnr::Instance<A>>, String>
+fn dnr_instances<A>(cfg: &Config, dns: &[A]) -> Result<Vec<Instance<A>>, String>
 where
     A: Copy + Into<std::net::IpAddr>,
 {
@@ -191,7 +186,7 @@ fn build_dhcp6_config(cfg: &Config) -> Result<dhcp6::Dhcp6Config, String> {
     let (range_start, range_end, dns) = dhcp6_addresses(cfg)?;
     let dnr = dnr_instances(cfg, &dns)?
         .iter()
-        .filter_map(dnr::Instance::dhcp6)
+        .filter_map(Instance::dhcp6)
         .collect();
     Ok(dhcp6::Dhcp6Config {
         server_duid: load_or_create_server_duid6(cfg.dhcp6_lease_file.as_deref())?,
@@ -1159,7 +1154,7 @@ mod tests {
             .instances(&[std::net::Ipv4Addr::new(192, 168, 1, 1)])
             .unwrap()
             .iter()
-            .filter_map(dnr::Instance::dhcp4)
+            .filter_map(Instance::dhcp4)
             .collect();
         assert_eq!(expected.len(), 1, "루프백의 DoT는 LAN에 알리지 않음");
         assert_eq!(dc.dnr, expected);

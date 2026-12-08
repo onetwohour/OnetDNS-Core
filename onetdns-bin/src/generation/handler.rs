@@ -16,7 +16,8 @@ use crate::native::config::{
 use crate::resolver::upstream::build_client_upstream_routes;
 use crate::threads::JobGroup;
 use crate::zones::ZoneState;
-use crate::{cache, edge::dhcp, filters, native, os::mac, resolver, resolver::layers};
+use crate::{cache, filters, native, os::mac, resolver, resolver::layers};
+use onetdns_edge::dhcp;
 
 /// This generation's handles for building the query handler.
 pub(super) struct NativeDeps<'a> {

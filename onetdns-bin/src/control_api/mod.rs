@@ -87,9 +87,9 @@ pub(crate) struct ControlDeps {
     pub(crate) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     pub(crate) blocklist_resolver: http::HostResolver,
     /// `None` while DHCPv4 is off.
-    pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<crate::edge::dhcp::LeasePool>>>>>,
+    pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<onetdns_edge::dhcp::LeasePool>>>>>,
     /// `None` while DHCPv6 is off.
-    pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<crate::edge::dhcp6::Lease6Pool>>>>>,
+    pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<onetdns_edge::dhcp6::Lease6Pool>>>>>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     /// `None` until the chain is built.
     pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,

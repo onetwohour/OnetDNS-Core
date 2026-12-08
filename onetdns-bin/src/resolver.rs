@@ -26,7 +26,8 @@ use onetdns_filter::SharedFilter;
 use crate::error::{BoxResult, Context};
 use crate::native::config::{ipset_layer_active, recursion_offered_by};
 use crate::threads::{track_service_thread, JobGroup};
-use crate::{cache, cache::redis, edge::dhcp, native, tls_material};
+use crate::{cache, cache::redis, native, tls_material};
+use onetdns_edge::dhcp;
 use recursion::{
     detect_dns53_interception, forward_trust_anchors, load_configured_trust_anchors, new_recursor,
     recursor_roots, spawn_rfc5011, spawn_ta_signaling,
