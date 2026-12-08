@@ -15,7 +15,6 @@ const MAX_DATABASE_FILE: u64 = 512 * 1024 * 1024;
 /// SQLite's own BTCURSOR_MAX_DEPTH: SQLite declares a tree with more levels corrupt.
 const MAX_BTREE_LEVELS: usize = 20;
 const MAX_TABLE_ROWS: usize = 1_000_000;
-const MAX_OVERFLOW_PAGES: usize = 131_072;
 
 /// Reads the origin and zone columns.
 pub struct SqliteZoneSource {
@@ -372,7 +371,7 @@ impl<'a> Db<'a> {
                                 "SQLite table has more rows than allowed ({MAX_TABLE_ROWS})"
                             ));
                         }
-                        let payload = self.leaf_cell_payload(page, off)?;
+                        let payload = self.leaf_cell_payload(page, off, visited)?;
                         out.push(parse_record(&payload)?);
                     }
                     0x05 => {
@@ -407,10 +406,16 @@ impl<'a> Db<'a> {
     /// formula; following it exactly is what lets files from other implementations read. Every
     /// intermediate step checks for overflow.
     ///
-    /// Overflow chains can cycle, so visited pages are remembered and their count is capped. A
+    /// Overflow pages join the walk's visited pages: in a valid file every page has one owner, so a
+    /// chain that cycles or that two cells share is refused, and the walk reads no page twice. A
     /// collected length that differs from the recorded one is an error; passing a short payload on
     /// would make the record parser read garbage.
-    fn leaf_cell_payload(&self, page: &[u8], off: usize) -> Result<Vec<u8>, String> {
+    fn leaf_cell_payload(
+        &self,
+        page: &[u8],
+        off: usize,
+        visited: &mut std::collections::HashSet<u32>,
+    ) -> Result<Vec<u8>, String> {
         let mut pos = off;
         let payload_len = usize::try_from(read_varint(page, &mut pos)?)
             .map_err(|_| "SQLite cell payload length is too large for this system".to_string())?;
@@ -471,10 +476,11 @@ impl<'a> Db<'a> {
                 .try_into()
                 .map_err(|_| "Malformed SQLite overflow page pointer")?,
         );
-        let mut overflow_seen = std::collections::HashSet::new();
         while next != 0 && out.len() < payload_len {
-            if overflow_seen.len() >= MAX_OVERFLOW_PAGES || !overflow_seen.insert(next) {
-                return Err("SQLite overflow pages repeat or exceed the allowed count".to_string());
+            if !visited.insert(next) {
+                return Err(format!(
+                    "SQLite overflow chain refers to the same page more than once: {next}"
+                ));
             }
             let opage = self.page(next)?;
             let header = opage
@@ -1070,6 +1076,33 @@ mod tests {
         let p2 = interior_page(&[], 2);
         let data = build_db(vec![p1, p2]);
         let error = read_table(&data, "zones").unwrap_err();
+        assert!(error.contains("same page more than once"), "{error}");
+    }
+
+    /// Thousands of cells on one chain would turn a small file into cells times chain bytes.
+    #[test]
+    fn two_cells_sharing_an_overflow_chain_are_refused() {
+        let sql = "CREATE TABLE zones (origin TEXT, zone TEXT)";
+        let mut ovf = 3u32;
+        let mut overflow = Vec::new();
+        let p1 = leaf_page(
+            &[(1, master_record("zones", 2, sql))],
+            &mut ovf,
+            &mut overflow,
+            true,
+        );
+        let row = record(&[
+            Value::Text("big.db".into()),
+            Value::Text(zone_text("big.db", 400)),
+        ]);
+        let mut p2 = leaf_page(&[(1, row)], &mut ovf, &mut overflow, false);
+        assert!(!overflow.is_empty(), "overflow 페이지가 생기지 않았습니다");
+        p2[3..5].copy_from_slice(&2u16.to_be_bytes());
+        let pointer = [p2[8], p2[9]];
+        p2[10..12].copy_from_slice(&pointer);
+        let mut pages = vec![p1, p2];
+        pages.extend(overflow);
+        let error = read_table(&build_db(pages), "zones").unwrap_err();
         assert!(error.contains("same page more than once"), "{error}");
     }
 
