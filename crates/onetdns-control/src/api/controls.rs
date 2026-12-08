@@ -12,6 +12,27 @@ pub enum FilterApply {
     Background,
 }
 
+/// Why a change to saved state did not complete.
+#[derive(Debug)]
+pub enum ChangeError {
+    /// Refused, so nothing changed.
+    Refused(String),
+    /// Made but not saved, so it lasts only until a restart.
+    Unsaved(String),
+}
+
+impl From<String> for ChangeError {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<&str> for ChangeError {
+    fn from(reason: &str) -> Self {
+        Self::Refused(reason.to_string())
+    }
+}
+
 /// Runs a state-changing request through cluster consensus.
 pub type ClusterWrite =
     dyn Fn(&str, &str, &str, &mut dyn FnMut() -> ApiResponse) -> ApiResponse + Send + Sync;
@@ -194,9 +215,9 @@ pub struct Controls {
     /// DHCP static assignments.
     pub dhcp_static_list: Box<dyn Fn() -> String + Send + Sync>,
 
-    pub dhcp_static_add: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
+    pub dhcp_static_add: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
 
-    pub dhcp_static_remove: Box<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
+    pub dhcp_static_remove: Box<dyn Fn(&str) -> Result<String, ChangeError> + Send + Sync>,
 
     /// Adds a client group.
     pub client_add: Box<dyn Fn(&str, FilterApply) -> Result<String, String> + Send + Sync>,
@@ -372,8 +393,8 @@ impl Controls {
             dhcp_leases: Box::new(|| "{\"v4\":[],\"v6\":[]}".to_string()),
             dhcp_lease_put: Box::new(|_| Err("DHCP is not configured".to_string())),
             dhcp_static_list: Box::new(|| "{\"available\":false,\"reservations\":[]}".to_string()),
-            dhcp_static_add: Box::new(|_| Err("DHCP is not configured".to_string())),
-            dhcp_static_remove: Box::new(|_| Err("DHCP is not configured".to_string())),
+            dhcp_static_add: Box::new(|_| Err("DHCP is not configured".into())),
+            dhcp_static_remove: Box::new(|_| Err("DHCP is not configured".into())),
             client_add: Box::new(|_, _| Err("No config file path".to_string())),
             client_remove: Box::new(|_, _| Err("No config file path".to_string())),
             client_update: Box::new(|_, _| Err("No config file path".to_string())),

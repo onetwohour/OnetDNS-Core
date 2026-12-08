@@ -162,6 +162,8 @@ fn reservation_persistence_roundtrip() {
     {
         let mut pool = LeasePool::new(&c);
         pool.add_reservation(identity.clone(), ip, Some("nas".into()))
+            .unwrap()
+            .write()
             .unwrap();
         assert_eq!(pool.reservations().len(), 1);
     }
@@ -174,8 +176,8 @@ fn reservation_persistence_roundtrip() {
 
     {
         let mut pool = LeasePool::new(&c);
-        assert!(pool.remove_reservation(&identity));
-        assert!(!pool.remove_reservation(&identity));
+        pool.remove_reservation(&identity).unwrap().write().unwrap();
+        assert!(pool.remove_reservation(&identity).is_err());
     }
     assert!(LeasePool::new(&c).reservations().is_empty());
 
@@ -184,5 +186,28 @@ fn reservation_persistence_roundtrip() {
     assert!(read_reservations(&path).is_err());
     assert!(LeasePool::new(&c).reservations().is_empty());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), operator_text);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+/// Saves are written after the pool lock is released, so an older one can reach the file last.
+fn an_older_reservation_save_does_not_undo_a_newer_one() {
+    let path =
+        std::env::temp_dir().join(format!("onetdns-static-order-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut c = cfg();
+    c.static_file = Some(path.clone());
+    let identity = ClientIdentity::from_text("id:deadbeef0002").unwrap();
+    let ip = u32::from(Ipv4Addr::new(192, 168, 1, 251));
+
+    let mut pool = LeasePool::new(&c);
+    let added = pool.add_reservation(identity.clone(), ip, None).unwrap();
+    let removed = pool.remove_reservation(&identity).unwrap();
+    removed.write().unwrap();
+    added.write().unwrap();
+    assert!(
+        LeasePool::new(&c).reservations().is_empty(),
+        "늦게 도착한 이전 저장이 삭제를 되돌렸습니다"
+    );
     let _ = std::fs::remove_file(&path);
 }

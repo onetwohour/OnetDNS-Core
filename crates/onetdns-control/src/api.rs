@@ -23,7 +23,7 @@ pub use auth::{
     adopt_credential_key, credential_key, Auth, Role, SessionCheckpoint, SessionStore, UserCred,
 };
 pub use caller::ProxyPolicy;
-pub use controls::{ClusterWrite, Controls, FilterApply, ListCounts};
+pub use controls::{ChangeError, ClusterWrite, Controls, FilterApply, ListCounts};
 pub use route::{clear_acme_http01, control_mutation_lock, set_acme_http01};
 pub use serve::{
     serve, serve_https_listener, serve_listener, CertificateSource, HandoffSignals, SharedWeb,

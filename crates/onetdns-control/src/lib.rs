@@ -10,8 +10,8 @@ pub mod querylog;
 pub use api::{
     adopt_credential_key, clear_acme_http01, credential_key, serve, serve_https_listener,
     serve_listener, set_acme_http01, ApiResponse, AppState, AuditLog, Auth, CertificateSource,
-    ClusterWrite, Controls, FilterApply, HandoffSignals, ListCounts, ProxyPolicy, Role,
-    SessionStore, SharedWeb, UserCred,
+    ChangeError, ClusterWrite, Controls, FilterApply, HandoffSignals, ListCounts, ProxyPolicy,
+    Role, SessionStore, SharedWeb, UserCred,
 };
 pub use dnstap::{DnstapProtocol, DnstapWriter};
 pub use metrics::{

@@ -221,6 +221,8 @@ fn request_rejects_other_offer_and_declined_address() {
     let conflict_owner = [5, 5, 5, 5, 5, 5];
     let reserved = u32::from(Ipv4Addr::new(192, 168, 1, 102));
     pool.add_reservation(ClientIdentity::Hardware(reserved_client), reserved, None)
+        .unwrap()
+        .write()
         .unwrap();
     let conflict_identity = ClientIdentity::Hardware(conflict_owner);
     assert!(pool.hold_offer(&conflict_identity, 3, reserved));
@@ -303,6 +305,8 @@ fn reservation_honored_in_offer_and_request() {
 
     let pinned = u32::from(Ipv4Addr::new(192, 168, 1, 200));
     pool.add_reservation(identity, pinned, Some("printer".into()))
+        .unwrap()
+        .write()
         .unwrap();
 
     let offer = handle(&discover(mac), &mut pool, &c).unwrap();
@@ -329,6 +333,8 @@ fn other_client_requesting_reserved_ip_naks() {
         u32::from(Ipv4Addr::new(192, 168, 1, 101)),
         None,
     )
+    .unwrap()
+    .write()
     .unwrap();
     let mut req = discover([0xbb, 0, 0, 0, 0, 2]);
     req.options = vec![

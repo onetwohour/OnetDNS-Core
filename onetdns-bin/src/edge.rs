@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_config::Config;
+use onetdns_control::ChangeError;
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::mac::{mac_text, parse_mac};
 use onetdns_core::{from_hex, MutexExt};
@@ -435,7 +436,7 @@ pub(crate) fn static_reservations_json(pool: Option<&Arc<Mutex<dhcp::LeasePool>>
 pub(crate) fn apply_static_add(
     pool: &Arc<Mutex<dhcp::LeasePool>>,
     body: &str,
-) -> Result<String, String> {
+) -> Result<String, ChangeError> {
     use onetdns_core::MutexExt;
     let j =
         onetdns_core::json::parse(body).map_err(|e| format!("Invalid JSON request body: {e}"))?;
@@ -448,21 +449,18 @@ pub(crate) fn apply_static_add(
         .and_then(|v| v.as_str())
         .ok_or("ip is required")?;
     let hostname = j.get("hostname").and_then(|v| v.as_str()).map(String::from);
-    if hostname
-        .as_deref()
-        .is_some_and(|value| !dhcp::valid_hostname(value))
-    {
-        return Err(
-            "hostname must be 1 to 255 bytes and cannot contain spaces or control characters"
-                .to_string(),
-        );
-    }
     let identity = dhcp::ClientIdentity::from_text(identity_s)
         .ok_or("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")?;
     let ip: std::net::Ipv4Addr = ip_s.parse().map_err(|_| "ip is malformed")?;
-    pool.lock_recover()
+    let save = pool
+        .lock_recover()
         .add_reservation(identity, u32::from(ip), hostname)?;
     dhcp::save_unlocked(pool);
+    save.write().map_err(|error| {
+        ChangeError::Unsaved(format!(
+            "{error}. The assignment is in effect until a restart"
+        ))
+    })?;
     Ok(format!(
         "{{\"added\":true,\"identity\":{},\"ip\":\"{ip}\"}}",
         onetdns_core::json::escape(identity_s)
@@ -472,20 +470,18 @@ pub(crate) fn apply_static_add(
 pub(crate) fn apply_static_remove(
     pool: &Arc<Mutex<dhcp::LeasePool>>,
     identity_s: &str,
-) -> Result<String, String> {
+) -> Result<String, ChangeError> {
     use onetdns_core::MutexExt;
     let identity = dhcp::ClientIdentity::from_text(identity_s)
         .ok_or("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")?;
-    if pool.lock_recover().remove_reservation(&identity) {
-        Ok(format!(
-            "{{\"removed\":true,\"identity\":{}}}",
-            onetdns_core::json::escape(identity_s)
-        ))
-    } else {
-        Err(format!(
-            "No static assignment for this client identifier: {identity_s}"
-        ))
-    }
+    let save = pool.lock_recover().remove_reservation(&identity)?;
+    save.write().map_err(|error| {
+        ChangeError::Unsaved(format!("{error}. The assignment returns after a restart"))
+    })?;
+    Ok(format!(
+        "{{\"removed\":true,\"identity\":{}}}",
+        onetdns_core::json::escape(identity_s)
+    ))
 }
 
 /// Starts the thread exchanging leases with other servers.
@@ -804,8 +800,9 @@ pub(crate) fn reconcile_edge_services(
                 let existing = dhcp_slot.lock_recover().clone();
                 let pool = match existing {
                     Some(pool) => {
-                        pool.lock_recover().reconfigure(&dc)?;
+                        let save = pool.lock_recover().reconfigure(&dc)?;
                         dhcp::save_unlocked(&pool);
+                        save.write_or_warn();
                         pool
                     }
                     None => {
@@ -947,6 +944,12 @@ mod tests {
     }
 
     fn lease_sync_pool() -> Arc<Mutex<dhcp::LeasePool>> {
+        pool_saving_reservations_to(None)
+    }
+
+    fn pool_saving_reservations_to(
+        static_file: Option<std::path::PathBuf>,
+    ) -> Arc<Mutex<dhcp::LeasePool>> {
         let dc = dhcp::DhcpConfig {
             server_ip: std::net::Ipv4Addr::new(192, 168, 1, 1),
             range_start: std::net::Ipv4Addr::new(192, 168, 1, 100),
@@ -960,9 +963,35 @@ mod tests {
             domain_name: None,
             dnr: Vec::new(),
             lease_file: None,
-            static_file: None,
+            static_file,
         };
         Arc::new(Mutex::new(dhcp::LeasePool::new(&dc)))
+    }
+
+    #[test]
+    /// Answering success would leave the operator to find the change undone after a restart.
+    fn a_reservation_change_that_was_not_saved_is_reported() {
+        let missing_dir =
+            std::env::temp_dir().join(format!("onetdns-missing-{}", std::process::id()));
+        assert!(!missing_dir.exists());
+        let pool = pool_saving_reservations_to(Some(missing_dir.join("static.txt")));
+
+        let added = apply_static_add(&pool, "{\"identity\":\"id:0102\",\"ip\":\"192.168.1.90\"}");
+        assert!(
+            matches!(added, Err(ChangeError::Unsaved(_))),
+            "저장하지 못한 추가를 성공이나 거절로 답했습니다"
+        );
+        assert!(
+            static_reservations_json(Some(&pool)).contains("\"identity\":\"id:0102\""),
+            "저장하지 못한 할당도 재시작 전까지는 적용되어야 합니다"
+        );
+        assert!(
+            matches!(
+                apply_static_remove(&pool, "id:0102"),
+                Err(ChangeError::Unsaved(_))
+            ),
+            "저장하지 못한 삭제를 성공이나 거절로 답했습니다"
+        );
     }
 
     #[test]

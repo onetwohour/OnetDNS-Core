@@ -4,6 +4,7 @@ use super::*;
 use crate::edge::{
     apply_lease_sync, apply_static_add, apply_static_remove, leases_json, static_reservations_json,
 };
+use onetdns_control::ChangeError;
 use onetdns_edge::dhcp::LeasePool;
 
 impl ControlDeps {
@@ -27,11 +28,11 @@ impl ControlDeps {
         static_reservations_json(pool.as_ref())
     }
 
-    pub(super) fn dhcp_static_add(&self, body: &str) -> Result<String, String> {
+    pub(super) fn dhcp_static_add(&self, body: &str) -> Result<String, ChangeError> {
         apply_static_add(&self.dhcp_pool()?, body)
     }
 
-    pub(super) fn dhcp_static_remove(&self, identity: &str) -> Result<String, String> {
+    pub(super) fn dhcp_static_remove(&self, identity: &str) -> Result<String, ChangeError> {
         apply_static_remove(&self.dhcp_pool()?, identity)
     }
 }

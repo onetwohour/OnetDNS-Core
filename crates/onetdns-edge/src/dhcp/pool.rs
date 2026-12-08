@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use onetdns_core::{shrink_if_sparse, unix_now};
 
@@ -11,9 +11,11 @@ use super::addresses::AddressUse;
 use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, NameMap, MAX_HOSTNAME};
 use super::store::{
-    lease_file_text, load_leases, read_reservations, write_leases, write_reservations,
+    lease_file_text, load_leases, read_reservations, reservation_file_text, write_leases,
+    ReservationSave,
 };
 use super::{DhcpConfig, Lease, MAX_STATE_ENTRIES};
+use crate::ordered_file::OrderedFile;
 
 /// An infinite lease on the wire stays infinite here.
 fn lease_expiry(now: u64, lease: u32) -> u64 {
@@ -112,7 +114,7 @@ pub struct LeasePool {
     end: u32,
     lease_secs: u32,
     leases: Leases,
-    persist: Option<std::sync::Arc<crate::ordered_file::OrderedFile>>,
+    persist: Option<Arc<OrderedFile>>,
     /// Lease changes not yet taken by `take_save`.
     unsaved: bool,
 
@@ -125,7 +127,7 @@ pub struct LeasePool {
     reservations: HashMap<ClientIdentity, (u32, Option<String>)>,
     reserved_names: NameMap<ClientIdentity>,
     address_use: AddressUse,
-    static_persist: Option<PathBuf>,
+    static_persist: Option<Arc<OrderedFile>>,
 
     subnet_mask: u32,
     server_ip: u32,
@@ -164,17 +166,14 @@ impl LeasePool {
             end: u32::from(cfg.range_end),
             lease_secs: cfg.lease_secs,
             leases: Leases::new(leases),
-            persist: cfg
-                .lease_file
-                .clone()
-                .map(crate::ordered_file::OrderedFile::new),
+            persist: cfg.lease_file.clone().map(OrderedFile::new),
             unsaved: false,
             offers: HashMap::new(),
             declined: HashMap::new(),
             reservations,
             reserved_names: NameMap::default(),
             address_use: AddressUse::new(0, 0, 0),
-            static_persist,
+            static_persist: static_persist.map(OrderedFile::new),
             subnet_mask: u32::from(cfg.subnet_mask),
             server_ip: u32::from(cfg.server_ip),
             router: u32::from(cfg.router),
@@ -186,23 +185,23 @@ impl LeasePool {
         pool.revalidate_loaded_state();
         pool.rebuild_indexes();
 
-        pool.save_static();
+        pool.stage_reservations().write_or_warn();
         pool.unsaved = true;
         pool.save();
         pool
     }
 
     /// Keeps the leases across a service restart: a new pool would hand out addresses already in
-    /// use. Reads the new static assignment file if it exists, else writes the current assignments
-    /// to it. On failure the pool is unchanged.
-    pub fn reconfigure(&mut self, cfg: &DhcpConfig) -> Result<(), String> {
-        if cfg.static_file != self.static_persist {
+    /// use. Reads the new static assignment file if it exists, else the returned save writes the
+    /// current assignments to it. On failure the pool is unchanged.
+    pub fn reconfigure(&mut self, cfg: &DhcpConfig) -> Result<ReservationSave, String> {
+        if self.static_persist.as_ref().map(|file| file.path()) != cfg.static_file.as_deref() {
             if let Some(path) = cfg.static_file.as_deref() {
                 if path.exists() {
                     self.reservations = read_reservations(path)?;
                 }
             }
-            self.static_persist = cfg.static_file.clone();
+            self.static_persist = cfg.static_file.clone().map(OrderedFile::new);
         }
         self.start = u32::from(cfg.range_start);
         self.end = u32::from(cfg.range_end);
@@ -220,9 +219,8 @@ impl LeasePool {
         self.exhausted = false;
         self.revalidate_loaded_state();
         self.rebuild_indexes();
-        self.save_static();
         self.unsaved = true;
-        Ok(())
+        Ok(self.stage_reservations())
     }
 
     /// Keeps state under its cap and logs reaching and leaving the cap once each.
@@ -595,7 +593,7 @@ impl LeasePool {
         identity: ClientIdentity,
         ip: u32,
         hostname: Option<String>,
-    ) -> Result<(), String> {
+    ) -> Result<ReservationSave, String> {
         if hostname
             .as_deref()
             .is_some_and(|value| !valid_hostname(value))
@@ -653,27 +651,30 @@ impl LeasePool {
             None => self.address_use.occupy(ip),
             _ => {}
         }
-        self.save_static();
         if freed {
             self.leases.shrink_if_sparse();
             self.unsaved = true;
         }
-        Ok(())
+        Ok(self.stage_reservations())
     }
 
-    pub fn remove_reservation(&mut self, identity: &ClientIdentity) -> bool {
-        if let Some((ip, hostname)) = self.reservations.remove(identity) {
-            if let Some(name) = hostname {
-                self.reserved_names.remove(&name, identity);
-            }
-            self.address_use.vacate(ip);
-            shrink_if_sparse(&mut self.reservations);
-            self.address_use.shrink_if_sparse();
-            self.save_static();
-            true
-        } else {
-            false
+    pub fn remove_reservation(
+        &mut self,
+        identity: &ClientIdentity,
+    ) -> Result<ReservationSave, String> {
+        let Some((ip, hostname)) = self.reservations.remove(identity) else {
+            return Err(format!(
+                "No static assignment for this client identifier: {}",
+                identity.to_text()
+            ));
+        };
+        if let Some(name) = hostname {
+            self.reserved_names.remove(&name, identity);
         }
+        self.address_use.vacate(ip);
+        shrink_if_sparse(&mut self.reservations);
+        self.address_use.shrink_if_sparse();
+        Ok(self.stage_reservations())
     }
 
     pub fn reservations(&self) -> Vec<ReservationInfo> {
@@ -961,10 +962,13 @@ impl LeasePool {
         }
     }
 
-    fn save_static(&self) {
-        if let Some(path) = &self.static_persist {
-            write_reservations(path, &self.reservations);
-        }
+    /// Called under the pool lock, like `take_save`, so concurrent saves land in order.
+    fn stage_reservations(&self) -> ReservationSave {
+        ReservationSave(
+            self.static_persist
+                .as_ref()
+                .map(|file| file.stage(reservation_file_text(&self.reservations))),
+        )
     }
 }
 

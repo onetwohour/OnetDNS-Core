@@ -63,6 +63,8 @@ fn a_client_cannot_take_a_reserved_name_or_a_proxy_discovery_name() {
         u32::from(Ipv4Addr::new(192, 168, 1, 50)),
         Some("printer".into()),
     )
+    .unwrap()
+    .write()
     .unwrap();
     for name in ["printer", "WPAD", "isatap"] {
         assert!(pool.commit(
@@ -114,13 +116,20 @@ fn the_name_index_follows_expiry_shared_names_and_static_assignments() {
     );
 
     pool.add_reservation(identity_for(3), second + 1, Some("printer".into()))
+        .unwrap()
+        .write()
         .unwrap();
     pool.add_reservation(identity_for(3), second + 1, Some("scanner".into()))
+        .unwrap()
+        .write()
         .unwrap();
     assert!(pool.client_may_use(&identity_for(4), "printer", now));
     assert!(!pool.client_may_use(&identity_for(4), "Scanner", now));
     assert!(pool.client_may_use(&identity_for(3), "scanner", now));
-    pool.remove_reservation(&identity_for(3));
+    pool.remove_reservation(&identity_for(3))
+        .unwrap()
+        .write()
+        .unwrap();
     assert!(pool.client_may_use(&identity_for(4), "scanner", now));
 }
 
@@ -494,6 +503,8 @@ fn reservation_does_not_override_a_conflicting_request_target() {
     let mut pool = LeasePool::new(&c);
     let identity = ClientIdentity::Hardware(mac);
     pool.add_reservation(identity.clone(), u32::from(reserved), None)
+        .unwrap()
+        .write()
         .unwrap();
 
     let reply = handle(&request(mac, requested.octets(), None), &mut pool, &c).unwrap();
@@ -668,6 +679,8 @@ fn synced_lease_rejects_out_of_range_and_duplicate_ip() {
     assert!(!pool.insert(&second_identity, second, in_range, now + 3_600, None));
     let reserved = u32::from(Ipv4Addr::new(192, 168, 1, 101));
     pool.add_reservation(first_identity.clone(), reserved, None)
+        .unwrap()
+        .write()
         .unwrap();
     assert!(!pool.insert(&second_identity, second, reserved, now + 3_600, None));
     assert_eq!(pool.snapshot().len(), 1);
@@ -726,6 +739,8 @@ fn reserved_lease_outside_dynamic_range_survives_revalidation() {
     let identity = ClientIdentity::Hardware(mac);
     let reserved = u32::from(Ipv4Addr::new(192, 168, 1, 50));
     pool.add_reservation(identity.clone(), reserved, None)
+        .unwrap()
+        .write()
         .unwrap();
     assert!(pool.insert(&identity, mac, reserved, unix_now() + 3_600, None,));
 
@@ -748,6 +763,8 @@ fn dynamic_client_skips_reserved_ip() {
         reserved,
         None,
     )
+    .unwrap()
+    .write()
     .unwrap();
 
     let got = pool
@@ -772,6 +789,8 @@ fn add_reservation_reclaims_conflicting_dynamic_lease() {
     assert_eq!(pool.active(), 1);
 
     pool.add_reservation(ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]), ip, None)
+        .unwrap()
+        .write()
         .unwrap();
     assert_eq!(pool.active(), 0);
 
@@ -792,7 +811,7 @@ fn reconfigure_keeps_issued_leases_without_a_lease_file() {
     let mut changed = c.clone();
     changed.dns = vec![Ipv4Addr::new(192, 168, 1, 9)];
     changed.lease_secs = 600;
-    pool.reconfigure(&changed).unwrap();
+    pool.reconfigure(&changed).unwrap().write().unwrap();
 
     let second = ClientIdentity::Hardware([0xbb, 0, 0, 0, 0, 2]);
     assert_ne!(pool.allocate(&second), Some(ip));
@@ -815,7 +834,7 @@ fn reconfigure_reads_the_new_reservation_file() {
     let mut pool = LeasePool::new(&cfg());
     let mut changed = cfg();
     changed.static_file = Some(path.clone());
-    pool.reconfigure(&changed).unwrap();
+    pool.reconfigure(&changed).unwrap().write().unwrap();
     assert_eq!(
         pool.reservation_ip(&identity),
         Some(u32::from(Ipv4Addr::new(192, 168, 1, 50)))
@@ -847,6 +866,8 @@ fn commit_keeps_hostname_and_prefers_the_reserved_one() {
     let reserved = ClientIdentity::Hardware(reserved_mac);
     let reserved_ip = u32::from(Ipv4Addr::new(192, 168, 1, 50));
     pool.add_reservation(reserved.clone(), reserved_ip, Some("printer".into()))
+        .unwrap()
+        .write()
         .unwrap();
     assert!(pool.commit(&reserved, reserved_mac, reserved_ip, Some("npi1234".into())));
     let names: Vec<_> = pool

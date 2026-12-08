@@ -8,6 +8,7 @@ use onetdns_core::{from_hex_array, push_hex, unix_now};
 use super::message::{valid_hostname, ClientIdentity, MAX_IDENTITY_TEXT};
 use super::names::MAX_HOSTNAME;
 use super::{Lease, MAX_STATE_ENTRIES};
+use crate::ordered_file::StagedWrite;
 
 /// A lease file that does not start with this line is not read.
 const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V1\n";
@@ -30,7 +31,7 @@ fn read_persist_text(path: &std::path::Path) -> Option<String> {
     }
 }
 
-pub(super) fn write_leases(save: &crate::ordered_file::StagedWrite) {
+pub(super) fn write_leases(save: &StagedWrite) {
     if let Err(e) = save.write() {
         onetdns_core::warn!(event = "dhcp4.lease_save_failed", path = ?save.path(), error = %e, "Could not save DHCP leases to file");
     }
@@ -55,10 +56,9 @@ pub(super) fn lease_file_text(leases: &HashMap<ClientIdentity, Lease>) -> String
     text
 }
 
-pub(super) fn write_reservations(
-    path: &std::path::Path,
+pub(super) fn reservation_file_text(
     reservations: &HashMap<ClientIdentity, (u32, Option<String>)>,
-) {
+) -> String {
     let mut text = String::from(RESERVATION_HEADER);
     for (identity, (ip, h)) in reservations {
         text.push_str(&format!("{} {}", identity.to_text(), Ipv4Addr::from(*ip)));
@@ -68,8 +68,31 @@ pub(super) fn write_reservations(
         }
         text.push('\n');
     }
-    if let Err(e) = onetdns_core::fs::atomic_write(path, text.as_bytes()) {
-        onetdns_core::warn!(event = "dhcp4.static_save_failed", path = ?path, error = %e, "Could not save DHCP static leases");
+    text
+}
+
+/// Static assignment file contents staged under the pool lock, to write once it is released.
+#[must_use = "a change to the static assignments is not saved until this is written"]
+pub struct ReservationSave(pub(super) Option<StagedWrite>);
+
+impl ReservationSave {
+    pub fn write(self) -> Result<(), String> {
+        let Some(save) = self.0 else {
+            return Ok(());
+        };
+        save.write().map_err(|error| {
+            format!(
+                "Could not save the DHCP static assignment file ({}): {error}",
+                save.path().display()
+            )
+        })
+    }
+
+    /// `write` for a change no request waits on, so a failure is logged.
+    pub fn write_or_warn(self) {
+        if let Err(error) = self.write() {
+            onetdns_core::warn!(event = "dhcp4.static_save_failed", %error, "Could not save DHCP static leases");
+        }
     }
 }
 

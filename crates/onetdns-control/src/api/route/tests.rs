@@ -877,6 +877,19 @@ fn dhcp_static_reservation_crud() {
         400
     );
 
+    let (code, body) = call(
+        &st,
+        "POST",
+        "/v1/dhcp/static",
+        "adm",
+        "{\"identity\":\"unsaved\",\"ip\":\"192.168.1.200\"}",
+    );
+    assert_eq!(
+        code, 500,
+        "적용했지만 저장하지 못한 변경을 요청 오류로 답했습니다"
+    );
+    assert!(body.contains("\"error\""));
+
     assert_eq!(
         call(
             &st,

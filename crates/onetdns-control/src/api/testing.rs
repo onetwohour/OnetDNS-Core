@@ -11,7 +11,7 @@ use crate::api::admission::SharedTcp;
 use crate::api::audit::AuditLog;
 use crate::api::auth::{Auth, LoginResult};
 use crate::api::caller::{Caller, ProxyPolicy};
-use crate::api::controls::{Controls, FilterApply, ListCounts};
+use crate::api::controls::{ChangeError, Controls, FilterApply, ListCounts};
 use crate::api::http::handle_conn_inner;
 use crate::api::route::{result_resp, route, status_code};
 use crate::api::serve::{ConnectionEnd, CONTROL_READ_TIMEOUT_SECS};
@@ -316,17 +316,21 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             "{\"available\":true,\"reservations\":[{\"identity\":\"mac:aabbccddeeff\",\"ip\":\"192.168.1.200\",\"hostname\":\"printer\"}]}".to_string()
         }),
         dhcp_static_add: Box::new(|body| {
-            if body.contains("\"identity\"") && body.contains("\"ip\"") {
+            if body.contains("\"unsaved\"") {
+                Err(ChangeError::Unsaved(
+                    "파일에 저장하지 못했습니다".to_string(),
+                ))
+            } else if body.contains("\"identity\"") && body.contains("\"ip\"") {
                 Ok("{\"added\":true}".to_string())
             } else {
-                Err("`mac`과 `ip` 항목을 입력해야 합니다".to_string())
+                Err("`mac`과 `ip` 항목을 입력해야 합니다".into())
             }
         }),
         dhcp_static_remove: Box::new(|identity| {
             if identity == "mac:aabbccddeeff" {
                 Ok("{\"removed\":true}".to_string())
             } else {
-                Err(format!("고정 할당 항목을 찾을 수 없습니다: {identity}"))
+                Err(format!("고정 할당 항목을 찾을 수 없습니다: {identity}").into())
             }
         }),
         client_add: Box::new(|body, _| {

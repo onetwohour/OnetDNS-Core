@@ -19,7 +19,7 @@ pub use names::{hostname_key, LeaseNameIndex, MAX_HOSTNAME};
 pub use pool::{save_unlocked, LeasePool};
 pub use socket::spawn_dhcp;
 pub(crate) use socket::MAX_REQUEST_BATCH;
-pub use store::read_reservations;
+pub use store::{read_reservations, ReservationSave};
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;

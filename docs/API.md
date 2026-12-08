@@ -1123,6 +1123,7 @@ Request body (`application/json`):
 |---|---|
 | 200 | `{added,identity,ip}` |
 | 400 | `{error}` |
+| 500 | {error}. The assignment is in effect but not saved, so a restart drops it |
 
 #### `DELETE /v1/dhcp/static`
 
@@ -1136,6 +1137,7 @@ Request body (`application/json`):
 |---|---|
 | 200 | `{removed,identity}` |
 | 404 | `{error}` |
+| 500 | {error}. The assignment is removed but not saved, so a restart brings it back |
 
 ### Cluster
 

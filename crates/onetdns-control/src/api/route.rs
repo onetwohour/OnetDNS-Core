@@ -7,7 +7,7 @@ use onetdns_core::{json, MutexExt};
 
 use super::audit::{audit_actor, bearer_actor, AuditContext};
 use super::caller::Caller;
-use super::controls::{FilterApply, ListCounts};
+use super::controls::{ChangeError, FilterApply, ListCounts};
 use super::login::auth_status_body;
 use super::openapi::openapi_json;
 use super::stats::{
@@ -832,17 +832,13 @@ fn route_dispatch(
             "application/json",
             (st.controls.dhcp_static_list)(),
         ),
-        ("POST", "/v1/dhcp/static") => result_resp((st.controls.dhcp_static_add)(body)),
-        ("DELETE", "/v1/dhcp/static") => {
-            match (st.controls.dhcp_static_remove)(&body_str(body, "identity")) {
-                Ok(j) => ("200 OK", "application/json", j),
-                Err(e) => (
-                    "404 Not Found",
-                    "application/json",
-                    format!("{{\"error\":{}}}", json::escape(&e)),
-                ),
-            }
+        ("POST", "/v1/dhcp/static") => {
+            change_resp((st.controls.dhcp_static_add)(body), "400 Bad Request")
         }
+        ("DELETE", "/v1/dhcp/static") => change_resp(
+            (st.controls.dhcp_static_remove)(&body_str(body, "identity")),
+            "404 Not Found",
+        ),
         _ => (
             "404 Not Found",
             "text/plain",
@@ -878,6 +874,20 @@ pub(super) fn result_resp(r: Result<String, String>) -> (&'static str, &'static 
             format!("{{\"error\":{}}}", json::escape(&e)),
         ),
     }
+}
+
+/// A refused change answers `refused`; one made but not saved is the server's failure.
+fn change_resp(r: Result<String, ChangeError>, refused: &'static str) -> ApiResponse {
+    let (status, error) = match r {
+        Ok(j) => return ("200 OK", "application/json", j),
+        Err(ChangeError::Refused(error)) => (refused, error),
+        Err(ChangeError::Unsaved(error)) => ("500 Internal Server Error", error),
+    };
+    (
+        status,
+        "application/json",
+        format!("{{\"error\":{}}}", json::escape(&error)),
+    )
 }
 
 /// For a valid request the current state cannot carry out; failures are 409.
