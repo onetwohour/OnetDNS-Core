@@ -44,7 +44,8 @@ struct RaftGenerationApply {
     hot_apply: HotConfigApply,
 }
 
-/// Applies Raft log entries; its generation part is replaced at each generation.
+/// Applies Raft log entries and keeps the state they build; its generation part is replaced at
+/// each generation.
 struct RaftApplyContext {
     path: Option<PathBuf>,
     /// For rollback.
@@ -52,6 +53,8 @@ struct RaftApplyContext {
     /// The last config text that applied successfully.
     applied: ConfigTextSlot,
     generation: Mutex<RaftGenerationApply>,
+    /// What the applied entries agreed on; a proposal is checked against it.
+    state: Mutex<RaftConfigSnapshot>,
 }
 
 impl RaftApplyContext {
@@ -60,12 +63,14 @@ impl RaftApplyContext {
         prev: ConfigTextSlot,
         applied: ConfigTextSlot,
         generation: RaftGenerationApply,
+        state: RaftConfigSnapshot,
     ) -> Self {
         Self {
             path,
             prev,
             applied,
             generation: Mutex::new(generation),
+            state: Mutex::new(state),
         }
     }
 
@@ -127,34 +132,42 @@ impl RaftApplyContext {
 
     fn apply_command(&self, data: &[u8]) -> Result<(), String> {
         let patch = decode_raft_command_patch(data)?;
-        self.apply_patch(&patch)
+        self.apply_patch(&patch)?;
+        self.state.lock_recover().merge(patch);
+        Ok(())
     }
 
     fn apply_patch(&self, patch: &[(String, onetdns_core::json::Json)]) -> Result<(), String> {
         apply_raft_patch(self, patch)
+    }
+
+    /// Refuses an entry that would not apply or would leave a state the snapshot cannot hold.
+    fn check_state_after(&self, entry: &[u8]) -> Result<(), String> {
+        let patch = decode_raft_command_patch(entry)?;
+        self.state.lock_recover().check_change(&patch)
     }
 }
 
 /// The config keys the cluster agreed on, applied to this node's config file.
 struct ReplicatedConfig {
     context: Arc<RaftApplyContext>,
-    snapshot: RaftConfigSnapshot,
 }
 
 impl StateMachine for ReplicatedConfig {
     fn apply(&mut self, entry: &[u8]) -> Result<(), String> {
-        self.context.apply_command(entry)?;
-        self.snapshot.merge_command(entry)
+        self.context.apply_command(entry)
     }
 
     fn snapshot(&self) -> Result<Vec<u8>, String> {
-        self.snapshot.encode()
+        self.context.state.lock_recover().encode()
     }
 
     fn install(&mut self, snapshot: &[u8]) -> Result<(), String> {
         let next = RaftConfigSnapshot::decode(snapshot)?;
-        self.context.apply_patch(&next.patch())?;
-        self.snapshot = next;
+        if !next.values.is_empty() {
+            self.context.apply_patch(&next.patch())?;
+        }
+        *self.context.state.lock_recover() = next;
         Ok(())
     }
 }
@@ -274,13 +287,6 @@ pub(crate) fn ensure_raft_runtime(
         previous.handle.shutdown();
     }
 
-    let context = Arc::new(RaftApplyContext::new(
-        path.clone(),
-        prev,
-        applied,
-        generation.clone(),
-    ));
-    let changed_during_start = context.install_generation(expected_text, generation.clone())?;
     let node = onetdns_cluster::RaftNode::new_persistent(
         cfg.cluster_node_id,
         peers.keys().copied().collect(),
@@ -293,15 +299,23 @@ pub(crate) fn ensure_raft_runtime(
             state_path.display()
         )
     })?;
-    let mut snapshot = match node.snapshot() {
+    let mut state = match node.snapshot() {
         Some(snapshot) => RaftConfigSnapshot::decode(&snapshot.data)?,
         None => RaftConfigSnapshot::default(),
     };
     for entry in node.applied_entries_after_snapshot() {
         if !entry.data.is_empty() {
-            snapshot.merge_command(&entry.data)?;
+            state.merge(decode_raft_command_patch(&entry.data)?);
         }
     }
+    let context = Arc::new(RaftApplyContext::new(
+        path.clone(),
+        prev,
+        applied,
+        generation.clone(),
+        state,
+    ));
+    let changed_during_start = context.install_generation(expected_text, generation.clone())?;
     let listener = onetdns_core::listen::tcp(listen)
         .map_err(|error| format!("Could not open the Raft listening address {listen}: {error}"))?;
     let handle = RaftServer {
@@ -315,7 +329,6 @@ pub(crate) fn ensure_raft_runtime(
     }
     .spawn(ReplicatedConfig {
         context: context.clone(),
-        snapshot,
     })
     .map_err(|error| format!("Could not start Raft: {error}"))?;
     *raft_slot().lock_recover() = Some(RaftRuntime {
@@ -522,8 +535,14 @@ pub(crate) fn cluster_routed_write(
             // Even when the outcome is unknown, this node's change is reverted: if it commits
             // later, applying writes it to this node again and all nodes agree; if it is dropped,
             // the reverted state is right.
-            match handle.propose(command.into_bytes()) {
+            match handle.propose(command.into_bytes(), |entry| {
+                context.check_state_after(entry)
+            }) {
                 Ok(_) => return response,
+                Err(onetdns_cluster::transport::ProposalError::Refused(reason)) => (
+                    "409 Conflict",
+                    format!("The Raft cluster cannot take this change, so it was reverted: {reason}"),
+                ),
                 Err(onetdns_cluster::transport::ProposalError::Undetermined(error)) => (
                     "503 Service Unavailable",
                     format!("Could not yet confirm that the Raft cluster agreed on this change, so it was reverted on this node ({error}). If a majority of nodes connect and agree, it will be applied to every node; otherwise it will not be applied. Check the configuration again shortly"),
@@ -566,17 +585,24 @@ struct RaftConfigSnapshot {
 
 impl RaftConfigSnapshot {
     /// Later entries win.
-    fn merge_command(&mut self, data: &[u8]) -> Result<(), String> {
-        let patch = decode_raft_command_patch(data)?;
-        for (key, value) in patch {
-            self.values.insert(key, value);
-        }
-        Ok(())
+    fn merge(&mut self, patch: Vec<(String, onetdns_core::json::Json)>) {
+        self.values.extend(patch);
     }
 
+    /// Refuses a change after which the state could not be snapshotted.
+    fn check_change(&self, patch: &[(String, onetdns_core::json::Json)]) -> Result<(), String> {
+        let mut next = Self {
+            values: self.values.clone(),
+        };
+        next.merge(patch.to_vec());
+        next.encode().map(drop)
+    }
+
+    /// An empty state encodes too: a log of only new leaders' empty entries still comes due for a
+    /// snapshot.
     fn encode(&self) -> Result<Vec<u8>, String> {
-        if self.values.is_empty() || self.values.len() > MAX_RAFT_SNAPSHOT_KEYS {
-            return Err("Raft configuration snapshot has too many or too few entries".into());
+        if self.values.len() > MAX_RAFT_SNAPSHOT_KEYS {
+            return Err("Raft configuration snapshot has too many entries".into());
         }
         let mut out = Vec::new();
         out.extend_from_slice(RAFT_CONFIG_SNAPSHOT_MAGIC);
@@ -604,8 +630,8 @@ impl RaftConfigSnapshot {
         }
         let mut pos = RAFT_CONFIG_SNAPSHOT_MAGIC.len();
         let count = raft_snapshot_take_u32(bytes, &mut pos)? as usize;
-        if count == 0 || count > MAX_RAFT_SNAPSHOT_KEYS {
-            return Err("Raft configuration snapshot has too many or too few entries".into());
+        if count > MAX_RAFT_SNAPSHOT_KEYS {
+            return Err("Raft configuration snapshot has too many entries".into());
         }
         let mut values = std::collections::BTreeMap::new();
         for _ in 0..count {
@@ -897,8 +923,10 @@ pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
         .map(|runtime| (runtime.handle.clone(), runtime.apply.clone()))
         .ok_or("Raft is not configured")?;
     let _proposal = cluster_proposal_lock().lock_recover();
-    check_raft_patch(&context, &entries)?;
-    Ok(handle.propose(body.as_bytes().to_vec())?)
+    Ok(handle.propose(body.as_bytes().to_vec(), |entry| {
+        check_raft_patch(&context, &entries)?;
+        context.check_state_after(entry)
+    })?)
 }
 
 fn apply_raft_patch(
@@ -1086,405 +1114,4 @@ pub(crate) fn spawn_resign_timer(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    use onetdns_config::Config;
-
-    use crate::config::edit::{json_to_raft_toml_literal, rewrite_config_kv, MAX_RAFT_VALUE_DEPTH};
-    use crate::config::HotConfigApply;
-
-    #[test]
-    /// Replicating them would give every node the same key.
-    fn raft_config_patch_rejects_secret_material() {
-        for key in [
-            "cluster_raft_secret",
-            "cachedb_redis_secret",
-            "cachedb_redis_password",
-            "upstream_proxy_password",
-            "control_token",
-            "control_admin_tokens",
-            "control_readonly_tokens",
-            "tsig_keys",
-            "users",
-            "zones_etcd_password",
-            "zones_postgres",
-            "zones_mysql",
-        ] {
-            let patch =
-                onetdns_core::json::parse(&format!(r#"{{"{key}":"secret"}}"#)).expect("valid JSON");
-            assert!(validate_raft_patch_scope(&patch).is_err(), "{key}");
-        }
-        let safe = onetdns_core::json::parse(r#"{"cache_size":4096}"#).unwrap();
-        assert!(validate_raft_patch_scope(&safe).is_ok());
-    }
-
-    #[test]
-    fn raft_config_patch_rejects_node_local_identity() {
-        for key in [
-            "cluster_node_id",
-            "cluster_raft_listen",
-            "cluster_raft_peers",
-            "cluster_raft_node_key",
-        ] {
-            let patch = onetdns_core::json::Json::Obj(vec![(
-                key.to_string(),
-                onetdns_core::json::Json::Str("replacement".into()),
-            )]);
-            assert!(validate_raft_patch_scope(&patch).is_err(), "{key}");
-        }
-    }
-
-    #[test]
-    fn raft_config_snapshot_is_compact_typed_and_last_write_wins() {
-        let mut state = RaftConfigSnapshot::default();
-        state
-            .merge_command(br#"{"patch":{"cache_size":1024,"mode":"personal"}}"#)
-            .unwrap();
-        state
-            .merge_command(
-                br#"{"patch":{"cache_size":4096,"blocklist_urls":["https://example.test/a"]}}"#,
-            )
-            .unwrap();
-
-        let encoded = state.encode().unwrap();
-        assert!(encoded.len() < 512, "최신 값만 보유해 로그보다 작아야 함");
-        let decoded = RaftConfigSnapshot::decode(&encoded).unwrap();
-        assert_eq!(
-            decoded.values.get("cache_size"),
-            Some(&onetdns_core::json::Json::Num(4096.0))
-        );
-        assert!(decoded.values.contains_key("mode"));
-        assert!(decoded.values.contains_key("acl_allow"));
-        assert!(decoded.values.contains_key("blocklist_urls"));
-        assert_eq!(
-            decoded.encode().unwrap(),
-            encoded,
-            "정렬된 canonical 인코딩"
-        );
-
-        let mut trailing = encoded;
-        trailing.push(0);
-        assert!(RaftConfigSnapshot::decode(&trailing).is_err());
-    }
-
-    /// Mixes table arrays and per-node settings; shared by the replication tests.
-    const CLUSTER_FIXTURE: &str = "listen = [\"127.0.0.1:53\"]\ncontrol_listen = \"127.0.0.1:8080\"\nblock_rules = [\"ads.example\"]\ncache_size = 4096\nsafe_browsing = true\n\n[[clients]]\nname = \"kid \\\"room\\\"\"\nids = [\"192.0.2.0/24\"]\nblock = [\"games.example\"]\nsafe_search = true\n\n[[local_zones]]\nname = \"lan\"\nkind = \"static\"\nrecords = [\"nas.lan 192.0.2.10\", \"lan 192.0.2.1\"]\n\n[[rewrites]]\ndomain = \"rw.example\"\nanswer = \"192.0.2.53\"\n";
-
-    #[test]
-    /// Table arrays are written as inline tables, so the file looks different but must parse to the
-    /// same value. Per-node settings are not carried; the receiving node keeps its own.
-    fn cluster_changes_replay_to_identical_values_on_another_node() {
-        let changes = cluster_config_changes("", CLUSTER_FIXTURE).unwrap();
-        let keys: Vec<&str> = changes.iter().map(|(key, _)| key.as_str()).collect();
-        assert_eq!(
-            keys,
-            [
-                "block_rules",
-                "cache_size",
-                "clients",
-                "local_zones",
-                "rewrites",
-                "safe_browsing"
-            ]
-        );
-
-        let command = onetdns_core::json::Json::Obj(vec![(
-            "patch".to_string(),
-            onetdns_core::json::Json::Obj(changes),
-        )])
-        .to_text();
-        let patch = decode_raft_command_patch(command.as_bytes()).unwrap();
-        let mut snapshot = RaftConfigSnapshot::default();
-        snapshot.merge_command(command.as_bytes()).unwrap();
-        let restored = RaftConfigSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
-        assert_eq!(restored.patch(), snapshot.patch());
-
-        let follower = "listen = [\"127.0.0.1:5353\"]\ncontrol_listen = \"127.0.0.1:9090\"\n";
-        let mut replayed = follower.to_string();
-        for (key, value) in &patch {
-            replayed = rewrite_config_kv(
-                &replayed,
-                key,
-                &json_to_raft_toml_literal(value, 0).unwrap(),
-            )
-            .unwrap();
-        }
-        Config::from_toml_str(&replayed).unwrap();
-        assert!(cluster_config_changes(CLUSTER_FIXTURE, &replayed)
-            .unwrap()
-            .is_empty());
-        let replayed = onetdns_config::toml::parse(&replayed).unwrap();
-        assert_eq!(
-            replayed
-                .get("listen")
-                .and_then(|v| v.as_array())
-                .map(|v| v.len()),
-            Some(1)
-        );
-        assert_eq!(
-            replayed.get("control_listen").and_then(|v| v.as_str()),
-            Some("127.0.0.1:9090")
-        );
-    }
-
-    #[test]
-    fn cluster_changes_carry_removed_keys_as_null() {
-        let after = CLUSTER_FIXTURE.replace("safe_browsing = true\n", "");
-        let changes = cluster_config_changes(CLUSTER_FIXTURE, &after).unwrap();
-        assert_eq!(
-            changes,
-            vec![("safe_browsing".to_string(), onetdns_core::json::Json::Null)]
-        );
-        let mut snapshot = RaftConfigSnapshot::default();
-        snapshot
-            .merge_command(br#"{"patch":{"safe_browsing":null}}"#)
-            .unwrap();
-        let restored = RaftConfigSnapshot::decode(&snapshot.encode().unwrap()).unwrap();
-        assert_eq!(
-            restored.values.get("safe_browsing"),
-            Some(&onetdns_core::json::Json::Null)
-        );
-    }
-
-    #[test]
-    fn raft_snapshot_rejects_nested_null_and_excessive_depth() {
-        use onetdns_core::json::Json;
-        let mut out = Vec::new();
-        assert!(encode_raft_snapshot_value(&Json::Arr(vec![Json::Null]), &mut out, 0).is_err());
-        let mut deep = Json::Bool(true);
-        for _ in 0..=MAX_RAFT_VALUE_DEPTH {
-            deep = Json::Arr(vec![deep]);
-        }
-        assert!(encode_raft_snapshot_value(&deep, &mut Vec::new(), 0).is_err());
-        assert!(json_to_raft_toml_literal(&deep, 0).is_err());
-
-        let mut bytes = Vec::new();
-        for _ in 0..=MAX_RAFT_VALUE_DEPTH {
-            bytes.push(5);
-            bytes.extend_from_slice(&1u32.to_be_bytes());
-        }
-        bytes.push(2);
-        assert!(decode_raft_snapshot_value(&bytes, &mut 0, 0).is_err());
-    }
-
-    #[test]
-    fn cluster_follower_rejects_only_shared_config_writes() {
-        assert!(cluster_follower_must_reject("/v1/block", ""));
-        assert!(cluster_follower_must_reject(
-            "/v1/config/set",
-            r#"{"listen":["127.0.0.1:53"],"cache_size":1}"#
-        ));
-        assert!(!cluster_follower_must_reject(
-            "/v1/config/set",
-            r#"{"listen":["127.0.0.1:53"]}"#
-        ));
-        assert!(cluster_follower_must_reject(
-            "/v1/config/apply",
-            "[[clients]]\nname = \"a\"\n"
-        ));
-        assert!(!cluster_follower_must_reject(
-            "/v1/config/apply",
-            "tls_cert = \"a.pem\"\n"
-        ));
-        assert!(!cluster_follower_must_reject("/v1/cache/flush", ""));
-        assert!(!cluster_follower_must_reject(
-            "/v1/filter/subscriptions/refresh",
-            ""
-        ));
-    }
-
-    #[test]
-    fn cluster_status_shows_the_node_public_key_and_peer_entry() {
-        let mut config = Config::default();
-        config.cluster_node_id = 2;
-        config.cluster_raft_listen = Some("10.0.0.2:7100".into());
-        // RFC 8032 test vector 1 seed and public key.
-        config.cluster_raft_node_key =
-            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60".into();
-        let status = with_raft_identity(&standalone_cluster_status_json("forward", 1), &config);
-        let json = onetdns_core::json::parse(&status).unwrap();
-        let identity = json.get("identity").unwrap();
-        let key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
-        assert_eq!(
-            identity.get("public_key").and_then(|v| v.as_str()),
-            Some(key)
-        );
-        assert_eq!(
-            identity.get("peer_entry").and_then(|v| v.as_str()),
-            Some(format!("2@10.0.0.2:7100#{key}").as_str())
-        );
-        assert!(json.get("self").is_some());
-
-        config.cluster_raft_node_key = "not-hex".into();
-        let status = with_raft_identity(&standalone_cluster_status_json("forward", 1), &config);
-        let json = onetdns_core::json::parse(&status).unwrap();
-        assert_eq!(
-            json.get("identity").and_then(|v| v.get("public_key")),
-            Some(&onetdns_core::json::Json::Null)
-        );
-    }
-
-    #[test]
-    fn cluster_proposal_accepts_only_the_current_patch_envelope() {
-        assert!(parse_cluster_proposal(r#"{"patch":{"cache_size":4096}}"#).is_ok());
-        for invalid in [
-            r#"{"cache_size":4096}"#,
-            r#"{"op":"config_set","patch":{"cache_size":4096}}"#,
-            r#"{"patch":{}}"#,
-            r#"{"patch":[],"extra":true}"#,
-            r#"{"patch":{"cache_size":4096},"extra":true}"#,
-        ] {
-            assert!(parse_cluster_proposal(invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn raft_config_patch_uses_hot_apply_without_restart() {
-        let file_path = std::env::temp_dir().join(format!(
-            "onetdns-raft-hot-{}-{}.toml",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
-        std::fs::write(&file_path, "blocked_response_ttl = 10\n").unwrap();
-        let path = Some(file_path.clone());
-        let previous = Arc::new(Mutex::new(None));
-        let applied = Arc::new(Mutex::new(None));
-        let reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let hot_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let called = hot_called.clone();
-        let hot_apply: HotConfigApply = Arc::new(move |next, changed| {
-            assert_eq!(next.blocked_response_ttl, 11);
-            assert_eq!(changed, ["blocked_response_ttl"]);
-            called.store(true, std::sync::atomic::Ordering::Release);
-            Ok((true, changed.to_vec()))
-        });
-
-        let context = RaftApplyContext::new(
-            path,
-            previous,
-            applied.clone(),
-            RaftGenerationApply {
-                reload: reload.clone(),
-                hot_apply,
-            },
-        );
-        context
-            .apply_command(br#"{"patch":{"blocked_response_ttl":11}}"#)
-            .unwrap();
-
-        assert!(hot_called.load(std::sync::atomic::Ordering::Acquire));
-        assert!(!reload.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(
-            applied.lock().unwrap().as_deref(),
-            Some("blocked_response_ttl = 11\n")
-        );
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "blocked_response_ttl = 11\n"
-        );
-        std::fs::remove_file(file_path).unwrap();
-    }
-
-    #[test]
-    fn a_patch_that_would_not_apply_is_refused_before_it_is_proposed() {
-        let file_path = std::env::temp_dir().join(format!(
-            "onetdns-raft-check-{}-{}.toml",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
-        std::fs::write(&file_path, "blocked_response_ttl = 10\n").unwrap();
-        let hot_apply: HotConfigApply = Arc::new(|_, _| panic!("a check applies nothing"));
-        let context = |path| {
-            RaftApplyContext::new(
-                path,
-                Arc::new(Mutex::new(None)),
-                Arc::new(Mutex::new(None)),
-                RaftGenerationApply {
-                    reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    hot_apply: hot_apply.clone(),
-                },
-            )
-        };
-        let with_file = context(Some(file_path.clone()));
-        let check = |body: &str| {
-            check_raft_patch(
-                &with_file,
-                &decode_raft_command_patch(body.as_bytes()).unwrap(),
-            )
-        };
-
-        check(r#"{"patch":{"blocked_response_ttl":11}}"#).unwrap();
-        check(r#"{"patch":{"blocked_response_ttl":null}}"#).unwrap();
-        for refused in [
-            r#"{"patch":{"blocked_response_ttl":"11"}}"#,
-            r#"{"patch":{"version":1}}"#,
-            r#"{"patch":{"block_rules":[1]}}"#,
-            r#"{"patch":{"no_such_setting":1}}"#,
-        ] {
-            assert!(check(refused).is_err(), "{refused}");
-        }
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "blocked_response_ttl = 10\n"
-        );
-        assert!(check_raft_patch(
-            &context(None),
-            &decode_raft_command_patch(br#"{"patch":{"blocked_response_ttl":11}}"#).unwrap(),
-        )
-        .is_err());
-        std::fs::remove_file(file_path).unwrap();
-    }
-
-    #[test]
-    fn raft_generation_switch_cannot_lose_a_concurrent_restart_change() {
-        let file_path = std::env::temp_dir().join(format!(
-            "onetdns-raft-generation-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        const INITIAL: &str = "cache_size = 4096\n";
-        std::fs::write(&file_path, INITIAL).unwrap();
-        let old_reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let new_reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let restart_apply: HotConfigApply = Arc::new(|_, changed| Ok((false, changed.to_vec())));
-        let context = Arc::new(RaftApplyContext::new(
-            Some(file_path.clone()),
-            Arc::new(Mutex::new(None)),
-            Arc::new(Mutex::new(None)),
-            RaftGenerationApply {
-                reload: old_reload,
-                hot_apply: restart_apply.clone(),
-            },
-        ));
-        let applier = {
-            let context = context.clone();
-            std::thread::spawn(move || context.apply_command(br#"{"patch":{"cache_size":8192}}"#))
-        };
-
-        context
-            .install_generation(
-                Some(INITIAL),
-                RaftGenerationApply {
-                    reload: new_reload.clone(),
-                    hot_apply: restart_apply,
-                },
-            )
-            .unwrap();
-        applier.join().unwrap().unwrap();
-
-        assert!(
-            new_reload.load(std::sync::atomic::Ordering::Acquire),
-            "적용이 전환 전이면 파일 차이를 감지하고, 전환 후면 새 콜백을 깨워야 합니다"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&file_path).unwrap(),
-            "cache_size = 8192\n"
-        );
-        std::fs::remove_file(file_path).unwrap();
-    }
-}
+mod tests;

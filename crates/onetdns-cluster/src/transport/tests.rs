@@ -179,7 +179,7 @@ fn propose_together(
             let start = start.clone();
             std::thread::spawn(move || {
                 start.wait();
-                node.propose(entry.into_bytes())
+                node.propose(entry.into_bytes(), |_| Ok(()))
             })
         })
         .collect();
@@ -201,7 +201,7 @@ fn shutdown_drains_an_already_appended_proposal() {
     let node = cluster.node(1);
 
     let proposer = node.clone();
-    let proposal = std::thread::spawn(move || proposer.propose(b"change".to_vec()));
+    let proposal = std::thread::spawn(move || proposer.propose(b"change".to_vec(), |_| Ok(())));
     assert!(wait_until(
         || node.shared.node.lock_recover().last_index() == 2
     ));
@@ -210,6 +210,70 @@ fn shutdown_drains_an_already_appended_proposal() {
     assert_eq!(proposal.join().unwrap(), Ok(2));
     assert!(applied.load(Ordering::Acquire));
     assert_eq!(node.shared.node.lock_recover().last_applied(), 2);
+}
+
+#[test]
+fn a_refused_proposal_never_enters_the_log() {
+    let cluster = Cluster::single(Record::default());
+    let node = cluster.node(1);
+
+    assert_eq!(
+        node.propose(b"change".to_vec(), |_| Err("refused".into())),
+        Err(ProposalError::Refused("refused".into()))
+    );
+    assert_eq!(node.shared.node.lock_recover().last_index(), 1);
+}
+
+#[test]
+/// A check that ran while an earlier entry was still applying would judge a state the entry never
+/// applies to.
+fn a_proposal_is_checked_after_every_earlier_entry_applies() {
+    let applied = Arc::new(AtomicBool::new(false));
+    let applied_in_machine = applied.clone();
+    let cluster = Cluster::single(OnApply(move |entry: &[u8]| {
+        if entry == b"slow" {
+            std::thread::sleep(Duration::from_millis(200));
+            applied_in_machine.store(true, Ordering::Release);
+        }
+        Ok(())
+    }));
+    let node = cluster.node(1);
+    let proposer = node.clone();
+    let slow = std::thread::spawn(move || proposer.propose(b"slow".to_vec(), |_| Ok(())));
+    assert!(wait_until(
+        || node.shared.node.lock_recover().last_index() == 2
+    ));
+
+    let next = node.propose(b"next".to_vec(), |_| {
+        if applied.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("앞선 항목이 적용되기 전에 검사했습니다".into())
+        }
+    });
+    assert_eq!(next, Ok(3));
+    assert_eq!(slow.join().unwrap(), Ok(2));
+}
+
+#[test]
+/// An entry that goes in between the check and the append changes the state the check judged.
+fn a_proposal_overtaken_by_another_is_checked_again() {
+    let cluster = Cluster::single(Record::default());
+    let node = cluster.node(1);
+    let checks = AtomicUsize::new(0);
+
+    let second = node.propose(b"second".to_vec(), |_| {
+        if checks.fetch_add(1, Ordering::Relaxed) == 0 {
+            assert_eq!(node.propose(b"first".to_vec(), |_| Ok(())), Ok(2));
+        }
+        Ok(())
+    });
+    assert_eq!(second, Ok(3));
+    assert_eq!(
+        checks.load(Ordering::Relaxed),
+        2,
+        "앞질러 들어간 항목을 적용한 상태로 다시 검사해야 합니다"
+    );
 }
 
 #[test]
@@ -237,7 +301,7 @@ fn applied_state_is_snapshotted_and_log_prefix_is_reclaimed() {
     let cluster = Cluster::single(Record::default());
     let node = cluster.node(1);
     for index in 0..10 {
-        node.propose(format!("change-{index}").into_bytes())
+        node.propose(format!("change-{index}").into_bytes(), |_| Ok(()))
             .unwrap();
     }
     assert!(
@@ -336,7 +400,7 @@ fn slow_state_machine_application_does_not_starve_heartbeats() {
     let initial_term = term(leader);
 
     let proposer = cluster.node(leader).clone();
-    let proposal = std::thread::spawn(move || proposer.propose(b"slow-apply".to_vec()));
+    let proposal = std::thread::spawn(move || proposer.propose(b"slow-apply".to_vec(), |_| Ok(())));
     assert!(wait_until(|| applying.load(Ordering::Acquire)));
     std::thread::sleep(Duration::from_millis(220));
 
@@ -358,7 +422,7 @@ fn an_entry_that_fails_to_apply_is_not_applied_again() {
         Err("refused".into())
     }));
 
-    let proposal = cluster.node(1).propose(b"change".to_vec());
+    let proposal = cluster.node(1).propose(b"change".to_vec(), |_| Ok(()));
     std::thread::sleep(Duration::from_millis(200));
 
     assert_eq!(
@@ -377,7 +441,7 @@ fn proposal_after_shutdown_is_rejected_immediately() {
 
     let started = Instant::now();
     assert_eq!(
-        cluster.node(1).propose(b"change".to_vec()),
+        cluster.node(1).propose(b"change".to_vec(), |_| Ok(())),
         Err(ProposalError::Rejected(
             "Cannot propose a change to a stopped Raft node".into()
         ))
@@ -481,7 +545,10 @@ fn nodes_with_a_different_version_are_kept_out_of_the_cluster() {
         "버전이 다른 노드끼리도 서로의 버전을 알아야 합니다"
     );
 
-    assert_eq!(cluster.node(leader).propose(b"change".to_vec()), Ok(2));
+    assert_eq!(
+        cluster.node(leader).propose(b"change".to_vec(), |_| Ok(())),
+        Ok(2)
+    );
     assert!(
         wait_until(|| records[follower as usize - 1].bytes() == b"change"),
         "같은 버전의 팔로워에 적용되어야 합니다"
