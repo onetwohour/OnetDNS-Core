@@ -46,65 +46,51 @@ pub fn nsec_covers(owner: &Name, next: &Name, qname: &Name) -> bool {
     }
 }
 
-/// Either the NSEC matching the name lacks the type, or the name does not exist and the closest
-/// encloser, the covered next closer and a wildcard lacking the type are all shown. Without the
-/// wildcard, an answer `*.example` gives could be denied as NODATA.
+/// Either the NSEC at the name lacks the type, the name is an empty non-terminal, or the name does
+/// not exist and the wildcard of its closest encloser lacks the type. Without the wildcard, an
+/// answer `*.example` gives could be denied as NODATA.
 pub fn prove_nodata(nsec_records: &[Record], qname: &Name, qtype: u16) -> bool {
-    if nsec_record_lacking_type(nsec_records, qname, qtype).is_some() {
-        return true;
-    }
-    let Some((ce, _)) = nsec_closest_encloser_record(nsec_records, qname) else {
-        return false;
-    };
-    let next_closer = qname.suffix(ce.num_labels() + 1);
-    let Some(wildcard) = wildcard_name(&ce) else {
-        return false;
-    };
-    nsec_covering_record(nsec_records, &next_closer).is_some()
-        && nsec_record_lacking_type(nsec_records, &wildcard, qtype).is_some()
+    nsec_nodata_proof(nsec_records, qname, qtype).is_some()
 }
 
 /// Returns only the records the proof used, so a response built from it exposes nothing else.
 pub fn nsec_nodata_proof(nsec_records: &[Record], qname: &Name, qtype: u16) -> Option<Vec<Record>> {
-    if let Some(exact) = nsec_record_lacking_type(nsec_records, qname, qtype) {
-        return Some(vec![exact.clone()]);
+    if let Some((record, nsec)) = nsec_at(nsec_records, qname) {
+        return lacks_type(|rtype| nsec.has_type(rtype), qname, qtype)
+            .then(|| vec![record.clone()]);
     }
-
-    let (ce, ce_record) = nsec_closest_encloser_record(nsec_records, qname)?;
-    let next_closer = qname.suffix(ce.num_labels() + 1);
-    let next_record = nsec_covering_record(nsec_records, &next_closer)?;
-    let wildcard = wildcard_name(&ce)?;
-    let wildcard_record = nsec_record_lacking_type(nsec_records, &wildcard, qtype)?;
-    Some(unique_records([ce_record, next_record, wildcard_record]))
+    let (cover, nsec) = covering(nsec_records, qname)?;
+    let encloser = encloser_labels(qname, &cover.name, &nsec.next);
+    if encloser == qname.num_labels() {
+        // Names below it exist, so it is an empty non-terminal and holds no type at all.
+        return Some(vec![cover.clone()]);
+    }
+    let wildcard = wildcard_name(&qname.suffix(encloser))?;
+    let (wildcard_record, wildcard_nsec) = nsec_at(nsec_records, &wildcard)?;
+    lacks_type(|rtype| wildcard_nsec.has_type(rtype), &wildcard, qtype)
+        .then(|| unique_records([cover, wildcard_record]))
 }
 
-/// Both the next closer and its wildcard must be covered; without the wildcard proof a name the
-/// wildcard answers could be forged into NXDOMAIN.
+/// Both the name and the wildcard of its closest encloser must be covered; without the wildcard
+/// proof a name the wildcard answers could be forged into NXDOMAIN.
 pub fn prove_name_nonexistent(nsec_records: &[Record], qname: &Name) -> bool {
-    let Some((ce, _)) = nsec_closest_encloser_record(nsec_records, qname) else {
-        return false;
-    };
-    let next_closer = qname.suffix(ce.num_labels() + 1);
-    let Some(wildcard) = wildcard_name(&ce) else {
-        return false;
-    };
-    nsec_covering_record(nsec_records, &next_closer).is_some()
-        && nsec_covering_record(nsec_records, &wildcard).is_some()
+    nsec_name_nonexistent_proof(nsec_records, qname).is_some()
 }
 
 /// Returns the deduplicated records the proof used.
 pub fn nsec_name_nonexistent_proof(nsec_records: &[Record], qname: &Name) -> Option<Vec<Record>> {
-    let (ce, ce_record) = nsec_closest_encloser_record(nsec_records, qname)?;
-    let next_closer = qname.suffix(ce.num_labels() + 1);
-    let next_record = nsec_covering_record(nsec_records, &next_closer)?;
-    let wildcard = wildcard_name(&ce)?;
-    let wildcard_record = nsec_covering_record(nsec_records, &wildcard)?;
-    Some(unique_records([ce_record, next_record, wildcard_record]))
+    let (cover, nsec) = covering(nsec_records, qname)?;
+    let encloser = encloser_labels(qname, &cover.name, &nsec.next);
+    if encloser == qname.num_labels() {
+        return None;
+    }
+    let (wildcard_cover, _) = covering(nsec_records, &wildcard_name(&qname.suffix(encloser))?)?;
+    Some(unique_records([cover, wildcard_cover]))
 }
 
-/// A wildcard answer must come with an NSEC showing the next closer absent; otherwise a more
-/// specific name could be hidden behind the wildcard. `closest_encloser_labels` comes from the
-/// RRSIG labels field; false when it is not shorter than `qname`.
+/// A wildcard answer must come with an NSEC showing the name absent, whose closest encloser is the
+/// one the RRSIG labels field names; otherwise a more specific name, or an empty non-terminal the
+/// wildcard does not reach, could hide behind it.
 pub fn prove_wildcard_expansion(
     nsec_records: &[Record],
     qname: &Name,
@@ -123,26 +109,17 @@ pub fn nsec_wildcard_expansion_proof(
     if closest_encloser_labels >= qname.num_labels() {
         return None;
     }
-    let next_closer = qname.suffix(closest_encloser_labels + 1);
-    nsec_covering_record(nsec_records, &next_closer).map(|record| vec![record.clone()])
+    let (cover, nsec) = covering(nsec_records, qname)?;
+    (encloser_labels(qname, &cover.name, &nsec.next) == closest_encloser_labels)
+        .then(|| vec![cover.clone()])
 }
 
-/// Takes the longest suffix: a shorter ancestor also has an NSEC, but its next closer would make
-/// the proof weaker.
-fn nsec_closest_encloser_record<'a>(
-    nsec_records: &'a [Record],
-    qname: &Name,
-) -> Option<(Name, &'a Record)> {
-    (0..qname.num_labels()).rev().find_map(|labels| {
-        let candidate = qname.suffix(labels);
-        nsec_records
-            .iter()
-            .find(|record| {
-                record.rtype == RecordType::NSEC
-                    && record.name.eq_ignore_case(&candidate)
-                    && Nsec::from_record(record).is_some()
-            })
-            .map(|record| (candidate, record))
+fn nsec_at<'a>(nsec_records: &'a [Record], name: &Name) -> Option<(&'a Record, Nsec)> {
+    nsec_records.iter().find_map(|record| {
+        if record.rtype != RecordType::NSEC || !record.name.eq_ignore_case(name) {
+            return None;
+        }
+        Some((record, Nsec::from_record(record)?))
     })
 }
 
@@ -150,26 +127,57 @@ pub(crate) fn nsec_covering_record<'a>(
     nsec_records: &'a [Record],
     name: &Name,
 ) -> Option<&'a Record> {
-    nsec_records.iter().find(|record| {
-        record.rtype == RecordType::NSEC
-            && Nsec::from_record(record)
-                .is_some_and(|nsec| nsec_covers(&record.name, &nsec.next, name))
+    covering(nsec_records, name).map(|(record, _)| record)
+}
+
+/// An NSEC at an ancestor that cuts off the names below it does not cover them.
+fn covering<'a>(nsec_records: &'a [Record], name: &Name) -> Option<(&'a Record, Nsec)> {
+    nsec_records.iter().find_map(|record| {
+        if record.rtype != RecordType::NSEC {
+            return None;
+        }
+        let nsec = Nsec::from_record(record)?;
+        let above = name.num_labels() > record.name.num_labels()
+            && name.ends_with_ignore_case(&record.name);
+        (nsec_covers(&record.name, &nsec.next, name)
+            && !(above && cuts_off_below(|rtype| nsec.has_type(rtype))))
+        .then_some((record, nsec))
     })
 }
 
-/// CNAME counts as well, since a query for any type follows a CNAME; ignoring it would call an
-/// answerable query NODATA.
-fn nsec_record_lacking_type<'a>(
-    nsec_records: &'a [Record],
-    name: &Name,
-    qtype: u16,
-) -> Option<&'a Record> {
-    nsec_records.iter().find(|record| {
-        record.rtype == RecordType::NSEC
-            && record.name.eq_ignore_case(name)
-            && Nsec::from_record(record)
-                .is_some_and(|nsec| !nsec.has_type(qtype) && !nsec.has_type(RecordType::CNAME.0))
-    })
+/// The closest encloser a covering NSEC implies: the longest ancestor of `qname` it shares with the
+/// owner or the next name. All of `qname` when the next name lies below it.
+fn encloser_labels(qname: &Name, owner: &Name, next: &Name) -> usize {
+    let shared = |other: &Name| {
+        qname
+            .labels()
+            .rev()
+            .zip(other.labels().rev())
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .count()
+    };
+    shared(owner).max(shared(next))
+}
+
+/// Whether the NSEC or NSEC3 at `owner`, whose type bitmap `has` reads, shows that `owner` has no
+/// `qtype`. CNAME counts as well, since a query for any type follows a CNAME. At a zone cut the
+/// parent's record speaks only for DS, and a zone's apex record never does (RFC 4035, RFC 6840).
+pub(crate) fn lacks_type(has: impl Fn(u16) -> bool, owner: &Name, qtype: u16) -> bool {
+    if has(qtype) || has(RecordType::CNAME.0) {
+        return false;
+    }
+    let apex = has(RecordType::SOA.0);
+    if qtype == RecordType::DS.0 {
+        !apex || owner.is_root()
+    } else {
+        apex || !has(RecordType::NS.0)
+    }
+}
+
+/// A zone cut (NS without SOA) or a DNAME: the names below belong to another zone or are rewritten,
+/// so a denial record there proves nothing about them (RFC 6840).
+pub(crate) fn cuts_off_below(has: impl Fn(u16) -> bool) -> bool {
+    has(RecordType::DNAME.0) || has(RecordType::NS.0) && !has(RecordType::SOA.0)
 }
 
 /// One NSEC can serve as closest encloser, next closer and wildcard, so duplicates go. TTL is not

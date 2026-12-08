@@ -162,12 +162,13 @@ fn nsec_proves_nodata_and_nonexistence() {
         &Name::from_str("b.test").unwrap()
     ));
 
-    let inferred_only = [
+    // The covering NSEC implies the closest encloser; it needs no NSEC of its own.
+    let inferred_encloser = [
         nsec_record("!.test", "a.test", &[1, 46]),
         nsec_record("a.test", "c.test", &[1, 46]),
     ];
-    assert!(!prove_name_nonexistent(
-        &inferred_only,
+    assert!(prove_name_nonexistent(
+        &inferred_encloser,
         &Name::from_str("b.test").unwrap()
     ));
 
@@ -188,4 +189,99 @@ fn nsec_proves_nodata_and_nonexistence() {
     )
     .unwrap();
     assert!(selected.len() <= 3);
+}
+
+#[test]
+fn an_empty_non_terminal_exists_without_data() {
+    // x.y.example.test exists, so y.example.test is an empty non-terminal.
+    let chain = [
+        nsec_record("example.test", "x.y.example.test", &[2, 6, 46, 47]),
+        nsec_record("x.y.example.test", "example.test", &[1, 46, 47]),
+    ];
+    let ent = Name::from_str("y.example.test").unwrap();
+    assert_eq!(
+        nsec_nodata_proof(&chain, &ent, RecordType::A.0).map(|proof| proof.len()),
+        Some(1),
+        "빈 중간 노드의 NODATA 를 증명하지 못했습니다"
+    );
+    assert!(
+        !prove_name_nonexistent(&chain, &ent),
+        "있는 빈 중간 노드를 없다고 증명했습니다"
+    );
+}
+
+#[test]
+fn a_wildcard_below_an_empty_non_terminal_cannot_be_denied() {
+    // y.example.test exists only because *.y.example.test does.
+    let chain = [
+        nsec_record("example.test", "*.y.example.test", &[2, 6, 46, 47]),
+        nsec_record("*.y.example.test", "example.test", &[1, 46, 47]),
+    ];
+    let answered = Name::from_str("q.y.example.test").unwrap();
+    assert!(
+        !prove_name_nonexistent(&chain, &answered),
+        "와일드카드가 답하는 이름을 없다고 증명했습니다"
+    );
+    assert!(
+        !prove_name_nonexistent(&chain[..1], &answered),
+        "꼭대기 NSEC 하나로 와일드카드가 답하는 이름을 부정했습니다"
+    );
+    assert!(prove_wildcard_expansion(&chain, &answered, 3));
+    assert!(
+        !prove_wildcard_expansion(&chain, &answered, 2),
+        "빈 중간 노드를 건너뛴 와일드카드 확장을 받아들였습니다"
+    );
+}
+
+#[test]
+fn a_delegation_nsec_speaks_only_for_the_ds() {
+    // child.example.test is an unsigned delegation: NS without DS or SOA.
+    let chain = [
+        nsec_record("example.test", "child.example.test", &[2, 6, 46, 47]),
+        nsec_record("child.example.test", "example.test", &[2, 46, 47]),
+    ];
+    let cut = Name::from_str("child.example.test").unwrap();
+    let below = Name::from_str("www.child.example.test").unwrap();
+    assert!(
+        prove_nodata(&chain, &cut, RecordType::DS.0),
+        "위임 지점의 DS 부재를 증명하지 못했습니다"
+    );
+    assert!(
+        !prove_nodata(&chain, &cut, RecordType::A.0),
+        "자식 영역의 데이터를 부모의 NSEC 으로 부정했습니다"
+    );
+    assert!(
+        !prove_name_nonexistent(&chain, &below),
+        "위임 아래 이름을 부모의 NSEC 으로 부정했습니다"
+    );
+    assert!(!prove_nodata(&chain, &below, RecordType::A.0));
+
+    let dname = [
+        nsec_record("example.test", "old.example.test", &[2, 6, 46, 47]),
+        nsec_record("old.example.test", "example.test", &[39, 46, 47]),
+    ];
+    assert!(
+        !prove_name_nonexistent(&dname, &Name::from_str("www.old.example.test").unwrap()),
+        "DNAME 아래 이름을 없다고 증명했습니다"
+    );
+}
+
+#[test]
+fn a_zone_apex_nsec_cannot_deny_its_own_ds() {
+    let apex = [nsec_record(
+        "child.example.test",
+        "www.child.example.test",
+        &[2, 6, 46, 47, 48],
+    )];
+    let child = Name::from_str("child.example.test").unwrap();
+    assert!(
+        !prove_nodata(&apex, &child, RecordType::DS.0),
+        "자식 영역의 NSEC 으로 DS 부재를 증명했습니다"
+    );
+    assert!(prove_nodata(&apex, &child, RecordType::A.0));
+    let root = [nsec_record(".", "com", &[2, 6, 46, 47, 48])];
+    assert!(
+        prove_nodata(&root, &Name::root(), RecordType::DS.0),
+        "부모가 없는 루트는 꼭대기 NSEC 으로 DS 부재를 증명합니다"
+    );
 }

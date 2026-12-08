@@ -173,7 +173,7 @@ fn a_denial_keeps_only_the_records_it_validated() {
         .filter(|record| record.rtype == RecordType::NSEC)
         .map(|record| record.name.to_ascii_lower())
         .collect();
-    assert_eq!(nsec_owners, ["example.test", "a.example.test"]);
+    assert_eq!(nsec_owners, ["a.example.test", "example.test"]);
     assert_eq!(of_type(&records, RecordType::SOA).len(), 1);
     assert_eq!(
         of_type(&records, RecordType::RRSIG).len(),

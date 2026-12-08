@@ -354,3 +354,51 @@ fn nsec3_proof_rejects_unknown_algorithm_flags_and_mixed_parameters() {
     );
     assert!(!prove_nodata_nsec3(&[wrong_zone], &outside, 1));
 }
+
+#[test]
+fn a_delegation_nsec3_speaks_only_for_the_ds() {
+    use crate::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let signer = ZoneSigner::generate(name("example.test"), [46u8; 32]);
+    let signed = sign_zone_with(
+        &[
+            Record::new(
+                name("child.example.test"),
+                300,
+                RData::Ns(name("ns.example.net")),
+            ),
+            Record::new(
+                name("www.example.test"),
+                300,
+                RData::A([192, 0, 2, 1].into()),
+            ),
+        ],
+        &signer,
+        1_700_000_000,
+        &DenialMode::Nsec3(Nsec3Params {
+            iterations: 0,
+            salt: Vec::new(),
+        }),
+    );
+    let chain: Vec<Record> = signed
+        .into_iter()
+        .filter(|record| record.rtype == RecordType::NSEC3)
+        .collect();
+    let cut = name("child.example.test");
+    assert!(
+        nsec3_nodata_proof(&chain, &cut, RecordType::DS.0).is_some(),
+        "위임 지점의 DS 부재를 증명하지 못했습니다"
+    );
+    assert!(
+        nsec3_nodata_proof(&chain, &cut, RecordType::A.0).is_none(),
+        "자식 영역의 데이터를 부모의 NSEC3 로 부정했습니다"
+    );
+    assert!(
+        nsec3_name_nonexistent_proof(&chain, &name("www.child.example.test")).is_none(),
+        "위임 아래 이름을 부모의 NSEC3 로 부정했습니다"
+    );
+    assert!(
+        nsec3_name_nonexistent_proof(&chain, &name("missing.example.test")).is_some(),
+        "영역 안의 없는 이름을 증명하지 못했습니다"
+    );
+}

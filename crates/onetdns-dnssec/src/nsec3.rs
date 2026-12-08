@@ -5,7 +5,8 @@ use onetdns_proto::{Name, RData, Reader, Record, RecordType};
 
 use crate::canonical::canonical_name_into;
 use crate::nsec::{
-    parse_type_bitmaps, type_bitmap_has, type_bitmaps_valid, unique_records, wildcard_name,
+    cuts_off_below, lacks_type, parse_type_bitmaps, type_bitmap_has, type_bitmaps_valid,
+    unique_records, wildcard_name,
 };
 
 const BASE32HEX: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
@@ -354,8 +355,7 @@ impl<'a> ValidatedNsec3Set<'a> {
             .iter()
             .find(|record| {
                 record.owner == query_hash.as_slice()
-                    && !record.parsed.has_type(qtype)
-                    && !record.parsed.has_type(RecordType::CNAME.0)
+                    && lacks_type(|rtype| record.parsed.has_type(rtype), name, qtype)
             })
             .map(|record| record.source)
     }
@@ -365,10 +365,24 @@ impl<'a> ValidatedNsec3Set<'a> {
         name: &Name,
         budget: &mut Nsec3HashBudget,
     ) -> Option<&'a Record> {
+        self.matching(name, budget).map(|record| record.source)
+    }
+
+    fn matching(
+        &self,
+        name: &Name,
+        budget: &mut Nsec3HashBudget,
+    ) -> Option<&ValidatedNsec3Record<'a>> {
         let query_hash = self.query_hash(name, budget)?;
         self.records
             .iter()
             .find(|record| record.owner == query_hash.as_slice())
+    }
+
+    /// The NSEC3 at `name` as a closest encloser, unless it cuts off the names below.
+    fn encloser(&self, name: &Name, budget: &mut Nsec3HashBudget) -> Option<&'a Record> {
+        self.matching(name, budget)
+            .filter(|record| !cuts_off_below(|rtype| record.parsed.has_type(rtype)))
             .map(|record| record.source)
     }
 
@@ -405,8 +419,9 @@ impl<'a> ValidatedNsec3Set<'a> {
     ) -> Option<(Name, &'a Record)> {
         for labels in (0..qname.num_labels()).rev() {
             let candidate = qname.suffix(labels);
-            if let Some(record) = self.matching_record(&candidate, budget) {
-                return Some((candidate, record));
+            if let Some(record) = self.matching(&candidate, budget) {
+                return (!cuts_off_below(|rtype| record.parsed.has_type(rtype)))
+                    .then_some((candidate, record.source));
             }
         }
         None
@@ -620,7 +635,7 @@ fn nsec3_wildcard_expansion_selection<'a>(
 ) -> Option<[&'a Record; 2]> {
     let closest_encloser = qname.suffix(closest_encloser_labels);
     let next_closer = qname.suffix(closest_encloser_labels + 1);
-    let closest_record = prepared.matching_record(&closest_encloser, budget)?;
+    let closest_record = prepared.encloser(&closest_encloser, budget)?;
     let next_record = prepared.covering_record(&next_closer, budget)?;
     Some([closest_record, next_record])
 }

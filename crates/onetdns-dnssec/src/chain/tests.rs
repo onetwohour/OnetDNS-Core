@@ -750,6 +750,19 @@ fn a_nonexistent_name_rules_out_cuts_below_it() {
     let apex = name("example");
     let signer = ZoneSigner::generate(apex.clone(), [41; 32]);
     let zone = [
+        Record::new(
+            apex.clone(),
+            3600,
+            RData::soa(onetdns_proto::Soa {
+                mname: name("ns.example"),
+                rname: name("admin.example"),
+                serial: 1,
+                refresh: 3600,
+                retry: 600,
+                expire: 86400,
+                minimum: 300,
+            }),
+        ),
         Record::new(apex.clone(), 3600, RData::Ns(name("ns.example"))),
         Record::new(name("ns.example"), 3600, RData::A([192, 0, 2, 1].into())),
         Record::new(name("a.b.example"), 3600, RData::A([192, 0, 2, 2].into())),
