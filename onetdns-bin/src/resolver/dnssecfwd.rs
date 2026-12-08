@@ -12,13 +12,6 @@ use onetdns_proto::{Edns, Message, Name, Record, RecordType, ResponseCode};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Upstream queries one chain may spend, so one name cannot cause unbounded upstream queries. One
-/// DS and one DNSKEY per label from the root down is enough, so common depths use less than half.
-/// Going over counts as a validation failure.
-const MAX_CHAIN_QUERIES: u32 = 24;
-
-const MAX_CHAIN_DEPTH: usize = 16;
-
 const CHAIN_CACHE_ENTRIES: usize = 4096;
 
 const CHAIN_CACHE_MAX_TTL: u32 = 3600;
@@ -112,11 +105,7 @@ impl ForwardValidateLayer {
     }
 
     /// DO to get signatures, CD to keep the upstream from judging. None when unreachable.
-    fn ask(&self, name: &Name, qtype: RecordType, budget: &mut u32) -> Option<Message> {
-        if *budget == 0 {
-            return None;
-        }
-        *budget -= 1;
+    fn ask(&self, name: &Name, qtype: RecordType) -> Option<Message> {
         let mut query = Message::query(self.query_id(), name.clone(), qtype);
         query.header.checking_disabled = true;
         let edns = Edns {
@@ -160,29 +149,33 @@ impl ForwardValidateLayer {
         now: u32,
         anchor_tag: u64,
     ) -> Option<(usize, ChainVerdict, u32)> {
+        // Each ancestor's key is a tail of the name's, so the lock is held without allocating.
+        let mut buffer = [0u8; 255];
+        let key = name.canonical_key_into(&mut buffer)?;
         let mut chains = self.chains.lock_recover();
+        let mut start = 0;
         for labels in (0..=name.num_labels()).rev() {
-            let key = name.suffix(labels).canonical_key();
-            let Some(entry) = chains.get(&key) else {
+            let suffix = &key[start..];
+            start += usize::from(key[start]) + 1;
+            let Some(entry) = chains.get(suffix) else {
                 continue;
             };
             if entry.anchor_tag == anchor_tag && entry.expires > now {
                 return Some((labels, entry.verdict.clone(), entry.expires));
             }
-            chains.pop(&key);
+            chains.pop(suffix);
         }
         None
     }
 
     fn remember(&self, name: &Name, verdict: &ChainVerdict, expires: u32, anchor_tag: u64) {
-        self.chains.lock_recover().put(
-            name.canonical_key(),
-            CachedChain {
-                verdict: verdict.clone(),
-                expires,
-                anchor_tag,
-            },
-        );
+        let key = name.canonical_key();
+        let entry = CachedChain {
+            verdict: verdict.clone(),
+            expires,
+            anchor_tag,
+        };
+        self.chains.lock_recover().put(key, entry);
     }
 
     fn expiry(now: u32, ttl: u32) -> u32 {
@@ -196,9 +189,8 @@ impl ForwardValidateLayer {
         zone: &Name,
         trusted_ds: &[onetdns_dnssec::Ds],
         now: u32,
-        budget: &mut u32,
     ) -> Option<(Arc<[onetdns_dnssec::Dnskey]>, u32)> {
-        let Some((dnskeys, dnskey_rrsigs)) = self.dnskey_rrset(zone, budget) else {
+        let Some((dnskeys, dnskey_rrsigs)) = self.dnskey_rrset(zone) else {
             onetdns_core::debug!(
                 event = "dnssec.forward_no_dnskey",
                 zone = %zone.to_ascii_lower(),
@@ -239,17 +231,17 @@ impl ForwardValidateLayer {
     /// next one resumes below the deepest cached ancestor, and an insecure ancestor decides it at
     /// once. An entry expires no later than the ancestors it was derived from.
     ///
+    /// The walk asks one DS per label and one DNSKEY per signed zone, so the name's length bounds
+    /// its upstream queries. A name proven not to exist ends it: no cut can lie below.
+    ///
     /// `name` is the signer of the response signature, or the query name when unsigned. None when
     /// the chain cannot be built, which counts as a validation failure.
-    fn chain_to(&self, name: &Name, now: u32, budget: &mut u32) -> Option<ChainVerdict> {
+    fn chain_to(&self, name: &Name, now: u32) -> Option<ChainVerdict> {
         let anchors = self.anchors.load();
         if anchors.is_empty() {
             return None;
         }
         let labels = name.num_labels();
-        if labels > MAX_CHAIN_DEPTH {
-            return None;
-        }
         let anchor_tag = Self::anchor_tag(&anchors);
 
         let (mut examined, mut keys, mut apex, mut expires) =
@@ -260,7 +252,7 @@ impl ForwardValidateLayer {
                 }
                 None => {
                     let root = Name::root();
-                    let (keys, ttl) = self.zone_keys(&root, &anchors, now, budget)?;
+                    let (keys, ttl) = self.zone_keys(&root, &anchors, now)?;
                     let expires = Self::expiry(now, ttl);
                     let verdict = ChainVerdict::Secure {
                         keys: keys.clone(),
@@ -275,7 +267,7 @@ impl ForwardValidateLayer {
             examined += 1;
             let child = name.suffix(examined);
             let Some((ds_records, ds_rrsigs, nsec, nsec_rrsigs, nsec3, nsec3_rrsigs)) =
-                self.delegation_evidence(&child, budget)
+                self.delegation_evidence(&child)
             else {
                 onetdns_core::debug!(
                     event = "dnssec.forward_no_ds",
@@ -309,7 +301,7 @@ impl ForwardValidateLayer {
                 if supported.is_empty() {
                     false
                 } else {
-                    let (child_keys, ttl) = self.zone_keys(&child, &supported, now, budget)?;
+                    let (child_keys, ttl) = self.zone_keys(&child, &supported, now)?;
                     expires = expires.min(Self::expiry(now, ttl));
                     keys = child_keys;
                     apex = child.clone();
@@ -325,6 +317,11 @@ impl ForwardValidateLayer {
                 match onetdns_dnssec::classify_ds_absence(&apex, &keys, &evidence, &child, now) {
                     onetdns_dnssec::DsAbsence::InsecureDelegation => false,
                     onetdns_dnssec::DsAbsence::NotACut => true,
+                    onetdns_dnssec::DsAbsence::Nonexistent => {
+                        let verdict = ChainVerdict::Secure { keys, apex };
+                        self.remember(&child, &verdict, expires, anchor_tag);
+                        return Some(verdict);
+                    }
                     onetdns_dnssec::DsAbsence::Unproven if self.policy.strict => {
                         onetdns_core::debug!(
                             event = "dnssec.forward_ds_unproven",
@@ -350,12 +347,8 @@ impl ForwardValidateLayer {
     }
 
     /// None unless both the DNSKEY set and its signatures are present.
-    fn dnskey_rrset(
-        &self,
-        zone: &Name,
-        budget: &mut u32,
-    ) -> Option<(Vec<Record>, Vec<onetdns_dnssec::Rrsig>)> {
-        let response = self.ask(zone, RecordType::DNSKEY, budget)?;
+    fn dnskey_rrset(&self, zone: &Name) -> Option<(Vec<Record>, Vec<onetdns_dnssec::Rrsig>)> {
+        let response = self.ask(zone, RecordType::DNSKEY)?;
         let (dnskeys, dnskey_rrsigs) =
             onetdns_dnssec::anchor::extract_dnskey_rrset(&response.answers, zone);
         if dnskeys.is_empty() || dnskey_rrsigs.is_empty() {
@@ -370,7 +363,6 @@ impl ForwardValidateLayer {
     fn delegation_evidence(
         &self,
         child: &Name,
-        budget: &mut u32,
     ) -> Option<(
         Vec<Record>,
         Vec<onetdns_dnssec::Rrsig>,
@@ -379,7 +371,7 @@ impl ForwardValidateLayer {
         Vec<Record>,
         Vec<onetdns_dnssec::Rrsig>,
     )> {
-        let response = self.ask(child, RecordType::DS, budget)?;
+        let response = self.ask(child, RecordType::DS)?;
         let ds_records = section_records(&response.answers, child, RecordType::DS);
         let ds_rrsigs = covering_rrsigs(&response.answers, child, RecordType::DS);
         if !ds_records.is_empty() {
@@ -416,7 +408,7 @@ impl ForwardValidateLayer {
 
     /// True when the signatures check out and AD is set; false when there is nothing to validate
     /// and the response passes as is. None on failure, which the caller turns into SERVFAIL.
-    fn verdict_for(&self, response: &Message, now: u32, budget: &mut u32) -> Option<bool> {
+    fn verdict_for(&self, response: &Message, now: u32) -> Option<bool> {
         let question = response.questions.first()?;
         if response.answers.is_empty() {
             // No answer records. The proof is in the authority section, and this layer does not
@@ -427,7 +419,7 @@ impl ForwardValidateLayer {
             // and is blocked; otherwise deleting the answers to fake a negative response would
             // work.
             let stripped = matches!(
-                self.chain_to(&question.name, now, budget),
+                self.chain_to(&question.name, now),
                 Some(ChainVerdict::Secure { .. })
             ) && !response
                 .authorities
@@ -448,14 +440,14 @@ impl ForwardValidateLayer {
             None => {
                 // No signatures at all, so the chain tells whether there should be some: an
                 // unsigned zone passes as is, and a signed zone was stripped.
-                return match self.chain_to(&question.name, now, budget) {
+                return match self.chain_to(&question.name, now) {
                     Some(ChainVerdict::Insecure) => Some(false),
                     Some(ChainVerdict::Secure { .. }) => None,
                     None => None,
                 };
             }
         };
-        let keys = match self.chain_to(&signer, now, budget)? {
+        let keys = match self.chain_to(&signer, now)? {
             ChainVerdict::Secure { keys, apex } if apex.eq_ignore_case(&signer) => keys,
             ChainVerdict::Secure { apex, .. } => {
                 onetdns_core::debug!(
@@ -547,8 +539,7 @@ impl Resolver for ForwardValidateLayer {
         }
 
         let now = onetdns_core::unix_now() as u32;
-        let mut budget = MAX_CHAIN_QUERIES;
-        match self.verdict_for(&response, now, &mut budget) {
+        match self.verdict_for(&response, now) {
             Some(true) if self.policy.root_key_sentinel && self.sentinel_fails(request) => {
                 response.answers.clear();
                 response.authorities.clear();
@@ -1060,6 +1051,19 @@ mod tests {
                 .cloned()
                 .collect()
         }
+
+        /// The NSEC whose interval holds `name`, with its signatures.
+        fn covering_nsec(records: &[Record], name: &Name) -> Vec<Record> {
+            let Some(covering) = records.iter().find(|record| {
+                record.rtype == RecordType::NSEC
+                    && onetdns_dnssec::Nsec::from_record(record).is_some_and(|nsec| {
+                        onetdns_dnssec::nsec_covers(&record.name, &nsec.next, name)
+                    })
+            }) else {
+                return Vec::new();
+            };
+            Self::signed_rrset(records, &covering.name, RecordType::NSEC)
+        }
     }
 
     impl Resolver for SignedTree {
@@ -1096,6 +1100,9 @@ mod tests {
                     if response.answers.is_empty() {
                         response.authorities =
                             Self::signed_rrset(records, &question.name, RecordType::NSEC);
+                    }
+                    if response.answers.is_empty() && response.authorities.is_empty() {
+                        response.authorities = Self::covering_nsec(records, &question.name);
                     }
                 }
                 _ => return None,
@@ -1194,6 +1201,58 @@ mod tests {
                 ("mail.signed.com", RecordType::DS)
             ]),
             "signed.com 아래에서 체인을 이어 가지 않았습니다"
+        );
+    }
+
+    #[test]
+    /// Depth alone does not fail validation: an IPv6 reverse name has 34 labels.
+    fn a_deep_name_is_walked_like_any_other() {
+        let tree = SignedTree::new();
+        let layer = tree.layer();
+        let deep = format!("{}example.com", "x.".repeat(32));
+        assert!(
+            matches!(layer.resolve_outcome(&a_query(&deep)), ResolveOutcome::Response(ref r)
+                if r.answers.len() == 1 && !r.header.authentic_data),
+            "라벨이 많다는 이유로 서명 없는 위임 아래 이름을 막았습니다"
+        );
+        assert_eq!(
+            tree.take_asked(),
+            asked(&[
+                (deep.as_str(), RecordType::A),
+                ("", RecordType::DNSKEY),
+                ("com", RecordType::DS),
+                ("com", RecordType::DNSKEY),
+                ("example.com", RecordType::DS),
+            ])
+        );
+    }
+
+    #[test]
+    /// No cut lies below a name proven not to exist, so a made-up deep name costs one DS query
+    /// instead of one per label.
+    fn a_nonexistent_name_ends_the_walk() {
+        let tree = SignedTree::new();
+        let layer = tree.layer();
+        assert!(
+            matches!(
+                layer.resolve_outcome(&a_query("a.b.c.nowhere.signed.com")),
+                ResolveOutcome::Failure(ResolveFailure::Permanent(Some(code)))
+                    if code == onetdns_proto::ede_code::DNSSEC_BOGUS
+            ),
+            "서명된 영역의 없는 이름에 서명 없는 답이 왔는데 내보냈습니다"
+        );
+        assert_eq!(
+            tree.take_asked(),
+            asked(&[
+                ("a.b.c.nowhere.signed.com", RecordType::A),
+                ("", RecordType::DNSKEY),
+                ("com", RecordType::DS),
+                ("com", RecordType::DNSKEY),
+                ("signed.com", RecordType::DS),
+                ("signed.com", RecordType::DNSKEY),
+                ("nowhere.signed.com", RecordType::DS),
+            ]),
+            "없는 이름 아래의 라벨까지 DS 를 물었습니다"
         );
     }
 

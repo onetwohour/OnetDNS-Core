@@ -655,7 +655,7 @@ fn chain_status_secure_insecure_bogus() {
             std::slice::from_ref(&leaf_nsec_sig),
             &Name::from_str("tp").unwrap()
         ),
-        DsAbsence::NotACut,
+        DsAbsence::Nonexistent,
         "구간에 덮인 이름은 RRset이 없으므로 위임일 수 없다"
     );
     let apex_nsec = nsec_record("test", "zzz", &[2, 6, 46, 47]);
@@ -738,4 +738,65 @@ fn chain_status_secure_insecure_bogus() {
     let (_, ds_wrong) = ds_for(".", &k_test);
     let bogus = validate_chain_status(&[ds_wrong], &[mk_root_link(true), mk_test_link()], now);
     assert!(matches!(bogus, ChainStatus::Bogus), "틀린 앵커 → Bogus");
+}
+
+#[test]
+/// A name that does not exist has nothing below it, so no cut can follow; below an empty
+/// non-terminal names exist and a cut may.
+fn a_nonexistent_name_rules_out_cuts_below_it() {
+    use crate::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
+    let now: u32 = 1_700_000_000;
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let apex = name("example");
+    let signer = ZoneSigner::generate(apex.clone(), [41; 32]);
+    let zone = [
+        Record::new(apex.clone(), 3600, RData::Ns(name("ns.example"))),
+        Record::new(name("ns.example"), 3600, RData::A([192, 0, 2, 1].into())),
+        Record::new(name("a.b.example"), 3600, RData::A([192, 0, 2, 2].into())),
+    ];
+    for mode in [DenialMode::Nsec, DenialMode::Nsec3(Nsec3Params::default())] {
+        let signed = sign_zone_with(&zone, &signer, u64::from(now), &mode);
+        let records = |rtype: RecordType| -> Vec<Record> {
+            signed
+                .iter()
+                .filter(|record| record.rtype == rtype)
+                .cloned()
+                .collect()
+        };
+        let signatures = |covered: RecordType| -> Vec<Rrsig> {
+            records(RecordType::RRSIG)
+                .iter()
+                .filter_map(Rrsig::from_record)
+                .filter(|rrsig| rrsig.type_covered == covered.0)
+                .collect()
+        };
+        let (nsec, nsec_rrsigs) = (records(RecordType::NSEC), signatures(RecordType::NSEC));
+        let (nsec3, nsec3_rrsigs) = (records(RecordType::NSEC3), signatures(RecordType::NSEC3));
+        let classify = |child: &str| {
+            classify_ds_absence(
+                &apex,
+                &signer.dnskeys(),
+                &DenialEvidence {
+                    nsec: &nsec,
+                    nsec_rrsigs: &nsec_rrsigs,
+                    nsec3: &nsec3,
+                    nsec3_rrsigs: &nsec3_rrsigs,
+                },
+                &name(child),
+                now,
+            )
+        };
+        assert_eq!(
+            classify("b.example"),
+            DsAbsence::NotACut,
+            "{mode:?}: 빈 중간 노드 아래에는 이름이 있습니다"
+        );
+        for child in ["c.example", "x.c.example"] {
+            assert_eq!(
+                classify(child),
+                DsAbsence::Nonexistent,
+                "{mode:?}: {child} 는 없는 이름입니다"
+            );
+        }
+    }
 }

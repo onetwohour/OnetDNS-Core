@@ -435,14 +435,17 @@ pub enum DsAbsence {
     InsecureDelegation,
     /// The name is inside the parent zone and must be signed with the parent's keys.
     NotACut,
+    /// The name does not exist, so neither it nor any name below it is a cut.
+    Nonexistent,
     Unproven,
 }
 
 /// Reads the type bitmap of the NSEC or NSEC3 matching the name (RFC 4035, RFC 5155). NS without
 /// DS or SOA is an unsigned delegation; no NS is an ordinary name in the parent zone. A name only
-/// covered by an interval has no RRsets, so it cannot be a cut; an NSEC3 opt-out interval may hide
-/// an unsigned delegation, so it counts as one. Deciding from the DS bit alone would let an answer
-/// stripped of its signatures pass as an unsigned delegation.
+/// covered by an interval has no RRsets, so it cannot be a cut, and unless the interval ends below
+/// it, as at an empty non-terminal, no name below it exists either. An NSEC3 opt-out interval may
+/// hide an unsigned delegation, so it counts as one. Deciding from the DS bit alone would let an
+/// answer stripped of its signatures pass as an unsigned delegation.
 pub fn classify_ds_absence(
     parent_zone: &Name,
     parent_keys: &[Dnskey],
@@ -493,7 +496,15 @@ pub fn classify_ds_absence(
             now,
             &mut budget,
         ) {
-            return DsAbsence::NotACut;
+            let names_below = Nsec::from_record(record).is_some_and(|nsec| {
+                nsec.next.num_labels() > child.num_labels()
+                    && nsec.next.ends_with_ignore_case(child)
+            });
+            return if names_below {
+                DsAbsence::NotACut
+            } else {
+                DsAbsence::Nonexistent
+            };
         }
     }
 
@@ -546,7 +557,7 @@ pub fn classify_ds_absence(
     if opt_out {
         DsAbsence::InsecureDelegation
     } else {
-        DsAbsence::NotACut
+        DsAbsence::Nonexistent
     }
 }
 
