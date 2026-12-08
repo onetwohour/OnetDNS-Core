@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_tls::{client_handshake, ClientConfig, TlsError, TrustStore};
 
-use response::{ensure_response_limit, parse_response, ResponseCompletion};
+use response::ResponseParser;
 use url::{host_header, parse_url, resolve_redirect, same_origin, Scheme, Url};
 
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
@@ -225,11 +225,10 @@ fn send_one(req: &Req, deadline: Instant) -> Result<Resp, HttpError> {
         tcp = tcp.stop_on(flag.clone());
     }
     let request = build_request(req, &url)?;
-    let raw = match url.scheme {
-        Scheme::Http => send_plain(tcp, &request, req.max_response)?,
-        Scheme::Https => send_tls(&url.host, tcp, &request, req.max_response)?,
-    };
-    parse_response(&raw)
+    match url.scheme {
+        Scheme::Http => send_plain(tcp, &request, req.max_response),
+        Scheme::Https => send_tls(&url.host, tcp, &request, req.max_response),
+    }
 }
 
 fn connect(
@@ -400,30 +399,19 @@ fn build_request(req: &Req, url: &Url) -> Result<Vec<u8>, HttpError> {
     Ok(bytes)
 }
 
-fn send_plain(
-    mut tcp: DeadlineTcp,
-    request: &[u8],
-    max_response: u64,
-) -> Result<Vec<u8>, HttpError> {
+fn send_plain(mut tcp: DeadlineTcp, request: &[u8], max_response: u64) -> Result<Resp, HttpError> {
     tcp.write_all(request)
         .map_err(|e| HttpError::Io(e.to_string()))?;
-    let mut buf = Vec::new();
+    let mut response = ResponseParser::new(max_response);
     let mut chunk = [0u8; 16 * 1024];
-    let mut completion = ResponseCompletion::default();
     loop {
         let read = tcp
             .read(&mut chunk)
             .map_err(|e| HttpError::Io(e.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..read]);
-        ensure_response_limit(&buf, max_response)?;
-        if completion.is_complete(&buf, max_response)? {
-            break;
+        if read == 0 || response.push(&chunk[..read])? {
+            return response.finish();
         }
     }
-    Ok(buf)
 }
 
 fn system_roots() -> &'static TrustStore {
@@ -436,7 +424,7 @@ fn send_tls(
     mut tcp: DeadlineTcp,
     request: &[u8],
     max_response: u64,
-) -> Result<Vec<u8>, HttpError> {
+) -> Result<Resp, HttpError> {
     let cfg = ClientConfig {
         server_name: host.to_string(),
         verify_name: true,
@@ -447,18 +435,11 @@ fn send_tls(
     let mut conn = client_handshake(&mut tcp, &cfg).map_err(|e| HttpError::Tls(e.to_string()))?;
     conn.write_app(&mut tcp, request)
         .map_err(|e| HttpError::Tls(e.to_string()))?;
-    let mut buf = Vec::new();
-    let mut completion = ResponseCompletion::default();
-
+    let mut response = ResponseParser::new(max_response);
     loop {
         let chunk = match conn.read_app(&mut tcp) {
             Ok(chunk) => chunk,
-            Err(TlsError::CloseNotify) if !buf.is_empty() => break,
-            Err(TlsError::Io)
-                if !buf.is_empty() && completion.is_complete(&buf, max_response)? =>
-            {
-                break
-            }
+            Err(TlsError::CloseNotify) if !response.is_empty() => break,
             Err(TlsError::Io) => return Err(HttpError::Tls(
                 "The connection closed without TLS close_notify, so the response may be incomplete"
                     .into(),
@@ -469,16 +450,11 @@ fn send_tls(
                 )))
             }
         };
-        if chunk.is_empty() {
-            break;
-        }
-        buf.extend_from_slice(&chunk);
-        ensure_response_limit(&buf, max_response)?;
-        if completion.is_complete(&buf, max_response)? {
+        if chunk.is_empty() || response.push(&chunk)? {
             break;
         }
     }
-    Ok(buf)
+    response.finish()
 }
 
 #[cfg(test)]
