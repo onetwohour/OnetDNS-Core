@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use ed25519_dalek::VerifyingKey;
 use onetdns_config::UpdateChannel;
 use onetdns_core::MutexExt;
+use onetdns_http::HostResolver;
 
 use super::apply::{self, Swapped};
 use super::install;
@@ -21,7 +22,6 @@ use super::release::{self, Finding, Release};
 use super::version::Version;
 use super::{RELEASE_TARGET, VERSION};
 use crate::cli::UpdateAction;
-use crate::http::HostResolver;
 
 /// Delay from server readiness to the first periodic check, so a process stuck in a crash loop does
 /// not call the GitHub API on every start.

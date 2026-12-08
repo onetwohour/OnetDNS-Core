@@ -7,8 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_filter::services::{self, Catalog, MAX_CATALOG_BYTES};
-
-use crate::http::{self, HostResolver};
+use onetdns_http::HostResolver;
 
 const CATALOG_URL: &str =
     "https://raw.githubusercontent.com/onetwohour/OnetDNS-Core/main/crates/onetdns-filter/services.json";
@@ -49,7 +48,7 @@ pub(crate) fn refresh(
     cache_dir: Option<&Path>,
     stop: &Arc<AtomicBool>,
 ) -> Result<bool, String> {
-    let response = http::get(CATALOG_URL)
+    let response = onetdns_http::get(CATALOG_URL)
         .timeout(FETCH_TIMEOUT)
         .max_response(2 * MAX_CATALOG_BYTES as u64)
         .resolver(resolver.clone())

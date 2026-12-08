@@ -127,7 +127,7 @@ pub(crate) struct TargetLookup {
     /// The running config, read at each lookup, so a reload changing `bootstrap` alone needs no
     /// new listener.
     pub(crate) runtime_cfg: Arc<SnapshotCell<Config>>,
-    pub(crate) resolver: crate::http::HostResolver,
+    pub(crate) resolver: onetdns_http::HostResolver,
 }
 
 /// Sends what an ODoH proxy or OHTTP relay passes on. Connections are shared by every client.
@@ -432,7 +432,7 @@ mod tests {
             }
         ));
 
-        let resolver: crate::http::HostResolver = Arc::new(|host: &str, _| {
+        let resolver: onetdns_http::HostResolver = Arc::new(|host: &str, _| {
             assert_eq!(host, "odoh.example");
             Ok(vec![IpAddr::from([192, 0, 2, 9])])
         });

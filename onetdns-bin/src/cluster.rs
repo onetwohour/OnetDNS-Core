@@ -22,7 +22,7 @@ use crate::generation::ConfigTextSlot;
 use crate::zones::notify::NotifySender;
 use crate::zones::signing::SharedZoneSigners;
 use crate::zones::{apply_zone_mutation_locked, ZoneJournals};
-use crate::{config::keys, http, threads};
+use crate::{config::keys, threads};
 
 #[derive(Clone, PartialEq, Eq)]
 struct RaftRuntimeIdentity {
@@ -973,7 +973,7 @@ pub(crate) fn peer_cluster_status_json(
     peers: &[String],
     backend: &str,
     listeners: usize,
-    resolver: &http::HostResolver,
+    resolver: &onetdns_http::HostResolver,
 ) -> String {
     let probes: Vec<_> = peers
         .iter()
@@ -985,7 +985,7 @@ pub(crate) fn peer_cluster_status_json(
                 .spawn(move || {
                     let base = probe_url.trim_end_matches('/');
                     let started = std::time::Instant::now();
-                    let healthy = http::get(&format!("{base}/healthz"))
+                    let healthy = onetdns_http::get(&format!("{base}/healthz"))
                         .timeout(Duration::from_secs(2))
                         .resolver(resolver)
                         .call()

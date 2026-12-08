@@ -10,7 +10,7 @@ use onetdns_core::MutexExt;
 
 use super::recursion::{new_recursor, recursor_roots};
 use super::upstream;
-use crate::{http, native};
+use crate::native;
 
 const HOST_RESOLVER_CACHE_CAPACITY: usize = 512;
 const HOST_RESOLVER_CACHE_TTL_MAX_SECS: u32 = 300;
@@ -20,7 +20,7 @@ const HOST_RESOLVER_FAILURE_CACHE_TTL: Duration = Duration::from_secs(10);
 /// cluster peers, relay targets while `bootstrap` is empty) the way the server resolves
 /// queries, without its filters: through the upstreams when forwarding, from the root when
 /// recursing, by name when split.
-pub(crate) fn blocklist_host_resolver(cfg: &Config) -> http::HostResolver {
+pub(crate) fn blocklist_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let source = match cfg.backend {
         BackendKind::Forward => "The upstream DNS servers",
         BackendKind::Recurse => "The built-in recursive resolver",
@@ -38,7 +38,7 @@ pub(crate) fn blocklist_host_resolver(cfg: &Config) -> http::HostResolver {
 /// Resolves the OCSP and CRL hosts in upstream certificates. The check is part of connecting
 /// to an upstream, so these names go to `bootstrap`, else the plain `upstreams`, else recursion;
 /// asking the upstream under check would connect to it again.
-pub(crate) fn revocation_host_resolver(cfg: &Config) -> http::HostResolver {
+pub(crate) fn revocation_host_resolver(cfg: &Config) -> onetdns_http::HostResolver {
     let servers = revocation_dns_servers(cfg);
     let recursion = recursive_backend(cfg);
     cached_host_resolver(cfg.max_ttl, move |host, timeout| {
@@ -175,7 +175,7 @@ fn resolve_host_addresses(
 fn cached_host_resolver(
     max_ttl: u32,
     lookup: impl Fn(&str, Duration) -> Result<(Vec<IpAddr>, u32), String> + Send + Sync + 'static,
-) -> http::HostResolver {
+) -> onetdns_http::HostResolver {
     let success_ttl_cap_secs = max_ttl.min(HOST_RESOLVER_CACHE_TTL_MAX_SECS);
     let cache = Mutex::new(onetdns_core::BoundedMap::<
         String,

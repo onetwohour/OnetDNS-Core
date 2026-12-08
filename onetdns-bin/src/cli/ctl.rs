@@ -6,7 +6,6 @@ use onetdns_config::Config;
 
 use super::CtlArgs;
 use crate::error::BoxResult;
-use crate::http;
 use crate::resolver::host::blocklist_host_resolver;
 
 /// Without `--config` or `--url`, reads the config a server started without `--config` uses.
@@ -50,7 +49,7 @@ fn base_url(addr: SocketAddr) -> String {
 /// A rejected request still gets an HTTP response, so without checking the status an auth failure
 /// or a non-leader's refusal would print as success. The server's error text, when present, becomes
 /// the error.
-fn ctl_body(resp: http::Resp) -> BoxResult<String> {
+fn ctl_body(resp: onetdns_http::Resp) -> BoxResult<String> {
     let status = resp.status;
     let body = resp.into_string()?;
     if (200..300).contains(&status) {
@@ -73,7 +72,7 @@ fn bearer(token: &str) -> String {
 pub(crate) fn ctl_stats(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = http::get(&format!("{base}/v1/stats"))
+    let resp = onetdns_http::get(&format!("{base}/v1/stats"))
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
@@ -87,7 +86,7 @@ pub(crate) fn ctl_stats(ctl: &CtlArgs) -> BoxResult<()> {
 pub(crate) fn ctl_top(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = http::get(&format!("{base}/v1/top"))
+    let resp = onetdns_http::get(&format!("{base}/v1/top"))
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
@@ -116,7 +115,7 @@ pub(crate) fn ctl_top(ctl: &CtlArgs) -> BoxResult<()> {
 pub(crate) fn ctl_reload(ctl: &CtlArgs) -> BoxResult<()> {
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
-    let resp = http::post(&format!("{base}/v1/reload"))
+    let resp = onetdns_http::post(&format!("{base}/v1/reload"))
         .header("Authorization", &bearer(&token))
         .resolver(resolver)
         .call()
@@ -130,7 +129,7 @@ pub(crate) fn ctl_add(kind: &str, domain: &str, ctl: &CtlArgs) -> BoxResult<()> 
     let (base, token) = resolve_ctl(ctl)?;
     let resolver = blocklist_host_resolver(&Config::default());
     let json = format!("{{\"domain\":{}}}", onetdns_core::json::escape(domain));
-    let resp = http::post(&format!("{base}/v1/{kind}"))
+    let resp = onetdns_http::post(&format!("{base}/v1/{kind}"))
         .header("Authorization", &bearer(&token))
         .header("Content-Type", "application/json")
         .resolver(resolver)

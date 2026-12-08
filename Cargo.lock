@@ -944,6 +944,7 @@ dependencies = [
  "onetdns-edge",
  "onetdns-filter",
  "onetdns-forward",
+ "onetdns-http",
  "onetdns-http2",
  "onetdns-policy",
  "onetdns-proto",
@@ -1077,6 +1078,15 @@ dependencies = [
  "onetdns-tls",
  "rcgen",
  "zeroize",
+]
+
+[[package]]
+name = "onetdns-http"
+version = "0.1.7"
+dependencies = [
+ "onetdns-core",
+ "onetdns-forward",
+ "onetdns-tls",
 ]
 
 [[package]]

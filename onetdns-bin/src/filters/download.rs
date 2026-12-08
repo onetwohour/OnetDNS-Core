@@ -1,8 +1,6 @@
 //! What every downloaded list shares: the size limit, the check that turns away an error page, and
 //! the copy kept on disk, whose header records the URL, the fetch time and the HTTP validators.
 
-use crate::http;
-
 /// An HTML error page read as rules would block arbitrary names.
 pub(super) fn looks_like_error_document(body: &str) -> bool {
     let prefix = body
@@ -59,7 +57,7 @@ pub(super) struct Validators {
 }
 
 impl Validators {
-    pub(super) fn from_response(resp: &http::Resp) -> Self {
+    pub(super) fn from_response(resp: &onetdns_http::Resp) -> Self {
         Self {
             etag: header_value(resp.header("etag")),
             last_modified: header_value(resp.header("last-modified")),
@@ -107,7 +105,7 @@ impl Validators {
     }
 
     /// A 304 may carry new validators; the ones it leaves out stay.
-    pub(super) fn refreshed(self, resp: &http::Resp) -> Self {
+    pub(super) fn refreshed(self, resp: &onetdns_http::Resp) -> Self {
         let fresh = Self::from_response(resp);
         Self {
             etag: fresh.etag.or(self.etag),
@@ -119,7 +117,7 @@ impl Validators {
         self.etag.is_none() && self.last_modified.is_none()
     }
 
-    pub(super) fn apply(&self, mut req: http::Req) -> http::Req {
+    pub(super) fn apply(&self, mut req: onetdns_http::Req) -> onetdns_http::Req {
         if let Some(etag) = &self.etag {
             req = req.header("If-None-Match", etag);
         }

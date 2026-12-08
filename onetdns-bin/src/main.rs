@@ -17,7 +17,6 @@ mod edge;
 mod filters;
 /// The serving loop and one generation of the server.
 mod generation;
-mod http;
 /// The query handler every transport feeds.
 mod native;
 /// Operating system services, signals, privileges, and network settings.

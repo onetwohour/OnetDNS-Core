@@ -15,7 +15,7 @@ use onetdns_edge::{dhcp, dhcp6, ra, tftp};
 use crate::atomic_file::atomic_write;
 use crate::config::SecondaryRestart;
 use crate::threads::{sleep_or_shutdown, JobGroup};
-use crate::{http, os::mac, transport::dnr};
+use crate::{os::mac, transport::dnr};
 
 /// Most leases accepted in one sync.
 const MAX_SYNCED_LEASES: usize = 16_384;
@@ -493,7 +493,7 @@ pub(crate) fn spawn_lease_sync(
     pool: Arc<Mutex<dhcp::LeasePool>>,
     peers: Vec<String>,
     token: onetdns_core::SecretString,
-    resolver: http::HostResolver,
+    resolver: onetdns_http::HostResolver,
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     if peers.is_empty() || token.is_empty() {
@@ -529,7 +529,7 @@ pub(crate) fn spawn_lease_sync(
             let body = format!("[{}]", leases.join(","));
             for peer in &peers {
                 let base = peer.trim_end_matches('/');
-                match http::post(&format!("{base}/v1/dhcp/leases"))
+                match onetdns_http::post(&format!("{base}/v1/dhcp/leases"))
                     .header("Authorization", &format!("Bearer {}", token.as_str()))
                     .header("Content-Type", "application/json")
                     .timeout(Duration::from_secs(3))
@@ -561,7 +561,7 @@ pub(crate) fn spawn_lease_sync(
 pub(crate) fn lease_sync_restart(
     jobs: Arc<JobGroup>,
     dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
-    resolver: http::HostResolver,
+    resolver: onetdns_http::HostResolver,
 ) -> SecondaryRestart {
     Arc::new(move |next: &Config| -> Result<(), String> {
         let stop = jobs.restart();

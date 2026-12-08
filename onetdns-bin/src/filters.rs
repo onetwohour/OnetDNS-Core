@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex};
 use onetdns_config::Config;
 use onetdns_core::MutexExt;
 
-use crate::http;
 use download::blocklist_cache_key;
 
 #[derive(Clone)]
@@ -90,7 +89,7 @@ pub(crate) fn preset_list_urls(cfg: &Config) -> Vec<String> {
 }
 
 pub(crate) const LIST_REFRESH_BUSY: &str = "A blocklist update is already running";
-pub(crate) const LIST_REFRESH_STOPPED: &str = http::STOPPED;
+pub(crate) const LIST_REFRESH_STOPPED: &str = onetdns_http::STOPPED;
 
 pub(crate) fn try_list_refresh_lock(
     lock: &Mutex<()>,

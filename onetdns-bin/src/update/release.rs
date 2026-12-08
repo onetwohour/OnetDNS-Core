@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use onetdns_config::UpdateChannel;
+use onetdns_http::HostResolver;
 
 use super::manifest::{self, Asset, ManifestError};
 use super::version::Version;
-use crate::http::{self, HostResolver};
 
 /// The first page holds the 30 most recent releases.
 const RELEASES_API: &str = "https://api.github.com/repos/onetwohour/OnetDNS-Core/releases";
@@ -119,7 +119,7 @@ fn fetch(
     timeout: Duration,
     resolver: &HostResolver,
 ) -> Result<Option<Vec<u8>>, String> {
-    let response = http::get(url)
+    let response = onetdns_http::get(url)
         .timeout(timeout)
         .max_response(limit.saturating_add(FRAMING_ALLOWANCE))
         .resolver(resolver.clone())

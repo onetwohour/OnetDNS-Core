@@ -14,8 +14,6 @@ use zeroize::Zeroizing;
 use onetdns_core::json::{self, Json};
 use onetdns_core::MutexExt;
 
-use crate::http;
-
 /// Pending dns-01 answers, by name.
 static DNS01: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
@@ -376,8 +374,8 @@ pub struct AcmeClient {
     nonce: Option<String>,
     account_url: Option<String>,
     timeout: Duration,
-    resolver: http::HostResolver,
-    /// Ends every request soon after it is set; see `http::Req::stop_on`.
+    resolver: onetdns_http::HostResolver,
+    /// Ends every request soon after it is set; see `onetdns_http::Req::stop_on`.
     stop: Arc<AtomicBool>,
 }
 
@@ -386,10 +384,10 @@ impl AcmeClient {
         key: AccountKey,
         directory_url: &str,
         timeout: Duration,
-        resolver: http::HostResolver,
+        resolver: onetdns_http::HostResolver,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let resp = http::get(directory_url)
+        let resp = onetdns_http::get(directory_url)
             .timeout(timeout)
             .resolver(resolver.clone())
             .stop_on(stop.clone())
@@ -420,7 +418,7 @@ impl AcmeClient {
         if let Some(n) = self.nonce.take() {
             return Ok(n);
         }
-        let resp = http::get(&self.dir.new_nonce)
+        let resp = onetdns_http::get(&self.dir.new_nonce)
             .timeout(self.timeout)
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
@@ -431,7 +429,7 @@ impl AcmeClient {
     }
 
     /// Keeps the nonce the response carries.
-    fn post(&mut self, url: &str, payload: &str, jwk: bool) -> Result<http::Resp, String> {
+    fn post(&mut self, url: &str, payload: &str, jwk: bool) -> Result<onetdns_http::Resp, String> {
         let nonce = self.fresh_nonce()?;
         let kid = if jwk {
             None
@@ -439,7 +437,7 @@ impl AcmeClient {
             self.account_url.as_deref()
         };
         let body = self.key.jws(url, payload, &nonce, kid);
-        let resp = http::post(url)
+        let resp = onetdns_http::post(url)
             .header("Content-Type", "application/jose+json")
             .timeout(self.timeout)
             .resolver(self.resolver.clone())
@@ -681,7 +679,7 @@ pub struct IssueResult {
 pub fn run_issue(
     p: IssueParams,
     timeout: Duration,
-    resolver: http::HostResolver,
+    resolver: onetdns_http::HostResolver,
     stop: Arc<AtomicBool>,
 ) -> Result<IssueResult, String> {
     let account_key = match &p.account_key_pem {

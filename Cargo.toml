@@ -20,6 +20,7 @@ members = [
     "crates/onetdns-authority",
     "crates/onetdns-cluster",
     "crates/onetdns-edge",
+    "crates/onetdns-http",
     "onetdns-bin",
 ]
 
@@ -59,6 +60,7 @@ onetdns-policy = { version = "0.1.7", path = "crates/onetdns-policy" }
 onetdns-authority = { version = "0.1.7", path = "crates/onetdns-authority" }
 onetdns-cluster = { version = "0.1.7", path = "crates/onetdns-cluster" }
 onetdns-edge = { version = "0.1.7", path = "crates/onetdns-edge" }
+onetdns-http = { version = "0.1.7", path = "crates/onetdns-http" }
 
 x25519-dalek = { version = "3", features = ["static_secrets"] }
 ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }

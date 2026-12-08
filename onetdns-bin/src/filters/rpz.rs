@@ -13,7 +13,6 @@ use super::download::{
     BLOCKLIST_MAX_RESPONSE, RPZ_URL_LINE, UPDATED_LINE,
 };
 use crate::atomic_file::atomic_write;
-use crate::http;
 
 fn likely_rpz_rule_count(body: &str) -> usize {
     body.lines()
@@ -126,7 +125,7 @@ pub(crate) fn rpz_texts_by_url(
 /// `None` when `stop` was set before every URL was fetched.
 pub(crate) fn fetch_rpz_texts(
     urls: &[String],
-    resolver: &http::HostResolver,
+    resolver: &onetdns_http::HostResolver,
     previous: &[String],
     cache_dir: Option<&std::path::Path>,
     stop: &Arc<AtomicBool>,
@@ -143,7 +142,7 @@ pub(crate) fn fetch_rpz_texts(
             _ => Validators::default(),
         };
         let fetched = validators
-            .apply(http::get(url))
+            .apply(onetdns_http::get(url))
             .timeout(Duration::from_secs(120))
             .max_response(BLOCKLIST_MAX_RESPONSE)
             .resolver(resolver.clone())
@@ -155,7 +154,7 @@ pub(crate) fn fetch_rpz_texts(
                     return Ok(RpzFetch::NotModified(validators.clone().refreshed(&resp)));
                 }
                 if !(200..300).contains(&resp.status) {
-                    return Err(http::HttpError::Protocol(format!(
+                    return Err(onetdns_http::HttpError::Protocol(format!(
                         "HTTP status {}",
                         resp.status
                     )));

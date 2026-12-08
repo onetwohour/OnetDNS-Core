@@ -210,8 +210,8 @@ impl Resp {
     }
 
     /// The response `raw` parses to when it arrives whole before the server closes.
-    #[cfg(test)]
-    pub(crate) fn parsed(raw: &[u8]) -> Resp {
+    #[cfg(any(test, feature = "resp-test-parse"))]
+    pub fn parsed(raw: &[u8]) -> Resp {
         let mut parser = ResponseParser::new(u64::MAX);
         parser.push(raw).unwrap();
         parser.finish().unwrap()
@@ -378,7 +378,7 @@ fn valid_header_name(name: &str) -> bool {
 fn build_request(req: &Req, url: &Url) -> Result<Vec<u8>, HttpError> {
     let mut s = format!("{} {} HTTP/1.1\r\n", req.method, url.path);
     s.push_str(&format!("Host: {}\r\n", host_header(url)));
-    s.push_str(&format!("User-Agent: {}/0.0\r\n", crate::PRODUCT_NAME));
+    s.push_str("User-Agent: OnetDNS/0.0\r\n");
     s.push_str("Accept: */*\r\n");
     s.push_str("Connection: close\r\n");
     for (k, v) in &req.headers {

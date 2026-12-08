@@ -14,7 +14,6 @@ use super::download::{
 };
 use super::SubMeta;
 use crate::atomic_file::atomic_write_with;
-use crate::http;
 
 fn parse_list_title(body: &str) -> String {
     for raw in body.lines().take(64) {
@@ -51,7 +50,7 @@ fn count_list_rules(body: &str) -> usize {
 /// rather than holding up the shutdown.
 pub(crate) fn fetch_blocklist(
     url: &str,
-    resolver: &http::HostResolver,
+    resolver: &onetdns_http::HostResolver,
     cache_dir: Option<&std::path::Path>,
     stop: &Arc<AtomicBool>,
 ) -> Result<SubMeta, String> {
@@ -61,7 +60,7 @@ pub(crate) fn fetch_blocklist(
         .map(|path| Validators::read(path, &format!("{BLOCKLIST_URL_LINE}{url}")))
         .unwrap_or_default();
     let resp = validators
-        .apply(http::get(url))
+        .apply(onetdns_http::get(url))
         .timeout(Duration::from_secs(120))
         .max_response(BLOCKLIST_MAX_RESPONSE)
         .resolver(resolver.clone())
@@ -195,7 +194,7 @@ pub(crate) fn load_blocklist_cache(urls: &[String], dir: Option<&std::path::Path
 /// `None` when `stop` was set before every list was fetched; nothing from the partial run is used.
 pub(crate) fn fetch_blocklists_meta(
     urls: &[String],
-    resolver: &http::HostResolver,
+    resolver: &onetdns_http::HostResolver,
     previous: &[SubMeta],
     cache_dir: Option<&std::path::Path>,
     stop: &Arc<AtomicBool>,
@@ -298,7 +297,7 @@ mod tests {
         assert_eq!((loaded[0].rules, loaded[0].updated_unix), (1, 7));
 
         let not_modified =
-            http::Resp::parsed(b"HTTP/1.1 304 Not Modified\r\nETag: W/\"20\"\r\n\r\n");
+            onetdns_http::Resp::parsed(b"HTTP/1.1 304 Not Modified\r\nETag: W/\"20\"\r\n\r\n");
         let reused = reuse_cached_blocklist(
             &url,
             &path,

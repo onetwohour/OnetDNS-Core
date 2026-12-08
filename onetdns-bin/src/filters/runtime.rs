@@ -21,7 +21,6 @@ use crate::filters::{
     FilterBuildInputs, SubMeta, LIST_REFRESH_BUSY, LIST_REFRESH_STOPPED, LIST_REFRESH_TICK_SECS,
     SERVICE_SCHEDULE_TICK_SECS,
 };
-use crate::http;
 use crate::native::config::map_block;
 use crate::threads::{sleep_or_shutdown, ServiceCleanup};
 
@@ -246,7 +245,7 @@ pub(crate) struct FilterState {
     pub(crate) rebuild: FilterRebuild,
     pub(crate) deferred_rebuild: Arc<DeferredRebuild>,
     pub(crate) refresh_url_lists: ListRefresh,
-    blocklist_resolver: http::HostResolver,
+    blocklist_resolver: onetdns_http::HostResolver,
     runtime_cfg: Arc<SnapshotCell<Config>>,
     /// When the service catalog is next fetched.
     services_due: Arc<Mutex<Instant>>,
@@ -263,7 +262,7 @@ impl FilterState {
         cfg: &Config,
         runtime_cfg: &Arc<SnapshotCell<Config>>,
         config_path: Option<&Path>,
-        blocklist_resolver: &http::HostResolver,
+        blocklist_resolver: &onetdns_http::HostResolver,
         shutdown: &Arc<AtomicBool>,
         service_cleanup: &ServiceCleanup,
     ) -> BoxResult<Self> {
@@ -851,7 +850,7 @@ mod tests {
     fn filters_with_refresh(refresh: ListRefresh) -> (FilterState, ServiceCleanup) {
         let cfg = Config::from_toml_str("").unwrap();
         let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg.clone()));
-        let resolver: http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
+        let resolver: onetdns_http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let cleanup = ServiceCleanup::new(shutdown.clone());
         let mut filters =

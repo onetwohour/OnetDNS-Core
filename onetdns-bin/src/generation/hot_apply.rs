@@ -34,7 +34,7 @@ use crate::tls_material::revoke::install_revocation_policy;
 use crate::transport::{PreparedTls, TlsSlots};
 use crate::zones::notify::NotifyTargets;
 use crate::zones::{build_zone_store, replace_zone_store, zone_source_specs, ZoneBuild, ZoneState};
-use crate::{cache, http, native, os::mac, resolver};
+use crate::{cache, native, os::mac, resolver};
 use onetdns_edge::{dhcp, dhcp6};
 
 /// Steps that undo effects already applied. Register a step before causing its effect: one
@@ -144,9 +144,9 @@ pub(crate) struct HotApplyDeps {
     pub(crate) self_signed_tls: Option<std::path::PathBuf>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     /// Resolves the host names in the server's own HTTP requests.
-    pub(crate) blocklist_resolver_slot: Arc<Mutex<http::HostResolver>>,
+    pub(crate) blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     /// Resolves the OCSP and CRL hosts of upstream certificates.
-    pub(crate) revocation_resolver_slot: Arc<Mutex<http::HostResolver>>,
+    pub(crate) revocation_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     /// `None` until the chain is built.
     pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
     pub(crate) config_path: Option<std::path::PathBuf>,
@@ -968,7 +968,9 @@ impl HotApplyDeps {
 }
 
 /// Asks whichever resolver is in `slot` at the time of the lookup.
-pub(crate) fn slot_host_resolver(slot: &Arc<Mutex<http::HostResolver>>) -> http::HostResolver {
+pub(crate) fn slot_host_resolver(
+    slot: &Arc<Mutex<onetdns_http::HostResolver>>,
+) -> onetdns_http::HostResolver {
     let slot = slot.clone();
     Arc::new(move |host: &str, timeout: Duration| {
         let inner = slot.lock_recover().clone();

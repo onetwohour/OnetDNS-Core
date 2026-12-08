@@ -11,8 +11,6 @@ use onetdns_config::Config;
 use onetdns_tls::revoke::{build_ocsp_request, check_ocsp_response, Crl, RevocationStatus};
 use onetdns_tls::X509;
 
-use crate::http;
-
 const MAX_OCSP_RESPONSE: u64 = 1024 * 1024;
 const MAX_CRL_RESPONSE: u64 = 16 * 1024 * 1024;
 
@@ -48,7 +46,7 @@ pub struct RevocationChecker {
     /// can take twice this.
     pub timeout: Duration,
     /// Resolves responder names without asking this server.
-    resolver: Option<http::HostResolver>,
+    resolver: Option<onetdns_http::HostResolver>,
 }
 
 impl RevocationChecker {
@@ -61,7 +59,7 @@ impl RevocationChecker {
         }
     }
 
-    pub fn with_resolver(mut self, resolver: http::HostResolver) -> Self {
+    pub fn with_resolver(mut self, resolver: onetdns_http::HostResolver) -> Self {
         self.resolver = Some(resolver);
         self
     }
@@ -131,7 +129,7 @@ impl RevocationChecker {
         issuer: &X509,
         now: i64,
     ) -> Option<RevocationStatus> {
-        let mut request = http::post(url)
+        let mut request = onetdns_http::post(url)
             .header("Content-Type", "application/ocsp-request")
             .header("Accept", "application/ocsp-response")
             .timeout(timeout)
@@ -175,7 +173,7 @@ impl RevocationChecker {
         issuer: &X509,
         now: i64,
     ) -> Option<RevocationStatus> {
-        let mut request = http::get(url)
+        let mut request = onetdns_http::get(url)
             .timeout(timeout)
             .max_response(MAX_CRL_RESPONSE)
             .deny_private_targets();
@@ -287,7 +285,7 @@ pub fn check_pem_chain_json(
     pem: &str,
     now: i64,
     timeout: Duration,
-    resolver: http::HostResolver,
+    resolver: onetdns_http::HostResolver,
 ) -> Result<String, String> {
     let ders = pem_chain_to_ders(pem);
     if ders.len() < 2 {
@@ -330,7 +328,7 @@ fn status_json(s: Option<RevocationStatus>) -> &'static str {
 
 /// A policy change bumps the forward layer's generation, so pooled connections and session
 /// tickets verified under the old policy are not used from the next query.
-pub(crate) fn install_revocation_policy(cfg: &Config, resolver: http::HostResolver) {
+pub(crate) fn install_revocation_policy(cfg: &Config, resolver: onetdns_http::HostResolver) {
     let mode = RevocationMode::parse(&cfg.tls_revocation);
     if mode == RevocationMode::Off {
         onetdns_forward::clear_revocation_hook();

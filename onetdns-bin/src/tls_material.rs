@@ -22,7 +22,7 @@ use crate::config::edit::{
 use crate::error::{BoxResult, Context};
 use crate::generation::ConfigTextSlot;
 use crate::transport::TlsSlots;
-use crate::{http, LOCAL_CA_MAX_BYTES, LOCAL_KEY_MAX_BYTES};
+use crate::{LOCAL_CA_MAX_BYTES, LOCAL_KEY_MAX_BYTES};
 
 /// One certificate and key for every encrypted transport. Per-transport self-signed certificates
 /// would differ, and a client that pinned one could not connect over another; DDR announcing
@@ -544,7 +544,7 @@ pub(crate) fn acme_issue(
     request: &AcmeRequest,
     files: &AcmeFiles,
     cfg: &Config,
-    resolver: http::HostResolver,
+    resolver: onetdns_http::HostResolver,
     tls_slots: Option<Arc<TlsSlots>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(String, bool), String> {
@@ -619,7 +619,7 @@ fn renewal_due(not_before: i64, not_after: i64, now: i64) -> bool {
 pub(crate) struct AcmeRenewal {
     pub(crate) runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
     pub(crate) tls_slots: Arc<std::sync::Mutex<Option<Arc<TlsSlots>>>>,
-    pub(crate) resolver: http::HostResolver,
+    pub(crate) resolver: onetdns_http::HostResolver,
     pub(crate) config_path: Option<PathBuf>,
 }
 

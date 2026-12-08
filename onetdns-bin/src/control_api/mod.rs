@@ -40,7 +40,7 @@ use crate::threads::track_service_thread;
 use crate::transport::TlsSlots;
 use crate::zones::ZoneState;
 use crate::{
-    cache, config::keys, http, native, os, os::mac, resolver::upstream, tls_material::revoke,
+    cache, config::keys, native, os, os::mac, resolver::upstream, tls_material::revoke,
     transport::observe,
 };
 
@@ -85,7 +85,7 @@ pub(crate) struct ControlDeps {
     /// Like `hot_config_apply`, but leaves the filter build to the background.
     pub(crate) hot_config_apply_background: HotConfigApply,
     pub(crate) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
-    pub(crate) blocklist_resolver: http::HostResolver,
+    pub(crate) blocklist_resolver: onetdns_http::HostResolver,
     /// `None` while DHCPv4 is off.
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<onetdns_edge::dhcp::LeasePool>>>>>,
     /// `None` while DHCPv6 is off.
