@@ -1019,3 +1019,54 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
         .wait_take(Duration::ZERO)
         .contains("signed-secondary.test"));
 }
+
+#[test]
+/// A TSIG the server cannot check must not pass as unsigned. RFC 8945 answers a MAC shorter than
+/// half the hash output with FORMERR, not BADSIG.
+fn an_unverifiable_tsig_is_a_format_error() {
+    use onetdns_dnssec::tsig;
+
+    let key = tsig::TsigKey::new(
+        ApName::from_str("query-key.test").unwrap(),
+        b"0123456789abcdef0123456789abcdef".to_vec(),
+    )
+    .unwrap();
+    let srv = server("").with_tsig(vec![key.clone()], false);
+    let mut request = q("truncated.example");
+    tsig::sign_message(&mut request, &key, onetdns_core::unix_now(), None).unwrap();
+    let without_wire = RequestCtx {
+        src: "127.0.0.1:53000".parse().unwrap(),
+        transport: RtTransport::Do53Udp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    assert_eq!(
+        srv.handle(&request, &without_wire).unwrap().header.rcode,
+        ResponseCode::FormErr.0,
+        "원본 와이어가 없으면 서명을 검증할 수 없으므로 FORMERR 로 답합니다"
+    );
+
+    let Some(ApRecord {
+        rdata: ApRData::Unknown(_, rdata),
+        ..
+    }) = request.additionals.last_mut()
+    else {
+        panic!("서명한 요청은 TSIG 로 끝나야 합니다");
+    };
+    // The 32-octet HMAC-SHA256 MAC is followed by the original ID, error, and other length.
+    let mac_at = rdata.len() - 6 - 32;
+    rdata.drain(mac_at + 8..mac_at + 32);
+    rdata[mac_at - 2..mac_at].copy_from_slice(&8u16.to_be_bytes());
+    let wire = request.try_encode().unwrap();
+    let truncated = RequestCtx {
+        raw: Some(&wire),
+        ..without_wire
+    };
+    assert_eq!(
+        srv.handle(&request, &truncated).unwrap().header.rcode,
+        ResponseCode::FormErr.0,
+        "8바이트 MAC 은 BADSIG 가 아니라 FORMERR 로 답합니다"
+    );
+}
