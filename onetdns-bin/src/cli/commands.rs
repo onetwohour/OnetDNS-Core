@@ -19,8 +19,6 @@ use crate::{filters, filters::service_catalog, native, resolver::upstream};
 /// stdin to EOF looks like a hang when typed by hand, and says first what to type. `name`
 /// defaults to admin.
 pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
-    use std::io::{BufRead, Read};
-
     let login = name.unwrap_or_else(|| "admin".to_string());
     if login.trim().is_empty() || login.len() > 64 {
         return Err(crate::anyhow!("The login name must be 1 to 64 characters"));
@@ -29,13 +27,8 @@ pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
     eprintln!("Type the password for dashboard account '{login}' and press Enter.");
     eprintln!("(The characters you type are shown on screen. Use at least 12 characters.)");
 
-    // 1024 four-byte characters, a CRLF and one more byte; a line still unfinished after this is
-    // too long. `hash_password` judges the length.
-    const MAX_PASSWORD_INPUT: u64 = 4096 + 2 + 1;
     let mut line = String::new();
     std::io::stdin()
-        .lock()
-        .take(MAX_PASSWORD_INPUT)
         .read_line(&mut line)
         .with_context(|| "Could not read the password")?;
     let pw = line.trim_end_matches(['\n', '\r']);

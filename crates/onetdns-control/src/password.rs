@@ -18,8 +18,6 @@ const MIN_ITERS: u32 = 100_000;
 const MAX_ITERS: u32 = 1_000_000;
 const SALT_LEN: usize = 16;
 const HLEN: usize = 32;
-/// Long input is hashing cost in itself.
-const MAX_PASSWORD_BYTES: usize = 4096;
 /// So login attempts cannot take all CPUs.
 const MAX_CONCURRENT_KDF: usize = 4;
 static ACTIVE_KDF: AtomicUsize = AtomicUsize::new(0);
@@ -55,6 +53,8 @@ impl Drop for KdfGuard {
     }
 }
 
+/// The password keys the HMAC once and the keyed state is cloned per iteration, so its length costs
+/// one pass whatever the iteration count.
 fn pbkdf2(password: &[u8], salt: &[u8], iters: u32, out: &mut [u8]) {
     let iters = iters.max(1);
     let blocks = out.len().div_ceil(HLEN);
@@ -80,15 +80,10 @@ fn pbkdf2(password: &[u8], salt: &[u8], iters: u32, out: &mut [u8]) {
 }
 
 const MIN_PASSWORD_CHARS: usize = 12;
-/// A UTF-8 character is at most 4 bytes, so this many characters never exceed MAX_PASSWORD_BYTES;
-/// otherwise a password could be stored that always fails verification.
-const MAX_PASSWORD_CHARS: usize = 1024;
-const _: () = assert!(MAX_PASSWORD_CHARS * 4 <= MAX_PASSWORD_BYTES);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordError {
     TooShort,
-    TooLong,
     /// No KDF slot free; cannot hash right now.
     Busy,
 }
@@ -100,12 +95,6 @@ impl std::fmt::Display for PasswordError {
                 f,
                 "Password must be at least {MIN_PASSWORD_CHARS} characters"
             ),
-            PasswordError::TooLong => {
-                write!(
-                    f,
-                    "Password must be at most {MAX_PASSWORD_CHARS} characters"
-                )
-            }
             PasswordError::Busy => write!(f, "Too many password checks. Try again shortly"),
         }
     }
@@ -130,12 +119,8 @@ fn hash_password_with_acquire(
 
 /// hash_password checks the same; for callers that want to reject early, before expensive work.
 pub fn check_new_password(pw: &str) -> Result<(), PasswordError> {
-    let chars = pw.chars().count();
-    if chars < MIN_PASSWORD_CHARS {
+    if pw.chars().count() < MIN_PASSWORD_CHARS {
         return Err(PasswordError::TooShort);
-    }
-    if chars > MAX_PASSWORD_CHARS {
-        return Err(PasswordError::TooLong);
     }
     Ok(())
 }
@@ -160,9 +145,6 @@ fn verify_password_with_acquire(
     stored: &str,
     acquire: impl FnOnce() -> Option<KdfGuard>,
 ) -> VerifyResult {
-    if pw.len() > MAX_PASSWORD_BYTES || stored.len() > 160 {
-        return VerifyResult::Mismatch;
-    }
     let mut parts = stored.split('$');
     if parts.next() != Some("pbkdf2-sha256") {
         return VerifyResult::Mismatch;
@@ -283,20 +265,16 @@ mod tests {
 
     #[test]
     /// A stored account that cannot sign in has no recovery after the first account is created. The
-    /// longest password is filled with 4-byte characters to check the largest byte count.
+    /// long password is as large as a whole control API request body.
     fn every_accepted_password_can_sign_in() {
         assert_eq!(
             hash_password_eventually("elevenchars"),
             Err(PasswordError::TooShort)
         );
         assert!(hash_password_eventually("비밀번호는열두글자입니다").is_ok());
-        assert_eq!(
-            hash_password_eventually(&"x".repeat(MAX_PASSWORD_CHARS + 1)),
-            Err(PasswordError::TooLong)
-        );
-        let longest = "😀".repeat(MAX_PASSWORD_CHARS);
-        let hash = hash_password_eventually(&longest).unwrap();
-        assert!(verify_password_eventually(&longest, &hash));
+        let long = "😀".repeat(256 * 1024);
+        let hash = hash_password_eventually(&long).unwrap();
+        assert!(verify_password_eventually(&long, &hash));
     }
 
     #[test]
@@ -332,10 +310,6 @@ mod tests {
         assert!(!verify_password("x", "pbkdf2-sha256$100000$00$00"));
         let huge = format!("pbkdf2-sha256$100000${}${}", "00".repeat(1024), "$00");
         assert!(!verify_password("x", &huge));
-        assert!(!verify_password(
-            &"x".repeat(MAX_PASSWORD_BYTES + 1),
-            &derive_password_hash("x")
-        ));
     }
 
     #[test]
