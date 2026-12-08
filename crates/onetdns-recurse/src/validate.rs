@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use onetdns_proto::{ede_code, DnsClass, Edns, Message, Name, Record, RecordType, ResponseCode};
+use onetdns_proto::{ede_code, Edns, Message, Name, Record, RecordType, ResponseCode};
 
 use crate::keys::keyed_steps;
 use crate::walk::ZoneStep;
@@ -70,9 +70,7 @@ impl Recursor {
         None
     }
 
-    /// Accepts only the leaf zone as signer. Fewer RRSIG labels than the name means wildcard
-    /// expansion, which must also be proven; without that proof a more specific name could be
-    /// hidden behind the wildcard.
+    /// Accepts only the leaf zone as signer.
     fn validate_answer_with_keys(
         &self,
         qname: &Name,
@@ -81,54 +79,34 @@ impl Recursor {
         chain: &[ZoneStep],
         keys: &[onetdns_dnssec::Dnskey],
     ) -> SecurityStatus {
-        let now = now_secs();
-        let rrset: Vec<Record> = answer_msg
-            .answers
-            .iter()
-            .filter(|r| r.class == DnsClass::IN && r.rtype == qtype && r.name.eq_ignore_case(qname))
-            .cloned()
-            .collect();
-        if rrset.is_empty() {
-            return SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS);
-        }
-        let answer_rrsigs = extract_rrsigs(&answer_msg.answers, qtype.0, qname);
-        if answer_rrsigs.is_empty() {
-            return SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS);
-        }
-
         let Some(apex) = chain.last().map(|step| &step.zone) else {
             return SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS);
         };
-        let mut verification_budget = onetdns_dnssec::VerificationBudget::new();
-        if onetdns_dnssec::validate_rrset_in_zone_with_budget_and(
-            &rrset,
-            &answer_rrsigs,
-            keys,
-            apex,
-            now,
-            &mut verification_budget,
-            |signature, budget| {
-                let labels = usize::from(signature.labels);
-                labels == qname.num_labels()
-                    || validated_wildcard_expansion(
-                        answer_msg,
-                        qname,
-                        labels,
-                        WildcardValidation {
-                            keys,
-                            apex,
-                            now,
-                            nsec3_max_iterations: self.nsec3_max_iterations,
-                            verification_budget: budget,
-                        },
-                    )
-            },
-        )
-        .is_ok()
-        {
-            return SecurityStatus::Secure;
+        if onetdns_dnssec::validate_answer(
+            qname,
+            qtype,
+            &answer_msg.answers,
+            &answer_msg.authorities,
+            &self.zone_keys(apex, keys),
+            &mut onetdns_dnssec::VerificationBudget::new(),
+        ) {
+            SecurityStatus::Secure
+        } else {
+            SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS)
         }
-        SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS)
+    }
+
+    fn zone_keys<'a>(
+        &self,
+        apex: &'a Name,
+        keys: &'a [onetdns_dnssec::Dnskey],
+    ) -> onetdns_dnssec::ZoneKeys<'a> {
+        onetdns_dnssec::ZoneKeys {
+            apex,
+            keys,
+            now: now_secs(),
+            nsec3_max_iterations: self.nsec3_max_iterations,
+        }
     }
 
     /// Each step's DNSKEY is fetched from that zone, except a start whose keys are already trusted;
@@ -210,11 +188,7 @@ impl Recursor {
         self.validate_denial_with_keys(qname, qtype, out, chain, &keys)
     }
 
-    /// Validates the SOA first, which decides the zone the answer came from, then proves the denial
-    /// with NSEC or NSEC3. The minimal syntactic proof is selected first and only those RRsets are
-    /// validated; the other order would let an answer padded with unrelated signatures force
-    /// public-key operations. Returns the status and the authority records to keep: the apex SOA,
-    /// the proof actually validated, and their signatures. The caller overwrites the authority
+    /// Returns the status and the authority records to keep. The caller overwrites the authority
     /// section with them so no unvalidated NSEC remains.
     fn validate_denial_with_keys(
         &self,
@@ -224,127 +198,32 @@ impl Recursor {
         chain: &[ZoneStep],
         keys: &[onetdns_dnssec::Dnskey],
     ) -> (SecurityStatus, Vec<Record>) {
-        let now = now_secs();
         let Some(apex) = chain.last().map(|step| &step.zone) else {
             return (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new());
         };
-
-        let soa: Vec<Record> = out
-            .authorities
-            .iter()
-            .filter(|record| {
-                record.class == DnsClass::IN
-                    && record.rtype == RecordType::SOA
-                    && record.name.eq_ignore_case(apex)
-            })
-            .cloned()
-            .collect();
-        if soa.len() != 1 {
-            return (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new());
-        }
-        let mut verification_budget = onetdns_dnssec::VerificationBudget::new();
-        let soa_sigs = extract_rrsigs(&out.authorities, RecordType::SOA.0, apex);
-        if onetdns_dnssec::validate_rrset_in_zone_with_budget(
-            &soa,
-            &soa_sigs,
-            keys,
-            apex,
-            now,
-            &mut verification_budget,
-        )
-        .is_err()
-        {
-            return (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new());
-        }
-
-        let denial_records = |rtype| {
-            out.authorities
-                .iter()
-                .filter(|record| record.class == DnsClass::IN && record.rtype == rtype)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let nsec = denial_records(RecordType::NSEC);
-        let nsec3 = denial_records(RecordType::NSEC3);
-        let nsec3_allowed =
-            onetdns_dnssec::nsec3_max_iterations(&nsec3) <= self.nsec3_max_iterations;
-        // With NSEC3 alone and too many iterations, the proof could not be examined. RFC 9276 gives
-        // this case its own code.
-        let excessive_nsec3_only = !nsec3_allowed && nsec.is_empty() && !nsec3.is_empty();
-        let denial_bogus = if excessive_nsec3_only {
-            SecurityStatus::Bogus(ede_code::UNSUPPORTED_NSEC3_ITERATIONS)
-        } else {
-            SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS)
-        };
-
-        if out.header.rcode == ResponseCode::NXDomain.0 {
-            if let Some(proof) = onetdns_dnssec::nsec_name_nonexistent_proof(&nsec, qname) {
-                if validate_denial_proof(
-                    &proof,
-                    &out.authorities,
-                    keys,
-                    apex,
-                    now,
-                    &mut verification_budget,
-                ) {
-                    let records = validated_denial_records(&soa, &proof, &out.authorities);
-                    return (SecurityStatus::Secure, records);
-                }
+        match onetdns_dnssec::validate_denial(
+            qname,
+            qtype,
+            out.header.rcode == ResponseCode::NXDomain.0,
+            &out.authorities,
+            &self.zone_keys(apex, keys),
+            &mut onetdns_dnssec::VerificationBudget::new(),
+        ) {
+            onetdns_dnssec::Denial::Proven { records, opt_out } if opt_out => {
+                (SecurityStatus::Insecure, records)
             }
-            if nsec3_allowed {
-                if let Some((proof, relies_on_opt_out)) =
-                    onetdns_dnssec::nsec3_name_nonexistent_proof_status(&nsec3, qname)
-                {
-                    if validate_denial_proof(
-                        &proof,
-                        &out.authorities,
-                        keys,
-                        apex,
-                        now,
-                        &mut verification_budget,
-                    ) {
-                        let status = if relies_on_opt_out {
-                            SecurityStatus::Insecure
-                        } else {
-                            SecurityStatus::Secure
-                        };
-                        let records = validated_denial_records(&soa, &proof, &out.authorities);
-                        return (status, records);
-                    }
-                }
-            }
-            return (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new());
-        }
-
-        if let Some(proof) = onetdns_dnssec::nsec_nodata_proof(&nsec, qname, qtype.0) {
-            if validate_denial_proof(
-                &proof,
-                &out.authorities,
-                keys,
-                apex,
-                now,
-                &mut verification_budget,
-            ) {
-                let records = validated_denial_records(&soa, &proof, &out.authorities);
-                return (SecurityStatus::Secure, records);
+            onetdns_dnssec::Denial::Proven { records, .. } => (SecurityStatus::Secure, records),
+            // RFC 9276 gives a proof too costly to examine its own code.
+            onetdns_dnssec::Denial::Unproven {
+                excessive_nsec3: true,
+            } => (
+                SecurityStatus::Bogus(ede_code::UNSUPPORTED_NSEC3_ITERATIONS),
+                Vec::new(),
+            ),
+            onetdns_dnssec::Denial::Unproven { .. } => {
+                (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new())
             }
         }
-        if nsec3_allowed {
-            if let Some(proof) = onetdns_dnssec::nsec3_nodata_proof(&nsec3, qname, qtype.0) {
-                if validate_denial_proof(
-                    &proof,
-                    &out.authorities,
-                    keys,
-                    apex,
-                    now,
-                    &mut verification_budget,
-                ) {
-                    let records = validated_denial_records(&soa, &proof, &out.authorities);
-                    return (SecurityStatus::Secure, records);
-                }
-            }
-        }
-        (denial_bogus, Vec::new())
     }
 
     #[cfg(unix)]
@@ -450,133 +329,6 @@ pub(crate) fn bogus_servfail(template: &Message, ede: u16) -> Message {
 
 pub(crate) fn now_secs() -> u32 {
     onetdns_core::unix_now() as u32
-}
-
-pub(crate) fn extract_rrsigs(
-    records: &[Record],
-    type_covered: u16,
-    owner: &Name,
-) -> Vec<onetdns_dnssec::Rrsig> {
-    records
-        .iter()
-        .filter(|r| {
-            r.class == DnsClass::IN && r.rtype == RecordType::RRSIG && r.name.eq_ignore_case(owner)
-        })
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .filter(|sig| sig.type_covered == type_covered)
-        .collect()
-}
-
-/// A wildcard expansion needs a signed NSEC or NSEC3 proving the next closer absent; otherwise a
-/// more specific name may be hidden.
-struct WildcardValidation<'a> {
-    keys: &'a [onetdns_dnssec::Dnskey],
-    /// The signer must match this apex.
-    apex: &'a Name,
-    now: u32,
-    nsec3_max_iterations: u16,
-    /// The response-wide public-key budget, carried on from the answer RRsets.
-    verification_budget: &'a mut onetdns_dnssec::VerificationBudget,
-}
-
-fn validated_wildcard_expansion(
-    response: &Message,
-    qname: &Name,
-    closest_encloser_labels: usize,
-    validation: WildcardValidation<'_>,
-) -> bool {
-    let denial_records = |rtype| {
-        response
-            .authorities
-            .iter()
-            .filter(|record| record.class == DnsClass::IN && record.rtype == rtype)
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let nsecs = denial_records(RecordType::NSEC);
-    if let Some(proof) =
-        onetdns_dnssec::nsec_wildcard_expansion_proof(&nsecs, qname, closest_encloser_labels)
-    {
-        if validate_denial_proof(
-            &proof,
-            &response.authorities,
-            validation.keys,
-            validation.apex,
-            validation.now,
-            validation.verification_budget,
-        ) {
-            return true;
-        }
-    }
-    let nsec3s = denial_records(RecordType::NSEC3);
-    onetdns_dnssec::nsec3_max_iterations(&nsec3s) <= validation.nsec3_max_iterations
-        && onetdns_dnssec::nsec3_wildcard_expansion_proof(&nsec3s, qname, closest_encloser_labels)
-            .is_some_and(|proof| {
-                validate_denial_proof(
-                    &proof,
-                    &response.authorities,
-                    validation.keys,
-                    validation.apex,
-                    validation.now,
-                    validation.verification_budget,
-                )
-            })
-}
-
-/// Validates the signatures of every RRset in the selected minimal NSEC or NSEC3 proof.
-fn validate_denial_proof(
-    proof: &[Record],
-    response_records: &[Record],
-    keys: &[onetdns_dnssec::Dnskey],
-    apex: &Name,
-    now: u32,
-    verification_budget: &mut onetdns_dnssec::VerificationBudget,
-) -> bool {
-    !proof.is_empty()
-        && proof.iter().all(|record| {
-            let signatures = extract_rrsigs(response_records, record.rtype.0, &record.name);
-            onetdns_dnssec::validate_rrset_in_zone_with_budget(
-                std::slice::from_ref(record),
-                &signatures,
-                keys,
-                apex,
-                now,
-                verification_budget,
-            )
-            .is_ok()
-        })
-}
-
-/// Keeps the apex SOA, the selected proof records and their signatures. An AD answer carrying an
-/// unvalidated NSEC would let the denial synthesis layer above trust it and deny unrelated names
-/// in the zone.
-fn validated_denial_records(
-    soa: &[Record],
-    proof: &[Record],
-    authorities: &[Record],
-) -> Vec<Record> {
-    let mut kept: Vec<Record> = Vec::with_capacity(soa.len() + proof.len());
-    kept.extend(soa.iter().cloned());
-    kept.extend(proof.iter().cloned());
-    let covered: Vec<(Vec<u8>, u16)> = kept
-        .iter()
-        .map(|record| (record.name.canonical_key(), record.rtype.0))
-        .collect();
-    let signatures: Vec<Record> = authorities
-        .iter()
-        .filter(|record| record.class == DnsClass::IN && record.rtype == RecordType::RRSIG)
-        .filter(|record| {
-            onetdns_dnssec::Rrsig::from_record(record).is_some_and(|signature| {
-                let owner = record.name.canonical_key();
-                covered
-                    .iter()
-                    .any(|(name, rtype)| *rtype == signature.type_covered && *name == owner)
-            })
-        })
-        .cloned()
-        .collect();
-    kept.extend(signatures);
-    kept
 }
 
 #[cfg(test)]

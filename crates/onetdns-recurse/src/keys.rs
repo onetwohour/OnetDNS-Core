@@ -9,7 +9,7 @@ use onetdns_proto::{ede_code, DnsClass, Message, Name, Record, RecordType};
 use crate::exchange::make_query;
 use crate::resolve::{Budget, MAX_TOTAL_QUERIES};
 use crate::ttl::{cache_now_millis, min_optional_ttl, TtlLifetime};
-use crate::validate::{extract_rrsigs, now_secs, SecurityStatus};
+use crate::validate::{now_secs, SecurityStatus};
 use crate::walk::ZoneStep;
 use crate::{RecurseError, Recursor};
 
@@ -190,7 +190,7 @@ impl Recursor {
             })
             .cloned()
             .collect();
-        let sigs = extract_rrsigs(&resp.answers, RecordType::DNSKEY.0, zone);
+        let sigs = onetdns_dnssec::rrsigs_over(&resp.answers, zone, RecordType::DNSKEY);
         let ttl = resp
             .answers
             .iter()
