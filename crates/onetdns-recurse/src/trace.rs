@@ -32,6 +32,6 @@ mod tests {
         let remote =
             Name::from_labels(vec![b"a\nforged\x1b[2J".to_vec(), b"test".to_vec()]).unwrap();
         let line = escaped_trace(format_args!("name={remote}"));
-        assert_eq!(line, "name=a\\x0aforged\\x1b[2J.test.");
+        assert_eq!(line, "name=a\\010forged\\027[2J.test.");
     }
 }
