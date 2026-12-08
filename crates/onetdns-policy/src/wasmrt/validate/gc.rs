@@ -27,6 +27,18 @@ impl Compiler<'_, '_, '_> {
             return Err(Error::invalid("constant expression required"));
         }
         match sub {
+            0..=5 => self.structs(sub)?,
+            6..=8 | 11..=17 => self.arrays(sub)?,
+            9 | 10 | 18 | 19 => self.array_segments(sub)?,
+            20..=25 => self.casts(sub)?,
+            26..=30 => self.conversions(sub)?,
+            _ => return Err(Error::malformed("illegal opcode")),
+        }
+        Ok(())
+    }
+
+    fn structs(&mut self, sub: u32) -> Result<(), Error> {
+        match sub {
             0 | 1 => {
                 let ty = self.type_index()?;
                 let fields = self.struct_fields(ty)?;
@@ -74,6 +86,14 @@ impl Compiler<'_, '_, '_> {
                 self.pop_expect(t)?;
                 self.emit(Op::StructSet { ty, field });
             }
+            _ => return Err(Error::malformed("illegal opcode")),
+        }
+        Ok(())
+    }
+
+    /// Array instructions other than those on data and element segments.
+    fn arrays(&mut self, sub: u32) -> Result<(), Error> {
+        match sub {
             6 | 7 => {
                 let ty = self.type_index()?;
                 let elem = self.array_elem(ty)?;
@@ -103,55 +123,6 @@ impl Compiler<'_, '_, '_> {
                 let t = self.def_ref(ty, false)?;
                 self.push(t);
                 self.emit(Op::ArrayNewFixed { ty, len });
-            }
-            9 | 18 => {
-                let ty = self.type_index()?;
-                let data = self.r.u32()?;
-                let elem = self.array_elem(ty)?;
-                if matches!(elem.storage.unpacked(), ValType::Ref(_)) {
-                    return Err(Error::invalid("array type is not numeric or vector"));
-                }
-                self.ctx.data(data)?;
-                self.pop_expect(I32)?;
-                self.pop_expect(I32)?;
-                if sub == 9 {
-                    let t = self.def_ref(ty, false)?;
-                    self.push(t);
-                    self.emit(Op::ArrayNewData { ty, data });
-                } else {
-                    if !elem.mutable {
-                        return Err(Error::invalid("array is immutable"));
-                    }
-                    self.pop_expect(I32)?;
-                    let t = self.def_ref(ty, true)?;
-                    self.pop_expect(t)?;
-                    self.emit(Op::ArrayInitData(data));
-                }
-            }
-            10 | 19 => {
-                let ty = self.type_index()?;
-                let e = self.r.u32()?;
-                let elem = self.array_elem(ty)?;
-                let seg = self.ctx.elem(e)?;
-                if !self.sub(ValType::Ref(seg), elem.storage.unpacked()) || elem.storage.is_packed()
-                {
-                    return Err(mismatch());
-                }
-                self.pop_expect(I32)?;
-                self.pop_expect(I32)?;
-                if sub == 10 {
-                    let t = self.def_ref(ty, false)?;
-                    self.push(t);
-                    self.emit(Op::ArrayNewElem { ty, elem: e });
-                } else {
-                    if !elem.mutable {
-                        return Err(Error::invalid("array is immutable"));
-                    }
-                    self.pop_expect(I32)?;
-                    let t = self.def_ref(ty, true)?;
-                    self.pop_expect(t)?;
-                    self.emit(Op::ArrayInitElem(e));
-                }
             }
             11..=13 => {
                 let ty = self.type_index()?;
@@ -217,6 +188,71 @@ impl Compiler<'_, '_, '_> {
                 self.pop_expect(dt)?;
                 self.emit(Op::ArrayCopy);
             }
+            _ => return Err(Error::malformed("illegal opcode")),
+        }
+        Ok(())
+    }
+
+    /// `array.new_data`, `array.new_elem`, `array.init_data` and `array.init_elem`.
+    fn array_segments(&mut self, sub: u32) -> Result<(), Error> {
+        match sub {
+            9 | 18 => {
+                let ty = self.type_index()?;
+                let data = self.r.u32()?;
+                let elem = self.array_elem(ty)?;
+                if matches!(elem.storage.unpacked(), ValType::Ref(_)) {
+                    return Err(Error::invalid("array type is not numeric or vector"));
+                }
+                self.ctx.data(data)?;
+                self.pop_expect(I32)?;
+                self.pop_expect(I32)?;
+                if sub == 9 {
+                    let t = self.def_ref(ty, false)?;
+                    self.push(t);
+                    self.emit(Op::ArrayNewData { ty, data });
+                } else {
+                    if !elem.mutable {
+                        return Err(Error::invalid("array is immutable"));
+                    }
+                    self.pop_expect(I32)?;
+                    let t = self.def_ref(ty, true)?;
+                    self.pop_expect(t)?;
+                    self.emit(Op::ArrayInitData(data));
+                }
+            }
+            10 | 19 => {
+                let ty = self.type_index()?;
+                let e = self.r.u32()?;
+                let elem = self.array_elem(ty)?;
+                let seg = self.ctx.elem(e)?;
+                if !self.sub(ValType::Ref(seg), elem.storage.unpacked()) || elem.storage.is_packed()
+                {
+                    return Err(mismatch());
+                }
+                self.pop_expect(I32)?;
+                self.pop_expect(I32)?;
+                if sub == 10 {
+                    let t = self.def_ref(ty, false)?;
+                    self.push(t);
+                    self.emit(Op::ArrayNewElem { ty, elem: e });
+                } else {
+                    if !elem.mutable {
+                        return Err(Error::invalid("array is immutable"));
+                    }
+                    self.pop_expect(I32)?;
+                    let t = self.def_ref(ty, true)?;
+                    self.pop_expect(t)?;
+                    self.emit(Op::ArrayInitElem(e));
+                }
+            }
+            _ => return Err(Error::malformed("illegal opcode")),
+        }
+        Ok(())
+    }
+
+    /// `ref.test`, `ref.cast`, `br_on_cast` and `br_on_cast_fail`.
+    fn casts(&mut self, sub: u32) -> Result<(), Error> {
+        match sub {
             20..=23 => {
                 let to = self.cast_type(sub == 21 || sub == 23)?;
                 self.cast_operand(to)?;
@@ -273,6 +309,14 @@ impl Compiler<'_, '_, '_> {
                     Op::BrOnCastFail(target, cast)
                 });
             }
+            _ => return Err(Error::malformed("illegal opcode")),
+        }
+        Ok(())
+    }
+
+    /// `any.convert_extern`, `extern.convert_any` and the `i31` instructions.
+    fn conversions(&mut self, sub: u32) -> Result<(), Error> {
+        match sub {
             26 | 27 => {
                 let (from, to, op) = if sub == 26 {
                     (HeapType::Extern, HeapType::Any, Op::AnyConvertExtern)

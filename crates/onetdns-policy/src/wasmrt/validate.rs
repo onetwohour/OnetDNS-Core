@@ -187,6 +187,10 @@ fn mismatch() -> Error {
     Error::invalid("type mismatch")
 }
 
+fn illegal(op: u8) -> Error {
+    Error::malformed(format!("illegal opcode 0x{op:02x}"))
+}
+
 fn ref_of(nullable: bool, heap: HeapType) -> ValType {
     ValType::Ref(RefType { nullable, heap })
 }
@@ -551,6 +555,50 @@ impl<'c> Compiler<'c, '_, '_> {
 
     fn translate(&mut self, op: u8) -> Result<(), Error> {
         match op {
+            0x00..=0x05 | 0x08 | 0x0a..=0x0f | 0x1f => self.control(op)?,
+            0x10..=0x15 => self.call(op)?,
+            0x1a..=0x1c => self.parametric(op)?,
+            0x20..=0x26 => self.variable(op)?,
+            0x28..=0x40 => self.memory(op)?,
+            0x41 => {
+                let v = self.r.s32()?;
+                self.push(I32);
+                self.emit(Op::Const(ConstValue::I32(v)));
+            }
+            0x42 => {
+                let v = self.r.s64()?;
+                self.push(I64);
+                self.emit(Op::Const(ConstValue::I64(v)));
+            }
+            0x43 => {
+                let v = self.r.f32()?;
+                self.push(F32);
+                self.emit(Op::Const(ConstValue::F32(v)));
+            }
+            0x44 => {
+                let v = self.r.f64()?;
+                self.push(F64);
+                self.emit(Op::Const(ConstValue::F64(v)));
+            }
+            0x45..=0xc4 => {
+                if self.constant.is_some() && !matches!(op, 0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e)
+                {
+                    return Err(Error::invalid("constant expression required"));
+                }
+                self.numeric(op.into())?;
+            }
+            0xd0..=0xd6 => self.reference(op)?,
+            0xfb => self.gc()?,
+            0xfc => self.misc()?,
+            0xfd => self.simd()?,
+            _ => return Err(illegal(op)),
+        }
+        Ok(())
+    }
+
+    /// Control instructions other than calls.
+    fn control(&mut self, op: u8) -> Result<(), Error> {
+        match op {
             0x00 => {
                 self.emit(Op::Unreachable);
                 self.unreachable();
@@ -638,6 +686,26 @@ impl<'c> Compiler<'c, '_, '_> {
                 self.emit(Op::Return);
                 self.unreachable();
             }
+            0x08 => {
+                let tag = self.r.u32()?;
+                let ty = self.ctx.tag_type(tag)?.clone();
+                self.pop_vals(&ty.params)?;
+                self.emit(Op::Throw(tag));
+                self.unreachable();
+            }
+            0x0a => {
+                self.pop_expect(ref_of(true, HeapType::Exn))?;
+                self.emit(Op::ThrowRef);
+                self.unreachable();
+            }
+            0x1f => self.try_table()?,
+            _ => return Err(illegal(op)),
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, op: u8) -> Result<(), Error> {
+        match op {
             0x10 => {
                 let f = self.r.u32()?;
                 let ty = self.ctx.func_type(f)?.clone();
@@ -688,19 +756,14 @@ impl<'c> Compiler<'c, '_, '_> {
                     self.unreachable();
                 }
             }
-            0x08 => {
-                let tag = self.r.u32()?;
-                let ty = self.ctx.tag_type(tag)?.clone();
-                self.pop_vals(&ty.params)?;
-                self.emit(Op::Throw(tag));
-                self.unreachable();
-            }
-            0x0a => {
-                self.pop_expect(ref_of(true, HeapType::Exn))?;
-                self.emit(Op::ThrowRef);
-                self.unreachable();
-            }
-            0x1f => self.try_table()?,
+            _ => return Err(illegal(op)),
+        }
+        Ok(())
+    }
+
+    /// `drop` and `select`.
+    fn parametric(&mut self, op: u8) -> Result<(), Error> {
+        match op {
             0x1a => {
                 self.pop()?;
                 self.emit(Op::Drop);
@@ -733,6 +796,14 @@ impl<'c> Compiler<'c, '_, '_> {
                 self.push(t);
                 self.emit(Op::Select);
             }
+            _ => return Err(illegal(op)),
+        }
+        Ok(())
+    }
+
+    /// Locals, globals, and `table.get` and `table.set`.
+    fn variable(&mut self, op: u8) -> Result<(), Error> {
+        match op {
             0x20 => {
                 let i = self.r.u32()?;
                 let t = *self
@@ -810,6 +881,13 @@ impl<'c> Compiler<'c, '_, '_> {
                 self.pop_expect(at)?;
                 self.emit(Op::TableSet(t));
             }
+            _ => return Err(illegal(op)),
+        }
+        Ok(())
+    }
+
+    fn memory(&mut self, op: u8) -> Result<(), Error> {
+        match op {
             0x28..=0x35 => {
                 let (max_align, result) = match op {
                     0x28 => (2, I32),
@@ -865,33 +943,13 @@ impl<'c> Compiler<'c, '_, '_> {
                 self.push(at);
                 self.emit(Op::MemoryGrow(m));
             }
-            0x41 => {
-                let v = self.r.s32()?;
-                self.push(I32);
-                self.emit(Op::Const(ConstValue::I32(v)));
-            }
-            0x42 => {
-                let v = self.r.s64()?;
-                self.push(I64);
-                self.emit(Op::Const(ConstValue::I64(v)));
-            }
-            0x43 => {
-                let v = self.r.f32()?;
-                self.push(F32);
-                self.emit(Op::Const(ConstValue::F32(v)));
-            }
-            0x44 => {
-                let v = self.r.f64()?;
-                self.push(F64);
-                self.emit(Op::Const(ConstValue::F64(v)));
-            }
-            0x45..=0xc4 => {
-                if self.constant.is_some() && !matches!(op, 0x6a | 0x6b | 0x6c | 0x7c | 0x7d | 0x7e)
-                {
-                    return Err(Error::invalid("constant expression required"));
-                }
-                self.numeric(op.into())?;
-            }
+            _ => return Err(illegal(op)),
+        }
+        Ok(())
+    }
+
+    fn reference(&mut self, op: u8) -> Result<(), Error> {
+        match op {
             0xd0 => {
                 let heap = self.heap_type()?;
                 self.push(ref_of(true, heap));
@@ -957,10 +1015,7 @@ impl<'c> Compiler<'c, '_, '_> {
                 let target = self.target(depth, Fixup::Op(at))?;
                 self.emit(Op::BrOnNonNull(target));
             }
-            0xfb => self.gc()?,
-            0xfc => self.misc()?,
-            0xfd => self.simd()?,
-            _ => return Err(Error::malformed(format!("illegal opcode 0x{op:02x}"))),
+            _ => return Err(illegal(op)),
         }
         Ok(())
     }
