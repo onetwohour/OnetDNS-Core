@@ -1,0 +1,265 @@
+//! When each secondary zone is checked, and the order waiting transfers start in.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use onetdns_proto::Name;
+
+use crate::zones::secondary::{SecondaryRefreshJob, XferEntry, XferRole};
+
+/// Where a zone's refresh stands.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Checked next at this time; listed in `Schedule::due`.
+    Idle(u64),
+    /// A transfer waits for a connection under this key in `Schedule::waiting`.
+    Waiting(WaitKey),
+    /// The job is with the prober, the admission, or a parser.
+    Out,
+}
+
+/// How a check ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Checked {
+    Failed,
+    Unchanged,
+    /// A newer zone or member list was taken.
+    Updated,
+}
+
+/// NOTIFY'd transfers and zones not held yet go before the rest; within a lane, by arrival.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Lane {
+    Priority,
+    Background,
+}
+
+type WaitKey = (Lane, u64);
+
+pub(super) struct Tracked {
+    pub(super) entry: Arc<XferEntry>,
+    /// Orders zones due at the same second by when they were added.
+    arrival: u64,
+    stage: Stage,
+    pub(super) last_ok: u64,
+    /// NOTIFY arrived: the next job goes first, and the zone is checked again once the job out
+    /// returns.
+    urgent: bool,
+    /// NOTIFY moves the next check no earlier than this: the end of the last check plus
+    /// `notify_wait`.
+    pub(super) notify_at: u64,
+    /// Doubles with each check a NOTIFY asked for that found nothing new, up to the regular delay.
+    /// A check that takes a newer zone or that no NOTIFY asked for clears it.
+    notify_wait: u64,
+    /// Catalogs: the serial of the member list applied.
+    pub(super) catalog_serial: Option<u32>,
+}
+
+impl Tracked {
+    /// A member that left and came back is a new entry, so a job made before it left does not
+    /// count.
+    fn owns(&self, job: &SecondaryRefreshJob) -> bool {
+        Arc::ptr_eq(&self.entry, &job.entry)
+    }
+}
+
+/// Every zone's stage. Idle zones are kept in check order and waiting transfers in lane order, so a
+/// tick touches only the zones that are due, not every zone a catalog lists.
+#[derive(Default)]
+pub(super) struct Schedule {
+    pub(super) zones: HashMap<Name, Tracked>,
+    due: BTreeMap<(u64, u64), Arc<XferEntry>>,
+    waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, u32)>,
+    arrivals: u64,
+}
+
+impl Schedule {
+    pub(super) fn add(&mut self, entry: Arc<XferEntry>, next_check: u64, last_ok: u64) {
+        self.arrivals += 1;
+        let arrival = self.arrivals;
+        self.due.insert((next_check, arrival), entry.clone());
+        self.zones.insert(
+            entry.name.clone(),
+            Tracked {
+                entry,
+                arrival,
+                stage: Stage::Idle(next_check),
+                last_ok,
+                urgent: false,
+                notify_at: 0,
+                notify_wait: 0,
+                catalog_serial: None,
+            },
+        );
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.zones.len()
+    }
+
+    /// Transfers waiting for a connection.
+    pub(super) fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub(super) fn current(&self, job: &SecondaryRefreshJob) -> Option<&Tracked> {
+        self.zones
+            .get(&job.entry.name)
+            .filter(|zone| zone.owns(job))
+    }
+
+    pub(super) fn is_current(&self, job: &SecondaryRefreshJob) -> bool {
+        self.current(job).is_some()
+    }
+
+    /// It went first from the start, or NOTIFY arrived since.
+    pub(super) fn goes_first(&self, job: &SecondaryRefreshJob) -> bool {
+        job.priority || self.current(job).is_some_and(|zone| zone.urgent)
+    }
+
+    /// The next zone due by `now`, handed out as a new job.
+    pub(super) fn pop_due(&mut self, now: u64) -> Option<SecondaryRefreshJob> {
+        let (&(at, _), _) = self.due.first_key_value()?;
+        if at > now {
+            return None;
+        }
+        let (_, entry) = self.due.pop_first()?;
+        let zone = self.zones.get_mut(&entry.name)?;
+        zone.stage = Stage::Out;
+        Some(SecondaryRefreshJob::new(
+            entry,
+            std::mem::take(&mut zone.urgent),
+        ))
+    }
+
+    pub(super) fn wait(&mut self, mut job: SecondaryRefreshJob, remote_serial: u32) {
+        let Some(zone) = self
+            .zones
+            .get_mut(&job.entry.name)
+            .filter(|zone| zone.owns(&job))
+        else {
+            return;
+        };
+        job.priority |= zone.urgent;
+        let lane = if job.priority {
+            Lane::Priority
+        } else {
+            Lane::Background
+        };
+        self.arrivals += 1;
+        let key = (lane, self.arrivals);
+        zone.stage = Stage::Waiting(key);
+        self.waiting.insert(key, (job, remote_serial));
+    }
+
+    /// The first waiting transfer; one in the background lane only if `background` allows.
+    pub(super) fn pop_waiting(&mut self, background: bool) -> Option<(SecondaryRefreshJob, u32)> {
+        let (&(lane, _), _) = self.waiting.first_key_value()?;
+        if lane == Lane::Background && !background {
+            return None;
+        }
+        let (_, waiting) = self.waiting.pop_first()?;
+        self.zones.get_mut(&waiting.0.entry.name)?.stage = Stage::Out;
+        Some(waiting)
+    }
+
+    /// NOTIFY: an idle zone is checked now, or at `notify_at`, and a waiting transfer moves to the
+    /// priority lane. A zone with a job out is checked again once the job returns.
+    pub(super) fn kick(&mut self, origin: &Name, now: u64) {
+        let Some(zone) = self.zones.get_mut(origin) else {
+            return;
+        };
+        zone.urgent = true;
+        match zone.stage {
+            Stage::Idle(at) => {
+                let to = now.max(zone.notify_at);
+                if to < at {
+                    if let Some(entry) = self.due.remove(&(at, zone.arrival)) {
+                        self.due.insert((to, zone.arrival), entry);
+                    }
+                    zone.stage = Stage::Idle(to);
+                }
+            }
+            Stage::Waiting(key) if key.0 == Lane::Background => {
+                if let Some((mut job, remote_serial)) = self.waiting.remove(&key) {
+                    job.priority = true;
+                    self.arrivals += 1;
+                    let key = (Lane::Priority, self.arrivals);
+                    zone.stage = Stage::Waiting(key);
+                    self.waiting.insert(key, (job, remote_serial));
+                }
+            }
+            Stage::Waiting(_) | Stage::Out => {}
+        }
+    }
+
+    /// Idle again: checked after `delay`, or at `notify_at` if NOTIFY arrived while the job was out.
+    pub(super) fn finish(
+        &mut self,
+        job: &SecondaryRefreshJob,
+        now: u64,
+        checked: Checked,
+        delay: u64,
+    ) {
+        let Some(zone) = self
+            .zones
+            .get_mut(&job.entry.name)
+            .filter(|zone| zone.owns(job))
+        else {
+            return;
+        };
+        zone.notify_wait = if job.notified && checked != Checked::Updated {
+            zone.notify_wait.saturating_mul(2).max(1).min(delay)
+        } else {
+            0
+        };
+        zone.notify_at = now.saturating_add(zone.notify_wait);
+        let next_check = if zone.urgent {
+            zone.notify_at
+        } else {
+            now.saturating_add(delay)
+        };
+        if checked != Checked::Failed {
+            zone.last_ok = now;
+        }
+        zone.stage = Stage::Idle(next_check);
+        self.due
+            .insert((next_check, zone.arrival), zone.entry.clone());
+    }
+
+    /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting`.
+    pub(super) fn remove_members(
+        &mut self,
+        catalog: &Name,
+        members: &[Name],
+    ) -> Vec<Arc<XferEntry>> {
+        let leaving: Vec<Name> = self
+            .zones
+            .iter()
+            .filter(|(origin, zone)| {
+                matches!(&zone.entry.role, XferRole::Member(owner) if owner == catalog)
+                    && members.binary_search(*origin).is_err()
+            })
+            .map(|(origin, _)| origin.clone())
+            .collect();
+        leaving
+            .into_iter()
+            .filter_map(|origin| {
+                let zone = self.zones.remove(&origin)?;
+                match zone.stage {
+                    Stage::Idle(at) => {
+                        self.due.remove(&(at, zone.arrival));
+                    }
+                    Stage::Waiting(key) => {
+                        self.waiting.remove(&key);
+                    }
+                    Stage::Out => {}
+                }
+                Some(zone.entry)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

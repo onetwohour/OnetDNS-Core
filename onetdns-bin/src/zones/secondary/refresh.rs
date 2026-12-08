@@ -1,7 +1,8 @@
-//! The refresh task: when each zone is checked, which transfers run, and how their results are
-//! installed.
+//! The refresh task: which checks and transfers run, and how their results are installed.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+mod schedule;
+
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +32,7 @@ use crate::zones::{
     ZonemdPolicy,
 };
 use crate::{native, zones::tsig};
+use schedule::{Checked, Schedule};
 
 /// Transfers parsed at once.
 const SECONDARY_REFRESH_MAX_IN_FLIGHT: usize = 4;
@@ -121,219 +123,6 @@ fn run_prepared_secondary_transfer(
 fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: u32) -> bool {
     job.current_serial
         .is_none_or(|serial| serial_gt(remote_serial, serial))
-}
-
-/// Where a zone's refresh stands.
-#[derive(Clone, Copy)]
-enum Stage {
-    /// Checked next at this time; listed in `Schedule::due`.
-    Idle(u64),
-    /// A transfer waits for a connection under this key in `Schedule::waiting`.
-    Waiting(WaitKey),
-    /// The job is with the prober, the admission, or a parser.
-    Out,
-}
-
-/// NOTIFY'd transfers and zones not held yet go before the rest; within a lane, by arrival.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Lane {
-    Priority,
-    Background,
-}
-
-type WaitKey = (Lane, u64);
-
-struct Tracked {
-    entry: Arc<XferEntry>,
-    /// Orders zones due at the same second by when they were added.
-    arrival: u64,
-    stage: Stage,
-    last_ok: u64,
-    /// NOTIFY arrived: the next job goes first, and the zone is checked again as soon as the job
-    /// out returns.
-    urgent: bool,
-    /// Catalogs: the serial of the member list applied.
-    catalog_serial: Option<u32>,
-}
-
-impl Tracked {
-    /// A member that left and came back is a new entry, so a job made before it left does not
-    /// count.
-    fn owns(&self, job: &SecondaryRefreshJob) -> bool {
-        Arc::ptr_eq(&self.entry, &job.entry)
-    }
-}
-
-/// Every zone's stage. Idle zones are kept in check order and waiting transfers in lane order, so a
-/// tick touches only the zones that are due, not every zone a catalog lists.
-#[derive(Default)]
-struct Schedule {
-    zones: HashMap<Name, Tracked>,
-    due: BTreeMap<(u64, u64), Arc<XferEntry>>,
-    waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, u32)>,
-    arrivals: u64,
-}
-
-impl Schedule {
-    fn add(&mut self, entry: Arc<XferEntry>, next_check: u64, last_ok: u64) {
-        self.arrivals += 1;
-        let arrival = self.arrivals;
-        self.due.insert((next_check, arrival), entry.clone());
-        self.zones.insert(
-            entry.name.clone(),
-            Tracked {
-                entry,
-                arrival,
-                stage: Stage::Idle(next_check),
-                last_ok,
-                urgent: false,
-                catalog_serial: None,
-            },
-        );
-    }
-
-    fn len(&self) -> usize {
-        self.zones.len()
-    }
-
-    fn current(&self, job: &SecondaryRefreshJob) -> Option<&Tracked> {
-        self.zones
-            .get(&job.entry.name)
-            .filter(|zone| zone.owns(job))
-    }
-
-    fn is_current(&self, job: &SecondaryRefreshJob) -> bool {
-        self.current(job).is_some()
-    }
-
-    /// It went first from the start, or NOTIFY arrived since.
-    fn goes_first(&self, job: &SecondaryRefreshJob) -> bool {
-        job.priority || self.current(job).is_some_and(|zone| zone.urgent)
-    }
-
-    /// The next zone due by `now`, handed out as a new job.
-    fn pop_due(&mut self, now: u64) -> Option<SecondaryRefreshJob> {
-        let (&(at, _), _) = self.due.first_key_value()?;
-        if at > now {
-            return None;
-        }
-        let (_, entry) = self.due.pop_first()?;
-        let zone = self.zones.get_mut(&entry.name)?;
-        zone.stage = Stage::Out;
-        Some(SecondaryRefreshJob::new(
-            entry,
-            std::mem::take(&mut zone.urgent),
-        ))
-    }
-
-    fn wait(&mut self, mut job: SecondaryRefreshJob, remote_serial: u32) {
-        let Some(zone) = self
-            .zones
-            .get_mut(&job.entry.name)
-            .filter(|zone| zone.owns(&job))
-        else {
-            return;
-        };
-        job.priority |= zone.urgent;
-        let lane = if job.priority {
-            Lane::Priority
-        } else {
-            Lane::Background
-        };
-        self.arrivals += 1;
-        let key = (lane, self.arrivals);
-        zone.stage = Stage::Waiting(key);
-        self.waiting.insert(key, (job, remote_serial));
-    }
-
-    /// The first waiting transfer; one in the background lane only if `background` allows.
-    fn pop_waiting(&mut self, background: bool) -> Option<(SecondaryRefreshJob, u32)> {
-        let (&(lane, _), _) = self.waiting.first_key_value()?;
-        if lane == Lane::Background && !background {
-            return None;
-        }
-        let (_, waiting) = self.waiting.pop_first()?;
-        self.zones.get_mut(&waiting.0.entry.name)?.stage = Stage::Out;
-        Some(waiting)
-    }
-
-    /// NOTIFY: an idle zone is checked now and a waiting transfer moves to the priority lane. A zone
-    /// with a job out is checked again once the job returns.
-    fn kick(&mut self, origin: &Name, now: u64) {
-        let Some(zone) = self.zones.get_mut(origin) else {
-            return;
-        };
-        zone.urgent = true;
-        match zone.stage {
-            Stage::Idle(at) => {
-                if let Some(entry) = self.due.remove(&(at, zone.arrival)) {
-                    self.due.insert((now, zone.arrival), entry);
-                }
-                zone.stage = Stage::Idle(now);
-            }
-            Stage::Waiting(key) if key.0 == Lane::Background => {
-                if let Some((mut job, remote_serial)) = self.waiting.remove(&key) {
-                    job.priority = true;
-                    self.arrivals += 1;
-                    let key = (Lane::Priority, self.arrivals);
-                    zone.stage = Stage::Waiting(key);
-                    self.waiting.insert(key, (job, remote_serial));
-                }
-            }
-            Stage::Waiting(_) | Stage::Out => {}
-        }
-    }
-
-    /// Idle again: checked after `delay`, or at once if NOTIFY arrived while the job was out.
-    fn finish(&mut self, job: &SecondaryRefreshJob, now: u64, ok: bool, delay: u64) {
-        let Some(zone) = self
-            .zones
-            .get_mut(&job.entry.name)
-            .filter(|zone| zone.owns(job))
-        else {
-            return;
-        };
-        let next_check = if zone.urgent {
-            now
-        } else {
-            now.saturating_add(delay)
-        };
-        if ok {
-            zone.last_ok = now;
-        }
-        zone.stage = Stage::Idle(next_check);
-        self.due
-            .insert((next_check, zone.arrival), zone.entry.clone());
-    }
-
-    /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting`.
-    fn remove_members(&mut self, catalog: &Name, members: &[Name]) -> Vec<Arc<XferEntry>> {
-        let leaving: Vec<Name> = self
-            .zones
-            .iter()
-            .filter(|(origin, zone)| {
-                matches!(&zone.entry.role, XferRole::Member(owner) if owner == catalog)
-                    && members.binary_search(*origin).is_err()
-            })
-            .map(|(origin, _)| origin.clone())
-            .collect();
-        leaving
-            .into_iter()
-            .filter_map(|origin| {
-                let zone = self.zones.remove(&origin)?;
-                match zone.stage {
-                    Stage::Idle(at) => {
-                        self.due.remove(&(at, zone.arrival));
-                    }
-                    Stage::Waiting(key) => {
-                        self.waiting.remove(&key);
-                    }
-                    Stage::Out => {}
-                }
-                Some(zone.entry)
-            })
-            .collect()
-    }
 }
 
 /// Asks the serial first and transfers only when it is newer. Connect through the closing SOA runs
@@ -577,7 +366,7 @@ impl Refresh {
         let idle = self.active.is_empty()
             && self.admission.len() == 0
             && self.prepared.is_empty()
-            && self.schedule.waiting.is_empty()
+            && self.schedule.waiting() == 0
             && self.prober.len() == 0;
         let wait = if idle {
             Duration::from_secs(1)
@@ -612,23 +401,27 @@ impl Refresh {
         }
         let now = unix_now();
         let mut refresh = job.refresh;
-        let ok = match result {
-            Ok(SecondaryXferOutcome::UpToDate) => true,
+        let checked = match result {
+            Ok(SecondaryXferOutcome::UpToDate) => Checked::Unchanged,
             Ok(SecondaryXferOutcome::Zone(zone, _)) if !zonemd_ok(&zone, self.zonemd) => {
                 onetdns_core::warn!(event = "authority.secondary_zonemd_rejected", origin = %job.entry.name.to_ascii_lower(), serial = zone.soa().serial, "Transferred secondary zone failed ZONEMD verification and was not applied; retrying next refresh");
-                false
+                Checked::Failed
             }
             Ok(SecondaryXferOutcome::Zone(zone, kind)) => {
                 refresh = zone.soa().refresh as u64;
-                self.install(&job, *zone, kind)
+                if self.install(&job, *zone, kind) {
+                    Checked::Updated
+                } else {
+                    Checked::Failed
+                }
             }
             Ok(SecondaryXferOutcome::Catalog { serial, members }) => {
                 self.apply_catalog(&job, serial, members, now);
-                true
+                Checked::Updated
             }
             Ok(SecondaryXferOutcome::NeedsFullTransfer { .. }) => {
                 onetdns_core::warn!(event = "authority.secondary_axfr_refused", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "AXFR retry was also refused with NOTIMP; retrying next refresh");
-                false
+                Checked::Failed
             }
             Err(error) => {
                 let event = if job.entry.is_catalog() {
@@ -637,11 +430,11 @@ impl Refresh {
                     "authority.secondary_transfer_failed"
                 };
                 onetdns_core::warn!(event = event, origin = %job.entry.name.to_ascii_lower(), %error, "Secondary zone transfer failed; retrying next refresh");
-                false
+                Checked::Failed
             }
         };
 
-        if ok {
+        if checked != Checked::Failed {
             if let Some(path) = &job.entry.file {
                 if let Err(error) = mark_secondary_refresh(path, now) {
                     onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %job.entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save secondary zone refresh state");
@@ -655,12 +448,12 @@ impl Refresh {
             );
             onetdns_core::warn!(event = "authority.secondary_expired", origin = %job.entry.name.to_ascii_lower(), "Secondary zone expired; no longer answering for it");
         }
-        let delay = if ok {
-            refresh.clamp(15, 86_400)
-        } else {
+        let delay = if checked == Checked::Failed {
             job.retry.clamp(15, 3_600)
+        } else {
+            refresh.clamp(15, 86_400)
         };
-        self.schedule.finish(&job, now, ok, delay);
+        self.schedule.finish(&job, now, checked, delay);
     }
 
     /// Saves the zone to its cache file, if it has one, then serves it. False when it could not be

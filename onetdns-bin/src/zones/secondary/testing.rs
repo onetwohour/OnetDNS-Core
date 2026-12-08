@@ -9,6 +9,10 @@ use crate::zones::secondary::axfr::axfr_fetch_prepared;
 use crate::zones::secondary::xfr::PreparedXfrIo;
 use crate::zones::secondary::{SecondaryRefreshJob, XferEntry, XferRole};
 
+pub(super) fn zone_name(origin: &str) -> onetdns_proto::Name {
+    onetdns_proto::Name::from_str(origin).unwrap()
+}
+
 /// A configured secondary zone with no cache file or TSIG key, built as the config builds it.
 pub(super) fn zone_entry(origin: &str, primary: std::net::SocketAddr) -> XferEntry {
     let config = onetdns_config::SecondaryZone {

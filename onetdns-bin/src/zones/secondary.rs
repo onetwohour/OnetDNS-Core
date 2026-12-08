@@ -67,12 +67,14 @@ struct SecondaryRefreshJob {
     expire: u64,
     /// Set by NOTIFY, and while the zone is not held yet.
     priority: bool,
+    /// A NOTIFY asked for this check.
+    notified: bool,
     force_axfr: bool,
 }
 
 impl SecondaryRefreshJob {
     /// The SOA timers stand until the held zone's are read.
-    fn new(entry: Arc<XferEntry>, priority: bool) -> Self {
+    fn new(entry: Arc<XferEntry>, notified: bool) -> Self {
         SecondaryRefreshJob {
             entry,
             current_serial: None,
@@ -80,7 +82,8 @@ impl SecondaryRefreshJob {
             refresh: 300,
             retry: 60,
             expire: 86_400,
-            priority,
+            priority: notified,
+            notified,
             force_axfr: false,
         }
     }

@@ -2,7 +2,7 @@ use super::*;
 use crate::testing::tcp_udp_test_listeners;
 use crate::zones::secondary::admission::{XfrBufferBudget, SECONDARY_XFR_FRAME_OVERHEAD_BYTES};
 use crate::zones::secondary::ixfr::build_ixfr_query;
-use crate::zones::secondary::testing::{axfr_test_server, zone_entry};
+use crate::zones::secondary::testing::{axfr_test_server, zone_entry, zone_name};
 use crate::zones::secondary::xfr::encode_xfr_request;
 
 /// Sends a valid transfer at a limited throughput.
@@ -934,163 +934,6 @@ fn secondary_xfr_admission_test_server(
 
 const PRIMARY: &str = "192.0.2.53:53";
 
-fn zone_name(origin: &str) -> Name {
-    Name::from_str(origin).unwrap()
-}
-
-fn catalog_member(origin: &str) -> Arc<XferEntry> {
-    Arc::new(XferEntry {
-        role: XferRole::Member(zone_name("catalog.test")),
-        ..zone_entry(origin, PRIMARY.parse().unwrap())
-    })
-}
-
-fn origin_of(job: Option<SecondaryRefreshJob>) -> Option<String> {
-    job.map(|job| job.entry.name.to_ascii_lower())
-}
-
-#[test]
-fn due_zones_leave_in_check_order_once_until_their_job_returns() {
-    let mut schedule = Schedule::default();
-    schedule.add(catalog_member("late.test"), 300, 0);
-    schedule.add(catalog_member("early.test"), 100, 0);
-    schedule.add(catalog_member("tie.test"), 100, 0);
-
-    assert_eq!(
-        origin_of(schedule.pop_due(99)),
-        None,
-        "확인 시각 전에는 꺼내지 않습니다"
-    );
-    let early = schedule.pop_due(100).unwrap();
-    assert_eq!(early.entry.name.to_ascii_lower(), "early.test");
-    assert_eq!(
-        origin_of(schedule.pop_due(100)).as_deref(),
-        Some("tie.test"),
-        "확인 시각이 같으면 먼저 더한 영역이 먼저 나옵니다"
-    );
-    assert_eq!(
-        origin_of(schedule.pop_due(1_000)).as_deref(),
-        Some("late.test")
-    );
-    assert_eq!(
-        origin_of(schedule.pop_due(1_000)),
-        None,
-        "작업이 나가 있는 영역은 다시 꺼내지 않습니다"
-    );
-
-    schedule.finish(&early, 1_000, true, 60);
-    assert_eq!(origin_of(schedule.pop_due(1_059)), None);
-    assert_eq!(
-        origin_of(schedule.pop_due(1_060)).as_deref(),
-        Some("early.test"),
-        "작업이 돌아오면 다음 확인 시각에 다시 나옵니다"
-    );
-}
-
-#[test]
-fn notify_moves_a_zone_ahead_in_every_stage() {
-    let mut schedule = Schedule::default();
-    schedule.add(catalog_member("queued.test"), 0, 0);
-    schedule.add(catalog_member("notified.test"), 0, 0);
-    schedule.add(catalog_member("probed.test"), 5, 0);
-    schedule.add(catalog_member("idle.test"), 86_400, 0);
-    for _ in 0..2 {
-        let job = schedule.pop_due(0).unwrap();
-        schedule.wait(job, 2);
-    }
-    assert!(
-        schedule.pop_waiting(false).is_none(),
-        "일반 차선의 전송은 우선 차선에 남겨 둔 자리를 쓰지 않습니다"
-    );
-
-    schedule.kick(&zone_name("notified.test"), 10);
-    let (notified, _) = schedule
-        .pop_waiting(false)
-        .expect("NOTIFY를 받은 전송은 우선 차선으로 옮겨 갑니다");
-    assert!(notified.entry.name == zone_name("notified.test") && notified.priority);
-    assert_eq!(
-        origin_of(schedule.pop_waiting(true).map(|(job, _)| job)).as_deref(),
-        Some("queued.test")
-    );
-
-    let probed = schedule.pop_due(10).unwrap();
-    assert!(!schedule.goes_first(&probed));
-    schedule.kick(&zone_name("probed.test"), 10);
-    assert!(
-        schedule.goes_first(&probed),
-        "질의 중에 NOTIFY를 받은 영역은 그 작업부터 앞서 갑니다"
-    );
-    schedule.wait(probed, 3);
-    assert_eq!(
-        origin_of(schedule.pop_waiting(false).map(|(job, _)| job)).as_deref(),
-        Some("probed.test")
-    );
-
-    schedule.kick(&zone_name("idle.test"), 10);
-    let idle = schedule
-        .pop_due(10)
-        .expect("다음 확인을 기다리던 영역도 NOTIFY를 받으면 바로 확인합니다");
-    assert!(idle.entry.name == zone_name("idle.test") && idle.priority);
-
-    schedule.kick(&zone_name("idle.test"), 20);
-    schedule.finish(&idle, 30, true, 3_600);
-    let again = schedule
-        .pop_due(30)
-        .expect("작업이 나가 있는 동안 NOTIFY를 받은 영역은 작업이 돌아오자마자 다시 확인합니다");
-    assert!(again.entry.name == zone_name("idle.test") && again.priority);
-    schedule.finish(&again, 40, true, 3_600);
-    assert!(
-        schedule.pop_due(3_639).is_none(),
-        "다시 확인한 뒤에는 평소 주기로 돌아갑니다"
-    );
-}
-
-#[test]
-fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
-    let mut schedule = Schedule::default();
-    schedule.add(catalog_member("out.test"), 0, 0);
-    schedule.add(catalog_member("queued.test"), 0, 0);
-    schedule.add(catalog_member("waits.test"), 0, 0);
-    schedule.add(catalog_member("idle.test"), 100, 0);
-    schedule.add(catalog_member("stays.test"), 500, 0);
-    let out = schedule.pop_due(0).unwrap();
-    for _ in 0..2 {
-        let job = schedule.pop_due(0).unwrap();
-        schedule.wait(job, 2);
-    }
-
-    let mut staying = [zone_name("stays.test"), zone_name("waits.test")];
-    staying.sort();
-    let gone = schedule.remove_members(&zone_name("catalog.test"), &staying);
-    assert_eq!(gone.len(), 3, "목록에 남은 구성원만 그대로 둡니다");
-    assert_eq!(
-        origin_of(schedule.pop_waiting(true).map(|(job, _)| job)).as_deref(),
-        Some("waits.test"),
-        "빠진 구성원의 전송은 대기열에서도 빠집니다"
-    );
-    assert_eq!(
-        origin_of(schedule.pop_due(u64::MAX)).as_deref(),
-        Some("stays.test"),
-        "빠진 구성원은 확인 일정에서도 빠집니다"
-    );
-
-    schedule.add(catalog_member("out.test"), 100, 0);
-    assert!(
-        !schedule.is_current(&out),
-        "다시 들어온 구성원은 빠지기 전에 만든 작업을 받지 않습니다"
-    );
-    schedule.finish(&out, 0, true, 0);
-    assert_eq!(
-        origin_of(schedule.pop_due(99)),
-        None,
-        "옛 작업이 새 항목의 일정을 바꾸면 안 됩니다"
-    );
-    assert_eq!(
-        origin_of(schedule.pop_due(100)).as_deref(),
-        Some("out.test")
-    );
-}
-
 fn catalog_entry(origin: &str, primary: std::net::SocketAddr) -> XferEntry {
     XferEntry {
         role: XferRole::Catalog,
@@ -1116,11 +959,14 @@ fn refresh_for(
     .unwrap()
 }
 
-/// The zone's next job, taken out as the task takes it.
+/// The zone's next job, taken out ahead of the others as NOTIFY takes it.
 fn take(refresh: &mut Refresh, origin: &str) -> SecondaryRefreshJob {
-    refresh.schedule.kick(&zone_name(origin), 0);
+    let name = zone_name(origin);
+    // Earlier checks finished on the clock, so their NOTIFY wait ends long after time 0.
+    refresh.schedule.zones.get_mut(&name).unwrap().notify_at = 0;
+    refresh.schedule.kick(&name, 0);
     let job = refresh.schedule.pop_due(0).unwrap();
-    assert_eq!(job.entry.name, zone_name(origin));
+    assert_eq!(job.entry.name, name);
     job
 }
 
@@ -1226,7 +1072,7 @@ fn background_transfers_leave_the_last_connection_to_the_priority_lane() {
         refresh.schedule.wait(job, 1);
     }
 
-    let load = |refresh: &Refresh| (refresh.admission.len(), refresh.schedule.waiting.len());
+    let load = |refresh: &Refresh| (refresh.admission.len(), refresh.schedule.waiting());
     refresh.admit_waiting();
     assert_eq!(
         load(&refresh),
@@ -1313,6 +1159,39 @@ fn a_transfer_overtaken_by_a_newer_zone_is_not_parsed() {
         refresh.store.load().zone_exact(&name).unwrap().soa().serial,
         5
     );
+}
+
+#[test]
+/// The NOTIFY wait grows only with checks that found nothing; one that took something answers the
+/// next NOTIFY at once, since the primary may have changed again.
+fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
+    let primary = PRIMARY.parse().unwrap();
+    let mut zones = onetdns_authority::ZoneStore::new();
+    zones.add(soa_zone("moving.test", 1, [300, 60, 86_400]));
+    let mut refresh = refresh_for(
+        vec![
+            zone_entry("moving.test", primary),
+            catalog_entry("catalog.test", primary),
+        ],
+        zones,
+        Duration::from_secs(1),
+    );
+    let newer = soa_zone("moving.test", 2, [300, 60, 86_400]);
+    let newer = SecondaryXferOutcome::Zone(Box::new(newer), SecondaryXferKind::Axfr);
+    refreshed(&mut refresh, "moving.test", Ok(newer));
+    catalog_refreshed(&mut refresh, "catalog.test", 1, &[]);
+    for origin in ["moving.test", "catalog.test"] {
+        let now = unix_now();
+        refresh.schedule.kick(&zone_name(origin), now);
+        assert_eq!(
+            refresh
+                .schedule
+                .pop_due(now)
+                .map(|job| job.entry.name.clone()),
+            Some(zone_name(origin)),
+            "새 serial을 받은 확인 뒤에는 NOTIFY를 받으면 바로 확인합니다"
+        );
+    }
 }
 
 #[test]
