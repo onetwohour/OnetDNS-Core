@@ -99,7 +99,7 @@ impl QuicService for Doq {
             }
             let auth_identity = conn.client_auth_identity().map(str::to_string);
             let job = QueryJob {
-                conn_key: intake.key().to_vec(),
+                conn_key: intake.key(),
                 epoch: intake.epoch(),
                 stream_id,
                 query,
@@ -242,7 +242,7 @@ mod tests {
     }
 
     fn doq_query(server: SocketAddr, name: &str, qtype: RecordType) -> Message {
-        doq_query_with_blackout(server, name, qtype, Duration::ZERO, random_cid())
+        doq_query_with_blackout(server, name, qtype, Duration::ZERO, random_cid().to_vec())
     }
 
     /// Loses packets for `blackout` after sending the query. `client_cid` may be zero-length.
@@ -271,7 +271,7 @@ mod tests {
         };
         let mut client = Connection::new_client(
             cfg,
-            random_cid(),
+            random_cid().to_vec(),
             client_cid,
             TransportParams::server_defaults(),
         )
@@ -371,8 +371,8 @@ mod tests {
         };
         let mut client = Connection::new_client(
             cfg,
-            random_cid(),
-            random_cid(),
+            random_cid().to_vec(),
+            random_cid().to_vec(),
             TransportParams::server_defaults(),
         )
         .unwrap();
@@ -436,8 +436,8 @@ mod tests {
         };
         let mut client = Connection::new_client(
             cfg,
-            random_cid(),
-            random_cid(),
+            random_cid().to_vec(),
+            random_cid().to_vec(),
             TransportParams::server_defaults(),
         )
         .unwrap();
@@ -500,8 +500,8 @@ mod tests {
         };
         let mut client = Connection::new_client(
             cfg,
-            random_cid(),
-            random_cid(),
+            random_cid().to_vec(),
+            random_cid().to_vec(),
             TransportParams::server_defaults(),
         )
         .unwrap();
@@ -605,7 +605,7 @@ mod tests {
             "pto.test",
             RecordType::A,
             Duration::from_millis(400),
-            random_cid(),
+            random_cid().to_vec(),
         );
         assert_eq!(resp.header.id, 0, "RFC 9250: QUIC 위 메시지 ID는 0");
         assert_eq!(resp.answers.len(), 1);

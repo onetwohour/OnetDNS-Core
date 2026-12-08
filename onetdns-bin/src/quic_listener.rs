@@ -33,6 +33,11 @@ const MAX_CONNECTIONS_PER_IP: usize = 64;
 const MIN_INITIAL_DATAGRAM: usize = 1200;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const TIMER_INTERVAL: Duration = Duration::from_millis(100);
+/// Length of the connection IDs this server issues; short header packets do not carry it.
+const LOCAL_CID_LEN: usize = 8;
+
+/// The only connection ID this server gives a connection; it sends no NEW_CONNECTION_ID.
+pub(crate) type ConnKey = [u8; LOCAL_CID_LEN];
 
 /// DoQ uses the QUIC connection as is; DoH3 adds HTTP/3 on top.
 pub(crate) trait ServerConn {
@@ -171,7 +176,7 @@ pub(crate) fn connection_survives<S: QuicService>(
 /// Hands requests from one connection to workers, tagged with the connection key and epoch so a
 /// late answer for a finished connection can be dropped.
 pub(crate) struct Intake<'a> {
-    key: &'a [u8],
+    key: ConnKey,
     /// The validated peer address.
     peer: SocketAddr,
     epoch: u64,
@@ -180,7 +185,7 @@ pub(crate) struct Intake<'a> {
 }
 
 impl Intake<'_> {
-    pub(crate) fn key(&self) -> &[u8] {
+    pub(crate) fn key(&self) -> ConnKey {
         self.key
     }
 
@@ -323,10 +328,10 @@ pub(crate) fn serve<S: QuicService>(
 }
 
 /// Must be unpredictable.
-pub(crate) fn random_cid() -> Vec<u8> {
-    let mut cid = [0u8; 8];
+pub(crate) fn random_cid() -> ConnKey {
+    let mut cid = [0u8; LOCAL_CID_LEN];
     onetdns_tls::sys::fill_random(&mut cid);
-    cid.to_vec()
+    cid
 }
 
 /// The datagram must meet the RFC minimum and the total and per-client limits must have room.
@@ -430,13 +435,13 @@ impl<S: QuicService> Listener<S> {
                     continue;
                 }
             };
-            let mut panic_key: Option<Vec<u8>> = None;
+            let mut panic_key = None;
             let packet = onetdns_core::isolation::catch_request(|| {
                 self.on_datagram(&buf[..n], peer, &mut panic_key)
             });
             if packet.is_err() {
                 if let Some(key) = panic_key {
-                    self.table.remove(&key);
+                    self.table.remove(key);
                 }
             }
         }
@@ -451,27 +456,27 @@ impl<S: QuicService> Listener<S> {
     }
 
     /// `panic_key` is set to the connection being handled, so a panic drops only that one.
-    fn on_datagram(&mut self, bytes: &[u8], peer: SocketAddr, panic_key: &mut Option<Vec<u8>>) {
+    fn on_datagram(&mut self, bytes: &[u8], peer: SocketAddr, panic_key: &mut Option<ConnKey>) {
         if qworker::is_completion_wake(peer, self.wake_source, bytes) {
             return;
         }
+        let dcid = packet::destination_connection_id(bytes, LOCAL_CID_LEN);
         // No Retry and no ACK for a dropped address. A connection it opened before the drop rule
         // applied is removed too, which stops its retransmissions.
         if (self.drops)(peer.ip()) {
-            if let Some(dcid) = packet::destination_connection_id(bytes, 8) {
-                let key = self.table.key_for(dcid);
+            if let Some(key) = dcid.and_then(|dcid| ConnKey::try_from(dcid).ok()) {
                 if self
                     .table
                     .conns
                     .get(&key)
                     .is_some_and(|entry| same_validated_path(entry.peer, peer))
                 {
-                    self.table.remove(&key);
+                    self.table.remove(key);
                 }
             }
             return;
         }
-        let Some(dcid) = packet::destination_connection_id(bytes, 8).map(<[u8]>::to_vec) else {
+        let Some(dcid) = dcid else {
             transport_observe::record_error(
                 S::NAME,
                 "packet_header",
@@ -481,18 +486,19 @@ impl<S: QuicService> Listener<S> {
             return;
         };
         let now = Instant::now();
-        let mut key = self.table.key_for(&dcid);
-        *panic_key = Some(key.clone());
-        if !self.table.conns.contains_key(&key) {
+        let known = ConnKey::try_from(dcid)
+            .ok()
+            .filter(|key| self.table.conns.contains_key(key));
+        let key = match known {
+            Some(key) => key,
             // A stopping listener takes no connection; the client resends its Initial to the next.
-            if self.draining_until.is_some() {
-                return;
-            }
-            let Some(accepted) = self.accept(bytes, peer, dcid, now, panic_key) else {
-                return;
-            };
-            key = accepted;
-        }
+            None if self.draining_until.is_some() => return,
+            None => match self.accept(bytes, peer, dcid, now) {
+                Some(key) => key,
+                None => return,
+            },
+        };
+        *panic_key = Some(key);
 
         let now_ms = self.now_ms();
         let Some(entry) = self.table.conns.get_mut(&key) else {
@@ -544,7 +550,7 @@ impl<S: QuicService> Listener<S> {
             Ok(()) if conn.is_closed() => {}
             Ok(()) => {
                 let mut intake = Intake {
-                    key: &key,
+                    key,
                     peer: entry.peer,
                     epoch: entry.epoch,
                     inflight: &mut entry.inflight,
@@ -554,7 +560,7 @@ impl<S: QuicService> Listener<S> {
             }
         }
         if !entry.settle::<S>(&self.socket, "send_datagram") {
-            self.table.retire(&key);
+            self.table.retire(key);
         }
     }
 
@@ -564,10 +570,9 @@ impl<S: QuicService> Listener<S> {
         &mut self,
         bytes: &[u8],
         peer: SocketAddr,
-        dcid: Vec<u8>,
+        dcid: &[u8],
         now: Instant,
-        panic_key: &mut Option<Vec<u8>>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<ConnKey> {
         if !packet::is_initial_packet(bytes) {
             transport_observe::record_error(
                 S::NAME,
@@ -579,7 +584,7 @@ impl<S: QuicService> Listener<S> {
             // one this server had before it restarted.
             let short_header = bytes.first().is_some_and(|first| first & 0x80 == 0);
             if let Some(reset) = short_header
-                .then(|| self.reset_key.reset_for(&dcid, bytes.len()))
+                .then(|| self.reset_key.reset_for(dcid, bytes.len()))
                 .flatten()
             {
                 if let Err(error) = self.socket.send_to(&reset, peer) {
@@ -629,8 +634,8 @@ impl<S: QuicService> Listener<S> {
             );
             return None;
         };
-        let local_cid = header.dcid.to_vec();
-        *panic_key = Some(local_cid.clone());
+        // The token named a Retry connection ID this listener issued, so the length fits.
+        let key = ConnKey::try_from(header.dcid).ok()?;
         let Some(memory) = QuicMemoryLease::try_new(self.control.memory_budget().clone()) else {
             transport_observe::record_error(
                 S::NAME,
@@ -646,16 +651,12 @@ impl<S: QuicService> Listener<S> {
         };
         let mut transport = self.base_tp.clone();
         transport.original_destination_connection_id = Some(original_dcid);
-        transport.retry_source_connection_id = Some(local_cid.clone());
-        transport.stateless_reset_token = Some(self.reset_key.token(&local_cid));
-        let conn = Connection::new_server(
-            self.tls.load().as_arc().clone(),
-            local_cid.clone(),
-            transport,
-        );
+        transport.retry_source_connection_id = Some(key.to_vec());
+        transport.stateless_reset_token = Some(self.reset_key.token(&key));
+        let conn =
+            Connection::new_server(self.tls.load().as_arc().clone(), key.to_vec(), transport);
         self.table.insert(
-            dcid,
-            local_cid.clone(),
+            key,
             ConnEntry {
                 state: ConnState::Open(S::Conn::from_quic(conn)),
                 peer,
@@ -666,7 +667,7 @@ impl<S: QuicService> Listener<S> {
             },
         );
         self.next_epoch = self.next_epoch.wrapping_add(1);
-        Some(local_cid)
+        Some(key)
     }
 }
 

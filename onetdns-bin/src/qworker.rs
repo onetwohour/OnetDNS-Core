@@ -16,12 +16,13 @@ use onetdns_proto::{Message, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transmit, Transport as RtTransport};
 
 use crate::native::NativeServer;
+use crate::quic_listener::ConnKey;
 
 pub const MAX_INFLIGHT_PER_CONN: usize = 256;
 
 #[derive(Debug)]
 pub struct QueryJob {
-    pub conn_key: Vec<u8>,
+    pub conn_key: ConnKey,
     /// Tells late answers for a finished connection apart.
     pub epoch: u64,
     pub stream_id: u64,
@@ -38,7 +39,7 @@ pub struct QueryJob {
 
 #[derive(Debug)]
 pub struct QueryDone {
-    pub conn_key: Vec<u8>,
+    pub conn_key: ConnKey,
     pub epoch: u64,
     pub stream_id: u64,
     /// None when no answer could be made.
@@ -368,7 +369,7 @@ mod tests {
 
     fn job(id: u8) -> QueryJob {
         QueryJob {
-            conn_key: vec![id],
+            conn_key: [id; 8],
             epoch: 1,
             stream_id: id as u64,
             query: vec![id, id, id],
@@ -415,7 +416,7 @@ mod tests {
     #[test]
     fn slow_job_does_not_stall_fast_jobs() {
         let resolve: ResolveFn = Arc::new(|j: &QueryJob| {
-            if j.conn_key == [0xFF] {
+            if j.conn_key == [0xFF; 8] {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             Some(ResolvedAnswer {
@@ -425,7 +426,7 @@ mod tests {
         });
         let pool = WorkerPool::new(resolve, 2, 32, None).unwrap();
         pool.submit(QueryJob {
-            conn_key: vec![0xFF],
+            conn_key: [0xFF; 8],
             ..job(1)
         })
         .expect("submit slow");
@@ -438,7 +439,7 @@ mod tests {
             let mut out = Vec::new();
             pool.drain_done(&mut out);
             for d in out {
-                if d.conn_key != [0xFF] {
+                if d.conn_key != [0xFF; 8] {
                     fast += 1;
                 }
             }

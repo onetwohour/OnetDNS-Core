@@ -1,5 +1,5 @@
-//! The connections one listener holds: open ones, closing ones that still answer late packets,
-//! the connection IDs that lead to them, and the connection count per client.
+//! The connections one listener holds: open ones, closing ones that still answer late packets, and
+//! the connection count per client.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -10,7 +10,7 @@ use onetdns_core::shrink_if_sparse;
 use onetdns_quic::ClosePeriod;
 
 use super::{
-    connection_survives, random_cid, Abandon, QuicService, ServerConn, IDLE_TIMEOUT,
+    connection_survives, random_cid, Abandon, ConnKey, QuicService, ServerConn, IDLE_TIMEOUT,
     MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP,
 };
 use crate::quic_memory::QuicMemoryLease;
@@ -77,11 +77,9 @@ impl<C: ServerConn> ConnEntry<C> {
     }
 }
 
-/// The three maps are always updated together.
+/// `clients` counts the peers in `conns`, so the two are always updated together.
 pub(super) struct ConnTable<S: QuicService> {
-    pub(super) conns: HashMap<Vec<u8>, ConnEntry<S::Conn>>,
-    /// Destination connection ID of a packet to the connection key.
-    pub(super) aliases: HashMap<Vec<u8>, Vec<u8>>,
+    pub(super) conns: HashMap<ConnKey, ConnEntry<S::Conn>>,
     pub(super) clients: ClientCounts,
 }
 
@@ -89,29 +87,19 @@ impl<S: QuicService> ConnTable<S> {
     pub(super) fn new() -> Self {
         Self {
             conns: HashMap::new(),
-            aliases: HashMap::new(),
             clients: ClientCounts::new(MAX_CONNECTIONS_PER_IP, MAX_CONNECTIONS),
         }
     }
 
-    pub(super) fn key_for(&self, dcid: &[u8]) -> Vec<u8> {
-        self.aliases
-            .get(dcid)
-            .cloned()
-            .unwrap_or_else(|| dcid.to_vec())
-    }
-
-    pub(super) fn insert(&mut self, dcid: Vec<u8>, key: Vec<u8>, entry: ConnEntry<S::Conn>) {
+    pub(super) fn insert(&mut self, key: ConnKey, entry: ConnEntry<S::Conn>) {
         self.clients.add(entry.peer.ip());
-        self.conns.insert(key.clone(), entry);
-        self.aliases.insert(dcid, key);
+        self.conns.insert(key, entry);
     }
 
-    pub(super) fn remove(&mut self, key: &[u8]) {
-        if let Some(entry) = self.conns.remove(key) {
+    pub(super) fn remove(&mut self, key: ConnKey) {
+        if let Some(entry) = self.conns.remove(&key) {
             self.clients.remove(entry.peer.ip());
         }
-        self.aliases.retain(|_, primary| primary.as_slice() != key);
         self.shrink();
     }
 
@@ -119,8 +107,8 @@ impl<S: QuicService> ConnTable<S> {
     /// The lease shrinks to match; if the close datagram needs more and the budget refuses, the
     /// current lease stays, which the base charge covers. Called on an open connection, it removes
     /// it.
-    pub(super) fn retire(&mut self, key: &[u8]) {
-        let Some(mut entry) = self.conns.remove(key) else {
+    pub(super) fn retire(&mut self, key: ConnKey) {
+        let Some(mut entry) = self.conns.remove(&key) else {
             return;
         };
         let period = match entry.state {
@@ -129,12 +117,12 @@ impl<S: QuicService> ConnTable<S> {
         };
         let Some(period) = period else {
             self.clients.remove(entry.peer.ip());
-            self.remove(key);
+            self.shrink();
             return;
         };
         entry.memory.refresh(period.retained_bytes());
         entry.state = ConnState::Closing(period);
-        self.conns.insert(key.to_vec(), entry);
+        self.conns.insert(key, entry);
     }
 
     /// Drops idle connections without notice, as RFC 9000 idle timeout does. Closing connections
@@ -143,8 +131,6 @@ impl<S: QuicService> ConnTable<S> {
         let now = Instant::now();
         self.conns
             .retain(|_, entry| now.duration_since(entry.last) < IDLE_TIMEOUT);
-        self.aliases
-            .retain(|_, primary| self.conns.contains_key(primary));
         self.clients.clear();
         for entry in self.conns.values() {
             self.clients.add(entry.peer.ip());
@@ -156,17 +142,15 @@ impl<S: QuicService> ConnTable<S> {
     /// could not be trusted.
     pub(super) fn clear(&mut self) {
         self.conns.clear();
-        self.aliases.clear();
         self.clients.clear();
     }
 
     fn shrink(&mut self) {
         shrink_if_sparse(&mut self.conns);
-        shrink_if_sparse(&mut self.aliases);
         self.clients.shrink();
     }
 
-    pub(super) fn unique_cid(&self) -> Vec<u8> {
+    pub(super) fn unique_cid(&self) -> ConnKey {
         loop {
             let cid = random_cid();
             if !self.conns.contains_key(&cid) {
@@ -183,7 +167,7 @@ impl<S: QuicService> ConnTable<S> {
         done: &mut Vec<QueryDone>,
         now_ms: u64,
     ) {
-        let mut closed: Vec<Vec<u8>> = Vec::new();
+        let mut closed = Vec::new();
         for d in done.drain(..) {
             let Some(entry) = self.conns.get_mut(&d.conn_key) else {
                 continue;
@@ -211,7 +195,7 @@ impl<S: QuicService> ConnTable<S> {
             }
         }
         for key in closed {
-            self.retire(&key);
+            self.retire(key);
         }
     }
 
@@ -225,21 +209,21 @@ impl<S: QuicService> ConnTable<S> {
                     conn.set_now(now_ms);
                     conn.on_timeout(now_ms);
                     if !entry.settle::<S>(socket, "timeout_send") {
-                        closed.push(key.clone());
+                        closed.push(*key);
                     }
                 }
                 ConnState::Closing(period) => {
                     if period.is_over(now_ms) {
-                        ended.push(key.clone());
+                        ended.push(*key);
                     }
                 }
             }
         }
         for key in closed {
-            self.retire(&key);
+            self.retire(key);
         }
         for key in ended {
-            self.remove(&key);
+            self.remove(key);
         }
     }
 
@@ -256,11 +240,11 @@ impl<S: QuicService> ConnTable<S> {
                 S::abandon(conn, Abandon::Shutdown);
             }
             if !entry.settle::<S>(socket, "shutdown_send") {
-                closed.push(key.clone());
+                closed.push(*key);
             }
         }
         for key in closed {
-            self.retire(&key);
+            self.retire(key);
         }
     }
 
@@ -279,10 +263,10 @@ impl<S: QuicService> ConnTable<S> {
             conn.set_now(now_ms);
             S::abandon(conn, Abandon::Shutdown);
             flush(conn, entry.peer, socket, S::NAME, "shutdown_send");
-            closed.push(key.clone());
+            closed.push(*key);
         }
         for key in closed {
-            self.retire(&key);
+            self.retire(key);
         }
         open
     }

@@ -23,18 +23,13 @@ fn initial_admission_requires_rfc_size_and_preserves_fair_share() {
 fn base_charge_covers_sparse_listener_table_slots() {
     let entry = std::mem::size_of::<ConnEntry<Connection>>()
         .max(std::mem::size_of::<ConnEntry<H3Connection>>());
-    let connection_slot = std::mem::size_of::<Vec<u8>>()
+    let connection_slot = std::mem::size_of::<ConnKey>()
         .saturating_add(entry)
         .saturating_add(1);
-    let alias_slot = std::mem::size_of::<(Vec<u8>, Vec<u8>)>().saturating_add(1);
     let peer_slot = std::mem::size_of::<(IpAddr, usize)>()
         .saturating_add(std::mem::size_of::<(u64, usize)>())
         .saturating_add(2);
-    let conservative = connection_slot
-        .saturating_add(alias_slot)
-        .saturating_add(peer_slot)
-        .saturating_mul(4)
-        .saturating_add(3 * 64);
+    let conservative = connection_slot.saturating_add(peer_slot).saturating_mul(4);
     assert!(
         conservative <= crate::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
         "sparse listener tables need {conservative}B per active connection"
@@ -42,7 +37,7 @@ fn base_charge_covers_sparse_listener_table_slots() {
 }
 
 /// Also the destination connection ID the client picks.
-const SERVER_KEY: &[u8] = b"SERVERID";
+const SERVER_KEY: ConnKey = *b"SERVERID";
 
 fn server_config(alpn: &[u8]) -> Arc<ServerConfig> {
     let (certs, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
@@ -137,8 +132,7 @@ fn conn_table<S: QuicService<Conn = Connection>>(
 ) -> ConnTable<S> {
     let mut table = ConnTable::<S>::new();
     table.insert(
-        SERVER_KEY.to_vec(),
-        SERVER_KEY.to_vec(),
+        SERVER_KEY,
         ConnEntry {
             state: ConnState::Open(server),
             peer,
@@ -231,7 +225,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     let mut done: Vec<QueryDone> = [0, 4]
         .into_iter()
         .map(|stream_id| QueryDone {
-            conn_key: SERVER_KEY.to_vec(),
+            conn_key: SERVER_KEY,
             epoch: 7,
             stream_id,
             wire: Some(answer.clone()),
@@ -241,7 +235,7 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     table.apply_completions(&socket, &mut done, 0);
     let entry = table
         .conns
-        .get(SERVER_KEY)
+        .get(&SERVER_KEY)
         .expect("끝난 스트림에 실을 수 없는 답 하나 때문에 연결을 버렸습니다");
     assert_eq!(entry.inflight, 0);
 
@@ -338,7 +332,7 @@ fn closed_connection_stays_until_its_closing_period_ends() {
     table.drive_timeouts(&socket, 0);
     let entry = table
         .conns
-        .get(SERVER_KEY)
+        .get(&SERVER_KEY)
         .expect("closing 기간이 끝나기 전에 연결을 버렸습니다");
     assert!(
         matches!(entry.state, ConnState::Closing(_)),
@@ -357,7 +351,7 @@ fn closed_connection_stays_until_its_closing_period_ends() {
         table.conns.is_empty(),
         "closing 기간이 끝난 연결이 남았습니다"
     );
-    assert!(table.aliases.is_empty() && table.clients.is_empty());
+    assert!(table.clients.is_empty());
     assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
 }
 
@@ -376,7 +370,7 @@ fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     let mut answer = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A);
     answer.header.response = true;
     let mut done = vec![QueryDone {
-        conn_key: SERVER_KEY.to_vec(),
+        conn_key: SERVER_KEY,
         epoch: 7,
         stream_id: 0,
         wire: Some(answer.try_encode().unwrap()),
@@ -385,7 +379,7 @@ fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     table.apply_completions(&socket, &mut done, 0);
     let entry = table
         .conns
-        .get(SERVER_KEY)
+        .get(&SERVER_KEY)
         .expect("늦은 응답 때문에 closing 기간이 끝나기 전에 연결을 버렸습니다");
     assert_eq!(entry.inflight, 0);
     assert_eq!(
@@ -417,7 +411,7 @@ fn late_packet_to_a_closing_connection_gets_the_close_again() {
     }
 
     assert!(
-        listener.table.conns.contains_key(SERVER_KEY),
+        listener.table.conns.contains_key(&SERVER_KEY),
         "closing 기간 중인 연결을 버렸습니다"
     );
     assert_eq!(
@@ -527,7 +521,7 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
     let entry = listener
         .table
         .conns
-        .get(SERVER_KEY)
+        .get(&SERVER_KEY)
         .expect("closing 기간이 끝나기 전에 연결을 버렸습니다");
     assert!(
         matches!(entry.state, ConnState::Closing(_)),
@@ -535,7 +529,7 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
     );
 
     let mut late = vec![0x40];
-    late.extend_from_slice(SERVER_KEY);
+    late.extend_from_slice(&SERVER_KEY);
     late.resize(100, 0);
     listener.on_datagram(&late, peer, &mut None);
     assert_eq!(
@@ -623,8 +617,7 @@ fn an_ipv6_prefix_shares_one_connection_budget() {
     );
     let (_second_client, second) = handshaked_pair(b"doq");
     table.insert(
-        b"second".to_vec(),
-        b"second".to_vec(),
+        *b"SECONDID",
         ConnEntry {
             state: ConnState::Open(second),
             peer: "[2001:db8::2]:4433".parse().unwrap(),
@@ -643,13 +636,13 @@ fn an_ipv6_prefix_shares_one_connection_budget() {
         "같은 /64 의 다른 주소로 절반을 넘겨 받으면 안 됩니다"
     );
     assert!(table.clients.allows("2001:db8:0:1::1".parse().unwrap()));
-    table.remove(b"second");
+    table.remove(*b"SECONDID");
     assert!(table.clients.allows("2001:db8::ffff:3".parse().unwrap()));
 }
 
 #[test]
-/// A connection idle for IDLE_TIMEOUT goes with its aliases, its client count and its memory
-/// share; one idle for just under it stays.
+/// A connection idle for IDLE_TIMEOUT goes with its client count and its memory share; one idle
+/// for just under it stays.
 fn idle_sweep_drops_stale_connections_with_all_their_state() {
     let budget = Arc::new(QuicMemoryBudget::default());
     let stale_peer: SocketAddr = "192.0.2.1:4433".parse().unwrap();
@@ -659,14 +652,10 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
 
     let (_stale_client, stale) = handshaked_pair(b"doq");
     let mut table = conn_table::<Probe>(stale, stale_peer, budget.clone(), 0);
-    table.conns.get_mut(SERVER_KEY).unwrap().last = ago(IDLE_TIMEOUT);
-    table
-        .aliases
-        .insert(b"stale-alias".to_vec(), SERVER_KEY.to_vec());
+    table.conns.get_mut(&SERVER_KEY).unwrap().last = ago(IDLE_TIMEOUT);
     let (_recent_client, recent) = handshaked_pair(b"doq");
     table.insert(
-        b"recent".to_vec(),
-        b"recent".to_vec(),
+        *b"RECENTID",
         ConnEntry {
             state: ConnState::Open(recent),
             peer: recent_peer,
@@ -687,14 +676,9 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
 
     table.evict_idle();
     assert_eq!(
-        table.conns.keys().cloned().collect::<Vec<_>>(),
-        vec![b"recent".to_vec()],
+        table.conns.keys().copied().collect::<Vec<_>>(),
+        vec![*b"RECENTID"],
         "오래 쉰 연결만 버려야 합니다"
-    );
-    assert_eq!(
-        table.aliases.values().cloned().collect::<Vec<_>>(),
-        vec![b"recent".to_vec()],
-        "버린 연결의 별칭이 남았습니다"
     );
     assert!(
         table.clients.allows(stale_peer.ip()),
@@ -740,10 +724,6 @@ fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     assert!(
         listener.table.conns.is_empty(),
         "쉬는 시간이 지난 연결이 남았습니다"
-    );
-    assert!(
-        listener.table.aliases.is_empty(),
-        "버린 연결의 별칭이 남았습니다"
     );
     assert!(
         listener.table.clients.is_empty(),

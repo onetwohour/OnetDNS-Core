@@ -113,7 +113,7 @@ impl QuicService for Doh3 {
                 }
             };
             let job = QueryJob {
-                conn_key: intake.key().to_vec(),
+                conn_key: intake.key(),
                 epoch: intake.epoch(),
                 stream_id: r.stream_id,
                 query: r.wire,
@@ -274,8 +274,8 @@ mod tests {
         };
         let mut client = Connection::new_client(
             cfg,
-            random_cid(),
-            random_cid(),
+            random_cid().to_vec(),
+            random_cid().to_vec(),
             TransportParams::server_defaults(),
         )
         .unwrap();
