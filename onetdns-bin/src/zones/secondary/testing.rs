@@ -33,10 +33,7 @@ pub(super) fn admitted_xfr(
     current: Option<onetdns_authority::Zone>,
     timeout: Duration,
 ) -> Result<PreparedXfrIo, String> {
-    let job = SecondaryRefreshJob {
-        had_zone: current.is_some(),
-        ..SecondaryRefreshJob::new(Arc::new(zone_entry(origin, address)), true)
-    };
+    let job = SecondaryRefreshJob::new(Arc::new(zone_entry(origin, address)), true);
     let mut admission = SecondaryXfrAdmission::default();
     admission
         .start(job, 1, current, &[], timeout)

@@ -1195,44 +1195,79 @@ fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
 }
 
 #[test]
-fn a_held_zone_expires_after_expire_seconds_without_a_successful_refresh() {
+fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
+    let (primary, server) = secondary_soa_test_server(Duration::ZERO, None);
     let mut zones = onetdns_authority::ZoneStore::new();
+    zones.add(soa_zone("cached.test", 1, [300, 60, 600]));
     zones.add(soa_zone("expiring.test", 1, [300, 60, 600]));
+    zones.add(soa_zone("exported.test", 1, [300, 60, 600]));
+    zones.add(soa_zone("short.test", 1, [300, 60, 100]));
     let mut refresh = refresh_for(
-        vec![zone_entry("expiring.test", PRIMARY.parse().unwrap())],
+        vec![
+            zone_entry("cached.test", PRIMARY.parse().unwrap()),
+            zone_entry("expiring.test", primary),
+            catalog_entry("exported.test", PRIMARY.parse().unwrap()),
+            zone_entry("short.test", PRIMARY.parse().unwrap()),
+        ],
         zones,
-        Duration::from_secs(1),
+        Duration::from_secs(5),
     );
-    let name = onetdns_proto::Name::from_str("expiring.test").unwrap();
-    let served = |refresh: &Refresh| refresh.store.load().zone_exact(&name).is_some();
-    let refused = || Err("refused".to_string());
-    let long_ago = |refresh: &mut Refresh| {
+    let served = |refresh: &Refresh, origin: &str| {
         refresh
-            .schedule
-            .zones
-            .get_mut(&zone_name("expiring.test"))
-            .unwrap()
-            .last_ok = 0;
+            .store
+            .load()
+            .zone_exact(&zone_name(origin))
+            .is_some()
     };
+    let held_since =
+        |refresh: &Refresh, origin: &str| refresh.schedule.zones[&zone_name(origin)].last_ok;
 
-    long_ago(&mut refresh);
     refreshed(
         &mut refresh,
         "expiring.test",
         Ok(SecondaryXferOutcome::UpToDate),
     );
-    refreshed(&mut refresh, "expiring.test", refused());
+    let mut out = take(&mut refresh, "expiring.test");
+    refresh.sync(&mut out, &refresh.store.load());
+    assert!(refresh.prober.start(out, &[], refresh.timeout).is_ok());
+    let added = held_since(&refresh, "short.test");
+    refresh.expire(added + 360);
     assert!(
-        served(&refresh),
-        "expire 는 마지막으로 성공한 갱신 시각부터 셉니다"
+        served(&refresh, "short.test"),
+        "expire 가 refresh 와 retry 를 더한 것보다 짧으면, 예정된 확인 사이에 만료하지 않도록 그만큼 늘려 잡습니다"
+    );
+    refresh.expire(added + 361);
+    assert!(!served(&refresh, "short.test"));
+    refresh.expire(held_since(&refresh, "cached.test") + 600);
+    assert!(
+        served(&refresh, "cached.test") && served(&refresh, "expiring.test"),
+        "expire 가 지나기 전에는 계속 답합니다"
+    );
+    refresh.expire(held_since(&refresh, "expiring.test") + 601);
+    assert!(
+        !served(&refresh, "cached.test") && !served(&refresh, "expiring.test"),
+        "확인을 한 번도 하지 않았거나 확인이 돌아오지 않아도, expire 가 지나면 그 영역에 더는 답하지 않습니다"
+    );
+    assert!(
+        served(&refresh, "exported.test"),
+        "받는 카탈로그는 영역으로 두지 않으므로, 이름이 같은 영역을 만료시키지 않습니다"
     );
 
-    long_ago(&mut refresh);
-    refreshed(&mut refresh, "expiring.test", refused());
-    assert!(
-        !served(&refresh),
-        "성공한 갱신 없이 expire 가 지나면 그 영역에 더는 답하지 않습니다"
-    );
+    let mut done = Vec::new();
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    while refresh.schedule.waiting() == 0 {
+        assert!(
+            done.is_empty(),
+            "만료한 뒤에 돌아온 답은 serial 이 같아도 영역을 다시 받게 합니다"
+        );
+        assert!(
+            std::time::Instant::now() < limit,
+            "SOA 답이 오지 않았습니다"
+        );
+        refresh.collect_probes(&mut done);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    server.join().unwrap();
 }
 
 #[test]

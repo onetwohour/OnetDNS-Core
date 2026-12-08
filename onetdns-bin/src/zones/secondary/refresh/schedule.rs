@@ -42,6 +42,9 @@ pub(super) struct Tracked {
     arrival: u64,
     stage: Stage,
     pub(super) last_ok: u64,
+    /// The held zone is dropped once this time has passed; listed in `Schedule::expiring`. None
+    /// while nothing is held.
+    expires: Option<u64>,
     /// NOTIFY arrived: the next job goes first, and the zone is checked again once the job out
     /// returns.
     urgent: bool,
@@ -61,36 +64,62 @@ impl Tracked {
     fn owns(&self, job: &SecondaryRefreshJob) -> bool {
         Arc::ptr_eq(&self.entry, &job.entry)
     }
+
+    /// The held zone expires `expire` seconds after the last check that succeeded; `None` when
+    /// nothing is held.
+    fn expire_after(
+        &mut self,
+        expiring: &mut BTreeMap<(u64, u64), Arc<XferEntry>>,
+        expire: Option<u64>,
+    ) {
+        if let Some(at) = self.expires.take() {
+            expiring.remove(&(at, self.arrival));
+        }
+        self.expires = expire.map(|expire| self.last_ok.saturating_add(expire));
+        if let Some(at) = self.expires {
+            expiring.insert((at, self.arrival), self.entry.clone());
+        }
+    }
 }
 
-/// Every zone's stage. Idle zones are kept in check order and waiting transfers in lane order, so a
-/// tick touches only the zones that are due, not every zone a catalog lists.
+/// Every zone's stage. Idle zones are kept in check order, held zones in expiry order, and waiting
+/// transfers in lane order, so a tick touches only the zones that are due, not every zone a catalog
+/// lists.
 #[derive(Default)]
 pub(super) struct Schedule {
     pub(super) zones: HashMap<Name, Tracked>,
     due: BTreeMap<(u64, u64), Arc<XferEntry>>,
+    /// Kept apart from checks, so a zone whose checks cannot finish still expires on time.
+    expiring: BTreeMap<(u64, u64), Arc<XferEntry>>,
     waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, u32)>,
     arrivals: u64,
 }
 
 impl Schedule {
-    pub(super) fn add(&mut self, entry: Arc<XferEntry>, next_check: u64, last_ok: u64) {
+    /// `expire` is the SOA expire of the zone held, if one is.
+    pub(super) fn add(
+        &mut self,
+        entry: Arc<XferEntry>,
+        next_check: u64,
+        last_ok: u64,
+        expire: Option<u64>,
+    ) {
         self.arrivals += 1;
         let arrival = self.arrivals;
         self.due.insert((next_check, arrival), entry.clone());
-        self.zones.insert(
-            entry.name.clone(),
-            Tracked {
-                entry,
-                arrival,
-                stage: Stage::Idle(next_check),
-                last_ok,
-                urgent: false,
-                notify_at: 0,
-                notify_wait: 0,
-                catalog_serial: None,
-            },
-        );
+        let mut zone = Tracked {
+            entry: entry.clone(),
+            arrival,
+            stage: Stage::Idle(next_check),
+            last_ok,
+            expires: None,
+            urgent: false,
+            notify_at: 0,
+            notify_wait: 0,
+            catalog_serial: None,
+        };
+        zone.expire_after(&mut self.expiring, expire);
+        self.zones.insert(entry.name.clone(), zone);
     }
 
     pub(super) fn len(&self) -> usize {
@@ -130,6 +159,19 @@ impl Schedule {
             entry,
             std::mem::take(&mut zone.urgent),
         ))
+    }
+
+    /// The next held zone past its expiry at `now`; it no longer counts as held.
+    pub(super) fn pop_expired(&mut self, now: u64) -> Option<Arc<XferEntry>> {
+        let (&(at, _), _) = self.expiring.first_key_value()?;
+        if at >= now {
+            return None;
+        }
+        let (_, entry) = self.expiring.pop_first()?;
+        if let Some(zone) = self.zones.get_mut(&entry.name) {
+            zone.expires = None;
+        }
+        Some(entry)
     }
 
     pub(super) fn wait(&mut self, mut job: SecondaryRefreshJob, remote_serial: u32) {
@@ -194,12 +236,14 @@ impl Schedule {
     }
 
     /// Idle again: checked after `delay`, or at `notify_at` if NOTIFY arrived while the job was out.
+    /// `expire` is the SOA expire of the zone held now, if one is.
     pub(super) fn finish(
         &mut self,
         job: &SecondaryRefreshJob,
         now: u64,
         checked: Checked,
         delay: u64,
+        expire: Option<u64>,
     ) {
         let Some(zone) = self
             .zones
@@ -222,12 +266,14 @@ impl Schedule {
         if checked != Checked::Failed {
             zone.last_ok = now;
         }
+        zone.expire_after(&mut self.expiring, expire);
         zone.stage = Stage::Idle(next_check);
         self.due
             .insert((next_check, zone.arrival), zone.entry.clone());
     }
 
-    /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting`.
+    /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting` and in
+    /// `expiring`.
     pub(super) fn remove_members(
         &mut self,
         catalog: &Name,
@@ -246,6 +292,9 @@ impl Schedule {
             .into_iter()
             .filter_map(|origin| {
                 let zone = self.zones.remove(&origin)?;
+                if let Some(at) = zone.expires {
+                    self.expiring.remove(&(at, zone.arrival));
+                }
                 match zone.stage {
                     Stage::Idle(at) => {
                         self.due.remove(&(at, zone.arrival));

@@ -73,6 +73,28 @@ fn secondary_refresh_parallelism(entries: usize) -> usize {
     entries.clamp(1, SECONDARY_REFRESH_MAX_IN_FLIGHT)
 }
 
+/// Seconds until the next check after one that succeeded.
+fn refresh_delay(refresh: u64) -> u64 {
+    refresh.clamp(15, 86_400)
+}
+
+/// Seconds until the next check after one that failed.
+fn retry_delay(retry: u64) -> u64 {
+    retry.clamp(15, 3_600)
+}
+
+/// How long the zone held for `entry` is served without a check that succeeds: its SOA expire,
+/// but no less than a refresh and a retry, so it cannot expire between the checks scheduled to
+/// keep it. A catalog is not held as a zone.
+fn held_expire(store: &ZoneStore, entry: &XferEntry) -> Option<u64> {
+    if entry.is_catalog() {
+        return None;
+    }
+    let soa = store.zone_exact(&entry.name)?.soa();
+    let checks = refresh_delay(u64::from(soa.refresh)) + retry_delay(u64::from(soa.retry));
+    Some(u64::from(soa.expire).max(checks))
+}
+
 fn run_prepared_secondary_transfer(
     entry: &XferEntry,
     current: Option<&Zone>,
@@ -154,6 +176,7 @@ impl Refresh {
     ) -> std::io::Result<Refresh> {
         let prober = SecondarySoaProber::new(&entries)?;
         let now = unix_now();
+        let held = store.load();
         let mut schedule = Schedule::default();
         for entry in entries {
             let last_ok = entry
@@ -161,7 +184,8 @@ impl Refresh {
                 .as_deref()
                 .and_then(secondary_last_refresh)
                 .unwrap_or(now);
-            schedule.add(Arc::new(entry), now, last_ok);
+            let expire = held_expire(&held, &entry);
+            schedule.add(Arc::new(entry), now, last_ok, expire);
         }
         Ok(Refresh {
             store,
@@ -188,6 +212,7 @@ impl Refresh {
         );
         while !shutdown.load(Ordering::Relaxed) {
             let mut done = Vec::new();
+            self.expire(unix_now());
             self.collect_probes(&mut done);
             self.collect_admissions(&mut done);
             self.reap_parsers(&mut done);
@@ -205,35 +230,55 @@ impl Refresh {
     }
 
     /// Brings the job up to the zone held now: its serial, and its SOA timers once there is one.
-    /// Returns that zone; a catalog is not held as a zone.
+    /// A job for a zone not held goes first. Returns that zone; a catalog is not held as a zone.
     fn sync<'s>(&self, job: &mut SecondaryRefreshJob, store: &'s ZoneStore) -> Option<&'s Zone> {
-        if job.entry.is_catalog() {
+        let held = if job.entry.is_catalog() {
             job.current_serial = self
                 .schedule
                 .current(job)
                 .and_then(|catalog| catalog.catalog_serial);
-            return None;
-        }
-        let held = store.zone_exact(&job.entry.name);
-        job.current_serial = held.map(|zone| zone.soa().serial);
-        job.had_zone = held.is_some();
-        if let Some(zone) = held {
-            let soa = zone.soa();
-            job.refresh = soa.refresh as u64;
-            job.retry = soa.retry as u64;
-            job.expire = soa.expire as u64;
-        }
+            None
+        } else {
+            let held = store.zone_exact(&job.entry.name);
+            job.current_serial = held.map(|zone| zone.soa().serial);
+            if let Some(zone) = held {
+                let soa = zone.soa();
+                job.refresh = soa.refresh as u64;
+                job.retry = soa.retry as u64;
+            }
+            held
+        };
+        job.priority |= job.current_serial.is_none();
         held
     }
 
-    /// A newer serial queues a transfer; any other answer is done.
+    /// Stops answering for held zones past their expiry, whether or not their checks could finish.
+    fn expire(&mut self, now: u64) {
+        let mut expired = Vec::new();
+        while let Some(entry) = self.schedule.pop_expired(now) {
+            expired.push(entry.name.clone());
+        }
+        let Some(first) = expired.first() else {
+            return;
+        };
+        remove_zones(&self.store, &mut self.journal.lock_recover(), &expired);
+        onetdns_core::warn!(event = "authority.secondary_expired", origin = %first.to_ascii_lower(), count = expired.len(), "Secondary zones expired without a successful refresh; no longer answering for them");
+    }
+
+    /// A newer serial queues a transfer; any other answer is done. The serial held is read again,
+    /// as the zone may have expired while the query was out.
     fn collect_probes(&mut self, done: &mut Vec<Done>) {
-        for SecondarySoaProbeResult { job, result } in self.prober.poll(&self.tsig_keys) {
+        let store = self.store.load();
+        for SecondarySoaProbeResult { mut job, result } in self.prober.poll(&self.tsig_keys) {
             match result {
-                Ok(remote_serial) if secondary_needs_transfer(&job, remote_serial) => {
-                    self.schedule.wait(job, remote_serial)
+                Ok(remote_serial) => {
+                    self.sync(&mut job, &store);
+                    if secondary_needs_transfer(&job, remote_serial) {
+                        self.schedule.wait(job, remote_serial);
+                    } else {
+                        done.push((job, Ok(SecondaryXferOutcome::UpToDate)));
+                    }
                 }
-                Ok(_) => done.push((job, Ok(SecondaryXferOutcome::UpToDate))),
                 Err(error) => done.push((job, Err(error))),
             }
         }
@@ -267,7 +312,6 @@ impl Refresh {
         let store = self.store.load();
         while let Some(mut job) = self.schedule.pop_due(now) {
             self.sync(&mut job, &store);
-            job.priority |= job.current_serial.is_none();
             if let Err(error) = self.prober.start(job, &self.tsig_keys, self.timeout) {
                 let (job, error) = *error;
                 done.push((job, Err(error)));
@@ -388,9 +432,9 @@ impl Refresh {
         mut job: SecondaryRefreshJob,
         result: Result<SecondaryXferOutcome, String>,
     ) {
-        let Some(last_ok) = self.schedule.current(&job).map(|zone| zone.last_ok) else {
+        if !self.schedule.is_current(&job) {
             return;
-        };
+        }
         if let Ok(SecondaryXferOutcome::NeedsFullTransfer { remote_serial }) = &result {
             if !job.force_axfr {
                 onetdns_core::info!(event = "authority.secondary_ixfr_notimp", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "Primary does not support IXFR; falling back to AXFR");
@@ -440,20 +484,14 @@ impl Refresh {
                     onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %job.entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save secondary zone refresh state");
                 }
             }
-        } else if job.had_zone && now.saturating_sub(last_ok) > job.expire {
-            remove_zones(
-                &self.store,
-                &mut self.journal.lock_recover(),
-                std::slice::from_ref(&job.entry.name),
-            );
-            onetdns_core::warn!(event = "authority.secondary_expired", origin = %job.entry.name.to_ascii_lower(), "Secondary zone expired; no longer answering for it");
         }
         let delay = if checked == Checked::Failed {
-            job.retry.clamp(15, 3_600)
+            retry_delay(job.retry)
         } else {
-            refresh.clamp(15, 86_400)
+            refresh_delay(refresh)
         };
-        self.schedule.finish(&job, now, checked, delay);
+        let expire = held_expire(&self.store.load(), &job.entry);
+        self.schedule.finish(&job, now, checked, delay, expire);
     }
 
     /// Saves the zone to its cache file, if it has one, then serves it. False when it could not be
@@ -535,7 +573,7 @@ impl Refresh {
                         tsig_key: catalog.entry.tsig_key.clone(),
                         role: XferRole::Member(owner.clone()),
                     };
-                    self.schedule.add(Arc::new(entry), now, now);
+                    self.schedule.add(Arc::new(entry), now, now, None);
                 }
             }
         }

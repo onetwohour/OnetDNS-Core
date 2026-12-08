@@ -37,7 +37,6 @@ fn forced_axfr_retry_ignores_the_ixfr_base_zone() {
     let entry = Arc::new(zone_entry("ix-forced.test", address));
     let job = |force_axfr| SecondaryRefreshJob {
         current_serial: Some(40),
-        had_zone: true,
         force_axfr,
         ..SecondaryRefreshJob::new(entry.clone(), true)
     };

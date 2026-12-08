@@ -60,12 +60,9 @@ impl XferEntry {
 struct SecondaryRefreshJob {
     entry: Arc<XferEntry>,
     current_serial: Option<u32>,
-    had_zone: bool,
     refresh: u64,
     retry: u64,
-    /// The held zone is dropped past this.
-    expire: u64,
-    /// Set by NOTIFY, and while the zone is not held yet.
+    /// Set by NOTIFY, and while the zone is not held.
     priority: bool,
     /// A NOTIFY asked for this check.
     notified: bool,
@@ -78,10 +75,8 @@ impl SecondaryRefreshJob {
         SecondaryRefreshJob {
             entry,
             current_serial: None,
-            had_zone: false,
             refresh: 300,
             retry: 60,
-            expire: 86_400,
             priority: notified,
             notified,
             force_axfr: false,
