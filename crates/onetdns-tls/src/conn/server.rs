@@ -1,7 +1,5 @@
 //! The server side of the handshake, TLS 1.3 and 1.2.
 
-use std::io::{Read, Write};
-
 use zeroize::Zeroizing;
 
 use super::io::{
@@ -9,7 +7,9 @@ use super::io::{
     PlainHsReader, RecordLayer,
 };
 use super::resume::accept_client_psk;
-use super::{scheme_is_ecdsa, Consecutive, Tls13Traffic, TlsConnection, DOWNGRADE_TLS12};
+use super::{
+    scheme_is_ecdsa, Consecutive, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS12,
+};
 use crate::aead::{aead_for_suite, RecordCrypto};
 use crate::cert::{certificate_verify_content, CertEntry, CertificateMsg, CertificateVerify};
 use crate::config::{server_config_wire_is_valid, ServerConfig};
@@ -79,8 +79,8 @@ fn validate_tls12_client_hello(ch: &ClientHello, sign_scheme: u16) -> Result<(),
 /// hello with no common group is refused at once. In 1.3 the handshake proceeds with this side's
 /// chain even if the client did not list its scheme, as RFC 8446 suggests; the client decides.
 /// `Internal` when the configuration does not fit the wire, and then nothing is sent.
-pub fn server_handshake<S: Read + Write>(
-    s: &mut S,
+pub fn server_handshake(
+    s: &mut dyn ReadWrite,
     cfg: &ServerConfig,
 ) -> Result<TlsConnection, TlsError> {
     if !server_config_wire_is_valid(cfg) {
@@ -90,8 +90,8 @@ pub fn server_handshake<S: Read + Write>(
 }
 
 /// Everything sent goes through `w`.
-fn run_server_handshake<S: Read + Write>(
-    s: &mut S,
+fn run_server_handshake(
+    s: &mut dyn ReadWrite,
     cfg: &ServerConfig,
     w: &mut HandshakeWrite,
 ) -> Result<TlsConnection, TlsError> {
@@ -384,8 +384,8 @@ fn run_server_handshake<S: Read + Write>(
 
 /// Alerts go out in plaintext until this side's ChangeCipherSpec, which switches the write key
 /// in 1.2.
-fn server_handshake_tls12<S: Read + Write>(
-    s: &mut S,
+fn server_handshake_tls12(
+    s: &mut dyn ReadWrite,
     cfg: &ServerConfig,
     ch_msg: HandshakeMsg,
     ch: ClientHello,

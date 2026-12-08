@@ -36,7 +36,7 @@ pub use config::{
     pkcs8_public_key, signer_from_pkcs8_der, ClientCert, ClientConfig, InsecureVerifier,
     ServerConfig, ServerResumption,
 };
-pub use conn::{client_handshake, server_handshake, TlsConnection, TlsStream};
+pub use conn::{client_handshake, server_handshake, ReadWrite, TlsConnection, TlsStream};
 pub use engine::{
     ClientHandshake, Level, Secret, SecretPair, ServerHandshake, EXT_QUIC_TRANSPORT_PARAMETERS,
 };

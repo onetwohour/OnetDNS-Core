@@ -1,7 +1,5 @@
 //! The client side of the handshake, TLS 1.3 and 1.2.
 
-use std::io::{Read, Write};
-
 use zeroize::Zeroizing;
 
 use super::io::{
@@ -10,8 +8,8 @@ use super::io::{
 };
 use super::resume::{encode_client_hello, fresh_client_session};
 use super::{
-    scheme_is_ecdsa, ClientResumption, Consecutive, Tls13Traffic, TlsConnection, DOWNGRADE_TLS11,
-    DOWNGRADE_TLS12,
+    scheme_is_ecdsa, ClientResumption, Consecutive, ReadWrite, Tls13Traffic, TlsConnection,
+    DOWNGRADE_TLS11, DOWNGRADE_TLS12,
 };
 use crate::aead::{aead_for_suite, RecordCrypto};
 use crate::cert::{certificate_verify_content, CertEntry, CertificateMsg, CertificateVerify};
@@ -151,8 +149,8 @@ pub(super) fn build_client_hello(
 /// A failure sends a fatal alert under the current write protection. After the ServerHello that
 /// is the client handshake key; this side sends no early data, so the server reads with it.
 /// `Internal` when the configuration does not fit the wire, and then nothing is sent.
-pub fn client_handshake<S: Read + Write>(
-    s: &mut S,
+pub fn client_handshake(
+    s: &mut dyn ReadWrite,
     cfg: &ClientConfig,
 ) -> Result<TlsConnection, TlsError> {
     if !client_config_wire_is_valid(cfg) {
@@ -162,8 +160,8 @@ pub fn client_handshake<S: Read + Write>(
 }
 
 /// Everything sent goes through `w`.
-fn run_client_handshake<S: Read + Write>(
-    s: &mut S,
+fn run_client_handshake(
+    s: &mut dyn ReadWrite,
     cfg: &ClientConfig,
     w: &mut HandshakeWrite,
 ) -> Result<TlsConnection, TlsError> {
@@ -501,8 +499,8 @@ fn run_client_handshake<S: Read + Write>(
 /// Alerts go out in plaintext until this side's ChangeCipherSpec, which switches the write key
 /// in 1.2. A certificate is sent only when one matches the requested type and scheme; otherwise
 /// an empty Certificate, as RFC 5246 says.
-pub(super) fn client_handshake_tls12<S: Read + Write>(
-    s: &mut S,
+pub(super) fn client_handshake_tls12(
+    s: &mut dyn ReadWrite,
     cfg: &ClientConfig,
     ch: ClientHello,
     ch_bytes: Vec<u8>,

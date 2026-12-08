@@ -69,7 +69,7 @@ impl RecordLayer {
 
     /// Sending may fail; the connection has already failed and the caller returns the original
     /// error.
-    pub(super) fn send_fatal_alert<S: Write>(&mut self, s: &mut S, description: u8) {
+    pub(super) fn send_fatal_alert<S: Write + ?Sized>(&mut self, s: &mut S, description: u8) {
         if let Ok(record) = self.encrypt(ContentType::Alert, &[ALERT_LEVEL_FATAL, description]) {
             let _ = write_record(s, &record);
         }
@@ -100,7 +100,7 @@ pub(super) enum HandshakeWrite {
 
 impl HandshakeWrite {
     /// On failure, reports the reason under the current write protection.
-    pub(super) fn run<S: Write>(
+    pub(super) fn run<S: Write + ?Sized>(
         mut self,
         s: &mut S,
         handshake: impl FnOnce(&mut S, &mut HandshakeWrite) -> Result<TlsConnection, TlsError>,
@@ -113,7 +113,11 @@ impl HandshakeWrite {
     }
 
     /// Fragments to the record limit.
-    pub(super) fn send<S: Write>(&mut self, s: &mut S, encoded: &[u8]) -> Result<(), TlsError> {
+    pub(super) fn send<S: Write + ?Sized>(
+        &mut self,
+        s: &mut S,
+        encoded: &[u8],
+    ) -> Result<(), TlsError> {
         match self {
             HandshakeWrite::Protected(layer) => {
                 for chunk in encoded.chunks(MAX_FRAGMENT) {
@@ -140,7 +144,7 @@ impl HandshakeWrite {
         }
     }
 
-    fn send_alert<S: Write>(&mut self, s: &mut S, error: &TlsError) {
+    fn send_alert<S: Write + ?Sized>(&mut self, s: &mut S, error: &TlsError) {
         let Some(description) = error.alert() else {
             return;
         };
@@ -156,7 +160,7 @@ impl HandshakeWrite {
 }
 
 /// `Eof` when the connection closes before the first byte.
-pub(super) fn read_record<S: Read>(s: &mut S) -> Result<TlsRecord, TlsError> {
+pub(super) fn read_record<S: Read + ?Sized>(s: &mut S) -> Result<TlsRecord, TlsError> {
     let mut hdr = [0u8; 5];
     let first = loop {
         match s.read(&mut hdr) {
@@ -182,14 +186,14 @@ pub(super) fn read_record<S: Read>(s: &mut S) -> Result<TlsRecord, TlsError> {
 
 /// `Internal` when the record exceeds the limit: this side built it, so record_overflow is not
 /// the peer's to hear.
-pub(super) fn write_record<S: Write>(s: &mut S, rec: &TlsRecord) -> Result<(), TlsError> {
+pub(super) fn write_record<S: Write + ?Sized>(s: &mut S, rec: &TlsRecord) -> Result<(), TlsError> {
     if rec.fragment.len() > MAX_CIPHERTEXT {
         return Err(TlsError::Internal);
     }
     s.write_all(&rec.encode()).map_err(|_| TlsError::Io)
 }
 
-fn write_plain_handshake<S: Write>(s: &mut S, encoded: &[u8]) -> Result<(), TlsError> {
+fn write_plain_handshake<S: Write + ?Sized>(s: &mut S, encoded: &[u8]) -> Result<(), TlsError> {
     for chunk in encoded.chunks(MAX_FRAGMENT) {
         write_record(s, &TlsRecord::new(ContentType::Handshake, chunk.to_vec()))?;
     }
@@ -224,7 +228,7 @@ impl PlainHsReader {
         }
     }
 
-    pub(super) fn next<S: Read>(&mut self, s: &mut S) -> Result<HandshakeMsg, TlsError> {
+    pub(super) fn next<S: Read + ?Sized>(&mut self, s: &mut S) -> Result<HandshakeMsg, TlsError> {
         loop {
             if let Some(m) = self.hr.next_message()? {
                 return Ok(m);
@@ -256,7 +260,7 @@ impl PlainHsReader {
     /// Reads the last message before a key change. Leftover bytes are unexpected_message: RFC 8446
     /// forbids a handshake message spanning a key change, and those bytes are unreadable under the
     /// new key.
-    pub(super) fn next_at_boundary<S: Read>(
+    pub(super) fn next_at_boundary<S: Read + ?Sized>(
         &mut self,
         s: &mut S,
     ) -> Result<HandshakeMsg, TlsError> {
@@ -288,7 +292,7 @@ impl EncReader {
 
     /// Accepts plaintext alerts too: a peer failing on this side's ServerHello has no handshake
     /// keys yet. A compatibility ChangeCipherSpec may come any time before the peer's Finished.
-    pub(super) fn next<S: Read>(
+    pub(super) fn next<S: Read + ?Sized>(
         &mut self,
         s: &mut S,
         c: &mut RecordCrypto,
@@ -333,7 +337,7 @@ impl EncReader {
     }
 
     /// Leftover bytes after the message are unexpected_message.
-    pub(super) fn next_at_boundary<S: Read>(
+    pub(super) fn next_at_boundary<S: Read + ?Sized>(
         &mut self,
         s: &mut S,
         c: &mut RecordCrypto,
@@ -353,7 +357,7 @@ pub(super) fn iv12(v: Vec<u8>) -> [u8; 12] {
 }
 
 /// An alert in its place is the peer's failure.
-pub(super) fn expect_ccs<S: Read>(s: &mut S) -> Result<(), TlsError> {
+pub(super) fn expect_ccs<S: Read + ?Sized>(s: &mut S) -> Result<(), TlsError> {
     let mut ignored = 0;
     loop {
         let rec = read_record(s)?;
@@ -374,7 +378,7 @@ pub(super) fn expect_ccs<S: Read>(s: &mut S) -> Result<(), TlsError> {
 }
 
 /// The peer has switched keys, so every record here is protected, alerts included.
-pub(super) fn read_tls12_finished<S: Read>(
+pub(super) fn read_tls12_finished<S: Read + ?Sized>(
     s: &mut S,
     read_c: &mut Tls12RecordCrypto,
 ) -> Result<HandshakeMsg, TlsError> {

@@ -28,6 +28,11 @@ use io::{
     MAX_CONSECUTIVE_IGNORED_RECORDS,
 };
 
+/// What a handshake runs over, as a trait object so the binary holds one copy of each handshake.
+pub trait ReadWrite: Read + Write {}
+
+impl<T: Read + Write> ReadWrite for T {}
+
 const MAX_TLS13_KEY_UPDATES: u64 = (1u64 << 48) - 1;
 
 /// RFC 8446 requires a 1.3-capable server negotiating 1.2 to put this at the end of server

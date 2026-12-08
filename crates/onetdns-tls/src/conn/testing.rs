@@ -7,7 +7,7 @@ use crate::config::{ClientConfig, ServerConfig};
 use crate::conn::client::client_handshake_tls12;
 use crate::conn::io::{iv12, HandshakeWrite, PlainHsReader, RecordLayer};
 use crate::conn::server::server_handshake;
-use crate::conn::{Consecutive, Tls13Traffic, TlsConnection};
+use crate::conn::{Consecutive, ReadWrite, Tls13Traffic, TlsConnection};
 use crate::handshake::{HandshakeMsg, HandshakeReader};
 use crate::keyschedule::{traffic_keys, Hash};
 use crate::msg::consts::*;
@@ -177,8 +177,8 @@ pub(super) fn withdraw_signature_scheme(hello: &mut ClientHello, scheme: u16) {
     *extension = Extension::signature_algorithms(&offered);
 }
 
-pub(super) fn client_handshake_force_tls12<S: Read + Write>(
-    s: &mut S,
+pub(super) fn client_handshake_force_tls12(
+    s: &mut dyn ReadWrite,
     cfg: &ClientConfig,
 ) -> Result<TlsConnection, TlsError> {
     let mut exts = vec![
