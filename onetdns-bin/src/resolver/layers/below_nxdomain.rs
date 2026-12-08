@@ -206,7 +206,7 @@ impl BelowNxdomainLayer {
         if resp.header.rcode == ResponseCode::NXDomain.0 && resp.header.authentic_data {
             let signature_ttl =
                 crate::cache::dnssec_ttl_cap(&resp.answers, &resp.authorities, &resp.additionals);
-            let denied_name = crate::cache::terminal_answer_name(req, &resp.answers);
+            let denied_name = onetdns_proto::alias::chain_end(req, &resp.answers);
             if let (Some(signature_ttl), Some(denied_name)) = (signature_ttl, denied_name) {
                 let Some(mut proof) = Self::authenticated_proof(resp, &denied_name, qclass) else {
                     return;

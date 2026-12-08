@@ -1,10 +1,11 @@
 //! Whether a response ends the query or another upstream should be asked, and counts of the
 //! responses that did not.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use onetdns_proto::{Message, Name, RData, RecordType, ResponseCode};
+use onetdns_proto::alias::{answers_question, chain_end};
+use onetdns_proto::{Message, RecordType, ResponseCode};
 
 use crate::upstream::{Endpoint, Upstream};
 
@@ -26,7 +27,7 @@ pub(crate) enum RespClass {
 pub(crate) fn response_class(request: &Message, resp: &Message) -> RespClass {
     let rcode = resp.header.rcode;
     if rcode == ResponseCode::NXDomain.0 {
-        return if !has_requested_answer(request, resp) && has_negative_soa(request, resp) {
+        return if !answers_question(request, &resp.answers) && has_negative_soa(request, resp) {
             RespClass::Final
         } else {
             RespClass::Incomplete
@@ -38,7 +39,7 @@ pub(crate) fn response_class(request: &Message, resp: &Message) -> RespClass {
     if rcode != ResponseCode::NoError.0 {
         return RespClass::Retryable;
     }
-    if has_requested_answer(request, resp) || has_negative_soa(request, resp) {
+    if answers_question(request, &resp.answers) || has_negative_soa(request, resp) {
         RespClass::Final
     } else {
         RespClass::Incomplete
@@ -122,7 +123,7 @@ fn has_negative_soa(request: &Message, resp: &Message) -> bool {
     let Some(question) = request.questions.first() else {
         return false;
     };
-    let Some(terminal) = terminal_answer_name(question, &resp.answers) else {
+    let Some(terminal) = chain_end(request, &resp.answers) else {
         return false;
     };
     resp.authorities.iter().any(|record| {
@@ -135,149 +136,12 @@ fn has_negative_soa(request: &Message, resp: &Message) -> bool {
     })
 }
 
-/// Follows the CNAME/DNAME chain and checks the final name has records; without following it,
-/// normal alias answers would be judged incomplete.
-fn has_requested_answer(req: &Message, resp: &Message) -> bool {
-    let Some(question) = req.questions.first() else {
-        return false;
-    };
-    if question.qtype == RecordType::ANY {
-        return cname_target_at(&question.name, question.qclass, &resp.answers).is_ok()
-            && resp.answers.iter().any(|record| {
-                record.class == question.qclass && record.name.eq_ignore_case(&question.name)
-            });
-    }
-
-    let mut current = question.name.clone();
-    let mut seen = HashSet::<Vec<u8>>::new();
-    for _ in 0..16 {
-        let cname = match cname_target_at(&current, question.qclass, &resp.answers) {
-            Ok(target) => target,
-            Err(()) => return false,
-        };
-        if resp.answers.iter().any(|record| {
-            record.class == question.qclass
-                && record.name.eq_ignore_case(&current)
-                && record.rtype == question.qtype
-        }) {
-            return true;
-        }
-        if !seen.insert(current.canonical_key()) {
-            return false;
-        }
-        let target = cname.or_else(|| dname_target(&current, question.qclass, &resp.answers));
-        let Some(target) = target else {
-            return false;
-        };
-        current = target;
-    }
-    false
-}
-
-pub(crate) fn cname_target_at(
-    owner: &Name,
-    qclass: onetdns_proto::DnsClass,
-    answers: &[onetdns_proto::Record],
-) -> Result<Option<Name>, ()> {
-    let mut target: Option<Name> = None;
-    for record in answers {
-        if record.class != qclass || !record.name.eq_ignore_case(owner) {
-            continue;
-        }
-        if let RData::Cname(candidate) = &record.rdata {
-            if target
-                .as_ref()
-                .is_some_and(|current| !current.eq_ignore_case(candidate))
-            {
-                return Err(());
-            }
-            target = Some(candidate.clone());
-        }
-    }
-    if target.is_some()
-        && answers.iter().any(|record| {
-            record.class == qclass
-                && record.name.eq_ignore_case(owner)
-                && !matches!(
-                    record.rtype,
-                    RecordType::CNAME | RecordType::RRSIG | RecordType::NSEC
-                )
-        })
-    {
-        return Err(());
-    }
-    Ok(target)
-}
-
-fn dname_target(
-    current: &Name,
-    qclass: onetdns_proto::DnsClass,
-    answers: &[onetdns_proto::Record],
-) -> Option<Name> {
-    let record = answers
-        .iter()
-        .filter(|record| {
-            record.class == qclass
-                && matches!(&record.rdata, RData::Dname(_))
-                && current.num_labels() > record.name.num_labels()
-                && current
-                    .suffix(record.name.num_labels())
-                    .eq_ignore_case(&record.name)
-        })
-        .max_by_key(|record| record.name.num_labels())?;
-    let RData::Dname(target_suffix) = &record.rdata else {
-        return None;
-    };
-    if answers.iter().any(|candidate| {
-        candidate.class == qclass
-            && candidate.name.eq_ignore_case(&record.name)
-            && matches!(
-                &candidate.rdata,
-                RData::Dname(other) if !other.eq_ignore_case(target_suffix)
-            )
-    }) {
-        return None;
-    }
-    let prefix_len = current.num_labels() - record.name.num_labels();
-    let mut labels: Vec<Vec<u8>> = current
-        .labels()
-        .take(prefix_len)
-        .map(<[u8]>::to_vec)
-        .collect();
-    labels.extend(target_suffix.labels().map(<[u8]>::to_vec));
-    Name::from_labels(labels).ok()
-}
-
-/// The chain length is capped; two CNAMEs pointing at each other would loop forever.
-fn terminal_answer_name(
-    question: &onetdns_proto::Question,
-    answers: &[onetdns_proto::Record],
-) -> Option<Name> {
-    let mut current = question.name.clone();
-    let mut seen = HashSet::new();
-    for _ in 0..16 {
-        if !seen.insert(current.canonical_key()) {
-            return None;
-        }
-        let next = match cname_target_at(&current, question.qclass, answers) {
-            Ok(Some(target)) => Some(target),
-            Ok(None) => dname_target(&current, question.qclass, answers),
-            Err(()) => return None,
-        };
-        match next {
-            Some(next) => current = next,
-            None => return Some(current),
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddr};
 
-    use onetdns_proto::Record;
+    use onetdns_proto::{Name, RData, Record};
 
     use crate::testing::query;
 

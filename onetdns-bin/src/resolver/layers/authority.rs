@@ -73,8 +73,8 @@ fn attach_dnssec(m: &mut Message, zone: &onetdns_authority::Zone, qname: &Name) 
     let nsec_t = RecordType(47);
     // Decided before signing: added RRSIGs share owners with aliases and would look like other
     // types there, breaking the terminal-name walk.
-    let terminal = crate::cache::terminal_answer_name(m, &m.answers);
-    let has_requested_answer = crate::cache::has_requested_answer(m, &m.answers);
+    let terminal = onetdns_proto::alias::chain_end(m, &m.answers);
+    let has_requested_answer = onetdns_proto::alias::answers_question(m, &m.answers);
 
     let sigs_for = |owner: &Name, covered: u16| -> Vec<Record> {
         zone.query(owner, rrsig_t)

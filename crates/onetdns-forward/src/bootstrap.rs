@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use onetdns_proto::alias::{next_alias, MAX_ALIASES};
 use onetdns_proto::Message;
 
 use crate::authority::query_server;
-use crate::classify::cname_target_at;
 use crate::deadline::deadline_after;
 
 /// Connecting to an encrypted upstream needs its address, and that lookup cannot go through the
@@ -83,13 +83,13 @@ fn bootstrap_answer(
     let mut seen = HashSet::new();
     let mut cname = None;
     let mut chain_ttl: Option<u32> = None;
-    for _ in 0..8 {
+    for _ in 0..MAX_ALIASES {
         if !seen.insert(current.canonical_key()) {
             return (None, None);
         }
-        let next = match cname_target_at(&current, onetdns_proto::DnsClass::IN, &response.answers) {
-            Ok(next) => next,
-            Err(()) => return (None, None),
+        let next = match next_alias(&current, onetdns_proto::DnsClass::IN, &response.answers) {
+            Ok(next) => next.map(|alias| alias.target().clone()),
+            Err(_) => return (None, None),
         };
         if let Some((address, ttl)) = response.answers.iter().find_map(|answer| {
             if !answer.name.eq_ignore_case(&current) || answer.rtype != qtype {

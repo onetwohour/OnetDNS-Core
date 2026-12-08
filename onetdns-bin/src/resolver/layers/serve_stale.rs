@@ -186,7 +186,7 @@ impl ServeStaleLayer {
         answer: &Message,
     ) {
         if answer.header.rcode != ResponseCode::NoError.0
-            || !crate::cache::has_requested_answer(request, &answer.answers)
+            || !onetdns_proto::alias::answers_question(request, &answer.answers)
         {
             return;
         }

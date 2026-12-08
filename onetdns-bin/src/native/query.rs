@@ -24,8 +24,7 @@ use crate::native::response::{
     base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text, edns_error_resp,
     error_resp, finalize, has_alias_answer, has_negative_soa, is_delegation_referral,
     normalize_recursive_response, policy_negative_resp, rdata_in_nets, rdata_ip, records_resp,
-    response_has_requested_answer, rfc8482_hinfo, strip_private_records, synthesize_dns64,
-    with_ede, CloakedBlock,
+    rfc8482_hinfo, strip_private_records, synthesize_dns64, with_ede, CloakedBlock,
 };
 use crate::native::{
     failure_diagnosis, normalized_text_name, policy_transport, wants_dnssec, InflightGuard,
@@ -791,7 +790,7 @@ impl NativeServer {
         // records that a SERVFAIL for the AAAA of a name without IPv6 keeps resolvers from falling
         // back to A. The cache layer handles not storing it.
         if resp.header.rcode == ResponseCode::NoError.0
-            && !response_has_requested_answer(&resolved.request, resp)
+            && !onetdns_proto::alias::answers_question(&resolved.request, &resp.answers)
             && !has_negative_soa(resp)
             && !is_delegation_referral(resp)
             && !has_alias_answer(resp)
@@ -859,7 +858,7 @@ impl NativeServer {
                     clear_dnssec_assertion(&mut resp);
                 }
                 if resp.answers.len() != before
-                    && !response_has_requested_answer(&resolve_req, &resp)
+                    && !onetdns_proto::alias::answers_question(&resolve_req, &resp.answers)
                 {
                     self.rec(&scope.client, Action::Blocked, Some(qname), Some(qtype));
                     return ControlFlow::Break(scope.reply(
@@ -978,7 +977,7 @@ impl NativeServer {
         // The same check after post-processing. When this server's filter strips an answer to
         // empty, the stripping site returns its own response, so that case never reaches here.
         if resp.header.rcode == ResponseCode::NoError.0
-            && !response_has_requested_answer(request, &resp)
+            && !onetdns_proto::alias::answers_question(request, &resp.answers)
             && !has_negative_soa(&resp)
             && !is_delegation_referral(&resp)
             && !has_alias_answer(&resp)

@@ -1,7 +1,6 @@
 //! Builds and post-processes responses: EDNS and EDE options, DNS64 synthesis, private address
 //! removal, and block responses.
 
-use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 
@@ -161,7 +160,7 @@ impl NativeServer {
                         return error_resp(request, ResponseCode::ServFail);
                     };
                     if ans.header.rcode != ResponseCode::NoError.0
-                        || !response_has_requested_answer(&sub, &ans)
+                        || !onetdns_proto::alias::answers_question(&sub, &ans.answers)
                     {
                         return error_resp(request, ResponseCode::ServFail);
                     }
@@ -479,73 +478,6 @@ pub(crate) fn rdata_brief(rdata: &ApRData) -> String {
     let mut out = String::new();
     let _ = onetdns_control::querylog::write_rdata_brief(&mut out, rdata, false);
     out
-}
-
-/// Follows CNAME and DNAME.
-pub(crate) fn response_has_requested_answer(request: &Message, response: &Message) -> bool {
-    let Some(question) = request.questions.first() else {
-        return !response.answers.is_empty();
-    };
-    if question.qtype == ApRt::ANY {
-        return !response.answers.is_empty();
-    }
-
-    let mut current = question.name.clone();
-    let mut seen = HashSet::<Vec<u8>>::new();
-    for _ in 0..16 {
-        if response
-            .answers
-            .iter()
-            .any(|record| record.name.eq_ignore_case(&current) && record.rtype == question.qtype)
-        {
-            return true;
-        }
-        if !seen.insert(current.canonical_key()) {
-            return false;
-        }
-        let target = response
-            .answers
-            .iter()
-            .find_map(|record| {
-                if record.name.eq_ignore_case(&current) {
-                    if let ApRData::Cname(target) = &record.rdata {
-                        return Some(target.clone());
-                    }
-                }
-                None
-            })
-            .or_else(|| dname_answer_target(&current, &response.answers));
-        let Some(target) = target else {
-            return false;
-        };
-        current = target;
-    }
-    false
-}
-
-/// The name a DNAME in the answers rewrites `current` to.
-fn dname_answer_target(current: &ApName, answers: &[ApRecord]) -> Option<ApName> {
-    let record = answers
-        .iter()
-        .filter(|record| {
-            matches!(&record.rdata, ApRData::Dname(_))
-                && current.num_labels() > record.name.num_labels()
-                && current
-                    .suffix(record.name.num_labels())
-                    .eq_ignore_case(&record.name)
-        })
-        .max_by_key(|record| record.name.num_labels())?;
-    let ApRData::Dname(target_suffix) = &record.rdata else {
-        return None;
-    };
-    let prefix_len = current.num_labels() - record.name.num_labels();
-    let mut labels: Vec<Vec<u8>> = current
-        .labels()
-        .take(prefix_len)
-        .map(<[u8]>::to_vec)
-        .collect();
-    labels.extend(target_suffix.labels().map(<[u8]>::to_vec));
-    ApName::from_labels(labels).ok()
 }
 
 pub(crate) fn base_response(request: &Message) -> Message {

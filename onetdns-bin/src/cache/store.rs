@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::{BoundedMap, MutexExt, Sharded};
+use onetdns_proto::alias::answers_question;
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
-use super::answer::{age_records, has_requested_answer, negative_soa_minimum, reply, servfail};
+use super::answer::{age_records, negative_soa_minimum, reply, servfail};
 use super::entry::{Entry, StructuredEntry};
 use super::key::{CacheKey, FailureKey};
 use super::ttl::cache_dnssec_ttl_cap;
@@ -108,7 +109,7 @@ impl NativeCache {
         // NXDOMAIN, or NODATA proven by an SOA; an empty answer section alone may be a referral.
         let negative = response.header.rcode == ResponseCode::NXDomain.0
             || (response.header.rcode == ResponseCode::NoError.0
-                && !has_requested_answer(request, &response.answers)
+                && !answers_question(request, &response.answers)
                 && negative_soa_minimum(request, &response.answers, &response.authorities)
                     .is_some());
         let section_cap = if negative { self.neg_max } else { self.max_ttl };
@@ -225,7 +226,7 @@ impl NativeCache {
         else {
             return;
         };
-        let answered = has_requested_answer(request, &answers);
+        let answered = answers_question(request, &answers);
         if nxdomain && answered {
             return;
         }

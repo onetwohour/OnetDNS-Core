@@ -21,7 +21,6 @@ mod ttl;
 /// Wire-form storage for the UDP fast path.
 pub(crate) mod wire;
 
-pub(crate) use answer::{has_requested_answer, terminal_answer_name};
 pub use handle::CacheHandle;
 #[cfg(test)]
 pub(crate) use key::MAX_CACHED_REQUEST_WIRE;

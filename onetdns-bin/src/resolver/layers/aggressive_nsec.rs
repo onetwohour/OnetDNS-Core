@@ -90,7 +90,7 @@ impl AggressiveNsecLayer {
         let rcode = response.header.rcode;
         let negative = rcode == ResponseCode::NXDomain.0
             || (rcode == ResponseCode::NoError.0
-                && !crate::cache::has_requested_answer(response, &response.answers));
+                && !onetdns_proto::alias::answers_question(response, &response.answers));
         if !negative {
             return None;
         }
@@ -162,7 +162,7 @@ impl AggressiveNsecLayer {
         {
             return None;
         }
-        let denied_name = crate::cache::terminal_answer_name(response, &response.answers)?;
+        let denied_name = onetdns_proto::alias::chain_end(response, &response.answers)?;
         let qtype = response.questions.first()?.qtype;
         let nsec: Vec<Record> = eligible
             .iter()

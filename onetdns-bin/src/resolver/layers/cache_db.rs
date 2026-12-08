@@ -46,7 +46,7 @@ fn response_not_cacheable(req: &Message, resp: &Message) -> bool {
                     && request.qclass == response.qclass
                     && request.name.eq_ignore_case(&response.name)
             })
-        || !crate::cache::has_requested_answer(req, &resp.answers)
+        || !onetdns_proto::alias::answers_question(req, &resp.answers)
 }
 
 /// Where this chain's answers sit in the shared cache: only servers with the same secret,

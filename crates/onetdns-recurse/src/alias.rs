@@ -1,5 +1,6 @@
 //! CNAME and DNAME: following an alias and rewriting the name under a DNAME.
 
+use onetdns_proto::alias::{next_alias, Alias};
 use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use crate::response::has_direct_qtype_answer;
@@ -61,95 +62,24 @@ pub(crate) fn alias_rrset_records(
         .collect()
 }
 
-/// Only when the owner is valid.
 pub(crate) fn cname_target(resp: &Message, qname: &Name) -> Option<Name> {
-    if !cname_owner_is_valid(resp, qname) {
-        return None;
+    match next_alias(qname, DnsClass::IN, &resp.answers) {
+        Ok(Some(Alias::Cname(target))) => Some(target.clone()),
+        _ => None,
     }
-    let mut target: Option<Name> = None;
-    for record in &resp.answers {
-        let RData::Cname(candidate) = &record.rdata else {
-            continue;
-        };
-        if record.class != DnsClass::IN || !record.name.eq_ignore_case(qname) {
-            continue;
-        }
-        if target
-            .as_ref()
-            .is_some_and(|current| !current.eq_ignore_case(candidate))
-        {
-            return None;
-        }
-        target = Some(candidate.clone());
-    }
-    target
 }
 
-/// Different CNAMEs at one owner are refused: which to follow would be undecided.
+/// The answers lead `owner` one way at most.
 pub(crate) fn cname_owner_is_valid(resp: &Message, owner: &Name) -> bool {
-    let has_cname = resp.answers.iter().any(|record| {
-        record.class == DnsClass::IN
-            && record.rtype == RecordType::CNAME
-            && record.name.eq_ignore_case(owner)
-    });
-    if !has_cname {
-        return true;
-    }
-    resp.answers.iter().all(|record| {
-        record.class != DnsClass::IN
-            || !record.name.eq_ignore_case(owner)
-            || matches!(
-                record.rtype,
-                RecordType::CNAME | RecordType::RRSIG | RecordType::NSEC
-            )
-    })
+    next_alias(owner, DnsClass::IN, &resp.answers).is_ok()
 }
 
-/// The longest owner wins; a shorter one would skip a more specific rule.
+/// The DNAME over `qname`, the name it substitutes, and the CNAME a server synthesizes from it.
 pub(crate) fn dname_rewrite(resp: &Message, qname: &Name) -> Option<(Record, Name, Record)> {
-    let mut best: Option<&Record> = None;
-    for record in &resp.answers {
-        if record.class != DnsClass::IN {
-            continue;
-        }
-        let RData::Dname(_) = &record.rdata else {
-            continue;
-        };
-        let owner_labels = record.name.num_labels();
-        if qname.num_labels() <= owner_labels
-            || !qname.suffix(owner_labels).eq_ignore_case(&record.name)
-        {
-            continue;
-        }
-        if best
-            .as_ref()
-            .is_none_or(|current| current.name.num_labels() < owner_labels)
-        {
-            best = Some(record);
-        }
-    }
-    let record = best?;
-    let RData::Dname(target_suffix) = &record.rdata else {
+    let Ok(Some(Alias::Dname { record, target })) = next_alias(qname, DnsClass::IN, &resp.answers)
+    else {
         return None;
     };
-    if resp.answers.iter().any(|candidate| {
-        candidate.class == DnsClass::IN
-            && candidate.name.eq_ignore_case(&record.name)
-            && matches!(
-                &candidate.rdata,
-                RData::Dname(other) if !other.eq_ignore_case(target_suffix)
-            )
-    }) {
-        return None;
-    }
-    let prefix_len = qname.num_labels() - record.name.num_labels();
-    let mut labels: Vec<Vec<u8>> = qname
-        .labels()
-        .take(prefix_len)
-        .map(<[u8]>::to_vec)
-        .collect();
-    labels.extend(target_suffix.labels().map(<[u8]>::to_vec));
-    let target = Name::from_labels(labels).ok()?;
     let synthetic = Record::new(qname.clone(), record.ttl, RData::Cname(target.clone()));
     Some((record.clone(), target, synthetic))
 }
