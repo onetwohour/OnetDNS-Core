@@ -165,6 +165,8 @@ fn listener_with<S: QuicService>(service: S, table: ConnTable<S>) -> Listener<S>
         reset_key: ResetKey::generate(),
         next_epoch: 0,
         clock: Instant::now(),
+        last_timer: Instant::now(),
+        last_sweep: Instant::now(),
         draining_until: None,
     }
 }

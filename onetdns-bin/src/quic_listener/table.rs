@@ -10,8 +10,8 @@ use onetdns_core::shrink_if_sparse;
 use onetdns_quic::ClosePeriod;
 
 use super::{
-    connection_survives, random_cid, Abandon, ConnKey, QuicService, ServerConn, IDLE_TIMEOUT,
-    MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP,
+    connection_survives, random_cid, send_datagram, Abandon, ConnKey, QuicService, ServerConn,
+    IDLE_TIMEOUT, MAX_CONNECTIONS, MAX_CONNECTIONS_PER_IP,
 };
 use crate::quic_memory::QuicMemoryLease;
 use crate::qworker::QueryDone;
@@ -45,9 +45,7 @@ fn flush<C: ServerConn>(
     stage: &'static str,
 ) {
     while let Some(datagram) = conn.next_datagram() {
-        if let Err(error) = socket.send_to(&datagram, peer) {
-            transport_observe::record_error(name, stage, Some(peer), error);
-        }
+        send_datagram(socket, &datagram, peer, name, stage);
     }
 }
 

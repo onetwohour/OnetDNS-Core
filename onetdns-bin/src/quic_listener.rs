@@ -16,7 +16,7 @@ use onetdns_core::udp::RecvWait;
 use onetdns_proto::Message;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::reset::ResetKey;
-use onetdns_quic::retry::{build_retry, parse_initial_header, RetryKey};
+use onetdns_quic::retry::{build_retry, parse_initial_header, InitialHeader, RetryKey};
 use onetdns_quic::{packet, ClosePeriod, Connection, H3Connection, QuicDiagnostic, QuicError};
 use onetdns_tls::ServerConfig;
 
@@ -315,6 +315,8 @@ pub(crate) fn serve<S: QuicService>(
                 reset_key,
                 next_epoch: 0,
                 clock: Instant::now(),
+                last_timer: Instant::now(),
+                last_sweep: Instant::now(),
                 draining_until: None,
             }
             .run(wait)
@@ -345,6 +347,19 @@ fn same_validated_path(existing: SocketAddr, incoming: SocketAddr) -> bool {
     existing == incoming
 }
 
+/// QUIC recovers from a lost datagram, so a failed send is only recorded.
+fn send_datagram(
+    socket: &UdpSocket,
+    datagram: &[u8],
+    peer: SocketAddr,
+    name: &'static str,
+    stage: &'static str,
+) {
+    if let Err(error) = socket.send_to(datagram, peer) {
+        transport_observe::record_error(name, stage, Some(peer), error);
+    }
+}
+
 struct Listener<S: QuicService> {
     service: S,
     socket: UdpSocket,
@@ -363,6 +378,8 @@ struct Listener<S: QuicService> {
     next_epoch: u64,
     /// Origin of the connection clock.
     clock: Instant,
+    last_timer: Instant,
+    last_sweep: Instant,
     /// Set when the listener stops: no connection is taken after that, and the open ones close by
     /// this time at the latest.
     draining_until: Option<Instant>,
@@ -376,40 +393,13 @@ impl<S: QuicService> Listener<S> {
     fn run(mut self, wait: RecvWait) {
         let mut buf = [0u8; onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize];
         let mut done: Vec<QueryDone> = Vec::new();
-        let mut last_sweep = Instant::now();
-        let mut last_timer = Instant::now();
         while !self.control.aborted() {
             let drain_starts = self.draining_until.is_none() && self.control.should_stop();
             if drain_starts {
                 self.draining_until = Some(Instant::now() + DRAIN_LIMIT);
             }
-            let maintenance = onetdns_core::isolation::catch_request(|| {
-                if drain_starts {
-                    let now_ms = self.now_ms();
-                    self.table.go_away(&self.socket, now_ms);
-                }
-                // Draining once per datagram is what bounds `done` (transports.md).
-                self.pool.drain_done(&mut done);
-                if !done.is_empty() {
-                    let now_ms = self.now_ms();
-                    self.table
-                        .apply_completions(&self.socket, &mut done, now_ms);
-                }
-                if last_timer.elapsed() >= TIMER_INTERVAL {
-                    let now_ms = self.now_ms();
-                    self.table.drive_timeouts(&self.socket, now_ms);
-                    last_timer = Instant::now();
-                }
-                if last_sweep.elapsed() >= SWEEP_INTERVAL {
-                    self.table.evict_idle();
-                    last_sweep = Instant::now();
-                }
-                if self.draining_until.is_none() {
-                    return true;
-                }
-                let now_ms = self.now_ms();
-                self.table.close_finished(&self.socket, now_ms)
-            });
+            let maintenance =
+                onetdns_core::isolation::catch_request(|| self.maintain(drain_starts, &mut done));
             let serving = maintenance.unwrap_or_else(|_| {
                 self.table.clear();
                 done.clear();
@@ -455,25 +445,45 @@ impl<S: QuicService> Listener<S> {
             .shutdown_by(self.draining_until.unwrap_or_else(Instant::now));
     }
 
+    /// Starts the drain, hands worker answers to their connections, runs due timeouts and sweeps
+    /// idle connections. Returns whether to keep serving, which a draining listener does while a
+    /// connection is still open.
+    fn maintain(&mut self, drain_starts: bool, done: &mut Vec<QueryDone>) -> bool {
+        if drain_starts {
+            let now_ms = self.now_ms();
+            self.table.go_away(&self.socket, now_ms);
+        }
+        // Draining once per datagram is what bounds `done` (transports.md).
+        self.pool.drain_done(done);
+        if !done.is_empty() {
+            let now_ms = self.now_ms();
+            self.table.apply_completions(&self.socket, done, now_ms);
+        }
+        if self.last_timer.elapsed() >= TIMER_INTERVAL {
+            let now_ms = self.now_ms();
+            self.table.drive_timeouts(&self.socket, now_ms);
+            self.last_timer = Instant::now();
+        }
+        if self.last_sweep.elapsed() >= SWEEP_INTERVAL {
+            self.table.evict_idle();
+            self.last_sweep = Instant::now();
+        }
+        if self.draining_until.is_none() {
+            return true;
+        }
+        let now_ms = self.now_ms();
+        self.table.close_finished(&self.socket, now_ms)
+    }
+
     /// `panic_key` is set to the connection being handled, so a panic drops only that one.
     fn on_datagram(&mut self, bytes: &[u8], peer: SocketAddr, panic_key: &mut Option<ConnKey>) {
         if qworker::is_completion_wake(peer, self.wake_source, bytes) {
             return;
         }
         let dcid = packet::destination_connection_id(bytes, LOCAL_CID_LEN);
-        // No Retry and no ACK for a dropped address. A connection it opened before the drop rule
-        // applied is removed too, which stops its retransmissions.
+        // No Retry and no ACK for a dropped address.
         if (self.drops)(peer.ip()) {
-            if let Some(key) = dcid.and_then(|dcid| ConnKey::try_from(dcid).ok()) {
-                if self
-                    .table
-                    .conns
-                    .get(&key)
-                    .is_some_and(|entry| same_validated_path(entry.peer, peer))
-                {
-                    self.table.remove(key);
-                }
-            }
+            self.forget_dropped(dcid, peer);
             return;
         }
         let Some(dcid) = dcid else {
@@ -499,7 +509,27 @@ impl<S: QuicService> Listener<S> {
             },
         };
         *panic_key = Some(key);
+        self.receive(key, bytes, peer, now);
+    }
 
+    /// Removes the connection a dropped address opened before the drop rule applied, which stops
+    /// its retransmissions.
+    fn forget_dropped(&mut self, dcid: Option<&[u8]>, peer: SocketAddr) {
+        let Some(key) = dcid.and_then(|dcid| ConnKey::try_from(dcid).ok()) else {
+            return;
+        };
+        if self
+            .table
+            .conns
+            .get(&key)
+            .is_some_and(|entry| same_validated_path(entry.peer, peer))
+        {
+            self.table.remove(key);
+        }
+    }
+
+    /// Hands the datagram to connection `key` and dispatches the requests it completed.
+    fn receive(&mut self, key: ConnKey, bytes: &[u8], peer: SocketAddr, now: Instant) {
         let now_ms = self.now_ms();
         let Some(entry) = self.table.conns.get_mut(&key) else {
             return;
@@ -520,14 +550,13 @@ impl<S: QuicService> Listener<S> {
             // in them are not dispatched.
             ConnState::Closing(period) => {
                 if let Some(datagram) = period.answer(bytes.len()) {
-                    if let Err(error) = self.socket.send_to(&datagram, entry.peer) {
-                        transport_observe::record_error(
-                            S::NAME,
-                            "send_datagram",
-                            Some(entry.peer),
-                            error,
-                        );
-                    }
+                    send_datagram(
+                        &self.socket,
+                        &datagram,
+                        entry.peer,
+                        S::NAME,
+                        "send_datagram",
+                    );
                 }
                 return;
             }
@@ -574,28 +603,7 @@ impl<S: QuicService> Listener<S> {
         now: Instant,
     ) -> Option<ConnKey> {
         if !packet::is_initial_packet(bytes) {
-            transport_observe::record_error(
-                S::NAME,
-                "unknown_connection",
-                Some(peer),
-                "non-initial packet for unknown connection",
-            );
-            // A short header packet comes from a client that still has the connection, for example
-            // one this server had before it restarted.
-            let short_header = bytes.first().is_some_and(|first| first & 0x80 == 0);
-            if let Some(reset) = short_header
-                .then(|| self.reset_key.reset_for(dcid, bytes.len()))
-                .flatten()
-            {
-                if let Err(error) = self.socket.send_to(&reset, peer) {
-                    transport_observe::record_error(
-                        S::NAME,
-                        "send_stateless_reset",
-                        Some(peer),
-                        error,
-                    );
-                }
-            }
+            self.reset_unknown(bytes, peer, dcid);
             return None;
         }
         let client_has_room = self.table.clients.allows(peer.ip());
@@ -610,14 +618,7 @@ impl<S: QuicService> Listener<S> {
         }
         let header = parse_initial_header(bytes)?;
         if header.token.is_empty() {
-            let retry_cid = self.table.unique_cid();
-            let token =
-                self.retry_key
-                    .issue(peer.ip(), header.dcid, &retry_cid, onetdns_core::unix_now());
-            let retry = build_retry(header.dcid, header.scid, &retry_cid, &token);
-            if let Err(error) = self.socket.send_to(&retry, peer) {
-                transport_observe::record_error(S::NAME, "send_retry", Some(peer), error);
-            }
+            self.send_retry(&header, peer);
             return None;
         }
         let Some(original_dcid) = self.retry_key.validate(
@@ -636,6 +637,46 @@ impl<S: QuicService> Listener<S> {
         };
         // The token named a Retry connection ID this listener issued, so the length fits.
         let key = ConnKey::try_from(header.dcid).ok()?;
+        self.open(key, original_dcid, peer, now).then_some(key)
+    }
+
+    /// Records a packet for a connection this listener does not have. A short header packet comes
+    /// from a client that still has the connection, for example one this server had before it
+    /// restarted, so it gets a stateless reset.
+    fn reset_unknown(&self, bytes: &[u8], peer: SocketAddr, dcid: &[u8]) {
+        transport_observe::record_error(
+            S::NAME,
+            "unknown_connection",
+            Some(peer),
+            "non-initial packet for unknown connection",
+        );
+        let short_header = bytes.first().is_some_and(|first| first & 0x80 == 0);
+        if let Some(reset) = short_header
+            .then(|| self.reset_key.reset_for(dcid, bytes.len()))
+            .flatten()
+        {
+            send_datagram(&self.socket, &reset, peer, S::NAME, "send_stateless_reset");
+        }
+    }
+
+    /// Asks the client to prove its address before any state is kept for it.
+    fn send_retry(&self, header: &InitialHeader<'_>, peer: SocketAddr) {
+        let retry_cid = self.table.unique_cid();
+        let token =
+            self.retry_key
+                .issue(peer.ip(), header.dcid, &retry_cid, onetdns_core::unix_now());
+        let retry = build_retry(header.dcid, header.scid, &retry_cid, &token);
+        send_datagram(&self.socket, &retry, peer, S::NAME, "send_retry");
+    }
+
+    /// Opens the connection a Retry token admitted. False when the memory budget is full.
+    fn open(
+        &mut self,
+        key: ConnKey,
+        original_dcid: Vec<u8>,
+        peer: SocketAddr,
+        now: Instant,
+    ) -> bool {
         let Some(memory) = QuicMemoryLease::try_new(self.control.memory_budget().clone()) else {
             transport_observe::record_error(
                 S::NAME,
@@ -647,7 +688,7 @@ impl<S: QuicService> Listener<S> {
                     self.control.memory_budget().limit_bytes()
                 ),
             );
-            return None;
+            return false;
         };
         let mut transport = self.base_tp.clone();
         transport.original_destination_connection_id = Some(original_dcid);
@@ -667,7 +708,7 @@ impl<S: QuicService> Listener<S> {
             },
         );
         self.next_epoch = self.next_epoch.wrapping_add(1);
-        Some(key)
+        true
     }
 }
 
