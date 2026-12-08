@@ -16,6 +16,7 @@ use onetdns_dnscrypt::relay;
 use onetdns_proto::{Edns, Message, Name, RData, RecordType};
 
 use crate::deadline::deadline_after;
+use crate::udp::udp_roundtrip;
 use crate::{io_err, validate_response, ForwardError};
 
 /// The protocol draft suggests refreshing hourly; servers publish the next certificate well before
@@ -268,46 +269,6 @@ fn fetch_certificate(server: &Server<'_>, deadline: Instant) -> Result<Certifica
             certificates.len()
         ))
     })
-}
-
-/// Sends one packet and returns the first reply from `dest` that `accept` takes. The socket goes
-/// back to the pool only after an accepted reply.
-fn udp_roundtrip<T>(
-    dest: SocketAddr,
-    packet: &[u8],
-    deadline: Instant,
-    mut accept: impl FnMut(&[u8]) -> Option<T>,
-) -> Result<T, ForwardError> {
-    let bind = crate::connect::outgoing_bind(dest);
-    let mut socket = crate::udp::take_pooled_udp_socket(bind, false).map_err(io_err)?;
-    let sock = &socket.sock;
-    let mut timeout = None;
-    let result = (|| {
-        sock.send_to(packet, dest).map_err(io_err)?;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(ForwardError::Timeout);
-            }
-            sock.set_read_timeout(Some(remaining)).map_err(io_err)?;
-            timeout = Some(remaining);
-            let accepted = crate::udp::UDP_RECV_BUFFER.with(|slot| {
-                let mut buf = slot.borrow_mut();
-                sock.recv_from(&mut buf)
-                    .map(|(len, from)| (from == dest).then(|| accept(&buf[..len])).flatten())
-            });
-            if let Some(value) = accepted.map_err(io_err)? {
-                return Ok(value);
-            }
-        }
-    })();
-    if result.is_ok() {
-        socket.rcv_timeout = timeout;
-        crate::udp::return_pooled_udp_socket(bind, socket);
-    } else {
-        crate::udp::discard_pooled_udp_socket(bind, socket);
-    }
-    result
 }
 
 /// One transaction per connection, as DNSCrypt servers close after answering.

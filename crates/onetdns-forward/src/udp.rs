@@ -45,7 +45,7 @@ pub(crate) struct PooledUdpSocket {
     uses: u32,
 
     /// The receive timeout currently set.
-    pub(crate) rcv_timeout: Option<Duration>,
+    rcv_timeout: Option<Duration>,
 
     nonblocking: bool,
 
@@ -177,7 +177,8 @@ pub(crate) fn unpool_udp_socket(bind: SocketAddr, socket: &mut PooledUdpSocket) 
 /// and fragments are often lost. A larger answer comes back truncated and is fetched over TCP.
 pub const UPSTREAM_UDP_PAYLOAD: u16 = 1232;
 
-/// Takes a socket from the pool.
+/// Answers whose ID or question does not match the query are dropped. A truncated answer is asked
+/// again over TCP.
 pub(crate) fn udp_exchange(
     upstream: SocketAddr,
     wire: &[u8],
@@ -189,23 +190,44 @@ pub(crate) fn udp_exchange(
     // Opening a socket counts against the timeout; it can take long enough to leave the next
     // upstream no time.
     let deadline = deadline_after(timeout);
-    let bind = outgoing_bind(upstream);
-    let mut socket = take_pooled_udp_socket(bind, false).map_err(io_err)?;
-    let mut exchange = ExchangeSocket {
-        sock: &socket.sock,
-        rcv_timeout: socket.rcv_timeout,
+    let mut saw_case_mismatch = false;
+    let answer = udp_roundtrip(upstream, wire, deadline, |bytes| {
+        let resp = Message::parse_udp_reply(bytes)?;
+        validate_response(request, &resp, Some(wire_id)).ok()?;
+        if require_exact_question_case && !questions_case_exact(&request.questions, &resp.questions)
+        {
+            saw_case_mismatch = true;
+            return None;
+        }
+        Some(resp)
+    });
+    let resp = match answer {
+        Err(ForwardError::Timeout) if saw_case_mismatch => return Err(ForwardError::BadResponse),
+        answer => answer?,
     };
-    let result = udp_exchange_on(
-        &mut exchange,
-        upstream,
-        wire,
-        wire_id,
-        request,
-        deadline,
-        require_exact_question_case,
-    );
-    socket.rcv_timeout = exchange.rcv_timeout;
+    if !resp.header.truncated {
+        return Ok(resp);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(ForwardError::Timeout);
+    }
+    tcp_exchange(upstream, wire, wire_id, request, remaining)
+}
 
+/// Sends `packet` to `dest` and returns the first datagram from `dest` that `accept` takes. The rest
+/// are dropped, so a spoofed answer cannot take the real one's place, and the loop never runs past
+/// the deadline, so a flood of them cannot extend the budget. The socket goes back to the pool only
+/// after an accepted reply.
+pub(crate) fn udp_roundtrip<T>(
+    dest: SocketAddr,
+    packet: &[u8],
+    deadline: Instant,
+    accept: impl FnMut(&[u8]) -> Option<T>,
+) -> Result<T, ForwardError> {
+    let bind = outgoing_bind(dest);
+    let mut socket = take_pooled_udp_socket(bind, false).map_err(io_err)?;
+    let result = socket.roundtrip(dest, packet, deadline, accept);
     if result.is_ok() {
         return_pooled_udp_socket(bind, socket);
     } else {
@@ -214,83 +236,45 @@ pub(crate) fn udp_exchange(
     result
 }
 
-struct ExchangeSocket<'a> {
-    sock: &'a UdpSocket,
-    rcv_timeout: Option<Duration>,
-}
-
-/// Keeps receiving until the deadline, dropping answers whose ID or question does not match, so
-/// spoofing attempts cannot take the real answer's place. The loop never runs past the deadline, so
-/// flooding invalid answers cannot extend the query budget. Retries over TCP on TC.
-fn udp_exchange_on(
-    exchange: &mut ExchangeSocket<'_>,
-    upstream: SocketAddr,
-    wire: &[u8],
-    wire_id: u16,
-    request: &Message,
-    deadline: Instant,
-    require_exact_question_case: bool,
-) -> Result<Message, ForwardError> {
-    let sock = exchange.sock;
-    sock.send_to(wire, upstream).map_err(io_err)?;
-    let mut saw_case_mismatch = false;
-
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(if saw_case_mismatch {
-                ForwardError::BadResponse
-            } else {
-                ForwardError::Timeout
-            });
-        }
-
-        if !rcv_timeout_reusable(exchange.rcv_timeout, remaining) {
-            sock.set_read_timeout(Some(remaining)).map_err(io_err)?;
-            exchange.rcv_timeout = Some(remaining);
-        }
-        let received = UDP_RECV_BUFFER.with(|slot| {
-            let mut buf = slot.borrow_mut();
-            sock.recv_from(&mut buf).map(|(n, from)| {
-                // Only datagrams from the upstream we queried are parsed; mismatched sources are
-                // dropped below anyway, so filter before paying for the parse.
-                if from == upstream {
-                    (from, Message::parse_udp_reply(&buf[..n]))
-                } else {
-                    (from, None)
-                }
-            })
-        });
-        let (from, parsed) = match received {
-            Ok(v) => v,
-            // A reused timeout may be up to 1 ms short, and a socket timeout can end slightly early;
-            // the loop's start ends the exchange once the deadline has passed.
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
-            Err(e) => return Err(io_err(e)),
-        };
-
-        if from != upstream {
-            continue;
-        }
-        let Some(resp) = parsed else {
-            continue;
-        };
-        if validate_response(request, &resp, Some(wire_id)).is_err() {
-            continue;
-        }
-        if require_exact_question_case && !questions_case_exact(&request.questions, &resp.questions)
-        {
-            saw_case_mismatch = true;
-            continue;
-        }
-        if resp.header.truncated {
+impl PooledUdpSocket {
+    fn roundtrip<T>(
+        &mut self,
+        dest: SocketAddr,
+        packet: &[u8],
+        deadline: Instant,
+        mut accept: impl FnMut(&[u8]) -> Option<T>,
+    ) -> Result<T, ForwardError> {
+        self.sock.send_to(packet, dest).map_err(io_err)?;
+        loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(ForwardError::Timeout);
             }
-            return tcp_exchange(upstream, wire, wire_id, request, remaining);
+            if !rcv_timeout_reusable(self.rcv_timeout, remaining) {
+                self.sock
+                    .set_read_timeout(Some(remaining))
+                    .map_err(io_err)?;
+                self.rcv_timeout = Some(remaining);
+            }
+            let received = UDP_RECV_BUFFER.with(|slot| -> std::io::Result<Option<T>> {
+                let mut buf = slot.borrow_mut();
+                let (n, from) = self.sock.recv_from(&mut buf)?;
+                // Datagrams from elsewhere are dropped before paying for `accept`.
+                Ok(if from == dest {
+                    accept(&buf[..n])
+                } else {
+                    None
+                })
+            });
+            match received {
+                Ok(Some(value)) => return Ok(value),
+                Ok(None) => {}
+                // A reused timeout may be up to 1 ms short, and a socket timeout can end slightly
+                // early; the loop's start ends the exchange once the deadline has passed.
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) => return Err(io_err(e)),
+            }
         }
-        return Ok(resp);
     }
 }
 

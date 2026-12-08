@@ -245,3 +245,37 @@ fn unanswered_exchange_never_parks_its_socket_for_reuse() {
         "성공한 교환마저 풀에 안 들어가면 위 단언이 아무것도 지키지 않는다"
     );
 }
+
+#[test]
+fn a_reused_timeout_ending_before_the_deadline_does_not_end_the_exchange() {
+    let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dest = responder.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        let (_, from) = responder.recv_from(&mut buf).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        responder.send_to(b"answer", from).unwrap();
+    });
+
+    let bind = outgoing_bind(dest);
+    let mut socket = take_pooled_udp_socket(bind, false).unwrap();
+    // The cache claims what the deadline leaves, so the loop keeps the socket's real timeout,
+    // which ends long before the answer arrives.
+    let budget = Duration::from_secs(2);
+    socket
+        .sock
+        .set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    socket.rcv_timeout = Some(budget);
+    let deadline = Instant::now() + budget + Duration::from_millis(1);
+    let answer = socket.roundtrip(dest, b"query", deadline, |bytes| {
+        (bytes == b"answer").then_some(())
+    });
+    discard_pooled_udp_socket(bind, socket);
+    worker.join().unwrap();
+    assert_eq!(
+        answer,
+        Ok(()),
+        "소켓 타임아웃이 마감보다 먼저 끝나도 교환은 이어져야 합니다"
+    );
+}
