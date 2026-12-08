@@ -1,6 +1,7 @@
 use super::*;
 use crate::testing::tcp_udp_test_listeners;
 use crate::zones::secondary::admission::{XfrBufferBudget, SECONDARY_XFR_FRAME_OVERHEAD_BYTES};
+use crate::zones::secondary::axfr::build_axfr_query;
 use crate::zones::secondary::ixfr::build_ixfr_query;
 use crate::zones::secondary::testing::{
     answer_soa, axfr_test_server, soa_query, soa_test_server, zone_entry, zone_name,
@@ -937,10 +938,11 @@ fn catalog_refreshed(refresh: &mut Refresh, catalog: &str, serial: u32, members:
     let mut members: Vec<Name> = members.iter().map(|member| zone_name(member)).collect();
     members.sort();
     members.dedup();
+    let soa = Box::new(soa_zone(catalog, serial, [300, 60, 600]).soa().clone());
     refreshed(
         refresh,
         catalog,
-        Ok(SecondaryXferOutcome::Catalog { serial, members }),
+        Ok(SecondaryXferOutcome::Catalog { soa, members }),
     );
 }
 
@@ -1144,6 +1146,57 @@ fn members_that_leave_take_their_queries_and_transfers_with_them() {
         (0, 0, 0),
         "카탈로그에서 빠진 영역의 SOA 질의와 전송은 그 자리에서 정리합니다"
     );
+}
+
+#[test]
+fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
+    let (primary, server) = axfr_test_server(true, false);
+    let catalog = catalog_entry("catalog.test", primary);
+    let (prepared, reservation) =
+        prepared_xfr_io(primary, build_axfr_query(&zone_name("catalog.test")));
+    let outcome =
+        run_prepared_secondary_transfer(&catalog, None, 5, &[], prepared, reservation).unwrap();
+    server.join().unwrap();
+    let SecondaryXferOutcome::Catalog { soa, members } = outcome else {
+        panic!("카탈로그 전송은 구성원 목록으로 끝나야 합니다");
+    };
+    assert_eq!(
+        (soa.serial, soa.refresh, soa.retry, members.len()),
+        (1, 3600, 600, 0),
+        "구성원 목록에는 SOA 질의의 serial 이 아니라 함께 받은 SOA 를 붙입니다"
+    );
+
+    let mut refresh = refresh_for(
+        vec![catalog],
+        onetdns_authority::ZoneStore::new(),
+        Duration::from_secs(1),
+    );
+    let before = unix_now();
+    refreshed(
+        &mut refresh,
+        "catalog.test",
+        Ok(SecondaryXferOutcome::Catalog { soa, members }),
+    );
+    let after = unix_now();
+    assert!(
+        refresh.schedule.pop_due(before + 3_599).is_none(),
+        "카탈로그도 자기 SOA 의 refresh 가 지나야 다시 확인합니다"
+    );
+    let mut job = refresh.schedule.pop_due(after + 3_600).unwrap();
+    refresh.sync(&mut job, &refresh.store.load());
+    assert_eq!(
+        (job.current_serial, job.refresh, job.retry),
+        (Some(1), 3600, 600)
+    );
+
+    let before = unix_now();
+    refresh.complete(job, Err("unreachable".to_string()));
+    let after = unix_now();
+    assert!(
+        refresh.schedule.pop_due(before + 599).is_none(),
+        "확인에 실패하면 자기 SOA 의 retry 만큼 기다립니다"
+    );
+    assert!(refresh.schedule.pop_due(after + 600).is_some());
 }
 
 #[test]

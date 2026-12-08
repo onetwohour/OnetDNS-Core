@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use onetdns_proto::Name;
+use onetdns_proto::{Name, Soa};
 
 use crate::zones::secondary::{SecondaryRefreshJob, XferEntry, XferRole};
 
@@ -55,8 +55,9 @@ pub(super) struct Tracked {
     /// Doubles with each check a NOTIFY asked for that found nothing new, up to the regular delay.
     /// A check that takes a newer zone or that no NOTIFY asked for clears it.
     notify_wait: u64,
-    /// Catalogs: the serial of the member list applied.
-    pub(super) catalog_serial: Option<u32>,
+    /// Catalogs: the SOA of the member list applied. A catalog is not held as a zone, so its serial
+    /// and timers are kept here.
+    pub(super) catalog_soa: Option<Box<Soa>>,
 }
 
 impl Tracked {
@@ -119,7 +120,7 @@ impl Schedule {
             urgent: false,
             notify_at: 0,
             notify_wait: 0,
-            catalog_serial: None,
+            catalog_soa: None,
         };
         zone.expire_after(&mut self.expiring, expire);
         *self.primaries.entry(entry.primary_addr()).or_default() += 1;

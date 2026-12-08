@@ -11,7 +11,7 @@ use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
 use onetdns_core::{unix_now, MutexExt, SnapshotCell};
 use onetdns_dnssec::tsig::TsigKey;
-use onetdns_proto::Name;
+use onetdns_proto::{Name, RData, Soa};
 
 use super::admission::{
     PreparedSecondaryXfr, SecondaryXfrAdmission, XfrBufferReservation,
@@ -50,7 +50,8 @@ enum SecondaryXferOutcome {
     UpToDate,
     Zone(Box<Zone>, SecondaryXferKind),
     Catalog {
-        serial: u32,
+        /// As transferred; its serial and timers go with the member list.
+        soa: Box<Soa>,
         /// Lowercase, sorted, without duplicates.
         members: Vec<Name>,
     },
@@ -109,8 +110,11 @@ fn run_prepared_secondary_transfer(
     }
     if entry.is_catalog() {
         let records = axfr_fetch_prepared(&entry.name, key, prepared)?;
+        let Some(RData::Soa(soa)) = records.first().map(|record| &record.rdata) else {
+            return Err("The catalog transfer does not start with its SOA".to_string());
+        };
         return Ok(SecondaryXferOutcome::Catalog {
-            serial: remote_serial,
+            soa: soa.clone(),
             members: catalog_members(&records, &entry.name)?,
         });
     }
@@ -229,25 +233,25 @@ impl Refresh {
         }
     }
 
-    /// Brings the job up to the zone held now: its serial, and its SOA timers once there is one.
-    /// A job for a zone not held goes first. Returns that zone; a catalog is not held as a zone.
+    /// Brings the job up to the SOA held now, the zone's or the one of the member list a catalog
+    /// applied: its serial, and its timers once there is one. A job with nothing held goes first.
+    /// Returns the zone held; a catalog is not held as a zone.
     fn sync<'s>(&self, job: &mut SecondaryRefreshJob, store: &'s ZoneStore) -> Option<&'s Zone> {
-        let held = if job.entry.is_catalog() {
-            job.current_serial = self
-                .schedule
-                .current(job)
-                .and_then(|catalog| catalog.catalog_serial);
-            None
+        let (held, soa) = if job.entry.is_catalog() {
+            let applied = self.schedule.current(job);
+            (
+                None,
+                applied.and_then(|catalog| catalog.catalog_soa.as_deref()),
+            )
         } else {
             let held = store.zone_exact(&job.entry.name);
-            job.current_serial = held.map(|zone| zone.soa().serial);
-            if let Some(zone) = held {
-                let soa = zone.soa();
-                job.refresh = soa.refresh as u64;
-                job.retry = soa.retry as u64;
-            }
-            held
+            (held, held.map(Zone::soa))
         };
+        job.current_serial = soa.map(|soa| soa.serial);
+        if let Some(soa) = soa {
+            job.refresh = u64::from(soa.refresh);
+            job.retry = u64::from(soa.retry);
+        }
         job.priority |= job.current_serial.is_none();
         held
     }
@@ -453,15 +457,16 @@ impl Refresh {
                 Checked::Failed
             }
             Ok(SecondaryXferOutcome::Zone(zone, kind)) => {
-                refresh = zone.soa().refresh as u64;
+                refresh = u64::from(zone.soa().refresh);
                 if self.install(&job, *zone, kind) {
                     Checked::Updated
                 } else {
                     Checked::Failed
                 }
             }
-            Ok(SecondaryXferOutcome::Catalog { serial, members }) => {
-                self.apply_catalog(&job, serial, members, now);
+            Ok(SecondaryXferOutcome::Catalog { soa, members }) => {
+                refresh = u64::from(soa.refresh);
+                self.apply_catalog(&job, soa, members, now);
                 Checked::Updated
             }
             Ok(SecondaryXferOutcome::NeedsFullTransfer { .. }) => {
@@ -533,7 +538,7 @@ impl Refresh {
     fn apply_catalog(
         &mut self,
         catalog: &SecondaryRefreshJob,
-        serial: u32,
+        soa: Box<Soa>,
         members: Vec<Name>,
         now: u64,
     ) {
@@ -582,7 +587,7 @@ impl Refresh {
             onetdns_core::warn!(event = "authority.catalog_member_clash", catalog = %owner.to_ascii_lower(), member = %first.to_ascii_lower(), count = clashes.len(), "Ignored catalog members named like zones configured elsewhere");
         }
         if let Some(tracked) = self.schedule.zones.get_mut(owner) {
-            tracked.catalog_serial = Some(serial);
+            tracked.catalog_soa = Some(soa);
         }
     }
 }
