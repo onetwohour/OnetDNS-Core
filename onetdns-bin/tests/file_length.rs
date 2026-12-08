@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 const LIMIT: usize = 1500;
 
 /// Files longer than `LIMIT`, at their length.
-const OVER: &[(&str, usize)] = &[("crates/onetdns-tls/src/x509.rs", 1589)];
+const OVER: &[(&str, usize)] = &[];
 
 /// Dictionaries: the settings editor's copy and the dashboard's strings.
 const DATA: &[&str] = &[
