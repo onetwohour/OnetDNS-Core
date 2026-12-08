@@ -15,13 +15,8 @@ use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
 use crate::{DeadlineTcp, ZoneStore};
 
-/// The protocol's own limit.
-const MAX_MYSQL_PACKET: usize = 16 * 1024 * 1024;
-const MAX_MYSQL_ROWS: usize = 100_000;
-/// Row count alone does not bound memory.
-const MAX_MYSQL_RESULT_BYTES: usize = 512 * 1024 * 1024;
-/// Stops a server that keeps demanding auth switches.
-const MAX_AUTH_ROUNDS: usize = 16;
+/// The most one packet carries; a payload this long continues in the next packet.
+const MAX_PACKET_PAYLOAD: usize = 0xFF_FFFF;
 
 const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
 const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
@@ -146,6 +141,8 @@ struct MyConn {
     stream: DeadlineTcp,
     /// Reset to 0 for each command.
     seq: u8,
+    /// Bytes left for the handshake or the current command.
+    budget: usize,
 }
 
 impl MyConn {
@@ -154,37 +151,50 @@ impl MyConn {
         let deadline = Instant::now() + timeout;
         let addr = crate::endpoint::loopback_socket_addr(host, port, "MySQL")?;
         let stream = DeadlineTcp::connect(addr, deadline).map_err(|e| e.to_string())?;
-        Ok(MyConn { stream, seq: 0 })
+        Ok(MyConn {
+            stream,
+            seq: 0,
+            budget: sql::MAX_READ_BYTES,
+        })
     }
 
-    /// Checks the length against the limit and the sequence number; a mismatched sequence means the
-    /// protocol is already out of step, and continuing would read the wrong bytes as results.
+    /// One payload, joined across the packets it continues into. Each packet is taken from the
+    /// budget before its body is read. A mismatched sequence number means the protocol is already
+    /// out of step, and continuing would read the wrong bytes as results.
     fn read_packet(&mut self) -> Result<Vec<u8>, String> {
-        let mut head = [0u8; 4];
-        self.stream
-            .read_exact(&mut head)
-            .map_err(|e| e.to_string())?;
-        let len = (head[0] as usize) | ((head[1] as usize) << 8) | ((head[2] as usize) << 16);
-        if len > MAX_MYSQL_PACKET {
-            return Err("MySQL packet exceeds the size limit".into());
+        let mut payload = Vec::new();
+        loop {
+            let mut head = [0u8; 4];
+            self.stream
+                .read_exact(&mut head)
+                .map_err(|e| e.to_string())?;
+            let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+            if head[3] != self.seq {
+                return Err(format!(
+                    "MySQL packet sequence mismatch: expected {}, got {}",
+                    self.seq, head[3]
+                ));
+            }
+            self.seq = self.seq.wrapping_add(1);
+            self.budget = self
+                .budget
+                .checked_sub(head.len() + len)
+                .ok_or("The MySQL server sent more than the size limit allows")?;
+            let start = payload.len();
+            payload.resize(start + len, 0);
+            self.stream
+                .read_exact(&mut payload[start..])
+                .map_err(|e| e.to_string())?;
+            if len < MAX_PACKET_PAYLOAD {
+                return Ok(payload);
+            }
         }
-        if head[3] != self.seq {
-            return Err(format!(
-                "MySQL packet sequence mismatch: expected {}, got {}",
-                self.seq, head[3]
-            ));
-        }
-        self.seq = self.seq.wrapping_add(1);
-        let mut body = vec![0u8; len];
-        self.stream
-            .read_exact(&mut body)
-            .map_err(|e| e.to_string())?;
-        Ok(body)
     }
 
+    /// Commands sent here are short and never need a continuation packet.
     fn write_packet(&mut self, body: &[u8]) -> Result<(), String> {
-        if body.len() > MAX_MYSQL_PACKET {
-            return Err("Outgoing MySQL packet exceeds the size limit".into());
+        if body.len() >= MAX_PACKET_PAYLOAD {
+            return Err("Outgoing MySQL packet is too long for one packet".into());
         }
         let mut pkt = Vec::with_capacity(body.len() + 4);
         pkt.push((body.len() & 0xff) as u8);
@@ -196,9 +206,10 @@ impl MyConn {
         self.stream.write_all(&pkt).map_err(|e| e.to_string())
     }
 
-    /// The server may demand auth method switches, so this can take several round trips, capped so
-    /// a server repeating switches cannot hold it. caching_sha2 full authentication is refused: it
-    /// sends the password nearly in the clear, which is unsafe without TLS.
+    /// The server may demand auth method switches, so this can take several round trips; each one
+    /// reads from the budget, so a server that keeps switching runs out of it. caching_sha2 full
+    /// authentication is refused: it sends the password nearly in the clear, which is unsafe
+    /// without TLS.
     fn handshake(&mut self, user: &str, password: &str, database: &str) -> Result<(), String> {
         let hs = self.read_packet()?;
         let (scramble, plugin) = parse_handshake(&hs)?;
@@ -207,13 +218,12 @@ impl MyConn {
         let resp = build_handshake_response(user, &auth, database, &plugin);
         self.write_packet(&resp)?;
 
-        for _ in 0..MAX_AUTH_ROUNDS {
+        loop {
             let pkt = self.read_packet()?;
             match pkt.first().copied() {
                 Some(0x00) => return Ok(()),
                 Some(0xff) => return Err(err_packet(&pkt)),
                 Some(0xfe) => {
-
                     let mut i: usize = 1;
                     let pstart = i;
                     while i < pkt.len() && pkt[i] != 0 {
@@ -226,7 +236,6 @@ impl MyConn {
                     self.write_packet(&auth)?;
                 }
                 Some(0x01) => {
-
                     match pkt.get(1).copied() {
                         Some(0x03) => {}
                         Some(0x04) => {
@@ -240,15 +249,14 @@ impl MyConn {
                 _ => return Err("Unexpected handshake response".into()),
             }
         }
-        Err("Too many MySQL authentication round trips".into())
     }
 
     /// Sends a query and fetches two text columns. The response is column count, column
     /// definitions, an optional EOF, rows, and a final EOF; server versions differ on the middle
-    /// EOF, so that slot is checked and skipped. Counts both rows and total bytes: counting rows
-    /// alone lets a few huge rows fill memory.
+    /// EOF, so that slot is checked and skipped.
     fn query(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
         self.seq = 0;
+        self.budget = sql::MAX_READ_BYTES;
         let mut body = vec![0x03u8];
         body.extend_from_slice(sql.as_bytes());
         self.write_packet(&body)?;
@@ -279,7 +287,6 @@ impl MyConn {
         }
 
         let mut rows = Vec::new();
-        let mut result_bytes = 0usize;
         let mut cur = peek;
         loop {
             if cur.first() == Some(&0xfe) && cur.len() < 9 {
@@ -289,15 +296,8 @@ impl MyConn {
                 return Err(err_packet(&cur));
             }
             let [origin, zone] = parse_text_row(&cur)?.map(Option::unwrap_or_default);
-            if rows.len() >= MAX_MYSQL_ROWS {
+            if rows.len() >= sql::MAX_ROWS {
                 return Err("MySQL result exceeds the row limit".into());
-            }
-            result_bytes = result_bytes
-                .checked_add(origin.len())
-                .and_then(|n| n.checked_add(zone.len()))
-                .ok_or("MySQL result size calculation overflowed")?;
-            if result_bytes > MAX_MYSQL_RESULT_BYTES {
-                return Err("MySQL result exceeds the size limit".into());
             }
             rows.push((origin, zone));
             cur = self.read_packet()?;
@@ -621,6 +621,38 @@ mod tests {
             query().unwrap(),
             [("a.test".to_string(), "zone".to_string())]
         );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_payload_continues_across_packets_within_the_budget() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut full = vec![0xff, 0xff, 0xff, 0];
+            full.resize(4 + MAX_PACKET_PAYLOAD, b'x');
+            socket.write_all(&full).unwrap();
+            socket.write_all(&[3, 0, 0, 1, b'a', b'b', b'c']).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(&[200, 0, 0, 0]).unwrap();
+            let _ = socket.read(&mut [0; 1]);
+        });
+        let connect = || MyConn::connect("127.0.0.1", port, Duration::from_secs(10)).unwrap();
+        let payload = connect().read_packet().unwrap();
+        assert_eq!(payload.len(), MAX_PACKET_PAYLOAD + 3);
+        assert!(
+            payload.ends_with(b"xabc"),
+            "이어지는 패킷을 붙이지 않았습니다"
+        );
+        let mut small = connect();
+        small.budget = 100;
+        let error = small.read_packet().unwrap_err();
+        assert!(
+            error.contains("size limit"),
+            "본문을 기다리기 전에 거부해야 합니다: {error}"
+        );
+        drop(small);
         server.join().unwrap();
     }
 

@@ -15,6 +15,11 @@ use crate::{Zone, ZoneStore};
 const MAX_NAMED_ROWS: usize = 256;
 const MAX_NAMED_QUERY: usize = 64 * 1024;
 
+pub(crate) const MAX_ROWS: usize = 100_000;
+/// What the handshake or one query may read from the server, headers included, so it bounds the
+/// message count as well as memory.
+pub(crate) const MAX_READ_BYTES: usize = 512 * 1024 * 1024;
+
 /// A connection that runs a two-column query and returns the rows as text. A result with any other
 /// column count is an error.
 pub(crate) trait Query {

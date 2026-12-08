@@ -14,15 +14,6 @@ use crate::{DeadlineTcp, ZoneStore};
 
 type HmacSha256 = SimpleHmac<Sha256>;
 
-const MAX_PG_MESSAGE: usize = 64 * 1024 * 1024;
-const MAX_ZONE_ROWS: usize = 100_000;
-const MAX_ZONE_RESULT_BYTES: usize = 512 * 1024 * 1024;
-/// Keeps a server from stalling authentication forever.
-const MAX_PG_AUTH_MESSAGES: usize = 1024;
-/// One message per row, plus slack.
-const MAX_PG_QUERY_MESSAGES: usize = MAX_ZONE_ROWS + 4096;
-/// Tighter than for queries: the server is not authenticated yet.
-const MAX_PG_AUTH_PAYLOAD: usize = 64 * 1024;
 /// A lower count is a server forcing a weak hash.
 const MIN_SCRAM_ITERATIONS: u32 = 4096;
 /// Keeps a server from burning this host's CPU.
@@ -145,6 +136,8 @@ impl sql::Query for PgConn {
 
 struct PgConn {
     stream: DeadlineTcp,
+    /// Bytes left for startup or the current query.
+    budget: usize,
 }
 
 impl PgConn {
@@ -153,18 +146,20 @@ impl PgConn {
         let deadline = Instant::now() + timeout;
         let addr = crate::endpoint::loopback_socket_addr(host, port, "PostgreSQL")?;
         let stream = DeadlineTcp::connect(addr, deadline).map_err(|e| e.to_string())?;
-        Ok(PgConn { stream })
+        Ok(PgConn {
+            stream,
+            budget: sql::MAX_READ_BYTES,
+        })
     }
 
-    /// `tag` 0 sends the untagged startup message. The length field counts its own four bytes.
+    /// `tag` 0 sends the untagged startup message. The length field counts its own four bytes and
+    /// is a signed 32-bit integer.
     fn send(&mut self, tag: u8, body: &[u8]) -> Result<(), String> {
         let wire_len = body
             .len()
             .checked_add(4)
-            .ok_or("Postgres outgoing length calculation overflowed")?;
-        if wire_len > MAX_PG_MESSAGE || wire_len > u32::MAX as usize {
-            return Err("Outgoing Postgres message exceeds the size limit".into());
-        }
+            .filter(|len| i32::try_from(*len).is_ok())
+            .ok_or("Outgoing Postgres message is too long")?;
         let mut msg = Vec::with_capacity(body.len() + 5);
         if tag != 0 {
             msg.push(tag);
@@ -174,7 +169,8 @@ impl PgConn {
         self.stream.write_all(&msg).map_err(|e| e.to_string())
     }
 
-    /// A length under 4 would make the body length negative.
+    /// Takes the whole message from the budget before its body is allocated. A length under 4
+    /// would make the body length negative.
     fn recv(&mut self) -> Result<(u8, Vec<u8>), String> {
         let mut head = [0u8; 5];
         self.stream
@@ -182,10 +178,12 @@ impl PgConn {
             .map_err(|e| e.to_string())?;
         let tag = head[0];
         let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-        if !(4..=MAX_PG_MESSAGE).contains(&len) {
-            return Err("Invalid message length".into());
-        }
-        let mut body = vec![0u8; len - 4];
+        let body_len = len.checked_sub(4).ok_or("Invalid message length")?;
+        self.budget = self
+            .budget
+            .checked_sub(len.saturating_add(1))
+            .ok_or("The Postgres server sent more than the size limit allows")?;
+        let mut body = vec![0u8; body_len];
         self.stream
             .read_exact(&mut body)
             .map_err(|e| e.to_string())?;
@@ -193,8 +191,7 @@ impl PgConn {
     }
 
     /// Refuses cleartext and MD5 authentication: the first hands the password to whatever
-    /// answers on the port, the second rests on a hash with practical collisions. Caps the message
-    /// count so a server sending only notices cannot hold the connection.
+    /// answers on the port, the second rests on a hash with practical collisions.
     fn startup(&mut self, user: &str, database: &str, password: &str) -> Result<(), String> {
         let mut body = Vec::new();
         body.extend_from_slice(&196608u32.to_be_bytes());
@@ -211,13 +208,10 @@ impl PgConn {
         body.push(0);
         self.send(0, &body)?;
 
-        for _ in 0..MAX_PG_AUTH_MESSAGES {
+        loop {
             let (tag, body) = self.recv()?;
             match tag {
                 b'R' => {
-                    if body.len() > MAX_PG_AUTH_PAYLOAD {
-                        return Err("Authentication message exceeds the size limit".into());
-                    }
                     let code = body.get(..4).ok_or("Authentication message is too short")?;
                     let sub = u32::from_be_bytes([code[0], code[1], code[2], code[3]]);
                     match sub {
@@ -244,7 +238,6 @@ impl PgConn {
                 _ => {}
             }
         }
-        Err("Too many Postgres startup messages".into())
     }
 
     /// Checks that the server's nonce extends ours, which stops replay, and verifies the server's
@@ -279,9 +272,6 @@ impl PgConn {
         let sub = u32::from_be_bytes([code[0], code[1], code[2], code[3]]);
         if sub != 11 {
             return Err("A SASLContinue (11) message is required".into());
-        }
-        if body.len() > MAX_PG_AUTH_PAYLOAD {
-            return Err("SASLContinue message exceeds the size limit".into());
         }
         let server_first = String::from_utf8_lossy(&body[4..]).to_string();
         if server_first.len() > 8192 {
@@ -325,9 +315,6 @@ impl PgConn {
         if sub != 12 {
             return Err("A SASLFinal (12) message is required".into());
         }
-        if body.len() > MAX_PG_AUTH_PAYLOAD {
-            return Err("SASLFinal message exceeds the size limit".into());
-        }
         let server_final =
             std::str::from_utf8(&body[4..]).map_err(|_| "SASLFinal is not valid UTF-8")?;
         let mut verifier: Option<&str> = None;
@@ -353,30 +340,23 @@ impl PgConn {
         Ok(())
     }
 
-    /// Counts rows, bytes and messages: no one of them alone bounds both memory and time. Reads
-    /// up to ReadyForQuery even after an error, so the next query on this connection starts clean.
+    /// Reads up to ReadyForQuery even after an error, so the next query on this connection starts
+    /// clean.
     fn simple_query(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
+        self.budget = sql::MAX_READ_BYTES;
         let mut body = sql.as_bytes().to_vec();
         body.push(0);
         self.send(b'Q', &body)?;
 
         let mut rows = Vec::new();
-        let mut result_bytes = 0usize;
         let mut failed = None;
-        for _ in 0..MAX_PG_QUERY_MESSAGES {
+        loop {
             let (tag, body) = self.recv()?;
             match tag {
                 b'D' => {
                     let [origin, zone] = parse_data_row(&body)?.map(Option::unwrap_or_default);
-                    if rows.len() >= MAX_ZONE_ROWS {
+                    if rows.len() >= sql::MAX_ROWS {
                         return Err("Postgres result exceeds the row limit".into());
-                    }
-                    result_bytes = result_bytes
-                        .checked_add(origin.len())
-                        .and_then(|n| n.checked_add(zone.len()))
-                        .ok_or("Postgres result size calculation overflowed")?;
-                    if result_bytes > MAX_ZONE_RESULT_BYTES {
-                        return Err("Postgres result exceeds the size limit".into());
                     }
                     rows.push((origin, zone));
                 }
@@ -386,7 +366,6 @@ impl PgConn {
                 _ => {}
             }
         }
-        Err("Too many Postgres query messages".into())
     }
 }
 
@@ -626,6 +605,35 @@ mod tests {
         let [origin, zone] = parse_data_row(&body).unwrap();
         assert_eq!(origin.as_deref(), Some("abc"));
         assert_eq!(zone, None);
+    }
+
+    #[test]
+    fn every_message_is_taken_from_the_budget_before_its_body_is_read() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(&[b'N', 0, 0, 0, 4].repeat(3)).unwrap();
+            socket.write_all(&[b'D', 0x7f, 0xff, 0xff, 0xff]).unwrap();
+            let _ = socket.read(&mut [0; 1]);
+        });
+        let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(10)).unwrap();
+        conn.budget = 12;
+        assert!(conn.recv().is_ok());
+        assert!(conn.recv().is_ok());
+        let error = conn.recv().unwrap_err();
+        assert!(
+            error.contains("size limit"),
+            "머리도 예산에서 빼야 합니다: {error}"
+        );
+        conn.budget = 1 << 20;
+        let error = conn.recv().unwrap_err();
+        assert!(
+            error.contains("size limit"),
+            "본문을 기다리기 전에 거부해야 합니다: {error}"
+        );
+        drop(conn);
+        server.join().unwrap();
     }
 
     #[test]
