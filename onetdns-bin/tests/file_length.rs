@@ -1,6 +1,5 @@
 //! A file longer than `LIMIT` lines usually holds more than one responsibility, so it fails here.
-//! Files already longer are listed in `OVER` at their length and may only shrink. Dictionaries in
-//! `DATA` grow with what they list and have no limit.
+//! Dictionaries in `DATA` grow with what they list and have no limit.
 
 mod common;
 
@@ -8,9 +7,6 @@ use common::{collect, read, rel, root};
 use std::collections::BTreeMap;
 
 const LIMIT: usize = 1500;
-
-/// Files longer than `LIMIT`, at their length.
-const OVER: &[(&str, usize)] = &[];
 
 /// Dictionaries: the settings editor's copy and the dashboard's strings.
 const DATA: &[&str] = &[
@@ -26,15 +22,9 @@ const EXTENSIONS: &[&str] = &["html", "js", "ps1", "py", "rs", "sh"];
 
 #[derive(Debug, PartialEq)]
 enum Breach {
-    /// Longer than the limit and not in `OVER`.
+    /// Longer than the limit and not in `DATA`.
     Long(usize),
-    /// Longer than its `OVER` row.
-    Grew { listed: usize, lines: usize },
-    /// Shorter than its `OVER` row, which must come down to keep the file from growing back.
-    Shrank { listed: usize, lines: usize },
-    /// Within the limit, so its `OVER` row must go.
-    Fits(usize),
-    /// Listed but not found.
+    /// In `DATA` but not found.
     Gone,
 }
 
@@ -55,28 +45,14 @@ fn lengths() -> BTreeMap<String, usize> {
 fn breaches(
     lengths: &BTreeMap<String, usize>,
     limit: usize,
-    over: &[(&str, usize)],
     data: &[&str],
 ) -> Vec<(String, Breach)> {
-    let mut found = Vec::new();
-    for (file, &lines) in lengths {
-        if data.contains(&file.as_str()) {
-            continue;
-        }
-        let breach = match over.iter().find(|(listed, _)| listed == file) {
-            None if lines > limit => Breach::Long(lines),
-            Some(_) if lines <= limit => Breach::Fits(lines),
-            Some(&(_, listed)) if lines > listed => Breach::Grew { listed, lines },
-            Some(&(_, listed)) if lines < listed => Breach::Shrank { listed, lines },
-            _ => continue,
-        };
-        found.push((file.clone(), breach));
-    }
-    let listed = over
+    let mut found: Vec<(String, Breach)> = lengths
         .iter()
-        .map(|&(file, _)| file)
-        .chain(data.iter().copied());
-    for file in listed.filter(|file| !lengths.contains_key(*file)) {
+        .filter(|&(file, &lines)| lines > limit && !data.contains(&file.as_str()))
+        .map(|(file, &lines)| (file.clone(), Breach::Long(lines)))
+        .collect();
+    for file in data.iter().filter(|file| !lengths.contains_key(**file)) {
         found.push((file.to_string(), Breach::Gone));
     }
     found
@@ -87,23 +63,13 @@ fn explain(file: &str, breach: &Breach) -> String {
         Breach::Long(lines) => {
             format!("{file}: {lines}줄로 상한 {LIMIT}줄을 넘습니다. 책임별로 나누십시오")
         }
-        Breach::Grew { listed, lines } => format!(
-            "{file}: {listed}줄에서 {lines}줄로 늘었습니다. 상한을 넘은 파일은 늘릴 수 없으니 \
-             먼저 다른 책임을 떼어 내십시오"
-        ),
-        Breach::Shrank { listed, lines } => format!(
-            "{file}: {lines}줄로 줄었습니다. OVER 에 적힌 값({listed})을 이 길이로 낮추십시오"
-        ),
-        Breach::Fits(lines) => {
-            format!("{file}: {lines}줄로 상한 안에 들어왔습니다. OVER 에서 이 파일을 지우십시오")
-        }
-        Breach::Gone => format!("{file}: 파일이 없습니다. 목록에서 지우십시오"),
+        Breach::Gone => format!("{file}: 파일이 없습니다. DATA 에서 지우십시오"),
     }
 }
 
 #[test]
 fn files_stay_within_their_length() {
-    let found: Vec<String> = breaches(&lengths(), LIMIT, OVER, DATA)
+    let found: Vec<String> = breaches(&lengths(), LIMIT, DATA)
         .iter()
         .map(|(file, breach)| explain(file, breach))
         .collect();
@@ -116,48 +82,11 @@ fn files_stay_within_their_length() {
 
 #[test]
 fn each_length_rule_catches_its_case() {
-    let lengths: BTreeMap<String, usize> = [
-        ("fits.rs", 10),
-        ("long.rs", 11),
-        ("grew.rs", 13),
-        ("shrank.rs", 11),
-        ("fits_now.rs", 9),
-        ("steady.rs", 12),
-        ("data.js", 99),
-    ]
-    .into_iter()
-    .map(|(file, lines)| (file.to_string(), lines))
-    .collect();
-    let over = [
-        ("grew.rs", 12),
-        ("shrank.rs", 12),
-        ("fits_now.rs", 12),
-        ("steady.rs", 12),
-        ("gone.rs", 12),
-    ];
-    let expected = [
-        ("fits_now.rs", Breach::Fits(9)),
-        (
-            "grew.rs",
-            Breach::Grew {
-                listed: 12,
-                lines: 13,
-            },
-        ),
-        ("long.rs", Breach::Long(11)),
-        (
-            "shrank.rs",
-            Breach::Shrank {
-                listed: 12,
-                lines: 11,
-            },
-        ),
-        ("gone.rs", Breach::Gone),
-        ("gone.js", Breach::Gone),
-    ]
-    .map(|(file, breach)| (file.to_string(), breach));
-    assert_eq!(
-        breaches(&lengths, 10, &over, &["data.js", "gone.js"]),
-        expected
-    );
+    let lengths: BTreeMap<String, usize> = [("fits.rs", 10), ("long.rs", 11), ("data.js", 99)]
+        .into_iter()
+        .map(|(file, lines)| (file.to_string(), lines))
+        .collect();
+    let expected = [("long.rs", Breach::Long(11)), ("gone.js", Breach::Gone)]
+        .map(|(file, breach)| (file.to_string(), breach));
+    assert_eq!(breaches(&lengths, 10, &["data.js", "gone.js"]), expected);
 }
