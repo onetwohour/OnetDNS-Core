@@ -923,7 +923,7 @@ mod hardening_tests {
             ));
         }
         let wire = reply.try_encode().unwrap();
-        let parsed = Message::parse(&wire).expect("작은 레코드로 채운 메시지를 거부했습니다");
+        let parsed = Message::parse(&wire).expect("Refused a message full of small records");
         assert_eq!(parsed.answers.len(), 4200);
     }
 
