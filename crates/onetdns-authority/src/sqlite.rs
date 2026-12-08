@@ -12,8 +12,8 @@ use crate::source::{parse_source_zone, read_file_limited, ZoneSource};
 use crate::ZoneStore;
 /// The file is read whole.
 const MAX_DATABASE_FILE: u64 = 512 * 1024 * 1024;
-/// A second guard beside cycle detection.
-const MAX_BTREE_DEPTH: usize = 64;
+/// SQLite's own BTCURSOR_MAX_DEPTH: SQLite declares a tree with more levels corrupt.
+const MAX_BTREE_LEVELS: usize = 20;
 const MAX_TABLE_ROWS: usize = 1_000_000;
 const MAX_OVERFLOW_PAGES: usize = 131_072;
 
@@ -307,9 +307,9 @@ impl<'a> Db<'a> {
         visited: &mut std::collections::HashSet<u32>,
         depth: usize,
     ) -> Result<(), String> {
-        if depth > MAX_BTREE_DEPTH {
+        if depth >= MAX_BTREE_LEVELS {
             return Err(format!(
-                "SQLite B-tree nesting exceeds the limit ({MAX_BTREE_DEPTH})"
+                "SQLite B-tree has more than {MAX_BTREE_LEVELS} levels"
             ));
         }
         if !visited.insert(page_no) {
@@ -1071,6 +1071,39 @@ mod tests {
         let data = build_db(vec![p1, p2]);
         let error = read_table(&data, "zones").unwrap_err();
         assert!(error.contains("same page more than once"), "{error}");
+    }
+
+    #[test]
+    fn a_tree_deeper_than_sqlite_allows_is_refused() {
+        let read_chain = |levels: u32| {
+            let sql = "CREATE TABLE zones (origin TEXT, zone TEXT)";
+            let mut ovf = 0u32;
+            let mut overflow = Vec::new();
+            let mut pages = vec![leaf_page(
+                &[(1, master_record("zones", 2, sql))],
+                &mut ovf,
+                &mut overflow,
+                true,
+            )];
+            for page in 2..=levels {
+                pages.push(interior_page(&[], page + 1));
+            }
+            let row = record(&[
+                Value::Text("a.db".into()),
+                Value::Text(zone_text("a.db", 0)),
+            ]);
+            pages.push(leaf_page(&[(1, row)], &mut ovf, &mut overflow, false));
+            read_table(&build_db(pages), "zones")
+        };
+        let levels = MAX_BTREE_LEVELS as u32;
+        assert_eq!(
+            read_chain(levels)
+                .expect("SQLite 가 허용하는 깊이의 트리를 거부했습니다")
+                .len(),
+            1
+        );
+        let error = read_chain(levels + 1).unwrap_err();
+        assert!(error.contains("levels"), "{error}");
     }
 
     #[test]

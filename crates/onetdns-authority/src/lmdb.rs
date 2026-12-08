@@ -19,6 +19,8 @@ const MAX_ZONE_DATA: usize = 512 * 1024 * 1024;
 const ATTEMPTS: usize = 3;
 /// The page header and `MDB_meta`, which ends with the transaction ID.
 const META_END: usize = 152;
+/// LMDB's own CURSOR_STACK: LMDB cannot read a tree with more levels.
+const MAX_TREE_LEVELS: u32 = 32;
 /// Long enough to find the second meta page at any page size LMDB uses.
 const HEAD: u64 = 65_536 + 32;
 
@@ -190,7 +192,7 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
     /// Recursive, with two guards: visited page numbers break cycles, and a depth cap stops trees
     /// deeper than any real one. A crafted file can point a page at itself to recurse forever.
     fn walk(&mut self, pgno: u64, out: &mut Pairs, depth: u32) -> Result<(), String> {
-        if depth > 40 || !self.visited.insert(pgno) {
+        if depth >= MAX_TREE_LEVELS || !self.visited.insert(pgno) {
             return Err("LMDB B+tree loop or excessive depth".into());
         }
         if self.visited.len() > MAX_ZONE_DATA / self.psize {
@@ -477,5 +479,40 @@ mod tests {
         img[3 * PSIZE + 10..3 * PSIZE + 12].copy_from_slice(&P_OVERFLOW.to_le_bytes());
         let error = read(img).unwrap_err();
         assert!(error.contains("size limit"), "{error}");
+    }
+
+    #[test]
+    fn a_tree_deeper_than_lmdb_reads_is_refused() {
+        // Branch pages from page 3 down, each with one node pointing at the next; the last points
+        // at the leaf on page 2.
+        let read_chain = |levels: u32| {
+            let mut img = build_lmdb(&[("a.test", b"zoneA")]);
+            let branches = u64::from(levels - 1);
+            for index in 0..branches {
+                let pgno = 3 + index;
+                let child = if index + 1 == branches { 2 } else { pgno + 1 };
+                let mut page = vec![0u8; PSIZE];
+                page[..8].copy_from_slice(&pgno.to_le_bytes());
+                page[10..12].copy_from_slice(&P_BRANCH.to_le_bytes());
+                page[12..14].copy_from_slice(&18u16.to_le_bytes());
+                let node = PSIZE - 8;
+                page[14..16].copy_from_slice(&(node as u16).to_le_bytes());
+                page[16..18].copy_from_slice(&(node as u16).to_le_bytes());
+                page[node..node + 2].copy_from_slice(&(child as u16).to_le_bytes());
+                page[node + 2..node + 4].copy_from_slice(&((child >> 16) as u16).to_le_bytes());
+                page[node + 4..node + 6].copy_from_slice(&((child >> 32) as u16).to_le_bytes());
+                img.extend_from_slice(&page);
+            }
+            for meta in [0, PSIZE] {
+                img[meta + 128..meta + 136].copy_from_slice(&3u64.to_le_bytes());
+            }
+            read(img)
+        };
+        assert_eq!(
+            read_chain(MAX_TREE_LEVELS).expect("LMDB 가 읽는 깊이의 트리를 거부했습니다"),
+            vec![(b"a.test".to_vec(), b"zoneA".to_vec())]
+        );
+        let error = read_chain(MAX_TREE_LEVELS + 1).unwrap_err();
+        assert!(error.contains("depth"), "{error}");
     }
 }
