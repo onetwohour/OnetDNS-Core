@@ -367,9 +367,7 @@ impl PgConn {
             let (tag, body) = self.recv()?;
             match tag {
                 b'D' => {
-                    let cols = parse_data_row(&body)?;
-                    let origin = cols.first().cloned().flatten().unwrap_or_default();
-                    let zone = cols.get(1).cloned().flatten().unwrap_or_default();
+                    let [origin, zone] = parse_data_row(&body)?.map(Option::unwrap_or_default);
                     if rows.len() >= MAX_ZONE_ROWS {
                         return Err("Postgres result exceeds the row limit".into());
                     }
@@ -393,14 +391,18 @@ impl PgConn {
 }
 
 /// Column lengths are signed: -1 is NULL, which an unsigned read turns into a huge length.
-fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>, String> {
+fn parse_data_row(body: &[u8]) -> Result<[Option<String>; 2], String> {
     if body.len() < 2 {
         return Err("DataRow is too short".into());
     }
-    let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
+    let ncols = u16::from_be_bytes([body[0], body[1]]);
+    if ncols != 2 {
+        return Err(format!(
+            "PostgreSQL returned {ncols} columns; the query asks for two"
+        ));
+    }
     let mut pos: usize = 2;
-    let mut out = Vec::with_capacity(ncols);
-    for _ in 0..ncols {
+    let mut column = || -> Result<Option<String>, String> {
         let Some(header_end) = pos.checked_add(4) else {
             return Err("DataRow length calculation overflowed".into());
         };
@@ -410,20 +412,19 @@ fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>, String> {
         let len = i32::from_be_bytes([body[pos], body[pos + 1], body[pos + 2], body[pos + 3]]);
         pos += 4;
         if len < 0 {
-            out.push(None);
-        } else {
-            let len = usize::try_from(len).map_err(|_| "Invalid DataRow value length")?;
-            let end = pos
-                .checked_add(len)
-                .ok_or("DataRow value length calculation overflowed")?;
-            let bytes = body
-                .get(pos..end)
-                .ok_or("PostgreSQL row data crosses the message boundary")?;
-            out.push(Some(String::from_utf8_lossy(bytes).to_string()));
-            pos = end;
+            return Ok(None);
         }
-    }
-    Ok(out)
+        let len = usize::try_from(len).map_err(|_| "Invalid DataRow value length")?;
+        let end = pos
+            .checked_add(len)
+            .ok_or("DataRow value length calculation overflowed")?;
+        let bytes = body
+            .get(pos..end)
+            .ok_or("PostgreSQL row data crosses the message boundary")?;
+        pos = end;
+        Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+    };
+    Ok([column()?, column()?])
 }
 
 /// Only the human-readable message field.
@@ -622,9 +623,24 @@ mod tests {
         body.extend_from_slice(&3i32.to_be_bytes());
         body.extend_from_slice(b"abc");
         body.extend_from_slice(&(-1i32).to_be_bytes());
-        let cols = parse_data_row(&body).unwrap();
-        assert_eq!(cols[0].as_deref(), Some("abc"));
-        assert_eq!(cols[1], None);
+        let [origin, zone] = parse_data_row(&body).unwrap();
+        assert_eq!(origin.as_deref(), Some("abc"));
+        assert_eq!(zone, None);
+    }
+
+    #[test]
+    fn a_row_without_exactly_two_columns_is_refused() {
+        for ncols in [0u16, 1, 3] {
+            let mut body = ncols.to_be_bytes().to_vec();
+            for _ in 0..ncols {
+                body.extend_from_slice(&1i32.to_be_bytes());
+                body.push(b'x');
+            }
+            assert!(
+                parse_data_row(&body).is_err(),
+                "열 {ncols}개짜리 행을 받아들였습니다"
+            );
+        }
     }
 
     /// The RFC 7677 vector, both the proof and the server signature.

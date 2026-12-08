@@ -15,7 +15,8 @@ use crate::{Zone, ZoneStore};
 const MAX_NAMED_ROWS: usize = 256;
 const MAX_NAMED_QUERY: usize = 64 * 1024;
 
-/// A connection that runs a query and returns its first two columns as text.
+/// A connection that runs a two-column query and returns the rows as text. A result with any other
+/// column count is an error.
 pub(crate) trait Query {
     fn rows(&mut self, sql: &str) -> Result<Vec<(String, String)>, String>;
 }

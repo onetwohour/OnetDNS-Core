@@ -17,8 +17,6 @@ use crate::{DeadlineTcp, ZoneStore};
 
 /// The protocol's own limit.
 const MAX_MYSQL_PACKET: usize = 16 * 1024 * 1024;
-/// The query uses two.
-const MAX_MYSQL_COLUMNS: usize = 64;
 const MAX_MYSQL_ROWS: usize = 100_000;
 /// Row count alone does not bound memory.
 const MAX_MYSQL_RESULT_BYTES: usize = 512 * 1024 * 1024;
@@ -264,9 +262,10 @@ impl MyConn {
         }
 
         let (ncols, _) = lenenc_int(&first, 0).ok_or("Could not parse the column count")?;
-        let ncols = usize::try_from(ncols).map_err(|_| "Column count is out of range")?;
-        if ncols == 0 || ncols > MAX_MYSQL_COLUMNS {
-            return Err("MySQL column count exceeds the limit".into());
+        if ncols != 2 {
+            return Err(format!(
+                "MySQL returned {ncols} columns; the query asks for two"
+            ));
         }
 
         for _ in 0..ncols {
@@ -289,9 +288,7 @@ impl MyConn {
             if cur.first() == Some(&0xff) {
                 return Err(err_packet(&cur));
             }
-            let cols = parse_text_row(&cur, ncols)?;
-            let origin = cols.first().cloned().flatten().unwrap_or_default();
-            let zone = cols.get(1).cloned().flatten().unwrap_or_default();
+            let [origin, zone] = parse_text_row(&cur)?.map(Option::unwrap_or_default);
             if rows.len() >= MAX_MYSQL_ROWS {
                 return Err("MySQL result exceeds the row limit".into());
             }
@@ -506,14 +503,12 @@ fn lenenc_int(b: &[u8], pos: usize) -> Option<(u64, usize)> {
 
 /// Length arithmetic is overflow-checked: a crafted length that wraps the position would reread
 /// bytes or run out of bounds. NULL is None.
-fn parse_text_row(b: &[u8], ncols: usize) -> Result<Vec<Option<String>>, String> {
+fn parse_text_row(b: &[u8]) -> Result<[Option<String>; 2], String> {
     let mut pos: usize = 0;
-    let mut out = Vec::with_capacity(ncols);
-    for _ in 0..ncols {
+    let mut column = || -> Result<Option<String>, String> {
         if b.get(pos) == Some(&0xfb) {
-            out.push(None);
             pos += 1;
-            continue;
+            return Ok(None);
         }
         let (len, np) = lenenc_int(b, pos).ok_or("Could not parse a length-encoded integer")?;
         pos = np;
@@ -522,10 +517,10 @@ fn parse_text_row(b: &[u8], ncols: usize) -> Result<Vec<Option<String>>, String>
             .checked_add(len)
             .ok_or("Row value length calculation overflowed")?;
         let s = b.get(pos..end).ok_or("Row value is out of range")?;
-        out.push(Some(String::from_utf8_lossy(s).to_string()));
         pos = end;
-    }
-    Ok(out)
+        Ok(Some(String::from_utf8_lossy(s).into_owned()))
+    };
+    Ok([column()?, column()?])
 }
 
 /// Fixed by the auth method.
@@ -575,9 +570,58 @@ mod tests {
         let mut b = vec![6];
         b.extend_from_slice(b"ex.com");
         b.push(0xfb);
-        let cols = parse_text_row(&b, 2).unwrap();
-        assert_eq!(cols[0].as_deref(), Some("ex.com"));
-        assert_eq!(cols[1], None);
+        let [origin, zone] = parse_text_row(&b).unwrap();
+        assert_eq!(origin.as_deref(), Some("ex.com"));
+        assert_eq!(zone, None);
+    }
+
+    #[test]
+    fn a_result_without_exactly_two_columns_is_refused() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let packet = |seq: u8, body: &[u8]| {
+                let mut out = (body.len() as u32).to_le_bytes();
+                out[3] = seq;
+                let mut out = out.to_vec();
+                out.extend_from_slice(body);
+                out
+            };
+            for ncols in [1u8, 3, 2] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut head = [0u8; 4];
+                socket.read_exact(&mut head).unwrap();
+                let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+                socket.read_exact(&mut vec![0; len]).unwrap();
+                let mut reply = packet(1, &[ncols]);
+                let mut seq = 2;
+                for _ in 0..ncols {
+                    reply.extend(packet(seq, b"def"));
+                    seq += 1;
+                }
+                let mut row = Vec::new();
+                for value in [&b"a.test"[..], b"zone"] {
+                    row.push(value.len() as u8);
+                    row.extend_from_slice(value);
+                }
+                reply.extend(packet(seq, &row));
+                reply.extend(packet(seq + 1, &[0xfe, 0, 0, 2, 0]));
+                socket.write_all(&reply).unwrap();
+            }
+        });
+        let query = || {
+            MyConn::connect("127.0.0.1", port, Duration::from_secs(2))
+                .unwrap()
+                .query("SELECT origin, zone FROM zones")
+        };
+        for ncols in [1, 3] {
+            assert!(query().is_err(), "열 {ncols}개짜리 결과를 받아들였습니다");
+        }
+        assert_eq!(
+            query().unwrap(),
+            [("a.test".to_string(), "zone".to_string())]
+        );
+        server.join().unwrap();
     }
 
     /// An empty password must give an empty response.
@@ -657,9 +701,7 @@ mod fuzz_tests {
                 _ => havoc(&mut rng, &row),
             };
             let _ = parse_handshake(&bytes);
-            for ncols in [0usize, 1, 3, 64] {
-                let _ = parse_text_row(&bytes, ncols);
-            }
+            let _ = parse_text_row(&bytes);
         }
     }
 }
