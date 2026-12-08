@@ -1,13 +1,25 @@
-//! The AXFR primary and the transfer fetch that the tests of several modules share.
+//! The zone entry, the AXFR primary, and the transfer fetch that the tests of several modules
+//! share.
 
+use std::sync::Arc;
 use std::time::Duration;
-
-use onetdns_core::unix_now;
 
 use crate::secondary::admission::SecondaryXfrAdmission;
 use crate::secondary::axfr::axfr_fetch_prepared;
 use crate::secondary::xfr::PreparedXfrIo;
 use crate::secondary::{SecondaryRefreshJob, XferEntry, XferRole};
+
+/// A configured secondary zone with no cache file or TSIG key, built as the config builds it.
+pub(super) fn zone_entry(origin: &str, primary: std::net::SocketAddr) -> XferEntry {
+    let config = onetdns_config::SecondaryZone {
+        origin: origin.to_string(),
+        file: None,
+        primary: Some(primary.ip()),
+        primary_port: Some(primary.port()),
+        tsig_key: None,
+    };
+    XferEntry::from_cfg(&config, XferRole::Zone).unwrap()
+}
 
 /// Uses the real nonblocking listener; a test-only receive path would test only itself and
 /// leave the real listener's deadlines and checks untested.
@@ -18,22 +30,8 @@ pub(super) fn admitted_xfr(
     timeout: Duration,
 ) -> Result<PreparedXfrIo, String> {
     let job = SecondaryRefreshJob {
-        entry: XferEntry {
-            origin: origin.to_string(),
-            file: None,
-            primary: address.ip(),
-            port: address.port(),
-            tsig_key: None,
-            role: XferRole::Zone,
-        },
-        current_serial: None,
         had_zone: current.is_some(),
-        last_ok: unix_now(),
-        refresh: 300,
-        retry: 60,
-        expire: 86_400,
-        priority: true,
-        force_axfr: false,
+        ..SecondaryRefreshJob::new(Arc::new(zone_entry(origin, address)), true)
     };
     let mut admission = SecondaryXfrAdmission::default();
     admission

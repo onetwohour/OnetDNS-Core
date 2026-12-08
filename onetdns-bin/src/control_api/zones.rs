@@ -3,7 +3,7 @@
 use super::*;
 use crate::native_config::qtype_numbers;
 use crate::zones::{
-    apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, remove_zone,
+    apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, remove_zones,
     resolve_zone_name, zone_api_target, zone_record_json, zone_record_value,
     zone_records_without_closing_soa,
 };
@@ -110,7 +110,11 @@ impl ControlDeps {
                 file_removed = true;
             }
         }
-        remove_zone(&self.zones.store, &mut journals, &name);
+        remove_zones(
+            &self.zones.store,
+            &mut journals,
+            std::slice::from_ref(&name),
+        );
         onetdns_core::info!(event = "authority.zone_deleted", origin = %key, file_removed, "Deleted DNS zone");
         Ok(format!(
             "{{\"deleted\":true,\"file_removed\":{file_removed}}}"

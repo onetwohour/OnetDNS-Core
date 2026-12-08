@@ -52,15 +52,17 @@ pub(crate) fn swap_zone(
     store.update(|current| current.with_changes(&[], vec![zone]));
 }
 
-/// Also drops the zone's IXFR journal. `journals` is the locked ZoneJournals, under the same rule
-/// as `swap_zone`.
-pub(crate) fn remove_zone(
+/// Also drops the zones' IXFR journals. One store rebuild covers them all, since each rebuild copies
+/// every zone. `journals` is the locked ZoneJournals, under the same rule as `swap_zone`.
+pub(crate) fn remove_zones(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
-    origin: &onetdns_proto::Name,
+    origins: &[onetdns_proto::Name],
 ) {
-    journals.remove(&origin.canonical_key());
-    store.update(|current| current.with_changes(std::slice::from_ref(origin), Vec::new()));
+    for origin in origins {
+        journals.remove(&origin.canonical_key());
+    }
+    store.update(|current| current.with_changes(origins, Vec::new()));
 }
 
 /// Keyed by the zone name's wire form.

@@ -14,8 +14,12 @@ mod xfr;
 pub(crate) use cache::load_secondary_cache;
 pub(crate) use refresh::refresh_restart;
 
-#[derive(Clone, PartialEq, Eq)]
+use std::sync::Arc;
+
 struct XferEntry {
+    /// Lowercase.
+    name: onetdns_proto::Name,
+    /// `name` as text; NOTIFY and the refresh schedule look zones up by it.
     origin: String,
     file: Option<std::path::PathBuf>,
     primary: std::net::IpAddr,
@@ -36,10 +40,13 @@ enum XferRole {
 
 impl XferEntry {
     fn from_cfg(s: &onetdns_config::SecondaryZone, role: XferRole) -> Option<XferEntry> {
+        let name = onetdns_proto::Name::from_str(&s.origin)
+            .ok()?
+            .to_ascii_lower_name()
+            .into_owned();
         Some(XferEntry {
-            origin: onetdns_proto::Name::from_str(&s.origin)
-                .ok()?
-                .to_ascii_lower(),
+            origin: name.to_ascii_lower(),
+            name,
             file: s.file.clone(),
             primary: s.primary?,
             port: s.primary_port.unwrap_or(53),
@@ -54,22 +61,32 @@ impl XferEntry {
 }
 
 struct SecondaryRefreshJob {
-    entry: XferEntry,
+    entry: Arc<XferEntry>,
     current_serial: Option<u32>,
     had_zone: bool,
-    last_ok: u64,
     refresh: u64,
     retry: u64,
     /// The held zone is dropped past this.
     expire: u64,
-    /// Set by NOTIFY.
+    /// Set by NOTIFY, and while the zone is not held yet.
     priority: bool,
-
     force_axfr: bool,
 }
 
-fn secondary_entry_is_current(entries: &[XferEntry], job: &SecondaryRefreshJob) -> bool {
-    entries.iter().any(|entry| entry == &job.entry)
+impl SecondaryRefreshJob {
+    /// The SOA timers stand until the held zone's are read.
+    fn new(entry: Arc<XferEntry>, priority: bool) -> Self {
+        SecondaryRefreshJob {
+            entry,
+            current_serial: None,
+            had_zone: false,
+            refresh: 300,
+            retry: 60,
+            expire: 86_400,
+            priority,
+            force_axfr: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -86,44 +103,12 @@ mod tests {
             primary_port: Some(53),
             tsig_key: None,
         };
+        let entry = XferEntry::from_cfg(&config, XferRole::Zone).unwrap();
+        assert_eq!(entry.origin, "mixed.secondary.test");
         assert_eq!(
-            XferEntry::from_cfg(&config, XferRole::Zone).unwrap().origin,
-            "mixed.secondary.test"
+            entry.name,
+            onetdns_proto::Name::from_str("mixed.secondary.test").unwrap(),
+            "질의에 쓰는 이름도 소문자여야 합니다"
         );
-    }
-
-    #[test]
-    fn stale_secondary_job_requires_an_exact_configuration_match() {
-        let entry = XferEntry {
-            origin: "exact.secondary.test".to_string(),
-            file: Some(std::path::PathBuf::from("secondary.zone")),
-            primary: "192.0.2.53".parse().unwrap(),
-            port: 53,
-            tsig_key: Some("transfer-key".to_string()),
-            role: XferRole::Zone,
-        };
-        let job = SecondaryRefreshJob {
-            entry: entry.clone(),
-            current_serial: Some(1),
-            had_zone: true,
-            last_ok: 0,
-            refresh: 300,
-            retry: 60,
-            expire: 86_400,
-            priority: false,
-            force_axfr: false,
-        };
-        assert!(secondary_entry_is_current(
-            std::slice::from_ref(&entry),
-            &job
-        ));
-
-        let mut changed_key = entry.clone();
-        changed_key.tsig_key = Some("replacement-key".to_string());
-        assert!(!secondary_entry_is_current(&[changed_key], &job));
-
-        let mut changed_file = entry;
-        changed_file.file = Some(std::path::PathBuf::from("replacement.zone"));
-        assert!(!secondary_entry_is_current(&[changed_file], &job));
     }
 }

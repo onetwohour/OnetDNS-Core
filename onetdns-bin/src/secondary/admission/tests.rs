@@ -1,8 +1,6 @@
 use super::*;
-use onetdns_core::unix_now;
 
-use crate::secondary::testing::{axfr_fetch, axfr_test_server};
-use crate::secondary::XferRole;
+use crate::secondary::testing::{axfr_fetch, axfr_test_server, zone_entry};
 
 #[test]
 fn axfr_slow_drip_cannot_extend_transfer_deadline() {
@@ -36,24 +34,12 @@ fn forced_axfr_retry_ignores_the_ixfr_base_zone() {
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let entry = XferEntry {
-        origin: "ix-forced.test".to_string(),
-        file: None,
-        primary: address.ip(),
-        port: address.port(),
-        tsig_key: None,
-        role: XferRole::Zone,
-    };
+    let entry = Arc::new(zone_entry("ix-forced.test", address));
     let job = |force_axfr| SecondaryRefreshJob {
-        entry: entry.clone(),
         current_serial: Some(40),
         had_zone: true,
-        last_ok: unix_now(),
-        refresh: 300,
-        retry: 60,
-        expire: 86_400,
-        priority: true,
         force_axfr,
+        ..SecondaryRefreshJob::new(entry.clone(), true)
     };
 
     let mut admission = SecondaryXfrAdmission::default();

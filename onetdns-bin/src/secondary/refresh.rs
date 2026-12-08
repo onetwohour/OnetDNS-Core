@@ -1,11 +1,15 @@
 //! The refresh task: when each zone is checked, which transfers run, and how their results are
 //! installed.
 
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
-use onetdns_core::{unix_now, MutexExt};
+use onetdns_core::{unix_now, MutexExt, SnapshotCell};
+use onetdns_dnssec::tsig::TsigKey;
 
 use super::admission::{
     PreparedSecondaryXfr, SecondaryXfrAdmission, XfrBufferReservation,
@@ -14,15 +18,15 @@ use super::admission::{
 use super::axfr::axfr_fetch_prepared;
 use super::cache::{mark_secondary_refresh, secondary_last_refresh};
 use super::ixfr::{ixfr_fetch_prepared, IxfrFetchResult};
-use super::probe::SecondarySoaProber;
+use super::probe::{SecondarySoaProbeResult, SecondarySoaProber};
 use super::xfr::{xfr_error_is_notimp, PreparedXfrIo};
-use super::{secondary_entry_is_current, SecondaryRefreshJob, XferEntry, XferRole};
+use super::{SecondaryRefreshJob, XferEntry, XferRole};
 use crate::atomic_file::atomic_write;
 use crate::config_apply::SecondaryRestart;
 use crate::notify::NotifySender;
 use crate::threads::JobGroup;
 use crate::zones::{
-    catalog_members, remove_zone, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
+    catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
     ZonemdPolicy,
 };
 use crate::{native, tsig};
@@ -41,7 +45,7 @@ enum SecondaryXferKind {
 
 enum SecondaryXferOutcome {
     UpToDate,
-    Zone(Box<onetdns_authority::Zone>, SecondaryXferKind),
+    Zone(Box<Zone>, SecondaryXferKind),
     Catalog {
         serial: u32,
         /// Sorted, without duplicates.
@@ -59,26 +63,27 @@ struct ActiveSecondaryXfer {
     handle: std::thread::JoinHandle<Result<SecondaryXferOutcome, String>>,
 }
 
+/// A job back from the prober, the admission, or a parser, with what it found.
+type Done = (SecondaryRefreshJob, Result<SecondaryXferOutcome, String>);
+
 fn secondary_refresh_parallelism(entries: usize) -> usize {
     entries.clamp(1, SECONDARY_REFRESH_MAX_IN_FLIGHT)
 }
 
 fn run_prepared_secondary_transfer(
     entry: &XferEntry,
-    current: Option<&onetdns_authority::Zone>,
+    current: Option<&Zone>,
     remote_serial: u32,
-    tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+    tsig_keys: &[TsigKey],
     prepared: PreparedXfrIo,
     _reservation: XfrBufferReservation,
 ) -> Result<SecondaryXferOutcome, String> {
-    let origin = onetdns_proto::Name::from_str(&entry.origin)
-        .map_err(|_| "Invalid secondary DNS zone name".to_string())?;
     let key = tsig::find(tsig_keys, entry.tsig_key.as_deref());
     if entry.tsig_key.is_some() && key.is_none() {
         return Err("Could not find the TSIG key for the secondary zone".to_string());
     }
     if entry.is_catalog() {
-        let records = axfr_fetch_prepared(&origin, key, prepared)?;
+        let records = axfr_fetch_prepared(&entry.name, key, prepared)?;
         return Ok(SecondaryXferOutcome::Catalog {
             serial: remote_serial,
             members: catalog_members(&records, &entry.origin),
@@ -103,9 +108,9 @@ fn run_prepared_secondary_transfer(
         };
     }
 
-    let records = axfr_fetch_prepared(&origin, key, prepared)?;
-    let zone = onetdns_authority::Zone::from_records(records)
-        .map_err(|error| format!("Invalid AXFR zone data: {error}"))?;
+    let records = axfr_fetch_prepared(&entry.name, key, prepared)?;
+    let zone =
+        Zone::from_records(records).map_err(|error| format!("Invalid AXFR zone data: {error}"))?;
     Ok(SecondaryXferOutcome::Zone(
         Box::new(zone),
         SecondaryXferKind::Axfr,
@@ -117,192 +122,655 @@ fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: u32) -> bo
         .is_none_or(|serial| serial_gt(remote_serial, serial))
 }
 
-#[allow(clippy::too_many_arguments)]
-/// Installs the result and schedules the next refresh. ZONEMD is checked as for zones read from
-/// files; otherwise a transferred secondary would be served tampered even with `zonemd_check` on.
-fn complete_secondary_refresh(
-    job: SecondaryRefreshJob,
-    result: Result<SecondaryXferOutcome, String>,
-    entries: &mut Vec<XferEntry>,
-    sched: &mut std::collections::HashMap<String, (u64, u64)>,
-    cat_state: &mut std::collections::HashMap<String, u32>,
-    ready: &mut std::collections::VecDeque<(SecondaryRefreshJob, u32)>,
-    xfr_origins: &mut std::collections::HashSet<String>,
-    urgent: &mut std::collections::HashSet<String>,
-    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
-    journal: &ZoneJournals,
-    notify: &NotifySender,
-    cfg: &Config,
-) {
-    xfr_origins.remove(&job.entry.origin);
-    if !secondary_entry_is_current(entries, &job) {
-        return;
+/// Where a zone's refresh stands.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Checked next at this time; listed in `Schedule::due`.
+    Idle(u64),
+    /// A transfer waits for a connection under this key in `Schedule::waiting`.
+    Waiting(WaitKey),
+    /// The job is with the prober, the admission, or a parser.
+    Out,
+}
+
+/// NOTIFY'd transfers and zones not held yet go before the rest; within a lane, by arrival.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Lane {
+    Priority,
+    Background,
+}
+
+type WaitKey = (Lane, u64);
+
+struct Tracked {
+    entry: Arc<XferEntry>,
+    /// Orders zones due at the same second by when they were added.
+    arrival: u64,
+    stage: Stage,
+    last_ok: u64,
+    /// NOTIFY arrived: the next job goes first, and the zone is checked again as soon as the job
+    /// out returns.
+    urgent: bool,
+    /// Catalogs: the serial of the member list applied.
+    catalog_serial: Option<u32>,
+}
+
+impl Tracked {
+    /// A member that left and came back is a new entry, so a job made before it left does not
+    /// count.
+    fn owns(&self, job: &SecondaryRefreshJob) -> bool {
+        Arc::ptr_eq(&self.entry, &job.entry)
+    }
+}
+
+/// Every zone's stage. Idle zones are kept in check order and waiting transfers in lane order, so a
+/// tick touches only the zones that are due, not every zone a catalog lists.
+#[derive(Default)]
+struct Schedule {
+    zones: HashMap<String, Tracked>,
+    due: BTreeMap<(u64, u64), Arc<XferEntry>>,
+    waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, u32)>,
+    arrivals: u64,
+}
+
+impl Schedule {
+    fn add(&mut self, entry: Arc<XferEntry>, next_check: u64, last_ok: u64) {
+        self.arrivals += 1;
+        let arrival = self.arrivals;
+        self.due.insert((next_check, arrival), entry.clone());
+        self.zones.insert(
+            entry.origin.clone(),
+            Tracked {
+                entry,
+                arrival,
+                stage: Stage::Idle(next_check),
+                last_ok,
+                urgent: false,
+                catalog_serial: None,
+            },
+        );
     }
 
-    if let Ok(SecondaryXferOutcome::NeedsFullTransfer { remote_serial }) = &result {
-        let remote_serial = *remote_serial;
-        if !job.force_axfr {
-            onetdns_core::info!(event = "authority.secondary_ixfr_notimp", origin = %job.entry.origin, primary = %job.entry.primary, "Primary does not support IXFR; falling back to AXFR");
-            let mut job = job;
-            job.force_axfr = true;
-            xfr_origins.insert(job.entry.origin.clone());
-            if job.priority {
-                ready.push_front((job, remote_serial));
-            } else {
-                ready.push_back((job, remote_serial));
-            }
+    fn len(&self) -> usize {
+        self.zones.len()
+    }
+
+    fn current(&self, job: &SecondaryRefreshJob) -> Option<&Tracked> {
+        self.zones
+            .get(&job.entry.origin)
+            .filter(|zone| zone.owns(job))
+    }
+
+    fn is_current(&self, job: &SecondaryRefreshJob) -> bool {
+        self.current(job).is_some()
+    }
+
+    /// It went first from the start, or NOTIFY arrived since.
+    fn goes_first(&self, job: &SecondaryRefreshJob) -> bool {
+        job.priority || self.current(job).is_some_and(|zone| zone.urgent)
+    }
+
+    /// The next zone due by `now`, handed out as a new job.
+    fn pop_due(&mut self, now: u64) -> Option<SecondaryRefreshJob> {
+        let (&(at, _), _) = self.due.first_key_value()?;
+        if at > now {
+            return None;
+        }
+        let (_, entry) = self.due.pop_first()?;
+        let zone = self.zones.get_mut(&entry.origin)?;
+        zone.stage = Stage::Out;
+        Some(SecondaryRefreshJob::new(
+            entry,
+            std::mem::take(&mut zone.urgent),
+        ))
+    }
+
+    fn wait(&mut self, mut job: SecondaryRefreshJob, remote_serial: u32) {
+        let Some(zone) = self
+            .zones
+            .get_mut(&job.entry.origin)
+            .filter(|zone| zone.owns(&job))
+        else {
             return;
-        }
+        };
+        job.priority |= zone.urgent;
+        let lane = if job.priority {
+            Lane::Priority
+        } else {
+            Lane::Background
+        };
+        self.arrivals += 1;
+        let key = (lane, self.arrivals);
+        zone.stage = Stage::Waiting(key);
+        self.waiting.insert(key, (job, remote_serial));
     }
-    let completed = unix_now();
-    let mut ok = false;
-    let mut refresh = job.refresh;
-    match result {
-        Ok(SecondaryXferOutcome::UpToDate) => ok = true,
-        Ok(SecondaryXferOutcome::Zone(zone, _)) if !zonemd_ok(&zone, ZonemdPolicy::of(cfg)) => {
-            onetdns_core::warn!(event = "authority.secondary_zonemd_rejected", origin = %job.entry.origin, serial = zone.soa().serial, "Transferred secondary zone failed ZONEMD verification and was not applied; retrying next refresh");
+
+    /// The first waiting transfer; one in the background lane only if `background` allows.
+    fn pop_waiting(&mut self, background: bool) -> Option<(SecondaryRefreshJob, u32)> {
+        let (&(lane, _), _) = self.waiting.first_key_value()?;
+        if lane == Lane::Background && !background {
+            return None;
         }
-        Ok(SecondaryXferOutcome::Zone(zone, kind)) => {
-            refresh = zone.soa().refresh as u64;
-            let serial = zone.soa().serial;
-            let zone_origin = zone.origin().clone();
-            let persisted = job.entry.file.as_ref().is_none_or(|path| {
-                match atomic_write(path, zone.to_master_file().as_bytes()) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %job.entry.origin, path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
-                        false
-                    }
+        let (_, waiting) = self.waiting.pop_first()?;
+        self.zones.get_mut(&waiting.0.entry.origin)?.stage = Stage::Out;
+        Some(waiting)
+    }
+
+    /// NOTIFY: an idle zone is checked now and a waiting transfer moves to the priority lane. A zone
+    /// with a job out is checked again once the job returns.
+    fn kick(&mut self, origin: &str, now: u64) {
+        let Some(zone) = self.zones.get_mut(origin) else {
+            return;
+        };
+        zone.urgent = true;
+        match zone.stage {
+            Stage::Idle(at) => {
+                if let Some(entry) = self.due.remove(&(at, zone.arrival)) {
+                    self.due.insert((now, zone.arrival), entry);
                 }
-            });
-            if persisted {
-                match kind {
-                    SecondaryXferKind::Axfr => {
-                        onetdns_core::info!(event = "authority.secondary_axfr_done", origin = %job.entry.origin, serial, primary = %job.entry.primary, "Applied full transfer of secondary zone")
-                    }
-                    SecondaryXferKind::Ixfr => {
-                        onetdns_core::info!(event = "authority.secondary_ixfr_applied", origin = %job.entry.origin, serial, "Applied incremental update of secondary zone")
-                    }
-                    SecondaryXferKind::IxfrFull => {
-                        onetdns_core::info!(event = "authority.secondary_ixfr_fallback_axfr", origin = %job.entry.origin, serial, "IXFR response was a full transfer; handled it as AXFR")
-                    }
-                }
-                {
-                    let mut journals = journal.lock_recover();
-                    journals.remove(&zone_origin.canonical_key());
-                    swap_zone(store, &mut journals, *zone);
-                }
-                notify.enqueue(&zone_origin, serial);
-                ok = true;
+                zone.stage = Stage::Idle(now);
             }
-        }
-        Ok(SecondaryXferOutcome::Catalog { serial, members }) => {
-            let catalog = &job.entry.origin;
-            let mut gone = std::collections::HashSet::new();
-            entries.retain(|entry| {
-                let leaves = matches!(&entry.role, XferRole::Member(owner) if owner == catalog)
-                    && members.binary_search(&entry.origin).is_err();
-                if leaves {
-                    gone.insert(entry.origin.clone());
-                }
-                !leaves
-            });
-            ready.retain(|(ready_job, _)| !gone.contains(&ready_job.entry.origin));
-            for origin in &gone {
-                sched.remove(origin);
-                urgent.remove(origin);
-                xfr_origins.remove(origin);
-                if let Ok(name) = onetdns_proto::Name::from_str(origin) {
-                    remove_zone(store, &mut journal.lock_recover(), &name);
-                }
-                onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %catalog, member = %origin, "Removed a DNS zone that left the catalog");
-            }
-            // RFC 9432: a member named like a zone configured elsewhere is ignored. The store is
-            // rebuilt whenever this task restarts, so a zone there without an entry is not ours.
-            let roles: std::collections::HashMap<&str, &XferRole> = entries
-                .iter()
-                .map(|entry| (entry.origin.as_str(), &entry.role))
-                .collect();
-            let zones = store.load();
-            let served = |origin: &str| {
-                onetdns_proto::Name::from_str(origin)
-                    .is_ok_and(|name| zones.zone_exact(&name).is_some())
-            };
-            let mut added = Vec::new();
-            let mut clashes = Vec::new();
-            for member in members {
-                match roles.get(member.as_str()) {
-                    Some(XferRole::Member(owner)) if owner == catalog => {}
-                    Some(_) => clashes.push(member),
-                    None if served(&member) => clashes.push(member),
-                    None => added.push(member),
+            Stage::Waiting(key) if key.0 == Lane::Background => {
+                if let Some((mut job, remote_serial)) = self.waiting.remove(&key) {
+                    job.priority = true;
+                    self.arrivals += 1;
+                    let key = (Lane::Priority, self.arrivals);
+                    zone.stage = Stage::Waiting(key);
+                    self.waiting.insert(key, (job, remote_serial));
                 }
             }
-            if let Some(first) = clashes.first() {
-                onetdns_core::warn!(event = "authority.catalog_member_clash", catalog = %catalog, member = %first, count = clashes.len(), "Ignored catalog members named like zones configured elsewhere");
-            }
-            for origin in added {
-                onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %catalog, member = %origin, "Found a new DNS zone in the catalog");
-                sched.insert(origin.clone(), (completed, completed));
-                entries.push(XferEntry {
-                    origin,
-                    file: None,
-                    primary: job.entry.primary,
-                    port: job.entry.port,
-                    tsig_key: job.entry.tsig_key.clone(),
-                    role: XferRole::Member(catalog.clone()),
-                });
-            }
-            cat_state.insert(catalog.clone(), serial);
-            ok = true;
-        }
-        Ok(SecondaryXferOutcome::NeedsFullTransfer { .. }) => {
-            onetdns_core::warn!(event = "authority.secondary_axfr_refused", origin = %job.entry.origin, primary = %job.entry.primary, "AXFR retry was also refused with NOTIMP; retrying next refresh");
-        }
-        Err(error) => {
-            let event = if job.entry.is_catalog() {
-                "authority.catalog_axfr_failed"
-            } else {
-                "authority.secondary_transfer_failed"
-            };
-            onetdns_core::warn!(event = event, origin = %job.entry.origin, %error, "Secondary zone transfer failed; retrying next refresh");
+            Stage::Waiting(_) | Stage::Out => {}
         }
     }
 
-    if ok {
-        if let Some(path) = &job.entry.file {
-            if let Err(error) = mark_secondary_refresh(path, completed) {
-                onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %job.entry.origin, path = %path.display(), %error, "Could not save secondary zone refresh state");
+    /// Idle again: checked after `delay`, or at once if NOTIFY arrived while the job was out.
+    fn finish(&mut self, job: &SecondaryRefreshJob, now: u64, ok: bool, delay: u64) {
+        let Some(zone) = self
+            .zones
+            .get_mut(&job.entry.origin)
+            .filter(|zone| zone.owns(job))
+        else {
+            return;
+        };
+        let next_check = if zone.urgent {
+            now
+        } else {
+            now.saturating_add(delay)
+        };
+        if ok {
+            zone.last_ok = now;
+        }
+        zone.stage = Stage::Idle(next_check);
+        self.due
+            .insert((next_check, zone.arrival), zone.entry.clone());
+    }
+
+    /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting`.
+    fn remove_members(&mut self, catalog: &str, members: &[String]) -> Vec<Arc<XferEntry>> {
+        let leaving: Vec<String> = self
+            .zones
+            .iter()
+            .filter(|(origin, zone)| {
+                matches!(&zone.entry.role, XferRole::Member(owner) if owner == catalog)
+                    && members.binary_search(*origin).is_err()
+            })
+            .map(|(origin, _)| origin.clone())
+            .collect();
+        leaving
+            .into_iter()
+            .filter_map(|origin| {
+                let zone = self.zones.remove(&origin)?;
+                match zone.stage {
+                    Stage::Idle(at) => {
+                        self.due.remove(&(at, zone.arrival));
+                    }
+                    Stage::Waiting(key) => {
+                        self.waiting.remove(&key);
+                    }
+                    Stage::Out => {}
+                }
+                Some(zone.entry)
+            })
+            .collect()
+    }
+}
+
+/// Asks the serial first and transfers only when it is newer. Connect through the closing SOA runs
+/// without threads, so a slow or stalled peer cannot hold a worker.
+struct Refresh {
+    store: Arc<SnapshotCell<ZoneStore>>,
+    journal: ZoneJournals,
+    notify: NotifySender,
+    zonemd: ZonemdPolicy,
+    tsig_keys: Arc<Vec<TsigKey>>,
+    timeout: Duration,
+    schedule: Schedule,
+    prober: SecondarySoaProber,
+    admission: SecondaryXfrAdmission,
+    /// Received through the closing SOA, waiting for a parser.
+    prepared: VecDeque<PreparedSecondaryXfr>,
+    active: Vec<ActiveSecondaryXfer>,
+}
+
+impl Refresh {
+    fn new(
+        entries: Vec<XferEntry>,
+        zonemd: ZonemdPolicy,
+        tsig_keys: Vec<TsigKey>,
+        store: Arc<SnapshotCell<ZoneStore>>,
+        journal: ZoneJournals,
+        notify: NotifySender,
+        timeout: Duration,
+    ) -> std::io::Result<Refresh> {
+        let prober = SecondarySoaProber::new(&entries)?;
+        let now = unix_now();
+        let mut schedule = Schedule::default();
+        for entry in entries {
+            let last_ok = entry
+                .file
+                .as_deref()
+                .and_then(secondary_last_refresh)
+                .unwrap_or(now);
+            schedule.add(Arc::new(entry), now, last_ok);
+        }
+        Ok(Refresh {
+            store,
+            journal,
+            notify,
+            zonemd,
+            tsig_keys: Arc::new(tsig_keys),
+            timeout,
+            schedule,
+            prober,
+            admission: SecondaryXfrAdmission::default(),
+            prepared: VecDeque::new(),
+            active: Vec::new(),
+        })
+    }
+
+    fn run(mut self, kick: &native::NotifyKick, shutdown: &AtomicBool) {
+        onetdns_core::info!(
+            event = "authority.secondary_refresh_started",
+            zones = self.schedule.len(),
+            parser_max_in_flight = secondary_refresh_parallelism(self.schedule.len()),
+            admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
+            "Started secondary zone refresh with bounded parallelism"
+        );
+        while !shutdown.load(Ordering::Relaxed) {
+            let mut done = Vec::new();
+            self.collect_probes(&mut done);
+            self.collect_admissions(&mut done);
+            self.reap_parsers(&mut done);
+            self.start_due_probes(&mut done);
+            for (job, result) in done {
+                self.complete(job, result);
+            }
+            self.admit_waiting();
+            self.start_parsers();
+            self.wait_for_kicks(kick);
+        }
+        for transfer in self.active {
+            let _ = transfer.handle.join();
+        }
+    }
+
+    /// Brings the job up to the zone held now: its serial, and its SOA timers once there is one.
+    /// Returns that zone; a catalog is not held as a zone.
+    fn sync<'s>(&self, job: &mut SecondaryRefreshJob, store: &'s ZoneStore) -> Option<&'s Zone> {
+        if job.entry.is_catalog() {
+            job.current_serial = self
+                .schedule
+                .current(job)
+                .and_then(|catalog| catalog.catalog_serial);
+            return None;
+        }
+        let held = store.zone_exact(&job.entry.name);
+        job.current_serial = held.map(|zone| zone.soa().serial);
+        job.had_zone = held.is_some();
+        if let Some(zone) = held {
+            let soa = zone.soa();
+            job.refresh = soa.refresh as u64;
+            job.retry = soa.retry as u64;
+            job.expire = soa.expire as u64;
+        }
+        held
+    }
+
+    /// A newer serial queues a transfer; any other answer is done.
+    fn collect_probes(&mut self, done: &mut Vec<Done>) {
+        for SecondarySoaProbeResult { job, result } in self.prober.poll(&self.tsig_keys) {
+            match result {
+                Ok(remote_serial) if secondary_needs_transfer(&job, remote_serial) => {
+                    self.schedule.wait(job, remote_serial)
+                }
+                Ok(_) => done.push((job, Ok(SecondaryXferOutcome::UpToDate))),
+                Err(error) => done.push((job, Err(error))),
             }
         }
-    } else if job.had_zone && completed.saturating_sub(job.last_ok) > job.expire {
-        if let Ok(origin) = onetdns_proto::Name::from_str(&job.entry.origin) {
-            remove_zone(store, &mut journal.lock_recover(), &origin);
-        }
-        onetdns_core::warn!(event = "authority.secondary_expired", origin = %job.entry.origin, "Secondary zone expired; no longer answering for it");
     }
-    let next_check = if urgent.contains(&job.entry.origin) {
-        completed
-    } else {
+
+    fn collect_admissions(&mut self, done: &mut Vec<Done>) {
+        let (received, failed) = self.admission.poll();
+        self.prepared.extend(received);
+        done.extend(failed.into_iter().map(|(job, error)| (job, Err(error))));
+    }
+
+    fn reap_parsers(&mut self, done: &mut Vec<Done>) {
+        let mut index = self.active.len();
+        while index > 0 {
+            index -= 1;
+            if !self.active[index].handle.is_finished() {
+                continue;
+            }
+            let finished = self.active.swap_remove(index);
+            let result = finished
+                .handle
+                .join()
+                .map_err(|_| "The secondary zone transfer task panicked".to_string())
+                .and_then(|result| result);
+            done.push((finished.job, result));
+        }
+    }
+
+    fn start_due_probes(&mut self, done: &mut Vec<Done>) {
+        let now = unix_now();
+        let store = self.store.load();
+        while let Some(mut job) = self.schedule.pop_due(now) {
+            self.sync(&mut job, &store);
+            job.priority |= job.current_serial.is_none();
+            if let Err(error) = self.prober.start(job, &self.tsig_keys, self.timeout) {
+                let (job, error) = *error;
+                done.push((job, Err(error)));
+            }
+        }
+    }
+
+    /// Starts connections for waiting transfers. The last one is kept for the priority lane, so
+    /// stalled background transfers cannot hold back a NOTIFY'd zone or one not held yet.
+    fn admit_waiting(&mut self) {
+        loop {
+            let load = self.admission.len() + self.prepared.len();
+            if load >= SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT {
+                break;
+            }
+            let background = load < SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT - 1;
+            let Some((mut job, remote_serial)) = self.schedule.pop_waiting(background) else {
+                break;
+            };
+            let current = self.sync(&mut job, &self.store.load()).cloned();
+            if !secondary_needs_transfer(&job, remote_serial) {
+                self.complete(job, Ok(SecondaryXferOutcome::UpToDate));
+                continue;
+            }
+            if let Err(error) =
+                self.admission
+                    .start(job, remote_serial, current, &self.tsig_keys, self.timeout)
+            {
+                let (job, error) = *error;
+                self.complete(job, Err(error));
+            }
+        }
+    }
+
+    /// Hands received transfers to parser threads, keeping the last one for the priority lane.
+    fn start_parsers(&mut self) {
+        let max_active = secondary_refresh_parallelism(self.schedule.len());
+        let background_limit = if max_active > 1 { max_active - 1 } else { 1 };
+        while self.active.len() < max_active {
+            let first = self
+                .prepared
+                .iter()
+                .position(|transfer| self.schedule.goes_first(&transfer.job));
+            let background = (self.active.len() < background_limit).then_some(0);
+            let Some(transfer) = first
+                .or(background)
+                .and_then(|index| self.prepared.remove(index))
+            else {
+                break;
+            };
+            let mut job = transfer.job;
+            let received_on = job.current_serial;
+            self.sync(&mut job, &self.store.load());
+            if job.current_serial != received_on {
+                if secondary_needs_transfer(&job, transfer.remote_serial) {
+                    self.schedule.wait(job, transfer.remote_serial);
+                } else {
+                    self.complete(job, Ok(SecondaryXferOutcome::UpToDate));
+                }
+                continue;
+            }
+            let task_entry = job.entry.clone();
+            let task_keys = self.tsig_keys.clone();
+            let handle = std::thread::Builder::new()
+                .name("secondary-xfer".into())
+                .stack_size(SECONDARY_XFER_STACK_BYTES)
+                .spawn(move || {
+                    run_prepared_secondary_transfer(
+                        &task_entry,
+                        transfer.current.as_ref(),
+                        transfer.remote_serial,
+                        &task_keys,
+                        transfer.io,
+                        transfer.reservation,
+                    )
+                });
+            match handle {
+                Ok(handle) => self.active.push(ActiveSecondaryXfer { job, handle }),
+                Err(error) => {
+                    let entry = job.entry.clone();
+                    self.complete(
+                        job,
+                        Err(format!(
+                            "Could not start the secondary DNS zone transfer task: {error}"
+                        )),
+                    );
+                    onetdns_core::warn!(event = "authority.secondary_worker_spawn_failed", origin = %entry.origin, %error, "Could not start the secondary zone transfer task");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Sleeps until NOTIFY or the next tick: 20 ms while anything is in flight, otherwise 1 s.
+    fn wait_for_kicks(&mut self, kick: &native::NotifyKick) {
+        let idle = self.active.is_empty()
+            && self.admission.len() == 0
+            && self.prepared.is_empty()
+            && self.schedule.waiting.is_empty()
+            && self.prober.len() == 0;
+        let wait = if idle {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(20)
+        };
+        let kicked = kick.wait_take(wait);
+        let now = unix_now();
+        for origin in kicked {
+            self.schedule.kick(&origin, now);
+        }
+    }
+
+    /// Installs the result and schedules the next check. ZONEMD is checked as for zones read from
+    /// files; otherwise a transferred secondary would be served tampered even with `zonemd_check`
+    /// on.
+    fn complete(
+        &mut self,
+        mut job: SecondaryRefreshJob,
+        result: Result<SecondaryXferOutcome, String>,
+    ) {
+        let Some(last_ok) = self.schedule.current(&job).map(|zone| zone.last_ok) else {
+            return;
+        };
+        if let Ok(SecondaryXferOutcome::NeedsFullTransfer { remote_serial }) = &result {
+            if !job.force_axfr {
+                onetdns_core::info!(event = "authority.secondary_ixfr_notimp", origin = %job.entry.origin, primary = %job.entry.primary, "Primary does not support IXFR; falling back to AXFR");
+                job.force_axfr = true;
+                self.schedule.wait(job, *remote_serial);
+                return;
+            }
+        }
+        let now = unix_now();
+        let mut refresh = job.refresh;
+        let ok = match result {
+            Ok(SecondaryXferOutcome::UpToDate) => true,
+            Ok(SecondaryXferOutcome::Zone(zone, _)) if !zonemd_ok(&zone, self.zonemd) => {
+                onetdns_core::warn!(event = "authority.secondary_zonemd_rejected", origin = %job.entry.origin, serial = zone.soa().serial, "Transferred secondary zone failed ZONEMD verification and was not applied; retrying next refresh");
+                false
+            }
+            Ok(SecondaryXferOutcome::Zone(zone, kind)) => {
+                refresh = zone.soa().refresh as u64;
+                self.install(&job, *zone, kind)
+            }
+            Ok(SecondaryXferOutcome::Catalog { serial, members }) => {
+                self.apply_catalog(&job, serial, members, now);
+                true
+            }
+            Ok(SecondaryXferOutcome::NeedsFullTransfer { .. }) => {
+                onetdns_core::warn!(event = "authority.secondary_axfr_refused", origin = %job.entry.origin, primary = %job.entry.primary, "AXFR retry was also refused with NOTIMP; retrying next refresh");
+                false
+            }
+            Err(error) => {
+                let event = if job.entry.is_catalog() {
+                    "authority.catalog_axfr_failed"
+                } else {
+                    "authority.secondary_transfer_failed"
+                };
+                onetdns_core::warn!(event = event, origin = %job.entry.origin, %error, "Secondary zone transfer failed; retrying next refresh");
+                false
+            }
+        };
+
+        if ok {
+            if let Some(path) = &job.entry.file {
+                if let Err(error) = mark_secondary_refresh(path, now) {
+                    onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %job.entry.origin, path = %path.display(), %error, "Could not save secondary zone refresh state");
+                }
+            }
+        } else if job.had_zone && now.saturating_sub(last_ok) > job.expire {
+            remove_zones(
+                &self.store,
+                &mut self.journal.lock_recover(),
+                std::slice::from_ref(&job.entry.name),
+            );
+            onetdns_core::warn!(event = "authority.secondary_expired", origin = %job.entry.origin, "Secondary zone expired; no longer answering for it");
+        }
         let delay = if ok {
             refresh.clamp(15, 86_400)
         } else {
             job.retry.clamp(15, 3_600)
         };
-        completed.saturating_add(delay)
-    };
-    let last_ok = if ok { completed } else { job.last_ok };
-    sched.insert(job.entry.origin, (next_check, last_ok));
+        self.schedule.finish(&job, now, ok, delay);
+    }
+
+    /// Saves the zone to its cache file, if it has one, then serves it. False when it could not be
+    /// saved; the old data stays.
+    fn install(&self, job: &SecondaryRefreshJob, zone: Zone, kind: SecondaryXferKind) -> bool {
+        let entry = &job.entry;
+        let serial = zone.soa().serial;
+        if let Some(path) = &entry.file {
+            if let Err(error) = atomic_write(path, zone.to_master_file().as_bytes()) {
+                onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.origin, path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
+                return false;
+            }
+        }
+        match kind {
+            SecondaryXferKind::Axfr => {
+                onetdns_core::info!(event = "authority.secondary_axfr_done", origin = %entry.origin, serial, primary = %entry.primary, "Applied full transfer of secondary zone")
+            }
+            SecondaryXferKind::Ixfr => {
+                onetdns_core::info!(event = "authority.secondary_ixfr_applied", origin = %entry.origin, serial, "Applied incremental update of secondary zone")
+            }
+            SecondaryXferKind::IxfrFull => {
+                onetdns_core::info!(event = "authority.secondary_ixfr_fallback_axfr", origin = %entry.origin, serial, "IXFR response was a full transfer; handled it as AXFR")
+            }
+        }
+        let origin = zone.origin().clone();
+        {
+            let mut journals = self.journal.lock_recover();
+            journals.remove(&origin.canonical_key());
+            swap_zone(&self.store, &mut journals, zone);
+        }
+        self.notify.enqueue(&origin, serial);
+        true
+    }
+
+    /// RFC 9432: a member leaves with the catalog that configured it, and one named like a zone
+    /// configured elsewhere is ignored. The store is rebuilt whenever this task restarts, so a zone
+    /// there without an entry is not ours.
+    fn apply_catalog(
+        &mut self,
+        catalog: &SecondaryRefreshJob,
+        serial: u32,
+        members: Vec<String>,
+        now: u64,
+    ) {
+        let owner = &catalog.entry.origin;
+        let gone = self.schedule.remove_members(owner, &members);
+        if !gone.is_empty() {
+            let names: Vec<onetdns_proto::Name> =
+                gone.iter().map(|entry| entry.name.clone()).collect();
+            remove_zones(&self.store, &mut self.journal.lock_recover(), &names);
+            let schedule = &self.schedule;
+            self.prober.retain(|job| schedule.is_current(job));
+            self.admission.retain(|job| schedule.is_current(job));
+            self.prepared
+                .retain(|transfer| schedule.is_current(&transfer.job));
+            for entry in &gone {
+                onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner, member = %entry.origin, "Removed a DNS zone that left the catalog");
+            }
+        }
+
+        let zones = self.store.load();
+        let mut clashes = Vec::new();
+        let mut unreadable = Vec::new();
+        for member in members {
+            match self
+                .schedule
+                .zones
+                .get(&member)
+                .map(|zone| &zone.entry.role)
+            {
+                Some(XferRole::Member(other)) if other == owner => {}
+                Some(_) => clashes.push(member),
+                None => match onetdns_proto::Name::from_str(&member) {
+                    Err(_) => unreadable.push(member),
+                    Ok(name) if zones.zone_exact(&name).is_some() => clashes.push(member),
+                    Ok(name) => {
+                        onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %owner, member = %member, "Found a new DNS zone in the catalog");
+                        let entry = XferEntry {
+                            name,
+                            origin: member,
+                            file: None,
+                            primary: catalog.entry.primary,
+                            port: catalog.entry.port,
+                            tsig_key: catalog.entry.tsig_key.clone(),
+                            role: XferRole::Member(owner.clone()),
+                        };
+                        self.schedule.add(Arc::new(entry), now, now);
+                    }
+                },
+            }
+        }
+        if let Some(first) = clashes.first() {
+            onetdns_core::warn!(event = "authority.catalog_member_clash", catalog = %owner, member = %first, count = clashes.len(), "Ignored catalog members named like zones configured elsewhere");
+        }
+        if let Some(first) = unreadable.first() {
+            onetdns_core::warn!(event = "authority.catalog_member_unreadable", catalog = %owner, member = %first, count = unreadable.len(), "Ignored catalog members whose names could not be read");
+        }
+        if let Some(tracked) = self.schedule.zones.get_mut(owner) {
+            tracked.catalog_serial = Some(serial);
+        }
+    }
 }
 
 fn spawn_secondary_refresh(
-    cfg: Config,
-    tsig_keys: Vec<onetdns_dnssec::tsig::TsigKey>,
-    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
+    cfg: &Config,
+    tsig_keys: Vec<TsigKey>,
+    store: Arc<SnapshotCell<ZoneStore>>,
     journal: ZoneJournals,
     kick: Arc<native::NotifyKick>,
     notify: NotifySender,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     spawn_secondary_refresh_with_timeout(
         cfg,
@@ -333,7 +801,7 @@ pub(crate) fn refresh_restart(
         }
         let keys = tsig::keys(next)?;
         let thread = spawn_secondary_refresh(
-            next.clone(),
+            next,
             keys,
             store.clone(),
             journal.clone(),
@@ -347,20 +815,18 @@ pub(crate) fn refresh_restart(
     })
 }
 
-/// Asks the serial first and transfers only when it is newer. Connect through the closing SOA runs
-/// without threads, so a slow or stalled peer cannot hold a worker.
 #[allow(clippy::too_many_arguments)]
 fn spawn_secondary_refresh_with_timeout(
-    cfg: Config,
-    tsig_keys: Vec<onetdns_dnssec::tsig::TsigKey>,
-    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
+    cfg: &Config,
+    tsig_keys: Vec<TsigKey>,
+    store: Arc<SnapshotCell<ZoneStore>>,
     journal: ZoneJournals,
     kick: Arc<native::NotifyKick>,
     notify: NotifySender,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Arc<AtomicBool>,
     timeout: Duration,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let entries: Vec<XferEntry> = cfg
+    let entries = cfg
         .secondary
         .iter()
         .filter_map(|secondary| XferEntry::from_cfg(secondary, XferRole::Zone))
@@ -370,415 +836,18 @@ fn spawn_secondary_refresh_with_timeout(
                 .filter_map(|catalog| XferEntry::from_cfg(catalog, XferRole::Catalog)),
         )
         .collect();
-    let prober = SecondarySoaProber::new(&entries)?;
+    let refresh = Refresh::new(
+        entries,
+        ZonemdPolicy::of(cfg),
+        tsig_keys,
+        store,
+        journal,
+        notify,
+        timeout,
+    )?;
     std::thread::Builder::new()
         .name("secondary-refresh".into())
-        .spawn(move || {
-        use std::collections::{HashMap, HashSet};
-        let mut entries = entries;
-        let mut prober = prober;
-        let mut sched: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut cat_state: HashMap<String, u32> = HashMap::new();
-        let mut active: Vec<ActiveSecondaryXfer> = Vec::new();
-        let mut admission = SecondaryXfrAdmission::default();
-        let mut prepared = std::collections::VecDeque::<PreparedSecondaryXfr>::new();
-        let mut ready: std::collections::VecDeque<(SecondaryRefreshJob, u32)> =
-            std::collections::VecDeque::new();
-        let mut xfr_origins: HashSet<String> = HashSet::new();
-        let mut urgent: HashSet<String> = HashSet::new();
-        let tsig_keys = Arc::new(tsig_keys);
-        let now0 = unix_now();
-        for e in &entries {
-            let last_ok = e
-                .file
-                .as_ref()
-                .and_then(|path| secondary_last_refresh(path))
-                .unwrap_or(now0);
-            sched.insert(e.origin.clone(), (now0, last_ok));
-        }
-        let max_in_flight = secondary_refresh_parallelism(entries.len());
-        onetdns_core::info!(event = "authority.secondary_refresh_started", zones = entries.len(), parser_max_in_flight = max_in_flight, admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT, "Started secondary zone refresh with bounded parallelism");
-
-        loop {
-            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
-
-            let mut completed = Vec::<(
-                SecondaryRefreshJob,
-                Result<SecondaryXferOutcome, String>,
-            )>::new();
-            for probe in prober.poll(&tsig_keys) {
-                let mut job = probe.job;
-                job.priority |= urgent.contains(&job.entry.origin);
-                match probe.result {
-                    Ok(remote_serial)
-                        if secondary_entry_is_current(&entries, &job)
-                            && secondary_needs_transfer(&job, remote_serial) =>
-                    {
-                        xfr_origins.insert(job.entry.origin.clone());
-                        if job.priority {
-                            ready.push_front((job, remote_serial));
-                        } else {
-                            ready.push_back((job, remote_serial));
-                        }
-                    }
-                    Ok(_) => completed.push((job, Ok(SecondaryXferOutcome::UpToDate))),
-                    Err(error) => completed.push((job, Err(error))),
-                }
-            }
-
-            let (admitted, failed) = admission.poll();
-            for transfer in admitted {
-                if transfer.job.priority || urgent.contains(&transfer.job.entry.origin) {
-                    prepared.push_front(transfer);
-                } else {
-                    prepared.push_back(transfer);
-                }
-            }
-            completed.extend(
-                failed
-                    .into_iter()
-                    .map(|(job, error)| (job, Err(error))),
-            );
-
-            let mut index = active.len();
-            while index > 0 {
-                index -= 1;
-                if !active[index].handle.is_finished() {
-                    continue;
-                }
-                let finished = active.swap_remove(index);
-                let result = finished
-                    .handle
-                    .join()
-                    .map_err(|_| "The secondary zone transfer task panicked".to_string())
-                    .and_then(|result| result);
-                completed.push((finished.job, result));
-            }
-
-            let now = unix_now();
-            let current_store = store.load();
-            for entry in entries.clone() {
-                let due = sched
-                    .get(&entry.origin)
-                    .is_some_and(|(next_check, _)| *next_check <= now);
-                let busy = prober.contains(&entry.origin)
-                    || xfr_origins.contains(&entry.origin)
-                    || active
-                        .iter()
-                        .any(|active| active.job.entry.origin == entry.origin);
-                if !due || busy {
-                    continue;
-                }
-                let Some((_, last_ok)) = sched.get(&entry.origin).copied() else {
-                    continue;
-                };
-                let origin = match onetdns_proto::Name::from_str(&entry.origin) {
-                    Ok(origin) => origin,
-                    Err(_) => {
-                        sched.insert(entry.origin.clone(), (now.saturating_add(3_600), last_ok));
-                        continue;
-                    }
-                };
-                let current = current_store.zone_exact(&origin);
-                let (refresh, retry, expire) = current
-                    .as_ref()
-                    .map(|zone| {
-                        (
-                            zone.soa().refresh as u64,
-                            zone.soa().retry as u64,
-                            zone.soa().expire as u64,
-                        )
-                    })
-                    .unwrap_or((300, 60, 86_400));
-                let catalog_serial = cat_state.get(&entry.origin).copied();
-                let current_serial = if entry.is_catalog() {
-                    catalog_serial
-                } else {
-                    current.map(|zone| zone.soa().serial)
-                };
-                let initial = current_serial.is_none();
-                let priority = urgent.remove(&entry.origin) || initial;
-                let job = SecondaryRefreshJob {
-                    entry,
-                    current_serial,
-                    had_zone: current.is_some(),
-                    last_ok,
-                    refresh,
-                    retry,
-                    expire,
-                    priority,
-                    force_axfr: false,
-                };
-                if let Err(error) = prober.start(job, &tsig_keys, timeout) {
-                    let (job, error) = *error;
-                    completed.push((job, Err(error)));
-                }
-            }
-            drop(current_store);
-
-            for (job, result) in completed {
-                complete_secondary_refresh(
-                    job,
-                    result,
-                    &mut entries,
-                    &mut sched,
-                    &mut cat_state,
-                    &mut ready,
-                    &mut xfr_origins,
-                    &mut urgent,
-                    &store,
-                    &journal,
-                    &notify,
-                    &cfg,
-                );
-            }
-            prober.retain_current(&entries);
-            admission.retain_current(&entries);
-            prepared.retain(|transfer| secondary_entry_is_current(&entries, &transfer.job));
-
-            loop {
-                let admission_load = admission.len().saturating_add(prepared.len());
-                if admission_load >= SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT || ready.is_empty() {
-                    break;
-                }
-                let background_limit = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT - 1;
-                let candidate = ready
-                    .iter()
-                    .position(|(job, _)| job.priority || urgent.contains(&job.entry.origin))
-                    .or_else(|| (admission_load < background_limit).then_some(0));
-                let Some(candidate) = candidate else { break };
-                let Some((mut job, remote_serial)) = ready.remove(candidate) else {
-                    continue;
-                };
-                if !secondary_entry_is_current(&entries, &job) {
-                    xfr_origins.remove(&job.entry.origin);
-                    continue;
-                }
-                job.priority |= urgent.contains(&job.entry.origin);
-                let origin = match onetdns_proto::Name::from_str(&job.entry.origin) {
-                    Ok(origin) => origin,
-                    Err(_) => {
-                        complete_secondary_refresh(
-                            job,
-                            Err("Invalid secondary DNS zone name".to_string()),
-                            &mut entries,
-                            &mut sched,
-                            &mut cat_state,
-                            &mut ready,
-                            &mut xfr_origins,
-                            &mut urgent,
-                            &store,
-                            &journal,
-                            &notify,
-                            &cfg,
-                        );
-                        continue;
-                    }
-                };
-                let current = if job.entry.is_catalog() {
-                    None
-                } else {
-                    store.load().zone_exact(&origin).cloned()
-                };
-                job.current_serial = if job.entry.is_catalog() {
-                    cat_state.get(&job.entry.origin).copied()
-                } else {
-                    current.as_ref().map(|zone| zone.soa().serial)
-                };
-                job.had_zone = current.is_some();
-                if let Some(zone) = &current {
-                    job.refresh = zone.soa().refresh as u64;
-                    job.retry = zone.soa().retry as u64;
-                    job.expire = zone.soa().expire as u64;
-                }
-                if !secondary_needs_transfer(&job, remote_serial) {
-                    complete_secondary_refresh(
-                        job,
-                        Ok(SecondaryXferOutcome::UpToDate),
-                        &mut entries,
-                        &mut sched,
-                        &mut cat_state,
-                        &mut ready,
-                        &mut xfr_origins,
-                        &mut urgent,
-                        &store,
-                        &journal,
-                        &notify,
-                        &cfg,
-                    );
-                    continue;
-                }
-                if let Err(error) =
-                    admission.start(job, remote_serial, current, &tsig_keys, timeout)
-                {
-                    let (job, error) = *error;
-                    complete_secondary_refresh(
-                        job,
-                        Err(error),
-                        &mut entries,
-                        &mut sched,
-                        &mut cat_state,
-                        &mut ready,
-                        &mut xfr_origins,
-                        &mut urgent,
-                        &store,
-                        &journal,
-                        &notify,
-                        &cfg,
-                    );
-                }
-            }
-
-            let max_active = secondary_refresh_parallelism(entries.len());
-            loop {
-                if active.len() >= max_active || prepared.is_empty() {
-                    break;
-                }
-                let background_limit = if max_active > 1 { max_active - 1 } else { 1 };
-                let candidate = prepared
-                    .iter()
-                    .position(|transfer| {
-                        transfer.job.priority || urgent.contains(&transfer.job.entry.origin)
-                    })
-                    .or_else(|| (active.len() < background_limit).then_some(0));
-                let Some(candidate) = candidate else { break };
-                let Some(transfer) = prepared.remove(candidate) else {
-                    continue;
-                };
-                let mut job = transfer.job;
-                if !secondary_entry_is_current(&entries, &job) {
-                    xfr_origins.remove(&job.entry.origin);
-                    continue;
-                }
-                job.priority |= urgent.contains(&job.entry.origin);
-                let origin = match onetdns_proto::Name::from_str(&job.entry.origin) {
-                    Ok(origin) => origin,
-                    Err(_) => {
-                        complete_secondary_refresh(
-                            job,
-                            Err("Invalid secondary DNS zone name".to_string()),
-                            &mut entries,
-                            &mut sched,
-                            &mut cat_state,
-                            &mut ready,
-                            &mut xfr_origins,
-                            &mut urgent,
-                            &store,
-                            &journal,
-                            &notify,
-                            &cfg,
-                        );
-                        continue;
-                    }
-                };
-                let latest_current = if job.entry.is_catalog() {
-                    None
-                } else {
-                    store.load().zone_exact(&origin).cloned()
-                };
-                let latest_serial = if job.entry.is_catalog() {
-                    cat_state.get(&job.entry.origin).copied()
-                } else {
-                    latest_current.as_ref().map(|zone| zone.soa().serial)
-                };
-                if latest_serial != job.current_serial {
-                    job.current_serial = latest_serial;
-                    job.had_zone = latest_current.is_some();
-                    if let Some(zone) = &latest_current {
-                        job.refresh = zone.soa().refresh as u64;
-                        job.retry = zone.soa().retry as u64;
-                        job.expire = zone.soa().expire as u64;
-                    }
-                    if secondary_needs_transfer(&job, transfer.remote_serial) {
-                        if job.priority {
-                            ready.push_front((job, transfer.remote_serial));
-                        } else {
-                            ready.push_back((job, transfer.remote_serial));
-                        }
-                    } else {
-                        complete_secondary_refresh(
-                            job,
-                            Ok(SecondaryXferOutcome::UpToDate),
-                            &mut entries,
-                            &mut sched,
-                            &mut cat_state,
-                            &mut ready,
-                            &mut xfr_origins,
-                            &mut urgent,
-                            &store,
-                            &journal,
-                            &notify,
-                            &cfg,
-                        );
-                    }
-                    continue;
-                }
-                let task_entry = job.entry.clone();
-                let task_keys = tsig_keys.clone();
-                let handle = std::thread::Builder::new()
-                    .name("secondary-xfer".into())
-                    .stack_size(SECONDARY_XFER_STACK_BYTES)
-                    .spawn(move || {
-                        run_prepared_secondary_transfer(
-                            &task_entry,
-                            transfer.current.as_ref(),
-                            transfer.remote_serial,
-                            &task_keys,
-                            transfer.io,
-                            transfer.reservation,
-                        )
-                    });
-                match handle {
-                    Ok(handle) => {
-                        active.push(ActiveSecondaryXfer { job, handle });
-                    }
-                    Err(error) => {
-                        let origin = job.entry.origin.clone();
-                        complete_secondary_refresh(
-                            job,
-                            Err(format!("Could not start the secondary DNS zone transfer task: {error}")),
-                            &mut entries,
-                            &mut sched,
-                            &mut cat_state,
-                            &mut ready,
-                            &mut xfr_origins,
-                            &mut urgent,
-                            &store,
-                            &journal,
-                            &notify,
-                            &cfg,
-                        );
-                        onetdns_core::warn!(event = "authority.secondary_worker_spawn_failed", origin = %origin, %error, "Could not start the secondary zone transfer task");
-                        break;
-                    }
-                }
-            }
-
-            let wait = if active.is_empty()
-                && admission.len() == 0
-                && prepared.is_empty()
-                && ready.is_empty()
-                && prober.len() == 0
-            {
-                Duration::from_secs(1)
-            } else {
-                Duration::from_millis(20)
-            };
-            let now = unix_now();
-            for origin in kick.wait_take(wait) {
-                if let Some(schedule) = sched.get_mut(&origin) {
-                    schedule.0 = now;
-                    urgent.insert(origin);
-                }
-            }
-        }
-
-        for transfer in active {
-            let _ = transfer.handle.join();
-        }
-        })
+        .spawn(move || refresh.run(&kick, &shutdown))
 }
 
 #[cfg(test)]

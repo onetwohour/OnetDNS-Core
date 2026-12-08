@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use onetdns_core::unix_now;
 
-use super::{secondary_entry_is_current, SecondaryRefreshJob, XferEntry};
+use super::{SecondaryRefreshJob, XferEntry};
 use crate::tsig;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -16,7 +16,6 @@ struct SecondarySoaProbeKey {
 
 struct PendingSecondarySoa {
     job: SecondaryRefreshJob,
-    origin: onetdns_proto::Name,
     tsig_key: Option<usize>,
     request_mac: Option<Vec<u8>>,
     deadline: std::time::Instant,
@@ -33,8 +32,6 @@ pub(super) struct SecondarySoaProber {
     ipv4: Option<std::net::UdpSocket>,
     ipv6: Option<std::net::UdpSocket>,
     pending: std::collections::HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
-    /// So one zone is not asked twice at once.
-    pending_origins: std::collections::HashSet<String>,
 }
 
 impl SecondarySoaProber {
@@ -57,27 +54,15 @@ impl SecondarySoaProber {
             ipv4,
             ipv6,
             pending: std::collections::HashMap::new(),
-            pending_origins: std::collections::HashSet::new(),
         })
-    }
-
-    pub(super) fn contains(&self, origin: &str) -> bool {
-        self.pending_origins.contains(origin)
     }
 
     pub(super) fn len(&self) -> usize {
         self.pending.len()
     }
 
-    pub(super) fn retain_current(&mut self, entries: &[XferEntry]) {
-        self.pending
-            .retain(|_, probe| secondary_entry_is_current(entries, &probe.job));
-        self.pending_origins.clear();
-        self.pending_origins.extend(
-            self.pending
-                .values()
-                .map(|probe| probe.job.entry.origin.clone()),
-        );
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&SecondaryRefreshJob) -> bool) {
+        self.pending.retain(|_, probe| keep(&probe.job));
     }
 
     pub(super) fn start(
@@ -88,21 +73,6 @@ impl SecondarySoaProber {
     ) -> Result<(), Box<(SecondaryRefreshJob, String)>> {
         use onetdns_proto::RecordType;
 
-        if self.contains(&job.entry.origin) {
-            return Err(Box::new((
-                job,
-                "An SOA query for the same zone is already in progress".to_string(),
-            )));
-        }
-        let origin = match onetdns_proto::Name::from_str(&job.entry.origin) {
-            Ok(origin) => origin,
-            Err(_) => {
-                return Err(Box::new((
-                    job,
-                    "Invalid secondary DNS zone name".to_string(),
-                )));
-            }
-        };
         let tsig_key = tsig::find(tsig_keys, job.entry.tsig_key.as_deref())
             .and_then(|wanted| tsig_keys.iter().position(|key| std::ptr::eq(key, wanted)));
         if job.entry.tsig_key.is_some() && tsig_key.is_none() {
@@ -126,7 +96,8 @@ impl SecondarySoaProber {
             )));
         };
 
-        let mut query = onetdns_proto::Message::query(key.id, origin.clone(), RecordType::SOA);
+        let mut query =
+            onetdns_proto::Message::query(key.id, job.entry.name.clone(), RecordType::SOA);
         query.header.recursion_desired = false;
         let request_mac = match tsig_key.and_then(|index| tsig_keys.get(index)) {
             Some(tsig_key) => {
@@ -174,12 +145,10 @@ impl SecondarySoaProber {
                 )));
             }
         }
-        self.pending_origins.insert(job.entry.origin.clone());
         self.pending.insert(
             key,
             PendingSecondarySoa {
                 job,
-                origin,
                 tsig_key,
                 request_mac,
                 deadline: std::time::Instant::now() + timeout,
@@ -192,7 +161,6 @@ impl SecondarySoaProber {
         socket: &std::net::UdpSocket,
         tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
         pending: &mut std::collections::HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
-        pending_origins: &mut std::collections::HashSet<String>,
         completed: &mut Vec<SecondarySoaProbeResult>,
     ) {
         let mut wire = [0u8; 65_535];
@@ -227,14 +195,14 @@ impl SecondarySoaProber {
                     onetdns_proto::Message::parse(&wire[..length]).ok()
                 };
             let Some(message) = message else { continue };
-            if !soa_response_matches_question(&message, key.id, &probe.origin) {
+            let origin = &probe.job.entry.name;
+            if !soa_response_matches_question(&message, key.id, origin) {
                 continue;
             }
-            let result = soa_serial_from_response(&message, key.id, &probe.origin);
+            let result = soa_serial_from_response(&message, key.id, origin);
             let Some(probe) = pending.remove(&key) else {
                 continue;
             };
-            pending_origins.remove(&probe.job.entry.origin);
             completed.push(SecondarySoaProbeResult {
                 job: probe.job,
                 result,
@@ -249,22 +217,10 @@ impl SecondarySoaProber {
     ) -> Vec<SecondarySoaProbeResult> {
         let mut completed = Vec::new();
         if let Some(socket) = &self.ipv4 {
-            Self::receive_socket(
-                socket,
-                tsig_keys,
-                &mut self.pending,
-                &mut self.pending_origins,
-                &mut completed,
-            );
+            Self::receive_socket(socket, tsig_keys, &mut self.pending, &mut completed);
         }
         if let Some(socket) = &self.ipv6 {
-            Self::receive_socket(
-                socket,
-                tsig_keys,
-                &mut self.pending,
-                &mut self.pending_origins,
-                &mut completed,
-            );
+            Self::receive_socket(socket, tsig_keys, &mut self.pending, &mut completed);
         }
         let now = std::time::Instant::now();
         let expired: Vec<SecondarySoaProbeKey> = self
@@ -274,7 +230,6 @@ impl SecondarySoaProber {
             .collect();
         for key in expired {
             if let Some(probe) = self.pending.remove(&key) {
-                self.pending_origins.remove(&probe.job.entry.origin);
                 completed.push(SecondarySoaProbeResult {
                     job: probe.job,
                     result: Err("SOA query timed out".to_string()),

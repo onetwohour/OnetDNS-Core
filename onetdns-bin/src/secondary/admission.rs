@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::axfr::{build_axfr_query, AxfrSequence};
 use super::ixfr::{build_ixfr_query, IxfrSequence};
 use super::xfr::{encode_xfr_request, PreparedXfrIo, MAX_AXFR_MESSAGES, MAX_AXFR_WIRE_BYTES};
-use super::{secondary_entry_is_current, SecondaryRefreshJob, XferEntry};
+use super::SecondaryRefreshJob;
 use crate::tsig;
 
 /// Without a byte from the peer for this long, the transfer is cut.
@@ -415,9 +415,8 @@ impl SecondaryXfrAdmission {
         self.pending.len()
     }
 
-    pub(super) fn retain_current(&mut self, entries: &[XferEntry]) {
-        self.pending
-            .retain(|pending| secondary_entry_is_current(entries, &pending.job));
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&SecondaryRefreshJob) -> bool) {
+        self.pending.retain(|pending| keep(&pending.job));
     }
 
     pub(super) fn start(
@@ -434,15 +433,7 @@ impl SecondaryXfrAdmission {
                 "XFR admission connection limit reached".to_string(),
             )));
         }
-        let origin = match onetdns_proto::Name::from_str(&job.entry.origin) {
-            Ok(origin) => origin,
-            Err(_) => {
-                return Err(Box::new((
-                    job,
-                    "Invalid secondary DNS zone name".to_string(),
-                )));
-            }
-        };
+        let origin = job.entry.name.clone();
         let key = tsig::find(tsig_keys, job.entry.tsig_key.as_deref());
         if job.entry.tsig_key.is_some() && key.is_none() {
             return Err(Box::new((

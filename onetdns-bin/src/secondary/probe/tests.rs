@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use super::*;
-use crate::secondary::XferRole;
+use crate::secondary::testing::zone_entry;
 
 /// Uses the real serial prober.
 fn probe_soa_serial(
@@ -8,28 +10,14 @@ fn probe_soa_serial(
     key: Option<onetdns_dnssec::tsig::TsigKey>,
 ) -> Result<u32, String> {
     let entry = XferEntry {
-        origin: origin.to_string(),
-        file: None,
-        primary: address.ip(),
-        port: address.port(),
         tsig_key: key.as_ref().map(|key| key.name.to_ascii_lower()),
-        role: XferRole::Zone,
+        ..zone_entry(origin, address)
     };
     let keys: Vec<_> = key.into_iter().collect();
     let mut prober = SecondarySoaProber::new(std::slice::from_ref(&entry)).unwrap();
     prober
         .start(
-            SecondaryRefreshJob {
-                entry,
-                current_serial: None,
-                had_zone: false,
-                last_ok: unix_now(),
-                refresh: 300,
-                retry: 60,
-                expire: 86_400,
-                priority: true,
-                force_axfr: false,
-            },
+            SecondaryRefreshJob::new(Arc::new(entry), true),
             &keys,
             Duration::from_secs(1),
         )
@@ -168,27 +156,10 @@ fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
             .unwrap();
         std::thread::sleep(Duration::from_millis(50));
     });
-    let entry = XferEntry {
-        origin: "probe.secondary.test".to_string(),
-        file: None,
-        primary: address.ip(),
-        port: address.port(),
-        tsig_key: None,
-        role: XferRole::Zone,
-    };
+    let entry = zone_entry("probe.secondary.test", address);
     let mut prober = SecondarySoaProber::new(std::slice::from_ref(&entry)).unwrap();
     let started = prober.start(
-        SecondaryRefreshJob {
-            entry,
-            current_serial: None,
-            had_zone: false,
-            last_ok: unix_now(),
-            refresh: 300,
-            retry: 60,
-            expire: 86_400,
-            priority: true,
-            force_axfr: false,
-        },
+        SecondaryRefreshJob::new(Arc::new(entry), true),
         &[],
         Duration::from_secs(1),
     );
