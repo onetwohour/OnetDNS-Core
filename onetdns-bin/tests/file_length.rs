@@ -13,7 +13,6 @@ const LIMIT: usize = 1500;
 const OVER: &[(&str, usize)] = &[
     ("crates/onetdns-policy/src/wasmrt/exec.rs", 1611),
     ("crates/onetdns-tls/src/x509.rs", 1589),
-    ("onetdns-bin/src/http.rs", 1618),
 ];
 
 /// Dictionaries: the settings editor's copy and the dashboard's strings.
