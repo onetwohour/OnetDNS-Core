@@ -749,6 +749,47 @@ fn ddns_policy_covers_every_update_record() {
 }
 
 #[test]
+fn ddns_refuses_a_replayed_signed_update() {
+    let (store, srv, _file) = ddns_fixture();
+    let key = onetdns_dnssec::tsig::TsigKey::new(
+        ApName::from_str("update-key").unwrap(),
+        b"0123456789abcdef0123456789abcdef".to_vec(),
+    )
+    .unwrap();
+    let srv = srv.with_tsig(vec![key.clone()], false);
+    let mut update = ddns_update(vec![ApRecord::new(
+        ApName::from_str("replay.skip.test").unwrap(),
+        60,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 7)),
+    )]);
+    onetdns_dnssec::tsig::sign_message(&mut update, &key, onetdns_core::unix_now(), None).unwrap();
+    let wire = update.try_encode().unwrap();
+    let ctx = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: Some(&wire),
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+
+    let first = srv.handle(&update, &ctx).unwrap();
+    assert_eq!(first.header.rcode, ResponseCode::NoError.0);
+    assert_eq!(ddns_count(&store, "replay.skip.test", ApRt::A), 1);
+
+    let replayed = srv.handle(&update, &ctx).unwrap();
+    assert_eq!(
+        replayed.header.rcode, 9,
+        "같은 서명을 다시 쓴 UPDATE 는 NOTAUTH 로 거절합니다"
+    );
+    let error = onetdns_dnssec::tsig::response_data(&replayed).expect("TSIG 가 있어야 합니다");
+    assert!(
+        !error.mac().is_empty(),
+        "재사용 거절은 요청의 키로 서명합니다"
+    );
+}
+
+#[test]
 /// RFC 2136 treats only the zone count and ZTYPE as format errors, and answers NOTAUTH when ZCLASS
 /// differs from the zone this server serves; FORMERR would make the requester think its message was
 /// broken when it picked the wrong server. Prerequisites check TTL before zone scope, per the RFC
