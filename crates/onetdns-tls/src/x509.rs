@@ -1482,17 +1482,6 @@ mod tests {
     }
 
     #[test]
-    fn uint_value_rejects_negative_and_non_minimal() {
-        assert_eq!(der::uint_value(&[0x00]).unwrap(), 0);
-        assert_eq!(der::uint_value(&[0x7F]).unwrap(), 127);
-        assert_eq!(der::uint_value(&[0x00, 0x80]).unwrap(), 128);
-        assert!(der::uint_value(&[]).is_err());
-        assert!(der::uint_value(&[0x80]).is_err());
-        assert!(der::uint_value(&[0x00, 0x7F]).is_err());
-        assert!(der::uint_value(&[0x01, 0x00, 0x00, 0x00, 0x00]).is_err());
-    }
-
-    #[test]
     fn parse_time_rejects_malformed() {
         assert!(parse_time(utctime(b"240101000000Z")).is_ok());
 

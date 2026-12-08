@@ -243,4 +243,15 @@ mod tests {
         let mut r2 = Der::new(&[INTEGER, 0x01, 0x05]);
         assert!(r2.expect(SEQUENCE).is_err());
     }
+
+    #[test]
+    fn uint_value_rejects_negative_and_non_minimal() {
+        assert_eq!(uint_value(&[0x00]).unwrap(), 0);
+        assert_eq!(uint_value(&[0x7F]).unwrap(), 127);
+        assert_eq!(uint_value(&[0x00, 0x80]).unwrap(), 128);
+        assert!(uint_value(&[]).is_err());
+        assert!(uint_value(&[0x80]).is_err());
+        assert!(uint_value(&[0x00, 0x7F]).is_err());
+        assert!(uint_value(&[0x01, 0x00, 0x00, 0x00, 0x00]).is_err());
+    }
 }
