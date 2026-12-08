@@ -5,10 +5,16 @@
 //!
 //! Upstream queries always set CD: otherwise the upstream answers SERVFAIL first for a name with a
 //! broken signature, and this server cannot see what went wrong.
+//!
+//! A response is read the way its question is: through each alias to the answer or the denial at
+//! the end. Every RRset on the way must validate for AD, and a response sent with AD keeps only
+//! those RRsets and their proofs.
 
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 use onetdns_core::MutexExt;
-use onetdns_proto::{Edns, Message, Name, Record, RecordType, ResponseCode};
+use onetdns_dnssec::{Denial, Dnskey, VerificationBudget, ZoneKeys};
+use onetdns_proto::alias::{next_alias, Alias, MAX_ALIASES};
+use onetdns_proto::{ede_code, DnsClass, Edns, Message, Name, Record, RecordType, ResponseCode};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,7 +30,7 @@ const CHAIN_CACHE_MIN_TTL: u32 = 60;
 #[derive(Clone)]
 enum ChainVerdict {
     Secure {
-        keys: Arc<[onetdns_dnssec::Dnskey]>,
+        keys: Arc<[Dnskey]>,
         /// The deepest zone apex containing the name.
         apex: Name,
     },
@@ -64,6 +70,51 @@ pub struct ForwardValidationPolicy {
     pub insecure_domains: Vec<Name>,
     /// Answer RFC 8509 root key sentinel queries by the anchor state.
     pub root_key_sentinel: bool,
+    /// NSEC3 proofs with more iterations are not examined.
+    pub nsec3_max_iterations: u16,
+}
+
+/// What the walk through a response found.
+enum Verdict {
+    /// Every RRset on the way validated. `answers` and `authorities` hold only those, their
+    /// signatures and their proofs.
+    Secure {
+        answers: Vec<Record>,
+        authorities: Vec<Record>,
+    },
+    /// Something on the way lies below an unsigned delegation, or cannot carry a signature.
+    Insecure,
+    /// The EDE code for the failure.
+    Bogus(u16),
+}
+
+impl Verdict {
+    const BOGUS: Verdict = Verdict::Bogus(ede_code::DNSSEC_BOGUS);
+
+    /// Bogus anywhere is bogus, and otherwise insecure anywhere is insecure.
+    fn and(self, next: Verdict) -> Verdict {
+        match (self, next) {
+            (Verdict::Bogus(code), _) | (_, Verdict::Bogus(code)) => Verdict::Bogus(code),
+            (Verdict::Insecure, _) | (_, Verdict::Insecure) => Verdict::Insecure,
+            (
+                Verdict::Secure {
+                    mut answers,
+                    mut authorities,
+                },
+                Verdict::Secure {
+                    answers: more_answers,
+                    authorities: more_authorities,
+                },
+            ) => {
+                answers.extend(more_answers);
+                authorities.extend(more_authorities);
+                Verdict::Secure {
+                    answers,
+                    authorities,
+                }
+            }
+        }
+    }
 }
 
 impl ForwardValidateLayer {
@@ -189,7 +240,7 @@ impl ForwardValidateLayer {
         zone: &Name,
         trusted_ds: &[onetdns_dnssec::Ds],
         now: u32,
-    ) -> Option<(Arc<[onetdns_dnssec::Dnskey]>, u32)> {
+    ) -> Option<(Arc<[Dnskey]>, u32)> {
         let Some((dnskeys, dnskey_rrsigs)) = self.dnskey_rrset(zone) else {
             onetdns_core::debug!(
                 event = "dnssec.forward_no_dnskey",
@@ -234,8 +285,8 @@ impl ForwardValidateLayer {
     /// The walk asks one DS per label and one DNSKEY per signed zone, so the name's length bounds
     /// its upstream queries. A name proven not to exist ends it: no cut can lie below.
     ///
-    /// `name` is the signer of the response signature, or the query name when unsigned. None when
-    /// the chain cannot be built, which counts as a validation failure.
+    /// `name` is a signer, the apex an SOA names, or the name whose records came unsigned. None
+    /// when the chain cannot be built, which counts as a validation failure.
     fn chain_to(&self, name: &Name, now: u32) -> Option<ChainVerdict> {
         let anchors = self.anchors.load();
         if anchors.is_empty() {
@@ -373,7 +424,7 @@ impl ForwardValidateLayer {
     )> {
         let response = self.ask(child, RecordType::DS)?;
         let ds_records = section_records(&response.answers, child, RecordType::DS);
-        let ds_rrsigs = covering_rrsigs(&response.answers, child, RecordType::DS);
+        let ds_rrsigs = onetdns_dnssec::rrsigs_over(&response.answers, child, RecordType::DS);
         if !ds_records.is_empty() {
             return Some((
                 ds_records,
@@ -406,90 +457,218 @@ impl ForwardValidateLayer {
         ))
     }
 
-    /// True when the signatures check out and AD is set; false when there is nothing to validate
-    /// and the response passes as is. None on failure, which the caller turns into SERVFAIL.
-    fn verdict_for(&self, response: &Message, now: u32) -> Option<bool> {
-        let question = response.questions.first()?;
-        if response.answers.is_empty() {
-            // No answer records. The proof is in the authority section, and this layer does not
-            // check denial proofs, so the response passes without AD. Treating a missing answer
-            // signature as stripped would SERVFAIL every NODATA in signed zones.
-            //
-            // A signed zone with no signature even in the authority section was stripped, though,
-            // and is blocked; otherwise deleting the answers to fake a negative response would
-            // work.
-            let stripped = matches!(
-                self.chain_to(&question.name, now),
-                Some(ChainVerdict::Secure { .. })
-            ) && !response
-                .authorities
-                .iter()
-                .any(|record| record.rtype == RecordType::RRSIG);
-            if stripped {
-                onetdns_core::debug!(
-                    event = "dnssec.forward_denial_unsigned",
-                    qname = %question.name.to_ascii_lower(),
-                    "Negative answer from a signed zone carries no signatures"
-                );
-                return None;
-            }
-            return Some(false);
+    /// Follows the aliases from the question to the answer or the denial at the end. NXDOMAIN is
+    /// taken only for the name the aliases end at, so data riding along with it is never secure.
+    fn verdict_for(&self, response: &Message, now: u32) -> Verdict {
+        let Some(question) = response.questions.first() else {
+            return Verdict::BOGUS;
+        };
+        if question.qtype == RecordType::RRSIG {
+            // Signatures are not signed themselves.
+            return Verdict::Insecure;
         }
-        let signer = match answer_signer(response) {
-            Some(signer) => signer,
-            None => {
-                // No signatures at all, so the chain tells whether there should be some: an
-                // unsigned zone passes as is, and a signed zone was stripped.
-                return match self.chain_to(&question.name, now) {
-                    Some(ChainVerdict::Insecure) => Some(false),
-                    Some(ChainVerdict::Secure { .. }) => None,
-                    None => None,
+        let nxdomain = response.header.rcode == ResponseCode::NXDomain.0;
+        let mut verdict = Verdict::Secure {
+            answers: Vec::new(),
+            authorities: Vec::new(),
+        };
+        let mut current = question.name.clone();
+        for _ in 0..MAX_ALIASES {
+            let Ok(alias) = next_alias(&current, DnsClass::IN, &response.answers) else {
+                onetdns_core::debug!(
+                    event = "dnssec.forward_alias_conflict",
+                    name = %current.to_ascii_lower(),
+                    "The answers lead one name two ways"
+                );
+                return Verdict::BOGUS;
+            };
+            let Some(alias) = alias else {
+                let end = if !nxdomain && has_rrset(&response.answers, &current, question.qtype) {
+                    self.check_answer(response, &current, question.qtype, now)
+                } else {
+                    self.check_denial(response, &current, question.qtype, nxdomain, now)
                 };
+                return verdict.and(end);
+            };
+            verdict = verdict.and(match &alias {
+                Alias::Cname(_) => self.check_answer(response, &current, RecordType::CNAME, now),
+                // The CNAME synthesized from a DNAME is unsigned; next_alias matched it to the DNAME.
+                Alias::Dname { record, .. } => self
+                    .check_answer(response, &record.name, RecordType::DNAME, now)
+                    .and(Verdict::Secure {
+                        answers: section_records(&response.answers, &current, RecordType::CNAME),
+                        authorities: Vec::new(),
+                    }),
+            });
+            if matches!(verdict, Verdict::Bogus(_)) || question.qtype == RecordType::CNAME {
+                return verdict;
             }
-        };
-        let keys = match self.chain_to(&signer, now)? {
-            ChainVerdict::Secure { keys, apex } if apex.eq_ignore_case(&signer) => keys,
-            ChainVerdict::Secure { apex, .. } => {
-                onetdns_core::debug!(
-                    event = "dnssec.forward_signer_not_apex",
-                    signer = %signer.to_ascii_lower(),
-                    apex = %apex.to_ascii_lower(),
-                    "Signer name is not the zone apex"
-                );
-                return None;
-            }
-            ChainVerdict::Insecure => return Some(false),
-        };
-        let rrset = section_records(&response.answers, &question.name, question.qtype);
-        if rrset.is_empty() {
-            // No records of the question's name and type, as with an alias only. That is not
-            // checked further here, so AD is not claimed; a missing AD is better than a wrong one.
-            return Some(false);
+            current = alias.target().clone();
         }
-        let rrsigs = covering_rrsigs(&response.answers, &question.name, question.qtype);
-        if rrsigs.is_empty() {
-            onetdns_core::debug!(
-                event = "dnssec.forward_answer_unsigned",
-                qname = %question.name.to_ascii_lower(),
-                "Answer from a signed zone has no covering signature"
-            );
-            return None;
+        Verdict::BOGUS
+    }
+
+    /// The `rtype` RRset at `owner`, checked with the keys of the deepest signer that can hold it.
+    /// A signer elsewhere is ignored: naming any unsigned zone would otherwise pass it as insecure.
+    fn check_answer(
+        &self,
+        response: &Message,
+        owner: &Name,
+        rtype: RecordType,
+        now: u32,
+    ) -> Verdict {
+        if self.not_validated(owner) {
+            return Verdict::Insecure;
         }
-        match onetdns_dnssec::validate_rrset_in_zone(&rrset, &rrsigs, &keys, &signer, now) {
-            Ok(()) => Some(true),
-            Err(error) => {
+        let signer = onetdns_dnssec::rrsigs_over(&response.answers, owner, rtype)
+            .into_iter()
+            .map(|rrsig| rrsig.signer)
+            .filter(|signer| onetdns_dnssec::zone_holds(signer, owner, rtype))
+            .max_by_key(Name::num_labels);
+        let Some(signer) = signer else {
+            return self.unsigned(owner, rtype, now);
+        };
+        let keys = match self.keys_at(&signer, now) {
+            Ok(keys) => keys,
+            Err(verdict) => return verdict,
+        };
+        match onetdns_dnssec::validate_answer(
+            owner,
+            rtype,
+            &response.answers,
+            &response.authorities,
+            &self.zone_for(&signer, &keys, now),
+            &mut VerificationBudget::new(),
+        ) {
+            Some(valid) => Verdict::Secure {
+                answers: valid.records,
+                authorities: valid.wildcard_proof,
+            },
+            None => {
                 onetdns_core::debug!(
                     event = "dnssec.forward_answer_bogus",
+                    owner = %owner.to_ascii_lower(),
+                    rtype = rtype.0,
                     signer = %signer.to_ascii_lower(),
-                    records = rrset.len(),
-                    signatures = rrsigs.len(),
-                    keys = keys.len(),
-                    error = ?error,
-                    "Covering signature on the answer did not verify"
+                    "Signature on the answer did not verify"
                 );
-                None
+                Verdict::BOGUS
             }
         }
+    }
+
+    /// That `name` does not exist, or has no `qtype` records, proven by the zone its SOA names.
+    fn check_denial(
+        &self,
+        response: &Message,
+        name: &Name,
+        qtype: RecordType,
+        nxdomain: bool,
+        now: u32,
+    ) -> Verdict {
+        if self.not_validated(name) {
+            return Verdict::Insecure;
+        }
+        let apex = response
+            .authorities
+            .iter()
+            .filter(|record| {
+                record.class == DnsClass::IN
+                    && record.rtype == RecordType::SOA
+                    && onetdns_dnssec::zone_holds(&record.name, name, qtype)
+            })
+            .map(|record| &record.name)
+            .max_by_key(|apex| apex.num_labels());
+        let Some(apex) = apex else {
+            return self.unsigned(name, qtype, now);
+        };
+        let keys = match self.keys_at(apex, now) {
+            Ok(keys) => keys,
+            Err(verdict) => return verdict,
+        };
+        match onetdns_dnssec::validate_denial(
+            name,
+            qtype,
+            nxdomain,
+            &response.authorities,
+            &self.zone_for(apex, &keys, now),
+            &mut VerificationBudget::new(),
+        ) {
+            Denial::Proven {
+                records,
+                opt_out: false,
+            } => Verdict::Secure {
+                answers: Vec::new(),
+                authorities: records,
+            },
+            // An opted-out span may hold an unsigned delegation.
+            Denial::Proven { opt_out: true, .. } => Verdict::Insecure,
+            Denial::Unproven { excessive_nsec3 } => {
+                onetdns_core::debug!(
+                    event = "dnssec.forward_denial_bogus",
+                    name = %name.to_ascii_lower(),
+                    qtype = qtype.0,
+                    excessive_nsec3 = excessive_nsec3,
+                    "No signed proof for the negative answer"
+                );
+                Verdict::Bogus(if excessive_nsec3 {
+                    ede_code::UNSUPPORTED_NSEC3_ITERATIONS
+                } else {
+                    ede_code::DNSSEC_BOGUS
+                })
+            }
+        }
+    }
+
+    /// Nothing signed where `rtype` at `owner` would be: right only below an unsigned delegation.
+    fn unsigned(&self, owner: &Name, rtype: RecordType, now: u32) -> Verdict {
+        let holder = onetdns_dnssec::holding_name(owner, rtype);
+        if let Some(ChainVerdict::Insecure) = self.chain_to(&holder, now) {
+            return Verdict::Insecure;
+        }
+        onetdns_core::debug!(
+            event = "dnssec.forward_unsigned",
+            owner = %owner.to_ascii_lower(),
+            rtype = rtype.0,
+            "Records from a signed zone carry no usable signature"
+        );
+        Verdict::BOGUS
+    }
+
+    /// The keys of the zone at `apex`, or the verdict when there are none to check with.
+    fn keys_at(&self, apex: &Name, now: u32) -> Result<Arc<[Dnskey]>, Verdict> {
+        match self.chain_to(apex, now) {
+            Some(ChainVerdict::Secure { keys, apex: found }) if found.eq_ignore_case(apex) => {
+                Ok(keys)
+            }
+            Some(ChainVerdict::Insecure) => Err(Verdict::Insecure),
+            Some(ChainVerdict::Secure { apex: found, .. }) => {
+                onetdns_core::debug!(
+                    event = "dnssec.forward_signer_not_apex",
+                    signer = %apex.to_ascii_lower(),
+                    apex = %found.to_ascii_lower(),
+                    "Signer name is not the zone apex"
+                );
+                Err(Verdict::BOGUS)
+            }
+            None => Err(Verdict::BOGUS),
+        }
+    }
+
+    fn zone_for<'a>(&self, apex: &'a Name, keys: &'a [Dnskey], now: u32) -> ZoneKeys<'a> {
+        ZoneKeys {
+            apex,
+            keys,
+            now,
+            nsec3_max_iterations: self.policy.nsec3_max_iterations,
+        }
+    }
+
+    fn not_validated(&self, name: &Name) -> bool {
+        self.policy
+            .insecure_domains
+            .iter()
+            .any(|domain| name.ends_with_ignore_case(domain))
     }
 }
 
@@ -518,29 +697,18 @@ impl Resolver for ForwardValidateLayer {
             ResolveOutcome::Response(response) => response,
             failure => return failure,
         };
-        if response.header.rcode != ResponseCode::NoError.0
-            && response.header.rcode != ResponseCode::NXDomain.0
-        {
-            response.header.authentic_data = false;
-            crate::native::strip_dnssec_unless_requested(request, &mut response);
-            return ResolveOutcome::Response(response);
-        }
-
-        let insecure = request.questions[0].name.clone();
-        if self
-            .policy
-            .insecure_domains
-            .iter()
-            .any(|domain| insecure.ends_with_ignore_case(domain))
-        {
-            response.header.authentic_data = false;
-            crate::native::strip_dnssec_unless_requested(request, &mut response);
-            return ResolveOutcome::Response(response);
-        }
-
-        let now = onetdns_core::unix_now() as u32;
-        match self.verdict_for(&response, now) {
-            Some(true) if self.policy.root_key_sentinel && self.sentinel_fails(request) => {
+        let rcode = response.header.rcode;
+        let verdict = if rcode == ResponseCode::NoError.0 || rcode == ResponseCode::NXDomain.0 {
+            self.verdict_for(&response, onetdns_core::unix_now() as u32)
+        } else {
+            // An error carries nothing to validate and passes without AD.
+            Verdict::Insecure
+        };
+        let qname = &request.questions[0].name;
+        match verdict {
+            Verdict::Secure { .. }
+                if self.policy.root_key_sentinel && self.sentinel_fails(request) =>
+            {
                 response.answers.clear();
                 response.authorities.clear();
                 response
@@ -548,39 +716,36 @@ impl Resolver for ForwardValidateLayer {
                     .retain(|record| record.rtype == RecordType::OPT);
                 response.header.rcode = ResponseCode::ServFail.0;
                 response.header.authentic_data = false;
-                ResolveOutcome::Response(response)
+                return ResolveOutcome::Response(response);
             }
-            Some(authentic) => {
-                response.header.authentic_data = authentic && asks_for_ad(request);
-                crate::native::strip_dnssec_unless_requested(request, &mut response);
-                ResolveOutcome::Response(response)
+            Verdict::Secure {
+                answers,
+                authorities,
+            } => {
+                response.answers = answers;
+                response.authorities = authorities;
+                response.header.authentic_data = asks_for_ad(request);
             }
-            None if self.policy.permissive => {
+            Verdict::Insecure => response.header.authentic_data = false,
+            Verdict::Bogus(_) if self.policy.permissive => {
                 onetdns_core::warn!(
                     event = "dnssec.forward_bogus_permissive",
-                    qname = %insecure.to_ascii_lower(),
+                    qname = %qname.to_ascii_lower(),
                     "Could not verify signatures; answering without AD because permissive mode is on"
                 );
                 response.header.authentic_data = false;
-                crate::native::strip_dnssec_unless_requested(request, &mut response);
-                ResolveOutcome::Response(response)
             }
-            None => {
-                let question = response
-                    .questions
-                    .first()
-                    .map(|q| q.name.to_ascii_lower())
-                    .unwrap_or_default();
+            Verdict::Bogus(code) => {
                 onetdns_core::warn!(
                     event = "dnssec.forward_bogus",
-                    qname = %question,
+                    qname = %qname.to_ascii_lower(),
                     "Could not verify signatures on the forwarded answer; not answering"
                 );
-                ResolveOutcome::Failure(ResolveFailure::Permanent(Some(
-                    onetdns_proto::ede_code::DNSSEC_BOGUS,
-                )))
+                return ResolveOutcome::Failure(ResolveFailure::Permanent(Some(code)));
             }
         }
+        crate::native::strip_dnssec_unless_requested(request, &mut response);
+        ResolveOutcome::Response(response)
     }
 }
 
@@ -624,12 +789,22 @@ pub(crate) fn set_dnssec_ok(request: &mut Message) {
     }
 }
 
-fn section_records(section: &[Record], name: &Name, qtype: RecordType) -> Vec<Record> {
+fn section_records(section: &[Record], name: &Name, rtype: RecordType) -> Vec<Record> {
     section
         .iter()
-        .filter(|record| record.rtype == qtype && record.name.eq_ignore_case(name))
+        .filter(|record| is_rrset_member(record, name, rtype))
         .cloned()
         .collect()
+}
+
+fn has_rrset(section: &[Record], name: &Name, rtype: RecordType) -> bool {
+    section
+        .iter()
+        .any(|record| is_rrset_member(record, name, rtype))
+}
+
+fn is_rrset_member(record: &Record, name: &Name, rtype: RecordType) -> bool {
+    record.class == DnsClass::IN && record.rtype == rtype && record.name.eq_ignore_case(name)
 }
 
 /// The name is ignored.
@@ -638,19 +813,6 @@ fn records_of_type(section: &[Record], qtype: RecordType) -> Vec<Record> {
         .iter()
         .filter(|record| record.rtype == qtype)
         .cloned()
-        .collect()
-}
-
-fn covering_rrsigs(
-    section: &[Record],
-    name: &Name,
-    qtype: RecordType,
-) -> Vec<onetdns_dnssec::Rrsig> {
-    section
-        .iter()
-        .filter(|record| record.rtype == RecordType::RRSIG && record.name.eq_ignore_case(name))
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .filter(|rrsig| rrsig.type_covered == qtype.0)
         .collect()
 }
 
@@ -664,610 +826,5 @@ fn rrsigs_covering_type(section: &[Record], qtype: RecordType) -> Vec<onetdns_dn
         .collect()
 }
 
-/// Forwarding keeps no record of the delegations, so only the signature itself says which zone's
-/// keys check it. The signer of the answer signature covering the question type.
-fn answer_signer(response: &Message) -> Option<Name> {
-    let qtype = response.questions.first()?.qtype;
-    response
-        .answers
-        .iter()
-        .filter(|record| record.rtype == RecordType::RRSIG)
-        .filter_map(onetdns_dnssec::Rrsig::from_record)
-        .find(|rrsig| rrsig.type_covered == qtype.0 || rrsig.type_covered == RecordType::CNAME.0)
-        .map(|rrsig| rrsig.signer)
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::native::ResolveOutcome;
-    use onetdns_proto::{DnsClass, Question, RData};
-
-    /// Answers only from preset responses, so tests never reach a real upstream.
-    struct Canned {
-        /// Keyed by lowercase name and type.
-        answers: std::collections::HashMap<(String, u16), Message>,
-        asked: std::sync::atomic::AtomicUsize,
-    }
-
-    impl Resolver for Canned {
-        fn resolve(&self, request: &Message) -> Option<Message> {
-            self.asked.fetch_add(1, Ordering::Relaxed);
-            let question = request.questions.first()?;
-            let key = (question.name.to_ascii_lower(), question.qtype.0);
-            let mut response = self.answers.get(&key)?.clone();
-            response.header.id = request.header.id;
-            response.questions = request.questions.clone();
-            Some(response)
-        }
-    }
-
-    fn unsigned_answer(name: &str) -> Message {
-        let owner = Name::from_str(name).unwrap();
-        let mut message = Message::query(1, owner.clone(), RecordType::A);
-        message.header.response = true;
-        message.header.recursion_available = true;
-        message.answers.push(Record {
-            name: owner,
-            rtype: RecordType::A,
-            class: DnsClass::IN,
-            ttl: 60,
-            rdata: RData::A([192, 0, 2, 1].into()),
-        });
-        message
-    }
-
-    /// With no root anchors, no chain can be built.
-    fn layer_without_anchors(inner: Arc<dyn Resolver>) -> ForwardValidateLayer {
-        ForwardValidateLayer::new(
-            inner,
-            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
-            ForwardValidationPolicy {
-                strict: true,
-                permissive: false,
-                ignore_cd: false,
-                insecure_domains: Vec::new(),
-                root_key_sentinel: true,
-            },
-        )
-    }
-
-    #[test]
-    /// Otherwise a diagnosis that turns validation off to see the original answer would be blocked
-    /// by this server's verdict.
-    fn checking_disabled_passes_through_untouched() {
-        let mut answers = std::collections::HashMap::new();
-        answers.insert(
-            ("unsigned.test".to_string(), 1),
-            unsigned_answer("unsigned.test"),
-        );
-        let canned = Arc::new(Canned {
-            answers,
-            asked: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let layer = layer_without_anchors(canned.clone());
-
-        let mut request =
-            Message::query(7, Name::from_str("unsigned.test").unwrap(), RecordType::A);
-        request.header.checking_disabled = true;
-        let outcome = layer.resolve_outcome(&request);
-        assert!(
-            matches!(outcome, ResolveOutcome::Response(ref r) if r.answers.len() == 1),
-            "CD=1인데 답을 막았습니다"
-        );
-        assert_eq!(
-            canned.asked.load(Ordering::Relaxed),
-            1,
-            "CD=1인데 체인을 세우려 했습니다"
-        );
-    }
-
-    #[test]
-    /// Upstream queries set DO, so signed answers come back. The branch that passes an error
-    /// response through and the validated branch go through the same stripping.
-    fn dnssec_records_do_not_reach_a_client_that_did_not_ask() {
-        let owner = Name::from_str("refused.test").unwrap();
-        let mut refused = Message::query(1, owner.clone(), RecordType::A);
-        refused.header.response = true;
-        refused.header.rcode = ResponseCode::Refused.0;
-        refused.authorities.push(Record {
-            name: owner.clone(),
-            rtype: RecordType::RRSIG,
-            class: DnsClass::IN,
-            ttl: 60,
-            rdata: RData::Unknown(RecordType::RRSIG.0, vec![0; 18]),
-        });
-        let mut answers = std::collections::HashMap::new();
-        answers.insert(("refused.test".to_string(), 1), refused);
-        let layer = layer_without_anchors(Arc::new(Canned {
-            answers,
-            asked: std::sync::atomic::AtomicUsize::new(0),
-        }));
-
-        let plain = Message::query(7, owner.clone(), RecordType::A);
-        let ResolveOutcome::Response(response) = layer.resolve_outcome(&plain) else {
-            panic!("오류 응답을 그대로 넘기지 않았습니다");
-        };
-        assert!(
-            response.authorities.is_empty(),
-            "DO 없이 물었는데 RRSIG 가 나갔습니다"
-        );
-
-        let mut asked = Message::query(8, owner, RecordType::A);
-        set_dnssec_ok(&mut asked);
-        let ResolveOutcome::Response(response) = layer.resolve_outcome(&asked) else {
-            panic!("오류 응답을 그대로 넘기지 않았습니다");
-        };
-        assert_eq!(
-            response.authorities.len(),
-            1,
-            "DO=1로 물었는데 RRSIG 를 걷어냈습니다"
-        );
-    }
-
-    #[test]
-    /// Without root anchors, whether signatures exist cannot even be decided; passing the answer
-    /// would claim validation that never happened.
-    fn an_unbuildable_chain_is_not_answered() {
-        let mut answers = std::collections::HashMap::new();
-        answers.insert(
-            ("unsigned.test".to_string(), 1),
-            unsigned_answer("unsigned.test"),
-        );
-        let canned = Arc::new(Canned {
-            answers,
-            asked: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let layer = layer_without_anchors(canned);
-
-        let request = Message::query(7, Name::from_str("unsigned.test").unwrap(), RecordType::A);
-        assert!(
-            matches!(
-                layer.resolve_outcome(&request),
-                ResolveOutcome::Failure(ResolveFailure::Permanent(Some(code)))
-                    if code == onetdns_proto::ede_code::DNSSEC_BOGUS
-            ),
-            "체인을 구성하지 못했는데 답했습니다"
-        );
-    }
-
-    /// `signed_denial` puts a signed denial in the authority section.
-    fn nodata_answer(name: &str, signed_denial: bool) -> Message {
-        let owner = Name::from_str(name).unwrap();
-        let mut message = Message::query(1, owner.clone(), RecordType::A);
-        message.header.response = true;
-        message.header.recursion_available = true;
-        message.authorities.push(Record {
-            name: owner.clone(),
-            rtype: RecordType::SOA,
-            class: DnsClass::IN,
-            ttl: 60,
-            rdata: RData::Unknown(RecordType::SOA.0, vec![0u8; 4]),
-        });
-        if signed_denial {
-            message.authorities.push(Record {
-                name: owner,
-                rtype: RecordType::RRSIG,
-                class: DnsClass::IN,
-                ttl: 60,
-                rdata: RData::Unknown(RecordType::RRSIG.0, vec![0u8; 20]),
-            });
-        }
-        message
-    }
-
-    #[test]
-    /// A negative answer's proof is in the authority section, so a missing answer signature is
-    /// normal. Judging by the answer section alone would SERVFAIL every NODATA in signed zones,
-    /// such as names without AAAA or HTTPS records.
-    ///
-    /// A signed zone with no signature in the authority section either is still blocked, so
-    /// stripping answers to fake a negative response does not pass.
-    fn a_negative_answer_is_not_treated_as_a_stripped_signature() {
-        let build = |signed_denial: bool| {
-            let mut answers = std::collections::HashMap::new();
-            answers.insert(
-                ("nodata.test".to_string(), 1),
-                nodata_answer("nodata.test", signed_denial),
-            );
-            Arc::new(Canned {
-                answers,
-                asked: std::sync::atomic::AtomicUsize::new(0),
-            })
-        };
-        let request = Message::query(9, Name::from_str("nodata.test").unwrap(), RecordType::A);
-
-        // No root anchors, so the chain is not Secure and the negative answer passes.
-        let layer = layer_without_anchors(build(true));
-        let outcome = layer.resolve_outcome(&request);
-        let ResolveOutcome::Response(response) = outcome else {
-            panic!("부정 응답을 막았습니다");
-        };
-        assert_eq!(
-            response.header.rcode,
-            onetdns_proto::ResponseCode::NoError.0
-        );
-        assert!(response.answers.is_empty());
-        assert!(
-            !response.header.authentic_data,
-            "부재 증명을 확인하지 않았으므로 AD를 설정하면 안 됩니다"
-        );
-
-        // Unsigned authority, but without a Secure chain there is no ground to block.
-        let layer = layer_without_anchors(build(false));
-        assert!(
-            matches!(layer.resolve_outcome(&request), ResolveOutcome::Response(_)),
-            "서명 여부를 판정할 수 없으면 그대로 내보내야 합니다"
-        );
-    }
-
-    #[test]
-    fn upstream_queries_carry_do_and_cd() {
-        struct Spy(Mutex<Vec<(bool, bool)>>);
-        impl Resolver for Spy {
-            fn resolve(&self, request: &Message) -> Option<Message> {
-                let dnssec_ok = request
-                    .additionals
-                    .iter()
-                    .filter(|record| record.rtype == RecordType::OPT)
-                    .filter_map(Edns::from_record)
-                    .any(|edns| edns.dnssec_ok);
-                self.0
-                    .lock_recover()
-                    .push((dnssec_ok, request.header.checking_disabled));
-                None
-            }
-        }
-        let spy = Arc::new(Spy(Mutex::new(Vec::new())));
-        let layer = layer_without_anchors(spy.clone());
-        let request = Message::query(7, Name::from_str("a.test").unwrap(), RecordType::A);
-        let _ = layer.resolve_outcome(&request);
-        let seen = spy.0.lock_recover().clone();
-        assert_eq!(
-            seen,
-            vec![(true, true)],
-            "업스트림 질의에 DO 또는 CD가 없습니다"
-        );
-    }
-
-    #[test]
-    fn existing_opt_keeps_its_payload_size() {
-        let mut request = Message::query(7, Name::from_str("a.test").unwrap(), RecordType::A);
-        let edns = Edns {
-            udp_payload: 4096,
-            ..Edns::default()
-        };
-        request.additionals.push(edns.try_to_record().unwrap());
-        set_dnssec_ok(&mut request);
-
-        let found: Vec<Edns> = request
-            .additionals
-            .iter()
-            .filter(|record| record.rtype == RecordType::OPT)
-            .filter_map(Edns::from_record)
-            .collect();
-        assert_eq!(found.len(), 1, "OPT가 하나여야 합니다");
-        assert!(found[0].dnssec_ok, "DO를 설정하지 않았습니다");
-        assert_eq!(found[0].udp_payload, 4096, "요청이 알린 크기를 바꿨습니다");
-    }
-
-    /// Signed root and `com`. `com` delegates `signed.com` with a DS and `example.com` and
-    /// `other.com` without one. DNSKEY and DS queries are answered from the signed zones, A queries
-    /// with an unsigned record, and every query is recorded.
-    struct SignedTree {
-        zones: Vec<(Name, Vec<Record>)>,
-        anchor: onetdns_dnssec::Ds,
-        asked: Mutex<Vec<(String, RecordType)>>,
-    }
-
-    impl SignedTree {
-        fn new() -> Arc<Self> {
-            use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
-            let now = onetdns_core::unix_now();
-            let name = |text: &str| Name::from_str(text).unwrap();
-            let record = |owner: &str, rtype: RecordType, rdata: RData| Record {
-                name: name(owner),
-                rtype,
-                class: DnsClass::IN,
-                ttl: 3600,
-                rdata,
-            };
-            let ns = |owner: &str| record(owner, RecordType::NS, RData::Ns(name("ns.test")));
-            let ds = |owner: &str, signer: &ZoneSigner| {
-                let ds = signer.ds().unwrap();
-                record(
-                    owner,
-                    RecordType::DS,
-                    RData::Unknown(RecordType::DS.0, ds.rdata_bytes()),
-                )
-            };
-            let a = |owner: &str| record(owner, RecordType::A, RData::A([192, 0, 2, 1].into()));
-
-            let root = ZoneSigner::generate(Name::root(), [81; 32]);
-            let com = ZoneSigner::generate(name("com"), [82; 32]);
-            let signed = ZoneSigner::generate(name("signed.com"), [83; 32]);
-            let zones = vec![
-                (
-                    Name::root(),
-                    sign_zone(&[ns("com"), ds("com", &com)], &root, now),
-                ),
-                (
-                    name("com"),
-                    sign_zone(
-                        &[
-                            ns("example.com"),
-                            ns("other.com"),
-                            ns("signed.com"),
-                            ds("signed.com", &signed),
-                        ],
-                        &com,
-                        now,
-                    ),
-                ),
-                (
-                    name("signed.com"),
-                    sign_zone(&[a("www.signed.com"), a("mail.signed.com")], &signed, now),
-                ),
-            ];
-            Arc::new(SignedTree {
-                zones,
-                anchor: root.ds().unwrap(),
-                asked: Mutex::new(Vec::new()),
-            })
-        }
-
-        fn layer(self: &Arc<Self>) -> ForwardValidateLayer {
-            ForwardValidateLayer::new(
-                self.clone(),
-                Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![self
-                    .anchor
-                    .clone()]))),
-                ForwardValidationPolicy {
-                    strict: true,
-                    permissive: false,
-                    ignore_cd: false,
-                    insecure_domains: Vec::new(),
-                    root_key_sentinel: false,
-                },
-            )
-        }
-
-        /// The queries recorded since the last call.
-        fn take_asked(&self) -> Vec<(String, RecordType)> {
-            std::mem::take(&mut *self.asked.lock_recover())
-        }
-
-        /// The RRset and its signatures at `owner`.
-        fn signed_rrset(records: &[Record], owner: &Name, rtype: RecordType) -> Vec<Record> {
-            records
-                .iter()
-                .filter(|record| record.name.eq_ignore_case(owner))
-                .filter(|record| {
-                    record.rtype == rtype
-                        || record.rtype == RecordType::RRSIG
-                            && onetdns_dnssec::Rrsig::from_record(record)
-                                .is_some_and(|rrsig| rrsig.type_covered == rtype.0)
-                })
-                .cloned()
-                .collect()
-        }
-
-        /// The NSEC whose interval holds `name`, with its signatures.
-        fn covering_nsec(records: &[Record], name: &Name) -> Vec<Record> {
-            let Some(covering) = records.iter().find(|record| {
-                record.rtype == RecordType::NSEC
-                    && onetdns_dnssec::Nsec::from_record(record).is_some_and(|nsec| {
-                        onetdns_dnssec::nsec_covers(&record.name, &nsec.next, name)
-                    })
-            }) else {
-                return Vec::new();
-            };
-            Self::signed_rrset(records, &covering.name, RecordType::NSEC)
-        }
-    }
-
-    impl Resolver for SignedTree {
-        fn resolve(&self, request: &Message) -> Option<Message> {
-            let question = request.questions.first()?;
-            self.asked
-                .lock_recover()
-                .push((question.name.to_ascii_lower(), question.qtype));
-            let mut response =
-                Message::query(request.header.id, question.name.clone(), question.qtype);
-            response.header.response = true;
-            match question.qtype {
-                RecordType::A => {
-                    response.answers = unsigned_answer(&question.name.to_ascii_lower()).answers;
-                }
-                RecordType::DNSKEY => {
-                    let (_, records) = self
-                        .zones
-                        .iter()
-                        .find(|(apex, _)| apex.eq_ignore_case(&question.name))?;
-                    response.answers =
-                        Self::signed_rrset(records, &question.name, RecordType::DNSKEY);
-                }
-                RecordType::DS => {
-                    let (_, records) = self
-                        .zones
-                        .iter()
-                        .filter(|(apex, _)| {
-                            !apex.eq_ignore_case(&question.name)
-                                && question.name.ends_with_ignore_case(apex)
-                        })
-                        .max_by_key(|(apex, _)| apex.num_labels())?;
-                    response.answers = Self::signed_rrset(records, &question.name, RecordType::DS);
-                    if response.answers.is_empty() {
-                        response.authorities =
-                            Self::signed_rrset(records, &question.name, RecordType::NSEC);
-                    }
-                    if response.answers.is_empty() && response.authorities.is_empty() {
-                        response.authorities = Self::covering_nsec(records, &question.name);
-                    }
-                }
-                _ => return None,
-            }
-            Some(response)
-        }
-    }
-
-    fn a_query(name: &str) -> Message {
-        Message::query(7, Name::from_str(name).unwrap(), RecordType::A)
-    }
-
-    fn asked(list: &[(&str, RecordType)]) -> Vec<(String, RecordType)> {
-        list.iter()
-            .map(|(name, rtype)| (name.to_string(), *rtype))
-            .collect()
-    }
-
-    #[test]
-    /// The root and TLD keys are shared by every name, so they are fetched once, and an unsigned
-    /// delegation decides every name below it.
-    fn names_sharing_ancestors_share_the_chain_walk() {
-        let tree = SignedTree::new();
-        let layer = tree.layer();
-        let passes = |outcome: ResolveOutcome| {
-            matches!(outcome, ResolveOutcome::Response(ref r)
-                if r.answers.len() == 1 && !r.header.authentic_data)
-        };
-
-        assert!(passes(layer.resolve_outcome(&a_query("a.example.com"))));
-        assert_eq!(
-            tree.take_asked(),
-            asked(&[
-                ("a.example.com", RecordType::A),
-                ("", RecordType::DNSKEY),
-                ("com", RecordType::DS),
-                ("com", RecordType::DNSKEY),
-                ("example.com", RecordType::DS),
-            ]),
-            "처음 보는 이름은 루트부터 체인을 구성해야 합니다"
-        );
-
-        assert!(passes(layer.resolve_outcome(&a_query("b.example.com"))));
-        assert_eq!(
-            tree.take_asked(),
-            asked(&[("b.example.com", RecordType::A)]),
-            "서명 없는 위임 아래 이름인데 체인을 다시 구성했습니다"
-        );
-
-        assert!(passes(layer.resolve_outcome(&a_query("www.other.com"))));
-        assert_eq!(
-            tree.take_asked(),
-            asked(&[
-                ("www.other.com", RecordType::A),
-                ("other.com", RecordType::DS)
-            ]),
-            "루트와 com 키를 다시 받았습니다"
-        );
-    }
-
-    #[test]
-    /// Resuming from a cached signed zone must still find the answer stripped.
-    fn a_resumed_walk_still_blocks_a_stripped_answer() {
-        let tree = SignedTree::new();
-        let layer = tree.layer();
-        let blocked = |outcome: ResolveOutcome| {
-            matches!(outcome, ResolveOutcome::Failure(ResolveFailure::Permanent(Some(code)))
-                if code == onetdns_proto::ede_code::DNSSEC_BOGUS)
-        };
-
-        assert!(
-            blocked(layer.resolve_outcome(&a_query("www.signed.com"))),
-            "서명된 영역에서 서명이 떼인 답을 내보냈습니다"
-        );
-        assert_eq!(
-            tree.take_asked(),
-            asked(&[
-                ("www.signed.com", RecordType::A),
-                ("", RecordType::DNSKEY),
-                ("com", RecordType::DS),
-                ("com", RecordType::DNSKEY),
-                ("signed.com", RecordType::DS),
-                ("signed.com", RecordType::DNSKEY),
-                ("www.signed.com", RecordType::DS),
-            ])
-        );
-
-        assert!(
-            blocked(layer.resolve_outcome(&a_query("mail.signed.com"))),
-            "캐시에서 이어 간 체인이 서명이 떼인 답을 내보냈습니다"
-        );
-        assert_eq!(
-            tree.take_asked(),
-            asked(&[
-                ("mail.signed.com", RecordType::A),
-                ("mail.signed.com", RecordType::DS)
-            ]),
-            "signed.com 아래에서 체인을 이어 가지 않았습니다"
-        );
-    }
-
-    #[test]
-    /// Depth alone does not fail validation: an IPv6 reverse name has 34 labels.
-    fn a_deep_name_is_walked_like_any_other() {
-        let tree = SignedTree::new();
-        let layer = tree.layer();
-        let deep = format!("{}example.com", "x.".repeat(32));
-        assert!(
-            matches!(layer.resolve_outcome(&a_query(&deep)), ResolveOutcome::Response(ref r)
-                if r.answers.len() == 1 && !r.header.authentic_data),
-            "라벨이 많다는 이유로 서명 없는 위임 아래 이름을 막았습니다"
-        );
-        assert_eq!(
-            tree.take_asked(),
-            asked(&[
-                (deep.as_str(), RecordType::A),
-                ("", RecordType::DNSKEY),
-                ("com", RecordType::DS),
-                ("com", RecordType::DNSKEY),
-                ("example.com", RecordType::DS),
-            ])
-        );
-    }
-
-    #[test]
-    /// No cut lies below a name proven not to exist, so a made-up deep name costs one DS query
-    /// instead of one per label.
-    fn a_nonexistent_name_ends_the_walk() {
-        let tree = SignedTree::new();
-        let layer = tree.layer();
-        assert!(
-            matches!(
-                layer.resolve_outcome(&a_query("a.b.c.nowhere.signed.com")),
-                ResolveOutcome::Failure(ResolveFailure::Permanent(Some(code)))
-                    if code == onetdns_proto::ede_code::DNSSEC_BOGUS
-            ),
-            "서명된 영역의 없는 이름에 서명 없는 답이 왔는데 내보냈습니다"
-        );
-        assert_eq!(
-            tree.take_asked(),
-            asked(&[
-                ("a.b.c.nowhere.signed.com", RecordType::A),
-                ("", RecordType::DNSKEY),
-                ("com", RecordType::DS),
-                ("com", RecordType::DNSKEY),
-                ("signed.com", RecordType::DS),
-                ("signed.com", RecordType::DNSKEY),
-                ("nowhere.signed.com", RecordType::DS),
-            ]),
-            "없는 이름 아래의 라벨까지 DS 를 물었습니다"
-        );
-    }
-
-    #[test]
-    fn the_signer_comes_from_the_signature() {
-        let owner = Name::from_str("deep.sub.example.test").unwrap();
-        let mut response = unsigned_answer("deep.sub.example.test");
-        response.questions = vec![Question {
-            name: owner.clone(),
-            qtype: RecordType::A,
-            qclass: DnsClass::IN,
-        }];
-        assert!(
-            answer_signer(&response).is_none(),
-            "서명이 없는데 서명자를 찾았습니다"
-        );
-    }
-}
+mod tests;

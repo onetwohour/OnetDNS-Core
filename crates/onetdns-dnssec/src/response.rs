@@ -2,6 +2,10 @@
 //! answer RRset, with the proof a wildcard expansion needs, and a denial with its SOA. The minimal
 //! proof is picked before any signature is checked, so unrelated records padding a response cannot
 //! force public-key operations.
+//!
+//! What validated comes back with its signatures, and a response that claims AD keeps only that:
+//! the layers above trust such a response whole, so an unvalidated NSEC riding along could later
+//! deny names that exist.
 
 use onetdns_proto::{DnsClass, Name, Record, RecordType};
 
@@ -23,13 +27,34 @@ pub struct ZoneKeys<'a> {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct ValidAnswer {
+    /// The RRset and the signatures over it.
+    pub records: Vec<Record>,
+    /// For a wildcard expansion, the proof that the next closer name is absent, with its
+    /// signatures; empty otherwise.
+    pub wildcard_proof: Vec<Record>,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Denial {
-    /// `records` holds the apex SOA, the proof and their signatures. An answer that claims AD keeps
-    /// only these in its authority section: an unvalidated NSEC riding along could later be used to
-    /// deny names that exist.
+    /// `records` holds the apex SOA, the proof and their signatures.
     Proven { records: Vec<Record>, opt_out: bool },
     /// `excessive_nsec3` when the only proof offered was NSEC3 with more iterations than allowed.
     Unproven { excessive_nsec3: bool },
+}
+
+/// The name whose zone holds the `rtype` RRset at `owner`: the owner itself, except that the DS at
+/// a cut belongs to the zone above.
+pub fn holding_name(owner: &Name, rtype: RecordType) -> Name {
+    match owner.num_labels() {
+        labels if rtype == RecordType::DS && labels > 0 => owner.suffix(labels - 1),
+        _ => owner.clone(),
+    }
+}
+
+/// Whether the zone at `apex` holds the `rtype` RRset at `owner`.
+pub fn zone_holds(apex: &Name, owner: &Name, rtype: RecordType) -> bool {
+    holding_name(owner, rtype).ends_with_ignore_case(apex)
 }
 
 /// The signatures over the `covered` RRset at `owner`.
@@ -49,7 +74,7 @@ pub fn rrsigs_over(records: &[Record], owner: &Name, covered: RecordType) -> Vec
 /// The `rtype` RRset at `owner` in `answers`, checked with its signatures there. Fewer RRSIG labels
 /// than the owner has means a wildcard expansion, which must also come with a signed proof in
 /// `authorities` that the next closer name is absent; otherwise a more specific name could hide
-/// behind the wildcard.
+/// behind the wildcard. None when the RRset does not validate.
 pub fn validate_answer(
     owner: &Name,
     rtype: RecordType,
@@ -57,7 +82,7 @@ pub fn validate_answer(
     authorities: &[Record],
     zone: &ZoneKeys,
     budget: &mut VerificationBudget,
-) -> bool {
+) -> Option<ValidAnswer> {
     let rrset: Vec<Record> = answers
         .iter()
         .filter(|record| {
@@ -68,9 +93,10 @@ pub fn validate_answer(
         .cloned()
         .collect();
     let rrsigs = rrsigs_over(answers, owner, rtype);
-    if rrset.is_empty() || rrsigs.is_empty() {
-        return false;
+    if rrset.is_empty() || rrsigs.is_empty() || !zone_holds(zone.apex, owner, rtype) {
+        return None;
     }
+    let mut wildcard_proof = Vec::new();
     validate_rrset_in_zone_with_budget_and(
         &rrset,
         &rrsigs,
@@ -80,11 +106,22 @@ pub fn validate_answer(
         budget,
         |signature, budget| {
             let labels = usize::from(signature.labels);
-            labels == owner.num_labels()
-                || wildcard_expansion_proven(authorities, owner, labels, zone, budget)
+            if labels == owner.num_labels() {
+                return true;
+            }
+            let Some(proof) = wildcard_expansion_proof(authorities, owner, labels, zone, budget)
+            else {
+                return false;
+            };
+            wildcard_proof = proof;
+            true
         },
     )
-    .is_ok()
+    .ok()?;
+    Some(ValidAnswer {
+        records: kept_records(rrset, answers),
+        wildcard_proof,
+    })
 }
 
 /// Checks the SOA first, as it names the zone the denial came from, then proves the denial with
@@ -98,6 +135,11 @@ pub fn validate_denial(
     zone: &ZoneKeys,
     budget: &mut VerificationBudget,
 ) -> Denial {
+    if !zone_holds(zone.apex, qname, qtype) {
+        return Denial::Unproven {
+            excessive_nsec3: false,
+        };
+    }
     let soa = records_of(authorities, RecordType::SOA)
         .into_iter()
         .filter(|record| record.name.eq_ignore_case(zone.apex))
@@ -127,7 +169,7 @@ pub fn validate_denial(
     if let Some(proof) = nsec_proof {
         if proof_validates(&proof, authorities, zone, budget) {
             return Denial::Proven {
-                records: kept_records(&soa, &proof, authorities),
+                records: kept_records([soa.as_slice(), &proof].concat(), authorities),
                 opt_out: false,
             };
         }
@@ -144,7 +186,7 @@ pub fn validate_denial(
         if let Some((proof, opt_out)) = nsec3_proof {
             if proof_validates(&proof, authorities, zone, budget) {
                 return Denial::Proven {
-                    records: kept_records(&soa, &proof, authorities),
+                    records: kept_records([soa.as_slice(), &proof].concat(), authorities),
                     opt_out,
                 };
             }
@@ -163,23 +205,25 @@ fn records_of(records: &[Record], rtype: RecordType) -> Vec<Record> {
         .collect()
 }
 
-fn wildcard_expansion_proven(
+/// The proof, with its signatures, that no name between the wildcard's encloser and `qname` exists.
+fn wildcard_expansion_proof(
     authorities: &[Record],
     qname: &Name,
     closest_encloser_labels: usize,
     zone: &ZoneKeys,
     budget: &mut VerificationBudget,
-) -> bool {
+) -> Option<Vec<Record>> {
     let nsec = records_of(authorities, RecordType::NSEC);
-    if nsec_wildcard_expansion_proof(&nsec, qname, closest_encloser_labels)
-        .is_some_and(|proof| proof_validates(&proof, authorities, zone, budget))
-    {
-        return true;
-    }
-    let nsec3 = records_of(authorities, RecordType::NSEC3);
-    nsec3_max_iterations(&nsec3) <= zone.nsec3_max_iterations
-        && nsec3_wildcard_expansion_proof(&nsec3, qname, closest_encloser_labels)
-            .is_some_and(|proof| proof_validates(&proof, authorities, zone, budget))
+    let proof = nsec_wildcard_expansion_proof(&nsec, qname, closest_encloser_labels)
+        .filter(|proof| proof_validates(proof, authorities, zone, budget))
+        .or_else(|| {
+            let nsec3 = records_of(authorities, RecordType::NSEC3);
+            (nsec3_max_iterations(&nsec3) <= zone.nsec3_max_iterations)
+                .then(|| nsec3_wildcard_expansion_proof(&nsec3, qname, closest_encloser_labels))
+                .flatten()
+                .filter(|proof| proof_validates(proof, authorities, zone, budget))
+        })?;
+    Some(kept_records(proof, authorities))
 }
 
 /// Each record of the picked proof, checked with its own signatures.
@@ -203,19 +247,25 @@ fn proof_validates(
         })
 }
 
-fn kept_records(soa: &[Record], proof: &[Record], authorities: &[Record]) -> Vec<Record> {
-    let checked: Vec<&Record> = soa.iter().chain(proof).collect();
-    let signatures = authorities.iter().filter(|record| {
-        record.class == DnsClass::IN
-            && record.rtype == RecordType::RRSIG
-            && Rrsig::from_record(record).is_some_and(|signature| {
-                checked.iter().any(|covered| {
-                    covered.rtype.0 == signature.type_covered
-                        && covered.name.eq_ignore_case(&record.name)
+/// `checked` and the signatures in `section` over each of its RRsets.
+fn kept_records(checked: Vec<Record>, section: &[Record]) -> Vec<Record> {
+    let signatures: Vec<Record> = section
+        .iter()
+        .filter(|record| {
+            record.class == DnsClass::IN
+                && record.rtype == RecordType::RRSIG
+                && Rrsig::from_record(record).is_some_and(|signature| {
+                    checked.iter().any(|covered| {
+                        covered.rtype.0 == signature.type_covered
+                            && covered.name.eq_ignore_case(&record.name)
+                    })
                 })
-            })
-    });
-    checked.iter().copied().chain(signatures).cloned().collect()
+        })
+        .cloned()
+        .collect();
+    let mut kept = checked;
+    kept.extend(signatures);
+    kept
 }
 
 #[cfg(test)]

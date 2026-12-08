@@ -38,7 +38,10 @@ pub use nsec3::{
     prove_wildcard_expansion_nsec3, Nsec3, Nsec3HashBudget, MAX_NSEC3_ITERATIONS,
 };
 pub use records::{Dnskey, Ds, Rrsig};
-pub use response::{rrsigs_over, validate_answer, validate_denial, Denial, ZoneKeys};
+pub use response::{
+    holding_name, rrsigs_over, validate_answer, validate_denial, zone_holds, Denial, ValidAnswer,
+    ZoneKeys,
+};
 pub use verify::{
     ds_is_supported, rrsig_time_valid, rrsig_time_valid_accepting, set_accept_expired, signed_data,
     verify_ds, verify_rrsig,

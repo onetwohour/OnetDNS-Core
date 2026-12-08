@@ -155,6 +155,7 @@ struct ValidationPlan {
     domain_insecure: Vec<String>,
     root_key_sentinel: bool,
     dnssec_anchor_file: Option<std::path::PathBuf>,
+    val_nsec3_max_iterations: u16,
 }
 
 /// Host names are resolved through `bootstrap` at assembly. The default forward upstreams and
@@ -257,6 +258,7 @@ impl ChainPlan {
                 domain_insecure: cfg.domain_insecure.clone(),
                 root_key_sentinel: cfg.root_key_sentinel,
                 dnssec_anchor_file: cfg.dnssec_anchor_file.clone(),
+                val_nsec3_max_iterations: cfg.val_nsec3_max_iterations,
             }),
             cachedb: cfg.cachedb_redis_host.as_ref().map(|host| CacheDbPlan {
                 host: host.clone(),
@@ -616,10 +618,11 @@ fn validation_context(plan: &ValidationPlan) -> String {
         domain_insecure,
         root_key_sentinel,
         dnssec_anchor_file: _,
+        val_nsec3_max_iterations,
     } = plan;
     format!(
         "strict={dnssec_strict};permissive={val_permissive_mode};ignore_cd={ignore_cd_flag};\
-         insecure={:?};sentinel={root_key_sentinel}",
+         insecure={:?};sentinel={root_key_sentinel};nsec3_iterations={val_nsec3_max_iterations}",
         canonical_names(domain_insecure)
     )
 }
@@ -1136,6 +1139,7 @@ impl ChainLayers {
                     ignore_cd: validation.ignore_cd_flag,
                     insecure_domains,
                     root_key_sentinel: validation.root_key_sentinel,
+                    nsec3_max_iterations: validation.val_nsec3_max_iterations,
                 },
             ));
         }

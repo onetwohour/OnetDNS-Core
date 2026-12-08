@@ -63,13 +63,44 @@ fn wildcard_expansion_requires_authenticated_denial_proof() {
         nsec3_max_iterations: 0,
     };
     let mut budget = VerificationBudget::new();
-    assert!(wildcard_expansion_proven(
-        &authorities,
+    assert!(wildcard_expansion_proof(&authorities, &qname, 3, &zone, &mut budget).is_some());
+
+    // The expanded answer carries the wildcard's own signature under the queried name.
+    let expanded: Vec<Record> = with_signatures(&signed, &of_type(&signed, RecordType::A))
+        .into_iter()
+        .map(|record| Record {
+            name: qname.clone(),
+            ..record
+        })
+        .collect();
+    let valid = validate_answer(
         &qname,
-        3,
+        RecordType::A,
+        &expanded,
+        &authorities,
         &zone,
-        &mut budget
-    ));
+        &mut VerificationBudget::new(),
+    )
+    .expect("증명이 붙은 와일드카드 응답을 거부했습니다");
+    assert_eq!(valid.records.len(), 2, "RRset 과 그 서명이 남아야 합니다");
+    assert_eq!(of_type(&valid.wildcard_proof, RecordType::NSEC).len(), 1);
+    assert_eq!(
+        of_type(&valid.wildcard_proof, RecordType::RRSIG).len(),
+        1,
+        "증명에 쓴 NSEC 의 서명이 남아야 합니다"
+    );
+    assert!(
+        validate_answer(
+            &qname,
+            RecordType::A,
+            &expanded,
+            &[],
+            &zone,
+            &mut VerificationBudget::new(),
+        )
+        .is_none(),
+        "증명 없는 와일드카드 응답을 받아들였습니다"
+    );
 
     let (signing_key, dnskey) = p256_key(44);
     authorities.retain(|record| record.rtype != RecordType::RRSIG);
@@ -94,12 +125,12 @@ fn wildcard_expansion_requires_authenticated_denial_proof() {
     };
     let mut budget = VerificationBudget::new();
     assert!(
-        !wildcard_expansion_proven(&authorities, &qname, 3, &other_zone, &mut budget),
+        wildcard_expansion_proof(&authorities, &qname, 3, &other_zone, &mut budget).is_none(),
         "유효한 키로 서명했어도 NSEC 서명자가 영역 꼭대기와 다르면 거부해야 합니다"
     );
 
     let mut budget = VerificationBudget::new();
-    assert!(!wildcard_expansion_proven(
+    assert!(wildcard_expansion_proof(
         &[],
         &qname,
         3,
@@ -108,7 +139,24 @@ fn wildcard_expansion_requires_authenticated_denial_proof() {
             ..other_zone
         },
         &mut budget
-    ));
+    )
+    .is_none());
+}
+
+#[test]
+fn a_ds_belongs_to_the_zone_above_its_owner() {
+    let child = name("child.example.test");
+    assert!(zone_holds(&name("example.test"), &child, RecordType::DS));
+    assert!(
+        !zone_holds(&child, &child, RecordType::DS),
+        "자식 영역이 자기 DS 를 가진다고 판정했습니다"
+    );
+    assert!(zone_holds(&child, &child, RecordType::DNSKEY));
+    assert!(!zone_holds(&name("other.test"), &child, RecordType::A));
+    assert!(
+        zone_holds(&Name::root(), &Name::root(), RecordType::DS),
+        "루트는 위가 없으니 자기 DS 의 부재를 스스로 증명합니다"
+    );
 }
 
 #[test]

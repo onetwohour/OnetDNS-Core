@@ -89,7 +89,9 @@ impl Recursor {
             &answer_msg.authorities,
             &self.zone_keys(apex, keys),
             &mut onetdns_dnssec::VerificationBudget::new(),
-        ) {
+        )
+        .is_some()
+        {
             SecurityStatus::Secure
         } else {
             SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS)
