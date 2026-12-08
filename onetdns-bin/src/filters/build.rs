@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use onetdns_config::Config;
+use onetdns_core::mac::normalize_mac;
 use onetdns_filter::{BlockEngine, EngineParts};
 
 use super::compiled_cache::{
@@ -13,8 +14,8 @@ use super::compiled_cache::{
 use super::config_rules::merge_config_filters;
 use super::download::blocklist_cache_key;
 use super::SubMeta;
+use crate::native;
 use crate::native::config::{days_mask, map_block, parse_hhmm};
-use crate::{native, os::mac};
 
 fn expand_services(services: &[String]) -> Result<Vec<String>, String> {
     let catalog = onetdns_filter::services::current();
@@ -182,7 +183,7 @@ pub(crate) fn build_filter_engine_for_config(
         .iter()
         .map(|client| -> Result<_, String> {
             let mut ids = client.client_ids.clone();
-            ids.extend(client.mac.iter().map(|mac| mac::normalize_mac(mac)));
+            ids.extend(client.mac.iter().map(|mac| normalize_mac(mac)));
             let mut block = client.block.clone();
             if !services_paused {
                 block.extend(expand_services(&client.blocked_services)?);

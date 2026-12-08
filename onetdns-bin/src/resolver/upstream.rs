@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::{Config, UpstreamStrategy};
+use onetdns_core::mac::normalize_mac;
 use onetdns_forward::{Endpoint, Socks5Proxy, Transport, Upstream};
 
-use crate::{native, os::mac};
+use crate::native;
 
 pub(crate) const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -408,7 +409,7 @@ pub(crate) fn build_client_upstream_routes(
             &format!("dedicated upstream DNS servers for client '{}'", c.name),
         )?;
         let mut ids = c.client_ids.clone();
-        ids.extend(c.mac.iter().map(|m| mac::normalize_mac(m)));
+        ids.extend(c.mac.iter().map(|m| normalize_mac(m)));
         let fwd = onetdns_forward::Forwarder::with_upstreams(ups, timeout)
             .with_strategy(forward_strategy(cfg.upstream_strategy))
             .with_parallel_limit(cfg.upstream_concurrency);

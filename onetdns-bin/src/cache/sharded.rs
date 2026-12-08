@@ -1,90 +1,13 @@
-//! Read-mostly maps keyed by name bytes, and counters that skip lookups for absent keys.
+//! Read-mostly maps keyed by name bytes.
 //!
 //! `ReadMostly` places keys with SipHash. A cheaper multiply-xor mix has collisions that hold under
 //! every key, so chosen names would land in one trie leaf whatever the process secret.
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use onetdns_core::SnapshotCell;
-
-/// Fast and keyed, but chosen keys can share a result under every key: a top-bit difference in one
-/// word passes through the multiply unchanged and cancels against one in the next. Fit only where a
-/// collision costs a lookup and nothing more.
-fn counter_hash(key: &[u8], keys: [u64; 2]) -> u64 {
-    const M: u64 = 0x9ddf_ea08_eb38_2d69;
-    let mut hash = M.wrapping_mul((key.len() as u64).wrapping_add(1) ^ keys[0]);
-    let mut chunks = key.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().expect("Eight-byte chunk"));
-        hash = (hash ^ word).wrapping_mul(M);
-        hash ^= keys[1];
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut tail = 0u64;
-        for &byte in rem {
-            tail = (tail << 8) | u64::from(byte);
-        }
-        hash = (hash ^ tail).wrapping_mul(M);
-    }
-    hash ^= keys[1].rotate_left(17);
-    hash ^= hash >> 29;
-    hash = hash.wrapping_mul(M);
-    hash ^ (hash >> 32)
-}
-
-/// How many stored keys hash to each counter. A key whose counter is zero is certainly absent, so a
-/// lookup skips the lock or map behind it. The counters are written only as keys come and go. Most
-/// lookups end here, so they use `counter_hash` rather than SipHash.
-pub(crate) struct KeyCounts {
-    counters: Box<[AtomicU32]>,
-    hash_keys: [u64; 2],
-}
-
-impl KeyCounts {
-    /// `len` is rounded up to a power of two.
-    pub(crate) fn new(len: usize) -> Self {
-        Self {
-            counters: (0..len.max(1).next_power_of_two())
-                .map(|_| AtomicU32::new(0))
-                .collect(),
-            hash_keys: [
-                u64::from_le_bytes(onetdns_core::random_array()),
-                u64::from_le_bytes(onetdns_core::random_array()),
-            ],
-        }
-    }
-
-    fn counter(&self, key: &[u8]) -> &AtomicU32 {
-        let hash = counter_hash(key, self.hash_keys);
-        &self.counters[hash as usize & (self.counters.len() - 1)]
-    }
-
-    pub(crate) fn may_hold(&self, key: &[u8]) -> bool {
-        self.counter(key).load(Ordering::Relaxed) != 0
-    }
-
-    /// Before the key can be found, so a reader that sees zero never misses a key stored earlier.
-    pub(crate) fn add(&self, key: &[u8]) {
-        self.counter(key).fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// After the key is gone.
-    pub(crate) fn remove(&self, key: &[u8]) {
-        self.counter(key).fetch_sub(1, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn total(&self) -> u32 {
-        self.counters
-            .iter()
-            .map(|counter| counter.load(Ordering::Relaxed))
-            .sum()
-    }
-}
+use onetdns_core::{KeyCounts, SnapshotCell};
 
 /// Capacity per shard of a `ReadMostly` while it has fewer than the maximum.
 const READ_MOSTLY_PER_SHARD: usize = 256;
@@ -349,14 +272,11 @@ mod tests {
     #[test]
     fn keys_chosen_to_collide_spread_over_trie_leaves() {
         let keys = keys_colliding_under_every_seed();
-        let seed = [
-            u64::from_le_bytes(onetdns_core::random_array()),
-            u64::from_le_bytes(onetdns_core::random_array()),
-        ];
+        let counts = KeyCounts::new(1 << 20);
+        counts.add(&keys[0]);
         assert!(
-            keys.iter()
-                .all(|key| counter_hash(key, seed) == counter_hash(&keys[0], seed)),
-            "이 키들은 어떤 시드에서도 counter_hash 가 같아야 아래 검사가 의미가 있습니다"
+            keys.iter().all(|key| counts.may_hold(key)),
+            "이 키들은 어떤 시드에서도 카운터 하나를 함께 써야 아래 검사가 의미가 있습니다"
         );
 
         let map = ReadMostly::new(keys.len());
@@ -383,17 +303,14 @@ mod tests {
         map.insert(b"b", Arc::new(3));
         assert_eq!(map.with(b"a", |value| *value), Some(2));
         assert_eq!(map.get(b"c"), None);
-        let counted = || {
-            map.present
-                .counters
-                .iter()
-                .map(|counter| counter.load(Ordering::Relaxed))
-                .sum::<u32>()
-        };
-        assert_eq!(counted(), 2, "같은 키를 다시 넣어도 한 번만 세야 합니다");
+        assert_eq!(
+            map.present.total(),
+            2,
+            "같은 키를 다시 넣어도 한 번만 세야 합니다"
+        );
         map.remove(b"a");
         map.remove(b"a");
-        assert_eq!(counted(), 1);
+        assert_eq!(map.present.total(), 1);
         assert_eq!(map.len(), 1);
     }
 
@@ -445,10 +362,6 @@ mod tests {
             map.shards.iter().all(|shard| shard.load().is_none()),
             "빈 가지는 잘려 나가야 합니다"
         );
-        assert!(map
-            .present
-            .counters
-            .iter()
-            .all(|counter| counter.load(Ordering::Relaxed) == 0));
+        assert_eq!(map.present.total(), 0);
     }
 }

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
+use onetdns_core::mac::{mac_text, parse_mac};
 use onetdns_core::{from_hex, MutexExt};
 
 use crate::atomic_file::atomic_write;
@@ -376,7 +377,7 @@ pub(crate) fn leases_json(
         .iter()
         .map(|l| {
             let identity = esc(&l.identity.to_text());
-            let mac = mac::mac_text(l.mac);
+            let mac = mac_text(l.mac);
             let vn = vendor.lookup(l.mac).map(esc).unwrap_or_else(|| "null".to_string());
             let host = l.hostname.as_deref().map(esc).unwrap_or_else(|| "null".to_string());
             let time = lease_time_json(l.expiry_unix, now);
@@ -518,7 +519,7 @@ pub(crate) fn spawn_lease_sync(
                 .iter()
                 .map(|l| {
                     let identity = onetdns_core::json::escape(&l.identity.to_text());
-                    let mac = mac::mac_text(l.mac);
+                    let mac = mac_text(l.mac);
                     let host = l
                         .hostname
                         .as_deref()
@@ -650,7 +651,7 @@ pub(crate) fn apply_lease_sync(
                 "hostname must be 1 to 255 bytes and cannot contain spaces or control characters",
             ));
         }
-        let mac = mac::parse_mac(mac_s).ok_or_else(|| at("mac is malformed"))?;
+        let mac = parse_mac(mac_s).ok_or_else(|| at("mac is malformed"))?;
         let identity = dhcp::ClientIdentity::from_text(identity_s).ok_or_else(|| {
             at("identity must be mac:<12 hex digits> or id:<4 to 510 hex digits>")
         })?;

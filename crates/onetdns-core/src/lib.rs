@@ -16,9 +16,11 @@ pub mod ipnet;
 /// Confines a panic to the query that caused it.
 pub mod isolation;
 pub mod json;
+mod key_counts;
 /// Listening sockets; the unspecified IPv6 address takes IPv4 too.
 pub mod listen;
 pub mod log;
+pub mod mac;
 /// The HTTPS origin the dashboard is published under.
 pub mod origin;
 /// What ACLs, rate limits and blocking must guarantee.
@@ -50,6 +52,7 @@ pub use bounded_map::BoundedMap;
 pub use client::{ClientInfo, Transport};
 pub use hex::{from_hex, from_hex_array, from_lower_hex_array, push_hex, to_hex};
 pub use ipnet::{is_globally_routable, IpNet, NetIndex};
+pub use key_counts::KeyCounts;
 pub use origin::{dashboard_path_overlap, HttpsOrigin, DASHBOARD_PATHS};
 pub use policy::{
     AccessControl, AclDecision, BlockResponse, DropReason, FilterEngine, FilterExplanation,
