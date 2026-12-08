@@ -1019,7 +1019,7 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
     .expect("NOTIFY ACK TSIG 검증");
     assert!(kick
         .wait_take(Duration::ZERO)
-        .contains("signed-secondary.test"));
+        .contains(&ApName::from_str("signed-secondary.test").unwrap()));
 }
 
 #[test]

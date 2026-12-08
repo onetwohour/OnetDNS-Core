@@ -10,6 +10,7 @@ use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
 use onetdns_core::{unix_now, MutexExt, SnapshotCell};
 use onetdns_dnssec::tsig::TsigKey;
+use onetdns_proto::Name;
 
 use super::admission::{
     PreparedSecondaryXfr, SecondaryXfrAdmission, XfrBufferReservation,
@@ -48,8 +49,8 @@ enum SecondaryXferOutcome {
     Zone(Box<Zone>, SecondaryXferKind),
     Catalog {
         serial: u32,
-        /// Sorted, without duplicates.
-        members: Vec<String>,
+        /// Lowercase, sorted, without duplicates.
+        members: Vec<Name>,
     },
 
     /// Changes alone cannot get there.
@@ -86,7 +87,7 @@ fn run_prepared_secondary_transfer(
         let records = axfr_fetch_prepared(&entry.name, key, prepared)?;
         return Ok(SecondaryXferOutcome::Catalog {
             serial: remote_serial,
-            members: catalog_members(&records, &entry.origin),
+            members: catalog_members(&records, &entry.name)?,
         });
     }
 
@@ -167,7 +168,7 @@ impl Tracked {
 /// tick touches only the zones that are due, not every zone a catalog lists.
 #[derive(Default)]
 struct Schedule {
-    zones: HashMap<String, Tracked>,
+    zones: HashMap<Name, Tracked>,
     due: BTreeMap<(u64, u64), Arc<XferEntry>>,
     waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, u32)>,
     arrivals: u64,
@@ -179,7 +180,7 @@ impl Schedule {
         let arrival = self.arrivals;
         self.due.insert((next_check, arrival), entry.clone());
         self.zones.insert(
-            entry.origin.clone(),
+            entry.name.clone(),
             Tracked {
                 entry,
                 arrival,
@@ -197,7 +198,7 @@ impl Schedule {
 
     fn current(&self, job: &SecondaryRefreshJob) -> Option<&Tracked> {
         self.zones
-            .get(&job.entry.origin)
+            .get(&job.entry.name)
             .filter(|zone| zone.owns(job))
     }
 
@@ -217,7 +218,7 @@ impl Schedule {
             return None;
         }
         let (_, entry) = self.due.pop_first()?;
-        let zone = self.zones.get_mut(&entry.origin)?;
+        let zone = self.zones.get_mut(&entry.name)?;
         zone.stage = Stage::Out;
         Some(SecondaryRefreshJob::new(
             entry,
@@ -228,7 +229,7 @@ impl Schedule {
     fn wait(&mut self, mut job: SecondaryRefreshJob, remote_serial: u32) {
         let Some(zone) = self
             .zones
-            .get_mut(&job.entry.origin)
+            .get_mut(&job.entry.name)
             .filter(|zone| zone.owns(&job))
         else {
             return;
@@ -252,13 +253,13 @@ impl Schedule {
             return None;
         }
         let (_, waiting) = self.waiting.pop_first()?;
-        self.zones.get_mut(&waiting.0.entry.origin)?.stage = Stage::Out;
+        self.zones.get_mut(&waiting.0.entry.name)?.stage = Stage::Out;
         Some(waiting)
     }
 
     /// NOTIFY: an idle zone is checked now and a waiting transfer moves to the priority lane. A zone
     /// with a job out is checked again once the job returns.
-    fn kick(&mut self, origin: &str, now: u64) {
+    fn kick(&mut self, origin: &Name, now: u64) {
         let Some(zone) = self.zones.get_mut(origin) else {
             return;
         };
@@ -287,7 +288,7 @@ impl Schedule {
     fn finish(&mut self, job: &SecondaryRefreshJob, now: u64, ok: bool, delay: u64) {
         let Some(zone) = self
             .zones
-            .get_mut(&job.entry.origin)
+            .get_mut(&job.entry.name)
             .filter(|zone| zone.owns(job))
         else {
             return;
@@ -306,8 +307,8 @@ impl Schedule {
     }
 
     /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting`.
-    fn remove_members(&mut self, catalog: &str, members: &[String]) -> Vec<Arc<XferEntry>> {
-        let leaving: Vec<String> = self
+    fn remove_members(&mut self, catalog: &Name, members: &[Name]) -> Vec<Arc<XferEntry>> {
+        let leaving: Vec<Name> = self
             .zones
             .iter()
             .filter(|(origin, zone)| {
@@ -564,7 +565,7 @@ impl Refresh {
                             "Could not start the secondary DNS zone transfer task: {error}"
                         )),
                     );
-                    onetdns_core::warn!(event = "authority.secondary_worker_spawn_failed", origin = %entry.origin, %error, "Could not start the secondary zone transfer task");
+                    onetdns_core::warn!(event = "authority.secondary_worker_spawn_failed", origin = %entry.name.to_ascii_lower(), %error, "Could not start the secondary zone transfer task");
                     break;
                 }
             }
@@ -603,7 +604,7 @@ impl Refresh {
         };
         if let Ok(SecondaryXferOutcome::NeedsFullTransfer { remote_serial }) = &result {
             if !job.force_axfr {
-                onetdns_core::info!(event = "authority.secondary_ixfr_notimp", origin = %job.entry.origin, primary = %job.entry.primary, "Primary does not support IXFR; falling back to AXFR");
+                onetdns_core::info!(event = "authority.secondary_ixfr_notimp", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "Primary does not support IXFR; falling back to AXFR");
                 job.force_axfr = true;
                 self.schedule.wait(job, *remote_serial);
                 return;
@@ -614,7 +615,7 @@ impl Refresh {
         let ok = match result {
             Ok(SecondaryXferOutcome::UpToDate) => true,
             Ok(SecondaryXferOutcome::Zone(zone, _)) if !zonemd_ok(&zone, self.zonemd) => {
-                onetdns_core::warn!(event = "authority.secondary_zonemd_rejected", origin = %job.entry.origin, serial = zone.soa().serial, "Transferred secondary zone failed ZONEMD verification and was not applied; retrying next refresh");
+                onetdns_core::warn!(event = "authority.secondary_zonemd_rejected", origin = %job.entry.name.to_ascii_lower(), serial = zone.soa().serial, "Transferred secondary zone failed ZONEMD verification and was not applied; retrying next refresh");
                 false
             }
             Ok(SecondaryXferOutcome::Zone(zone, kind)) => {
@@ -626,7 +627,7 @@ impl Refresh {
                 true
             }
             Ok(SecondaryXferOutcome::NeedsFullTransfer { .. }) => {
-                onetdns_core::warn!(event = "authority.secondary_axfr_refused", origin = %job.entry.origin, primary = %job.entry.primary, "AXFR retry was also refused with NOTIMP; retrying next refresh");
+                onetdns_core::warn!(event = "authority.secondary_axfr_refused", origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, "AXFR retry was also refused with NOTIMP; retrying next refresh");
                 false
             }
             Err(error) => {
@@ -635,7 +636,7 @@ impl Refresh {
                 } else {
                     "authority.secondary_transfer_failed"
                 };
-                onetdns_core::warn!(event = event, origin = %job.entry.origin, %error, "Secondary zone transfer failed; retrying next refresh");
+                onetdns_core::warn!(event = event, origin = %job.entry.name.to_ascii_lower(), %error, "Secondary zone transfer failed; retrying next refresh");
                 false
             }
         };
@@ -643,7 +644,7 @@ impl Refresh {
         if ok {
             if let Some(path) = &job.entry.file {
                 if let Err(error) = mark_secondary_refresh(path, now) {
-                    onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %job.entry.origin, path = %path.display(), %error, "Could not save secondary zone refresh state");
+                    onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %job.entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save secondary zone refresh state");
                 }
             }
         } else if job.had_zone && now.saturating_sub(last_ok) > job.expire {
@@ -652,7 +653,7 @@ impl Refresh {
                 &mut self.journal.lock_recover(),
                 std::slice::from_ref(&job.entry.name),
             );
-            onetdns_core::warn!(event = "authority.secondary_expired", origin = %job.entry.origin, "Secondary zone expired; no longer answering for it");
+            onetdns_core::warn!(event = "authority.secondary_expired", origin = %job.entry.name.to_ascii_lower(), "Secondary zone expired; no longer answering for it");
         }
         let delay = if ok {
             refresh.clamp(15, 86_400)
@@ -669,19 +670,19 @@ impl Refresh {
         let serial = zone.soa().serial;
         if let Some(path) = &entry.file {
             if let Err(error) = atomic_write(path, zone.to_master_file().as_bytes()) {
-                onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.origin, path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
+                onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
                 return false;
             }
         }
         match kind {
             SecondaryXferKind::Axfr => {
-                onetdns_core::info!(event = "authority.secondary_axfr_done", origin = %entry.origin, serial, primary = %entry.primary, "Applied full transfer of secondary zone")
+                onetdns_core::info!(event = "authority.secondary_axfr_done", origin = %entry.name.to_ascii_lower(), serial, primary = %entry.primary, "Applied full transfer of secondary zone")
             }
             SecondaryXferKind::Ixfr => {
-                onetdns_core::info!(event = "authority.secondary_ixfr_applied", origin = %entry.origin, serial, "Applied incremental update of secondary zone")
+                onetdns_core::info!(event = "authority.secondary_ixfr_applied", origin = %entry.name.to_ascii_lower(), serial, "Applied incremental update of secondary zone")
             }
             SecondaryXferKind::IxfrFull => {
-                onetdns_core::info!(event = "authority.secondary_ixfr_fallback_axfr", origin = %entry.origin, serial, "IXFR response was a full transfer; handled it as AXFR")
+                onetdns_core::info!(event = "authority.secondary_ixfr_fallback_axfr", origin = %entry.name.to_ascii_lower(), serial, "IXFR response was a full transfer; handled it as AXFR")
             }
         }
         let origin = zone.origin().clone();
@@ -701,14 +702,13 @@ impl Refresh {
         &mut self,
         catalog: &SecondaryRefreshJob,
         serial: u32,
-        members: Vec<String>,
+        members: Vec<Name>,
         now: u64,
     ) {
-        let owner = &catalog.entry.origin;
+        let owner = &catalog.entry.name;
         let gone = self.schedule.remove_members(owner, &members);
         if !gone.is_empty() {
-            let names: Vec<onetdns_proto::Name> =
-                gone.iter().map(|entry| entry.name.clone()).collect();
+            let names: Vec<Name> = gone.iter().map(|entry| entry.name.clone()).collect();
             remove_zones(&self.store, &mut self.journal.lock_recover(), &names);
             let schedule = &self.schedule;
             self.prober.retain(|job| schedule.is_current(job));
@@ -716,13 +716,12 @@ impl Refresh {
             self.prepared
                 .retain(|transfer| schedule.is_current(&transfer.job));
             for entry in &gone {
-                onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner, member = %entry.origin, "Removed a DNS zone that left the catalog");
+                onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner.to_ascii_lower(), member = %entry.name.to_ascii_lower(), "Removed a DNS zone that left the catalog");
             }
         }
 
         let zones = self.store.load();
         let mut clashes = Vec::new();
-        let mut unreadable = Vec::new();
         for member in members {
             match self
                 .schedule
@@ -732,30 +731,23 @@ impl Refresh {
             {
                 Some(XferRole::Member(other)) if other == owner => {}
                 Some(_) => clashes.push(member),
-                None => match onetdns_proto::Name::from_str(&member) {
-                    Err(_) => unreadable.push(member),
-                    Ok(name) if zones.zone_exact(&name).is_some() => clashes.push(member),
-                    Ok(name) => {
-                        onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %owner, member = %member, "Found a new DNS zone in the catalog");
-                        let entry = XferEntry {
-                            name,
-                            origin: member,
-                            file: None,
-                            primary: catalog.entry.primary,
-                            port: catalog.entry.port,
-                            tsig_key: catalog.entry.tsig_key.clone(),
-                            role: XferRole::Member(owner.clone()),
-                        };
-                        self.schedule.add(Arc::new(entry), now, now);
-                    }
-                },
+                None if zones.zone_exact(&member).is_some() => clashes.push(member),
+                None => {
+                    onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %owner.to_ascii_lower(), member = %member.to_ascii_lower(), "Found a new DNS zone in the catalog");
+                    let entry = XferEntry {
+                        name: member,
+                        file: None,
+                        primary: catalog.entry.primary,
+                        port: catalog.entry.port,
+                        tsig_key: catalog.entry.tsig_key.clone(),
+                        role: XferRole::Member(owner.clone()),
+                    };
+                    self.schedule.add(Arc::new(entry), now, now);
+                }
             }
         }
         if let Some(first) = clashes.first() {
-            onetdns_core::warn!(event = "authority.catalog_member_clash", catalog = %owner, member = %first, count = clashes.len(), "Ignored catalog members named like zones configured elsewhere");
-        }
-        if let Some(first) = unreadable.first() {
-            onetdns_core::warn!(event = "authority.catalog_member_unreadable", catalog = %owner, member = %first, count = unreadable.len(), "Ignored catalog members whose names could not be read");
+            onetdns_core::warn!(event = "authority.catalog_member_clash", catalog = %owner.to_ascii_lower(), member = %first.to_ascii_lower(), count = clashes.len(), "Ignored catalog members named like zones configured elsewhere");
         }
         if let Some(tracked) = self.schedule.zones.get_mut(owner) {
             tracked.catalog_serial = Some(serial);

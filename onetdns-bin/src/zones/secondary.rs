@@ -17,10 +17,8 @@ pub(crate) use refresh::refresh_restart;
 use std::sync::Arc;
 
 struct XferEntry {
-    /// Lowercase.
+    /// Lowercase; NOTIFY and the refresh schedule look zones up by it.
     name: onetdns_proto::Name,
-    /// `name` as text; NOTIFY and the refresh schedule look zones up by it.
-    origin: String,
     file: Option<std::path::PathBuf>,
     primary: std::net::IpAddr,
     port: u16,
@@ -35,7 +33,7 @@ enum XferRole {
     /// A catalog zone from the config; it lists member zones instead of being served.
     Catalog,
     /// A zone the named catalog listed. RFC 9432: it leaves with that catalog only.
-    Member(String),
+    Member(onetdns_proto::Name),
 }
 
 impl XferEntry {
@@ -45,7 +43,6 @@ impl XferEntry {
             .to_ascii_lower_name()
             .into_owned();
         Some(XferEntry {
-            origin: name.to_ascii_lower(),
             name,
             file: s.file.clone(),
             primary: s.primary?,
@@ -104,11 +101,10 @@ mod tests {
             tsig_key: None,
         };
         let entry = XferEntry::from_cfg(&config, XferRole::Zone).unwrap();
-        assert_eq!(entry.origin, "mixed.secondary.test");
         assert_eq!(
             entry.name,
             onetdns_proto::Name::from_str("mixed.secondary.test").unwrap(),
-            "질의에 쓰는 이름도 소문자여야 합니다"
+            "일정의 키와 질의에 쓰는 이름은 소문자여야 합니다"
         );
     }
 }

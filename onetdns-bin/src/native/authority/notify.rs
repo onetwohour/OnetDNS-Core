@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU64;
 
 use onetdns_core::log::sampled;
 use onetdns_core::{unix_now, MutexExt};
-use onetdns_proto::{DnsClass, Message, RecordType as ApRt, ResponseCode};
+use onetdns_proto::{DnsClass, Message, Name, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::RequestCtx;
 
 use super::tsig::signed_tsig_error_response;
@@ -16,20 +16,24 @@ use crate::native::NativeServer;
 #[derive(Default)]
 /// Zones a primary reported changed, waiting for a refresh.
 pub struct NotifyKick {
-    pending: std::sync::Mutex<HashSet<String>>,
+    /// Lowercase, as the refresh schedule keys zones.
+    pending: std::sync::Mutex<HashSet<Name>>,
     wake: std::sync::Condvar,
 }
 
 impl NotifyKick {
-    pub fn push(&self, origin: String) {
-        let inserted = self.pending.lock_recover().insert(origin);
+    pub fn push(&self, origin: &Name) {
+        let inserted = self
+            .pending
+            .lock_recover()
+            .insert(origin.to_ascii_lower_name().into_owned());
         if inserted {
             self.wake.notify_one();
         }
     }
 
     /// Waits up to `timeout` for a push, then takes every pending zone.
-    pub fn wait_take(&self, timeout: std::time::Duration) -> HashSet<String> {
+    pub fn wait_take(&self, timeout: std::time::Duration) -> HashSet<Name> {
         let mut pending = self.pending.lock_recover();
         if pending.is_empty() {
             pending = match self.wake.wait_timeout(pending, timeout) {
@@ -98,7 +102,7 @@ impl NativeServer {
                         ));
                     }
                 }
-                self.notify_kick.push(origin.to_ascii_lower());
+                self.notify_kick.push(origin);
                 static RECEIVED: AtomicU64 = AtomicU64::new(0);
                 if let Some(count) = sampled(&RECEIVED) {
                     onetdns_core::info!(event = "authority.notify_received", zone = %origin.to_ascii_lower(), src = %ctx.src, count = count, "Received DNS NOTIFY; scheduled a secondary zone refresh");
@@ -143,8 +147,9 @@ mod tests {
     use onetdns_runtime::{Handler, Transport as RtTransport};
 
     #[test]
-    /// Member zones are learned from the catalog, so the configuration does not name them. NOTIFY
-    /// from other addresses is still ignored.
+    /// Member zones are learned from the catalog, so the configuration does not name them, and the
+    /// name comes from the request in whatever case it has. NOTIFY from other addresses is still
+    /// ignored.
     fn notify_from_catalog_primary_wakes_member_refresh() {
         let kick = Arc::new(NotifyKick::default());
         let srv = server("").with_notify_secondaries(Vec::new(), kick.clone());
@@ -155,7 +160,7 @@ mod tests {
         request.header.opcode = 4;
         request.header.authoritative = true;
         request.questions.push(onetdns_proto::Question {
-            name: ApName::from_str("member.test").unwrap(),
+            name: ApName::from_str("Member.TEST").unwrap(),
             qtype: ApRt::SOA,
             qclass: DnsClass::IN,
         });
@@ -177,7 +182,9 @@ mod tests {
             .handle(&request, &context("192.0.2.53:53000"))
             .expect("NOTIFY ACK");
         assert_eq!(response.header.rcode, ResponseCode::NoError.0);
-        assert!(kick.wait_take(Duration::ZERO).contains("member.test"));
+        assert!(kick
+            .wait_take(Duration::ZERO)
+            .contains(&ApName::from_str("member.test").unwrap()));
     }
 
     #[test]
@@ -217,7 +224,8 @@ mod tests {
         assert_eq!(response.header.opcode, 4);
         assert_eq!(response.header.rcode, ResponseCode::NoError.0);
         assert!(
-            kick.wait_take(Duration::ZERO).contains("secondary.test"),
+            kick.wait_take(Duration::ZERO)
+                .contains(&ApName::from_str("secondary.test").unwrap()),
             "수신 즉시 갱신 작업을 깨워야 함"
         );
 

@@ -235,30 +235,6 @@ impl Name {
         Self::from_labels(labels)
     }
 
-    /// Lowercase form for zone files, escaping bytes with special meaning. to_ascii_lower is
-    /// display-only and cannot round-trip a label containing a dot or space; any string read back
-    /// must come from here, or writing a zone to a file and reading it back changes names. No
-    /// trailing dot; the caller decides on absolute notation.
-    pub fn to_master_lower(&self) -> String {
-        let mut out = String::with_capacity(self.wire.len());
-        for (index, label) in self.labels().enumerate() {
-            if index != 0 {
-                out.push('.');
-            }
-            for &byte in label {
-                match byte {
-                    b'.' | b'\\' | b'"' | b'(' | b')' | b';' | b'@' | b'$' => {
-                        out.push('\\');
-                        out.push(byte as char);
-                    }
-                    0x21..=0x7e => out.push(byte.to_ascii_lowercase() as char),
-                    other => out.push_str(&format!("\\{other:03}")),
-                }
-            }
-        }
-        out
-    }
-
     /// Labels need not be UTF-8; each must be 1 to 63 octets, and the total is checked for overflow
     /// too.
     pub fn from_labels(labels: Vec<Vec<u8>>) -> Result<Self, ProtoError> {
@@ -342,15 +318,15 @@ impl Name {
         Some(&out[..needed])
     }
 
-    /// Lowercase dotted form without a trailing dot. Non-UTF-8 labels convert lossily to
-    /// replacement characters; display and logs only, never parse it back.
+    /// Lowercase presentation form without the trailing dot; the root is empty. `from_str` reads it
+    /// back as the same name, so names that differ beyond case never share a text.
     pub fn to_ascii_lower(&self) -> String {
-        let mut out = String::with_capacity(self.wire.len().saturating_sub(1));
+        let mut out = String::with_capacity(self.wire.len());
         for (index, label) in self.labels().enumerate() {
             if index != 0 {
                 out.push('.');
             }
-            out.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
+            push_label(&mut out, label, true);
         }
         out
     }
@@ -591,15 +567,40 @@ impl Name {
     }
 }
 
+/// Presentation form with the trailing dot, case kept.
 impl std::fmt::Display for Name {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.is_root() {
-            return write!(f, ".");
+            return f.write_str(".");
         }
-        for l in self.labels() {
-            write!(f, "{}.", String::from_utf8_lossy(l))?;
+        let mut out = String::with_capacity(self.wire.len());
+        for label in self.labels() {
+            push_label(&mut out, label, false);
+            out.push('.');
         }
-        Ok(())
+        f.write_str(&out)
+    }
+}
+
+/// Escapes as RFC 1035 has it: a backslash before bytes with special meaning in master files, a
+/// decimal escape for bytes outside printable ASCII. Unescaped, a label holding a dot reads back as
+/// two labels, and a newline starts a new record line.
+fn push_label(out: &mut String, label: &[u8], lower: bool) {
+    for &byte in label {
+        match byte {
+            b'.' | b'\\' | b'"' | b'(' | b')' | b';' | b'@' | b'$' => {
+                out.push('\\');
+                out.push(char::from(byte));
+            }
+            0x21..=0x7e if lower => out.push(char::from(byte.to_ascii_lowercase())),
+            0x21..=0x7e => out.push(char::from(byte)),
+            other => {
+                out.push('\\');
+                for digit in [other / 100, other / 10 % 10, other % 10] {
+                    out.push(char::from(b'0' + digit));
+                }
+            }
+        }
     }
 }
 
@@ -729,7 +730,7 @@ mod tests {
         // The writer must escape again for a round trip.
         for name in [r"a\.b.example", r"esc\065ape.example", r"sp\032ace.example"] {
             let parsed = Name::from_str(name).unwrap();
-            let written = parsed.to_master_lower();
+            let written = parsed.to_ascii_lower();
             let again = Name::from_str(&written).unwrap();
             // The writer lowercases, so compare case-insensitively; in DNS these are the same name.
             assert!(
@@ -760,9 +761,39 @@ mod tests {
 
         // Plain names come out unchanged.
         assert_eq!(
-            Name::from_str("www.example.com").unwrap().to_master_lower(),
+            Name::from_str("www.example.com").unwrap().to_ascii_lower(),
             "www.example.com"
         );
+    }
+
+    #[test]
+    /// Names are keyed and saved by their text, so a byte the writer leaves unescaped would make two
+    /// names one key, or change a name in a saved zone.
+    fn every_byte_in_a_label_reads_back_from_both_texts() {
+        let dotted = Name::from_str(r"a\.b.example").unwrap();
+        let separate = Name::from_str("a.b.example").unwrap();
+        assert_ne!(dotted.to_ascii_lower(), separate.to_ascii_lower());
+        assert_eq!(dotted.to_string(), r"a\.b.example.");
+
+        for byte in 0..=u8::MAX {
+            let name = Name::from_labels(vec![vec![b'A', byte, b'z'], b"Test".to_vec()]).unwrap();
+            let lower = name.to_ascii_lower();
+            assert!(
+                lower.bytes().all(|written| written.is_ascii_graphic()),
+                "{byte} 이 공백이나 출력할 수 없는 글자로 나왔습니다: {lower}"
+            );
+            assert_eq!(
+                Name::from_str(&lower).unwrap(),
+                *name.to_ascii_lower_name(),
+                "{byte} 가 소문자 표기에서 바뀌었습니다: {lower}"
+            );
+            let shown = name.to_string();
+            assert_eq!(
+                Name::from_str(&shown).unwrap(),
+                name,
+                "{byte} 가 대소문자를 지킨 표기에서 바뀌었습니다: {shown}"
+            );
+        }
     }
 
     #[test]

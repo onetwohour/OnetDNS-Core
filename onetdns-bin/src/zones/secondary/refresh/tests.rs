@@ -314,7 +314,7 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
         "8개 느린 primary의 1.5초 대기가 정상 영역의 SOA 확인을 막았습니다"
     );
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push("fast-secondary.test".to_string());
+    kick.push(&zone_name("fast-secondary.test"));
     coordinator.join().unwrap();
     for server in slow_servers {
         server.join().unwrap();
@@ -592,7 +592,7 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
     );
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push(origin.to_string());
+    kick.push(&name);
     coordinator.join().unwrap();
     server.join().unwrap();
 }
@@ -698,7 +698,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
     );
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push(fast_origin.to_string());
+    kick.push(&fast_name);
     coordinator.join().unwrap();
     for server in servers {
         server.join().unwrap();
@@ -858,7 +858,7 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
     }
 
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push(fast_origin.to_string());
+    kick.push(&fast_name);
     coordinator.join().unwrap();
     for server in servers {
         server.join().unwrap();
@@ -934,15 +934,19 @@ fn secondary_xfr_admission_test_server(
 
 const PRIMARY: &str = "192.0.2.53:53";
 
+fn zone_name(origin: &str) -> Name {
+    Name::from_str(origin).unwrap()
+}
+
 fn catalog_member(origin: &str) -> Arc<XferEntry> {
     Arc::new(XferEntry {
-        role: XferRole::Member("catalog.test".to_string()),
+        role: XferRole::Member(zone_name("catalog.test")),
         ..zone_entry(origin, PRIMARY.parse().unwrap())
     })
 }
 
 fn origin_of(job: Option<SecondaryRefreshJob>) -> Option<String> {
-    job.map(|job| job.entry.origin.clone())
+    job.map(|job| job.entry.name.to_ascii_lower())
 }
 
 #[test]
@@ -958,7 +962,7 @@ fn due_zones_leave_in_check_order_once_until_their_job_returns() {
         "확인 시각 전에는 꺼내지 않습니다"
     );
     let early = schedule.pop_due(100).unwrap();
-    assert_eq!(early.entry.origin, "early.test");
+    assert_eq!(early.entry.name.to_ascii_lower(), "early.test");
     assert_eq!(
         origin_of(schedule.pop_due(100)).as_deref(),
         Some("tie.test"),
@@ -999,11 +1003,11 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
         "일반 차선의 전송은 우선 차선에 남겨 둔 자리를 쓰지 않습니다"
     );
 
-    schedule.kick("notified.test", 10);
+    schedule.kick(&zone_name("notified.test"), 10);
     let (notified, _) = schedule
         .pop_waiting(false)
         .expect("NOTIFY를 받은 전송은 우선 차선으로 옮겨 갑니다");
-    assert!(notified.entry.origin == "notified.test" && notified.priority);
+    assert!(notified.entry.name == zone_name("notified.test") && notified.priority);
     assert_eq!(
         origin_of(schedule.pop_waiting(true).map(|(job, _)| job)).as_deref(),
         Some("queued.test")
@@ -1011,7 +1015,7 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
 
     let probed = schedule.pop_due(10).unwrap();
     assert!(!schedule.goes_first(&probed));
-    schedule.kick("probed.test", 10);
+    schedule.kick(&zone_name("probed.test"), 10);
     assert!(
         schedule.goes_first(&probed),
         "질의 중에 NOTIFY를 받은 영역은 그 작업부터 앞서 갑니다"
@@ -1022,18 +1026,18 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
         Some("probed.test")
     );
 
-    schedule.kick("idle.test", 10);
+    schedule.kick(&zone_name("idle.test"), 10);
     let idle = schedule
         .pop_due(10)
         .expect("다음 확인을 기다리던 영역도 NOTIFY를 받으면 바로 확인합니다");
-    assert!(idle.entry.origin == "idle.test" && idle.priority);
+    assert!(idle.entry.name == zone_name("idle.test") && idle.priority);
 
-    schedule.kick("idle.test", 20);
+    schedule.kick(&zone_name("idle.test"), 20);
     schedule.finish(&idle, 30, true, 3_600);
     let again = schedule
         .pop_due(30)
         .expect("작업이 나가 있는 동안 NOTIFY를 받은 영역은 작업이 돌아오자마자 다시 확인합니다");
-    assert!(again.entry.origin == "idle.test" && again.priority);
+    assert!(again.entry.name == zone_name("idle.test") && again.priority);
     schedule.finish(&again, 40, true, 3_600);
     assert!(
         schedule.pop_due(3_639).is_none(),
@@ -1055,8 +1059,9 @@ fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
         schedule.wait(job, 2);
     }
 
-    let staying = ["stays.test".to_string(), "waits.test".to_string()];
-    let gone = schedule.remove_members("catalog.test", &staying);
+    let mut staying = [zone_name("stays.test"), zone_name("waits.test")];
+    staying.sort();
+    let gone = schedule.remove_members(&zone_name("catalog.test"), &staying);
     assert_eq!(gone.len(), 3, "목록에 남은 구성원만 그대로 둡니다");
     assert_eq!(
         origin_of(schedule.pop_waiting(true).map(|(job, _)| job)).as_deref(),
@@ -1113,9 +1118,9 @@ fn refresh_for(
 
 /// The zone's next job, taken out as the task takes it.
 fn take(refresh: &mut Refresh, origin: &str) -> SecondaryRefreshJob {
-    refresh.schedule.kick(origin, 0);
+    refresh.schedule.kick(&zone_name(origin), 0);
     let job = refresh.schedule.pop_due(0).unwrap();
-    assert_eq!(job.entry.origin, origin);
+    assert_eq!(job.entry.name, zone_name(origin));
     job
 }
 
@@ -1127,7 +1132,9 @@ fn refreshed(refresh: &mut Refresh, origin: &str, result: Result<SecondaryXferOu
 }
 
 fn catalog_refreshed(refresh: &mut Refresh, catalog: &str, serial: u32, members: &[&str]) {
-    let members = members.iter().map(|member| member.to_string()).collect();
+    let mut members: Vec<Name> = members.iter().map(|member| zone_name(member)).collect();
+    members.sort();
+    members.dedup();
     refreshed(
         refresh,
         catalog,
@@ -1183,7 +1190,7 @@ fn a_zone_not_held_yet_is_asked_first() {
         .map(|probe| {
             let job = probe.job;
             (
-                job.entry.origin.clone(),
+                job.entry.name.to_ascii_lower(),
                 job.current_serial,
                 job.refresh,
                 job.priority,
@@ -1226,7 +1233,9 @@ fn background_transfers_leave_the_last_connection_to_the_priority_lane() {
         (SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT - 1, 1),
         "일반 차선의 전송은 마지막 연결 하나를 우선 차선에 남겨 둡니다"
     );
-    refresh.schedule.kick(members[members.len() - 1], now);
+    refresh
+        .schedule
+        .kick(&zone_name(members[members.len() - 1]), now);
     refresh.admit_waiting();
     assert_eq!(
         load(&refresh),
@@ -1322,7 +1331,7 @@ fn a_held_zone_expires_after_expire_seconds_without_a_successful_refresh() {
         refresh
             .schedule
             .zones
-            .get_mut("expiring.test")
+            .get_mut(&zone_name("expiring.test"))
             .unwrap()
             .last_ok = 0;
     };
@@ -1366,7 +1375,12 @@ fn catalog_configures_and_removes_only_its_own_members() {
     );
     let store = refresh.store.clone();
     let origins = |refresh: &Refresh| {
-        let mut origins: Vec<String> = refresh.schedule.zones.keys().cloned().collect();
+        let mut origins: Vec<String> = refresh
+            .schedule
+            .zones
+            .keys()
+            .map(Name::to_ascii_lower)
+            .collect();
         origins.sort();
         origins
     };

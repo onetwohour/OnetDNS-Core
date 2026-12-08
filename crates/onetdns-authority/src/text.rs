@@ -10,7 +10,7 @@ impl Zone {
     /// the same zone always gives the same text and a file comparison shows whether it changed.
     pub fn to_master_file(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("$ORIGIN {}.\n", self.origin.to_ascii_lower()));
+        out.push_str(&format!("$ORIGIN {}\n", self.origin));
         out.push_str(";; File in which OnetDNS saves dynamic DNS updates. Keep the format when editing it by hand.\n");
         let soa = self.soa_record();
         out.push_str(&record_to_master_line(&soa));
@@ -36,7 +36,7 @@ impl Zone {
 /// Parameters are written by number, not name, so keys this server does not interpret survive the
 /// round trip.
 fn svcb_text(priority: u16, target: &Name, params: &[(u16, Box<[u8]>)]) -> String {
-    let mut s = format!("{priority} {}.", target.to_ascii_lower());
+    let mut s = format!("{priority} {target}");
     for (key, val) in params {
         s.push(' ');
         s.push_str(&svcb_param_text(*key, val));
@@ -165,24 +165,22 @@ fn escape_char_string(bytes: &[u8]) -> String {
 }
 
 /// Owner and name fields are absolute names ending in a dot; relative names would read back as
-/// different names depending on the origin. Types this server does not interpret are written in
-/// generic form, so the round trip is lossless.
+/// different names depending on the origin. Names keep their case: an SVCB target is signed as
+/// written. Types this server does not interpret are written in generic form, so the round trip is
+/// lossless.
 pub fn record_to_master_line(r: &Record) -> String {
-    let owner = format!("{}.", r.name.to_master_lower());
+    let owner = r.name.to_string();
     let (ty, rd) = match &r.rdata {
         RData::A(ip) => ("A".to_string(), ip.to_string()),
         RData::Aaaa(ip) => ("AAAA".to_string(), ip.to_string()),
-        RData::Ns(n) => ("NS".to_string(), format!("{}.", n.to_ascii_lower())),
-        RData::Cname(n) => ("CNAME".to_string(), format!("{}.", n.to_ascii_lower())),
-        RData::Dname(n) => ("DNAME".to_string(), format!("{}.", n.to_ascii_lower())),
-        RData::Ptr(n) => ("PTR".to_string(), format!("{}.", n.to_ascii_lower())),
+        RData::Ns(n) => ("NS".to_string(), n.to_string()),
+        RData::Cname(n) => ("CNAME".to_string(), n.to_string()),
+        RData::Dname(n) => ("DNAME".to_string(), n.to_string()),
+        RData::Ptr(n) => ("PTR".to_string(), n.to_string()),
         RData::Mx {
             preference,
             exchange,
-        } => (
-            "MX".to_string(),
-            format!("{preference} {}.", exchange.to_ascii_lower()),
-        ),
+        } => ("MX".to_string(), format!("{preference} {exchange}")),
         RData::Txt(parts) => (
             "TXT".to_string(),
             parts
@@ -194,14 +192,8 @@ pub fn record_to_master_line(r: &Record) -> String {
         RData::Soa(s) => (
             "SOA".to_string(),
             format!(
-                "{}. {}. {} {} {} {} {}",
-                s.mname.to_ascii_lower(),
-                s.rname.to_ascii_lower(),
-                s.serial,
-                s.refresh,
-                s.retry,
-                s.expire,
-                s.minimum
+                "{} {} {} {} {} {} {}",
+                s.mname, s.rname, s.serial, s.refresh, s.retry, s.expire, s.minimum
             ),
         ),
         RData::Srv {
@@ -211,7 +203,7 @@ pub fn record_to_master_line(r: &Record) -> String {
             target,
         } => (
             "SRV".to_string(),
-            format!("{priority} {weight} {port} {}.", target.to_ascii_lower()),
+            format!("{priority} {weight} {port} {target}"),
         ),
         RData::Caa { flags, tag, value } => (
             "CAA".to_string(),
@@ -241,13 +233,13 @@ pub fn record_to_master_line(r: &Record) -> String {
         RData::Naptr(naptr) => (
             "NAPTR".to_string(),
             format!(
-                "{} {} {} {} {} {}.",
+                "{} {} {} {} {} {}",
                 naptr.order,
                 naptr.preference,
                 escape_char_string(&naptr.flags),
                 escape_char_string(&naptr.services),
                 escape_char_string(&naptr.regexp),
-                naptr.replacement.to_ascii_lower()
+                naptr.replacement
             ),
         ),
         RData::Uri {
@@ -424,6 +416,45 @@ $TTL 3600
         assert!(
             text.contains("alpn=h2,h3") && text.contains("port=8443"),
             "등록된 키는 이름으로 적어야 합니다: {text}"
+        );
+    }
+
+    #[test]
+    /// Saved zones are read back at restart. Written unescaped, an SOA RNAME whose first label holds
+    /// a dot gains a label, a DNS-SD instance name with a space splits its line, and a newline byte
+    /// adds a record of its own.
+    fn names_in_record_data_survive_a_text_round_trip() {
+        let source = r#"$ORIGIN rt.test.
+@ 60 IN SOA ns.rt.test. john\.doe.rt.test. 1 60 60 3600 60
+@ 60 IN NS ns.rt.test.
+ns 60 IN A 192.0.2.1
+_ipp._tcp 60 IN PTR My\032Printer\.\010x\03260\032IN\032A\032192\.0\.2\.66._ipp._tcp.rt.test.
+alias 60 IN CNAME a\;b.rt.test.
+mx 60 IN MX 10 a\(b\).rt.test.
+_svc._tcp 60 IN SRV 0 0 631 a\"b.rt.test.
+svc 60 IN HTTPS 1 a\@b.rt.test.
+naptr 60 IN NAPTR 100 10 "S" "SIP+D2U" "" a\$b.rt.test.
+dn 60 IN DNAME a\\b.rt.test.
+sub 60 IN NS a\.b.rt.test.
+"#;
+        let first = parse_zone(source, "rt.test").expect("첫 로드");
+        let text = first.to_master_file();
+        let second = parse_zone(&text, "rt.test").expect("적어 둔 것을 다시 읽기");
+
+        let records = |zone: &Zone| {
+            zone.axfr_records()
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+        };
+        assert_eq!(
+            records(&first).len(),
+            11,
+            "원본의 레코드가 모두 읽혀야 합니다"
+        );
+        assert_eq!(
+            records(&first),
+            records(&second),
+            "적어 둔 영역이 원본과 달라졌습니다: {text}"
         );
     }
 }

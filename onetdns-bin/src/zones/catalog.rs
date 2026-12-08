@@ -1,22 +1,46 @@
 //! Catalog zones (RFC 9432): the one this server publishes, and the members of one it follows.
 
 use onetdns_core::unix_now;
+use onetdns_proto::{Name, RData, Record};
 
-pub(crate) fn catalog_members(records: &[onetdns_proto::Record], catalog: &str) -> Vec<String> {
-    let catalog = catalog.trim_end_matches('.').to_ascii_lowercase();
-    let zones_suffix = format!(".zones.{catalog}");
-    let mut out = Vec::new();
-    for r in records {
-        if let onetdns_proto::RData::Ptr(member) = &r.rdata {
-            let owner = r.name.to_ascii_lower();
-            if owner.ends_with(&zones_suffix) {
-                out.push(member.to_ascii_lower());
+/// The zones the catalog lists, as the PTR targets at its member nodes `<id>.zones.<catalog>`:
+/// lowercase, sorted, without duplicates. A PTR further down is a member property such as `coo`,
+/// whose target is another catalog. RFC 9432 calls a catalog with two PTRs at one member node
+/// broken and forbids using it.
+pub(crate) fn catalog_members(records: &[Record], catalog: &Name) -> Result<Vec<Name>, String> {
+    let node_labels = catalog.num_labels() + 2;
+    let mut nodes: Vec<(Name, Name)> = records
+        .iter()
+        .filter_map(|record| match &record.rdata {
+            RData::Ptr(member)
+                if record.name.num_labels() == node_labels
+                    && record.name.ends_with_ignore_case(catalog)
+                    && record
+                        .name
+                        .labels()
+                        .nth(1)
+                        .is_some_and(|label| label.eq_ignore_ascii_case(b"zones")) =>
+            {
+                Some((
+                    record.name.to_ascii_lower_name().into_owned(),
+                    member.to_ascii_lower_name().into_owned(),
+                ))
             }
-        }
+            _ => None,
+        })
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+    if let Some(pair) = nodes.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(format!(
+            "The catalog member node {} has more than one PTR record",
+            pair[0].0.to_ascii_lower()
+        ));
     }
-    out.sort();
-    out.dedup();
-    out
+    let mut members: Vec<Name> = nodes.into_iter().map(|(_, member)| member).collect();
+    members.sort();
+    members.dedup();
+    Ok(members)
 }
 
 /// The catalog zone this server publishes as `catalog`, listing every other zone in `store`. None
@@ -25,16 +49,15 @@ pub(super) fn catalog_zone(
     store: &onetdns_authority::ZoneStore,
     catalog: &str,
 ) -> Option<onetdns_authority::Zone> {
-    let Ok(origin) = onetdns_proto::Name::from_str(catalog) else {
+    let Ok(origin) = Name::from_str(catalog) else {
         onetdns_core::error!(event = "authority.catalog_name_invalid", catalog = %catalog, "Invalid catalog zone name");
         return None;
     };
-    let apex = origin.to_ascii_lower();
-    let members: Vec<String> = store
+    let members: Vec<Name> = store
         .zones()
         .iter()
-        .map(|zone| zone.origin().to_ascii_lower())
-        .filter(|member| *member != apex)
+        .map(|zone| zone.origin().to_ascii_lower_name().into_owned())
+        .filter(|member| !member.eq_ignore_case(&origin))
         .collect();
     match build_catalog_zone(&origin, &members, catalog_serial(unix_now())) {
         Ok(zone) => {
@@ -50,9 +73,9 @@ pub(super) fn catalog_zone(
 
 /// Must not change between builds: a consumer resets a member whose ID changes. Zero keys and the
 /// 0xff terminator keep the IDs earlier releases published.
-fn catalog_member_id(member: &str) -> String {
+fn catalog_member_id(member: &Name) -> String {
     let mut h = onetdns_security::siphash::SipHasher13::new_with_keys(0, 0);
-    h.write(member.trim_end_matches('.').to_ascii_lowercase().as_bytes());
+    h.write(member.to_ascii_lower().as_bytes());
     h.write(&[0xff]);
     format!("m{:016x}", h.finish())
 }
@@ -65,11 +88,11 @@ fn catalog_serial(now: u64) -> u32 {
 }
 
 fn build_catalog_zone(
-    origin: &onetdns_proto::Name,
-    members: &[String],
+    origin: &Name,
+    members: &[Name],
     serial: u32,
 ) -> Result<onetdns_authority::Zone, String> {
-    use onetdns_proto::{Name, RData, Record, Soa};
+    use onetdns_proto::Soa;
     let apex = origin.to_ascii_lower();
     let mut recs = vec![
         Record::new(
@@ -96,11 +119,10 @@ fn build_catalog_zone(
             RData::Txt(vec![b"2".to_vec()]),
         ),
     ];
-    for m in members {
-        let id = catalog_member_id(m);
+    for member in members {
+        let id = catalog_member_id(member);
         let owner = Name::from_str(&format!("{id}.zones.{apex}")).map_err(|_| "member name")?;
-        let member = Name::from_str(m).map_err(|_| "member origin")?;
-        recs.push(Record::new(owner, 0, RData::Ptr(member)));
+        recs.push(Record::new(owner, 0, RData::Ptr(member.clone())));
     }
     onetdns_authority::Zone::from_records(recs)
 }
@@ -110,31 +132,46 @@ mod tests {
     use super::*;
     use crate::zones::testing::tiny_zone;
 
-    #[test]
-    /// Values earlier releases published; a consumer resets every member whose ID changes.
-    fn catalog_member_ids_are_pinned() {
-        assert_eq!(catalog_member_id("example.com."), "m48f6f9c480b4e2ac");
-        assert_eq!(catalog_member_id("Example.COM"), "m48f6f9c480b4e2ac");
-        assert_eq!(catalog_member_id("a.example."), "m510e234a2f16be7d");
-        assert_eq!(catalog_member_id("b.test."), "mf13a2f9fee1ce3c8");
-        assert_eq!(catalog_member_id("zone-1.internal."), "m102f777cd2f94aad");
+    fn n(text: &str) -> Name {
+        Name::from_str(text).unwrap()
+    }
+
+    /// In the order `catalog_members` promises.
+    fn sorted(texts: &[&str]) -> Vec<Name> {
+        let mut names: Vec<Name> = texts.iter().map(|text| n(text)).collect();
+        names.sort();
+        names
+    }
+
+    fn ptr(owner: &str, target: &str) -> Record {
+        Record::new(n(owner), 0, RData::Ptr(n(target)))
     }
 
     #[test]
+    /// Values earlier releases published; a consumer resets every member whose ID changes.
+    fn catalog_member_ids_are_pinned() {
+        assert_eq!(catalog_member_id(&n("example.com.")), "m48f6f9c480b4e2ac");
+        assert_eq!(catalog_member_id(&n("Example.COM")), "m48f6f9c480b4e2ac");
+        assert_eq!(catalog_member_id(&n("a.example.")), "m510e234a2f16be7d");
+        assert_eq!(catalog_member_id(&n("b.test.")), "mf13a2f9fee1ce3c8");
+        assert_eq!(
+            catalog_member_id(&n("zone-1.internal.")),
+            "m102f777cd2f94aad"
+        );
+    }
+
+    #[test]
+    /// A label holding a dot makes a different zone; read as text, it would bring in the other one.
     fn catalog_producer_consumer_roundtrip() {
-        use onetdns_proto::Name;
-        let origin = Name::from_str("catalog.example").unwrap();
-        let members = vec!["a.example.".to_string(), "b.test.".to_string()];
+        let origin = n("catalog.example");
+        let members = sorted(&["a.example", "b.test", r"a\.b.test", "a.b.test"]);
         let zone = build_catalog_zone(&origin, &members, 1).unwrap();
         let recs = zone.axfr_records();
-        assert_eq!(
-            catalog_members(&recs, "catalog.example"),
-            vec!["a.example".to_string(), "b.test".to_string()]
-        );
+        assert_eq!(catalog_members(&recs, &origin), Ok(members));
 
         assert!(recs.iter().any(|r| {
             r.name.to_ascii_lower() == "version.catalog.example"
-                && matches!(&r.rdata, onetdns_proto::RData::Txt(t) if t == &vec![b"2".to_vec()])
+                && matches!(&r.rdata, RData::Txt(t) if t == &vec![b"2".to_vec()])
         }));
     }
 
@@ -147,37 +184,34 @@ mod tests {
         }
         let catalog = catalog_zone(&store, "Catalog.Test.").unwrap();
         assert_eq!(
-            catalog_members(&catalog.axfr_records(), "catalog.test"),
-            ["a.test", "b.test"]
+            catalog_members(&catalog.axfr_records(), &n("catalog.test")),
+            Ok(sorted(&["a.test", "b.test"]))
         );
     }
 
     #[test]
     fn catalog_members_extracts_ptr_under_zones() {
-        use onetdns_proto::{Name, RData, Record};
         let recs = vec![
-            Record::new(
-                Name::from_str("a1.zones.catalog.example").unwrap(),
-                0,
-                RData::Ptr(Name::from_str("alpha.test").unwrap()),
-            ),
-            Record::new(
-                Name::from_str("b2.zones.catalog.example").unwrap(),
-                0,
-                RData::Ptr(Name::from_str("beta.test").unwrap()),
-            ),
-            Record::new(
-                Name::from_str("other.catalog.example").unwrap(),
-                0,
-                RData::Ptr(Name::from_str("nope.test").unwrap()),
-            ),
-            Record::new(
-                Name::from_str("evilzones.catalog.example").unwrap(),
-                0,
-                RData::Ptr(Name::from_str("suffix-bypass.test").unwrap()),
-            ),
+            ptr("a1.zones.catalog.example", "Alpha.TEST"),
+            ptr("b2.zones.catalog.example", "beta.test"),
+            ptr("other.catalog.example", "nope.test"),
+            ptr("evilzones.catalog.example", "suffix-bypass.test"),
+            ptr("zones.catalog.example", "not-a-node.test"),
+            ptr("coo.a1.zones.catalog.example", "next.catalog.test"),
         ];
-        let m = catalog_members(&recs, "CATALOG.EXAMPLE.");
-        assert_eq!(m, vec!["alpha.test".to_string(), "beta.test".to_string()]);
+        assert_eq!(
+            catalog_members(&recs, &n("CATALOG.EXAMPLE.")),
+            Ok(sorted(&["alpha.test", "beta.test"]))
+        );
+    }
+
+    #[test]
+    /// RFC 9432 forbids using such a catalog; picking one of the PTRs would guess at the zone.
+    fn a_member_node_with_two_ptrs_breaks_the_catalog() {
+        let recs = vec![
+            ptr("a1.zones.catalog.example", "alpha.test"),
+            ptr("A1.zones.catalog.example", "other.test"),
+        ];
+        assert!(catalog_members(&recs, &n("catalog.example")).is_err());
     }
 }

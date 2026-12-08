@@ -167,10 +167,9 @@ fn cloned_owner_index_preserves_exact_and_missing_lookups() {
 
 /// A collision would serve another name's answer.
 #[test]
-fn binary_owner_names_do_not_collide_through_lossy_utf8() {
+fn binary_owner_names_do_not_collide() {
     let first = Name::from_labels(vec![vec![0xff], b"example".to_vec(), b"com".to_vec()]).unwrap();
     let second = Name::from_labels(vec![vec![0xfe], b"example".to_vec(), b"com".to_vec()]).unwrap();
-    assert_eq!(first.to_ascii_lower(), second.to_ascii_lower());
 
     let mut records = zone().axfr_records();
     records.push(Record::new(
