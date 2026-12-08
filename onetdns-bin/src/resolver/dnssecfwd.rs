@@ -10,13 +10,13 @@
 //! the end. Every RRset on the way must validate for AD, and a response sent with AD keeps only
 //! those RRsets and their proofs.
 
+use crate::cache::BoundedReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
-use onetdns_core::MutexExt;
 use onetdns_dnssec::{Denial, Dnskey, VerificationBudget, ZoneKeys};
 use onetdns_proto::alias::{next_alias, Alias, MAX_ALIASES};
 use onetdns_proto::{ede_code, DnsClass, Edns, Message, Name, Record, RecordType, ResponseCode};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const CHAIN_CACHE_ENTRIES: usize = 4096;
 
@@ -52,7 +52,9 @@ pub struct ForwardValidateLayer {
     inner: Arc<dyn Resolver>,
     /// Root trust anchors; replaced by hot reload.
     anchors: Arc<onetdns_core::SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
-    chains: Mutex<onetdns_core::BoundedMap<Vec<u8>, CachedChain>>,
+    /// Keyed by `canonical_key`. Read for every ancestor of every name validated, so reads take
+    /// no lock; a stale entry is skipped there and replaced or evicted by a later write.
+    chains: BoundedReadMostly<CachedChain>,
     next_id: AtomicU16,
     policy: ForwardValidationPolicy,
 }
@@ -231,7 +233,7 @@ impl ForwardValidateLayer {
         ForwardValidateLayer {
             inner,
             anchors,
-            chains: Mutex::new(onetdns_core::BoundedMap::new(CHAIN_CACHE_ENTRIES)),
+            chains: BoundedReadMostly::new(CHAIN_CACHE_ENTRIES),
             next_id: AtomicU16::new(1),
             policy,
         }
@@ -297,40 +299,42 @@ impl ForwardValidateLayer {
     }
 
     /// The deepest walked name at or above `name`, as (its label count, verdict, expiry). Entries
-    /// that expired or came from other anchors are dropped on the way up.
+    /// that expired or came from other anchors are skipped.
     fn deepest_cached(
         &self,
         name: &Name,
         now: u32,
         anchor_tag: u64,
     ) -> Option<(usize, ChainVerdict, u32)> {
-        // Each ancestor's key is a tail of the name's, so the lock is held without allocating.
+        // Each ancestor's key is a tail of the name's, so the lookups do not allocate.
         let mut buffer = [0u8; 255];
         let key = name.canonical_key_into(&mut buffer)?;
-        let mut chains = self.chains.lock_recover();
         let mut start = 0;
         for labels in (0..=name.num_labels()).rev() {
             let suffix = &key[start..];
             start += usize::from(key[start]) + 1;
-            let Some(entry) = chains.get(suffix) else {
-                continue;
-            };
-            if entry.anchor_tag == anchor_tag && entry.expires > now {
-                return Some((labels, entry.verdict.clone(), entry.expires));
+            let found = self.chains.with(suffix, |entry| {
+                (entry.anchor_tag == anchor_tag && entry.expires > now)
+                    .then(|| (entry.verdict.clone(), entry.expires))
+            });
+            if let Some((verdict, expires)) = found.flatten() {
+                return Some((labels, verdict, expires));
             }
-            chains.pop(suffix);
         }
         None
     }
 
     fn remember(&self, name: &Name, verdict: &ChainVerdict, expires: u32, anchor_tag: u64) {
-        let key = name.canonical_key();
+        let mut buffer = [0u8; 255];
+        let Some(key) = name.canonical_key_into(&mut buffer) else {
+            return;
+        };
         let entry = CachedChain {
             verdict: verdict.clone(),
             expires,
             anchor_tag,
         };
-        self.chains.lock_recover().put(key, entry);
+        self.chains.insert(key, entry);
     }
 
     fn expiry(now: u32, ttl: u32) -> u32 {
@@ -633,33 +637,31 @@ impl ForwardValidateLayer {
         let Some(signer) = signer else {
             return self.unsigned(owner, rtype, now);
         };
-        let keys = match self.keys_at(&signer, now) {
-            Ok(keys) => keys,
-            Err(verdict) => return verdict,
-        };
-        match onetdns_dnssec::validate_answer(
-            owner,
-            rtype,
-            &response.answers,
-            &response.authorities,
-            &self.zone_for(&signer, &keys, now),
-            &mut VerificationBudget::new(),
-        ) {
-            Some(valid) => Verdict::Secure {
-                answers: valid.records,
-                authorities: valid.wildcard_proof,
-            },
-            None => {
-                onetdns_core::debug!(
-                    event = "dnssec.forward_answer_bogus",
-                    owner = %owner.to_ascii_lower(),
-                    rtype = rtype.0,
-                    signer = %signer.to_ascii_lower(),
-                    "Signature on the answer did not verify"
-                );
-                Verdict::BOGUS
+        self.with_keys_at(&signer, now, |keys| {
+            match onetdns_dnssec::validate_answer(
+                owner,
+                rtype,
+                &response.answers,
+                &response.authorities,
+                &self.zone_for(&signer, keys, now),
+                &mut VerificationBudget::new(),
+            ) {
+                Some(valid) => Verdict::Secure {
+                    answers: valid.records,
+                    authorities: valid.wildcard_proof,
+                },
+                None => {
+                    onetdns_core::debug!(
+                        event = "dnssec.forward_answer_bogus",
+                        owner = %owner.to_ascii_lower(),
+                        rtype = rtype.0,
+                        signer = %signer.to_ascii_lower(),
+                        "Signature on the answer did not verify"
+                    );
+                    Verdict::BOGUS
+                }
             }
-        }
+        })
     }
 
     /// That `name` does not exist, or has no `qtype` records, proven by the zone its SOA names.
@@ -687,42 +689,40 @@ impl ForwardValidateLayer {
         let Some(apex) = apex else {
             return self.unsigned(name, qtype, now);
         };
-        let keys = match self.keys_at(apex, now) {
-            Ok(keys) => keys,
-            Err(verdict) => return verdict,
-        };
-        match onetdns_dnssec::validate_denial(
-            name,
-            qtype,
-            nxdomain,
-            &response.authorities,
-            &self.zone_for(apex, &keys, now),
-            &mut VerificationBudget::new(),
-        ) {
-            Denial::Proven {
-                records,
-                opt_out: false,
-            } => Verdict::Secure {
-                answers: Vec::new(),
-                authorities: records,
-            },
-            // An opted-out span may hold an unsigned delegation.
-            Denial::Proven { opt_out: true, .. } => Verdict::Insecure,
-            Denial::Unproven { excessive_nsec3 } => {
-                onetdns_core::debug!(
-                    event = "dnssec.forward_denial_bogus",
-                    name = %name.to_ascii_lower(),
-                    qtype = qtype.0,
-                    excessive_nsec3 = excessive_nsec3,
-                    "No signed proof for the negative answer"
-                );
-                Verdict::Bogus(if excessive_nsec3 {
-                    ede_code::UNSUPPORTED_NSEC3_ITERATIONS
-                } else {
-                    ede_code::DNSSEC_BOGUS
-                })
+        self.with_keys_at(apex, now, |keys| {
+            match onetdns_dnssec::validate_denial(
+                name,
+                qtype,
+                nxdomain,
+                &response.authorities,
+                &self.zone_for(apex, keys, now),
+                &mut VerificationBudget::new(),
+            ) {
+                Denial::Proven {
+                    records,
+                    opt_out: false,
+                } => Verdict::Secure {
+                    answers: Vec::new(),
+                    authorities: records,
+                },
+                // An opted-out span may hold an unsigned delegation.
+                Denial::Proven { opt_out: true, .. } => Verdict::Insecure,
+                Denial::Unproven { excessive_nsec3 } => {
+                    onetdns_core::debug!(
+                        event = "dnssec.forward_denial_bogus",
+                        name = %name.to_ascii_lower(),
+                        qtype = qtype.0,
+                        excessive_nsec3 = excessive_nsec3,
+                        "No signed proof for the negative answer"
+                    );
+                    Verdict::Bogus(if excessive_nsec3 {
+                        ede_code::UNSUPPORTED_NSEC3_ITERATIONS
+                    } else {
+                        ede_code::DNSSEC_BOGUS
+                    })
+                }
             }
-        }
+        })
     }
 
     /// Nothing signed where `rtype` at `owner` would be: right only below an unsigned delegation.
@@ -740,13 +740,32 @@ impl ForwardValidateLayer {
         Verdict::BOGUS
     }
 
-    /// The keys of the zone at `apex`, or the verdict when there are none to check with.
-    fn keys_at(&self, apex: &Name, now: u32) -> Result<Arc<[Dnskey]>, Verdict> {
+    /// Runs `check` with the keys of the zone at `apex`, or gives the verdict when there are none
+    /// to check with. Keys cached at the apex are lent in place: cloning their shared Arc for every
+    /// response would bounce its count between cores.
+    fn with_keys_at(&self, apex: &Name, now: u32, check: impl Fn(&[Dnskey]) -> Verdict) -> Verdict {
+        let anchor_tag = Self::anchor_tag(&self.anchors.load());
+        let mut buffer = [0u8; 255];
+        let lent = apex.canonical_key_into(&mut buffer).and_then(|key| {
+            self.chains.with(key, |entry| match &entry.verdict {
+                ChainVerdict::Secure { keys, apex: found }
+                    if entry.anchor_tag == anchor_tag
+                        && entry.expires > now
+                        && found.eq_ignore_case(apex) =>
+                {
+                    Some(check(keys))
+                }
+                _ => None,
+            })
+        });
+        if let Some(Some(verdict)) = lent {
+            return verdict;
+        }
         match self.chain_to(apex, now) {
             Some(ChainVerdict::Secure { keys, apex: found }) if found.eq_ignore_case(apex) => {
-                Ok(keys)
+                check(&keys)
             }
-            Some(ChainVerdict::Insecure) => Err(Verdict::Insecure),
+            Some(ChainVerdict::Insecure) => Verdict::Insecure,
             Some(ChainVerdict::Secure { apex: found, .. }) => {
                 onetdns_core::debug!(
                     event = "dnssec.forward_signer_not_apex",
@@ -754,9 +773,9 @@ impl ForwardValidateLayer {
                     apex = %found.to_ascii_lower(),
                     "Signer name is not the zone apex"
                 );
-                Err(Verdict::BOGUS)
+                Verdict::BOGUS
             }
-            None => Err(Verdict::BOGUS),
+            None => Verdict::BOGUS,
         }
     }
 

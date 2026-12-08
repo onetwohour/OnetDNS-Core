@@ -1,6 +1,8 @@
 use super::*;
 use crate::native::ResolveOutcome;
+use onetdns_core::MutexExt;
 use onetdns_proto::{RData, Soa};
+use std::sync::Mutex;
 
 /// Answers only from preset responses, so tests never reach a real upstream.
 struct Canned {
@@ -551,6 +553,78 @@ fn names_sharing_ancestors_share_the_chain_walk() {
 }
 
 #[test]
+/// A cached chain stops counting once it expires or the anchors it was built from change, so a
+/// replaced anchor takes effect at once, both for keys lent from the cache and for walks resumed
+/// from it.
+fn a_cached_chain_ends_with_its_expiry_or_its_anchors() {
+    let tree = SignedTree::new();
+    let anchors = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![tree
+        .anchor
+        .clone()])));
+    let layer = ForwardValidateLayer::new(tree.clone(), anchors.clone(), strict_policy());
+    let host = "a.b.c.d.e.deep.signed.com";
+    tree.answer(
+        host,
+        RecordType::A,
+        ResponseCode::NoError,
+        SignedTree::signed_rrset(tree.zone("signed.com"), &name(host), RecordType::A),
+        Vec::new(),
+    );
+    authenticated(layer.resolve_outcome(&do_query(host, RecordType::A)));
+    assert!(passed_unsigned(
+        &layer.resolve_outcome(&a_query("a.example.com"))
+    ));
+    tree.take_asked();
+
+    let later = onetdns_core::unix_now() as u32 + CHAIN_CACHE_MAX_TTL + 1;
+    let response = tree.resolve(&do_query(host, RecordType::A)).unwrap();
+    tree.take_asked();
+    assert!(matches!(
+        layer.verdict_for(&response, later),
+        Verdict::Secure { .. }
+    ));
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[
+            ("", RecordType::DNSKEY),
+            ("com", RecordType::DS),
+            ("com", RecordType::DNSKEY),
+            ("signed.com", RecordType::DS),
+            ("signed.com", RecordType::DNSKEY),
+        ]),
+        "만료된 키를 캐시에서 빌려 썼습니다"
+    );
+    assert!(matches!(
+        layer.chain_to(&name("b.example.com"), later),
+        Some(ChainVerdict::Insecure)
+    ));
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[("example.com", RecordType::DS)]),
+        "만료된 체인에서 탐색을 이어 갔습니다"
+    );
+
+    let other = onetdns_dnssec::sign::ZoneSigner::generate(Name::root(), [99; 32]);
+    anchors.store(Arc::new(vec![other.ds().unwrap()]));
+    assert!(
+        bogus(&layer.resolve_outcome(&do_query(host, RecordType::A))),
+        "바뀐 앵커와 맞지 않는 키를 캐시에서 빌려 썼습니다"
+    );
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[(host, RecordType::A), ("", RecordType::DNSKEY)])
+    );
+    assert!(
+        bogus(&layer.resolve_outcome(&a_query("c.example.com"))),
+        "바뀐 앵커와 맞지 않는 체인에서 탐색을 이어 갔습니다"
+    );
+    assert_eq!(
+        tree.take_asked(),
+        asked(&[("c.example.com", RecordType::A), ("", RecordType::DNSKEY)])
+    );
+}
+
+#[test]
 /// Resuming from a cached signed zone must still find the answer stripped.
 fn a_resumed_walk_still_blocks_a_stripped_answer() {
     let tree = SignedTree::new();
@@ -1090,6 +1164,37 @@ fn a_signer_outside_the_zone_does_not_downgrade_it() {
         bogus(&tree.layer().resolve_outcome(&a_query("www.signed.com"))),
         "서명 없는 다른 영역을 서명자로 내세운 답을 내보냈습니다"
     );
+}
+
+#[test]
+/// A signature must name the apex of the zone holding the records (RFC 4035), even one made with
+/// that zone's key, and also once the name it names is cached as part of the zone.
+fn a_signer_that_is_no_apex_is_bogus() {
+    let tree = SignedTree::new();
+    let layer = tree.layer();
+    let host = "www.deep.signed.com";
+    let impostor = onetdns_dnssec::sign::ZoneSigner::generate(name("deep.signed.com"), [83; 32]);
+    let record = Record {
+        name: name(host),
+        rtype: RecordType::A,
+        class: DnsClass::IN,
+        ttl: 3600,
+        rdata: RData::A([192, 0, 2, 1].into()),
+    };
+    let signed = onetdns_dnssec::sign::sign_zone(&[record], &impostor, onetdns_core::unix_now());
+    tree.answer(
+        host,
+        RecordType::A,
+        ResponseCode::NoError,
+        SignedTree::signed_rrset(&signed, &name(host), RecordType::A),
+        Vec::new(),
+    );
+    for attempt in ["처음", "캐시에서"] {
+        assert!(
+            bogus(&layer.resolve_outcome(&do_query(host, RecordType::A))),
+            "{attempt}: 영역 apex 가 아닌 이름을 서명자로 적은 답을 내보냈습니다"
+        );
+    }
 }
 
 #[test]
