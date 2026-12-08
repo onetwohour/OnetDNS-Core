@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use crate::source::{parse_source_zone, ZoneSource};
 use crate::ZoneStore;
 
-/// Caps the zone text copied out, and the tree pages read, at this many bytes each.
+/// Caps the pages read at this many bytes; everything copied out lies in them.
 const MAX_ZONE_DATA: usize = 512 * 1024 * 1024;
 /// A load that overlapped commits is retried this often; after that the old zones stay.
 const ATTEMPTS: usize = 3;
@@ -118,7 +118,6 @@ struct Reader<'a, R> {
     len: u64,
     psize: usize,
     visited: HashSet<u64>,
-    data_left: usize,
 }
 
 impl<'a, R: Read + Seek> Reader<'a, R> {
@@ -129,7 +128,6 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
             len,
             psize: 0,
             visited: HashSet::new(),
-            data_left: MAX_ZONE_DATA,
         };
         let head = reader.bytes(0, len.min(HEAD) as usize)?;
         reader.psize = detect_psize(&head)?;
@@ -189,15 +187,28 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
         Ok(out)
     }
 
-    /// Recursive, with two guards: visited page numbers break cycles, and a depth cap stops trees
-    /// deeper than any real one. A crafted file can point a page at itself to recurse forever.
+    /// In a valid file every page has one owner, so a page claimed twice is a cycle or a shared
+    /// value. Everything copied out lies in claimed pages, so their count bounds memory as well.
+    fn claim(&mut self, first: u64, count: u64) -> Result<(), String> {
+        let budget = (MAX_ZONE_DATA / self.psize) as u64;
+        if (self.visited.len() as u64).saturating_add(count) > budget {
+            return Err("The LMDB data exceeds the size limit".into());
+        }
+        for page in first..first.saturating_add(count) {
+            if !self.visited.insert(page) {
+                return Err(format!("LMDB page {page} is used more than once"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Recursive. A crafted file can point a page at itself to recurse forever, which claiming
+    /// each page stops.
     fn walk(&mut self, pgno: u64, out: &mut Pairs, depth: u32) -> Result<(), String> {
-        if depth >= MAX_TREE_LEVELS || !self.visited.insert(pgno) {
-            return Err("LMDB B+tree loop or excessive depth".into());
+        if depth >= MAX_TREE_LEVELS {
+            return Err("The LMDB B+tree is deeper than LMDB itself reads".into());
         }
-        if self.visited.len() > MAX_ZONE_DATA / self.psize {
-            return Err("The LMDB tree exceeds the size limit".into());
-        }
+        self.claim(pgno, 1)?;
         let page = self.page(pgno)?;
         let flags = u16le(&page, 10).ok_or("Could not read the LMDB page header")?;
         let lower = u16le(&page, 12).ok_or("lower")? as usize;
@@ -219,10 +230,6 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
 
             if flags & P_LEAF != 0 {
                 let dsize = (lo | (hi << 16)) as usize;
-                self.data_left = self
-                    .data_left
-                    .checked_sub(dsize)
-                    .ok_or("LMDB zone data exceeds the size limit")?;
                 let data_start = key_start + ksize;
                 let val = if nflags & F_BIGDATA != 0 {
                     let opg =
@@ -245,8 +252,10 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
     }
 
     /// Checks the target really is an overflow page; otherwise an arbitrary page number would read
-    /// another part of the file as the value.
+    /// another part of the file as the value. The run is claimed before it is read, so its size
+    /// is checked before anything is allocated.
     fn overflow(&mut self, pgno: u64, dsize: usize) -> Result<Vec<u8>, String> {
+        self.claim(pgno, (16 + dsize as u64).div_ceil(self.psize as u64))?;
         let start = pgno
             .checked_mul(self.psize as u64)
             .ok_or("Overflow page number is out of range")?;
@@ -481,6 +490,28 @@ mod tests {
         assert!(error.contains("size limit"), "{error}");
     }
 
+    /// Two nodes on one overflow run would copy the value twice.
+    #[test]
+    fn two_nodes_sharing_an_overflow_value_are_refused() {
+        let image = |big_nodes: usize| {
+            let pgno = 3u64.to_le_bytes();
+            let mut img = build_lmdb(&[("a.test", &pgno), ("b.test", &pgno)]);
+            let first = LEAF + PSIZE - (8 + 6 + 8);
+            for node in [first, first - (8 + 6 + 8)].into_iter().take(big_nodes) {
+                img[node..node + 2].copy_from_slice(&5u16.to_le_bytes());
+                img[node + 4..node + 6].copy_from_slice(&F_BIGDATA.to_le_bytes());
+            }
+            img.resize(4 * PSIZE, 0);
+            img[3 * PSIZE + 10..3 * PSIZE + 12].copy_from_slice(&P_OVERFLOW.to_le_bytes());
+            img[3 * PSIZE + 16..3 * PSIZE + 21].copy_from_slice(b"zoneA");
+            img
+        };
+        let pairs = read(image(1)).expect("overflow 값 하나를 읽지 못했습니다");
+        assert_eq!(pairs[0], (b"a.test".to_vec(), b"zoneA".to_vec()));
+        let error = read(image(2)).unwrap_err();
+        assert!(error.contains("more than once"), "{error}");
+    }
+
     #[test]
     fn a_tree_deeper_than_lmdb_reads_is_refused() {
         // Branch pages from page 3 down, each with one node pointing at the next; the last points
@@ -513,6 +544,6 @@ mod tests {
             vec![(b"a.test".to_vec(), b"zoneA".to_vec())]
         );
         let error = read_chain(MAX_TREE_LEVELS + 1).unwrap_err();
-        assert!(error.contains("depth"), "{error}");
+        assert!(error.contains("deeper"), "{error}");
     }
 }
