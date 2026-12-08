@@ -55,6 +55,10 @@ impl XferEntry {
     fn is_catalog(&self) -> bool {
         self.role == XferRole::Catalog
     }
+
+    fn primary_addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.primary, self.port)
+    }
 }
 
 struct SecondaryRefreshJob {

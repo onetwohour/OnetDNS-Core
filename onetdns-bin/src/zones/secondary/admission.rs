@@ -461,7 +461,7 @@ impl SecondaryXfrAdmission {
             Ok(encoded) => encoded,
             Err(error) => return Err(Box::new((job, error))),
         };
-        let address = std::net::SocketAddr::new(job.entry.primary, job.entry.port);
+        let address = job.entry.primary_addr();
         let any = match address {
             std::net::SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
             std::net::SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),

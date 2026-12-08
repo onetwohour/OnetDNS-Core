@@ -174,7 +174,7 @@ impl Refresh {
         notify: NotifySender,
         timeout: Duration,
     ) -> std::io::Result<Refresh> {
-        let prober = SecondarySoaProber::new(&entries)?;
+        let prober = SecondarySoaProber::new(&entries, timeout)?;
         let now = unix_now();
         let held = store.load();
         let mut schedule = Schedule::default();
@@ -213,10 +213,10 @@ impl Refresh {
         while !shutdown.load(Ordering::Relaxed) {
             let mut done = Vec::new();
             self.expire(unix_now());
+            self.start_due_probes();
             self.collect_probes(&mut done);
             self.collect_admissions(&mut done);
             self.reap_parsers(&mut done);
-            self.start_due_probes(&mut done);
             for (job, result) in done {
                 self.complete(job, result);
             }
@@ -269,7 +269,10 @@ impl Refresh {
     /// as the zone may have expired while the query was out.
     fn collect_probes(&mut self, done: &mut Vec<Done>) {
         let store = self.store.load();
-        for SecondarySoaProbeResult { mut job, result } in self.prober.poll(&self.tsig_keys) {
+        let answers = self
+            .prober
+            .poll(&self.tsig_keys, |primary| self.schedule.zones_at(primary));
+        for SecondarySoaProbeResult { mut job, result } in answers {
             match result {
                 Ok(remote_serial) => {
                     self.sync(&mut job, &store);
@@ -307,15 +310,13 @@ impl Refresh {
         }
     }
 
-    fn start_due_probes(&mut self, done: &mut Vec<Done>) {
+    /// Hands every due zone to the prober, which asks it once its primary has room.
+    fn start_due_probes(&mut self) {
         let now = unix_now();
         let store = self.store.load();
         while let Some(mut job) = self.schedule.pop_due(now) {
             self.sync(&mut job, &store);
-            if let Err(error) = self.prober.start(job, &self.tsig_keys, self.timeout) {
-                let (job, error) = *error;
-                done.push((job, Err(error)));
-            }
+            self.prober.start(job);
         }
     }
 

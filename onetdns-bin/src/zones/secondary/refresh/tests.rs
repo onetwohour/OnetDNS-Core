@@ -2,7 +2,9 @@ use super::*;
 use crate::testing::tcp_udp_test_listeners;
 use crate::zones::secondary::admission::{XfrBufferBudget, SECONDARY_XFR_FRAME_OVERHEAD_BYTES};
 use crate::zones::secondary::ixfr::build_ixfr_query;
-use crate::zones::secondary::testing::{axfr_test_server, zone_entry, zone_name};
+use crate::zones::secondary::testing::{
+    answer_soa, axfr_test_server, soa_query, soa_test_server, zone_entry, zone_name,
+};
 use crate::zones::secondary::xfr::encode_xfr_request;
 
 /// Sends a valid transfer at a limited throughput.
@@ -212,56 +214,10 @@ fn ixfr_notimp_asks_the_coordinator_for_a_full_transfer() {
     ));
 }
 
-fn secondary_soa_test_server(
-    delay: Duration,
-    observed: Option<std::sync::mpsc::Sender<std::time::Instant>>,
-) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-    use onetdns_proto::{DnsClass, Message, RData, Record, RecordType, Soa};
-
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
-    let server = std::thread::spawn(move || {
-        let mut wire = [0u8; 4096];
-        let (length, peer) = socket.recv_from(&mut wire).unwrap();
-        if let Some(observed) = observed {
-            observed.send(std::time::Instant::now()).unwrap();
-        }
-        if !delay.is_zero() {
-            std::thread::sleep(delay);
-        }
-        let request = Message::parse(&wire[..length]).unwrap();
-        let origin = request.questions[0].name.clone();
-        let mut response = Message::default();
-        response.header.id = request.header.id;
-        response.header.response = true;
-        response.header.authoritative = true;
-        response.questions = request.questions;
-        response.answers.push(Record {
-            name: origin.clone(),
-            rtype: RecordType::SOA,
-            class: DnsClass::IN,
-            ttl: 300,
-            rdata: RData::soa(Soa {
-                mname: onetdns_proto::Name::from_str("ns.secondary.test").unwrap(),
-                rname: onetdns_proto::Name::from_str("admin.secondary.test").unwrap(),
-                serial: 1,
-                refresh: 300,
-                retry: 60,
-                expire: 86_400,
-                minimum: 60,
-            }),
-        });
-        socket
-            .send_to(&response.try_encode().unwrap(), peer)
-            .unwrap();
-    });
-    (address, server)
-}
-
 #[test]
 fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
-    let (fast_addr, fast_server) = secondary_soa_test_server(Duration::ZERO, Some(observed_tx));
+    let (fast_addr, fast_server) = soa_test_server(1, Duration::ZERO, Some(observed_tx));
     let zone = |origin: &str| {
         onetdns_authority::parse_zone(
             &format!(
@@ -283,7 +239,7 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
     let mut slow_servers = Vec::new();
     for index in 0..8 {
         let origin = format!("slow-{index}.secondary.test");
-        let (address, server) = secondary_soa_test_server(Duration::from_millis(1_500), None);
+        let (address, server) = soa_test_server(1, Duration::from_millis(1_500), None);
         zones.add(zone(&origin));
         config.secondary.push(secondary(&origin, address));
         slow_servers.push(server);
@@ -1014,6 +970,62 @@ fn soa_zone(origin: &str, serial: u32, [refresh, retry, expire]: [u32; 3]) -> Zo
 }
 
 #[test]
+/// Counting only the zones due would hold a large catalog's primary to one query at a time, and
+/// counting the zones of other primaries would burst queries at a primary that serves few.
+fn the_window_to_a_primary_counts_the_zones_it_serves() {
+    let primary = || {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        (socket, address)
+    };
+    let ((busy, busy_address), (quiet, quiet_address)) = (primary(), primary());
+    let mut zones = onetdns_authority::ZoneStore::new();
+    let mut entries = Vec::new();
+    for (address, label) in [(busy_address, "busy"), (quiet_address, "quiet")] {
+        for index in 0..3 {
+            let origin = format!("{label}{index}.test");
+            zones.add(soa_zone(&origin, 1, [300, 60, 600]));
+            entries.push(zone_entry(&origin, address));
+        }
+    }
+    let mut refresh = refresh_for(entries, zones, Duration::from_secs(5));
+    for index in 0..2_000 {
+        let idle = zone_entry(&format!("idle{index}.test"), busy_address);
+        refresh.schedule.add(Arc::new(idle), u64::MAX, 0, None);
+    }
+
+    refresh.start_due_probes();
+    let mut done = Vec::new();
+    refresh.collect_probes(&mut done);
+    // An answer at once would measure a round trip too short to widen any window.
+    std::thread::sleep(Duration::from_millis(20));
+    for primary in [&busy, &quiet] {
+        let (query, peer) = soa_query(primary);
+        answer_soa(primary, query, peer);
+    }
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    while done.len() < 2 {
+        assert!(
+            std::time::Instant::now() < limit,
+            "SOA 답이 오지 않았습니다"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+        refresh.collect_probes(&mut done);
+    }
+    assert_eq!(
+        (
+            refresh.prober.in_flight(busy_address),
+            refresh.prober.in_flight(quiet_address)
+        ),
+        (2, 1),
+        "창은 그 프라이머리가 맡은 영역을 지금 확인할 차례가 아닌 것까지 모두 세고, 다른 프라이머리의 영역은 세지 않습니다"
+    );
+}
+
+#[test]
 fn a_zone_not_held_yet_is_asked_first() {
     let (_listener, _udp, primary) = tcp_udp_test_listeners();
     let mut zones = onetdns_authority::ZoneStore::new();
@@ -1026,14 +1038,15 @@ fn a_zone_not_held_yet_is_asked_first() {
         zones,
         Duration::ZERO,
     );
-    let mut done = Vec::new();
-    refresh.start_due_probes(&mut done);
-    assert!(done.is_empty());
-    let mut asked: Vec<_> = refresh
-        .prober
-        .poll(&[])
-        .into_iter()
-        .map(|probe| {
+    refresh.start_due_probes();
+    let mut asked = Vec::new();
+    let limit = std::time::Instant::now() + Duration::from_secs(5);
+    while asked.len() < 2 {
+        assert!(
+            std::time::Instant::now() < limit,
+            "질의가 끝나지 않았습니다"
+        );
+        asked.extend(refresh.prober.poll(&[], |_| 2).into_iter().map(|probe| {
             let job = probe.job;
             (
                 job.entry.name.to_ascii_lower(),
@@ -1041,16 +1054,16 @@ fn a_zone_not_held_yet_is_asked_first() {
                 job.refresh,
                 job.priority,
             )
-        })
-        .collect();
-    asked.sort();
+        }));
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert_eq!(
         asked,
         [
-            ("held.test".to_string(), Some(7), 900, false),
-            ("new.test".to_string(), None, 300, true)
+            ("new.test".to_string(), None, 300, true),
+            ("held.test".to_string(), Some(7), 900, false)
         ],
-        "받아 둔 영역은 그 SOA로 묻고, 아직 받지 못한 영역은 우선 차선으로 묻습니다"
+        "받아 둔 영역은 그 SOA로 묻고, 아직 받지 못한 영역은 우선 차선으로 먼저 묻습니다"
     );
 }
 
@@ -1107,7 +1120,7 @@ fn members_that_leave_take_their_queries_and_transfers_with_them() {
     catalog_refreshed(&mut refresh, "serving.catalog.test", 1, &["received.test"]);
 
     let asked = take(&mut refresh, "asked.test");
-    assert!(refresh.prober.start(asked, &[], refresh.timeout).is_ok());
+    refresh.prober.start(asked);
     for origin in ["fetched.test", "received.test"] {
         let job = take(&mut refresh, origin);
         refresh.schedule.wait(job, 1);
@@ -1196,7 +1209,7 @@ fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
 
 #[test]
 fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
-    let (primary, server) = secondary_soa_test_server(Duration::ZERO, None);
+    let (primary, server) = soa_test_server(1, Duration::ZERO, None);
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(soa_zone("cached.test", 1, [300, 60, 600]));
     zones.add(soa_zone("expiring.test", 1, [300, 60, 600]));
@@ -1229,7 +1242,7 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
     );
     let mut out = take(&mut refresh, "expiring.test");
     refresh.sync(&mut out, &refresh.store.load());
-    assert!(refresh.prober.start(out, &[], refresh.timeout).is_ok());
+    refresh.prober.start(out);
     let added = held_since(&refresh, "short.test");
     refresh.expire(added + 360);
     assert!(

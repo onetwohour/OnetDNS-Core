@@ -168,6 +168,11 @@ fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
     let gone = schedule.remove_members(&zone_name("catalog.test"), &staying);
     assert_eq!(gone.len(), 3, "목록에 남은 구성원만 그대로 둡니다");
     assert_eq!(
+        schedule.zones_at("192.0.2.53:53".parse().unwrap()),
+        2,
+        "빠진 구성원은 프라이머리가 맡은 영역 수에서도 빠집니다"
+    );
+    assert_eq!(
         origin_of(schedule.pop_waiting(true).map(|(job, _)| job)).as_deref(),
         Some("waits.test"),
         "빠진 구성원의 전송은 대기열에서도 빠집니다"

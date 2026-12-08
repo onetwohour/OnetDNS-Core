@@ -1,5 +1,5 @@
-//! The zone entry, the AXFR primary, and the transfer fetch that the tests of several modules
-//! share.
+//! The zone entry, the SOA and AXFR primaries, and the transfer fetch that the tests of several
+//! modules share.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -122,6 +122,73 @@ pub(super) fn axfr_test_server(
             }
             Ok(())
         })();
+    });
+    (address, server)
+}
+
+/// Waits for one SOA query at `primary`; returns it with its sender.
+pub(super) fn soa_query(
+    primary: &std::net::UdpSocket,
+) -> (onetdns_proto::Message, std::net::SocketAddr) {
+    let mut wire = [0u8; 4096];
+    let (length, peer) = primary.recv_from(&mut wire).unwrap();
+    (
+        onetdns_proto::Message::parse(&wire[..length]).unwrap(),
+        peer,
+    )
+}
+
+/// Answers `query` with serial 1.
+pub(super) fn answer_soa(
+    primary: &std::net::UdpSocket,
+    query: onetdns_proto::Message,
+    peer: std::net::SocketAddr,
+) {
+    use onetdns_proto::{Message, RData, Record, Soa};
+
+    let mut response = Message::default();
+    response.header.id = query.header.id;
+    response.header.response = true;
+    response.header.authoritative = true;
+    response.answers.push(Record::new(
+        query.questions[0].name.clone(),
+        300,
+        RData::soa(Soa {
+            mname: onetdns_proto::Name::from_str("ns.secondary.test").unwrap(),
+            rname: onetdns_proto::Name::from_str("admin.secondary.test").unwrap(),
+            serial: 1,
+            refresh: 300,
+            retry: 60,
+            expire: 86_400,
+            minimum: 60,
+        }),
+    ));
+    response.questions = query.questions;
+    primary
+        .send_to(&response.try_encode().unwrap(), peer)
+        .unwrap();
+}
+
+/// Answers `count` SOA queries with serial 1, each `delay` after it arrives; `observed` hears when
+/// each one arrives.
+pub(super) fn soa_test_server(
+    count: usize,
+    delay: Duration,
+    observed: Option<std::sync::mpsc::Sender<std::time::Instant>>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..count {
+            let (query, peer) = soa_query(&socket);
+            if let Some(observed) = &observed {
+                observed.send(std::time::Instant::now()).unwrap();
+            }
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            answer_soa(&socket, query, peer);
+        }
     });
     (address, server)
 }

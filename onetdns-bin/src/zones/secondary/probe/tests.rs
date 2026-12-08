@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::zones::secondary::testing::zone_entry;
+use crate::zones::secondary::testing::{soa_query, soa_test_server, zone_entry};
 
 /// Uses the real serial prober.
 fn probe_soa_serial(
@@ -14,18 +14,24 @@ fn probe_soa_serial(
         ..zone_entry(origin, address)
     };
     let keys: Vec<_> = key.into_iter().collect();
-    let mut prober = SecondarySoaProber::new(std::slice::from_ref(&entry)).unwrap();
-    prober
-        .start(
-            SecondaryRefreshJob::new(Arc::new(entry), true),
-            &keys,
-            Duration::from_secs(1),
-        )
-        .map_err(|error| error.1.clone())?;
+    let mut prober =
+        SecondarySoaProber::new(std::slice::from_ref(&entry), Duration::from_secs(1)).unwrap();
+    prober.start(SecondaryRefreshJob::new(Arc::new(entry), true));
+    next_result(&mut prober, &keys, 1).result
+}
+
+/// The prober's next finished query.
+fn next_result(
+    prober: &mut SecondarySoaProber,
+    keys: &[onetdns_dnssec::tsig::TsigKey],
+    zones: usize,
+) -> SecondarySoaProbeResult {
     let limit = std::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if let Some(result) = prober.poll(&keys).pop() {
-            return result.result;
+        let mut finished = prober.poll(keys, |_| zones);
+        if !finished.is_empty() {
+            assert_eq!(finished.len(), 1, "질의가 한 번에 하나씩 끝나야 합니다");
+            return finished.remove(0);
         }
         assert!(
             std::time::Instant::now() < limit,
@@ -33,6 +39,220 @@ fn probe_soa_serial(
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The zone a query that reached `primary` asks about.
+fn asked(primary: &std::net::UdpSocket) -> String {
+    soa_query(primary).0.questions[0].name.to_ascii_lower()
+}
+
+fn job(origin: &str, primary: std::net::SocketAddr, notified: bool) -> SecondaryRefreshJob {
+    SecondaryRefreshJob::new(Arc::new(zone_entry(origin, primary)), notified)
+}
+
+#[test]
+fn the_window_asks_every_zone_within_one_timeout() {
+    let timeout = Duration::from_secs(10);
+    let at = |round_trip_ms, zones| {
+        Primary {
+            round_trip: Some(Duration::from_millis(round_trip_ms)),
+            ..Primary::default()
+        }
+        .window(zones, timeout)
+    };
+    assert_eq!(
+        Primary::default().window(1_000_000, timeout),
+        1,
+        "첫 답이 오기 전에는 하나만 보냅니다"
+    );
+    assert_eq!(
+        (at(1, 50_000), at(50, 50_000)),
+        (5, 250),
+        "영역 5만 개를 10초 안에 묻는 데 필요한 만큼만 함께 보냅니다"
+    );
+    assert_eq!(at(1, 50_001), 6, "모자라면 올려서 시간 제한을 지킵니다");
+    assert_eq!(at(50, 3), 1, "영역이 적으면 하나씩 묻습니다");
+    assert_eq!(
+        at(10_000, 1_000_000),
+        QUERY_IDS,
+        "질의 ID 수보다 많이 보내지 않습니다"
+    );
+    let window = |round_trip, zones, timeout| {
+        Primary {
+            round_trip: Some(round_trip),
+            ..Primary::default()
+        }
+        .window(zones, timeout)
+    };
+    assert_eq!(
+        (
+            window(Duration::from_millis(1), 1, Duration::ZERO),
+            window(Duration::MAX, usize::MAX, timeout)
+        ),
+        (QUERY_IDS, QUERY_IDS),
+        "시간 제한이 0이거나 곱이 넘쳐도 질의 ID 수에서 멈춥니다"
+    );
+
+    let mut primary = Primary {
+        in_flight: 2,
+        ..Primary::default()
+    };
+    primary.landed(Some(Duration::from_millis(80)));
+    primary.landed(Some(Duration::from_millis(160)));
+    assert_eq!(
+        (primary.in_flight, primary.round_trip),
+        (0, Some(Duration::from_millis(90))),
+        "응답 시간은 RFC 6298 처럼 새 값을 1/8 만큼 반영합니다"
+    );
+    primary.landed(None);
+    assert_eq!(
+        (primary.in_flight, primary.round_trip),
+        (0, Some(Duration::from_millis(90))),
+        "답 없이 끝난 질의는 응답 시간을 바꾸지 않습니다"
+    );
+}
+
+#[test]
+fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let quiet = silent.local_addr().unwrap();
+    let (answering, server) = soa_test_server(1, Duration::ZERO, None);
+    let mut prober = SecondarySoaProber::new(
+        &[zone_entry("first.test", quiet)],
+        Duration::from_millis(300),
+    )
+    .unwrap();
+    prober.start(job("first.test", quiet, false));
+    prober.start(job("second.test", quiet, false));
+    prober.start(job("notified.test", quiet, true));
+    prober.start(job("elsewhere.test", answering, false));
+
+    let answered = next_result(&mut prober, &[], 4);
+    assert_eq!(
+        (answered.job.entry.name.to_ascii_lower(), answered.result),
+        ("elsewhere.test".to_string(), Ok(1)),
+        "답하지 않는 프라이머리에 줄 선 영역이 다른 프라이머리의 영역을 막지 않습니다"
+    );
+    server.join().unwrap();
+    assert_eq!(
+        asked(&silent),
+        "notified.test",
+        "NOTIFY 를 받은 영역이 먼저 나갑니다"
+    );
+    assert_eq!(
+        (prober.pending.len(), prober.len()),
+        (1, 3),
+        "첫 답이 오기 전에는 프라이머리마다 하나씩만 보냅니다"
+    );
+
+    let timed_out = next_result(&mut prober, &[], 4);
+    assert_eq!(timed_out.job.entry.name.to_ascii_lower(), "notified.test");
+    assert!(timed_out.result.is_err());
+    assert_eq!(
+        asked(&silent),
+        "first.test",
+        "앞선 질의가 시간 제한으로 끝나면 같은 차선에서 먼저 온 영역이 나갑니다"
+    );
+    assert_eq!(
+        prober.in_flight(quiet),
+        1,
+        "시간 제한으로 끝난 질의는 응답 시간에 넣지 않으므로 창을 넓히지 않습니다"
+    );
+}
+
+#[test]
+fn a_query_that_cannot_be_sent_fails_at_once_and_takes_no_place() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let quiet = silent.local_addr().unwrap();
+    let unsigned = XferEntry {
+        tsig_key: Some("missing.key".to_string()),
+        ..zone_entry("unsigned.test", quiet)
+    };
+    let mut prober =
+        SecondarySoaProber::new(std::slice::from_ref(&unsigned), Duration::from_secs(60)).unwrap();
+    prober.start(SecondaryRefreshJob::new(Arc::new(unsigned), false));
+    prober.start(job("next.test", quiet, false));
+
+    let failed: Vec<_> = prober
+        .poll(&[], |_| 2)
+        .into_iter()
+        .map(|probe| (probe.job.entry.name.to_ascii_lower(), probe.result.is_err()))
+        .collect();
+    assert_eq!(
+        failed,
+        [("unsigned.test".to_string(), true)],
+        "보낼 수 없는 질의는 사라지지 않고 곧바로 실패로 돌아옵니다"
+    );
+    assert_eq!(
+        asked(&silent),
+        "next.test",
+        "보내지 못한 질의는 창의 자리를 차지하지 않습니다"
+    );
+}
+
+#[test]
+fn the_first_answer_opens_the_window() {
+    let (primary, server) = soa_test_server(5, Duration::ZERO, None);
+    let mut prober =
+        SecondarySoaProber::new(&[zone_entry("z0.test", primary)], Duration::from_secs(3)).unwrap();
+    for index in 0..5 {
+        prober.start(job(&format!("z{index}.test"), primary, false));
+    }
+    let first = next_result(&mut prober, &[], usize::MAX);
+    assert_eq!(first.result, Ok(1));
+    assert_eq!(
+        prober.pending.len(),
+        4,
+        "첫 답으로 응답 시간을 알면, 모든 영역을 시간 제한 안에 물을 만큼 함께 보냅니다"
+    );
+    let mut rest = Vec::new();
+    let limit = std::time::Instant::now() + Duration::from_secs(3);
+    while rest.len() < 4 {
+        assert!(
+            std::time::Instant::now() < limit,
+            "시리얼 확인이 끝나지 않았습니다"
+        );
+        rest.extend(prober.poll(&[], |_| usize::MAX));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(rest.iter().all(|probe| probe.result == Ok(1)));
+    server.join().unwrap();
+}
+
+#[test]
+fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let quiet = silent.local_addr().unwrap();
+    let mut prober =
+        SecondarySoaProber::new(&[zone_entry("asked.test", quiet)], Duration::from_secs(60))
+            .unwrap();
+    prober.start(job("asked.test", quiet, false));
+    prober.start(job("waiting.test", quiet, false));
+    assert!(prober.poll(&[], |_| 2).is_empty());
+    assert_eq!(asked(&silent), "asked.test");
+
+    prober.retain(|_| false);
+    assert_eq!(
+        prober.len(),
+        0,
+        "빠진 영역은 질의와 대기열에서 모두 빠집니다"
+    );
+    prober.start(job("next.test", quiet, false));
+    assert!(prober.poll(&[], |_| 1).is_empty());
+    assert_eq!(
+        asked(&silent),
+        "next.test",
+        "빠진 영역의 질의가 차지하던 자리는 바로 다음 영역이 씁니다"
+    );
 }
 
 #[test]
@@ -157,22 +377,10 @@ fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
         std::thread::sleep(Duration::from_millis(50));
     });
     let entry = zone_entry("probe.secondary.test", address);
-    let mut prober = SecondarySoaProber::new(std::slice::from_ref(&entry)).unwrap();
-    let started = prober.start(
-        SecondaryRefreshJob::new(Arc::new(entry), true),
-        &[],
-        Duration::from_secs(1),
-    );
-    assert!(started.is_ok());
-    let deadline = std::time::Instant::now() + Duration::from_secs(1);
-    let serial = loop {
-        if let Some(result) = prober.poll(&[]).pop() {
-            break result.result.unwrap();
-        }
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    assert_eq!(serial, 42);
+    let mut prober =
+        SecondarySoaProber::new(std::slice::from_ref(&entry), Duration::from_secs(1)).unwrap();
+    prober.start(SecondaryRefreshJob::new(Arc::new(entry), true));
+    assert_eq!(next_result(&mut prober, &[], 1).result, Ok(42));
     assert_eq!(prober.len(), 0);
     server.join().unwrap();
 }

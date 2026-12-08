@@ -1,6 +1,7 @@
 //! When each secondary zone is checked, and the order waiting transfers start in.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use onetdns_proto::Name;
@@ -92,6 +93,8 @@ pub(super) struct Schedule {
     /// Kept apart from checks, so a zone whose checks cannot finish still expires on time.
     expiring: BTreeMap<(u64, u64), Arc<XferEntry>>,
     waiting: BTreeMap<WaitKey, (SecondaryRefreshJob, u32)>,
+    /// How many zones each primary serves; its SOA queries are paced by that count.
+    primaries: HashMap<SocketAddr, usize>,
     arrivals: u64,
 }
 
@@ -119,11 +122,17 @@ impl Schedule {
             catalog_serial: None,
         };
         zone.expire_after(&mut self.expiring, expire);
+        *self.primaries.entry(entry.primary_addr()).or_default() += 1;
         self.zones.insert(entry.name.clone(), zone);
     }
 
     pub(super) fn len(&self) -> usize {
         self.zones.len()
+    }
+
+    /// How many zones `primary` serves.
+    pub(super) fn zones_at(&self, primary: SocketAddr) -> usize {
+        self.primaries.get(&primary).copied().unwrap_or(0)
     }
 
     /// Transfers waiting for a connection.
@@ -272,8 +281,8 @@ impl Schedule {
             .insert((next_check, zone.arrival), zone.entry.clone());
     }
 
-    /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting` and in
-    /// `expiring`.
+    /// Drops the members `catalog` no longer lists, with their place in `due` or `waiting`, in
+    /// `expiring`, and in `primaries`.
     pub(super) fn remove_members(
         &mut self,
         catalog: &Name,
@@ -294,6 +303,9 @@ impl Schedule {
                 let zone = self.zones.remove(&origin)?;
                 if let Some(at) = zone.expires {
                     self.expiring.remove(&(at, zone.arrival));
+                }
+                if let Some(count) = self.primaries.get_mut(&zone.entry.primary_addr()) {
+                    *count -= 1;
                 }
                 match zone.stage {
                     Stage::Idle(at) => {
