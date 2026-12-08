@@ -15,8 +15,8 @@ pub(crate) use api::{resolve_zone_name, zone_api_target, zone_record_json, zone_
 pub(crate) use build::{build_zone_store, ZoneBuild};
 pub(crate) use catalog::catalog_members;
 pub(crate) use edit::{
-    apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, persist_zone,
-    zone_records_without_closing_soa,
+    apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, install_zone,
+    rebuild_zone, zone_records_without_closing_soa, Replaced,
 };
 pub(crate) use file_watch::{configured_zone_files, spawn_zone_file_watch};
 pub(crate) use sources::zone_source_specs;

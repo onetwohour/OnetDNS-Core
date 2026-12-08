@@ -302,6 +302,15 @@ impl ZoneSigningCtx {
             previous,
         )
     }
+
+    #[cfg(test)]
+    /// NSEC denial with a generated key.
+    pub(crate) fn nsec(signer: onetdns_dnssec::sign::ZoneSigner) -> Self {
+        Self {
+            signer: Arc::new(signer),
+            mode: onetdns_dnssec::sign::DenialMode::Nsec,
+        }
+    }
 }
 
 fn random_seed() -> [u8; 32] {

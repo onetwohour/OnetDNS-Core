@@ -928,6 +928,98 @@ fn ddns_keeps_an_explicit_soa_serial() {
 }
 
 #[test]
+/// An update signs only what it changed, so its cost follows the change, not the zone size.
+fn ddns_on_a_signed_zone_signs_only_what_changed() {
+    let text = "$ORIGIN sig.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\nkeep IN A 10.0.0.2\n";
+    let (file, unsigned) = UpdateZoneFile::new(text, "sig.test");
+    let origin = ApName::from_str("sig.test").unwrap();
+    let signer = crate::zone_signing::ZoneSigningCtx::nsec(
+        onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [21; 32]),
+    );
+    // Signed a day before the update, still far from expiry.
+    let signed = onetdns_dnssec::sign::sign_zone_reusing(
+        &crate::zones::zone_records_without_closing_soa(&unsigned),
+        &signer.signer,
+        onetdns_core::unix_now() - 86_400,
+        &onetdns_dnssec::sign::DenialMode::Nsec,
+        &[],
+    );
+    let zone = onetdns_authority::Zone::from_records(signed)
+        .unwrap()
+        .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
+    let mut zones = onetdns_authority::ZoneStore::new();
+    zones.add(zone);
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
+    let srv = server("")
+        .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
+        .with_ddns(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            false,
+            vec![file.target.clone()],
+        );
+    let mut settings = (*srv.authority.load()).clone();
+    settings.zone_signers = vec![(origin.clone(), signer)];
+    srv.replace_authority(settings);
+    let signature = |owner: &str, covered: ApRt| {
+        let owner = ApName::from_str(owner).unwrap();
+        store.load().zones()[0]
+            .axfr_records()
+            .into_iter()
+            .find(|record| {
+                record.name.eq_ignore_case(&owner)
+                    && matches!(&record.rdata, ApRData::Unknown(46, raw)
+                        if raw[..2] == covered.0.to_be_bytes())
+            })
+    };
+    let kept =
+        signature("keep.sig.test", ApRt::A).expect("서명된 영역의 RRset 은 RRSIG 가 있어야 합니다");
+
+    let mut update = Message::default();
+    update.header.opcode = 5;
+    update.questions.push(onetdns_proto::Question {
+        name: origin,
+        qtype: ApRt::SOA,
+        qclass: DnsClass::IN,
+    });
+    update.authorities.push(ApRecord::new(
+        ApName::from_str("new.sig.test").unwrap(),
+        300,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+    ));
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    assert_eq!(
+        srv.handle(&update, &tcp).unwrap().header.rcode,
+        ResponseCode::NoError.0
+    );
+
+    assert_eq!(store.load().zones()[0].soa().serial, 11);
+    assert!(
+        signature("new.sig.test", ApRt::A).is_some(),
+        "추가한 RRset 은 서명해야 합니다"
+    );
+    let new_name = ApName::from_str("new.sig.test").unwrap();
+    assert!(
+        store.load().zones()[0]
+            .axfr_records()
+            .iter()
+            .any(|record| record.rtype == ApRt(47) && record.name.eq_ignore_case(&new_name)),
+        "새 이름은 NSEC 체인에 들어가야 합니다"
+    );
+    assert_eq!(
+        signature("keep.sig.test", ApRt::A),
+        Some(kept),
+        "바뀌지 않은 RRset 은 기존 서명을 그대로 씁니다"
+    );
+}
+
+#[test]
 fn ixfr_returns_incremental_after_ddns() {
     let zone_text = "$ORIGIN ix.test.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nold IN A 10.0.0.5\nkeep1 IN A 10.0.0.11\nkeep2 IN A 10.0.0.12\nkeep3 IN A 10.0.0.13\nkeep4 IN A 10.0.0.14\nkeep5 IN A 10.0.0.15\nkeep6 IN A 10.0.0.16\nkeep7 IN A 10.0.0.17\nkeep8 IN A 10.0.0.18\n";
     let (file, zone) = UpdateZoneFile::new(zone_text, "ix.test");

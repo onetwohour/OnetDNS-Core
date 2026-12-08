@@ -13,6 +13,7 @@ use onetdns_runtime::RequestCtx;
 use super::tsig::TsigContext;
 use crate::native::response::base_response;
 use crate::native::NativeServer;
+use crate::zones::{install_zone, rebuild_zone, zone_records_without_closing_soa, Replaced};
 
 #[derive(Clone)]
 /// One rule on who may change what.
@@ -156,13 +157,6 @@ fn soa_update_moves_forward(current: &[ApRecord], incoming: &ApRecord) -> bool {
     }
 }
 
-fn soa_serial_of(records: &[ApRecord]) -> Option<u32> {
-    records.iter().find_map(|r| match &r.rdata {
-        ApRData::Soa(soa) if r.rtype == ApRt::SOA => Some(soa.serial),
-        _ => None,
-    })
-}
-
 impl NativeServer {
     /// The client must pass the address range, the key and the rules. Prerequisites are checked
     /// first, and if any fails nothing changes.
@@ -225,9 +219,7 @@ impl NativeServer {
             return reply(9);
         };
 
-        let mut recs = zone.axfr_records();
-        recs.pop();
-        let old_serial = zone.soa().serial;
+        let mut recs = zone_records_without_closing_soa(zone);
         if let Err(rcode) = check_prerequisites(zone, &recs, &request.answers) {
             return reply(rcode);
         }
@@ -259,49 +251,30 @@ impl NativeServer {
             return reply(ResponseCode::NoError.0);
         }
 
-        // RFC 2136 has the server bump the serial only when the update did not set it; bumping on
-        // top would lose the value the requester wrote.
-        if soa_serial_of(&recs) == Some(old_serial) {
-            if let Some(soa_rec) = recs.iter_mut().find(|r| r.rtype == ApRt::SOA) {
-                if let ApRData::Soa(s) = &mut soa_rec.rdata {
-                    s.serial = s.serial.wrapping_add(1);
-                }
-            }
-        }
-
-        if let Some((_, ctx)) = authority
+        let replaced = Some(Replaced {
+            zone,
+            records: &old_recs,
+        });
+        let signer = authority
             .zone_signers
             .iter()
-            .find(|(o, _)| o.eq_ignore_case(&apex))
-        {
-            recs = ctx.sign(&recs);
-        }
-        let new_zone = match onetdns_authority::Zone::from_records(recs) {
-            Ok(z) => z,
+            .find(|(origin, _)| origin.eq_ignore_case(&apex))
+            .map(|(_, ctx)| ctx);
+        let new_zone = match rebuild_zone(recs, replaced, signer) {
+            Ok(new_zone) => new_zone,
             Err(error) => {
                 onetdns_core::error!(event = "authority.ddns_zone_invalid", zone = %apex.to_ascii_lower(), %error, "Discarded a dynamic DNS update that would leave the zone inconsistent");
                 return reply(ResponseCode::ServFail.0);
             }
         };
-
-        let path = &target.file;
-        let new_zone = match crate::zones::persist_zone(path, Some(zone), new_zone) {
-            Ok(saved) => saved,
-            Err(error) => {
-                onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex.to_ascii_lower(), path = %path.display(), %error,
-                    "Could not save a dynamic DNS update; reverted the change");
-                return reply(ResponseCode::ServFail.0);
-            }
-        };
-
-        let mut new_recs = new_zone.axfr_records();
-        new_recs.pop();
         let new_serial = new_zone.soa().serial;
-        crate::zones::swap_zone(store_swap, &mut journals, new_zone);
-        journals
-            .entry(apex.canonical_key())
-            .or_default()
-            .record(old_serial, new_serial, &old_recs, &new_recs);
+        let path = &target.file;
+        if let Err(error) = install_zone(store_swap, &mut journals, new_zone, replaced, Some(path))
+        {
+            onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex.to_ascii_lower(), path = %path.display(), %error,
+                "Could not save a dynamic DNS update; reverted the change");
+            return reply(ResponseCode::ServFail.0);
+        }
         drop(journals);
         if let Some(notify) = &self.update_notify {
             notify(&apex, new_serial);

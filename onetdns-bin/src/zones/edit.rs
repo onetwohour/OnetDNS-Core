@@ -62,7 +62,7 @@ pub(crate) fn ensure_zone_file_unchanged(
 
 /// Writes only when the file is as this server last saw it. `base` is the zone in memory, None for
 /// a new zone. Returns the zone with the written content's digest attached.
-pub(crate) fn persist_zone(
+fn persist_zone(
     path: &std::path::Path,
     base: Option<&onetdns_authority::Zone>,
     zone: onetdns_authority::Zone,
@@ -72,6 +72,57 @@ pub(crate) fn persist_zone(
     crate::atomic_file::atomic_write(path, text.as_bytes())
         .map_err(|e| format!("Could not save to the file ({}): {e}", path.display()))?;
     Ok(zone.with_source_digest(SourceDigest::of(text.as_bytes())))
+}
+
+/// The zone a change replaces, with its records minus the closing SOA.
+#[derive(Clone, Copy)]
+pub(crate) struct Replaced<'a> {
+    pub(crate) zone: &'a onetdns_authority::Zone,
+    pub(crate) records: &'a [onetdns_proto::Record],
+}
+
+/// `recs` as the zone that follows `replaced`. Only changed RRsets and new denial proofs are signed:
+/// the replaced zone's signatures were made by this server, and re-signing everything would make
+/// one edit cost in proportion to zone size.
+pub(crate) fn rebuild_zone(
+    mut recs: Vec<onetdns_proto::Record>,
+    replaced: Option<Replaced<'_>>,
+    signer: Option<&ZoneSigningCtx>,
+) -> Result<onetdns_authority::Zone, String> {
+    bump_soa_serial_if_needed(&mut recs, replaced.map(|old| old.zone.soa().serial));
+    if let Some(ctx) = signer {
+        recs = ctx.sign_reusing(&recs, replaced.map(|old| old.records).unwrap_or_default());
+    }
+    onetdns_authority::Zone::from_records(recs)
+        .map_err(|e| format!("Could not rebuild the DNS zone: {e}"))
+}
+
+/// Saves `zone` to `path` when given, then serves it and journals the change from `replaced`.
+/// Nothing changes when saving fails. Returns how many records other than the SOA it holds.
+pub(crate) fn install_zone(
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
+    journals: &mut ZoneJournalMap,
+    zone: onetdns_authority::Zone,
+    replaced: Option<Replaced<'_>>,
+    path: Option<&std::path::Path>,
+) -> Result<usize, String> {
+    let new_recs = zone_records_without_closing_soa(&zone);
+    let serial = zone.soa().serial;
+    let zone = match path {
+        Some(path) => persist_zone(path, replaced.map(|old| old.zone), zone)?,
+        None => zone,
+    };
+    let key = zone.origin().canonical_key();
+    swap_zone(store, journals, zone);
+    if let Some(old) = replaced {
+        journals.entry(key).or_default().record(
+            old.zone.soa().serial,
+            serial,
+            old.records,
+            &new_recs,
+        );
+    }
+    Ok(new_recs.len().saturating_sub(1))
 }
 
 pub(crate) fn apply_zone_mutation(
@@ -95,8 +146,7 @@ pub(crate) fn apply_zone_mutation(
     )
 }
 
-/// Reverts the store and the journal when saving fails; otherwise the file and memory would
-/// disagree.
+/// `apply_zone_mutation` for a caller that already holds the journal lock.
 pub(crate) fn apply_zone_mutation_locked(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     zone: onetdns_authority::Zone,
@@ -106,50 +156,27 @@ pub(crate) fn apply_zone_mutation_locked(
     notify: &NotifySender,
     source: &str,
 ) -> Result<ZoneApplyResult, String> {
-    let origin_name = zone.origin().clone();
-    let origin = origin_name.to_ascii_lower();
-    let origin_key = origin_name.canonical_key();
-    let cur = store.load();
-    let old_zone = cur
+    let origin = zone.origin().clone();
+    let current = store.load();
+    let old_zone = current
         .zones()
         .iter()
-        .find(|z| z.origin().eq_ignore_case(&origin_name))
-        .cloned();
-    let old_serial = old_zone.as_ref().map(|z| z.soa().serial);
-    let old_recs = old_zone
-        .as_ref()
-        .map(zone_records_without_closing_soa)
-        .unwrap_or_default();
+        .find(|z| z.origin().eq_ignore_case(&origin));
+    let old_recs = old_zone.map(zone_records_without_closing_soa);
+    let replaced = old_zone
+        .zip(old_recs.as_deref())
+        .map(|(zone, records)| Replaced { zone, records });
+    let signer = signers
+        .iter()
+        .find(|(o, _)| o.eq_ignore_case(&origin))
+        .map(|(_, ctx)| ctx);
 
-    let mut recs = zone_records_without_closing_soa(&zone);
-    bump_soa_serial_if_needed(&mut recs, old_serial);
-    let mut signed = false;
-    if let Some((_, ctx)) = signers.iter().find(|(o, _)| o.eq_ignore_case(&origin_name)) {
-        // The previous signatures were made by this server and kept in the store. Only changed
-        // RRsets and new denial proofs are signed, so editing one record does not cost in
-        // proportion to zone size.
-        recs = ctx.sign_reusing(&recs, &old_recs);
-        signed = true;
-    }
-    let new_zone = onetdns_authority::Zone::from_records(recs)
-        .map_err(|e| format!("Could not rebuild the DNS zone: {e}"))?;
-    let new_recs = zone_records_without_closing_soa(&new_zone);
+    let new_zone = rebuild_zone(zone_records_without_closing_soa(&zone), replaced, signer)?;
     let serial = new_zone.soa().serial;
-    let records = new_zone.axfr_records().len().saturating_sub(2);
-
-    let (new_zone, persisted) = match persist_path {
-        Some(path) => (persist_zone(path, old_zone.as_ref(), new_zone)?, true),
-        None => (new_zone, false),
-    };
-
-    swap_zone(store, journals, new_zone.clone());
-    if let Some(old) = old_serial {
-        journals
-            .entry(origin_key)
-            .or_default()
-            .record(old, serial, &old_recs, &new_recs);
-    }
-    notify.enqueue_zone(&new_zone);
+    let records = install_zone(store, journals, new_zone, replaced, persist_path)?;
+    notify.enqueue(&origin, serial);
+    let origin = origin.to_ascii_lower();
+    let (signed, persisted) = (signer.is_some(), persist_path.is_some());
     onetdns_core::info!(event = "authority.zone_hooks_applied", origin = %origin, serial, source = %source, signed, persisted, "Applied DNS zone change");
     Ok(ZoneApplyResult {
         origin,
@@ -240,7 +267,9 @@ mod tests {
             )
         };
 
-        assert_eq!(mutate(2).unwrap().serial, 2);
+        let applied = mutate(2).unwrap();
+        assert_eq!(applied.serial, 2);
+        assert_eq!(applied.records, 2, "SOA 를 뺀 NS 와 A 두 개입니다");
         assert_eq!(mutate(3).unwrap().serial, 3);
 
         let edited = "$ORIGIN edit.test.\n@ IN SOA ns admin 9 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.9\n";
