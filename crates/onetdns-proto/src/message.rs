@@ -8,10 +8,6 @@ use crate::rdata::{DnsClass, Record, RecordType};
 use crate::wire::{Reader, Writer, MAX_DNS_WIRE_LEN};
 use crate::ProtoError;
 
-/// Stops a short packet with huge counts from preallocating what the header declares. Module-level
-/// so the normal and cut-reply parsers share it.
-const MAX_SECTION_ITEMS: usize = 4096;
-
 /// 12 bits, to hold extended rcodes: the low 4 go in the header, the high 8 in the OPT TTL field. A
 /// newtype rather than an enum, so unknown codes pass through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,15 +144,11 @@ impl Message {
         let mut header = Header::from_flags(id, flags);
 
         let remaining = r.remaining();
-        if qd > MAX_SECTION_ITEMS
-            || an > MAX_SECTION_ITEMS
-            || ns > MAX_SECTION_ITEMS
-            || ar > MAX_SECTION_ITEMS
-            || qd.saturating_mul(5) > remaining
+        if qd.saturating_mul(5) > remaining
             || an.saturating_add(ns).saturating_add(ar).saturating_mul(11) > remaining
         {
             return Err(ProtoError::Message(
-                "Impossible or excessive DNS section count".into(),
+                "DNS section counts exceed the message length".into(),
             ));
         }
 
@@ -251,11 +243,7 @@ impl Message {
             r.u16().ok()?;
         }
         let mut header = Header::from_flags(id, flags);
-        if !header.response
-            || qd == 0
-            || qd > MAX_SECTION_ITEMS
-            || qd.saturating_mul(5) > r.remaining()
-        {
+        if !header.response || qd == 0 || qd.saturating_mul(5) > r.remaining() {
             return None;
         }
         let mut questions = Vec::with_capacity(qd.min(64));
@@ -823,21 +811,21 @@ mod udp_reply_tests {
     }
 
     #[test]
-    /// The cut-reply parser applies the same section count limit as the normal parser itself,
-    /// without assuming the caller filtered first. Over the limit the reply is refused even with
-    /// enough bytes; within it, it reads as truncated.
-    fn cut_reply_enforces_the_section_item_limit() {
-        let over = 4097usize;
-        let mut too_many = vec![0u8; 12 + over * 5];
-        too_many[2] = 0x80;
-        too_many[4..6].copy_from_slice(&(over as u16).to_be_bytes());
-        assert!(Message::cut_reply(&too_many).is_none());
-
-        let ok = 1usize;
-        let mut one = vec![0u8; 12 + ok * 5];
-        one[2] = 0x80;
-        one[4..6].copy_from_slice(&(ok as u16).to_be_bytes());
-        assert!(Message::cut_reply(&one).is_some());
+    /// The cut-reply parser bounds the question count by the bytes left itself, without assuming
+    /// the caller filtered first.
+    fn cut_reply_bounds_questions_by_the_bytes_left() {
+        let claimed = 4097usize;
+        let reply = |questions: usize| {
+            let mut wire = vec![0u8; 12 + questions * 5];
+            wire[2] = 0x80;
+            wire[4..6].copy_from_slice(&(claimed as u16).to_be_bytes());
+            wire
+        };
+        assert!(Message::cut_reply(&reply(claimed - 1)).is_none());
+        assert_eq!(
+            Message::cut_reply(&reply(claimed)).unwrap().questions.len(),
+            claimed
+        );
     }
 }
 
@@ -919,6 +907,24 @@ mod hardening_tests {
         let mut wire = vec![0u8; 12];
         wire[4..12].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
         assert!(Message::parse(&wire).is_err());
+    }
+
+    #[test]
+    /// Zone transfers fill messages with small compressed records, more than 4096 of them.
+    fn a_message_full_of_small_records_parses() {
+        let owner = Name::from_str("example").unwrap();
+        let mut reply = Message::query(1, owner.clone(), RecordType::NS);
+        reply.header.response = true;
+        for _ in 0..4200 {
+            reply.answers.push(Record::new(
+                owner.clone(),
+                60,
+                crate::RData::Ns(owner.clone()),
+            ));
+        }
+        let wire = reply.try_encode().unwrap();
+        let parsed = Message::parse(&wire).expect("작은 레코드로 채운 메시지를 거부했습니다");
+        assert_eq!(parsed.answers.len(), 4200);
     }
 
     #[test]
