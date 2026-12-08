@@ -102,6 +102,16 @@ impl ResponseParser {
                     return Ok(false);
                 };
                 self.head = HeadState::Done(head);
+                if let Framing::Length(length) = head.framing {
+                    // One allocation of the final size instead of doubling up to twice it.
+                    let limit = usize::try_from(self.max_response).unwrap_or(usize::MAX);
+                    let total = head.body_start.saturating_add(length).min(limit);
+                    self.raw
+                        .try_reserve_exact(total.saturating_sub(self.raw.len()))
+                        .map_err(|_| {
+                            HttpError::Protocol("Not enough memory for the response".into())
+                        })?;
+                }
                 head
             }
         };
@@ -120,21 +130,22 @@ impl ResponseParser {
             return Err(HttpError::Protocol("No final HTTP response".into()));
         };
         let mut body = self.raw;
-        body.drain(..head.body_start);
+        let received = body.len() - head.body_start;
         match head.framing {
-            Framing::Bodyless if !body.is_empty() => {
+            Framing::Bodyless if received != 0 => {
                 return Err(HttpError::Protocol(
                     "An HTTP response that must have no body contains data".into(),
                 ))
             }
-            Framing::Length(expected) if body.len() != expected => {
+            Framing::Length(expected) if received != expected => {
                 return Err(HttpError::Protocol(format!(
-                    "Content-Length mismatch: expected {expected}, got {}",
-                    body.len()
+                    "Content-Length mismatch: expected {expected}, got {received}"
                 )))
             }
-            Framing::Chunked => body = decode_chunked(&body)?,
-            Framing::Bodyless | Framing::Length(_) | Framing::CloseDelimited => {}
+            Framing::Chunked => decode_chunked(&mut body, head.body_start)?,
+            Framing::Bodyless | Framing::Length(_) | Framing::CloseDelimited => {
+                body.drain(..head.body_start);
+            }
         }
         Ok(Resp {
             status: head.status,
@@ -423,41 +434,46 @@ fn parse_status(line: &[u8]) -> Result<u16, HttpError> {
     Ok(code)
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, HttpError> {
-    let mut out = Vec::new();
+/// Decodes the chunked body that starts at `start` and leaves only the decoded body in `data`.
+/// Each chunk moves down over the bytes before it, so no second buffer is needed.
+fn decode_chunked(data: &mut Vec<u8>, start: usize) -> Result<(), HttpError> {
+    let (mut read, mut write) = (start, 0);
     loop {
-        let eol = find(data, b"\r\n")
+        let rest = &data[read..];
+        let eol = find(rest, b"\r\n")
             .ok_or_else(|| HttpError::Protocol("Chunk size line is missing".into()))?;
-        let size = parse_chunk_size(&data[..eol])?;
-        data = &data[eol + 2..];
+        let size = parse_chunk_size(&rest[..eol])?;
+        let rest = &rest[eol + 2..];
         if size == 0 {
-            if data == b"\r\n" {
-                return Ok(out);
+            if rest != b"\r\n" {
+                let end = find(rest, b"\r\n\r\n").ok_or_else(|| {
+                    HttpError::Protocol("Could not find the end of the chunk trailer".into())
+                })?;
+                if end + 4 != rest.len() {
+                    return Err(HttpError::Protocol(
+                        "Extra data after the chunked body".into(),
+                    ));
+                }
+                validate_chunk_trailers(&rest[..end])?;
             }
-            let end = find(data, b"\r\n\r\n").ok_or_else(|| {
-                HttpError::Protocol("Could not find the end of the chunk trailer".into())
-            })?;
-            if end + 4 != data.len() {
-                return Err(HttpError::Protocol(
-                    "Extra data after the chunked body".into(),
-                ));
-            }
-            validate_chunk_trailers(&data[..end])?;
-            return Ok(out);
+            data.truncate(write);
+            return Ok(());
         }
         let chunk_end = size
             .checked_add(2)
             .ok_or_else(|| HttpError::Protocol("Chunk size calculation overflowed".into()))?;
-        if data.len() < chunk_end {
+        if rest.len() < chunk_end {
             return Err(HttpError::Protocol("Chunk data is truncated".into()));
         }
-        if &data[size..chunk_end] != b"\r\n" {
+        if rest[size..chunk_end] != *b"\r\n" {
             return Err(HttpError::Protocol(
                 "Chunk data is missing its trailing CRLF".into(),
             ));
         }
-        out.extend_from_slice(&data[..size]);
-        data = &data[chunk_end..];
+        let chunk = read + eol + 2;
+        data.copy_within(chunk..chunk + size, write);
+        write += size;
+        read = chunk + chunk_end;
     }
 }
 
