@@ -9,16 +9,30 @@ const MAX_HEADER_LINE: usize = 8 * 1024;
 /// 1xx responses allowed before the final one.
 const MAX_INTERIM_RESPONSES: usize = 8;
 
-/// A response as it arrives: says when all of it is here, then parses it.
+/// A response as it arrives: says when all of it is here, then parses it. Each search resumes
+/// where the last one stopped, so the work stays linear in the response size however the reads
+/// split it.
 pub(super) struct ResponseParser {
     raw: Vec<u8>,
     max_response: u64,
-    /// `None` until the final response's head has arrived.
-    head: Option<Head>,
+    head: HeadState,
     headers: Vec<(String, String)>,
-    /// How far chunks have been checked; rescanning from the start on every read would be
-    /// quadratic.
-    chunk_position: usize,
+    /// Positions are relative to the start of the body.
+    chunks: ChunkState,
+}
+
+enum HeadState {
+    Reading(HeadScan),
+    Done(Head),
+}
+
+/// The head being read starts at `start`, after `interims` 1xx responses, and the search for its
+/// end resumes at `searched`.
+#[derive(Default)]
+struct HeadScan {
+    start: usize,
+    interims: usize,
+    searched: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -39,14 +53,28 @@ enum Framing {
     CloseDelimited,
 }
 
+/// What a chunked body waits for; a search for a line end resumes at `searched`.
+#[derive(Clone, Copy, Debug)]
+enum ChunkState {
+    /// The size line that starts at `line`.
+    Size { line: usize, searched: usize },
+    /// The data and CRLF of a chunk, which end at `end`.
+    Data { end: usize },
+    /// The trailers after the last chunk, which start at `start`.
+    Trailers { start: usize, searched: usize },
+}
+
 impl ResponseParser {
     pub(super) fn new(max_response: u64) -> Self {
         ResponseParser {
             raw: Vec::new(),
             max_response,
-            head: None,
+            head: HeadState::Reading(HeadScan::default()),
             headers: Vec::new(),
-            chunk_position: 0,
+            chunks: ChunkState::Size {
+                line: 0,
+                searched: 0,
+            },
         }
     }
 
@@ -64,28 +92,33 @@ impl ResponseParser {
                 self.max_response / 1024 / 1024
             )));
         }
-        if self.head.is_none() {
-            self.head = read_head(&self.raw, self.max_response, |name, value| {
-                self.headers.push((name.to_string(), value.to_string()));
-            })?;
-        }
-        let Some(head) = self.head else {
-            return Ok(false);
+        let head = match &mut self.head {
+            HeadState::Done(head) => *head,
+            HeadState::Reading(scan) => {
+                let read = read_head(&self.raw, scan, self.max_response, |name, value| {
+                    self.headers.push((name.to_string(), value.to_string()));
+                })?;
+                let Some(head) = read else {
+                    return Ok(false);
+                };
+                self.head = HeadState::Done(head);
+                head
+            }
         };
         let body = &self.raw[head.body_start..];
         Ok(match head.framing {
             Framing::Bodyless => true,
             Framing::Length(length) => body.len() >= length,
-            Framing::Chunked => chunked_wire_len_from(body, &mut self.chunk_position)?.is_some(),
+            Framing::Chunked => chunked_complete(body, &mut self.chunks)?,
             Framing::CloseDelimited => false,
         })
     }
 
     /// The response, once `push` said it is all here or the server closed the connection.
     pub(super) fn finish(self) -> Result<Resp, HttpError> {
-        let head = self
-            .head
-            .ok_or_else(|| HttpError::Protocol("No final HTTP response".into()))?;
+        let HeadState::Done(head) = self.head else {
+            return Err(HttpError::Protocol("No final HTTP response".into()));
+        };
         let mut body = self.raw;
         body.drain(..head.body_start);
         match head.framing {
@@ -111,31 +144,31 @@ impl ResponseParser {
     }
 }
 
-/// Reads the head of the final response, after any 1xx responses, and hands each of its header
-/// fields to `on_field`. `None` while the head is still arriving. A 1xx response with framing
-/// headers is rejected, since honoring them would split one response in two.
+/// Reads on to the head of the final response, past any 1xx responses, and hands each of its
+/// header fields to `on_field`. `None` while the head is still arriving. A 1xx response with
+/// framing headers is rejected, since honoring them would split one response in two.
 fn read_head<'a>(
     raw: &'a [u8],
+    scan: &mut HeadScan,
     max_response: u64,
     mut on_field: impl FnMut(&'a str, &'a str),
 ) -> Result<Option<Head>, HttpError> {
-    let mut start = 0;
-    for _ in 0..=MAX_INTERIM_RESPONSES {
-        let rest = &raw[start..];
-        let Some(end) = find(rest, b"\r\n\r\n") else {
-            if rest.len() > MAX_HEADER_BYTES {
+    loop {
+        let Some(end) = find_from(raw, scan.start, &mut scan.searched, b"\r\n\r\n") else {
+            // The last three bytes may begin the CRLF CRLF after a head of the largest size.
+            if raw.len() - scan.start > MAX_HEADER_BYTES + 3 {
                 return Err(HttpError::Protocol(
                     "Response headers exceed the size limit".into(),
                 ));
             }
             return Ok(None);
         };
-        if end > MAX_HEADER_BYTES {
+        let head = &raw[scan.start..end];
+        if head.len() > MAX_HEADER_BYTES {
             return Err(HttpError::Protocol(
                 "Response headers exceed the size limit".into(),
             ));
         }
-        let head = &rest[..end];
         validate_http_head(head)?;
         let mut lines = head.split(|&byte| byte == b'\n');
         let status = parse_status(trim_cr(lines.next().unwrap_or_default()))?;
@@ -144,12 +177,12 @@ fn read_head<'a>(
                 "HTTP protocol switch responses are not supported".into(),
             ));
         }
-        start += end + 4;
+        let body_start = end + 4;
         if !(100..200).contains(&status) {
             let framing = body_framing(status, fields(lines), max_response, &mut on_field)?;
             return Ok(Some(Head {
                 status,
-                body_start: start,
+                body_start,
                 framing,
             }));
         }
@@ -160,10 +193,14 @@ fn read_head<'a>(
                 ));
             }
         }
+        if scan.interims == MAX_INTERIM_RESPONSES {
+            return Err(HttpError::Protocol(
+                "Too many chained HTTP 1xx responses".into(),
+            ));
+        }
+        scan.interims += 1;
+        scan.start = body_start;
     }
-    Err(HttpError::Protocol(
-        "Too many chained HTTP 1xx responses".into(),
-    ))
 }
 
 /// Rejects Content-Length together with chunked encoding, and conflicting lengths: devices
@@ -291,63 +328,73 @@ fn parse_header_line(line: &[u8]) -> Result<(&str, &str), HttpError> {
     Ok((name, value))
 }
 
-/// Where the chunked body ends, or `None` if it has not all arrived.
-fn chunked_wire_len_from(
-    data: &[u8],
-    completed_position: &mut usize,
-) -> Result<Option<usize>, HttpError> {
-    let mut pos = *completed_position;
-    if pos > data.len() {
-        return Err(HttpError::Protocol(
-            "Chunk position is outside the body".into(),
-        ));
-    }
+/// Whether the whole chunked body is here: every chunk, the last chunk and its trailers.
+fn chunked_complete(data: &[u8], state: &mut ChunkState) -> Result<bool, HttpError> {
     loop {
-        let Some(relative_eol) = find(&data[pos..], b"\r\n") else {
-            return Ok(None);
+        *state = match state {
+            ChunkState::Size { line, searched } => {
+                let line = *line;
+                let Some(eol) = find_from(data, line, searched, b"\r\n") else {
+                    // The last byte may be the CR after a size line of the largest length.
+                    if data.len() - line > MAX_HEADER_LINE + 1 {
+                        return Err(HttpError::Protocol("Chunk size line is too long".into()));
+                    }
+                    return Ok(false);
+                };
+                let size = parse_chunk_size(&data[line..eol])?;
+                let start = eol + 2;
+                if size == 0 {
+                    ChunkState::Trailers {
+                        start,
+                        searched: start,
+                    }
+                } else {
+                    let end = start
+                        .checked_add(size)
+                        .and_then(|value| value.checked_add(2))
+                        .ok_or_else(|| {
+                            HttpError::Protocol("Chunk size calculation overflowed".into())
+                        })?;
+                    ChunkState::Data { end }
+                }
+            }
+            ChunkState::Data { end } => {
+                let end = *end;
+                if data.len() < end {
+                    return Ok(false);
+                }
+                if data[end - 2..end] != *b"\r\n" {
+                    return Err(HttpError::Protocol(
+                        "Chunk data is missing its trailing CRLF".into(),
+                    ));
+                }
+                ChunkState::Size {
+                    line: end,
+                    searched: end,
+                }
+            }
+            ChunkState::Trailers { start, searched } => {
+                let start = *start;
+                if data.len() < start + 2 {
+                    return Ok(false);
+                }
+                if data[start..start + 2] == *b"\r\n" {
+                    return Ok(true);
+                }
+                let Some(end) = find_from(data, start, searched, b"\r\n\r\n") else {
+                    // The last three bytes may begin the CRLF CRLF after trailers of the largest
+                    // size.
+                    if data.len() - start > MAX_HEADER_BYTES + 3 {
+                        return Err(HttpError::Protocol(
+                            "Chunk trailer exceeds the size limit".into(),
+                        ));
+                    }
+                    return Ok(false);
+                };
+                validate_chunk_trailers(&data[start..end])?;
+                return Ok(true);
+            }
         };
-        let eol = pos
-            .checked_add(relative_eol)
-            .ok_or_else(|| HttpError::Protocol("Chunk offset calculation overflowed".into()))?;
-        let size = parse_chunk_size(&data[pos..eol])?;
-        pos = eol
-            .checked_add(2)
-            .ok_or_else(|| HttpError::Protocol("Chunk offset calculation overflowed".into()))?;
-
-        if size == 0 {
-            if data.len() < pos.saturating_add(2) {
-                return Ok(None);
-            }
-            if data.get(pos..pos + 2) == Some(&b"\r\n"[..]) {
-                return Ok(Some(pos + 2));
-            }
-            let Some(trailer_end) = find(&data[pos..], b"\r\n\r\n") else {
-                return Ok(None);
-            };
-            validate_chunk_trailers(&data[pos..pos + trailer_end])?;
-            return pos
-                .checked_add(trailer_end)
-                .and_then(|value| value.checked_add(4))
-                .map(Some)
-                .ok_or_else(|| {
-                    HttpError::Protocol("Chunk trailer offset calculation overflowed".into())
-                });
-        }
-
-        let chunk_end = pos
-            .checked_add(size)
-            .and_then(|value| value.checked_add(2))
-            .ok_or_else(|| HttpError::Protocol("Chunk size calculation overflowed".into()))?;
-        if data.len() < chunk_end {
-            return Ok(None);
-        }
-        if data.get(chunk_end - 2..chunk_end) != Some(&b"\r\n"[..]) {
-            return Err(HttpError::Protocol(
-                "Chunk data is missing its trailing CRLF".into(),
-            ));
-        }
-        pos = chunk_end;
-        *completed_position = pos;
     }
 }
 
@@ -456,6 +503,17 @@ fn validate_chunk_trailers(trailers: &[u8]) -> Result<(), HttpError> {
     Ok(())
 }
 
+/// Finds `needle` at or after `from`, resuming a search that found nothing before `searched`; on
+/// another miss, `searched` moves to the end.
+fn find_from(hay: &[u8], from: usize, searched: &mut usize, needle: &[u8]) -> Option<usize> {
+    let start = searched.saturating_sub(needle.len() - 1).max(from);
+    let found = find(&hay[start..], needle).map(|at| start + at);
+    if found.is_none() {
+        *searched = hay.len();
+    }
+    found
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
@@ -545,10 +603,84 @@ mod tests {
 
         for _ in 0..4096 {
             assert!(!parser.push(b"1\r\nx\r\n").unwrap());
-            assert_eq!(parser.chunk_position, parser.raw.len() - head.len());
+            let body = parser.raw.len() - head.len();
+            assert!(
+                matches!(parser.chunks, ChunkState::Size { line, .. } if line == body),
+                "{:?}",
+                parser.chunks
+            );
         }
 
         assert!(parser.push(b"0\r\n\r\n").unwrap());
+    }
+
+    #[test]
+    fn heads_arriving_a_byte_at_a_time_are_searched_once() {
+        let raw = b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+        let mut parser = ResponseParser::new(1024);
+        for byte in &raw[..raw.len() - 1] {
+            assert!(!parser.push(&[*byte]).unwrap());
+            let HeadState::Reading(scan) = &parser.head else {
+                panic!("머리가 다 오기 전에 끝났다고 판단했습니다");
+            };
+            assert_eq!(scan.searched, parser.raw.len());
+        }
+        assert!(!parser.push(b"\n").unwrap());
+        assert!(matches!(parser.head, HeadState::Done(_)));
+    }
+
+    #[test]
+    fn chunk_lines_arriving_a_byte_at_a_time_are_searched_once() {
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut parser = ResponseParser::new(1024);
+        assert!(!parser.push(head).unwrap());
+        for byte in b"4;ext=1\r\nWiki\r\n0\r\nX-T: v\r\n\r" {
+            assert!(!parser.push(&[*byte]).unwrap());
+            if let ChunkState::Size { searched, .. } | ChunkState::Trailers { searched, .. } =
+                parser.chunks
+            {
+                assert!(
+                    searched + 1 >= parser.raw.len() - head.len(),
+                    "{:?}",
+                    parser.chunks
+                );
+            }
+        }
+        assert!(parser.push(b"\n").unwrap());
+    }
+
+    #[test]
+    fn a_head_of_the_largest_size_parses_however_its_end_is_split() {
+        let mut head = b"HTTP/1.1 200 OK\r\nContent-Length: 2".to_vec();
+        while head.len() < MAX_HEADER_BYTES {
+            head.extend_from_slice(b"\r\nX: ");
+            let fill = (MAX_HEADER_BYTES - head.len()).min(MAX_HEADER_LINE - 4);
+            head.resize(head.len() + fill, b'v');
+        }
+        assert_eq!(head.len(), MAX_HEADER_BYTES);
+        head.extend_from_slice(b"\r\n\r");
+
+        let mut parser = ResponseParser::new(1 << 20);
+        assert!(!parser.push(&head).unwrap());
+        assert!(parser.push(b"\nok").unwrap());
+        assert_eq!(parser.finish().unwrap().body, b"ok");
+    }
+
+    #[test]
+    fn lines_that_can_no_longer_fit_fail_before_they_end() {
+        let mut parser = ResponseParser::new(1 << 20);
+        assert!(!parser
+            .push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;")
+            .unwrap());
+        assert!(!parser.push(&vec![b'e'; MAX_HEADER_LINE - 1]).unwrap());
+        assert!(parser.push(b"e").is_err());
+
+        let mut parser = ResponseParser::new(1 << 20);
+        assert!(!parser
+            .push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: ")
+            .unwrap());
+        assert!(!parser.push(&vec![b'v'; MAX_HEADER_BYTES]).unwrap());
+        assert!(parser.push(b"v").is_err());
     }
 
     #[test]
