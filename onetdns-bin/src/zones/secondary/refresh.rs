@@ -22,7 +22,9 @@ use super::cache::{mark_secondary_refresh, secondary_last_refresh};
 use super::ixfr::{ixfr_fetch_prepared, IxfrFetchResult};
 use super::probe::{SecondarySoaProbeResult, SecondarySoaProber};
 use super::xfr::{xfr_error_is_notimp, PreparedXfrIo};
-use super::{SecondaryRefreshJob, XferEntry, XferRole};
+use super::{
+    refresh_delay, retry_delay, served_for, SecondaryRefreshJob, XferEntry, XferRole, SOA_TIMEOUT,
+};
 use crate::atomic_file::atomic_write;
 use crate::config::SecondaryRestart;
 use crate::threads::JobGroup;
@@ -74,26 +76,15 @@ fn secondary_refresh_parallelism(entries: usize) -> usize {
     entries.clamp(1, SECONDARY_REFRESH_MAX_IN_FLIGHT)
 }
 
-/// Seconds until the next check after one that succeeded.
-fn refresh_delay(refresh: u64) -> u64 {
-    refresh.clamp(15, 86_400)
-}
-
-/// Seconds until the next check after one that failed.
-fn retry_delay(retry: u64) -> u64 {
-    retry.clamp(15, 3_600)
-}
-
-/// How long the zone held for `entry` is served without a check that succeeds: its SOA expire,
-/// but no less than a refresh and a retry, so it cannot expire between the checks scheduled to
-/// keep it. A catalog is not held as a zone.
+/// How long the zone held for `entry` is served after a good check. A catalog is not held as a
+/// zone.
 fn held_expire(store: &ZoneStore, entry: &XferEntry) -> Option<u64> {
     if entry.is_catalog() {
         return None;
     }
-    let soa = store.zone_exact(&entry.name)?.soa();
-    let checks = refresh_delay(u64::from(soa.refresh)) + retry_delay(u64::from(soa.retry));
-    Some(u64::from(soa.expire).max(checks))
+    store
+        .zone_exact(&entry.name)
+        .map(|zone| served_for(zone.soa()))
 }
 
 fn run_prepared_secondary_transfer(
@@ -615,7 +606,7 @@ fn spawn_secondary_refresh(
         kick,
         notify,
         shutdown,
-        Duration::from_secs(10),
+        SOA_TIMEOUT,
     )
 }
 

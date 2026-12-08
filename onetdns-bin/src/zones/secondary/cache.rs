@@ -9,7 +9,8 @@ use crate::atomic_file::atomic_write;
 use crate::zones::{zonemd_ok, ZonemdPolicy};
 
 /// Reads the copy saved by the last transfer, so the zone is served before the first transfer
-/// succeeds. None when the copy is past its SOA expire, belongs to another origin, or fails ZONEMD.
+/// succeeds. None when the copy is older than it may be served, belongs to another origin, or
+/// fails ZONEMD.
 pub(crate) fn load_secondary_cache(
     config: &onetdns_config::SecondaryZone,
     global: &Config,
@@ -21,7 +22,7 @@ pub(crate) fn load_secondary_cache(
     let text = read_text_limited(path, MAX_AXFR_WIRE_BYTES as u64).ok()?;
     let zone = onetdns_authority::parse_zone(&text, &config.origin).ok()?;
     if !zone.origin().eq_ignore_case(origin)
-        || age > zone.soa().expire as u64
+        || age > super::served_for(zone.soa())
         || !zonemd_ok(&zone, ZonemdPolicy::of(global))
     {
         return None;
@@ -91,7 +92,12 @@ mod tests {
 
         std::fs::remove_file(secondary_refresh_state_path(&path)).unwrap();
         assert!(load_secondary_cache(&config, &Config::default(), &origin).is_none());
-        mark_secondary_refresh(&path, unix_now().saturating_sub(121)).unwrap();
+        mark_secondary_refresh(&path, unix_now().saturating_sub(200)).unwrap();
+        assert!(
+            load_secondary_cache(&config, &Config::default(), &origin).is_some(),
+            "SOA expire 가 refresh 와 retry 를 더한 것보다 짧으면, 일정처럼 그 합까지 사본을 씁니다"
+        );
+        mark_secondary_refresh(&path, unix_now().saturating_sub(361)).unwrap();
         assert!(load_secondary_cache(&config, &Config::default(), &origin).is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(secondary_refresh_state_path(&path));

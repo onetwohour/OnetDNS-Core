@@ -16,6 +16,30 @@ pub(crate) use refresh::refresh_restart;
 
 use std::sync::Arc;
 
+/// How long an SOA query may go unanswered before its check fails.
+const SOA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A zone is asked at most once per SOA timeout: the window to its primary is sized for that, and a
+/// primary sending a refresh or retry of 0 would otherwise draw a query every round.
+const MIN_CHECK_SECS: u64 = SOA_TIMEOUT.as_secs();
+
+/// Seconds until the next check after one that succeeded.
+fn refresh_delay(refresh: u64) -> u64 {
+    refresh.max(MIN_CHECK_SECS)
+}
+
+/// Seconds until the next check after one that failed.
+fn retry_delay(retry: u64) -> u64 {
+    retry.max(MIN_CHECK_SECS)
+}
+
+/// How long a zone is served after its last good check: its SOA expire, but no less than a
+/// refresh and a retry, so it cannot expire between the checks scheduled to keep it.
+fn served_for(soa: &onetdns_proto::Soa) -> u64 {
+    let checks = refresh_delay(u64::from(soa.refresh)) + retry_delay(u64::from(soa.retry));
+    u64::from(soa.expire).max(checks)
+}
+
 struct XferEntry {
     /// Lowercase; NOTIFY and the refresh schedule look zones up by it.
     name: onetdns_proto::Name,
@@ -107,6 +131,21 @@ mod tests {
             entry.name,
             onetdns_proto::Name::from_str("mixed.secondary.test").unwrap(),
             "일정의 키와 질의에 쓰는 이름은 소문자여야 합니다"
+        );
+    }
+
+    #[test]
+    fn soa_timers_stand_but_no_zone_is_asked_twice_within_the_soa_timeout() {
+        let floor = SOA_TIMEOUT.as_secs();
+        assert_eq!(
+            (refresh_delay(0), retry_delay(0)),
+            (floor, floor),
+            "0 을 보내는 프라이머리도 SOA 시간 제한마다 한 번만 묻습니다"
+        );
+        assert_eq!(
+            (refresh_delay(u64::from(u32::MAX)), retry_delay(7_200)),
+            (u64::from(u32::MAX), 7_200),
+            "얼마나 오래 확인하지 않을지는 프라이머리가 정합니다"
         );
     }
 }
