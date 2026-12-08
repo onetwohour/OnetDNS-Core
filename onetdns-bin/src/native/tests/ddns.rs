@@ -928,7 +928,7 @@ fn ddns_keeps_an_explicit_soa_serial() {
 }
 
 #[test]
-/// An update signs only what it changed, so its cost follows the change, not the zone size.
+/// An update signs the RRsets it changed, not the whole zone.
 fn ddns_on_a_signed_zone_signs_only_what_changed() {
     let text = "$ORIGIN sig.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\nkeep IN A 10.0.0.2\n";
     let (file, unsigned) = UpdateZoneFile::new(text, "sig.test");

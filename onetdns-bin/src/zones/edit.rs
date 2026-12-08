@@ -81,9 +81,8 @@ pub(crate) struct Replaced<'a> {
     pub(crate) records: &'a [onetdns_proto::Record],
 }
 
-/// `recs` as the zone that follows `replaced`. Only changed RRsets and new denial proofs are signed:
-/// the replaced zone's signatures were made by this server, and re-signing everything would make
-/// one edit cost in proportion to zone size.
+/// `recs` as the zone that follows `replaced`. Only changed RRsets and new denial proofs are signed;
+/// the rest reuse the signatures this server made for `replaced`.
 pub(crate) fn rebuild_zone(
     mut recs: Vec<onetdns_proto::Record>,
     replaced: Option<Replaced<'_>>,
