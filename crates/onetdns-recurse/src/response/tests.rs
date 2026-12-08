@@ -62,7 +62,7 @@ fn any_query_accepts_normal_rrset_response() {
     assert!(response_usable_for_iteration(&resp, &req, &zone));
 
     let mut out = resp.clone();
-    sanitize_terminal_response(&mut out, &qname, RecordType::ANY, true, None);
+    sanitize_terminal_response(&mut out, &qname, RecordType::ANY, Terminal::Answer, None);
     assert_eq!(
         out.answers.len(),
         2,

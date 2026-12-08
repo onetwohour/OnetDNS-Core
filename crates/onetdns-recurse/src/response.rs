@@ -1,6 +1,6 @@
 //! Classifies a response as an answer, a referral, or unusable, and checks bailiwick.
 
-use onetdns_proto::{DnsClass, Message, Name, RData, RecordType, ResponseCode};
+use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use crate::alias::{cname_owner_is_valid, cname_target, dname_rewrite};
 use crate::walk::NextQuery;
@@ -122,6 +122,40 @@ pub(crate) fn has_direct_qtype_answer(resp: &Message, qname: &Name, qtype: Recor
     })
 }
 
+/// A record of `rtype`, or an RRSIG over that type.
+pub(crate) fn is_type_or_rrsig_over(record: &Record, rtype: RecordType) -> bool {
+    record.rtype == rtype
+        || record.rtype == RecordType::RRSIG
+            && onetdns_dnssec::Rrsig::from_record(record)
+                .is_some_and(|signature| signature.type_covered == rtype.0)
+}
+
+/// How a resolution ends, which decides what is validated and what of the response is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Terminal {
+    /// An RRset at the name: the one asked for, or an alias leading on.
+    Answer,
+    /// NXDOMAIN or NODATA.
+    Denial,
+    /// YXDOMAIN: a DNAME's substitution would exceed the name length.
+    DnameOverflow,
+}
+
+impl Terminal {
+    /// For a response in which no alias leads on from `qname`.
+    pub(crate) fn of(response: &Message, qname: &Name, qtype: RecordType) -> Self {
+        if is_dname_yxdomain(response, qname) {
+            Self::DnameOverflow
+        } else if response.header.rcode == ResponseCode::NoError.0
+            && has_direct_qtype_answer(response, qname, qtype)
+        {
+            Self::Answer
+        } else {
+            Self::Denial
+        }
+    }
+}
+
 /// A DNAME result exceeding the name length gives YXDOMAIN, also a final answer.
 pub(crate) fn is_dname_yxdomain(resp: &Message, qname: &Name) -> bool {
     resp.header.rcode == ResponseCode::YXDomain.0
@@ -226,53 +260,50 @@ pub(crate) fn is_terminal_response(resp: &Message, qname: &Name, zone: &Name) ->
 }
 
 /// Keeps only records related to the query name and zone; passing on unrelated records an
-/// upstream added would poison the cache.
+/// upstream added would poison the cache. NSEC and NSEC3 of the zone stay with an answer too, as
+/// the proof a wildcard expansion needs.
 pub(crate) fn sanitize_terminal_response(
     response: &mut Message,
     qname: &Name,
     qtype: RecordType,
-    positive: bool,
+    terminal: Terminal,
     proof_zone: Option<&Name>,
 ) {
-    if positive {
-        response.answers.retain(|record| {
-            if record.class != DnsClass::IN || !record.name.eq_ignore_case(qname) {
-                return false;
-            }
-
-            qtype == RecordType::ANY
-                || record.rtype == qtype
-                || record.rtype == RecordType::RRSIG
-                    && onetdns_dnssec::Rrsig::from_record(record)
-                        .is_some_and(|signature| signature.type_covered == qtype.0)
-        });
-        response.authorities.clear();
-    } else {
-        response.answers.clear();
-        response.authorities.retain(|record| {
-            if record.class != DnsClass::IN {
-                return false;
-            }
-            let Some(zone) = proof_zone else {
-                return false;
-            };
-            if !is_within(&record.name, zone) {
-                return false;
-            }
-            match record.rtype {
-                RecordType::SOA => record.name.eq_ignore_case(zone),
-                RecordType::NSEC | RecordType::NSEC3 => true,
-                RecordType::RRSIG => {
-                    onetdns_dnssec::Rrsig::from_record(record).is_some_and(|signature| {
-                        let covered = RecordType(signature.type_covered);
-                        matches!(covered, RecordType::NSEC | RecordType::NSEC3)
-                            || covered == RecordType::SOA && record.name.eq_ignore_case(zone)
-                    })
-                }
-                _ => false,
-            }
-        });
+    match terminal {
+        Terminal::Answer => response.answers.retain(|record| {
+            record.class == DnsClass::IN
+                && record.name.eq_ignore_case(qname)
+                && (qtype == RecordType::ANY || is_type_or_rrsig_over(record, qtype))
+        }),
+        Terminal::Denial => response.answers.clear(),
+        Terminal::DnameOverflow => response.answers.retain(|record| {
+            record.class == DnsClass::IN && is_type_or_rrsig_over(record, RecordType::DNAME)
+        }),
     }
+    let proof_zone = proof_zone.filter(|_| terminal != Terminal::DnameOverflow);
+    response.authorities.retain(|record| {
+        let Some(zone) = proof_zone else {
+            return false;
+        };
+        if record.class != DnsClass::IN || !is_within(&record.name, zone) {
+            return false;
+        }
+        let apex_soa = |rtype: RecordType| {
+            terminal == Terminal::Denial
+                && rtype == RecordType::SOA
+                && record.name.eq_ignore_case(zone)
+        };
+        match record.rtype {
+            RecordType::NSEC | RecordType::NSEC3 => true,
+            RecordType::RRSIG => {
+                onetdns_dnssec::Rrsig::from_record(record).is_some_and(|signature| {
+                    let covered = RecordType(signature.type_covered);
+                    matches!(covered, RecordType::NSEC | RecordType::NSEC3) || apex_soa(covered)
+                })
+            }
+            rtype => apex_soa(rtype),
+        }
+    });
     response
         .additionals
         .retain(|record| record.rtype == RecordType::OPT);

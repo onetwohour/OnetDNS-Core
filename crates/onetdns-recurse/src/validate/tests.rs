@@ -7,7 +7,7 @@ use onetdns_proto::RData;
 
 use crate::exchange::make_query;
 use crate::keys::ZoneTrust;
-use crate::response::{is_authoritative_negative, sanitize_terminal_response};
+use crate::response::{is_authoritative_negative, sanitize_terminal_response, Terminal};
 use crate::testing::{base, dnskey_rec, ecdsa_key, nsec_rec, rrsig_rec, spawn_server};
 
 #[test]
@@ -16,9 +16,10 @@ fn rrsig_query_is_insecure_not_bogus() {
     let qname = Name::from_str("host.test").unwrap();
     let mut resp = Message::query(1, qname.clone(), RecordType::RRSIG);
     resp.header.response = true;
-    let status = rec.validate_answer_status(
+    let (status, _) = rec.validate_terminal(
         &qname,
         RecordType::RRSIG,
+        Terminal::Answer,
         &resp,
         &[],
         Instant::now() + Duration::from_secs(1),
@@ -72,7 +73,13 @@ fn terminal_denial_uses_chain_apex_not_descendant_soa() {
     response
         .authorities
         .push(nsec_rec("host.test", "z.test", &[1, 46, 47]));
-    sanitize_terminal_response(&mut response, &qname, RecordType::AAAA, false, Some(&apex));
+    sanitize_terminal_response(
+        &mut response,
+        &qname,
+        RecordType::AAAA,
+        Terminal::Denial,
+        Some(&apex),
+    );
 
     let retained_soa: Vec<&Record> = response
         .authorities
@@ -149,9 +156,10 @@ fn terminal_denial_requires_leaf_apex_signatures() {
             RecordType::NSEC.0,
             std::slice::from_ref(&nsec),
         ));
-        rec.validate_denial_status(
+        rec.validate_terminal(
             &qname,
             RecordType::AAAA,
+            Terminal::Denial,
             &response,
             &chain,
             Instant::now() + Duration::from_secs(1),
@@ -255,7 +263,14 @@ fn denial_validation_ignores_superfluous_signed_nsec_records() {
 
     assert_eq!(
         recursor
-            .validate_denial_with_keys(&qname, RecordType::AAAA, &response, &chain, &[key],)
+            .validate_with_keys(
+                &qname,
+                RecordType::AAAA,
+                Terminal::Denial,
+                &response,
+                &chain,
+                &[key],
+            )
             .0,
         SecurityStatus::Secure,
         "무관한 서명 RRset의 개수가 검증 순서나 판정을 좌우하면 안 된다"
@@ -336,8 +351,14 @@ fn validated_denial_carries_only_the_proven_records() {
         std::slice::from_ref(&forged),
     ));
 
-    let (status, records) =
-        recursor.validate_denial_with_keys(&qname, RecordType::AAAA, &response, &chain, &[key]);
+    let (status, records) = recursor.validate_with_keys(
+        &qname,
+        RecordType::AAAA,
+        Terminal::Denial,
+        &response,
+        &chain,
+        &[key],
+    );
     assert_eq!(
         status,
         SecurityStatus::Secure,
@@ -413,13 +434,16 @@ fn answer_rrsigs_share_one_verification_budget() {
             invalid_count,
         ));
         response.answers.push(valid.clone());
-        recursor.validate_answer_with_keys(
-            &qname,
-            RecordType::A,
-            &response,
-            &chain,
-            std::slice::from_ref(&key),
-        )
+        recursor
+            .validate_with_keys(
+                &qname,
+                RecordType::A,
+                Terminal::Answer,
+                &response,
+                &chain,
+                std::slice::from_ref(&key),
+            )
+            .0
     };
 
     assert_eq!(
@@ -507,9 +531,10 @@ fn denial_rrsets_share_one_response_verification_budget() {
         response.authorities.push(nsec.clone());
         response.authorities.push(nsec_sig.clone());
         recursor
-            .validate_denial_with_keys(
+            .validate_with_keys(
                 &qname,
                 RecordType::AAAA,
+                Terminal::Denial,
                 &response,
                 &chain,
                 std::slice::from_ref(&key),

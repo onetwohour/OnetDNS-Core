@@ -109,7 +109,7 @@ impl Recursor {
                     if !wanted {
                         continue;
                     }
-                    let Ok((m, _)) = self.resolve_inner(ns, rtype, 0, 0, budget, false) else {
+                    let Ok((m, ..)) = self.resolve_inner(ns, rtype, budget, false) else {
                         continue;
                     };
                     for r in m.answers.iter().filter(|r| r.class == DnsClass::IN) {

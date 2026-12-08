@@ -3,10 +3,10 @@
 use std::time::Instant;
 
 use onetdns_core::MutexExt;
-use onetdns_proto::{DnsClass, Message, Name, RData, RecordType, ResponseCode};
+use onetdns_proto::{Message, Name, Question, RecordType, ResponseCode};
 
-use crate::alias::{alias_hop, alias_rrset_records, cname_target, dname_rewrite, AliasHop};
-use crate::response::{has_direct_qtype_answer, is_dname_yxdomain, sanitize_terminal_response};
+use crate::alias::alias_hop;
+use crate::response::{sanitize_terminal_response, Terminal};
 use crate::trace::rtrace;
 use crate::validate::{bogus_servfail, SecurityStatus};
 use crate::walk::ZoneStep;
@@ -197,10 +197,8 @@ impl Recursor {
         Ok((out, ns))
     }
 
-    /// Ends in one of three cases: a DNAME result exceeding the name length, no alias, or an alias
-    /// to follow; each validates and cleans up differently. The AD bit must be cleared before
-    /// anything goes out: passing on the upstream's bit would mark an unvalidated answer as
-    /// validated.
+    /// Clears AD before deciding it: passing on the upstream's bit would mark an unvalidated
+    /// answer as validated.
     fn iterate_to_answer(
         &self,
         qname: &Name,
@@ -220,267 +218,109 @@ impl Recursor {
             qtype,
             self.validating()
         );
-        let (resp, chain) = self.iterate(qname, qtype, &mut budget, self.validating())?;
-
-        let ns = NsContext::from_chain(&chain);
-
-        if is_dname_yxdomain(&resp, qname) {
-            let mut out = resp;
-            out.header.authentic_data = false;
-            out.answers.retain(|record| {
-                record.class == DnsClass::IN
-                    && (matches!(record.rdata, RData::Dname(_))
-                        || onetdns_dnssec::Rrsig::from_record(record)
-                            .is_some_and(|sig| sig.type_covered == RecordType::DNAME.0))
-            });
-            out.authorities.clear();
-            out.additionals.clear();
-            out.header.response = true;
-            out.header.recursion_available = true;
-            return Ok((out, ns));
-        }
-
-        let alias = alias_hop(&resp, qname, qtype);
-        rtrace!(
-            "Finished recursion: rcode={}, answers={}, cname_response={}, cname_target={:?}, delegation_steps={}",
-            resp.header.rcode,
-            resp.answers.len(),
-            alias.is_some(),
-            alias.as_ref().map(|hop| hop.target.to_ascii_lower()),
-            chain.len()
-        );
-
-        if alias.is_none() {
-            let mut out = resp;
-
-            out.header.authentic_data = false;
-            let positive = out.header.rcode == ResponseCode::NoError.0
-                && has_direct_qtype_answer(&out, qname, qtype);
-            if self.validating() {
-                if positive {
-                    let status =
-                        self.validate_answer_status(qname, qtype, &out, &chain, budget.deadline);
-                    rtrace!(
-                        "DNSSEC response validation: name={}, status={:?}",
-                        qname.to_ascii_lower(),
-                        status
-                    );
-                    match status {
-                        SecurityStatus::Secure => out.header.authentic_data = true,
-
-                        SecurityStatus::Bogus(code) if !self.permissive && !honor_cd_active() => {
-                            rtrace!(
-                                "DNSSEC validation failed; returning SERVFAIL: name={}",
-                                qname.to_ascii_lower()
-                            );
-                            out = bogus_servfail(&out, code)
-                        }
-
-                        _ => {}
-                    }
-                } else {
-                    let (status, proof) =
-                        self.validate_denial_status(qname, qtype, &out, &chain, budget.deadline);
-                    if !proof.is_empty() {
-                        out.authorities = proof;
-                    }
-                    rtrace!(
-                        "DNSSEC denial proof validation: name={}, status={:?}",
-                        qname.to_ascii_lower(),
-                        status
-                    );
-                    match status {
-                        SecurityStatus::Secure => out.header.authentic_data = true,
-
-                        SecurityStatus::Bogus(code) if !self.permissive && !honor_cd_active() => {
-                            rtrace!(
-                                "DNSSEC denial proof failed; returning SERVFAIL: name={}",
-                                qname.to_ascii_lower()
-                            );
-                            out = bogus_servfail(&out, code)
-                        }
-
-                        _ => {}
-                    }
-                }
-            }
-            sanitize_terminal_response(
-                &mut out,
-                qname,
-                qtype,
-                positive,
-                chain.last().map(|step| &step.zone),
-            );
-            self.apply_sentinel(qname, qtype, &mut out);
-            out.header.response = true;
-            out.header.recursion_available = true;
-            return Ok((out, ns));
-        }
-
-        let AliasHop {
-            target,
-            owner: alias_owner,
-            atype: alias_type,
-            records: mut merged,
-        } = alias.expect("Returned in the alias.is_none() branch");
-        let (cname_depth, dname_depth) = if alias_type == RecordType::DNAME {
-            (0, 1)
-        } else {
-            (1, 0)
-        };
-        let alias_status = if self.validating() {
-            self.validate_answer_status(&alias_owner, alias_type, &resp, &chain, budget.deadline)
-        } else {
-            SecurityStatus::Insecure
-        };
-        let (mut tail, tail_status) =
-            self.resolve_inner(&target, qtype, cname_depth, dname_depth, &mut budget, true)?;
-        merged.append(&mut tail.answers);
-        tail.answers = merged;
-        tail.questions = resp.questions.clone();
-
-        let mut out = tail;
+        let (mut out, status, chain) = self.resolve_inner(qname, qtype, &mut budget, true)?;
 
         out.header.authentic_data = false;
-        let status = alias_status.combine(tail_status);
-        if self.validating() {
-            match status {
-                SecurityStatus::Secure => out.header.authentic_data = true,
-                SecurityStatus::Bogus(code) if !self.permissive && !honor_cd_active() => {
-                    out = bogus_servfail(&out, code)
-                }
-                _ => {}
+        match status {
+            SecurityStatus::Secure => out.header.authentic_data = true,
+            SecurityStatus::Bogus(code) if !self.permissive && !honor_cd_active() => {
+                rtrace!(
+                    "DNSSEC validation failed; returning SERVFAIL: name={}",
+                    qname.to_ascii_lower()
+                );
+                out = bogus_servfail(&out, code);
             }
+            _ => {}
         }
+        self.apply_sentinel(qname, qtype, &mut out);
         out.header.response = true;
         out.header.recursion_available = true;
-        Ok((out, ns))
+        Ok((out, NsContext::from_chain(&chain)))
     }
 
-    /// Inherits the chain depth so the budget carries on; restarting the count would void the limit
-    /// for aliases that chain to aliases. With `validate` false it neither collects DS nor
-    /// validates and returns Insecure; only name server address lookups, whose result decides
-    /// nothing, turn it off.
+    /// Follows `qname` through its aliases to the answer or the denial at the end, and returns that
+    /// with its DNSSEC status and the chain of the zone `qname` lies in. Each alias and the end are
+    /// validated in their own zones, and a secure end keeps in the authority section only the
+    /// proofs that validated. With `validate` false it neither collects DS nor validates and
+    /// returns Insecure; only name server address lookups, whose result decides nothing, turn it
+    /// off.
     pub(crate) fn resolve_inner(
         &self,
         qname: &Name,
         qtype: RecordType,
-        cname_depth: usize,
-        dname_depth: usize,
         budget: &mut Budget,
         validate: bool,
-    ) -> Result<(Message, SecurityStatus), RecurseError> {
-        if cname_depth > self.max_cnames {
-            return Err(RecurseError::TooManyCnames);
-        }
-        if dname_depth > self.max_dnames {
-            return Err(RecurseError::TooManyDnames);
-        }
+    ) -> Result<(Message, SecurityStatus, Vec<ZoneStep>), RecurseError> {
         let validate = validate && self.validating();
-        let (mut resp, chain) = self.iterate(qname, qtype, budget, validate)?;
-
-        if let Some((dname_record, target, synthetic_cname)) = dname_rewrite(&resp, qname) {
-            let dname_status = if validate {
-                self.validate_answer_status(
-                    &dname_record.name,
-                    RecordType::DNAME,
-                    &resp,
-                    &chain,
-                    budget.deadline,
-                )
-            } else {
-                SecurityStatus::Insecure
+        let check =
+            |owner: &Name, rtype, terminal, resp: &Message, chain: &[ZoneStep], deadline| {
+                if validate {
+                    self.validate_terminal(owner, rtype, terminal, resp, chain, deadline)
+                } else {
+                    (SecurityStatus::Insecure, Vec::new())
+                }
             };
-            let (mut tail, tail_status) = self.resolve_inner(
-                &target,
-                qtype,
-                cname_depth,
-                dname_depth + 1,
-                budget,
-                validate,
-            )?;
-            let mut merged = alias_rrset_records(&resp, &dname_record.name, RecordType::DNAME);
-            merged.push(synthetic_cname);
-            merged.append(&mut tail.answers);
-            tail.answers = merged;
-            tail.questions = resp.questions.clone();
-            return Ok((tail, dname_status.combine(tail_status)));
-        }
-
-        if has_direct_qtype_answer(&resp, qname, qtype) {
-            let status = if validate {
-                self.validate_answer_status(qname, qtype, &resp, &chain, budget.deadline)
-            } else {
-                SecurityStatus::Insecure
-            };
-            sanitize_terminal_response(&mut resp, qname, qtype, true, None);
-            return Ok((resp, status));
-        }
-        if resp.header.rcode == ResponseCode::NXDomain.0 {
-            let status = if validate {
-                let (status, proof) =
-                    self.validate_denial_status(qname, qtype, &resp, &chain, budget.deadline);
-                if !proof.is_empty() {
+        let mut status = SecurityStatus::Secure;
+        let (mut answers, mut proofs) = (Vec::new(), Vec::new());
+        let (mut cnames, mut dnames) = (0, 0);
+        let mut first: Option<(Vec<Question>, Vec<ZoneStep>)> = None;
+        let mut name = qname.clone();
+        loop {
+            let (mut resp, chain) = self.iterate(&name, qtype, budget, validate)?;
+            let hop = alias_hop(&resp, &name, qtype);
+            rtrace!(
+                "Finished recursion: name={}, rcode={}, answers={}, alias_target={:?}, delegation_steps={}",
+                name.to_ascii_lower(),
+                resp.header.rcode,
+                resp.answers.len(),
+                hop.as_ref().map(|hop| hop.target.to_ascii_lower()),
+                chain.len()
+            );
+            let Some(hop) = hop else {
+                let terminal = Terminal::of(&resp, &name, qtype);
+                let (end, proof) = check(&name, qtype, terminal, &resp, &chain, budget.deadline);
+                rtrace!(
+                    "DNSSEC validation: name={}, end={terminal:?}, status={end:?}",
+                    name.to_ascii_lower()
+                );
+                if end == SecurityStatus::Secure {
                     resp.authorities = proof;
                 }
-                status
-            } else {
-                SecurityStatus::Insecure
+                let zone = chain.last().map(|step| &step.zone);
+                sanitize_terminal_response(&mut resp, &name, qtype, terminal, zone);
+                answers.append(&mut resp.answers);
+                resp.answers = answers;
+                proofs.append(&mut resp.authorities);
+                resp.authorities = proofs;
+                let (questions, chain) = first.unwrap_or((resp.questions, chain));
+                resp.questions = questions;
+                return Ok((resp, status.combine(end), chain));
             };
-            sanitize_terminal_response(
-                &mut resp,
-                qname,
-                qtype,
-                false,
-                chain.last().map(|step| &step.zone),
-            );
-            return Ok((resp, status));
-        }
-        if let Some(target) = cname_target(&resp, qname) {
-            let cname_status = if validate {
-                self.validate_answer_status(
-                    qname,
-                    RecordType::CNAME,
-                    &resp,
-                    &chain,
-                    budget.deadline,
-                )
+            if hop.atype == RecordType::DNAME {
+                dnames += 1;
             } else {
-                SecurityStatus::Insecure
-            };
-            let (mut tail, tail_status) = self.resolve_inner(
-                &target,
-                qtype,
-                cname_depth + 1,
-                dname_depth,
-                budget,
-                validate,
-            )?;
-            let mut merged = alias_rrset_records(&resp, qname, RecordType::CNAME);
-            merged.append(&mut tail.answers);
-            tail.answers = merged;
-            tail.questions = resp.questions.clone();
-            return Ok((tail, cname_status.combine(tail_status)));
-        }
-
-        let status = if validate {
-            let (status, proof) =
-                self.validate_denial_status(qname, qtype, &resp, &chain, budget.deadline);
-            if !proof.is_empty() {
-                resp.authorities = proof;
+                cnames += 1;
             }
-            status
-        } else {
-            SecurityStatus::Insecure
-        };
-        sanitize_terminal_response(
-            &mut resp,
-            qname,
-            qtype,
-            false,
-            chain.last().map(|step| &step.zone),
-        );
-        Ok((resp, status))
+            if cnames > self.max_cnames {
+                return Err(RecurseError::TooManyCnames);
+            }
+            if dnames > self.max_dnames {
+                return Err(RecurseError::TooManyDnames);
+            }
+            let (link, proof) = check(
+                &hop.owner,
+                hop.atype,
+                Terminal::Answer,
+                &resp,
+                &chain,
+                budget.deadline,
+            );
+            status = status.combine(link);
+            answers.extend(hop.records);
+            proofs.extend(proof);
+            first.get_or_insert((resp.questions, chain));
+            name = hop.target;
+        }
     }
 }
 

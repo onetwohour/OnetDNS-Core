@@ -74,8 +74,13 @@ struct RootCtx {
     /// orphaned entry.
     sf_key: (Vec<u8>, RecordType),
 
+    /// The name the client asked for.
+    qname: Name,
+
     /// Answers gathered while following aliases.
     acc_answers: Vec<Record>,
+    /// Wildcard proofs of the aliases that validated.
+    acc_proofs: Vec<Record>,
     /// Counted across the whole chain.
     cname_hops: usize,
     dname_hops: usize,
@@ -106,8 +111,7 @@ enum SlotKind {
 /// A reply parked until the keys to validate it arrive.
 struct AwaitingKeys {
     msg: Message,
-    /// Positive and negative replies are validated differently.
-    positive: bool,
+    terminal: crate::response::Terminal,
 
     /// DNSKEY sets fetched so far; capped by `MAX_KEY_FETCHES`.
     fetches: usize,
@@ -262,13 +266,16 @@ impl Reactor {
         }
         match Session::start(r, qname, qtype, self.cfg.session_budget, now) {
             Some(session) => {
+                let qname = session.qname.clone();
                 let idx = self.insert(Slot {
                     session,
                     kind: SlotKind::Root(RootCtx {
                         leader: token,
                         followers: vec![],
                         sf_key: key.clone(),
+                        qname,
                         acc_answers: vec![],
+                        acc_proofs: vec![],
                         cname_hops: 0,
                         dname_hops: 0,
                         acc_status: crate::validate::SecurityStatus::Secure,

@@ -179,7 +179,7 @@ impl Reactor {
         self.forget_inflight(&root.sf_key, parent);
         let AwaitingKeys {
             msg,
-            positive,
+            terminal,
             fetches,
             tried,
         } = *awaiting;
@@ -189,7 +189,7 @@ impl Reactor {
             pslot.session,
             root,
             msg,
-            positive,
+            terminal,
             fetches,
             tried,
             ns_budget,

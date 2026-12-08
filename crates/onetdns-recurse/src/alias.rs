@@ -1,9 +1,9 @@
 //! CNAME and DNAME: following an alias and rewriting the name under a DNAME.
 
 use onetdns_proto::alias::{next_alias, Alias};
-use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType, ResponseCode};
+use onetdns_proto::{DnsClass, Message, Name, RData, Record, RecordType};
 
-use crate::response::has_direct_qtype_answer;
+use crate::response::{has_direct_qtype_answer, is_type_or_rrsig_over};
 
 pub(crate) struct AliasHop {
     pub(crate) target: Name,
@@ -13,11 +13,9 @@ pub(crate) struct AliasHop {
     pub(crate) records: Vec<Record>,
 }
 
-/// DNAME takes precedence over CNAME.
+/// DNAME takes precedence over CNAME. An alias is followed whatever the rcode, as NXDOMAIN speaks
+/// for the name the chain ends at.
 pub(crate) fn alias_hop(resp: &Message, qname: &Name, qtype: RecordType) -> Option<AliasHop> {
-    if resp.header.rcode == ResponseCode::NXDomain.0 {
-        return None;
-    }
     if let Some((dname_record, target, synthetic_cname)) = dname_rewrite(resp, qname) {
         let owner = dname_record.name.clone();
         let mut records = alias_rrset_records(resp, &owner, RecordType::DNAME);
@@ -53,10 +51,7 @@ pub(crate) fn alias_rrset_records(
         .filter(|record| {
             record.name.eq_ignore_case(owner)
                 && record.class == DnsClass::IN
-                && (record.rtype == alias_type
-                    || record.rtype == RecordType::RRSIG
-                        && onetdns_dnssec::Rrsig::from_record(record)
-                            .is_some_and(|signature| signature.type_covered == alias_type.0))
+                && is_type_or_rrsig_over(record, alias_type)
         })
         .cloned()
         .collect()

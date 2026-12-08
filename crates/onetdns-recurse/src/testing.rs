@@ -250,3 +250,172 @@ pub(crate) fn spawn_cohosted_zones(
     });
     (SocketAddr::new(IpAddr::V4(root_ip), port), ds_queries)
 }
+
+/// A signed root that delegates `test` to `test_ip`, and the signed zone `test` there holding
+/// `records` besides its SOA and NS. `stripped` records are served without signatures, as an
+/// attacker who strips them would. Returns the root address and the root's DS.
+pub(crate) fn spawn_signed_test_zone(
+    port: u16,
+    [root_ip, test_ip]: [&str; 2],
+    records: &[Record],
+    stripped: &[Record],
+) -> (SocketAddr, onetdns_dnssec::Ds) {
+    use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let soa = |apex: &str| {
+        Record::new(
+            name(apex),
+            300,
+            RData::soa(onetdns_proto::Soa {
+                mname: name("ns.test"),
+                rname: name("admin.test"),
+                serial: 1,
+                refresh: 3600,
+                retry: 600,
+                expire: 86_400,
+                minimum: 300,
+            }),
+        )
+    };
+    let now = onetdns_core::unix_now();
+    let root = ZoneSigner::generate(Name::root(), [91; 32]);
+    let test = ZoneSigner::generate(name("test"), [92; 32]);
+    let ns = Record::new(name("test"), 3600, RData::Ns(name("ns.test")));
+    let glue = Record::new(name("ns.test"), 3600, RData::A(test_ip.parse().unwrap()));
+    let ds = test.ds().unwrap();
+    let ds = Record::new(
+        name("test"),
+        3600,
+        RData::Unknown(RecordType::DS.0, ds.rdata_bytes()),
+    );
+    let root_zone = sign_zone(&[soa("."), ns.clone(), ds], &root, now);
+    let mut test_records = vec![soa("test"), ns.clone(), glue.clone()];
+    test_records.extend_from_slice(records);
+    let mut test_zone = sign_zone(&test_records, &test, now);
+    test_zone.extend_from_slice(stripped);
+
+    let root_addr = spawn_server(root_ip, port, move |req| {
+        let q = &req.questions[0];
+        let mut m = base(req);
+        if q.qtype == RecordType::DNSKEY && q.name.is_root() {
+            m.header.authoritative = true;
+            m.answers = rrset_at(&root_zone, &Name::root(), RecordType::DNSKEY);
+        } else {
+            m.authorities.push(ns.clone());
+            m.authorities
+                .extend(rrset_at(&root_zone, &ns.name, RecordType::DS));
+            m.additionals.push(glue.clone());
+        }
+        m
+    });
+    spawn_server(test_ip, port, move |req| {
+        let q = &req.questions[0];
+        let mut m = base(req);
+        m.header.authoritative = true;
+        answer_from_zone(&test_zone, &name("test"), &q.name, q.qtype, &mut m);
+        m
+    });
+    (root_addr, root.ds().unwrap())
+}
+
+fn rrset_at(zone: &[Record], owner: &Name, rtype: RecordType) -> Vec<Record> {
+    zone.iter()
+        .filter(|record| {
+            record.name.eq_ignore_case(owner)
+                && crate::response::is_type_or_rrsig_over(record, rtype)
+        })
+        .cloned()
+        .collect()
+}
+
+/// What the authoritative server of the signed `zone` answers: an alias inside the zone is
+/// followed, a wildcard expands with the proof that the name it stands for does not exist, and a
+/// denial carries the apex SOA and its NSEC proof.
+fn answer_from_zone(
+    zone: &[Record],
+    apex: &Name,
+    qname: &Name,
+    qtype: RecordType,
+    m: &mut Message,
+) {
+    // An empty non-terminal exists too.
+    let exists = |owner: &Name| {
+        zone.iter()
+            .any(|record| record.name.ends_with_ignore_case(owner))
+    };
+    let covering = |target: &Name| {
+        zone.iter()
+            .find(|record| {
+                onetdns_dnssec::Nsec::from_record(record).is_some_and(|nsec| {
+                    onetdns_dnssec::nsec_covers(&record.name, &nsec.next, target)
+                })
+            })
+            .map(|nsec| rrset_at(zone, &nsec.name, RecordType::NSEC))
+            .unwrap_or_default()
+    };
+    let mut name = qname.clone();
+    for _ in 0..onetdns_proto::alias::MAX_ALIASES {
+        if !name.ends_with_ignore_case(apex) {
+            return;
+        }
+        let (owner, proof) = if exists(&name) {
+            (name.clone(), Vec::new())
+        } else {
+            let encloser = (1..name.num_labels())
+                .rev()
+                .map(|labels| name.suffix(labels))
+                .find(&exists)
+                .unwrap_or_else(|| apex.clone());
+            let wildcard = Name::from_labels(
+                std::iter::once(b"*".to_vec())
+                    .chain(encloser.labels().map(<[u8]>::to_vec))
+                    .collect(),
+            )
+            .unwrap();
+            if !exists(&wildcard) {
+                m.header.rcode = ResponseCode::NXDomain.0;
+                m.authorities.extend(rrset_at(zone, apex, RecordType::SOA));
+                let mut proof = covering(&name);
+                for record in covering(&wildcard) {
+                    if !proof.contains(&record) {
+                        proof.push(record);
+                    }
+                }
+                m.authorities.extend(proof);
+                return;
+            }
+            (wildcard, covering(&name))
+        };
+        let expanded = |records: Vec<Record>| {
+            records
+                .into_iter()
+                .map(|record| Record {
+                    name: name.clone(),
+                    ..record
+                })
+                .collect::<Vec<_>>()
+        };
+        m.authorities.extend(proof);
+        let data = rrset_at(zone, &owner, qtype);
+        if !data.is_empty() {
+            m.answers.extend(expanded(data));
+            return;
+        }
+        let alias = rrset_at(zone, &owner, RecordType::CNAME);
+        let Some(target) = alias.iter().find_map(|record| match &record.rdata {
+            RData::Cname(target) => Some(target.clone()),
+            _ => None,
+        }) else {
+            m.authorities.extend(rrset_at(zone, apex, RecordType::SOA));
+            let at_owner = rrset_at(zone, &owner, RecordType::NSEC);
+            m.authorities.extend(if at_owner.is_empty() {
+                covering(&owner)
+            } else {
+                at_owner
+            });
+            return;
+        };
+        m.answers.extend(expanded(alias));
+        name = target;
+    }
+}

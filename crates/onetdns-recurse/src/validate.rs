@@ -5,6 +5,7 @@ use std::time::Instant;
 use onetdns_proto::{ede_code, Edns, Message, Name, Record, RecordType, ResponseCode};
 
 use crate::keys::keyed_steps;
+use crate::response::Terminal;
 use crate::walk::ZoneStep;
 use crate::{RecurseError, Recursor};
 
@@ -34,67 +35,100 @@ impl SecurityStatus {
 }
 
 impl Recursor {
-    /// Settles what needs no keys first, then validates the chain for keys and checks the answer
-    /// RRsets with them.
-    pub(crate) fn validate_answer_status(
+    /// Validates how `msg` ends for `qname`, fetching the keys of the chain it lacks. A secure
+    /// status comes with the proof it validated with, the only records the authority section may
+    /// then keep; any other status comes alone.
+    pub(crate) fn validate_terminal(
         &self,
         qname: &Name,
         qtype: RecordType,
-        answer_msg: &Message,
+        terminal: Terminal,
+        msg: &Message,
         chain: &[ZoneStep],
         deadline: Instant,
-    ) -> SecurityStatus {
-        if let Some(status) = self.answer_status_without_keys(qname, qtype) {
-            return status;
+    ) -> (SecurityStatus, Vec<Record>) {
+        if let Some(status) = self.status_without_keys(qname, qtype, terminal) {
+            return (status, Vec::new());
         }
-        let keys = match self.validated_chain_keys(chain, deadline) {
-            Ok(keys) => keys,
-            Err(status) => return status,
-        };
-        self.validate_answer_with_keys(qname, qtype, answer_msg, chain, &keys)
+        match self.validated_chain_keys(chain, deadline) {
+            Ok(keys) => self.validate_with_keys(qname, qtype, terminal, msg, chain, &keys),
+            Err(status) => (status, Vec::new()),
+        }
     }
 
-    /// A query for RRSIG itself is Insecure, since signatures are not signed.
-    fn answer_status_without_keys(
+    /// A name configured insecure, signatures asked for themselves, which are not signed, and a
+    /// DNAME overflow, which carries nothing to check.
+    fn status_without_keys(
         &self,
         qname: &Name,
         qtype: RecordType,
+        terminal: Terminal,
     ) -> Option<SecurityStatus> {
-        if self.is_domain_insecure(qname) {
-            return Some(SecurityStatus::Insecure);
-        }
-
-        if qtype == RecordType::RRSIG {
-            return Some(SecurityStatus::Insecure);
-        }
-        None
+        let unsigned = match terminal {
+            Terminal::Answer => qtype == RecordType::RRSIG,
+            Terminal::Denial => false,
+            Terminal::DnameOverflow => true,
+        };
+        (unsigned || self.is_domain_insecure(qname)).then_some(SecurityStatus::Insecure)
     }
 
     /// Accepts only the leaf zone as signer.
-    fn validate_answer_with_keys(
+    fn validate_with_keys(
         &self,
         qname: &Name,
         qtype: RecordType,
-        answer_msg: &Message,
+        terminal: Terminal,
+        msg: &Message,
         chain: &[ZoneStep],
         keys: &[onetdns_dnssec::Dnskey],
-    ) -> SecurityStatus {
+    ) -> (SecurityStatus, Vec<Record>) {
+        let bogus = (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new());
         let Some(apex) = chain.last().map(|step| &step.zone) else {
-            return SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS);
+            return bogus;
         };
-        if onetdns_dnssec::validate_answer(
-            qname,
-            qtype,
-            &answer_msg.answers,
-            &answer_msg.authorities,
-            &self.zone_keys(apex, keys),
-            &mut onetdns_dnssec::VerificationBudget::new(),
-        )
-        .is_some()
-        {
-            SecurityStatus::Secure
-        } else {
-            SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS)
+        let zone = self.zone_keys(apex, keys);
+        let budget = &mut onetdns_dnssec::VerificationBudget::new();
+        let nxdomain = msg.header.rcode == ResponseCode::NXDomain.0;
+        match terminal {
+            Terminal::Answer => match onetdns_dnssec::validate_answer(
+                qname,
+                qtype,
+                &msg.answers,
+                &msg.authorities,
+                &zone,
+                budget,
+            ) {
+                Some(valid) => (SecurityStatus::Secure, valid.wildcard_proof),
+                None => bogus,
+            },
+            Terminal::Denial => {
+                match onetdns_dnssec::validate_denial(
+                    qname,
+                    qtype,
+                    nxdomain,
+                    &msg.authorities,
+                    &zone,
+                    budget,
+                ) {
+                    onetdns_dnssec::Denial::Proven {
+                        records,
+                        opt_out: false,
+                    } => (SecurityStatus::Secure, records),
+                    // Opt-out leaves room for an unsigned delegation.
+                    onetdns_dnssec::Denial::Proven { opt_out: true, .. } => {
+                        (SecurityStatus::Insecure, Vec::new())
+                    }
+                    // RFC 9276 gives a proof too costly to examine its own code.
+                    onetdns_dnssec::Denial::Unproven {
+                        excessive_nsec3: true,
+                    } => (
+                        SecurityStatus::Bogus(ede_code::UNSUPPORTED_NSEC3_ITERATIONS),
+                        Vec::new(),
+                    ),
+                    onetdns_dnssec::Denial::Unproven { .. } => bogus,
+                }
+            }
+            Terminal::DnameOverflow => (SecurityStatus::Insecure, Vec::new()),
         }
     }
 
@@ -170,81 +204,20 @@ impl Recursor {
         })
     }
 
-    /// Returns the status and, when validation holds, the authority records to keep; otherwise they
-    /// are empty and the caller keeps the original answer.
-    pub(crate) fn validate_denial_status(
-        &self,
-        qname: &Name,
-        qtype: RecordType,
-        out: &Message,
-        chain: &[ZoneStep],
-        deadline: Instant,
-    ) -> (SecurityStatus, Vec<Record>) {
-        if self.is_domain_insecure(qname) {
-            return (SecurityStatus::Insecure, Vec::new());
-        }
-        let keys = match self.validated_chain_keys(chain, deadline) {
-            Ok(keys) => keys,
-            Err(status) => return (status, Vec::new()),
-        };
-        self.validate_denial_with_keys(qname, qtype, out, chain, &keys)
-    }
-
-    /// Returns the status and the authority records to keep. The caller overwrites the authority
-    /// section with them so no unvalidated NSEC remains.
-    fn validate_denial_with_keys(
-        &self,
-        qname: &Name,
-        qtype: RecordType,
-        out: &Message,
-        chain: &[ZoneStep],
-        keys: &[onetdns_dnssec::Dnskey],
-    ) -> (SecurityStatus, Vec<Record>) {
-        let Some(apex) = chain.last().map(|step| &step.zone) else {
-            return (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new());
-        };
-        match onetdns_dnssec::validate_denial(
-            qname,
-            qtype,
-            out.header.rcode == ResponseCode::NXDomain.0,
-            &out.authorities,
-            &self.zone_keys(apex, keys),
-            &mut onetdns_dnssec::VerificationBudget::new(),
-        ) {
-            onetdns_dnssec::Denial::Proven { records, opt_out } if opt_out => {
-                (SecurityStatus::Insecure, records)
-            }
-            onetdns_dnssec::Denial::Proven { records, .. } => (SecurityStatus::Secure, records),
-            // RFC 9276 gives a proof too costly to examine its own code.
-            onetdns_dnssec::Denial::Unproven {
-                excessive_nsec3: true,
-            } => (
-                SecurityStatus::Bogus(ede_code::UNSUPPORTED_NSEC3_ITERATIONS),
-                Vec::new(),
-            ),
-            onetdns_dnssec::Denial::Unproven { .. } => {
-                (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new())
-            }
-        }
-    }
-
     #[cfg(unix)]
-    /// For the event-driven path, which cannot issue synchronous queries here: decides only when
-    /// everything is cached. `None` means the caller must fetch the missing DNSKEY first.
+    /// `validate_terminal` for the event-driven path, which cannot issue synchronous queries here:
+    /// decides only when everything is cached. `None` means the caller must fetch the missing
+    /// DNSKEY first.
     pub(crate) fn validate_terminal_without_fetch(
         &self,
         qname: &Name,
         qtype: RecordType,
+        terminal: Terminal,
         msg: &Message,
         chain: &[ZoneStep],
-        positive: bool,
     ) -> Option<(SecurityStatus, Vec<Record>)> {
-        if positive {
-            if let Some(status) = self.answer_status_without_keys(qname, qtype) {
-                return Some((status, Vec::new()));
-            }
-        } else if self.is_domain_insecure(qname) {
-            return Some((SecurityStatus::Insecure, Vec::new()));
+        if let Some(status) = self.status_without_keys(qname, qtype, terminal) {
+            return Some((status, Vec::new()));
         }
         if self.cached_chain_trust(chain).is_none() {
             if !chain
@@ -258,17 +231,9 @@ impl Recursor {
             }
         }
 
-        let keys = match self.validated_chain_keys(chain, Instant::now()) {
-            Ok(keys) => keys,
-            Err(status) => return Some((status, Vec::new())),
-        };
-        Some(if positive {
-            (
-                self.validate_answer_with_keys(qname, qtype, msg, chain, &keys),
-                Vec::new(),
-            )
-        } else {
-            self.validate_denial_with_keys(qname, qtype, msg, chain, &keys)
+        Some(match self.validated_chain_keys(chain, Instant::now()) {
+            Ok(keys) => self.validate_with_keys(qname, qtype, terminal, msg, chain, &keys),
+            Err(status) => (status, Vec::new()),
         })
     }
 }

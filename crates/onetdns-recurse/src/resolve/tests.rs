@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_proto::{Edns, Record};
+use onetdns_proto::{Edns, RData, Record};
 
 use crate::testing::{a_answer, base, dnskey_rec, ecdsa_key, referral, rrsig_rec, spawn_server};
 
@@ -380,6 +380,228 @@ fn resolve_with_ns_collects_delegation() {
         ns.ips.contains(&IpAddr::V4(auth_ip)),
         "NS IP에 auth 글루: {:?}",
         ns.ips
+    );
+}
+
+/// What the event-driven lane answers; it must agree with the sync path.
+#[cfg(unix)]
+fn lane_answer(rec: &Recursor, qname: &Name, qtype: RecordType) -> Message {
+    use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+    let mut lane = Reactor::new(ReactorConfig::default());
+    assert!(matches!(
+        lane.submit(rec, qname.clone(), qtype, 1, Instant::now(), false),
+        SubmitOutcome::Accepted
+    ));
+    match crate::testing::drive_lane(&mut lane, rec) {
+        Some(Completion::Answer(_, msg)) => msg,
+        _ => panic!("레인이 {} 에 답하지 않았습니다", qname.to_ascii_lower()),
+    }
+}
+
+/// The sync path's answer, after checking that the lane gives the same one.
+fn answer(rec: &Recursor, qname: &str, qtype: RecordType) -> Message {
+    let qname = Name::from_str(qname).unwrap();
+    let sync = rec.resolve(&qname, qtype).expect("해석 성공");
+    #[cfg(unix)]
+    {
+        let lane = lane_answer(rec, &qname, qtype);
+        assert_eq!(
+            (lane.header.rcode, lane.header.authentic_data),
+            (sync.header.rcode, sync.header.authentic_data),
+            "{qname:?}: 레인과 동기 경로의 판정이 다릅니다"
+        );
+        assert_eq!(
+            canonical(&lane.answers),
+            canonical(&sync.answers),
+            "{qname:?}: 답이 다릅니다"
+        );
+        assert_eq!(
+            canonical(&lane.authorities),
+            canonical(&sync.authorities),
+            "{qname:?}: 권한 구획이 다릅니다"
+        );
+    }
+    sync
+}
+
+/// Each query mixes the case of its name, and the case comes back in the records.
+#[cfg(unix)]
+fn canonical(section: &[Record]) -> Vec<(String, RecordType, Vec<u8>)> {
+    section
+        .iter()
+        .map(|record| {
+            (
+                record.name.to_ascii_lower(),
+                record.rtype,
+                onetdns_dnssec::canonical_rdata(&record.rdata),
+            )
+        })
+        .collect()
+}
+
+#[test]
+/// NXDOMAIN after a CNAME speaks for the name the chain ends at, so the chain stays in the answer.
+/// `alias.test` is answered as if `www.test` lay in another zone, so the second link is asked for
+/// on its own.
+fn a_cname_to_a_missing_name_keeps_the_chain() {
+    const PORT: u16 = 5440;
+    let child_ip = Ipv4Addr::new(127, 0, 0, 161);
+    spawn_server("127.0.0.160", PORT, move |req| {
+        referral(req, "test", "ns.test", child_ip)
+    });
+    spawn_server("127.0.0.161", PORT, |req| {
+        let name = |text: &str| Name::from_str(text).unwrap();
+        let mut m = base(req);
+        m.header.authoritative = true;
+        match req.questions[0].name.to_ascii_lower().as_str() {
+            "alias.test" => m.answers.push(Record::new(
+                name("alias.test"),
+                300,
+                RData::Cname(name("www.test")),
+            )),
+            asked => {
+                if asked == "www.test" {
+                    m.answers.push(Record::new(
+                        name("www.test"),
+                        300,
+                        RData::Cname(name("gone.test")),
+                    ));
+                }
+                m.header.rcode = ResponseCode::NXDomain.0;
+                m.authorities.push(Record::new(
+                    name("test"),
+                    300,
+                    RData::soa(onetdns_proto::Soa {
+                        mname: name("ns.test"),
+                        rname: name("admin.test"),
+                        serial: 1,
+                        refresh: 3600,
+                        retry: 600,
+                        expire: 86_400,
+                        minimum: 300,
+                    }),
+                ));
+            }
+        }
+        m
+    });
+    let rec = Recursor::new(
+        vec![SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 160)),
+            PORT,
+        )],
+        Duration::from_secs(2),
+    )
+    .with_port(PORT)
+    .with_test_loopback();
+
+    for (qname, chain) in [
+        ("www.test", vec!["www.test"]),
+        ("alias.test", vec!["alias.test", "www.test"]),
+    ] {
+        let resp = answer(&rec, qname, RecordType::A);
+        assert_eq!(resp.header.rcode, ResponseCode::NXDomain.0, "{qname}");
+        assert_eq!(
+            owners_of(&resp.answers, RecordType::CNAME),
+            chain,
+            "{qname}: 없는 이름으로 끝나는 별칭 사슬을 잘랐습니다"
+        );
+    }
+}
+
+fn owners_of(section: &[Record], rtype: RecordType) -> Vec<String> {
+    section
+        .iter()
+        .filter(|record| record.rtype == rtype)
+        .map(|record| record.name.to_ascii_lower())
+        .collect()
+}
+
+#[test]
+/// A validator behind this server checks the same records again, so a secure answer must carry
+/// every proof it validated with: the denial at the end of an alias chain, and the proof that no
+/// closer name exists for each wildcard expansion on the way. A chain with a broken link carries
+/// nothing at all, and the root key sentinel reads the name asked, not the one its aliases reach.
+fn a_signed_chain_keeps_its_proofs() {
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let a = |owner: &str| Record::new(name(owner), 300, RData::A(Ipv4Addr::new(192, 0, 2, 7)));
+    let cname =
+        |owner: &str, target: &str| Record::new(name(owner), 300, RData::Cname(name(target)));
+    let (root, anchor) = crate::testing::spawn_signed_test_zone(
+        5441,
+        ["127.0.0.162", "127.0.0.163"],
+        &[
+            cname("www.test", "gone.test"),
+            a("*.wild.test"),
+            cname("*.alias.test", "host.test"),
+            a("host.test"),
+            cname("bad.test", "stripped.test"),
+        ],
+        &[a("stripped.test")],
+    );
+    let tag = anchor.key_tag;
+    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+        .with_port(5441)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor]);
+
+    let dangling = answer(&rec, "www.test", RecordType::A);
+    assert_eq!(dangling.header.rcode, ResponseCode::NXDomain.0);
+    assert!(
+        dangling.header.authentic_data,
+        "서명된 CNAME 과 그 대상의 부재 증명을 검증하지 못했습니다"
+    );
+    assert_eq!(
+        owners_of(&dangling.answers, RecordType::CNAME),
+        ["www.test"]
+    );
+    assert_eq!(owners_of(&dangling.authorities, RecordType::SOA), ["test"]);
+
+    let wildcard = answer(&rec, "x.wild.test", RecordType::A);
+    assert!(wildcard.header.authentic_data);
+    assert_eq!(owners_of(&wildcard.answers, RecordType::A), ["x.wild.test"]);
+    assert_eq!(
+        owners_of(&wildcard.authorities, RecordType::NSEC).len(),
+        1,
+        "와일드카드 답에서 증명을 지웠습니다"
+    );
+
+    let chained = answer(&rec, "a.alias.test", RecordType::A);
+    assert!(chained.header.authentic_data);
+    assert_eq!(
+        owners_of(&chained.answers, RecordType::CNAME),
+        ["a.alias.test"]
+    );
+    assert_eq!(owners_of(&chained.answers, RecordType::A), ["host.test"]);
+    assert_eq!(
+        owners_of(&chained.authorities, RecordType::NSEC).len(),
+        1,
+        "와일드카드로 확장한 별칭의 증명을 지웠습니다"
+    );
+    assert!(
+        chained
+            .authorities
+            .iter()
+            .all(|record| matches!(record.rtype, RecordType::NSEC | RecordType::RRSIG)),
+        "검증하지 않은 레코드가 권한 구획에 남았습니다"
+    );
+
+    let broken = answer(&rec, "bad.test", RecordType::A);
+    assert_eq!(broken.header.rcode, ResponseCode::ServFail.0);
+    assert!(
+        broken.answers.is_empty() && broken.authorities.is_empty(),
+        "검증에 실패한 사슬의 레코드를 SERVFAIL 에 실었습니다"
+    );
+
+    let sentinel = |kind: &str| {
+        let qname = format!("root-key-sentinel-{kind}-ta-{tag:05}.alias.test");
+        answer(&rec, &qname, RecordType::A).header
+    };
+    assert!(sentinel("is").authentic_data);
+    assert_eq!(
+        sentinel("not").rcode,
+        ResponseCode::ServFail.0,
+        "별칭을 따라간 질의에서 root key sentinel 을 건너뛰었습니다"
     );
 }
 

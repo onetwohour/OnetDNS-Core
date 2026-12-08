@@ -8,6 +8,8 @@ use onetdns_proto::{Message, Name, RData, RecordType};
 
 use super::session::{Session, SessionEnd};
 use super::{AwaitingKeys, Completion, Parked, Reactor, RootCtx, Slot, SlotKind, MAX_KEY_FETCHES};
+use crate::response::{sanitize_terminal_response, Terminal};
+use crate::validate::{bogus_servfail, SecurityStatus};
 use crate::Recursor;
 
 /// Result of `settle`.
@@ -103,13 +105,20 @@ impl Reactor {
                             };
                             if hops < limit {
                                 if validating {
-                                    let Some((status, _)) = r.validate_terminal_without_fetch(
-                                        &hop.owner, hop.atype, &final_msg, chain, true,
-                                    ) else {
+                                    let Some((status, mut proof)) = r
+                                        .validate_terminal_without_fetch(
+                                            &hop.owner,
+                                            hop.atype,
+                                            Terminal::Answer,
+                                            &final_msg,
+                                            chain,
+                                        )
+                                    else {
                                         self.retry_root(&root, out);
                                         return;
                                     };
                                     root.acc_status = root.acc_status.combine(status);
+                                    root.acc_proofs.append(&mut proof);
                                 }
 
                                 root.acc_answers.append(&mut hop.records);
@@ -130,16 +139,14 @@ impl Reactor {
                             self.fail_root(&root, &over, out);
                             return;
                         }
-                        let positive = final_msg.header.rcode
-                            == onetdns_proto::ResponseCode::NoError.0
-                            && crate::response::has_direct_qtype_answer(&final_msg, qname, qtype);
+                        let terminal = Terminal::of(&final_msg, qname, qtype);
                         let ns_budget = slot.ns_budget;
                         self.complete_terminal(
                             r,
                             slot.session,
                             root,
                             final_msg,
-                            positive,
+                            terminal,
                             0,
                             Vec::new(),
                             ns_budget,
@@ -207,15 +214,17 @@ impl Reactor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// Finalizes the answer for its requesters. When validation needs keys that are missing, parks
-    /// here and fetches them, since the lane cannot query inline like the sync path.
+    /// Finalizes the answer for its requesters, in the order the sync path does: the end is
+    /// validated and trimmed, the aliases go in front, and only then is the whole chain judged.
+    /// When validation needs keys that are missing, parks here and fetches them, since the lane
+    /// cannot query inline like the sync path.
     pub(super) fn complete_terminal(
         &mut self,
         r: &Recursor,
         session: Session,
         mut root: RootCtx,
         mut msg: Message,
-        positive: bool,
+        terminal: Terminal,
         fetches: usize,
         tried: Vec<Vec<u8>>,
         ns_budget: usize,
@@ -225,6 +234,7 @@ impl Reactor {
         msg.header.authentic_data = false;
 
         msg.header.authoritative = false;
+        let mut status = SecurityStatus::Insecure;
         if r.is_validating() {
             let chain = &session.state.chain;
             if let Some((zone, servers)) = r.first_chain_zone_missing_dnskey(chain, &tried) {
@@ -240,7 +250,7 @@ impl Reactor {
                         parked: None,
                         awaiting: Some(Box::new(AwaitingKeys {
                             msg,
-                            positive,
+                            terminal,
                             fetches: fetches + 1,
                             tried,
                         })),
@@ -265,43 +275,39 @@ impl Reactor {
                 self.retry_root(&root, out);
                 return;
             }
-            let Some((status, proof)) = r.validate_terminal_without_fetch(
+            let Some((end, proof)) = r.validate_terminal_without_fetch(
                 &session.qname,
                 session.qtype,
+                terminal,
                 &msg,
                 chain,
-                positive,
             ) else {
                 self.retry_root(&root, out);
                 return;
             };
-            if !proof.is_empty() {
+            if end == SecurityStatus::Secure {
                 msg.authorities = proof;
             }
-            match root.acc_status.combine(status) {
-                crate::validate::SecurityStatus::Secure => msg.header.authentic_data = true,
-                crate::validate::SecurityStatus::Bogus(ede) if !r.permissive => {
-                    msg = crate::validate::bogus_servfail(&msg, ede)
-                }
-                _ => {}
-            }
+            status = root.acc_status.combine(end);
         }
 
-        crate::response::sanitize_terminal_response(
+        sanitize_terminal_response(
             &mut msg,
             &session.qname,
             session.qtype,
-            positive,
+            terminal,
             session.state.chain.last().map(|step| &step.zone),
         );
-        if r.is_validating() {
-            r.apply_sentinel(&session.qname, session.qtype, &mut msg);
+        root.acc_answers.append(&mut msg.answers);
+        msg.answers = root.acc_answers;
+        root.acc_proofs.append(&mut msg.authorities);
+        msg.authorities = root.acc_proofs;
+        match status {
+            SecurityStatus::Secure => msg.header.authentic_data = true,
+            SecurityStatus::Bogus(ede) if !r.permissive => msg = bogus_servfail(&msg, ede),
+            _ => {}
         }
-        if !root.acc_answers.is_empty() {
-            let mut all = std::mem::take(&mut root.acc_answers);
-            all.extend(msg.answers);
-            msg.answers = all;
-        }
+        r.apply_sentinel(&root.qname, session.qtype, &mut msg);
         for f in &root.followers {
             out.push(Completion::Answer(*f, msg.clone()));
             self.completed += 1;
