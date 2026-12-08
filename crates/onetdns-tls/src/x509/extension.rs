@@ -91,135 +91,142 @@ pub(super) fn parse_extensions(ext_data: &[u8]) -> Result<ParsedExt, TlsError> {
     for Extension {
         oid,
         critical,
-        value: val,
+        value,
     } in extensions(exts)?
     {
-        let known = oid == OID_SAN
-            || oid == OID_BASIC_CONSTRAINTS
-            || oid == OID_KEY_USAGE
-            || oid == OID_EKU
-            || oid == OID_NAME_CONSTRAINTS
-            || oid == OID_AIA
-            || oid == OID_CRL_DP;
-        if critical && !known {
-            return Err(TlsError::BadCert);
-        }
         if oid == OID_SAN {
-            let names = only_value(val, der::SEQUENCE)?;
-            let mut g = Der::new(names);
-            while !g.is_empty() {
-                let name = g.next()?;
-                if name.tag == 0x82 {
-                    // dNSName is an IA5String. Taking a non-ASCII value as a name would pass
-                    // certificates other verifiers reject.
-                    if !name.value.is_ascii() {
-                        return Err(TlsError::BadCert);
-                    }
-                    let s = std::str::from_utf8(name.value).map_err(|_| TlsError::BadCert)?;
-                    out.san_dns.push(s.to_string());
-                } else if name.tag == 0x87 {
-                    match name.value {
-                        [a, b, c, d] => out.san_ip.push(IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d))),
-                        bytes if bytes.len() == 16 => {
-                            let mut raw = [0u8; 16];
-                            raw.copy_from_slice(bytes);
-                            out.san_ip.push(IpAddr::V6(Ipv6Addr::from(raw)));
-                        }
-                        _ => return Err(TlsError::BadCert),
-                    }
-                }
-            }
+            parse_subject_alt_names(value, &mut out)?;
         } else if oid == OID_BASIC_CONSTRAINTS {
-            // cA BOOLEAN DEFAULT FALSE, then pathLenConstraint INTEGER (0..MAX) OPTIONAL, and
-            // nothing else. Passing other orders, duplicates, or unknown values would read it
-            // differently from other verifiers.
-            let mut outer = Der::new(val);
-            let seq = outer.expect(der::SEQUENCE)?;
-            if !outer.is_empty() {
-                return Err(TlsError::BadCert);
-            }
-            let mut b = Der::new(seq);
-            let mut field = if b.is_empty() { None } else { Some(b.next()?) };
-            if let Some(t) = field.filter(|t| t.tag == der::BOOLEAN) {
-                out.is_ca = der::boolean_value(t.value)?;
-                field = if b.is_empty() { None } else { Some(b.next()?) };
-            }
-            if let Some(t) = field {
-                if t.tag != der::INTEGER {
-                    return Err(TlsError::BadCert);
-                }
-                out.path_len = Some(der::uint_value(t.value)?);
-            }
-            if !b.is_empty() {
-                return Err(TlsError::BadCert);
-            }
+            parse_basic_constraints(value, &mut out)?;
         } else if oid == OID_KEY_USAGE {
-            let bs = only_value(val, der::BIT_STRING)?;
-            out.key_usage = Some(decode_key_usage(bit_string_bytes(bs)?));
+            let bits = only_value(value, der::BIT_STRING)?;
+            out.key_usage = Some(decode_key_usage(bit_string_bytes(bits)?));
         } else if oid == OID_EKU {
-            let seq = only_value(val, der::SEQUENCE)?;
-            let mut k = Der::new(seq);
-            let mut server_auth = false;
-            let mut client_auth = false;
-            while !k.is_empty() {
-                let purpose = k.expect(der::OID)?;
-                if purpose == EKU_SERVER_AUTH || purpose == EKU_ANY {
-                    server_auth = true;
-                }
-                if purpose == EKU_CLIENT_AUTH || purpose == EKU_ANY {
-                    client_auth = true;
-                }
-                if purpose == EKU_OCSP_SIGNING {
-                    out.eku_ocsp_signing = true;
-                }
-            }
-            out.eku_server_auth = Some(server_auth);
-            out.eku_client_auth = Some(client_auth);
+            parse_extended_key_usage(value, &mut out)?;
         } else if oid == OID_NAME_CONSTRAINTS {
-            let seq = only_value(val, der::SEQUENCE)?;
-            let mut nc = Der::new(seq);
-            let mut constraints = NameConstraints::default();
-            while !nc.is_empty() {
-                let t = nc.next()?;
-                if t.tag == der::context(0) {
-                    parse_name_subtrees(
-                        t.value,
-                        &mut constraints.permitted_dns,
-                        &mut constraints.permitted_ip,
-                    )?;
-                } else if t.tag == der::context(1) {
-                    parse_name_subtrees(
-                        t.value,
-                        &mut constraints.excluded_dns,
-                        &mut constraints.excluded_ip,
-                    )?;
-                }
-            }
-            out.name_constraints = Some(constraints);
+            out.name_constraints = Some(parse_name_constraints(value)?);
         } else if oid == OID_AIA {
-            let seq = only_value(val, der::SEQUENCE)?;
-            let mut a = Der::new(seq);
-            while !a.is_empty() {
-                let Ok(adv) = a.expect(der::SEQUENCE) else {
-                    break;
-                };
-                let mut ad = Der::new(adv);
-                let Ok(method) = ad.expect(der::OID) else {
-                    continue;
-                };
-                let Ok(loc) = ad.next() else { continue };
-
-                if method == OID_AD_OCSP && loc.tag == 0x86 {
-                    if let Ok(s) = std::str::from_utf8(loc.value) {
-                        out.ocsp_urls.push(s.to_string());
-                    }
-                }
-            }
+            collect_ocsp_urls(value, &mut out.ocsp_urls)?;
         } else if oid == OID_CRL_DP {
-            collect_uris(val, &mut out.crl_urls);
+            collect_uris(value, &mut out.crl_urls);
+        } else if critical {
+            return Err(TlsError::BadCert);
         }
     }
     Ok(out)
+}
+
+fn parse_subject_alt_names(value: &[u8], out: &mut ParsedExt) -> Result<(), TlsError> {
+    let mut g = Der::new(only_value(value, der::SEQUENCE)?);
+    while !g.is_empty() {
+        let name = g.next()?;
+        if name.tag == 0x82 {
+            // dNSName is an IA5String. Taking a non-ASCII value as a name would pass
+            // certificates other verifiers reject.
+            if !name.value.is_ascii() {
+                return Err(TlsError::BadCert);
+            }
+            let s = std::str::from_utf8(name.value).map_err(|_| TlsError::BadCert)?;
+            out.san_dns.push(s.to_string());
+        } else if name.tag == 0x87 {
+            match name.value {
+                [a, b, c, d] => out.san_ip.push(IpAddr::V4(Ipv4Addr::new(*a, *b, *c, *d))),
+                bytes if bytes.len() == 16 => {
+                    let mut raw = [0u8; 16];
+                    raw.copy_from_slice(bytes);
+                    out.san_ip.push(IpAddr::V6(Ipv6Addr::from(raw)));
+                }
+                _ => return Err(TlsError::BadCert),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// cA BOOLEAN DEFAULT FALSE, then pathLenConstraint INTEGER (0..MAX) OPTIONAL, and nothing else.
+/// Passing other orders, duplicates, or unknown values would read it differently from other
+/// verifiers.
+fn parse_basic_constraints(value: &[u8], out: &mut ParsedExt) -> Result<(), TlsError> {
+    let mut b = Der::new(only_value(value, der::SEQUENCE)?);
+    let mut field = if b.is_empty() { None } else { Some(b.next()?) };
+    if let Some(t) = field.filter(|t| t.tag == der::BOOLEAN) {
+        out.is_ca = der::boolean_value(t.value)?;
+        field = if b.is_empty() { None } else { Some(b.next()?) };
+    }
+    if let Some(t) = field {
+        if t.tag != der::INTEGER {
+            return Err(TlsError::BadCert);
+        }
+        out.path_len = Some(der::uint_value(t.value)?);
+    }
+    if !b.is_empty() {
+        return Err(TlsError::BadCert);
+    }
+    Ok(())
+}
+
+fn parse_extended_key_usage(value: &[u8], out: &mut ParsedExt) -> Result<(), TlsError> {
+    let mut k = Der::new(only_value(value, der::SEQUENCE)?);
+    let mut server_auth = false;
+    let mut client_auth = false;
+    while !k.is_empty() {
+        let purpose = k.expect(der::OID)?;
+        if purpose == EKU_SERVER_AUTH || purpose == EKU_ANY {
+            server_auth = true;
+        }
+        if purpose == EKU_CLIENT_AUTH || purpose == EKU_ANY {
+            client_auth = true;
+        }
+        if purpose == EKU_OCSP_SIGNING {
+            out.eku_ocsp_signing = true;
+        }
+    }
+    out.eku_server_auth = Some(server_auth);
+    out.eku_client_auth = Some(client_auth);
+    Ok(())
+}
+
+fn parse_name_constraints(value: &[u8]) -> Result<NameConstraints, TlsError> {
+    let mut nc = Der::new(only_value(value, der::SEQUENCE)?);
+    let mut constraints = NameConstraints::default();
+    while !nc.is_empty() {
+        let t = nc.next()?;
+        if t.tag == der::context(0) {
+            parse_name_subtrees(
+                t.value,
+                &mut constraints.permitted_dns,
+                &mut constraints.permitted_ip,
+            )?;
+        } else if t.tag == der::context(1) {
+            parse_name_subtrees(
+                t.value,
+                &mut constraints.excluded_dns,
+                &mut constraints.excluded_ip,
+            )?;
+        }
+    }
+    Ok(constraints)
+}
+
+fn collect_ocsp_urls(value: &[u8], out: &mut Vec<String>) -> Result<(), TlsError> {
+    let mut a = Der::new(only_value(value, der::SEQUENCE)?);
+    while !a.is_empty() {
+        let Ok(adv) = a.expect(der::SEQUENCE) else {
+            break;
+        };
+        let mut ad = Der::new(adv);
+        let Ok(method) = ad.expect(der::OID) else {
+            continue;
+        };
+        let Ok(loc) = ad.next() else { continue };
+
+        if method == OID_AD_OCSP && loc.tag == 0x86 {
+            if let Ok(s) = std::str::from_utf8(loc.value) {
+                out.push(s.to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_uris(data: &[u8], out: &mut Vec<String>) {
@@ -440,12 +447,38 @@ mod tests {
         let trailing = tlv(der::SEQUENCE, &tlv(der::SEQUENCE, &trailing));
         assert!(parse_extensions(&trailing).is_err(), "extnValue 뒤의 값");
 
-        let mut value_tail = empty_seq.clone();
-        value_tail.extend(tlv(der::NULL, &[]));
-        assert!(
-            parse_extensions(&one_extension(OID_BASIC_CONSTRAINTS, None, &value_tail)).is_err(),
-            "extnValue 안에서 SEQUENCE 뒤의 값"
-        );
+        let empty_bits = tlv(der::BIT_STRING, &[0x00]);
+        for (oid, value) in [
+            (OID_SAN, &empty_seq),
+            (OID_BASIC_CONSTRAINTS, &empty_seq),
+            (OID_KEY_USAGE, &empty_bits),
+            (OID_EKU, &empty_seq),
+            (OID_NAME_CONSTRAINTS, &empty_seq),
+            (OID_AIA, &empty_seq),
+        ] {
+            assert!(
+                parse_extensions(&one_extension(oid, None, value)).is_ok(),
+                "{oid:02x?}"
+            );
+            let mut tail = value.clone();
+            tail.extend(tlv(der::NULL, &[]));
+            assert!(
+                parse_extensions(&one_extension(oid, None, &tail)).is_err(),
+                "extnValue 안에서 값 뒤에 붙은 NULL {oid:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    /// It may limit what the certificate allows, and skipping it would drop that limit.
+    fn unknown_critical_extension_rejected() {
+        let unknown = [0x2a, 0x03, 0x04];
+        let empty_seq = tlv(der::SEQUENCE, &[]);
+        let with_critical =
+            |critical| parse_extensions(&one_extension(&unknown, critical, &empty_seq));
+        assert!(with_critical(None).is_ok());
+        assert!(with_critical(Some(&[0x00])).is_ok());
+        assert!(with_critical(Some(&[0xFF])).is_err());
     }
 
     #[test]
