@@ -5,9 +5,10 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use onetdns_core::{KeyCounts, SnapshotCell};
+use onetdns_core::{BoundedMap, KeyCounts, Sharded, SnapshotCell};
 
 /// Capacity per shard of a `ReadMostly` while it has fewer than the maximum.
 const READ_MOSTLY_PER_SHARD: usize = 256;
@@ -246,6 +247,61 @@ impl<V> ReadMostly<V> {
     }
 }
 
+/// A `ReadMostly` of at most `capacity` keys. A read marks its entry used without a lock, writing
+/// only the first time after each eviction pass, and eviction gives a used entry another round, as
+/// `BoundedMap` does for the reads it sees.
+pub(crate) struct BoundedReadMostly<V> {
+    map: ReadMostly<Marked<V>>,
+    /// The stored keys in eviction order. A key's writes to `map` happen under its shard here.
+    order: Sharded<BoundedMap<Box<[u8]>, ()>>,
+}
+
+struct Marked<V> {
+    value: V,
+    used: AtomicBool,
+}
+
+impl<V> BoundedReadMostly<V> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            map: ReadMostly::new(capacity),
+            order: Sharded::maps(capacity),
+        }
+    }
+
+    pub(crate) fn with<R>(&self, key: &[u8], read: impl FnOnce(&V) -> R) -> Option<R> {
+        self.map.with(key, |entry| {
+            if !entry.used.load(Ordering::Relaxed) {
+                entry.used.store(true, Ordering::Relaxed);
+            }
+            read(&entry.value)
+        })
+    }
+
+    pub(crate) fn insert(&self, key: &[u8], value: V) {
+        let mut order = self.order.lock(key);
+        if !order.contains_key(key) && order.len() >= order.cap() {
+            let map = &self.map;
+            let evicted = order.evict_with(|stored, _| {
+                map.with(stored, |entry| entry.used.swap(false, Ordering::Relaxed))
+                    .unwrap_or(false)
+            });
+            if let Some((evicted, ())) = evicted {
+                self.map.remove(&evicted);
+            }
+        }
+        order.put(key.into(), ());
+        let used = AtomicBool::new(false);
+        self.map.insert(key, Arc::new(Marked { value, used }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +419,23 @@ mod tests {
             "빈 가지는 잘려 나가야 합니다"
         );
         assert_eq!(map.present.total(), 0);
+    }
+
+    #[test]
+    fn a_bounded_map_keeps_what_reads_use() {
+        let map = BoundedReadMostly::new(64);
+        let hot = u32::MAX.to_be_bytes();
+        map.insert(&hot, u32::MAX);
+        for key in 0..4_096u32 {
+            assert_eq!(map.with(&hot, |value| *value), Some(u32::MAX));
+            map.insert(&key.to_be_bytes(), key);
+            assert!(map.len() <= 64, "상한을 넘었습니다: {}", map.len());
+        }
+        assert_eq!(
+            map.with(&hot, |value| *value),
+            Some(u32::MAX),
+            "계속 읽히는 항목이 새로 쓰인 항목들에 밀려났습니다"
+        );
+        assert_eq!(map.with(&0u32.to_be_bytes(), |value| *value), None);
     }
 }

@@ -3,14 +3,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
     answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, outcome_to_option,
     retarget_message, suffix_starts, with_dnssec_records,
 };
-use crate::cache::ReadMostly;
+use crate::cache::BoundedReadMostly;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 #[derive(Clone)]
@@ -26,10 +25,7 @@ pub struct BelowNxdomainLayer {
     inner: Arc<dyn Resolver>,
     /// Keyed by `name_class_key`. Read for every ancestor of every query, so reads take no lock;
     /// an expired entry is skipped there and replaced or evicted by a later write.
-    nx: ReadMostly<BelowNxEntry>,
-    /// The stored keys, for evicting when full. A key's writes
-    /// to `nx` happen under its shard here.
-    written: Sharded<BoundedMap<Box<[u8]>, ()>>,
+    nx: BoundedReadMostly<BelowNxEntry>,
     neg_min_ttl: u32,
     neg_max_ttl: u32,
 }
@@ -38,11 +34,9 @@ const MAX_BELOW_NX_PROOF_RECORDS: usize = 16;
 
 impl BelowNxdomainLayer {
     pub fn new(inner: Arc<dyn Resolver>, cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
-        let cap = cap.max(1);
         BelowNxdomainLayer {
             inner,
-            nx: ReadMostly::new(cap),
-            written: Sharded::maps(cap),
+            nx: BoundedReadMostly::new(cap),
             neg_min_ttl,
             neg_max_ttl,
         }
@@ -237,14 +231,7 @@ impl BelowNxdomainLayer {
                     expiry: Instant::now() + Duration::from_secs(u64::from(ttl)),
                     proof: proof.into(),
                 };
-                let mut written = self.written.lock(key);
-                if !written.contains_key(key) && written.len() >= written.cap() {
-                    if let Some((evicted, ())) = written.evict() {
-                        self.nx.remove(&evicted);
-                    }
-                }
-                written.put(key.into(), ());
-                self.nx.insert(key, Arc::new(entry));
+                self.nx.insert(key, entry);
             }
         }
     }
@@ -272,10 +259,10 @@ mod tests {
         let key = name_class_key(&first, DnsClass::IN, &mut key).unwrap();
         layer.nx.insert(
             key,
-            Arc::new(BelowNxEntry {
+            BelowNxEntry {
                 expiry: Instant::now() + Duration::from_secs(60),
                 proof: Arc::from(vec![soa_record("example")]),
-            }),
+            },
         );
 
         let first_child = Name::from_labels(vec![b"child".to_vec(), vec![0xff]]).unwrap();
@@ -512,7 +499,10 @@ mod tests {
         let gone = Name::from_str("gone.example").unwrap();
         let mut key = [0u8; 257];
         let key = name_class_key(&gone, DnsClass::IN, &mut key).unwrap();
-        let entry = layer.nx.get(key).expect("below-NXDOMAIN 저장");
+        let entry = layer
+            .nx
+            .with(key, BelowNxEntry::clone)
+            .expect("below-NXDOMAIN 저장");
         assert_eq!(
             entry
                 .proof
