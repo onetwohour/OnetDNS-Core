@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use onetdns_config::Config;
 
+use super::signing::ZoneKeyReload;
 use crate::threads::sleep_or_shutdown;
-use crate::zone_signing::ZoneKeyReload;
 
 /// For zone files named directly in the config; same as the directory watch.
 const ZONE_FILE_WATCH_SECS: u64 = 10;

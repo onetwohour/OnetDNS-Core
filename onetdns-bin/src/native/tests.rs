@@ -240,7 +240,7 @@ pub(crate) fn shaped_server(with_wire: bool) -> NativeServer {
     );
     if with_wire {
         server.with_wire_fast_path(Some((
-            crate::wirecache::WireEntryFactory::new(0, 86_400),
+            crate::cache::wire::WireEntryFactory::new(0, 86_400),
             cache,
         )))
     } else {
@@ -312,12 +312,12 @@ fn wait_for_event(stats: &onetdns_control::Stats, name: &str) -> onetdns_control
     }
 }
 
-fn video_names() -> Arc<crate::layers::TrackedDomains> {
-    Arc::new(crate::layers::TrackedDomains::new(&["video.example".to_string()]).unwrap())
+fn video_names() -> Arc<crate::resolver::layers::TrackedDomains> {
+    Arc::new(crate::resolver::layers::TrackedDomains::new(&["video.example".to_string()]).unwrap())
 }
 
-fn lan_lease_scope() -> crate::layers::LeaseNameScope {
-    crate::layers::LeaseNameScope::new(
+fn lan_lease_scope() -> crate::resolver::layers::LeaseNameScope {
+    crate::resolver::layers::LeaseNameScope::new(
         "lan",
         Ipv4Addr::new(192, 168, 1, 1),
         Ipv4Addr::new(255, 255, 255, 0),

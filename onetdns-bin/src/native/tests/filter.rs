@@ -3,14 +3,16 @@
 use super::*;
 
 fn server_local_only(domain_needed: bool, bogus_priv: bool, empty_zones: bool) -> NativeServer {
-    let names = Arc::new(crate::layers::LocalOnlyNames::new(
+    let names = Arc::new(crate::resolver::layers::LocalOnlyNames::new(
         domain_needed,
         bogus_priv,
         empty_zones,
     ));
     let ttl = Arc::new(std::sync::atomic::AtomicU32::new(60));
     server_with_chain("", move |base| {
-        Arc::new(crate::layers::LocalOnlyLayer::new(base, names, ttl))
+        Arc::new(crate::resolver::layers::LocalOnlyLayer::new(
+            base, names, ttl,
+        ))
     })
 }
 
@@ -656,13 +658,17 @@ fn local_answers_win_over_the_local_only_cut() {
     let local: Arc<dyn Resolver> = Arc::new(StaticAnswer {
         name: ApName::from_str("nas.home.arpa").unwrap(),
     });
-    let names = Arc::new(crate::layers::LocalOnlyNames::new(true, true, true));
+    let names = Arc::new(crate::resolver::layers::LocalOnlyNames::new(
+        true, true, true,
+    ));
     let ttl = Arc::new(std::sync::atomic::AtomicU32::new(60));
     let base: Arc<dyn Resolver> = Arc::new(NativeBackend::Forward(Forwarder::new(
         vec![mock_upstream()],
         Duration::from_secs(2),
     )));
-    let cut: Arc<dyn Resolver> = Arc::new(crate::layers::LocalOnlyLayer::new(base, names, ttl));
+    let cut: Arc<dyn Resolver> = Arc::new(crate::resolver::layers::LocalOnlyLayer::new(
+        base, names, ttl,
+    ));
     let engine = onetdns_filter::build_from_str("", "", BlockResponse::NxDomain);
     let server = NativeServer::new(
         shared_filter(SnapshotCell::from_pointee(engine)),
@@ -734,7 +740,7 @@ fn each_answered_query_counts_its_rule_once() {
         60,
     )
     .with_wire_fast_path(Some((
-        crate::wirecache::WireEntryFactory::new(0, 86_400),
+        crate::cache::wire::WireEntryFactory::new(0, 86_400),
         cache,
     )));
     let hits = |rule: &str| {

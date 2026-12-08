@@ -4,9 +4,9 @@
 use onetdns_authority::source::SourceDigest;
 use onetdns_core::MutexExt;
 
+use super::notify::NotifySender;
+use super::signing::ZoneSigningCtx;
 use super::{serial_gt, swap_zone, ZoneJournalMap, ZoneJournals};
-use crate::notify::NotifySender;
-use crate::zone_signing::ZoneSigningCtx;
 
 pub(crate) struct ZoneApplyResult {
     pub(crate) origin: String,

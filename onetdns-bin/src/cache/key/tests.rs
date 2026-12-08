@@ -125,7 +125,7 @@ fn wire_and_structured_cache_keys_agree() {
 
     for (label, request) in cases {
         let packet = request.try_encode().unwrap();
-        let scanned = crate::wirecache::scan_query(&packet)
+        let scanned = crate::cache::wire::scan_query(&packet)
             .unwrap_or_else(|| panic!("{label}: 무할당 경로가 이 질의를 읽지 못했습니다"));
         let structured = FlightKey::from_request(&request)
             .unwrap_or_else(|| panic!("{label}: 구조화 키를 만들지 못했습니다"));
@@ -163,7 +163,7 @@ fn wire_scanner_accepts_only_what_the_structured_key_accepts() {
     let mut accepted = 0usize;
     let mut rejected = 0usize;
     let mut check = |packet: &[u8]| {
-        let Some(scanned) = crate::wirecache::scan_query(packet) else {
+        let Some(scanned) = crate::cache::wire::scan_query(packet) else {
             rejected += 1;
             return;
         };

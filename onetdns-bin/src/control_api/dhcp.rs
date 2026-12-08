@@ -1,7 +1,7 @@
 //! Management API: DHCP leases and static reservations.
 
 use super::*;
-use crate::dhcp::LeasePool;
+use crate::edge::dhcp::LeasePool;
 use crate::edge::{
     apply_lease_sync, apply_static_add, apply_static_remove, leases_json, static_reservations_json,
 };

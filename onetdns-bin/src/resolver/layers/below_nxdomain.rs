@@ -1,0 +1,575 @@
+//! RFC 8020: answers names below an NXDOMAIN name with a synthesized NXDOMAIN.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use onetdns_core::{BoundedMap, Sharded};
+use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
+
+use super::{
+    answer_message, is_zone_ancestor, name_class_key, nsec3_has_optout, outcome_to_option,
+    retarget_message, suffix_starts, with_dnssec_records,
+};
+use crate::cache::ReadMostly;
+use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+
+#[derive(Clone)]
+struct BelowNxEntry {
+    expiry: Instant,
+    /// Copied as is into synthesized answers.
+    proof: Arc<[Record]>,
+}
+
+/// When a name does not exist, no name below it can, so one confirmed NXDOMAIN answers every query
+/// below it without asking upstream.
+pub struct BelowNxdomainLayer {
+    inner: Arc<dyn Resolver>,
+    /// Keyed by `name_class_key`. Read for every ancestor of every query, so reads take no lock;
+    /// an expired entry is skipped there and replaced or evicted by a later write.
+    nx: ReadMostly<BelowNxEntry>,
+    /// The stored keys, for evicting when full. A key's writes
+    /// to `nx` happen under its shard here.
+    written: Sharded<BoundedMap<Box<[u8]>, ()>>,
+    neg_min_ttl: u32,
+    neg_max_ttl: u32,
+}
+
+const MAX_BELOW_NX_PROOF_RECORDS: usize = 16;
+
+impl BelowNxdomainLayer {
+    pub fn new(inner: Arc<dyn Resolver>, cap: usize, neg_min_ttl: u32, neg_max_ttl: u32) -> Self {
+        let cap = cap.max(1);
+        BelowNxdomainLayer {
+            inner,
+            nx: ReadMostly::new(cap),
+            written: Sharded::maps(cap),
+            neg_min_ttl,
+            neg_max_ttl,
+        }
+    }
+
+    /// The nearest ancestor below the root with an NXDOMAIN on record.
+    fn ancestor_nx(&self, qname: &Name, qclass: DnsClass) -> Option<BelowNxEntry> {
+        let mut key = [0u8; 257];
+        let key = name_class_key(qname, qclass, &mut key)?;
+        let now = Instant::now();
+        for start in suffix_starts(key).skip(1) {
+            let ancestor = &key[start..];
+            if ancestor[0] == 0 {
+                break;
+            }
+            let found = self.nx.with(ancestor, |entry| {
+                (entry.expiry > now).then(|| entry.clone())
+            });
+            if let Some(entry) = found.flatten() {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// A validating client accepts the synthesized answer only when the proof also covers the
+    /// queried name; any other proof makes it reject the answer.
+    fn authenticated_proof(
+        response: &Message,
+        denied_name: &Name,
+        qclass: DnsClass,
+    ) -> Option<Vec<Record>> {
+        let mut relevant_soa = response.authorities.iter().filter(|record| {
+            record.class == qclass
+                && record.rtype == RecordType::SOA
+                && is_zone_ancestor(&record.name, denied_name)
+        });
+        let soa = relevant_soa.next()?;
+        if relevant_soa.next().is_some() {
+            return None;
+        }
+        let apex = &soa.name;
+        let mut proof: Vec<Record> = response
+            .authorities
+            .iter()
+            .filter(|record| {
+                record.class == qclass
+                    && match record.rtype {
+                        RecordType::SOA => record.name.eq_ignore_case(apex),
+                        RecordType::NSEC | RecordType::NSEC3 => {
+                            is_zone_ancestor(apex, &record.name)
+                        }
+                        _ => false,
+                    }
+            })
+            .cloned()
+            .collect();
+        let data_len = proof.len();
+        if !(2..=MAX_BELOW_NX_PROOF_RECORDS).contains(&data_len) {
+            return None;
+        }
+        let now = onetdns_core::unix_now() as u32;
+        let signatures: Vec<Record> = response
+            .authorities
+            .iter()
+            .filter(|record| {
+                if record.class != qclass || record.rtype != RecordType::RRSIG {
+                    return false;
+                }
+                let Some(signature) = onetdns_dnssec::Rrsig::from_record(record) else {
+                    return false;
+                };
+                onetdns_dnssec::rrsig_time_valid(&signature, now)
+                    && proof[..data_len].iter().any(|covered| {
+                        covered.name.eq_ignore_case(&record.name)
+                            && covered.rtype.0 == signature.type_covered
+                    })
+            })
+            .cloned()
+            .collect();
+        proof.extend(signatures);
+        if proof.len() > MAX_BELOW_NX_PROOF_RECORDS
+            || proof[..data_len].iter().any(|covered| {
+                !proof[data_len..].iter().any(|signature_record| {
+                    onetdns_dnssec::Rrsig::from_record(signature_record).is_some_and(|signature| {
+                        covered.name.eq_ignore_case(&signature_record.name)
+                            && covered.rtype.0 == signature.type_covered
+                    })
+                })
+            })
+        {
+            return None;
+        }
+        let nsec: Vec<Record> = proof[..data_len]
+            .iter()
+            .filter(|record| record.rtype == RecordType::NSEC)
+            .cloned()
+            .collect();
+        let nsec3: Vec<Record> = proof[..data_len]
+            .iter()
+            .filter(|record| record.rtype == RecordType::NSEC3)
+            .cloned()
+            .collect();
+        if !onetdns_dnssec::prove_name_nonexistent(&nsec, denied_name)
+            && (nsec3_has_optout(&nsec3)
+                || !onetdns_dnssec::prove_name_nonexistent_nsec3(&nsec3, denied_name))
+        {
+            return None;
+        }
+        Some(proof)
+    }
+}
+
+impl Resolver for BelowNxdomainLayer {
+    fn resolve(&self, req: &Message) -> Option<Message> {
+        outcome_to_option(self.resolve_outcome(req))
+    }
+
+    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
+        let Some(q) = req.questions.first() else {
+            return ResolveOutcome::Failure(ResolveFailure::Permanent(None));
+        };
+        if let Some(entry) = self.ancestor_nx(&q.name, q.qclass) {
+            let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+            m.header.rcode = ResponseCode::NXDomain.0;
+            m.header.authentic_data = true;
+            let ttl = entry
+                .expiry
+                .saturating_duration_since(Instant::now())
+                .as_secs() as u32;
+            let dnssec_ok = req
+                .opt()
+                .and_then(Edns::from_record)
+                .is_some_and(|edns| edns.dnssec_ok);
+            m.authorities = entry
+                .proof
+                .iter()
+                .filter(|record| dnssec_ok || record.rtype == RecordType::SOA)
+                .cloned()
+                .map(|mut record| {
+                    record.ttl = record.ttl.min(ttl);
+                    record
+                })
+                .collect();
+            return ResolveOutcome::Response(retarget_message(m, req));
+        }
+        let mut resp = match self.inner.resolve_outcome(&with_dnssec_records(req)) {
+            ResolveOutcome::Response(resp) => resp,
+
+            failure => return failure,
+        };
+        self.remember(req, q.qclass, &resp);
+        crate::native::strip_dnssec_unless_requested(req, &mut resp);
+        ResolveOutcome::Response(resp)
+    }
+}
+
+impl BelowNxdomainLayer {
+    /// Only AD-validated NXDOMAIN answers are remembered.
+    fn remember(&self, req: &Message, qclass: DnsClass, resp: &Message) {
+        if resp.header.rcode == ResponseCode::NXDomain.0 && resp.header.authentic_data {
+            let signature_ttl =
+                crate::cache::dnssec_ttl_cap(&resp.answers, &resp.authorities, &resp.additionals);
+            let denied_name = crate::cache::terminal_answer_name(req, &resp.answers);
+            if let (Some(signature_ttl), Some(denied_name)) = (signature_ttl, denied_name) {
+                let Some(mut proof) = Self::authenticated_proof(resp, &denied_name, qclass) else {
+                    return;
+                };
+                let Some((soa_ttl, soa_minimum)) = proof.iter().find_map(|record| {
+                    let RData::Soa(soa) = &record.rdata else {
+                        return None;
+                    };
+                    Some((record.ttl, soa.minimum))
+                }) else {
+                    return;
+                };
+                let ttl = soa_ttl
+                    .min(soa_minimum)
+                    .clamp(self.neg_min_ttl, self.neg_max_ttl)
+                    .min(signature_ttl);
+                if ttl == 0 {
+                    return;
+                }
+                for record in &mut proof {
+                    record.ttl = ttl;
+                }
+                let mut key = [0u8; 257];
+                let Some(key) = name_class_key(&denied_name, qclass, &mut key) else {
+                    return;
+                };
+                let entry = BelowNxEntry {
+                    expiry: Instant::now() + Duration::from_secs(u64::from(ttl)),
+                    proof: proof.into(),
+                };
+                let mut written = self.written.lock(key);
+                if !written.contains_key(key) && written.len() >= written.cap() {
+                    if let Some((evicted, ())) = written.evict() {
+                        self.nx.remove(&evicted);
+                    }
+                }
+                written.put(key.into(), ());
+                self.nx.insert(key, Arc::new(entry));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolver::layers::test_support::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
+
+    use crate::native::Resolver;
+    use crate::resolver::layers::answer_message;
+
+    #[test]
+    fn below_nxdomain_cache_preserves_raw_name_octets() {
+        let layer = BelowNxdomainLayer::new(Mock::new(1, ResponseCode::NoError.0), 16, 0, 86_400);
+        let first = Name::from_labels(vec![vec![0xff]]).unwrap();
+        let second = Name::from_labels(vec![vec![0xfe]]).unwrap();
+        let mut key = [0u8; 257];
+        let key = name_class_key(&first, DnsClass::IN, &mut key).unwrap();
+        layer.nx.insert(
+            key,
+            Arc::new(BelowNxEntry {
+                expiry: Instant::now() + Duration::from_secs(60),
+                proof: Arc::from(vec![soa_record("example")]),
+            }),
+        );
+
+        let first_child = Name::from_labels(vec![b"child".to_vec(), vec![0xff]]).unwrap();
+        let second_child = Name::from_labels(vec![b"child".to_vec(), vec![0xfe]]).unwrap();
+        assert!(layer.ancestor_nx(&first_child, DnsClass::IN).is_some());
+        assert!(layer.ancestor_nx(&first_child, DnsClass(3)).is_none());
+        assert!(layer.ancestor_nx(&second_child, DnsClass::IN).is_none());
+        assert_ne!(first.canonical_key(), second.canonical_key());
+    }
+
+    #[test]
+    fn below_nxdomain_synthesizes_descendants() {
+        struct NxThenCount {
+            calls: AtomicU32,
+        }
+        impl Resolver for NxThenCount {
+            fn resolve(&self, req: &Message) -> Option<Message> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let q = req.questions.first().unwrap();
+                let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+
+                let qn = q.name.to_ascii_lower();
+                if qn == "gone.example" || qn.ends_with(".gone.example") {
+                    m.header.rcode = ResponseCode::NXDomain.0;
+
+                    m.header.authentic_data = true;
+                    m.authorities = with_rrsigs(vec![
+                        soa_record("example"),
+                        nsec_record("example", "a.example", &[6, 46, 47]),
+                        nsec_record("a.example", "z.example", &[6, 46, 47]),
+                    ]);
+                }
+                Some(m)
+            }
+        }
+        let inner = Arc::new(NxThenCount {
+            calls: AtomicU32::new(0),
+        });
+        let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 1024, 0, 86_400);
+
+        let r = layer
+            .resolve(&query("gone.example", RecordType::A))
+            .unwrap();
+        assert_eq!(r.header.rcode, ResponseCode::NXDomain.0);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+
+        let mut descendant = query("deep.sub.gone.example", RecordType::AAAA);
+        descendant.additionals.push(
+            Edns {
+                dnssec_ok: true,
+                ..Default::default()
+            }
+            .try_to_record()
+            .unwrap(),
+        );
+        let r = layer.resolve(&descendant).unwrap();
+        assert_eq!(r.header.rcode, ResponseCode::NXDomain.0);
+        assert!(
+            r.authorities
+                .iter()
+                .any(|record| record.rtype == RecordType::NSEC),
+            "DO=1인 below-NXDOMAIN 응답은 원래 NSEC proof를 반환해야 함"
+        );
+        assert!(
+            r.authorities
+                .iter()
+                .any(|record| record.rtype == RecordType::RRSIG),
+            "DO=1인 below-NXDOMAIN 응답은 proof 서명도 반환해야 함"
+        );
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            1,
+            "하위 질의는 업스트림 미호출"
+        );
+
+        let r = layer
+            .resolve(&query("other.gone.example", RecordType::A))
+            .unwrap();
+        assert_eq!(r.header.rcode, ResponseCode::NXDomain.0);
+        assert_eq!(r.authorities.len(), 1, "DO=0이면 SOA만 반환");
+        assert_eq!(r.authorities[0].rtype, RecordType::SOA);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+
+        let r = layer
+            .resolve(&query("live.example", RecordType::A))
+            .unwrap();
+        assert_eq!(r.header.rcode, ResponseCode::NoError.0);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    /// Backends strip NSEC and RRSIG from answers to requests without DO; asking with the request
+    /// as received would learn nothing from most clients.
+    fn below_nxdomain_learns_from_clients_without_do() {
+        /// Strips DNSSEC records for requests without DO, as the backends do.
+        struct StrippingBackend {
+            calls: AtomicU32,
+        }
+        impl Resolver for StrippingBackend {
+            fn resolve(&self, req: &Message) -> Option<Message> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let q = req.questions.first().unwrap();
+                let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+                m.header.rcode = ResponseCode::NXDomain.0;
+                m.header.authentic_data = true;
+                m.authorities = with_rrsigs(vec![
+                    soa_record("example"),
+                    nsec_record("example", "a.example", &[6, 46, 47]),
+                    nsec_record("a.example", "z.example", &[6, 46, 47]),
+                ]);
+                crate::native::strip_dnssec_unless_requested(req, &mut m);
+                Some(m)
+            }
+        }
+        let inner = Arc::new(StrippingBackend {
+            calls: AtomicU32::new(0),
+        });
+        let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 1024, 0, 86_400);
+
+        let r = layer
+            .resolve(&query("gone.example", RecordType::A))
+            .unwrap();
+        assert!(
+            r.authorities
+                .iter()
+                .all(|record| record.rtype == RecordType::SOA),
+            "DO가 없던 클라이언트에게는 증명을 내보내지 않는다"
+        );
+        layer
+            .resolve(&query("deep.gone.example", RecordType::A))
+            .unwrap();
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            1,
+            "DO 없는 첫 질의에서 배운 증명으로 하위 이름에 답해야 한다"
+        );
+    }
+
+    #[test]
+    fn below_nxdomain_caches_the_terminal_alias_target() {
+        struct AliasNx {
+            calls: AtomicU32,
+        }
+        impl Resolver for AliasNx {
+            fn resolve(&self, req: &Message) -> Option<Message> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let q = req.questions.first()?;
+                let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+                if q.name
+                    .eq_ignore_case(&Name::from_str("alias.example").unwrap())
+                {
+                    response.header.rcode = ResponseCode::NXDomain.0;
+                    response.header.authentic_data = true;
+                    response.answers = with_rrsigs(vec![Record::new(
+                        q.name.clone(),
+                        3600,
+                        RData::Cname(Name::from_str("missing.example").unwrap()),
+                    )]);
+                    response.authorities = with_rrsigs(vec![
+                        soa_record("example"),
+                        nsec_record("example", "a.example", &[6, 46, 47]),
+                        nsec_record("a.example", "z.example", &[6, 46, 47]),
+                    ]);
+                }
+                Some(response)
+            }
+        }
+
+        let inner = Arc::new(AliasNx {
+            calls: AtomicU32::new(0),
+        });
+        let layer = BelowNxdomainLayer::new(inner.clone(), 16, 0, 86_400);
+        assert_eq!(
+            layer
+                .resolve(&query("alias.example", RecordType::A))
+                .unwrap()
+                .header
+                .rcode,
+            ResponseCode::NXDomain.0
+        );
+
+        assert_eq!(
+            layer
+                .resolve(&query("child.alias.example", RecordType::A))
+                .unwrap()
+                .header
+                .rcode,
+            ResponseCode::NoError.0,
+            "CNAME owner가 아니라 alias chain의 마지막 denied name에 cut을 저장해야 함"
+        );
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+
+        assert_eq!(
+            layer
+                .resolve(&query("child.missing.example", RecordType::AAAA))
+                .unwrap()
+                .header
+                .rcode,
+            ResponseCode::NXDomain.0
+        );
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            2,
+            "denied alias target의 하위 이름은 캐시에서 응답"
+        );
+    }
+
+    #[test]
+    fn below_nxdomain_honors_configured_negative_ttl_bounds() {
+        struct ShortNx;
+        impl Resolver for ShortNx {
+            fn resolve(&self, req: &Message) -> Option<Message> {
+                let q = req.questions.first()?;
+                let mut message = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+                message.header.rcode = ResponseCode::NXDomain.0;
+                message.header.authentic_data = true;
+                let mut soa = soa_record("example");
+                let RData::Soa(data) = &mut soa.rdata else {
+                    unreachable!();
+                };
+                data.minimum = 2;
+                message.authorities = with_rrsigs(vec![
+                    soa,
+                    nsec_record("example", "a.example", &[6, 46, 47]),
+                    nsec_record("a.example", "z.example", &[6, 46, 47]),
+                ]);
+                Some(message)
+            }
+        }
+
+        let layer = BelowNxdomainLayer::new(Arc::new(ShortNx), 16, 5, 5);
+        layer.resolve(&query("gone.example", RecordType::A));
+
+        let gone = Name::from_str("gone.example").unwrap();
+        let mut key = [0u8; 257];
+        let key = name_class_key(&gone, DnsClass::IN, &mut key).unwrap();
+        let entry = layer.nx.get(key).expect("below-NXDOMAIN 저장");
+        assert_eq!(
+            entry
+                .proof
+                .iter()
+                .find(|record| record.rtype == RecordType::SOA)
+                .unwrap()
+                .ttl,
+            5
+        );
+        assert!(entry.expiry <= Instant::now() + Duration::from_secs(5));
+    }
+
+    #[test]
+    fn below_nxdomain_never_caches_zero_ttl_soa() {
+        struct ZeroTtlNx {
+            calls: AtomicU32,
+        }
+        impl Resolver for ZeroTtlNx {
+            fn resolve(&self, req: &Message) -> Option<Message> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let q = req.questions.first().unwrap();
+                let mut message = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+                message.header.rcode = ResponseCode::NXDomain.0;
+                message.header.authentic_data = true;
+                let mut soa = soa_record("example");
+                soa.ttl = 0;
+                message.authorities = with_rrsigs(vec![
+                    soa,
+                    nsec_record("example", "a.example", &[6, 46, 47]),
+                    nsec_record("a.example", "z.example", &[6, 46, 47]),
+                ]);
+                Some(message)
+            }
+        }
+
+        let inner = Arc::new(ZeroTtlNx {
+            calls: AtomicU32::new(0),
+        });
+        let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 16, 0, 86_400);
+        layer.resolve(&query("gone.example", RecordType::A));
+        layer.resolve(&query("child.gone.example", RecordType::AAAA));
+
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(layer.nx.len(), 0);
+    }
+
+    #[test]
+    fn below_nxdomain_requires_replayable_signed_proof() {
+        let denied_name = Name::from_str("gone.example").unwrap();
+        let mut response = answer_message(1, denied_name.clone(), RecordType::A, vec![]);
+        response.header.rcode = ResponseCode::NXDomain.0;
+        response.header.authentic_data = true;
+        response.authorities = with_rrsigs(vec![soa_record("example")]);
+
+        assert!(
+            BelowNxdomainLayer::authenticated_proof(&response, &denied_name, DnsClass::IN)
+                .is_none()
+        );
+    }
+}

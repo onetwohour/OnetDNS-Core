@@ -318,7 +318,7 @@ fn run_bounded(mut command: Command, timeout: Duration) -> Result<Finished, Stri
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(any(windows, target_os = "linux"))]
-    crate::osnet::harden_child_env(&mut command);
+    crate::os::net::harden_child_env(&mut command);
     let mut child = spawn(&mut command)?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());

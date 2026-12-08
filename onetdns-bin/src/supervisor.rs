@@ -106,7 +106,9 @@ pub use worker::{handing_over, join, settle};
 pub(crate) use worker::{request_successor, successor_fits, Requested};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub fn join(_links: &std::sync::Arc<crate::handoff::Links>) -> crate::error::BoxResult<Joined> {
+pub fn join(
+    _links: &std::sync::Arc<crate::generation::handoff::Links>,
+) -> crate::error::BoxResult<Joined> {
     Ok(Joined::default())
 }
 

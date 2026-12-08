@@ -7,6 +7,8 @@ mod config;
 mod dhcp;
 mod filter;
 mod jobs;
+/// Previews and explains query decisions.
+mod query_explain;
 mod runtime;
 mod subscriptions;
 mod system;
@@ -27,17 +29,20 @@ use onetdns_control::FilterApply;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use crate::atomic_file::atomic_write_private;
-use crate::auto_config::gen_token;
 use crate::cluster::cluster_routed_write;
-use crate::config_apply::{apply_config_edit_smart, ConfigApplyResult, HotConfigApply};
-use crate::filter_runtime::FilterState;
+use crate::config::auto::gen_token;
+use crate::config::preflight::runtime_preflight;
+use crate::config::{apply_config_edit_smart, ConfigApplyResult, HotConfigApply};
+use crate::filters::runtime::FilterState;
 use crate::generation::ConfigTextSlot;
-use crate::listeners::TlsSlots;
-use crate::native_config::qtype_numbers;
-use crate::preflight::runtime_preflight;
+use crate::native::config::qtype_numbers;
 use crate::threads::track_service_thread;
+use crate::transport::TlsSlots;
 use crate::zones::ZoneState;
-use crate::{cache, config_keys, http, mac, native, osnet, revoke, transport_observe, upstream};
+use crate::{
+    cache, config::keys, http, native, os, os::mac, resolver::upstream, tls_material::revoke,
+    transport::observe,
+};
 
 /// State-changing management requests go through here. A successor taking over may already have
 /// read the configuration, so they wait until the handoff ends.
@@ -82,9 +87,9 @@ pub(crate) struct ControlDeps {
     pub(crate) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     pub(crate) blocklist_resolver: http::HostResolver,
     /// `None` while DHCPv4 is off.
-    pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<crate::dhcp::LeasePool>>>>>,
+    pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<crate::edge::dhcp::LeasePool>>>>>,
     /// `None` while DHCPv6 is off.
-    pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<crate::dhcp6::Lease6Pool>>>>>,
+    pub(crate) dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<crate::edge::dhcp6::Lease6Pool>>>>>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
     /// `None` until the chain is built.
     pub(crate) cache_slot: Arc<Mutex<Option<cache::CacheHandle>>>,
@@ -95,7 +100,7 @@ pub(crate) struct ControlDeps {
     pub(crate) listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>>,
     /// `None` without an encrypted listener.
     pub(crate) tls_slot_handle: Arc<Mutex<Option<Arc<TlsSlots>>>>,
-    pub(crate) dnscrypt_identity: crate::listeners::DnscryptIdentitySlot,
+    pub(crate) dnscrypt_identity: crate::transport::DnscryptIdentitySlot,
     pub(crate) jobs: Arc<JobRegistry>,
     /// Threads to join when this generation ends.
     pub(crate) service_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,

@@ -1,7 +1,7 @@
 //! Management API: DNS stamps and Apple configuration profiles for clients.
 
 use super::*;
-use crate::client_setup::{parse_address, Endpoints, Served, Transport};
+use crate::transport::client_setup::{parse_address, Endpoints, Served, Transport};
 
 impl ControlDeps {
     fn endpoints(&self, request: &onetdns_core::json::Json) -> Result<Endpoints, String> {

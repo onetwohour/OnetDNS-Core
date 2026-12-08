@@ -1,13 +1,13 @@
 //! Management API: reads, edits, and applies the config file.
 
 use super::*;
-use crate::config_apply::{
+use crate::config::{
     conditional_hot_reload_keys, config_changed_keys, config_status_json, desired_config_json,
     normalize_config_for_comparison, service_restart_keys,
 };
 use onetdns_control::FilterApply;
 
-use crate::config_edit::{
+use crate::config::edit::{
     json_to_toml_literal, materialize_mode_acl_patch, merge_config_snippet, remove_config_key,
     rewrite_config_kv, validate_config_patch_values,
 };
@@ -77,7 +77,7 @@ impl ControlDeps {
         // Uses the rule applying uses, or the dashboard would call a restarting key hot.
         let conditional_keys = conditional_hot_reload_keys(&self.runtime_cfg.load());
         let hot: Vec<String> = keys()
-            .filter(|key| config_keys::is_hot(key) && !conditional_keys.contains(key))
+            .filter(|key| keys::is_hot(key) && !conditional_keys.contains(key))
             .map(onetdns_core::json::escape)
             .collect();
         let conditional: Vec<String> = conditional_keys

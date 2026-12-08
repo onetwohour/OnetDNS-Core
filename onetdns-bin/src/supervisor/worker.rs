@@ -10,7 +10,7 @@ use onetdns_core::MutexExt;
 use super::channel::{self, Reply, Start};
 use super::{sys, Joined};
 use crate::error::BoxResult;
-use crate::handoff::{wire, Link, Links};
+use crate::generation::handoff::{wire, Link, Links};
 
 /// The predecessor introduces itself as soon as it gets the link.
 const INTRODUCTION_WAIT: Duration = Duration::from_secs(30);

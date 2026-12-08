@@ -9,7 +9,7 @@ fn native_server_passes_authority_referral_to_client() {
     let mut zs = onetdns_authority::ZoneStore::new();
     zs.add(zone);
     let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FailBackend) as Arc<dyn Resolver>,
         store,
     ));
@@ -42,7 +42,7 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
@@ -247,7 +247,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "resolver.arpa").unwrap());
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
@@ -315,12 +315,14 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
         zones.add(onetdns_authority::parse_zone(text, origin).unwrap());
     }
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let local_only = Arc::new(crate::layers::LocalOnlyLayer::new(
+    let local_only = Arc::new(crate::resolver::layers::LocalOnlyLayer::new(
         Arc::new(FixedAnswer),
-        Arc::new(crate::layers::LocalOnlyNames::new(true, true, true)),
+        Arc::new(crate::resolver::layers::LocalOnlyNames::new(
+            true, true, true,
+        )),
         Arc::new(std::sync::atomic::AtomicU32::new(60)),
     ));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         local_only,
         store.clone(),
     ));
@@ -425,7 +427,7 @@ fn authoritative_external_alias_is_not_replaced_with_servfail() {
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "alias.test").unwrap());
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store,
     ));
@@ -488,7 +490,7 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
         store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
         direct: bool,
     ) -> NativeServer {
-        let authority = Arc::new(crate::layers::AuthorityLayer::new(
+        let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
             Arc::new(FixedAnswer),
             store.clone(),
         ));
@@ -627,7 +629,7 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
@@ -680,7 +682,7 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "any.test").unwrap());
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
@@ -867,7 +869,7 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "rec.test").unwrap());
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));

@@ -933,7 +933,7 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
     let text = "$ORIGIN sig.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\nkeep IN A 10.0.0.2\n";
     let (file, unsigned) = UpdateZoneFile::new(text, "sig.test");
     let origin = ApName::from_str("sig.test").unwrap();
-    let signer = crate::zone_signing::ZoneSigningCtx::nsec(
+    let signer = crate::zones::signing::ZoneSigningCtx::nsec(
         onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [21; 32]),
     );
     // Signed a day before the update, still far from expiry.

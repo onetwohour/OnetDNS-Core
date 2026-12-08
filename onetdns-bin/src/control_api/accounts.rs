@@ -2,7 +2,7 @@
 //! account be created.
 
 use super::*;
-use crate::config_edit::{
+use crate::config::edit::{
     append_user_block, remove_token_by_id, rewrite_config_string_array, rewrite_user_password_hash,
     token_id, token_mask,
 };

@@ -12,9 +12,9 @@ use onetdns_forward::ResponseSource;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::RequestCtx;
 
+use crate::cache::wire::ScannedQuery;
 use crate::native::query::{dnstap_proto, RuleMatch};
 use crate::native::{NativeFeatures, NativeServer};
-use crate::wirecache::ScannedQuery;
 
 /// The rule and list behind a filter verdict, held until recorded.
 pub(crate) struct FilterRuleLabel {

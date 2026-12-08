@@ -57,7 +57,7 @@ impl NativeServer {
         if !self.features.lanes_hint().authority {
             return Wire::Fallback;
         }
-        let Some(scanned) = crate::wirecache::scan_query(packet) else {
+        let Some(scanned) = crate::cache::wire::scan_query(packet) else {
             return Wire::Fallback;
         };
         if !matches!(scanned.qtype, 1 | 28) {
@@ -166,7 +166,7 @@ impl NativeServer {
     fn record_authority_wire(
         &self,
         ctx: &RequestCtx,
-        scanned: &crate::wirecache::ScannedQuery<'_>,
+        scanned: &crate::cache::wire::ScannedQuery<'_>,
         client: Option<ClientInfo>,
         out: &onetdns_proto::Writer,
         now: std::time::Instant,

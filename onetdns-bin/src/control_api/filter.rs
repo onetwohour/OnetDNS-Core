@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::atomic_file::{atomic_write, with_rollback_result};
-use crate::config_apply::{config_write_lock, update_runtime_config, write_config_text};
-use crate::config_edit::{
+use crate::cli::ctl::counts;
+use crate::config::edit::{
     persist_config_string_array, rewrite_config_kv, rewrite_config_string_array, rewrites_to_toml,
 };
-use crate::ctl::counts;
+use crate::config::{config_write_lock, update_runtime_config, write_config_text};
 use crate::filters::mutate_user_rule;
 use onetdns_control::{FilterApply, ListCounts};
 

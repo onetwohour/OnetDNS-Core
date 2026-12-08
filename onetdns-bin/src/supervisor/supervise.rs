@@ -11,8 +11,8 @@ use super::channel::{self, Hello};
 use super::sys::{self, Process};
 use super::{RestartDecision, RestartPolicy, MAX_STARTUP_FAILURES};
 use crate::error::{BoxResult, Context};
-use crate::handoff::wire::{self, Frame, FrameReader, Stream, PROTOCOL};
-use crate::handoff::LinkError;
+use crate::generation::handoff::wire::{self, Frame, FrameReader, Stream, PROTOCOL};
+use crate::generation::handoff::LinkError;
 use crate::tui::ChildConsole;
 use crate::update::launch::UPDATE_EXIT_CODE;
 use crate::update::trial::{Startup, Trial};
@@ -393,13 +393,13 @@ fn trial_after_update(version: &str) -> Option<Trial> {
 /// Without a config path, finds or creates the config file and gives the workers that path.
 pub fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     let config_path = match config_path {
-        None if !no_web => crate::auto_config::ensure_auto_config()?,
+        None if !no_web => crate::config::auto::ensure_auto_config()?,
         given => given,
     };
     supervise(
         config_path,
         no_web,
-        crate::shutdown::install_shutdown_handler(),
+        crate::os::shutdown::install_shutdown_handler(),
         &mut || {},
         None,
     )
@@ -545,14 +545,15 @@ fn supervise(
                 #[cfg(target_os = "linux")]
                 if !parent_privileges_dropped {
                     let (user, group) = run_as.as_ref().expect("run_as is set");
-                    if let Err(error) = crate::privdrop::drop_privileges(user, group.as_deref()) {
+                    if let Err(error) = crate::os::privdrop::drop_privileges(user, group.as_deref())
+                    {
                         terminate_child(&child, console);
                         return Err(crate::anyhow!(format!(
                             "Stopping the service because the supervisor could not drop privileges: {error}"
                         )));
                     }
                     if let Err(error) =
-                        crate::privdrop::executable_still_runnable(Path::new(sys::SELF_IMAGE))
+                        crate::os::privdrop::executable_still_runnable(Path::new(sys::SELF_IMAGE))
                     {
                         terminate_child(&child, console);
                         return Err(crate::anyhow!(format!(

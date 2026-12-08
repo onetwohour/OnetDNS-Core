@@ -13,8 +13,8 @@ use super::compiled_cache::{
 use super::config_rules::merge_config_filters;
 use super::download::blocklist_cache_key;
 use super::SubMeta;
-use crate::native_config::{days_mask, map_block, parse_hhmm};
-use crate::{mac, native};
+use crate::native::config::{days_mask, map_block, parse_hhmm};
+use crate::{native, os::mac};
 
 fn expand_services(services: &[String]) -> Result<Vec<String>, String> {
     let catalog = onetdns_filter::services::current();

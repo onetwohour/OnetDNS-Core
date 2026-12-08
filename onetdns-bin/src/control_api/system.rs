@@ -2,7 +2,7 @@
 
 use super::*;
 #[cfg(windows)]
-use crate::service;
+use crate::os::service;
 
 impl ControlDeps {
     /// Next to the config file; the original values go here before system DNS settings change.
@@ -33,7 +33,7 @@ impl ControlDeps {
         if servers.is_empty() {
             return Err("servers must list at least one server".to_string());
         }
-        osnet::set_dns(adapter, &servers, &backup)?;
+        os::net::set_dns(adapter, &servers, &backup)?;
         onetdns_core::info!(event = "osnet.client_dns_set", adapter = %adapter, servers = %servers.join(","), "Changed this machine's DNS server setting at the dashboard's request; the original value is backed up");
         Ok(format!(
             "{{\"ok\":true,\"adapter\":{}}}",
@@ -76,7 +76,7 @@ impl ControlDeps {
             .get("adapter")
             .and_then(|v| v.as_str())
             .ok_or("`adapter` is required")?;
-        osnet::restore_dns(adapter, &backup)?;
+        os::net::restore_dns(adapter, &backup)?;
         onetdns_core::info!(event = "osnet.client_dns_restored", adapter = %adapter, "Restored this machine's DNS server setting from the backup at the dashboard's request");
         Ok(format!(
             "{{\"ok\":true,\"adapter\":{}}}",
@@ -124,7 +124,7 @@ impl ControlDeps {
 }
 
 pub(super) fn net_adapters() -> Result<String, String> {
-    let adapters = osnet::list_adapters()?;
+    let adapters = os::net::list_adapters()?;
     let esc = onetdns_core::json::escape;
     let items: Vec<String> = adapters
         .iter()
@@ -135,7 +135,7 @@ pub(super) fn net_adapters() -> Result<String, String> {
         .collect();
     Ok(format!(
         "{{\"platform\":{},\"adapters\":[{}]}}",
-        esc(osnet::platform()),
+        esc(os::net::platform()),
         items.join(",")
     ))
 }
@@ -154,7 +154,7 @@ pub(super) fn firewall_set(body: &str) -> Result<String, String> {
     let action = j.get("action").and_then(|v| v.as_str()).unwrap_or("allow");
     match action {
         "allow" => {
-            osnet::firewall_allow(udp, tcp, port)?;
+            os::net::firewall_allow(udp, tcp, port)?;
             onetdns_core::info!(
                 event = "osnet.firewall_opened",
                 port = port,
@@ -164,7 +164,7 @@ pub(super) fn firewall_set(body: &str) -> Result<String, String> {
             );
         }
         "remove" => {
-            osnet::firewall_remove(port)?;
+            os::net::firewall_remove(port)?;
             onetdns_core::info!(
                 event = "osnet.firewall_closed",
                 port = port,
@@ -176,7 +176,7 @@ pub(super) fn firewall_set(body: &str) -> Result<String, String> {
     Ok(format!(
         "{{\"ok\":true,\"port\":{port},\"action\":{},\"platform\":{}}}",
         onetdns_core::json::escape(action),
-        onetdns_core::json::escape(osnet::platform())
+        onetdns_core::json::escape(os::net::platform())
     ))
 }
 

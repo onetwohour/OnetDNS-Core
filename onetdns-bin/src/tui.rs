@@ -248,7 +248,7 @@ impl ChildConsole {
 }
 
 fn clock() -> String {
-    let (hour, minute, second) = crate::localtime::local_clock(SystemTime::now());
+    let (hour, minute, second) = crate::os::localtime::local_clock(SystemTime::now());
     format!("{hour:02}:{minute:02}:{second:02}")
 }
 

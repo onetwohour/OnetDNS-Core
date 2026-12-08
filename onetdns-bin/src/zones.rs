@@ -6,9 +6,17 @@ mod build;
 mod catalog;
 mod edit;
 mod file_watch;
+/// NOTIFY to secondaries.
+pub(crate) mod notify;
+/// Secondary zone transfers and refresh.
+pub(crate) mod secondary;
+/// Zone signing keys and ZSK rollover.
+pub(crate) mod signing;
 mod sources;
 #[cfg(test)]
 mod testing;
+/// TSIG keys from the config.
+pub(crate) mod tsig;
 mod zonemd;
 
 pub(crate) use api::{resolve_zone_name, zone_api_target, zone_record_json, zone_record_value};
@@ -27,13 +35,13 @@ use std::sync::{Arc, Mutex};
 use onetdns_config::Config;
 use onetdns_core::MutexExt;
 
-use crate::config_apply::config_write_lock;
+use crate::config::config_write_lock;
 use crate::error::{BoxResult, Context};
 use crate::native;
-use crate::native_config::{build_authority_settings, NativeHotState};
-use crate::notify::{start_notify_dispatcher, NotifySender};
+use crate::native::config::{build_authority_settings, NativeHotState};
 use crate::threads::ServiceCleanup;
-use crate::zone_signing::{load_zone_signer, SharedZoneSigners, ZoneKeyReload};
+use notify::{start_notify_dispatcher, NotifySender};
+use signing::{load_zone_signer, SharedZoneSigners, ZoneKeyReload};
 use sources::ZoneWatchers;
 
 /// RFC 1982 serial arithmetic: serials wrap, so a plain comparison is wrong.

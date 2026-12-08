@@ -16,8 +16,8 @@ use std::time::Duration;
 use super::channel::CHANNEL_ENV;
 use super::supervise::WorkerCommand;
 use crate::error::{BoxResult, Context};
-use crate::handoff::wire::{self, Frame, Reader, Stream, Writer};
-use crate::handoff::LinkError;
+use crate::generation::handoff::wire::{self, Frame, Reader, Stream, Writer};
+use crate::generation::handoff::LinkError;
 use crate::tui::ChildConsole;
 
 /// Names the event the supervisor sets to ask a worker to shut down.
@@ -783,7 +783,7 @@ pub(super) fn prepare_worker() -> BoxResult<()> {
             if unsafe { win32::WaitForSingleObject(raw(&event), win32::INFINITE) }
                 == win32::WAIT_OBJECT_0
             {
-                crate::shutdown::request_shutdown();
+                crate::os::shutdown::request_shutdown();
             }
         })
         .with_context(|| "Could not watch for the supervisor's stop request")?;

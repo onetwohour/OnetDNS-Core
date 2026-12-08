@@ -9,8 +9,8 @@ use onetdns_core::MutexExt;
 
 use super::sys;
 use crate::error::BoxResult;
-use crate::handoff::wire::{self, Frame, Reader, Stream, Writer, PROTOCOL};
-use crate::handoff::LinkError;
+use crate::generation::handoff::wire::{self, Frame, Reader, Stream, Writer, PROTOCOL};
+use crate::generation::handoff::LinkError;
 use crate::update::VERSION;
 
 /// Names the worker's end: a descriptor on Unix, a handle on Windows.

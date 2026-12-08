@@ -41,10 +41,10 @@ impl StructuredEntry {
 pub(super) enum Entry {
     Structured(Arc<StructuredEntry>),
 
-    Wire(crate::wirecache::WireEntry),
+    Wire(super::wire::WireEntry),
 
     /// Bytes whose TTLs never age.
-    LocalWire(crate::wirecache::WireEntry),
+    LocalWire(super::wire::WireEntry),
 
     /// A fixed address answered; not promoted yet.
     LocalWireMarker(Arc<LocalWireMarker>),
@@ -82,11 +82,9 @@ impl Entry {
     pub(super) fn same_allocation(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Structured(left), Self::Structured(right)) => Arc::ptr_eq(left, right),
-            (Self::Wire(left), Self::Wire(right)) => {
-                crate::wirecache::WireEntry::ptr_eq(left, right)
-            }
+            (Self::Wire(left), Self::Wire(right)) => super::wire::WireEntry::ptr_eq(left, right),
             (Self::LocalWire(left), Self::LocalWire(right)) => {
-                crate::wirecache::WireEntry::ptr_eq(left, right)
+                super::wire::WireEntry::ptr_eq(left, right)
             }
             (Self::LocalWireMarker(left), Self::LocalWireMarker(right)) => Arc::ptr_eq(left, right),
             _ => false,

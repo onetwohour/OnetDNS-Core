@@ -8,17 +8,17 @@ use std::time::Duration;
 use onetdns_config::Config;
 
 use crate::cluster::spawn_resign_timer;
-use crate::config_apply::SecondaryRestart;
+use crate::config::SecondaryRestart;
 use crate::threads::JobGroup;
 use crate::zones::{configured_zone_files, ZoneState};
-use crate::{filter_runtime, tls_material, upstream_stats};
+use crate::{filters, resolver::upstream, tls_material};
 
 /// Starts the list refresh, DNSSEC re-signing and upstream statistics writer after stopping and
 /// joining the ones started before. `jobs` joins them when it retires, so once that returns no
 /// download, signature or statistics write of theirs is still running.
 pub(super) fn singletons_restart(
     jobs: Arc<JobGroup>,
-    filters: filter_runtime::FilterState,
+    filters: filters::runtime::FilterState,
     zones: ZoneState,
     forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     stats_path: Option<PathBuf>,
@@ -51,7 +51,7 @@ pub(super) fn singletons_restart(
             .map_err(|error| format!("Could not start the ACME renewal thread: {error}"))?;
         jobs.keep("acme-renew", thread);
         if let Some(path) = &stats_path {
-            let thread = upstream_stats::spawn_flush(
+            let thread = upstream::stats::spawn_flush(
                 path.clone(),
                 forward_stats.clone(),
                 next.persist_flush_secs,

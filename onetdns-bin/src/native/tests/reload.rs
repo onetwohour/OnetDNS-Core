@@ -194,7 +194,7 @@ fn lane_runtime_replacement_is_generation_atomic() {
         60,
     )
     .with_wire_fast_path(Some((
-        crate::wirecache::WireEntryFactory::new(0, 86_400),
+        crate::cache::wire::WireEntryFactory::new(0, 86_400),
         old_cache.clone(),
     )));
 
@@ -208,7 +208,7 @@ fn lane_runtime_replacement_is_generation_atomic() {
 
     update_features(&server, |features| {
         features.adopt_chain(
-            crate::wirecache::WireEntryFactory::new(0, 300),
+            crate::cache::wire::WireEntryFactory::new(0, 300),
             new_cache.clone(),
             None,
         );
@@ -244,7 +244,7 @@ fn lane_runtime_replacement_applies_the_new_ttl_policy() {
         60,
     )
     .with_wire_fast_path(Some((
-        crate::wirecache::WireEntryFactory::new(0, 7),
+        crate::cache::wire::WireEntryFactory::new(0, 7),
         old_cache,
     )));
     let packet = Message::query(1, ApName::from_str("ttl-swap.example").unwrap(), ApRt::A)
@@ -263,7 +263,7 @@ fn lane_runtime_replacement_applies_the_new_ttl_policy() {
     update_features(&server, |features| {
         features.wire_epoch += 1;
         features.adopt_chain(
-            crate::wirecache::WireEntryFactory::new(0, 31),
+            crate::cache::wire::WireEntryFactory::new(0, 31),
             new_cache,
             None,
         );

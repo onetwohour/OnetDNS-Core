@@ -11,18 +11,18 @@ use onetdns_config::{Config, RaftPeer};
 use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
-use crate::config_apply::{
-    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, HotConfigApply,
-};
-use crate::config_edit::{
+use crate::config::edit::{
     json_to_raft_toml_literal, materialize_mode_acl_patch, remove_config_key, rewrite_config_kv,
     toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
 };
+use crate::config::{
+    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, HotConfigApply,
+};
 use crate::generation::ConfigTextSlot;
-use crate::notify::NotifySender;
-use crate::zone_signing::SharedZoneSigners;
+use crate::zones::notify::NotifySender;
+use crate::zones::signing::SharedZoneSigners;
 use crate::zones::{apply_zone_mutation_locked, ZoneJournals};
-use crate::{config_keys, http, threads};
+use crate::{config::keys, http, threads};
 
 #[derive(Clone, PartialEq, Eq)]
 struct RaftRuntimeIdentity {
@@ -372,7 +372,7 @@ pub(crate) fn validate_raft_patch_scope(value: &onetdns_core::json::Json) -> Res
     let onetdns_core::json::Json::Obj(pairs) = value else {
         return Err("A configuration change sent through Raft must be a JSON object".to_string());
     };
-    if let Some((key, _)) = pairs.iter().find(|(key, _)| config_keys::node_local(key)) {
+    if let Some((key, _)) = pairs.iter().find(|(key, _)| keys::node_local(key)) {
         return Err(format!(
             "{key} is a per-node setting and cannot be replicated through Raft; set it on each node"
         ));
@@ -398,13 +398,13 @@ fn cluster_follower_must_reject(path: &str, body: &str) -> bool {
         | "/v1/config/rollback" => true,
         "/v1/config/set" => match onetdns_core::json::parse(body) {
             Ok(onetdns_core::json::Json::Obj(fields)) => {
-                fields.iter().any(|(key, _)| !config_keys::node_local(key))
+                fields.iter().any(|(key, _)| !keys::node_local(key))
             }
             _ => false,
         },
         "/v1/config/apply" => match onetdns_config::toml::parse(body) {
             Ok(onetdns_config::toml::Value::Table(fields)) => {
-                fields.keys().any(|key| !config_keys::node_local(key))
+                fields.keys().any(|key| !keys::node_local(key))
             }
             _ => false,
         },
@@ -444,7 +444,7 @@ fn cluster_config_changes(
 ) -> Result<Vec<(String, onetdns_core::json::Json)>, String> {
     let keys: Vec<String> = changed_config_keys(before, after)?
         .into_iter()
-        .filter(|key| !config_keys::node_local(key))
+        .filter(|key| !keys::node_local(key))
         .collect();
     if keys.is_empty() {
         return Ok(Vec::new());
@@ -882,7 +882,7 @@ fn check_raft_patch(
     let edited = onetdns_core::SecretString::from(raft_patch_edit(&current, patch)?);
     let config = Config::from_toml_str(&edited)
         .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
-    crate::preflight::runtime_preflight(&config)
+    crate::config::preflight::runtime_preflight(&config)
         .map_err(|e| format!("The changed configuration is invalid: {e}"))
 }
 
@@ -1092,8 +1092,8 @@ mod tests {
 
     use onetdns_config::Config;
 
-    use crate::config_apply::HotConfigApply;
-    use crate::config_edit::{json_to_raft_toml_literal, rewrite_config_kv, MAX_RAFT_VALUE_DEPTH};
+    use crate::config::edit::{json_to_raft_toml_literal, rewrite_config_kv, MAX_RAFT_VALUE_DEPTH};
+    use crate::config::HotConfigApply;
 
     #[test]
     /// Replicating them would give every node the same key.

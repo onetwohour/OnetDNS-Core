@@ -7,16 +7,16 @@ use std::time::Duration;
 use onetdns_config::Config;
 use onetdns_core::{AccessControl, MutexExt, RateLimiter};
 
-use crate::config_apply::ChainRebuild;
+use crate::config::ChainRebuild;
 use crate::error::BoxResult;
-use crate::native_config::{
+use crate::native::config::{
     build_authority_settings, build_native_features, build_views, evaluate_lane_gates,
     recursion_offered_by, LaneFacts, NativeHotState,
 };
+use crate::resolver::upstream::build_client_upstream_routes;
 use crate::threads::JobGroup;
-use crate::upstream::build_client_upstream_routes;
 use crate::zones::ZoneState;
-use crate::{cache, dhcp, filter_runtime, layers, mac, native, resolver_chain, wirecache};
+use crate::{cache, edge::dhcp, filters, native, os::mac, resolver, resolver::layers};
 
 /// This generation's handles for building the query handler.
 pub(super) struct NativeDeps<'a> {
@@ -24,7 +24,7 @@ pub(super) struct NativeDeps<'a> {
     /// Receives the handle that rebuilds the default chain.
     pub(super) chain_restart: &'a Mutex<Option<ChainRebuild>>,
     pub(super) forward_slot: native::ResolverSlot,
-    pub(super) filters: &'a filter_runtime::FilterState,
+    pub(super) filters: &'a filters::runtime::FilterState,
     pub(super) zones: &'a ZoneState,
     /// `None` while the service is off.
     pub(super) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
@@ -78,12 +78,12 @@ pub(super) fn build_native_server(
     let local_ttl = Arc::new(std::sync::atomic::AtomicU32::new(cfg.local_ttl));
     let split_local_wire_cache = Arc::new(std::sync::OnceLock::new());
 
-    let plan = resolver_chain::ChainPlan::new(cfg);
+    let plan = resolver::ChainPlan::new(cfg);
 
-    let default_chain = Arc::new(resolver_chain::DefaultChain {
-        base: resolver_chain::ResolverBase {
+    let default_chain = Arc::new(resolver::DefaultChain {
+        base: resolver::ResolverBase {
             forward_slot,
-            recurse: resolver_chain::RecursiveBase {
+            recurse: resolver::RecursiveBase {
                 block_ttl: block_ttl.clone(),
                 filter: filters.filter.clone(),
                 local_ttl: local_ttl.clone(),
@@ -91,7 +91,7 @@ pub(super) fn build_native_server(
                 shutdown: shutdown.clone(),
             },
         },
-        layers: resolver_chain::ChainLayers {
+        layers: resolver::ChainLayers {
             block_ttl: block_ttl.clone(),
             dhcp_slot: dhcp_slot.clone(),
             local_ttl: local_ttl.clone(),
@@ -104,7 +104,7 @@ pub(super) fn build_native_server(
         cache_slot: cache_slot.clone(),
         recursor_jobs,
     });
-    let resolver_chain::InstalledChain {
+    let resolver::InstalledChain {
         resolver: chain,
         recursor: lane_recursor,
         anchors: recursor_anchors,
@@ -120,7 +120,7 @@ pub(super) fn build_native_server(
         .map_err(|e| crate::anyhow!(e))?
         .into_iter()
         .map(|mut route| {
-            let kind = resolver_chain::ChainBase::Route {
+            let kind = resolver::ChainBase::Route {
                 upstreams: route.namespace_key(),
                 anchors: recursor_anchors.clone(),
             };
@@ -149,7 +149,7 @@ pub(super) fn build_native_server(
     let wire_fast_path = cache_slot.lock_recover().clone().map(|response_cache| {
         let _ = split_local_wire_cache.set(response_cache.clone());
         (
-            wirecache::WireEntryFactory::new(cfg.min_ttl, cfg.max_ttl),
+            cache::wire::WireEntryFactory::new(cfg.min_ttl, cfg.max_ttl),
             response_cache,
         )
     });

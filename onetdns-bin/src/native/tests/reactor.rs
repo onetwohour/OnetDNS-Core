@@ -1103,7 +1103,7 @@ fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
         60,
     )
     .with_wire_fast_path(Some((
-        crate::wirecache::WireEntryFactory::new(0, 86_400),
+        crate::cache::wire::WireEntryFactory::new(0, 86_400),
         cache.clone(),
     )))
     .with_reactor_lane(recursor, cache, 32);

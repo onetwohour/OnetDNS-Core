@@ -14,9 +14,9 @@ use onetdns_proto::{
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
+use crate::cache::wire::ScannedQuery;
 use crate::native::query::{advertised_udp_payload, base_edns, RuleMatch};
 use crate::native::{NativeFeatures, NativeServer};
-use crate::wirecache::ScannedQuery;
 
 impl NativeServer {
     /// Logs a rewritten answer, with the rule's target as the detail: a query of another type gets
@@ -1350,7 +1350,7 @@ mod tests {
             60,
         )
         .with_wire_fast_path(Some((
-            crate::wirecache::WireEntryFactory::new(0, 86_400),
+            crate::cache::wire::WireEntryFactory::new(0, 86_400),
             cache,
         )));
 
@@ -1421,7 +1421,7 @@ mod tests {
             60,
         )
         .with_wire_fast_path(Some((
-            crate::wirecache::WireEntryFactory::new(0, 86_400),
+            crate::cache::wire::WireEntryFactory::new(0, 86_400),
             plain_cache,
         )));
         let mut out3 = onetdns_proto::Writer::with_limit(1232);

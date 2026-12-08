@@ -7,8 +7,8 @@ use onetdns_config::Config;
 use onetdns_core::MutexExt;
 
 use crate::atomic_file::{atomic_write, with_rollback_result};
-use crate::config_apply::{config_write_lock, write_config_text};
-use crate::config_edit::{rewrite_config_kv, rewrite_config_string_array, toml_string_array};
+use crate::config::edit::{rewrite_config_kv, rewrite_config_string_array, toml_string_array};
+use crate::config::{config_write_lock, write_config_text};
 
 /// Validates an added rule; an `@@` rule goes to the allow list from either tab.
 pub(crate) fn mutate_user_rule(

@@ -1,11 +1,11 @@
 //! Management API handlers that read and act on the running server.
 
+use super::query_explain::{backend_label, explain_query, simulate_policy};
 use super::*;
 use crate::cluster::{
     peer_cluster_status_json, propose_config_patch, raft_handle, standalone_cluster_status_json,
     with_raft_identity,
 };
-use crate::query_explain::{backend_label, explain_query, simulate_policy};
 use std::sync::atomic::Ordering;
 
 impl ControlDeps {
@@ -152,7 +152,7 @@ pub(super) fn cluster_propose(body: &str) -> Result<String, String> {
 /// Metrics the data path keeps outside the control plane's counters.
 pub(super) fn metrics_extra() -> String {
     let mut s = String::new();
-    let failures = transport_observe::snapshot();
+    let failures = observe::snapshot();
     if !failures.is_empty() {
         s.push_str(
             "# TYPE onetdns_transport_errors_total counter\n# HELP onetdns_transport_errors_total Total handling failures by transport stage\n",

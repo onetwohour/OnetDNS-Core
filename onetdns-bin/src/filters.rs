@@ -7,6 +7,9 @@ mod config_rules;
 mod download;
 mod edits;
 mod rpz;
+/// Blocking engine state for one generation, and list refresh jobs.
+pub(crate) mod runtime;
+pub(crate) mod service_catalog;
 
 pub(crate) use blocklists::{fetch_blocklist, fetch_blocklists_meta, load_blocklist_cache};
 pub(crate) use build::{

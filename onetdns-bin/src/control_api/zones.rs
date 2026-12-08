@@ -1,7 +1,7 @@
 //! Management API: authoritative zones and their records.
 
 use super::*;
-use crate::native_config::qtype_numbers;
+use crate::native::config::qtype_numbers;
 use crate::zones::{
     apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, remove_zones,
     resolve_zone_name, zone_api_target, zone_record_json, zone_record_value,

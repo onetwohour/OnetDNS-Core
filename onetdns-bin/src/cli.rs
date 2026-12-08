@@ -1,5 +1,10 @@
 //! Parses command-line arguments into the command to run.
 
+/// Commands that run once and exit.
+pub(crate) mod commands;
+/// `ctl` commands that call the control API.
+pub(crate) mod ctl;
+
 use std::path::PathBuf;
 
 use crate::PRODUCT_NAME;

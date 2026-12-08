@@ -1,7 +1,7 @@
 //! Management API: client groups.
 
 use super::*;
-use crate::config_edit::{client_block_from_json, remove_client_block, update_client_disable};
+use crate::config::edit::{client_block_from_json, remove_client_block, update_client_disable};
 use onetdns_control::FilterApply;
 
 impl ControlDeps {

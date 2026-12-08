@@ -8,12 +8,12 @@ use onetdns_config::Config;
 use onetdns_core::fs::read_bytes_limited;
 use onetdns_core::MutexExt;
 
+use super::notify::NotifySender;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 use super::{ZoneJournals, ZoneState};
-use crate::native_config::private_resource_id;
-use crate::notify::NotifySender;
+use crate::native::config::private_resource_id;
 use crate::threads::{sleep_or_retire, track_service_thread};
-use crate::{upstream, LOCAL_CA_MAX_BYTES};
+use crate::{resolver::upstream, LOCAL_CA_MAX_BYTES};
 
 /// Reading the source finishes outside the lock; only comparing and swapping take the zone change
 /// lock. Zones this source gave unchanged stay as they are, and the rest change in one store update.
@@ -384,7 +384,7 @@ impl ZoneState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_apply::config_changed_keys;
+    use crate::config::config_changed_keys;
     use crate::zones::testing::{tiny_zone, tiny_zone_text};
     use crate::zones::{build_zone_store, swap_zone};
 

@@ -609,7 +609,7 @@ impl NativeServer {
         if f.harden_large_queries && packet.len() > MAX_LARGE_QUERY_BYTES {
             return Wire::Fallback;
         }
-        let Some(scanned) = crate::wirecache::scan_query(packet) else {
+        let Some(scanned) = crate::cache::wire::scan_query(packet) else {
             return Wire::Fallback;
         };
         if f.chain_only(scanned.qname, scanned.qtype) {

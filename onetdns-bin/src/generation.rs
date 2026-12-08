@@ -3,6 +3,9 @@
 
 mod control;
 mod handler;
+pub(crate) mod handoff;
+/// Config swaps without restart.
+pub(crate) mod hot_apply;
 mod jobs;
 
 pub(crate) use control::{build_user_creds, control_proxy_policy};
@@ -17,34 +20,34 @@ use onetdns_config::{AclUnlisted, Config};
 use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
 
 use crate::atomic_file::atomic_write;
-use crate::auto_config::{apply_web_defaults, ensure_auto_config};
 use crate::cluster::{raft_restart, RaftProcessCleanup};
-use crate::config_apply::{backend_uses_forward, install_restart, RestartHooks, SecondaryRestart};
+use crate::config::auto::{apply_web_defaults, ensure_auto_config};
+use crate::config::{backend_uses_forward, install_restart, RestartHooks, SecondaryRestart};
 use crate::control_api::{issue_setup_code, JobRegistry};
 use crate::edge::{lease_sync_restart, reconcile_edge_services};
 use crate::error::{BoxResult, Context};
-use crate::host_resolver::{blocklist_host_resolver, revocation_host_resolver};
-use crate::hot_apply::slot_host_resolver;
-use crate::listeners::{
-    reconcile_dnscrypt, reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots,
-};
-use crate::native_config::{
+use crate::native::config::{
     build_policy_engine, runtime_access_control, runtime_rate_limiters, telemetry_consumed,
     DynamicAccessControl, DynamicRateLimiter, NativeHotState,
 };
-use crate::revoke::install_revocation_policy;
-use crate::secondary::refresh_restart;
-use crate::shutdown::install_shutdown_handler;
+use crate::os::shutdown::install_shutdown_handler;
+use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
+use crate::resolver::upstream::stats::{load_upstream_stats, upstream_stats_path};
+use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
 use crate::threads::{JobGroup, ServiceCleanup};
-use crate::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
-use crate::upstream_stats::{load_upstream_stats, upstream_stats_path};
-use crate::zone_signing::rollover_restart;
+use crate::tls_material::revoke::install_revocation_policy;
+use crate::transport::{
+    reconcile_dnscrypt, reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots,
+};
+use crate::zones::secondary::refresh_restart;
+use crate::zones::signing::rollover_restart;
 use crate::zones::{spawn_zone_file_watch, ZoneState};
 use crate::{
-    cache, control_api, dhcp, dhcp6, doh, filter_runtime, handoff, hot_apply, listeners, mac,
-    native, odoh, supervisor, tls_material, tsig, tui, update,
+    cache, control_api, edge::dhcp, edge::dhcp6, filters, native, os::mac, supervisor,
+    tls_material, transport, transport::doh, transport::odoh, tui, update, zones::tsig,
 };
 use handler::{build_native_server, NativeDeps};
+use hot_apply::slot_host_resolver;
 use jobs::singletons_restart;
 
 /// Runs the server in this process without a supervisor. Unless supervised, it handles the
@@ -318,7 +321,7 @@ pub(crate) fn serve(
         // Called before any thread starts: the first generation drops privileges here, and later
         // threads inherit the kept capabilities and locks. Every generation calls it so one that
         // changed `run_as_user` does not keep running as the previous user without an error.
-        if let Err(e) = crate::privdrop::drop_privileges(user, cfg.run_as_group.as_deref()) {
+        if let Err(e) = crate::os::privdrop::drop_privileges(user, cfg.run_as_group.as_deref()) {
             return Err(crate::anyhow!(format!(
                 "Could not start this configuration because process privileges could not be dropped: {e}"
             )));
@@ -350,7 +353,7 @@ pub(crate) fn serve(
 
     let listener_reg: Arc<Mutex<Vec<(&'static str, String, String)>>> =
         Arc::new(Mutex::new(Vec::new()));
-    let dnscrypt_identity = listeners::DnscryptIdentitySlot::default();
+    let dnscrypt_identity = transport::DnscryptIdentitySlot::default();
 
     let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg.clone()));
 
@@ -381,7 +384,7 @@ pub(crate) fn serve(
     let blocklist_resolver_slot = Arc::new(Mutex::new(blocklist_host_resolver(&cfg)));
     let blocklist_resolver = slot_host_resolver(&blocklist_resolver_slot);
     let revocation_resolver_slot = Arc::new(Mutex::new(revocation_host_resolver(&cfg)));
-    let filters = filter_runtime::FilterState::start(
+    let filters = filters::runtime::FilterState::start(
         &cfg,
         &runtime_cfg,
         config_path.as_deref(),

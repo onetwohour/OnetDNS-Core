@@ -1,0 +1,735 @@
+use super::*;
+
+use onetdns_core::admission::ClientCounts;
+use onetdns_proto::{Name, RecordType};
+use onetdns_tls::ClientConfig;
+
+use crate::transport::doq::Doq;
+
+#[test]
+fn initial_admission_requires_rfc_size_and_preserves_fair_share() {
+    assert!(!initial_connection_allowed(1199, 0, true));
+    assert!(initial_connection_allowed(1200, 0, true));
+    assert!(!initial_connection_allowed(1200, MAX_CONNECTIONS, true));
+    assert!(!initial_connection_allowed(1200, 0, false));
+    assert!(!same_validated_path(
+        "127.0.0.1:1000".parse().unwrap(),
+        "127.0.0.1:1001".parse().unwrap()
+    ));
+}
+
+#[test]
+/// Sparse table slots must fit in the base charge.
+fn base_charge_covers_sparse_listener_table_slots() {
+    let entry = std::mem::size_of::<ConnEntry<Connection>>()
+        .max(std::mem::size_of::<ConnEntry<H3Connection>>());
+    let connection_slot = std::mem::size_of::<ConnKey>()
+        .saturating_add(entry)
+        .saturating_add(1);
+    let peer_slot = std::mem::size_of::<(IpAddr, usize)>()
+        .saturating_add(std::mem::size_of::<(u64, usize)>())
+        .saturating_add(2);
+    let conservative = connection_slot.saturating_add(peer_slot).saturating_mul(4);
+    assert!(
+        conservative <= crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
+        "sparse listener tables need {conservative}B per active connection"
+    );
+}
+
+/// Also the destination connection ID the client picks.
+const SERVER_KEY: ConnKey = *b"SERVERID";
+
+fn server_config(alpn: &[u8]) -> Arc<ServerConfig> {
+    let (certs, key) = onetdns_transport::self_signed_material("dns.test").unwrap();
+    let cfg = ServerConfig::from_pkcs8(certs[0].clone(), &key)
+        .expect("ECDSA P-256 서명자")
+        .with_alpn(vec![alpn.to_vec()]);
+    Arc::new(cfg)
+}
+
+fn pump(client: &mut Connection, server: &mut Connection) {
+    for _ in 0..20 {
+        let mut moved = false;
+        while let Some(datagram) = client.next_datagram() {
+            server.recv_datagram(&datagram).unwrap();
+            moved = true;
+        }
+        while let Some(datagram) = server.next_datagram() {
+            client.recv_datagram(&datagram).unwrap();
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
+/// Skips certificate checks and has sent nothing yet.
+fn client_connection(alpn: &[u8]) -> Connection {
+    let client_cfg = ClientConfig {
+        server_name: "dns.test".into(),
+        verify_name: false,
+        roots: None,
+        insecure_verifier: Some(
+            onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
+        ),
+        alpn: vec![alpn.to_vec()],
+        ..Default::default()
+    };
+    Connection::new_client(
+        client_cfg,
+        SERVER_KEY.to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap()
+}
+
+fn handshaked_pair(alpn: &[u8]) -> (Connection, Connection) {
+    let mut server = Connection::new_server(
+        server_config(alpn),
+        SERVER_KEY.to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = client_connection(alpn);
+    pump(&mut client, &mut server);
+    assert!(client.is_handshake_complete() && server.is_handshake_complete());
+    (client, server)
+}
+
+#[derive(Default)]
+/// Answers and closes like DoQ and counts dispatch calls. Its own name keeps its errors out of
+/// the DoQ error counts other tests read.
+struct Probe {
+    dispatched: std::cell::Cell<usize>,
+}
+
+impl QuicService for Probe {
+    type Conn = Connection;
+    const NAME: &'static str = "quic-probe";
+    fn dispatch(&self, _conn: &mut Connection, _intake: &mut Intake<'_>) {
+        self.dispatched.set(self.dispatched.get() + 1);
+    }
+    fn send_answer(
+        conn: &mut Connection,
+        stream_id: u64,
+        wire: Vec<u8>,
+        _max_age: u32,
+    ) -> Result<(), QuicError> {
+        conn.send_dns_message_owned(stream_id, wire)
+    }
+    fn abandon(conn: &mut Connection, why: Abandon) {
+        Doq::abandon(conn, why);
+    }
+}
+
+/// The connection's epoch is 7.
+fn conn_table<S: QuicService<Conn = Connection>>(
+    server: Connection,
+    peer: SocketAddr,
+    budget: Arc<QuicMemoryBudget>,
+    inflight: usize,
+) -> ConnTable<S> {
+    let mut table = ConnTable::<S>::new();
+    table.insert(
+        SERVER_KEY,
+        ConnEntry {
+            state: ConnState::Open(server),
+            peer,
+            last: Instant::now(),
+            epoch: 7,
+            inflight,
+            memory: QuicMemoryLease::try_new(budget).unwrap(),
+        },
+    );
+    table
+}
+
+/// Workers never answer the queries they take.
+fn listener_with<S: QuicService>(service: S, table: ConnTable<S>) -> Listener<S> {
+    Listener {
+        service,
+        socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+        tls: Arc::new(onetdns_core::SnapshotCell::new(server_config(b"doq"))),
+        pool: WorkerPool::new(Arc::new(|_: &QueryJob| None), 1, 1, None).unwrap(),
+        wake_source: "127.0.0.1:9".parse().unwrap(),
+        drops: Box::new(|_| false),
+        control: QuicRunControl::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(QuicMemoryBudget::default()),
+        ),
+        table,
+        base_tp: TransportParams::server_defaults(),
+        retry_key: RetryKey::generate(),
+        reset_key: ResetKey::generate(),
+        next_epoch: 0,
+        clock: Instant::now(),
+        last_timer: Instant::now(),
+        last_sweep: Instant::now(),
+        draining_until: None,
+    }
+}
+
+fn close_of(client: &Connection) -> Option<(u64, Option<u64>)> {
+    client
+        .peer_close()
+        .map(|close| (close.error_code, close.frame_type))
+}
+
+fn delivered_close<C: ServerConn>(
+    server: &mut C,
+    client: &mut Connection,
+) -> Option<(u64, Option<u64>)> {
+    while let Some(datagram) = server.next_datagram() {
+        let _ = client.recv_datagram(&datagram);
+    }
+    close_of(client)
+}
+
+fn received_close(socket: &UdpSocket, client: &mut Connection) -> Option<(u64, Option<u64>)> {
+    let wait = RecvWait::new(Duration::from_millis(50));
+    wait.install(socket).unwrap();
+    let mut buf = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.peer_close().is_none() && Instant::now() < deadline {
+        if let Ok((n, _)) = wait.recv_from(socket, &mut buf) {
+            let _ = client.recv_datagram(&buf[..n]);
+        }
+    }
+    close_of(client)
+}
+
+#[test]
+/// Uses a stream that already answered to produce the same error STOP_SENDING causes; that
+/// STOP_SENDING produces it is tested in onetdns-quic.
+fn late_answer_to_a_closed_stream_keeps_the_connection() {
+    let (mut client, mut server) = handshaked_pair(b"doq");
+    let mut answer = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A);
+    answer.header.response = true;
+    let answer = answer.try_encode().unwrap();
+    client.send_dns_message(0, &answer).unwrap();
+    client.send_dns_message(4, &answer).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(server.take_stream_requests().len(), 2);
+    server.send_dns_message(0, &answer).unwrap();
+    pump(&mut client, &mut server);
+    assert_eq!(client.take_stream_requests().len(), 1);
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut table = conn_table::<Doq>(
+        server,
+        client_socket.local_addr().unwrap(),
+        Arc::new(QuicMemoryBudget::default()),
+        2,
+    );
+    let mut done: Vec<QueryDone> = [0, 4]
+        .into_iter()
+        .map(|stream_id| QueryDone {
+            conn_key: SERVER_KEY,
+            epoch: 7,
+            stream_id,
+            wire: Some(answer.clone()),
+            max_age: 0,
+        })
+        .collect();
+    table.apply_completions(&socket, &mut done, 0);
+    let entry = table
+        .conns
+        .get(&SERVER_KEY)
+        .expect("끝난 스트림에 실을 수 없는 답 하나 때문에 연결을 버렸습니다");
+    assert_eq!(entry.inflight, 0);
+
+    let wait = RecvWait::new(Duration::from_millis(50));
+    wait.install(&client_socket).unwrap();
+    let mut buf = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut answered = Vec::new();
+    while answered.is_empty() && Instant::now() < deadline {
+        if let Ok((n, _)) = wait.recv_from(&client_socket, &mut buf) {
+            client.recv_datagram(&buf[..n]).unwrap();
+        }
+        answered = client.take_stream_requests();
+    }
+    assert_eq!(
+        answered,
+        vec![(4, answer)],
+        "같은 연결에 실린 다른 질의의 답이 나가야 합니다"
+    );
+}
+
+#[test]
+/// DoQ codes are from RFC 9250, DoH3 codes from RFC 9114; both are application closes, so no
+/// frame type.
+fn abandoned_connections_report_rfc_error_codes() {
+    let cases = [
+        (Abandon::Shutdown, 0x0, 0x100),
+        (Abandon::Internal, 0x1, 0x102),
+        (Abandon::ExcessiveLoad, 0x4, 0x107),
+    ];
+    for (why, doq_code, h3_code) in cases {
+        let (mut client, mut server) = handshaked_pair(b"doq");
+        Doq::abandon(&mut server, why);
+        assert_eq!(
+            delivered_close(&mut server, &mut client),
+            Some((doq_code, None)),
+            "{why:?} 에 맞는 DoQ 오류 코드가 아닙니다"
+        );
+
+        let (mut client, server) = handshaked_pair(b"h3");
+        let mut server = H3Connection::new(server);
+        crate::transport::doh3::Doh3::abandon(&mut server, why);
+        assert_eq!(
+            delivered_close(&mut server, &mut client),
+            Some((h3_code, None)),
+            "{why:?} 에 맞는 HTTP/3 오류 코드가 아닙니다"
+        );
+    }
+}
+
+#[test]
+fn failed_answer_decides_whether_the_connection_survives() {
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let (_client, mut server) = handshaked_pair(b"doq");
+    assert!(connection_survives::<Doq>(
+        &mut server,
+        peer,
+        Err(QuicError::StreamClosed)
+    ));
+    assert!(
+        !server.is_closed(),
+        "끝난 스트림 하나 때문에 연결을 닫았습니다"
+    );
+
+    for (error, code) in [(QuicError::FlowControl, 0x4), (QuicError::StreamState, 0x1)] {
+        let (mut client, mut server) = handshaked_pair(b"doq");
+        assert!(!connection_survives::<Doq>(
+            &mut server,
+            peer,
+            Err(error.clone())
+        ));
+        assert_eq!(
+            delivered_close(&mut server, &mut client),
+            Some((code, None)),
+            "{error:?} 에 맞는 DoQ 오류 코드가 아닙니다"
+        );
+    }
+}
+
+#[test]
+fn closed_connection_stays_until_its_closing_period_ends() {
+    let (_client, mut server) = handshaked_pair(b"doq");
+    Doq::abandon(&mut server, Abandon::Internal);
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let budget = Arc::new(QuicMemoryBudget::default());
+    let mut table = conn_table::<Doq>(
+        server,
+        client_socket.local_addr().unwrap(),
+        budget.clone(),
+        0,
+    );
+
+    table.drive_timeouts(&socket, 0);
+    let entry = table
+        .conns
+        .get(&SERVER_KEY)
+        .expect("closing 기간이 끝나기 전에 연결을 버렸습니다");
+    assert!(
+        matches!(entry.state, ConnState::Closing(_)),
+        "닫힌 연결의 키와 버퍼를 closing 기간에도 쥐고 있습니다"
+    );
+    assert!(
+        budget.used_bytes()
+            <= crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE
+                + onetdns_quic::MAX_RECV_UDP_PAYLOAD as usize,
+        "closing 기간의 연결이 종료 데이터그램보다 많은 몫을 쥐고 있습니다: {}",
+        budget.used_bytes()
+    );
+
+    table.drive_timeouts(&socket, 60_000);
+    assert!(
+        table.conns.is_empty(),
+        "closing 기간이 끝난 연결이 남았습니다"
+    );
+    assert!(table.clients.is_empty());
+    assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
+}
+
+#[test]
+fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
+    let (_client, mut server) = handshaked_pair(b"doq");
+    Doq::abandon(&mut server, Abandon::Internal);
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut table = conn_table::<Probe>(
+        server,
+        client_socket.local_addr().unwrap(),
+        Arc::new(QuicMemoryBudget::default()),
+        1,
+    );
+    let mut answer = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A);
+    answer.header.response = true;
+    let mut done = vec![QueryDone {
+        conn_key: SERVER_KEY,
+        epoch: 7,
+        stream_id: 0,
+        wire: Some(answer.try_encode().unwrap()),
+        max_age: 0,
+    }];
+    table.apply_completions(&socket, &mut done, 0);
+    let entry = table
+        .conns
+        .get(&SERVER_KEY)
+        .expect("늦은 응답 때문에 closing 기간이 끝나기 전에 연결을 버렸습니다");
+    assert_eq!(entry.inflight, 0);
+    assert_eq!(
+        observe::count(Probe::NAME, "send_response"),
+        0,
+        "닫힌 연결에 응답을 실으려 했습니다"
+    );
+}
+
+#[test]
+/// A client that lost the first close learns of it only from this repeat.
+fn late_packet_to_a_closing_connection_gets_the_close_again() {
+    let (mut client, mut server) = handshaked_pair(b"doq");
+    Doq::abandon(&mut server, Abandon::Internal);
+    while server.next_datagram().is_some() {}
+
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = client_socket.local_addr().unwrap();
+    let mut listener = listener_with(
+        Probe::default(),
+        conn_table(server, peer, Arc::new(QuicMemoryBudget::default()), 0),
+    );
+    let query = Message::query(0, Name::from_str("late.test").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    client.send_dns_message(0, &query).unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        listener.on_datagram(&datagram, peer, &mut None);
+    }
+
+    assert!(
+        listener.table.conns.contains_key(&SERVER_KEY),
+        "closing 기간 중인 연결을 버렸습니다"
+    );
+    assert_eq!(
+        listener.service.dispatched.get(),
+        0,
+        "닫힌 연결에 실려 온 질의를 서비스에 넘겼습니다"
+    );
+    assert_eq!(
+        received_close(&client_socket, &mut client),
+        Some((0x1, None)),
+        "늦게 온 패킷에 종료를 다시 알리지 않았습니다"
+    );
+}
+
+/// Delivers what `client` sends to `listener` and what comes back on `socket` to `client`.
+fn exchange_once<S: QuicService>(
+    client: &mut Connection,
+    listener: &mut Listener<S>,
+    socket: &UdpSocket,
+    wait: &RecvWait,
+) {
+    let peer = socket.local_addr().unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        listener.on_datagram(&datagram, peer, &mut None);
+    }
+    let mut buf = [0u8; 2048];
+    while let Ok((n, _)) = wait.recv_from(socket, &mut buf) {
+        let _ = client.recv_datagram(&buf[..n]);
+    }
+}
+
+#[test]
+/// A client of a connection from before a restart learns at once that it is gone, instead of
+/// waiting for its idle timeout. A reset made with another key is not accepted.
+fn restarted_listener_resets_a_connection_it_does_not_have() {
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wait = RecvWait::new(Duration::from_millis(50));
+    wait.install(&client_socket).unwrap();
+    let key = ResetKey::generate();
+    let mut before = listener_with(Probe::default(), ConnTable::new());
+    before.reset_key = key.clone();
+    let mut client = client_connection(b"doq");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !client.is_handshake_complete() && Instant::now() < deadline {
+        exchange_once(&mut client, &mut before, &client_socket, &wait);
+    }
+    assert!(
+        client.is_handshake_complete(),
+        "리스너와 핸드셰이크하지 못했습니다"
+    );
+    drop(before);
+
+    let query = Message::query(0, Name::from_str("restart.test").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    let mut other_key = listener_with(Probe::default(), ConnTable::new());
+    client.send_dns_message(0, &query).unwrap();
+    exchange_once(&mut client, &mut other_key, &client_socket, &wait);
+    assert!(
+        !client.reset_received() && !client.is_closed(),
+        "다른 키로 만든 reset 을 받아들였습니다"
+    );
+
+    let mut after = listener_with(Probe::default(), ConnTable::new());
+    after.reset_key = key;
+    client.send_dns_message(4, &query).unwrap();
+    exchange_once(&mut client, &mut after, &client_socket, &wait);
+    assert!(
+        client.reset_received() && client.is_closed(),
+        "다시 시작한 리스너가 모르는 연결을 reset 하지 않았습니다"
+    );
+}
+
+/// `None` after 5 s.
+fn next_datagram_on(socket: &UdpSocket) -> Option<Vec<u8>> {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    socket
+        .recv_from(&mut buf)
+        .ok()
+        .map(|(n, _)| buf[..n].to_vec())
+}
+
+#[test]
+fn memory_budget_overrun_keeps_only_the_closing_period() {
+    let (mut client, server) = handshaked_pair(b"doq");
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = client_socket.local_addr().unwrap();
+    let budget = Arc::new(QuicMemoryBudget::new(
+        crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
+    ));
+    let mut listener = listener_with(
+        Probe::default(),
+        conn_table(server, peer, budget.clone(), 0),
+    );
+
+    listener.table.drive_timeouts(&listener.socket, 0);
+    let close = next_datagram_on(&client_socket).expect("과부하를 알리지 않았습니다");
+    let _ = client.recv_datagram(&close);
+    assert_eq!(
+        close_of(&client),
+        Some((0x4, None)),
+        "과부하 코드가 아닙니다"
+    );
+    let entry = listener
+        .table
+        .conns
+        .get(&SERVER_KEY)
+        .expect("closing 기간이 끝나기 전에 연결을 버렸습니다");
+    assert!(
+        matches!(entry.state, ConnState::Closing(_)),
+        "예산이 거절한 버퍼를 closing 기간에도 쥐고 있습니다"
+    );
+
+    let mut late = vec![0x40];
+    late.extend_from_slice(&SERVER_KEY);
+    late.resize(100, 0);
+    listener.on_datagram(&late, peer, &mut None);
+    assert_eq!(
+        next_datagram_on(&client_socket),
+        Some(close),
+        "늦게 온 패킷에 종료를 다시 알리지 않았습니다"
+    );
+
+    listener.table.drive_timeouts(&listener.socket, 60_000);
+    assert!(
+        listener.table.conns.is_empty(),
+        "closing 기간이 끝난 연결이 남았습니다"
+    );
+    assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
+}
+
+/// On loopback anything sent arrives at once.
+fn stays_silent(socket: &UdpSocket) -> bool {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    socket.recv_from(&mut buf).is_err()
+}
+
+#[test]
+/// A Retry or ACK would reveal that a server is there.
+fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = client_socket.local_addr().unwrap();
+    let initial = client_connection(b"doq")
+        .next_datagram()
+        .expect("클라이언트가 첫 패킷을 만들지 않았습니다");
+
+    let mut listener = listener_with(Probe::default(), ConnTable::new());
+    listener.on_datagram(&initial, peer, &mut None);
+    assert!(
+        next_datagram_on(&client_socket).is_some(),
+        "대조군이 무효입니다. 버리지 않는 주소의 첫 패킷에 Retry 가 나가지 않았습니다"
+    );
+    listener.drops = Box::new(|source| source.is_loopback());
+    listener.on_datagram(&initial, peer, &mut None);
+    assert!(
+        stays_silent(&client_socket),
+        "버리는 주소의 첫 패킷에 답했습니다"
+    );
+
+    let (mut client, server) = handshaked_pair(b"doq");
+    let mut listener = listener_with(
+        Probe::default(),
+        conn_table(server, peer, Arc::new(QuicMemoryBudget::default()), 0),
+    );
+    listener.drops = Box::new(|source| source.is_loopback());
+    let query = Message::query(0, Name::from_str("drop.test").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    client.send_dns_message(0, &query).unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        listener.on_datagram(&datagram, peer, &mut None);
+    }
+    assert!(
+        stays_silent(&client_socket),
+        "버리는 주소의 열린 연결에 답했습니다"
+    );
+    assert_eq!(
+        listener.service.dispatched.get(),
+        0,
+        "버리는 주소의 질의를 서비스에 넘겼습니다"
+    );
+    assert!(
+        listener.table.conns.is_empty(),
+        "버리는 주소에 열려 있던 연결이 남았습니다"
+    );
+}
+
+#[test]
+fn an_ipv6_prefix_shares_one_connection_budget() {
+    let budget = Arc::new(QuicMemoryBudget::default());
+    let (_first_client, first) = handshaked_pair(b"doq");
+    let mut table = conn_table::<Probe>(
+        first,
+        "[2001:db8::1]:4433".parse().unwrap(),
+        budget.clone(),
+        0,
+    );
+    let (_second_client, second) = handshaked_pair(b"doq");
+    table.insert(
+        *b"SECONDID",
+        ConnEntry {
+            state: ConnState::Open(second),
+            peer: "[2001:db8::2]:4433".parse().unwrap(),
+            last: Instant::now(),
+            epoch: 7,
+            inflight: 0,
+            memory: QuicMemoryLease::try_new(budget).unwrap(),
+        },
+    );
+    table.clients = ClientCounts::new(1, 4);
+    for entry in table.conns.values() {
+        table.clients.add(entry.peer.ip());
+    }
+    assert!(
+        !table.clients.allows("2001:db8::ffff:3".parse().unwrap()),
+        "같은 /64 의 다른 주소로 절반을 넘겨 받으면 안 됩니다"
+    );
+    assert!(table.clients.allows("2001:db8:0:1::1".parse().unwrap()));
+    table.remove(*b"SECONDID");
+    assert!(table.clients.allows("2001:db8::ffff:3".parse().unwrap()));
+}
+
+#[test]
+/// A connection idle for IDLE_TIMEOUT goes with its client count and its memory share; one idle
+/// for just under it stays.
+fn idle_sweep_drops_stale_connections_with_all_their_state() {
+    let budget = Arc::new(QuicMemoryBudget::default());
+    let stale_peer: SocketAddr = "192.0.2.1:4433".parse().unwrap();
+    let recent_peer: SocketAddr = "192.0.2.2:4433".parse().unwrap();
+    let now = Instant::now();
+    let ago = |idle: Duration| now.checked_sub(idle).expect("시계가 너무 이릅니다");
+
+    let (_stale_client, stale) = handshaked_pair(b"doq");
+    let mut table = conn_table::<Probe>(stale, stale_peer, budget.clone(), 0);
+    table.conns.get_mut(&SERVER_KEY).unwrap().last = ago(IDLE_TIMEOUT);
+    let (_recent_client, recent) = handshaked_pair(b"doq");
+    table.insert(
+        *b"RECENTID",
+        ConnEntry {
+            state: ConnState::Open(recent),
+            peer: recent_peer,
+            last: ago(IDLE_TIMEOUT - Duration::from_secs(1)),
+            epoch: 8,
+            inflight: 0,
+            memory: QuicMemoryLease::try_new(budget.clone()).unwrap(),
+        },
+    );
+    table.clients = ClientCounts::new(1, 4);
+    for entry in table.conns.values() {
+        table.clients.add(entry.peer.ip());
+    }
+    assert!(
+        !table.clients.allows(stale_peer.ip()),
+        "대조군이 무효입니다. 오래 쉰 연결이 클라이언트 몫을 잡지 않았습니다"
+    );
+
+    table.evict_idle();
+    assert_eq!(
+        table.conns.keys().copied().collect::<Vec<_>>(),
+        vec![*b"RECENTID"],
+        "오래 쉰 연결만 버려야 합니다"
+    );
+    assert!(
+        table.clients.allows(stale_peer.ip()),
+        "버린 연결의 클라이언트 몫이 남았습니다"
+    );
+    assert!(!table.clients.allows(recent_peer.ip()));
+    assert_eq!(
+        budget.used_bytes(),
+        crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
+        "버린 연결의 메모리 몫이 남았습니다"
+    );
+}
+
+#[test]
+/// A peer that opens every stream it may, leaves each request unfinished and goes quiet loses
+/// the connection at the idle deadline, with every share it held.
+fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
+    let (mut client, server) = handshaked_pair(b"doq");
+    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let peer = client_socket.local_addr().unwrap();
+    let budget = Arc::new(QuicMemoryBudget::default());
+    let mut listener = listener_with(
+        Probe::default(),
+        conn_table(server, peer, budget.clone(), 0),
+    );
+    let before = budget.used_bytes();
+
+    // The length prefix asks for far more than follows.
+    let unfinished = [0xff; 32];
+    let streams = TransportParams::server_defaults().initial_max_streams_bidi;
+    for index in 0..streams {
+        client.send_stream(index * 4, &unfinished, false).unwrap();
+    }
+    while let Some(datagram) = client.next_datagram() {
+        listener.on_datagram(&datagram, peer, &mut None);
+    }
+    assert!(
+        budget.used_bytes() >= before + streams as usize * unfinished.len(),
+        "대조군이 무효입니다. 끝나지 않은 요청이 메모리 몫에 잡히지 않았습니다"
+    );
+
+    listener.table.drive_timeouts(&listener.socket, 60_000);
+    assert!(
+        listener.table.conns.is_empty(),
+        "쉬는 시간이 지난 연결이 남았습니다"
+    );
+    assert!(
+        listener.table.clients.is_empty(),
+        "버린 연결의 클라이언트 몫이 남았습니다"
+    );
+    assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
+}

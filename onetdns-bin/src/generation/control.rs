@@ -9,11 +9,11 @@ use onetdns_config::Config;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::ServeShared;
-use crate::config_apply::SecondaryRestart;
-use crate::doh;
+use crate::config::SecondaryRestart;
 use crate::error::BoxResult;
-use crate::listeners::TlsSlots;
 use crate::threads::JobGroup;
+use crate::transport::doh;
+use crate::transport::TlsSlots;
 
 /// Takes over the previous generation's control listener only for the same address; otherwise
 /// it is left in place. Taking it and then dropping it would leave nothing if the next bind

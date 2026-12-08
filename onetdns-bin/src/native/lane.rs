@@ -353,7 +353,7 @@ impl NativeServer {
                 (!blocked && f.lanes.wire)
                     .then_some(runtime.as_ref())
                     .filter(|runtime| runtime.factory.is_some()),
-                crate::wirecache::scan_query(&cl.raw),
+                crate::cache::wire::scan_query(&cl.raw),
             ) {
                 let storable = filter.is_trivially_allow()
                     || (!filter.has_client_specific_rules()

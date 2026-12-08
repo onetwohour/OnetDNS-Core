@@ -1,48 +1,18 @@
 #[macro_use]
 /// Adds context to errors.
 mod error;
-mod acme;
 mod atomic_file;
-/// The config file used without `--config`.
-mod auto_config;
 /// Response cache and coalescing of identical queries.
 mod cache;
 mod cli;
-/// DNS stamps and Apple configuration profiles for clients.
-mod client_setup;
 /// Raft cluster and config writes through it.
 mod cluster;
-mod cms;
-/// Commands that run once and exit.
-mod commands;
-/// Classifies and applies config changes.
-mod config_apply;
-/// Edits the TOML config file.
-mod config_edit;
-/// Per config key: how it is swapped in, whether the cluster shares it, and which fast paths it
-/// affects.
-mod config_keys;
-mod connection_limit;
+/// The config file: edits, the per-key table, checks, and applying changes.
+mod config;
 /// Connects control API callbacks to the running server.
 mod control_api;
-/// `ctl` commands that call the control API.
-mod ctl;
-mod dhcp;
-mod dhcp6;
-/// Layer-2 delivery to DHCPv4 clients that have no address yet.
-mod dhcp_l2;
-mod dnr;
-mod dnscrypt;
-/// DNSSEC validation of answers in forward mode.
-mod dnssecfwd;
-mod doh;
-mod doh3;
-mod doq;
-mod dot;
 /// DHCP, RA and PXE services, and lease sync.
 mod edge;
-/// Blocking engine state for one generation, and list refresh jobs.
-mod filter_runtime;
 /// Blocklist collection and filter engine setup.
 mod filters;
 #[cfg(test)]
@@ -50,97 +20,35 @@ mod filters;
 mod fuzzutil;
 /// The serving loop and one generation of the server.
 mod generation;
-mod handoff;
-mod host_resolver;
-/// Config swaps without restart.
-mod hot_apply;
 mod http;
-/// Layers of the resolver chain.
-mod layers;
-/// Swapping listen sockets and encrypted listeners.
-mod listeners;
-mod localtime;
-/// Hardware addresses and vendor lookup.
-mod mac;
 /// The query handler every transport feeds.
 mod native;
-/// Builds query handler parts from config.
-mod native_config;
-/// NOTIFY to secondaries.
-mod notify;
-mod odoh;
-mod ohttp;
-/// OS DNS settings and firewall changes.
-mod osnet;
-/// Checks a config against this machine before use.
-mod preflight;
-#[cfg(target_os = "linux")]
-/// Dropping privileges.
-mod privdrop;
-/// Previews and explains query decisions.
-mod query_explain;
-/// Connection table and receive loop shared by DoQ and DoH3.
-mod quic_listener;
-/// Global connection memory budget for DoQ and DoH3.
-mod quic_memory;
-/// Query worker pool.
-mod qworker;
-/// IPv6 router advertisements.
-mod ra;
-/// Recursive resolver setup and trust anchors.
-mod recursion;
-mod redis;
-/// Builds the resolver chain from config.
-mod resolver_chain;
-/// Revocation checks for upstream certificates.
-mod revoke;
-/// Signing key rollover.
-mod rollover;
-/// Secondary zone transfers and refresh.
-mod secondary;
-#[cfg(windows)]
-/// Windows service registration and execution.
-mod service;
-mod service_catalog;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-/// systemd and launchd registration.
-mod service_unix;
-/// The shutdown signal.
-mod shutdown;
+/// Operating system services, signals, privileges, and network settings.
+mod os;
+/// The resolver chain: its layers and the forward and recursive backends.
+mod resolver;
 mod supervisor;
 #[cfg(test)]
 mod testing;
-/// TFTP server for PXE boot.
-mod tftp;
 /// Stopping and joining the threads of a generation.
 mod threads;
 /// Reading, checking and swapping TLS certificates.
 mod tls_material;
-/// Per-transport metrics.
-mod transport_observe;
-/// TSIG keys from the config.
-mod tsig;
+/// DNS transports: their listeners, connection admission, and how clients find them.
+mod transport;
 /// Full-screen console for `run` in a terminal.
 mod tui;
 /// Release checks, binary swap, trial run and rollback.
 mod update;
-/// Resolving upstream addresses.
-mod upstream;
-/// Saving and restoring upstream statistics.
-mod upstream_stats;
-/// Wire-form storage for the UDP fast path.
-mod wirecache;
-/// Zone signing keys and ZSK rollover.
-mod zone_signing;
 /// Authoritative zone store, source watching and zone editing.
 mod zones;
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use auto_config::existing_auto_config;
+use cli::commands::{check_config, gen_passwd, list_services, query, run_service};
+use cli::ctl::{ctl_add, ctl_reload, ctl_stats, ctl_top};
 use cli::{parse_args, Command};
-use commands::{check_config, gen_passwd, list_services, query, run_service};
-use ctl::{ctl_add, ctl_reload, ctl_stats, ctl_top};
+use config::auto::existing_auto_config;
 use error::BoxResult;
 use generation::serve_directly;
 use tls_material::gen_cert;
@@ -197,7 +105,7 @@ fn main() -> BoxResult<()> {
         action: cli::ServiceAction::Run { config },
     } = &cmd
     {
-        return service::run_dispatcher(config.clone());
+        return os::service::run_dispatcher(config.clone());
     }
 
     match cmd {

@@ -45,7 +45,8 @@ impl NativeServer {
             return Err(form_err());
         };
         let authority = self.authority.load();
-        let Some(key) = crate::tsig::find_name(&authority.tsig_keys, &key_name).cloned() else {
+        let Some(key) = crate::zones::tsig::find_name(&authority.tsig_keys, &key_name).cloned()
+        else {
             return Err(unsigned(UnsignedTsigError::BadKey));
         };
         let Some(wire) = raw else {

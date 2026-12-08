@@ -1,6 +1,6 @@
 use super::*;
 use crate::atomic_file::with_rollback_result;
-use crate::config_apply::update_runtime_config;
+use crate::config::update_runtime_config;
 use crate::filters::{
     active_subscription_urls, fetch_blocklist, fetch_blocklists_meta, load_blocklist_cache,
     persist_subscription_state, preset_list_kind, try_list_refresh_lock, SubMeta,

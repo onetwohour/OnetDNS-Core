@@ -29,7 +29,7 @@ fn stale_wire_promotion_cannot_replace_a_newer_structured_answer() {
         false,
     );
     let request_wire = request.try_encode().unwrap();
-    let scanned = crate::wirecache::scan_query(&request_wire).unwrap();
+    let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
     let now = Instant::now();
     let candidate = handle
         .wire_candidate(scanned.key(), now)
@@ -52,7 +52,7 @@ fn stale_wire_promotion_cannot_replace_a_newer_structured_answer() {
     old_response.header.response = true;
     old_response.header.recursion_available = true;
     old_response.answers.push(old);
-    let factory = crate::wirecache::WireEntryFactory::new(0, 86_400);
+    let factory = crate::cache::wire::WireEntryFactory::new(0, 86_400);
     let wire = factory
         .prepare(
             &old_response.try_encode().unwrap(),
@@ -94,14 +94,14 @@ fn wire_lookup_uses_filter_generation_without_a_second_lru() {
         false,
     );
     let request_wire = request.try_encode().unwrap();
-    let scanned = crate::wirecache::scan_query(&request_wire).unwrap();
+    let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
     let now = Instant::now();
     let candidate = handle.wire_candidate(scanned.key(), now).unwrap();
     let mut response = request.clone();
     response.header.response = true;
     response.header.recursion_available = true;
     response.answers.push(answer);
-    let wire = crate::wirecache::WireEntryFactory::new(0, 86_400)
+    let wire = crate::cache::wire::WireEntryFactory::new(0, 86_400)
         .prepare(
             &response.try_encode().unwrap(),
             7,
@@ -178,12 +178,12 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
         },
     );
     let request_wire = request.try_encode().unwrap();
-    let scanned = crate::wirecache::scan_query(&request_wire).unwrap();
+    let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
     let now = Instant::now();
     let candidate = handle
         .wire_candidate(scanned.key(), now)
         .expect("비운 뒤에 담긴 답");
-    let wire = crate::wirecache::WireEntryFactory::new(0, 86_400)
+    let wire = crate::cache::wire::WireEntryFactory::new(0, 86_400)
         .prepare(
             &stale.try_encode().unwrap(),
             0,
@@ -224,7 +224,7 @@ fn promoted_wire_answers_age_on_the_structured_path() {
     );
     native.put(&request, 0, std::slice::from_ref(&answer), &[], &[], false);
     let request_wire = request.try_encode().unwrap();
-    let scanned = crate::wirecache::scan_query(&request_wire).unwrap();
+    let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
     let now = Instant::now();
     let candidate = handle.wire_candidate(scanned.key(), now).unwrap();
     let mut response = request.clone();
@@ -232,7 +232,7 @@ fn promoted_wire_answers_age_on_the_structured_path() {
     response.header.recursion_available = true;
     response.answers.push(answer);
     let inserted = now - Duration::from_secs(30);
-    let wire = crate::wirecache::WireEntryFactory::new(0, 86_400)
+    let wire = crate::cache::wire::WireEntryFactory::new(0, 86_400)
         .prepare(
             &response.try_encode().unwrap(),
             7,

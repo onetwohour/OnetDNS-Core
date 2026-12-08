@@ -4,8 +4,8 @@
 //!
 //! The layer list is pinned on purpose, not computed.
 
-const CHAIN_RS: &str = include_str!("../src/resolver_chain.rs");
-const HOT_APPLY_RS: &str = include_str!("../src/hot_apply.rs");
+const CHAIN_RS: &str = include_str!("../src/resolver.rs");
+const HOT_APPLY_RS: &str = include_str!("../src/generation/hot_apply.rs");
 
 fn gate_body(begin: &str, end: &str) -> String {
     let start = CHAIN_RS

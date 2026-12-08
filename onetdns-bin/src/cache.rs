@@ -12,11 +12,14 @@ mod flight;
 mod handle;
 mod key;
 mod layer;
+pub(crate) mod redis;
 mod sharded;
 mod store;
 #[cfg(test)]
 mod testing;
 mod ttl;
+/// Wire-form storage for the UDP fast path.
+pub(crate) mod wire;
 
 pub(crate) use answer::{has_requested_answer, terminal_answer_name};
 pub use handle::CacheHandle;

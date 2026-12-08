@@ -1,6 +1,10 @@
 //! TLS certificates and keys: loading, checks, server config, and replacement through the
 //! management API.
 
+pub(crate) mod acme;
+/// Revocation checks for upstream certificates.
+pub(crate) mod revoke;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,14 +15,14 @@ use onetdns_core::MutexExt;
 use zeroize::Zeroizing;
 
 use crate::atomic_file::{atomic_write_private, commit_cert_key, rollback_cert_key};
-use crate::config_apply::apply_config_edit;
-use crate::config_edit::{
+use crate::config::apply_config_edit;
+use crate::config::edit::{
     remove_config_key, rewrite_config_kv, rewrite_config_string_array, toml_quote,
 };
 use crate::error::{BoxResult, Context};
 use crate::generation::ConfigTextSlot;
-use crate::listeners::TlsSlots;
-use crate::{acme, http, LOCAL_CA_MAX_BYTES, LOCAL_KEY_MAX_BYTES};
+use crate::transport::TlsSlots;
+use crate::{http, LOCAL_CA_MAX_BYTES, LOCAL_KEY_MAX_BYTES};
 
 /// One certificate and key for every encrypted transport. Per-transport self-signed certificates
 /// would differ, and a client that pinned one could not connect over another; DDR announcing
@@ -107,7 +111,7 @@ pub(crate) fn self_signed_is_kept(file: Option<&Path>, leaf: &[u8]) -> bool {
         return false;
     };
     let text = Zeroizing::new(text);
-    crate::revoke::pem_chain_to_ders(&text)
+    revoke::pem_chain_to_ders(&text)
         .first()
         .is_some_and(|kept| kept.as_slice() == leaf)
 }
@@ -695,7 +699,7 @@ impl AcmeRenewal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::listeners::tls_configs_from;
+    use crate::transport::tls_configs_from;
 
     #[test]
     fn the_self_signed_certificate_is_kept_while_its_host_stays() {
@@ -859,7 +863,7 @@ mod tests {
         };
         let material = native_tls_material(&cfg, None).expect("TLS 인증서를 읽지 못했습니다");
         let (dot, doh, doq, doh3) =
-            tls_configs_from(&cfg, &material, crate::listeners::TicketKeys::default())
+            tls_configs_from(&cfg, &material, crate::transport::TicketKeys::default())
                 .expect("TLS 설정을 만들지 못했습니다");
         assert!(!dot.cert_chain.is_empty(), "인증서 체인이 비었습니다");
         assert_eq!(dot.cert_chain, doh.cert_chain, "DoH가 다른 인증서를 냅니다");

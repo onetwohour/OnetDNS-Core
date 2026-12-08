@@ -55,7 +55,7 @@ impl CacheHandle {
         key: &[u8],
         filter_tag: usize,
         now: Instant,
-    ) -> Option<(crate::wirecache::WireEntry, u32)> {
+    ) -> Option<(super::wire::WireEntry, u32)> {
         let (shard, hash) = self.cache.place(key);
         let mut shard = shard.lock_recover();
         let expired = match shard.get_hashed(hash, key)? {
@@ -114,7 +114,7 @@ impl CacheHandle {
         epoch: CacheEpoch,
         key: &[u8],
         candidate: &WirePromotionCandidate,
-        wire: crate::wirecache::WireEntry,
+        wire: super::wire::WireEntry,
     ) -> bool {
         let (shard, hash) = self.cache.place(key);
         let mut shard = shard.lock_recover();
@@ -153,7 +153,7 @@ impl CacheHandle {
 
     #[cfg(test)]
     /// For tests.
-    pub(crate) fn wire_entry_for(&self, request: &Message) -> Option<crate::wirecache::WireEntry> {
+    pub(crate) fn wire_entry_for(&self, request: &Message) -> Option<super::wire::WireEntry> {
         let key = NormalizedRequestKey::from_request(request)?;
         let mut shard = self.cache.place(key.as_slice()).0.lock_recover();
         match shard.get(key.as_slice())? {
@@ -166,7 +166,7 @@ impl CacheHandle {
     pub(crate) fn install_local_wire_for_test(
         &self,
         request: &Message,
-        wire: crate::wirecache::WireEntry,
+        wire: super::wire::WireEntry,
     ) -> bool {
         let Some(key) = FlightKey::from_request(request) else {
             return false;

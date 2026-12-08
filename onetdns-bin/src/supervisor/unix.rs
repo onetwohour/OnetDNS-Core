@@ -15,8 +15,8 @@ use std::sync::atomic::Ordering;
 use super::channel::CHANNEL_ENV;
 use super::supervise::{Worker, WorkerCommand};
 use crate::error::{BoxResult, Context};
-use crate::handoff::wire::{Frame, Stream};
-use crate::handoff::LinkError;
+use crate::generation::handoff::wire::{Frame, Stream};
+use crate::generation::handoff::LinkError;
 use crate::tui::ChildConsole;
 
 /// The image this parent is running. The install path would name another version after an
@@ -121,7 +121,7 @@ pub(super) fn spawn(command: &WorkerCommand) -> BoxResult<(Process, Stream)> {
     }
     process.env(CHANNEL_ENV, worker_fd.to_string());
     #[cfg(target_os = "linux")]
-    crate::osnet::harden_child_env(&mut process);
+    crate::os::net::harden_child_env(&mut process);
     // SAFETY: Runs between fork and exec and calls only fcntl, which is async-signal-safe. The
     // worker's end is the one descriptor kept open across exec.
     unsafe {
@@ -478,7 +478,7 @@ pub(super) fn watch_supervisor(channel: &Stream) -> BoxResult<()> {
                     event = "supervisor.lost",
                     "The supervisor ended without stopping the DNS service process; shutting down"
                 );
-                crate::shutdown::request_shutdown();
+                crate::os::shutdown::request_shutdown();
             }
         })
         .with_context(|| "Could not watch the channel to the supervisor")?;

@@ -26,6 +26,8 @@ use onetdns_recurse::Recursor;
 use onetdns_security::CookieKeeper;
 
 mod authority;
+/// Builds query handler parts from config.
+pub(crate) mod config;
 mod handler;
 #[cfg(unix)]
 mod lane;
@@ -98,7 +100,7 @@ impl Schedule {
         if self.windows.is_empty() {
             return false;
         }
-        let (dow, tod_min) = crate::localtime::local_weekday_minute(now);
+        let (dow, tod_min) = crate::os::localtime::local_weekday_minute(now);
         let tod_min = u32::from(tod_min);
         self.windows.iter().any(|w| {
             if w.start_min < w.end_min {
@@ -203,9 +205,9 @@ pub struct NativeFeatures {
     /// When on, `_dns.resolver.arpa` skips the fast paths so the DDR layer answers it.
     pub ddr_enabled: bool,
     /// Questions the DHCP lease layer answers skip the fast paths; None without that layer.
-    pub(crate) lease_names: Option<crate::layers::LeaseNameScope>,
+    pub(crate) lease_names: Option<crate::resolver::layers::LeaseNameScope>,
     /// Names whose answers fill ipsets skip the fast paths; None without that layer.
-    pub(crate) ipset_names: Option<Arc<crate::layers::TrackedDomains>>,
+    pub(crate) ipset_names: Option<Arc<crate::resolver::layers::TrackedDomains>>,
 
     /// Cache and recursive resolver of the current chain generation.
     pub(crate) lane_runtime: Option<Arc<LaneRuntime>>,
@@ -237,7 +239,7 @@ impl NativeFeatures {
     /// is None for a forward-only chain.
     pub(crate) fn adopt_chain(
         &mut self,
-        factory: crate::wirecache::WireEntryFactory,
+        factory: crate::cache::wire::WireEntryFactory,
         cache: crate::cache::CacheHandle,
         recursor: Option<Arc<Recursor>>,
     ) {
@@ -861,7 +863,7 @@ struct ReactorLaneShared {
 /// Fast-path resources that must belong to the same chain generation.
 pub(crate) struct LaneRuntime {
     /// Lifetime policy; None when wire entries cannot be made.
-    factory: Option<crate::wirecache::WireEntryFactory>,
+    factory: Option<crate::cache::wire::WireEntryFactory>,
     /// Shared by the wire path and the reactor lane.
     cache: crate::cache::CacheHandle,
     /// None for a forward-only generation.
@@ -923,7 +925,7 @@ pub struct NativeServer {
     pub features: Arc<NativeFeatureSwap>,
     recorder: Option<Recorder>,
     /// Changed by both the schedule task and config swaps.
-    mac_cache: Option<Arc<crate::mac::NeighborCache>>,
+    mac_cache: Option<Arc<crate::os::mac::NeighborCache>>,
     safe_search: Arc<AtomicBool>,
     /// Round-robin position.
     inflight: AtomicUsize,
@@ -983,7 +985,7 @@ pub struct AuthoritySettings {
     /// at run time, so NOTIFY from these primaries is accepted without knowing the zone name in
     /// advance, and the refresh task drops zones it does not know.
     pub notify_catalog_primaries: Vec<(IpAddr, Option<ApName>)>,
-    pub zone_signers: Vec<(ApName, crate::zone_signing::ZoneSigningCtx)>,
+    pub zone_signers: Vec<(ApName, crate::zones::signing::ZoneSigningCtx)>,
 }
 
 #[derive(Clone, Default)]
@@ -1095,7 +1097,7 @@ impl NativeServer {
     pub fn with_wire_fast_path(
         self,
         fast_path: Option<(
-            crate::wirecache::WireEntryFactory,
+            crate::cache::wire::WireEntryFactory,
             crate::cache::CacheHandle,
         )>,
     ) -> Self {
@@ -1167,7 +1169,7 @@ impl NativeServer {
         self
     }
 
-    pub fn with_mac_cache(mut self, mac_cache: Option<Arc<crate::mac::NeighborCache>>) -> Self {
+    pub fn with_mac_cache(mut self, mac_cache: Option<Arc<crate::os::mac::NeighborCache>>) -> Self {
         self.mac_cache = mac_cache;
         self
     }

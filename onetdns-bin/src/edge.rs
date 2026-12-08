@@ -1,6 +1,13 @@
 //! Builds DHCP, RA and PXE services from config, and syncs leases with the control API and the
 //! cluster.
 
+pub(crate) mod dhcp;
+pub(crate) mod dhcp6;
+/// IPv6 router advertisements.
+mod ra;
+/// TFTP server for PXE boot.
+mod tftp;
+
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,9 +17,9 @@ use onetdns_core::fs::read_text_limited;
 use onetdns_core::{from_hex, MutexExt};
 
 use crate::atomic_file::atomic_write;
-use crate::config_apply::SecondaryRestart;
+use crate::config::SecondaryRestart;
 use crate::threads::{sleep_or_shutdown, JobGroup};
-use crate::{dhcp, dhcp6, dnr, http, mac, ra, tftp};
+use crate::{http, os::mac, transport::dnr};
 
 /// Most leases accepted in one sync.
 const MAX_SYNCED_LEASES: usize = 16_384;
@@ -876,8 +883,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use onetdns_config::Config;
-
-    use crate::dhcp;
 
     #[test]
     fn dhcp_range_excludes_server_and_router_addresses() {

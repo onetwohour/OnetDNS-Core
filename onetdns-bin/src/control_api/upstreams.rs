@@ -1,8 +1,8 @@
 //! Management API: upstream servers.
 
 use super::*;
-use crate::config_edit::{rewrite_config_string_array, upstream_key, upstream_values};
-use crate::native_config::stable_resource_id;
+use crate::config::edit::{rewrite_config_string_array, upstream_key, upstream_values};
+use crate::native::config::stable_resource_id;
 
 impl ControlDeps {
     pub(super) fn upstream_test(&self, body: &str) -> Result<String, String> {

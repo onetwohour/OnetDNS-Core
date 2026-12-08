@@ -104,7 +104,7 @@ fn acl_drop_withholds_cached_wire_answers() {
         60,
     )
     .with_wire_fast_path(Some((
-        crate::wirecache::WireEntryFactory::new(0, 86_400),
+        crate::cache::wire::WireEntryFactory::new(0, 86_400),
         cache,
     )));
     let request = Message::query(0x0101, ApName::from_str("ok.example").unwrap(), ApRt::A);
@@ -135,7 +135,7 @@ fn acl_drop_withholds_authoritative_wire_answers() {
     let mut zones = onetdns_authority::ZoneStore::new();
     zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::layers::AuthorityLayer::new(
+    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
         store.clone(),
     ));
