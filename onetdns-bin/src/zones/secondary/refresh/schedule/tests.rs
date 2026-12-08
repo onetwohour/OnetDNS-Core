@@ -22,9 +22,9 @@ fn expired(schedule: &mut Schedule, now: u64) -> Vec<String> {
 #[test]
 fn due_zones_leave_in_check_order_once_until_their_job_returns() {
     let mut schedule = Schedule::default();
-    schedule.add(catalog_member("late.test"), 300, 0, None);
-    schedule.add(catalog_member("early.test"), 100, 0, None);
-    schedule.add(catalog_member("tie.test"), 100, 0, None);
+    schedule.add(catalog_member("late.test"), 300, None);
+    schedule.add(catalog_member("early.test"), 100, None);
+    schedule.add(catalog_member("tie.test"), 100, None);
 
     assert_eq!(
         origin_of(schedule.pop_due(99)),
@@ -60,10 +60,10 @@ fn due_zones_leave_in_check_order_once_until_their_job_returns() {
 #[test]
 fn notify_moves_a_zone_ahead_in_every_stage() {
     let mut schedule = Schedule::default();
-    schedule.add(catalog_member("queued.test"), 0, 0, None);
-    schedule.add(catalog_member("notified.test"), 0, 0, None);
-    schedule.add(catalog_member("probed.test"), 5, 0, None);
-    schedule.add(catalog_member("idle.test"), 86_400, 0, None);
+    schedule.add(catalog_member("queued.test"), 0, None);
+    schedule.add(catalog_member("notified.test"), 0, None);
+    schedule.add(catalog_member("probed.test"), 5, None);
+    schedule.add(catalog_member("idle.test"), 86_400, None);
     for _ in 0..2 {
         let job = schedule.pop_due(0).unwrap();
         schedule.wait(job, 2);
@@ -121,7 +121,7 @@ fn notify_moves_a_zone_ahead_in_every_stage() {
 fn notify_checks_that_find_nothing_back_off_to_the_regular_delay() {
     let name = zone_name("flooded.test");
     let mut schedule = Schedule::default();
-    schedule.add(catalog_member("flooded.test"), 3_600, 0, None);
+    schedule.add(catalog_member("flooded.test"), 3_600, None);
     let mut checked_at = Vec::new();
     for now in 0..10_000 {
         schedule.kick(&name, now);
@@ -152,11 +152,11 @@ fn notify_checks_that_find_nothing_back_off_to_the_regular_delay() {
 #[test]
 fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
     let mut schedule = Schedule::default();
-    schedule.add(catalog_member("out.test"), 0, 0, None);
-    schedule.add(catalog_member("queued.test"), 0, 0, None);
-    schedule.add(catalog_member("waits.test"), 0, 0, None);
-    schedule.add(catalog_member("idle.test"), 100, 0, Some(300));
-    schedule.add(catalog_member("stays.test"), 500, 0, Some(600));
+    schedule.add(catalog_member("out.test"), 0, None);
+    schedule.add(catalog_member("queued.test"), 0, None);
+    schedule.add(catalog_member("waits.test"), 0, None);
+    schedule.add(catalog_member("idle.test"), 100, Some(300));
+    schedule.add(catalog_member("stays.test"), 500, Some(600));
     let out = schedule.pop_due(0).unwrap();
     for _ in 0..2 {
         let job = schedule.pop_due(0).unwrap();
@@ -188,7 +188,7 @@ fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
         "빠진 구성원은 만료 일정에서도 빠집니다"
     );
 
-    schedule.add(catalog_member("out.test"), 100, 0, None);
+    schedule.add(catalog_member("out.test"), 100, None);
     assert!(
         !schedule.is_current(&out),
         "다시 들어온 구성원은 빠지기 전에 만든 작업을 받지 않습니다"
@@ -208,9 +208,9 @@ fn a_member_that_left_and_came_back_is_not_bound_by_its_old_job() {
 #[test]
 fn a_held_zone_expires_on_time_while_its_check_is_out() {
     let mut schedule = Schedule::default();
-    schedule.add(catalog_member("cached.test"), 10_000, 100, Some(600));
-    schedule.add(catalog_member("held.test"), 0, 100, Some(600));
-    schedule.add(catalog_member("new.test"), 10_000, 100, None);
+    schedule.add(catalog_member("cached.test"), 10_000, Some(700));
+    schedule.add(catalog_member("held.test"), 0, Some(700));
+    schedule.add(catalog_member("new.test"), 10_000, None);
     let held = schedule.pop_due(0).unwrap();
     schedule.finish(&held, 200, Checked::Unchanged, 300, Some(600));
     let held = schedule.pop_due(500).unwrap();

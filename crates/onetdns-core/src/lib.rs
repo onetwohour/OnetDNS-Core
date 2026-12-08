@@ -140,6 +140,34 @@ fn since_epoch() -> std::time::Duration {
     std::time::UNIX_EPOCH.elapsed().unwrap_or_default()
 }
 
+/// Time since boot. Unlike the wall clock it never steps, and unlike `Instant` on Linux and macOS
+/// it keeps counting while the system sleeps.
+pub fn uptime() -> std::time::Duration {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetTickCount64() -> u64;
+        }
+        // SAFETY: GetTickCount64 takes no arguments and cannot fail.
+        std::time::Duration::from_millis(unsafe { GetTickCount64() })
+    }
+    #[cfg(unix)]
+    {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+        // Apple's CLOCK_MONOTONIC counts sleep.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        // SAFETY: All-zero bits are a valid timespec.
+        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+        // SAFETY: `now` is a live timespec for the call to fill.
+        let rc = unsafe { libc::clock_gettime(CLOCK, &mut now) };
+        assert_eq!(rc, 0, "every supported kernel has this clock");
+        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +187,21 @@ mod tests {
         map.clear();
         shrink_if_sparse(&mut map);
         assert_eq!(map.capacity(), 0);
+    }
+
+    #[test]
+    fn uptime_keeps_pace_with_real_time() {
+        use std::time::{Duration, Instant};
+        // Windows reads the tick count, which moves in steps of up to about 16 ms.
+        let step = Duration::from_millis(20);
+        let real = Instant::now();
+        let start = uptime();
+        std::thread::sleep(Duration::from_millis(100));
+        let moved = uptime() - start;
+        let real = real.elapsed();
+        assert!(
+            moved + step >= Duration::from_millis(100) && moved <= real + step,
+            "부팅 이후 시계가 실제 시간과 다르게 흐릅니다: {moved:?}, 실제 {real:?}"
+        );
     }
 }

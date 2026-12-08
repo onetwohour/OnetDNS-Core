@@ -1,3 +1,5 @@
+mod catalog;
+
 use super::*;
 use crate::testing::tcp_udp_test_listeners;
 use crate::zones::secondary::admission::{XfrBufferBudget, SECONDARY_XFR_FRAME_OVERHEAD_BYTES};
@@ -281,6 +283,47 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
     assert_eq!(secondary_refresh_parallelism(0), 1);
     assert_eq!(secondary_refresh_parallelism(2), 2);
     assert_eq!(secondary_refresh_parallelism(usize::MAX), 4);
+}
+
+#[test]
+fn the_running_task_checks_a_notified_zone_at_once() {
+    let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+    let (address, server) = soa_test_server(2, Duration::ZERO, Some(observed_tx));
+    let mut zones = onetdns_authority::ZoneStore::new();
+    zones.add(soa_zone("notified.test", 1, [86_400, 3_600, 604_800]));
+    let mut config = Config::default();
+    config.secondary.push(onetdns_config::SecondaryZone {
+        origin: "notified.test".to_string(),
+        file: None,
+        primary: Some(address.ip()),
+        primary_port: Some(address.port()),
+        tsig_key: None,
+    });
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let kick = Arc::new(native::NotifyKick::default());
+    let coordinator = spawn_secondary_refresh_with_timeout(
+        &config,
+        Vec::new(),
+        Arc::new(onetdns_core::SnapshotCell::from_pointee(zones)),
+        Arc::default(),
+        kick.clone(),
+        NotifySender::disabled(),
+        shutdown.clone(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+
+    observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    kick.push(&zone_name("notified.test"));
+    let asked = observed_rx.recv_timeout(Duration::from_secs(5));
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    kick.push(&zone_name("notified.test"));
+    coordinator.join().unwrap();
+    assert!(
+        asked.is_ok(),
+        "NOTIFY 를 받으면 하루 뒤로 잡힌 다음 확인을 기다리지 않고 바로 묻습니다"
+    );
+    server.join().unwrap();
 }
 
 fn ixfr_notimp_primary(
@@ -996,10 +1039,10 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
     let mut refresh = refresh_for(entries, zones, Duration::from_secs(5));
     for index in 0..2_000 {
         let idle = zone_entry(&format!("idle{index}.test"), busy_address);
-        refresh.schedule.add(Arc::new(idle), u64::MAX, 0, None);
+        refresh.schedule.add(Arc::new(idle), u64::MAX, None);
     }
 
-    refresh.start_due_probes();
+    refresh.start_due_probes(uptime().as_secs());
     let mut done = Vec::new();
     refresh.collect_probes(&mut done);
     // An answer at once would measure a round trip too short to widen any window.
@@ -1040,7 +1083,7 @@ fn a_zone_not_held_yet_is_asked_first() {
         zones,
         Duration::ZERO,
     );
-    refresh.start_due_probes();
+    refresh.start_due_probes(uptime().as_secs());
     let mut asked = Vec::new();
     let limit = std::time::Instant::now() + Duration::from_secs(5);
     while asked.len() < 2 {
@@ -1082,7 +1125,7 @@ fn background_transfers_leave_the_last_connection_to_the_priority_lane() {
         .collect();
     let members: Vec<&str> = members.iter().map(String::as_str).collect();
     catalog_refreshed(&mut refresh, "catalog.test", 1, &members);
-    let now = unix_now();
+    let now = uptime().as_secs();
     while let Some(job) = refresh.schedule.pop_due(now) {
         refresh.schedule.wait(job, 1);
     }
@@ -1103,100 +1146,6 @@ fn background_transfers_leave_the_last_connection_to_the_priority_lane() {
         (SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT, 0),
         "NOTIFY를 받은 전송은 남겨 둔 연결로 바로 시작합니다"
     );
-}
-
-#[test]
-fn members_that_leave_take_their_queries_and_transfers_with_them() {
-    let (_listener, _udp, silent) = tcp_udp_test_listeners();
-    let (serving, server) = axfr_test_server(true, false);
-    let mut refresh = refresh_for(
-        vec![
-            catalog_entry("silent.catalog.test", silent),
-            catalog_entry("serving.catalog.test", serving),
-        ],
-        onetdns_authority::ZoneStore::new(),
-        Duration::from_secs(60),
-    );
-    let members = ["asked.test", "fetched.test"];
-    catalog_refreshed(&mut refresh, "silent.catalog.test", 1, &members);
-    catalog_refreshed(&mut refresh, "serving.catalog.test", 1, &["received.test"]);
-
-    let asked = take(&mut refresh, "asked.test");
-    refresh.prober.start(asked);
-    for origin in ["fetched.test", "received.test"] {
-        let job = take(&mut refresh, origin);
-        refresh.schedule.wait(job, 1);
-    }
-    refresh.admit_waiting();
-    receive(&mut refresh, 1);
-    server.join().unwrap();
-    let in_flight = |refresh: &Refresh| {
-        (
-            refresh.prober.len(),
-            refresh.admission.len(),
-            refresh.prepared.len(),
-        )
-    };
-    assert_eq!(in_flight(&refresh), (1, 1, 1));
-
-    catalog_refreshed(&mut refresh, "silent.catalog.test", 2, &[]);
-    catalog_refreshed(&mut refresh, "serving.catalog.test", 2, &[]);
-    assert_eq!(
-        in_flight(&refresh),
-        (0, 0, 0),
-        "카탈로그에서 빠진 영역의 SOA 질의와 전송은 그 자리에서 정리합니다"
-    );
-}
-
-#[test]
-fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
-    let (primary, server) = axfr_test_server(true, false);
-    let catalog = catalog_entry("catalog.test", primary);
-    let (prepared, reservation) =
-        prepared_xfr_io(primary, build_axfr_query(&zone_name("catalog.test")));
-    let outcome =
-        run_prepared_secondary_transfer(&catalog, None, 5, &[], prepared, reservation).unwrap();
-    server.join().unwrap();
-    let SecondaryXferOutcome::Catalog { soa, members } = outcome else {
-        panic!("카탈로그 전송은 구성원 목록으로 끝나야 합니다");
-    };
-    assert_eq!(
-        (soa.serial, soa.refresh, soa.retry, members.len()),
-        (1, 3600, 600, 0),
-        "구성원 목록에는 SOA 질의의 serial 이 아니라 함께 받은 SOA 를 붙입니다"
-    );
-
-    let mut refresh = refresh_for(
-        vec![catalog],
-        onetdns_authority::ZoneStore::new(),
-        Duration::from_secs(1),
-    );
-    let before = unix_now();
-    refreshed(
-        &mut refresh,
-        "catalog.test",
-        Ok(SecondaryXferOutcome::Catalog { soa, members }),
-    );
-    let after = unix_now();
-    assert!(
-        refresh.schedule.pop_due(before + 3_599).is_none(),
-        "카탈로그도 자기 SOA 의 refresh 가 지나야 다시 확인합니다"
-    );
-    let mut job = refresh.schedule.pop_due(after + 3_600).unwrap();
-    refresh.sync(&mut job, &refresh.store.load());
-    assert_eq!(
-        (job.current_serial, job.refresh, job.retry),
-        (Some(1), 3600, 600)
-    );
-
-    let before = unix_now();
-    refresh.complete(job, Err("unreachable".to_string()));
-    let after = unix_now();
-    assert!(
-        refresh.schedule.pop_due(before + 599).is_none(),
-        "확인에 실패하면 자기 SOA 의 retry 만큼 기다립니다"
-    );
-    assert!(refresh.schedule.pop_due(after + 600).is_some());
 }
 
 #[test]
@@ -1247,7 +1196,7 @@ fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
     refreshed(&mut refresh, "moving.test", Ok(newer));
     catalog_refreshed(&mut refresh, "catalog.test", 1, &[]);
     for origin in ["moving.test", "catalog.test"] {
-        let now = unix_now();
+        let now = uptime().as_secs();
         refresh.schedule.kick(&zone_name(origin), now);
         assert_eq!(
             refresh
@@ -1268,6 +1217,7 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
     zones.add(soa_zone("expiring.test", 1, [300, 60, 600]));
     zones.add(soa_zone("exported.test", 1, [300, 60, 600]));
     zones.add(soa_zone("short.test", 1, [300, 60, 100]));
+    let before = uptime().as_secs();
     let mut refresh = refresh_for(
         vec![
             zone_entry("cached.test", PRIMARY.parse().unwrap()),
@@ -1278,6 +1228,7 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
         zones,
         Duration::from_secs(5),
     );
+    let after = uptime().as_secs();
     let served = |refresh: &Refresh, origin: &str| {
         refresh
             .store
@@ -1285,8 +1236,9 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
             .zone_exact(&zone_name(origin))
             .is_some()
     };
-    let held_since =
-        |refresh: &Refresh, origin: &str| refresh.schedule.zones[&zone_name(origin)].last_ok;
+    let expires = |refresh: &Refresh, origin: &str| {
+        refresh.schedule.zones[&zone_name(origin)].expires.unwrap()
+    };
 
     refreshed(
         &mut refresh,
@@ -1296,20 +1248,21 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
     let mut out = take(&mut refresh, "expiring.test");
     refresh.sync(&mut out, &refresh.store.load());
     refresh.prober.start(out);
-    let added = held_since(&refresh, "short.test");
-    refresh.expire(added + 360);
+    let short = expires(&refresh, "short.test");
     assert!(
-        served(&refresh, "short.test"),
+        (before + 360..=after + 360).contains(&short),
         "expire 가 refresh 와 retry 를 더한 것보다 짧으면, 예정된 확인 사이에 만료하지 않도록 그만큼 늘려 잡습니다"
     );
-    refresh.expire(added + 361);
+    refresh.expire(short);
+    assert!(served(&refresh, "short.test"));
+    refresh.expire(short + 1);
     assert!(!served(&refresh, "short.test"));
-    refresh.expire(held_since(&refresh, "cached.test") + 600);
+    refresh.expire(expires(&refresh, "cached.test"));
     assert!(
         served(&refresh, "cached.test") && served(&refresh, "expiring.test"),
         "expire 가 지나기 전에는 계속 답합니다"
     );
-    refresh.expire(held_since(&refresh, "expiring.test") + 601);
+    refresh.expire(expires(&refresh, "expiring.test") + 1);
     assert!(
         !served(&refresh, "cached.test") && !served(&refresh, "expiring.test"),
         "확인을 한 번도 하지 않았거나 확인이 돌아오지 않아도, expire 가 지나면 그 영역에 더는 답하지 않습니다"
@@ -1337,99 +1290,36 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
 }
 
 #[test]
-fn catalog_configures_and_removes_only_its_own_members() {
-    let primary = PRIMARY.parse().unwrap();
-    let zone = |origin: &str| soa_zone(origin, 1, [300, 60, 86_400]);
-    // A transferred secondary and a primary zone; neither came from a catalog.
+fn a_restored_zone_counts_its_saved_age_toward_expiry() {
+    let path = std::env::temp_dir().join(format!("onetdns-restored-{}.zone", std::process::id()));
+    let mut state = path.clone().into_os_string();
+    state.push(".state");
+    mark_secondary_refresh(&path, unix_now() - 100).unwrap();
+    let mut entry = zone_entry("restored.test", PRIMARY.parse().unwrap());
+    entry.file = Some(path.clone());
     let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(zone("static.test"));
-    zones.add(zone("local.test"));
-    let mut refresh = refresh_for(
-        vec![
-            zone_entry("static.test", primary),
-            catalog_entry("a.catalog.test", primary),
-            catalog_entry("b.catalog.test", primary),
-        ],
-        zones,
-        Duration::from_secs(1),
-    );
-    let store = refresh.store.clone();
-    let origins = |refresh: &Refresh| {
-        let mut origins: Vec<String> = refresh
-            .schedule
-            .zones
-            .keys()
-            .map(Name::to_ascii_lower)
-            .collect();
-        origins.sort();
-        origins
-    };
-    let served = |origin: &str| {
-        store
-            .load()
-            .zone_exact(&onetdns_proto::Name::from_str(origin).unwrap())
-            .is_some()
-    };
-
-    let listed = ["local.test", "own.test", "shared.test", "static.test"];
-    catalog_refreshed(&mut refresh, "a.catalog.test", 1, &listed);
-    catalog_refreshed(&mut refresh, "b.catalog.test", 1, &["shared.test"]);
-    assert_eq!(
-        origins(&refresh),
-        [
-            "a.catalog.test",
-            "b.catalog.test",
-            "own.test",
-            "shared.test",
-            "static.test"
-        ],
-        "이미 있는 영역과 이름이 겹치는 구성원은 무시합니다(RFC 9432)"
-    );
-    for origin in ["own.test", "shared.test"] {
-        swap_zone(&store, &mut refresh.journal.lock_recover(), zone(origin));
-    }
-    let before = origins(&refresh);
-    let own = take(&mut refresh, "own.test");
-    catalog_refreshed(&mut refresh, "a.catalog.test", 2, &listed);
-    assert_eq!(
-        origins(&refresh),
-        before,
-        "같은 구성원을 다시 받아도 항목은 그대로입니다"
-    );
+    zones.add(soa_zone("restored.test", 1, [300, 60, 600]));
+    let before = uptime().as_secs();
+    let mut refresh = refresh_for(vec![entry], zones, Duration::from_secs(1));
+    let after = uptime().as_secs();
+    let expires = |refresh: &Refresh| refresh.schedule.zones[&zone_name("restored.test")].expires;
+    let restored = expires(&refresh).unwrap();
     assert!(
-        refresh.schedule.is_current(&own),
-        "목록에 남은 구성원은 하던 작업을 그대로 이어 갑니다"
+        (before + 499..=after + 500).contains(&restored),
+        "파일에서 되살린 영역은 마지막으로 확인한 뒤 지난 시간을 빼고 만료 시각을 잡습니다"
     );
 
-    catalog_refreshed(&mut refresh, "b.catalog.test", 2, &[]);
+    let wall = unix_now();
+    refreshed(
+        &mut refresh,
+        "restored.test",
+        Ok(SecondaryXferOutcome::UpToDate),
+    );
+    let saved = secondary_last_refresh(&path);
+    let _ = std::fs::remove_file(&state);
     assert!(
-        served("shared.test") && origins(&refresh).contains(&"shared.test".to_string()),
-        "다른 카탈로그가 설정한 영역은 이 카탈로그에서 빠져도 남아야 합니다(RFC 9432)"
-    );
-
-    catalog_refreshed(&mut refresh, "a.catalog.test", 3, &[]);
-    assert_eq!(
-        origins(&refresh),
-        ["a.catalog.test", "b.catalog.test", "static.test"],
-        "카탈로그가 설정한 영역만 카탈로그와 함께 빠집니다"
-    );
-    assert!(
-        served("static.test") && served("local.test"),
-        "다른 곳에서 설정한 영역은 카탈로그에서 빠져도 지우지 않습니다(RFC 9432)"
-    );
-    assert!(!served("own.test") && !served("shared.test"));
-    let late = SecondaryXferOutcome::Zone(Box::new(zone("own.test")), SecondaryXferKind::Axfr);
-    refresh.complete(own, Ok(late));
-    assert!(
-        !served("own.test"),
-        "빠진 구성원의 작업이 늦게 돌아와도 그 영역을 다시 들이지 않습니다"
-    );
-
-    let mut catalog = take(&mut refresh, "a.catalog.test");
-    refresh.sync(&mut catalog, &store.load());
-    assert_eq!(
-        catalog.current_serial,
-        Some(3),
-        "카탈로그의 새 serial은 마지막으로 받은 serial과 비교합니다"
+        saved.is_some_and(|at| (wall..=unix_now()).contains(&at))
+            && expires(&refresh) > Some(restored),
+        "확인에 성공하면 재시작 뒤에도 쓰도록 벽시계 시각을 남기고, 만료 시각을 다시 잡습니다"
     );
 }

@@ -2,14 +2,14 @@
 
 mod schedule;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
-use onetdns_core::{unix_now, MutexExt, SnapshotCell};
+use onetdns_core::{unix_now, uptime, MutexExt, SnapshotCell};
 use onetdns_dnssec::tsig::TsigKey;
 use onetdns_proto::{Name, RData, Soa};
 
@@ -179,17 +179,21 @@ impl Refresh {
         timeout: Duration,
     ) -> std::io::Result<Refresh> {
         let prober = SecondarySoaProber::new(&entries, timeout)?;
-        let now = unix_now();
+        let now = uptime().as_secs();
+        let wall = unix_now();
         let held = store.load();
         let mut schedule = Schedule::default();
         for entry in entries {
-            let last_ok = entry
+            // A zone restored from its file is as old as its state file says; only the wall clock
+            // outlives a restart.
+            let age = entry
                 .file
                 .as_deref()
                 .and_then(secondary_last_refresh)
-                .unwrap_or(now);
-            let expire = held_expire(&held, &entry);
-            schedule.add(Arc::new(entry), now, last_ok, expire);
+                .map_or(0, |at| wall.saturating_sub(at));
+            let expires = held_expire(&held, &entry)
+                .map(|expire| now.saturating_add(expire.saturating_sub(age)));
+            schedule.add(Arc::new(entry), now, expires);
         }
         Ok(Refresh {
             store,
@@ -214,10 +218,16 @@ impl Refresh {
             admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
             "Started secondary zone refresh with bounded parallelism"
         );
+        let mut kicked = HashSet::new();
         while !shutdown.load(Ordering::Relaxed) {
+            // One time for the round: the kicks from the last wait, expiry, and due checks.
+            let now = uptime().as_secs();
+            for origin in kicked {
+                self.schedule.kick(&origin, now);
+            }
             let mut done = Vec::new();
-            self.expire(unix_now());
-            self.start_due_probes();
+            self.expire(now);
+            self.start_due_probes(now);
             self.collect_probes(&mut done);
             self.collect_admissions(&mut done);
             self.reap_parsers(&mut done);
@@ -226,7 +236,7 @@ impl Refresh {
             }
             self.admit_waiting();
             self.start_parsers();
-            self.wait_for_kicks(kick);
+            kicked = self.wait_for_kicks(kick);
         }
         for transfer in self.active {
             let _ = transfer.handle.join();
@@ -315,8 +325,7 @@ impl Refresh {
     }
 
     /// Hands every due zone to the prober, which asks it once its primary has room.
-    fn start_due_probes(&mut self) {
-        let now = unix_now();
+    fn start_due_probes(&mut self, now: u64) {
         let store = self.store.load();
         while let Some(mut job) = self.schedule.pop_due(now) {
             self.sync(&mut job, &store);
@@ -411,7 +420,8 @@ impl Refresh {
     }
 
     /// Sleeps until NOTIFY or the next tick: 20 ms while anything is in flight, otherwise 1 s.
-    fn wait_for_kicks(&mut self, kick: &native::NotifyKick) {
+    /// Returns the zones NOTIFY kicked.
+    fn wait_for_kicks(&self, kick: &native::NotifyKick) -> HashSet<Name> {
         let idle = self.active.is_empty()
             && self.admission.len() == 0
             && self.prepared.is_empty()
@@ -422,11 +432,7 @@ impl Refresh {
         } else {
             Duration::from_millis(20)
         };
-        let kicked = kick.wait_take(wait);
-        let now = unix_now();
-        for origin in kicked {
-            self.schedule.kick(&origin, now);
-        }
+        kick.wait_take(wait)
     }
 
     /// Installs the result and schedules the next check. ZONEMD is checked as for zones read from
@@ -448,7 +454,7 @@ impl Refresh {
                 return;
             }
         }
-        let now = unix_now();
+        let now = uptime().as_secs();
         let mut refresh = job.refresh;
         let checked = match result {
             Ok(SecondaryXferOutcome::UpToDate) => Checked::Unchanged,
@@ -486,7 +492,7 @@ impl Refresh {
 
         if checked != Checked::Failed {
             if let Some(path) = &job.entry.file {
-                if let Err(error) = mark_secondary_refresh(path, now) {
+                if let Err(error) = mark_secondary_refresh(path, unix_now()) {
                     onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %job.entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save secondary zone refresh state");
                 }
             }
@@ -579,7 +585,7 @@ impl Refresh {
                         tsig_key: catalog.entry.tsig_key.clone(),
                         role: XferRole::Member(owner.clone()),
                     };
-                    self.schedule.add(Arc::new(entry), now, now, None);
+                    self.schedule.add(Arc::new(entry), now, None);
                 }
             }
         }

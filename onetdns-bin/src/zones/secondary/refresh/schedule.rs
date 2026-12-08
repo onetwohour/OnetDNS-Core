@@ -42,10 +42,9 @@ pub(super) struct Tracked {
     /// Orders zones due at the same second by when they were added.
     arrival: u64,
     stage: Stage,
-    pub(super) last_ok: u64,
     /// The held zone is dropped once this time has passed; listed in `Schedule::expiring`. None
     /// while nothing is held.
-    expires: Option<u64>,
+    pub(super) expires: Option<u64>,
     /// NOTIFY arrived: the next job goes first, and the zone is checked again once the job out
     /// returns.
     urgent: bool,
@@ -67,18 +66,16 @@ impl Tracked {
         Arc::ptr_eq(&self.entry, &job.entry)
     }
 
-    /// The held zone expires `expire` seconds after the last check that succeeded; `None` when
-    /// nothing is held.
-    fn expire_after(
+    fn expire_at(
         &mut self,
         expiring: &mut BTreeMap<(u64, u64), Arc<XferEntry>>,
-        expire: Option<u64>,
+        expires: Option<u64>,
     ) {
         if let Some(at) = self.expires.take() {
             expiring.remove(&(at, self.arrival));
         }
-        self.expires = expire.map(|expire| self.last_ok.saturating_add(expire));
-        if let Some(at) = self.expires {
+        self.expires = expires;
+        if let Some(at) = expires {
             expiring.insert((at, self.arrival), self.entry.clone());
         }
     }
@@ -100,14 +97,8 @@ pub(super) struct Schedule {
 }
 
 impl Schedule {
-    /// `expire` is the SOA expire of the zone held, if one is.
-    pub(super) fn add(
-        &mut self,
-        entry: Arc<XferEntry>,
-        next_check: u64,
-        last_ok: u64,
-        expire: Option<u64>,
-    ) {
+    /// `expires` is when the zone held, if one is, expires.
+    pub(super) fn add(&mut self, entry: Arc<XferEntry>, next_check: u64, expires: Option<u64>) {
         self.arrivals += 1;
         let arrival = self.arrivals;
         self.due.insert((next_check, arrival), entry.clone());
@@ -115,14 +106,13 @@ impl Schedule {
             entry: entry.clone(),
             arrival,
             stage: Stage::Idle(next_check),
-            last_ok,
             expires: None,
             urgent: false,
             notify_at: 0,
             notify_wait: 0,
             catalog_soa: None,
         };
-        zone.expire_after(&mut self.expiring, expire);
+        zone.expire_at(&mut self.expiring, expires);
         *self.primaries.entry(entry.primary_addr()).or_default() += 1;
         self.zones.insert(entry.name.clone(), zone);
     }
@@ -273,10 +263,12 @@ impl Schedule {
         } else {
             now.saturating_add(delay)
         };
-        if checked != Checked::Failed {
-            zone.last_ok = now;
-        }
-        zone.expire_after(&mut self.expiring, expire);
+        // A failed check leaves the expiry where the last good one set it.
+        let expires = expire.map(|expire| match zone.expires {
+            Some(at) if checked == Checked::Failed => at,
+            _ => now.saturating_add(expire),
+        });
+        zone.expire_at(&mut self.expiring, expires);
         zone.stage = Stage::Idle(next_check);
         self.due
             .insert((next_check, zone.arrival), zone.entry.clone());

@@ -1,0 +1,195 @@
+//! Catalog members, and the catalog's own SOA timers.
+
+use super::*;
+
+#[test]
+fn members_that_leave_take_their_queries_and_transfers_with_them() {
+    let (_listener, _udp, silent) = tcp_udp_test_listeners();
+    let (serving, server) = axfr_test_server(true, false);
+    let mut refresh = refresh_for(
+        vec![
+            catalog_entry("silent.catalog.test", silent),
+            catalog_entry("serving.catalog.test", serving),
+        ],
+        onetdns_authority::ZoneStore::new(),
+        Duration::from_secs(60),
+    );
+    let members = ["asked.test", "fetched.test"];
+    catalog_refreshed(&mut refresh, "silent.catalog.test", 1, &members);
+    catalog_refreshed(&mut refresh, "serving.catalog.test", 1, &["received.test"]);
+
+    let asked = take(&mut refresh, "asked.test");
+    refresh.prober.start(asked);
+    for origin in ["fetched.test", "received.test"] {
+        let job = take(&mut refresh, origin);
+        refresh.schedule.wait(job, 1);
+    }
+    refresh.admit_waiting();
+    receive(&mut refresh, 1);
+    server.join().unwrap();
+    let in_flight = |refresh: &Refresh| {
+        (
+            refresh.prober.len(),
+            refresh.admission.len(),
+            refresh.prepared.len(),
+        )
+    };
+    assert_eq!(in_flight(&refresh), (1, 1, 1));
+
+    catalog_refreshed(&mut refresh, "silent.catalog.test", 2, &[]);
+    catalog_refreshed(&mut refresh, "serving.catalog.test", 2, &[]);
+    assert_eq!(
+        in_flight(&refresh),
+        (0, 0, 0),
+        "카탈로그에서 빠진 영역의 SOA 질의와 전송은 그 자리에서 정리합니다"
+    );
+}
+
+#[test]
+fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
+    let (primary, server) = axfr_test_server(true, false);
+    let catalog = catalog_entry("catalog.test", primary);
+    let (prepared, reservation) =
+        prepared_xfr_io(primary, build_axfr_query(&zone_name("catalog.test")));
+    let outcome =
+        run_prepared_secondary_transfer(&catalog, None, 5, &[], prepared, reservation).unwrap();
+    server.join().unwrap();
+    let SecondaryXferOutcome::Catalog { soa, members } = outcome else {
+        panic!("카탈로그 전송은 구성원 목록으로 끝나야 합니다");
+    };
+    assert_eq!(
+        (soa.serial, soa.refresh, soa.retry, members.len()),
+        (1, 3600, 600, 0),
+        "구성원 목록에는 SOA 질의의 serial 이 아니라 함께 받은 SOA 를 붙입니다"
+    );
+
+    let mut refresh = refresh_for(
+        vec![catalog],
+        onetdns_authority::ZoneStore::new(),
+        Duration::from_secs(1),
+    );
+    let before = uptime().as_secs();
+    refreshed(
+        &mut refresh,
+        "catalog.test",
+        Ok(SecondaryXferOutcome::Catalog { soa, members }),
+    );
+    let after = uptime().as_secs();
+    assert!(
+        refresh.schedule.pop_due(before + 3_599).is_none(),
+        "카탈로그도 자기 SOA 의 refresh 가 지나야 다시 확인합니다"
+    );
+    let mut job = refresh.schedule.pop_due(after + 3_600).unwrap();
+    refresh.sync(&mut job, &refresh.store.load());
+    assert_eq!(
+        (job.current_serial, job.refresh, job.retry),
+        (Some(1), 3600, 600)
+    );
+
+    let before = uptime().as_secs();
+    refresh.complete(job, Err("unreachable".to_string()));
+    let after = uptime().as_secs();
+    assert!(
+        refresh.schedule.pop_due(before + 599).is_none(),
+        "확인에 실패하면 자기 SOA 의 retry 만큼 기다립니다"
+    );
+    assert!(refresh.schedule.pop_due(after + 600).is_some());
+}
+
+#[test]
+fn catalog_configures_and_removes_only_its_own_members() {
+    let primary = PRIMARY.parse().unwrap();
+    let zone = |origin: &str| soa_zone(origin, 1, [300, 60, 86_400]);
+    // A transferred secondary and a primary zone; neither came from a catalog.
+    let mut zones = onetdns_authority::ZoneStore::new();
+    zones.add(zone("static.test"));
+    zones.add(zone("local.test"));
+    let mut refresh = refresh_for(
+        vec![
+            zone_entry("static.test", primary),
+            catalog_entry("a.catalog.test", primary),
+            catalog_entry("b.catalog.test", primary),
+        ],
+        zones,
+        Duration::from_secs(1),
+    );
+    let store = refresh.store.clone();
+    let origins = |refresh: &Refresh| {
+        let mut origins: Vec<String> = refresh
+            .schedule
+            .zones
+            .keys()
+            .map(Name::to_ascii_lower)
+            .collect();
+        origins.sort();
+        origins
+    };
+    let served = |origin: &str| {
+        store
+            .load()
+            .zone_exact(&onetdns_proto::Name::from_str(origin).unwrap())
+            .is_some()
+    };
+
+    let listed = ["local.test", "own.test", "shared.test", "static.test"];
+    catalog_refreshed(&mut refresh, "a.catalog.test", 1, &listed);
+    catalog_refreshed(&mut refresh, "b.catalog.test", 1, &["shared.test"]);
+    assert_eq!(
+        origins(&refresh),
+        [
+            "a.catalog.test",
+            "b.catalog.test",
+            "own.test",
+            "shared.test",
+            "static.test"
+        ],
+        "이미 있는 영역과 이름이 겹치는 구성원은 무시합니다(RFC 9432)"
+    );
+    for origin in ["own.test", "shared.test"] {
+        swap_zone(&store, &mut refresh.journal.lock_recover(), zone(origin));
+    }
+    let before = origins(&refresh);
+    let own = take(&mut refresh, "own.test");
+    catalog_refreshed(&mut refresh, "a.catalog.test", 2, &listed);
+    assert_eq!(
+        origins(&refresh),
+        before,
+        "같은 구성원을 다시 받아도 항목은 그대로입니다"
+    );
+    assert!(
+        refresh.schedule.is_current(&own),
+        "목록에 남은 구성원은 하던 작업을 그대로 이어 갑니다"
+    );
+
+    catalog_refreshed(&mut refresh, "b.catalog.test", 2, &[]);
+    assert!(
+        served("shared.test") && origins(&refresh).contains(&"shared.test".to_string()),
+        "다른 카탈로그가 설정한 영역은 이 카탈로그에서 빠져도 남아야 합니다(RFC 9432)"
+    );
+
+    catalog_refreshed(&mut refresh, "a.catalog.test", 3, &[]);
+    assert_eq!(
+        origins(&refresh),
+        ["a.catalog.test", "b.catalog.test", "static.test"],
+        "카탈로그가 설정한 영역만 카탈로그와 함께 빠집니다"
+    );
+    assert!(
+        served("static.test") && served("local.test"),
+        "다른 곳에서 설정한 영역은 카탈로그에서 빠져도 지우지 않습니다(RFC 9432)"
+    );
+    assert!(!served("own.test") && !served("shared.test"));
+    let late = SecondaryXferOutcome::Zone(Box::new(zone("own.test")), SecondaryXferKind::Axfr);
+    refresh.complete(own, Ok(late));
+    assert!(
+        !served("own.test"),
+        "빠진 구성원의 작업이 늦게 돌아와도 그 영역을 다시 들이지 않습니다"
+    );
+
+    let mut catalog = take(&mut refresh, "a.catalog.test");
+    refresh.sync(&mut catalog, &store.load());
+    assert_eq!(
+        catalog.current_serial,
+        Some(3),
+        "카탈로그의 새 serial은 마지막으로 받은 serial과 비교합니다"
+    );
+}
