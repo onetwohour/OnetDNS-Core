@@ -11,6 +11,7 @@ pub const INTEGER: u8 = 0x02;
 /// Prefixed with the count of unused bits.
 pub const BIT_STRING: u8 = 0x03;
 pub const OCTET_STRING: u8 = 0x04;
+pub const NULL: u8 = 0x05;
 pub const OID: u8 = 0x06;
 pub const SEQUENCE: u8 = 0x30;
 pub const SET: u8 = 0x31;
@@ -99,6 +100,18 @@ impl<'a> Der<'a> {
         let start = self.pos;
         let tlv = self.next()?;
         Ok((&self.buf[start..self.pos], tlv))
+    }
+
+    /// The rest is empty or one NULL: AlgorithmIdentifier parameters that some algorithms leave
+    /// out and others write as NULL.
+    pub fn end_with_optional_null(&mut self) -> Result<(), TlsError> {
+        if !self.is_empty() {
+            let null = self.next()?;
+            if null.tag != NULL || !null.value.is_empty() || !self.is_empty() {
+                return Err(TlsError::BadCert);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -253,5 +266,15 @@ mod tests {
         assert!(uint_value(&[0x80]).is_err());
         assert!(uint_value(&[0x00, 0x7F]).is_err());
         assert!(uint_value(&[0x01, 0x00, 0x00, 0x00, 0x00]).is_err());
+    }
+
+    #[test]
+    fn parameters_end_or_are_one_null() {
+        let accepted = |bytes: &[u8]| Der::new(bytes).end_with_optional_null().is_ok();
+        assert!(accepted(&[]));
+        assert!(accepted(&[NULL, 0x00]));
+        assert!(!accepted(&[NULL, 0x01, 0x00]));
+        assert!(!accepted(&[NULL, 0x00, NULL, 0x00]));
+        assert!(!accepted(&[OCTET_STRING, 0x00]));
     }
 }

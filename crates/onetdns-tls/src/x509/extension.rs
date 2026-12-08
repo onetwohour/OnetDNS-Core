@@ -186,14 +186,12 @@ pub(super) fn parse_extensions(ext_data: &[u8]) -> Result<ParsedExt, TlsError> {
                         t.value,
                         &mut constraints.permitted_dns,
                         &mut constraints.permitted_ip,
-                        critical,
                     )?;
                 } else if t.tag == der::context(1) {
                     parse_name_subtrees(
                         t.value,
                         &mut constraints.excluded_dns,
                         &mut constraints.excluded_ip,
-                        critical,
                     )?;
                 }
             }
@@ -253,7 +251,6 @@ fn parse_name_subtrees(
     data: &[u8],
     dns: &mut Vec<String>,
     ips: &mut Vec<IpConstraint>,
-    _critical: bool,
 ) -> Result<(), TlsError> {
     let mut d = Der::new(data);
     while !d.is_empty() {
@@ -359,28 +356,21 @@ mod tests {
 
     #[test]
     /// Ignoring it would drop the constraint.
-    fn nameconstraints_critical_unsupported_form_rejected() {
+    fn nameconstraints_unsupported_form_rejected() {
         let data = [0x30, 0x05, 0x81, 0x03, b'a', b'b', b'c'];
         let (mut dns, mut ips) = (Vec::new(), Vec::new());
-
         assert_eq!(
-            parse_name_subtrees(&data, &mut dns, &mut ips, true),
-            Err(TlsError::BadCert)
-        );
-
-        let (mut dns2, mut ips2) = (Vec::new(), Vec::new());
-        assert_eq!(
-            parse_name_subtrees(&data, &mut dns2, &mut ips2, false),
+            parse_name_subtrees(&data, &mut dns, &mut ips),
             Err(TlsError::BadCert)
         );
     }
 
     #[test]
-    fn nameconstraints_critical_nonzero_minimum_rejected() {
+    fn nameconstraints_nonzero_minimum_rejected() {
         let data = [0x30, 0x06, 0x82, 0x01, b'a', 0x80, 0x01, 0x01];
         let (mut dns, mut ips) = (Vec::new(), Vec::new());
         assert_eq!(
-            parse_name_subtrees(&data, &mut dns, &mut ips, true),
+            parse_name_subtrees(&data, &mut dns, &mut ips),
             Err(TlsError::BadCert)
         );
     }
@@ -390,7 +380,7 @@ mod tests {
         let mut d = vec![0x30u8, 0x06, 0x82, 0x04];
         d.extend_from_slice(b"ex.c");
         let (mut dns, mut ips) = (Vec::new(), Vec::new());
-        assert_eq!(parse_name_subtrees(&d, &mut dns, &mut ips, true), Ok(()));
+        assert_eq!(parse_name_subtrees(&d, &mut dns, &mut ips), Ok(()));
         assert_eq!(dns, vec!["ex.c".to_string()]);
     }
 
@@ -407,9 +397,6 @@ mod tests {
         ];
         assert!(parse_extensions(&one).is_ok());
     }
-
-    /// Inserted as a value that belongs nowhere.
-    const NULL_TAG: u8 = 0x05;
 
     /// All test inputs are shorter than 128 bytes.
     fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -449,12 +436,12 @@ mod tests {
 
         let mut trailing = tlv(der::OID, OID_BASIC_CONSTRAINTS);
         trailing.extend(tlv(der::OCTET_STRING, &empty_seq));
-        trailing.extend(tlv(NULL_TAG, &[]));
+        trailing.extend(tlv(der::NULL, &[]));
         let trailing = tlv(der::SEQUENCE, &tlv(der::SEQUENCE, &trailing));
         assert!(parse_extensions(&trailing).is_err(), "extnValue 뒤의 값");
 
         let mut value_tail = empty_seq.clone();
-        value_tail.extend(tlv(NULL_TAG, &[]));
+        value_tail.extend(tlv(der::NULL, &[]));
         assert!(
             parse_extensions(&one_extension(OID_BASIC_CONSTRAINTS, None, &value_tail)).is_err(),
             "extnValue 안에서 SEQUENCE 뒤의 값"
@@ -505,7 +492,7 @@ mod tests {
         );
 
         let mut extra = ca_zero.clone();
-        extra.extend(tlv(NULL_TAG, &[]));
+        extra.extend(tlv(der::NULL, &[]));
         assert!(
             parse_extensions(&basic_constraints(&extra)).is_err(),
             "모르는 값"
@@ -517,7 +504,7 @@ mod tests {
         let mut purposes = tlv(der::OID, EKU_SERVER_AUTH);
         let eku = one_extension(OID_EKU, None, &tlv(der::SEQUENCE, &purposes));
         assert_eq!(parse_extensions(&eku).unwrap().eku_server_auth, Some(true));
-        purposes.extend(tlv(NULL_TAG, &[]));
+        purposes.extend(tlv(der::NULL, &[]));
         let eku = one_extension(OID_EKU, None, &tlv(der::SEQUENCE, &purposes));
         assert!(parse_extensions(&eku).is_err());
 

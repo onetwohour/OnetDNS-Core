@@ -67,29 +67,11 @@ pub(super) fn public_key_algorithm_from_algid(
     let mut d = Der::new(algid);
     let oid = d.expect(der::OID)?;
     let algorithm = match oid {
-        x if x == OID_ED25519 => {
-            if !d.is_empty() {
-                return Err(TlsError::BadCert);
-            }
-            PublicKeyAlgorithm::Ed25519
-        }
-        x if x == OID_ML_DSA_44 => {
-            if !d.is_empty() {
-                return Err(TlsError::BadCert);
-            }
-            PublicKeyAlgorithm::MlDsa44
-        }
-        x if x == OID_X25519 => {
-            if !d.is_empty() {
-                return Err(TlsError::BadCert);
-            }
-            PublicKeyAlgorithm::X25519
-        }
+        x if x == OID_ED25519 => PublicKeyAlgorithm::Ed25519,
+        x if x == OID_ML_DSA_44 => PublicKeyAlgorithm::MlDsa44,
+        x if x == OID_X25519 => PublicKeyAlgorithm::X25519,
         x if x == OID_EC_PUBLIC_KEY => {
             let curve = d.expect(der::OID)?;
-            if !d.is_empty() {
-                return Err(TlsError::BadCert);
-            }
             if curve == OID_EC_P256 {
                 PublicKeyAlgorithm::EcP256
             } else if curve == OID_EC_P384 {
@@ -99,23 +81,21 @@ pub(super) fn public_key_algorithm_from_algid(
             }
         }
         x if x == OID_RSA_ENCRYPTION => {
-            if !d.is_empty() {
-                let null = d.next()?;
-                if null.tag != 0x05 || !null.value.is_empty() || !d.is_empty() {
-                    return Err(TlsError::BadCert);
-                }
-            }
+            d.end_with_optional_null()?;
             PublicKeyAlgorithm::RsaEncryption
         }
         x if x == OID_RSA_PSS => {
             let scheme = pss_scheme_from_params(&mut d)?;
-            if scheme == 0 || !d.is_empty() {
+            if scheme == 0 {
                 return Err(TlsError::BadCert);
             }
             PublicKeyAlgorithm::RsaPss { scheme }
         }
         _ => return Err(TlsError::BadCert),
     };
+    if !d.is_empty() {
+        return Err(TlsError::BadCert);
+    }
     Ok(algorithm)
 }
 
@@ -182,40 +162,20 @@ pub fn scheme_from_sig_algid(algid: &[u8]) -> Result<u16, TlsError> {
     let mut d = Der::new(algid);
     let oid = d.expect(der::OID)?;
     let scheme = match oid {
-        x if x == OID_ED25519 => {
-            if !d.is_empty() {
-                return Err(TlsError::BadCert);
-            }
-            consts::ED25519
-        }
-        x if x == OID_ML_DSA_44 => {
-            if !d.is_empty() {
-                return Err(TlsError::BadCert);
-            }
-            consts::MLDSA44
-        }
-        x if x == OID_ECDSA_SHA256 => {
-            if !d.is_empty() {
-                return Err(TlsError::BadCert);
-            }
-            consts::ECDSA_SECP256R1_SHA256
-        }
-        x if x == OID_ECDSA_SHA384 => {
-            if !d.is_empty() {
-                return Err(TlsError::BadCert);
-            }
-            consts::ECDSA_SECP384R1_SHA384
-        }
+        x if x == OID_ED25519 => consts::ED25519,
+        x if x == OID_ML_DSA_44 => consts::MLDSA44,
+        x if x == OID_ECDSA_SHA256 => consts::ECDSA_SECP256R1_SHA256,
+        x if x == OID_ECDSA_SHA384 => consts::ECDSA_SECP384R1_SHA384,
         x if x == OID_SHA256_RSA => {
-            consume_optional_null(&mut d)?;
+            d.end_with_optional_null()?;
             consts::RSA_PKCS1_SHA256
         }
         x if x == OID_SHA384_RSA => {
-            consume_optional_null(&mut d)?;
+            d.end_with_optional_null()?;
             consts::RSA_PKCS1_SHA384
         }
         x if x == OID_SHA512_RSA => {
-            consume_optional_null(&mut d)?;
+            d.end_with_optional_null()?;
             consts::RSA_PKCS1_SHA512
         }
         x if x == OID_RSA_PSS => pss_scheme_from_params(&mut d)?,
@@ -232,17 +192,6 @@ pub fn scheme_from_sig_algid(algid: &[u8]) -> Result<u16, TlsError> {
         return Err(TlsError::BadCert);
     }
     Ok(scheme)
-}
-
-/// Whether it is present differs by algorithm.
-fn consume_optional_null(d: &mut Der<'_>) -> Result<(), TlsError> {
-    if !d.is_empty() {
-        let null = d.next()?;
-        if null.tag != 0x05 || !null.value.is_empty() || !d.is_empty() {
-            return Err(TlsError::BadCert);
-        }
-    }
-    Ok(())
 }
 
 /// The hash, mask function, and salt length must agree.
@@ -330,12 +279,7 @@ fn parse_hash_algid(algid: &[u8]) -> Result<&[u8], TlsError> {
 fn parse_hash_algid_content(alg: &[u8]) -> Result<&[u8], TlsError> {
     let mut d = Der::new(alg);
     let oid = d.expect(der::OID)?;
-    if !d.is_empty() {
-        let null = d.next()?;
-        if null.tag != 0x05 || !null.value.is_empty() || !d.is_empty() {
-            return Err(TlsError::BadCert);
-        }
-    }
+    d.end_with_optional_null()?;
     Ok(oid)
 }
 
@@ -422,5 +366,49 @@ mod tests {
         let mut negative_modulus = modulus[1..].to_vec();
         negative_modulus[0] = 0x80;
         assert!(rsa_public_key_components(&key(&negative_modulus, &[1, 0, 1])).is_err());
+    }
+
+    #[test]
+    /// Bytes left unread would let verifiers read one certificate differently.
+    fn algorithm_identifiers_leave_nothing_unread() {
+        let algid = |oid: &[u8], params: &[u8]| {
+            let mut out = vec![der::OID, oid.len() as u8];
+            out.extend_from_slice(oid);
+            out.extend_from_slice(params);
+            out
+        };
+        let null: &[u8] = &[der::NULL, 0x00];
+        let two_nulls: &[u8] = &[der::NULL, 0x00, der::NULL, 0x00];
+
+        let key = |oid: &[u8], params: &[u8]| public_key_algorithm_from_algid(&algid(oid, params));
+        assert_eq!(key(OID_ED25519, &[]), Ok(PublicKeyAlgorithm::Ed25519));
+        assert!(key(OID_ED25519, null).is_err());
+        let p256 = algid(OID_EC_P256, &[]);
+        assert_eq!(
+            key(OID_EC_PUBLIC_KEY, &p256),
+            Ok(PublicKeyAlgorithm::EcP256)
+        );
+        assert!(key(OID_EC_PUBLIC_KEY, &[p256.as_slice(), null].concat()).is_err());
+        assert!(key(OID_EC_PUBLIC_KEY, &algid(OID_ED25519, &[])).is_err());
+        assert_eq!(
+            key(OID_RSA_ENCRYPTION, &[]),
+            Ok(PublicKeyAlgorithm::RsaEncryption)
+        );
+        assert_eq!(
+            key(OID_RSA_ENCRYPTION, null),
+            Ok(PublicKeyAlgorithm::RsaEncryption)
+        );
+        assert!(key(OID_RSA_ENCRYPTION, two_nulls).is_err());
+
+        let scheme = |oid: &[u8], params: &[u8]| scheme_from_sig_algid(&algid(oid, params));
+        assert_eq!(scheme(OID_ED25519, &[]), Ok(consts::ED25519));
+        assert!(scheme(OID_ED25519, null).is_err());
+        assert_eq!(scheme(OID_SHA256_RSA, &[]), Ok(consts::RSA_PKCS1_SHA256));
+        assert_eq!(scheme(OID_SHA256_RSA, null), Ok(consts::RSA_PKCS1_SHA256));
+        assert!(scheme(OID_SHA256_RSA, two_nulls).is_err());
+        // A scheme this side cannot verify still has to be whole DER.
+        let unknown = [0x2a, 0x03, 0x04];
+        assert_eq!(scheme(&unknown, two_nulls), Ok(0));
+        assert!(scheme(&unknown, &[der::NULL]).is_err());
     }
 }

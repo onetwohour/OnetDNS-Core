@@ -408,12 +408,7 @@ fn ocsp_hash_algorithm_is_sha1(algid: &[u8]) -> Result<bool, TlsError> {
     if alg.expect(der::OID)? != OID_SHA1 {
         return Ok(false);
     }
-    if !alg.is_empty() {
-        let null = alg.next()?;
-        if null.tag != 0x05 || !null.value.is_empty() || !alg.is_empty() {
-            return Err(TlsError::BadCert);
-        }
-    }
+    alg.end_with_optional_null()?;
     Ok(true)
 }
 
