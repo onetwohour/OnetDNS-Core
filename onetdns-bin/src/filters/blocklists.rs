@@ -297,11 +297,8 @@ mod tests {
         let loaded = load_blocklist_cache(std::slice::from_ref(&url), Some(&dir));
         assert_eq!((loaded[0].rules, loaded[0].updated_unix), (1, 7));
 
-        let not_modified = http::Resp {
-            status: 304,
-            headers: vec![("ETag".to_string(), "W/\"20\"".to_string())],
-            body: Vec::new(),
-        };
+        let not_modified =
+            http::Resp::parsed(b"HTTP/1.1 304 Not Modified\r\nETag: W/\"20\"\r\n\r\n");
         let reused = reuse_cached_blocklist(
             &url,
             &path,

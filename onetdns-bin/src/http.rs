@@ -193,22 +193,28 @@ impl Req {
 
 pub struct Resp {
     pub status: u16,
-    pub headers: Vec<(String, String)>,
+    /// The final response's head as received; `header` reads its fields.
+    head: Vec<u8>,
     pub body: Vec<u8>,
 }
 
 impl Resp {
-    /// Matches the name case-insensitively.
+    /// The first field with this name, matched case-insensitively.
     pub fn header(&self, name: &str) -> Option<String> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.clone())
+        response::field(&self.head, name).map(str::to_string)
     }
 
     pub fn into_string(self) -> Result<String, HttpError> {
         String::from_utf8(self.body)
             .map_err(|e| HttpError::Protocol(format!("Body is not UTF-8: {e}")))
+    }
+
+    /// The response `raw` parses to when it arrives whole before the server closes.
+    #[cfg(test)]
+    pub(crate) fn parsed(raw: &[u8]) -> Resp {
+        let mut parser = ResponseParser::new(u64::MAX);
+        parser.push(raw).unwrap();
+        parser.finish().unwrap()
     }
 }
 

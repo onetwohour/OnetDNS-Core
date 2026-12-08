@@ -3,11 +3,9 @@
 
 use super::{valid_header_name, HttpError, Resp};
 
+/// Bounds the head a response keeps and what errors quote from a head. Everything else is
+/// bounded by the response limit alone, since each byte is scanned a fixed number of times.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HEADER_COUNT: usize = 200;
-const MAX_HEADER_LINE: usize = 8 * 1024;
-/// 1xx responses allowed before the final one.
-const MAX_INTERIM_RESPONSES: usize = 8;
 
 /// A response as it arrives: says when all of it is here, then parses it. Each search resumes
 /// where the last one stopped, so the work stays linear in the response size however the reads
@@ -16,7 +14,6 @@ pub(super) struct ResponseParser {
     raw: Vec<u8>,
     max_response: u64,
     head: HeadState,
-    headers: Vec<(String, String)>,
     /// Positions are relative to the start of the body.
     chunks: ChunkState,
 }
@@ -26,18 +23,18 @@ enum HeadState {
     Done(Head),
 }
 
-/// The head being read starts at `start`, after `interims` 1xx responses, and the search for its
-/// end resumes at `searched`.
+/// The head being read starts at `start`, and the search for its end resumes at `searched`.
 #[derive(Default)]
 struct HeadScan {
     start: usize,
-    interims: usize,
     searched: usize,
 }
 
+/// The final response's head, which spans `start` to the CRLF CRLF before `body_start`.
 #[derive(Clone, Copy)]
 struct Head {
     status: u16,
+    start: usize,
     body_start: usize,
     framing: Framing,
 }
@@ -70,7 +67,6 @@ impl ResponseParser {
             raw: Vec::new(),
             max_response,
             head: HeadState::Reading(HeadScan::default()),
-            headers: Vec::new(),
             chunks: ChunkState::Size {
                 line: 0,
                 searched: 0,
@@ -95,10 +91,7 @@ impl ResponseParser {
         let head = match &mut self.head {
             HeadState::Done(head) => *head,
             HeadState::Reading(scan) => {
-                let read = read_head(&self.raw, scan, self.max_response, |name, value| {
-                    self.headers.push((name.to_string(), value.to_string()));
-                })?;
-                let Some(head) = read else {
+                let Some(head) = read_head(&self.raw, scan, self.max_response)? else {
                     return Ok(false);
                 };
                 self.head = HeadState::Done(head);
@@ -130,6 +123,7 @@ impl ResponseParser {
             return Err(HttpError::Protocol("No final HTTP response".into()));
         };
         let mut body = self.raw;
+        let kept_head = body[head.start..head.body_start - 4].to_vec();
         let received = body.len() - head.body_start;
         match head.framing {
             Framing::Bodyless if received != 0 => {
@@ -149,20 +143,29 @@ impl ResponseParser {
         }
         Ok(Resp {
             status: head.status,
-            headers: self.headers,
+            head: kept_head,
             body,
         })
     }
 }
 
-/// Reads on to the head of the final response, past any 1xx responses, and hands each of its
-/// header fields to `on_field`. `None` while the head is still arriving. A 1xx response with
-/// framing headers is rejected, since honoring them would split one response in two.
-fn read_head<'a>(
-    raw: &'a [u8],
+/// The value of the first field named `name`, matched case-insensitively, in a head that `push`
+/// accepted, so every field line parses.
+pub(super) fn field<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
+    head.split(|&byte| byte == b'\n')
+        .skip(1)
+        .flat_map(parse_header_line)
+        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value)
+}
+
+/// Reads on to the head of the final response, past any 1xx responses. `None` while the head is
+/// still arriving. A 1xx response with framing headers is rejected, since honoring them would
+/// split one response in two.
+fn read_head(
+    raw: &[u8],
     scan: &mut HeadScan,
     max_response: u64,
-    mut on_field: impl FnMut(&'a str, &'a str),
 ) -> Result<Option<Head>, HttpError> {
     loop {
         let Some(end) = find_from(raw, scan.start, &mut scan.searched, b"\r\n\r\n") else {
@@ -189,27 +192,22 @@ fn read_head<'a>(
             ));
         }
         let body_start = end + 4;
+        let fields = lines.map(parse_header_line);
         if !(100..200).contains(&status) {
-            let framing = body_framing(status, fields(lines), max_response, &mut on_field)?;
             return Ok(Some(Head {
                 status,
+                start: scan.start,
                 body_start,
-                framing,
+                framing: body_framing(status, fields, max_response)?,
             }));
         }
-        for field in fields(lines) {
+        for field in fields {
             if is_framing(field?.0) {
                 return Err(HttpError::Protocol(
                     "Informational responses cannot use body framing headers".into(),
                 ));
             }
         }
-        if scan.interims == MAX_INTERIM_RESPONSES {
-            return Err(HttpError::Protocol(
-                "Too many chained HTTP 1xx responses".into(),
-            ));
-        }
-        scan.interims += 1;
         scan.start = body_start;
     }
 }
@@ -220,7 +218,6 @@ fn body_framing<'a>(
     status: u16,
     fields: impl Iterator<Item = Result<(&'a str, &'a str), HttpError>>,
     max_response: u64,
-    mut on_field: impl FnMut(&'a str, &'a str),
 ) -> Result<Framing, HttpError> {
     let mut chunked = false;
     let mut length = None::<usize>;
@@ -249,7 +246,6 @@ fn body_framing<'a>(
             }
             length = Some(parsed);
         }
-        on_field(name, value);
     }
     if chunked && length.is_some() {
         return Err(HttpError::Protocol(
@@ -266,20 +262,6 @@ fn body_framing<'a>(
         _ if chunked => Framing::Chunked,
         Some(length) => Framing::Length(length),
         None => Framing::CloseDelimited,
-    })
-}
-
-/// The fields of a header or trailer section, each held to the count and line limits.
-fn fields<'a>(
-    lines: impl Iterator<Item = &'a [u8]>,
-) -> impl Iterator<Item = Result<(&'a str, &'a str), HttpError>> {
-    lines.enumerate().map(|(index, line)| {
-        if index >= MAX_HEADER_COUNT || line.len() > MAX_HEADER_LINE {
-            return Err(HttpError::Protocol(
-                "HTTP header section has too many fields or too long a line".into(),
-            ));
-        }
-        parse_header_line(line)
     })
 }
 
@@ -346,10 +328,6 @@ fn chunked_complete(data: &[u8], state: &mut ChunkState) -> Result<bool, HttpErr
             ChunkState::Size { line, searched } => {
                 let line = *line;
                 let Some(eol) = find_from(data, line, searched, b"\r\n") else {
-                    // The last byte may be the CR after a size line of the largest length.
-                    if data.len() - line > MAX_HEADER_LINE + 1 {
-                        return Err(HttpError::Protocol("Chunk size line is too long".into()));
-                    }
                     return Ok(false);
                 };
                 let size = parse_chunk_size(&data[line..eol])?;
@@ -393,13 +371,6 @@ fn chunked_complete(data: &[u8], state: &mut ChunkState) -> Result<bool, HttpErr
                     return Ok(true);
                 }
                 let Some(end) = find_from(data, start, searched, b"\r\n\r\n") else {
-                    // The last three bytes may begin the CRLF CRLF after trailers of the largest
-                    // size.
-                    if data.len() - start > MAX_HEADER_BYTES + 3 {
-                        return Err(HttpError::Protocol(
-                            "Chunk trailer exceeds the size limit".into(),
-                        ));
-                    }
                     return Ok(false);
                 };
                 validate_chunk_trailers(&data[start..end])?;
@@ -478,9 +449,6 @@ fn decode_chunked(data: &mut Vec<u8>, start: usize) -> Result<(), HttpError> {
 }
 
 fn parse_chunk_size(line: &[u8]) -> Result<usize, HttpError> {
-    if line.len() > MAX_HEADER_LINE {
-        return Err(HttpError::Protocol("Chunk size line is too long".into()));
-    }
     let hex_end = line
         .iter()
         .position(|&byte| byte == b';')
@@ -498,18 +466,13 @@ fn parse_chunk_size(line: &[u8]) -> Result<usize, HttpError> {
     let hex =
         std::str::from_utf8(hex).map_err(|_| HttpError::Protocol("Chunk size encoding".into()))?;
     usize::from_str_radix(hex, 16)
-        .map_err(|_| HttpError::Protocol(format!("Could not parse the chunk size: {hex}")))
+        .map_err(|_| HttpError::Protocol("Chunk size is too large".into()))
 }
 
 /// Trailers are checked like headers, or they too could shift message boundaries.
 fn validate_chunk_trailers(trailers: &[u8]) -> Result<(), HttpError> {
-    if trailers.len() > MAX_HEADER_BYTES {
-        return Err(HttpError::Protocol(
-            "Chunk trailer exceeds the size limit".into(),
-        ));
-    }
     validate_http_head(trailers)?;
-    for field in fields(trailers.split(|&byte| byte == b'\n')) {
+    for field in trailers.split(|&byte| byte == b'\n').map(parse_header_line) {
         if is_framing(field?.0) {
             return Err(HttpError::Protocol(
                 "Chunk trailers cannot contain framing fields".into(),
@@ -561,10 +524,13 @@ mod tests {
 
     #[test]
     fn status_and_header_parsing() {
-        let raw = b"HTTP/1.1 404 Not Found\r\nX-Foo: bar\r\nConnection: close\r\n\r\nnope";
+        let raw =
+            b"HTTP/1.1 404 Not Found\r\nX-Foo: bar\r\nConnection: close\r\nX-Foo: baz\r\n\r\nnope";
         let r = parse_response(raw).unwrap();
         assert_eq!(r.status, 404);
         assert_eq!(r.header("x-foo").as_deref(), Some("bar"));
+        assert_eq!(r.header("CONNECTION").as_deref(), Some("close"));
+        assert_eq!(r.header("missing"), None);
         assert_eq!(r.into_string().unwrap(), "nope");
     }
 
@@ -667,36 +633,47 @@ mod tests {
 
     #[test]
     fn a_head_of_the_largest_size_parses_however_its_end_is_split() {
-        let mut head = b"HTTP/1.1 200 OK\r\nContent-Length: 2".to_vec();
-        while head.len() < MAX_HEADER_BYTES {
-            head.extend_from_slice(b"\r\nX: ");
-            let fill = (MAX_HEADER_BYTES - head.len()).min(MAX_HEADER_LINE - 4);
-            head.resize(head.len() + fill, b'v');
-        }
-        assert_eq!(head.len(), MAX_HEADER_BYTES);
-        head.extend_from_slice(b"\r\n\r");
+        let mut head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: ".to_vec();
+        head.resize(MAX_HEADER_BYTES, b'v');
 
         let mut parser = ResponseParser::new(1 << 20);
         assert!(!parser.push(&head).unwrap());
+        assert!(!parser.push(b"\r\n\r").unwrap());
         assert!(parser.push(b"\nok").unwrap());
         assert_eq!(parser.finish().unwrap().body, b"ok");
+
+        let mut parser = ResponseParser::new(1 << 20);
+        assert!(!parser.push(&head).unwrap());
+        assert!(parser.push(b"v\r\n\r\n").is_err(), "한 바이트 넘는 머리");
     }
 
     #[test]
-    fn lines_that_can_no_longer_fit_fail_before_they_end() {
-        let mut parser = ResponseParser::new(1 << 20);
-        assert!(!parser
-            .push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;")
-            .unwrap());
-        assert!(!parser.push(&vec![b'e'; MAX_HEADER_LINE - 1]).unwrap());
-        assert!(parser.push(b"e").is_err());
+    fn only_the_head_size_is_limited() {
+        let mut raw = Vec::new();
+        for _ in 0..20 {
+            raw.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        raw.extend_from_slice(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n");
+        for i in 0..1000 {
+            raw.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+        }
+        raw.extend_from_slice(b"X-Long: ");
+        raw.resize(raw.len() + 20_000, b'l');
+        raw.extend_from_slice(b"\r\n\r\n2;");
+        raw.resize(raw.len() + 20_000, b'e');
+        raw.extend_from_slice(b"\r\nok\r\n0\r\nX-Trailer: ");
+        raw.resize(raw.len() + 2 * MAX_HEADER_BYTES, b't');
+        raw.extend_from_slice(b"\r\n\r\n");
 
         let mut parser = ResponseParser::new(1 << 20);
-        assert!(!parser
-            .push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: ")
-            .unwrap());
-        assert!(!parser.push(&vec![b'v'; MAX_HEADER_BYTES]).unwrap());
-        assert!(parser.push(b"v").is_err());
+        assert!(parser.push(&raw).unwrap());
+        let response = parser.finish().unwrap();
+        assert_eq!(response.header("x-999").as_deref(), Some("v"));
+        assert_eq!(
+            response.header("x-long").map(|value| value.len()),
+            Some(20_000)
+        );
+        assert_eq!(response.body, b"ok");
     }
 
     #[test]
