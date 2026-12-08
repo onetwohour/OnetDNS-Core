@@ -24,10 +24,6 @@ use crate::native::{
     NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN, SERVER_UDP_MAX,
 };
 
-pub(crate) fn name_ends_with(name: &ApName, suffix: &ApName) -> bool {
-    name.ends_with_ignore_case(suffix)
-}
-
 /// What the fast path for plain authoritative queries needs.
 pub(crate) struct AuthorityWirePath {
     pub(crate) store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
@@ -290,15 +286,5 @@ mod tests {
             .map(|record| record.rtype.0)
             .collect();
         assert_eq!(types, vec![41, 250], "OPT가 TSIG보다 앞이어야 합니다");
-    }
-
-    #[test]
-    fn rebind_allow_suffix_preserves_raw_name_octets() {
-        let configured = ApName::from_str("�").unwrap();
-        let child = ApName::from_str("host.�").unwrap();
-        let raw = ApName::from_labels(vec![b"host".to_vec(), vec![0xff]]).unwrap();
-
-        assert!(name_ends_with(&child, &configured));
-        assert!(!name_ends_with(&raw, &configured));
     }
 }

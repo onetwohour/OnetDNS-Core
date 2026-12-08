@@ -19,7 +19,6 @@ use onetdns_proto::{
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
-use crate::native::authority::name_ends_with;
 use crate::native::observe::{note_dropped, note_rejection, FilterRuleLabel};
 use crate::native::response::{
     base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text, edns_error_resp,
@@ -849,7 +848,10 @@ impl NativeServer {
         } = resolved;
 
         if f.rebind_protection {
-            let exempt = f.rebind_allow.iter().any(|s| name_ends_with(qname, s));
+            let exempt = f
+                .rebind_allow
+                .iter()
+                .any(|suffix| qname.ends_with_ignore_case(suffix));
             if !exempt {
                 let before = resp.answers.len();
                 let removed = strip_private_records(&mut resp);

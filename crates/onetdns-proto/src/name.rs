@@ -804,6 +804,18 @@ mod tests {
         assert!(!name.ends_with_ignore_case(&Name::from_str("x.test").unwrap()));
     }
 
+    /// The rebind allow list matches with this, so a configured U+FFFD must not cover a raw 0xFF
+    /// label that lossy text would show the same way.
+    #[test]
+    fn suffix_matching_compares_raw_label_octets() {
+        let configured = Name::from_str("\u{fffd}").unwrap();
+        let child = Name::from_str("host.\u{fffd}").unwrap();
+        let raw = Name::from_labels(vec![b"host".to_vec(), vec![0xff]]).unwrap();
+
+        assert!(child.ends_with_ignore_case(&configured));
+        assert!(!raw.ends_with_ignore_case(&configured));
+    }
+
     #[test]
     fn compression_pointer() {
         let base = Name::from_str("example.com").unwrap();

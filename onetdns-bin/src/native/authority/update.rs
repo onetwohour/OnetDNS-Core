@@ -10,7 +10,6 @@ use onetdns_proto::{
 };
 use onetdns_runtime::RequestCtx;
 
-use super::name_ends_with;
 use super::tsig::TsigContext;
 use crate::native::response::base_response;
 use crate::native::NativeServer;
@@ -79,7 +78,7 @@ fn update_name_matches(rule_name: &UpdateRuleName, qname: &ApName) -> bool {
         UpdateRuleName::Any => true,
         UpdateRuleName::Exact(name) => name.eq_ignore_case(qname),
         UpdateRuleName::Subtree(suffix) => {
-            qname.num_labels() > suffix.num_labels() && name_ends_with(qname, suffix)
+            qname.num_labels() > suffix.num_labels() && qname.ends_with_ignore_case(suffix)
         }
     }
 }
