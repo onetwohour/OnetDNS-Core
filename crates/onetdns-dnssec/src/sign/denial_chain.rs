@@ -2,14 +2,14 @@
 
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Nsec3Params {
     /// Each iteration adds validator CPU, so keep it small.
     pub iterations: u16,
     pub salt: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DenialMode {
     /// Simple, but exposes every name in the zone.
     #[default]

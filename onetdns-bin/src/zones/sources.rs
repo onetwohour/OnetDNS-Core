@@ -384,7 +384,7 @@ mod tests {
     use super::*;
     use crate::config::config_changed_keys;
     use crate::zones::testing::{tiny_zone, tiny_zone_text};
-    use crate::zones::{build_zone_store, swap_zone, CatalogSerials};
+    use crate::zones::{build_zone_store, swap_zone, CatalogSerials, ZoneBuild};
 
     #[test]
     /// A change to the SQL URL password alone replaces the watcher, while the identity key holds no
@@ -530,26 +530,25 @@ mod tests {
             zones_dir: Some(dir.clone()),
             ..Config::default()
         };
-        let build = build_zone_store(
+        let (store, sources) = build_zone_store(
             &config,
             &Default::default(),
             &[],
             None,
             &CatalogSerials::beside(None),
         )
+        .and_then(ZoneBuild::into_served)
         .unwrap();
         for origin in ["kept.test", "gone.test"] {
-            let zone = build
-                .store
-                .zone_exact(&onetdns_proto::Name::from_str(origin).unwrap());
+            let zone = store.zone_exact(&onetdns_proto::Name::from_str(origin).unwrap());
             assert_eq!(
                 zone.and_then(|zone| zone.source_name()),
-                Some(&*build.sources[0].name),
+                Some(&*sources[0].name),
                 "빌드가 디렉터리에서 읽은 {origin} 영역을 싣지 않았다"
             );
         }
-        let store = onetdns_core::SnapshotCell::new(Arc::new(build.store));
-        let spec = build.sources.into_iter().next().unwrap();
+        let store = onetdns_core::SnapshotCell::new(Arc::new(store));
+        let spec = sources.into_iter().next().unwrap();
         assert!(spec.read_at.is_some());
         let mut watch = SourceWatch {
             name: spec.name,

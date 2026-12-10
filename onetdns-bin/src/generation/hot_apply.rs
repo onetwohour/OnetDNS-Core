@@ -33,7 +33,9 @@ use crate::threads::JobGroup;
 use crate::tls_material::revoke::install_revocation_policy;
 use crate::transport::{PreparedTls, TlsSlots};
 use crate::zones::notify::NotifyTargets;
-use crate::zones::{build_zone_store, replace_zone_store, zone_source_specs, ZoneBuild, ZoneState};
+use crate::zones::{
+    build_zone_store, replace_zone_store, zone_source_specs, Served, ZoneBuild, ZoneState,
+};
 use crate::{cache, native, os::mac, resolver};
 use onetdns_edge::{dhcp, dhcp6};
 
@@ -331,6 +333,7 @@ impl HotApplyDeps {
                 ZoneState {
                     store: zone_store,
                     journal: zone_journal,
+                    signers: zone_signers,
                     catalog_serials,
                     ..
                 },
@@ -484,7 +487,10 @@ impl HotApplyDeps {
                     next,
                     &settings.tsig_keys,
                     &settings.zone_signers,
-                    Some(&seen),
+                    Some(Served {
+                        store: &seen,
+                        signers: &zone_signers.load(),
+                    }),
                     catalog_serials,
                 )?;
                 (seen, build)
@@ -637,17 +643,21 @@ impl HotApplyDeps {
         let native = native_hot_state.lock_recover().clone();
         let (sources, notices) = {
             let mut journals = zone_journal.lock_recover();
-            let ZoneBuild { store, sources } = if Arc::ptr_eq(zone_store.load().as_arc(), &seen) {
+            let build = if Arc::ptr_eq(zone_store.load().as_arc(), &seen) {
                 build
             } else {
                 undo.check(build_zone_store(
                     next,
                     &settings.tsig_keys,
                     &settings.zone_signers,
-                    Some(&*zone_store.load()),
+                    Some(Served {
+                        store: &zone_store.load(),
+                        signers: &zone_signers.load(),
+                    }),
                     catalog_serials,
                 ))?
             };
+            let (store, sources) = undo.check(build.into_served())?;
             let old_store = zone_store.load_full();
             let old_signers = zone_signers.load_full();
             let old_authority = native.as_ref().map(|state| state.authority.load_full());

@@ -27,7 +27,10 @@ pub(crate) fn zone_records_without_closing_soa(
 
 /// Moves the serial past `old_serial` when the edit did not; otherwise secondaries would not notice
 /// the change.
-fn bump_soa_serial_if_needed(recs: &mut [onetdns_proto::Record], old_serial: Option<u32>) {
+pub(super) fn bump_soa_serial_if_needed(
+    recs: &mut [onetdns_proto::Record],
+    old_serial: Option<u32>,
+) {
     let Some(old) = old_serial else { return };
     for r in recs.iter_mut() {
         if r.rtype == onetdns_proto::RecordType::SOA {
@@ -62,7 +65,7 @@ pub(crate) fn ensure_zone_file_unchanged(
 
 /// Writes only when the file is as this server last saw it. `base` is the zone in memory, None for
 /// a new zone. Returns the zone with the written content's digest attached.
-fn persist_zone(
+pub(super) fn persist_zone(
     path: &std::path::Path,
     base: Option<&onetdns_authority::Zone>,
     zone: onetdns_authority::Zone,

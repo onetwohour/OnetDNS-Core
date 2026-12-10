@@ -49,7 +49,9 @@ pub(crate) fn spawn_zsk_rollover(
                 break;
             }
             let now = onetdns_core::unix_now();
-            let mut rolled = 0usize;
+            // A step the zones do not serve must not start the wait for the next one, so a reload
+            // that fails undoes the steps saved here and the next check takes them again.
+            let mut stepped = Vec::new();
             for (origin, zsk) in &zones {
                 let sp = rollover::state_path(zsk);
                 let stored = match read_text_limited(&sp, LOCAL_STATE_MAX_BYTES) {
@@ -103,7 +105,6 @@ pub(crate) fn spawn_zsk_rollover(
                     }
                 };
                 if !apply_roll_transition(origin, zsk, state.phase, next_state.phase) {
-
                     if let Err(rollback_err) = key_backup.restore(zsk) {
                         onetdns_core::error!(event = "dnssec.zsk_restore_failed", zone = %origin.to_ascii_lower(), error = %rollback_err, "Could not restore the key files after a failed ZSK rollover");
                     }
@@ -118,12 +119,23 @@ pub(crate) fn spawn_zsk_rollover(
                     }
                     continue;
                 }
-                rolled += 1;
+                stepped.push((origin, zsk, sp, state, key_backup));
             }
-            if rolled > 0 {
-                match reload() {
-                    Ok(()) => onetdns_core::info!(event = "dnssec.zsk_step_applied", zones = rolled, "Advanced the ZSK rollover step and reloaded only the signing keys and DNS zones"),
-                    Err(error) => onetdns_core::error!(event = "dnssec.zsk_reload_failed", %error, "Saved the ZSK rollover step but could not rebuild the DNS zones with the new key; retrying next check"),
+            if stepped.is_empty() {
+                continue;
+            }
+            match reload() {
+                Ok(()) => onetdns_core::info!(event = "dnssec.zsk_step_applied", zones = stepped.len(), "Advanced the ZSK rollover step and reloaded only the signing keys and DNS zones"),
+                Err(error) => {
+                    onetdns_core::error!(event = "dnssec.zsk_reload_failed", %error, "Could not serve the DNS zones with the new ZSK rollover step; undid the step to take it again at the next check");
+                    for (origin, zsk, sp, state, key_backup) in stepped {
+                        let undone = key_backup
+                            .restore(zsk)
+                            .and_then(|()| atomic_write_private(&sp, state.serialize().as_bytes()));
+                        if let Err(e) = undone {
+                            onetdns_core::error!(event = "dnssec.zsk_undo_failed", zone = %origin.to_ascii_lower(), error = %e, "Could not undo a ZSK rollover step the DNS zones do not serve");
+                        }
+                    }
                 }
             }
         })
@@ -283,8 +295,30 @@ pub(crate) struct ZoneSigningCtx {
 }
 
 impl ZoneSigningCtx {
-    pub(crate) fn sign(&self, records: &[onetdns_proto::Record]) -> Vec<onetdns_proto::Record> {
-        self.sign_reusing(records, &[])
+    /// Whether `other` signs as this does: the same keys published, the same one in use and the
+    /// same denial.
+    pub(crate) fn signs_like(&self, other: &Self) -> bool {
+        self.mode == other.mode && self.signer.dnskeys() == other.signer.dnskeys()
+    }
+
+    /// Logs the DS the parent zone needs for a zone these keys sign.
+    pub(crate) fn log_signed(&self) {
+        let Some(ds) = self.signer.ds() else {
+            return;
+        };
+        let zone = self.signer.owner.to_ascii_lower();
+        let kind = if self.signer.is_split() {
+            "separate KSK/ZSK"
+        } else {
+            "CSK"
+        };
+        onetdns_core::info!(
+            event = "dnssec.zone_signed",
+            zone = %zone,
+            ds = %ds_record_text(&zone, &ds),
+            mode = kind,
+            "DNSSEC signing finished; register the DS record shown here with the parent zone"
+        );
     }
 
     /// Reuses signatures from `previous`, which must be records this server signed; signatures from
@@ -463,37 +497,166 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
     })
 }
 
-pub(crate) fn sign_authority_zone(
-    zone: onetdns_authority::Zone,
-    ctx: &ZoneSigningCtx,
-) -> Option<onetdns_authority::Zone> {
-    let origin = zone.origin().clone();
-    let mut records = zone.axfr_records();
-    records.pop();
-    let signed = ctx.sign(&records);
-    let out = onetdns_authority::Zone::from_records(signed).ok()?;
-    if let Some(ds) = ctx.signer.ds() {
-        let digest: String = ds.digest.iter().map(|b| format!("{b:02X}")).collect();
-        let kind = if ctx.signer.is_split() {
-            "separate KSK/ZSK"
-        } else {
-            "CSK"
-        };
-        onetdns_core::info!(
-            event = "dnssec.zone_signed",
-            zone = %origin.to_ascii_lower(),
-            ds = %format!("{} IN DS {} 13 2 {}", origin.to_ascii_lower(), ds.key_tag, digest),
-            mode = kind,
-            "DNSSEC signing finished; register the DS record shown here with the parent zone"
-        );
-    }
-    Some(out)
+/// The DS as a zone file line, as the parent zone takes it.
+fn ds_record_text(zone: &str, ds: &onetdns_dnssec::Ds) -> String {
+    format!(
+        "{zone} IN DS {} {} {} {}",
+        ds.key_tag,
+        ds.algorithm,
+        ds.digest_type,
+        onetdns_core::to_hex(&ds.digest).to_uppercase()
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::LOCAL_KEY_MAX_BYTES;
+
+    #[test]
+    /// A step the zones never served would still start the wait for the next one, so the old key
+    /// would leave the DNSKEY set before validators saw the new one sign.
+    fn a_rollover_step_the_zones_could_not_serve_is_undone_and_taken_again() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("onetdns-roll-undo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let origin = onetdns_proto::Name::from_str("undo.test").unwrap();
+        let zsk = dir.join("undo.test.zone.key");
+        let key = |seed| {
+            onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [seed; 32])
+                .to_pkcs8_pem()
+                .unwrap()
+        };
+        let (active, next) = (key(3), key(4));
+        std::fs::write(&zsk, active.as_bytes()).unwrap();
+        std::fs::write(rollover::next_path(&zsk), next.as_bytes()).unwrap();
+        // Published long enough ago that the first check makes the next key the active one.
+        let state = rollover::state_path(&zsk);
+        let published = rollover::RollState {
+            phase: rollover::Phase::Publish,
+            since: 0,
+        };
+        std::fs::write(&state, published.serialize()).unwrap();
+
+        // What each reload is asked to serve: the active key, the retired one and the step.
+        let (seen, reloads) = std::sync::mpsc::channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let reload: StoreReload = {
+            let (zsk, state, attempts) = (zsk.clone(), state.clone(), attempts.clone());
+            Arc::new(move || {
+                let step = std::fs::read_to_string(&state)
+                    .ok()
+                    .and_then(|text| rollover::RollState::parse(&text));
+                let _ = seen.send((
+                    std::fs::read(&zsk).ok(),
+                    std::fs::read(rollover::prev_path(&zsk)).ok(),
+                    step.map(|step| step.phase),
+                ));
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("시험용 실패".to_string())
+                } else {
+                    Ok(())
+                }
+            })
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread = spawn_zsk_rollover(
+            vec![(origin, zsk.clone())],
+            100,
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
+                onetdns_authority::ZoneStore::default(),
+            ))),
+            reload,
+            shutdown.clone(),
+        )
+        .unwrap()
+        .unwrap();
+        let wait = std::time::Duration::from_secs(30);
+        let failed = reloads.recv_timeout(wait).unwrap();
+        let served = reloads
+            .recv_timeout(wait)
+            .expect("재적재에 실패한 단계를 다시 하지 않았습니다");
+        shutdown.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+
+        let activated = (
+            Some(next.as_bytes().to_vec()),
+            Some(active.as_bytes().to_vec()),
+            Some(rollover::Phase::Activate),
+        );
+        assert_eq!(failed, activated);
+        assert_eq!(
+            served, activated,
+            "실패한 단계를 되돌리지 않고 이어 갔습니다"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// A zone a rebuild keeps must be what these keys would sign now.
+    fn signing_alike_needs_the_same_keys_in_the_same_roles_and_the_same_denial() {
+        use onetdns_dnssec::sign::{DenialMode, ZoneSigner};
+
+        let origin = onetdns_proto::Name::from_str("alike.test").unwrap();
+        let ctx = |active: u8, published: u8, mode| {
+            let extra = ZoneSigner::generate(origin.clone(), [published; 32]).dnskey();
+            let signer = ZoneSigner::generate(origin.clone(), [active; 32]);
+            ZoneSigningCtx {
+                signer: Arc::new(signer.with_published_keys(vec![extra])),
+                mode,
+            }
+        };
+        let usual = ctx(1, 2, DenialMode::Nsec);
+        assert!(usual.signs_like(&ctx(1, 2, DenialMode::Nsec)));
+        assert!(
+            !usual.signs_like(&ctx(2, 1, DenialMode::Nsec)),
+            "서명에 쓰는 키가 바뀐 것을 보지 못했습니다"
+        );
+        assert!(
+            !usual.signs_like(&ctx(1, 3, DenialMode::Nsec)),
+            "공개한 키가 바뀐 것을 보지 못했습니다"
+        );
+        assert!(
+            !usual.signs_like(&ctx(1, 2, DenialMode::Nsec3(Default::default()))),
+            "부재 증명이 바뀐 것을 보지 못했습니다"
+        );
+    }
+
+    #[test]
+    /// The parent rejects a DS whose algorithm is not the key's, and the zone then fails validation.
+    fn the_logged_ds_names_the_algorithm_of_the_key() {
+        let origin = onetdns_proto::Name::from_str("example.test").unwrap();
+        for algorithm in [
+            onetdns_dnssec::sign::SignAlgorithm::EcdsaP256,
+            onetdns_dnssec::sign::SignAlgorithm::Ed25519,
+        ] {
+            let signer = onetdns_dnssec::sign::ZoneSigner::generate_with(
+                origin.clone(),
+                random_seed(),
+                algorithm,
+            );
+            let ds = signer.ds().unwrap();
+            let fields: Vec<String> = ds_record_text("example.test", &ds)
+                .split(' ')
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                fields[..6],
+                [
+                    "example.test".to_string(),
+                    "IN".to_string(),
+                    "DS".to_string(),
+                    ds.key_tag.to_string(),
+                    algorithm.number().to_string(),
+                    "2".to_string()
+                ],
+                "DS 의 알고리즘 번호가 키와 달라졌습니다"
+            );
+            assert_eq!(fields[6], onetdns_core::to_hex(&ds.digest).to_uppercase());
+        }
+    }
 
     #[test]
     /// A new key would change every signature.

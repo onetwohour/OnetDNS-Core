@@ -130,10 +130,15 @@ mod tests {
             ..Config::default()
         };
         let serials = crate::zones::CatalogSerials::beside(None);
-        let build = |current| {
+        let build = |current: Option<&onetdns_authority::ZoneStore>| {
+            let current = current.map(|store| crate::zones::Served {
+                store,
+                signers: &[],
+            });
             crate::zones::build_zone_store(&config, &Default::default(), &[], current, &serials)
+                .and_then(crate::zones::ZoneBuild::into_served)
                 .unwrap()
-                .store
+                .0
         };
         let restored = build(None);
         std::fs::remove_file(&path).unwrap();

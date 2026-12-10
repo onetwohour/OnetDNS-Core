@@ -20,7 +20,7 @@ pub(crate) mod tsig;
 mod zonemd;
 
 pub(crate) use api::{resolve_zone_name, zone_api_target, zone_record_json, zone_record_value};
-pub(crate) use build::{build_zone_store, ZoneBuild};
+pub(crate) use build::{build_zone_store, Served, ZoneBuild};
 pub(crate) use catalog::{catalog_members, CatalogSerials};
 pub(crate) use edit::{
     apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, install_zone,
@@ -160,9 +160,11 @@ impl ZoneState {
                 .map_err(|error| crate::anyhow!(error))?,
         )));
         let catalog_serials = Arc::new(CatalogSerials::beside(config_path));
-        let build = build_zone_store(cfg, tsig_keys, &signers.load(), None, &catalog_serials)
-            .map_err(|error| crate::anyhow!(error))?;
-        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(build.store)));
+        let (store, sources) =
+            build_zone_store(cfg, tsig_keys, &signers.load(), None, &catalog_serials)
+                .and_then(ZoneBuild::into_served)
+                .map_err(|error| crate::anyhow!(error))?;
+        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(store)));
 
         let (notify, notify_thread) =
             start_notify_dispatcher(&cfg.notify, tsig_keys, shutdown.clone())
@@ -187,14 +189,15 @@ impl ZoneState {
             parked_refresh: Arc::default(),
         };
         state
-            .reconcile_watchers(cfg, build.sources, shutdown, &service_cleanup.tracker())
+            .reconcile_watchers(cfg, sources, shutdown, &service_cleanup.tracker())
             .map_err(std::io::Error::other)?;
         Ok(state)
     }
 
     /// Returns a function that rebuilds the signing keys and store from the whole config and swaps
     /// them. Not one source alone, because signing, TSIG, and ZONEMD policy exist only on the
-    /// config build path. Zones that are new or whose serial changed are queued for NOTIFY.
+    /// config build path. Zones signed again under a new serial are saved first, and zones that are
+    /// new or whose serial changed are queued for NOTIFY.
     ///
     /// `native_hot_state` also swaps the query handler's authority settings; before the handler
     /// exists, only the store is swapped.
@@ -218,14 +221,17 @@ impl ZoneState {
             // The zone change lock is held while the sources are reread: a dynamic update arriving
             // after the read is not in the new store and would be lost by the swap.
             let mut journals = journal.lock_recover();
-            let store = build_zone_store(
+            let (store, _) = build_zone_store(
                 &cfg,
                 &settings.tsig_keys,
                 &settings.zone_signers,
-                Some(&*store_slot.load()),
+                Some(Served {
+                    store: &store_slot.load(),
+                    signers: &signers.load(),
+                }),
                 &catalog_serials,
             )?
-            .store;
+            .into_served()?;
             signers.store(Arc::new(settings.zone_signers.clone()));
             if let Some(state) = native.as_ref() {
                 state.authority.store(Arc::new(settings));
@@ -364,12 +370,14 @@ mod tests {
             ..Config::default()
         };
         let serials = CatalogSerials::beside(None);
-        let build = build_zone_store(&cfg, &Default::default(), &[], None, &serials).unwrap();
+        let (store, _) = build_zone_store(&cfg, &Default::default(), &[], None, &serials)
+            .and_then(ZoneBuild::into_served)
+            .unwrap();
         // What a catalog transfer gave: kept, and not announced again.
         let member =
             tiny_zone("member.test", 1).with_source_name(Arc::from("member of catalog.test"));
         assert!(secondary::is_transferred(&member));
-        let zones = serving(build.store.with_changes(&[], vec![member]), serials);
+        let zones = serving(store.with_changes(&[], vec![member]), serials);
         let reload = zones.reload_from_config(
             &Arc::new(onetdns_core::SnapshotCell::new(Arc::new(cfg))),
             &Arc::new(Mutex::new(None)),
@@ -390,6 +398,70 @@ mod tests {
                 .is_some(),
             "재적재가 전송받은 영역을 버렸습니다"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// A ZSK rollover step reaches the zones through this reload, which must sign them under a new
+    /// serial that the file keeps; a reload with nothing changed leaves them alone.
+    fn a_store_reload_signs_a_zone_again_under_a_new_serial_only_when_its_keys_changed() {
+        let dir = std::env::temp_dir().join(format!("onetdns-key-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("signed.test.zone");
+        std::fs::write(&file, tiny_zone_text("signed.test", 1)).unwrap();
+        let cfg = Config {
+            zones: vec![onetdns_config::ZoneConfig {
+                origin: "signed.test".to_string(),
+                file: Some(file.clone()),
+                dnssec_sign: true,
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+        let zones = serving(
+            onetdns_authority::ZoneStore::default(),
+            CatalogSerials::beside(None),
+        );
+        let reload = zones.reload_from_config(
+            &Arc::new(onetdns_core::SnapshotCell::new(Arc::new(cfg))),
+            &Arc::new(Mutex::new(None)),
+        );
+        let origin = onetdns_proto::Name::from_str("signed.test").unwrap();
+        let served = || {
+            zones
+                .store
+                .load()
+                .zone_exact(&origin)
+                .map(|zone| zone.soa().serial)
+        };
+        let saved = || {
+            let text = std::fs::read_to_string(&file).unwrap();
+            onetdns_authority::parse_zone(&text, "signed.test")
+                .unwrap()
+                .soa()
+                .serial
+        };
+
+        reload().unwrap();
+        assert_eq!(served(), Some(1));
+        reload().unwrap();
+        assert_eq!(served(), Some(1), "키가 그대로인데 serial 을 올렸습니다");
+
+        // What a rollover step does to the key file.
+        let key = onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [7; 32])
+            .to_pkcs8_pem()
+            .unwrap();
+        std::fs::write(dir.join("signed.test.zone.key"), key.as_bytes()).unwrap();
+        reload().unwrap();
+        assert_eq!(
+            served(),
+            Some(2),
+            "키를 바꾸고도 serial 을 올리지 않았습니다"
+        );
+        assert_eq!(saved(), 2, "올린 serial 을 파일에 적지 않았습니다");
+        assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 2)]);
+        reload().unwrap();
+        assert_eq!(served(), Some(2), "저장한 영역을 다시 서명했습니다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
