@@ -41,11 +41,12 @@ pub struct ChainLink {
     pub ds: Vec<Ds>,
 }
 
-/// Public-key operations allowed while validating one response. RFC 4035 says to try every
-/// candidate until one verifies; a zone returning N DNSKEYs with colliding tags and M RRSIGs
-/// would then force N x M operations per query (KeyTrap, CVE-2023-50387). A normal zone signs
-/// with one ZSK, two during a rollover. Exceeding this fails closed as bogus, except that an ANY
-/// answer leaves out the RRsets past it.
+/// Public-key operations one validation may make, and failed ones one whole response may make. A
+/// validation is an RRset with its wildcard proof, an ANY answer, or a denial. RFC 4035 says to
+/// try every candidate until one verifies; a zone returning N DNSKEYs with colliding tags and M
+/// RRSIGs would then force N x M operations per query (KeyTrap, CVE-2023-50387). A normal zone
+/// signs with one ZSK, two during a rollover. Exceeding this fails closed as bogus, except that an
+/// ANY answer leaves out the RRsets past it.
 pub(crate) const MAX_SIGNATURE_VERIFICATIONS: usize = 8;
 
 /// DS digest computations allowed per DNSKEY RRset. A normal rollover needs one or two KSKs and
@@ -69,17 +70,31 @@ impl DsDigestBudget {
 }
 
 #[derive(Debug)]
-/// Shared across one DNS response.
+/// Shared across one DNS response, which may take several validations: a forward answer is checked
+/// at each alias it follows. A signature that verifies counts only against its own validation, so
+/// a long chain still validates; a failed one counts against the whole response, which therefore
+/// wastes no more than one validation may.
 pub struct VerificationBudget {
+    /// Made by the validation under way.
     attempts: usize,
+    /// Failed in the whole response.
+    failures: usize,
 }
 
 impl VerificationBudget {
     pub fn new() -> Self {
-        Self { attempts: 0 }
+        Self {
+            attempts: 0,
+            failures: 0,
+        }
     }
 
-    /// Fails closed at the cap.
+    /// Starts the next validation of the same response; its failures still count.
+    pub(crate) fn next_validation(&mut self) {
+        self.attempts = 0;
+    }
+
+    /// Fails closed at either cap.
     fn charge(&mut self) -> Result<(), DnssecError> {
         if self.exhausted() {
             return Err(DnssecError::BadSignature);
@@ -88,8 +103,13 @@ impl VerificationBudget {
         Ok(())
     }
 
+    /// The operation last charged did not verify, or verified a signature that was then refused.
+    fn failed(&mut self) {
+        self.failures += 1;
+    }
+
     pub(crate) fn exhausted(&self) -> bool {
-        self.attempts >= MAX_SIGNATURE_VERIFICATIONS
+        self.attempts >= MAX_SIGNATURE_VERIFICATIONS || self.failures >= MAX_SIGNATURE_VERIFICATIONS
     }
 }
 
@@ -206,6 +226,7 @@ fn validate_rrset_for_signer(
             if verify_rrsig_crypto(rrset, sig, k).is_ok() && predicate(sig, budget) {
                 return Ok(());
             }
+            budget.failed();
         }
     }
     Err(DnssecError::BadSignature)

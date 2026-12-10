@@ -70,9 +70,10 @@ pub fn rrsigs_over(records: &[Record], owner: &Name, covered: RecordType) -> Vec
 /// The `rtype` RRset at `owner` in `answers`, checked with its signatures there. Fewer RRSIG labels
 /// than the owner has means a wildcard expansion, which must also come with a signed proof in
 /// `authorities` that the next closer name is absent; otherwise a more specific name could hide
-/// behind the wildcard. ANY checks each RRset at `owner` the zone holds against the one budget and
-/// leaves out those past it, as RFC 8482 lets an ANY answer hold a subset, so it costs no more
-/// than any other answer. None when an RRset does not validate, or none was checked.
+/// behind the wildcard. ANY checks each RRset at `owner` the zone holds against one validation's
+/// budget and leaves out those past it, as RFC 8482 lets an ANY answer hold a subset, so it costs
+/// no more than any other answer. None when an RRset does not validate, or none was checked.
+/// `budget` belongs to the response; this is one of its validations.
 pub fn validate_answer(
     owner: &Name,
     rtype: RecordType,
@@ -81,6 +82,7 @@ pub fn validate_answer(
     zone: &ZoneKeys,
     budget: &mut VerificationBudget,
 ) -> Option<ValidAnswer> {
+    budget.next_validation();
     if !zone_holds(zone.apex, owner, rtype) {
         return None;
     }
@@ -187,7 +189,7 @@ fn is_at(record: &Record, owner: &Name) -> bool {
 
 /// Checks the SOA first, as it names the zone the denial came from, then proves the denial with
 /// NSEC or NSEC3. `nxdomain` asks for proof that `qname` does not exist; otherwise the proof is that
-/// it has no `qtype` records.
+/// it has no `qtype` records. `budget` belongs to the response; this is one of its validations.
 pub fn validate_denial(
     qname: &Name,
     qtype: RecordType,
@@ -196,6 +198,7 @@ pub fn validate_denial(
     zone: &ZoneKeys,
     budget: &mut VerificationBudget,
 ) -> Denial {
+    budget.next_validation();
     if !zone_holds(zone.apex, qname, qtype) {
         return Denial::Unproven {
             excessive_nsec3: false,

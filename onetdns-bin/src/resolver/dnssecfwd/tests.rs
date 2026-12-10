@@ -1040,6 +1040,56 @@ fn a_signed_alias_chain_is_followed_to_its_answer() {
     );
 }
 
+/// The whole response is one verification budget: signatures that fail at one step of an alias
+/// chain leave fewer for the next, so a chain cannot waste a full budget at every step.
+#[test]
+fn the_steps_of_an_alias_chain_share_one_verification_budget() {
+    let tree = SignedTree::new();
+    let layer = tree.layer();
+    let zone = tree.zone("signed.com");
+    // The RRset with `broken` failing copies of its signature ahead of the real one.
+    let wasting = |owner: &str, rtype: RecordType, broken: usize| {
+        let rrset = SignedTree::signed_rrset(zone, &name(owner), rtype);
+        let real = rrset
+            .iter()
+            .find(|record| record.rtype == RecordType::RRSIG)
+            .unwrap();
+        let mut forged = onetdns_dnssec::Rrsig::from_record(real).unwrap();
+        forged.signature[0] ^= 1;
+        let forged = Record {
+            rdata: RData::Unknown(RecordType::RRSIG.0, forged.rdata_bytes()),
+            ..real.clone()
+        };
+        let mut records: Vec<Record> = rrset
+            .iter()
+            .filter(|record| record.rtype == rtype)
+            .cloned()
+            .collect();
+        records.extend(std::iter::repeat_n(forged, broken));
+        records.push(real.clone());
+        records
+    };
+    let ask = |broken_at_the_end| {
+        tree.answer(
+            "alias.signed.com",
+            RecordType::A,
+            ResponseCode::NoError,
+            [
+                wasting("alias.signed.com", RecordType::CNAME, 5),
+                wasting("www.signed.com", RecordType::A, broken_at_the_end),
+            ]
+            .concat(),
+            Vec::new(),
+        );
+        layer.resolve_outcome(&do_query("alias.signed.com", RecordType::A))
+    };
+    authenticated(ask(2));
+    assert!(
+        bogus(&ask(3)),
+        "체인의 단계마다 예산을 새로 주어, 응답 하나에서 실패한 검증이 예산을 넘었습니다"
+    );
+}
+
 #[test]
 fn a_wildcard_answer_needs_the_proof_that_no_closer_name_exists() {
     let tree = SignedTree::new();

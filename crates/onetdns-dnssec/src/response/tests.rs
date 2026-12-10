@@ -282,6 +282,18 @@ fn a_denial_keeps_only_the_records_it_validated() {
         ),
         "서명 없는 SOA 로 부재를 증명했습니다"
     );
+
+    // Each denial is a validation of its own; only failures carry over within the response.
+    let budget = &mut VerificationBudget::new();
+    for _ in 0..MAX_SIGNATURE_VERIFICATIONS {
+        assert!(
+            matches!(
+                validate_denial(&missing, RecordType::A, true, &authorities, &zone, budget),
+                Denial::Proven { .. }
+            ),
+            "앞선 검증에서 서명이 맞은 연산까지 세어 부재 증명을 거부했습니다"
+        );
+    }
 }
 
 /// Each of `types` as a one-record RRset at `owner` in `example.test`, with its signature.
@@ -300,6 +312,64 @@ fn rrset_types(records: &[Record]) -> Vec<u16> {
         .filter(|record| record.rtype != RecordType::RRSIG)
         .map(|record| record.rtype.0)
         .collect()
+}
+
+/// One response may take several validations, as a forward answer does for each alias it follows.
+/// A signature that verifies counts only against its own validation, so a long chain validates, but
+/// the failures add up across the response.
+#[test]
+fn the_validations_of_one_response_share_its_failures() {
+    let apex = name("example.test");
+    let signer = ZoneSigner::generate(apex.clone(), [47u8; 32]);
+    let keys = [signer.dnskey()];
+    let zone = ZoneKeys {
+        apex: &apex,
+        keys: &keys,
+        now: NOW as u32,
+        nsec3_max_iterations: 0,
+    };
+    let rtype = RecordType(65280);
+    let host = |index: usize| name(&format!("h{index}.example.test"));
+    // The owner's RRset with `broken` failing copies of its signature ahead of the real one.
+    let answer = |owner: &Name, broken: usize| {
+        let rrset = signed_rrsets(&signer, owner, &[rtype.0]);
+        let real = of_type(&rrset, RecordType::RRSIG).remove(0);
+        let mut forged = Rrsig::from_record(&real).unwrap();
+        forged.signature[0] ^= 1;
+        let forged = Record::new(
+            owner.clone(),
+            300,
+            RData::Unknown(RecordType::RRSIG.0, forged.rdata_bytes()),
+        );
+        let mut records = of_type(&rrset, rtype);
+        records.extend(std::iter::repeat_n(forged, broken));
+        records.push(real);
+        records
+    };
+    let check = |index: usize, broken: usize, budget: &mut VerificationBudget| {
+        let owner = host(index);
+        validate_answer(&owner, rtype, &answer(&owner, broken), &[], &zone, budget).is_some()
+    };
+
+    let mut budget = VerificationBudget::new();
+    for index in 0..2 * MAX_SIGNATURE_VERIFICATIONS {
+        assert!(
+            check(index, 0, &mut budget),
+            "검증이 모두 성공한 응답을 검증 횟수가 많다는 이유로 거부했습니다"
+        );
+    }
+
+    let mut budget = VerificationBudget::new();
+    assert!(check(0, MAX_SIGNATURE_VERIFICATIONS - 2, &mut budget));
+    assert!(
+        check(1, 1, &mut budget),
+        "응답에 남은 예산으로 할 수 있는 검증을 거부했습니다"
+    );
+    assert!(
+        !check(2, 1, &mut budget),
+        "응답 하나에서 실패한 검증이 예산을 넘었습니다"
+    );
+    assert!(check(2, 1, &mut VerificationBudget::new()));
 }
 
 #[test]

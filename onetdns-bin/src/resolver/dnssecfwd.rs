@@ -568,6 +568,7 @@ impl ForwardValidateLayer {
 
     /// Follows the aliases from the question to the answer or the denial at the end. NXDOMAIN is
     /// taken only for the name the aliases end at, so data riding along with it is never secure.
+    /// Every step is checked against the response's one verification budget.
     fn verdict_for(&self, response: &Message, now: u32) -> Verdict {
         let Some(question) = response.questions.first() else {
             return Verdict::BOGUS;
@@ -581,6 +582,7 @@ impl ForwardValidateLayer {
             answers: Vec::new(),
             authorities: Vec::new(),
         };
+        let budget = &mut VerificationBudget::new();
         let mut current = question.name.clone();
         for _ in 0..MAX_ALIASES {
             let Ok(alias) = next_alias(&current, DnsClass::IN, &response.answers) else {
@@ -597,17 +599,19 @@ impl ForwardValidateLayer {
             });
             let Some(alias) = alias else {
                 let end = if !nxdomain && has_rrset(&response.answers, &current, question.qtype) {
-                    self.check_answer(response, &current, question.qtype, now)
+                    self.check_answer(response, &current, question.qtype, now, budget)
                 } else {
-                    self.check_denial(response, &current, question.qtype, nxdomain, now)
+                    self.check_denial(response, &current, question.qtype, nxdomain, now, budget)
                 };
                 return verdict.and(end);
             };
             verdict = verdict.and(match &alias {
-                Alias::Cname(_) => self.check_answer(response, &current, RecordType::CNAME, now),
+                Alias::Cname(_) => {
+                    self.check_answer(response, &current, RecordType::CNAME, now, budget)
+                }
                 // The CNAME synthesized from a DNAME is unsigned; next_alias matched it to the DNAME.
                 Alias::Dname { record, .. } => self
-                    .check_answer(response, &record.name, RecordType::DNAME, now)
+                    .check_answer(response, &record.name, RecordType::DNAME, now, budget)
                     .and(Verdict::Secure {
                         answers: section_records(&response.answers, &current, RecordType::CNAME),
                         authorities: Vec::new(),
@@ -630,6 +634,7 @@ impl ForwardValidateLayer {
         owner: &Name,
         rtype: RecordType,
         now: u32,
+        budget: &mut VerificationBudget,
     ) -> Verdict {
         if self.not_validated(owner) {
             return Verdict::Insecure;
@@ -649,7 +654,7 @@ impl ForwardValidateLayer {
                 &response.answers,
                 &response.authorities,
                 &self.zone_for(&signer, keys, now),
-                &mut VerificationBudget::new(),
+                budget,
             ) {
                 Some(valid) => Verdict::Secure {
                     answers: valid.records,
@@ -677,6 +682,7 @@ impl ForwardValidateLayer {
         qtype: RecordType,
         nxdomain: bool,
         now: u32,
+        budget: &mut VerificationBudget,
     ) -> Verdict {
         if self.not_validated(name) {
             return Verdict::Insecure;
@@ -701,7 +707,7 @@ impl ForwardValidateLayer {
                 nxdomain,
                 &response.authorities,
                 &self.zone_for(apex, keys, now),
-                &mut VerificationBudget::new(),
+                budget,
             ) {
                 Denial::Proven {
                     records,
@@ -748,7 +754,12 @@ impl ForwardValidateLayer {
     /// Runs `check` with the keys of the zone at `apex`, or gives the verdict when there are none
     /// to check with. Keys cached at the apex are lent in place: cloning their shared Arc for every
     /// response would bounce its count between cores.
-    fn with_keys_at(&self, apex: &Name, now: u32, check: impl Fn(&[Dnskey]) -> Verdict) -> Verdict {
+    fn with_keys_at(
+        &self,
+        apex: &Name,
+        now: u32,
+        mut check: impl FnMut(&[Dnskey]) -> Verdict,
+    ) -> Verdict {
         let anchor_tag = Self::anchor_tag(&self.anchors.load());
         let mut buffer = [0u8; 255];
         let lent = apex.canonical_key_into(&mut buffer).and_then(|key| {
