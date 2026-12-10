@@ -120,7 +120,7 @@ mod tests {
         let (address, server) = axfr_test_server(true, false);
         let origin = onetdns_proto::Name::from_str("example.test").unwrap();
         let records = axfr_fetch(address, &origin, Duration::from_secs(1)).unwrap();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 3);
         assert_eq!(records.first(), records.last());
         server.join().unwrap();
     }

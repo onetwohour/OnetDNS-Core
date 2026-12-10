@@ -68,8 +68,9 @@ pub(super) fn axfr_fetch(
 /// the reset that arrives here is the normal path. Treating it as fatal would make tests fail
 /// only now and then under parallel load, indistinguishable from a real regression.
 ///
-/// `complete` sends the closing SOA; `slow` drips the response a byte at a time. Returns the
-/// listen address and the server thread.
+/// The zone holds a `version` TXT besides its SOA, so it is an empty catalog too. `complete` sends
+/// the closing SOA; `slow` drips the response a byte at a time. Returns the listen address and the
+/// server thread.
 pub(super) fn axfr_test_server(
     complete: bool,
     slow: bool,
@@ -91,6 +92,12 @@ pub(super) fn axfr_test_server(
             response.header.response = true;
             response.header.authoritative = true;
             response.questions = request.questions;
+            let version = onetdns_proto::Record::new(
+                onetdns_proto::Name::from_str(&format!("version.{}", origin.to_ascii_lower()))
+                    .unwrap(),
+                0,
+                onetdns_proto::RData::Txt(vec![b"2".to_vec()]),
+            );
             let soa = onetdns_proto::Record::new(
                 origin,
                 60,
@@ -105,6 +112,7 @@ pub(super) fn axfr_test_server(
                 }),
             );
             response.answers.push(soa.clone());
+            response.answers.push(version);
             if complete {
                 response.answers.push(soa);
             }

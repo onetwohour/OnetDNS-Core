@@ -11,9 +11,11 @@ use super::serial_gt;
 
 /// The zones the catalog lists, as the PTR targets at its member nodes `<id>.zones.<catalog>`:
 /// lowercase, sorted, without duplicates. A PTR further down is a member property such as `coo`,
-/// whose target is another catalog. RFC 9432 calls a catalog with two PTRs at one member node
-/// broken and forbids using it.
+/// whose target is another catalog. RFC 9432 forbids using a broken catalog: one with two PTRs at
+/// a member node, or without exactly one TXT at `version.<catalog>` naming a schema version the
+/// consumer supports.
 pub(crate) fn catalog_members(records: &[Record], catalog: &Name) -> Result<Vec<Name>, String> {
+    check_catalog_version(records, catalog)?;
     let node_labels = catalog.num_labels() + 2;
     let mut nodes: Vec<(Name, Name)> = records
         .iter()
@@ -47,6 +49,48 @@ pub(crate) fn catalog_members(records: &[Record], catalog: &Name) -> Result<Vec<
     members.sort();
     members.dedup();
     Ok(members)
+}
+
+/// Version 1, which BIND 9.11 introduced, lists members as version 2 of RFC 9432 does.
+const SUPPORTED_CATALOG_VERSIONS: [&[u8]; 2] = [b"1", b"2"];
+
+fn check_catalog_version(records: &[Record], catalog: &Name) -> Result<(), String> {
+    let version_labels = catalog.num_labels() + 1;
+    let mut versions: Vec<&Vec<Vec<u8>>> = records
+        .iter()
+        .filter_map(|record| match &record.rdata {
+            RData::Txt(strings)
+                if record.name.num_labels() == version_labels
+                    && record.name.ends_with_ignore_case(catalog)
+                    && record
+                        .name
+                        .labels()
+                        .next()
+                        .is_some_and(|label| label.eq_ignore_ascii_case(b"version")) =>
+            {
+                Some(strings)
+            }
+            _ => None,
+        })
+        .collect();
+    // An RRset holds each record once, however often the transfer repeats it.
+    versions.sort();
+    versions.dedup();
+    match versions.as_slice() {
+        [] => Err("The catalog has no version TXT record".into()),
+        [strings] => match strings.as_slice() {
+            [version] if SUPPORTED_CATALOG_VERSIONS.contains(&version.as_slice()) => Ok(()),
+            [version] => Err(format!(
+                "The catalog schema version \"{}\" is not supported",
+                version.escape_ascii()
+            )),
+            _ => Err(format!(
+                "The catalog version TXT record holds {} strings rather than one",
+                strings.len()
+            )),
+        },
+        _ => Err("The catalog has more than one version TXT record".into()),
+    }
 }
 
 /// The catalog zone this server publishes as `catalog`, listing every other zone in `store`. None
@@ -262,6 +306,11 @@ mod tests {
         Record::new(n(owner), 0, RData::Ptr(n(target)))
     }
 
+    fn txt(owner: &str, strings: &[&[u8]]) -> Record {
+        let strings = strings.iter().map(|string| string.to_vec()).collect();
+        Record::new(n(owner), 0, RData::Txt(strings))
+    }
+
     #[test]
     /// Values earlier releases published; a consumer resets every member whose ID changes.
     fn catalog_member_ids_are_pinned() {
@@ -398,6 +447,7 @@ mod tests {
     #[test]
     fn catalog_members_extracts_ptr_under_zones() {
         let recs = vec![
+            txt("version.catalog.example", &[b"2"]),
             ptr("a1.zones.catalog.example", "Alpha.TEST"),
             ptr("b2.zones.catalog.example", "beta.test"),
             ptr("other.catalog.example", "nope.test"),
@@ -415,9 +465,67 @@ mod tests {
     /// RFC 9432 forbids using such a catalog; picking one of the PTRs would guess at the zone.
     fn a_member_node_with_two_ptrs_breaks_the_catalog() {
         let recs = vec![
+            txt("version.catalog.example", &[b"2"]),
             ptr("a1.zones.catalog.example", "alpha.test"),
             ptr("A1.zones.catalog.example", "other.test"),
         ];
         assert!(catalog_members(&recs, &n("catalog.example")).is_err());
+    }
+
+    #[test]
+    /// RFC 9432 forbids using a catalog whose schema the consumer does not know; read as version 2,
+    /// another schema could configure zones its producer never meant to list.
+    fn a_catalog_needs_exactly_one_version_this_server_reads() {
+        let members = |versions: Vec<Record>| {
+            let mut recs = versions;
+            recs.push(ptr("a1.zones.catalog.example", "alpha.test"));
+            catalog_members(&recs, &n("catalog.example"))
+        };
+        let listed = Ok(sorted(&["alpha.test"]));
+        assert_eq!(
+            members(vec![txt("version.catalog.example", &[b"2"])]),
+            listed
+        );
+        assert_eq!(
+            members(vec![txt("VERSION.Catalog.Example", &[b"1"])]),
+            listed,
+            "BIND 9.11 의 버전 1 카탈로그를 받지 않았습니다"
+        );
+        assert_eq!(
+            members(vec![
+                txt("version.catalog.example", &[b"2"]),
+                txt("version.catalog.example", &[b"2"]),
+            ]),
+            listed,
+            "전송에서 되풀이된 같은 레코드를 둘로 셌습니다"
+        );
+
+        for (versions, why) in [
+            (vec![], "버전이 없는"),
+            (
+                vec![txt("version.catalog.example", &[b"3"])],
+                "모르는 버전의",
+            ),
+            (
+                vec![txt("version.catalog.example", &[b"2", b"1"])],
+                "문자열이 둘인 버전의",
+            ),
+            (
+                vec![
+                    txt("version.catalog.example", &[b"1"]),
+                    txt("version.catalog.example", &[b"2"]),
+                ],
+                "버전이 둘인",
+            ),
+            (
+                vec![
+                    txt("release.catalog.example", &[b"2"]),
+                    txt("version.a1.zones.catalog.example", &[b"2"]),
+                ],
+                "다른 이름에만 버전이 있는",
+            ),
+        ] {
+            assert!(members(versions).is_err(), "{why} 카탈로그를 썼습니다");
+        }
     }
 }
