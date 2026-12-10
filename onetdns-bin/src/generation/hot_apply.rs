@@ -664,12 +664,10 @@ impl HotApplyDeps {
             let authority_slot = native.as_ref().map(|state| state.authority.clone());
             undo.push(|| {
                 let mut journals = zone_journal.lock_recover();
-                zone_signers.store(old_signers);
                 if let (Some(slot), Some(old)) = (authority_slot, old_authority) {
                     slot.store(old);
                 }
-                replace_zone_store(zone_store, &mut journals, old_store);
-                Ok(())
+                zones.revert(&mut journals, previous, old_signers, old_store)
             });
             zone_signers.store(Arc::new(settings.zone_signers.clone()));
             if let Some(state) = native.as_ref() {

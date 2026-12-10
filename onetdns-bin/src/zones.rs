@@ -109,27 +109,41 @@ pub(crate) fn replace_zone_store(
     });
     let mut changed = Vec::new();
     for zone in next.zones() {
-        match current.zone_exact(zone.origin()) {
-            Some(old) if old.soa().serial == zone.soa().serial => warn_if_reread_changed(old, zone),
-            _ => changed.push((zone.origin().clone(), zone.soa().serial)),
+        let old = current.zone_exact(zone.origin());
+        if let Some(old) = old {
+            warn_on_stale_serial(old, zone);
+        }
+        if old.is_none_or(|old| old.soa().serial != zone.soa().serial) {
+            changed.push((zone.origin().clone(), zone.soa().serial));
         }
     }
     store.store(next);
     changed
 }
 
-/// `old` and `new` are one zone under one serial, so secondaries at that serial never transfer what
-/// changed between them.
-fn warn_if_reread_changed(old: &onetdns_authority::Zone, new: &onetdns_authority::Zone) {
-    if old
-        .source_digest()
-        .zip(new.source_digest())
-        .is_some_and(|(old, new)| old != new)
+/// `new` replaces `old`. Secondaries take a zone only under a higher serial, so they never take a
+/// change made without one, nor anything under a serial lower than `old`'s.
+fn warn_on_stale_serial(old: &onetdns_authority::Zone, new: &onetdns_authority::Zone) {
+    let (was, now) = (old.soa().serial, new.soa().serial);
+    let zone = new.origin().to_ascii_lower();
+    if serial_gt(was, now) {
+        onetdns_core::warn!(
+            event = "authority.zone_serial_lowered",
+            %zone,
+            serial = now,
+            previous_serial = was,
+            "DNS zone came back with a lower SOA serial; secondaries keep the previous content until the serial passes the previous one"
+        );
+    } else if was == now
+        && old
+            .source_digest()
+            .zip(new.source_digest())
+            .is_some_and(|(old, new)| old != new)
     {
         onetdns_core::warn!(
             event = "authority.zone_serial_unchanged",
-            zone = %new.origin().to_ascii_lower(),
-            serial = new.soa().serial,
+            %zone,
+            serial = now,
             "DNS zone changed without a new SOA serial; secondaries keep the previous content until the serial goes up"
         );
     }
@@ -224,41 +238,75 @@ impl ZoneState {
         native_hot_state: &Arc<Mutex<Option<NativeHotState>>>,
     ) -> StoreReload {
         let runtime = runtime_cfg.clone();
-        let signers = self.signers.clone();
-        let store_slot = self.store.clone();
-        let journal = self.journal.clone();
+        let zones = self.clone();
         let hot_state = native_hot_state.clone();
-        let notify = self.notify.clone();
-        let catalog_serials = self.catalog_serials.clone();
         Arc::new(move || -> Result<(), String> {
             let _write_guard = config_write_lock().lock_recover();
             let cfg = runtime.load();
             let settings = build_authority_settings(&cfg)?;
             let native = hot_state.lock_recover().clone();
-            // The zone change lock is held while the sources are reread: a dynamic update arriving
-            // after the read is not in the new store and would be lost by the swap.
-            let mut journals = journal.lock_recover();
-            let (store, _) = build_zone_store(
+            let mut journals = zones.journal.lock_recover();
+            zones.rebuild(
+                &mut journals,
                 &cfg,
                 &settings.tsig_keys,
-                &settings.zone_signers,
-                Some(Served {
-                    store: &store_slot.load(),
-                    signers: &signers.load(),
-                }),
-                &catalog_serials,
-            )?
-            .into_served()?;
-            signers.store(Arc::new(settings.zone_signers.clone()));
+                Arc::new(settings.zone_signers.clone()),
+            )?;
             if let Some(state) = native.as_ref() {
                 state.authority.store(Arc::new(settings));
             }
-            for (origin, serial) in replace_zone_store(&store_slot, &mut journals, Arc::new(store))
-            {
-                notify.enqueue(&origin, serial);
-            }
             Ok(())
         })
+    }
+
+    /// Builds `cfg` over the zones served now and serves the result, with `signers` as the keys
+    /// `cfg` signs with. Zones signed again under a new serial are saved first, and zones that are
+    /// new or whose serial changed are queued for NOTIFY. Nothing changes when the build fails.
+    ///
+    /// `journals` stays locked from the read of the sources to the swap: a dynamic update arriving
+    /// after the read is not in the new store and would be lost by the swap.
+    pub(crate) fn rebuild(
+        &self,
+        journals: &mut ZoneJournalMap,
+        cfg: &Config,
+        tsig_keys: &tsig::TsigKeys,
+        signers: Arc<Vec<(onetdns_proto::Name, signing::ZoneSigningCtx)>>,
+    ) -> Result<(), String> {
+        let (store, _) = build_zone_store(
+            cfg,
+            tsig_keys,
+            &signers,
+            Some(Served {
+                store: &self.store.load(),
+                signers: &self.signers.load(),
+            }),
+            &self.catalog_serials,
+        )?
+        .into_served()?;
+        self.signers.store(signers);
+        for (origin, serial) in replace_zone_store(&self.store, journals, Arc::new(store)) {
+            self.notify.enqueue(&origin, serial);
+        }
+        Ok(())
+    }
+
+    /// Serves `cfg` again after an apply served zones built from another config and then failed.
+    /// Secondaries may have taken those zones, so `cfg` is built over them: a zone signed again
+    /// moves past the serial they hold. When that build fails, `before` is served as it was.
+    pub(crate) fn revert(
+        &self,
+        journals: &mut ZoneJournalMap,
+        cfg: &Config,
+        signers: Arc<Vec<(onetdns_proto::Name, signing::ZoneSigningCtx)>>,
+        before: Arc<onetdns_authority::ZoneStore>,
+    ) -> Result<(), String> {
+        tsig::keys(cfg)
+            .and_then(|tsig_keys| self.rebuild(journals, cfg, &tsig_keys, signers.clone()))
+            .map_err(|error| {
+                self.signers.store(signers);
+                replace_zone_store(&self.store, journals, before);
+                format!("Could not build the DNS zones of the previous configuration again, so they went back to the serials served before the change: {error}")
+            })
     }
 
     /// Returns the task that restarts zone exchange with other servers on a new config: secondary
@@ -505,6 +553,113 @@ mod tests {
         reload().unwrap();
         assert_eq!(served(), Some(2), "저장한 영역을 다시 서명했습니다");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// A failed apply served the zone signed with its new keys before it was undone, and a
+    /// secondary may have taken it. Going back to the serial before would leave that secondary
+    /// ahead, and the old keys under the served serial would give it signatures this server lacks.
+    fn reverting_signs_a_zone_again_past_the_serial_just_served() {
+        let dir = std::env::temp_dir().join(format!("onetdns-revert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("signed.test.zone");
+        std::fs::write(&file, tiny_zone_text("signed.test", 1)).unwrap();
+        let cfg = Config {
+            zones: vec![onetdns_config::ZoneConfig {
+                origin: "signed.test".to_string(),
+                file: Some(file.clone()),
+                dnssec_sign: true,
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+        let origin = onetdns_proto::Name::from_str("signed.test").unwrap();
+        let keys = |seed: u8| {
+            let signer = onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [seed; 32]);
+            Arc::new(vec![(
+                origin.clone(),
+                signing::ZoneSigningCtx::nsec(signer),
+            )])
+        };
+        let (old_keys, new_keys) = (keys(1), keys(2));
+        let serials = CatalogSerials::beside(None);
+        let (store, _) = build_zone_store(&cfg, &Default::default(), &old_keys, None, &serials)
+            .and_then(ZoneBuild::into_served)
+            .unwrap();
+        let zones = serving(store, serials);
+        zones.signers.store(old_keys.clone());
+        let before = zones.store.load_full();
+        let mut journals = zones.journal.lock_recover();
+        zones
+            .rebuild(&mut journals, &cfg, &Default::default(), new_keys)
+            .unwrap();
+        let served = || zones.store.load().zone_exact(&origin).unwrap().clone();
+        assert_eq!(served().soa().serial, 2);
+
+        zones
+            .revert(&mut journals, &cfg, old_keys.clone(), before)
+            .unwrap();
+        assert_eq!(
+            served().soa().serial,
+            3,
+            "되돌린 영역이 방금 답한 serial 을 넘지 않았습니다"
+        );
+        assert_eq!(
+            served().records_of_type(onetdns_proto::RecordType(48)),
+            old_keys[0]
+                .1
+                .signer
+                .dnskey_records(onetdns_dnssec::sign::DNSKEY_TTL),
+            "이전 설정의 키로 서명하지 않았습니다"
+        );
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            onetdns_authority::parse_zone(&saved, "signed.test")
+                .unwrap()
+                .soa()
+                .serial,
+            3,
+            "되돌린 영역을 파일에 적지 않았습니다"
+        );
+        assert!(Arc::ptr_eq(zones.signers.load().as_arc(), &old_keys));
+        assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 3)]);
+        drop(journals);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// Going back must leave a store to serve even when the previous config no longer builds.
+    fn reverting_serves_the_store_from_before_when_the_config_cannot_be_built() {
+        let zones = serving(
+            onetdns_authority::ZoneStore::from_iter([tiny_zone("kept.test", 2)]),
+            CatalogSerials::beside(None),
+        );
+        let before = Arc::new(onetdns_authority::ZoneStore::from_iter([tiny_zone(
+            "kept.test",
+            1,
+        )]));
+        let cfg = Config {
+            zones: vec![onetdns_config::ZoneConfig {
+                origin: "kept.test".to_string(),
+                file: Some(std::env::temp_dir().join("onetdns-revert-missing.zone")),
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+        let reverted = zones.revert(
+            &mut zones.journal.lock_recover(),
+            &cfg,
+            Arc::new(Vec::new()),
+            before.clone(),
+        );
+        assert!(
+            reverted.is_err(),
+            "다시 구성하지 못한 것을 알리지 않았습니다"
+        );
+        assert!(
+            Arc::ptr_eq(zones.store.load().as_arc(), &before),
+            "적용 전의 저장소로 돌아가지 않았습니다"
+        );
     }
 
     #[test]

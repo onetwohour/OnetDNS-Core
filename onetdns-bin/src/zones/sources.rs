@@ -10,7 +10,7 @@ use onetdns_core::MutexExt;
 
 use super::notify::NotifySender;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
-use super::{warn_if_reread_changed, ZoneJournals, ZoneState};
+use super::{warn_on_stale_serial, ZoneJournals, ZoneState};
 use crate::native::config::private_resource_id;
 use crate::threads::{sleep_or_retire, track_service_thread};
 use crate::{resolver::upstream, LOCAL_CA_MAX_BYTES};
@@ -46,9 +46,11 @@ fn apply_source_reload(
             continue;
         }
         journals.remove(&zone.origin().canonical_key());
-        match old {
-            Some(old) if old.soa().serial == zone.soa().serial => warn_if_reread_changed(old, zone),
-            _ => new_serials.push(zone),
+        if let Some(old) = old {
+            warn_on_stale_serial(old, zone);
+        }
+        if old.is_none_or(|old| old.soa().serial != zone.soa().serial) {
+            new_serials.push(zone);
         }
         replaced.push(zone.clone().with_source_name(name.clone()));
     }
