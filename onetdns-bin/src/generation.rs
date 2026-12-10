@@ -450,7 +450,13 @@ pub(crate) fn serve(
     let tsig_keys = tsig::keys(&cfg).map_err(|error| crate::anyhow!(error))?;
 
     let native_hot_state: Arc<Mutex<Option<NativeHotState>>> = Arc::new(Mutex::new(None));
-    let zones = ZoneState::start(&cfg, &tsig_keys, &shutdown, &service_cleanup)?;
+    let zones = ZoneState::start(
+        &cfg,
+        config_path.as_deref(),
+        &tsig_keys,
+        &shutdown,
+        &service_cleanup,
+    )?;
     service_cleanup.track(
         spawn_tls_cert_watch(
             runtime_cfg.clone(),

@@ -329,6 +329,7 @@ impl HotApplyDeps {
                 ZoneState {
                     store: zone_store,
                     journal: zone_journal,
+                    catalog_serials,
                     ..
                 },
             filters:
@@ -482,6 +483,7 @@ impl HotApplyDeps {
                     &settings.tsig_keys,
                     &settings.zone_signers,
                     Some(&seen),
+                    catalog_serials,
                 )?;
                 (seen, build)
             };
@@ -533,6 +535,7 @@ impl HotApplyDeps {
                     store: zone_store,
                     journal: zone_journal,
                     signers: zone_signers,
+                    catalog_serials,
                     ..
                 },
             native_hot_state,
@@ -637,6 +640,7 @@ impl HotApplyDeps {
                     &settings.tsig_keys,
                     &settings.zone_signers,
                     Some(&*zone_store.load()),
+                    catalog_serials,
                 ))?
             };
             let old_store = zone_store.load_full();

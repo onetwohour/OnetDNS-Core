@@ -386,7 +386,7 @@ mod tests {
     use super::*;
     use crate::config::config_changed_keys;
     use crate::zones::testing::{tiny_zone, tiny_zone_text};
-    use crate::zones::{build_zone_store, swap_zone};
+    use crate::zones::{build_zone_store, swap_zone, CatalogSerials};
 
     #[test]
     /// A change to the SQL URL password alone replaces the watcher, while the identity key holds no
@@ -532,7 +532,8 @@ mod tests {
             zones_dir: Some(dir.clone()),
             ..Config::default()
         };
-        let build = build_zone_store(&config, &[], &[], None).unwrap();
+        let build =
+            build_zone_store(&config, &[], &[], None, &CatalogSerials::beside(None)).unwrap();
         let store = onetdns_core::SnapshotCell::new(Arc::new(build.store));
         let spec = build.sources.into_iter().next().unwrap();
         assert!(spec.read_at.is_some());

@@ -4,7 +4,7 @@
 use onetdns_authority::source::SourceDigest;
 use onetdns_config::Config;
 
-use super::catalog::catalog_zone;
+use super::catalog::{catalog_zone, CatalogSerials};
 use super::secondary::load_secondary_cache;
 use super::signing::{sign_authority_zone, ZoneSigningCtx};
 use super::sources::{zone_source_specs, ZoneSourceSpec};
@@ -24,6 +24,7 @@ pub(crate) fn build_zone_store(
     tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
     zone_signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
     current: Option<&onetdns_authority::ZoneStore>,
+    catalog_serials: &CatalogSerials,
 ) -> Result<ZoneBuild, String> {
     let zonemd = ZonemdPolicy::of(cfg);
     let mut store = onetdns_authority::ZoneStore::new();
@@ -41,7 +42,9 @@ pub(crate) fn build_zone_store(
     }
     // The catalog lists every zone added above, so it comes last.
     let catalog = cfg.catalog_serve.as_deref();
-    if let Some(zone) = catalog.and_then(|name| catalog_zone(&store, name)) {
+    if let Some(zone) = catalog
+        .and_then(|name| catalog_zone(&store, name, catalog_serials, onetdns_core::unix_now()))
+    {
         store.add(zone);
     }
     Ok(ZoneBuild { store, sources })
@@ -142,14 +145,15 @@ mod tests {
             origin: "example.test".to_string(),
             ..Default::default()
         });
-        assert!(build_zone_store(&config, &[], &[], None).is_err());
+        let serials = CatalogSerials::beside(None);
+        assert!(build_zone_store(&config, &[], &[], None, &serials).is_err());
 
         config.zones[0].file = Some(std::env::temp_dir().join(format!(
             "onetdns-missing-zone-{}-{}.zone",
             std::process::id(),
             line!()
         )));
-        assert!(build_zone_store(&config, &[], &[], None).is_err());
+        assert!(build_zone_store(&config, &[], &[], None, &serials).is_err());
     }
 
     #[test]
@@ -169,7 +173,9 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        let store = build_zone_store(&config, &[], &[], None).unwrap().store;
+        let store = build_zone_store(&config, &[], &[], None, &CatalogSerials::beside(None))
+            .unwrap()
+            .store;
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(store.zones().is_empty());
         let mut wire = [0u8; 512];
@@ -195,7 +201,14 @@ mod tests {
         let mut running = onetdns_authority::ZoneStore::new();
         running.add(tiny_zone("kept.test", 1).with_source_name(source_name));
         running.add(tiny_zone("dropped.test", 1).with_source_name(Arc::from("dir:removed")));
-        let build = build_zone_store(&config, &[], &[], Some(&running)).unwrap();
+        let build = build_zone_store(
+            &config,
+            &[],
+            &[],
+            Some(&running),
+            &CatalogSerials::beside(None),
+        )
+        .unwrap();
         let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
         assert!(
             build.store.zone_exact(&name("kept.test")).is_some(),

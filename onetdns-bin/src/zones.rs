@@ -21,7 +21,7 @@ mod zonemd;
 
 pub(crate) use api::{resolve_zone_name, zone_api_target, zone_record_json, zone_record_value};
 pub(crate) use build::{build_zone_store, ZoneBuild};
-pub(crate) use catalog::catalog_members;
+pub(crate) use catalog::{catalog_members, CatalogSerials};
 pub(crate) use edit::{
     apply_zone_mutation, apply_zone_mutation_locked, ensure_zone_file_unchanged, install_zone,
     rebuild_zone, zone_records_without_closing_soa, Replaced,
@@ -114,6 +114,7 @@ pub(crate) struct ZoneState {
     pub(crate) journal: ZoneJournals,
     pub(crate) notify: NotifySender,
     pub(crate) watchers: Arc<ZoneWatchers>,
+    pub(crate) catalog_serials: Arc<CatalogSerials>,
 }
 
 impl ZoneState {
@@ -122,6 +123,7 @@ impl ZoneState {
     /// server was down.
     pub(crate) fn start(
         cfg: &Config,
+        config_path: Option<&std::path::Path>,
         tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
         shutdown: &Arc<std::sync::atomic::AtomicBool>,
         service_cleanup: &ServiceCleanup,
@@ -138,7 +140,8 @@ impl ZoneState {
                 .collect::<Result<Vec<_>, String>>()
                 .map_err(|error| crate::anyhow!(error))?,
         )));
-        let build = build_zone_store(cfg, tsig_keys, &signers.load(), None)
+        let catalog_serials = Arc::new(CatalogSerials::beside(config_path));
+        let build = build_zone_store(cfg, tsig_keys, &signers.load(), None, &catalog_serials)
             .map_err(|error| crate::anyhow!(error))?;
         let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(build.store)));
 
@@ -161,6 +164,7 @@ impl ZoneState {
             journal: Arc::new(Mutex::new(std::collections::HashMap::new())),
             notify,
             watchers: Arc::default(),
+            catalog_serials,
         };
         state
             .reconcile_watchers(cfg, build.sources, shutdown, &service_cleanup.tracker())
@@ -185,6 +189,7 @@ impl ZoneState {
         let journal = self.journal.clone();
         let hot_state = native_hot_state.clone();
         let notify = self.notify.clone();
+        let catalog_serials = self.catalog_serials.clone();
         Arc::new(
             move |rolled: &[onetdns_proto::Name]| -> Result<(), String> {
                 let _write_guard = config_write_lock().lock_recover();
@@ -199,6 +204,7 @@ impl ZoneState {
                     &settings.tsig_keys,
                     &settings.zone_signers,
                     Some(&*store_slot.load()),
+                    &catalog_serials,
                 )?
                 .store;
                 signers.store(Arc::new(settings.zone_signers.clone()));
