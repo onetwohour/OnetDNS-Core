@@ -42,7 +42,7 @@ use crate::native::config::{build_authority_settings, NativeHotState};
 use crate::threads::{JobGroup, ServiceCleanup};
 use catalog::{served_catalog, spawn_catalog_publisher};
 use notify::{start_notify_dispatcher, NotifySender};
-use secondary::spawn_secondary_refresh;
+use secondary::{spawn_secondary_refresh, ParkedRefresh};
 use signing::{load_zone_signer, SharedZoneSigners};
 use sources::ZoneWatchers;
 
@@ -133,6 +133,7 @@ pub(crate) struct ZoneState {
     pub(crate) notify: NotifySender,
     pub(crate) watchers: Arc<ZoneWatchers>,
     pub(crate) catalog_serials: Arc<CatalogSerials>,
+    pub(crate) parked_refresh: Arc<ParkedRefresh>,
 }
 
 impl ZoneState {
@@ -183,6 +184,7 @@ impl ZoneState {
             notify,
             watchers: Arc::default(),
             catalog_serials,
+            parked_refresh: Arc::default(),
         };
         state
             .reconcile_watchers(cfg, build.sources, shutdown, &service_cleanup.tracker())
@@ -238,7 +240,9 @@ impl ZoneState {
 
     /// Returns the task that restarts zone exchange with other servers on a new config: secondary
     /// refresh, which also follows catalogs, and upkeep of the catalog this server publishes. Each
-    /// restart first stops the running tasks, waiting for a transfer in progress.
+    /// restart first stops the running tasks, waiting for a transfer in progress. The new refresh
+    /// keeps the times of the zones the stopped one tracked, and stops serving the transferred zones
+    /// the new config no longer keeps.
     pub(crate) fn transfer_restart(
         &self,
         jobs: Arc<JobGroup>,
@@ -247,19 +251,15 @@ impl ZoneState {
         let zones = self.clone();
         Arc::new(move |next: &Config| -> Result<(), String> {
             let stop = jobs.restart();
-            if !next.secondary.is_empty() || !next.catalog.is_empty() {
-                let thread = spawn_secondary_refresh(
-                    next,
-                    tsig::keys(next)?,
-                    zones.store.clone(),
-                    zones.journal.clone(),
-                    kick.clone(),
-                    zones.notify.clone(),
-                    stop.clone(),
-                )
-                .map_err(|error| {
-                    format!("Could not start the secondary zone refresh task: {error}")
-                })?;
+            let refresh = spawn_secondary_refresh(
+                next,
+                tsig::keys(next)?,
+                &zones,
+                kick.clone(),
+                stop.clone(),
+            )
+            .map_err(|error| format!("Could not start the secondary zone refresh task: {error}"))?;
+            if let Some(thread) = refresh {
                 jobs.keep("secondary-refresh", thread);
             }
             if let Some(origin) = served_catalog(next) {
@@ -365,7 +365,11 @@ mod tests {
         };
         let serials = CatalogSerials::beside(None);
         let build = build_zone_store(&cfg, &Default::default(), &[], None, &serials).unwrap();
-        let zones = serving(build.store, serials);
+        // What a catalog transfer gave: kept, and not announced again.
+        let member =
+            tiny_zone("member.test", 1).with_source_name(Arc::from("member of catalog.test"));
+        assert!(secondary::is_transferred(&member));
+        let zones = serving(build.store.with_changes(&[], vec![member]), serials);
         let reload = zones.reload_from_config(
             &Arc::new(onetdns_core::SnapshotCell::new(Arc::new(cfg))),
             &Arc::new(Mutex::new(None)),
@@ -378,7 +382,39 @@ mod tests {
             [("edited.test".to_string(), 2)],
             "serial 이 바뀐 영역만 알려야 합니다"
         );
+        assert!(
+            zones
+                .store
+                .load()
+                .zone_exact(&onetdns_proto::Name::from_str("member.test").unwrap())
+                .is_some(),
+            "재적재가 전송받은 영역을 버렸습니다"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// The refresh restarts even on a config that transfers nothing, so what an old one transferred
+    /// is not served on.
+    fn a_transfer_restart_drops_what_the_new_config_does_not_transfer() {
+        let member =
+            tiny_zone("member.test", 1).with_source_name(Arc::from("member of catalog.test"));
+        assert!(secondary::is_transferred(&member));
+        let zones = serving(
+            onetdns_authority::ZoneStore::from_iter([tiny_zone("configured.test", 1), member]),
+            CatalogSerials::beside(None),
+        );
+        let jobs = Arc::new(JobGroup::default());
+        let restart = zones.transfer_restart(jobs.clone(), Arc::new(native::NotifyKick::default()));
+        restart(&Config::default()).unwrap();
+        jobs.retire_all();
+        let store = zones.store.load();
+        let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
+        assert!(
+            store.zone_exact(&name("member.test")).is_none(),
+            "설정에 없는 카탈로그의 구성원을 계속 내놓았습니다"
+        );
+        assert!(store.zone_exact(&name("configured.test")).is_some());
     }
 
     #[test]

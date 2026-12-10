@@ -22,5 +22,6 @@ pub(super) fn serving(
         notify: super::notify::NotifySender::queue_only(),
         watchers: Arc::default(),
         catalog_serials: Arc::new(catalog_serials),
+        parked_refresh: Arc::default(),
     }
 }

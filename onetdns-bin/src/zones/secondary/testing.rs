@@ -15,6 +15,15 @@ pub(super) fn zone_name(origin: &str) -> onetdns_proto::Name {
 
 /// A configured secondary zone with no cache file or TSIG key, built as the config builds it.
 pub(super) fn zone_entry(origin: &str, primary: std::net::SocketAddr) -> XferEntry {
+    configured_entry(origin, primary, XferRole::Zone)
+}
+
+/// A configured catalog with no TSIG key, built as the config builds it.
+pub(super) fn catalog_entry(origin: &str, primary: std::net::SocketAddr) -> XferEntry {
+    configured_entry(origin, primary, XferRole::Catalog)
+}
+
+fn configured_entry(origin: &str, primary: std::net::SocketAddr, role: XferRole) -> XferEntry {
     let config = onetdns_config::SecondaryZone {
         origin: origin.to_string(),
         file: None,
@@ -22,7 +31,7 @@ pub(super) fn zone_entry(origin: &str, primary: std::net::SocketAddr) -> XferEnt
         primary_port: Some(primary.port()),
         tsig_key: None,
     };
-    XferEntry::from_cfg(&config, XferRole::Zone).unwrap()
+    XferEntry::from_cfg(&config, role).unwrap()
 }
 
 /// Uses the real nonblocking listener; a test-only receive path would test only itself and

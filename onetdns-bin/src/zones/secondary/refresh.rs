@@ -2,9 +2,9 @@
 
 mod schedule;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use onetdns_authority::{Zone, ZoneStore};
@@ -22,14 +22,16 @@ use super::ixfr::{ixfr_fetch_prepared, IxfrFetchResult};
 use super::probe::{SecondarySoaProbeResult, SecondarySoaProber};
 use super::xfr::{xfr_error_is_notimp, PreparedXfrIo};
 use super::{
-    refresh_delay, retry_delay, served_for, SecondaryRefreshJob, XferEntry, XferRole, SOA_TIMEOUT,
+    is_transferred, refresh_delay, retry_delay, served_for, SecondaryRefreshJob, XferEntry,
+    XferRole, SOA_TIMEOUT,
 };
 use crate::atomic_file::atomic_write;
 use crate::native;
 use crate::zones::notify::NotifySender;
 use crate::zones::tsig::TsigKeys;
 use crate::zones::{
-    catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZonemdPolicy,
+    catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
+    ZonemdPolicy,
 };
 use schedule::{Checked, Schedule};
 
@@ -139,6 +141,82 @@ fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: u32) -> bo
         .is_none_or(|serial| serial_gt(remote_serial, serial))
 }
 
+/// What a stopped refresh task leaves for the one that starts next: its schedule, so a zone both
+/// keep is checked and expires on the times it had, and the ZONEMD policy its zones passed.
+#[derive(Default)]
+pub(crate) struct ParkedRefresh(Mutex<Option<(Schedule, ZonemdPolicy)>>);
+
+/// Builds the schedule for `entries` and adopts the transferred zones in `held` they own: a
+/// configured secondary's zone, and a member of a configured catalog. Also returns the transferred
+/// zones to stop serving: the rest, and the adopted ones `recheck` rejects. A zone `last` tracked
+/// in the same role keeps its times.
+fn adopt(
+    entries: Vec<XferEntry>,
+    held: &ZoneStore,
+    last: &Schedule,
+    recheck: Option<ZonemdPolicy>,
+) -> (Schedule, Vec<Name>) {
+    let mut members = Vec::new();
+    let mut dropped = Vec::new();
+    {
+        let roles: HashMap<&Name, &XferRole> = entries
+            .iter()
+            .map(|entry| (&entry.name, &entry.role))
+            .collect();
+        let catalogs: HashMap<&str, &XferEntry> = entries
+            .iter()
+            .filter(|entry| entry.is_catalog())
+            .map(|entry| (&*entry.source, entry))
+            .collect();
+        for zone in held.zones().filter(|zone| is_transferred(zone)) {
+            let origin = zone.origin().to_ascii_lower_name().into_owned();
+            let owned = match roles.get(&origin) {
+                // A catalog is followed, not served.
+                Some(role) => matches!(role, XferRole::Zone),
+                None => match zone.source_name().and_then(|source| catalogs.get(source)) {
+                    Some(catalog) => {
+                        members.push(catalog.member(origin.clone()));
+                        true
+                    }
+                    None => false,
+                },
+            };
+            // A zone a changed policy rejects keeps its entry and is transferred again.
+            if !owned || recheck.is_some_and(|policy| !zonemd_ok(zone, policy)) {
+                dropped.push(origin);
+            }
+        }
+    }
+    let now = uptime().as_secs();
+    let wall = unix_now();
+    let gone: HashSet<&Name> = dropped.iter().collect();
+    let mut schedule = Schedule::default();
+    for entry in entries.into_iter().chain(members) {
+        let kept = last.timers(&entry, now);
+        let expires = held_expire(held, &entry)
+            .filter(|_| !gone.contains(&entry.name))
+            .map(|expire| match kept {
+                Some((_, Some(at))) => at,
+                // A zone restored from its file is as old as its state file says; only the wall
+                // clock outlives a restart.
+                _ => {
+                    let age = entry
+                        .file
+                        .as_deref()
+                        .and_then(secondary_last_refresh)
+                        .map_or(0, |at| wall.saturating_sub(at));
+                    now.saturating_add(expire.saturating_sub(age))
+                }
+            });
+        // A zone not held is wanted at once, and so is a catalog, whose member list is not kept.
+        let due = kept
+            .filter(|_| expires.is_some())
+            .map_or(now, |(due, _)| due);
+        schedule.add(Arc::new(entry), due, expires);
+    }
+    (schedule, dropped)
+}
+
 /// Asks the serial first and transfers only when it is newer. Connect through the closing SOA runs
 /// without threads, so a slow or stalled peer cannot hold a worker.
 struct Refresh {
@@ -154,39 +232,40 @@ struct Refresh {
     /// Received through the closing SOA, waiting for a parser.
     prepared: VecDeque<PreparedSecondaryXfr>,
     active: Vec<ActiveSecondaryXfer>,
+    parked: Arc<ParkedRefresh>,
 }
 
 impl Refresh {
+    /// Takes over from the task that last stopped on `zones`, and stops serving the transferred
+    /// zones that `entries` no longer keep.
     fn new(
         entries: Vec<XferEntry>,
         zonemd: ZonemdPolicy,
         tsig_keys: TsigKeys,
-        store: Arc<SnapshotCell<ZoneStore>>,
-        journal: ZoneJournals,
-        notify: NotifySender,
+        zones: &ZoneState,
         timeout: Duration,
     ) -> std::io::Result<Refresh> {
         let prober = SecondarySoaProber::new(&entries, timeout)?;
-        let now = uptime().as_secs();
-        let wall = unix_now();
-        let held = store.load();
-        let mut schedule = Schedule::default();
-        for entry in entries {
-            // A zone restored from its file is as old as its state file says; only the wall clock
-            // outlives a restart.
-            let age = entry
-                .file
-                .as_deref()
-                .and_then(secondary_last_refresh)
-                .map_or(0, |at| wall.saturating_sub(at));
-            let expires = held_expire(&held, &entry)
-                .map(|expire| now.saturating_add(expire.saturating_sub(age)));
-            schedule.add(Arc::new(entry), now, expires);
-        }
+        let last = zones.parked_refresh.0.lock_recover().take();
+        // Zones that passed another policy are checked again under this one.
+        let recheck = last
+            .as_ref()
+            .is_some_and(|(_, policy)| *policy != zonemd)
+            .then_some(zonemd);
+        let last = last.map(|(schedule, _)| schedule).unwrap_or_default();
+        let schedule = {
+            let mut journals = zones.journal.lock_recover();
+            let (schedule, dropped) = adopt(entries, &zones.store.load(), &last, recheck);
+            if let Some(first) = dropped.first() {
+                onetdns_core::info!(event = "authority.transferred_zones_dropped", origin = %first.to_ascii_lower(), count = dropped.len(), "Stopped serving transferred DNS zones the configuration no longer keeps");
+                remove_zones(&zones.store, &mut journals, &dropped);
+            }
+            schedule
+        };
         Ok(Refresh {
-            store,
-            journal,
-            notify,
+            store: zones.store.clone(),
+            journal: zones.journal.clone(),
+            notify: zones.notify.clone(),
             zonemd,
             tsig_keys: Arc::new(tsig_keys),
             timeout,
@@ -195,6 +274,7 @@ impl Refresh {
             admission: SecondaryXfrAdmission::default(),
             prepared: VecDeque::new(),
             active: Vec::new(),
+            parked: zones.parked_refresh.clone(),
         })
     }
 
@@ -226,9 +306,15 @@ impl Refresh {
             self.start_parsers();
             kicked = self.wait_for_kicks(kick);
         }
-        for transfer in self.active {
+        for transfer in std::mem::take(&mut self.active) {
             let _ = transfer.handle.join();
         }
+        self.park();
+    }
+
+    /// Leaves the schedule and the ZONEMD policy for the task that starts next.
+    fn park(self) {
+        *self.parked.0.lock_recover() = Some((self.schedule, self.zonemd));
     }
 
     /// Brings the job up to the SOA held now, the zone's or the one of the member list a catalog
@@ -516,6 +602,7 @@ impl Refresh {
                 onetdns_core::info!(event = "authority.secondary_ixfr_fallback_axfr", origin = %entry.name.to_ascii_lower(), serial, "IXFR response was a full transfer; handled it as AXFR")
             }
         }
+        let zone = zone.with_source_name(entry.source.clone());
         let origin = zone.origin().clone();
         {
             let mut journals = self.journal.lock_recover();
@@ -527,8 +614,8 @@ impl Refresh {
     }
 
     /// RFC 9432: a member leaves with the catalog that configured it, and one named like a zone
-    /// configured elsewhere is ignored. The store is rebuilt whenever this task restarts, so a zone
-    /// there without an entry is not ours.
+    /// configured elsewhere is ignored. A task adopts every transferred zone it owns when it starts,
+    /// so a zone held without an entry is not ours.
     fn apply_catalog(
         &mut self,
         catalog: &SecondaryRefreshJob,
@@ -569,14 +656,7 @@ impl Refresh {
                         Some((_, count)) => *count += 1,
                         None => added = Some((member.clone(), 1)),
                     }
-                    let entry = XferEntry {
-                        name: member,
-                        file: None,
-                        primary: catalog.entry.primary,
-                        port: catalog.entry.port,
-                        tsig_key: catalog.entry.tsig_key.clone(),
-                        role: XferRole::Member(owner.clone()),
-                    };
+                    let entry = catalog.entry.member(member);
                     self.schedule.add(Arc::new(entry), now, None);
                 }
             }
@@ -593,38 +673,26 @@ impl Refresh {
     }
 }
 
+/// Starts refreshing what `cfg` transfers, after it stops serving the transferred zones `cfg` no
+/// longer keeps. None when nothing is left to refresh.
 pub(crate) fn spawn_secondary_refresh(
     cfg: &Config,
     tsig_keys: TsigKeys,
-    store: Arc<SnapshotCell<ZoneStore>>,
-    journal: ZoneJournals,
+    zones: &ZoneState,
     kick: Arc<native::NotifyKick>,
-    notify: NotifySender,
     shutdown: Arc<AtomicBool>,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    spawn_secondary_refresh_with_timeout(
-        cfg,
-        tsig_keys,
-        store,
-        journal,
-        kick,
-        notify,
-        shutdown,
-        SOA_TIMEOUT,
-    )
+) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
+    spawn_secondary_refresh_with_timeout(cfg, tsig_keys, zones, kick, shutdown, SOA_TIMEOUT)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn spawn_secondary_refresh_with_timeout(
     cfg: &Config,
     tsig_keys: TsigKeys,
-    store: Arc<SnapshotCell<ZoneStore>>,
-    journal: ZoneJournals,
+    zones: &ZoneState,
     kick: Arc<native::NotifyKick>,
-    notify: NotifySender,
     shutdown: Arc<AtomicBool>,
     timeout: Duration,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
+) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     let entries = cfg
         .secondary
         .iter()
@@ -635,18 +703,14 @@ fn spawn_secondary_refresh_with_timeout(
                 .filter_map(|catalog| XferEntry::from_cfg(catalog, XferRole::Catalog)),
         )
         .collect();
-    let refresh = Refresh::new(
-        entries,
-        ZonemdPolicy::of(cfg),
-        tsig_keys,
-        store,
-        journal,
-        notify,
-        timeout,
-    )?;
+    let refresh = Refresh::new(entries, ZonemdPolicy::of(cfg), tsig_keys, zones, timeout)?;
+    if refresh.schedule.len() == 0 {
+        return Ok(None);
+    }
     std::thread::Builder::new()
         .name("secondary-refresh".into())
         .spawn(move || refresh.run(&kick, &shutdown))
+        .map(Some)
 }
 
 #[cfg(test)]

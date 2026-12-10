@@ -1,11 +1,9 @@
 use super::*;
-use crate::zones::secondary::testing::{zone_entry, zone_name};
+use crate::zones::secondary::testing::{catalog_entry, zone_name};
 
 fn catalog_member(origin: &str) -> Arc<XferEntry> {
-    Arc::new(XferEntry {
-        role: XferRole::Member(zone_name("catalog.test")),
-        ..zone_entry(origin, "192.0.2.53:53".parse().unwrap())
-    })
+    let catalog = catalog_entry("catalog.test", "192.0.2.53:53".parse().unwrap());
+    Arc::new(catalog.member(zone_name(origin)))
 }
 
 fn origin_of(job: Option<SecondaryRefreshJob>) -> Option<String> {

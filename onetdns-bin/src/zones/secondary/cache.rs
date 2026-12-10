@@ -1,5 +1,7 @@
 //! The copy of a secondary zone saved by its last transfer, and when that transfer happened.
 
+use std::sync::Arc;
+
 use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::unix_now;
@@ -8,9 +10,9 @@ use super::xfr::MAX_AXFR_WIRE_BYTES;
 use crate::atomic_file::atomic_write;
 use crate::zones::{zonemd_ok, ZonemdPolicy};
 
-/// Reads the copy saved by the last transfer, so the zone is served before the first transfer
-/// succeeds. None when the copy is older than it may be served, belongs to another origin, or
-/// fails ZONEMD.
+/// Reads the copy saved by the last transfer, served as transferred, so the zone is served before
+/// the first transfer succeeds. None when the copy is older than it may be served, belongs to
+/// another origin, or fails ZONEMD.
 pub(crate) fn load_secondary_cache(
     config: &onetdns_config::SecondaryZone,
     global: &Config,
@@ -27,7 +29,7 @@ pub(crate) fn load_secondary_cache(
     {
         return None;
     }
-    Some(zone)
+    Some(zone.with_source_name(Arc::from(super::SECONDARY_SOURCE)))
 }
 
 fn secondary_refresh_state_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -101,5 +103,48 @@ mod tests {
         assert!(load_secondary_cache(&config, &Config::default(), &origin).is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(secondary_refresh_state_path(&path));
+    }
+
+    #[test]
+    /// The copy is served as transferred, so a rebuild keeps it instead of reading the file again.
+    fn a_rebuild_keeps_the_restored_copy_without_reading_its_file_again() {
+        let path = std::env::temp_dir().join(format!(
+            "onetdns-secondary-restored-{}.zone",
+            std::process::id()
+        ));
+        let zone = onetdns_authority::parse_zone(
+            "$ORIGIN restored.test.\n@ IN SOA ns admin 7 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
+            "restored.test",
+        )
+        .unwrap();
+        atomic_write(&path, zone.to_master_file().as_bytes()).unwrap();
+        mark_secondary_refresh(&path, unix_now()).unwrap();
+        let config = Config {
+            secondary: vec![onetdns_config::SecondaryZone {
+                origin: "restored.test".into(),
+                file: Some(path.clone()),
+                primary: Some("192.0.2.53".parse().unwrap()),
+                primary_port: Some(53),
+                tsig_key: None,
+            }],
+            ..Config::default()
+        };
+        let serials = crate::zones::CatalogSerials::beside(None);
+        let build = |current| {
+            crate::zones::build_zone_store(&config, &Default::default(), &[], current, &serials)
+                .unwrap()
+                .store
+        };
+        let restored = build(None);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(secondary_refresh_state_path(&path)).unwrap();
+        let origin = onetdns_proto::Name::from_str("restored.test").unwrap();
+        assert_eq!(
+            build(Some(&restored))
+                .zone_exact(&origin)
+                .map(|zone| zone.soa().serial),
+            Some(7),
+            "재구성이 내놓던 사본을 버리고 파일을 다시 읽었습니다"
+        );
     }
 }

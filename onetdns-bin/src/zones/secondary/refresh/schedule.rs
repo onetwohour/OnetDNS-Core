@@ -141,6 +141,20 @@ impl Schedule {
         self.current(job).is_some()
     }
 
+    /// When the zone of `entry` was due and when its held copy expires, if this schedule tracked
+    /// the zone in the same role. A zone with a job out or waiting is due at once.
+    pub(super) fn timers(&self, entry: &XferEntry, now: u64) -> Option<(u64, Option<u64>)> {
+        let zone = self
+            .zones
+            .get(&entry.name)
+            .filter(|zone| zone.entry.role == entry.role)?;
+        let due = match zone.stage {
+            Stage::Idle(at) => at,
+            Stage::Waiting(_) | Stage::Out => now,
+        };
+        Some((due, zone.expires))
+    }
+
     /// It went first from the start, or NOTIFY arrived since.
     pub(super) fn goes_first(&self, job: &SecondaryRefreshJob) -> bool {
         job.priority || self.current(job).is_some_and(|zone| zone.urgent)

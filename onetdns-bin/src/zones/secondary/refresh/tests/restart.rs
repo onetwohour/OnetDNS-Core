@@ -1,0 +1,279 @@
+//! What a refresh task takes over when it starts: the transferred zones it owns, and the times the
+//! task that stopped before it kept for them.
+
+use super::*;
+
+const TIMERS: [u32; 3] = [3_600, 600, 86_400];
+
+/// `origin` as the task installs it for `entry`; a catalog's entry gives its members.
+fn transferred(entry: &XferEntry, origin: &str) -> Zone {
+    soa_zone(origin, 1, TIMERS).with_source_name(entry.source.clone())
+}
+
+/// A refresh task for `entries` on `zones`, taking over from the one that last stopped there.
+fn start(entries: Vec<XferEntry>, zones: &ZoneState, zonemd: ZonemdPolicy) -> Refresh {
+    Refresh::new(
+        entries,
+        zonemd,
+        Default::default(),
+        zones,
+        Duration::from_secs(1),
+    )
+    .unwrap()
+}
+
+fn served(zones: &ZoneStore) -> Vec<String> {
+    let mut origins: Vec<String> = zones
+        .zones()
+        .map(|zone| zone.origin().to_ascii_lower())
+        .collect();
+    origins.sort();
+    origins
+}
+
+fn is_member_of(refresh: &Refresh, origin: &str, catalog: &str) -> bool {
+    refresh
+        .schedule
+        .zones
+        .get(&zone_name(origin))
+        .is_some_and(|zone| zone.entry.role == XferRole::Member(zone_name(catalog)))
+}
+
+#[test]
+fn a_new_task_keeps_the_transferred_zones_it_owns_and_drops_the_rest() {
+    let primary = PRIMARY.parse().unwrap();
+    let kept = zone_entry("kept.test", primary);
+    let catalog = catalog_entry("catalog.test", primary);
+    let zones = ZoneStore::from_iter([
+        transferred(&kept, "kept.test"),
+        transferred(&catalog, "member.test"),
+        transferred(&catalog_entry("gone.test", primary), "orphan.test"),
+        transferred(&zone_entry("stale.test", primary), "stale.test"),
+        // A catalog is followed, not served.
+        transferred(&zone_entry("catalog.test", primary), "catalog.test"),
+        soa_zone("configured.test", 1, TIMERS),
+    ]);
+    let mut refresh = refresh_for(vec![kept, catalog], zones, Duration::from_secs(1));
+    assert_eq!(
+        served(&refresh.store.load()),
+        ["configured.test", "kept.test", "member.test"],
+        "설정이 더는 받지 않는 전송 영역만 내려야 합니다"
+    );
+    assert!(
+        is_member_of(&refresh, "member.test", "catalog.test"),
+        "카탈로그가 받아 둔 영역은 그 카탈로그의 구성원으로 이어 받아야 합니다"
+    );
+
+    catalog_refreshed(
+        &mut refresh,
+        "catalog.test",
+        1,
+        &["member.test", "new.test"],
+    );
+    assert!(is_member_of(&refresh, "new.test", "catalog.test"));
+    catalog_refreshed(&mut refresh, "catalog.test", 2, &["new.test"]);
+    assert_eq!(
+        served(&refresh.store.load()),
+        ["configured.test", "kept.test"],
+        "이어 받은 구성원도 카탈로그에서 빠지면 함께 내려야 합니다"
+    );
+}
+
+#[test]
+fn a_new_task_adopts_what_the_stopped_one_installed_by_the_entry_that_transferred_it() {
+    let primary = PRIMARY.parse().unwrap();
+    let zones = serving(ZoneStore::default());
+    let policy = ZonemdPolicy::of(&Config::default());
+    let mut stopped = start(
+        vec![
+            zone_entry("zone.test", primary),
+            catalog_entry("catalog.test", primary),
+        ],
+        &zones,
+        policy,
+    );
+    catalog_refreshed(&mut stopped, "catalog.test", 1, &["member.test"]);
+    for origin in ["zone.test", "member.test"] {
+        let zone = Box::new(soa_zone(origin, 1, TIMERS));
+        refreshed(
+            &mut stopped,
+            origin,
+            Ok(SecondaryXferOutcome::Zone(zone, SecondaryXferKind::Axfr)),
+        );
+    }
+    stopped.park();
+
+    // The secondary left the config; the catalog stayed.
+    let next = start(vec![catalog_entry("catalog.test", primary)], &zones, policy);
+    assert_eq!(
+        served(&zones.store.load()),
+        ["member.test"],
+        "설정에서 빠진 세컨더리 영역을 계속 내놓았습니다"
+    );
+    assert!(
+        is_member_of(&next, "member.test", "catalog.test"),
+        "받아 둔 구성원을 그 카탈로그의 구성원으로 이어 받지 못했습니다"
+    );
+}
+
+#[test]
+fn a_new_task_keeps_the_times_of_the_zones_it_tracks_in_the_same_role() {
+    let primary = PRIMARY.parse().unwrap();
+    let catalog = catalog_entry("catalog.test", primary);
+    let zones = serving(ZoneStore::from_iter([
+        transferred(&zone_entry("kept.test", primary), "kept.test"),
+        transferred(&catalog, "member.test"),
+    ]));
+    let policy = ZonemdPolicy::of(&Config::default());
+    let entries = || {
+        vec![
+            zone_entry("kept.test", primary),
+            catalog_entry("catalog.test", primary),
+        ]
+    };
+    let mut stopped = start(entries(), &zones, policy);
+    // Checked just now, so each is due again long after the next task starts.
+    let checked = uptime().as_secs();
+    for origin in ["kept.test", "member.test"] {
+        let job = take(&mut stopped, origin);
+        stopped
+            .schedule
+            .finish(&job, checked, Checked::Unchanged, 3_600, Some(7_200));
+    }
+    let job = take(&mut stopped, "catalog.test");
+    stopped
+        .schedule
+        .finish(&job, checked, Checked::Unchanged, 3_600, None);
+    stopped.park();
+
+    let next = start(entries(), &zones, policy);
+    let now = uptime().as_secs();
+    for entry in [
+        zone_entry("kept.test", primary),
+        catalog.member(zone_name("member.test")),
+    ] {
+        assert_eq!(
+            next.schedule.timers(&entry, now),
+            Some((checked + 3_600, Some(checked + 7_200))),
+            "멈춘 작업이 잡아 둔 확인 시각과 만료 시각을 이어 써야 합니다"
+        );
+    }
+    let (due, _) = next.schedule.timers(&catalog, now).unwrap();
+    assert!(
+        due <= now,
+        "구성원 목록은 넘겨받지 않으므로 카탈로그는 바로 다시 받아야 합니다"
+    );
+    next.park();
+
+    // The member is a secondary of its own now.
+    let before = uptime().as_secs();
+    let moved = start(vec![zone_entry("member.test", primary)], &zones, policy);
+    let now = uptime().as_secs();
+    let (due, expires) = moved
+        .schedule
+        .timers(&zone_entry("member.test", primary), now)
+        .unwrap();
+    assert!(
+        due <= now && expires.is_some_and(|at| at >= before + 86_400),
+        "역할이 바뀐 영역은 받아 둔 영역의 SOA 로 시각을 새로 잡아야 합니다"
+    );
+}
+
+#[test]
+fn zones_adopted_under_another_zonemd_policy_are_checked_again() {
+    let primary = PRIMARY.parse().unwrap();
+    let zones = serving(ZoneStore::from_iter([transferred(
+        &zone_entry("kept.test", primary),
+        "kept.test",
+    )]));
+    let unchecked = ZonemdPolicy::of(&Config::default());
+    let strict = ZonemdPolicy::of(&Config {
+        zonemd_check: true,
+        zonemd_reject_absence: true,
+        ..Config::default()
+    });
+    let task = |policy| start(vec![zone_entry("kept.test", primary)], &zones, policy);
+    let held = || {
+        zones
+            .store
+            .load()
+            .zone_exact(&zone_name("kept.test"))
+            .is_some()
+    };
+
+    task(strict).park();
+    task(strict).park();
+    assert!(
+        held(),
+        "같은 정책으로 받아 둔 영역은 다시 검사하지 않습니다"
+    );
+    task(unchecked).park();
+    assert!(held());
+    let next = task(strict);
+    assert!(!held(), "바뀐 정책이 거부하는 영역은 내려야 합니다");
+    assert_eq!(
+        next.schedule
+            .timers(&zone_entry("kept.test", primary), uptime().as_secs())
+            .map(|(_, expires)| expires),
+        Some(None),
+        "내린 영역도 항목은 남아서 다시 받아야 합니다"
+    );
+}
+
+#[test]
+fn a_task_that_stops_leaves_its_schedule_for_the_next() {
+    let (_listener, _udp, silent) = tcp_udp_test_listeners();
+    let mut config = Config::default();
+    config.secondary.push(onetdns_config::SecondaryZone {
+        origin: "kept.test".to_string(),
+        file: None,
+        primary: Some(silent.ip()),
+        primary_port: Some(silent.port()),
+        tsig_key: None,
+    });
+    let zones = serving(ZoneStore::default());
+    let stopped = Arc::new(AtomicBool::new(true));
+    spawn_secondary_refresh_with_timeout(
+        &config,
+        Default::default(),
+        &zones,
+        Arc::default(),
+        stopped,
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .unwrap()
+    .join()
+    .unwrap();
+    assert!(
+        zones
+            .parked_refresh
+            .0
+            .lock_recover()
+            .as_ref()
+            .is_some_and(|(schedule, _)| schedule.zones.contains_key(&zone_name("kept.test"))),
+        "멈춘 작업이 다음 작업에 일정을 남기지 않았습니다"
+    );
+}
+
+#[test]
+fn a_config_that_transfers_nothing_starts_no_task_but_still_drops_what_transfers_gave() {
+    let zones = serving(ZoneStore::from_iter([transferred(
+        &zone_entry("stale.test", PRIMARY.parse().unwrap()),
+        "stale.test",
+    )]));
+    let task = spawn_secondary_refresh_with_timeout(
+        &Config::default(),
+        Default::default(),
+        &zones,
+        Arc::default(),
+        Arc::default(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(task.is_none(), "받을 영역이 없으면 작업을 띄우지 않습니다");
+    assert!(
+        served(&zones.store.load()).is_empty(),
+        "설정이 받지 않는 전송 영역을 계속 내놓았습니다"
+    );
+}

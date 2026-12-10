@@ -1,4 +1,5 @@
 mod catalog;
+mod restart;
 
 use super::*;
 use crate::testing::tcp_udp_test_listeners;
@@ -6,7 +7,7 @@ use crate::zones::secondary::admission::{XfrBufferBudget, SECONDARY_XFR_FRAME_OV
 use crate::zones::secondary::axfr::build_axfr_query;
 use crate::zones::secondary::ixfr::build_ixfr_query;
 use crate::zones::secondary::testing::{
-    answer_soa, axfr_test_server, soa_query, soa_test_server, zone_entry, zone_name,
+    answer_soa, axfr_test_server, catalog_entry, soa_query, soa_test_server, zone_entry, zone_name,
 };
 use crate::zones::secondary::xfr::{encode_xfr_request, XfrFrame};
 
@@ -266,22 +267,19 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
     config
         .secondary
         .push(secondary("fast-secondary.test", fast_addr));
-    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(
-        onetdns_authority::ZoneStore::from_iter(zones),
-    ));
+    let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
-        store,
-        Arc::default(),
+        &zones,
         kick.clone(),
-        NotifySender::disabled(),
         shutdown.clone(),
         Duration::from_secs(2),
     )
+    .unwrap()
     .unwrap();
 
     let observed = observed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -324,13 +322,12 @@ fn the_running_task_checks_a_notified_zone_at_once() {
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
-        Arc::new(onetdns_core::SnapshotCell::from_pointee(zones)),
-        Arc::default(),
+        &serving(zones),
         kick.clone(),
-        NotifySender::disabled(),
         shutdown.clone(),
         Duration::from_secs(2),
     )
+    .unwrap()
     .unwrap();
 
     observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -565,19 +562,19 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
         tsig_key: Some("secondary-xfr-key".to_string()),
     });
 
-    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
+    let zones = serving(zones);
+    let store = zones.store.clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let kick = Arc::new(native::NotifyKick::default());
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         [key].into_iter().collect(),
-        store.clone(),
-        Arc::default(),
+        &zones,
         kick.clone(),
-        NotifySender::disabled(),
         shutdown.clone(),
         Duration::from_secs(2),
     )
+    .unwrap()
     .unwrap();
 
     let name = onetdns_proto::Name::from_str(origin).unwrap();
@@ -671,22 +668,20 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         tsig_key: None,
     });
 
-    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(
-        onetdns_authority::ZoneStore::from_iter(zones),
-    ));
+    let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
+    let store = zones.store.clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
-        store.clone(),
-        Arc::default(),
+        &zones,
         kick.clone(),
-        NotifySender::disabled(),
         shutdown.clone(),
         Duration::from_secs(10),
     )
+    .unwrap()
     .unwrap();
 
     for _ in 0..stalled {
@@ -747,18 +742,18 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
         tsig_key: None,
     });
 
-    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
+    let zones = serving(zones);
+    let store = zones.store.clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
-        store.clone(),
-        Arc::default(),
+        &zones,
         Arc::new(native::NotifyKick::default()),
-        NotifySender::disabled(),
         shutdown.clone(),
         Duration::from_millis(1_500),
     )
+    .unwrap()
     .unwrap();
 
     assert_eq!(
@@ -830,22 +825,20 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
     zones.push(zone(fast_origin));
     config.secondary.push(secondary(fast_origin, fast_address));
 
-    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(
-        onetdns_authority::ZoneStore::from_iter(zones),
-    ));
+    let zones = serving(onetdns_authority::ZoneStore::from_iter(zones));
+    let store = zones.store.clone();
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
         Default::default(),
-        store.clone(),
-        Arc::default(),
+        &zones,
         kick.clone(),
-        NotifySender::disabled(),
         shutdown.clone(),
         Duration::from_millis(1_500),
     )
+    .unwrap()
     .unwrap();
 
     let mut observed = Vec::new();
@@ -952,11 +945,9 @@ fn secondary_xfr_admission_test_server(
 
 const PRIMARY: &str = "192.0.2.53:53";
 
-fn catalog_entry(origin: &str, primary: std::net::SocketAddr) -> XferEntry {
-    XferEntry {
-        role: XferRole::Catalog,
-        ..zone_entry(origin, primary)
-    }
+/// Zone state serving `zones`, whose NOTIFY queue sends nothing.
+fn serving(zones: onetdns_authority::ZoneStore) -> ZoneState {
+    crate::zones::testing::serving(zones, crate::zones::CatalogSerials::beside(None))
 }
 
 /// A refresh task the test drives by hand.
@@ -969,9 +960,7 @@ fn refresh_for(
         entries,
         ZonemdPolicy::of(&Config::default()),
         Default::default(),
-        Arc::new(SnapshotCell::from_pointee(zones)),
-        ZoneJournals::default(),
-        NotifySender::disabled(),
+        &serving(zones),
         timeout,
     )
     .unwrap()

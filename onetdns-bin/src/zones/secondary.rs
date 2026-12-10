@@ -12,9 +12,21 @@ mod testing;
 mod xfr;
 
 pub(crate) use cache::load_secondary_cache;
-pub(crate) use refresh::spawn_secondary_refresh;
+pub(crate) use refresh::{spawn_secondary_refresh, ParkedRefresh};
 
 use std::sync::Arc;
+
+/// The source name of a zone a configured secondary transferred.
+const SECONDARY_SOURCE: &str = "secondary";
+/// Starts the source name of a zone a catalog listed; the catalog's name follows.
+const MEMBER_SOURCE: &str = "member of ";
+
+/// Whether a refresh task transferred `zone`. Such a zone is the task's, not the config's: a store
+/// rebuild carries it over as it is, and the task that starts next keeps it or stops serving it.
+pub(crate) fn is_transferred(zone: &onetdns_authority::Zone) -> bool {
+    zone.source_name()
+        .is_some_and(|source| source == SECONDARY_SOURCE || source.starts_with(MEMBER_SOURCE))
+}
 
 /// How long an SOA query may go unanswered before its check fails.
 const SOA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -48,6 +60,9 @@ struct XferEntry {
     port: u16,
     tsig_key: Option<String>,
     role: XferRole,
+    /// The source name its zone is served under; a catalog's is the one its members are served
+    /// under.
+    source: Arc<str>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -66,6 +81,11 @@ impl XferEntry {
             .ok()?
             .to_ascii_lower_name()
             .into_owned();
+        let source = if role == XferRole::Catalog {
+            Arc::from(format!("{MEMBER_SOURCE}{}", name.to_ascii_lower()))
+        } else {
+            Arc::from(SECONDARY_SOURCE)
+        };
         Some(XferEntry {
             name,
             file: s.file.clone(),
@@ -73,7 +93,21 @@ impl XferEntry {
             port: s.primary_port.unwrap_or(53),
             tsig_key: s.tsig_key.clone(),
             role,
+            source,
         })
+    }
+
+    /// The entry of a zone this catalog lists; it is transferred from the catalog's primary.
+    fn member(&self, name: onetdns_proto::Name) -> XferEntry {
+        XferEntry {
+            name,
+            file: None,
+            primary: self.primary,
+            port: self.port,
+            tsig_key: self.tsig_key.clone(),
+            role: XferRole::Member(self.name.clone()),
+            source: self.source.clone(),
+        }
     }
 
     fn is_catalog(&self) -> bool {
