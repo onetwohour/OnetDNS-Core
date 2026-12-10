@@ -36,9 +36,7 @@ impl ControlDeps {
             .map_err(|_| format!("Invalid DNS zone name: {origin}"))?;
         let store = self.zones.store.load();
         let zone = store
-            .zones()
-            .iter()
-            .find(|z| z.origin().eq_ignore_case(&name))
+            .zone_exact(&name)
             .ok_or_else(|| format!("DNS zone not found: {origin}"))?;
         let records: Vec<String> = zone_records_without_closing_soa(zone)
             .iter()
@@ -92,11 +90,7 @@ impl ControlDeps {
             .map_err(|_| format!("Invalid DNS zone name: {origin}"))?;
         let mut journals = self.zones.journal.lock().unwrap_or_else(|e| e.into_inner());
         let store = self.zones.store.load();
-        let Some(zone) = store
-            .zones()
-            .iter()
-            .find(|z| z.origin().eq_ignore_case(&name))
-        else {
+        let Some(zone) = store.zone_exact(&name) else {
             return Err(format!("DNS zone not found: {origin}"));
         };
         let path = target.path.clone();
@@ -134,9 +128,7 @@ impl ControlDeps {
         let current = {
             let store = self.zones.store.load();
             let zone = store
-                .zones()
-                .iter()
-                .find(|z| z.origin().eq_ignore_case(&name))
+                .zone_exact(&name)
                 .ok_or_else(|| format!("DNS zone not found: {origin}"))?;
             zone.to_master_file()
         };
@@ -193,9 +185,7 @@ impl ControlDeps {
         let mut recs = {
             let store = self.zones.store.load();
             let zone = store
-                .zones()
-                .iter()
-                .find(|z| z.origin().eq_ignore_case(&name))
+                .zone_exact(&name)
                 .ok_or_else(|| format!("DNS zone not found: {origin}"))?;
             zone.axfr_records()
         };

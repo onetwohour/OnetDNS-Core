@@ -157,10 +157,7 @@ pub(crate) fn apply_zone_mutation_locked(
 ) -> Result<ZoneApplyResult, String> {
     let origin = zone.origin().clone();
     let current = store.load();
-    let old_zone = current
-        .zones()
-        .iter()
-        .find(|z| z.origin().eq_ignore_case(&origin));
+    let old_zone = current.zone_exact(&origin);
     let old_recs = old_zone.map(zone_records_without_closing_soa);
     let replaced = old_zone
         .zip(old_recs.as_deref())

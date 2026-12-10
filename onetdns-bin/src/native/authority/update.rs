@@ -211,11 +211,7 @@ impl NativeServer {
 
         let mut journals = self.journal.lock_recover();
         let store = store_swap.load();
-        let Some(zone) = store
-            .zones()
-            .iter()
-            .find(|z| z.origin().eq_ignore_case(&zq.name))
-        else {
+        let Some(zone) = store.zone_exact(&zq.name) else {
             return reply(9);
         };
 

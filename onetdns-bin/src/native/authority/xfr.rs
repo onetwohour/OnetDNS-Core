@@ -64,10 +64,7 @@ impl NativeServer {
 
         let store = self.xfr_store.as_ref()?.load();
         let question = &request.questions[0];
-        let zone = store
-            .zones()
-            .iter()
-            .find(|zone| zone.origin().eq_ignore_case(&question.name))?;
+        let zone = store.zone_exact(&question.name)?;
         let templates = zone.axfr_wire_templates().ok()?;
         let question_wire = question.name.as_uncompressed_wire();
         let now = unix_now();
@@ -153,10 +150,7 @@ impl NativeServer {
                 return emit(response).then_some(());
             }
         };
-        let zone = store
-            .zones()
-            .iter()
-            .find(|z| z.origin().eq_ignore_case(qname));
+        let zone = store.zone_exact(qname);
         let Some(zone) = zone else {
             static UNKNOWN_ZONE: AtomicU64 = AtomicU64::new(0);
             if let Some(count) = sampled(&UNKNOWN_ZONE) {

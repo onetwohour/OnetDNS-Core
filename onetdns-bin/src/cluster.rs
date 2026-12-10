@@ -1080,12 +1080,7 @@ pub(crate) fn spawn_resign_timer(
                 // Reads the zone under the lock; reading before locking would let the re-signed old
                 // content overwrite a dynamic update that arrived in between.
                 let mut journals = journal.lock_recover();
-                let zone = store
-                    .load()
-                    .zones()
-                    .iter()
-                    .find(|z| z.origin().eq_ignore_case(origin))
-                    .cloned();
+                let zone = store.load().zone_exact(origin).cloned();
                 let Some(zone) = zone else {
                     continue;
                 };
