@@ -185,6 +185,8 @@ struct PreparedAuthority {
 
 struct Effects {
     chain: Option<PreparedChain>,
+    /// Zones the new store added or gave a new serial, notified once the apply stands.
+    notices: Vec<(onetdns_proto::Name, u32)>,
 }
 
 /// Lookups made while preparing a config leave from its `query_source`, as they do at startup;
@@ -625,12 +627,15 @@ impl HotApplyDeps {
             build,
         }) = prepared.authority.take()
         else {
-            return Ok(Effects { chain });
+            return Ok(Effects {
+                chain,
+                notices: Vec::new(),
+            });
         };
         // Access settings and zones change under one lock; swapping zones first would let a dynamic
         // update write through the old journal path and overwrite the wrong file.
         let native = native_hot_state.lock_recover().clone();
-        let sources = {
+        let (sources, notices) = {
             let mut journals = zone_journal.lock_recover();
             let ZoneBuild { store, sources } = if Arc::ptr_eq(zone_store.load().as_arc(), &seen) {
                 build
@@ -660,8 +665,8 @@ impl HotApplyDeps {
             if let Some(state) = native.as_ref() {
                 state.authority.store(Arc::new(settings));
             }
-            replace_zone_store(zone_store, &mut journals, Arc::new(store));
-            sources
+            let notices = replace_zone_store(zone_store, &mut journals, Arc::new(store));
+            (sources, notices)
         };
         let watch = |cfg: &Config, sources| {
             zones.reconcile_watchers(cfg, sources, zone_shutdown, zone_threads)
@@ -675,7 +680,7 @@ impl HotApplyDeps {
                 undo.check(restart(next))?;
             }
         }
-        Ok(Effects { chain })
+        Ok(Effects { chain, notices })
     }
 
     /// Only puts prepared parts into their slots, so it cannot fail.
@@ -858,6 +863,9 @@ impl HotApplyDeps {
                 zones = next.zones.len(),
                 "Replaced the DNS zone configuration without interrupting DNS"
             );
+        }
+        for (origin, serial) in effects.notices {
+            zone_notify.enqueue(&origin, serial);
         }
 
         runtime_cfg.store(Arc::new(next.clone()));

@@ -484,23 +484,15 @@ pub(crate) fn serve(
             &cfg,
         )
         .map_err(std::io::Error::other)?;
-    let reload_zone_keys = zones.reload_from_config(&runtime_cfg, &native_hot_state);
+    let reload_store = zones.reload_from_config(&runtime_cfg, &native_hot_state);
     service_cleanup.track(
-        spawn_zone_file_watch(
-            runtime_cfg.clone(),
-            reload_zone_keys.clone(),
-            shutdown.clone(),
-        )
-        .with_context(|| "Could not start the DNS zone file watch task")?,
+        spawn_zone_file_watch(runtime_cfg.clone(), reload_store.clone(), shutdown.clone())
+            .with_context(|| "Could not start the DNS zone file watch task")?,
     );
     exclusive
         .install(
             &restarts.zsk_rollover,
-            rollover_restart(
-                jobs.zsk_rollover.clone(),
-                zones.store.clone(),
-                reload_zone_keys,
-            ),
+            rollover_restart(jobs.zsk_rollover.clone(), zones.store.clone(), reload_store),
             &cfg,
         )
         .map_err(std::io::Error::other)?;

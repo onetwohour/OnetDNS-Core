@@ -9,6 +9,7 @@ use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
 use zeroize::Zeroizing;
 
+use super::StoreReload;
 use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
 use crate::config::SecondaryRestart;
 use crate::threads::{sleep_or_shutdown, JobGroup};
@@ -34,7 +35,7 @@ pub(crate) fn spawn_zsk_rollover(
     zones: Vec<(onetdns_proto::Name, std::path::PathBuf)>,
     interval: u64,
     store: ZoneStoreHandle,
-    reload_keys: ZoneKeyReload,
+    reload: StoreReload,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
     if interval == 0 || zones.is_empty() {
@@ -48,7 +49,7 @@ pub(crate) fn spawn_zsk_rollover(
                 break;
             }
             let now = onetdns_core::unix_now();
-            let mut rolled = Vec::new();
+            let mut rolled = 0usize;
             for (origin, zsk) in &zones {
                 let sp = rollover::state_path(zsk);
                 let stored = match read_text_limited(&sp, LOCAL_STATE_MAX_BYTES) {
@@ -117,11 +118,11 @@ pub(crate) fn spawn_zsk_rollover(
                     }
                     continue;
                 }
-                rolled.push(origin.clone());
+                rolled += 1;
             }
-            if !rolled.is_empty() {
-                match reload_keys(&rolled) {
-                    Ok(()) => onetdns_core::info!(event = "dnssec.zsk_step_applied", zones = rolled.len(), "Advanced the ZSK rollover step and reloaded only the signing keys and DNS zones"),
+            if rolled > 0 {
+                match reload() {
+                    Ok(()) => onetdns_core::info!(event = "dnssec.zsk_step_applied", zones = rolled, "Advanced the ZSK rollover step and reloaded only the signing keys and DNS zones"),
                     Err(error) => onetdns_core::error!(event = "dnssec.zsk_reload_failed", %error, "Saved the ZSK rollover step but could not rebuild the DNS zones with the new key; retrying next check"),
                 }
             }
@@ -134,7 +135,7 @@ pub(crate) fn spawn_zsk_rollover(
 pub(crate) fn rollover_restart(
     jobs: Arc<JobGroup>,
     store: ZoneStoreHandle,
-    reload_keys: ZoneKeyReload,
+    reload: StoreReload,
 ) -> SecondaryRestart {
     Arc::new(move |next: &Config| -> Result<(), String> {
         let stop = jobs.restart();
@@ -152,7 +153,7 @@ pub(crate) fn rollover_restart(
             zones,
             next.dnssec_roll_interval_secs,
             store.clone(),
-            reload_keys.clone(),
+            reload.clone(),
             stop,
         )
         .map_err(|error| format!("Could not start the DNSSEC ZSK rollover thread: {error}"))?;
@@ -168,10 +169,6 @@ pub(crate) type SharedZoneSigners =
     Arc<onetdns_core::SnapshotCell<Vec<(onetdns_proto::Name, ZoneSigningCtx)>>>;
 
 pub(crate) type ZoneStoreHandle = Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>;
-
-/// Rebuilds the zones whose keys rolled.
-pub(crate) type ZoneKeyReload =
-    Arc<dyn Fn(&[onetdns_proto::Name]) -> Result<(), String> + Send + Sync>;
 
 /// Keys before the roll, restored on failure.
 struct RollKeyBackup {

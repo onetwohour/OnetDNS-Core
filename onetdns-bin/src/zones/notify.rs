@@ -98,6 +98,36 @@ impl NotifySender {
     }
 
     #[cfg(test)]
+    /// Queues for one target and sends nothing, so a test can read what was queued.
+    pub(crate) fn queue_only() -> Self {
+        Self {
+            queue: Some(Arc::default()),
+            targets: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![
+                NotifyRuntimeTarget {
+                    address: std::net::SocketAddr::from(([192, 0, 2, 1], 53)),
+                    tsig_key: None,
+                },
+            ]))),
+        }
+    }
+
+    #[cfg(test)]
+    /// The zones queued and their serials, lowercase and sorted.
+    pub(crate) fn queued(&self) -> Vec<(String, u32)> {
+        let Some(queue) = &self.queue else {
+            return Vec::new();
+        };
+        let mut queued: Vec<(String, u32)> = queue
+            .pending
+            .lock_recover()
+            .values()
+            .map(|job| (job.origin.to_ascii_lower(), job.serial))
+            .collect();
+        queued.sort();
+        queued
+    }
+
+    #[cfg(test)]
     fn wake(&self) {
         if let Some(queue) = &self.queue {
             queue.wake.notify_one();

@@ -642,6 +642,116 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
 }
 
 #[test]
+/// Secondaries hear of a zone a hot apply added only through NOTIFY: they have no refresh timer for
+/// a zone they have never transferred.
+fn hot_applied_zones_are_notified() {
+    let dns = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let control = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let secondary = UdpSocket::bind("127.0.0.1:0").unwrap();
+    secondary
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "onetdns-hot-apply-notify-{}-{}",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let zone = |origin: &str| {
+        let file = root.join(format!("{origin}.zone"));
+        std::fs::write(
+            &file,
+            format!("$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"),
+        )
+        .unwrap();
+        format!(
+            "[[zones]]\norigin = \"{origin}\"\nfile = \"{}\"\n",
+            file.display().to_string().replace('\\', "/")
+        )
+    };
+    let first = zone("first.test");
+    let path = root.join("OnetDNS.toml");
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://192.0.2.1:53\"]\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n\
+             {first}\
+             [[notify]]\naddress = \"{}\"\n",
+        secondary.local_addr().unwrap()
+    );
+    std::fs::write(&path, &text).unwrap();
+    let cfg = Config::from_toml_str(&text).unwrap();
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let ready = ready.clone();
+        let stop = stop.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                Some(onetdns_core::SecretString::from(text)),
+                Some(path),
+                Default::default(),
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "server did not start");
+        assert!(!server.is_finished(), "server stopped before it was ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let snippet = format!("{first}{}", zone("added.test"));
+    let applied = control_request(control, "POST", "/v1/config/apply", &snippet);
+    assert!(applied.starts_with("HTTP/1.1 200"), "{applied}");
+
+    // The startup NOTIFY for first.test keeps coming back unanswered, so only the new zone counts.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut wire = [0u8; 2048];
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "핫 적용으로 더한 영역의 NOTIFY 가 오지 않았습니다"
+        );
+        let Ok((length, _)) = secondary.recv_from(&mut wire) else {
+            continue;
+        };
+        let Ok(request) = onetdns_proto::Message::parse(&wire[..length]) else {
+            continue;
+        };
+        if request.header.opcode == 4
+            && request
+                .questions
+                .first()
+                .is_some_and(|question| question.name.to_ascii_lower() == "added.test")
+        {
+            break;
+        }
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    server.join().unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 /// `ecs_mode` and `ecs_custom_ip` rebuild the chain but also decide whether the client's ECS
 /// option is echoed; a feature set left on the old config would skip the echo RFC 7871 requires
 /// after ECS is turned on.

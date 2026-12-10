@@ -41,7 +41,7 @@ use crate::native;
 use crate::native::config::{build_authority_settings, NativeHotState};
 use crate::threads::ServiceCleanup;
 use notify::{start_notify_dispatcher, NotifySender};
-use signing::{load_zone_signer, SharedZoneSigners, ZoneKeyReload};
+use signing::{load_zone_signer, SharedZoneSigners};
 use sources::ZoneWatchers;
 
 /// RFC 1982 serial arithmetic: serials wrap, so a plain comparison is wrong.
@@ -85,7 +85,9 @@ pub(crate) type ZoneJournalMap = std::collections::HashMap<Vec<u8>, native::Zone
 pub(crate) type ZoneJournals = Arc<Mutex<ZoneJournalMap>>;
 
 /// The new store is reread from the sources, so old IXFR journals of changed zones do not lead to
-/// the new serials; journals of zones whose serial changed or that disappeared are dropped.
+/// the new serials; journals of zones whose serial changed or that disappeared are dropped. Returns
+/// the zones that are new or whose serial changed, with that serial, for NOTIFY once the new store
+/// stands.
 ///
 /// `journals` must stay locked while the new store is built: a dynamic update arriving meanwhile is
 /// lost unless saved before the sources are reread.
@@ -93,7 +95,7 @@ pub(crate) fn replace_zone_store(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
     next: Arc<onetdns_authority::ZoneStore>,
-) {
+) -> Vec<(onetdns_proto::Name, u32)> {
     let current = store.load();
     journals.retain(|key, _| {
         let serial = |zones: &onetdns_authority::ZoneStore| {
@@ -101,8 +103,22 @@ pub(crate) fn replace_zone_store(
         };
         serial(&current).is_some_and(|serial_now| serial(&next) == Some(serial_now))
     });
+    let changed = next
+        .zones()
+        .filter(|zone| {
+            current
+                .zone_exact(zone.origin())
+                .is_none_or(|old| old.soa().serial != zone.soa().serial)
+        })
+        .map(|zone| (zone.origin().clone(), zone.soa().serial))
+        .collect();
     store.store(next);
+    changed
 }
+
+/// Rebuilds the zone store from the config: after a key roll, or after a zone file the config names
+/// changed.
+pub(crate) type StoreReload = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// Authoritative zone state for one generation. Hot apply, the management API, re-signing, and file
 /// watchers change the same store and signing keys. Every field is a shared handle, so clones point
@@ -174,7 +190,7 @@ impl ZoneState {
 
     /// Returns a function that rebuilds the signing keys and store from the whole config and swaps
     /// them. Not one source alone, because signing, TSIG, and ZONEMD policy exist only on the
-    /// config build path. Zones it gets are queued for NOTIFY with their new serial.
+    /// config build path. Zones that are new or whose serial changed are queued for NOTIFY.
     ///
     /// `native_hot_state` also swaps the query handler's authority settings; before the handler
     /// exists, only the store is swapped.
@@ -182,7 +198,7 @@ impl ZoneState {
         &self,
         runtime_cfg: &Arc<onetdns_core::SnapshotCell<Config>>,
         native_hot_state: &Arc<Mutex<Option<NativeHotState>>>,
-    ) -> ZoneKeyReload {
+    ) -> StoreReload {
         let runtime = runtime_cfg.clone();
         let signers = self.signers.clone();
         let store_slot = self.store.clone();
@@ -190,43 +206,39 @@ impl ZoneState {
         let hot_state = native_hot_state.clone();
         let notify = self.notify.clone();
         let catalog_serials = self.catalog_serials.clone();
-        Arc::new(
-            move |rolled: &[onetdns_proto::Name]| -> Result<(), String> {
-                let _write_guard = config_write_lock().lock_recover();
-                let cfg = runtime.load();
-                let settings = build_authority_settings(&cfg)?;
-                let native = hot_state.lock_recover().clone();
-                // The zone change lock is held while the sources are reread: a dynamic update
-                // arriving after the read is not in the new store and would be lost by the swap.
-                let mut journals = journal.lock_recover();
-                let store = build_zone_store(
-                    &cfg,
-                    &settings.tsig_keys,
-                    &settings.zone_signers,
-                    Some(&*store_slot.load()),
-                    &catalog_serials,
-                )?
-                .store;
-                signers.store(Arc::new(settings.zone_signers.clone()));
-                if let Some(state) = native.as_ref() {
-                    state.authority.store(Arc::new(settings));
-                }
-                for origin in rolled {
-                    if let Some(zone) = store.zone_exact(origin) {
-                        notify.enqueue(origin, zone.soa().serial);
-                    }
-                }
-                replace_zone_store(&store_slot, &mut journals, Arc::new(store));
-                Ok(())
-            },
-        )
+        Arc::new(move || -> Result<(), String> {
+            let _write_guard = config_write_lock().lock_recover();
+            let cfg = runtime.load();
+            let settings = build_authority_settings(&cfg)?;
+            let native = hot_state.lock_recover().clone();
+            // The zone change lock is held while the sources are reread: a dynamic update arriving
+            // after the read is not in the new store and would be lost by the swap.
+            let mut journals = journal.lock_recover();
+            let store = build_zone_store(
+                &cfg,
+                &settings.tsig_keys,
+                &settings.zone_signers,
+                Some(&*store_slot.load()),
+                &catalog_serials,
+            )?
+            .store;
+            signers.store(Arc::new(settings.zone_signers.clone()));
+            if let Some(state) = native.as_ref() {
+                state.authority.store(Arc::new(settings));
+            }
+            for (origin, serial) in replace_zone_store(&store_slot, &mut journals, Arc::new(store))
+            {
+                notify.enqueue(&origin, serial);
+            }
+            Ok(())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zones::testing::tiny_zone;
+    use crate::zones::testing::{tiny_zone, tiny_zone_text};
 
     #[test]
     fn serial_gt_rfc1982() {
@@ -263,5 +275,79 @@ mod tests {
         assert!(!journals.contains_key(&key("bumped.test")));
         assert!(!journals.contains_key(&key("gone.test")));
         assert_eq!(store.load().len(), 2);
+    }
+
+    #[test]
+    /// Secondaries hear of a rebuilt zone only through NOTIFY or their refresh timer, and an
+    /// unchanged serial gives them nothing to transfer.
+    fn replacing_the_store_announces_new_zones_and_new_serials() {
+        let zones = ["same.test", "bumped.test", "gone.test"]
+            .into_iter()
+            .map(|origin| tiny_zone(origin, 1))
+            .collect();
+        let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
+        let next = onetdns_authority::ZoneStore::from_iter([
+            tiny_zone("same.test", 1),
+            tiny_zone("bumped.test", 2),
+            tiny_zone("new.test", 7),
+        ]);
+        let mut announced: Vec<(String, u32)> =
+            replace_zone_store(&store, &mut ZoneJournalMap::new(), Arc::new(next))
+                .into_iter()
+                .map(|(origin, serial)| (origin.to_ascii_lower(), serial))
+                .collect();
+        announced.sort();
+        assert_eq!(
+            announced,
+            [("bumped.test".to_string(), 2), ("new.test".to_string(), 7)],
+            "새 영역과 serial 이 바뀐 영역만 알려야 합니다"
+        );
+    }
+
+    #[test]
+    /// A zone file edit or a key roll rebuilds the whole store, and only the zones whose serial
+    /// changed are worth a transfer.
+    fn a_store_reload_notifies_the_zones_whose_serial_changed() {
+        let dir = std::env::temp_dir().join(format!("onetdns-store-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |origin: &str| dir.join(format!("{origin}.zone"));
+        for origin in ["edited.test", "kept.test"] {
+            std::fs::write(file(origin), tiny_zone_text(origin, 1)).unwrap();
+        }
+        let cfg = Config {
+            zones: ["edited.test", "kept.test"]
+                .map(|origin| onetdns_config::ZoneConfig {
+                    origin: origin.to_string(),
+                    file: Some(file(origin)),
+                    ..Default::default()
+                })
+                .into(),
+            ..Config::default()
+        };
+        let catalog_serials = Arc::new(CatalogSerials::beside(None));
+        let build =
+            build_zone_store(&cfg, &Default::default(), &[], None, &catalog_serials).unwrap();
+        let notify = NotifySender::queue_only();
+        let zones = ZoneState {
+            store: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(build.store))),
+            signers: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
+            journal: Arc::default(),
+            notify: notify.clone(),
+            watchers: Arc::default(),
+            catalog_serials,
+        };
+        let reload = zones.reload_from_config(
+            &Arc::new(onetdns_core::SnapshotCell::new(Arc::new(cfg))),
+            &Arc::new(Mutex::new(None)),
+        );
+
+        std::fs::write(file("edited.test"), tiny_zone_text("edited.test", 2)).unwrap();
+        reload().unwrap();
+        assert_eq!(
+            notify.queued(),
+            [("edited.test".to_string(), 2)],
+            "serial 이 바뀐 영역만 알려야 합니다"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

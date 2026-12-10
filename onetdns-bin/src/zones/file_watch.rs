@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use onetdns_config::Config;
 
-use super::signing::ZoneKeyReload;
+use super::StoreReload;
 use crate::threads::sleep_or_shutdown;
 
 /// For zone files named directly in the config; same as the directory watch.
@@ -16,7 +16,7 @@ const ZONE_FILE_WATCH_SECS: u64 = 10;
 /// the change. `reload` rebuilds the edited zones from the whole config.
 pub(crate) fn spawn_zone_file_watch(
     runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
-    reload: ZoneKeyReload,
+    reload: StoreReload,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -35,7 +35,7 @@ pub(crate) fn spawn_zone_file_watch(
                     seen = now;
                     continue;
                 }
-                match reload(&origins) {
+                match reload() {
                     Ok(()) => {
                         seen = now;
                         onetdns_core::info!(
