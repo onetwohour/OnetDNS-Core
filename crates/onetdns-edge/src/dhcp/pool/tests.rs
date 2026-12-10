@@ -1059,6 +1059,167 @@ fn a_new_static_file_does_not_take_the_old_files_set_aside_assignments() {
     let _ = std::fs::remove_file(&new);
 }
 
+fn assignment(identity: usize, last: u8) -> (ClientIdentity, u32, String) {
+    let ip = Ipv4Addr::new(192, 168, 1, last);
+    let line = format!("{} {ip}\n", identity_for(identity).to_text());
+    (identity_for(identity), u32::from(ip), line)
+}
+
+#[test]
+/// The operator edits the file while the server runs; changes through the API and settings
+/// reloads go on top of the edit instead of writing the old assignments over it.
+fn changes_go_on_top_of_edits_to_the_static_file() {
+    let (printer, phone, tablet, mut camera) = (
+        assignment(1, 50),
+        assignment(3, 70),
+        assignment(4, 80),
+        assignment(2, 100),
+    );
+    camera.2 = camera.2.replace('\n', " cam\n");
+    // Outside the subnet, so set aside.
+    let away = format!("{} 10.0.0.5\n", identity_for(5).to_text());
+    let mut c = cfg();
+    let path = static_file(
+        "edited",
+        &format!("{RESERVATION_HEADER}{away}{}", printer.2),
+    );
+    c.static_file = Some(path.clone());
+    let mut pool = LeasePool::new(&c);
+    assert!(pool.commit(&identity_for(9), mac_for(9), camera.1, None));
+
+    // The edit drops the set-aside entry and gives the camera, by name, an address another device
+    // holds dynamically.
+    let edited = format!("{RESERVATION_HEADER}{}{}", printer.2, camera.2);
+    std::fs::write(&path, &edited).unwrap();
+    // The first save lands last, so the second change finds the edit still on disk.
+    let late = pool.add_reservation(phone.0, phone.1, None).unwrap();
+    pool.add_reservation(tablet.0.clone(), tablet.1, None)
+        .unwrap()
+        .write()
+        .unwrap();
+    late.write().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!(
+            "{RESERVATION_HEADER}{}{}{}{}",
+            printer.2, phone.2, tablet.2, camera.2
+        ),
+        "운영자가 고친 내용 위에 변경을 더해야 합니다"
+    );
+    assert_eq!(pool.reservation_ip(&camera.0), Some(camera.1));
+    assert!(
+        !pool.leases.contains_key(&identity_for(9))
+            && pool.allocate(&identity_for(10)) != Some(camera.1),
+        "고친 예약의 주소를 다른 기기가 쓰게 두면 안 됩니다"
+    );
+    assert!(
+        !pool.client_may_use(&identity_for(10), "cam", uptime().as_secs()),
+        "고친 예약의 이름을 다른 기기가 쓰게 두면 안 됩니다"
+    );
+
+    let reloaded = format!("{RESERVATION_HEADER}{}", tablet.2);
+    std::fs::write(&path, &reloaded).unwrap();
+    pool.reconfigure(&c).unwrap().write().unwrap();
+    assert_eq!(
+        (pool.reservations().len(), pool.reservation_ip(&tablet.0)),
+        (1, Some(tablet.1)),
+        "설정을 다시 적용할 때도 고친 파일을 읽어야 합니다"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), reloaded);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+/// An edit that does not read is the operator's to finish: changes wait instead of erasing it.
+fn an_unreadable_edit_to_the_static_file_refuses_changes_and_stays() {
+    let (printer, phone) = (assignment(1, 50), assignment(3, 70));
+    let mut c = cfg();
+    let path = static_file("unreadable", &format!("{RESERVATION_HEADER}{}", printer.2));
+    c.static_file = Some(path.clone());
+    let mut pool = LeasePool::new(&c);
+
+    let broken = format!("{RESERVATION_HEADER}{}half a line\n", printer.2);
+    std::fs::write(&path, &broken).unwrap();
+    let refused = pool.add_reservation(phone.0.clone(), phone.1, None).err();
+    assert!(
+        refused.is_some_and(|error| error.contains("Line 3")),
+        "읽지 못하는 파일에 덮어쓰지 말고 이유와 함께 거절해야 합니다"
+    );
+    assert!(pool.remove_reservation(&printer.0).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        broken,
+        "운영자가 고치던 파일을 그대로 두어야 합니다"
+    );
+    assert_eq!(
+        (
+            pool.reservation_ip(&printer.0),
+            pool.reservation_ip(&phone.0)
+        ),
+        (Some(printer.1), None),
+        "거절한 변경은 풀에도 남지 않아야 합니다"
+    );
+
+    std::fs::write(&path, format!("{RESERVATION_HEADER}{}", printer.2)).unwrap();
+    pool.add_reservation(phone.0, phone.1, None)
+        .unwrap()
+        .write()
+        .unwrap();
+    assert_eq!(pool.reservations().len(), 2);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+/// A save decided under the pool lock may reach the disk after the next change reads the file; the
+/// older contents it finds are this server's own, not an edit to take in.
+fn a_save_still_on_its_way_is_not_taken_for_an_edit() {
+    let mut c = cfg();
+    let path = static_file("in-flight", RESERVATION_HEADER);
+    c.static_file = Some(path.clone());
+    let mut pool = LeasePool::new(&c);
+    let [first, second, third] = [1, 2, 3].map(|n| assignment(n, 50 + n as u8));
+
+    let first_save = pool.add_reservation(first.0, first.1, None).unwrap();
+    let second_save = pool.add_reservation(second.0, second.1, None).unwrap();
+    first_save.write().unwrap();
+    pool.add_reservation(third.0, third.1, None)
+        .unwrap()
+        .write()
+        .unwrap();
+    second_save.write().unwrap();
+    assert_eq!(
+        (
+            pool.reservations().len(),
+            read_reservations(&path).unwrap().len()
+        ),
+        (3, 3),
+        "아직 쓰지 않은 저장을 운영자의 수정으로 보고 되돌렸습니다"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+/// Deleting the file is no edit to take in: the next save writes back the assignments in use.
+fn a_deleted_static_file_gets_the_assignments_in_use_back() {
+    let (printer, phone) = (assignment(1, 50), assignment(3, 70));
+    let mut c = cfg();
+    let path = static_file("deleted", &format!("{RESERVATION_HEADER}{}", printer.2));
+    c.static_file = Some(path.clone());
+    let mut pool = LeasePool::new(&c);
+
+    std::fs::remove_file(&path).unwrap();
+    pool.add_reservation(phone.0, phone.1, None)
+        .unwrap()
+        .write()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{RESERVATION_HEADER}{}{}", printer.2, phone.2),
+        "지운 파일을 빈 예약으로 읽어 쓰던 예약을 지웠습니다"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn commit_keeps_hostname_and_prefers_the_reserved_one() {
     let c = cfg();

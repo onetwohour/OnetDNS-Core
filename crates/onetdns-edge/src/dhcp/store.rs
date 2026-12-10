@@ -8,7 +8,7 @@ use onetdns_core::{from_hex_array, push_hex, Clocks};
 use super::message::{valid_hostname, ClientIdentity, MAX_IDENTITY_TEXT};
 use super::names::MAX_HOSTNAME;
 use super::{Lease, MAX_STATE_ENTRIES};
-use crate::ordered_file::StagedWrite;
+use crate::ordered_file::{OrderedFile, StagedWrite};
 
 /// A lease file that does not start with this line is not read.
 const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V1\n";
@@ -105,22 +105,52 @@ impl ReservationSave {
 pub fn read_reservations(
     path: &std::path::Path,
 ) -> Result<HashMap<ClientIdentity, (u32, Option<String>)>, String> {
-    let shown = path.display();
-    let bytes = match onetdns_core::fs::read_bytes_limited(path, MAX_PERSIST_FILE) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-            return Err(format!(
-                "DHCP static assignment file exceeds the {} MiB limit ({shown})",
-                MAX_PERSIST_FILE / (1024 * 1024)
-            ));
-        }
-        Err(error) => {
-            return Err(format!(
-                "Could not read the DHCP static assignment file ({shown}): {error}"
-            ));
-        }
+    match read_reservation_bytes(path)? {
+        Some(bytes) => parse_reservations(bytes, path),
+        None => Ok(HashMap::new()),
+    }
+}
+
+/// What people wrote to the static assignment file since this process last read or wrote it. A
+/// missing file is no edit: the next save writes the assignments the pool holds back to it.
+pub(super) fn read_edited_reservations(
+    file: &OrderedFile,
+) -> Result<Option<HashMap<ClientIdentity, (u32, Option<String>)>>, String> {
+    let Some(mut held) = file.hold() else {
+        return Ok(None);
     };
+    let Some(bytes) = read_reservation_bytes(file.path())? else {
+        return Ok(None);
+    };
+    let Some(edit) = held.edit(&bytes) else {
+        return Ok(None);
+    };
+    let reservations = parse_reservations(bytes, file.path())?;
+    held.note(edit);
+    Ok(Some(reservations))
+}
+
+/// `None` when the file is missing.
+fn read_reservation_bytes(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    let shown = path.display();
+    match onetdns_core::fs::read_bytes_limited(path, MAX_PERSIST_FILE) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => Err(format!(
+            "DHCP static assignment file exceeds the {} MiB limit ({shown})",
+            MAX_PERSIST_FILE / (1024 * 1024)
+        )),
+        Err(error) => Err(format!(
+            "Could not read the DHCP static assignment file ({shown}): {error}"
+        )),
+    }
+}
+
+fn parse_reservations(
+    bytes: Vec<u8>,
+    path: &std::path::Path,
+) -> Result<HashMap<ClientIdentity, (u32, Option<String>)>, String> {
+    let shown = path.display();
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("DHCP static assignment file is not UTF-8 text ({shown})"))?;
     let body = text.strip_prefix(RESERVATION_HEADER).ok_or_else(|| {

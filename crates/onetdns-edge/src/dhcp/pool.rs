@@ -11,8 +11,8 @@ use super::addresses::AddressUse;
 use super::message::{valid_hostname, ClientIdentity};
 use super::names::{hostname_key, LeaseNameIndex, NameMap, MAX_HOSTNAME};
 use super::store::{
-    lease_file_text, load_leases, read_reservations, reservation_file_text, write_leases,
-    ReservationSave,
+    lease_file_text, load_leases, read_edited_reservations, read_reservations,
+    reservation_file_text, write_leases, ReservationSave,
 };
 use super::{DhcpConfig, Lease, MAX_STATE_ENTRIES};
 use crate::ordered_file::OrderedFile;
@@ -181,7 +181,7 @@ impl LeasePool {
             unapplied: HashMap::new(),
             reserved_names: NameMap::default(),
             address_use: AddressUse::new(0, 0, 0),
-            static_persist: static_persist.map(OrderedFile::new),
+            static_persist: static_persist.map(OrderedFile::hand_edited),
             subnet_mask: u32::from(cfg.subnet_mask),
             server_ip: u32::from(cfg.server_ip),
             router: u32::from(cfg.router),
@@ -200,8 +200,9 @@ impl LeasePool {
     }
 
     /// Keeps the leases across a service restart: a new pool would hand out addresses already in
-    /// use. Reads the new static assignment file if it exists, else the returned save writes the
-    /// current assignments to it. On failure the pool is unchanged.
+    /// use. Reads a new static assignment file if it exists, else the returned save writes the
+    /// current assignments to it; the same file is read again if people edited it. On failure the
+    /// pool is unchanged.
     pub fn reconfigure(&mut self, cfg: &DhcpConfig) -> Result<ReservationSave, String> {
         if self.static_persist.as_ref().map(|file| file.path()) != cfg.static_file.as_deref() {
             if let Some(path) = cfg.static_file.as_deref() {
@@ -210,7 +211,9 @@ impl LeasePool {
                     self.unapplied.clear();
                 }
             }
-            self.static_persist = cfg.static_file.clone().map(OrderedFile::new);
+            self.static_persist = cfg.static_file.clone().map(OrderedFile::hand_edited);
+        } else {
+            self.take_static_edits()?;
         }
         self.start = u32::from(cfg.range_start);
         self.end = u32::from(cfg.range_end);
@@ -613,13 +616,36 @@ impl LeasePool {
             .any(|(owner, (reserved, _))| *reserved == ip && owner != identity)
     }
 
-    /// Removes another client's lease on that address; otherwise two clients share it.
+    /// Takes in what people wrote to the static file since this pool last read or wrote it, so a
+    /// save does not write over it. Whether the assignments changed; they still need revalidating.
+    fn take_static_edits(&mut self) -> Result<bool, String> {
+        let Some(file) = &self.static_persist else {
+            return Ok(false);
+        };
+        let edited = read_edited_reservations(file).map_err(|error| {
+            format!("{error}. Static assignments stay unchanged until the file can be read")
+        })?;
+        let Some(reservations) = edited else {
+            return Ok(false);
+        };
+        onetdns_core::info!(event = "dhcp4.static_file_reread", path = %file.path().display(), entries = reservations.len(), "The DHCP static lease file was edited; applying it before saving over it");
+        self.reservations = reservations;
+        self.unapplied.clear();
+        Ok(true)
+    }
+
+    /// Removes another client's lease on that address; otherwise two clients share it. Goes on top
+    /// of edits to the static file, like `remove_reservation`.
     pub fn add_reservation(
         &mut self,
         identity: ClientIdentity,
         ip: u32,
         hostname: Option<String>,
     ) -> Result<ReservationSave, String> {
+        if self.take_static_edits()? {
+            self.revalidate_loaded_state();
+            self.rebuild_indexes();
+        }
         if hostname
             .as_deref()
             .is_some_and(|value| !valid_hostname(value))
@@ -687,6 +713,10 @@ impl LeasePool {
         &mut self,
         identity: &ClientIdentity,
     ) -> Result<ReservationSave, String> {
+        if self.take_static_edits()? {
+            self.revalidate_loaded_state();
+            self.rebuild_indexes();
+        }
         if let Some((ip, hostname)) = self.reservations.remove(identity) {
             if let Some(name) = hostname {
                 self.reserved_names.remove(&name, identity);
