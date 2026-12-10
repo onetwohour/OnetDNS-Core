@@ -86,10 +86,10 @@ pub(crate) type ZoneJournalMap = std::collections::HashMap<Vec<u8>, native::Zone
 /// locks that never come back for it, such as the NOTIFY queue.
 pub(crate) type ZoneJournals = Arc<Mutex<ZoneJournalMap>>;
 
-/// The new store is reread from the sources, so old IXFR journals of changed zones do not lead to
-/// the new serials; journals of zones whose serial changed or that disappeared are dropped. Returns
-/// the zones that are new or whose serial changed, with that serial, for NOTIFY once the new store
-/// stands.
+/// The new store is reread from the sources. A zone keeps its IXFR journal only if it keeps its
+/// serial and was read from the same text; otherwise the journal ends at content no longer served.
+/// Returns the zones that are new or whose serial changed, with that serial, for NOTIFY once the
+/// new store stands.
 ///
 /// `journals` must stay locked while the new store is built: a dynamic update arriving meanwhile is
 /// lost unless saved before the sources are reread.
@@ -100,22 +100,39 @@ pub(crate) fn replace_zone_store(
 ) -> Vec<(onetdns_proto::Name, u32)> {
     let current = store.load();
     journals.retain(|key, _| {
-        let serial = |zones: &onetdns_authority::ZoneStore| {
-            zones.zone_exact_key(key).map(|zone| zone.soa().serial)
-        };
-        serial(&current).is_some_and(|serial_now| serial(&next) == Some(serial_now))
+        current
+            .zone_exact_key(key)
+            .zip(next.zone_exact_key(key))
+            .is_some_and(|(old, new)| {
+                old.soa().serial == new.soa().serial && old.source_digest() == new.source_digest()
+            })
     });
-    let changed = next
-        .zones()
-        .filter(|zone| {
-            current
-                .zone_exact(zone.origin())
-                .is_none_or(|old| old.soa().serial != zone.soa().serial)
-        })
-        .map(|zone| (zone.origin().clone(), zone.soa().serial))
-        .collect();
+    let mut changed = Vec::new();
+    for zone in next.zones() {
+        match current.zone_exact(zone.origin()) {
+            Some(old) if old.soa().serial == zone.soa().serial => warn_if_reread_changed(old, zone),
+            _ => changed.push((zone.origin().clone(), zone.soa().serial)),
+        }
+    }
     store.store(next);
     changed
+}
+
+/// `old` and `new` are one zone under one serial, so secondaries at that serial never transfer what
+/// changed between them.
+fn warn_if_reread_changed(old: &onetdns_authority::Zone, new: &onetdns_authority::Zone) {
+    if old
+        .source_digest()
+        .zip(new.source_digest())
+        .is_some_and(|(old, new)| old != new)
+    {
+        onetdns_core::warn!(
+            event = "authority.zone_serial_unchanged",
+            zone = %new.origin().to_ascii_lower(),
+            serial = new.soa().serial,
+            "DNS zone changed without a new SOA serial; secondaries keep the previous content until the serial goes up"
+        );
+    }
 }
 
 /// Rebuilds the zone store from the config: after a key roll, or after a zone file the config names
@@ -294,10 +311,20 @@ mod tests {
     }
 
     #[test]
+    /// A secondary behind the served serial asks for the journal, and must end at what is served: a
+    /// file edited without a serial change leaves a journal that ends at the old content.
     fn replacing_the_store_keeps_journals_only_for_unchanged_zones() {
+        let read = |origin: &str, text: &str| {
+            onetdns_authority::parse_zone(text, origin)
+                .unwrap()
+                .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()))
+        };
+        let reread = tiny_zone_text("reread.test", 1);
+        let edited = tiny_zone_text("edited.test", 1);
         let zones = ["same.test", "bumped.test", "gone.test"]
             .into_iter()
             .map(|origin| tiny_zone(origin, 1))
+            .chain([read("reread.test", &reread), read("edited.test", &edited)])
             .collect();
         let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let key = |origin: &str| {
@@ -305,21 +332,36 @@ mod tests {
                 .unwrap()
                 .canonical_key()
         };
+        let origins = [
+            "same.test",
+            "reread.test",
+            "edited.test",
+            "bumped.test",
+            "gone.test",
+        ];
         let mut journals = ZoneJournalMap::new();
-        for origin in ["same.test", "bumped.test", "gone.test"] {
+        for origin in origins {
             journals.insert(key(origin), native::ZoneJournal::default());
         }
 
         let next = onetdns_authority::ZoneStore::from_iter([
             tiny_zone("same.test", 1),
+            read("reread.test", &reread),
+            read("edited.test", &format!("{edited}www IN A 192.0.2.2\n")),
             tiny_zone("bumped.test", 2),
         ]);
         replace_zone_store(&store, &mut journals, Arc::new(next));
 
-        assert!(journals.contains_key(&key("same.test")));
-        assert!(!journals.contains_key(&key("bumped.test")));
-        assert!(!journals.contains_key(&key("gone.test")));
-        assert_eq!(store.load().len(), 2);
+        let kept: Vec<&str> = origins
+            .into_iter()
+            .filter(|origin| journals.contains_key(&key(origin)))
+            .collect();
+        assert_eq!(
+            kept,
+            ["same.test", "reread.test"],
+            "serial 과 읽은 내용이 그대로인 영역만 저널을 남겨야 합니다"
+        );
+        assert_eq!(store.load().len(), 4);
     }
 
     #[test]

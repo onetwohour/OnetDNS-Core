@@ -10,15 +10,15 @@ use onetdns_core::MutexExt;
 
 use super::notify::NotifySender;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
-use super::{ZoneJournals, ZoneState};
+use super::{warn_if_reread_changed, ZoneJournals, ZoneState};
 use crate::native::config::private_resource_id;
 use crate::threads::{sleep_or_retire, track_service_thread};
 use crate::{resolver::upstream, LOCAL_CA_MAX_BYTES};
 
 /// Reading the source finishes outside the lock; only comparing and swapping take the zone change
 /// lock. Zones this source gave unchanged stay as they are, and the rest change in one store update.
-/// IXFR journals of zones whose serial changed are dropped, since they do not lead to the new
-/// serial.
+/// The IXFR journal of each zone replaced is dropped even when its serial stayed, since it ends at
+/// the content replaced.
 ///
 /// Zones the store holds under `name` that `read` lacks are removed. Returns those, and how many
 /// zones were replaced or removed.
@@ -45,9 +45,10 @@ fn apply_source_reload(
         if old.is_some_and(|old| ours(old) && old.same_content(zone)) || !zonemd_ok(zone, zonemd) {
             continue;
         }
-        if old.is_none_or(|old| old.soa().serial != zone.soa().serial) {
-            journals.remove(&zone.origin().canonical_key());
-            new_serials.push(zone);
+        journals.remove(&zone.origin().canonical_key());
+        match old {
+            Some(old) if old.soa().serial == zone.soa().serial => warn_if_reread_changed(old, zone),
+            _ => new_serials.push(zone),
         }
         replaced.push(zone.clone().with_source_name(name.clone()));
     }
@@ -461,7 +462,8 @@ mod tests {
 
     #[test]
     /// The store tells which zones a source gave: one the build read is removed once the source drops
-    /// it, though the watcher never read it, and another source's zones stay.
+    /// it, though the watcher never read it, and another source's zones stay. A zone the source
+    /// changed under the same serial loses its journal, which ends at the old content.
     fn a_source_reload_replaces_only_what_the_source_changed() {
         let source_name: Arc<str> = Arc::from("sqlite:zones.db:zones");
         let ours = |zone: onetdns_authority::Zone| zone.with_source_name(source_name.clone());
@@ -469,30 +471,57 @@ mod tests {
         let zones = onetdns_authority::ZoneStore::from_iter([
             ours(unchanged.clone()),
             ours(tiny_zone("bumped.test", 1)),
+            ours(tiny_zone("edited.test", 1)),
             ours(tiny_zone("gone.test", 1)),
             tiny_zone("other.test", 1).with_source_name(Arc::from("dir:zones")),
         ]);
         let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
+        let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
+        let journaled = ["kept.test", "bumped.test", "edited.test", "gone.test"];
         let journal: ZoneJournals = Arc::default();
+        for origin in journaled {
+            journal
+                .lock_recover()
+                .insert(name(origin).canonical_key(), Default::default());
+        }
+        let notify = NotifySender::queue_only();
         let source = onetdns_authority::ZoneStore::from_iter([
             unchanged.clone(),
             tiny_zone("bumped.test", 2),
+            onetdns_authority::parse_zone(
+                &format!("{}www IN A 192.0.2.2\n", tiny_zone_text("edited.test", 1)),
+                "edited.test",
+            )
+            .unwrap(),
         ]);
         let reload = || {
             apply_source_reload(
                 &store,
                 &journal,
-                &NotifySender::disabled(),
+                &notify,
                 ZonemdPolicy::of(&Config::default()),
                 &source_name,
                 &source,
             )
         };
-        let name = |origin: &str| onetdns_proto::Name::from_str(origin).unwrap();
 
         let (removed, changed) = reload();
         assert_eq!(removed, [name("gone.test")]);
-        assert_eq!(changed, 2);
+        assert_eq!(changed, 3);
+        let kept: Vec<&str> = journaled
+            .into_iter()
+            .filter(|origin| {
+                journal
+                    .lock_recover()
+                    .contains_key(&name(origin).canonical_key())
+            })
+            .collect();
+        assert_eq!(kept, ["kept.test"], "원본이 바꾼 영역의 저널을 남겼습니다");
+        assert_eq!(
+            notify.queued(),
+            [("bumped.test".to_string(), 2)],
+            "serial 이 그대로인 영역은 세컨더리가 받아 갈 것이 없습니다"
+        );
         let now = store.load();
         assert!(
             now.zone_exact(&name("kept.test"))
