@@ -549,13 +549,14 @@ impl Refresh {
             self.admission.retain(|job| schedule.is_current(job));
             self.prepared
                 .retain(|transfer| schedule.is_current(&transfer.job));
-            for entry in &gone {
-                onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner.to_ascii_lower(), member = %entry.name.to_ascii_lower(), "Removed a DNS zone that left the catalog");
-            }
+            onetdns_core::info!(event = "authority.catalog_zone_removed", catalog = %owner.to_ascii_lower(), member = %names[0].to_ascii_lower(), count = names.len(), "Removed DNS zones that left the catalog");
         }
 
+        // A catalog can add or drop hundreds of thousands of members at once, so each change logs
+        // one line with the count and the first name.
         let zones = self.store.load();
         let mut clashes = Vec::new();
+        let mut added: Option<(Name, usize)> = None;
         for member in members {
             match self
                 .schedule
@@ -567,7 +568,10 @@ impl Refresh {
                 Some(_) => clashes.push(member),
                 None if zones.zone_exact(&member).is_some() => clashes.push(member),
                 None => {
-                    onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %owner.to_ascii_lower(), member = %member.to_ascii_lower(), "Found a new DNS zone in the catalog");
+                    match &mut added {
+                        Some((_, count)) => *count += 1,
+                        None => added = Some((member.clone(), 1)),
+                    }
                     let entry = XferEntry {
                         name: member,
                         file: None,
@@ -579,6 +583,9 @@ impl Refresh {
                     self.schedule.add(Arc::new(entry), now, None);
                 }
             }
+        }
+        if let Some((first, count)) = added {
+            onetdns_core::info!(event = "authority.catalog_zone_added", catalog = %owner.to_ascii_lower(), member = %first.to_ascii_lower(), count = count, "Found new DNS zones in the catalog");
         }
         if let Some(first) = clashes.first() {
             onetdns_core::warn!(event = "authority.catalog_member_clash", catalog = %owner.to_ascii_lower(), member = %first.to_ascii_lower(), count = clashes.len(), "Ignored catalog members named like zones configured elsewhere");
