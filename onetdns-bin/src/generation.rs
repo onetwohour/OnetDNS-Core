@@ -23,7 +23,7 @@ use onetdns_edge::{dhcp, dhcp6};
 use crate::atomic_file::atomic_write;
 use crate::cluster::{raft_restart, RaftProcessCleanup};
 use crate::config::auto::{apply_web_defaults, ensure_auto_config};
-use crate::config::{backend_uses_forward, install_restart, RestartHooks, SecondaryRestart};
+use crate::config::{backend_uses_forward, install_restart, RestartHook, RestartHooks};
 use crate::control_api::{issue_setup_code, JobRegistry};
 use crate::edge::{lease_sync_restart, reconcile_edge_services};
 use crate::error::{BoxResult, Context};
@@ -666,7 +666,7 @@ pub(crate) fn serve(
     let _ = query_handler.set(Arc::downgrade(&native_handler));
 
     let listeners = Arc::new(ListenerSet::with_dashboard(dashboard));
-    let listeners_restart: SecondaryRestart = {
+    let listeners_restart: RestartHook = {
         let set = listeners.clone();
         let handler = native_handler.clone();
         let slots = tls_slot_handle.clone();

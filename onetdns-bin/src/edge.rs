@@ -14,7 +14,7 @@ use onetdns_edge::dnr::Instance;
 use onetdns_edge::{dhcp, dhcp6, ra, tftp};
 
 use crate::atomic_file::atomic_write;
-use crate::config::SecondaryRestart;
+use crate::config::RestartHook;
 use crate::threads::{sleep_or_shutdown, JobGroup};
 use crate::{os::mac, transport::dnr};
 
@@ -558,7 +558,7 @@ pub(crate) fn lease_sync_restart(
     jobs: Arc<JobGroup>,
     dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
     resolver: onetdns_http::HostResolver,
-) -> SecondaryRestart {
+) -> RestartHook {
     Arc::new(move |next: &Config| -> Result<(), String> {
         let stop = jobs.restart();
         let Some(pool) = dhcp_slot.lock_recover().clone() else {

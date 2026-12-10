@@ -9,7 +9,7 @@ use onetdns_config::Config;
 use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::ServeShared;
-use crate::config::SecondaryRestart;
+use crate::config::RestartHook;
 use crate::error::BoxResult;
 use crate::threads::JobGroup;
 use crate::transport::doh;
@@ -75,7 +75,7 @@ impl ServeShared {
         tls: Arc<Mutex<Option<Arc<TlsSlots>>>>,
         self_signed_file: Option<PathBuf>,
         dashboard: doh::DashboardSlot,
-    ) -> SecondaryRestart {
+    ) -> RestartHook {
         let jobs = self.control_jobs.clone();
         let http_slot = self.control_listener.clone();
         let https_slot = self.control_https_listener.clone();

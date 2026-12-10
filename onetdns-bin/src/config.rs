@@ -134,7 +134,7 @@ pub(crate) struct ChainRebuild {
 }
 
 /// Restarts a generation-owned side task with a new config.
-pub(crate) type SecondaryRestart = Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>;
+pub(crate) type RestartHook = Arc<dyn Fn(&Config) -> Result<(), String> + Send + Sync>;
 
 /// Handles of the tasks to restart on a config change. The code that fills them runs late in
 /// generation start, but hot apply is built before that, so empty slots are taken first and filled
@@ -143,25 +143,25 @@ pub(crate) type SecondaryRestart = Arc<dyn Fn(&Config) -> Result<(), String> + S
 pub(crate) struct RestartHooks {
     pub(crate) chain: Arc<Mutex<Option<ChainRebuild>>>,
     /// Reopens the control listen address.
-    pub(crate) control: Arc<Mutex<Option<SecondaryRestart>>>,
+    pub(crate) control: Arc<Mutex<Option<RestartHook>>>,
     /// Restarts secondary zone refresh and upkeep of the published catalog.
-    pub(crate) zone_transfer: Arc<Mutex<Option<SecondaryRestart>>>,
+    pub(crate) zone_transfer: Arc<Mutex<Option<RestartHook>>>,
     /// Restarts DHCP lease sync.
-    pub(crate) lease_sync: Arc<Mutex<Option<SecondaryRestart>>>,
-    pub(crate) raft: Arc<Mutex<Option<SecondaryRestart>>>,
-    pub(crate) zsk_rollover: Arc<Mutex<Option<SecondaryRestart>>>,
-    /// Starts the jobs only one process may run: list refresh, DNSSEC re-signing and the upstream
-    /// statistics writer.
-    pub(crate) singletons: Arc<Mutex<Option<SecondaryRestart>>>,
+    pub(crate) lease_sync: Arc<Mutex<Option<RestartHook>>>,
+    pub(crate) raft: Arc<Mutex<Option<RestartHook>>>,
+    pub(crate) zsk_rollover: Arc<Mutex<Option<RestartHook>>>,
+    /// Starts the jobs only one process may run: list refresh, DNSSEC re-signing, ACME renewal and
+    /// the upstream statistics writer.
+    pub(crate) singletons: Arc<Mutex<Option<RestartHook>>>,
     /// Matches listen addresses to the config; addresses with unchanged config are left alone.
-    pub(crate) listeners: Arc<Mutex<Option<SecondaryRestart>>>,
+    pub(crate) listeners: Arc<Mutex<Option<RestartHook>>>,
 }
 
 /// Puts the task in the slot and runs it once with the current config. The slot stays locked while
 /// it runs, so hot apply cannot restart the same task concurrently.
 pub(crate) fn install_restart(
-    slot: &Mutex<Option<SecondaryRestart>>,
-    hook: SecondaryRestart,
+    slot: &Mutex<Option<RestartHook>>,
+    hook: RestartHook,
     cfg: &Config,
 ) -> Result<(), String> {
     use onetdns_core::MutexExt;

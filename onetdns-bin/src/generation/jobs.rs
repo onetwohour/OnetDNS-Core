@@ -8,14 +8,14 @@ use std::time::Duration;
 use onetdns_config::Config;
 
 use crate::cluster::spawn_resign_timer;
-use crate::config::SecondaryRestart;
+use crate::config::RestartHook;
 use crate::threads::JobGroup;
 use crate::zones::{configured_zone_files, ZoneState};
 use crate::{filters, resolver::upstream, tls_material};
 
-/// Starts the list refresh, DNSSEC re-signing and upstream statistics writer after stopping and
-/// joining the ones started before. `jobs` joins them when it retires, so once that returns no
-/// download, signature or statistics write of theirs is still running.
+/// Starts the list refresh, DNSSEC re-signing, ACME renewal and upstream statistics writer after
+/// stopping and joining the ones started before. `jobs` joins them when it retires, so once that
+/// returns no download, signature, certificate order or statistics write of theirs is still running.
 pub(super) fn singletons_restart(
     jobs: Arc<JobGroup>,
     filters: filters::runtime::FilterState,
@@ -23,7 +23,7 @@ pub(super) fn singletons_restart(
     forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     stats_path: Option<PathBuf>,
     acme_renewal: tls_material::AcmeRenewal,
-) -> SecondaryRestart {
+) -> RestartHook {
     Arc::new(move |next: &Config| -> Result<(), String> {
         let stop = jobs.restart();
         for (name, thread) in filters

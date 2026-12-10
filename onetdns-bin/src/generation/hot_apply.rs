@@ -14,7 +14,7 @@ use crate::config::{
     backend_uses_forward, config_changed_keys, hot_reload_groups, normalize_config_for_comparison,
     runtime_config_update_lock, service_restart_keys, HotConfigApply, LOCAL_ONLY_CONFIG_KEYS,
 };
-use crate::config::{ChainRebuild, RestartHooks, SecondaryRestart};
+use crate::config::{ChainRebuild, RestartHook, RestartHooks};
 use crate::edge::reconcile_edge_services;
 use crate::filters::runtime::FilterState;
 use crate::filters::{
@@ -157,11 +157,11 @@ pub(crate) struct HotApplyDeps {
 struct Prepared {
     /// `None` when no group changes it.
     native_state: Option<NativeHotState>,
-    listeners: Option<SecondaryRestart>,
-    raft: Option<SecondaryRestart>,
-    lease_sync: Option<SecondaryRestart>,
+    listeners: Option<RestartHook>,
+    raft: Option<RestartHook>,
+    lease_sync: Option<RestartHook>,
     /// `None` when neither the dashboard address nor its sharing with DoH changes.
-    rebind: Option<SecondaryRestart>,
+    rebind: Option<RestartHook>,
     chain: Option<ChainRebuild>,
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
     filter: Option<onetdns_filter::BlockEngine>,

@@ -14,7 +14,7 @@ use onetdns_core::MutexExt;
 use zeroize::Zeroizing;
 
 use super::GenerationJobs;
-use crate::config::{install_restart, SecondaryRestart};
+use crate::config::{install_restart, RestartHook};
 use crate::transport::{ListenerSet, TicketKeys, TlsSlots};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -286,7 +286,7 @@ pub(crate) struct Links {
     pub(crate) successor: Mutex<Option<SuccessorLink>>,
 }
 
-type RestartSlot = Arc<Mutex<Option<SecondaryRestart>>>;
+type RestartSlot = Arc<Mutex<Option<RestartHook>>>;
 
 /// What only one process may run: edge services, DHCP lease sync, secondary zone refresh, catalog
 /// publishing, ZSK rollover, the singleton jobs, the management API and Raft. A generation that
@@ -315,7 +315,7 @@ impl Exclusive {
     pub(crate) fn install(
         &mut self,
         slot: &RestartSlot,
-        hook: SecondaryRestart,
+        hook: RestartHook,
         cfg: &Config,
     ) -> Result<(), String> {
         self.slots.push(slot.clone());
@@ -328,11 +328,7 @@ impl Exclusive {
 
     /// For a part whose first start differs from its restart: stores the restart, and returns
     /// whether the caller starts the part now.
-    pub(crate) fn install_restart_only(
-        &mut self,
-        slot: &RestartSlot,
-        hook: SecondaryRestart,
-    ) -> bool {
+    pub(crate) fn install_restart_only(&mut self, slot: &RestartSlot, hook: RestartHook) -> bool {
         self.slots.push(slot.clone());
         *slot.lock_recover() = Some(hook);
         !self.deferred
@@ -371,7 +367,7 @@ impl Exclusive {
 pub(crate) fn persistence_restart(
     stats: Stats,
     config_path: Option<std::path::PathBuf>,
-) -> SecondaryRestart {
+) -> RestartHook {
     Arc::new(move |cfg: &Config| {
         stats
             .reconfigure_persist(super::hot_apply::persist_opts(cfg, config_path.as_deref()))
@@ -413,7 +409,7 @@ impl Handoff {
     pub(crate) fn take_over(
         &self,
         link: &PredecessorLink,
-        listeners_restart: SecondaryRestart,
+        listeners_restart: RestartHook,
         cfg: &Config,
         abort: &dyn Fn() -> bool,
     ) -> Result<(), String> {

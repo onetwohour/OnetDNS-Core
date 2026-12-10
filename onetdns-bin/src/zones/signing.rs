@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use super::StoreReload;
 use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
-use crate::config::SecondaryRestart;
+use crate::config::RestartHook;
 use crate::threads::{sleep_or_shutdown, JobGroup};
 use crate::{LOCAL_KEY_MAX_BYTES, LOCAL_STATE_MAX_BYTES};
 
@@ -136,7 +136,7 @@ pub(crate) fn rollover_restart(
     jobs: Arc<JobGroup>,
     store: ZoneStoreHandle,
     reload: StoreReload,
-) -> SecondaryRestart {
+) -> RestartHook {
     Arc::new(move |next: &Config| -> Result<(), String> {
         let stop = jobs.restart();
         let zones = next

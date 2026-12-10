@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use onetdns_config::Config;
 use onetdns_core::MutexExt;
 
-use crate::config::{config_write_lock, SecondaryRestart};
+use crate::config::{config_write_lock, RestartHook};
 use crate::error::{BoxResult, Context};
 use crate::native;
 use crate::native::config::{build_authority_settings, NativeHotState};
@@ -243,7 +243,7 @@ impl ZoneState {
         &self,
         jobs: Arc<JobGroup>,
         kick: Arc<native::NotifyKick>,
-    ) -> SecondaryRestart {
+    ) -> RestartHook {
         let zones = self.clone();
         Arc::new(move |next: &Config| -> Result<(), String> {
             let stop = jobs.restart();
