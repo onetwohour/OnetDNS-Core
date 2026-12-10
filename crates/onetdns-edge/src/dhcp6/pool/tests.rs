@@ -57,6 +57,11 @@ fn dhcp6_offers_share_the_state_cap_and_expire() {
     }
     assert!(pool.offer(&ia(&duid_for(MAX_LEASES), [0; 4])).is_none());
     assert!(pool.offer(&ia(&duid_for(0), [0; 4])).is_some());
+    assert!(pool.decline(&ia(&duid_for(0), [0; 4]), |_| true));
+    assert!(
+        pool.offer(&ia(&duid_for(MAX_LEASES), [0; 4])).is_none(),
+        "보류한 주소도 같은 상한에 듭니다"
+    );
 
     let mut small = cfg();
     small.range_end = small.range_start;
@@ -139,6 +144,51 @@ fn a_narrower_range_drops_the_leases_outside_it() {
 
     assert_eq!(pool.bindings.len(), 1);
     assert_eq!(pool.snapshot()[0].duid, b"inside");
+    assert_eq!(pool.offer(&ia(b"new", [0; 4])), Some(first + 2));
+    assert_eq!(pool.offer(&ia(b"full", [0; 4])), None);
+}
+
+#[test]
+/// A declined address goes to no IA for a lease time, then is free again.
+fn a_declined_address_is_held_back_for_a_lease_time() {
+    let mut c = cfg();
+    c.range_end = c.range_start;
+    let mut pool = Lease6Pool::new(&c);
+    let ia = ia(b"client", [0; 4]);
+    let ip = u128::from(c.range_start);
+    // Leased while leases were infinite, so nothing else is due to expire.
+    bind(&mut pool, &ia, ip, u64::MAX, true);
+    assert!(!pool.decline(&ia, |_| false));
+
+    let before = uptime().as_secs();
+    assert!(pool.decline(&ia, |_| true));
+    let after = uptime().as_secs();
+    let lease = u64::from(c.lease_secs);
+    assert!(pool.bindings.is_empty());
+    assert!((before + lease..=after + lease).contains(&pool.declined[&ip]));
+    assert_eq!(pool.offer(&ia), None);
+
+    pool.cleanup_expired(after + lease);
+    assert!(pool.declined.is_empty());
+    assert_eq!(pool.offer(&ia), Some(ip));
+}
+
+#[test]
+fn a_new_range_keeps_the_declined_addresses_inside_it() {
+    let mut c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let first = u128::from(c.range_start);
+    for duid in [b"first", b"other"] {
+        let ia = ia(duid, [0; 4]);
+        pool.offer(&ia);
+        pool.lease(&ia, |_| true);
+        assert!(pool.decline(&ia, |_| true));
+    }
+
+    c.range_start = Ipv6Addr::from(first + 1);
+    pool.reconfigure(&c);
+
+    assert_eq!(pool.declined.len(), 1);
     assert_eq!(pool.offer(&ia(b"new", [0; 4])), Some(first + 2));
     assert_eq!(pool.offer(&ia(b"full", [0; 4])), None);
 }

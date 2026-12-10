@@ -1,4 +1,5 @@
-//! The address pool: what each identity association holds, leased or only offered.
+//! The address pool: what each identity association holds, leased or only offered, and the
+//! addresses clients declined.
 
 use std::collections::HashMap;
 use std::net::Ipv6Addr;
@@ -76,11 +77,14 @@ pub struct Lease6Pool {
     start: Ipv6Addr,
     end: Ipv6Addr,
     lease_secs: u32,
-    /// By the key of the IA. At most `MAX_LEASES`, since any client can add to them.
+    /// By the key of the IA. At most `MAX_LEASES` with `declined`: any client can add to them.
     bindings: HashMap<Box<[u8]>, Binding>,
-    /// The addresses of the range that no binding holds.
+    /// Addresses clients found in use by another device, with the uptime second each may go out
+    /// again.
+    declined: HashMap<u128, u64>,
+    /// The addresses of the range that no binding holds and no client declined.
     free: FreeAddresses,
-    /// No binding expires before it.
+    /// No binding or decline expires before it.
     next_expiry: u64,
     persist: Option<std::sync::Arc<crate::ordered_file::OrderedFile>>,
     /// Lease changes not yet taken by `take_save`.
@@ -103,6 +107,7 @@ impl Lease6Pool {
                 .as_deref()
                 .map(load_leases6)
                 .unwrap_or_default(),
+            declined: HashMap::new(),
             free: FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into()),
             next_expiry: u64::MAX,
             persist: None,
@@ -136,6 +141,14 @@ impl Lease6Pool {
             fits
         });
         shrink_if_sparse(&mut self.bindings);
+        self.declined.retain(|ip, expiry| {
+            let kept = *expiry > now && free.take(*ip);
+            if kept {
+                next_expiry = next_expiry.min(*expiry);
+            }
+            kept
+        });
+        shrink_if_sparse(&mut self.declined);
         self.free = free;
         self.next_expiry = next_expiry;
         self.start = cfg.range_start;
@@ -151,7 +164,7 @@ impl Lease6Pool {
         self.unsaved = true;
     }
 
-    /// Drops expired bindings once the earliest of them expires.
+    /// Drops expired bindings and declines once the earliest of them expires.
     pub(super) fn cleanup_expired(&mut self, now: u64) {
         if now < self.next_expiry {
             return;
@@ -166,8 +179,23 @@ impl Lease6Pool {
             }
             live
         });
+        self.declined.retain(|ip, expiry| {
+            let live = *expiry > now;
+            if live {
+                next_expiry = next_expiry.min(*expiry);
+            } else {
+                self.free.give_back(*ip);
+            }
+            live
+        });
         self.next_expiry = next_expiry;
         shrink_if_sparse(&mut self.bindings);
+        shrink_if_sparse(&mut self.declined);
+    }
+
+    /// Bindings and declined addresses, which share `MAX_LEASES`.
+    fn entries(&self) -> usize {
+        self.bindings.len() + self.declined.len()
     }
 
     /// Reports only when exhaustion changes; clients keep asking after failures, so reporting per
@@ -175,7 +203,7 @@ impl Lease6Pool {
     fn note_availability(&mut self, available: bool) {
         match (available, self.exhausted) {
             (false, false) => {
-                onetdns_core::warn!(event = "dhcp6.pool_exhausted", range_start = %self.start, range_end = %self.end, entries = self.bindings.len(), "DHCPv6 address range is full; new devices cannot get an address");
+                onetdns_core::warn!(event = "dhcp6.pool_exhausted", range_start = %self.start, range_end = %self.end, entries = self.entries(), "DHCPv6 address range is full; new devices cannot get an address");
             }
             (true, true) => {
                 onetdns_core::info!(event = "dhcp6.pool_available", range_start = %self.start, range_end = %self.end, "DHCPv6 address range has free addresses again");
@@ -197,7 +225,7 @@ impl Lease6Pool {
             }
             return Some(binding.ip);
         }
-        let ip = if self.bindings.len() < MAX_LEASES {
+        let ip = if self.entries() < MAX_LEASES {
             self.free.find()
         } else {
             None
@@ -234,16 +262,37 @@ impl Lease6Pool {
 
     /// Frees the address the IA holds, if `may` allows it.
     pub(super) fn release(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> bool {
-        self.cleanup_expired(uptime().as_secs());
-        if !self.bindings.get(ia.key()).is_some_and(may) {
+        let Some(ip) = self.unbind(uptime().as_secs(), ia, may) else {
             return false;
+        };
+        self.free.give_back(ip);
+        true
+    }
+
+    /// Holds back the address the IA holds, if `may` allows it: the client found another device
+    /// using it. No IA gets the address until a lease given now would end.
+    pub(super) fn decline(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> bool {
+        let now = uptime().as_secs();
+        let Some(ip) = self.unbind(now, ia, may) else {
+            return false;
+        };
+        let expiry = lease_expiry(now, self.lease_secs);
+        self.declined.insert(ip, expiry);
+        self.next_expiry = self.next_expiry.min(expiry);
+        onetdns_core::info!(event = "dhcp6.address_declined", ip = %Ipv6Addr::from(ip), "A DHCPv6 client found its address in use by another device; holding the address back for one lease time");
+        true
+    }
+
+    /// Ends the IA's binding if `may` allows it, and returns its address.
+    fn unbind(&mut self, now: u64, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> Option<u128> {
+        self.cleanup_expired(now);
+        if !self.bindings.get(ia.key()).is_some_and(may) {
+            return None;
         }
-        if let Some(binding) = self.bindings.remove(ia.key()) {
-            self.free.give_back(binding.ip);
-        }
+        let ip = self.bindings.remove(ia.key())?.ip;
         shrink_if_sparse(&mut self.bindings);
         self.unsaved = true;
-        true
+        Some(ip)
     }
 
     /// Live leases by the key of their IA, without offers.

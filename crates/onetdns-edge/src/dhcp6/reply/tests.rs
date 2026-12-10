@@ -2,14 +2,24 @@ use std::net::Ipv6Addr;
 
 use super::*;
 use crate::dhcp6::message::{
-    IaNa, Options, DHCP6_RECV_CAPACITY, INFORMATION_REQUEST, MAX_STANDARD_IPV6_UDP_PAYLOAD,
-    OPT_DNS_SERVERS, OPT_IA_ADDR, OPT_IA_NA, OPT_IA_PD, OPT_IA_TA, OPT_ORO, RELEASE, RENEW,
-    REQUEST, SOLICIT,
+    IaNa, Options, CONFIRM, DECLINE, DHCP6_RECV_CAPACITY, INFORMATION_REQUEST,
+    MAX_STANDARD_IPV6_UDP_PAYLOAD, OPT_DNS_SERVERS, OPT_IA_ADDR, OPT_IA_NA, OPT_IA_PD, OPT_IA_TA,
+    OPT_ORO, REBIND, RELEASE, RENEW, REQUEST, SOLICIT,
 };
 use crate::dhcp6::pool::lease_expiry;
 use crate::dhcp6::testing::{
     answer, cfg, empty_ia_na, ia_addr_option, ia_na_option, solicit, Message,
 };
+use onetdns_core::unix_now;
+
+/// The message to every server about one address of the client.
+fn to_every_server(msg_type: u8, duid: &[u8], iaid: [u8; 4], address: Ipv6Addr) -> Message {
+    Message {
+        msg_type,
+        txid: [1, 2, 3],
+        options: vec![(OPT_CLIENT_ID, duid.to_vec()), ia_na_option(iaid, address)],
+    }
+}
 
 /// The message to this server about one address of the client.
 fn about_address(
@@ -19,15 +29,29 @@ fn about_address(
     address: Ipv6Addr,
     cfg: &Dhcp6Config,
 ) -> Message {
-    Message {
-        msg_type,
-        txid: [1, 2, 3],
-        options: vec![
-            (OPT_CLIENT_ID, duid.to_vec()),
-            ia_na_option(iaid, address),
-            (OPT_SERVER_ID, cfg.server_duid.clone()),
-        ],
-    }
+    let mut message = to_every_server(msg_type, duid, iaid, address);
+    message
+        .options
+        .push((OPT_SERVER_ID, cfg.server_duid.clone()));
+    message
+}
+
+/// Solicits and requests an address for the IA, as a client does.
+fn lease(duid: &[u8], iaid: [u8; 4], pool: &mut Lease6Pool, cfg: &Dhcp6Config) -> Ipv6Addr {
+    let address = assigned_address(&answer(&solicit(duid, iaid), pool, cfg).unwrap());
+    let request = about_address(REQUEST, duid, iaid, address, cfg);
+    assert_eq!(
+        assigned_address(&answer(&request, pool, cfg).unwrap()),
+        address
+    );
+    address
+}
+
+/// The top-level status code.
+fn status(message: &Message) -> Option<u16> {
+    Some(u16::from_be_bytes(
+        message.option(OPT_STATUS_CODE)?.try_into().unwrap(),
+    ))
 }
 
 /// Of the only IA.
@@ -369,14 +393,14 @@ fn request_and_release_require_the_owned_ia_address() {
 }
 
 #[test]
-fn an_address_that_is_only_offered_cannot_be_renewed_or_released() {
+fn an_address_that_is_only_offered_cannot_be_renewed_released_or_declined() {
     let c = cfg();
     let mut pool = Lease6Pool::new(&c);
     let duid = b"duid-offered";
     let iaid = [7, 0, 0, 1];
     let advertised = answer(&solicit(duid, iaid), &mut pool, &c).unwrap();
     let address = assigned_address(&advertised);
-    for msg_type in [RENEW, RELEASE] {
+    for msg_type in [RENEW, RELEASE, DECLINE] {
         let message = about_address(msg_type, duid, iaid, address, &c);
         let reply = answer(&message, &mut pool, &c).unwrap();
         assert_eq!(ia_status(&reply), Some(STATUS_NO_BINDING));
@@ -582,5 +606,179 @@ fn solicit_with_server_id_is_discarded() {
     request.options.push((OPT_SERVER_ID, c.server_duid.clone()));
 
     assert!(answer(&request, &mut pool, &c).is_none());
+    assert_eq!(pool.held(), 0);
+}
+
+#[test]
+/// A device whose duplicate address detection found its address in use declines it. Asking again,
+/// neither it nor another device gets that address.
+fn a_declined_address_goes_to_no_device() {
+    let c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let (duid, iaid) = (b"found-a-duplicate", [0, 0, 0, 1]);
+    let declined = lease(duid, iaid, &mut pool, &c);
+
+    let decline = about_address(DECLINE, duid, iaid, declined, &c);
+    let reply = answer(&decline, &mut pool, &c).unwrap();
+    assert_eq!(reply.msg_type, REPLY);
+    assert_eq!(status(&reply), Some(STATUS_SUCCESS));
+    assert!(reply.option(OPT_IA_NA).is_none() && reply.option(OPT_DNS_SERVERS).is_none());
+    assert_eq!(pool.active(), 0);
+
+    let again = lease(duid, iaid, &mut pool, &c);
+    let other = lease(b"another-device", iaid, &mut pool, &c);
+    assert!(again != declined && other != declined);
+    let third = answer(&solicit(b"third-device", iaid), &mut pool, &c).unwrap();
+    assert_eq!(
+        ia_status(&third),
+        Some(STATUS_NO_ADDRS_AVAIL),
+        "다른 기기가 쓰는 주소는 범위가 비어도 내주지 않습니다"
+    );
+}
+
+#[test]
+/// Only the IA's own lease can be declined, and only by a Decline sent to this server.
+fn a_decline_takes_only_the_ias_own_lease() {
+    let c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let (duid, iaid) = (b"declining", [0, 0, 0, 1]);
+    let address = lease(duid, iaid, &mut pool, &c);
+    let mut decline = about_address(DECLINE, duid, iaid, address, &c);
+
+    let ours = decline.options.pop().unwrap();
+    assert!(answer(&decline, &mut pool, &c).is_none());
+    decline.options.push((OPT_SERVER_ID, b"another".to_vec()));
+    assert!(answer(&decline, &mut pool, &c).is_none());
+    decline.options.pop();
+    decline.options.push(ours);
+
+    let wrong = Ipv6Addr::from(u128::from(address) + 1);
+    for (iaid, address) in [([0, 0, 0, 2], address), (iaid, wrong)] {
+        let other = about_address(DECLINE, duid, iaid, address, &c);
+        let reply = answer(&other, &mut pool, &c).unwrap();
+        assert_eq!(status(&reply), Some(STATUS_SUCCESS));
+        assert_eq!(ia_status(&reply), Some(STATUS_NO_BINDING));
+    }
+    assert_eq!(
+        pool.active(),
+        1,
+        "다른 IA 나 다른 주소로 보낸 DECLINE 은 임대를 지우지 않습니다"
+    );
+    assert!(answer(&decline, &mut pool, &c).is_some());
+    assert_eq!(pool.active(), 0);
+}
+
+#[test]
+/// A device whose Renew went unanswered, because a restart gave this server a new identifier for
+/// example, rebinds with every server. This server extends the leases it holds.
+fn rebind_extends_the_leases_this_server_holds() {
+    let c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let (duid, iaid) = (b"rebinding", [0, 0, 0, 1]);
+    let address = lease(duid, iaid, &mut pool, &c);
+    let mut longer = c.clone();
+    longer.lease_secs = 7_200;
+    pool.reconfigure(&longer);
+
+    let mut rebind = to_every_server(REBIND, duid, iaid, address);
+    let reply = answer(&rebind, &mut pool, &longer).unwrap();
+    assert_eq!(reply.msg_type, REPLY);
+    assert_eq!(assigned_address(&reply), address);
+    assert_eq!(ia_lifetimes(&reply).3, longer.lease_secs);
+    assert_eq!(
+        reply.option(OPT_DNS_SERVERS),
+        Some(longer.dns[0].octets().as_slice())
+    );
+    let ends = unix_now() + u64::from(longer.lease_secs);
+    assert!(
+        (ends - 5..=ends + 5).contains(&pool.snapshot()[0].expiry_unix),
+        "REBIND 는 임대를 새 수명만큼 늘려야 합니다"
+    );
+
+    rebind
+        .options
+        .push((OPT_SERVER_ID, longer.server_duid.clone()));
+    assert!(answer(&rebind, &mut pool, &longer).is_none());
+}
+
+#[test]
+/// An address outside the range is for the server that gave it to answer, so a Rebind naming only
+/// such addresses gets no reply. One in the range that the IA does not hold gets NoBinding, so the
+/// device stops using an address this server may give to another.
+fn rebind_answers_only_for_addresses_in_the_range() {
+    let c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let duid = b"rebinding";
+    let held = lease(duid, [0, 0, 0, 1], &mut pool, &c);
+    let elsewhere = "2001:db8::200".parse().unwrap();
+
+    let foreign = to_every_server(REBIND, duid, [0, 0, 0, 2], elsewhere);
+    assert!(answer(&foreign, &mut pool, &c).is_none());
+
+    let taken = to_every_server(REBIND, b"another-device", [0, 0, 0, 1], held);
+    let reply = answer(&taken, &mut pool, &c).unwrap();
+    assert_eq!(ia_status(&reply), Some(STATUS_NO_BINDING));
+
+    let mut both = to_every_server(REBIND, duid, [0, 0, 0, 1], held);
+    both.options.push(ia_na_option([0, 0, 0, 2], elsewhere));
+    let reply = answer(&both, &mut pool, &c).unwrap();
+    assert_eq!(assigned_ias(&reply), [([0, 0, 0, 1], held)]);
+    assert_eq!(
+        reply
+            .options
+            .iter()
+            .filter(|(code, _)| *code == OPT_IA_NA)
+            .count(),
+        1,
+        "다른 서버의 IA 는 응답에 담지 않습니다"
+    );
+    assert_eq!(pool.active(), 1);
+}
+
+#[test]
+/// A device that may have moved to another link asks whether its addresses are still on this one.
+/// Every /64 the range reaches is, and the pool does not change.
+fn confirm_says_whether_the_addresses_are_on_this_link() {
+    let c = cfg();
+    let mut pool = Lease6Pool::new(&c);
+    let confirm = |addresses: &[&str]| {
+        let mut message = Message {
+            msg_type: CONFIRM,
+            txid: [9, 9, 9],
+            options: vec![(OPT_CLIENT_ID, b"moving".to_vec())],
+        };
+        for (iaid, address) in (1u32..).zip(addresses) {
+            let ia = ia_na_option(iaid.to_be_bytes(), address.parse().unwrap());
+            message.options.push(ia);
+        }
+        message
+    };
+    let mut confirmed = |message: &Message| {
+        let reply = answer(message, &mut pool, &c)?;
+        assert_eq!(reply.msg_type, REPLY);
+        assert_eq!(reply.option(OPT_SERVER_ID), Some(c.server_duid.as_slice()));
+        assert_eq!(reply.option(OPT_CLIENT_ID), Some(b"moving".as_slice()));
+        assert!(reply.option(OPT_IA_NA).is_none() && reply.option(OPT_DNS_SERVERS).is_none());
+        status(&reply)
+    };
+
+    let same_subnet = confirm(&["2001:db8::100", "2001:db8::8000:0:0:1"]);
+    assert_eq!(confirmed(&same_subnet), Some(STATUS_SUCCESS));
+    let next_subnet = confirm(&["2001:db8::100", "2001:db8:0:1::100"]);
+    assert_eq!(confirmed(&next_subnet), Some(STATUS_NOT_ON_LINK));
+
+    let mut without_address = confirm(&[]);
+    without_address.options.push(empty_ia_na([0, 0, 0, 1]));
+    assert_eq!(
+        confirmed(&without_address),
+        None,
+        "주소가 없으면 답하지 않습니다"
+    );
+    let mut named = confirm(&["2001:db8::100"]);
+    named.options.push((OPT_SERVER_ID, c.server_duid.clone()));
+    assert_eq!(confirmed(&named), None);
+    named.options.drain(..1);
+    named.options.pop();
+    assert_eq!(confirmed(&named), None, "CLIENT_ID 가 없는 CONFIRM");
     assert_eq!(pool.held(), 0);
 }

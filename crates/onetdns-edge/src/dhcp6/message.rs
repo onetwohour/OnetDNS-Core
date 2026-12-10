@@ -18,9 +18,12 @@ const USUAL_REPLY_LEN: usize = 128;
 pub(super) const SOLICIT: u8 = 1;
 pub(super) const ADVERTISE: u8 = 2;
 pub(super) const REQUEST: u8 = 3;
+pub(super) const CONFIRM: u8 = 4;
 pub(super) const RENEW: u8 = 5;
+pub(super) const REBIND: u8 = 6;
 pub(super) const REPLY: u8 = 7;
 pub(super) const RELEASE: u8 = 8;
+pub(super) const DECLINE: u8 = 9;
 pub(super) const INFORMATION_REQUEST: u8 = 11;
 
 pub(super) const OPT_CLIENT_ID: u16 = 1;
@@ -36,6 +39,7 @@ pub(super) const OPT_IA_PD: u16 = 25;
 pub(super) const STATUS_SUCCESS: u16 = 0;
 pub(super) const STATUS_NO_ADDRS_AVAIL: u16 = 2;
 pub(super) const STATUS_NO_BINDING: u16 = 3;
+pub(super) const STATUS_NOT_ON_LINK: u16 = 4;
 
 /// Type plus identifier length within the RFC 9915 range.
 pub fn valid_duid(duid: &[u8]) -> bool {
@@ -90,8 +94,11 @@ fn oro_lists(oro: &[u8], code: u16) -> bool {
 pub(super) enum Kind {
     Solicit,
     Request,
+    Confirm,
     Renew,
+    Rebind,
     Release,
+    Decline,
     InformationRequest,
 }
 
@@ -100,8 +107,11 @@ impl Kind {
         Some(match message_type {
             SOLICIT => Self::Solicit,
             REQUEST => Self::Request,
+            CONFIRM => Self::Confirm,
             RENEW => Self::Renew,
+            REBIND => Self::Rebind,
             RELEASE => Self::Release,
+            DECLINE => Self::Decline,
             INFORMATION_REQUEST => Self::InformationRequest,
             _ => return None,
         })
