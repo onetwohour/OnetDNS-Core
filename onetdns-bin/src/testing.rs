@@ -11,6 +11,12 @@ use onetdns_core::MutexExt;
 /// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;
 
+/// Below every default ephemeral range (32768 on Linux, 49152 on Windows and macOS): a caller that
+/// keeps only the address leaves the port free until its server binds it, and in that gap a socket
+/// bound to port 0 or a connection another test opens may take any ephemeral port. Above the ports
+/// development machines commonly serve on, such as this server's own 53 and 8553.
+const TEST_PORTS: std::ops::Range<u16> = 16384..32768;
+
 /// A TCP/UDP socket pair on one port. A port may be taken for either protocol, or on Windows
 /// fall in a Hyper-V reserved range that spans hundreds of ports. Ports are drawn at random,
 /// so such a range costs one attempt rather than its length.
@@ -28,7 +34,8 @@ pub(crate) fn tcp_udp_test_listeners() -> (
         )
     };
     for _ in 0..64 {
-        let port = 49152 + u16::from_ne_bytes(onetdns_core::random_array()) % 16384;
+        let port = TEST_PORTS.start
+            + u16::from_ne_bytes(onetdns_core::random_array()) % TEST_PORTS.len() as u16;
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let listener = match std::net::TcpListener::bind(address) {
             Ok(listener) => listener,
