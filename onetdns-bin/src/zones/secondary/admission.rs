@@ -10,7 +10,7 @@ use super::xfr::{
     encode_xfr_request, PreparedXfrIo, XfrFrame, MAX_AXFR_MESSAGES, MAX_AXFR_WIRE_BYTES,
 };
 use super::SecondaryRefreshJob;
-use crate::zones::tsig;
+use crate::zones::tsig::TsigKeys;
 
 /// Without a byte from the peer for this long, the transfer is cut.
 const SECONDARY_XFR_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -429,7 +429,7 @@ impl SecondaryXfrAdmission {
         job: SecondaryRefreshJob,
         remote_serial: u32,
         current: Option<onetdns_authority::Zone>,
-        tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+        tsig_keys: &TsigKeys,
         timeout: Duration,
     ) -> Result<(), Box<(SecondaryRefreshJob, String)>> {
         if self.pending.len() >= SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT {
@@ -439,7 +439,9 @@ impl SecondaryXfrAdmission {
             )));
         }
         let origin = job.entry.name.clone();
-        let key = tsig::find(tsig_keys, job.entry.tsig_key.as_deref());
+        let key = tsig_keys
+            .find(job.entry.tsig_key.as_deref())
+            .map(Arc::as_ref);
         if job.entry.tsig_key.is_some() && key.is_none() {
             return Err(Box::new((
                 job,

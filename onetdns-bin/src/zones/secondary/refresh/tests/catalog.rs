@@ -51,8 +51,15 @@ fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
     let catalog = catalog_entry("catalog.test", primary);
     let (prepared, reservation) =
         prepared_xfr_io(primary, build_axfr_query(&zone_name("catalog.test")));
-    let outcome =
-        run_prepared_secondary_transfer(&catalog, None, 5, &[], prepared, reservation).unwrap();
+    let outcome = run_prepared_secondary_transfer(
+        &catalog,
+        None,
+        5,
+        &Default::default(),
+        prepared,
+        reservation,
+    )
+    .unwrap();
     server.join().unwrap();
     let SecondaryXferOutcome::Catalog { soa, members } = outcome else {
         panic!("카탈로그 전송은 구성원 목록으로 끝나야 합니다");

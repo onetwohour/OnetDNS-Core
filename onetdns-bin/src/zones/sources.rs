@@ -530,8 +530,14 @@ mod tests {
             zones_dir: Some(dir.clone()),
             ..Config::default()
         };
-        let build =
-            build_zone_store(&config, &[], &[], None, &CatalogSerials::beside(None)).unwrap();
+        let build = build_zone_store(
+            &config,
+            &Default::default(),
+            &[],
+            None,
+            &CatalogSerials::beside(None),
+        )
+        .unwrap();
         for origin in ["kept.test", "gone.test"] {
             let zone = build
                 .store

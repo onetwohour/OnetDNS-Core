@@ -1,6 +1,7 @@
 //! NOTIFY from a primary, which schedules a refresh of the zone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::atomic::AtomicU64;
 
 use onetdns_core::log::sampled;
@@ -45,6 +46,47 @@ impl NotifyKick {
     }
 }
 
+/// Who may send NOTIFY, and the TSIG key each must sign with. Anyone can send NOTIFY from a forged
+/// address, so checking one costs a lookup, not a pass over the configured zones.
+#[derive(Clone, Default)]
+pub struct NotifySources {
+    /// Secondary and catalog zones by canonical name, with their primary.
+    zones: HashMap<Vec<u8>, (IpAddr, Option<Name>)>,
+    /// Catalog members come and go at run time, so a catalog primary may report any zone; the
+    /// refresh task drops zones it does not know. A primary of several catalogs keeps the key of
+    /// the first.
+    catalog_primaries: HashMap<IpAddr, Option<Name>>,
+}
+
+impl NotifySources {
+    pub fn new(
+        zones: impl IntoIterator<Item = (Name, IpAddr, Option<Name>)>,
+        catalog_primaries: impl IntoIterator<Item = (IpAddr, Option<Name>)>,
+    ) -> Self {
+        let mut primaries = HashMap::new();
+        for (primary, key) in catalog_primaries {
+            primaries.entry(primary).or_insert(key);
+        }
+        Self {
+            zones: zones
+                .into_iter()
+                .map(|(zone, primary, key)| (zone.canonical_key(), (primary, key)))
+                .collect(),
+            catalog_primaries: primaries,
+        }
+    }
+
+    /// The key a NOTIFY for `zone` from `source` must carry, or None when `source` may not send it.
+    pub fn expected_key(&self, zone: &Name, source: IpAddr) -> Option<&Option<Name>> {
+        let mut key = [0u8; 255];
+        zone.canonical_key_into(&mut key)
+            .and_then(|key| self.zones.get(key))
+            .filter(|(primary, _)| *primary == source)
+            .map(|(_, key)| key)
+            .or_else(|| self.catalog_primaries.get(&source))
+    }
+}
+
 impl NativeServer {
     /// Accepts NOTIFY only from a configured primary.
     pub(crate) fn handle_notify(&self, request: &Message, ctx: &RequestCtx) -> Option<Message> {
@@ -70,20 +112,9 @@ impl NativeServer {
             m.header.rcode = ResponseCode::FormErr.0;
             return Some(m);
         };
-        let known = authority
-            .notify_secondaries
-            .iter()
-            .find(|(o, p, _)| o.eq_ignore_case(&q.name) && *p == ctx.src.ip())
-            .map(|(origin, _, key)| (origin, key))
-            .or_else(|| {
-                authority
-                    .notify_catalog_primaries
-                    .iter()
-                    .find(|(primary, _)| *primary == ctx.src.ip())
-                    .map(|(_, key)| (&q.name, key))
-            });
-        match known {
-            Some((origin, expected_key)) => {
+        let origin = &q.name;
+        match authority.notify.expected_key(origin, ctx.src.ip()) {
+            Some(expected_key) => {
                 let tsig_ctx =
                     match self.check_tsig(request, ctx.raw, expected_key.is_some(), false) {
                         Ok(context) => context,
@@ -127,7 +158,7 @@ impl NativeServer {
             None => {
                 static UNKNOWN_PRIMARY: AtomicU64 = AtomicU64::new(0);
                 if let Some(count) = sampled(&UNKNOWN_PRIMARY) {
-                    onetdns_core::warn!(event = "authority.notify_unknown_master", zone = %q.name.to_ascii_lower(), src = %ctx.src, count = count, "Ignored DNS NOTIFY from an unknown primary");
+                    onetdns_core::warn!(event = "authority.notify_unknown_master", zone = %origin.to_ascii_lower(), src = %ctx.src, count = count, "Ignored DNS NOTIFY from an unknown primary");
                 }
                 return None;
             }
@@ -154,7 +185,7 @@ mod tests {
         let kick = Arc::new(NotifyKick::default());
         let srv = server("").with_notify_secondaries(Vec::new(), kick.clone());
         srv.edit_authority(|authority| {
-            authority.notify_catalog_primaries = vec![("192.0.2.53".parse().unwrap(), None)];
+            authority.notify = NotifySources::new([], [("192.0.2.53".parse().unwrap(), None)]);
         });
         let mut request = Message::default();
         request.header.opcode = 4;
@@ -185,6 +216,58 @@ mod tests {
         assert!(kick
             .wait_take(Duration::ZERO)
             .contains(&ApName::from_str("member.test").unwrap()));
+    }
+
+    #[test]
+    fn notify_finds_the_zone_without_case_and_only_from_its_primary() {
+        let kick = Arc::new(NotifyKick::default());
+        let srv = server("").with_notify_secondaries(
+            vec![
+                (
+                    ApName::from_str("one.test").unwrap(),
+                    "192.0.2.1".parse().unwrap(),
+                    None,
+                ),
+                (
+                    ApName::from_str("two.test").unwrap(),
+                    "192.0.2.2".parse().unwrap(),
+                    None,
+                ),
+            ],
+            kick.clone(),
+        );
+        let notify = |zone: &str| {
+            let mut request = Message::default();
+            request.header.opcode = 4;
+            request.header.authoritative = true;
+            request.questions.push(onetdns_proto::Question {
+                name: ApName::from_str(zone).unwrap(),
+                qtype: ApRt::SOA,
+                qclass: DnsClass::IN,
+            });
+            let context = RequestCtx {
+                src: "192.0.2.1:53000".parse().unwrap(),
+                transport: RtTransport::Do53Udp,
+                raw: None,
+                client_id: None,
+                authenticated: false,
+                auth_identity: None,
+            };
+            srv.handle(&request, &context)
+        };
+
+        assert!(
+            notify("ONE.Test").is_some(),
+            "영역 이름은 대소문자를 가리지 않고 찾아야 합니다"
+        );
+        assert!(kick
+            .wait_take(Duration::ZERO)
+            .contains(&ApName::from_str("one.test").unwrap()));
+        assert!(
+            notify("two.test").is_none(),
+            "다른 영역의 프라이머리가 보낸 NOTIFY 는 무시해야 합니다"
+        );
+        assert!(kick.wait_take(Duration::ZERO).is_empty());
     }
 
     #[test]

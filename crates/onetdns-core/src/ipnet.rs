@@ -41,7 +41,7 @@ impl IpNet {
 
 /// Longest-prefix lookup over a fixed list of networks, for lists too long to scan per query.
 /// Among equal networks the later one wins, as `max_by_key` over the list would pick.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NetIndex {
     /// Per prefix length, longest first: each network with its list position, sorted by network.
     v4: Vec<(u8, Vec<(u32, u32)>)>,

@@ -175,11 +175,7 @@ impl NativeServer {
             return reply(ResponseCode::FormErr.0);
         }
 
-        if !authority
-            .update_allow
-            .iter()
-            .any(|net| net.contains(&ctx.src.ip()))
-        {
+        if !authority.update_allow.contains(&ctx.src.ip()) {
             self.rec(client, Action::Refused, None, None);
             return reply(ResponseCode::Refused.0);
         }
@@ -201,10 +197,11 @@ impl NativeServer {
         if zq.qclass != DnsClass::IN {
             return reply(9);
         }
-        let Some(target) = authority
-            .update_targets
-            .iter()
-            .find(|target| target.origin.eq_ignore_case(&zq.name))
+        let mut zone_key = [0u8; 255];
+        let Some(path) = zq
+            .name
+            .canonical_key_into(&mut zone_key)
+            .and_then(|key| authority.update_targets.get(key))
         else {
             return reply(9);
         };
@@ -264,7 +261,6 @@ impl NativeServer {
             }
         };
         let new_serial = new_zone.soa().serial;
-        let path = &target.file;
         if let Err(error) = install_zone(store_swap, &mut journals, new_zone, replaced, Some(path))
         {
             onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex.to_ascii_lower(), path = %path.display(), %error,

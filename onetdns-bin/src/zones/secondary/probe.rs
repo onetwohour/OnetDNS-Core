@@ -1,12 +1,14 @@
 //! SOA serial queries for many zones over one UDP socket per address family, paced per primary.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_core::unix_now;
+use onetdns_dnssec::tsig::TsigKey;
 
 use super::{SecondaryRefreshJob, XferEntry};
-use crate::zones::tsig;
+use crate::zones::tsig::TsigKeys;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct SecondarySoaProbeKey {
@@ -17,7 +19,7 @@ struct SecondarySoaProbeKey {
 
 struct PendingSecondarySoa {
     job: SecondaryRefreshJob,
-    tsig_key: Option<usize>,
+    tsig_key: Option<Arc<TsigKey>>,
     request_mac: Option<Vec<u8>>,
     sent: std::time::Instant,
     deadline: std::time::Instant,
@@ -154,7 +156,6 @@ impl SecondarySoaProber {
 
     fn receive_socket(
         socket: &std::net::UdpSocket,
-        tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
         now: std::time::Instant,
         pending: &mut HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
         primaries: &mut HashMap<std::net::SocketAddr, Primary>,
@@ -179,7 +180,7 @@ impl SecondarySoaProber {
                 continue;
             };
             let origin = &probe.job.entry.name;
-            let result = match probe.tsig_key.and_then(|index| tsig_keys.get(index)) {
+            let result = match probe.tsig_key.as_deref() {
                 Some(tsig_key) => match onetdns_dnssec::tsig::verify_wire(
                     &wire[..length],
                     tsig_key,
@@ -214,7 +215,7 @@ impl SecondarySoaProber {
     /// their primaries have room. `zones_at` is how many zones a primary serves.
     pub(super) fn poll(
         &mut self,
-        tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+        tsig_keys: &TsigKeys,
         zones_at: impl Fn(std::net::SocketAddr) -> usize,
     ) -> Vec<SecondarySoaProbeResult> {
         let mut completed = Vec::new();
@@ -222,7 +223,6 @@ impl SecondarySoaProber {
         for socket in [&self.ipv4, &self.ipv6].into_iter().flatten() {
             Self::receive_socket(
                 socket,
-                tsig_keys,
                 now,
                 &mut self.pending,
                 &mut self.primaries,
@@ -281,13 +281,12 @@ fn send(
     socket: Option<&std::net::UdpSocket>,
     pending: &mut HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
     job: SecondaryRefreshJob,
-    tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+    tsig_keys: &TsigKeys,
     timeout: Duration,
 ) -> Result<(), Box<(SecondaryRefreshJob, String)>> {
     use onetdns_proto::RecordType;
 
-    let tsig_key = tsig::find(tsig_keys, job.entry.tsig_key.as_deref())
-        .and_then(|wanted| tsig_keys.iter().position(|key| std::ptr::eq(key, wanted)));
+    let tsig_key = tsig_keys.find(job.entry.tsig_key.as_deref()).cloned();
     if job.entry.tsig_key.is_some() && tsig_key.is_none() {
         return Err(Box::new((
             job,
@@ -311,7 +310,7 @@ fn send(
 
     let mut query = onetdns_proto::Message::query(key.id, job.entry.name.clone(), RecordType::SOA);
     query.header.recursion_desired = false;
-    let request_mac = match tsig_key.and_then(|index| tsig_keys.get(index)) {
+    let request_mac = match tsig_key.as_deref() {
         Some(tsig_key) => {
             match onetdns_dnssec::tsig::sign_message(&mut query, tsig_key, unix_now(), None) {
                 Ok(mac) => Some(mac),

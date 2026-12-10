@@ -280,55 +280,46 @@ pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::Authority
             Ok((origin, load_zone_signer(zone)?))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let notify_secondaries = cfg
-        .secondary
-        .iter()
-        .chain(&cfg.catalog)
-        .filter_map(|s| {
+    let key_name = |name: Option<&str>| tsig_keys.find(name).map(|key| key.name.clone());
+    let notify = native::NotifySources::new(
+        cfg.secondary.iter().chain(&cfg.catalog).filter_map(|zone| {
             Some((
-                onetdns_proto::Name::from_str(&s.origin).ok()?,
-                s.primary?,
-                tsig::find(&tsig_keys, s.tsig_key.as_deref()).map(|key| key.name.clone()),
+                onetdns_proto::Name::from_str(&zone.origin).ok()?,
+                zone.primary?,
+                key_name(zone.tsig_key.as_deref()),
             ))
-        })
-        .collect();
-    let notify_catalog_primaries = cfg
-        .catalog
+        }),
+        cfg.catalog
+            .iter()
+            .filter_map(|catalog| Some((catalog.primary?, key_name(catalog.tsig_key.as_deref())))),
+    );
+    let update_targets = cfg
+        .zones
         .iter()
-        .filter_map(|catalog| {
-            Some((
-                catalog.primary?,
-                tsig::find(&tsig_keys, catalog.tsig_key.as_deref()).map(|key| key.name.clone()),
-            ))
+        .map(|zone| {
+            let file = zone
+                .file
+                .clone()
+                .ok_or_else(|| format!("DNS zone '{}' has no file setting", zone.origin))?;
+            let origin = if zone.origin.is_empty() {
+                "."
+            } else {
+                zone.origin.as_str()
+            };
+            let origin = onetdns_proto::Name::from_str(origin)
+                .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
+            Ok((origin.canonical_key(), file))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     Ok(native::AuthoritySettings {
-        xfr_allow: cfg.xfr_allow.clone(),
+        xfr_allow: onetdns_core::NetIndex::new(&cfg.xfr_allow),
         tsig_keys,
         xfr_tsig_required: cfg.xfr_tsig_required,
-        update_allow: cfg.update_allow.clone(),
+        update_allow: onetdns_core::NetIndex::new(&cfg.update_allow),
         update_policy: build_update_policy(cfg)?,
         update_tsig_required: cfg.update_tsig_required,
-        update_targets: cfg
-            .zones
-            .iter()
-            .map(|zone| {
-                let file = zone
-                    .file
-                    .clone()
-                    .ok_or_else(|| format!("DNS zone '{}' has no file setting", zone.origin))?;
-                let origin = if zone.origin.is_empty() {
-                    "."
-                } else {
-                    zone.origin.as_str()
-                };
-                let origin = onetdns_proto::Name::from_str(origin)
-                    .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
-                Ok(native::UpdateTarget { origin, file })
-            })
-            .collect::<Result<_, String>>()?,
-        notify_secondaries,
-        notify_catalog_primaries,
+        update_targets,
+        notify,
         zone_signers,
     })
 }

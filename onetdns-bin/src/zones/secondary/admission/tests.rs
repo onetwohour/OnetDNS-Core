@@ -47,7 +47,7 @@ fn forced_axfr_retry_ignores_the_ixfr_base_zone() {
             job(false),
             41,
             Some(current.clone()),
-            &[],
+            &Default::default(),
             Duration::from_millis(50),
         )
         .map_err(|error| error.1.clone())
@@ -61,7 +61,13 @@ fn forced_axfr_retry_ignores_the_ixfr_base_zone() {
 
     let mut admission = SecondaryXfrAdmission::default();
     admission
-        .start(job(true), 41, Some(current), &[], Duration::from_millis(50))
+        .start(
+            job(true),
+            41,
+            Some(current),
+            &Default::default(),
+            Duration::from_millis(50),
+        )
         .map_err(|error| error.1.clone())
         .unwrap();
     assert_eq!(

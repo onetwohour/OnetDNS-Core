@@ -43,10 +43,7 @@ impl NativeServer {
         }
         let client = self.identify(ctx);
         if self.acl.check(&client) != AclDecision::Allow
-            || !authority
-                .xfr_allow
-                .iter()
-                .any(|network| network.contains(&ctx.src.ip()))
+            || !authority.xfr_allow.contains(&ctx.src.ip())
         {
             return None;
         }
@@ -126,11 +123,7 @@ impl NativeServer {
             .unwrap_or(ApRt(252));
 
         let store = self.xfr_store.as_ref()?.load();
-        if !authority
-            .xfr_allow
-            .iter()
-            .any(|net| net.contains(&ctx.src.ip()))
-        {
+        if !authority.xfr_allow.contains(&ctx.src.ip()) {
             static NOT_ALLOWED: AtomicU64 = AtomicU64::new(0);
             if let Some(count) = sampled(&NOT_ALLOWED) {
                 onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "not_in_xfr_allow", count = count, "Refused zone transfer from an address that is not allowed");

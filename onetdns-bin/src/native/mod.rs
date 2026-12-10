@@ -7,7 +7,7 @@
 //! cache-hit UDP queries without parsing and simple queries for this server's zones without
 //! assembly; any feature that changes the response turns them off.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -36,7 +36,7 @@ mod query;
 mod response;
 
 use authority::AuthorityWirePath;
-pub(crate) use authority::{NotifyKick, UpdateRule, ZoneJournal};
+pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
 pub(crate) use query::RelayAdmission;
 pub(crate) use response::{
     block_rcode, error_resp, local_only_negative_response, rcode_str, rdata_brief,
@@ -958,33 +958,23 @@ pub struct NativeServer {
     authority_wire_path: Option<AuthorityWirePath>,
 }
 
-#[derive(Clone)]
-/// A zone accepting dynamic updates, bound to the file it saves to. A zone taking updates with
-/// nowhere to save them would lose the changes on reload, so that state cannot be built. Zones from
-/// sources other than files need their own write path and do not go here.
-pub struct UpdateTarget {
-    pub origin: ApName,
-    pub file: std::path::PathBuf,
-}
-
 #[derive(Clone, Default)]
 /// Authority settings swapped as one set: when the zone list changes, transfer ranges, signing
 /// keys, updatable zones, and save paths change together, and swapping them one by one would serve
 /// requests from a mismatched mix.
 pub struct AuthoritySettings {
-    pub xfr_allow: Vec<IpNet>,
-    pub tsig_keys: Vec<onetdns_dnssec::tsig::TsigKey>,
+    pub xfr_allow: onetdns_core::NetIndex,
+    pub tsig_keys: crate::zones::tsig::TsigKeys,
     pub xfr_tsig_required: bool,
-    pub update_allow: Vec<IpNet>,
+    pub update_allow: onetdns_core::NetIndex,
     pub update_policy: Vec<UpdateRule>,
     pub update_tsig_required: bool,
-    pub update_targets: Vec<UpdateTarget>,
-    /// Zone, primary, and expected TSIG key.
-    pub notify_secondaries: Vec<(ApName, IpAddr, Option<ApName>)>,
-    /// Catalog primaries and expected TSIG keys. Member zones found through a catalog come and go
-    /// at run time, so NOTIFY from these primaries is accepted without knowing the zone name in
-    /// advance, and the refresh task drops zones it does not know.
-    pub notify_catalog_primaries: Vec<(IpAddr, Option<ApName>)>,
+    /// Zones accepting dynamic updates, by canonical name, with the file each saves to. A zone
+    /// taking updates with nowhere to save them would lose the changes on reload, so that state
+    /// cannot be built. Zones from sources other than files need their own write path and do not
+    /// go here.
+    pub update_targets: std::collections::HashMap<Vec<u8>, std::path::PathBuf>,
+    pub notify: NotifySources,
     pub zone_signers: Vec<(ApName, crate::zones::signing::ZoneSigningCtx)>,
 }
 
@@ -1151,10 +1141,10 @@ impl NativeServer {
     #[cfg(test)]
     pub fn with_notify_secondaries(
         mut self,
-        secondaries: Vec<(ApName, IpAddr, Option<ApName>)>,
+        secondaries: Vec<(ApName, std::net::IpAddr, Option<ApName>)>,
         kick: Arc<NotifyKick>,
     ) -> Self {
-        self.edit_authority(|a| a.notify_secondaries = secondaries);
+        self.edit_authority(|a| a.notify = NotifySources::new(secondaries, []));
         self.notify_kick = kick;
         self
     }
@@ -1214,7 +1204,7 @@ impl NativeServer {
         allow: Vec<IpNet>,
     ) -> Self {
         self.xfr_store = Some(store);
-        self.edit_authority(|a| a.xfr_allow = allow);
+        self.edit_authority(|a| a.xfr_allow = onetdns_core::NetIndex::new(&allow));
         self
     }
 
@@ -1222,7 +1212,7 @@ impl NativeServer {
     /// When required, unsigned requests are rejected.
     pub fn with_tsig(self, keys: Vec<onetdns_dnssec::tsig::TsigKey>, required: bool) -> Self {
         self.edit_authority(|a| {
-            a.tsig_keys = keys;
+            a.tsig_keys = keys.into_iter().collect();
             a.xfr_tsig_required = required;
         });
         self
@@ -1233,12 +1223,15 @@ impl NativeServer {
         self,
         allow: Vec<IpNet>,
         tsig_required: bool,
-        targets: Vec<UpdateTarget>,
+        targets: Vec<(ApName, std::path::PathBuf)>,
     ) -> Self {
         self.edit_authority(|a| {
-            a.update_allow = allow;
+            a.update_allow = onetdns_core::NetIndex::new(&allow);
             a.update_tsig_required = tsig_required;
-            a.update_targets = targets;
+            a.update_targets = targets
+                .into_iter()
+                .map(|(origin, file)| (origin.canonical_key(), file))
+                .collect();
         });
         self
     }

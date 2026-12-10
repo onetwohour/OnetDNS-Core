@@ -13,7 +13,7 @@ fn probe_soa_serial(
         tsig_key: key.as_ref().map(|key| key.name.to_ascii_lower()),
         ..zone_entry(origin, address)
     };
-    let keys: Vec<_> = key.into_iter().collect();
+    let keys: crate::zones::tsig::TsigKeys = key.into_iter().collect();
     let mut prober =
         SecondarySoaProber::new(std::slice::from_ref(&entry), Duration::from_secs(1)).unwrap();
     prober.start(SecondaryRefreshJob::new(Arc::new(entry), true));
@@ -23,7 +23,7 @@ fn probe_soa_serial(
 /// The prober's next finished query.
 fn next_result(
     prober: &mut SecondarySoaProber,
-    keys: &[onetdns_dnssec::tsig::TsigKey],
+    keys: &crate::zones::tsig::TsigKeys,
     zones: usize,
 ) -> SecondarySoaProbeResult {
     let limit = std::time::Instant::now() + Duration::from_secs(3);
@@ -130,7 +130,7 @@ fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
     prober.start(job("notified.test", quiet, true));
     prober.start(job("elsewhere.test", answering, false));
 
-    let answered = next_result(&mut prober, &[], 4);
+    let answered = next_result(&mut prober, &Default::default(), 4);
     assert_eq!(
         (answered.job.entry.name.to_ascii_lower(), answered.result),
         ("elsewhere.test".to_string(), Ok(1)),
@@ -148,7 +148,7 @@ fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
         "첫 답이 오기 전에는 프라이머리마다 하나씩만 보냅니다"
     );
 
-    let timed_out = next_result(&mut prober, &[], 4);
+    let timed_out = next_result(&mut prober, &Default::default(), 4);
     assert_eq!(timed_out.job.entry.name.to_ascii_lower(), "notified.test");
     assert!(timed_out.result.is_err());
     assert_eq!(
@@ -180,7 +180,7 @@ fn a_query_that_cannot_be_sent_fails_at_once_and_takes_no_place() {
     prober.start(job("next.test", quiet, false));
 
     let failed: Vec<_> = prober
-        .poll(&[], |_| 2)
+        .poll(&Default::default(), |_| 2)
         .into_iter()
         .map(|probe| (probe.job.entry.name.to_ascii_lower(), probe.result.is_err()))
         .collect();
@@ -204,7 +204,7 @@ fn the_first_answer_opens_the_window() {
     for index in 0..5 {
         prober.start(job(&format!("z{index}.test"), primary, false));
     }
-    let first = next_result(&mut prober, &[], usize::MAX);
+    let first = next_result(&mut prober, &Default::default(), usize::MAX);
     assert_eq!(first.result, Ok(1));
     assert_eq!(
         prober.pending.len(),
@@ -218,7 +218,7 @@ fn the_first_answer_opens_the_window() {
             std::time::Instant::now() < limit,
             "시리얼 확인이 끝나지 않았습니다"
         );
-        rest.extend(prober.poll(&[], |_| usize::MAX));
+        rest.extend(prober.poll(&Default::default(), |_| usize::MAX));
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(rest.iter().all(|probe| probe.result == Ok(1)));
@@ -237,7 +237,7 @@ fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
             .unwrap();
     prober.start(job("asked.test", quiet, false));
     prober.start(job("waiting.test", quiet, false));
-    assert!(prober.poll(&[], |_| 2).is_empty());
+    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
     assert_eq!(asked(&silent), "asked.test");
 
     prober.retain(|_| false);
@@ -247,7 +247,7 @@ fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
         "빠진 영역은 질의와 대기열에서 모두 빠집니다"
     );
     prober.start(job("next.test", quiet, false));
-    assert!(prober.poll(&[], |_| 1).is_empty());
+    assert!(prober.poll(&Default::default(), |_| 1).is_empty());
     assert_eq!(
         asked(&silent),
         "next.test",
@@ -452,7 +452,10 @@ fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
     let mut prober =
         SecondarySoaProber::new(std::slice::from_ref(&entry), Duration::from_secs(1)).unwrap();
     prober.start(SecondaryRefreshJob::new(Arc::new(entry), true));
-    assert_eq!(next_result(&mut prober, &[], 1).result, Ok(42));
+    assert_eq!(
+        next_result(&mut prober, &Default::default(), 1).result,
+        Ok(42)
+    );
     assert_eq!(prober.len(), 0);
     server.join().unwrap();
 }

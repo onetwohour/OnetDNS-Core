@@ -124,7 +124,7 @@ impl ZoneState {
     pub(crate) fn start(
         cfg: &Config,
         config_path: Option<&std::path::Path>,
-        tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+        tsig_keys: &tsig::TsigKeys,
         shutdown: &Arc<std::sync::atomic::AtomicBool>,
         service_cleanup: &ServiceCleanup,
     ) -> BoxResult<Self> {

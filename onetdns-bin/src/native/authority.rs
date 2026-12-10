@@ -8,7 +8,7 @@ mod update;
 mod xfr;
 
 pub use journal::ZoneJournal;
-pub use notify::NotifyKick;
+pub use notify::{NotifyKick, NotifySources};
 pub use update::UpdateRule;
 
 use std::sync::atomic::Ordering;

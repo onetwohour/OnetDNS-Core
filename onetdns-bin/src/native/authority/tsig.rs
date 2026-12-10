@@ -13,7 +13,7 @@ use crate::native::response::{edns_error_resp, error_resp};
 use crate::native::NativeServer;
 
 /// The key a request was verified with; the response must be signed with the same key.
-pub(super) type TsigContext = (TsigKey, VerifiedTsig);
+pub(super) type TsigContext = (std::sync::Arc<TsigKey>, VerifiedTsig);
 
 impl NativeServer {
     /// With `replay_protected`, each signature is accepted only once.
@@ -45,8 +45,7 @@ impl NativeServer {
             return Err(form_err());
         };
         let authority = self.authority.load();
-        let Some(key) = crate::zones::tsig::find_name(&authority.tsig_keys, &key_name).cloned()
-        else {
+        let Some(key) = authority.tsig_keys.get(&key_name).cloned() else {
             return Err(unsigned(UnsignedTsigError::BadKey));
         };
         let Some(wire) = raw else {

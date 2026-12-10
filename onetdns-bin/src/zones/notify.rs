@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use onetdns_core::MutexExt;
 
-use super::tsig;
+use super::tsig::TsigKeys;
 
 #[derive(Clone)]
 struct NotifyRuntimeTarget {
     address: std::net::SocketAddr,
-    tsig_key: Option<onetdns_dnssec::tsig::TsigKey>,
+    tsig_key: Option<Arc<onetdns_dnssec::tsig::TsigKey>>,
 }
 
 #[derive(Clone, Copy)]
@@ -419,7 +419,7 @@ fn spawn_notify_worker(
 
 pub(crate) fn start_notify_dispatcher(
     configured: &[onetdns_config::NotifyTarget],
-    tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+    tsig_keys: &TsigKeys,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<(NotifySender, Option<std::thread::JoinHandle<()>>)> {
     let targets = notify_runtime_targets(configured, tsig_keys)
@@ -436,7 +436,7 @@ impl NotifyTargets {
     /// target unsigned notifications.
     pub(crate) fn from_config(
         configured: &[onetdns_config::NotifyTarget],
-        tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+        tsig_keys: &TsigKeys,
     ) -> Result<Self, String> {
         notify_runtime_targets(configured, tsig_keys).map(Self)
     }
@@ -444,20 +444,18 @@ impl NotifyTargets {
 
 fn notify_runtime_targets(
     configured: &[onetdns_config::NotifyTarget],
-    tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+    tsig_keys: &TsigKeys,
 ) -> Result<Vec<NotifyRuntimeTarget>, String> {
     configured
         .iter()
         .map(|target| {
             let tsig_key = match &target.tsig_key {
-                Some(name) => {
-                    Some(tsig::find(tsig_keys, Some(name)).cloned().ok_or_else(|| {
-                        format!(
-                            "Could not find TSIG key '{}' for NOTIFY target '{}'",
-                            target.address, name
-                        )
-                    })?)
-                }
+                Some(name) => Some(tsig_keys.find(Some(name)).cloned().ok_or_else(|| {
+                    format!(
+                        "Could not find TSIG key '{}' for NOTIFY target '{}'",
+                        name, target.address
+                    )
+                })?),
                 None => None,
             };
             Ok(NotifyRuntimeTarget {
@@ -564,7 +562,7 @@ mod tests {
         let (sender, worker) = spawn_notify_worker(
             vec![NotifyRuntimeTarget {
                 address: receiver.local_addr().unwrap(),
-                tsig_key: Some(key.clone()),
+                tsig_key: Some(Arc::new(key.clone())),
             }],
             NotifyRetryPolicy {
                 initial: Duration::from_millis(300),
@@ -654,7 +652,7 @@ mod tests {
         let (sender, worker) = spawn_notify_worker(
             vec![NotifyRuntimeTarget {
                 address: receiver.local_addr().unwrap(),
-                tsig_key: Some(key.clone()),
+                tsig_key: Some(Arc::new(key.clone())),
             }],
             NotifyRetryPolicy {
                 initial: Duration::from_millis(300),
@@ -715,7 +713,7 @@ mod tests {
         .unwrap();
         let targets = [NotifyRuntimeTarget {
             address: "127.0.0.1:5300".parse().unwrap(),
-            tsig_key: Some(key.clone()),
+            tsig_key: Some(Arc::new(key.clone())),
         }];
         let origin = onetdns_proto::Name::from_str("ack-id.test").unwrap();
         let outstanding =

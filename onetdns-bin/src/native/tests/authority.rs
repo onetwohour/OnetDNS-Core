@@ -857,6 +857,21 @@ fn axfr_large_zone_streams_multiple_envelopes() {
         );
     }
 
+    let outside = RequestCtx {
+        src: "192.0.2.9:5555".parse().unwrap(),
+        ..tcp.clone()
+    };
+    assert_eq!(
+        srv.handle_preencoded_stream(&axfr, &outside, &mut cached_writer, &mut |_| true),
+        None,
+        "허용하지 않은 주소에는 미리 만든 영역 전송을 보내지 않아야 합니다"
+    );
+    assert_eq!(
+        srv.handle(&axfr, &outside).unwrap().header.rcode,
+        ResponseCode::Refused.0,
+        "허용하지 않은 주소의 영역 전송은 거절해야 합니다"
+    );
+
     srv.rate_limiters.push(Arc::new(ActivePermitLimiter));
     assert_eq!(
         srv.handle_preencoded_stream(&axfr, &tcp, &mut cached_writer, &mut |_| true),

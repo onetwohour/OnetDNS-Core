@@ -8,7 +8,7 @@ use super::catalog::{catalog_zone, CatalogSerials};
 use super::secondary::load_secondary_cache;
 use super::signing::{sign_authority_zone, ZoneSigningCtx};
 use super::sources::{zone_source_specs, ZoneSourceSpec};
-use super::tsig;
+use super::tsig::TsigKeys;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 
 pub(crate) struct ZoneBuild {
@@ -21,7 +21,7 @@ pub(crate) struct ZoneBuild {
 /// `current` is the running store: a source that cannot be read keeps the zones it gave there.
 pub(crate) fn build_zone_store(
     cfg: &Config,
-    tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+    tsig_keys: &TsigKeys,
     zone_signers: &[(onetdns_proto::Name, ZoneSigningCtx)],
     current: Option<&onetdns_authority::ZoneStore>,
     catalog_serials: &CatalogSerials,
@@ -107,7 +107,7 @@ fn configured_zone(
 fn saved_secondary_zone(
     secondary: &onetdns_config::SecondaryZone,
     cfg: &Config,
-    tsig_keys: &[onetdns_dnssec::tsig::TsigKey],
+    tsig_keys: &TsigKeys,
 ) -> Option<onetdns_authority::Zone> {
     let Some(primary) = secondary.primary else {
         onetdns_core::warn!(event = "authority.secondary_no_primary", origin = %secondary.origin, "Skipped a secondary zone that has no primary server");
@@ -117,7 +117,7 @@ fn saved_secondary_zone(
         onetdns_core::error!(event = "authority.secondary_name_invalid", origin = %secondary.origin, "Invalid secondary DNS zone name");
         return None;
     };
-    let key = tsig::find(tsig_keys, secondary.tsig_key.as_deref());
+    let key = tsig_keys.find(secondary.tsig_key.as_deref());
     if secondary.tsig_key.is_some() && key.is_none() {
         onetdns_core::error!(event = "authority.secondary_tsig_missing", origin = %secondary.origin, "Skipped a secondary zone whose TSIG key was not found");
         return None;
@@ -147,14 +147,14 @@ mod tests {
             ..Default::default()
         });
         let serials = CatalogSerials::beside(None);
-        assert!(build_zone_store(&config, &[], &[], None, &serials).is_err());
+        assert!(build_zone_store(&config, &Default::default(), &[], None, &serials).is_err());
 
         config.zones[0].file = Some(std::env::temp_dir().join(format!(
             "onetdns-missing-zone-{}-{}.zone",
             std::process::id(),
             line!()
         )));
-        assert!(build_zone_store(&config, &[], &[], None, &serials).is_err());
+        assert!(build_zone_store(&config, &Default::default(), &[], None, &serials).is_err());
     }
 
     #[test]
@@ -174,9 +174,15 @@ mod tests {
         });
 
         let started = std::time::Instant::now();
-        let store = build_zone_store(&config, &[], &[], None, &CatalogSerials::beside(None))
-            .unwrap()
-            .store;
+        let store = build_zone_store(
+            &config,
+            &Default::default(),
+            &[],
+            None,
+            &CatalogSerials::beside(None),
+        )
+        .unwrap()
+        .store;
         assert!(started.elapsed() < Duration::from_millis(500));
         assert!(store.is_empty());
         let mut wire = [0u8; 512];
@@ -205,7 +211,7 @@ mod tests {
         ]);
         let build = build_zone_store(
             &config,
-            &[],
+            &Default::default(),
             &[],
             Some(&running),
             &CatalogSerials::beside(None),
@@ -240,8 +246,14 @@ mod tests {
             catalog_serve: Some("catalog.test".to_string()),
             ..Config::default()
         };
-        let build =
-            build_zone_store(&config, &[], &[], None, &CatalogSerials::beside(None)).unwrap();
+        let build = build_zone_store(
+            &config,
+            &Default::default(),
+            &[],
+            None,
+            &CatalogSerials::beside(None),
+        )
+        .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let catalog = build
             .store

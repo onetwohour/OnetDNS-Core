@@ -100,7 +100,13 @@ fn axfr_progress_extends_the_total_deadline() {
     );
     let mut admission = SecondaryXfrAdmission::default();
     admission
-        .start(job, 1, None, &[], Duration::from_millis(400))
+        .start(
+            job,
+            1,
+            None,
+            &Default::default(),
+            Duration::from_millis(400),
+        )
         .map_err(|error| error.1.clone())
         .unwrap();
     let started = std::time::Instant::now();
@@ -134,7 +140,7 @@ fn axfr_progress_extends_the_total_deadline() {
         &job.entry,
         current.as_ref(),
         remote_serial,
-        &[],
+        &Default::default(),
         io,
         reservation,
     )
@@ -210,9 +216,15 @@ fn ixfr_notimp_asks_the_coordinator_for_a_full_transfer() {
     let (address, server) = xfr_rcode_server(onetdns_proto::ResponseCode::NotImp.0);
     let entry = zone_entry("ix-notimp.test", address);
     let (prepared, reservation) = prepared_xfr_io(address, build_ixfr_query(&current).unwrap());
-    let outcome =
-        run_prepared_secondary_transfer(&entry, Some(&current), 31, &[], prepared, reservation)
-            .unwrap();
+    let outcome = run_prepared_secondary_transfer(
+        &entry,
+        Some(&current),
+        31,
+        &Default::default(),
+        prepared,
+        reservation,
+    )
+    .unwrap();
     server.join().unwrap();
     assert!(matches!(
         outcome,
@@ -262,7 +274,7 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
-        Vec::new(),
+        Default::default(),
         store,
         Arc::default(),
         kick.clone(),
@@ -311,7 +323,7 @@ fn the_running_task_checks_a_notified_zone_at_once() {
     let kick = Arc::new(native::NotifyKick::default());
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
-        Vec::new(),
+        Default::default(),
         Arc::new(onetdns_core::SnapshotCell::from_pointee(zones)),
         Arc::default(),
         kick.clone(),
@@ -558,7 +570,7 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
     let kick = Arc::new(native::NotifyKick::default());
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
-        vec![key],
+        [key].into_iter().collect(),
         store.clone(),
         Arc::default(),
         kick.clone(),
@@ -667,7 +679,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
-        Vec::new(),
+        Default::default(),
         store.clone(),
         Arc::default(),
         kick.clone(),
@@ -739,7 +751,7 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
-        Vec::new(),
+        Default::default(),
         store.clone(),
         Arc::default(),
         Arc::new(native::NotifyKick::default()),
@@ -826,7 +838,7 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
     let started = std::time::Instant::now();
     let coordinator = spawn_secondary_refresh_with_timeout(
         &config,
-        Vec::new(),
+        Default::default(),
         store.clone(),
         Arc::default(),
         kick.clone(),
@@ -956,7 +968,7 @@ fn refresh_for(
     Refresh::new(
         entries,
         ZonemdPolicy::of(&Config::default()),
-        Vec::new(),
+        Default::default(),
         Arc::new(SnapshotCell::from_pointee(zones)),
         ZoneJournals::default(),
         NotifySender::disabled(),
@@ -1101,15 +1113,21 @@ fn a_zone_not_held_yet_is_asked_first() {
             std::time::Instant::now() < limit,
             "질의가 끝나지 않았습니다"
         );
-        asked.extend(refresh.prober.poll(&[], |_| 2).into_iter().map(|probe| {
-            let job = probe.job;
-            (
-                job.entry.name.to_ascii_lower(),
-                job.current_serial,
-                job.refresh,
-                job.priority,
-            )
-        }));
+        asked.extend(
+            refresh
+                .prober
+                .poll(&Default::default(), |_| 2)
+                .into_iter()
+                .map(|probe| {
+                    let job = probe.job;
+                    (
+                        job.entry.name.to_ascii_lower(),
+                        job.current_serial,
+                        job.refresh,
+                        job.priority,
+                    )
+                }),
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(

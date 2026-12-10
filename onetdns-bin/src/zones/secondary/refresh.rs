@@ -10,7 +10,6 @@ use std::time::Duration;
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
 use onetdns_core::{unix_now, uptime, MutexExt, SnapshotCell};
-use onetdns_dnssec::tsig::TsigKey;
 use onetdns_proto::{Name, RData, Soa};
 
 use super::admission::{
@@ -29,6 +28,7 @@ use crate::atomic_file::atomic_write;
 use crate::config::SecondaryRestart;
 use crate::threads::JobGroup;
 use crate::zones::notify::NotifySender;
+use crate::zones::tsig::TsigKeys;
 use crate::zones::{
     catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
     ZonemdPolicy,
@@ -91,11 +91,11 @@ fn run_prepared_secondary_transfer(
     entry: &XferEntry,
     current: Option<&Zone>,
     remote_serial: u32,
-    tsig_keys: &[TsigKey],
+    tsig_keys: &TsigKeys,
     prepared: PreparedXfrIo,
     _reservation: XfrBufferReservation,
 ) -> Result<SecondaryXferOutcome, String> {
-    let key = tsig::find(tsig_keys, entry.tsig_key.as_deref());
+    let key = tsig_keys.find(entry.tsig_key.as_deref()).map(Arc::as_ref);
     if entry.tsig_key.is_some() && key.is_none() {
         return Err("Could not find the TSIG key for the secondary zone".to_string());
     }
@@ -149,7 +149,7 @@ struct Refresh {
     journal: ZoneJournals,
     notify: NotifySender,
     zonemd: ZonemdPolicy,
-    tsig_keys: Arc<Vec<TsigKey>>,
+    tsig_keys: Arc<TsigKeys>,
     timeout: Duration,
     schedule: Schedule,
     prober: SecondarySoaProber,
@@ -163,7 +163,7 @@ impl Refresh {
     fn new(
         entries: Vec<XferEntry>,
         zonemd: ZonemdPolicy,
-        tsig_keys: Vec<TsigKey>,
+        tsig_keys: TsigKeys,
         store: Arc<SnapshotCell<ZoneStore>>,
         journal: ZoneJournals,
         notify: NotifySender,
@@ -598,7 +598,7 @@ impl Refresh {
 
 fn spawn_secondary_refresh(
     cfg: &Config,
-    tsig_keys: Vec<TsigKey>,
+    tsig_keys: TsigKeys,
     store: Arc<SnapshotCell<ZoneStore>>,
     journal: ZoneJournals,
     kick: Arc<native::NotifyKick>,
@@ -651,7 +651,7 @@ pub(crate) fn refresh_restart(
 #[allow(clippy::too_many_arguments)]
 fn spawn_secondary_refresh_with_timeout(
     cfg: &Config,
-    tsig_keys: Vec<TsigKey>,
+    tsig_keys: TsigKeys,
     store: Arc<SnapshotCell<ZoneStore>>,
     journal: ZoneJournals,
     kick: Arc<native::NotifyKick>,

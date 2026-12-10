@@ -36,7 +36,7 @@ pub(super) fn admitted_xfr(
     let job = SecondaryRefreshJob::new(Arc::new(zone_entry(origin, address)), true);
     let mut admission = SecondaryXfrAdmission::default();
     admission
-        .start(job, 1, current, &[], timeout)
+        .start(job, 1, current, &Default::default(), timeout)
         .map_err(|error| error.1.clone())?;
     let limit = std::time::Instant::now() + Duration::from_secs(5);
     loop {

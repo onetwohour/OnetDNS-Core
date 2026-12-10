@@ -69,6 +69,47 @@ fn ddns_update_applies_and_bumps_serial() {
 }
 
 #[test]
+fn ddns_finds_the_zone_without_case() {
+    let (store, srv, file) = ddns_server(
+        "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n",
+        "example.com",
+    );
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        client_id: None,
+        authenticated: false,
+        auth_identity: None,
+    };
+    let mut up = Message::default();
+    up.header.opcode = 5;
+    up.questions.push(onetdns_proto::Question {
+        name: ApName::from_str("EXAMPLE.Com").unwrap(),
+        qtype: ApRt::SOA,
+        qclass: DnsClass::IN,
+    });
+    up.authorities.push(ApRecord::new(
+        ApName::from_str("www.example.com").unwrap(),
+        120,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+    ));
+
+    assert_eq!(
+        srv.handle(&up, &tcp).unwrap().header.rcode,
+        ResponseCode::NoError.0,
+        "영역 이름은 대소문자를 가리지 않고 찾아야 합니다"
+    );
+    assert_eq!(store.load().zones().next().unwrap().soa().serial, 2);
+    assert!(
+        std::fs::read_to_string(&file.target.1)
+            .unwrap()
+            .contains("www"),
+        "바뀐 영역은 그 영역의 파일에 저장해야 합니다"
+    );
+}
+
+#[test]
 /// A malformed one getting through would break the zone.
 fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
     let (store, srv, file) = ddns_server(
@@ -148,10 +189,10 @@ fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
         .with_ddns(
             vec!["127.0.0.0/8".parse().unwrap()],
             false,
-            vec![UpdateTarget {
-                origin: ApName::from_str("primary-only.test").unwrap(),
-                file: file.dir.join("primary-only.test.zone"),
-            }],
+            vec![(
+                ApName::from_str("primary-only.test").unwrap(),
+                file.dir.join("primary-only.test.zone"),
+            )],
         );
     update.answers.clear();
     update.authorities.clear();
@@ -190,10 +231,7 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
         .with_ddns(
             vec!["127.0.0.0/8".parse().unwrap()],
             false,
-            vec![UpdateTarget {
-                origin: origin.clone(),
-                file: path.clone(),
-            }],
+            vec![(origin.clone(), path.clone())],
         );
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -244,7 +282,7 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
 /// Deletes the file on drop.
 struct UpdateZoneFile {
     dir: std::path::PathBuf,
-    target: UpdateTarget,
+    target: (ApName, std::path::PathBuf),
 }
 
 impl UpdateZoneFile {
@@ -260,10 +298,7 @@ impl UpdateZoneFile {
         let file = dir.join(format!("{origin}.zone"));
         std::fs::write(&file, text).unwrap();
         let zone = onetdns_authority::source::load_zone_file(&file, origin).unwrap();
-        let target = UpdateTarget {
-            origin: ApName::from_str(origin).unwrap(),
-            file,
-        };
+        let target = (ApName::from_str(origin).unwrap(), file);
         (Self { dir, target }, zone)
     }
 }
