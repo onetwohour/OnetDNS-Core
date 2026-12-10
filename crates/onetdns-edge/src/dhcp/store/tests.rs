@@ -190,6 +190,26 @@ fn reservation_persistence_roundtrip() {
 }
 
 #[test]
+fn the_static_file_lists_assignments_by_address() {
+    let reservations: HashMap<ClientIdentity, (u32, Option<String>)> = (0..32)
+        .map(|index: u8| {
+            let ip = Ipv4Addr::new(192, 168, 1, 200 - index);
+            (identity_for(usize::from(index)), (u32::from(ip), None))
+        })
+        .collect();
+    let addresses: Vec<Ipv4Addr> = reservation_file_text(&reservations)
+        .lines()
+        .skip(1)
+        .map(|line| line.split(' ').nth(1).unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(addresses.len(), 32);
+    assert!(
+        addresses.windows(2).all(|pair| pair[0] < pair[1]),
+        "저장할 때마다 파일의 줄 순서가 바뀌면 안 됩니다"
+    );
+}
+
+#[test]
 /// Saves are written after the pool lock is released, so an older one can reach the file last.
 fn an_older_reservation_save_does_not_undo_a_newer_one() {
     let path =

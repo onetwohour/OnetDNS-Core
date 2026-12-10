@@ -125,6 +125,9 @@ pub struct LeasePool {
     declined: HashMap<u32, u64>,
 
     reservations: HashMap<ClientIdentity, (u32, Option<String>)>,
+    /// In the static file but not applied: the current subnet cannot use the address, or another
+    /// assignment claims it too. Kept so the file keeps them and settings that fit bring them back.
+    unapplied: HashMap<ClientIdentity, (u32, Option<String>)>,
     reserved_names: NameMap<ClientIdentity>,
     address_use: AddressUse,
     static_persist: Option<Arc<OrderedFile>>,
@@ -171,6 +174,7 @@ impl LeasePool {
             offers: HashMap::new(),
             declined: HashMap::new(),
             reservations,
+            unapplied: HashMap::new(),
             reserved_names: NameMap::default(),
             address_use: AddressUse::new(0, 0, 0),
             static_persist: static_persist.map(OrderedFile::new),
@@ -199,6 +203,7 @@ impl LeasePool {
             if let Some(path) = cfg.static_file.as_deref() {
                 if path.exists() {
                     self.reservations = read_reservations(path)?;
+                    self.unapplied.clear();
                 }
             }
             self.static_persist = cfg.static_file.clone().map(OrderedFile::new);
@@ -412,22 +417,37 @@ impl LeasePool {
         Ok(())
     }
 
-    /// Drops overlapping static assignments, leases outside the range, and leases on another
-    /// client's static address.
+    /// Applies the static assignments that fit the current settings and sets the rest aside, then
+    /// drops leases outside the range or on another client's static address.
     fn revalidate_loaded_state(&mut self) {
         let now = unix_now();
-        let mut seen = std::collections::HashSet::new();
-        let invalid_reservations: Vec<ClientIdentity> = self
-            .reservations
-            .iter()
-            .filter_map(|(identity, (ip, _))| {
-                let invalid = self.validate_reservation_ip(*ip).is_err() || !seen.insert(*ip);
-                invalid.then(|| identity.clone())
-            })
-            .collect();
-        for identity in invalid_reservations {
-            self.reservations.remove(&identity);
-            onetdns_core::warn!(event = "dhcp4.static_entry_invalid", identity = %identity.to_text(), "Skipped an invalid DHCP static lease entry");
+        let applied = std::mem::take(&mut self.reservations);
+        let set_aside = std::mem::take(&mut self.unapplied);
+        let mut claims: HashMap<u32, usize> = HashMap::new();
+        for (ip, _) in applied.values().chain(set_aside.values()) {
+            *claims.entry(*ip).or_default() += 1;
+        }
+        let listed = applied
+            .into_iter()
+            .map(|entry| (entry, true))
+            .chain(set_aside.into_iter().map(|entry| (entry, false)));
+        for ((identity, entry), was_applied) in listed {
+            let fits = match claims.get(&entry.0) {
+                // The file does not say which of two assignments to one address it meant.
+                Some(&claimed) if claimed > 1 => Err(format!(
+                    "{} is claimed by another static assignment too",
+                    Ipv4Addr::from(entry.0)
+                )),
+                _ => self.validate_reservation_ip(entry.0),
+            };
+            if let Err(reason) = fits {
+                if was_applied {
+                    onetdns_core::warn!(event = "dhcp4.static_entry_invalid", identity = %identity.to_text(), %reason, "Not applying a DHCP static assignment that does not fit the current settings; the static lease file keeps it");
+                }
+                self.unapplied.insert(identity, entry);
+            } else {
+                self.reservations.insert(identity, entry);
+            }
         }
         let reservation_owners: std::collections::HashMap<u32, ClientIdentity> = self
             .reservations
@@ -581,9 +601,11 @@ impl LeasePool {
         self.reservations.get(identity).map(|(ip, _)| *ip)
     }
 
+    /// Set-aside assignments count too: two claims on one address would set both aside.
     pub(crate) fn is_reserved_by_other(&self, ip: u32, identity: &ClientIdentity) -> bool {
         self.reservations
             .iter()
+            .chain(&self.unapplied)
             .any(|(owner, (reserved, _))| *reserved == ip && owner != identity)
     }
 
@@ -610,12 +632,10 @@ impl LeasePool {
                 Ipv4Addr::from(ip)
             ));
         }
+        let listed = self.reservations.len() + self.unapplied.len();
         if !self.reservations.contains_key(&identity)
-            && !Self::admit_state(
-                &mut self.reservations_limited,
-                "reservations",
-                self.reservations.len(),
-            )
+            && !self.unapplied.contains_key(&identity)
+            && !Self::admit_state(&mut self.reservations_limited, "reservations", listed)
         {
             return Err(format!(
                 "At most {MAX_STATE_ENTRIES} DHCPv4 static assignments are allowed"
@@ -634,6 +654,7 @@ impl LeasePool {
                 self.address_use.vacate(lease.ip);
             }
         }
+        self.unapplied.remove(&identity);
         let previous = self
             .reservations
             .insert(identity.clone(), (ip, hostname.clone()));
@@ -662,18 +683,19 @@ impl LeasePool {
         &mut self,
         identity: &ClientIdentity,
     ) -> Result<ReservationSave, String> {
-        let Some((ip, hostname)) = self.reservations.remove(identity) else {
+        if let Some((ip, hostname)) = self.reservations.remove(identity) {
+            if let Some(name) = hostname {
+                self.reserved_names.remove(&name, identity);
+            }
+            self.address_use.vacate(ip);
+            shrink_if_sparse(&mut self.reservations);
+            self.address_use.shrink_if_sparse();
+        } else if self.unapplied.remove(identity).is_none() {
             return Err(format!(
                 "No static assignment for this client identifier: {}",
                 identity.to_text()
             ));
-        };
-        if let Some(name) = hostname {
-            self.reserved_names.remove(&name, identity);
         }
-        self.address_use.vacate(ip);
-        shrink_if_sparse(&mut self.reservations);
-        self.address_use.shrink_if_sparse();
         Ok(self.stage_reservations())
     }
 
@@ -964,11 +986,11 @@ impl LeasePool {
 
     /// Called under the pool lock, like `take_save`, so concurrent saves land in order.
     fn stage_reservations(&self) -> ReservationSave {
-        ReservationSave(
-            self.static_persist
-                .as_ref()
-                .map(|file| file.stage(reservation_file_text(&self.reservations))),
-        )
+        ReservationSave(self.static_persist.as_ref().map(|file| {
+            file.stage(reservation_file_text(
+                self.reservations.iter().chain(&self.unapplied),
+            ))
+        }))
     }
 }
 

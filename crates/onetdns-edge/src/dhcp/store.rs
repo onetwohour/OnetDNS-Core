@@ -56,11 +56,14 @@ pub(super) fn lease_file_text(leases: &HashMap<ClientIdentity, Lease>) -> String
     text
 }
 
-pub(super) fn reservation_file_text(
-    reservations: &HashMap<ClientIdentity, (u32, Option<String>)>,
+/// One line per assignment, by address, so saving does not reorder the file an operator edits.
+pub(super) fn reservation_file_text<'a>(
+    reservations: impl IntoIterator<Item = (&'a ClientIdentity, &'a (u32, Option<String>))>,
 ) -> String {
+    let mut lines: Vec<_> = reservations.into_iter().collect();
+    lines.sort_unstable_by_key(|(_, (ip, _))| *ip);
     let mut text = String::from(RESERVATION_HEADER);
-    for (identity, (ip, h)) in reservations {
+    for (identity, (ip, h)) in lines {
         text.push_str(&format!("{} {}", identity.to_text(), Ipv4Addr::from(*ip)));
         if let Some(h) = h {
             text.push(' ');

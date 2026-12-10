@@ -295,28 +295,46 @@ fn runtime_dynamic_state_has_one_shared_cardinality_limit() {
 }
 
 #[test]
+/// Set-aside assignments stay in the file, so they count toward the cap the file is read with.
 fn runtime_reservation_state_has_a_hard_cardinality_limit() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
-    pool.reservations.reserve(MAX_STATE_ENTRIES);
+    let half = MAX_STATE_ENTRIES / 2;
+    pool.reservations.reserve(half);
+    pool.unapplied.reserve(MAX_STATE_ENTRIES - half);
     for index in 0..MAX_STATE_ENTRIES {
-        pool.reservations.insert(
+        let listed = if index < half {
+            &mut pool.reservations
+        } else {
+            &mut pool.unapplied
+        };
+        listed.insert(
             identity_for(index),
             (u32::from(Ipv4Addr::new(10, 0, 0, 1)), None),
         );
     }
     pool.rebuild_indexes();
+    let listed = |pool: &LeasePool| pool.reservations.len() + pool.unapplied.len();
 
     let valid_ip = u32::from(Ipv4Addr::new(192, 168, 1, 50));
     assert!(pool
         .add_reservation(identity_for(MAX_STATE_ENTRIES), valid_ip, None)
         .is_err());
-    assert_eq!(pool.reservations.len(), MAX_STATE_ENTRIES);
+    assert_eq!(listed(&pool), MAX_STATE_ENTRIES);
 
     assert!(pool
         .add_reservation(identity_for(0), valid_ip, Some("updated".into()))
         .is_ok());
-    assert_eq!(pool.reservations.len(), MAX_STATE_ENTRIES);
+    assert!(
+        pool.add_reservation(
+            identity_for(MAX_STATE_ENTRIES - 1),
+            u32::from(Ipv4Addr::new(192, 168, 1, 51)),
+            None
+        )
+        .is_ok(),
+        "따로 둔 예약을 바꾸는 것은 새 예약이 아니므로 상한에 걸리지 않아야 합니다"
+    );
+    assert_eq!(listed(&pool), MAX_STATE_ENTRIES);
 }
 
 #[test]
@@ -849,6 +867,150 @@ fn reconfigure_reads_the_new_reservation_file() {
     assert!(pool.reservation_ip(&identity).is_some());
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&broken);
+}
+
+/// The test settings moved to 10.0.0.0/24, where no 192.168.1.0/24 assignment fits.
+fn moved(mut c: DhcpConfig) -> DhcpConfig {
+    c.server_ip = Ipv4Addr::new(10, 0, 0, 1);
+    c.router = Ipv4Addr::new(10, 0, 0, 1);
+    c.range_start = Ipv4Addr::new(10, 0, 0, 100);
+    c.range_end = Ipv4Addr::new(10, 0, 0, 102);
+    c
+}
+
+fn static_file(name: &str, text: &str) -> std::path::PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("onetdns-static-{name}-{}.txt", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+/// The operator edits the file, so settings an assignment no longer fits leave it in the file, and
+/// settings that fit again bring it back.
+fn static_assignments_that_do_not_fit_stay_in_the_file() {
+    let printer = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
+    let camera = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 2]);
+    let listed = format!(
+        "{RESERVATION_HEADER}{} 192.168.1.50 printer\n{} 192.168.1.60\n",
+        printer.to_text(),
+        camera.to_text()
+    );
+    let mut home = cfg();
+    home.static_file = Some(static_file("aside", &listed));
+    let away = moved(home.clone());
+    let file = || std::fs::read_to_string(home.static_file.as_ref().unwrap()).unwrap();
+
+    let mut pool = LeasePool::new(&home);
+    pool.reconfigure(&away).unwrap().write().unwrap();
+    assert_eq!(
+        pool.reservation_ip(&printer),
+        None,
+        "서브넷 밖 예약을 적용했습니다"
+    );
+    assert!(pool.reservations().is_empty());
+    assert!(pool
+        .allocate(&printer)
+        .is_some_and(|ip| pool.in_dynamic_range(ip)));
+    assert_eq!(file(), listed, "맞지 않는 예약도 파일에는 남아야 합니다");
+
+    assert!(LeasePool::new(&away).reservations().is_empty());
+    assert_eq!(
+        file(),
+        listed,
+        "맞지 않는 예약으로 시작해도 파일에서 지우면 안 됩니다"
+    );
+
+    pool.reconfigure(&home).unwrap().write().unwrap();
+    assert_eq!(
+        pool.reservation_ip(&printer),
+        Some(u32::from(Ipv4Addr::new(192, 168, 1, 50))),
+        "설정을 되돌리면 예약을 다시 적용해야 합니다"
+    );
+    assert_eq!(pool.reservations().len(), 2);
+    let _ = std::fs::remove_file(home.static_file.as_ref().unwrap());
+}
+
+#[test]
+/// The file does not say which of two assignments to one address it meant, so neither is applied
+/// and no third client gets the address; each can still be changed or removed.
+fn two_static_assignments_to_one_address_are_both_set_aside() {
+    let first = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
+    let second = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 2]);
+    let other = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 3]);
+    let mut c = cfg();
+    let path = static_file(
+        "twice",
+        &format!(
+            "{RESERVATION_HEADER}{} 192.168.1.50\n{} 192.168.1.50\n{} 192.168.1.60\n",
+            first.to_text(),
+            second.to_text(),
+            other.to_text()
+        ),
+    );
+    c.static_file = Some(path.clone());
+    let mut pool = LeasePool::new(&c);
+    assert_eq!(
+        (pool.reservation_ip(&first), pool.reservation_ip(&second)),
+        (None, None),
+        "같은 주소를 가진 두 예약 가운데 하나를 골라 적용했습니다"
+    );
+    assert!(pool.reservation_ip(&other).is_some());
+    let shared = u32::from(Ipv4Addr::new(192, 168, 1, 50));
+    assert!(
+        pool.add_reservation(
+            ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 4]),
+            shared,
+            None
+        )
+        .is_err(),
+        "따로 둔 예약의 주소를 다른 기기에 예약하면 안 됩니다"
+    );
+
+    pool.remove_reservation(&first).unwrap().write().unwrap();
+    let elsewhere = u32::from(Ipv4Addr::new(192, 168, 1, 70));
+    pool.add_reservation(second.clone(), elsewhere, None)
+        .unwrap()
+        .write()
+        .unwrap();
+    assert_eq!(pool.reservation_ip(&second), Some(elsewhere));
+    let saved = read_reservations(&path).unwrap();
+    assert_eq!(
+        (saved.len(), saved.get(&second).map(|(ip, _)| *ip)),
+        (2, Some(elsewhere)),
+        "따로 둔 예약을 지우거나 바꾼 결과가 파일에 그대로 남아야 합니다"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_new_static_file_does_not_take_the_old_files_set_aside_assignments() {
+    let printer = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
+    let camera = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 2]);
+    let old_text = format!("{RESERVATION_HEADER}{} 192.168.1.50\n", printer.to_text());
+    let new_text = format!("{RESERVATION_HEADER}{} 10.0.0.50\n", camera.to_text());
+    let mut c = moved(cfg());
+    c.static_file = Some(static_file("old", &old_text));
+    let mut pool = LeasePool::new(&c);
+    let old = c
+        .static_file
+        .replace(static_file("new", &new_text))
+        .unwrap();
+    pool.reconfigure(&c).unwrap().write().unwrap();
+
+    let new = c.static_file.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&new).unwrap(),
+        new_text,
+        "이전 파일에서 따로 둔 예약을 새 파일에 적었습니다"
+    );
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), old_text);
+    assert_eq!(
+        pool.reservation_ip(&camera),
+        Some(u32::from(Ipv4Addr::new(10, 0, 0, 50)))
+    );
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::remove_file(&new);
 }
 
 #[test]
