@@ -6,6 +6,7 @@ pub(crate) use onetdns_core::fs::{
 };
 
 use onetdns_core::fs::read_bytes_limited;
+use zeroize::Zeroizing;
 
 use crate::LOCAL_CA_MAX_BYTES;
 
@@ -15,8 +16,8 @@ pub(crate) use onetdns_core::fs::restrict_to_owner as harden_windows_secret_acl;
 #[derive(Clone)]
 /// A file as it was before a change, to put back if the change fails.
 pub(crate) struct FileBackup {
-    /// `None` when the file did not exist.
-    data: Option<Vec<u8>>,
+    /// `None` when the file did not exist. Cleared on drop, since it may hold a private key.
+    data: Option<Zeroizing<Vec<u8>>>,
     secret: bool,
 }
 
@@ -24,7 +25,7 @@ impl FileBackup {
     pub(crate) fn capture(path: &std::path::Path, secret: bool) -> std::io::Result<Self> {
         match read_bytes_limited(path, LOCAL_CA_MAX_BYTES) {
             Ok(data) => Ok(Self {
-                data: Some(data),
+                data: Some(Zeroizing::new(data)),
                 secret,
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self { data: None, secret }),
