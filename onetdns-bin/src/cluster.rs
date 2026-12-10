@@ -15,14 +15,11 @@ use crate::config::edit::{
     json_to_raft_toml_literal, materialize_mode_acl_patch, remove_config_key, rewrite_config_kv,
     toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
 };
+use crate::config::keys;
 use crate::config::{
     apply_config_edit_smart_locked, changed_config_keys, config_write_lock, HotConfigApply,
 };
 use crate::generation::ConfigTextSlot;
-use crate::zones::notify::NotifySender;
-use crate::zones::signing::SharedZoneSigners;
-use crate::zones::{apply_zone_mutation_locked, ZoneJournals};
-use crate::{config::keys, threads};
 
 #[derive(Clone, PartialEq, Eq)]
 struct RaftRuntimeIdentity {
@@ -1057,55 +1054,6 @@ pub(crate) fn peer_cluster_status_json(
         onetdns_core::json::escape(crate::update::VERSION),
         items.join(",")
     )
-}
-
-/// Re-signs the RRSIGs of signed zones daily. The signing keys are read from the shared handle on
-/// each run, so a key rollover or config change never leaves it signing with old keys.
-pub(crate) fn spawn_resign_timer(
-    zone_signers: SharedZoneSigners,
-    store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
-    journal: ZoneJournals,
-    zone_files: Vec<(onetdns_proto::Name, std::path::PathBuf)>,
-    notify: NotifySender,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
-    std::thread::Builder::new()
-        .name("dnssec-resign".into())
-        .spawn(move || loop {
-            if threads::sleep_or_shutdown(86_400, &shutdown) {
-                break;
-            }
-            let signers = zone_signers.load();
-            for (origin, ctx) in signers.iter() {
-                // Reads the zone under the lock; reading before locking would let the re-signed old
-                // content overwrite a dynamic update that arrived in between.
-                let mut journals = journal.lock_recover();
-                let zone = store.load().zone_exact(origin).cloned();
-                let Some(zone) = zone else {
-                    continue;
-                };
-                let path = zone_files
-                    .iter()
-                    .find(|(candidate, _)| candidate.eq_ignore_case(origin))
-                    .map(|(_, path)| path.as_path());
-                let resigned = apply_zone_mutation_locked(
-                    &store,
-                    zone,
-                    std::slice::from_ref(&(origin.clone(), ctx.clone())),
-                    &mut journals,
-                    path,
-                    &notify,
-                    "dnssec resign",
-                );
-                drop(journals);
-                if let Err(error) = resigned {
-                    onetdns_core::error!(event = "dnssec.resign_failed", zone = %origin.to_ascii_lower(), %error, "DNSSEC re-signing failed; keeping the existing signatures");
-                } else {
-                    onetdns_core::info!(event = "dnssec.resigned", zone = %origin.to_ascii_lower(), "Re-signed RRSIGs and bumped the zone serial");
-                }
-            }
-        })
-        .map(Some)
 }
 
 #[cfg(test)]

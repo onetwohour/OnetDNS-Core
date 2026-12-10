@@ -1,4 +1,4 @@
-//! Loads or creates signing keys for authoritative zones and rolls ZSKs.
+//! Loads or creates signing keys for authoritative zones, rolls ZSKs and renews signatures.
 
 /// Signing key rollover.
 mod rollover;
@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
+use onetdns_core::MutexExt;
 use zeroize::Zeroizing;
 
-use super::StoreReload;
+use super::{apply_zone_mutation_locked, configured_zone_files, StoreReload, ZoneState};
 use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
 use crate::config::RestartHook;
 use crate::threads::{sleep_or_shutdown, JobGroup};
@@ -174,6 +175,59 @@ pub(crate) fn rollover_restart(
         }
         Ok(())
     })
+}
+
+/// Signs the signed zones again once a day, so their signatures are renewed before they expire. A
+/// hot apply does not restart it, so each run reads the zone files from the live config.
+pub(crate) fn spawn_resign_timer(
+    zones: ZoneState,
+    runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("dnssec-resign".into())
+        .spawn(move || {
+            while !sleep_or_shutdown(86_400, &shutdown) {
+                resign_zones(&zones, &runtime_cfg.load());
+            }
+        })
+}
+
+/// Signs each signed zone again under a new serial, reusing the signatures with time left, and
+/// saves it to the file `cfg` names for it.
+fn resign_zones(zones: &ZoneState, cfg: &Config) {
+    let files = match configured_zone_files(cfg) {
+        Ok(files) => files,
+        Err(error) => {
+            onetdns_core::error!(event = "dnssec.resign_failed", %error, "Could not find the DNS zone files to save the zones signed again; keeping the existing signatures");
+            return;
+        }
+    };
+    for (origin, ctx) in zones.signers.load().iter() {
+        // Reads the zone under the lock; reading before locking would let the re-signed old
+        // content overwrite a dynamic update that arrived in between.
+        let mut journals = zones.journal.lock_recover();
+        let Some(zone) = zones.store.load().zone_exact(origin).cloned() else {
+            continue;
+        };
+        let resigned = apply_zone_mutation_locked(
+            &zones.store,
+            zone,
+            std::slice::from_ref(&(origin.clone(), ctx.clone())),
+            &mut journals,
+            files
+                .get(&origin.canonical_key())
+                .map(std::path::PathBuf::as_path),
+            &zones.notify,
+            "dnssec resign",
+        );
+        drop(journals);
+        if let Err(error) = resigned {
+            onetdns_core::error!(event = "dnssec.resign_failed", zone = %origin.to_ascii_lower(), %error, "DNSSEC re-signing failed; keeping the existing signatures");
+        } else {
+            onetdns_core::info!(event = "dnssec.resigned", zone = %origin.to_ascii_lower(), "Re-signed RRSIGs and bumped the zone serial");
+        }
+    }
 }
 
 /// Signed zones and their keys. Key rolls and config changes swap this one handle.
@@ -622,6 +676,58 @@ mod tests {
             !usual.signs_like(&ctx(1, 2, DenialMode::Nsec3(Default::default()))),
             "부재 증명이 바뀐 것을 보지 못했습니다"
         );
+    }
+
+    #[test]
+    /// A hot apply does not restart re-signing, so it must save a zone to the file the config names
+    /// now: a zone added later would otherwise be signed again in memory only.
+    fn resigning_saves_each_zone_to_the_file_the_config_names_now() {
+        let dir = std::env::temp_dir().join(format!("onetdns-resign-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("late.test.zone");
+        let text = crate::zones::testing::tiny_zone_text("late.test", 1);
+        std::fs::write(&file, &text).unwrap();
+        let origin = onetdns_proto::Name::from_str("late.test").unwrap();
+        let ctx = ZoneSigningCtx::nsec(onetdns_dnssec::sign::ZoneSigner::generate(
+            origin.clone(),
+            [5; 32],
+        ));
+        let records = crate::zones::zone_records_without_closing_soa(
+            &onetdns_authority::parse_zone(&text, "late.test").unwrap(),
+        );
+        let zone = onetdns_authority::Zone::from_records(ctx.sign_reusing(&records, &[]))
+            .unwrap()
+            .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
+        let zones = crate::zones::testing::serving(
+            onetdns_authority::ZoneStore::from_iter([zone]),
+            crate::zones::CatalogSerials::beside(None),
+        );
+        zones.signers.store(Arc::new(vec![(origin.clone(), ctx)]));
+        let cfg = Config {
+            zones: vec![onetdns_config::ZoneConfig {
+                origin: "late.test".to_string(),
+                file: Some(file.clone()),
+                dnssec_sign: true,
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+
+        resign_zones(&zones, &cfg);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            onetdns_authority::parse_zone(&saved, "late.test")
+                .unwrap()
+                .soa()
+                .serial,
+            2,
+            "다시 서명한 영역을 설정이 가리키는 파일에 저장하지 않았습니다"
+        );
+        assert_eq!(
+            zones.store.load().zone_exact(&origin).unwrap().soa().serial,
+            2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

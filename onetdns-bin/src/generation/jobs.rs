@@ -7,24 +7,26 @@ use std::time::Duration;
 
 use onetdns_config::Config;
 
-use crate::cluster::spawn_resign_timer;
 use crate::config::RestartHook;
 use crate::threads::JobGroup;
-use crate::zones::{configured_zone_files, ZoneState};
+use crate::zones::signing::spawn_resign_timer;
+use crate::zones::ZoneState;
 use crate::{filters, resolver::upstream, tls_material};
 
 /// Starts the list refresh, DNSSEC re-signing, ACME renewal and upstream statistics writer after
 /// stopping and joining the ones started before. `jobs` joins them when it retires, so once that
 /// returns no download, signature, certificate order or statistics write of theirs is still running.
+/// A hot apply does not restart them, so each reads `runtime_cfg` as it runs.
 pub(super) fn singletons_restart(
     jobs: Arc<JobGroup>,
+    runtime_cfg: Arc<onetdns_core::SnapshotCell<Config>>,
     filters: filters::runtime::FilterState,
     zones: ZoneState,
     forward_stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
     stats_path: Option<PathBuf>,
     acme_renewal: tls_material::AcmeRenewal,
 ) -> RestartHook {
-    Arc::new(move |next: &Config| -> Result<(), String> {
+    Arc::new(move |_: &Config| -> Result<(), String> {
         let stop = jobs.restart();
         for (name, thread) in filters
             .spawn_refresh(&stop)
@@ -32,19 +34,9 @@ pub(super) fn singletons_restart(
         {
             jobs.keep(name, thread);
         }
-        let zone_files = configured_zone_files(next)?;
-        if let Some(thread) = spawn_resign_timer(
-            zones.signers.clone(),
-            zones.store.clone(),
-            zones.journal.clone(),
-            zone_files,
-            zones.notify.clone(),
-            stop.clone(),
-        )
-        .map_err(|error| format!("Could not start the DNSSEC re-signing thread: {error}"))?
-        {
-            jobs.keep("dnssec-resign", thread);
-        }
+        let thread = spawn_resign_timer(zones.clone(), runtime_cfg.clone(), stop.clone())
+            .map_err(|error| format!("Could not start the DNSSEC re-signing thread: {error}"))?;
+        jobs.keep("dnssec-resign", thread);
         let thread = acme_renewal
             .clone()
             .spawn(stop.clone())
@@ -54,7 +46,7 @@ pub(super) fn singletons_restart(
             let thread = upstream::stats::spawn_flush(
                 path.clone(),
                 forward_stats.clone(),
-                next.persist_flush_secs,
+                runtime_cfg.clone(),
                 stop,
             )
             .map_err(|error| {

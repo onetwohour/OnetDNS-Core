@@ -469,6 +469,7 @@ pub(crate) fn serve(
             &restarts.singletons,
             singletons_restart(
                 jobs.singletons.clone(),
+                runtime_cfg.clone(),
                 filters.clone(),
                 zones.clone(),
                 forward_stats.clone(),

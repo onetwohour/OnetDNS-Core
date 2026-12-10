@@ -293,24 +293,7 @@ pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::Authority
             .iter()
             .filter_map(|catalog| Some((catalog.primary?, key_name(catalog.tsig_key.as_deref())))),
     );
-    let update_targets = cfg
-        .zones
-        .iter()
-        .map(|zone| {
-            let file = zone
-                .file
-                .clone()
-                .ok_or_else(|| format!("DNS zone '{}' has no file setting", zone.origin))?;
-            let origin = if zone.origin.is_empty() {
-                "."
-            } else {
-                zone.origin.as_str()
-            };
-            let origin = onetdns_proto::Name::from_str(origin)
-                .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
-            Ok((origin.canonical_key(), file))
-        })
-        .collect::<Result<_, String>>()?;
+    let update_targets = crate::zones::configured_zone_files(cfg)?;
     Ok(native::AuthoritySettings {
         xfr_allow: onetdns_core::NetIndex::new(&cfg.xfr_allow),
         tsig_keys,

@@ -209,17 +209,18 @@ pub(crate) fn load_upstream_stats(
 }
 
 /// Spawned even without a forwarding path: a later hot apply may build a forwarding resolver whose
-/// stats land in this slot. Writes once more on shutdown.
+/// stats land in this slot. Waits `persist_flush_secs` of the live config, so a changed value
+/// applies from the next wait. Writes once more on shutdown.
 pub(crate) fn spawn_flush(
     path: std::path::PathBuf,
     stats: Arc<Mutex<Option<onetdns_forward::ForwardStats>>>,
-    flush_secs: u64,
+    runtime_cfg: Arc<onetdns_core::SnapshotCell<onetdns_config::Config>>,
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let flush_secs = flush_secs.max(1);
     std::thread::Builder::new()
         .name("upstream-stats-flush".into())
         .spawn(move || loop {
+            let flush_secs = runtime_cfg.load().persist_flush_secs.max(1);
             let stop = sleep_or_shutdown(flush_secs, &shutdown);
             let snapshot = stats.lock_recover().as_ref().map(|h| h.snapshot());
             if let Some(reports) = snapshot {
