@@ -1223,3 +1223,73 @@ fn a_query_for_signatures_passes_without_ad() {
         "RRSIG 질의를 막았거나 AD 를 붙였습니다"
     );
 }
+
+#[test]
+/// Each RRset at the name is checked; the DS at an apex belongs to the zone above and is left
+/// out, as RFC 8482 lets an ANY answer hold a subset.
+fn an_any_answer_is_checked_rrset_by_rrset() {
+    let tree = SignedTree::new();
+    let layer = tree.layer();
+    let zone = tree.zone("signed.com");
+    let at = |owner: &str| -> Vec<Record> {
+        let owner = name(owner);
+        zone.iter()
+            .filter(|record| record.name.eq_ignore_case(&owner))
+            .cloned()
+            .collect()
+    };
+
+    let apex = at("signed.com");
+    let ds = SignedTree::signed_rrset(tree.zone("com"), &name("signed.com"), RecordType::DS);
+    tree.answer(
+        "signed.com",
+        RecordType::ANY,
+        ResponseCode::NoError,
+        [ds, apex.clone()].concat(),
+        Vec::new(),
+    );
+    let response = authenticated(layer.resolve_outcome(&do_query("signed.com", RecordType::ANY)));
+    assert_eq!(
+        response.answers.len(),
+        apex.len(),
+        "영역 꼭대기의 RRset 만 남고 위 영역의 DS 는 빠져야 합니다"
+    );
+
+    let alias = at("alias.signed.com");
+    tree.answer(
+        "alias.signed.com",
+        RecordType::ANY,
+        ResponseCode::NoError,
+        alias.clone(),
+        Vec::new(),
+    );
+    let response =
+        authenticated(layer.resolve_outcome(&do_query("alias.signed.com", RecordType::ANY)));
+    assert_eq!(
+        response.answers.len(),
+        alias.len(),
+        "ANY 의 답인 CNAME 을 따라갔습니다"
+    );
+
+    let forged: Vec<Record> = alias
+        .into_iter()
+        .map(|record| match record.rtype {
+            RecordType::CNAME => Record {
+                rdata: RData::Cname(name("www.example.com")),
+                ..record
+            },
+            _ => record,
+        })
+        .collect();
+    tree.answer(
+        "alias.signed.com",
+        RecordType::ANY,
+        ResponseCode::NoError,
+        forged,
+        Vec::new(),
+    );
+    assert!(
+        bogus(&layer.resolve_outcome(&do_query("alias.signed.com", RecordType::ANY))),
+        "서명이 맞지 않는 RRset 이 섞인 ANY 답을 내보냈습니다"
+    );
+}

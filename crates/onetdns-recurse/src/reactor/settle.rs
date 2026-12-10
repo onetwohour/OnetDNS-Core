@@ -105,7 +105,7 @@ impl Reactor {
                             };
                             if hops < limit {
                                 if validating {
-                                    let Some((status, mut proof)) = r
+                                    let Some((status, validated)) = r
                                         .validate_terminal_without_fetch(
                                             &hop.owner,
                                             hop.atype,
@@ -118,7 +118,7 @@ impl Reactor {
                                         return;
                                     };
                                     root.acc_status = root.acc_status.combine(status);
-                                    root.acc_proofs.append(&mut proof);
+                                    root.acc_proofs.extend(validated.authorities);
                                 }
 
                                 root.acc_answers.append(&mut hop.records);
@@ -275,7 +275,7 @@ impl Reactor {
                 self.retry_root(&root, out);
                 return;
             }
-            let Some((end, proof)) = r.validate_terminal_without_fetch(
+            let Some((end, validated)) = r.validate_terminal_without_fetch(
                 &session.qname,
                 session.qtype,
                 terminal,
@@ -286,7 +286,8 @@ impl Reactor {
                 return;
             };
             if end == SecurityStatus::Secure {
-                msg.authorities = proof;
+                msg.answers = validated.answers;
+                msg.authorities = validated.authorities;
             }
             status = root.acc_status.combine(end);
         }

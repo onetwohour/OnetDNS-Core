@@ -351,7 +351,7 @@ fn validated_denial_carries_only_the_proven_records() {
         std::slice::from_ref(&forged),
     ));
 
-    let (status, records) = recursor.validate_with_keys(
+    let (status, validated) = recursor.validate_with_keys(
         &qname,
         RecordType::AAAA,
         Terminal::Denial,
@@ -364,6 +364,8 @@ fn validated_denial_carries_only_the_proven_records() {
         SecurityStatus::Secure,
         "실제 증명은 유효하므로 Secure"
     );
+    assert!(validated.answers.is_empty());
+    let records = validated.authorities;
     assert!(
         records
             .iter()
@@ -554,6 +556,80 @@ fn denial_rrsets_share_one_response_verification_budget() {
     );
 }
 
+#[test]
+fn a_secure_any_answer_keeps_only_the_rrsets_that_validated() {
+    let (signing_key, key) = ecdsa_key(66);
+    let apex = Name::from_str("test").unwrap();
+    let chain = [ZoneStep {
+        zone: apex.clone(),
+        servers: vec![],
+        ns_names: vec![],
+        ds_records: vec![],
+        ds_rrsigs: vec![],
+        ds_nsec_records: vec![],
+        ds_nsec_rrsigs: vec![],
+        ds_nsec3_records: vec![],
+        ds_nsec3_rrsigs: vec![],
+        ds: vec![],
+        start_trust: None,
+    }];
+    let a = Record::new(apex.clone(), 3600, RData::A(Ipv4Addr::new(192, 0, 2, 66)));
+    let txt = Record::new(
+        apex.clone(),
+        3600,
+        RData::Unknown(RecordType::TXT.0, b"\x02ok".to_vec()),
+    );
+    let mut response = Message::default();
+    // At the apex the DS belongs to the zone above.
+    response.answers.push(Record::new(
+        apex.clone(),
+        3600,
+        RData::Unknown(RecordType::DS.0, vec![0; 36]),
+    ));
+    for record in [a, txt] {
+        let signature = rrsig_rec(
+            &signing_key,
+            &key,
+            "test",
+            record.rtype.0,
+            std::slice::from_ref(&record),
+        );
+        response.answers.push(record);
+        response.answers.push(signature);
+    }
+
+    let recursor = Recursor::new(vec![], Duration::from_secs(1));
+    let (status, validated) = recursor.validate_with_keys(
+        &apex,
+        RecordType::ANY,
+        Terminal::Answer,
+        &response,
+        &chain,
+        &[key],
+    );
+    assert_eq!(
+        status,
+        SecurityStatus::Secure,
+        "서명된 ANY 답을 거부했습니다"
+    );
+    assert_eq!(
+        validated.answers.len(),
+        4,
+        "검증한 RRset 과 그 서명만 남아야 합니다"
+    );
+    assert!(
+        !validated
+            .answers
+            .iter()
+            .any(|record| record.rtype == RecordType::DS),
+        "위 영역의 DS 가 검증 없이 남았습니다"
+    );
+}
+
+/// More RRsets than one response's verification budget covers.
+#[cfg(unix)]
+const ANY_RRSETS: u16 = 9;
+
 #[cfg(unix)]
 fn spawn_signed_hierarchy(
     port: u16,
@@ -628,12 +704,87 @@ fn spawn_signed_hierarchy(
                 };
                 m.answers.push(a);
                 m.answers.push(sig);
+            } else if q.name.to_ascii_lower() == "host.test" && q.qtype == RecordType::ANY {
+                for offset in 0..ANY_RRSETS {
+                    let record = Record::new(
+                        q.name.clone(),
+                        3600,
+                        RData::Unknown(65280 + offset, vec![offset as u8]),
+                    );
+                    let sig = rrsig_rec(
+                        &sk,
+                        &k,
+                        "test",
+                        record.rtype.0,
+                        std::slice::from_ref(&record),
+                    );
+                    m.answers.push(record);
+                    m.answers.push(sig);
+                }
             }
             m
         });
     }
     let root_server = SocketAddr::new(IpAddr::V4(root_ip.parse().unwrap()), port);
     (root_server, root_anchor)
+}
+
+#[cfg(unix)]
+#[test]
+fn any_keeps_the_rrsets_that_validated_on_both_paths() {
+    use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+
+    let (root_server, anchor) = spawn_signed_hierarchy(5435, "127.0.0.46", "127.0.0.47", false);
+    let rec = Recursor::new(vec![root_server], Duration::from_secs(2))
+        .with_port(5435)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor]);
+    let qname = Name::from_str("host.test").unwrap();
+    let check = |path: &str, msg: &Message| {
+        assert_eq!(
+            msg.header.rcode,
+            ResponseCode::NoError.0,
+            "{path}: 서명된 ANY 답을 거부했습니다"
+        );
+        assert!(
+            msg.header.authentic_data,
+            "{path}: 검증한 ANY 답에 AD 가 없습니다"
+        );
+        let signatures = msg
+            .answers
+            .iter()
+            .filter(|record| record.rtype == RecordType::RRSIG)
+            .count();
+        let rrsets = msg.answers.len() - signatures;
+        assert!(
+            0 < rrsets && rrsets < usize::from(ANY_RRSETS),
+            "{path}: 예산이 닿지 않은 RRset 을 남겼습니다: {rrsets}"
+        );
+        assert_eq!(
+            rrsets, signatures,
+            "{path}: 남긴 RRset 마다 그 서명만 남아야 합니다"
+        );
+    };
+
+    let mut lane = Reactor::new(ReactorConfig::default());
+    assert!(matches!(
+        lane.submit(
+            &rec,
+            qname.clone(),
+            RecordType::ANY,
+            1,
+            Instant::now(),
+            false
+        ),
+        SubmitOutcome::Accepted
+    ));
+    let Some(Completion::Answer(_, msg)) = crate::testing::drive_lane(&mut lane, &rec) else {
+        panic!("레인이 ANY 답을 완결하지 못했습니다");
+    };
+    check("레인", &msg);
+
+    let sync = rec.resolve(&qname, RecordType::ANY).expect("동기 해석");
+    check("동기 경로", &sync);
 }
 
 #[cfg(unix)]

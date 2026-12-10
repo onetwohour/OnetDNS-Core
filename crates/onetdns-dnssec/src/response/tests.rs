@@ -3,6 +3,7 @@ use std::net::Ipv4Addr;
 use onetdns_proto::{RData, Soa};
 
 use super::*;
+use crate::chain::MAX_SIGNATURE_VERIFICATIONS;
 use crate::sign::{pick_denial_nsecs, sign_zone, ZoneSigner};
 use crate::testing::{p256_key, sign};
 
@@ -280,5 +281,241 @@ fn a_denial_keeps_only_the_records_it_validated() {
             Denial::Unproven { .. }
         ),
         "서명 없는 SOA 로 부재를 증명했습니다"
+    );
+}
+
+/// Each of `types` as a one-record RRset at `owner` in `example.test`, with its signature.
+fn signed_rrsets(signer: &ZoneSigner, owner: &Name, types: &[u16]) -> Vec<Record> {
+    let records: Vec<Record> = types
+        .iter()
+        .map(|&rtype| Record::new(owner.clone(), 300, RData::Unknown(rtype, vec![rtype as u8])))
+        .collect();
+    with_signatures(&sign_zone(&records, signer, NOW), &records)
+}
+
+/// The types of the RRsets in `records`, in order.
+fn rrset_types(records: &[Record]) -> Vec<u16> {
+    records
+        .iter()
+        .filter(|record| record.rtype != RecordType::RRSIG)
+        .map(|record| record.rtype.0)
+        .collect()
+}
+
+#[test]
+fn an_any_answer_keeps_the_rrsets_one_budget_covers() {
+    let apex = name("example.test");
+    let host = name("host.example.test");
+    let signer = ZoneSigner::generate(apex.clone(), [46u8; 32]);
+    let types: Vec<u16> = (0..MAX_SIGNATURE_VERIFICATIONS as u16 + 2)
+        .map(|offset| 65280 + offset)
+        .collect();
+    let answers = signed_rrsets(&signer, &host, &types);
+    let keys = [signer.dnskey()];
+    let zone = ZoneKeys {
+        apex: &apex,
+        keys: &keys,
+        now: NOW as u32,
+        nsec3_max_iterations: 0,
+    };
+
+    let mut budget = VerificationBudget::new();
+    let valid = validate_answer(&host, RecordType::ANY, &answers, &[], &zone, &mut budget)
+        .expect("서명된 ANY 응답을 거부했습니다");
+    assert_eq!(
+        rrset_types(&valid.records),
+        types[..MAX_SIGNATURE_VERIFICATIONS],
+        "응답 하나의 예산이 닿는 RRset 까지만 응답 순서대로 남아야 합니다"
+    );
+    assert_eq!(
+        of_type(&valid.records, RecordType::RRSIG).len(),
+        MAX_SIGNATURE_VERIFICATIONS,
+        "남긴 RRset 마다 그 서명이 남아야 합니다"
+    );
+    assert!(valid.wildcard_proof.is_empty());
+
+    // Signatures that do not verify, ahead of the real one, spend the budget before any RRset
+    // validates.
+    let real = &of_type(&answers, RecordType::RRSIG)[0];
+    let mut broken = Rrsig::from_record(real).unwrap();
+    broken.signature[0] ^= 1;
+    let broken = Record::new(
+        host.clone(),
+        300,
+        RData::Unknown(RecordType::RRSIG.0, broken.rdata_bytes()),
+    );
+    let mut spent = vec![answers[0].clone()];
+    spent.extend(std::iter::repeat_n(broken, MAX_SIGNATURE_VERIFICATIONS));
+    spent.extend(answers[1..].iter().cloned());
+    assert!(
+        validate_answer(
+            &host,
+            RecordType::ANY,
+            &spent,
+            &[],
+            &zone,
+            &mut VerificationBudget::new()
+        )
+        .is_none(),
+        "검증한 RRset 이 하나도 없는 ANY 응답을 받아들였습니다"
+    );
+}
+
+#[test]
+fn an_any_answer_with_one_rrset_that_fails_is_bogus() {
+    let apex = name("example.test");
+    let host = name("host.example.test");
+    let signer = ZoneSigner::generate(apex.clone(), [47u8; 32]);
+    let answers = signed_rrsets(&signer, &host, &[65280, 65281, 65282]);
+    let keys = [signer.dnskey()];
+    let zone = ZoneKeys {
+        apex: &apex,
+        keys: &keys,
+        now: NOW as u32,
+        nsec3_max_iterations: 0,
+    };
+    let check = |answers: &[Record]| {
+        validate_answer(
+            &host,
+            RecordType::ANY,
+            answers,
+            &[],
+            &zone,
+            &mut VerificationBudget::new(),
+        )
+    };
+    assert!(check(&answers).is_some());
+
+    let mut forged = answers.clone();
+    forged[1].rdata = RData::Unknown(65281, vec![0xff]);
+    assert!(
+        check(&forged).is_none(),
+        "서명이 맞지 않는 RRset 을 빼고 나머지를 받아들였습니다"
+    );
+
+    let mut unsigned = answers.clone();
+    unsigned.push(Record::new(
+        host.clone(),
+        300,
+        RData::A(Ipv4Addr::new(192, 0, 2, 9)),
+    ));
+    assert!(
+        check(&unsigned).is_none(),
+        "서명 없는 RRset 이 섞인 응답을 받아들였습니다"
+    );
+
+    assert!(
+        check(&of_type(&answers, RecordType::RRSIG)).is_none(),
+        "서명만 있는 응답을 받아들였습니다"
+    );
+}
+
+#[test]
+fn an_any_answer_leaves_out_what_its_zone_does_not_hold() {
+    let apex = name("example.test");
+    let signer = ZoneSigner::generate(apex.clone(), [48u8; 32]);
+    let mut answers = signed_rrsets(&signer, &apex, &[65280]);
+    // At the apex the DS belongs to the zone above, whose keys are not these.
+    answers.insert(
+        0,
+        Record::new(
+            apex.clone(),
+            300,
+            RData::Unknown(RecordType::DS.0, vec![0; 36]),
+        ),
+    );
+    let keys = [signer.dnskey()];
+    let zone = ZoneKeys {
+        apex: &apex,
+        keys: &keys,
+        now: NOW as u32,
+        nsec3_max_iterations: 0,
+    };
+
+    let valid = validate_answer(
+        &apex,
+        RecordType::ANY,
+        &answers,
+        &[],
+        &zone,
+        &mut VerificationBudget::new(),
+    )
+    .expect("영역 꼭대기의 ANY 응답을 거부했습니다");
+    assert_eq!(
+        rrset_types(&valid.records),
+        [65280],
+        "위 영역의 DS 는 이 영역의 키로 검증하지 않고 빼야 합니다"
+    );
+    assert!(
+        validate_answer(
+            &name("other.test"),
+            RecordType::ANY,
+            &answers,
+            &[],
+            &zone,
+            &mut VerificationBudget::new(),
+        )
+        .is_none(),
+        "영역 밖 이름의 ANY 응답을 받아들였습니다"
+    );
+}
+
+#[test]
+fn rrsets_expanded_from_one_wildcard_share_its_proof() {
+    let apex = name("example.test");
+    let wildcard = name("*.wild.example.test");
+    let qname = name("host.wild.example.test");
+    let signer = ZoneSigner::generate(apex.clone(), [49u8; 32]);
+    // Checking the proof for each RRset would need twice the budget these take with one check.
+    let types: Vec<u16> = (0..MAX_SIGNATURE_VERIFICATIONS as u16 - 2)
+        .map(|offset| 65280 + offset)
+        .collect();
+    let signed_wildcard = signed_rrsets(&signer, &wildcard, &types);
+    let expanded: Vec<Record> = signed_wildcard
+        .into_iter()
+        .map(|record| Record {
+            name: qname.clone(),
+            ..record
+        })
+        .collect();
+    let zone_records: Vec<Record> = types
+        .iter()
+        .map(|&rtype| {
+            Record::new(
+                wildcard.clone(),
+                300,
+                RData::Unknown(rtype, vec![rtype as u8]),
+            )
+        })
+        .collect();
+    let signed = sign_zone(&zone_records, &signer, NOW);
+    let proof = pick_denial_nsecs(&of_type(&signed, RecordType::NSEC), &qname, true);
+    let authorities = with_signatures(&signed, &proof);
+    let keys = [signer.dnskey()];
+    let zone = ZoneKeys {
+        apex: &apex,
+        keys: &keys,
+        now: NOW as u32,
+        nsec3_max_iterations: 0,
+    };
+
+    let valid = validate_answer(
+        &qname,
+        RecordType::ANY,
+        &expanded,
+        &authorities,
+        &zone,
+        &mut VerificationBudget::new(),
+    )
+    .expect("와일드카드에서 펼친 ANY 응답을 거부했습니다");
+    assert_eq!(
+        rrset_types(&valid.records),
+        types,
+        "같은 와일드카드에서 펼친 RRset 마다 증명을 다시 확인했습니다"
+    );
+    assert_eq!(
+        of_type(&valid.wildcard_proof, RecordType::NSEC).len(),
+        1,
+        "증명은 한 번만 실려야 합니다"
     );
 }

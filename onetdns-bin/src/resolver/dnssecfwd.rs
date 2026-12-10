@@ -591,6 +591,10 @@ impl ForwardValidateLayer {
                 );
                 return Verdict::BOGUS;
             };
+            // ANY takes a CNAME at the name as part of its answer; only a DNAME above leads on.
+            let alias = alias.filter(|alias| {
+                question.qtype != RecordType::ANY || matches!(alias, Alias::Dname { .. })
+            });
             let Some(alias) = alias else {
                 let end = if !nxdomain && has_rrset(&response.answers, &current, question.qtype) {
                     self.check_answer(response, &current, question.qtype, now)
@@ -617,8 +621,9 @@ impl ForwardValidateLayer {
         Verdict::BOGUS
     }
 
-    /// The `rtype` RRset at `owner`, checked with the keys of the deepest signer that can hold it.
-    /// A signer elsewhere is ignored: naming any unsigned zone would otherwise pass it as insecure.
+    /// The `rtype` RRset at `owner`, or for ANY the RRsets there, checked with the keys of the
+    /// deepest signer that can hold it. A signer elsewhere is ignored: naming any unsigned zone
+    /// would otherwise pass it as insecure.
     fn check_answer(
         &self,
         response: &Message,
@@ -927,8 +932,11 @@ fn has_rrset(section: &[Record], name: &Name, rtype: RecordType) -> bool {
         .any(|record| is_rrset_member(record, name, rtype))
 }
 
+/// ANY takes any record at the name.
 fn is_rrset_member(record: &Record, name: &Name, rtype: RecordType) -> bool {
-    record.class == DnsClass::IN && record.rtype == rtype && record.name.eq_ignore_case(name)
+    record.class == DnsClass::IN
+        && (rtype == RecordType::ANY || record.rtype == rtype)
+        && record.name.eq_ignore_case(name)
 }
 
 /// The name is ignored.

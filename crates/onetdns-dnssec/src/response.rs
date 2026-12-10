@@ -57,24 +57,22 @@ pub fn zone_holds(apex: &Name, owner: &Name, rtype: RecordType) -> bool {
     holding_name(owner, rtype).ends_with_ignore_case(apex)
 }
 
-/// The signatures over the `covered` RRset at `owner`.
+/// The signatures over the `covered` RRset at `owner`, or over every RRset there for ANY.
 pub fn rrsigs_over(records: &[Record], owner: &Name, covered: RecordType) -> Vec<Rrsig> {
     records
         .iter()
-        .filter(|record| {
-            record.class == DnsClass::IN
-                && record.rtype == RecordType::RRSIG
-                && record.name.eq_ignore_case(owner)
-        })
+        .filter(|record| record.rtype == RecordType::RRSIG && is_at(record, owner))
         .filter_map(Rrsig::from_record)
-        .filter(|rrsig| rrsig.type_covered == covered.0)
+        .filter(|rrsig| covered == RecordType::ANY || rrsig.type_covered == covered.0)
         .collect()
 }
 
 /// The `rtype` RRset at `owner` in `answers`, checked with its signatures there. Fewer RRSIG labels
 /// than the owner has means a wildcard expansion, which must also come with a signed proof in
 /// `authorities` that the next closer name is absent; otherwise a more specific name could hide
-/// behind the wildcard. None when the RRset does not validate.
+/// behind the wildcard. ANY checks each RRset at `owner` the zone holds against the one budget and
+/// leaves out those past it, as RFC 8482 lets an ANY answer hold a subset, so it costs no more
+/// than any other answer. None when an RRset does not validate, or none was checked.
 pub fn validate_answer(
     owner: &Name,
     rtype: RecordType,
@@ -83,45 +81,108 @@ pub fn validate_answer(
     zone: &ZoneKeys,
     budget: &mut VerificationBudget,
 ) -> Option<ValidAnswer> {
-    let rrset: Vec<Record> = answers
-        .iter()
-        .filter(|record| {
-            record.class == DnsClass::IN
-                && record.rtype == rtype
-                && record.name.eq_ignore_case(owner)
-        })
-        .cloned()
-        .collect();
-    let rrsigs = rrsigs_over(answers, owner, rtype);
-    if rrset.is_empty() || rrsigs.is_empty() || !zone_holds(zone.apex, owner, rtype) {
+    if !zone_holds(zone.apex, owner, rtype) {
         return None;
     }
-    let mut wildcard_proof = Vec::new();
-    validate_rrset_in_zone_with_budget_and(
-        &rrset,
-        &rrsigs,
-        zone.keys,
-        zone.apex,
-        zone.now,
-        budget,
-        |signature, budget| {
-            let labels = usize::from(signature.labels);
-            if labels == owner.num_labels() {
-                return true;
-            }
-            let Some(proof) = wildcard_expansion_proof(authorities, owner, labels, zone, budget)
-            else {
-                return false;
-            };
-            wildcard_proof = proof;
-            true
-        },
-    )
-    .ok()?;
+    let mut check = OwnerCheck {
+        owner,
+        answers,
+        authorities,
+        zone,
+        expansion: None,
+    };
+    let checked = if rtype == RecordType::ANY {
+        check.every_rrset(budget)?
+    } else {
+        check.rrset(rtype, budget)?
+    };
     Some(ValidAnswer {
-        records: kept_records(rrset, answers),
-        wildcard_proof,
+        records: kept_records(checked, answers),
+        wildcard_proof: check.expansion.map(|(_, proof)| proof).unwrap_or_default(),
     })
+}
+
+/// The records at one owner, checked RRset by RRset with the keys of the zone holding them.
+struct OwnerCheck<'a> {
+    owner: &'a Name,
+    answers: &'a [Record],
+    authorities: &'a [Record],
+    zone: &'a ZoneKeys<'a>,
+    /// The RRSIG labels of the wildcard the owner was proven expanded from, and the proof. An
+    /// owner has one closest encloser, so its expanded RRsets share both.
+    expansion: Option<(usize, Vec<Record>)>,
+}
+
+impl OwnerCheck<'_> {
+    /// The `rtype` RRset at the owner, if a signature over it verifies.
+    fn rrset(&mut self, rtype: RecordType, budget: &mut VerificationBudget) -> Option<Vec<Record>> {
+        let (owner, zone) = (self.owner, self.zone);
+        let rrset: Vec<Record> = self
+            .answers
+            .iter()
+            .filter(|record| record.rtype == rtype && is_at(record, owner))
+            .cloned()
+            .collect();
+        let rrsigs = rrsigs_over(self.answers, owner, rtype);
+        if rrset.is_empty() || rrsigs.is_empty() {
+            return None;
+        }
+        validate_rrset_in_zone_with_budget_and(
+            &rrset,
+            &rrsigs,
+            zone.keys,
+            zone.apex,
+            zone.now,
+            budget,
+            |signature, budget| {
+                let labels = usize::from(signature.labels);
+                labels == owner.num_labels() || self.expanded(labels, budget)
+            },
+        )
+        .ok()?;
+        Some(rrset)
+    }
+
+    /// Whether the owner is proven expanded from the wildcard that RRSIGs with `labels` name.
+    fn expanded(&mut self, labels: usize, budget: &mut VerificationBudget) -> bool {
+        if let Some((proven, _)) = &self.expansion {
+            return *proven == labels;
+        }
+        let Some(proof) =
+            wildcard_expansion_proof(self.authorities, self.owner, labels, self.zone, budget)
+        else {
+            return false;
+        };
+        self.expansion = Some((labels, proof));
+        true
+    }
+
+    /// Each RRset at the owner the zone holds, in order, until the budget runs out. None when one
+    /// does not validate, or none was checked.
+    fn every_rrset(&mut self, budget: &mut VerificationBudget) -> Option<Vec<Record>> {
+        let (owner, answers) = (self.owner, self.answers);
+        let mut checked = Vec::new();
+        let mut seen = Vec::new();
+        for record in answers.iter().filter(|record| is_at(record, owner)) {
+            if record.rtype == RecordType::RRSIG || seen.contains(&record.rtype) {
+                continue;
+            }
+            seen.push(record.rtype);
+            if !zone_holds(self.zone.apex, owner, record.rtype) {
+                continue;
+            }
+            match self.rrset(record.rtype, budget) {
+                Some(rrset) => checked.extend(rrset),
+                None if budget.exhausted() => break,
+                None => return None,
+            }
+        }
+        (!checked.is_empty()).then_some(checked)
+    }
+}
+
+fn is_at(record: &Record, owner: &Name) -> bool {
+    record.class == DnsClass::IN && record.name.eq_ignore_case(owner)
 }
 
 /// Checks the SOA first, as it names the zone the denial came from, then proves the denial with
@@ -249,15 +310,25 @@ fn proof_validates(
 
 /// `checked` and the signatures in `section` over each of its RRsets.
 fn kept_records(checked: Vec<Record>, section: &[Record]) -> Vec<Record> {
+    // Matching signatures against RRsets rather than records keeps a large RRset from making
+    // this quadratic.
+    let mut rrsets: Vec<(&Name, u16)> = Vec::new();
+    for record in &checked {
+        if !rrsets
+            .iter()
+            .any(|&(name, rtype)| rtype == record.rtype.0 && name.eq_ignore_case(&record.name))
+        {
+            rrsets.push((&record.name, record.rtype.0));
+        }
+    }
     let signatures: Vec<Record> = section
         .iter()
         .filter(|record| {
             record.class == DnsClass::IN
                 && record.rtype == RecordType::RRSIG
                 && Rrsig::from_record(record).is_some_and(|signature| {
-                    checked.iter().any(|covered| {
-                        covered.rtype.0 == signature.type_covered
-                            && covered.name.eq_ignore_case(&record.name)
+                    rrsets.iter().any(|&(name, rtype)| {
+                        rtype == signature.type_covered && name.eq_ignore_case(&record.name)
                     })
                 })
         })

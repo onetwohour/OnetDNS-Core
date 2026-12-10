@@ -41,11 +41,12 @@ pub struct ChainLink {
     pub ds: Vec<Ds>,
 }
 
-/// Public-key operations allowed while validating one RRset. RFC 4035 says to try every
+/// Public-key operations allowed while validating one response. RFC 4035 says to try every
 /// candidate until one verifies; a zone returning N DNSKEYs with colliding tags and M RRSIGs
 /// would then force N x M operations per query (KeyTrap, CVE-2023-50387). A normal zone signs
-/// with one ZSK, two during a rollover. Exceeding this fails closed as bogus.
-const MAX_SIGNATURE_VERIFICATIONS: usize = 8;
+/// with one ZSK, two during a rollover. Exceeding this fails closed as bogus, except that an ANY
+/// answer leaves out the RRsets past it.
+pub(crate) const MAX_SIGNATURE_VERIFICATIONS: usize = 8;
 
 /// DS digest computations allowed per DNSKEY RRset. A normal rollover needs one or two KSKs and
 /// digest types; this stops colliding DNSKEY and DS fan-out from hashing without bound.
@@ -80,11 +81,15 @@ impl VerificationBudget {
 
     /// Fails closed at the cap.
     fn charge(&mut self) -> Result<(), DnssecError> {
-        if self.attempts >= MAX_SIGNATURE_VERIFICATIONS {
+        if self.exhausted() {
             return Err(DnssecError::BadSignature);
         }
         self.attempts += 1;
         Ok(())
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.attempts >= MAX_SIGNATURE_VERIFICATIONS
     }
 }
 

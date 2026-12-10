@@ -34,10 +34,16 @@ impl SecurityStatus {
     }
 }
 
+/// The records a secure status vouches for, with their signatures: the only ones the response may
+/// then keep. Empty with any other status.
+#[derive(Debug, Default)]
+pub(crate) struct Validated {
+    pub(crate) answers: Vec<Record>,
+    pub(crate) authorities: Vec<Record>,
+}
+
 impl Recursor {
-    /// Validates how `msg` ends for `qname`, fetching the keys of the chain it lacks. A secure
-    /// status comes with the proof it validated with, the only records the authority section may
-    /// then keep; any other status comes alone.
+    /// Validates how `msg` ends for `qname`, fetching the keys of the chain it lacks.
     pub(crate) fn validate_terminal(
         &self,
         qname: &Name,
@@ -46,13 +52,13 @@ impl Recursor {
         msg: &Message,
         chain: &[ZoneStep],
         deadline: Instant,
-    ) -> (SecurityStatus, Vec<Record>) {
+    ) -> (SecurityStatus, Validated) {
         if let Some(status) = self.status_without_keys(qname, qtype, terminal) {
-            return (status, Vec::new());
+            return (status, Validated::default());
         }
         match self.validated_chain_keys(chain, deadline) {
             Ok(keys) => self.validate_with_keys(qname, qtype, terminal, msg, chain, &keys),
-            Err(status) => (status, Vec::new()),
+            Err(status) => (status, Validated::default()),
         }
     }
 
@@ -81,10 +87,15 @@ impl Recursor {
         msg: &Message,
         chain: &[ZoneStep],
         keys: &[onetdns_dnssec::Dnskey],
-    ) -> (SecurityStatus, Vec<Record>) {
-        let bogus = (SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS), Vec::new());
+    ) -> (SecurityStatus, Validated) {
+        let bogus = || {
+            (
+                SecurityStatus::Bogus(ede_code::DNSSEC_BOGUS),
+                Validated::default(),
+            )
+        };
         let Some(apex) = chain.last().map(|step| &step.zone) else {
-            return bogus;
+            return bogus();
         };
         let zone = self.zone_keys(apex, keys);
         let budget = &mut onetdns_dnssec::VerificationBudget::new();
@@ -98,8 +109,14 @@ impl Recursor {
                 &zone,
                 budget,
             ) {
-                Some(valid) => (SecurityStatus::Secure, valid.wildcard_proof),
-                None => bogus,
+                Some(valid) => (
+                    SecurityStatus::Secure,
+                    Validated {
+                        answers: valid.records,
+                        authorities: valid.wildcard_proof,
+                    },
+                ),
+                None => bogus(),
             },
             Terminal::Denial => {
                 match onetdns_dnssec::validate_denial(
@@ -113,22 +130,28 @@ impl Recursor {
                     onetdns_dnssec::Denial::Proven {
                         records,
                         opt_out: false,
-                    } => (SecurityStatus::Secure, records),
+                    } => (
+                        SecurityStatus::Secure,
+                        Validated {
+                            answers: Vec::new(),
+                            authorities: records,
+                        },
+                    ),
                     // Opt-out leaves room for an unsigned delegation.
                     onetdns_dnssec::Denial::Proven { opt_out: true, .. } => {
-                        (SecurityStatus::Insecure, Vec::new())
+                        (SecurityStatus::Insecure, Validated::default())
                     }
                     // RFC 9276 gives a proof too costly to examine its own code.
                     onetdns_dnssec::Denial::Unproven {
                         excessive_nsec3: true,
                     } => (
                         SecurityStatus::Bogus(ede_code::UNSUPPORTED_NSEC3_ITERATIONS),
-                        Vec::new(),
+                        Validated::default(),
                     ),
-                    onetdns_dnssec::Denial::Unproven { .. } => bogus,
+                    onetdns_dnssec::Denial::Unproven { .. } => bogus(),
                 }
             }
-            Terminal::DnameOverflow => (SecurityStatus::Insecure, Vec::new()),
+            Terminal::DnameOverflow => (SecurityStatus::Insecure, Validated::default()),
         }
     }
 
@@ -215,9 +238,9 @@ impl Recursor {
         terminal: Terminal,
         msg: &Message,
         chain: &[ZoneStep],
-    ) -> Option<(SecurityStatus, Vec<Record>)> {
+    ) -> Option<(SecurityStatus, Validated)> {
         if let Some(status) = self.status_without_keys(qname, qtype, terminal) {
-            return Some((status, Vec::new()));
+            return Some((status, Validated::default()));
         }
         if self.cached_chain_trust(chain).is_none() {
             if !chain
@@ -233,7 +256,7 @@ impl Recursor {
 
         Some(match self.validated_chain_keys(chain, Instant::now()) {
             Ok(keys) => self.validate_with_keys(qname, qtype, terminal, msg, chain, &keys),
-            Err(status) => (status, Vec::new()),
+            Err(status) => (status, Validated::default()),
         })
     }
 }

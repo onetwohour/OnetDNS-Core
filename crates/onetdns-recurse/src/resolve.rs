@@ -8,7 +8,7 @@ use onetdns_proto::{Message, Name, Question, RecordType, ResponseCode};
 use crate::alias::alias_hop;
 use crate::response::{sanitize_terminal_response, Terminal};
 use crate::trace::rtrace;
-use crate::validate::{bogus_servfail, SecurityStatus};
+use crate::validate::{bogus_servfail, SecurityStatus, Validated};
 use crate::walk::ZoneStep;
 use crate::{RecurseError, Recursor};
 
@@ -257,7 +257,7 @@ impl Recursor {
                 if validate {
                     self.validate_terminal(owner, rtype, terminal, resp, chain, deadline)
                 } else {
-                    (SecurityStatus::Insecure, Vec::new())
+                    (SecurityStatus::Insecure, Validated::default())
                 }
             };
         let mut status = SecurityStatus::Secure;
@@ -278,13 +278,15 @@ impl Recursor {
             );
             let Some(hop) = hop else {
                 let terminal = Terminal::of(&resp, &name, qtype);
-                let (end, proof) = check(&name, qtype, terminal, &resp, &chain, budget.deadline);
+                let (end, validated) =
+                    check(&name, qtype, terminal, &resp, &chain, budget.deadline);
                 rtrace!(
                     "DNSSEC validation: name={}, end={terminal:?}, status={end:?}",
                     name.to_ascii_lower()
                 );
                 if end == SecurityStatus::Secure {
-                    resp.authorities = proof;
+                    resp.answers = validated.answers;
+                    resp.authorities = validated.authorities;
                 }
                 let zone = chain.last().map(|step| &step.zone);
                 sanitize_terminal_response(&mut resp, &name, qtype, terminal, zone);
@@ -307,7 +309,7 @@ impl Recursor {
             if dnames > self.max_dnames {
                 return Err(RecurseError::TooManyDnames);
             }
-            let (link, proof) = check(
+            let (link, validated) = check(
                 &hop.owner,
                 hop.atype,
                 Terminal::Answer,
@@ -317,7 +319,7 @@ impl Recursor {
             );
             status = status.combine(link);
             answers.extend(hop.records);
-            proofs.extend(proof);
+            proofs.extend(validated.authorities);
             first.get_or_insert((resp.questions, chain));
             name = hop.target;
         }
