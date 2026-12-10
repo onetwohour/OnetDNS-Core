@@ -177,7 +177,8 @@ fn outstanding_notify(
 
 /// Unchecked, any packet would count as an ack and stop the resends. None when `wire` does not
 /// answer `outstanding`; an error when the target answered but the clocks disagree, which resending
-/// cannot fix.
+/// cannot fix. Source and header ID come first, so a packet forged from a target's address costs
+/// one verification, not one for each notification outstanding there.
 fn notify_ack(
     wire: &[u8],
     source: std::net::SocketAddr,
@@ -186,7 +187,7 @@ fn notify_ack(
     targets: &[NotifyRuntimeTarget],
 ) -> Option<Result<(), onetdns_dnssec::tsig::TsigError>> {
     use onetdns_proto::{DnsClass, Message, RecordType};
-    if source != key.target {
+    if source != key.target || wire.get(..2) != Some(&outstanding.id.to_be_bytes()[..]) {
         return None;
     }
     let target = find_target(targets, key.target)?;
@@ -701,6 +702,50 @@ mod tests {
         shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
         sender.wake();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn an_ack_is_matched_by_its_header_id_before_its_signature() {
+        use onetdns_dnssec::tsig::{self, WireVerification};
+
+        let key = tsig::TsigKey::new(
+            onetdns_proto::Name::from_str("ack-id.test").unwrap(),
+            vec![3; 32],
+        )
+        .unwrap();
+        let targets = [NotifyRuntimeTarget {
+            address: "127.0.0.1:5300".parse().unwrap(),
+            tsig_key: Some(key.clone()),
+        }];
+        let origin = onetdns_proto::Name::from_str("ack-id.test").unwrap();
+        let outstanding =
+            outstanding_notify(origin.clone(), 1, &targets[0], Duration::ZERO).unwrap();
+        let job_key = NotifyJobKey {
+            origin: origin.canonical_key(),
+            target: targets[0].address,
+        };
+        let WireVerification::Valid {
+            stripped,
+            tsig: request,
+        } = tsig::verify_wire_detailed(&outstanding.wire, &key, onetdns_core::unix_now(), None)
+            .unwrap()
+        else {
+            panic!("방금 서명한 NOTIFY 입니다");
+        };
+        let mut ack = onetdns_proto::Message::parse(&stripped).unwrap();
+        ack.header.response = true;
+        tsig::sign_response_message(&mut ack, &key, onetdns_core::unix_now(), &request).unwrap();
+        let mut wire = ack.try_encode().unwrap();
+        let answer =
+            |wire: &[u8]| notify_ack(wire, targets[0].address, &job_key, &outstanding, &targets);
+        assert_eq!(answer(&wire), Some(Ok(())));
+        // The signature still carries the notification's ID; only the header differs.
+        wire[..2].copy_from_slice(&outstanding.id.wrapping_add(1).to_be_bytes());
+        assert_eq!(
+            answer(&wire),
+            None,
+            "헤더 ID 가 다른 응답은 서명을 확인하기 전에 버립니다"
+        );
     }
 
     #[test]
