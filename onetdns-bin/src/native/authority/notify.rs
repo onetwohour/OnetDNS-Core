@@ -1,7 +1,7 @@
 //! NOTIFY from a primary, which schedules a refresh of the zone.
 
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::AtomicU64;
 
 use onetdns_core::log::sampled;
@@ -14,35 +14,45 @@ use crate::native::query::base_edns;
 use crate::native::response::{base_response, edns_error_resp, finalize};
 use crate::native::NativeServer;
 
-#[derive(Default)]
 /// Zones a primary reported changed, waiting for a refresh.
-pub struct NotifyKick {
+#[derive(Default)]
+pub struct NotifyKick(std::sync::Mutex<Kicks>);
+
+#[derive(Default)]
+struct Kicks {
     /// Lowercase, as the refresh schedule keys zones.
-    pending: std::sync::Mutex<HashSet<Name>>,
-    wake: std::sync::Condvar,
+    pending: HashSet<Name>,
+    /// The refresh task's bell, set each time it takes the zones; whoever pushes one next rings it.
+    bell: Option<SocketAddr>,
 }
 
 impl NotifyKick {
     pub fn push(&self, origin: &Name) {
-        let inserted = self
-            .pending
-            .lock_recover()
-            .insert(origin.to_ascii_lower_name().into_owned());
-        if inserted {
-            self.wake.notify_one();
+        let bell = {
+            let mut kicks = self.0.lock_recover();
+            if !kicks
+                .pending
+                .insert(origin.to_ascii_lower_name().into_owned())
+            {
+                return;
+            }
+            kicks.bell.take()
+        };
+        if let Some(bell) = bell {
+            onetdns_core::poll::ring(bell);
         }
     }
 
-    /// Waits up to `timeout` for a push, then takes every pending zone.
-    pub fn wait_take(&self, timeout: std::time::Duration) -> HashSet<Name> {
-        let mut pending = self.pending.lock_recover();
-        if pending.is_empty() {
-            pending = match self.wake.wait_timeout(pending, timeout) {
-                Ok((pending, _)) => pending,
-                Err(error) => error.into_inner().0,
-            };
-        }
-        std::mem::take(&mut *pending)
+    /// Takes every pending zone; the next push rings `bell`.
+    pub fn take(&self, bell: SocketAddr) -> HashSet<Name> {
+        let mut kicks = self.0.lock_recover();
+        kicks.bell = Some(bell);
+        std::mem::take(&mut kicks.pending)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_pending(&self) -> HashSet<Name> {
+        std::mem::take(&mut self.0.lock_recover().pending)
     }
 }
 
@@ -183,10 +193,50 @@ mod tests {
     use super::*;
     use crate::native::tests::server;
     use std::sync::Arc;
-    use std::time::Duration;
 
     use onetdns_proto::Name as ApName;
     use onetdns_runtime::{Handler, Transport as RtTransport};
+
+    #[test]
+    fn a_push_rings_the_bell_the_last_take_left_once() {
+        use std::time::Duration;
+
+        let rang = |bell: &onetdns_core::poll::Bell, timeout| {
+            let rang = onetdns_core::poll::readable(bell.socket(), timeout).unwrap();
+            bell.drain();
+            rang
+        };
+        let kick = NotifyKick::default();
+        let bell = onetdns_core::poll::Bell::new().unwrap();
+        let zone = |name: &str| ApName::from_str(name).unwrap();
+        kick.push(&zone("early.test"));
+        assert!(
+            !rang(&bell, Duration::ZERO),
+            "종을 두기 전의 push 가 종을 울렸습니다"
+        );
+        assert_eq!(
+            kick.take(bell.addr()),
+            HashSet::from([zone("early.test")]),
+            "종을 두기 전에 들어온 영역도 가져가야 합니다"
+        );
+
+        kick.push(&zone("First.TEST"));
+        assert!(
+            rang(&bell, Duration::from_secs(5)),
+            "종을 둔 뒤의 첫 push 가 종을 울리지 않았습니다"
+        );
+        kick.push(&zone("second.test"));
+        kick.push(&zone("first.test"));
+        assert!(
+            !rang(&bell, Duration::from_millis(50)),
+            "가져가기 전에 다시 울려 대기를 헛되이 깨웠습니다"
+        );
+        assert_eq!(
+            kick.take(bell.addr()),
+            HashSet::from([zone("first.test"), zone("second.test")]),
+            "영역 이름은 소문자로 한 번씩 모아야 합니다"
+        );
+    }
 
     #[test]
     /// Member zones are learned from the catalog, so the configuration does not name them, and the
@@ -218,14 +268,14 @@ mod tests {
         assert!(srv
             .handle(&request, &context("198.51.100.9:53000"))
             .is_none());
-        assert!(kick.wait_take(Duration::ZERO).is_empty());
+        assert!(kick.take_pending().is_empty());
 
         let response = srv
             .handle(&request, &context("192.0.2.53:53000"))
             .expect("NOTIFY ACK");
         assert_eq!(response.header.rcode, ResponseCode::NoError.0);
         assert!(kick
-            .wait_take(Duration::ZERO)
+            .take_pending()
             .contains(&ApName::from_str("member.test").unwrap()));
     }
 
@@ -272,13 +322,13 @@ mod tests {
             "영역 이름은 대소문자를 가리지 않고 찾아야 합니다"
         );
         assert!(kick
-            .wait_take(Duration::ZERO)
+            .take_pending()
             .contains(&ApName::from_str("one.test").unwrap()));
         assert!(
             notify("two.test").is_none(),
             "다른 영역의 프라이머리가 보낸 NOTIFY 는 무시해야 합니다"
         );
-        assert!(kick.wait_take(Duration::ZERO).is_empty());
+        assert!(kick.take_pending().is_empty());
     }
 
     #[test]
@@ -318,7 +368,7 @@ mod tests {
         assert_eq!(response.header.opcode, 4);
         assert_eq!(response.header.rcode, ResponseCode::NoError.0);
         assert!(
-            kick.wait_take(Duration::ZERO)
+            kick.take_pending()
                 .contains(&ApName::from_str("secondary.test").unwrap()),
             "수신 즉시 갱신 작업을 깨워야 함"
         );

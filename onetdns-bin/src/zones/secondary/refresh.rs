@@ -4,11 +4,13 @@ mod schedule;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
+use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::{unix_now, uptime, MutexExt, SnapshotCell};
 use onetdns_proto::{Name, RData, Soa};
 
@@ -27,6 +29,7 @@ use super::{
 };
 use crate::atomic_file::atomic_write;
 use crate::native;
+use crate::threads::SHUTDOWN_POLL;
 use crate::zones::notify::NotifySender;
 use crate::zones::tsig::TsigKeys;
 use crate::zones::{
@@ -65,8 +68,12 @@ enum SecondaryXferOutcome {
 
 struct ActiveSecondaryXfer {
     job: SecondaryRefreshJob,
-    handle: std::thread::JoinHandle<Result<SecondaryXferOutcome, String>>,
+    handle: std::thread::JoinHandle<()>,
+    /// Sent before the parser rings the task's bell.
+    result: Receiver<Result<SecondaryXferOutcome, String>>,
 }
+
+const PARSER_PANICKED: &str = "The secondary zone transfer task panicked";
 
 /// A job back from the prober, the admission, or a parser, with what it found.
 type Done = (SecondaryRefreshJob, Result<SecondaryXferOutcome, String>);
@@ -233,6 +240,10 @@ struct Refresh {
     prepared: VecDeque<PreparedSecondaryXfr>,
     active: Vec<ActiveSecondaryXfer>,
     parked: Arc<ParkedRefresh>,
+    /// Rung by NOTIFY and by each parser as it ends.
+    bell: Bell,
+    waiting: PollSet,
+    wait_failures: u64,
 }
 
 impl Refresh {
@@ -275,6 +286,9 @@ impl Refresh {
             prepared: VecDeque::new(),
             active: Vec::new(),
             parked: zones.parked_refresh.clone(),
+            bell: Bell::new()?,
+            waiting: PollSet::default(),
+            wait_failures: 0,
         })
     }
 
@@ -286,30 +300,35 @@ impl Refresh {
             admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
             "Started secondary zone refresh with bounded parallelism"
         );
-        let mut kicked = HashSet::new();
         while !shutdown.load(Ordering::Relaxed) {
-            // One time for the round: the kicks from the last wait, expiry, and due checks.
-            let now = uptime().as_secs();
-            for origin in kicked {
-                self.schedule.kick(&origin, now);
-            }
-            let mut done = Vec::new();
-            self.expire(now);
-            self.start_due_probes(now);
-            self.collect_probes(&mut done);
-            self.collect_admissions(&mut done);
-            self.reap_parsers(&mut done);
-            for (job, result) in done {
-                self.complete(job, result);
-            }
-            self.admit_waiting();
-            self.start_parsers();
-            kicked = self.wait_for_kicks(kick);
+            self.round(kick);
+            self.wait();
         }
         for transfer in std::mem::take(&mut self.active) {
             let _ = transfer.handle.join();
         }
         self.park();
+    }
+
+    /// Handles what happened since the last round and starts what that made possible.
+    fn round(&mut self, kick: &native::NotifyKick) {
+        // One time for the round: the kicks since the last, expiry, and due checks.
+        let now = uptime().as_secs();
+        for origin in kick.take(self.bell.addr()) {
+            self.schedule.kick(&origin, now);
+        }
+        let mut done = Vec::new();
+        self.expire(now);
+        self.start_due_probes(now);
+        self.collect_probes(&mut done);
+        self.collect_admissions(&mut done);
+        self.reap_parsers(&mut done);
+        for (job, result) in done {
+            self.complete(job, result);
+        }
+        // Parsers first, so the transfers they take make room for connections this round.
+        self.start_parsers();
+        self.admit_waiting();
     }
 
     /// Leaves the schedule and the ZONEMD policy for the task that starts next.
@@ -385,15 +404,14 @@ impl Refresh {
         let mut index = self.active.len();
         while index > 0 {
             index -= 1;
-            if !self.active[index].handle.is_finished() {
-                continue;
-            }
+            let result = match self.active[index].result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => continue,
+                Err(TryRecvError::Disconnected) => Err(PARSER_PANICKED.to_string()),
+            };
             let finished = self.active.swap_remove(index);
-            let result = finished
-                .handle
-                .join()
-                .map_err(|_| "The secondary zone transfer task panicked".to_string())
-                .and_then(|result| result);
+            // Past its result the parser only rings, so this returns at once.
+            let _ = finished.handle.join();
             done.push((finished.job, result));
         }
     }
@@ -463,21 +481,31 @@ impl Refresh {
             }
             let task_entry = job.entry.clone();
             let task_keys = self.tsig_keys.clone();
+            let bell = self.bell.addr();
+            let (report, result) = mpsc::sync_channel(1);
             let handle = std::thread::Builder::new()
                 .name("secondary-xfer".into())
                 .stack_size(SECONDARY_XFER_STACK_BYTES)
                 .spawn(move || {
-                    run_prepared_secondary_transfer(
-                        &task_entry,
-                        transfer.current.as_ref(),
-                        transfer.remote_serial,
-                        &task_keys,
-                        transfer.io,
-                        transfer.reservation,
-                    )
+                    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_prepared_secondary_transfer(
+                            &task_entry,
+                            transfer.current.as_ref(),
+                            transfer.remote_serial,
+                            &task_keys,
+                            transfer.io,
+                            transfer.reservation,
+                        )
+                    }));
+                    let _ = report.send(parsed.unwrap_or_else(|_| Err(PARSER_PANICKED.into())));
+                    onetdns_core::poll::ring(bell);
                 });
             match handle {
-                Ok(handle) => self.active.push(ActiveSecondaryXfer { job, handle }),
+                Ok(handle) => self.active.push(ActiveSecondaryXfer {
+                    job,
+                    handle,
+                    result,
+                }),
                 Err(error) => {
                     let entry = job.entry.clone();
                     self.complete(
@@ -493,20 +521,36 @@ impl Refresh {
         }
     }
 
-    /// Sleeps until NOTIFY or the next tick: 20 ms while anything is in flight, otherwise 1 s.
-    /// Returns the zones NOTIFY kicked.
-    fn wait_for_kicks(&self, kick: &native::NotifyKick) -> HashSet<Name> {
-        let idle = self.active.is_empty()
-            && self.admission.len() == 0
-            && self.prepared.is_empty()
-            && self.schedule.waiting() == 0
-            && self.prober.len() == 0;
-        let wait = if idle {
-            Duration::from_secs(1)
-        } else {
-            Duration::from_millis(20)
-        };
-        kick.wait_take(wait)
+    /// Sleeps until an answer, transfer bytes, NOTIFY, or a parser ending wakes it, or until the
+    /// next timer: a zone comes due or expires, or a query or connection runs out of time.
+    fn wait(&mut self) {
+        let now = Instant::now();
+        let since_boot = uptime();
+        let timers = [self.prober.wake_at(), self.admission.wake_at()]
+            .into_iter()
+            .flatten()
+            .map(|at| at.saturating_duration_since(now));
+        let schedule = self
+            .schedule
+            .wake_at()
+            .map(|at| Duration::from_secs(at).saturating_sub(since_boot));
+        // Nothing rings on shutdown, so no wait outlasts the stop signal's poll interval.
+        let timeout = timers.chain(schedule).fold(SHUTDOWN_POLL, Duration::min);
+        let watched = std::iter::once(self.bell.socket())
+            .chain(self.prober.sockets())
+            .map(|socket| (socket as &dyn AsSocket, Interest::Read))
+            .chain(self.admission.watched());
+        match self.waiting.wait(watched, timeout) {
+            Ok(()) if self.waiting.ready(0) => self.bell.drain(),
+            Ok(()) => {}
+            Err(error) => {
+                self.wait_failures += 1;
+                if self.wait_failures.is_power_of_two() {
+                    onetdns_core::warn!(event = "authority.secondary_refresh_wait_failed", %error, failures = self.wait_failures, "Could not wait on the secondary zone refresh sockets; checking them on a timer instead");
+                }
+                std::thread::sleep(timeout);
+            }
+        }
     }
 
     /// Installs the result and schedules the next check. ZONEMD is checked as for zones read from

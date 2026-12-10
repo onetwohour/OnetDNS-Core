@@ -1029,7 +1029,7 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
             .rcode,
         ResponseCode::Refused.0
     );
-    assert!(kick.wait_take(Duration::ZERO).is_empty());
+    assert!(kick.take_pending().is_empty());
 
     let request_mac =
         tsig::sign_message(&mut request, &key, onetdns_core::unix_now(), None).unwrap();
@@ -1048,7 +1048,7 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
     )
     .expect("NOTIFY ACK TSIG 검증");
     assert!(kick
-        .wait_take(Duration::ZERO)
+        .take_pending()
         .contains(&ApName::from_str("signed-secondary.test").unwrap()));
 }
 

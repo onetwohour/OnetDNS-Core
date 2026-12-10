@@ -82,8 +82,8 @@ impl Tracked {
 }
 
 /// Every zone's stage. Idle zones are kept in check order, held zones in expiry order, and waiting
-/// transfers in lane order, so a tick touches only the zones that are due, not every zone a catalog
-/// lists.
+/// transfers in lane order, so a round touches only the zones that are due, not every zone a
+/// catalog lists.
 #[derive(Default)]
 pub(super) struct Schedule {
     pub(super) zones: HashMap<Name, Tracked>,
@@ -127,6 +127,7 @@ impl Schedule {
     }
 
     /// Transfers waiting for a connection.
+    #[cfg(test)]
     pub(super) fn waiting(&self) -> usize {
         self.waiting.len()
     }
@@ -175,10 +176,21 @@ impl Schedule {
         ))
     }
 
+    /// The first second a held zone counts as expired: once its expiry has passed.
+    fn first_expiry(&self) -> Option<u64> {
+        let (&(at, _), _) = self.expiring.first_key_value()?;
+        Some(at.saturating_add(1))
+    }
+
+    /// The first second a zone comes due or expires.
+    pub(super) fn wake_at(&self) -> Option<u64> {
+        let due = self.due.first_key_value().map(|(&(at, _), _)| at);
+        due.into_iter().chain(self.first_expiry()).min()
+    }
+
     /// The next held zone past its expiry at `now`; it no longer counts as held.
     pub(super) fn pop_expired(&mut self, now: u64) -> Option<Arc<XferEntry>> {
-        let (&(at, _), _) = self.expiring.first_key_value()?;
-        if at >= now {
+        if self.first_expiry()? > now {
             return None;
         }
         let (_, entry) = self.expiring.pop_first()?;

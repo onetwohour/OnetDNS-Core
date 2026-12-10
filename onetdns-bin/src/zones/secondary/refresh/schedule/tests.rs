@@ -215,6 +215,11 @@ fn a_held_zone_expires_on_time_while_its_check_is_out() {
     schedule.finish(&held, 600, Checked::Failed, 60, Some(600));
     let _out = schedule.pop_due(660).unwrap();
 
+    assert_eq!(
+        schedule.wake_at(),
+        Some(701),
+        "확인보다 만료가 먼저면 expire 가 지난 첫 초에 깨어나야 합니다"
+    );
     assert_eq!(expired(&mut schedule, 700), Vec::<String>::new());
     assert_eq!(
         expired(&mut schedule, 701),
@@ -230,6 +235,11 @@ fn a_held_zone_expires_on_time_while_its_check_is_out() {
         expired(&mut schedule, 801),
         ["held.test"],
         "실패한 확인은 시계를 되돌리지 않고, 확인이 나가 있어도 제때 만료합니다"
+    );
+    assert_eq!(
+        schedule.wake_at(),
+        Some(10_000),
+        "만료할 영역이 없으면 다음 확인 시각에 깨어나야 합니다"
     );
     assert_eq!(
         expired(&mut schedule, u64::MAX),

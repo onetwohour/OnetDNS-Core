@@ -1,8 +1,9 @@
 //! SOA serial queries for many zones over one UDP socket per address family, paced per primary.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_core::unix_now;
 use onetdns_dnssec::tsig::TsigKey;
@@ -10,10 +11,10 @@ use onetdns_dnssec::tsig::TsigKey;
 use super::{SecondaryRefreshJob, XferEntry};
 use crate::zones::tsig::TsigKeys;
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct SecondarySoaProbeKey {
     /// The response is matched by this socket and the query ID.
-    source: std::net::SocketAddr,
+    source: SocketAddr,
     id: u16,
 }
 
@@ -21,8 +22,8 @@ struct PendingSecondarySoa {
     job: SecondaryRefreshJob,
     tsig_key: Option<Arc<TsigKey>>,
     request_mac: Option<Vec<u8>>,
-    sent: std::time::Instant,
-    deadline: std::time::Instant,
+    sent: Instant,
+    deadline: Instant,
 }
 
 pub(super) struct SecondarySoaProbeResult {
@@ -37,8 +38,7 @@ const QUERY_IDS: usize = 1 << 16;
 #[derive(Default)]
 struct Primary {
     in_flight: usize,
-    /// From sending a query to handling its answer, smoothed as RFC 6298 smooths round trips. The
-    /// task's wait between rounds is part of it, as it is part of how long a query holds its place.
+    /// From sending a query to handling its answer, smoothed as RFC 6298 smooths round trips.
     round_trip: Option<Duration>,
     /// NOTIFY'd zones and zones not held go before `background`; each in the order they came due.
     priority: VecDeque<SecondaryRefreshJob>,
@@ -73,14 +73,42 @@ impl Primary {
     }
 }
 
+/// The queries out, by key and by deadline, and the primaries they and the waiting zones go to, so
+/// a round works only on the queries it answers, times out or sends.
+#[derive(Default)]
+struct Queries {
+    pending: HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
+    /// Each query out once, by its deadline.
+    deadlines: BTreeSet<(Instant, SecondarySoaProbeKey)>,
+    primaries: HashMap<SocketAddr, Primary>,
+    /// Primaries given a zone or a free place since they last sent: the only ones that can send.
+    touched: HashSet<SocketAddr>,
+}
+
+impl Queries {
+    /// Takes the query out of flight, answered at `answered` or given up.
+    fn land(
+        &mut self,
+        key: &SecondarySoaProbeKey,
+        answered: Option<Instant>,
+    ) -> Option<PendingSecondarySoa> {
+        let probe = self.pending.remove(key)?;
+        self.deadlines.remove(&(probe.deadline, *key));
+        if let Some(primary) = self.primaries.get_mut(&key.source) {
+            primary.landed(answered.map(|at| at.saturating_duration_since(probe.sent)));
+        }
+        self.touched.insert(key.source);
+        Some(probe)
+    }
+}
+
 /// Asks the serials of many zones over a few sockets; a socket per zone would run out of handles
 /// with many zones.
 pub(super) struct SecondarySoaProber {
-    ipv4: Option<std::net::UdpSocket>,
-    ipv6: Option<std::net::UdpSocket>,
+    ipv4: Option<UdpSocket>,
+    ipv6: Option<UdpSocket>,
     timeout: Duration,
-    pending: HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
-    primaries: HashMap<std::net::SocketAddr, Primary>,
+    queries: Queries,
 }
 
 impl SecondarySoaProber {
@@ -103,42 +131,66 @@ impl SecondarySoaProber {
             ipv4,
             ipv6,
             timeout,
-            pending: HashMap::new(),
-            primaries: HashMap::new(),
+            queries: Queries::default(),
         })
     }
 
     /// Queries out and zones waiting their turn.
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         let waiting: usize = self
+            .queries
             .primaries
             .values()
             .map(|primary| primary.priority.len() + primary.background.len())
             .sum();
-        self.pending.len() + waiting
+        self.queries.pending.len() + waiting
+    }
+
+    /// The sockets answers come in on; none while no query is out, when a late answer would keep
+    /// them ready with nothing to read it for.
+    pub(super) fn sockets(&self) -> impl Iterator<Item = &UdpSocket> {
+        let asking = !self.queries.pending.is_empty();
+        [&self.ipv4, &self.ipv6]
+            .into_iter()
+            .flatten()
+            .filter(move |_| asking)
+    }
+
+    /// When the prober has work no answer brings: at once when a primary got room or a zone since
+    /// the last `poll`, else when the next query out times out.
+    pub(super) fn wake_at(&self) -> Option<Instant> {
+        if !self.queries.touched.is_empty() {
+            return Some(Instant::now());
+        }
+        self.queries
+            .deadlines
+            .first()
+            .map(|&(deadline, _)| deadline)
     }
 
     /// Queries out to `primary`, without the zones waiting their turn.
     #[cfg(test)]
-    pub(super) fn in_flight(&self, primary: std::net::SocketAddr) -> usize {
-        self.pending
+    pub(super) fn in_flight(&self, primary: SocketAddr) -> usize {
+        self.queries
+            .pending
             .keys()
             .filter(|key| key.source == primary)
             .count()
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&SecondaryRefreshJob) -> bool) {
-        let primaries = &mut self.primaries;
-        self.pending.retain(|key, probe| {
-            let kept = keep(&probe.job);
-            if !kept {
-                if let Some(primary) = primaries.get_mut(&key.source) {
-                    primary.landed(None);
-                }
-            }
-            kept
-        });
-        for primary in self.primaries.values_mut() {
+        let dropped: Vec<SecondarySoaProbeKey> = self
+            .queries
+            .pending
+            .iter()
+            .filter(|(_, probe)| !keep(&probe.job))
+            .map(|(&key, _)| key)
+            .collect();
+        for key in dropped {
+            self.queries.land(&key, None);
+        }
+        for primary in self.queries.primaries.values_mut() {
             primary.priority.retain(&mut keep);
             primary.background.retain(&mut keep);
         }
@@ -146,23 +198,26 @@ impl SecondarySoaProber {
 
     /// Puts the zone in line at its primary; `poll` sends the query once the primary has room.
     pub(super) fn start(&mut self, job: SecondaryRefreshJob) {
-        let primary = self.primaries.entry(job.entry.primary_addr()).or_default();
+        let address = job.entry.primary_addr();
+        let primary = self.queries.primaries.entry(address).or_default();
         if job.priority {
             primary.priority.push_back(job);
         } else {
             primary.background.push_back(job);
         }
+        self.queries.touched.insert(address);
     }
 
+    /// Reads at most one datagram for each query out, the most one round can use, so a flood of
+    /// them cannot keep the task from its other work.
     fn receive_socket(
-        socket: &std::net::UdpSocket,
-        now: std::time::Instant,
-        pending: &mut HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
-        primaries: &mut HashMap<std::net::SocketAddr, Primary>,
+        socket: &UdpSocket,
+        now: Instant,
+        queries: &mut Queries,
         completed: &mut Vec<SecondarySoaProbeResult>,
     ) {
         let mut wire = [0u8; 65_535];
-        loop {
+        for _ in 0..queries.pending.len() {
             let (length, source) = match socket.recv_from(&mut wire) {
                 Ok(received) => received,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -176,7 +231,7 @@ impl SecondarySoaProber {
             }
             let id = u16::from_be_bytes([wire[0], wire[1]]);
             let key = SecondarySoaProbeKey { source, id };
-            let Some(probe) = pending.get(&key) else {
+            let Some(probe) = queries.pending.get(&key) else {
                 continue;
             };
             let origin = &probe.job.entry.name;
@@ -198,16 +253,12 @@ impl SecondarySoaProber {
                 None => soa_answer(&wire[..length], key.id, origin),
             };
             let Some(result) = result else { continue };
-            let Some(probe) = pending.remove(&key) else {
-                continue;
-            };
-            if let Some(primary) = primaries.get_mut(&key.source) {
-                primary.landed(Some(now.saturating_duration_since(probe.sent)));
+            if let Some(probe) = queries.land(&key, Some(now)) {
+                completed.push(SecondarySoaProbeResult {
+                    job: probe.job,
+                    result,
+                });
             }
-            completed.push(SecondarySoaProbeResult {
-                job: probe.job,
-                result,
-            });
         }
     }
 
@@ -216,36 +267,35 @@ impl SecondarySoaProber {
     pub(super) fn poll(
         &mut self,
         tsig_keys: &TsigKeys,
-        zones_at: impl Fn(std::net::SocketAddr) -> usize,
+        zones_at: impl Fn(SocketAddr) -> usize,
     ) -> Vec<SecondarySoaProbeResult> {
         let mut completed = Vec::new();
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         for socket in [&self.ipv4, &self.ipv6].into_iter().flatten() {
-            Self::receive_socket(
-                socket,
-                now,
-                &mut self.pending,
-                &mut self.primaries,
-                &mut completed,
-            );
+            Self::receive_socket(socket, now, &mut self.queries, &mut completed);
         }
-        let expired: Vec<SecondarySoaProbeKey> = self
-            .pending
-            .iter()
-            .filter_map(|(key, probe)| (probe.deadline <= now).then_some(*key))
-            .collect();
-        for key in expired {
-            if let Some(probe) = self.pending.remove(&key) {
-                if let Some(primary) = self.primaries.get_mut(&key.source) {
-                    primary.landed(None);
-                }
+        while self
+            .queries
+            .deadlines
+            .first()
+            .is_some_and(|&(deadline, _)| deadline <= now)
+        {
+            let Some((_, key)) = self.queries.deadlines.pop_first() else {
+                break;
+            };
+            if let Some(probe) = self.queries.land(&key, None) {
                 completed.push(SecondarySoaProbeResult {
                     job: probe.job,
                     result: Err("SOA query timed out".to_string()),
                 });
             }
         }
-        for (&address, primary) in &mut self.primaries {
+        // Taken out and put back empty, so the set keeps its room across rounds.
+        let mut touched = std::mem::take(&mut self.queries.touched);
+        for address in touched.drain() {
+            let Some(primary) = self.queries.primaries.get_mut(&address) else {
+                continue;
+            };
             let window = primary.window(zones_at(address), self.timeout);
             while primary.in_flight < window {
                 let Some(job) = primary
@@ -260,8 +310,12 @@ impl SecondarySoaProber {
                 } else {
                     self.ipv6.as_ref()
                 };
-                match send(socket, &mut self.pending, job, tsig_keys, self.timeout) {
-                    Ok(()) => primary.in_flight += 1,
+                match send(socket, &self.queries.pending, job, tsig_keys, self.timeout) {
+                    Ok((key, probe)) => {
+                        primary.in_flight += 1;
+                        self.queries.deadlines.insert((probe.deadline, key));
+                        self.queries.pending.insert(key, probe);
+                    }
                     Err(failed) => {
                         let (job, error) = *failed;
                         completed.push(SecondarySoaProbeResult {
@@ -272,18 +326,19 @@ impl SecondarySoaProber {
                 }
             }
         }
+        self.queries.touched = touched;
         completed
     }
 }
 
 /// Signs and sends the zone's SOA query under an ID no other query out to its primary uses.
 fn send(
-    socket: Option<&std::net::UdpSocket>,
-    pending: &mut HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
+    socket: Option<&UdpSocket>,
+    pending: &HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
     job: SecondaryRefreshJob,
     tsig_keys: &TsigKeys,
     timeout: Duration,
-) -> Result<(), Box<(SecondaryRefreshJob, String)>> {
+) -> Result<(SecondarySoaProbeKey, PendingSecondarySoa), Box<(SecondaryRefreshJob, String)>> {
     use onetdns_proto::RecordType;
 
     let tsig_key = tsig_keys.find(job.entry.tsig_key.as_deref()).cloned();
@@ -351,8 +406,8 @@ fn send(
             )));
         }
     }
-    let sent = std::time::Instant::now();
-    pending.insert(
+    let sent = Instant::now();
+    Ok((
         key,
         PendingSecondarySoa {
             job,
@@ -361,8 +416,7 @@ fn send(
             sent,
             deadline: sent + timeout,
         },
-    );
-    Ok(())
+    ))
 }
 
 fn soa_serial_from_response(

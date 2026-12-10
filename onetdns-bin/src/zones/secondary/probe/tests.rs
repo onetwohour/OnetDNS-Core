@@ -143,7 +143,7 @@ fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
         "NOTIFY 를 받은 영역이 먼저 나갑니다"
     );
     assert_eq!(
-        (prober.pending.len(), prober.len()),
+        (prober.queries.pending.len(), prober.len()),
         (1, 3),
         "첫 답이 오기 전에는 프라이머리마다 하나씩만 보냅니다"
     );
@@ -207,7 +207,7 @@ fn the_first_answer_opens_the_window() {
     let first = next_result(&mut prober, &Default::default(), usize::MAX);
     assert_eq!(first.result, Ok(1));
     assert_eq!(
-        prober.pending.len(),
+        prober.queries.pending.len(),
         4,
         "첫 답으로 응답 시간을 알면, 모든 영역을 시간 제한 안에 물을 만큼 함께 보냅니다"
     );
@@ -222,6 +222,11 @@ fn the_first_answer_opens_the_window() {
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(rest.iter().all(|probe| probe.result == Ok(1)));
+    assert_eq!(
+        prober.wake_at(),
+        None,
+        "답을 받은 질의는 마감 시각 목록에서도 빠져야 합니다"
+    );
     server.join().unwrap();
 }
 
@@ -252,6 +257,59 @@ fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
         asked(&silent),
         "next.test",
         "빠진 영역의 질의가 차지하던 자리는 바로 다음 영역이 씁니다"
+    );
+}
+
+#[test]
+fn the_prober_asks_to_be_woken_only_for_work_it_has() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let quiet = silent.local_addr().unwrap();
+    let mut prober =
+        SecondarySoaProber::new(&[zone_entry("a.test", quiet)], Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        (prober.sockets().count(), prober.wake_at()),
+        (0, None),
+        "할 일이 없으면 지켜볼 소켓도 깨울 시각도 없어야 합니다"
+    );
+
+    prober.start(job("a.test", quiet, false));
+    prober.start(job("b.test", quiet, false));
+    assert!(
+        prober.wake_at().is_some_and(|at| at <= Instant::now()),
+        "줄 선 영역이 있으면 바로 깨어나야 합니다"
+    );
+    let sent = Instant::now();
+    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    assert_eq!(
+        prober.sockets().count(),
+        1,
+        "질의가 나가 있으면 답이 올 소켓을 지켜봐야 합니다"
+    );
+    assert!(
+        prober
+            .wake_at()
+            .is_some_and(|at| at >= sent + Duration::from_secs(60)),
+        "보낸 뒤에는 질의의 마감 시각에 깨어나야 합니다"
+    );
+
+    prober.retain(|job| job.entry.name.to_ascii_lower() == "b.test");
+    assert!(
+        prober.wake_at().is_some_and(|at| at <= Instant::now()),
+        "빠진 질의가 비운 자리는 바로 깨어나서 써야 합니다"
+    );
+    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    assert_eq!(asked(&silent), "a.test");
+    assert_eq!(asked(&silent), "b.test");
+
+    prober.retain(|_| false);
+    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    assert_eq!(
+        (prober.sockets().count(), prober.wake_at()),
+        (0, None),
+        "질의가 모두 빠지면 다시 아무것도 기다리지 않아야 합니다"
     );
 }
 

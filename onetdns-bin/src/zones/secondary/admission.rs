@@ -2,7 +2,9 @@
 //! response buffer budget shared by every transfer.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use onetdns_core::poll::{AsSocket, Interest, PollSet};
 
 use super::axfr::{build_axfr_query, AxfrSequence};
 use super::ixfr::{build_ixfr_query, IxfrSequence};
@@ -20,14 +22,14 @@ const SECONDARY_XFR_MIN_PROGRESS_BYTES_PER_SEC: u64 = 16 * 1024;
 
 /// Grows only with response bytes actually received, so a peer dripping bytes cannot stretch it.
 struct XfrProgressDeadline {
-    started: std::time::Instant,
+    started: Instant,
     /// Allowed even without progress, for connecting and sending the request.
     base_timeout: Duration,
     response_bytes: u64,
 }
 
 impl XfrProgressDeadline {
-    fn new(started: std::time::Instant, base_timeout: Duration) -> Self {
+    fn new(started: Instant, base_timeout: Duration) -> Self {
         Self {
             started,
             base_timeout,
@@ -51,8 +53,13 @@ impl XfrProgressDeadline {
             .saturating_add(Duration::from_nanos(nanos))
     }
 
-    fn expired(&self, now: std::time::Instant) -> bool {
-        now.saturating_duration_since(self.started) >= self.allowed()
+    /// None past what `Instant` can hold.
+    fn deadline(&self) -> Option<Instant> {
+        self.started.checked_add(self.allowed())
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.deadline().is_some_and(|deadline| now >= deadline)
     }
 }
 
@@ -70,11 +77,9 @@ const SECONDARY_XFR_BUFFER_BUDGET_BYTES: usize =
 
 const _: () = assert!(SECONDARY_XFR_BUFFER_BUDGET_BYTES < 65 * 1024 * 1024);
 
-/// Per connection in one coordinator pass.
+/// Frames one connection finishes in a round, so the connections share the task. A frame holds at
+/// most 64 KiB, so this also bounds the bytes.
 const SECONDARY_XFR_FRAMES_PER_POLL: usize = 4;
-
-/// Per connection in one coordinator pass.
-const SECONDARY_XFR_BYTES_PER_POLL: usize = 256 * 1024;
 
 /// Exact response buffer count shared by every transfer listener.
 pub(super) struct XfrBufferBudget {
@@ -183,7 +188,7 @@ struct PendingSecondaryXfrAdmission {
     wire_bytes: usize,
     progress_deadline: XfrProgressDeadline,
     /// Since the last progress.
-    idle_deadline: std::time::Instant,
+    idle_deadline: Instant,
     state: SecondaryXfrAdmissionState,
 }
 
@@ -200,15 +205,36 @@ pub(super) struct PreparedSecondaryXfr {
 pub(super) struct SecondaryXfrAdmission {
     pending: Vec<PendingSecondaryXfrAdmission>,
     budget: Arc<XfrBufferBudget>,
+    /// Which connections `poll` advances, so a round costs one call for those with nothing to do.
+    ready: PollSet,
 }
 
 impl PendingSecondaryXfrAdmission {
-    /// Advances a bounded amount; true when done.
+    /// The socket, watched for what the next step waits on.
+    fn watched(&self) -> (&dyn AsSocket, Interest) {
+        let interest = match self.state {
+            SecondaryXfrAdmissionState::Connecting | SecondaryXfrAdmissionState::Writing { .. } => {
+                Interest::Write
+            }
+            SecondaryXfrAdmissionState::ReadingLength { .. }
+            | SecondaryXfrAdmissionState::ReadingMessage { .. } => Interest::Read,
+        };
+        (&self.stream, interest)
+    }
+
+    /// When the transfer is cut unless bytes come first.
+    fn wake_at(&self) -> Instant {
+        self.progress_deadline
+            .deadline()
+            .map_or(self.idle_deadline, |total| total.min(self.idle_deadline))
+    }
+
+    /// Advances a bounded amount; true when done. False leaves the next step waiting on the socket,
+    /// for the connect to finish, room to write, or bytes to read.
     fn advance(&mut self) -> Result<bool, String> {
         use std::io::{Read, Write};
 
         let mut frames = 0usize;
-        let mut bytes_this_poll = 0usize;
         loop {
             match &mut self.state {
                 SecondaryXfrAdmissionState::Connecting => {
@@ -218,8 +244,7 @@ impl PendingSecondaryXfrAdmission {
                     match self.stream.peer_addr() {
                         Ok(_) => {
                             self.state = SecondaryXfrAdmissionState::Writing { offset: 0 };
-                            self.idle_deadline =
-                                std::time::Instant::now() + SECONDARY_XFR_IDLE_TIMEOUT;
+                            self.idle_deadline = Instant::now() + SECONDARY_XFR_IDLE_TIMEOUT;
                         }
                         Err(error)
                             if matches!(
@@ -247,8 +272,7 @@ impl PendingSecondaryXfrAdmission {
                         }
                         Ok(written) => {
                             *offset += written;
-                            self.idle_deadline =
-                                std::time::Instant::now() + SECONDARY_XFR_IDLE_TIMEOUT;
+                            self.idle_deadline = Instant::now() + SECONDARY_XFR_IDLE_TIMEOUT;
                             if *offset == self.framed_wire.len() {
                                 self.state = SecondaryXfrAdmissionState::ReadingLength {
                                     bytes: [0; 2],
@@ -305,13 +329,8 @@ impl PendingSecondaryXfrAdmission {
                         }
                         Ok(read) => {
                             *offset += read;
-                            bytes_this_poll += read;
                             self.progress_deadline.record_response_bytes(read);
-                            self.idle_deadline =
-                                std::time::Instant::now() + SECONDARY_XFR_IDLE_TIMEOUT;
-                            if bytes_this_poll >= SECONDARY_XFR_BYTES_PER_POLL {
-                                return Ok(false);
-                            }
+                            self.idle_deadline = Instant::now() + SECONDARY_XFR_IDLE_TIMEOUT;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -345,9 +364,7 @@ impl PendingSecondaryXfrAdmission {
                         if complete {
                             return Ok(true);
                         }
-                        if frames >= SECONDARY_XFR_FRAMES_PER_POLL
-                            || bytes_this_poll >= SECONDARY_XFR_BYTES_PER_POLL
-                        {
+                        if frames >= SECONDARY_XFR_FRAMES_PER_POLL {
                             return Ok(false);
                         }
                         continue;
@@ -360,13 +377,8 @@ impl PendingSecondaryXfrAdmission {
                         }
                         Ok(read) => {
                             *offset += read;
-                            bytes_this_poll += read;
                             self.progress_deadline.record_response_bytes(read);
-                            self.idle_deadline =
-                                std::time::Instant::now() + SECONDARY_XFR_IDLE_TIMEOUT;
-                            if bytes_this_poll >= SECONDARY_XFR_BYTES_PER_POLL {
-                                return Ok(false);
-                            }
+                            self.idle_deadline = Instant::now() + SECONDARY_XFR_IDLE_TIMEOUT;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -411,6 +423,7 @@ impl Default for SecondaryXfrAdmission {
         Self {
             pending: Vec::new(),
             budget: Arc::new(XfrBufferBudget::new(SECONDARY_XFR_BUFFER_BUDGET_BYTES)),
+            ready: PollSet::default(),
         }
     }
 }
@@ -418,6 +431,21 @@ impl Default for SecondaryXfrAdmission {
 impl SecondaryXfrAdmission {
     pub(super) fn len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Each connection's socket, watched for what its next step waits on.
+    pub(super) fn watched(&self) -> impl Iterator<Item = (&dyn AsSocket, Interest)> {
+        self.pending
+            .iter()
+            .map(PendingSecondaryXfrAdmission::watched)
+    }
+
+    /// When the first connection is cut unless bytes come first.
+    pub(super) fn wake_at(&self) -> Option<Instant> {
+        self.pending
+            .iter()
+            .map(PendingSecondaryXfrAdmission::wake_at)
+            .min()
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&SecondaryRefreshJob) -> bool) {
@@ -483,7 +511,7 @@ impl SecondaryXfrAdmission {
             }
         };
         let _ = stream.set_nodelay(true);
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         self.pending.push(PendingSecondaryXfrAdmission {
             job,
             remote_serial,
@@ -505,23 +533,38 @@ impl SecondaryXfrAdmission {
         Ok(())
     }
 
-    /// Gives each connection a fair share of work.
+    /// Cuts the connections past a deadline and gives each ready one a fair share of work.
     pub(super) fn poll(
         &mut self,
     ) -> (
         Vec<PreparedSecondaryXfr>,
         Vec<(SecondaryRefreshJob, String)>,
     ) {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let mut ready = Vec::new();
         let mut failed = Vec::new();
+        // If the check fails, every connection is tried; one with nothing to do costs only a call.
+        let checked = !self.pending.is_empty()
+            && self
+                .ready
+                .wait(
+                    self.pending
+                        .iter()
+                        .map(PendingSecondaryXfrAdmission::watched),
+                    Duration::ZERO,
+                )
+                .is_ok();
         let mut index = self.pending.len();
         while index > 0 {
             index -= 1;
+            // Removal swaps in only the last connection, which is already done, so the indexes
+            // below still match the check.
             let result = if self.pending[index].progress_deadline.expired(now) {
                 Err("XFR transfer exceeded its total time limit".to_string())
             } else if now >= self.pending[index].idle_deadline {
                 Err("Timed out waiting for the XFR response".to_string())
+            } else if checked && !self.ready.ready(index) {
+                Ok(false)
             } else {
                 self.pending[index].advance()
             };

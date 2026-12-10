@@ -1,5 +1,6 @@
 mod catalog;
 mod restart;
+mod wake;
 
 use super::*;
 use crate::testing::tcp_udp_test_listeners;

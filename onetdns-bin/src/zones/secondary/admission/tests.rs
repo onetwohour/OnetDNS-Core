@@ -82,6 +82,49 @@ fn forced_axfr_retry_ignores_the_ixfr_base_zone() {
 }
 
 #[test]
+fn a_connection_is_watched_for_its_next_step_until_its_deadline() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let job = SecondaryRefreshJob::new(Arc::new(zone_entry("watched.test", address)), true);
+    let interests = |admission: &SecondaryXfrAdmission| -> Vec<Interest> {
+        admission.watched().map(|(_, interest)| interest).collect()
+    };
+    let mut admission = SecondaryXfrAdmission::default();
+    assert_eq!(admission.wake_at(), None);
+    let started = Instant::now();
+    admission
+        .start(job, 1, None, &Default::default(), Duration::from_secs(30))
+        .map_err(|error| error.1.clone())
+        .unwrap();
+    assert_eq!(
+        interests(&admission),
+        [Interest::Write],
+        "연결하는 동안에는 쓸 수 있게 되기를 기다립니다"
+    );
+    assert!(
+        admission
+            .wake_at()
+            .is_some_and(|at| at >= started + Duration::from_secs(30)),
+        "바이트가 오기 전에는 전체 시간 제한에 깨어납니다"
+    );
+
+    let (_peer, _) = listener.accept().unwrap();
+    let limit = Instant::now() + Duration::from_secs(5);
+    while interests(&admission) != [Interest::Read] {
+        assert!(Instant::now() < limit, "질의를 보내지 못했습니다");
+        let (ready, failed) = admission.poll();
+        assert!(ready.is_empty() && failed.is_empty());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        admission
+            .wake_at()
+            .is_some_and(|at| at < started + Duration::from_secs(30)),
+        "질의를 보낸 뒤에는 바이트가 끊긴 연결을 끊는 시각에 깨어납니다"
+    );
+}
+
+#[test]
 fn xfr_response_buffer_budget_is_global_and_released_on_drop() {
     let budget = Arc::new(XfrBufferBudget::new(64));
     let mut first = budget.reservation();
