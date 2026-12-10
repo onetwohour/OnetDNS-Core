@@ -200,9 +200,7 @@ impl ZoneState {
         let (notify, notify_thread) =
             start_notify_dispatcher(&cfg.notify, tsig_keys, shutdown.clone())
                 .with_context(|| "Could not start the DNS NOTIFY sender task")?;
-        if let Some(thread) = notify_thread {
-            service_cleanup.track(thread);
-        }
+        service_cleanup.track(notify_thread);
         {
             let loaded = store.load();
             for zone in loaded.zones() {

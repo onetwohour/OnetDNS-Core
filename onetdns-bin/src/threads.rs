@@ -60,13 +60,17 @@ pub(crate) fn track_service_thread(
     threads.lock_recover().push(thread);
 }
 
+/// How long a sleeping job goes without looking at its stop signal, which is how long a shutdown
+/// may wait for it.
+pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
+
 /// Returns early on shutdown.
 pub(crate) fn sleep_or_shutdown(secs: u64, shutdown: &AtomicBool) -> bool {
-    for _ in 0..(secs.saturating_mul(2)) {
+    for _ in 0..Duration::from_secs(secs).as_millis() / SHUTDOWN_POLL.as_millis() {
         if shutdown.load(Ordering::Relaxed) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(SHUTDOWN_POLL);
     }
     shutdown.load(Ordering::Relaxed)
 }
@@ -74,11 +78,11 @@ pub(crate) fn sleep_or_shutdown(secs: u64, shutdown: &AtomicBool) -> bool {
 /// Also watches this job's own stop signal, since removing a source from the config stops only
 /// its watcher. True when either is set; the loop should end.
 pub(crate) fn sleep_or_retire(secs: u64, shutdown: &AtomicBool, retire: &AtomicBool) -> bool {
-    for _ in 0..(secs.saturating_mul(2)) {
+    for _ in 0..Duration::from_secs(secs).as_millis() / SHUTDOWN_POLL.as_millis() {
         if shutdown.load(Ordering::Relaxed) || retire.load(Ordering::Relaxed) {
             return true;
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(SHUTDOWN_POLL);
     }
     shutdown.load(Ordering::Relaxed) || retire.load(Ordering::Relaxed)
 }
