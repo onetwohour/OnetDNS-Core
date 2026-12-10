@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 
-use onetdns_core::{from_hex, from_hex_array, push_hex, unix_now};
+use onetdns_core::{from_hex, from_hex_array, push_hex, Clocks};
 
 use super::message::MAX_DUID_LEN;
 use super::pool::{split_key, Binding, Ia, MAX_LEASES};
@@ -27,8 +27,12 @@ fn read_persist_text(path: &std::path::Path) -> Option<String> {
     }
 }
 
-/// Of leases by the key of their IA.
-pub(super) fn lease_file_text<'a>(leases: impl Iterator<Item = (&'a [u8], &'a Binding)>) -> String {
+/// Of leases by the key of their IA. Expiries go out in wall-clock seconds, the clock that outlives
+/// a restart.
+pub(super) fn lease_file_text<'a>(
+    clocks: Clocks,
+    leases: impl Iterator<Item = (&'a [u8], &'a Binding)>,
+) -> String {
     use std::fmt::Write;
     let lines = leases.size_hint().1.unwrap_or(0);
     let mut text = String::with_capacity(LEASE_HEADER.len() + lines * 80);
@@ -38,7 +42,8 @@ pub(super) fn lease_file_text<'a>(leases: impl Iterator<Item = (&'a [u8], &'a Bi
         push_hex(&mut text, duid);
         text.push(' ');
         push_hex(&mut text, &iaid);
-        let _ = writeln!(text, " {} {}", Ipv6Addr::from(binding.ip), binding.expiry);
+        let expiry = clocks.wall_of(binding.expiry);
+        let _ = writeln!(text, " {} {expiry}", Ipv6Addr::from(binding.ip));
     }
     text
 }
@@ -55,7 +60,7 @@ pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding
         onetdns_core::warn!(event = "dhcp6.leases_restore_invalid", path = %path.display(), "DHCPv6 lease file does not match the current format; starting empty");
         return out;
     };
-    let now = unix_now();
+    let clocks = Clocks::now();
     let mut malformed = 0u64;
     for line in text.lines() {
         if out.len() >= MAX_LEASES {
@@ -86,7 +91,8 @@ pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding
             malformed = malformed.saturating_add(1);
             continue;
         }
-        if expiry <= now {
+        let expiry = clocks.uptime_of(expiry);
+        if expiry <= clocks.uptime {
             continue;
         }
         let ip = u128::from(ip);

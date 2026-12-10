@@ -5,6 +5,7 @@ use crate::dhcp::message::{
 use crate::dhcp::reply::handle;
 use crate::dhcp::store::RESERVATION_HEADER;
 use crate::dhcp::testing::{cfg, discover, identity_for, mac_for, request};
+use onetdns_core::unix_now;
 
 #[test]
 fn infinite_lease_stays_infinite_in_the_pool() {
@@ -81,7 +82,7 @@ fn a_client_cannot_take_a_reserved_name_or_a_proxy_discovery_name() {
 fn the_name_index_follows_expiry_shared_names_and_static_assignments() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
-    let now = unix_now();
+    let now = uptime().as_secs();
     let held = |ip: u32, expiry: u64| Lease {
         mac: [0; 6],
         ip,
@@ -143,7 +144,7 @@ fn allocate_prunes_expired_leases() {
         Lease {
             mac: expired_mac,
             ip: u32::from(Ipv4Addr::new(192, 168, 1, 100)),
-            expiry: unix_now(),
+            expiry: uptime().as_secs(),
             hostname: None,
         },
     );
@@ -173,7 +174,7 @@ fn allocation_never_uses_server_or_router_address() {
 fn address_index_releases_high_water_capacity_after_expiry() {
     let c = cfg();
     let mut pool = LeasePool::new(&c);
-    let now = unix_now();
+    let now = uptime().as_secs();
     for index in 0..20_000 {
         let mac = mac_for(index);
         pool.leases.insert(
@@ -550,7 +551,7 @@ fn bench_dhcp4_init_reboot_request_scaling() {
             let mut pool = LeasePool::new(&c);
             let first = u32::from(c.range_start);
             let reserved_first = u32::from(Ipv4Addr::new(10, 200, 0, 1));
-            let expiry = unix_now() + 3_600;
+            let expiry = uptime().as_secs() + 3_600;
             for index in 0..preload {
                 let lease_mac = mac_for(index);
                 pool.leases.insert(
@@ -655,6 +656,33 @@ fn pool_distinct_ips_and_exhaustion() {
 }
 
 #[test]
+fn a_wall_clock_moved_against_uptime_writes_the_lease_file_again() {
+    let path = std::env::temp_dir().join(format!("onetdns-lease-moved-{}.txt", std::process::id()));
+    let mut c = cfg();
+    c.lease_file = Some(path.clone());
+    let mut pool = LeasePool::new(&c);
+    assert!(pool.commit(&identity_for(1), mac_for(1), u32::from(c.range_start), None));
+    pool.save();
+    assert!(
+        pool.take_save().is_none(),
+        "바뀐 것이 없으면 임대 파일을 다시 쓰지 않습니다"
+    );
+
+    // As if the wall clock was an hour behind when the file was written.
+    let now = Clocks::now();
+    pool.written_with = Clocks {
+        wall: now.wall - 3_600,
+        ..now
+    };
+    pool.take_save()
+        .expect("벽시계가 움직이면 파일에 쓴 시각이 틀리므로 다시 써야 합니다")
+        .write()
+        .unwrap();
+    assert!(pool.take_save().is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn insert_takes_newer_only() {
     let mut pool = LeasePool::new(&cfg());
     let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
@@ -663,9 +691,19 @@ fn insert_takes_newer_only() {
     let now = unix_now();
 
     assert!(pool.insert(&identity, mac, ip, now + 1000, Some("peer".into())));
+    let held = pool.leases.get(&identity).unwrap().expiry;
+    let since_boot = uptime().as_secs();
+    assert!(
+        (since_boot + 995..=since_boot + 1_005).contains(&held),
+        "HA 로 받은 벽시계 만료는 부팅 이후 시간으로 바꿔 두어야 합니다: {held}"
+    );
     let s = pool.snapshot();
     assert_eq!(s.len(), 1);
     assert_eq!(s[0].ip, Ipv4Addr::new(192, 168, 1, 100));
+    assert!(
+        (now + 995..=now + 1_005).contains(&s[0].expiry_unix),
+        "보여 줄 때는 벽시계 시각으로 바꿔야 합니다"
+    );
 
     assert!(
         !pool.insert(&identity, mac, ip, now + 10, None),
@@ -706,6 +744,14 @@ fn synced_lease_rejects_out_of_range_and_duplicate_ip() {
         pool.leases.get(&first_identity).map(|lease| lease.ip),
         Some(in_range)
     );
+
+    let free = u32::from(Ipv4Addr::new(192, 168, 1, 102));
+    assert!(
+        pool.validate_synced_batch([(second_identity.clone(), free, now - 10)])
+            .is_err(),
+        "벽시계로 이미 지난 임대는 받으면 안 됩니다"
+    );
+    assert!(!pool.insert(&second_identity, second, free, now - 10, None));
 }
 
 #[test]
@@ -717,7 +763,7 @@ fn synced_batch_preflights_the_whole_state_budget() {
     c.subnet_mask = Ipv4Addr::new(255, 0, 0, 0);
     c.router = c.server_ip;
     let mut pool = LeasePool::new(&c);
-    let now = unix_now();
+    let clocks = Clocks::now();
     let first = u32::from(c.range_start);
     for index in 0..MAX_STATE_ENTRIES {
         let mac = mac_for(index);
@@ -726,7 +772,7 @@ fn synced_batch_preflights_the_whole_state_budget() {
             Lease {
                 mac,
                 ip: first + u32::try_from(index).unwrap(),
-                expiry: now + 3_600,
+                expiry: clocks.uptime + 3_600,
                 hostname: None,
             },
         );
@@ -735,18 +781,18 @@ fn synced_batch_preflights_the_whole_state_budget() {
 
     assert!(pool
         .validate_synced_batch([
-            (identity_for(0), first, now + 7_200),
+            (identity_for(0), first, clocks.wall + 7_200),
             (
                 identity_for(MAX_STATE_ENTRIES),
                 first + u32::try_from(MAX_STATE_ENTRIES).unwrap(),
-                now + 7_200,
+                clocks.wall + 7_200,
             ),
         ])
         .is_err());
     assert_eq!(pool.dynamic_entries(), MAX_STATE_ENTRIES);
     assert_eq!(
         pool.leases.get(&identity_for(0)).unwrap().expiry,
-        now + 3_600
+        clocks.uptime + 3_600
     );
 }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use onetdns_core::{shrink_if_sparse, unix_now};
+use onetdns_core::{shrink_if_sparse, uptime, Clocks};
 
 use super::addresses::AddressUse;
 use super::message::{valid_hostname, ClientIdentity};
@@ -117,6 +117,9 @@ pub struct LeasePool {
     persist: Option<Arc<OrderedFile>>,
     /// Lease changes not yet taken by `take_save`.
     unsaved: bool,
+    /// The clocks the lease file was last written with. The file holds wall-clock times, which go
+    /// wrong when the wall clock moves against uptime.
+    written_with: Clocks,
 
     /// Offered but not yet confirmed: address, transaction ID, expiry.
     offers: HashMap<ClientIdentity, (u32, u32, u64)>,
@@ -171,6 +174,7 @@ impl LeasePool {
             leases: Leases::new(leases),
             persist: cfg.lease_file.clone().map(OrderedFile::new),
             unsaved: false,
+            written_with: Clocks::now(),
             offers: HashMap::new(),
             declined: HashMap::new(),
             reservations,
@@ -294,12 +298,12 @@ impl LeasePool {
     }
 
     pub(super) fn has_record(&mut self, identity: &ClientIdentity) -> bool {
-        self.cleanup_expired(unix_now());
+        self.cleanup_expired(uptime().as_secs());
         self.leases.contains_key(identity)
     }
 
     pub(super) fn address_used_by_other(&mut self, identity: &ClientIdentity, ip: u32) -> bool {
-        self.cleanup_expired(unix_now());
+        self.cleanup_expired(uptime().as_secs());
         self.address_used_by_other_inner(identity, ip)
     }
 
@@ -420,7 +424,7 @@ impl LeasePool {
     /// Applies the static assignments that fit the current settings and sets the rest aside, then
     /// drops leases outside the range or on another client's static address.
     fn revalidate_loaded_state(&mut self) {
-        let now = unix_now();
+        let now = uptime().as_secs();
         let applied = std::mem::take(&mut self.reservations);
         let set_aside = std::mem::take(&mut self.unapplied);
         let mut claims: HashMap<u32, usize> = HashMap::new();
@@ -489,7 +493,7 @@ impl LeasePool {
     }
 
     pub(crate) fn hold_offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {
-        let now = unix_now();
+        let now = uptime().as_secs();
         self.cleanup_expired(now);
         if !self.offers.contains_key(identity) && !self.admit_dynamic_after_removing(0) {
             return false;
@@ -510,7 +514,7 @@ impl LeasePool {
     /// Both the transaction ID and the address must match; otherwise this server would confirm an
     /// address another server offered.
     pub(super) fn consume_offer(&mut self, identity: &ClientIdentity, xid: u32, ip: u32) -> bool {
-        let now = unix_now();
+        let now = uptime().as_secs();
         self.cleanup_expired(now);
         let valid = matches!(
             self.offers.get(identity),
@@ -526,7 +530,7 @@ impl LeasePool {
 
     /// Only the address's holder can decline it; otherwise a few messages would empty the range.
     pub(crate) fn decline(&mut self, identity: &ClientIdentity, ip: u32) {
-        let now = unix_now();
+        let now = uptime().as_secs();
         self.cleanup_expired(now);
         let owns = self
             .offers
@@ -566,7 +570,7 @@ impl LeasePool {
         if let Some((ip, _)) = self.reservations.get(identity) {
             return Some(*ip);
         }
-        let now = unix_now();
+        let now = uptime().as_secs();
         self.cleanup_expired(now);
         if let Some((ip, _, expiry)) = self.offers.get(identity) {
             if *expiry > now {
@@ -641,7 +645,7 @@ impl LeasePool {
                 "At most {MAX_STATE_ENTRIES} DHCPv4 static assignments are allowed"
             ));
         }
-        let now = unix_now();
+        let now = uptime().as_secs();
         let stale: Vec<ClientIdentity> = self
             .leases
             .iter()
@@ -749,7 +753,7 @@ impl LeasePool {
         {
             return false;
         }
-        let now = unix_now();
+        let now = uptime().as_secs();
         let previous = self
             .leases
             .get(identity)
@@ -829,14 +833,17 @@ impl LeasePool {
     }
 
     /// Checks a whole HA batch, address ownership and state budget, before applying any of it.
+    /// Expiries are wall-clock seconds, as peers send them.
     pub fn validate_synced_batch(
         &mut self,
         entries: impl IntoIterator<Item = (ClientIdentity, u32, u64)>,
     ) -> Result<(), String> {
-        let now = unix_now();
+        let clocks = Clocks::now();
+        let now = clocks.uptime;
         self.cleanup_expired(now);
         let mut projected = self.dynamic_entries();
-        for (identity, ip, expiry) in entries {
+        for (identity, ip, expiry_unix) in entries {
+            let expiry = clocks.uptime_of(expiry_unix);
             if expiry <= now {
                 return Err(format!(
                     "The lease for client {} has already expired",
@@ -879,16 +886,17 @@ impl LeasePool {
         {
             return false;
         }
-        let now = unix_now();
-        self.cleanup_expired(now);
-        if expiry_unix <= now {
+        let clocks = Clocks::now();
+        self.cleanup_expired(clocks.uptime);
+        let expiry = clocks.uptime_of(expiry_unix);
+        if expiry <= clocks.uptime {
             return false;
         }
         if self.validate_synced_lease_inner(identity, ip).is_err() {
             return false;
         }
         if let Some(existing) = self.leases.get(identity) {
-            if existing.expiry >= expiry_unix && existing.ip == ip {
+            if existing.expiry >= expiry && existing.ip == ip {
                 return false;
             }
         }
@@ -906,7 +914,7 @@ impl LeasePool {
             Lease {
                 mac,
                 ip,
-                expiry: expiry_unix,
+                expiry,
                 hostname,
             },
         ) {
@@ -917,7 +925,7 @@ impl LeasePool {
             None => self.address_use.occupy(ip),
             _ => {}
         }
-        self.next_expiry = self.next_expiry.min(expiry_unix);
+        self.next_expiry = self.next_expiry.min(expiry);
         self.unsaved = true;
         true
     }
@@ -939,7 +947,7 @@ impl LeasePool {
     }
 
     pub(crate) fn active(&self) -> usize {
-        let now = unix_now();
+        let now = uptime().as_secs();
         self.leases.values().filter(|l| l.expiry > now).count()
     }
 
@@ -950,16 +958,16 @@ impl LeasePool {
 
     /// Live leases, by address. The dashboard shows them.
     pub fn snapshot(&self) -> Vec<LeaseInfo> {
-        let now = unix_now();
+        let clocks = Clocks::now();
         let mut out: Vec<LeaseInfo> = self
             .leases
             .iter()
-            .filter(|(_, l)| l.expiry > now)
+            .filter(|(_, l)| l.expiry > clocks.uptime)
             .map(|(identity, l)| LeaseInfo {
                 identity: identity.clone(),
                 mac: l.mac,
                 ip: Ipv4Addr::from(l.ip),
-                expiry_unix: l.expiry,
+                expiry_unix: clocks.wall_of(l.expiry),
                 hostname: l.hostname.clone(),
             })
             .collect();
@@ -967,14 +975,17 @@ impl LeasePool {
         out
     }
 
-    /// The lease file contents when leases changed since the last call. The caller writes it after
-    /// releasing the pool lock and before answering the clients those changes are for.
+    /// The lease file contents when leases or the wall clock moved since the last call. The caller
+    /// writes it after releasing the pool lock and before answering the clients those changes are
+    /// for.
     pub(crate) fn take_save(&mut self) -> Option<crate::ordered_file::StagedWrite> {
-        if !std::mem::take(&mut self.unsaved) {
+        let clocks = Clocks::now();
+        if !std::mem::take(&mut self.unsaved) && !clocks.wall_moved_since(self.written_with) {
             return None;
         }
+        self.written_with = clocks;
         let file = self.persist.as_ref()?;
-        Some(file.stage(lease_file_text(&self.leases)))
+        Some(file.stage(lease_file_text(clocks, &self.leases)))
     }
 
     /// Writes pending changes while the caller holds the pool.

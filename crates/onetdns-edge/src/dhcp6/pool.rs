@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::Ipv6Addr;
 
 use onetdns_core::shrink_if_sparse;
-use onetdns_core::{to_hex, unix_now};
+use onetdns_core::{to_hex, uptime, Clocks};
 
 use super::message::{valid_duid, MAX_DUID_LEN};
 use super::store::{lease_file_text, load_leases6};
@@ -49,6 +49,7 @@ pub(super) fn split_key(key: &[u8]) -> (&[u8], [u8; 4]) {
 /// The address an IA holds.
 pub(super) struct Binding {
     pub(super) ip: u128,
+    /// Uptime second the binding ends, so setting the wall clock neither ends nor stretches it.
     pub(super) expiry: u64,
     /// Until a Request leases the address, it is only offered.
     pub(super) leased: bool,
@@ -84,6 +85,9 @@ pub struct Lease6Pool {
     persist: Option<std::sync::Arc<crate::ordered_file::OrderedFile>>,
     /// Lease changes not yet taken by `take_save`.
     unsaved: bool,
+    /// The clocks the lease file was last written or read with. The file holds wall-clock times,
+    /// which go wrong when the wall clock moves against uptime.
+    written_with: Clocks,
     /// Whether exhaustion was already reported, so each request does not repeat the warning.
     exhausted: bool,
 }
@@ -103,6 +107,7 @@ impl Lease6Pool {
             next_expiry: u64::MAX,
             persist: None,
             unsaved: false,
+            written_with: Clocks::now(),
             exhausted: false,
         };
         pool.reconfigure(cfg);
@@ -114,7 +119,7 @@ impl Lease6Pool {
     /// other devices. Offers go, and so do leases outside the new range, whose addresses reach
     /// nowhere.
     pub fn reconfigure(&mut self, cfg: &Dhcp6Config) {
-        let now = unix_now();
+        let now = uptime().as_secs();
         let mut free = FreeAddresses::new(cfg.range_start.into(), cfg.range_end.into());
         let mut next_expiry = u64::MAX;
         self.bindings.retain(|key, binding| {
@@ -183,7 +188,7 @@ impl Lease6Pool {
     /// The address to advertise to the IA: the one it holds, or a free one kept for it from now
     /// on. `None` at the cap or with no free address.
     pub(super) fn offer(&mut self, ia: &Ia) -> Option<u128> {
-        let now = unix_now();
+        let now = uptime().as_secs();
         self.cleanup_expired(now);
         let expiry = now.saturating_add(OFFER_SECS);
         if let Some(binding) = self.bindings.get_mut(ia.key()) {
@@ -214,7 +219,7 @@ impl Lease6Pool {
 
     /// Leases the IA the address it holds, for a full lease from now, if `may` allows it.
     pub(super) fn lease(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> Option<u128> {
-        let now = unix_now();
+        let now = uptime().as_secs();
         self.cleanup_expired(now);
         let binding = self
             .bindings
@@ -229,7 +234,7 @@ impl Lease6Pool {
 
     /// Frees the address the IA holds, if `may` allows it.
     pub(super) fn release(&mut self, ia: &Ia, may: impl FnOnce(&Binding) -> bool) -> bool {
-        self.cleanup_expired(unix_now());
+        self.cleanup_expired(uptime().as_secs());
         if !self.bindings.get(ia.key()).is_some_and(may) {
             return false;
         }
@@ -243,7 +248,7 @@ impl Lease6Pool {
 
     /// Live leases by the key of their IA, without offers.
     fn leases(&self) -> impl Iterator<Item = (&[u8], &Binding)> {
-        let now = unix_now();
+        let now = uptime().as_secs();
         self.bindings
             .iter()
             .filter(move |(_, binding)| binding.leased && binding.expiry > now)
@@ -262,6 +267,7 @@ impl Lease6Pool {
 
     /// For the dashboard.
     pub fn snapshot(&self) -> Vec<Lease6Info> {
+        let clocks = Clocks::now();
         let mut out: Vec<Lease6Info> = self
             .leases()
             .map(|(key, binding)| {
@@ -270,7 +276,7 @@ impl Lease6Pool {
                     duid: duid.to_vec(),
                     iaid,
                     ip: Ipv6Addr::from(binding.ip),
-                    expiry_unix: binding.expiry,
+                    expiry_unix: clocks.wall_of(binding.expiry),
                 }
             })
             .collect();
@@ -278,14 +284,17 @@ impl Lease6Pool {
         out
     }
 
-    /// The lease file contents when leases changed since the last call. The caller writes it after
-    /// releasing the pool lock and before answering the clients those changes are for.
+    /// The lease file contents when leases or the wall clock moved since the last call. The caller
+    /// writes it after releasing the pool lock and before answering the clients those changes are
+    /// for.
     pub(crate) fn take_save(&mut self) -> Option<crate::ordered_file::StagedWrite> {
-        if !std::mem::take(&mut self.unsaved) {
+        let clocks = Clocks::now();
+        if !std::mem::take(&mut self.unsaved) && !clocks.wall_moved_since(self.written_with) {
             return None;
         }
+        self.written_with = clocks;
         let file = self.persist.as_ref()?;
-        Some(file.stage(lease_file_text(self.leases())))
+        Some(file.stage(lease_file_text(clocks, self.leases())))
     }
 }
 

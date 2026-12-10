@@ -1,5 +1,6 @@
 use super::*;
 use crate::dhcp6::testing::{cfg, ia};
+use onetdns_core::unix_now;
 
 fn duid_for(index: usize) -> Vec<u8> {
     (index as u64).to_be_bytes().to_vec()
@@ -20,7 +21,7 @@ fn the_ias_of_a_client_end_independently() {
     let mut pool = Lease6Pool::new(&c);
     let ia = |id: u8| ia(b"four-ia-client", [0, 0, 0, id]);
     let first = u128::from(c.range_start);
-    let now = unix_now();
+    let now = uptime().as_secs();
     for id in 1..=4 {
         let expiry = if id == 3 { now } else { now + 3_600 };
         bind(&mut pool, &ia(id), first + u128::from(id), expiry, true);
@@ -65,7 +66,7 @@ fn dhcp6_offers_share_the_state_cap_and_expire() {
         &mut small_pool,
         &ia(b"first", [0; 4]),
         ip,
-        unix_now(),
+        uptime().as_secs(),
         false,
     );
     assert_eq!(small_pool.offer(&ia(b"second", [0; 4])), Some(ip));
@@ -94,7 +95,7 @@ fn soliciting_again_extends_an_offer_but_not_a_lease() {
     let ip = pool.offer(&ia);
     let expiry = |pool: &Lease6Pool| pool.bindings[ia.key()].expiry;
 
-    let soon = unix_now() + 1;
+    let soon = uptime().as_secs() + 1;
     pool.bindings.get_mut(ia.key()).unwrap().expiry = soon;
     assert_eq!(pool.offer(&ia), ip);
     assert!(expiry(&pool) > soon);
@@ -114,12 +115,12 @@ fn bindings_end_when_they_expire() {
     let ia = ia(b"client", [0; 4]);
 
     pool.offer(&ia);
-    pool.cleanup_expired(unix_now() + OFFER_SECS);
+    pool.cleanup_expired(uptime().as_secs() + OFFER_SECS);
     assert!(pool.bindings.is_empty());
 
     pool.offer(&ia);
     pool.lease(&ia, |_| true);
-    pool.cleanup_expired(unix_now() + u64::from(c.lease_secs));
+    pool.cleanup_expired(uptime().as_secs() + u64::from(c.lease_secs));
     assert!(pool.bindings.is_empty());
 }
 
@@ -128,7 +129,7 @@ fn a_narrower_range_drops_the_leases_outside_it() {
     let mut c = cfg();
     let mut pool = Lease6Pool::new(&c);
     let first = u128::from(c.range_start);
-    let expiry = unix_now() + 3_600;
+    let expiry = uptime().as_secs() + 3_600;
     bind(&mut pool, &ia(b"inside", [0; 4]), first + 1, expiry, true);
     bind(&mut pool, &ia(b"outside", [0; 4]), first, expiry, true);
     bind(&mut pool, &ia(b"offer", [0; 4]), first + 2, expiry, false);
@@ -150,7 +151,7 @@ fn dhcp6_expiry_releases_high_water_capacity() {
     c.range_end = "2001:db8::ffff:ffff".parse().unwrap();
     let mut pool = Lease6Pool::new(&c);
     let first = u128::from(c.range_start);
-    let now = unix_now();
+    let now = uptime().as_secs();
     for index in 0..20_000 {
         bind(
             &mut pool,
@@ -183,7 +184,7 @@ fn bench_dhcp6_new_client_allocation_scaling() {
             c.range_end = "2001:db8::ffff:ffff".parse().unwrap();
             let mut pool = Lease6Pool::new(&c);
             let first = u128::from(c.range_start);
-            let expiry = unix_now() + 3_600;
+            let expiry = uptime().as_secs() + 3_600;
             for index in 0..preload {
                 bind(
                     &mut pool,
@@ -217,12 +218,42 @@ fn allocate_prunes_expired_leases() {
         &mut pool,
         &ia(b"expired", [0; 4]),
         u128::from(c.range_start),
-        unix_now(),
+        uptime().as_secs(),
         true,
     );
 
     assert!(pool.offer(&ia(b"new-client", [0; 4])).is_some());
     assert_eq!(pool.bindings.len(), 1);
+}
+
+#[test]
+fn a_wall_clock_moved_against_uptime_writes_the_lease_file_again() {
+    let path =
+        std::env::temp_dir().join(format!("onetdns-lease6-moved-{}.txt", std::process::id()));
+    let mut c = cfg();
+    c.lease_file = Some(path.clone());
+    let mut pool = Lease6Pool::new(&c);
+    let ia = ia(b"client", [0; 4]);
+    pool.offer(&ia);
+    pool.lease(&ia, |_| true);
+    pool.take_save().unwrap().write().unwrap();
+    assert!(
+        pool.take_save().is_none(),
+        "바뀐 것이 없으면 임대 파일을 다시 쓰지 않습니다"
+    );
+
+    // As if the wall clock was an hour behind when the file was written.
+    let now = Clocks::now();
+    pool.written_with = Clocks {
+        wall: now.wall - 3_600,
+        ..now
+    };
+    pool.take_save()
+        .expect("벽시계가 움직이면 파일에 쓴 시각이 틀리므로 다시 써야 합니다")
+        .write()
+        .unwrap();
+    assert!(pool.take_save().is_none());
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -259,8 +290,16 @@ fn persistence_roundtrip_and_snapshot() {
     assert_eq!(snap[1].duid, b"duid-x".to_vec());
     assert_eq!(snap[1].iaid, [5, 6, 7, 8]);
     assert_eq!(snap[1].ip, "2001:db8::101".parse::<Ipv6Addr>().unwrap());
-    pool2.cleanup_expired(snap[1].expiry_unix);
-    assert!(pool2.bindings.is_empty());
+    let ends = unix_now() + u64::from(c.lease_secs);
+    assert!(
+        (ends - 5..=ends + 5).contains(&snap[1].expiry_unix),
+        "보여 줄 때는 벽시계 시각으로 바꿔야 합니다"
+    );
+    pool2.cleanup_expired(uptime().as_secs() + u64::from(c.lease_secs) + 1);
+    assert!(
+        pool2.bindings.is_empty(),
+        "파일에서 읽은 만료는 부팅 이후 시간으로 바꿔 두어야 합니다"
+    );
 
     std::fs::write(
         &path,

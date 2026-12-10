@@ -114,15 +114,14 @@ impl DhcpDnsLayer {
         }
     }
 
-    /// Never longer than the lease; None once it expired.
-    fn lease_ttl(&self, expiry_unix: u64, now: u64) -> Option<u32> {
-        let remaining = expiry_unix.saturating_sub(now).min(u64::from(u32::MAX)) as u32;
+    /// Never longer than the lease; None once it expired. Lease times are uptime seconds.
+    fn lease_ttl(&self, expiry: u64, now: u64) -> Option<u32> {
+        let remaining = expiry.saturating_sub(now).min(u64::from(u32::MAX)) as u32;
         (remaining > 0).then(|| self.local_ttl.load(Ordering::Acquire).min(remaining))
     }
 
     fn answer(&self, req: &Message, domain: &Name) -> Option<Message> {
         let q = req.questions.first()?;
-        let now = onetdns_core::unix_now();
         let record = match lease_question(
             q.name.as_uncompressed_wire(),
             q.qtype.0,
@@ -134,6 +133,7 @@ impl DhcpDnsLayer {
                 if !self.names.may_hold_name(key) {
                     return None;
                 }
+                let now = onetdns_core::uptime().as_secs();
                 let (ip, expiry) = self.names.read().address(key, now)?;
                 let ttl = self.lease_ttl(expiry, now)?;
                 (q.qtype == RecordType::A).then(|| Record::new(q.name.clone(), ttl, RData::A(ip)))
@@ -142,6 +142,7 @@ impl DhcpDnsLayer {
                 if !self.names.may_hold_address(ip) {
                     return None;
                 }
+                let now = onetdns_core::uptime().as_secs();
                 let (host, expiry) = {
                     let names = self.names.read();
                     let (host, expiry) = names.hostname(ip)?;

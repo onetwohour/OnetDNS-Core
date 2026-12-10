@@ -168,6 +168,48 @@ pub fn uptime() -> std::time::Duration {
     }
 }
 
+/// Both clocks in seconds, read together to move deadlines between them: the wall clock outlives a
+/// restart, and uptime does not move when the wall clock is set. On both, `u64::MAX` means never.
+#[derive(Clone, Copy, Debug)]
+pub struct Clocks {
+    pub wall: u64,
+    pub uptime: u64,
+}
+
+impl Clocks {
+    pub fn now() -> Self {
+        Clocks {
+            wall: unix_now(),
+            uptime: uptime().as_secs(),
+        }
+    }
+
+    /// The uptime second a wall-clock deadline falls on; one already past is now.
+    pub fn uptime_of(self, wall: u64) -> u64 {
+        if wall == u64::MAX {
+            return u64::MAX;
+        }
+        self.uptime.saturating_add(wall.saturating_sub(self.wall))
+    }
+
+    /// The wall-clock second an uptime deadline falls on; one already past is now.
+    pub fn wall_of(self, uptime: u64) -> u64 {
+        if uptime == u64::MAX {
+            return u64::MAX;
+        }
+        self.wall.saturating_add(uptime.saturating_sub(self.uptime))
+    }
+
+    /// Whether the wall clock moved against uptime since `earlier`: someone set it, or a time
+    /// service slewed it. Whole-second reads taken one after the other differ by up to two seconds
+    /// without either.
+    pub fn wall_moved_since(self, earlier: Clocks) -> bool {
+        let now = self.wall.saturating_add(earlier.uptime);
+        let then = earlier.wall.saturating_add(self.uptime);
+        now.abs_diff(then) > 2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +244,59 @@ mod tests {
         assert!(
             moved + step >= Duration::from_millis(100) && moved <= real + step,
             "부팅 이후 시계가 실제 시간과 다르게 흐릅니다: {moved:?}, 실제 {real:?}"
+        );
+    }
+
+    #[test]
+    fn a_deadline_keeps_its_distance_from_now_on_either_clock() {
+        let clocks = Clocks {
+            wall: 1_800_000_000,
+            uptime: 5_000,
+        };
+        assert_eq!(clocks.uptime_of(1_800_000_600), 5_600);
+        assert_eq!(clocks.wall_of(5_600), 1_800_000_600);
+        assert_eq!(
+            (clocks.uptime_of(1_700_000_000), clocks.wall_of(10)),
+            (5_000, 1_800_000_000),
+            "지난 시각은 지금으로 옮겨야 합니다"
+        );
+        // Without a battery-backed clock, the wall clock starts at 1970 shortly after boot.
+        let unset = Clocks {
+            wall: 4_990,
+            uptime: 5_000,
+        };
+        for clocks in [clocks, unset] {
+            assert_eq!(
+                (clocks.uptime_of(u64::MAX), clocks.wall_of(u64::MAX)),
+                (u64::MAX, u64::MAX),
+                "끝나지 않는 기한은 어느 시계로 옮겨도 끝나지 않아야 합니다"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_wall_clock_set_or_slewed_against_uptime_counts_as_moved() {
+        let earlier = Clocks {
+            wall: 1_800_000_000,
+            uptime: 5_000,
+        };
+        let later = |wall| Clocks {
+            wall,
+            uptime: 5_600,
+        };
+        assert!(
+            !later(1_800_000_600).wall_moved_since(earlier),
+            "함께 흐른 두 시계는 움직인 것이 아닙니다"
+        );
+        assert!(
+            !later(1_800_000_602).wall_moved_since(earlier)
+                && !later(1_800_000_598).wall_moved_since(earlier),
+            "초 단위로 하나씩 읽으면 2초까지는 시계가 움직이지 않아도 어긋납니다"
+        );
+        assert!(later(1_800_000_603).wall_moved_since(earlier));
+        assert!(
+            later(1_800_000_597).wall_moved_since(earlier),
+            "뒤로 맞춘 벽시계도 움직인 것입니다"
         );
     }
 }

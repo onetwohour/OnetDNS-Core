@@ -4,6 +4,7 @@ use crate::dhcp::names::MAX_HOSTNAME;
 use crate::dhcp::reply::handle;
 use crate::dhcp::testing::{cfg, discover, identity_for, mac_for};
 use crate::dhcp::LeasePool;
+use onetdns_core::{unix_now, uptime};
 
 #[test]
 fn persistence_roundtrip_and_snapshot() {
@@ -138,6 +139,47 @@ fn persisted_duplicate_ip_rejects_the_whole_lease_file() {
 }
 
 #[test]
+/// The file keeps wall-clock time, which outlives a restart; the pool counts uptime, which setting
+/// the wall clock does not move.
+fn lease_times_are_wall_clock_on_disk_and_uptime_in_memory() {
+    let path = std::env::temp_dir().join(format!("onetdns-lease-clock-{}.txt", std::process::id()));
+    let mut c = cfg();
+    c.lease_file = Some(path.clone());
+    let near = |at: u64, of: u64| (of - 5..=of + 5).contains(&at);
+    let mut pool = LeasePool::new(&c);
+    assert!(pool.commit(&identity_for(1), mac_for(1), u32::from(c.range_start), None));
+    pool.save();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let written: u64 = text
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split(' ')
+        .nth(3)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        near(written, unix_now() + u64::from(c.lease_secs)),
+        "파일에는 벽시계 시각으로 써야 합니다: {written}"
+    );
+
+    let wall = unix_now() + 600;
+    std::fs::write(
+        &path,
+        format!("{LEASE_HEADER}mac:aabbccddee01 aabbccddee01 192.168.1.100 {wall}\n"),
+    )
+    .unwrap();
+    let loaded = load_leases(&path);
+    let held = loaded[&ClientIdentity::Hardware([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01])].expiry;
+    assert!(
+        near(held, uptime().as_secs() + 600),
+        "읽은 만료는 부팅 이후 시간으로 바꿔야 합니다: {held}"
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn a_lease_file_with_every_entry_is_read_back() {
     let longest = Lease {
         mac: [0xff; 6],
@@ -146,7 +188,7 @@ fn a_lease_file_with_every_entry_is_read_back() {
         hostname: Some("h".repeat(MAX_HOSTNAME)),
     };
     let identity = ClientIdentity::Opaque([0xff; 255].into());
-    let text = lease_file_text(&HashMap::from([(identity, longest)]));
+    let text = lease_file_text(Clocks::now(), &HashMap::from([(identity, longest)]));
     let line = text.len() - LEASE_HEADER.len();
     assert!(MAX_PERSIST_FILE >= (LEASE_HEADER.len() + MAX_STATE_ENTRIES * line) as u64);
 }

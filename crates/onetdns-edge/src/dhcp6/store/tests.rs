@@ -1,5 +1,6 @@
 use super::*;
 use crate::dhcp6::testing::ia;
+use onetdns_core::unix_now;
 
 #[test]
 /// No partial restore.
@@ -34,7 +35,7 @@ fn a_lease_file_with_every_entry_is_read_back() {
         expiry: u64::MAX,
         leased: true,
     };
-    let text = lease_file_text([(longest.key(), &binding)].into_iter());
+    let text = lease_file_text(Clocks::now(), [(longest.key(), &binding)].into_iter());
     let line = text.len() - LEASE_HEADER.len();
     assert!(MAX_PERSIST_FILE >= (LEASE_HEADER.len() + MAX_LEASES * line) as u64);
 }

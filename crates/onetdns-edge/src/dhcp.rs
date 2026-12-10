@@ -32,6 +32,7 @@ struct Lease {
     /// Hardware address last seen for this client.
     mac: [u8; 6],
     ip: u32,
+    /// Uptime second the lease ends, so setting the wall clock neither ends nor stretches it.
     expiry: u64,
     hostname: Option<String>,
 }

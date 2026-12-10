@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
-use onetdns_core::{from_hex_array, push_hex, unix_now};
+use onetdns_core::{from_hex_array, push_hex, Clocks};
 
 use super::message::{valid_hostname, ClientIdentity, MAX_IDENTITY_TEXT};
 use super::names::MAX_HOSTNAME;
@@ -37,16 +37,17 @@ pub(super) fn write_leases(save: &StagedWrite) {
     }
 }
 
-pub(super) fn lease_file_text(leases: &HashMap<ClientIdentity, Lease>) -> String {
+/// Expiries go out in wall-clock seconds, the clock that outlives a restart.
+pub(super) fn lease_file_text(clocks: Clocks, leases: &HashMap<ClientIdentity, Lease>) -> String {
     use std::fmt::Write;
-    let now = unix_now();
     let mut text = String::with_capacity(LEASE_HEADER.len() + leases.len() * 64);
     text.push_str(LEASE_HEADER);
-    for (identity, l) in leases.iter().filter(|(_, l)| l.expiry > now) {
+    for (identity, l) in leases.iter().filter(|(_, l)| l.expiry > clocks.uptime) {
         identity.push_text(&mut text);
         text.push(' ');
         push_hex(&mut text, &l.mac);
-        let _ = write!(text, " {} {}", Ipv4Addr::from(l.ip), l.expiry);
+        let expiry = clocks.wall_of(l.expiry);
+        let _ = write!(text, " {} {expiry}", Ipv4Addr::from(l.ip));
         if let Some(h) = &l.hostname {
             text.push(' ');
             text.push_str(h);
@@ -177,7 +178,7 @@ pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lea
         onetdns_core::warn!(event = "dhcp4.leases_restore_invalid", path = %path.display(), "DHCP lease file does not match the current format; starting empty");
         return out;
     };
-    let now = unix_now();
+    let clocks = Clocks::now();
     let mut malformed = 0u64;
     for line in text.lines() {
         if out.len() >= MAX_STATE_ENTRIES {
@@ -209,7 +210,8 @@ pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lea
             malformed = malformed.saturating_add(1);
             continue;
         }
-        if expiry <= now {
+        let expiry = clocks.uptime_of(expiry);
+        if expiry <= clocks.uptime {
             continue;
         }
         let ip = u32::from(ip);
