@@ -100,49 +100,7 @@ impl PrefetchLayer {
                 {
                     break;
                 }
-                let now = Instant::now();
-
-                let mut due: Vec<(FlightKey, Message)> = Vec::new();
-                for mut tracked in tracked_bg.each() {
-                    tracked.retain(|key, entry| {
-                        if entry.refresh_at > now {
-                            return true;
-                        }
-                        if entry.hits < min_hits {
-                            return false;
-                        }
-                        if due.len() < MAX_PREFETCH_REFRESH_BATCH {
-                            due.push((key.clone(), entry.request.clone()));
-                        }
-                        true
-                    });
-                }
-                for (key, request) in due {
-                    if stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    match refresh_bg(&request) {
-                        Some(answer) if !answer.answers.is_empty() => {
-                            let ttl = answer
-                                .answers
-                                .iter()
-                                .map(|record| record.ttl)
-                                .min()
-                                .unwrap_or(0);
-                            let mut tracked = tracked_bg.lock(key.as_slice());
-                            if ttl == 0 {
-                                tracked.pop(&key);
-                            } else if let Some(entry) = tracked.peek_mut(&key) {
-                                // A prefetch is not a client query, so it does not count as a use.
-                                entry.schedule(Instant::now(), ttl, ttl_pct);
-                                entry.hits = 0;
-                            }
-                        }
-                        _ => {
-                            tracked_bg.lock(key.as_slice()).pop(&key);
-                        }
-                    }
-                }
+                refresh_due(&tracked_bg, &refresh_bg, min_hits, ttl_pct, &stop_bg);
             }) {
             Ok(handle) => Some(handle),
             Err(error) => {
@@ -156,6 +114,59 @@ impl PrefetchLayer {
             ttl_pct,
             stop,
             worker,
+        }
+    }
+}
+
+/// One pass of the worker: refreshes at most `MAX_PREFETCH_REFRESH_BATCH` due names, forgets due
+/// names asked fewer than `min_hits` times, and stops early once `stop` is set.
+fn refresh_due(
+    tracked: &Sharded<BoundedMap<FlightKey, PrefetchEntry>>,
+    refresh: &PrefetchRefresher,
+    min_hits: u32,
+    ttl_pct: u32,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    let now = Instant::now();
+    let mut due: Vec<(FlightKey, Message)> = Vec::new();
+    for mut shard in tracked.each() {
+        shard.retain(|key, entry| {
+            if entry.refresh_at > now {
+                return true;
+            }
+            if entry.hits < min_hits {
+                return false;
+            }
+            if due.len() < MAX_PREFETCH_REFRESH_BATCH {
+                due.push((key.clone(), entry.request.clone()));
+            }
+            true
+        });
+    }
+    for (key, request) in due {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        match refresh(&request) {
+            Some(answer) if !answer.answers.is_empty() => {
+                let ttl = answer
+                    .answers
+                    .iter()
+                    .map(|record| record.ttl)
+                    .min()
+                    .unwrap_or(0);
+                let mut shard = tracked.lock(key.as_slice());
+                if ttl == 0 {
+                    shard.pop(&key);
+                } else if let Some(entry) = shard.peek_mut(&key) {
+                    // A prefetch is not a client query, so it does not count as a use.
+                    entry.schedule(Instant::now(), ttl, ttl_pct);
+                    entry.hits = 0;
+                }
+            }
+            _ => {
+                tracked.lock(key.as_slice()).pop(&key);
+            }
         }
     }
 }
@@ -324,46 +335,30 @@ mod tests {
             refresh_calls.fetch_add(1, Ordering::SeqCst);
             None
         });
-        let layer = PrefetchLayer::with_policy(
-            Mock::new(60, ResponseCode::NoError.0),
-            refresher,
-            Duration::from_secs(3600),
-            MAX_PREFETCH_REFRESH_BATCH + 1,
-            1,
-            50,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        );
-        {
-            let mut tracked = whole(&layer);
-            for index in 0..=MAX_PREFETCH_REFRESH_BATCH {
-                let request = query(&format!("due-{index}.example"), RecordType::A);
-                tracked.put(
-                    FlightKey::from_request(&request).unwrap(),
-                    PrefetchEntry {
-                        refresh_at: Instant::now(),
-                        expires_at: Instant::now(),
-                        hits: 1,
-                        request,
-                    },
-                );
-            }
+        let tracked =
+            Sharded::<BoundedMap<FlightKey, PrefetchEntry>>::maps(MAX_PREFETCH_REFRESH_BATCH + 1);
+        for index in 0..=MAX_PREFETCH_REFRESH_BATCH {
+            let request = query(&format!("due-{index}.example"), RecordType::A);
+            let key = FlightKey::from_request(&request).unwrap();
+            tracked.lock(key.as_slice()).put(
+                key,
+                PrefetchEntry {
+                    refresh_at: Instant::now(),
+                    expires_at: Instant::now(),
+                    hits: 1,
+                    request,
+                },
+            );
         }
 
-        layer.worker.as_ref().unwrap().thread().unpark();
-        for _ in 0..100 {
-            if calls.load(Ordering::SeqCst) >= MAX_PREFETCH_REFRESH_BATCH {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        refresh_due(&tracked, &refresher, 1, 50, &stop);
         assert_eq!(
             calls.load(Ordering::SeqCst),
             MAX_PREFETCH_REFRESH_BATCH,
             "한 prefetch 주기가 캐시 전체를 한꺼번에 갱신하면 안 됨"
         );
-        assert_eq!(tracked_len(&layer), 1);
+        assert_eq!(tracked.each().map(|shard| shard.len()).sum::<usize>(), 1);
     }
 
     #[test]
