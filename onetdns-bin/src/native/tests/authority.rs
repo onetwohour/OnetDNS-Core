@@ -1053,6 +1053,77 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
 }
 
 #[test]
+/// Only the refresh task knows which catalog a member belongs to, so the primary of several
+/// catalogs may sign with the key of any of them.
+fn a_primary_of_several_catalogs_may_sign_with_any_of_their_keys() {
+    use onetdns_dnssec::tsig;
+
+    let key = |name: &str| {
+        tsig::TsigKey::new(
+            ApName::from_str(name).unwrap(),
+            b"0123456789abcdef0123456789abcdef".to_vec(),
+        )
+        .unwrap()
+    };
+    let (first, second, other) = (key("first.key"), key("second.key"), key("other.key"));
+    let primary: std::net::IpAddr = "192.0.2.53".parse().unwrap();
+    let srv = server("").with_tsig(vec![first.clone(), second.clone(), other.clone()], false);
+    let catalogs = |keys: [Option<&tsig::TsigKey>; 2]| {
+        srv.edit_authority(|authority| {
+            authority.notify = NotifySources::new(
+                [],
+                keys.map(|key| (primary, key.map(|key| key.name.clone()))),
+            );
+        });
+    };
+    let notify = |signer: Option<&tsig::TsigKey>| {
+        let mut request = Message::default();
+        request.header.opcode = 4;
+        request.header.authoritative = true;
+        request.questions.push(onetdns_proto::Question {
+            name: ApName::from_str("member.test").unwrap(),
+            qtype: ApRt::SOA,
+            qclass: DnsClass::IN,
+        });
+        if let Some(key) = signer {
+            tsig::sign_message(&mut request, key, onetdns_core::unix_now(), None).unwrap();
+        }
+        let wire = request.try_encode().unwrap();
+        let context = RequestCtx {
+            src: SocketAddr::new(primary, 53000),
+            transport: RtTransport::Do53Udp,
+            raw: Some(&wire),
+            client_id: None,
+            authenticated: false,
+            auth_identity: None,
+        };
+        srv.handle(&request, &context)
+            .map(|response| response.header.rcode)
+    };
+
+    catalogs([Some(&first), Some(&second)]);
+    assert_eq!(notify(Some(&first)), Some(ResponseCode::NoError.0));
+    assert_eq!(
+        notify(Some(&second)),
+        Some(ResponseCode::NoError.0),
+        "두 번째 카탈로그의 키로 서명한 NOTIFY 도 받아야 합니다"
+    );
+    assert_eq!(
+        notify(Some(&other)),
+        Some(9),
+        "그 프라이머리의 카탈로그가 쓰지 않는 키는 NOTAUTH 로 거절해야 합니다"
+    );
+    assert_eq!(notify(None), Some(ResponseCode::Refused.0));
+
+    catalogs([Some(&first), None]);
+    assert_eq!(
+        notify(None),
+        Some(ResponseCode::NoError.0),
+        "키 없는 카탈로그가 있으면 서명 없는 NOTIFY 도 받아야 합니다"
+    );
+}
+
+#[test]
 /// A TSIG the server cannot check must not pass as unsigned. RFC 8945 answers a MAC shorter than
 /// half the hash output with FORMERR, not BADSIG.
 fn an_unverifiable_tsig_is_a_format_error() {

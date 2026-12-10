@@ -150,14 +150,14 @@ fn authority_settings_find_what_the_config_names() {
     let notify = |zone: &str, source: &str| {
         settings
             .notify
-            .expected_key(&name(zone), source.parse().unwrap())
-            .cloned()
+            .keys(&name(zone), source.parse().unwrap())
+            .map(<[_]>::to_vec)
     };
-    assert_eq!(notify("SEC.test", "192.0.2.1"), Some(Some(name("one.key"))));
+    assert_eq!(notify("SEC.test", "192.0.2.1"), Some(vec![name("one.key")]));
     assert_eq!(notify("sec.test", "192.0.2.9"), None);
     assert_eq!(
         notify("member.test", "192.0.2.2"),
-        Some(Some(name("two.key"))),
+        Some(vec![name("two.key")]),
         "카탈로그 프라이머리는 설정에 없는 구성원 영역도 알릴 수 있습니다"
     );
     assert!(settings

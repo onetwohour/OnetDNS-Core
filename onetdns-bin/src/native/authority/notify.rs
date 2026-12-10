@@ -46,16 +46,17 @@ impl NotifyKick {
     }
 }
 
-/// Who may send NOTIFY, and the TSIG key each must sign with. Anyone can send NOTIFY from a forged
+/// Who may send NOTIFY, and the TSIG keys each may sign with. Anyone can send NOTIFY from a forged
 /// address, so checking one costs a lookup, not a pass over the configured zones.
 #[derive(Clone, Default)]
 pub struct NotifySources {
-    /// Secondary and catalog zones by canonical name, with their primary.
+    /// Secondary and catalog zones by canonical name, with their primary and key.
     zones: HashMap<Vec<u8>, (IpAddr, Option<Name>)>,
-    /// Catalog members come and go at run time, so a catalog primary may report any zone; the
-    /// refresh task drops zones it does not know. A primary of several catalogs keeps the key of
-    /// the first.
-    catalog_primaries: HashMap<IpAddr, Option<Name>>,
+    /// Catalog members come and go at run time, so a catalog primary may report any zone, and the
+    /// refresh task drops zones it does not know. Only that task knows a member's catalog, so a
+    /// primary of several catalogs may sign with the key of any of them, and with none if one of
+    /// them has no key.
+    catalog_primaries: HashMap<IpAddr, Box<[Name]>>,
 }
 
 impl NotifySources {
@@ -63,27 +64,40 @@ impl NotifySources {
         zones: impl IntoIterator<Item = (Name, IpAddr, Option<Name>)>,
         catalog_primaries: impl IntoIterator<Item = (IpAddr, Option<Name>)>,
     ) -> Self {
-        let mut primaries = HashMap::new();
+        // None once a catalog of that primary takes NOTIFY unsigned.
+        let mut primaries: HashMap<IpAddr, Option<Vec<Name>>> = HashMap::new();
         for (primary, key) in catalog_primaries {
-            primaries.entry(primary).or_insert(key);
+            let keys = primaries.entry(primary).or_insert_with(|| Some(Vec::new()));
+            match key {
+                Some(key) => {
+                    if let Some(keys) = keys {
+                        keys.push(key);
+                    }
+                }
+                None => *keys = None,
+            }
         }
         Self {
             zones: zones
                 .into_iter()
                 .map(|(zone, primary, key)| (zone.canonical_key(), (primary, key)))
                 .collect(),
-            catalog_primaries: primaries,
+            catalog_primaries: primaries
+                .into_iter()
+                .map(|(primary, keys)| (primary, keys.unwrap_or_default().into()))
+                .collect(),
         }
     }
 
-    /// The key a NOTIFY for `zone` from `source` must carry, or None when `source` may not send it.
-    pub fn expected_key(&self, zone: &Name, source: IpAddr) -> Option<&Option<Name>> {
+    /// The TSIG keys a NOTIFY for `zone` from `source` must be signed with one of, empty when it
+    /// needs no key, or None when `source` may not send it.
+    pub fn keys(&self, zone: &Name, source: IpAddr) -> Option<&[Name]> {
         let mut key = [0u8; 255];
         zone.canonical_key_into(&mut key)
             .and_then(|key| self.zones.get(key))
             .filter(|(primary, _)| *primary == source)
-            .map(|(_, key)| key)
-            .or_else(|| self.catalog_primaries.get(&source))
+            .map(|(_, key)| key.as_slice())
+            .or_else(|| self.catalog_primaries.get(&source).map(|keys| &keys[..]))
     }
 }
 
@@ -113,17 +127,14 @@ impl NativeServer {
             return Some(m);
         };
         let origin = &q.name;
-        match authority.notify.expected_key(origin, ctx.src.ip()) {
-            Some(expected_key) => {
-                let tsig_ctx =
-                    match self.check_tsig(request, ctx.raw, expected_key.is_some(), false) {
-                        Ok(context) => context,
-                        Err(response) => return Some(response),
-                    };
-                if let (Some(expected), Some((actual, verified))) =
-                    (expected_key.as_ref(), tsig_ctx.as_ref())
-                {
-                    if !actual.name.eq_ignore_case(expected) {
+        match authority.notify.keys(origin, ctx.src.ip()) {
+            Some(keys) => {
+                let tsig_ctx = match self.check_tsig(request, ctx.raw, !keys.is_empty(), false) {
+                    Ok(context) => context,
+                    Err(response) => return Some(response),
+                };
+                if let Some((actual, verified)) = tsig_ctx.as_ref() {
+                    if !keys.is_empty() && !keys.iter().any(|key| actual.name.eq_ignore_case(key)) {
                         return Some(signed_tsig_error_response(
                             request,
                             actual,
