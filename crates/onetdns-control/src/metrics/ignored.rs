@@ -65,7 +65,7 @@ mod tests {
         assert!(!matches("nottracking.test", "tracking.test"));
         assert!(
             matches("A.B.Tracking.TEST", " Tracking.Test. "),
-            "목록 항목의 대소문자·끝점·여백은 미리 정규화되어 판정을 바꾸지 않아야 합니다"
+            "목록 항목의 대소문자, 끝의 점(.), 앞뒤 공백은 미리 정규화되어 판정을 바꾸지 않아야 합니다"
         );
         assert!(matches(".", ""), "빈 항목은 루트와 일치해야 합니다");
         assert!(
