@@ -8,27 +8,35 @@ use crate::zones::{
     zone_records_without_closing_soa,
 };
 
+/// In origin order: the store keeps none, and the dashboard lists zones as given.
+fn zones_json(store: &onetdns_authority::ZoneStore) -> String {
+    let mut zones: Vec<(String, &onetdns_authority::Zone)> = store
+        .zones()
+        .map(|zone| (zone.origin().to_ascii_lower(), zone))
+        .collect();
+    zones.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let items: Vec<String> = zones
+        .iter()
+        .map(|(origin, zone)| {
+            let records: Vec<String> = zone_records_without_closing_soa(zone)
+                .iter()
+                .map(zone_record_json)
+                .collect();
+            format!(
+                "{{\"origin\":{},\"serial\":{},\"records\":{},\"record_items\":[{}]}}",
+                onetdns_core::json::escape(origin),
+                zone.soa().serial,
+                zone.axfr_records().len().saturating_sub(2),
+                records.join(",")
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
 impl ControlDeps {
     pub(super) fn zones_list(&self) -> String {
-        let store = self.zones.store.load();
-        let items: Vec<String> = store
-            .zones()
-            .iter()
-            .map(|z| {
-                let records: Vec<String> = zone_records_without_closing_soa(z)
-                    .iter()
-                    .map(zone_record_json)
-                    .collect();
-                format!(
-                    "{{\"origin\":{},\"serial\":{},\"records\":{},\"record_items\":[{}]}}",
-                    onetdns_core::json::escape(&z.origin().to_ascii_lower()),
-                    z.soa().serial,
-                    z.axfr_records().len().saturating_sub(2),
-                    records.join(",")
-                )
-            })
-            .collect();
-        format!("[{}]", items.join(","))
+        zones_json(&self.zones.store.load())
     }
 
     pub(super) fn zone_get(&self, origin: &str) -> Result<String, String> {
@@ -272,5 +280,36 @@ impl ControlDeps {
             keys.join(","),
             ds_json
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_zone_list_is_in_origin_order() {
+        let origins: Vec<String> = (0..20).map(|index| format!("z{index:02}.test")).collect();
+        let store: onetdns_authority::ZoneStore = origins
+            .iter()
+            .map(|origin| {
+                onetdns_authority::parse_zone(
+                    &format!(
+                        "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
+                    ),
+                    origin,
+                )
+                .unwrap()
+            })
+            .collect();
+        let listed = zones_json(&store);
+        let positions: Vec<usize> = origins
+            .iter()
+            .map(|origin| listed.find(&format!("\"origin\":\"{origin}\"")).unwrap())
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "영역 목록이 이름순이 아닙니다: {listed}"
+        );
     }
 }

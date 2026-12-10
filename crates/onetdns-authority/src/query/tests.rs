@@ -9,8 +9,7 @@ use crate::ZoneStore;
 fn root_zone_refers_below_tld_delegation() {
     let root_text = "$TTL 3600\n. IN SOA ns.root. host.root. 1 3600 900 604800 3600\n. IN NS ns.root.\nns.root. IN A 127.0.1.1\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\n";
     let zone = parse_zone(root_text, ".").unwrap();
-    let mut store = ZoneStore::new();
-    store.add(zone);
+    let store = ZoneStore::from_iter([zone]);
     let r = store.query(&n("a00.z0007.test"), RecordType::A).unwrap();
     assert_eq!(r.rcode, 0, "위임 아래 이름은 SERVFAIL이 아니라 리퍼럴");
     assert!(!r.authoritative, "리퍼럴 AA=0");
@@ -26,8 +25,7 @@ fn root_zone_refers_below_tld_delegation() {
 fn tld_zone_refers_below_second_level_delegation() {
     let tld_text = "$TTL 3600\ntest. IN SOA ns.test. host.test. 1 3600 900 604800 3600\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\nz0007.test. IN NS ns-leaf.test.\nns-leaf.test. IN A 127.0.3.1\n";
     let zone = parse_zone(tld_text, "test").unwrap();
-    let mut store = ZoneStore::new();
-    store.add(zone);
+    let store = ZoneStore::from_iter([zone]);
     let r = store.query(&n("a00.z0007.test"), RecordType::A).unwrap();
     assert_eq!(r.rcode, 0, "위임 아래 이름은 리퍼럴");
     assert!(!r.authoritative);

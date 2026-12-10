@@ -43,7 +43,7 @@ fn ddns_update_applies_and_bumps_serial() {
     assert_eq!(resp.header.rcode, ResponseCode::NoError.0, "UPDATE 성공");
 
     let z = store.load();
-    let zone = z.zones().first().unwrap().clone();
+    let zone = z.zones().next().unwrap().clone();
     assert_eq!(zone.soa().serial, 2, "serial+1");
     let q = zone.query(&ApName::from_str("www.example.com").unwrap(), ApRt::A);
     assert!(q
@@ -110,7 +110,11 @@ fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
         srv.handle(&update, &tcp).unwrap().header.rcode,
         ResponseCode::NoError.0
     );
-    assert_eq!(store.load().zones()[0].soa().serial, 10, "무변경 UPDATE");
+    assert_eq!(
+        store.load().zones().next().unwrap().soa().serial,
+        10,
+        "무변경 UPDATE"
+    );
 
     update.answers[0].name = ApName::from_str("outside.test").unwrap();
     assert_eq!(srv.handle(&update, &tcp).unwrap().header.rcode, 10);
@@ -128,7 +132,7 @@ fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
         ResponseCode::FormErr.0,
         "CLASS=ANY 삭제는 TTL=0이어야 함"
     );
-    assert_eq!(store.load().zones()[0].soa().serial, 10);
+    assert_eq!(store.load().zones().next().unwrap().soa().serial, 10);
 
     update.authorities[0].ttl = 0;
     update.authorities[0].rtype = ApRt(252);
@@ -174,8 +178,11 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
         "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n",
     )
     .unwrap();
-    let mut zs = onetdns_authority::ZoneStore::new();
-    zs.add(onetdns_authority::source::load_zone_file(&path, "example.com").unwrap());
+    let zs = onetdns_authority::ZoneStore::from_iter([onetdns_authority::source::load_zone_file(
+        &path,
+        "example.com",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let origin = ApName::from_str("example.com").unwrap();
     let srv = server("")
@@ -229,7 +236,7 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
     let refused = srv.handle(&add("late.example.com", 11), &tcp).unwrap();
     assert_eq!(refused.header.rcode, ResponseCode::ServFail.0);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
-    assert_eq!(store.load().zones()[0].soa().serial, 3);
+    assert_eq!(store.load().zones().next().unwrap().soa().serial, 3);
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -276,8 +283,7 @@ fn ddns_server(
     UpdateZoneFile,
 ) {
     let (file, zone) = UpdateZoneFile::new(text, origin);
-    let mut zs = onetdns_authority::ZoneStore::new();
-    zs.add(zone);
+    let zs = onetdns_authority::ZoneStore::from_iter([zone]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
@@ -317,7 +323,11 @@ fn ddns_count(
     name: &str,
     rtype: ApRt,
 ) -> usize {
-    store.load().zones()[0]
+    store
+        .load()
+        .zones()
+        .next()
+        .unwrap()
         .query(&ApName::from_str(name).unwrap(), rtype)
         .answers
         .iter()
@@ -413,7 +423,11 @@ fn ddns_skips_only_the_conflicting_record() {
         0,
         "CNAME 이 있는 이름에는 다른 종류를 넣지 않습니다"
     );
-    let cnames = store.load().zones()[0]
+    let cnames = store
+        .load()
+        .zones()
+        .next()
+        .unwrap()
         .query(&ApName::from_str("c1.skip.test").unwrap(), ApRt::CNAME)
         .answers
         .iter()
@@ -464,7 +478,11 @@ fn ddns_skips_only_the_conflicting_record() {
         ResponseCode::NoError.0
     );
     assert_eq!(
-        store.load().zones()[0]
+        store
+            .load()
+            .zones()
+            .next()
+            .unwrap()
             .query(&ApName::from_str("sub.skip.test").unwrap(), ApRt::NS)
             .answers
             .len(),
@@ -596,7 +614,7 @@ fn ddns_prerequisites_fail_with_their_own_rcode() {
             "{label}"
         );
         assert_eq!(
-            store.load().zones()[0].soa().serial,
+            store.load().zones().next().unwrap().soa().serial,
             10,
             "{label}: 영역은 그대로입니다"
         );
@@ -636,7 +654,7 @@ fn ddns_deletes_keep_the_apex_soa_and_ns() {
             ResponseCode::NoError.0
         );
     };
-    let soa = store.load().zones()[0].soa_record().rdata;
+    let soa = store.load().zones().next().unwrap().soa_record().rdata;
 
     for record in [
         delete("skip.test", 255, ApRt::SOA, empty(ApRt::SOA)),
@@ -645,7 +663,7 @@ fn ddns_deletes_keep_the_apex_soa_and_ns() {
     ] {
         apply(record);
         assert_eq!(
-            store.load().zones()[0].soa().serial,
+            store.load().zones().next().unwrap().soa().serial,
             10,
             "정점의 SOA 와 NS 를 지우는 요청은 건너뜁니다"
         );
@@ -723,8 +741,8 @@ fn ddns_policy_covers_every_update_record() {
     );
     assert_eq!(ddns_count(&store, "host.skip.test", ApRt::TXT), 0);
 
-    let serial = store.load().zones()[0].soa().serial;
-    let mut soa = store.load().zones()[0].soa_record();
+    let serial = store.load().zones().next().unwrap().soa().serial;
+    let mut soa = store.load().zones().next().unwrap().soa_record();
     if let ApRData::Soa(s) = &mut soa.rdata {
         s.serial = serial + 5;
     }
@@ -733,7 +751,7 @@ fn ddns_policy_covers_every_update_record() {
         ResponseCode::Refused.0,
         "허용받지 않은 SOA 도 바꾸지 못합니다"
     );
-    assert_eq!(store.load().zones()[0].soa().serial, serial);
+    assert_eq!(store.load().zones().next().unwrap().soa().serial, serial);
 
     srv.edit_authority(|authority| {
         authority
@@ -745,7 +763,10 @@ fn ddns_policy_covers_every_update_record() {
         ResponseCode::NoError.0,
         "SOA 를 허용하는 규칙이 있으면 바꿀 수 있습니다"
     );
-    assert_eq!(store.load().zones()[0].soa().serial, serial + 5);
+    assert_eq!(
+        store.load().zones().next().unwrap().soa().serial,
+        serial + 5
+    );
 }
 
 #[test]
@@ -883,7 +904,7 @@ fn ddns_keeps_an_explicit_soa_serial() {
         ResponseCode::NoError.0
     );
     assert_eq!(
-        store.load().zones()[0].soa().serial,
+        store.load().zones().next().unwrap().soa().serial,
         500,
         "갱신이 지정한 일련번호 위에 서버가 또 올리지 않습니다"
     );
@@ -907,7 +928,7 @@ fn ddns_keeps_an_explicit_soa_serial() {
         ResponseCode::NoError.0
     );
     assert_eq!(
-        store.load().zones()[0].soa().serial,
+        store.load().zones().next().unwrap().soa().serial,
         500,
         "다른 변경이 함께 와도 지정한 일련번호를 씁니다"
     );
@@ -921,7 +942,7 @@ fn ddns_keeps_an_explicit_soa_serial() {
         ResponseCode::NoError.0
     );
     assert_eq!(
-        store.load().zones()[0].soa().serial,
+        store.load().zones().next().unwrap().soa().serial,
         10,
         "되돌리는 일련번호는 조용히 무시합니다"
     );
@@ -947,8 +968,7 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
     let zone = onetdns_authority::Zone::from_records(signed)
         .unwrap()
         .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(zone);
+    let zones = onetdns_authority::ZoneStore::from_iter([zone]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let srv = server("")
         .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
@@ -962,7 +982,11 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
     srv.replace_authority(settings);
     let signature = |owner: &str, covered: ApRt| {
         let owner = ApName::from_str(owner).unwrap();
-        store.load().zones()[0]
+        store
+            .load()
+            .zones()
+            .next()
+            .unwrap()
             .axfr_records()
             .into_iter()
             .find(|record| {
@@ -999,14 +1023,18 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
         ResponseCode::NoError.0
     );
 
-    assert_eq!(store.load().zones()[0].soa().serial, 11);
+    assert_eq!(store.load().zones().next().unwrap().soa().serial, 11);
     assert!(
         signature("new.sig.test", ApRt::A).is_some(),
         "추가한 RRset 은 서명해야 합니다"
     );
     let new_name = ApName::from_str("new.sig.test").unwrap();
     assert!(
-        store.load().zones()[0]
+        store
+            .load()
+            .zones()
+            .next()
+            .unwrap()
             .axfr_records()
             .iter()
             .any(|record| record.rtype == ApRt(47) && record.name.eq_ignore_case(&new_name)),
@@ -1023,8 +1051,7 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
 fn ixfr_returns_incremental_after_ddns() {
     let zone_text = "$ORIGIN ix.test.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nold IN A 10.0.0.5\nkeep1 IN A 10.0.0.11\nkeep2 IN A 10.0.0.12\nkeep3 IN A 10.0.0.13\nkeep4 IN A 10.0.0.14\nkeep5 IN A 10.0.0.15\nkeep6 IN A 10.0.0.16\nkeep7 IN A 10.0.0.17\nkeep8 IN A 10.0.0.18\n";
     let (file, zone) = UpdateZoneFile::new(zone_text, "ix.test");
-    let mut zs = onetdns_authority::ZoneStore::new();
-    zs.add(zone);
+    let zs = onetdns_authority::ZoneStore::from_iter([zone]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let notified = Arc::new(std::sync::Mutex::new(Vec::new()));
     let notified_sink = notified.clone();

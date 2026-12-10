@@ -246,7 +246,7 @@ impl ZoneSource for EtcdZoneSource {
             return Err("https etcd endpoints need tls_ca (a trust store)".to_string());
         }
         let (kvs, count, max_mod) = self.range(false)?;
-        let mut store = ZoneStore::new();
+        let mut zones = Vec::new();
         for (key, value, _) in kvs {
             let origin = key.strip_prefix(&self.prefix).unwrap_or(&key);
             if origin.is_empty() || value.is_empty() {
@@ -254,10 +254,10 @@ impl ZoneSource for EtcdZoneSource {
             }
             let z = parse_source_zone(&value, origin)
                 .map_err(|e| format!("Could not parse the DNS zone at etcd key {key}: {e}"))?;
-            store.add(z);
+            zones.push(z);
         }
         *self.seen.lock().unwrap_or_else(|p| p.into_inner()) = (count, max_mod);
-        Ok(store)
+        Ok(ZoneStore::from_iter(zones))
     }
 
     /// False when the query fails; treating a brief outage as a change would reload every cycle.
@@ -1133,10 +1133,9 @@ mod tests {
         ]);
         let src = EtcdZoneSource::with_default_prefix(endpoint);
         let store = src.load().expect("etcd 로드");
-        assert_eq!(store.zones().len(), 2);
+        assert_eq!(store.len(), 2);
         assert!(store
             .zones()
-            .iter()
             .any(|z| z.origin().to_ascii_lower() == "etcd-a.test"));
 
         let resp = store
@@ -1159,7 +1158,9 @@ mod tests {
         );
         let reread = src.load().expect("재로드");
         assert!(
-            store.zones()[0].same_content(&reread.zones()[0]),
+            store.zones().all(|zone| reread
+                .zone_exact(zone.origin())
+                .is_some_and(|again| zone.same_content(again))),
             "같은 값을 다시 읽은 영역을 바뀐 것으로 봤다"
         );
         assert!(!src.changed_since(SystemTime::now()), "재로드 후 변경 없음");
@@ -1187,7 +1188,7 @@ mod tests {
             .with_auth("root", password);
         assert_eq!(src.creds.as_ref().unwrap().1.as_ptr(), password_ptr);
         let store = src.load().expect("인증 후 로드");
-        assert_eq!(store.zones().len(), 1);
+        assert_eq!(store.len(), 1);
         assert_eq!(
             format!(
                 "{:?}",
@@ -1278,10 +1279,9 @@ mod tests {
         let src = EtcdZoneSource::with_default_prefix(endpoint)
             .with_tls(TrustStore::from_ders([ca_der.as_slice()]));
         let store = src.load().expect("HTTPS etcd 로드");
-        assert_eq!(store.zones().len(), 1);
+        assert_eq!(store.len(), 1);
         assert!(store
             .zones()
-            .iter()
             .any(|z| z.origin().to_ascii_lower() == "tls.test"));
     }
 

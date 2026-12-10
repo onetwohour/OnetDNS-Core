@@ -132,8 +132,11 @@ fn acl_drop_withholds_cached_wire_answers() {
 #[test]
 fn acl_drop_withholds_authoritative_wire_answers() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        zone_text,
+        "fast.test",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),

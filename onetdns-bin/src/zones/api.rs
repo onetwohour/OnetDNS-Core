@@ -161,14 +161,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("onetdns-zone-api-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let dir_text = dir.to_string_lossy().replace('\\', "/");
-        let mut store = onetdns_authority::ZoneStore::new();
-        store.add(
-            onetdns_authority::parse_zone(
-                "$ORIGIN db.test.\n@ 300 IN SOA ns1 h 1 3600 600 86400 300\n@ 300 IN NS ns1\n",
-                "db.test",
-            )
-            .unwrap(),
-        );
+        let store = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+            "$ORIGIN db.test.\n@ 300 IN SOA ns1 h 1 3600 600 86400 300\n@ 300 IN NS ns1\n",
+            "db.test",
+        )
+        .unwrap()]);
         let cfg = Config::from_toml_str(&format!(
             "zones_dir = \"{dir_text}\"\nzones_db = \"{dir_text}/zones.sqlite\"\n\n[[secondary]]\norigin = \"sec.test\"\nprimary = \"192.0.2.53\"\n"
         ))

@@ -100,16 +100,17 @@ impl FileZoneSource {
 impl ZoneSource for FileZoneSource {
     /// An empty origin is the root.
     fn load(&self) -> Result<ZoneStore, String> {
-        let mut store = ZoneStore::new();
-        for (origin, path) in &self.zones {
-            let o = if origin.is_empty() {
-                "."
-            } else {
-                origin.as_str()
-            };
-            store.add(load_zone_file(path, o)?);
-        }
-        Ok(store)
+        self.zones
+            .iter()
+            .map(|(origin, path)| {
+                let o = if origin.is_empty() {
+                    "."
+                } else {
+                    origin.as_str()
+                };
+                load_zone_file(path, o)
+            })
+            .collect()
     }
 
     fn changed_since(&self, last: SystemTime) -> bool {
@@ -176,12 +177,13 @@ impl DirZoneSource {
 impl ZoneSource for DirZoneSource {
     /// The file name without extension is the origin; a directive in the file can override it.
     fn load(&self) -> Result<ZoneStore, String> {
-        let mut store = ZoneStore::new();
-        for path in self.zone_files()? {
-            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(".");
-            store.add(load_zone_file(&path, stem)?);
-        }
-        Ok(store)
+        self.zone_files()?
+            .iter()
+            .map(|path| {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(".");
+                load_zone_file(path, stem)
+            })
+            .collect()
     }
 
     /// A failed scan counts as changed; false would never apply changes made while the directory
@@ -207,11 +209,7 @@ pub struct MemoryZoneSource {
 
 impl ZoneSource for MemoryZoneSource {
     fn load(&self) -> Result<ZoneStore, String> {
-        let mut store = ZoneStore::new();
-        for z in &self.zones {
-            store.add(z.clone());
-        }
-        Ok(store)
+        Ok(self.zones.iter().cloned().collect())
     }
 
     fn describe(&self) -> String {
@@ -248,7 +246,7 @@ mod tests {
 
         let src = DirZoneSource::new(&dir);
         let store = src.load().expect("로드");
-        assert_eq!(store.zones().len(), 2, "디렉터리의 두 영역 로드");
+        assert_eq!(store.len(), 2, "디렉터리의 두 영역 로드");
 
         let z = store.zone_for(&crate::Name::from_str("ns1.alpha.test").unwrap());
         assert!(z.is_some(), "alpha.test 영역이 ns1.alpha.test를 포함");
@@ -294,10 +292,9 @@ mod tests {
         let p = write_zone(&dir, "z", "explicit.test");
         let src = FileZoneSource::new(vec![("explicit.test".to_string(), p)]);
         let store = src.load().expect("로드");
-        assert_eq!(store.zones().len(), 1);
+        assert_eq!(store.len(), 1);
         assert!(store
             .zones()
-            .iter()
             .any(|z| z.origin().to_ascii_lower() == "explicit.test"));
         let _ = std::fs::remove_dir_all(&dir);
     }

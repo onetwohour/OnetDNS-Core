@@ -35,7 +35,6 @@ fn apply_source_reload(
     let current = store.load();
     let gone: Vec<onetdns_proto::Name> = current
         .zones()
-        .iter()
         .filter(|zone| ours(zone) && read.zone_exact(zone.origin()).is_none())
         .map(|zone| zone.origin().clone())
         .collect();
@@ -206,11 +205,12 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
 }
 
 impl ZoneSourceSpec {
-    /// Reads the source into a store being built and records when the read began, so its watcher
-    /// continues from there. A source that cannot be read keeps the zones it gave `current`.
+    /// Reads the source into the zones of a store being built and records when the read began, so
+    /// its watcher continues from there. A source that cannot be read keeps the zones it gave
+    /// `current`.
     pub(super) fn load_into(
         &mut self,
-        store: &mut onetdns_authority::ZoneStore,
+        zones: &mut Vec<onetdns_authority::Zone>,
         zonemd: ZonemdPolicy,
         current: Option<&onetdns_authority::ZoneStore>,
     ) {
@@ -221,9 +221,9 @@ impl ZoneSourceSpec {
         match source.load() {
             Ok(read) => {
                 self.read_at = Some(read_at);
-                for zone in read.zones().iter().filter(|zone| zonemd_ok(zone, zonemd)) {
+                for zone in read.zones().filter(|zone| zonemd_ok(zone, zonemd)) {
                     onetdns_core::info!(event = "authority.zones_loaded_source", origin = %zone.origin().to_ascii_lower(), source = %source.describe(), "Loaded authoritative DNS zone");
-                    store.add(zone.clone().with_source_name(self.name.clone()));
+                    zones.push(zone.clone().with_source_name(self.name.clone()));
                 }
             }
             Err(error) => {
@@ -232,9 +232,7 @@ impl ZoneSourceSpec {
                     .into_iter()
                     .flat_map(|current| current.zones())
                     .filter(|zone| zone.source_name() == Some(&*self.name));
-                for zone in kept.filter(|zone| zonemd_ok(zone, zonemd)) {
-                    store.add(zone.clone());
-                }
+                zones.extend(kept.filter(|zone| zonemd_ok(zone, zonemd)).cloned());
             }
         }
     }
@@ -277,7 +275,7 @@ impl SourceWatch {
                     onetdns_core::info!(event = "authority.zone_removed_source", origin = %origin.to_ascii_lower(), source = %self.source.describe(), "Removed DNS zone that its source no longer has");
                 }
                 if changed > 0 {
-                    onetdns_core::info!(event = "authority.zones_reloaded_source", source = %self.source.describe(), zones = read.zones().len(), changed, "Replaced running DNS zones with the source's current contents");
+                    onetdns_core::info!(event = "authority.zones_reloaded_source", source = %self.source.describe(), zones = read.len(), changed, "Replaced running DNS zones with the source's current contents");
                 }
             }
             Err(error) => {
@@ -429,8 +427,7 @@ mod tests {
     /// zone in between would have its change overwritten by the update's result, built from the
     /// older zone.
     fn source_reload_waits_for_an_in_flight_zone_mutation() {
-        let mut zones = onetdns_authority::ZoneStore::new();
-        zones.add(tiny_zone("race.test", 1));
+        let zones = onetdns_authority::ZoneStore::from_iter([tiny_zone("race.test", 1)]);
         let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones)));
         let journal: ZoneJournals = Arc::default();
 
@@ -439,8 +436,7 @@ mod tests {
             let store = store.clone();
             let journal = journal.clone();
             std::thread::spawn(move || {
-                let mut source = onetdns_authority::ZoneStore::new();
-                source.add(tiny_zone("race.test", 20));
+                let source = onetdns_authority::ZoneStore::from_iter([tiny_zone("race.test", 20)]);
                 apply_source_reload(
                     &store,
                     &journal,
@@ -453,14 +449,14 @@ mod tests {
         };
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(
-            store.load().zones()[0].soa().serial,
+            store.load().zones().next().unwrap().soa().serial,
             1,
             "감시가 진행 중인 변경 사이에 영역을 바꿨다"
         );
         swap_zone(&store, &mut held, tiny_zone("race.test", 2));
         drop(held);
         reloader.join().unwrap();
-        assert_eq!(store.load().zones()[0].soa().serial, 20);
+        assert_eq!(store.load().zones().next().unwrap().soa().serial, 20);
     }
 
     #[test]
@@ -470,16 +466,18 @@ mod tests {
         let source_name: Arc<str> = Arc::from("sqlite:zones.db:zones");
         let ours = |zone: onetdns_authority::Zone| zone.with_source_name(source_name.clone());
         let unchanged = tiny_zone("kept.test", 1);
-        let mut zones = onetdns_authority::ZoneStore::new();
-        zones.add(ours(unchanged.clone()));
-        zones.add(ours(tiny_zone("bumped.test", 1)));
-        zones.add(ours(tiny_zone("gone.test", 1)));
-        zones.add(tiny_zone("other.test", 1).with_source_name(Arc::from("dir:zones")));
+        let zones = onetdns_authority::ZoneStore::from_iter([
+            ours(unchanged.clone()),
+            ours(tiny_zone("bumped.test", 1)),
+            ours(tiny_zone("gone.test", 1)),
+            tiny_zone("other.test", 1).with_source_name(Arc::from("dir:zones")),
+        ]);
         let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let journal: ZoneJournals = Arc::default();
-        let mut source = onetdns_authority::ZoneStore::new();
-        source.add(unchanged.clone());
-        source.add(tiny_zone("bumped.test", 2));
+        let source = onetdns_authority::ZoneStore::from_iter([
+            unchanged.clone(),
+            tiny_zone("bumped.test", 2),
+        ]);
         let reload = || {
             apply_source_reload(
                 &store,
@@ -534,6 +532,16 @@ mod tests {
         };
         let build =
             build_zone_store(&config, &[], &[], None, &CatalogSerials::beside(None)).unwrap();
+        for origin in ["kept.test", "gone.test"] {
+            let zone = build
+                .store
+                .zone_exact(&onetdns_proto::Name::from_str(origin).unwrap());
+            assert_eq!(
+                zone.and_then(|zone| zone.source_name()),
+                Some(&*build.sources[0].name),
+                "빌드가 디렉터리에서 읽은 {origin} 영역을 싣지 않았다"
+            );
+        }
         let store = onetdns_core::SnapshotCell::new(Arc::new(build.store));
         let spec = build.sources.into_iter().next().unwrap();
         assert!(spec.read_at.is_some());

@@ -364,8 +364,7 @@ mod tests {
     fn authority_layer_refers_below_root_delegation_without_hitting_backend() {
         let root_text = "$TTL 3600\n. IN SOA ns.root. host.root. 1 3600 900 604800 3600\n. IN NS ns.root.\nns.root. IN A 127.0.1.1\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\n";
         let zone = onetdns_authority::parse_zone(root_text, ".").unwrap();
-        let mut zs = onetdns_authority::ZoneStore::new();
-        zs.add(zone);
+        let zs = onetdns_authority::ZoneStore::from_iter([zone]);
         let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
         let backend = Mock::new(9, 2);
         let layer = AuthorityLayer::new(backend.clone() as Arc<dyn Resolver>, store);
@@ -440,8 +439,7 @@ mod tests {
         let mut recs = unsigned.axfr_records();
         recs.pop();
         let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
-        let mut zs = onetdns_authority::ZoneStore::new();
-        zs.add(signed);
+        let zs = onetdns_authority::ZoneStore::from_iter([signed]);
         let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
         let layer = AuthorityLayer::new(Mock::new(9, 0) as Arc<dyn Resolver>, store);
 
@@ -643,8 +641,7 @@ mod tests {
             records.pop();
             let signed_records = sign_zone_with(&records, &signer, now, &mode);
             let signed = onetdns_authority::Zone::from_records(signed_records).unwrap();
-            let mut zones = onetdns_authority::ZoneStore::new();
-            zones.add(signed);
+            let zones = onetdns_authority::ZoneStore::from_iter([signed]);
             let layer = AuthorityLayer::new(
                 Mock::new(9, 0) as Arc<dyn Resolver>,
                 Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones))),
@@ -779,8 +776,7 @@ mod tests {
         records.pop();
         let signed =
             onetdns_authority::Zone::from_records(sign_zone(&records, &signer, now)).unwrap();
-        let mut zones = onetdns_authority::ZoneStore::new();
-        zones.add(signed);
+        let zones = onetdns_authority::ZoneStore::from_iter([signed]);
         let layer = AuthorityLayer::new(
             Mock::new(9, 0) as Arc<dyn Resolver>,
             Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zones))),
@@ -889,8 +885,7 @@ mod tests {
         let mut recs = unsigned.axfr_records();
         recs.pop();
         let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
-        let mut zs = onetdns_authority::ZoneStore::new();
-        zs.add(signed);
+        let zs = onetdns_authority::ZoneStore::from_iter([signed]);
         let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
         let layer = AuthorityLayer::new(Mock::new(9, 0) as Arc<dyn Resolver>, store);
 

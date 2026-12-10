@@ -1,71 +1,245 @@
 //! The set of zones, and which one answers a name.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use onetdns_proto::{Name, RecordType};
 
-use super::layout::parent_canonical_key;
+use super::layout::{owner_hash, parent_canonical_key};
 use super::query::Response;
 use super::Zone;
 
 /// Finds the zone with the longest matching suffix.
-#[derive(Default)]
+///
+/// Zones sit in shards picked by a keyed hash of their name. A change copies the shard list and
+/// rebuilds only the shards it lands in, so replacing one of N zones copies about 2√N entries rather
+/// than N, and a changed store shares every other shard with the one it came from.
+#[derive(Clone)]
 pub struct ZoneStore {
-    zones: Vec<Zone>,
-    index: HashMap<Vec<u8>, usize>,
+    /// Kept by every store `with_changes` derives, so the shards it leaves alone stay placed.
+    hasher: RandomState,
+    shards: Box<[Arc<Shard>]>,
+    len: usize,
+}
+
+#[derive(Clone)]
+struct Entry {
+    hash: u64,
+    key: Arc<[u8]>,
+    zone: Arc<Zone>,
+}
+
+/// 8 bytes, so several fit in a cache line, and the tag turns most mismatches away before an entry
+/// is read.
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    /// High hash bits with the low bit set, since 0 marks an empty slot.
+    tag: u32,
+    /// A shard holds about √N entries, so a position fits in 32 bits for any N that fits in memory.
+    entry: u32,
+}
+
+/// An open-addressing table over a dense array of entries. Built whole and never changed, so probes
+/// need no tombstones.
+#[derive(Default)]
+struct Shard {
+    /// A power of two at most half full: zone selection mostly misses, and with linear probing a
+    /// miss reads 2.5 slots on average at half load but 8.5 at three quarters.
+    slots: Box<[Slot]>,
+    entries: Box<[Entry]>,
+}
+
+impl Shard {
+    fn new(entries: Vec<Entry>) -> Self {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        let mask = (entries.len() * 2).next_power_of_two() - 1;
+        let mut slots = vec![Slot::default(); mask + 1].into_boxed_slice();
+        for (position, entry) in entries.iter().enumerate() {
+            let mut index = entry.hash as usize & mask;
+            while slots[index].tag != 0 {
+                index = (index + 1) & mask;
+            }
+            slots[index] = Slot {
+                tag: tag_of(entry.hash),
+                entry: position as u32,
+            };
+        }
+        Self {
+            slots,
+            entries: entries.into_boxed_slice(),
+        }
+    }
+
+    fn get(&self, hash: u64, key: &[u8]) -> Option<&Entry> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let tag = tag_of(hash);
+        let mut index = hash as usize & mask;
+        loop {
+            let slot = self.slots[index];
+            if slot.tag == 0 {
+                return None;
+            }
+            if slot.tag == tag {
+                let entry = &self.entries[slot.entry as usize];
+                if *entry.key == *key {
+                    return Some(entry);
+                }
+            }
+            index = (index + 1) & mask;
+        }
+    }
+}
+
+/// A change to one name: `zone` replaces it, or removes it when None.
+struct Change {
+    hash: u64,
+    key: Arc<[u8]>,
+    zone: Option<Arc<Zone>>,
+}
+
+impl Change {
+    fn entry(&self) -> Option<Entry> {
+        Some(Entry {
+            hash: self.hash,
+            key: self.key.clone(),
+            zone: self.zone.clone()?,
+        })
+    }
+}
+
+/// `changes` sorted by hash.
+fn names_entry(changes: &[Change], entry: &Entry) -> bool {
+    let first = changes.partition_point(|change| change.hash < entry.hash);
+    changes[first..]
+        .iter()
+        .take_while(|change| change.hash == entry.hash)
+        .any(|change| change.key == entry.key)
+}
+
+fn tag_of(hash: u64) -> u32 {
+    ((hash >> 32) as u32) | 1
+}
+
+/// The high half picks the shard and the low half the slot, so the two never share bits.
+fn shard_index(hash: u64, count: usize) -> usize {
+    (hash >> 32) as usize & (count - 1)
+}
+
+/// A change copies the shard list and one shard, about count + len / count entries, which is least
+/// at count = √len. A power of two, so a mask picks the shard.
+fn shard_count(len: usize) -> usize {
+    let mut count = 1usize;
+    while count.saturating_mul(count) < len {
+        count *= 2;
+    }
+    count
+}
+
+impl Default for ZoneStore {
+    fn default() -> Self {
+        Self::placed(RandomState::new(), Vec::new())
+    }
+}
+
+/// A later zone replaces an earlier one with the same origin.
+impl FromIterator<Zone> for ZoneStore {
+    fn from_iter<I: IntoIterator<Item = Zone>>(zones: I) -> Self {
+        Self::new().with_changes(&[], zones.into_iter().collect())
+    }
 }
 
 impl ZoneStore {
     pub fn new() -> Self {
-        ZoneStore {
-            zones: Vec::new(),
-            index: HashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Replaces a zone with the same origin.
-    pub fn add(&mut self, zone: Zone) {
-        let key = zone.origin.canonical_key();
-        if let Some(index) = self.index.get(&key).copied() {
-            self.zones[index] = zone;
-        } else {
-            self.index.insert(key, self.zones.len());
-            self.zones.push(zone);
+    fn placed(hasher: RandomState, entries: Vec<Entry>) -> Self {
+        let len = entries.len();
+        let count = shard_count(len);
+        let mut parts: Vec<Vec<Entry>> = std::iter::repeat_with(Vec::new).take(count).collect();
+        for entry in entries {
+            parts[shard_index(entry.hash, count)].push(entry);
+        }
+        Self {
+            hasher,
+            shards: parts
+                .into_iter()
+                .map(|part| Arc::new(Shard::new(part)))
+                .collect(),
+            len,
         }
     }
 
     /// A copy without the zones at `remove`, with `add` in place of any zone of the same origin.
-    /// Clones share their records, so this costs one key per zone.
+    /// The last change to a name wins.
+    ///
+    /// The shard count grows with the store but never shrinks: shrinking at a size boundary would
+    /// place every zone again on each change there, while a store that shrank pays only √ of its
+    /// largest size per change.
     pub fn with_changes(&self, remove: &[Name], add: Vec<Zone>) -> ZoneStore {
-        let replaced: HashSet<Vec<u8>> = remove
-            .iter()
-            .map(Name::canonical_key)
-            .chain(add.iter().map(|zone| zone.origin.canonical_key()))
-            .collect();
-        let capacity = self.zones.len() + add.len();
-        let mut next = ZoneStore {
-            zones: Vec::with_capacity(capacity),
-            index: HashMap::with_capacity(capacity),
-        };
-        for zone in &self.zones {
-            let key = zone.origin.canonical_key();
-            if !replaced.contains(&key) {
-                next.index.insert(key, next.zones.len());
-                next.zones.push(zone.clone());
-            }
+        let mut latest = HashMap::new();
+        for name in remove {
+            latest.insert(name.canonical_key(), None);
         }
         for zone in add {
-            next.add(zone);
+            latest.insert(zone.origin.canonical_key(), Some(zone));
+        }
+        let mut changes: Vec<Change> = latest
+            .into_iter()
+            .map(|(key, zone)| Change {
+                hash: owner_hash(&self.hasher, &key),
+                key: key.into(),
+                zone: zone.map(Arc::new),
+            })
+            .collect();
+        if self.is_empty() {
+            let entries = changes.iter().filter_map(Change::entry).collect();
+            return Self::placed(self.hasher.clone(), entries);
+        }
+        let count = self.shards.len();
+        changes.sort_unstable_by_key(|change| (shard_index(change.hash, count), change.hash));
+
+        let mut next = self.clone();
+        for group in
+            changes.chunk_by(|a, b| shard_index(a.hash, count) == shard_index(b.hash, count))
+        {
+            let index = shard_index(group[0].hash, count);
+            let shard = &self.shards[index];
+            let entries: Vec<Entry> = shard
+                .entries
+                .iter()
+                .filter(|entry| !names_entry(group, entry))
+                .cloned()
+                .chain(group.iter().filter_map(Change::entry))
+                .collect();
+            next.len = next.len - shard.entries.len() + entries.len();
+            next.shards[index] = Arc::new(Shard::new(entries));
+        }
+        if shard_count(next.len) > count {
+            let entries = next.entries().cloned().collect();
+            next = Self::placed(next.hasher, entries);
         }
         next
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.zones.is_empty()
+    pub fn len(&self) -> usize {
+        self.len
     }
 
-    pub fn zones(&self) -> &[Zone] {
-        &self.zones
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.shards.iter().flat_map(|shard| shard.entries.iter())
+    }
+
+    /// In no particular order.
+    pub fn zones(&self) -> impl Iterator<Item = &Zone> {
+        self.entries().map(|entry| &*entry.zone)
     }
 
     /// For paths that name the apex, such as transfer requests.
@@ -76,7 +250,17 @@ impl ZoneStore {
 
     /// `zone_exact` by `Name::canonical_key`.
     pub fn zone_exact_key(&self, key: &[u8]) -> Option<&Zone> {
-        self.index.get(key).and_then(|index| self.zones.get(*index))
+        if self.is_empty() {
+            return None;
+        }
+        self.find(key)
+    }
+
+    fn find(&self, key: &[u8]) -> Option<&Zone> {
+        let hash = owner_hash(&self.hasher, key);
+        self.shards[shard_index(hash, self.shards.len())]
+            .get(hash, key)
+            .map(|entry| &*entry.zone)
     }
 
     /// Deepest zone containing the name.
@@ -88,9 +272,12 @@ impl ZoneStore {
     /// Longest suffix wins; picking a shorter one would let the parent answer names of a child
     /// zone.
     pub(super) fn zone_for_key(&self, mut key: &[u8]) -> Option<&Zone> {
+        if self.is_empty() {
+            return None;
+        }
         loop {
-            if let Some(index) = self.index.get(key) {
-                return self.zones.get(*index);
+            if let Some(zone) = self.find(key) {
+                return Some(zone);
             }
             key = parent_canonical_key(key)?;
         }
@@ -104,6 +291,7 @@ impl ZoneStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::net::Ipv4Addr;
 
     use onetdns_proto::RData;
@@ -111,17 +299,35 @@ mod tests {
     use crate::parse::parse_zone;
     use crate::testing::{n, zone};
 
+    fn tiny(origin: &str, serial: u32) -> Zone {
+        parse_zone(
+            &format!(
+                "$ORIGIN {origin}.\n@ 60 IN SOA ns hostmaster {serial} 60 60 3600 60\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\n"
+            ),
+            origin,
+        )
+        .unwrap()
+    }
+
+    fn listed(store: &ZoneStore) -> Vec<(String, u32)> {
+        let mut listed: Vec<(String, u32)> = store
+            .zones()
+            .map(|zone| (zone.origin().to_ascii_lower(), zone.soa().serial))
+            .collect();
+        listed.sort();
+        listed
+    }
+
     #[test]
     fn store_matches_most_specific_zone() {
-        let mut store = ZoneStore::new();
-        store.add(zone());
-        store.add(
+        let store = ZoneStore::from_iter([
+            zone(),
             parse_zone(
                 "$ORIGIN sub.example.com.\n@ 60 IN SOA ns hostmaster 1 60 60 3600 60\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\n",
                 "sub.example.com",
             )
             .unwrap(),
-        );
+        ]);
         assert!(store.zone_for(&n("www.example.com")).is_some());
         assert!(store
             .zone_for(&n("host.deep.sub.example.com"))
@@ -136,7 +342,7 @@ mod tests {
             .origin()
             .eq_ignore_case(&n("sub.example.com")));
         assert!(store.zone_exact(&n("host.sub.example.com")).is_none());
-        assert_eq!(store.index.len(), store.zones.len());
+        assert_eq!(store.len(), 2);
     }
 
     #[test]
@@ -150,10 +356,8 @@ mod tests {
             )
             .unwrap()
         };
-        let mut store = ZoneStore::new();
-        store.add(make("192.0.2.2"));
-        store.add(make("192.0.2.3"));
-        assert_eq!(store.zones().len(), 1);
+        let store = ZoneStore::from_iter([make("192.0.2.2"), make("192.0.2.3")]);
+        assert_eq!(store.len(), 1);
         let response = store
             .query(&n("www.duplicate.test"), RecordType::A)
             .unwrap();
@@ -164,43 +368,151 @@ mod tests {
     }
 
     #[test]
-    fn store_changes_keep_order_and_replace_by_origin() {
-        let make = |origin: &str, serial: u32| {
-            parse_zone(
-                &format!(
-                    "$ORIGIN {origin}.\n@ 60 IN SOA ns hostmaster {serial} 60 60 3600 60\n@ 60 IN NS ns\nns 60 IN A 192.0.2.1\n"
-                ),
-                origin,
-            )
-            .unwrap()
-        };
-        let mut store = ZoneStore::new();
-        for origin in ["a.test", "b.test", "c.test", "d.test"] {
-            store.add(make(origin, 1));
-        }
+    fn changes_remove_replace_and_add_by_origin() {
+        let store = ZoneStore::from_iter(
+            ["a.test", "b.test", "c.test", "d.test"].map(|origin| tiny(origin, 1)),
+        );
         let next = store.with_changes(
             &[n("B.test"), n("absent.test")],
-            vec![make("C.TEST", 2), make("e.test", 1)],
+            vec![tiny("C.TEST", 2), tiny("e.test", 1)],
         );
-        let listed: Vec<(String, u32)> = next
-            .zones()
-            .iter()
-            .map(|zone| (zone.origin().to_ascii_lower(), zone.soa().serial))
-            .collect();
         assert_eq!(
-            listed,
-            [("a.test", 1), ("d.test", 1), ("c.test", 2), ("e.test", 1)]
+            listed(&next),
+            [("a.test", 1), ("c.test", 2), ("d.test", 1), ("e.test", 1)]
                 .map(|(origin, serial)| (origin.to_string(), serial))
         );
-        assert_eq!(next.index.len(), next.zones.len());
+        assert_eq!(next.len(), 4);
         assert!(next.zone_exact(&n("b.test")).is_none());
-        assert_eq!(next.zone_exact(&n("c.test")).unwrap().soa().serial, 2);
         assert!(
             next.zone_exact(&n("a.test"))
                 .unwrap()
                 .same_build(store.zone_exact(&n("a.test")).unwrap()),
             "바뀌지 않은 영역이 다시 만들어졌다"
         );
-        assert_eq!(store.zones().len(), 4, "원래 저장소가 바뀌었다");
+        assert_eq!(listed(&store).len(), 4, "원래 저장소가 바뀌었다");
+        assert!(
+            store.zone_exact(&n("b.test")).is_some(),
+            "원래 저장소가 바뀌었다"
+        );
+    }
+
+    #[test]
+    fn a_change_rebuilds_only_the_shard_it_lands_in() {
+        let store = ZoneStore::from_iter((0..1000).map(|index| tiny(&format!("z{index}.test"), 1)));
+        assert_eq!(
+            store.shards.len(),
+            32,
+            "1000개를 덮는 제곱 중 가장 작은 2의 거듭제곱이어야 합니다"
+        );
+        let replaced = store.with_changes(&[], vec![tiny("z7.test", 2)]);
+        let removed = store.with_changes(&[n("z8.test")], Vec::new());
+        for next in [&replaced, &removed] {
+            let rebuilt = store
+                .shards
+                .iter()
+                .zip(next.shards.iter())
+                .filter(|(before, after)| !Arc::ptr_eq(before, after))
+                .count();
+            assert_eq!(rebuilt, 1, "바꾼 영역이 든 조각만 새로 지어야 합니다");
+        }
+        assert_eq!(replaced.zone_exact(&n("z7.test")).unwrap().soa().serial, 2);
+        assert_eq!(replaced.len(), 1000);
+        assert!(removed.zone_exact(&n("z8.test")).is_none());
+        assert_eq!(removed.len(), 999);
+    }
+
+    #[test]
+    fn changes_agree_with_a_plain_map_as_the_store_grows_and_shrinks() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        const NAMES: u64 = 500;
+        let mut store = ZoneStore::new();
+        let mut expected = BTreeMap::new();
+        let mut largest = 0;
+        for round in 0..300u32 {
+            let mut remove = Vec::new();
+            let mut add = Vec::new();
+            for _ in 0..random(8) + 1 {
+                let origin = format!("z{}.test", random(NAMES));
+                // Removals are rare in the first half and common in the second, so the store grows
+                // past a shard boundary and then shrinks back below it.
+                if random(if round < 150 { 8 } else { 4 }) < if round < 150 { 1 } else { 3 } {
+                    remove.push(origin);
+                } else {
+                    add.push((origin, round));
+                }
+            }
+            for origin in &remove {
+                expected.remove(origin);
+            }
+            for (origin, serial) in &add {
+                expected.insert(origin.clone(), *serial);
+            }
+            store = store.with_changes(
+                &remove
+                    .iter()
+                    .map(|origin| n(&origin.to_ascii_uppercase()))
+                    .collect::<Vec<_>>(),
+                add.iter()
+                    .map(|(origin, serial)| tiny(origin, *serial))
+                    .collect(),
+            );
+            largest = largest.max(store.len());
+
+            let listed_expected: Vec<(String, u32)> = expected
+                .iter()
+                .map(|(origin, serial)| (origin.clone(), *serial))
+                .collect();
+            assert_eq!(listed(&store), listed_expected, "{round}회차의 영역 목록");
+            assert_eq!(store.len(), expected.len());
+            for index in 0..NAMES {
+                let origin = format!("z{index}.test");
+                let found = store
+                    .zone_for(&n(&format!("www.Z{index}.TEST")))
+                    .map(|zone| zone.soa().serial);
+                assert_eq!(
+                    found,
+                    expected.get(&origin).copied(),
+                    "{round}회차의 {origin}"
+                );
+            }
+        }
+        assert!(
+            largest > 256 && store.len() < 256,
+            "저장소가 조각 수가 바뀌는 크기를 넘나들어야 합니다: {largest}, {}",
+            store.len()
+        );
+        assert_eq!(
+            store.shards.len(),
+            shard_count(largest),
+            "조각 수는 가장 컸던 크기를 따라 늘고 줄지 않아야 합니다"
+        );
+    }
+
+    #[test]
+    fn placement_differs_per_store() {
+        let zones: Vec<Zone> = (0..256)
+            .map(|index| tiny(&format!("z{index}.test"), 1))
+            .collect();
+        let first = ZoneStore::from_iter(zones.clone());
+        let second = ZoneStore::from_iter(zones);
+        let moved = (0..256)
+            .filter(|index| {
+                let key = n(&format!("z{index}.test")).canonical_key();
+                let shard = |store: &ZoneStore| {
+                    shard_index(owner_hash(&store.hasher, &key), store.shards.len())
+                };
+                shard(&first) != shard(&second)
+            })
+            .count();
+        assert!(
+            moved > 128,
+            "조각 배치가 저장소마다 달라야 이름을 골라 한 조각에 몰 수 없습니다: {moved}"
+        );
     }
 }

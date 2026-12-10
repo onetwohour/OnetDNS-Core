@@ -142,7 +142,7 @@ impl OwnerIndexBuilder {
 }
 
 /// Never returns 0.
-fn owner_hash(hash_builder: &RandomState, key: &[u8]) -> u64 {
+pub(super) fn owner_hash(hash_builder: &RandomState, key: &[u8]) -> u64 {
     let mut hasher = hash_builder.build_hasher();
     hasher.write(key);
     hasher.finish().max(1)

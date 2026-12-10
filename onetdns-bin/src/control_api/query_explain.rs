@@ -336,14 +336,11 @@ mod tests {
             ))
             .unwrap()
         };
-        let mut zones = onetdns_authority::ZoneStore::new();
-        zones.add(
-            onetdns_authority::parse_zone(
-                "$ORIGIN d.test.\n@ 300 IN SOA ns1 h 1 3600 600 86400 300\n@ 300 IN NS ns1\nwww 300 IN A 192.0.2.10\n",
-                "d.test",
-            )
-            .unwrap(),
-        );
+        let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+            "$ORIGIN d.test.\n@ 300 IN SOA ns1 h 1 3600 600 86400 300\n@ 300 IN NS ns1\nwww 300 IN A 192.0.2.10\n",
+            "d.test",
+        )
+        .unwrap()]);
         let ask = |flt: &onetdns_filter::SharedFilter, cfg: &Config, qname: &str| {
             let out = explain_query(
                 &policy,

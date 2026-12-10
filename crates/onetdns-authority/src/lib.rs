@@ -49,8 +49,7 @@ use layout::{OwnerIndex, RecordLocation, StoredRecord};
 const MAX_ZONE_RECORDS: usize = 1_000_000;
 
 /// Immutable after load. Records live in one arena and the index points at ranges in it, so queries
-/// walk the structure without allocating. A clone shares that storage: replacing one zone rebuilds
-/// the store from clones of all the others.
+/// walk the structure without allocating. A clone shares that storage.
 #[derive(Clone)]
 pub struct Zone {
     origin: Name,

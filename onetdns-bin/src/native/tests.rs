@@ -276,8 +276,7 @@ pub(crate) fn big_zone_store(n: usize) -> Arc<SnapshotCell<onetdns_authority::Zo
         ));
     }
     let zone = onetdns_authority::parse_zone(&zone_text, "big.test").unwrap();
-    let mut zs = onetdns_authority::ZoneStore::new();
-    zs.add(zone);
+    let zs = onetdns_authority::ZoneStore::from_iter([zone]);
     Arc::new(SnapshotCell::new(Arc::new(zs)))
 }
 

@@ -107,7 +107,6 @@ pub(super) fn catalog_zone(
     };
     let mut members: Vec<Name> = store
         .zones()
-        .iter()
         .map(|zone| zone.origin().to_ascii_lower_name().into_owned())
         .filter(|member| !member.eq_ignore_case(&origin))
         .collect();
@@ -344,10 +343,10 @@ mod tests {
     #[test]
     /// A zone named like the catalog is not its own member.
     fn the_published_catalog_lists_every_other_zone() {
-        let mut store = onetdns_authority::ZoneStore::new();
-        for origin in ["b.test", "a.test", "catalog.test"] {
-            store.add(tiny_zone(origin, 1));
-        }
+        let store = ["b.test", "a.test", "catalog.test"]
+            .into_iter()
+            .map(|origin| tiny_zone(origin, 1))
+            .collect();
         let serials = CatalogSerials::beside(None);
         let catalog = catalog_zone(&store, "Catalog.Test.", &serials, 1_700_000_000).unwrap();
         assert_eq!(
@@ -371,39 +370,41 @@ mod tests {
     fn the_catalog_serial_rises_only_when_the_members_change() {
         const T: u64 = 1_700_000_000;
         let serials = CatalogSerials::beside(None);
-        let mut store = onetdns_authority::ZoneStore::new();
-        store.add(tiny_zone("b.test", 1));
-        store.add(tiny_zone("a.test", 1));
+        let mut store = onetdns_authority::ZoneStore::from_iter([
+            tiny_zone("b.test", 1),
+            tiny_zone("a.test", 1),
+        ]);
         assert_eq!(published_serial(&store, &serials, T), T as u32);
 
-        store.add(tiny_zone("a.test", 2));
+        store = store.with_changes(&[], vec![tiny_zone("a.test", 2)]);
         assert_eq!(
             published_serial(&store, &serials, T + 500),
             T as u32,
             "구성원이 그대로인데 serial 이 바뀌었습니다"
         );
-        let mut reordered = onetdns_authority::ZoneStore::new();
-        reordered.add(tiny_zone("a.test", 1));
-        reordered.add(tiny_zone("b.test", 1));
+        let reordered = onetdns_authority::ZoneStore::from_iter([
+            tiny_zone("a.test", 1),
+            tiny_zone("b.test", 1),
+        ]);
         assert_eq!(
             published_serial(&reordered, &serials, T + 600),
             T as u32,
             "영역이 들어온 순서만 달라도 serial 이 바뀌었습니다"
         );
 
-        store.add(tiny_zone("c.test", 1));
+        store = store.with_changes(&[], vec![tiny_zone("c.test", 1)]);
         assert_eq!(
             published_serial(&store, &serials, T),
             T as u32 + 1,
             "같은 초에 바뀐 목록이 serial 을 올리지 않았습니다"
         );
-        store.add(tiny_zone("d.test", 1));
+        store = store.with_changes(&[], vec![tiny_zone("d.test", 1)]);
         assert_eq!(
             published_serial(&store, &serials, T - 3600),
             T as u32 + 2,
             "시계가 뒤로 가자 serial 이 줄었습니다"
         );
-        store.add(tiny_zone("e.test", 1));
+        store = store.with_changes(&[], vec![tiny_zone("e.test", 1)]);
         assert_eq!(published_serial(&store, &serials, T + 900), T as u32 + 900);
     }
 
@@ -420,15 +421,14 @@ mod tests {
         let restarted = |store: &onetdns_authority::ZoneStore, now| {
             published_serial(store, &CatalogSerials::beside(Some(&config)), now)
         };
-        let mut store = onetdns_authority::ZoneStore::new();
-        store.add(tiny_zone("a.test", 1));
+        let mut store = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
         assert_eq!(restarted(&store, T), T as u32);
         assert_eq!(
             restarted(&store, T + 500),
             T as u32,
             "재시작한 뒤 같은 목록의 serial 이 바뀌었습니다"
         );
-        store.add(tiny_zone("b.test", 1));
+        store = store.with_changes(&[], vec![tiny_zone("b.test", 1)]);
         assert_eq!(
             restarted(&store, 0),
             T as u32 + 1,

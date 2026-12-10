@@ -58,7 +58,7 @@ impl ZoneSource for LmdbZoneSource {
             .map_err(|e| e.to_string())
             .and_then(read_snapshot)
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        let mut store = ZoneStore::new();
+        let mut zones = Vec::new();
         let mut missing_origin = 0usize;
         for (key, val) in pairs {
             let origin = String::from_utf8_lossy(&key).to_string();
@@ -71,12 +71,12 @@ impl ZoneSource for LmdbZoneSource {
             };
             let z = parse_source_zone(&text, o)
                 .map_err(|e| format!("Could not parse zone {origin} in LMDB: {e}"))?;
-            store.add(z);
+            zones.push(z);
         }
         if missing_origin > 0 {
             onetdns_core::warn!(event = "authority.lmdb_origin_missing", path = %self.path.display(), entries = missing_origin, "Read an entry with an empty key as the root zone; check the database if this is unintended");
         }
-        Ok(store)
+        Ok(ZoneStore::from_iter(zones))
     }
 
     /// An unreadable time counts as changed; missing an update is worse.

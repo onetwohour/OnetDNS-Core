@@ -101,9 +101,7 @@ fn catalog_configures_and_removes_only_its_own_members() {
     let primary = PRIMARY.parse().unwrap();
     let zone = |origin: &str| soa_zone(origin, 1, [300, 60, 86_400]);
     // A transferred secondary and a primary zone; neither came from a catalog.
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(zone("static.test"));
-    zones.add(zone("local.test"));
+    let zones = onetdns_authority::ZoneStore::from_iter([zone("static.test"), zone("local.test")]);
     let mut refresh = refresh_for(
         vec![
             zone_entry("static.test", primary),

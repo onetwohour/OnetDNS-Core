@@ -890,8 +890,11 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     for index in 1..=60 {
         zone_text.push_str(&format!("many IN A 198.51.100.{index}\n"));
     }
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(onetdns_authority::parse_zone(&zone_text, "wide.test").unwrap());
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        &zone_text,
+        "wide.test",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),

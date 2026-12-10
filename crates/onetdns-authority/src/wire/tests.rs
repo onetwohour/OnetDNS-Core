@@ -118,8 +118,7 @@ fn bench_question_prologue_single_reserve() {
 #[test]
 fn simple_wire_matches_structured_answers_and_shaped_responses() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.1\nwww IN A 192.0.2.2\nwww IN AAAA 2001:db8::1\n";
-    let mut store = ZoneStore::new();
-    store.add(parse_zone(zone_text, "fast.test").unwrap());
+    let store = ZoneStore::from_iter([parse_zone(zone_text, "fast.test").unwrap()]);
     let qname = n("www.fast.test");
     let canonical = qname.canonical_key();
     let original = [
@@ -212,14 +211,13 @@ fn simple_wire_matches_structured_answers_and_shaped_responses() {
     // A large RRset over the limit must roll back fully instead of leaving a half-written
     // answer. The answer block reserves its space at once, so this is decided before the first
     // record is written.
-    let mut wide = ZoneStore::new();
     let mut wide_text =
         String::from("$ORIGIN wide.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n");
     for index in 0..64 {
         use std::fmt::Write as _;
         writeln!(wide_text, "many IN A 192.0.2.{}", index + 1).unwrap();
     }
-    wide.add(parse_zone(&wide_text, "wide.test").unwrap());
+    let wide = ZoneStore::from_iter([parse_zone(&wide_text, "wide.test").unwrap()]);
     let wide_name = n("many.wide.test");
     let mut roomy = Writer::with_limit(1232);
     assert!(wide.write_simple_response(
@@ -255,8 +253,7 @@ fn simple_wire_matches_structured_answers_and_shaped_responses() {
     ));
     assert!(cramped.buf.is_empty());
 
-    let mut delegated = ZoneStore::new();
-    delegated.add(zone());
+    let delegated = ZoneStore::from_iter([zone()]);
     let delegated_name = n("www.example.com");
     assert!(!delegated.write_simple_response(
         &delegated_name.canonical_key(),
@@ -289,8 +286,7 @@ fn simple_wire_matches_structured_answers_and_shaped_responses() {
         ),
     ];
     for (zone_text, origin, query) in shaped_zones {
-        let mut shaped = ZoneStore::new();
-        shaped.add(parse_zone(zone_text, origin).unwrap());
+        let shaped = ZoneStore::from_iter([parse_zone(zone_text, origin).unwrap()]);
         let query = n(query);
         writer.clear();
         assert!(shaped.write_simple_response(
@@ -316,8 +312,7 @@ fn simple_wire_matches_structured_answers_and_shaped_responses() {
 #[test]
 fn shaped_zone_direct_wire_is_query_local() {
     let zone_text = "$ORIGIN mixed.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n*.wild IN A 192.0.2.1\nleaf.empty IN A 192.0.2.2\nold IN DNAME target.example.\n";
-    let mut store = ZoneStore::new();
-    store.add(parse_zone(zone_text, "mixed.test").unwrap());
+    let store = ZoneStore::from_iter([parse_zone(zone_text, "mixed.test").unwrap()]);
 
     for query in ["OuTsIdE.mixed.test", "missing.empty.mixed.test"] {
         let qname = n(query);
@@ -383,8 +378,7 @@ fn shaped_zone_direct_wire_is_query_local() {
             "host.old.mixed.test",
         ),
     ] {
-        let mut store = ZoneStore::new();
-        store.add(parse_zone(zone_text, "mixed.test").unwrap());
+        let store = ZoneStore::from_iter([parse_zone(zone_text, "mixed.test").unwrap()]);
         let qname = n(query);
         let mut writer = Writer::with_limit(1232);
         assert!(!store.write_simple_response(

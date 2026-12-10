@@ -60,8 +60,8 @@ pub(crate) fn swap_zone(
     store.update(|current| current.with_changes(&[], vec![zone]));
 }
 
-/// Also drops the zones' IXFR journals. One store rebuild covers them all, since each rebuild copies
-/// every zone. `journals` is the locked ZoneJournals, under the same rule as `swap_zone`.
+/// Also drops the zones' IXFR journals, and removes them all in one store change. `journals` is the
+/// locked ZoneJournals, under the same rule as `swap_zone`.
 pub(crate) fn remove_zones(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
@@ -238,10 +238,10 @@ mod tests {
 
     #[test]
     fn replacing_the_store_keeps_journals_only_for_unchanged_zones() {
-        let mut zones = onetdns_authority::ZoneStore::new();
-        for (origin, serial) in [("same.test", 1), ("bumped.test", 1), ("gone.test", 1)] {
-            zones.add(tiny_zone(origin, serial));
-        }
+        let zones = ["same.test", "bumped.test", "gone.test"]
+            .into_iter()
+            .map(|origin| tiny_zone(origin, 1))
+            .collect();
         let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let key = |origin: &str| {
             onetdns_proto::Name::from_str(origin)
@@ -253,14 +253,15 @@ mod tests {
             journals.insert(key(origin), native::ZoneJournal::default());
         }
 
-        let mut next = onetdns_authority::ZoneStore::new();
-        next.add(tiny_zone("same.test", 1));
-        next.add(tiny_zone("bumped.test", 2));
+        let next = onetdns_authority::ZoneStore::from_iter([
+            tiny_zone("same.test", 1),
+            tiny_zone("bumped.test", 2),
+        ]);
         replace_zone_store(&store, &mut journals, Arc::new(next));
 
         assert!(journals.contains_key(&key("same.test")));
         assert!(!journals.contains_key(&key("bumped.test")));
         assert!(!journals.contains_key(&key("gone.test")));
-        assert_eq!(store.load().zones().len(), 2);
+        assert_eq!(store.load().len(), 2);
     }
 }

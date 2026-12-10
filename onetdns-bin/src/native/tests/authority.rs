@@ -6,8 +6,7 @@ use super::*;
 fn native_server_passes_authority_referral_to_client() {
     let root_text = "$TTL 3600\n. IN SOA ns.root. host.root. 1 3600 900 604800 3600\n. IN NS ns.root.\nns.root. IN A 127.0.1.1\ntest. IN NS ns.test.\nns.test. IN A 127.0.2.1\n";
     let zone = onetdns_authority::parse_zone(root_text, ".").unwrap();
-    let mut zs = onetdns_authority::ZoneStore::new();
-    zs.add(zone);
+    let zs = onetdns_authority::ZoneStore::from_iter([zone]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FailBackend) as Arc<dyn Resolver>,
@@ -39,8 +38,11 @@ fn native_server_passes_authority_referral_to_client() {
 #[test]
 fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n*.wild IN A 192.0.2.99\n";
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        zone_text,
+        "fast.test",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
@@ -244,8 +246,11 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
 #[test]
 fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
     let zone_text = "$ORIGIN resolver.arpa.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n_dns IN A 192.0.2.9\nwww IN A 192.0.2.10\n";
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(onetdns_authority::parse_zone(zone_text, "resolver.arpa").unwrap());
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        zone_text,
+        "resolver.arpa",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
@@ -301,8 +306,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
 fn authority_lane_answers_ignore_settings_that_leave_it_open() {
     use onetdns_runtime::WireDisposition;
 
-    let mut zones = onetdns_authority::ZoneStore::new();
-    for (origin, text) in [
+    let zones: onetdns_authority::ZoneStore = [
         (
             "lan",
             "$ORIGIN lan.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\n@ IN A 192.0.2.10\nns IN A 192.0.2.53\n",
@@ -311,9 +315,10 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
             "home.arpa",
             "$ORIGIN home.arpa.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nnas IN A 192.0.2.11\n",
         ),
-    ] {
-        zones.add(onetdns_authority::parse_zone(text, origin).unwrap());
-    }
+    ]
+    .into_iter()
+    .map(|(origin, text)| onetdns_authority::parse_zone(text, origin).unwrap())
+    .collect();
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let local_only = Arc::new(crate::resolver::layers::LocalOnlyLayer::new(
         Arc::new(FixedAnswer),
@@ -424,8 +429,11 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
 #[test]
 fn authoritative_external_alias_is_not_replaced_with_servfail() {
     let zone_text = "$ORIGIN alias.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nalias IN CNAME outside.example.\nold IN DNAME target.example.\n";
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(onetdns_authority::parse_zone(zone_text, "alias.test").unwrap());
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        zone_text,
+        "alias.test",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
@@ -626,8 +634,11 @@ impl RateLimiter for LateActivatingLimiter {
 #[test]
 fn authority_wire_survives_limiter_activating_mid_dispatch() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(onetdns_authority::parse_zone(zone_text, "fast.test").unwrap());
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        zone_text,
+        "fast.test",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
@@ -679,8 +690,10 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
         "host IN TXT \"two rrsets\"\n",
         "alias IN CNAME host\n",
     );
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(onetdns_authority::parse_zone(zone_text, "any.test").unwrap());
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        zone_text, "any.test",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),
@@ -866,8 +879,10 @@ fn axfr_large_zone_streams_multiple_envelopes() {
 /// ACL needs a client as in Personal mode.
 fn authority_wire_answers_are_recorded_like_the_structured_path() {
     let zone_text = "$ORIGIN rec.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n";
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(onetdns_authority::parse_zone(zone_text, "rec.test").unwrap());
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        zone_text, "rec.test",
+    )
+    .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
     let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
         Arc::new(FixedAnswer),

@@ -113,7 +113,7 @@ impl RowCache {
         }
 
         let mut next = HashMap::with_capacity(digests.len());
-        let mut store = ZoneStore::new();
+        let mut zones = Vec::with_capacity(digests.len());
         let mut missing_origin = 0usize;
         for (origin, digest) in digests {
             let zone = match rows.get(&origin) {
@@ -124,26 +124,24 @@ impl RowCache {
                 },
             };
             missing_origin += usize::from(origin.is_empty());
-            store.add(zone.clone());
+            zones.push(zone.clone());
             next.insert(origin, Row { digest, zone });
         }
         *rows = next;
         Ok(Loaded {
-            store,
+            store: ZoneStore::from_iter(zones),
             missing_origin,
         })
     }
 }
 
 fn parse_all(dialect: &Dialect, texts: Vec<(String, String)>) -> Result<Loaded, String> {
-    let mut store = ZoneStore::new();
-    let mut missing_origin = 0usize;
-    for (origin, text) in texts {
-        missing_origin += usize::from(origin.is_empty());
-        store.add(parse_row(dialect, &origin, &text)?);
-    }
+    let missing_origin = texts.iter().filter(|(origin, _)| origin.is_empty()).count();
     Ok(Loaded {
-        store,
+        store: texts
+            .iter()
+            .map(|(origin, text)| parse_row(dialect, origin, text))
+            .collect::<Result<_, _>>()?,
         missing_origin,
     })
 }
@@ -249,7 +247,6 @@ mod tests {
     fn origins(store: &ZoneStore) -> Vec<String> {
         let mut listed: Vec<String> = store
             .zones()
-            .iter()
             .map(|zone| zone.origin().to_ascii_lower())
             .collect();
         listed.sort();
@@ -371,7 +368,7 @@ mod tests {
         let mut table = Table::new(&rows);
         let cache = RowCache::default();
         let store = cache.load(&mut table, &DIALECT, "zones").unwrap().store;
-        assert_eq!(store.zones().len(), MAX_NAMED_ROWS + 1);
+        assert_eq!(store.len(), MAX_NAMED_ROWS + 1);
         assert_eq!(table.sent.last().unwrap(), "SELECT origin, zone FROM zones");
     }
 }

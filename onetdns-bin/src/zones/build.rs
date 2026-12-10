@@ -27,25 +27,26 @@ pub(crate) fn build_zone_store(
     catalog_serials: &CatalogSerials,
 ) -> Result<ZoneBuild, String> {
     let zonemd = ZonemdPolicy::of(cfg);
-    let mut store = onetdns_authority::ZoneStore::new();
+    let mut zones = Vec::with_capacity(cfg.zones.len() + cfg.secondary.len());
     for zone in &cfg.zones {
-        store.add(configured_zone(zone, zone_signers, zonemd)?);
+        zones.push(configured_zone(zone, zone_signers, zonemd)?);
     }
     let mut sources = zone_source_specs(cfg);
     for spec in &mut sources {
-        spec.load_into(&mut store, zonemd, current);
+        spec.load_into(&mut zones, zonemd, current);
     }
     for secondary in &cfg.secondary {
         if let Some(zone) = saved_secondary_zone(secondary, cfg, tsig_keys) {
-            store.add(zone);
+            zones.push(zone);
         }
     }
+    let mut store = onetdns_authority::ZoneStore::from_iter(zones);
     // The catalog lists every zone added above, so it comes last.
     let catalog = cfg.catalog_serve.as_deref();
     if let Some(zone) = catalog
         .and_then(|name| catalog_zone(&store, name, catalog_serials, onetdns_core::unix_now()))
     {
-        store.add(zone);
+        store = store.with_changes(&[], vec![zone]);
     }
     Ok(ZoneBuild { store, sources })
 }
@@ -136,7 +137,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::zones::testing::tiny_zone;
+    use crate::zones::testing::{tiny_zone, tiny_zone_text};
 
     #[test]
     fn configured_authority_zone_cannot_disappear_silently() {
@@ -177,7 +178,7 @@ mod tests {
             .unwrap()
             .store;
         assert!(started.elapsed() < Duration::from_millis(500));
-        assert!(store.zones().is_empty());
+        assert!(store.is_empty());
         let mut wire = [0u8; 512];
         let error = primary.recv_from(&mut wire).unwrap_err();
         assert!(matches!(
@@ -198,9 +199,10 @@ mod tests {
             ..Config::default()
         };
         let source_name = zone_source_specs(&config).remove(0).name;
-        let mut running = onetdns_authority::ZoneStore::new();
-        running.add(tiny_zone("kept.test", 1).with_source_name(source_name));
-        running.add(tiny_zone("dropped.test", 1).with_source_name(Arc::from("dir:removed")));
+        let running = onetdns_authority::ZoneStore::from_iter([
+            tiny_zone("kept.test", 1).with_source_name(source_name),
+            tiny_zone("dropped.test", 1).with_source_name(Arc::from("dir:removed")),
+        ]);
         let build = build_zone_store(
             &config,
             &[],
@@ -219,5 +221,39 @@ mod tests {
             "설정에서 빠진 원본의 영역을 남겼다"
         );
         assert!(build.sources[0].read_at.is_none());
+    }
+
+    #[test]
+    fn a_store_build_publishes_a_catalog_of_the_zones_it_holds() {
+        let dir =
+            std::env::temp_dir().join(format!("onetdns-catalog-build-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for origin in ["a.test", "b.test"] {
+            std::fs::write(
+                dir.join(format!("{origin}.zone")),
+                tiny_zone_text(origin, 1),
+            )
+            .unwrap();
+        }
+        let config = Config {
+            zones_dir: Some(dir.clone()),
+            catalog_serve: Some("catalog.test".to_string()),
+            ..Config::default()
+        };
+        let build =
+            build_zone_store(&config, &[], &[], None, &CatalogSerials::beside(None)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let catalog = build
+            .store
+            .zone_exact(&onetdns_proto::Name::from_str("catalog.test").unwrap())
+            .expect("내보내는 카탈로그가 저장소에 없다");
+        let mut members: Vec<String> =
+            super::super::catalog::catalog_members(&catalog.axfr_records(), catalog.origin())
+                .unwrap()
+                .iter()
+                .map(|member| member.to_ascii_lower())
+                .collect();
+        members.sort();
+        assert_eq!(members, ["a.test", "b.test"]);
     }
 }

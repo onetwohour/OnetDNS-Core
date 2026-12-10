@@ -839,8 +839,7 @@ mod tests {
         use onetdns_dnssec::tsig;
         let zone_text = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n";
         let zone = onetdns_authority::parse_zone(zone_text, "example.com").unwrap();
-        let mut zs = onetdns_authority::ZoneStore::new();
-        zs.add(zone);
+        let zs = onetdns_authority::ZoneStore::from_iter([zone]);
         let store = Arc::new(SnapshotCell::new(Arc::new(zs)));
         let key = tsig::TsigKey::new(
             ApName::from_str("xfer-key").unwrap(),
@@ -1065,8 +1064,7 @@ mod tests {
         use onetdns_dnssec::tsig;
         let zone_text = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n";
         let zone = onetdns_authority::parse_zone(zone_text, "example.com").unwrap();
-        let mut zones = onetdns_authority::ZoneStore::new();
-        zones.add(zone);
+        let zones = onetdns_authority::ZoneStore::from_iter([zone]);
         let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
         let key = tsig::TsigKey::new(
             ApName::from_str("xfer-key").unwrap(),

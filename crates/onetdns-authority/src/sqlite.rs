@@ -64,13 +64,12 @@ impl ZoneSource for SqliteZoneSource {
             Err(error) => return Err(format!("{}: {error}", wal_path.display())),
         };
         let rows = read_table_wal(&data, wal.as_deref(), &self.table)?;
-        let mut store = ZoneStore::new();
-        for (origin, text) in rows {
-            let z = parse_source_zone(&text, &origin)
-                .map_err(|e| format!("{}[{}]: {e}", self.path.display(), origin))?;
-            store.add(z);
-        }
-        Ok(store)
+        rows.iter()
+            .map(|(origin, text)| {
+                parse_source_zone(text, origin)
+                    .map_err(|e| format!("{}[{}]: {e}", self.path.display(), origin))
+            })
+            .collect()
     }
 
     /// Checks whichever of the main file and WAL is newer; often only the WAL changes. An
@@ -948,14 +947,15 @@ mod tests {
         std::fs::write(&tmp, &data).unwrap();
         let src = SqliteZoneSource::new(&tmp);
         let store = src.load().expect("로드");
-        assert_eq!(store.zones().len(), 2);
+        assert_eq!(store.len(), 2);
         assert!(store
             .zones()
-            .iter()
             .any(|z| z.origin().to_ascii_lower() == "alpha.db"));
         let again = src.load().expect("로드");
         assert!(
-            store.zones()[0].same_content(&again.zones()[0]),
+            store.zones().all(|zone| again
+                .zone_exact(zone.origin())
+                .is_some_and(|reread| zone.same_content(reread))),
             "같은 행을 다시 읽은 영역을 바뀐 것으로 봤다"
         );
         let _ = std::fs::remove_file(&tmp);

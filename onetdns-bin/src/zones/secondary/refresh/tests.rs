@@ -233,7 +233,7 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
         )
         .unwrap()
     };
-    let mut zones = onetdns_authority::ZoneStore::new();
+    let mut zones = Vec::new();
     let secondary = |origin: &str, address: std::net::SocketAddr| onetdns_config::SecondaryZone {
         origin: origin.to_string(),
         file: None,
@@ -246,15 +246,17 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
     for index in 0..8 {
         let origin = format!("slow-{index}.secondary.test");
         let (address, server) = soa_test_server(1, Duration::from_millis(1_500), None);
-        zones.add(zone(&origin));
+        zones.push(zone(&origin));
         config.secondary.push(secondary(&origin, address));
         slow_servers.push(server);
     }
-    zones.add(zone("fast-secondary.test"));
+    zones.push(zone("fast-secondary.test"));
     config
         .secondary
         .push(secondary("fast-secondary.test", fast_addr));
-    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
+    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(
+        onetdns_authority::ZoneStore::from_iter(zones),
+    ));
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
@@ -292,8 +294,11 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
 fn the_running_task_checks_a_notified_zone_at_once() {
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
     let (address, server) = soa_test_server(2, Duration::ZERO, Some(observed_tx));
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(soa_zone("notified.test", 1, [86_400, 3_600, 604_800]));
+    let zones = onetdns_authority::ZoneStore::from_iter([soa_zone(
+        "notified.test",
+        1,
+        [86_400, 3_600, 604_800],
+    )]);
     let mut config = Config::default();
     config.secondary.push(onetdns_config::SecondaryZone {
         origin: "notified.test".to_string(),
@@ -532,16 +537,13 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
     .unwrap();
     let (address, server) = signed_secondary_xfr_primary(origin.to_string(), key.clone());
 
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(
-        onetdns_authority::parse_zone(
-            &format!(
-                "$ORIGIN {origin}.\n@ 120 IN SOA ns admin 1 300 60 86400 60\n@ 120 IN NS ns\nns 120 IN A 192.0.2.1\n"
-            ),
-            origin,
-        )
-        .unwrap(),
-    );
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        &format!(
+            "$ORIGIN {origin}.\n@ 120 IN SOA ns admin 1 300 60 86400 60\n@ 120 IN NS ns\nns 120 IN A 192.0.2.1\n"
+        ),
+        origin,
+    )
+    .unwrap()]);
     let mut config = Config::default();
     config.secondary.push(onetdns_config::SecondaryZone {
         origin: origin.to_string(),
@@ -603,7 +605,7 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
 #[test]
 fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
     let mut config = Config::default();
-    let mut zones = onetdns_authority::ZoneStore::new();
+    let mut zones = Vec::new();
     let mut servers = Vec::new();
     let stalled = SECONDARY_REFRESH_MAX_IN_FLIGHT * 2;
     let (stalled_tx, stalled_rx) = std::sync::mpsc::channel();
@@ -611,7 +613,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         let origin = format!("frame-stall-{index}.secondary.test");
         let (address, server) =
             stalls_after_first_frame_primary(origin.clone(), stalled_tx.clone());
-        zones.add(
+        zones.push(
             onetdns_authority::parse_zone(
                 &format!(
                     "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
@@ -640,7 +642,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         observed_tx,
         Some(gate_rx),
     );
-    zones.add(
+    zones.push(
         onetdns_authority::parse_zone(
             &format!(
                 "$ORIGIN {fast_origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
@@ -657,7 +659,9 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         tsig_key: None,
     });
 
-    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
+    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(
+        onetdns_authority::ZoneStore::from_iter(zones),
+    ));
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
@@ -715,16 +719,13 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
     let (seen_tx, seen_rx) = std::sync::mpsc::channel();
     let (address, server) = ixfr_notimp_primary(origin.to_string(), seen_tx);
 
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(
-        onetdns_authority::parse_zone(
-            &format!(
-                "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
-            ),
-            origin,
-        )
-        .unwrap(),
-    );
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        &format!(
+            "$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
+        ),
+        origin,
+    )
+    .unwrap()]);
     let mut config = Config::default();
     config.secondary.push(onetdns_config::SecondaryZone {
         origin: origin.to_string(),
@@ -800,24 +801,26 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
         tsig_key: None,
     };
     let (observed_tx, observed_rx) = std::sync::mpsc::channel();
-    let mut zones = onetdns_authority::ZoneStore::new();
+    let mut zones = Vec::new();
     let mut config = Config::default();
     let mut servers = Vec::new();
     for index in 0..8 {
         let origin = format!("tcp-stall-{index}.secondary.test");
         let (address, server) =
             secondary_xfr_admission_test_server(origin.clone(), true, observed_tx.clone(), None);
-        zones.add(zone(&origin));
+        zones.push(zone(&origin));
         config.secondary.push(secondary(&origin, address));
         servers.push(server);
     }
     let fast_origin = "tcp-fast.secondary.test";
     let (fast_address, fast_server) =
         secondary_xfr_admission_test_server(fast_origin.to_string(), false, observed_tx, None);
-    zones.add(zone(fast_origin));
+    zones.push(zone(fast_origin));
     config.secondary.push(secondary(fast_origin, fast_address));
 
-    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(zones));
+    let store = Arc::new(onetdns_core::SnapshotCell::from_pointee(
+        onetdns_authority::ZoneStore::from_iter(zones),
+    ));
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let kick = Arc::new(native::NotifyKick::default());
     let started = std::time::Instant::now();
@@ -1030,16 +1033,20 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
         (socket, address)
     };
     let ((busy, busy_address), (quiet, quiet_address)) = (primary(), primary());
-    let mut zones = onetdns_authority::ZoneStore::new();
+    let mut zones = Vec::new();
     let mut entries = Vec::new();
     for (address, label) in [(busy_address, "busy"), (quiet_address, "quiet")] {
         for index in 0..3 {
             let origin = format!("{label}{index}.test");
-            zones.add(soa_zone(&origin, 1, [300, 60, 600]));
+            zones.push(soa_zone(&origin, 1, [300, 60, 600]));
             entries.push(zone_entry(&origin, address));
         }
     }
-    let mut refresh = refresh_for(entries, zones, Duration::from_secs(5));
+    let mut refresh = refresh_for(
+        entries,
+        onetdns_authority::ZoneStore::from_iter(zones),
+        Duration::from_secs(5),
+    );
     for index in 0..2_000 {
         let idle = zone_entry(&format!("idle{index}.test"), busy_address);
         refresh.schedule.add(Arc::new(idle), u64::MAX, None);
@@ -1076,8 +1083,8 @@ fn the_window_to_a_primary_counts_the_zones_it_serves() {
 #[test]
 fn a_zone_not_held_yet_is_asked_first() {
     let (_listener, _udp, primary) = tcp_udp_test_listeners();
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(soa_zone("held.test", 7, [900, 120, 604_800]));
+    let zones =
+        onetdns_authority::ZoneStore::from_iter([soa_zone("held.test", 7, [900, 120, 604_800])]);
     let mut refresh = refresh_for(
         vec![
             zone_entry("held.test", primary),
@@ -1184,8 +1191,8 @@ fn a_transfer_overtaken_by_a_newer_zone_is_not_parsed() {
 /// next NOTIFY at once, since the primary may have changed again.
 fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
     let primary = PRIMARY.parse().unwrap();
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(soa_zone("moving.test", 1, [300, 60, 86_400]));
+    let zones =
+        onetdns_authority::ZoneStore::from_iter([soa_zone("moving.test", 1, [300, 60, 86_400])]);
     let mut refresh = refresh_for(
         vec![
             zone_entry("moving.test", primary),
@@ -1215,11 +1222,12 @@ fn a_check_that_takes_a_newer_zone_leaves_no_notify_wait() {
 #[test]
 fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
     let (primary, server) = soa_test_server(1, Duration::ZERO, None);
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(soa_zone("cached.test", 1, [300, 60, 600]));
-    zones.add(soa_zone("expiring.test", 1, [300, 60, 600]));
-    zones.add(soa_zone("exported.test", 1, [300, 60, 600]));
-    zones.add(soa_zone("short.test", 1, [300, 60, 100]));
+    let zones = onetdns_authority::ZoneStore::from_iter([
+        soa_zone("cached.test", 1, [300, 60, 600]),
+        soa_zone("expiring.test", 1, [300, 60, 600]),
+        soa_zone("exported.test", 1, [300, 60, 600]),
+        soa_zone("short.test", 1, [300, 60, 100]),
+    ]);
     let before = uptime().as_secs();
     let mut refresh = refresh_for(
         vec![
@@ -1300,8 +1308,8 @@ fn a_restored_zone_counts_its_saved_age_toward_expiry() {
     mark_secondary_refresh(&path, unix_now() - 100).unwrap();
     let mut entry = zone_entry("restored.test", PRIMARY.parse().unwrap());
     entry.file = Some(path.clone());
-    let mut zones = onetdns_authority::ZoneStore::new();
-    zones.add(soa_zone("restored.test", 1, [300, 60, 600]));
+    let zones =
+        onetdns_authority::ZoneStore::from_iter([soa_zone("restored.test", 1, [300, 60, 600])]);
     let before = uptime().as_secs();
     let mut refresh = refresh_for(vec![entry], zones, Duration::from_secs(1));
     let after = uptime().as_secs();

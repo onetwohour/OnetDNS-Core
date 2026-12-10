@@ -230,11 +230,13 @@ fn main() {
     );
     black_box(&parsed);
 
-    let mut store = ZoneStore::new();
-    for index in 0..10_000 {
-        let origin = Name::from_str(&format!("z{index}.store.test")).unwrap();
-        store.add(Zone::from_records(zone_records(&origin, 0)).unwrap());
-    }
+    let zones: Vec<Zone> = (0..10_000)
+        .map(|index| {
+            let origin = Name::from_str(&format!("z{index}.store.test")).unwrap();
+            Zone::from_records(zone_records(&origin, 0)).unwrap()
+        })
+        .collect();
+    let store: ZoneStore = zones.iter().cloned().collect();
     let selected = Name::from_str("deep.z9999.store.test").unwrap();
     let started = Instant::now();
     for _ in 0..1_000_000 {
@@ -246,8 +248,50 @@ fn main() {
         elapsed.as_nanos() as f64 / 1_000_000.0
     );
 
-    let replacement = store.zones()[0].clone();
+    // Every worker reads the same store at once.
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut per_thread: Vec<f64> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let started = Instant::now();
+                    for _ in 0..1_000_000 {
+                        black_box(store.zone_for(black_box(&selected)).unwrap());
+                    }
+                    started.elapsed().as_nanos() as f64 / 1_000_000.0
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    per_thread.sort_by(f64::total_cmp);
+    println!(
+        "zone-select(10k zones, {threads} threads): median {:.1} ns/lookup, slowest {:.1}",
+        per_thread[threads / 2],
+        per_thread[threads - 1]
+    );
+
     let started = Instant::now();
-    black_box(store.with_changes(&[], vec![replacement]));
-    println!("zone-store-replace-one(10k zones): {:?}", started.elapsed());
+    for zone in &zones[..1000] {
+        black_box(store.with_changes(&[], vec![zone.clone()]));
+    }
+    println!(
+        "zone-store-replace-one(10k zones): {:?}",
+        started.elapsed() / 1000
+    );
+
+    // A catalog's first transfer adds its members one at a time.
+    let started = Instant::now();
+    let mut grown = ZoneStore::new();
+    for zone in &zones {
+        grown = grown.with_changes(&[], vec![zone.clone()]);
+    }
+    black_box(&grown);
+    println!(
+        "zone-store-grow-one-at-a-time(10k zones): {:?}",
+        started.elapsed()
+    );
 }

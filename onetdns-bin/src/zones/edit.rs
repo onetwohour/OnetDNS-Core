@@ -205,8 +205,7 @@ mod tests {
             "atomic.test",
         )
         .unwrap();
-        let mut zones = onetdns_authority::ZoneStore::new();
-        zones.add(old);
+        let zones = onetdns_authority::ZoneStore::from_iter([old]);
         let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let journal = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let missing_parent = std::env::temp_dir().join(format!(
@@ -226,7 +225,7 @@ mod tests {
             "test",
         );
         assert!(result.is_err());
-        assert_eq!(store.load().zones()[0].soa().serial, 1);
+        assert_eq!(store.load().zones().next().unwrap().soa().serial, 1);
         assert!(journal.lock_recover().is_empty());
     }
 
@@ -247,8 +246,12 @@ mod tests {
             "$ORIGIN edit.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
         )
         .unwrap();
-        let mut zones = onetdns_authority::ZoneStore::new();
-        zones.add(onetdns_authority::source::load_zone_file(&path, "edit.test").unwrap());
+        let zones =
+            onetdns_authority::ZoneStore::from_iter([onetdns_authority::source::load_zone_file(
+                &path,
+                "edit.test",
+            )
+            .unwrap()]);
         let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let journal: ZoneJournals = Arc::default();
         let mutate = |serial| {
@@ -272,7 +275,7 @@ mod tests {
         std::fs::write(&path, edited).unwrap();
         assert!(mutate(4).is_err_and(|error| error.contains("changed outside this server")));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
-        assert_eq!(store.load().zones()[0].soa().serial, 3);
+        assert_eq!(store.load().zones().next().unwrap().soa().serial, 3);
 
         let unseen = dir.join("new.test.zone");
         std::fs::write(&unseen, "not yet loaded\n").unwrap();
