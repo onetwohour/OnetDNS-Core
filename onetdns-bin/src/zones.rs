@@ -35,12 +35,14 @@ use std::sync::{Arc, Mutex};
 use onetdns_config::Config;
 use onetdns_core::MutexExt;
 
-use crate::config::config_write_lock;
+use crate::config::{config_write_lock, SecondaryRestart};
 use crate::error::{BoxResult, Context};
 use crate::native;
 use crate::native::config::{build_authority_settings, NativeHotState};
-use crate::threads::ServiceCleanup;
+use crate::threads::{JobGroup, ServiceCleanup};
+use catalog::{served_catalog, spawn_catalog_publisher};
 use notify::{start_notify_dispatcher, NotifySender};
+use secondary::spawn_secondary_refresh;
 use signing::{load_zone_signer, SharedZoneSigners};
 use sources::ZoneWatchers;
 
@@ -233,12 +235,49 @@ impl ZoneState {
             Ok(())
         })
     }
+
+    /// Returns the task that restarts zone exchange with other servers on a new config: secondary
+    /// refresh, which also follows catalogs, and upkeep of the catalog this server publishes. Each
+    /// restart first stops the running tasks, waiting for a transfer in progress.
+    pub(crate) fn transfer_restart(
+        &self,
+        jobs: Arc<JobGroup>,
+        kick: Arc<native::NotifyKick>,
+    ) -> SecondaryRestart {
+        let zones = self.clone();
+        Arc::new(move |next: &Config| -> Result<(), String> {
+            let stop = jobs.restart();
+            if !next.secondary.is_empty() || !next.catalog.is_empty() {
+                let thread = spawn_secondary_refresh(
+                    next,
+                    tsig::keys(next)?,
+                    zones.store.clone(),
+                    zones.journal.clone(),
+                    kick.clone(),
+                    zones.notify.clone(),
+                    stop.clone(),
+                )
+                .map_err(|error| {
+                    format!("Could not start the secondary zone refresh task: {error}")
+                })?;
+                jobs.keep("secondary-refresh", thread);
+            }
+            if let Some(origin) = served_catalog(next) {
+                let thread =
+                    spawn_catalog_publisher(zones.clone(), origin, stop).map_err(|error| {
+                        format!("Could not start the catalog publishing task: {error}")
+                    })?;
+                jobs.keep("catalog-publish", thread);
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zones::testing::{tiny_zone, tiny_zone_text};
+    use crate::zones::testing::{serving, tiny_zone, tiny_zone_text};
 
     #[test]
     fn serial_gt_rfc1982() {
@@ -324,18 +363,9 @@ mod tests {
                 .into(),
             ..Config::default()
         };
-        let catalog_serials = Arc::new(CatalogSerials::beside(None));
-        let build =
-            build_zone_store(&cfg, &Default::default(), &[], None, &catalog_serials).unwrap();
-        let notify = NotifySender::queue_only();
-        let zones = ZoneState {
-            store: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(build.store))),
-            signers: Arc::new(onetdns_core::SnapshotCell::new(Arc::new(Vec::new()))),
-            journal: Arc::default(),
-            notify: notify.clone(),
-            watchers: Arc::default(),
-            catalog_serials,
-        };
+        let serials = CatalogSerials::beside(None);
+        let build = build_zone_store(&cfg, &Default::default(), &[], None, &serials).unwrap();
+        let zones = serving(build.store, serials);
         let reload = zones.reload_from_config(
             &Arc::new(onetdns_core::SnapshotCell::new(Arc::new(cfg))),
             &Arc::new(Mutex::new(None)),
@@ -344,10 +374,42 @@ mod tests {
         std::fs::write(file("edited.test"), tiny_zone_text("edited.test", 2)).unwrap();
         reload().unwrap();
         assert_eq!(
-            notify.queued(),
+            zones.notify.queued(),
             [("edited.test".to_string(), 2)],
             "serial 이 바뀐 영역만 알려야 합니다"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// The restart hook is what starts catalog upkeep; without it a zone that arrives while serving
+    /// stays out of the catalog until the next config change.
+    fn the_transfer_restart_keeps_the_published_catalog_current() {
+        let origin = onetdns_proto::Name::from_str("catalog.test").unwrap();
+        let serials = CatalogSerials::beside(None);
+        let only_a = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
+        let stale = catalog::catalog_zone(&only_a, &origin, &serials, 1_700_000_000).unwrap();
+        let stale_serial = stale.soa().serial;
+        let zones = serving(
+            only_a.with_changes(&[], vec![tiny_zone("b.test", 1), stale]),
+            serials,
+        );
+        let jobs = Arc::new(JobGroup::default());
+        let restart = zones.transfer_restart(jobs.clone(), Arc::new(native::NotifyKick::default()));
+        restart(&Config {
+            catalog_serve: Some("catalog.test".to_string()),
+            ..Config::default()
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while zones.store.load().zone_exact(&origin).unwrap().soa().serial == stale_serial {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "재시작 훅이 카탈로그 게시 작업을 띄우지 않았습니다"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        jobs.retire_all();
     }
 }

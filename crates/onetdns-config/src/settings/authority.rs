@@ -217,6 +217,15 @@ impl Config {
                 }
             }
         }
+        // The published catalog would replace the configured zone of the same name.
+        if let Some(served) = &self.catalog_serve {
+            let served = normalize_origin(served);
+            if let Some(kind) = zone_origins.get(&served) {
+                return invalid(format!(
+                    "Zone {served} is set both in {kind} and in catalog_serve"
+                ));
+            }
+        }
 
         if let Some(ep) = &self.zones_etcd {
             if !ep.starts_with("http://") && !ep.starts_with("https://") {
@@ -438,6 +447,34 @@ mod tests {
             cached.secondary[0].file.as_deref(),
             Some(std::path::Path::new("cached.test.zone"))
         );
+    }
+
+    #[test]
+    /// The published catalog would replace the configured zone and lose its records.
+    fn catalog_serve_needs_a_name_no_configured_zone_has() {
+        for (table, kind) in [
+            (
+                "zones = [{ origin = \"Cat.Test.\", file = \"cat.zone\" }]",
+                "zones",
+            ),
+            (
+                "secondary = [{ origin = \"cat.test\", primary = \"192.0.2.1\" }]",
+                "secondary",
+            ),
+            (
+                "catalog = [{ origin = \"cat.test\", primary = \"192.0.2.1\" }]",
+                "catalog",
+            ),
+        ] {
+            assert!(
+                Config::from_toml_str(&format!("catalog_serve = \"cat.test\"\n{table}\n")).is_err(),
+                "{kind} 에 있는 이름으로 카탈로그를 게시하게 두었습니다"
+            );
+        }
+        assert!(Config::from_toml_str(
+            "catalog_serve = \"cat.test\"\nzones = [{ origin = \"a.cat.test\", file = \"a.zone\" }]\n"
+        )
+        .is_ok());
     }
 
     #[test]

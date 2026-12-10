@@ -78,6 +78,11 @@ pub(crate) fn zone_api_target(
             "This API cannot {verb} a secondary DNS zone: {key}"
         ));
     }
+    if cfg.catalog_serve.as_deref().is_some_and(same) {
+        return Err(format!(
+            "This API cannot {verb} the catalog DNS zone this server publishes: {key}"
+        ));
+    }
     let file = cfg
         .zones
         .iter()
@@ -185,6 +190,21 @@ mod tests {
             "파일로 관리되는 영역은 고칠 수 있다"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// The publisher rebuilds the catalog from the zones the store holds, so an edit would be
+    /// overwritten, and a deleted catalog is one the publisher no longer keeps current.
+    fn the_published_catalog_is_not_edited_through_the_api() {
+        let cfg = Config::from_toml_str("catalog_serve = \"Cat.Test.\"\n").unwrap();
+        let store = onetdns_authority::ZoneStore::new();
+        for verb in ["수정", "삭제"] {
+            assert!(
+                zone_api_target(&cfg, &store, "cat.test", verb).is_err(),
+                "게시하는 카탈로그를 {verb}하게 두었습니다"
+            );
+        }
+        assert!(zone_api_target(&cfg, &store, "other.test", "수정").is_ok());
     }
 
     #[test]

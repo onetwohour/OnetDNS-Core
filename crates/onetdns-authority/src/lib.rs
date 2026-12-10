@@ -76,8 +76,8 @@ pub struct Zone {
     axfr_wire: Arc<OnceLock<Result<Box<[Box<[u8]>]>, ProtoError>>>,
     /// Digest of the text this content was read from or last written as.
     digest: Option<source::SourceDigest>,
-    /// The configured source that gave this zone; its watcher removes the zone once the source no
-    /// longer has it.
+    /// What gave this zone, such as a configured source, whose watcher removes the zone once the
+    /// source no longer has it.
     source_name: Option<Arc<str>>,
 }
 

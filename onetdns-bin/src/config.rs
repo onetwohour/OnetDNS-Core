@@ -144,8 +144,8 @@ pub(crate) struct RestartHooks {
     pub(crate) chain: Arc<Mutex<Option<ChainRebuild>>>,
     /// Reopens the control listen address.
     pub(crate) control: Arc<Mutex<Option<SecondaryRestart>>>,
-    /// Restarts secondary zone refresh.
-    pub(crate) secondary: Arc<Mutex<Option<SecondaryRestart>>>,
+    /// Restarts secondary zone refresh and upkeep of the published catalog.
+    pub(crate) zone_transfer: Arc<Mutex<Option<SecondaryRestart>>>,
     /// Restarts DHCP lease sync.
     pub(crate) lease_sync: Arc<Mutex<Option<SecondaryRestart>>>,
     pub(crate) raft: Arc<Mutex<Option<SecondaryRestart>>>,

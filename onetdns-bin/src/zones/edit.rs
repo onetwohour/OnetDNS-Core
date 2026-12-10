@@ -96,8 +96,8 @@ pub(crate) fn rebuild_zone(
         .map_err(|e| format!("Could not rebuild the DNS zone: {e}"))
 }
 
-/// Saves `zone` to `path` when given, then serves it and journals the change from `replaced`.
-/// Nothing changes when saving fails. Returns how many records other than the SOA it holds.
+/// Saves `zone` to `path` when given, then installs it as `swap_zone_journaled` does. Nothing
+/// changes when saving fails.
 pub(crate) fn install_zone(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
@@ -105,12 +105,23 @@ pub(crate) fn install_zone(
     replaced: Option<Replaced<'_>>,
     path: Option<&std::path::Path>,
 ) -> Result<usize, String> {
-    let new_recs = zone_records_without_closing_soa(&zone);
-    let serial = zone.soa().serial;
     let zone = match path {
         Some(path) => persist_zone(path, replaced.map(|old| old.zone), zone)?,
         None => zone,
     };
+    Ok(swap_zone_journaled(store, journals, zone, replaced))
+}
+
+/// Serves `zone` and journals the change from `replaced`. Returns how many records other than the
+/// SOA it holds.
+pub(crate) fn swap_zone_journaled(
+    store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
+    journals: &mut ZoneJournalMap,
+    zone: onetdns_authority::Zone,
+    replaced: Option<Replaced<'_>>,
+) -> usize {
+    let new_recs = zone_records_without_closing_soa(&zone);
+    let serial = zone.soa().serial;
     let key = zone.origin().canonical_key();
     swap_zone(store, journals, zone);
     if let Some(old) = replaced {
@@ -121,7 +132,7 @@ pub(crate) fn install_zone(
             &new_recs,
         );
     }
-    Ok(new_recs.len().saturating_sub(1))
+    new_recs.len().saturating_sub(1)
 }
 
 pub(crate) fn apply_zone_mutation(

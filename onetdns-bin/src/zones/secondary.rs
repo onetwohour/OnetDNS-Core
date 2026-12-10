@@ -12,7 +12,7 @@ mod testing;
 mod xfr;
 
 pub(crate) use cache::load_secondary_cache;
-pub(crate) use refresh::refresh_restart;
+pub(crate) use refresh::spawn_secondary_refresh;
 
 use std::sync::Arc;
 

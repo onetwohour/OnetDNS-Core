@@ -1,13 +1,17 @@
 //! Catalog zones (RFC 9432): the one this server publishes, and the members of one it follows.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
+use onetdns_config::Config;
 use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use onetdns_proto::{Name, RData, Record};
 use sha2::{Digest, Sha256};
 
-use super::serial_gt;
+use super::edit::{swap_zone_journaled, zone_records_without_closing_soa, Replaced};
+use super::{serial_gt, ZoneState};
+use crate::threads::sleep_or_shutdown;
 
 /// The zones the catalog lists, as the PTR targets at its member nodes `<id>.zones.<catalog>`:
 /// lowercase, sorted, without duplicates. A PTR further down is a member property such as `coo`,
@@ -93,39 +97,139 @@ fn check_catalog_version(records: &[Record], catalog: &Name) -> Result<(), Strin
     }
 }
 
-/// The catalog zone this server publishes as `catalog`, listing every other zone in `store`. None
-/// when it cannot be built.
+/// The name of the catalog this server publishes, if any.
+pub(super) fn served_catalog(cfg: &Config) -> Option<Name> {
+    let name = cfg.catalog_serve.as_deref()?;
+    let origin = Name::from_str(name);
+    if origin.is_err() {
+        onetdns_core::error!(event = "authority.catalog_name_invalid", catalog = %name, "Invalid catalog zone name");
+    }
+    origin.ok()
+}
+
+/// Marks the catalog this server publishes, so the publisher never replaces another zone that a
+/// source or transfer put at that name.
+const PUBLISHER: &str = "catalog publisher";
+
+fn is_published(zone: &onetdns_authority::Zone) -> bool {
+    zone.source_name() == Some(PUBLISHER)
+}
+
+/// The catalog this server publishes at `origin`, listing every other zone in `store`. None when it
+/// cannot be built.
 pub(super) fn catalog_zone(
     store: &onetdns_authority::ZoneStore,
-    catalog: &str,
+    origin: &Name,
     serials: &CatalogSerials,
     now: u64,
 ) -> Option<onetdns_authority::Zone> {
-    let Ok(origin) = Name::from_str(catalog) else {
-        onetdns_core::error!(event = "authority.catalog_name_invalid", catalog = %catalog, "Invalid catalog zone name");
-        return None;
-    };
     let mut members: Vec<Name> = store
         .zones()
         .map(|zone| zone.origin().to_ascii_lower_name().into_owned())
-        .filter(|member| !member.eq_ignore_case(&origin))
+        .filter(|member| !member.eq_ignore_case(origin))
         .collect();
-    // The digest follows the order, and the store keeps zones in the order they arrived.
+    // The digest follows the order, and the store keeps no order.
     members.sort();
-    let published = catalog_records(&origin, &members).and_then(|mut records| {
+    let built = catalog_records(origin, &members).and_then(|mut records| {
         let serial = serials.issue(catalog_digest(&records), now);
-        records[0] = catalog_soa(&origin, serial);
-        onetdns_authority::Zone::from_records(records).map(|zone| (zone, serial))
+        records[0] = catalog_soa(origin, serial);
+        onetdns_authority::Zone::from_records(records)
     });
-    match published {
-        Ok((zone, serial)) => {
-            onetdns_core::info!(event = "authority.catalog_published", catalog = %catalog, members = members.len(), serial, "Published catalog DNS zone");
-            Some(zone)
-        }
+    match built {
+        Ok(zone) => Some(zone.with_source_name(Arc::from(PUBLISHER))),
         Err(error) => {
-            onetdns_core::error!(event = "authority.catalog_build_failed", catalog = %catalog, %error, "Could not build the catalog DNS zone");
+            onetdns_core::error!(event = "authority.catalog_build_failed", catalog = %origin.to_ascii_lower(), %error, "Could not build the catalog DNS zone");
             None
         }
+    }
+}
+
+/// `catalog` was built from `from`, which may hold the catalog it replaces.
+pub(super) fn log_published(
+    from: &onetdns_authority::ZoneStore,
+    catalog: &onetdns_authority::Zone,
+) {
+    let members = from.len() - usize::from(from.zone_exact(catalog.origin()).is_some());
+    onetdns_core::info!(event = "authority.catalog_published", catalog = %catalog.origin().to_ascii_lower(), members, serial = catalog.soa().serial, "Published catalog DNS zone");
+}
+
+/// Catalog serials follow Unix seconds, so republishing at most once a second keeps them on the
+/// clock, and changes within that second share one rebuild.
+const PUBLISH_CHECK_SECS: u64 = 1;
+
+/// Keeps the published catalog listing the zones the store holds while it serves: source watchers,
+/// secondary transfers and catalogs this server follows add and remove zones without rebuilding the
+/// store from the config.
+pub(super) fn spawn_catalog_publisher(
+    zones: ZoneState,
+    origin: Name,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("catalog-publish".into())
+        .spawn(move || {
+            let mut publisher = CatalogPublisher {
+                zones,
+                origin,
+                seen: None,
+            };
+            while !sleep_or_shutdown(PUBLISH_CHECK_SECS, &stop) {
+                publisher.check();
+            }
+        })
+}
+
+struct CatalogPublisher {
+    zones: ZoneState,
+    origin: Name,
+    /// The origin set the last check saw; None before the first.
+    seen: Option<u64>,
+}
+
+impl CatalogPublisher {
+    fn check(&mut self) {
+        let store = self.zones.store.load();
+        let origins = store.origin_set_id();
+        if self.seen.replace(origins) != Some(origins) {
+            self.republish(&store);
+        }
+    }
+
+    /// Replaces only the catalog this server published, and only while it is still the one served:
+    /// a config rebuild meanwhile has published its own, and one that dropped the catalog leaves
+    /// nothing to replace.
+    fn republish(&self, store: &onetdns_authority::ZoneStore) {
+        let Some(held) = store
+            .zone_exact(&self.origin)
+            .filter(|zone| is_published(zone))
+        else {
+            return;
+        };
+        let serials = &self.zones.catalog_serials;
+        let Some(catalog) = catalog_zone(store, &self.origin, serials, onetdns_core::unix_now())
+        else {
+            return;
+        };
+        let serial = catalog.soa().serial;
+        if serial == held.soa().serial {
+            return;
+        }
+        let records = zone_records_without_closing_soa(held);
+        let mut journals = self.zones.journal.lock_recover();
+        let served = self.zones.store.load();
+        if !served
+            .zone_exact(&self.origin)
+            .is_some_and(|zone| std::ptr::eq(zone, held))
+        {
+            return;
+        }
+        log_published(store, &catalog);
+        let replaced = Replaced {
+            zone: held,
+            records: &records,
+        };
+        swap_zone_journaled(&self.zones.store, &mut journals, catalog, Some(replaced));
+        self.zones.notify.enqueue(&self.origin, serial);
     }
 }
 
@@ -288,7 +392,7 @@ fn catalog_digest(records: &[Record]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::zones::testing::tiny_zone;
+    use crate::zones::testing::{serving, tiny_zone};
 
     fn n(text: &str) -> Name {
         Name::from_str(text).unwrap()
@@ -348,7 +452,7 @@ mod tests {
             .map(|origin| tiny_zone(origin, 1))
             .collect();
         let serials = CatalogSerials::beside(None);
-        let catalog = catalog_zone(&store, "Catalog.Test.", &serials, 1_700_000_000).unwrap();
+        let catalog = catalog_zone(&store, &n("Catalog.Test."), &serials, 1_700_000_000).unwrap();
         assert_eq!(
             catalog_members(&catalog.axfr_records(), &n("catalog.test")),
             Ok(sorted(&["a.test", "b.test"]))
@@ -360,7 +464,7 @@ mod tests {
         serials: &CatalogSerials,
         now: u64,
     ) -> u32 {
-        catalog_zone(store, "catalog.test", serials, now)
+        catalog_zone(store, &n("catalog.test"), serials, now)
             .unwrap()
             .soa()
             .serial
@@ -442,6 +546,163 @@ mod tests {
             "읽을 수 없는 상태 파일은 시계를 따라야 합니다"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn publisher(zones: &ZoneState) -> CatalogPublisher {
+        CatalogPublisher {
+            zones: zones.clone(),
+            origin: n("catalog.test"),
+            seen: None,
+        }
+    }
+
+    /// The members and serial of the catalog `zones` serves.
+    fn served(zones: &ZoneState) -> (Vec<Name>, u32) {
+        let store = zones.store.load();
+        let catalog = store.zone_exact(&n("catalog.test")).unwrap();
+        let members = catalog_members(&catalog.axfr_records(), catalog.origin()).unwrap();
+        (members, catalog.soa().serial)
+    }
+
+    #[test]
+    /// Zones also arrive and leave while serving, through source watchers, transfers and followed
+    /// catalogs; a catalog built only with the store would list them after the next config change.
+    fn the_publisher_follows_zones_that_come_and_go() {
+        let serials = CatalogSerials::beside(None);
+        let only_a = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
+        let stale = catalog_zone(&only_a, &n("catalog.test"), &serials, 1_700_000_000).unwrap();
+        let stale_serial = stale.soa().serial;
+        let zones = serving(
+            [tiny_zone("a.test", 1), tiny_zone("b.test", 1), stale]
+                .into_iter()
+                .collect(),
+            serials,
+        );
+        let mut publisher = publisher(&zones);
+
+        publisher.check();
+        let (members, serial) = served(&zones);
+        assert_eq!(members, sorted(&["a.test", "b.test"]));
+        assert!(
+            serial_gt(serial, stale_serial),
+            "serial 이 오르지 않았습니다"
+        );
+        assert_eq!(
+            zones.notify.queued(),
+            [("catalog.test".to_string(), serial)]
+        );
+        let store = zones.store.load();
+        let catalog = store.zone_exact(&n("catalog.test")).unwrap();
+        let ixfr = zones
+            .journal
+            .lock_recover()
+            .get(&n("catalog.test").canonical_key())
+            .and_then(|journal| journal.ixfr_records(stale_serial, &catalog.axfr_records()[0]));
+        let node = format!("{}.zones.catalog.test", catalog_member_id(&n("b.test")));
+        assert!(
+            ixfr.is_some_and(|records| records.contains(&ptr(&node, "b.test"))),
+            "옛 serial 에서 받을 IXFR 차분이 없습니다"
+        );
+
+        crate::zones::remove_zones(
+            &zones.store,
+            &mut zones.journal.lock_recover(),
+            &[n("b.test")],
+        );
+        publisher.check();
+        let (members, after_removal) = served(&zones);
+        assert_eq!(members, sorted(&["a.test"]));
+        assert!(
+            serial_gt(after_removal, serial),
+            "serial 이 오르지 않았습니다"
+        );
+        assert_eq!(
+            zones.notify.queued(),
+            [("catalog.test".to_string(), after_removal)]
+        );
+    }
+
+    #[test]
+    /// A zone a source or transfer put at the catalog's name is not this server's to replace, and a
+    /// catalog a config rebuild published meanwhile is newer than the store this build started from.
+    fn the_publisher_replaces_only_its_own_current_catalog() {
+        let foreign = serving(
+            [tiny_zone("a.test", 1), tiny_zone("catalog.test", 1)]
+                .into_iter()
+                .collect(),
+            CatalogSerials::beside(None),
+        );
+        publisher(&foreign).check();
+        let store = foreign.store.load();
+        let held = store.zone_exact(&n("catalog.test")).unwrap();
+        assert!(
+            !is_published(held) && held.soa().serial == 1,
+            "다른 곳에서 온 영역을 카탈로그로 바꿨습니다"
+        );
+        assert!(foreign.notify.queued().is_empty());
+
+        let serials = CatalogSerials::beside(None);
+        let only_a = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
+        let stale = catalog_zone(&only_a, &n("catalog.test"), &serials, 1_700_000_000).unwrap();
+        let zones = serving(
+            [tiny_zone("a.test", 1), tiny_zone("b.test", 1), stale]
+                .into_iter()
+                .collect(),
+            serials,
+        );
+        let started_from = zones.store.load();
+        let rebuilt = only_a.with_changes(&[], vec![tiny_zone("c.test", 1)]);
+        let rebuilt = catalog_zone(
+            &rebuilt,
+            &n("catalog.test"),
+            &zones.catalog_serials,
+            1_700_000_100,
+        )
+        .unwrap();
+        crate::zones::swap_zone(&zones.store, &mut zones.journal.lock_recover(), rebuilt);
+        let after_rebuild = zones.store.load();
+
+        publisher(&zones).republish(&started_from);
+        assert!(
+            std::ptr::eq(
+                zones.store.load().zone_exact(&n("catalog.test")).unwrap(),
+                after_rebuild.zone_exact(&n("catalog.test")).unwrap()
+            ),
+            "그사이 새로 게시된 카탈로그를 옛 저장소로 만든 카탈로그로 덮었습니다"
+        );
+        assert!(zones.notify.queued().is_empty());
+    }
+
+    #[test]
+    /// Building the catalog sorts every origin, so a check that finds the same origins must not
+    /// build it again.
+    fn the_publisher_rebuilds_only_after_origins_move() {
+        let serials = CatalogSerials::beside(None);
+        let only_a = onetdns_authority::ZoneStore::from_iter([tiny_zone("a.test", 1)]);
+        let stale = catalog_zone(&only_a, &n("catalog.test"), &serials, 1_700_000_000).unwrap();
+        let stale_serial = stale.soa().serial;
+        let both = only_a.with_changes(&[], vec![tiny_zone("b.test", 1)]);
+        let current = catalog_zone(&both, &n("catalog.test"), &serials, 1_700_000_000).unwrap();
+        let zones = serving(
+            [tiny_zone("a.test", 1), tiny_zone("b.test", 1), current]
+                .into_iter()
+                .collect(),
+            serials,
+        );
+        let mut publisher = publisher(&zones);
+        publisher.check();
+        assert!(
+            zones.notify.queued().is_empty(),
+            "구성원이 그대로인데 카탈로그를 다시 게시했습니다"
+        );
+
+        crate::zones::swap_zone(&zones.store, &mut zones.journal.lock_recover(), stale);
+        publisher.check();
+        assert_eq!(
+            served(&zones).1,
+            stale_serial,
+            "영역 이름 집합이 그대로인데 카탈로그를 다시 만들었습니다"
+        );
     }
 
     #[test]

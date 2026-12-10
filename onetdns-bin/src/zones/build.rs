@@ -4,7 +4,7 @@
 use onetdns_authority::source::SourceDigest;
 use onetdns_config::Config;
 
-use super::catalog::{catalog_zone, CatalogSerials};
+use super::catalog::{catalog_zone, log_published, served_catalog, CatalogSerials};
 use super::secondary::load_secondary_cache;
 use super::signing::{sign_authority_zone, ZoneSigningCtx};
 use super::sources::{zone_source_specs, ZoneSourceSpec};
@@ -42,11 +42,11 @@ pub(crate) fn build_zone_store(
     }
     let mut store = onetdns_authority::ZoneStore::from_iter(zones);
     // The catalog lists every zone added above, so it comes last.
-    let catalog = cfg.catalog_serve.as_deref();
-    if let Some(zone) = catalog
-        .and_then(|name| catalog_zone(&store, name, catalog_serials, onetdns_core::unix_now()))
+    if let Some(catalog) = served_catalog(cfg)
+        .and_then(|origin| catalog_zone(&store, &origin, catalog_serials, onetdns_core::unix_now()))
     {
-        store = store.with_changes(&[], vec![zone]);
+        log_published(&store, &catalog);
+        store = store.with_changes(&[], vec![catalog]);
     }
     Ok(ZoneBuild { store, sources })
 }

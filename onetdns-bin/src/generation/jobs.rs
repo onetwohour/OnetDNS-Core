@@ -78,7 +78,8 @@ pub(crate) struct GenerationJobs {
     /// Dashboard listener; restarted when its address changes. It spans generations, so the old
     /// thread keeps accepting connections during a restart.
     pub(crate) control: Arc<JobGroup>,
-    pub(crate) secondary: Arc<JobGroup>,
+    /// Secondary zone refresh and upkeep of the published catalog.
+    pub(crate) zone_transfer: Arc<JobGroup>,
     pub(crate) lease_sync: Arc<JobGroup>,
     /// Restarted when the zone list or interval changes.
     pub(crate) zsk_rollover: Arc<JobGroup>,
@@ -94,7 +95,7 @@ impl GenerationJobs {
             edge: Arc::default(),
             recursor: Arc::default(),
             control,
-            secondary: Arc::default(),
+            zone_transfer: Arc::default(),
             lease_sync: Arc::default(),
             zsk_rollover: Arc::default(),
             singletons: Arc::default(),
@@ -124,7 +125,7 @@ impl GenerationJobs {
                 if !reload.load(Ordering::Relaxed) {
                     jobs.control.retire_all();
                 }
-                jobs.secondary.retire_all();
+                jobs.zone_transfer.retire_all();
                 jobs.lease_sync.retire_all();
                 jobs.zsk_rollover.retire_all();
                 jobs.singletons.retire_all();

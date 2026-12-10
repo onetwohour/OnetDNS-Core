@@ -528,7 +528,7 @@ impl HotApplyDeps {
         let HotApplyDeps {
             restarts:
                 RestartHooks {
-                    secondary: secondary_restart,
+                    zone_transfer: zone_transfer_restart,
                     zsk_rollover: zsk_rollover_restart,
                     ..
                 },
@@ -673,7 +673,7 @@ impl HotApplyDeps {
         };
         undo.push(move || watch(previous, zone_source_specs(previous)));
         undo.check(watch(next, sources))?;
-        for slot in [secondary_restart, zsk_rollover_restart] {
+        for slot in [zone_transfer_restart, zsk_rollover_restart] {
             if let Some(restart) = slot.lock_recover().clone() {
                 let undo_restart = restart.clone();
                 undo.push(move || undo_restart(previous));

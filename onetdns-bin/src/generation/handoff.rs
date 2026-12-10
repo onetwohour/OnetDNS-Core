@@ -288,10 +288,10 @@ pub(crate) struct Links {
 
 type RestartSlot = Arc<Mutex<Option<SecondaryRestart>>>;
 
-/// What only one process may run: edge services, DHCP lease sync, secondary zone refresh, ZSK
-/// rollover, the singleton jobs, the management API and Raft. A generation that starts fresh runs
-/// each part as it installs it; a successor installs them all first and runs them once its
-/// predecessor has released its own.
+/// What only one process may run: edge services, DHCP lease sync, secondary zone refresh, catalog
+/// publishing, ZSK rollover, the singleton jobs, the management API and Raft. A generation that
+/// starts fresh runs each part as it installs it; a successor installs them all first and runs them
+/// once its predecessor has released its own.
 pub(crate) struct Exclusive {
     slots: Vec<RestartSlot>,
     deferred: bool,
@@ -352,7 +352,7 @@ impl Exclusive {
         for group in [
             &self.jobs.edge,
             &self.jobs.lease_sync,
-            &self.jobs.secondary,
+            &self.jobs.zone_transfer,
             &self.jobs.zsk_rollover,
             &self.jobs.singletons,
             &self.jobs.control,

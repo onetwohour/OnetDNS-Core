@@ -25,15 +25,12 @@ use super::{
     refresh_delay, retry_delay, served_for, SecondaryRefreshJob, XferEntry, XferRole, SOA_TIMEOUT,
 };
 use crate::atomic_file::atomic_write;
-use crate::config::SecondaryRestart;
-use crate::threads::JobGroup;
+use crate::native;
 use crate::zones::notify::NotifySender;
 use crate::zones::tsig::TsigKeys;
 use crate::zones::{
-    catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZoneState,
-    ZonemdPolicy,
+    catalog_members, remove_zones, serial_gt, swap_zone, zonemd_ok, ZoneJournals, ZonemdPolicy,
 };
-use crate::{native, zones::tsig};
 use schedule::{Checked, Schedule};
 
 /// Transfers parsed at once.
@@ -596,7 +593,7 @@ impl Refresh {
     }
 }
 
-fn spawn_secondary_refresh(
+pub(crate) fn spawn_secondary_refresh(
     cfg: &Config,
     tsig_keys: TsigKeys,
     store: Arc<SnapshotCell<ZoneStore>>,
@@ -615,37 +612,6 @@ fn spawn_secondary_refresh(
         shutdown,
         SOA_TIMEOUT,
     )
-}
-
-/// Stops the previous task, waiting for a transfer in progress, and starts one on the new config;
-/// with no secondaries or catalogs, only stops.
-pub(crate) fn refresh_restart(
-    jobs: Arc<JobGroup>,
-    zones: &ZoneState,
-    kick: Arc<native::NotifyKick>,
-) -> SecondaryRestart {
-    let store = zones.store.clone();
-    let journal = zones.journal.clone();
-    let sender = zones.notify.clone();
-    Arc::new(move |next: &Config| -> Result<(), String> {
-        let stop = jobs.restart();
-        if next.secondary.is_empty() && next.catalog.is_empty() {
-            return Ok(());
-        }
-        let keys = tsig::keys(next)?;
-        let thread = spawn_secondary_refresh(
-            next,
-            keys,
-            store.clone(),
-            journal.clone(),
-            kick.clone(),
-            sender.clone(),
-            stop,
-        )
-        .map_err(|error| format!("Could not start the secondary zone refresh task: {error}"))?;
-        jobs.keep("secondary-refresh", thread);
-        Ok(())
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

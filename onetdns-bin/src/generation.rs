@@ -40,7 +40,6 @@ use crate::tls_material::revoke::install_revocation_policy;
 use crate::transport::{
     reconcile_dnscrypt, reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots,
 };
-use crate::zones::secondary::refresh_restart;
 use crate::zones::signing::rollover_restart;
 use crate::zones::{spawn_zone_file_watch, ZoneState};
 use crate::{
@@ -499,8 +498,8 @@ pub(crate) fn serve(
     let notify_kick = Arc::new(native::NotifyKick::default());
     exclusive
         .install(
-            &restarts.secondary,
-            refresh_restart(jobs.secondary.clone(), &zones, notify_kick.clone()),
+            &restarts.zone_transfer,
+            zones.transfer_restart(jobs.zone_transfer.clone(), notify_kick.clone()),
             &cfg,
         )
         .map_err(|error| crate::anyhow!(error))?;

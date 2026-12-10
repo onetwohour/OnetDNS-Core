@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use onetdns_proto::{Name, RecordType};
@@ -21,6 +22,15 @@ pub struct ZoneStore {
     hasher: RandomState,
     shards: Box<[Arc<Shard>]>,
     len: usize,
+    origin_set_id: u64,
+}
+
+/// Process-wide, so stores built apart never share an ID by chance: a store rebuilt from the config
+/// replaces one it did not derive from.
+static LAST_ORIGIN_SET_ID: AtomicU64 = AtomicU64::new(0);
+
+fn new_origin_set_id() -> u64 {
+    LAST_ORIGIN_SET_ID.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 #[derive(Clone)]
@@ -140,7 +150,7 @@ fn shard_count(len: usize) -> usize {
 
 impl Default for ZoneStore {
     fn default() -> Self {
-        Self::placed(RandomState::new(), Vec::new())
+        Self::placed(RandomState::new(), Vec::new(), 0)
     }
 }
 
@@ -156,7 +166,7 @@ impl ZoneStore {
         Self::default()
     }
 
-    fn placed(hasher: RandomState, entries: Vec<Entry>) -> Self {
+    fn placed(hasher: RandomState, entries: Vec<Entry>, origin_set_id: u64) -> Self {
         let len = entries.len();
         let count = shard_count(len);
         let mut parts: Vec<Vec<Entry>> = std::iter::repeat_with(Vec::new).take(count).collect();
@@ -170,6 +180,7 @@ impl ZoneStore {
                 .map(|part| Arc::new(Shard::new(part)))
                 .collect(),
             len,
+            origin_set_id,
         }
     }
 
@@ -196,18 +207,27 @@ impl ZoneStore {
             })
             .collect();
         if self.is_empty() {
-            let entries = changes.iter().filter_map(Change::entry).collect();
-            return Self::placed(self.hasher.clone(), entries);
+            let entries: Vec<Entry> = changes.iter().filter_map(Change::entry).collect();
+            let id = if entries.is_empty() {
+                self.origin_set_id
+            } else {
+                new_origin_set_id()
+            };
+            return Self::placed(self.hasher.clone(), entries, id);
         }
         let count = self.shards.len();
         changes.sort_unstable_by_key(|change| (shard_index(change.hash, count), change.hash));
 
         let mut next = self.clone();
+        let mut origins_changed = false;
         for group in
             changes.chunk_by(|a, b| shard_index(a.hash, count) == shard_index(b.hash, count))
         {
             let index = shard_index(group[0].hash, count);
             let shard = &self.shards[index];
+            origins_changed |= group.iter().any(|change| {
+                shard.get(change.hash, &change.key).is_some() != change.zone.is_some()
+            });
             let entries: Vec<Entry> = shard
                 .entries
                 .iter()
@@ -218,15 +238,24 @@ impl ZoneStore {
             next.len = next.len - shard.entries.len() + entries.len();
             next.shards[index] = Arc::new(Shard::new(entries));
         }
+        if origins_changed {
+            next.origin_set_id = new_origin_set_id();
+        }
         if shard_count(next.len) > count {
             let entries = next.entries().cloned().collect();
-            next = Self::placed(next.hasher, entries);
+            next = Self::placed(next.hasher, entries, next.origin_set_id);
         }
         next
     }
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Stores with the same ID hold zones at the same origins. A change that only replaces zones
+    /// keeps the ID; one that adds or removes an origin takes an ID never used before.
+    pub fn origin_set_id(&self) -> u64 {
+        self.origin_set_id
     }
 
     pub fn is_empty(&self) -> bool {
@@ -434,6 +463,8 @@ mod tests {
         let mut store = ZoneStore::new();
         let mut expected = BTreeMap::new();
         let mut largest = 0;
+        let mut origins_by_id = HashMap::from([(store.origin_set_id(), Vec::new())]);
+        let mut kept_rounds = 0;
         for round in 0..300u32 {
             let mut remove = Vec::new();
             let mut add = Vec::new();
@@ -447,6 +478,8 @@ mod tests {
                     add.push((origin, round));
                 }
             }
+            let id_before = store.origin_set_id();
+            let origins_before: Vec<String> = expected.keys().cloned().collect();
             for origin in &remove {
                 expected.remove(origin);
             }
@@ -470,6 +503,21 @@ mod tests {
                 .collect();
             assert_eq!(listed(&store), listed_expected, "{round}회차의 영역 목록");
             assert_eq!(store.len(), expected.len());
+            let origins: Vec<String> = expected.keys().cloned().collect();
+            let moved = store.origin_set_id() != id_before;
+            assert_eq!(
+                moved,
+                origins != origins_before,
+                "{round}회차: 식별자는 영역 이름이 들고 날 때만 바뀌어야 합니다"
+            );
+            kept_rounds += usize::from(!moved);
+            let named = origins_by_id
+                .entry(store.origin_set_id())
+                .or_insert_with(|| origins.clone());
+            assert_eq!(
+                *named, origins,
+                "{round}회차: 같은 식별자가 다른 영역 이름 집합을 가리킵니다"
+            );
             for index in 0..NAMES {
                 let origin = format!("z{index}.test");
                 let found = store
@@ -491,6 +539,46 @@ mod tests {
             store.shards.len(),
             shard_count(largest),
             "조각 수는 가장 컸던 크기를 따라 늘고 줄지 않아야 합니다"
+        );
+        assert!(
+            kept_rounds > 0,
+            "영역을 바꾸기만 한 회차가 없어 식별자를 지키는 경우를 시험하지 못했습니다"
+        );
+    }
+
+    #[test]
+    /// The published catalog is rebuilt when this ID moves, so an ID that stays while origins come
+    /// or go leaves it stale, and so does one a store built apart happens to share.
+    fn the_origin_set_id_moves_only_when_origins_come_or_go() {
+        let store = ZoneStore::from_iter([tiny("a.test", 1), tiny("b.test", 1)]);
+        let id = store.origin_set_id();
+        assert_eq!(
+            store
+                .with_changes(&[n("absent.test")], vec![tiny("A.TEST", 2)])
+                .origin_set_id(),
+            id,
+            "영역을 바꾸기만 했는데 식별자가 바뀌었습니다"
+        );
+        assert_ne!(
+            store
+                .with_changes(&[n("a.test")], vec![tiny("c.test", 1)])
+                .origin_set_id(),
+            id,
+            "영역 하나를 빼고 하나를 더했는데 식별자가 그대로입니다"
+        );
+        let emptied = store.with_changes(&[n("a.test"), n("b.test")], Vec::new());
+        assert_ne!(emptied.origin_set_id(), id);
+        assert_eq!(
+            emptied
+                .with_changes(&[n("a.test")], Vec::new())
+                .origin_set_id(),
+            emptied.origin_set_id(),
+            "빈 저장소에서 아무것도 빼지 않았는데 식별자가 바뀌었습니다"
+        );
+        assert_ne!(
+            ZoneStore::from_iter([tiny("c.test", 1)]).origin_set_id(),
+            id,
+            "따로 만든 저장소가 다른 영역으로 같은 식별자를 가졌습니다"
         );
     }
 
