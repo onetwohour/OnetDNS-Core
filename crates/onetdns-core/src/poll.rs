@@ -20,11 +20,11 @@ const POLLRDNORM: i16 = 0x0100;
 #[cfg(windows)]
 const POLLWRNORM: i16 = 0x0010;
 
-/// Readable, or in an error state that the next call reports.
+/// An error state, which ends a wait whatever the socket was watched for; the next call reports it.
 #[cfg(unix)]
-const READY: i16 = libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+const FAILED: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 #[cfg(windows)]
-const READY: i16 = POLLRDNORM | 0x0001 | 0x0002 | 0x0004;
+const FAILED: i16 = 0x0001 | 0x0002 | 0x0004;
 
 #[cfg(windows)]
 #[link(name = "ws2_32")]
@@ -162,18 +162,18 @@ pub struct PollSet {
 }
 
 impl PollSet {
-    /// Waits until one of `sockets` is readable or `timeout` passes. `readable(i)` then tells
-    /// whether the `i`th was; an error state counts as readable.
+    /// Waits until one of `sockets` is ready for what it is watched for, or `timeout` passes.
+    /// `ready(i)` then tells whether the `i`th was; an error state counts as ready.
     pub fn wait<'a>(
         &mut self,
-        sockets: impl IntoIterator<Item = &'a UdpSocket>,
+        sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
         timeout: Duration,
     ) -> io::Result<()> {
         self.entries.clear();
         self.entries.extend(
             sockets
                 .into_iter()
-                .map(|socket| watch(socket, Interest::Read)),
+                .map(|(socket, interest)| watch(socket, interest)),
         );
         let result = poll(&mut self.entries, timeout);
         if result.is_err() {
@@ -182,10 +182,10 @@ impl PollSet {
         result.map(drop)
     }
 
-    pub fn readable(&self, index: usize) -> bool {
+    pub fn ready(&self, index: usize) -> bool {
         self.entries
             .get(index)
-            .is_some_and(|entry| entry.revents & READY != 0)
+            .is_some_and(|entry| entry.revents & (entry.events | FAILED) != 0)
     }
 }
 
@@ -304,6 +304,10 @@ mod tests {
         .unwrap());
     }
 
+    fn reading(socket: &UdpSocket) -> (&dyn AsSocket, Interest) {
+        (socket, Interest::Read)
+    }
+
     #[test]
     fn a_poll_set_tells_which_socket_woke_it_and_a_bell_ends_its_wait() {
         let sockets: Vec<_> = (0..MAX_WATCHED * 4)
@@ -311,22 +315,21 @@ mod tests {
             .collect();
         let mut set = PollSet::default();
         let started = Instant::now();
-        set.wait(&sockets, Duration::from_millis(30)).unwrap();
+        set.wait(sockets.iter().map(reading), Duration::from_millis(30))
+            .unwrap();
         assert!(started.elapsed() >= Duration::from_millis(25));
-        assert!((0..sockets.len()).all(|i| !set.readable(i)));
+        assert!((0..sockets.len()).all(|i| !set.ready(i)));
 
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let last = sockets.len() - 1;
         sender
             .send_to(b"x", sockets[last].local_addr().unwrap())
             .unwrap();
-        set.wait(&sockets, Duration::from_secs(5)).unwrap();
+        set.wait(sockets.iter().map(reading), Duration::from_secs(5))
+            .unwrap();
+        assert!(set.ready(last), "데이터가 온 소켓을 알려 주지 않았습니다");
         assert!(
-            set.readable(last),
-            "데이터가 온 소켓을 알려 주지 않았습니다"
-        );
-        assert!(
-            (0..last).all(|i| !set.readable(i)),
+            (0..last).all(|i| !set.ready(i)),
             "조용한 소켓을 깨어난 것으로 보았습니다"
         );
 
@@ -337,14 +340,38 @@ mod tests {
             ring(addr);
         });
         let started = Instant::now();
-        set.wait([bell.socket()], Duration::from_secs(5)).unwrap();
+        set.wait([reading(bell.socket())], Duration::from_secs(5))
+            .unwrap();
         assert!(
-            set.readable(0) && started.elapsed() < Duration::from_secs(2),
+            set.ready(0) && started.elapsed() < Duration::from_secs(2),
             "종이 기다림을 끝내지 못했습니다"
         );
         ringer.join().unwrap();
         bell.drain();
-        set.wait([bell.socket()], Duration::ZERO).unwrap();
-        assert!(!set.readable(0), "읽어 낸 종이 다시 깨웠습니다");
+        set.wait([reading(bell.socket())], Duration::ZERO).unwrap();
+        assert!(!set.ready(0), "읽어 낸 종이 다시 깨웠습니다");
+    }
+
+    #[test]
+    fn a_poll_set_watches_each_socket_for_its_own_interest() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let quiet = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut set = PollSet::default();
+        set.wait(
+            [
+                reading(&quiet),
+                (&stream as &dyn AsSocket, Interest::Read),
+                (&stream as &dyn AsSocket, Interest::Write),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(set.ready(2), "쓸 자리가 생긴 연결을 알려 주지 않았습니다");
+        assert!(
+            !set.ready(0) && !set.ready(1),
+            "읽을 것이 없는 소켓을 깨어난 것으로 보았습니다"
+        );
     }
 }

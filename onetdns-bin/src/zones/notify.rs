@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_core::MutexExt;
 
 use super::tsig::TsigKeys;
@@ -539,8 +540,11 @@ fn spawn_notify_worker(
                     due.saturating_duration_since(std::time::Instant::now())
                         .min(SHUTDOWN_POLL)
                 });
-                match waiting.wait(std::iter::once(bell.socket()).chain(sockets.open()), timeout) {
-                    Ok(()) if waiting.readable(0) => bell.drain(),
+                let watched = std::iter::once(bell.socket())
+                    .chain(sockets.open())
+                    .map(|socket| (socket as &dyn AsSocket, Interest::Read));
+                match waiting.wait(watched, timeout) {
+                    Ok(()) if waiting.ready(0) => bell.drain(),
                     Ok(()) => {}
                     Err(error) => {
                         wait_failures += 1;

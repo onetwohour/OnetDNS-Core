@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{Bell, PollSet};
+use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::udp::RecvWait;
 
 use crate::{read_qname, CLIENT_MAGIC_LEN, RESOLVER_MAGIC};
@@ -241,22 +241,23 @@ fn wait_for_answers(handed: &Receiver<Waiting>, bell: &Bell, parked: &AtomicBool
             .map_or(IDLE_WAIT, |deadline| {
                 deadline.saturating_duration_since(now)
             });
-        let sockets =
-            std::iter::once(bell.socket()).chain(waiting.iter().map(|query| &query.socket));
+        let sockets = std::iter::once(bell.socket())
+            .chain(waiting.iter().map(|query| &query.socket))
+            .map(|socket| (socket as &dyn AsSocket, Interest::Read));
         let waited = set.wait(sockets, timeout);
         parked.store(false, Ordering::Relaxed);
         if waited.is_err() {
             std::thread::sleep(POLL_FAILURE_PAUSE);
             continue;
         }
-        if set.readable(0) {
+        if set.ready(0) {
             bell.drain();
         }
         let mut index = 0;
         let _ = onetdns_core::isolation::catch_request(|| {
             waiting.retain_mut(|query| {
                 index += 1;
-                !(set.readable(index) && query.read(&mut buf))
+                !(set.ready(index) && query.read(&mut buf))
             });
         });
     }
