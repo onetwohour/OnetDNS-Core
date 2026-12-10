@@ -1003,8 +1003,14 @@ mod tests {
             .iter()
             .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
         assert!(onetdns_core::unix_now().abs_diff(server_time) <= 1);
-        tsig::verify_message(&resp, &key, client_time, Some(&expired_mac))
-            .expect("BADTIME 응답 MAC 검증");
+        assert_eq!(
+            tsig::verify_message(&resp, &key, client_time, Some(&expired_mac)).unwrap_err(),
+            tsig::TsigError::BadTime {
+                peer: server_time,
+                local: client_time
+            },
+            "MAC 이 맞는 BADTIME 응답은 서버의 시각을 알립니다"
+        );
 
         let stale_bad =
             tsig::TsigKey::new(key.name.clone(), b"wrong-wrong-wrong!".to_vec()).unwrap();

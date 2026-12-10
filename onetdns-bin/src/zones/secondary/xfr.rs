@@ -20,7 +20,14 @@ pub(super) struct EncodedXfrRequest {
 pub(super) struct PreparedXfrIo {
     pub(super) query: onetdns_proto::Message,
     pub(super) request_mac: Option<Vec<u8>>,
-    pub(super) messages: Vec<Box<[u8]>>,
+    pub(super) messages: Vec<XfrFrame>,
+}
+
+/// One response message and the wall-clock second it arrived. Frames are verified only after the
+/// closing SOA, so a TSIG time read then would fail every transfer longer than the fudge.
+pub(super) struct XfrFrame {
+    pub(super) wire: Box<[u8]>,
+    pub(super) received: u64,
 }
 
 pub(super) fn encode_xfr_request(
@@ -54,13 +61,13 @@ pub(super) fn xfr_exchange_prepared(
 ) -> Result<(), String> {
     let mut transferred_bytes = 0usize;
     let mut previous_mac = prepared.request_mac;
-    for (message_index, message) in prepared.messages.into_iter().enumerate() {
+    for (message_index, frame) in prepared.messages.into_iter().enumerate() {
         if accept_xfr_message(
             &prepared.query,
             &mut previous_mac,
             &mut transferred_bytes,
             message_index,
-            &message,
+            &frame,
             tsig,
             &mut accept,
         )? {
@@ -77,10 +84,11 @@ fn accept_xfr_message(
     previous_mac: &mut Option<Vec<u8>>,
     transferred_bytes: &mut usize,
     message_index: usize,
-    buffer: &[u8],
+    frame: &XfrFrame,
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
     accept: &mut impl FnMut(&onetdns_proto::Message) -> Result<bool, String>,
 ) -> Result<bool, String> {
+    let buffer = &*frame.wire;
     if message_index >= MAX_AXFR_MESSAGES {
         return Err("Zone transfer response has no closing SOA".to_string());
     }
@@ -94,12 +102,12 @@ fn accept_xfr_message(
     let stripped_wire;
     let effective = if let Some(key) = tsig {
         let verified = if message_index == 0 {
-            onetdns_dnssec::tsig::verify_wire(buffer, key, unix_now(), previous_mac.as_deref())
+            onetdns_dnssec::tsig::verify_wire(buffer, key, frame.received, previous_mac.as_deref())
         } else {
             onetdns_dnssec::tsig::verify_wire_subsequent(
                 buffer,
                 key,
-                unix_now(),
+                frame.received,
                 previous_mac.as_deref().unwrap_or(&[]),
             )
         };
@@ -111,7 +119,7 @@ fn accept_xfr_message(
             }
             Err(error) => {
                 return Err(format!(
-                    "TSIG verification of the zone transfer response failed: {error:?}"
+                    "TSIG verification of the zone transfer response failed: {error}"
                 ));
             }
         }
@@ -179,5 +187,44 @@ mod tests {
         assert!(!xfr_error_is_notimp(&xfr_rcode_error(
             onetdns_proto::ResponseCode::Refused.0
         )));
+    }
+
+    /// Frames wait for the closing SOA before they are verified; an hour-long transfer must not
+    /// fail its first frame's time check.
+    #[test]
+    fn a_frame_is_judged_by_when_it_arrived() {
+        use onetdns_dnssec::tsig;
+        let key = tsig::TsigKey::new(
+            onetdns_proto::Name::from_str("xfr-key").unwrap(),
+            vec![7; 32],
+        )
+        .unwrap();
+        let origin = onetdns_proto::Name::from_str("frame.test").unwrap();
+        let query = crate::zones::secondary::axfr::build_axfr_query(&origin);
+        let request = encode_xfr_request(query, Some(&key)).unwrap();
+        let request_mac = request.request_mac.unwrap();
+        let signed = unix_now() - 3600;
+        let mut response = request.query.clone();
+        response.additionals.clear();
+        response.header.response = true;
+        response.header.authoritative = true;
+        tsig::sign_message(&mut response, &key, signed, Some(&request_mac)).unwrap();
+        let exchange = |received| {
+            let prepared = PreparedXfrIo {
+                query: request.query.clone(),
+                request_mac: Some(request_mac.clone()),
+                messages: vec![XfrFrame {
+                    wire: response.try_encode().unwrap().into_boxed_slice(),
+                    received,
+                }],
+            };
+            xfr_exchange_prepared(prepared, Some(&key), |_| Ok(true))
+        };
+        assert_eq!(exchange(signed + 1), Ok(()));
+        let late = exchange(signed + 400).unwrap_err();
+        assert!(
+            late.ends_with("400 seconds behind ours"),
+            "늦게 도착한 프레임은 도착 시각으로 거절합니다: {late}"
+        );
     }
 }

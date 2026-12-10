@@ -175,44 +175,39 @@ fn outstanding_notify(
     })
 }
 
-/// Unchecked, any packet would count as an ack and stop the resends.
-fn valid_notify_ack(
+/// Unchecked, any packet would count as an ack and stop the resends. None when `wire` does not
+/// answer `outstanding`; an error when the target answered but the clocks disagree, which resending
+/// cannot fix.
+fn notify_ack(
     wire: &[u8],
     source: std::net::SocketAddr,
     key: &NotifyJobKey,
     outstanding: &OutstandingNotify,
     targets: &[NotifyRuntimeTarget],
-) -> bool {
+) -> Option<Result<(), onetdns_dnssec::tsig::TsigError>> {
     use onetdns_proto::{DnsClass, Message, RecordType};
     if source != key.target {
-        return false;
+        return None;
     }
-    let Some(target) = find_target(targets, key.target) else {
-        return false;
-    };
+    let target = find_target(targets, key.target)?;
     let message = if let Some(tsig_key) = &target.tsig_key {
-        let Some(request_mac) = outstanding.request_mac.as_deref() else {
-            return false;
-        };
-        let Ok((stripped, _)) = onetdns_dnssec::tsig::verify_wire(
+        let request_mac = outstanding.request_mac.as_deref()?;
+        match onetdns_dnssec::tsig::verify_wire(
             wire,
             tsig_key,
             onetdns_core::unix_now(),
             Some(request_mac),
-        ) else {
-            return false;
-        };
-        let Ok(message) = Message::parse(&stripped) else {
-            return false;
-        };
-        message
+        ) {
+            Ok((stripped, _)) => Message::parse(&stripped).ok()?,
+            Err(error @ onetdns_dnssec::tsig::TsigError::BadTime { .. }) => {
+                return Some(Err(error));
+            }
+            Err(_) => return None,
+        }
     } else {
-        let Ok(message) = Message::parse(wire) else {
-            return false;
-        };
-        message
+        Message::parse(wire).ok()?
     };
-    message.header.response
+    (message.header.response
         && message.header.authoritative
         && message.header.id == outstanding.id
         && message.header.opcode == 4
@@ -221,7 +216,8 @@ fn valid_notify_ack(
             .name
             .eq_ignore_case(&outstanding.origin)
         && message.questions[0].qtype == RecordType::SOA
-        && message.questions[0].qclass == DnsClass::IN
+        && message.questions[0].qclass == DnsClass::IN)
+        .then_some(Ok(()))
 }
 
 fn receive_notify_acks(
@@ -240,13 +236,20 @@ fn receive_notify_acks(
             }
         };
         let matched = active.iter().find_map(|(job_key, outstanding)| {
-            valid_notify_ack(&wire[..length], source, job_key, outstanding, targets)
-                .then(|| job_key.clone())
+            notify_ack(&wire[..length], source, job_key, outstanding, targets)
+                .map(|ack| (job_key.clone(), ack))
         });
-        if let Some(job_key) = matched {
+        if let Some((job_key, ack)) = matched {
             if let Some(done) = active.remove(&job_key) {
                 let target = job_key.target;
-                onetdns_core::info!(event = "authority.notify_acknowledged", zone = %done.origin.to_ascii_lower(), serial = done.serial, %target, transmissions = done.transmissions, "DNS NOTIFY acknowledged");
+                match ack {
+                    Ok(()) => {
+                        onetdns_core::info!(event = "authority.notify_acknowledged", zone = %done.origin.to_ascii_lower(), serial = done.serial, %target, transmissions = done.transmissions, "DNS NOTIFY acknowledged");
+                    }
+                    Err(error) => {
+                        onetdns_core::warn!(event = "authority.notify_tsig_time_failed", zone = %done.origin.to_ascii_lower(), serial = done.serial, %target, %error, "DNS NOTIFY failed the TSIG time check; not resending");
+                    }
+                }
             }
         }
     }
@@ -630,6 +633,74 @@ mod tests {
         sender.wake();
         worker.join().unwrap();
         assert_eq!(verified.mac().len(), 32);
+    }
+
+    /// The target refused our time; resending cannot change that until a clock is fixed.
+    #[test]
+    fn a_signed_badtime_refusal_ends_the_notification() {
+        use onetdns_dnssec::tsig::{self, WireVerification};
+
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let key = tsig::TsigKey::new(
+            onetdns_proto::Name::from_str("clock-notify.test").unwrap(),
+            vec![5; 32],
+        )
+        .unwrap();
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (sender, worker) = spawn_notify_worker(
+            vec![NotifyRuntimeTarget {
+                address: receiver.local_addr().unwrap(),
+                tsig_key: Some(key.clone()),
+            }],
+            NotifyRetryPolicy {
+                initial: Duration::from_millis(300),
+                retransmissions: 2,
+            },
+            shutdown.clone(),
+        )
+        .unwrap();
+        sender.enqueue(
+            &onetdns_proto::Name::from_str("clock-notify.test").unwrap(),
+            3,
+        );
+
+        let mut wire = [0u8; 2048];
+        let (length, source) = receiver.recv_from(&mut wire).unwrap();
+        // The target's clock runs 400 seconds behind ours.
+        let target_now = onetdns_core::unix_now() - 400;
+        let WireVerification::BadTime {
+            stripped,
+            tsig: request,
+        } = tsig::verify_wire_detailed(&wire[..length], &key, target_now, None).unwrap()
+        else {
+            panic!("대상의 시계로는 NOTIFY 시각이 창 밖입니다");
+        };
+        let notify = onetdns_proto::Message::parse(&stripped).unwrap();
+        let mut refusal = onetdns_proto::Message::default();
+        refusal.header.id = notify.header.id;
+        refusal.header.response = true;
+        refusal.header.opcode = 4;
+        refusal.header.rcode = 9;
+        refusal.questions = notify.questions;
+        tsig::sign_badtime_response(&mut refusal, &key, &request, target_now).unwrap();
+        receiver
+            .send_to(&refusal.try_encode().unwrap(), source)
+            .unwrap();
+
+        // Longer than the next resend, as in the tests above.
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(900)))
+            .unwrap();
+        assert!(
+            receiver.recv_from(&mut wire).is_err(),
+            "시각을 거절한 대상에게는 다시 보내지 않습니다"
+        );
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        sender.wake();
+        worker.join().unwrap();
     }
 
     #[test]

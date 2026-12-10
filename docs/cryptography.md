@@ -50,6 +50,8 @@ Authoritative zones are signed with ECDSA P-256/SHA-256 (13) by default, or Ed25
 
 TSIG accepts only `hmac-sha256`. A message signed with any other algorithm is rejected with BADKEY.
 
+The signed time must lie within the sender's fudge of this server's clock, and never more than 300 seconds from it, so the clocks of the two servers must agree that closely. When they do not, the failure is logged with the peer's time and how far apart the clocks are.
+
 ## DNS cookies
 
 Server cookies follow RFC 9018: SipHash-2-4 over the client cookie, a timestamp and the client address, keyed with a server secret.

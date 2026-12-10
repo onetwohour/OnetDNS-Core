@@ -8,7 +8,7 @@ use crate::zones::secondary::ixfr::build_ixfr_query;
 use crate::zones::secondary::testing::{
     answer_soa, axfr_test_server, soa_query, soa_test_server, zone_entry, zone_name,
 };
-use crate::zones::secondary::xfr::encode_xfr_request;
+use crate::zones::secondary::xfr::{encode_xfr_request, XfrFrame};
 
 /// Sends a valid transfer at a limited throughput.
 fn xfr_throttled_record_server(
@@ -191,7 +191,10 @@ fn prepared_xfr_io(
         PreparedXfrIo {
             query: encoded.query,
             request_mac: encoded.request_mac,
-            messages: vec![first_message.into_boxed_slice()],
+            messages: vec![XfrFrame {
+                wire: first_message.into_boxed_slice(),
+                received: unix_now(),
+            }],
         },
         reservation,
     )

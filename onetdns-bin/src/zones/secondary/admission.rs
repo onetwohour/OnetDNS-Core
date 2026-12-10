@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use super::axfr::{build_axfr_query, AxfrSequence};
 use super::ixfr::{build_ixfr_query, IxfrSequence};
-use super::xfr::{encode_xfr_request, PreparedXfrIo, MAX_AXFR_MESSAGES, MAX_AXFR_WIRE_BYTES};
+use super::xfr::{
+    encode_xfr_request, PreparedXfrIo, XfrFrame, MAX_AXFR_MESSAGES, MAX_AXFR_WIRE_BYTES,
+};
 use super::SecondaryRefreshJob;
 use crate::zones::tsig;
 
@@ -174,7 +176,7 @@ struct PendingSecondaryXfrAdmission {
     query: onetdns_proto::Message,
     framed_wire: Box<[u8]>,
     request_mac: Option<Vec<u8>>,
-    messages: Vec<Box<[u8]>>,
+    messages: Vec<XfrFrame>,
     boundary: SecondaryXfrBoundary,
     reservation: XfrBufferReservation,
     /// Includes the length prefixes.
@@ -331,7 +333,10 @@ impl PendingSecondaryXfrAdmission {
                         } else {
                             self.boundary.accept(&message)?
                         };
-                        self.messages.push(wire.into_boxed_slice());
+                        self.messages.push(XfrFrame {
+                            wire: wire.into_boxed_slice(),
+                            received: onetdns_core::unix_now(),
+                        });
                         frames += 1;
                         self.state = SecondaryXfrAdmissionState::ReadingLength {
                             bytes: [0; 2],

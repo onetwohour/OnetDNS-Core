@@ -178,25 +178,25 @@ impl SecondarySoaProber {
             let Some(probe) = pending.get(&key) else {
                 continue;
             };
-            let message =
-                if let Some(tsig_key) = probe.tsig_key.and_then(|index| tsig_keys.get(index)) {
-                    onetdns_dnssec::tsig::verify_wire(
-                        &wire[..length],
-                        tsig_key,
-                        unix_now(),
-                        probe.request_mac.as_deref(),
-                    )
-                    .ok()
-                    .and_then(|(stripped, _)| onetdns_proto::Message::parse(&stripped).ok())
-                } else {
-                    onetdns_proto::Message::parse(&wire[..length]).ok()
-                };
-            let Some(message) = message else { continue };
             let origin = &probe.job.entry.name;
-            if !soa_response_matches_question(&message, key.id, origin) {
-                continue;
-            }
-            let result = soa_serial_from_response(&message, key.id, origin);
+            let result = match probe.tsig_key.and_then(|index| tsig_keys.get(index)) {
+                Some(tsig_key) => match onetdns_dnssec::tsig::verify_wire(
+                    &wire[..length],
+                    tsig_key,
+                    unix_now(),
+                    probe.request_mac.as_deref(),
+                ) {
+                    Ok((stripped, _)) => soa_answer(&stripped, key.id, origin),
+                    // The MAC matched, so the primary answered; asking again cannot help until a
+                    // clock is fixed.
+                    Err(error @ onetdns_dnssec::tsig::TsigError::BadTime { .. }) => {
+                        Some(Err(format!("TSIG time check failed: {error}")))
+                    }
+                    Err(_) => None,
+                },
+                None => soa_answer(&wire[..length], key.id, origin),
+            };
+            let Some(result) = result else { continue };
             let Some(probe) = pending.remove(&key) else {
                 continue;
             };
@@ -402,6 +402,13 @@ fn soa_serial_from_response(
         return Err("SOA response has a duplicate apex SOA".to_string());
     }
     Ok(serial)
+}
+
+/// None when `wire` is not the answer to query `id` about `origin`.
+fn soa_answer(wire: &[u8], id: u16, origin: &onetdns_proto::Name) -> Option<Result<u32, String>> {
+    let message = onetdns_proto::Message::parse(wire).ok()?;
+    soa_response_matches_question(&message, id, origin)
+        .then(|| soa_serial_from_response(&message, id, origin))
 }
 
 /// Otherwise a serial injected by someone else would be trusted.

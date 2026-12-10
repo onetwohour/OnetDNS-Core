@@ -80,7 +80,7 @@ impl NativeServer {
             Err(TsigError::Missing | TsigError::InvalidMessage) => Err(form_err()),
             Err(TsigError::BadKey | TsigError::BadAlg) => Err(unsigned(UnsignedTsigError::BadKey)),
             Err(TsigError::BadSig) => Err(unsigned(UnsignedTsigError::BadSig)),
-            Err(TsigError::BadTime) => {
+            Err(TsigError::BadTime { .. }) => {
                 unreachable!("Detailed TSIG verification keeps the BADTIME context")
             }
         }

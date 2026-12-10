@@ -325,6 +325,78 @@ fn secondary_soa_probe_requires_authority_and_verifies_tsig() {
     server.join().unwrap();
 }
 
+/// One probe against a primary that answers the query wire with whatever `respond` makes of it.
+fn probe_signed(
+    key: onetdns_dnssec::tsig::TsigKey,
+    respond: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static,
+) -> Result<u32, String> {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let primary = std::thread::spawn(move || {
+        let mut wire = [0u8; 4096];
+        let (length, peer) = socket.recv_from(&mut wire).unwrap();
+        socket.send_to(&respond(&wire[..length]), peer).unwrap();
+    });
+    let result = probe_soa_serial(address, "clock.test", Some(key));
+    primary.join().unwrap();
+    result
+}
+
+/// The query with its TSIG removed, turned into a response.
+fn reply_to(wire: &[u8]) -> onetdns_proto::Message {
+    let mut response = onetdns_proto::Message::parse(wire).unwrap();
+    response.additionals.clear();
+    response.header.response = true;
+    response
+}
+
+/// Otherwise the probe waits out its timeout and the log says only that.
+#[test]
+fn a_primary_with_a_skewed_clock_fails_the_probe_with_its_time() {
+    use onetdns_dnssec::tsig::{self, TsigKey, WireVerification};
+
+    let key = TsigKey::new(
+        onetdns_proto::Name::from_str("clock-key").unwrap(),
+        vec![9; 32],
+    )
+    .unwrap();
+    // The primary takes the query but signs its answer 400 seconds ahead of us.
+    let primary_key = key.clone();
+    let ahead = probe_signed(key.clone(), move |wire| {
+        let WireVerification::Valid { tsig, .. } =
+            tsig::verify_wire_detailed(wire, &primary_key, unix_now(), None).unwrap()
+        else {
+            panic!("요청 시각은 유효합니다");
+        };
+        let mut response = reply_to(wire);
+        response.header.authoritative = true;
+        tsig::sign_response_message(&mut response, &primary_key, unix_now() + 400, &tsig).unwrap();
+        response.try_encode().unwrap()
+    });
+    // The primary runs 400 seconds behind, so it refuses the query and sends its time.
+    let primary_key = key.clone();
+    let behind = probe_signed(key, move |wire| {
+        let primary_now = unix_now() - 400;
+        let WireVerification::BadTime { tsig, .. } =
+            tsig::verify_wire_detailed(wire, &primary_key, primary_now, None).unwrap()
+        else {
+            panic!("프라이머리 시계로는 요청 시각이 창 밖입니다");
+        };
+        let mut response = reply_to(wire);
+        response.header.rcode = 9;
+        tsig::sign_badtime_response(&mut response, &primary_key, &tsig, primary_now).unwrap();
+        response.try_encode().unwrap()
+    });
+    for (result, direction) in [(ahead, "ahead of ours"), (behind, "behind ours")] {
+        let error = result.unwrap_err();
+        assert!(
+            error.starts_with("TSIG time check failed: the peer's clock reads ")
+                && error.ends_with(direction),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 /// Otherwise a serial injected by someone else would be trusted.
 fn multiplexed_soa_probe_ignores_same_id_wrong_question() {

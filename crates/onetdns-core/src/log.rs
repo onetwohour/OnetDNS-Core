@@ -330,12 +330,27 @@ fn fallback_event_code(target: &str, level: Level) -> String {
 /// ISO 8601 UTC with milliseconds.
 fn utc_timestamp() -> String {
     let now = crate::unix_now_ms();
-    let (secs, millis) = (now / 1000, now % 1000);
-    let days = secs / 86_400;
-    let tod = secs % 86_400;
-    let (hour, min, sec) = (tod / 3600, (tod % 3600) / 60, tod % 60);
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{millis:03}Z")
+    format!("{}.{:03}Z", DateTime(now / 1000), now % 1000)
+}
+
+/// `unix` seconds as ISO 8601 UTC, for a time read from a peer.
+pub fn format_utc(unix: u64) -> String {
+    format!("{}Z", DateTime(unix))
+}
+
+/// Unix seconds as a UTC date and time, without the zone.
+struct DateTime(u64);
+
+impl std::fmt::Display for DateTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (days, seconds) = (self.0 / 86_400, self.0 % 86_400);
+        let (year, month, day) = civil_from_days(days);
+        let (hour, minute, second) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+        write!(
+            f,
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
+        )
+    }
 }
 
 /// Days since the Unix epoch to (year, month, day). Starting the year in March puts the leap
@@ -431,8 +446,8 @@ macro_rules! trace { ($($a:tt)+) => { $crate::log_at!($crate::log::Level::Trace,
 #[cfg(test)]
 mod tests {
     use super::{
-        civil_from_days, event_code, fallback_event_code, field_text, fields, human_line,
-        json_line, split_body, Level,
+        civil_from_days, event_code, fallback_event_code, field_text, fields, format_utc,
+        human_line, json_line, split_body, Level,
     };
     use std::sync::atomic::AtomicU64;
 
@@ -666,6 +681,14 @@ mod tests {
         assert_eq!(civil_from_days(10_957 + 59), (2000, 2, 29), "윤년 2/29");
         assert_eq!(civil_from_days(20_652), (2026, 7, 18));
         assert_eq!(civil_from_days(20_653), (2026, 7, 19));
+    }
+
+    #[test]
+    fn format_utc_shows_seconds_as_a_date_and_time() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(format_utc(951_782_399), "2000-02-28T23:59:59Z");
+        assert_eq!(format_utc(951_782_400), "2000-02-29T00:00:00Z", "윤년 2/29");
     }
 
     #[test]

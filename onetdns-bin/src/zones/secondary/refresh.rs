@@ -476,7 +476,7 @@ impl Refresh {
                 } else {
                     "authority.secondary_transfer_failed"
                 };
-                onetdns_core::warn!(event = event, origin = %job.entry.name.to_ascii_lower(), %error, "Secondary zone transfer failed; retrying next refresh");
+                onetdns_core::warn!(event = event, origin = %job.entry.name.to_ascii_lower(), primary = %job.entry.primary, %error, "Secondary zone transfer failed; retrying next refresh");
                 Checked::Failed
             }
         };
