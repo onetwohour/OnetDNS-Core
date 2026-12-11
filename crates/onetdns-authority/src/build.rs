@@ -7,7 +7,6 @@ use std::sync::{Arc, OnceLock};
 use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType, Soa};
 
-use super::denial::dnssec_name_cmp;
 use super::layout::{
     build_owner_index, full_record_groups, full_records_for_key, owner_group_end, OwnerIndex,
     RecordLocation, StoredRecord, NAME_EXISTS, NAME_HAS_DNAME, NAME_HAS_WILDCARD,
@@ -137,7 +136,9 @@ impl Zone {
             return Err("Owner outside the zone, or the owner index does not match".to_string());
         }
         full_records.sort_unstable_by(|left, right| {
-            dnssec_name_cmp(&left.name, &right.name).then_with(|| left.rtype.0.cmp(&right.rtype.0))
+            left.name
+                .canonical_cmp(&right.name)
+                .then_with(|| left.rtype.0.cmp(&right.rtype.0))
         });
         // TTLs first: only after RFC 2181 makes an RRset's TTLs equal are records that match in
         // everything else true duplicates.
@@ -222,7 +223,7 @@ impl Zone {
                 let right = full_records_for_key(&full_records, &records, &right.owner)
                     .and_then(|owner| owner.get(right.offset));
                 match (left, right) {
-                    (Some(left), Some(right)) => dnssec_name_cmp(&left.name, &right.name),
+                    (Some(left), Some(right)) => left.name.canonical_cmp(&right.name),
                     (Some(_), None) => Ordering::Greater,
                     (None, Some(_)) => Ordering::Less,
                     (None, None) => Ordering::Equal,

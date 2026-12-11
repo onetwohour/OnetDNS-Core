@@ -18,7 +18,7 @@ pub mod tsig;
 mod verify;
 mod zonemd;
 
-pub use canonical::{canonical_name_cmp, canonical_rdata};
+pub use canonical::canonical_rdata;
 pub use chain::{
     classify_ds_absence, validate_chain, validate_chain_keys, validate_chain_status,
     validate_chain_status_from_keys, validate_chain_status_with_options, validate_dnskey_set,

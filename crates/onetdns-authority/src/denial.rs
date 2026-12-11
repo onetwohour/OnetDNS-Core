@@ -29,7 +29,7 @@ impl Zone {
         let index = locations
             .binary_search_by(|location| {
                 self.record_at(location)
-                    .map_or(Ordering::Less, |record| dnssec_name_cmp(&record.name, name))
+                    .map_or(Ordering::Less, |record| record.name.canonical_cmp(name))
             })
             .ok()?;
         self.record_at(&locations[index])
@@ -44,25 +44,10 @@ impl Zone {
         }
         let index = match locations.binary_search_by(|location| {
             self.record_at(location)
-                .map_or(Ordering::Less, |record| dnssec_name_cmp(&record.name, name))
+                .map_or(Ordering::Less, |record| record.name.canonical_cmp(name))
         }) {
             Ok(index) | Err(index) => index.checked_sub(1).unwrap_or(locations.len() - 1),
         };
         self.record_at(&locations[index])
     }
-}
-
-/// Canonical name order, comparing labels from the right. This order puts siblings under one parent
-/// next to each other, which both the denial chain and owner grouping rely on.
-pub(super) fn dnssec_name_cmp(left: &Name, right: &Name) -> Ordering {
-    for (left_label, right_label) in left.labels().iter().rev().zip(right.labels().iter().rev()) {
-        let order = left_label
-            .iter()
-            .map(u8::to_ascii_lowercase)
-            .cmp(right_label.iter().map(u8::to_ascii_lowercase));
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
-    left.num_labels().cmp(&right.num_labels())
 }

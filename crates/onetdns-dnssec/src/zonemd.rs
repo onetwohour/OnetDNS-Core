@@ -2,7 +2,7 @@
 
 use onetdns_proto::{Name, RData, Record};
 
-use crate::canonical::{canonical_name_cmp, canonical_name_into, canonical_rdata};
+use crate::canonical::{canonical_name_into, canonical_rdata};
 use crate::records::Rrsig;
 
 pub const ZONEMD_TYPE: u16 = 63;
@@ -120,7 +120,8 @@ pub fn compute_zonemd_simple(records: &[Record], apex: &Name, hash_alg: u8) -> O
         })
         .collect();
     incl.sort_by(|a, b| {
-        canonical_name_cmp(&a.name, &b.name)
+        a.name
+            .canonical_cmp(&b.name)
             .then(a.rtype.0.cmp(&b.rtype.0))
             .then_with(|| canonical_rdata(&a.rdata).cmp(&canonical_rdata(&b.rdata)))
     });

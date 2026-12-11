@@ -1,59 +1,7 @@
-//! Canonical form and order (RFC 4034): names and RDATA as a signature covers them, and the
-//! order an NSEC chain follows.
-
-use std::cmp::Ordering;
+//! Canonical form (RFC 4034): names and RDATA as a signature covers them. The canonical order
+//! is [`Name::canonical_cmp`].
 
 use onetdns_proto::{Name, RData};
-
-/// RFC 4034 canonical order: labels compared from the TLD end, so siblings sit next to each other
-/// and an NSEC interval holds. A shorter name sorts first. The labels are collected once and read
-/// backwards, since reversing the iterator rescans the name per step and a sort comparator would
-/// turn quadratic.
-pub fn canonical_name_cmp(a: &Name, b: &Name) -> Ordering {
-    // A wire name is at most 255 octets and each non-root label has a length octet, so there are at
-    // most 127 labels and this array needs no heap. `take` only guards a broken invariant.
-    const MAX_LABELS: usize = 128;
-    let empty: &[u8] = &[];
-    let mut abuf = [empty; MAX_LABELS];
-    let mut bbuf = [empty; MAX_LABELS];
-    let mut an = 0usize;
-    for label in a.labels().take(MAX_LABELS) {
-        abuf[an] = label;
-        an += 1;
-    }
-    let mut bn = 0usize;
-    for label in b.labels().take(MAX_LABELS) {
-        bbuf[bn] = label;
-        bn += 1;
-    }
-    loop {
-        match (an, bn) {
-            (0, 0) => return Ordering::Equal,
-            (0, _) => return Ordering::Less,
-            (_, 0) => return Ordering::Greater,
-            _ => {
-                an -= 1;
-                bn -= 1;
-                match canonical_label_cmp(abuf[an], bbuf[bn]) {
-                    Ordering::Equal => continue,
-                    other => return other,
-                }
-            }
-        }
-    }
-}
-
-/// Case-insensitive by octet; a shorter common prefix sorts first. A case-sensitive compare would
-/// give one name two positions and break denial proofs.
-fn canonical_label_cmp(a: &[u8], b: &[u8]) -> Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
-        let (lx, ly) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
-        if lx != ly {
-            return lx.cmp(&ly);
-        }
-    }
-    a.len().cmp(&b.len())
-}
 
 /// Never compressed, since the signed data must not depend on message position.
 pub(crate) fn canonical_name_into(name: &Name, out: &mut Vec<u8>) {
@@ -179,30 +127,4 @@ pub fn canonical_rdata(rd: &RData) -> Vec<u8> {
         RData::Unknown(_, raw) => out.extend_from_slice(raw),
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn canonical_name_cmp_orders_deep_names() {
-        let deep = |first: &str| {
-            let mut s = String::from(first);
-            for _ in 0..60 {
-                s.push_str(".a");
-            }
-            s.push_str(".test");
-            Name::from_str(&s).unwrap()
-        };
-        let a = deep("a");
-        let b = deep("b");
-        assert_eq!(canonical_name_cmp(&a, &b), Ordering::Less);
-        assert_eq!(canonical_name_cmp(&b, &a), Ordering::Greater);
-        assert_eq!(canonical_name_cmp(&a, &a), Ordering::Equal);
-
-        let parent = Name::from_str("test").unwrap();
-        assert_eq!(canonical_name_cmp(&parent, &a), Ordering::Less);
-        assert_eq!(canonical_name_cmp(&a, &parent), Ordering::Greater);
-    }
 }

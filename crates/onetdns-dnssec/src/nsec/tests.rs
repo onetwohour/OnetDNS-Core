@@ -27,7 +27,9 @@ fn nsec_bitmap_and_canonical_order() {
     assert!(!nsec.has_type(15));
 
     let cmp = |a: &str, b: &str| {
-        canonical_name_cmp(&Name::from_str(a).unwrap(), &Name::from_str(b).unwrap())
+        Name::from_str(a)
+            .unwrap()
+            .canonical_cmp(&Name::from_str(b).unwrap())
     };
     assert_eq!(cmp("example.com", "a.example.com"), Ordering::Less);
     assert_eq!(cmp("a.example.com", "b.example.com"), Ordering::Less);

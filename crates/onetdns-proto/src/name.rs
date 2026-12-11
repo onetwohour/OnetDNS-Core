@@ -4,6 +4,7 @@
 //! comparing.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{hash_map::RandomState, HashMap};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 use std::sync::Arc;
@@ -389,6 +390,36 @@ impl Name {
             start += usize::from(self.wire[start]) + 1;
         }
         self.wire[start..].eq_ignore_ascii_case(&suffix.wire)
+    }
+
+    /// RFC 4034 canonical order: labels compared from the TLD end, by octet with case folded, so
+    /// siblings sit next to each other and an NSEC interval holds. A shorter name sorts first.
+    pub fn canonical_cmp(&self, other: &Name) -> Ordering {
+        // Each label below the root takes at least two octets. The labels are collected once and
+        // read backwards: reversing the label iterator rescans the name per step, and a sort
+        // comparator would turn quadratic.
+        const MAX_LABELS: usize = (MAX_NAME_LEN - 1) / 2;
+        fn collect<'a>(name: &'a Name, out: &mut [&'a [u8]; MAX_LABELS]) -> usize {
+            let mut count = 0;
+            for (slot, label) in out.iter_mut().zip(name.labels()) {
+                *slot = label;
+                count += 1;
+            }
+            count
+        }
+        fn folded(label: &[u8]) -> impl Iterator<Item = u8> + '_ {
+            label.iter().map(u8::to_ascii_lowercase)
+        }
+        let mut own = [&[][..]; MAX_LABELS];
+        let mut theirs = [&[][..]; MAX_LABELS];
+        let (own_count, their_count) = (collect(self, &mut own), collect(other, &mut theirs));
+        own[..own_count]
+            .iter()
+            .rev()
+            .zip(theirs[..their_count].iter().rev())
+            .map(|(a, b)| folded(a).cmp(folded(b)))
+            .find(|order| order.is_ne())
+            .unwrap_or(own_count.cmp(&their_count))
     }
 
     /// Accepts uncompressed wire bytes whose label chain ends in a 0 octet exactly at the slice
@@ -1051,6 +1082,40 @@ mod tests {
         let long = Name::from_labels(vec![vec![b'A'; 63]]).unwrap();
         assert_eq!(long.to_ascii_lower_name().to_ascii_lower(), "a".repeat(63));
         assert_eq!(long.to_ascii_lower_name().num_labels(), 1);
+    }
+
+    #[test]
+    fn canonical_cmp_follows_the_rfc_4034_example_order() {
+        let names: Vec<Name> = [
+            "example",
+            "a.example",
+            "yljkjljk.a.example",
+            "Z.a.example",
+            "zABC.a.EXAMPLE",
+            "z.example",
+            r"\001.z.example",
+            "*.z.example",
+            r"\200.z.example",
+        ]
+        .iter()
+        .map(|s| Name::from_str(s).unwrap())
+        .collect();
+        for pair in names.windows(2) {
+            assert_eq!(pair[0].canonical_cmp(&pair[1]), Ordering::Less, "{pair:?}");
+            assert_eq!(
+                pair[1].canonical_cmp(&pair[0]),
+                Ordering::Greater,
+                "{pair:?}"
+            );
+        }
+        let upper = Name::from_str("Z.A.EXAMPLE").unwrap();
+        assert_eq!(upper.canonical_cmp(&names[3]), Ordering::Equal);
+
+        let deep =
+            |first: &str| Name::from_str(&format!("{first}{}.test", ".a".repeat(60))).unwrap();
+        assert_eq!(deep("a").canonical_cmp(&deep("b")), Ordering::Less);
+        let parent = Name::from_str("test").unwrap();
+        assert_eq!(parent.canonical_cmp(&deep("a")), Ordering::Less);
     }
 
     #[test]

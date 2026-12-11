@@ -4,8 +4,6 @@ use std::cmp::Ordering;
 
 use onetdns_proto::{Name, RData, Reader, Record, RecordType};
 
-use crate::canonical::canonical_name_cmp;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nsec {
     pub next: Name,
@@ -37,9 +35,9 @@ impl Nsec {
 /// Exclusive at both ends. The last NSEC wraps to the apex (next <= owner), and then either bound
 /// alone covers; a plain range check would leave names past the end unproven.
 pub fn nsec_covers(owner: &Name, next: &Name, qname: &Name) -> bool {
-    let owner_lt_q = canonical_name_cmp(owner, qname) == Ordering::Less;
-    let q_lt_next = canonical_name_cmp(qname, next) == Ordering::Less;
-    if canonical_name_cmp(owner, next) == Ordering::Less {
+    let owner_lt_q = owner.canonical_cmp(qname) == Ordering::Less;
+    let q_lt_next = qname.canonical_cmp(next) == Ordering::Less;
+    if owner.canonical_cmp(next) == Ordering::Less {
         owner_lt_q && q_lt_next
     } else {
         owner_lt_q || q_lt_next

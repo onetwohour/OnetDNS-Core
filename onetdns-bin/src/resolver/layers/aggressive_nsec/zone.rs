@@ -35,11 +35,10 @@ impl NsecZoneEntry {
         let target = proof.clone();
         match proof.rtype {
             RecordType::SOA => self.soa = Some(proof),
-            RecordType::NSEC => self.nsec.put(
-                proof,
-                |kept| onetdns_dnssec::canonical_name_cmp(&kept.owner, &target.owner),
-                now,
-            ),
+            RecordType::NSEC => {
+                self.nsec
+                    .put(proof, |kept| kept.owner.canonical_cmp(&target.owner), now)
+            }
             RecordType::NSEC3 => {
                 let Some(nsec3) = proof
                     .records
@@ -81,14 +80,11 @@ impl NsecZoneEntry {
     }
 
     fn nsec_exact(&self, name: &Name) -> Option<&Proof> {
-        self.nsec
-            .exact(|kept| onetdns_dnssec::canonical_name_cmp(&kept.owner, name))
+        self.nsec.exact(|kept| kept.owner.canonical_cmp(name))
     }
 
     fn nsec_covering(&self, name: &Name) -> Option<&Proof> {
-        let proof = self
-            .nsec
-            .before(|kept| onetdns_dnssec::canonical_name_cmp(&kept.owner, name))?;
+        let proof = self.nsec.before(|kept| kept.owner.canonical_cmp(name))?;
         let (record, _) = proof.records.first()?;
         let nsec = onetdns_dnssec::Nsec::from_record(record)?;
         onetdns_dnssec::nsec_covers(&record.name, &nsec.next, name).then_some(proof)
