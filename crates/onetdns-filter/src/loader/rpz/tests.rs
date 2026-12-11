@@ -28,7 +28,8 @@ fn rpz_ip_triggers_parsed() {
         "32.3.2.1.10.rpz-ip CNAME .\n\
              24.0.0.0.192.rpz-client-ip CNAME rpz-passthru.\n\
              32.1.0.0.127.rpz-nsip CNAME .\n\
-             ns.evil.example.rpz-nsdname CNAME .\n",
+             ns.evil.example.rpz-nsdname CNAME .\n\
+             *.wild.example.rpz-nsdname CNAME .\n",
         &mut parts,
     );
     assert_eq!(parts.rpz_ip.len(), 1, "rpz-ip 트리거 1건");
@@ -38,7 +39,7 @@ fn rpz_ip_triggers_parsed() {
     assert!(parts.rpz_nsip[0]
         .net
         .contains(&"127.0.0.1".parse().unwrap()));
-    assert_eq!(parts.rpz_nsdname.len(), 1, "rpz-nsdname 트리거 1건");
+    assert_eq!(parts.rpz_nsdname.len(), 2, "rpz-nsdname 트리거 2건");
     assert!(
         parts.block.is_empty(),
         "NS 트리거가 qname 차단으로 새지 않음"
@@ -58,9 +59,24 @@ fn rpz_ip_triggers_parsed() {
         eng.rpz_ns_verdict(&[Name::from_str(ns).unwrap()], &[])
             .is_some()
     };
-    assert!(listed("ns.evil.example"), "정확 NS 매칭");
-    assert!(listed("a.ns.evil.example"), "하위 도메인 NS 매칭");
-    assert!(!listed("evil.example"), "상위는 불매칭");
+    assert!(
+        listed("ns.evil.example"),
+        "소유자 이름과 같은 NS 이름은 맞아야 합니다"
+    );
+    assert!(
+        !listed("a.ns.evil.example"),
+        "`*.` 없는 소유자 이름은 그 아래 NS 이름에 맞지 않아야 합니다"
+    );
+    assert!(!listed("evil.example"), "상위 이름은 맞지 않아야 합니다");
+    assert!(
+        listed("a.wild.example"),
+        "`*.` 소유자 이름은 그 아래 이름에 맞아야 합니다"
+    );
+    assert!(listed("b.a.wild.example"));
+    assert!(
+        !listed("wild.example"),
+        "`*.` 소유자 이름은 그 이름 자체에는 맞지 않아야 합니다"
+    );
 }
 
 #[test]

@@ -163,6 +163,7 @@ fn main() {
             .filter_map(|i| {
                 RpzNameRule::new(
                     &format!("ns{i}.bad.example"),
+                    true,
                     FilterVerdict::Block(BlockResponse::NxDomain),
                 )
             })

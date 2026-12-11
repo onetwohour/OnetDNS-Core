@@ -57,9 +57,9 @@ pub fn parse_rpz_text(text: &str, parts: &mut EngineParts) {
         }
 
         if let Some(nsd) = rpz_ip_owner(owner, "rpz-nsdname") {
-            let dom = nsd.trim_start_matches("*.");
+            let (dom, subdomains) = split_wildcard(nsd);
             if looks_like_domain(dom) {
-                if let Some(rule) = RpzNameRule::new(dom, verdict) {
+                if let Some(rule) = RpzNameRule::new(dom, subdomains, verdict) {
                     parts.rpz_nsdname.push(rule);
                 }
             }
@@ -69,10 +69,7 @@ pub fn parse_rpz_text(text: &str, parts: &mut EngineParts) {
         if owner.starts_with("rpz-") || owner.is_empty() {
             continue;
         }
-        let (dom, subdomains) = match owner.strip_prefix("*.") {
-            Some(parent) => (parent, true),
-            None => (owner, false),
-        };
+        let (dom, subdomains) = split_wildcard(owner);
         if !looks_like_domain(dom) {
             continue;
         }
@@ -113,7 +110,7 @@ fn rpz_action_verdict(rtype: &str, rdata: &[&str]) -> Option<FilterVerdict> {
 
 /// An RPZ owner name covers only that name; subdomains are covered by a separate owner starting
 /// with `*.`. The engine's suffix rules also cover the parent name itself, so a `*.example` rule
-/// matches example too: the engine has no rule that covers subdomains only.
+/// matches example too: the domain sets have no rule that covers subdomains only.
 fn apply_rpz_verdict_qname(
     parts: &mut EngineParts,
     dom: &str,
@@ -139,6 +136,15 @@ fn apply_rpz_verdict_qname(
         set.add_suffix(dom);
     } else {
         set.add_exact(dom);
+    }
+}
+
+/// The name an owner stands for, and whether it began with `*.`, which covers only the names
+/// under it.
+fn split_wildcard(owner: &str) -> (&str, bool) {
+    match owner.strip_prefix("*.") {
+        Some(parent) => (parent, true),
+        None => (owner, false),
     }
 }
 

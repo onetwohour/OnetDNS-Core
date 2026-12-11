@@ -300,7 +300,7 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     ));
     parts
         .rpz_nsdname
-        .push(RpzNameRule::new("ns.example", FilterVerdict::Allow).unwrap());
+        .push(RpzNameRule::new("ns.example", true, FilterVerdict::Allow).unwrap());
     parts.report.unsupported_modifier.insert("foo".into(), 2);
     let ip = |text: &str| RewriteTarget::ip(text.parse::<std::net::IpAddr>().unwrap());
     parts.rewrites.add_rule("rule.example", ip("192.0.2.2"));
@@ -381,6 +381,11 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     assert_eq!(restored.client_rules.len(), 1);
     assert_eq!(restored.rpz_client_ip.len(), 1);
     assert_eq!(restored.rpz_nsdname.len(), 1);
+    assert_eq!(restored.rpz_nsdname[0].name, parts.rpz_nsdname[0].name);
+    assert!(
+        restored.rpz_nsdname[0].subdomains,
+        "`*.` 소유자 표시가 캐시를 거쳐도 남아야 합니다"
+    );
     assert_eq!(restored.report.unsupported_modifier.get("foo"), Some(&2));
     // Static zones are a hash map, so Debug order varies; compare sorted by name.
     let canonical = |set: &LocalZoneSet| {
@@ -459,7 +464,7 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
     ));
     parts
         .rpz_nsdname
-        .push(RpzNameRule::new("ns.example", FilterVerdict::Allow).unwrap());
+        .push(RpzNameRule::new("ns.example", false, FilterVerdict::Allow).unwrap());
     parts.sources = vec!["block.txt".into(), "allow.txt".into()];
     parts.report.rules_total = 9;
     parts.report.unsupported_modifier.insert("foo".into(), 2);

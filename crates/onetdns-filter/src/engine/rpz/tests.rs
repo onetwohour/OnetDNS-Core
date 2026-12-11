@@ -4,6 +4,17 @@ use onetdns_core::BlockResponse;
 use crate::engine::testing::{engine_with, name};
 use crate::engine::EngineParts;
 
+/// An engine with these rpz-nsdname rules: owner name, whether it had `*.`, verdict.
+fn nsdname_engine(rules: &[(&str, bool, FilterVerdict)]) -> BlockEngine {
+    let mut parts = EngineParts::default();
+    for (domain, subdomains, verdict) in rules {
+        parts
+            .rpz_nsdname
+            .push(RpzNameRule::new(domain, *subdomains, verdict.clone()).unwrap());
+    }
+    engine_with(parts)
+}
+
 #[test]
 fn rpz_ip_verdict_matches_answer_ip() {
     let mut parts = EngineParts::default();
@@ -23,6 +34,7 @@ fn rpz_ns_verdict_matches_name_and_ip() {
     parts.rpz_nsdname.push(
         RpzNameRule::new(
             "evil-ns.example",
+            true,
             FilterVerdict::Block(BlockResponse::NxDomain),
         )
         .unwrap(),
@@ -48,11 +60,7 @@ fn rpz_ns_verdict_matches_name_and_ip() {
 
 #[test]
 fn rpz_nsdname_preserves_raw_name_octets() {
-    let mut parts = EngineParts::default();
-    parts
-        .rpz_nsdname
-        .push(RpzNameRule::new("�", FilterVerdict::Block(BlockResponse::NxDomain)).unwrap());
-    let eng = engine_with(parts);
+    let eng = nsdname_engine(&[("�", false, FilterVerdict::Block(BlockResponse::NxDomain))]);
     let configured = Name::from_str("�").unwrap();
     let raw = Name::from_labels(vec![vec![0xff]]).unwrap();
 
@@ -61,7 +69,7 @@ fn rpz_nsdname_preserves_raw_name_octets() {
 }
 
 #[test]
-fn rpz_ns_verdict_uses_global_most_specific_rule() {
+fn rpz_nsip_takes_the_longest_prefix() {
     let mut parts = EngineParts::default();
     parts.rpz_nsip.push(RpzIpRule::new(
         "192.0.0.0/8".parse().unwrap(),
@@ -71,12 +79,6 @@ fn rpz_ns_verdict_uses_global_most_specific_rule() {
         "192.0.2.0/24".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::Refused),
     ));
-    parts
-        .rpz_nsdname
-        .push(RpzNameRule::new("example", FilterVerdict::Block(BlockResponse::NxDomain)).unwrap());
-    parts.rpz_nsdname.push(
-        RpzNameRule::new("evil.example", FilterVerdict::Block(BlockResponse::Refused)).unwrap(),
-    );
     let eng = engine_with(parts);
 
     assert!(matches!(
@@ -86,36 +88,118 @@ fn rpz_ns_verdict_uses_global_most_specific_rule() {
         ),
         Some(FilterVerdict::Block(BlockResponse::Refused))
     ));
-    for servers in [
-        [name("ns.example."), name("a.evil.example.")],
-        [name("a.evil.example."), name("ns.example.")],
+}
+
+#[test]
+fn rpz_nsdname_beats_rpz_nsip() {
+    let mut parts = EngineParts::default();
+    parts.rpz_nsip.push(RpzIpRule::new(
+        "192.0.2.0/24".parse().unwrap(),
+        FilterVerdict::Block(BlockResponse::NxDomain),
+    ));
+    parts
+        .rpz_nsdname
+        .push(RpzNameRule::new("ns.example", false, FilterVerdict::Allow).unwrap());
+    let eng = engine_with(parts);
+    let address = ["192.0.2.1".parse().unwrap()];
+
+    assert!(
+        matches!(
+            eng.rpz_ns_verdict(&[name("ns.example.")], &address),
+            Some(FilterVerdict::Allow)
+        ),
+        "NS 이름 규칙이 NS 주소 규칙보다 앞서야 합니다"
+    );
+    assert!(matches!(
+        eng.rpz_ns_verdict(&[name("other.example.")], &address),
+        Some(FilterVerdict::Block(BlockResponse::NxDomain))
+    ));
+}
+
+#[test]
+fn rpz_nsdname_exact_owner_beats_the_nearest_wildcard() {
+    let eng = nsdname_engine(&[
+        ("ns.evil.example", false, FilterVerdict::Allow),
+        (
+            "evil.example",
+            true,
+            FilterVerdict::Block(BlockResponse::Refused),
+        ),
+        (
+            "example",
+            true,
+            FilterVerdict::Block(BlockResponse::NxDomain),
+        ),
+    ]);
+    let verdict = |ns: &str| eng.rpz_ns_verdict(&[name(ns)], &[]);
+
+    assert!(
+        matches!(verdict("ns.evil.example."), Some(FilterVerdict::Allow)),
+        "정확한 소유자 이름이 와일드카드보다 앞서야 합니다"
+    );
+    assert!(
+        matches!(
+            verdict("a.ns.evil.example."),
+            Some(FilterVerdict::Block(BlockResponse::Refused))
+        ),
+        "정확한 소유자 이름은 그 아래 이름에 맞지 않고, 가장 가까운 와일드카드가 이겨야 합니다"
+    );
+    assert!(
+        matches!(
+            verdict("evil.example."),
+            Some(FilterVerdict::Block(BlockResponse::NxDomain))
+        ),
+        "`*.` 소유자 이름은 그 이름 자체에는 맞지 않아야 합니다"
+    );
+    assert!(verdict("example.").is_none());
+}
+
+#[test]
+fn rpz_nsdname_on_several_nameservers_takes_the_last_in_canonical_order() {
+    let eng = nsdname_engine(&[
+        (
+            "example",
+            true,
+            FilterVerdict::Block(BlockResponse::NxDomain),
+        ),
+        (
+            "evil.example",
+            true,
+            FilterVerdict::Block(BlockResponse::Refused),
+        ),
+    ]);
+    // In canonical order a.evil.example sorts after b.example and before ns.example.
+    for (servers, expected) in [
+        (["b.example.", "a.evil.example."], BlockResponse::Refused),
+        (["a.evil.example.", "ns.example."], BlockResponse::NxDomain),
     ] {
-        assert!(
-            matches!(
-                eng.rpz_ns_verdict(&servers, &[]),
-                Some(FilterVerdict::Block(BlockResponse::Refused))
-            ),
-            "NS 이름의 순서와 상관없이 가장 구체적인 규칙이 이겨야 합니다"
-        );
+        for order in [[0, 1], [1, 0]] {
+            let names = order.map(|at| name(servers[at]));
+            let verdict = eng.rpz_ns_verdict(&names, &[]);
+            assert!(
+                matches!(verdict, Some(FilterVerdict::Block(got)) if got == expected),
+                "{names:?}: {verdict:?}"
+            );
+        }
     }
 }
 
 #[test]
-fn rpz_nsdname_ignores_case_and_keeps_the_later_rule_on_one_name() {
-    let mut parts = EngineParts::default();
-    for (domain, verdict) in [
+fn rpz_nsdname_ignores_case_and_keeps_the_later_rule_on_one_owner() {
+    let eng = nsdname_engine(&[
         (
             "Evil.Example",
+            true,
             FilterVerdict::Block(BlockResponse::NxDomain),
         ),
-        ("evil.example", FilterVerdict::Block(BlockResponse::Refused)),
-        ("EXAMPLE", FilterVerdict::Allow),
-    ] {
-        parts
-            .rpz_nsdname
-            .push(RpzNameRule::new(domain, verdict).unwrap());
-    }
-    let eng = engine_with(parts);
+        (
+            "evil.example",
+            true,
+            FilterVerdict::Block(BlockResponse::Refused),
+        ),
+        ("EXAMPLE", true, FilterVerdict::Allow),
+        ("Mail.Example", false, FilterVerdict::Drop),
+    ]);
     assert!(
         matches!(
             eng.rpz_ns_verdict(&[name("NS1.EVIL.example.")], &[]),
@@ -126,6 +210,10 @@ fn rpz_nsdname_ignores_case_and_keeps_the_later_rule_on_one_name() {
     assert!(matches!(
         eng.rpz_ns_verdict(&[name("ns.other.EXAMPLE.")], &[]),
         Some(FilterVerdict::Allow)
+    ));
+    assert!(matches!(
+        eng.rpz_ns_verdict(&[name("MAIL.example.")], &[]),
+        Some(FilterVerdict::Drop)
     ));
     assert!(eng.rpz_ns_verdict(&[name("example.net.")], &[]).is_none());
 }

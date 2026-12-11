@@ -28,46 +28,60 @@ impl RpzIpRule {
 }
 
 #[derive(Debug, Clone)]
-/// Nameserver-based RPZ rule. It covers its name and every name under it.
+/// rpz-nsdname rule. It matches the nameserver `name` itself, or with `subdomains` (a `*.` owner)
+/// only the names under it.
 pub struct RpzNameRule {
-    pub(crate) suffix: Name,
+    pub(crate) name: Name,
+    pub(crate) subdomains: bool,
     pub verdict: FilterVerdict,
 }
 
 impl RpzNameRule {
-    pub fn new(domain: &str, verdict: FilterVerdict) -> Option<Self> {
-        let suffix = Name::from_str(domain.trim_end_matches('.')).ok()?;
-        Some(Self { suffix, verdict })
+    pub fn new(domain: &str, subdomains: bool, verdict: FilterVerdict) -> Option<Self> {
+        let name = Name::from_str(domain.trim_end_matches('.')).ok()?;
+        Some(Self {
+            name,
+            subdomains,
+            verdict,
+        })
     }
 }
 
 /// rpz-nsdname rule positions by lowercase name, so a nameserver looks up only its own name and
-/// its parents. Of two rules on one name, the later stays.
+/// its parents. Of two rules on one owner, the later stays.
 #[derive(Debug, Default)]
-pub(super) struct NsdnameIndex(HashMap<Name, usize>);
+pub(super) struct NsdnameIndex {
+    exact: HashMap<Name, usize>,
+    /// By the name after `*.`.
+    wildcard: HashMap<Name, usize>,
+}
 
 impl NsdnameIndex {
     pub(super) fn new(rules: &[RpzNameRule]) -> Self {
-        Self(
-            rules
-                .iter()
-                .enumerate()
-                .map(|(at, rule)| (rule.suffix.to_ascii_lower_name().into_owned(), at))
-                .collect(),
-        )
+        let mut index = Self::default();
+        for (at, rule) in rules.iter().enumerate() {
+            let names = if rule.subdomains {
+                &mut index.wildcard
+            } else {
+                &mut index.exact
+            };
+            names.insert(rule.name.to_ascii_lower_name().into_owned(), at);
+        }
+        index
     }
 
-    /// The most specific rule covering `ns`, with how many labels its name has.
-    fn most_specific(&self, ns: &Name) -> Option<(usize, usize)> {
-        if self.0.is_empty() {
+    /// The rule `ns` triggers: an exact owner first, then the nearest `*.` owner above it.
+    fn triggered(&self, ns: &Name) -> Option<usize> {
+        if self.exact.is_empty() && self.wildcard.is_empty() {
             return None;
         }
-        let labels = ns.num_labels();
         let mut buf = [0; MAX_NAME_LEN];
-        let key = ns.canonical_key_into(&mut buf);
-        std::iter::successors(key, |key| parent_canonical_key(key))
-            .enumerate()
-            .find_map(|(dropped, key)| self.0.get(key).map(|&at| (labels - dropped, at)))
+        let key = ns.canonical_key_into(&mut buf)?;
+        let found = self.exact.get(key).or_else(|| {
+            std::iter::successors(parent_canonical_key(key), |key| parent_canonical_key(key))
+                .find_map(|parent| self.wildcard.get(parent))
+        });
+        found.copied()
     }
 }
 
@@ -86,7 +100,8 @@ impl BlockEngine {
         !self.parts.rpz_nsdname.is_empty() || !self.parts.rpz_nsip.is_empty()
     }
 
-    /// The most specific rule wins.
+    /// RPZ precedence: a name rule beats an address rule. Of the nameservers whose names trigger a
+    /// rule, the one last in DNSSEC canonical order decides; of address rules, the longest prefix.
     pub fn rpz_ns_verdict(
         &self,
         ns_names: &[Name],
@@ -95,18 +110,19 @@ impl BlockEngine {
         if !self.has_rpz_ns() {
             return None;
         }
-        if let Some((_, at)) = ns_ips
+        let by_name = ns_names
             .iter()
-            .filter_map(|ip| self.rpz_nsip_nets.longest(ip))
-            .max_by_key(|(prefix, _)| *prefix)
-        {
-            return Some(self.parts.rpz_nsip[at].verdict.clone());
-        }
-        ns_names
-            .iter()
-            .filter_map(|name| self.rpz_nsdname.most_specific(name))
-            .max_by_key(|&(labels, _)| labels)
-            .map(|(_, at)| self.parts.rpz_nsdname[at].verdict.clone())
+            .filter_map(|ns| Some((ns, self.rpz_nsdname.triggered(ns)?)))
+            .max_by(|(a, _), (b, _)| a.canonical_cmp(b))
+            .map(|(_, at)| &self.parts.rpz_nsdname[at].verdict);
+        let by_address = || {
+            ns_ips
+                .iter()
+                .filter_map(|ip| self.rpz_nsip_nets.longest(ip))
+                .max_by_key(|&(prefix, _)| prefix)
+                .map(|(_, at)| &self.parts.rpz_nsip[at].verdict)
+        };
+        by_name.or_else(by_address).cloned()
     }
 }
 
