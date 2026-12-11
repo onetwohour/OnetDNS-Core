@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{BoundedMap, MutexExt};
+use onetdns_core::{BoundedMap, MutexExt, Uptime};
 use onetdns_http2::{H2Error, ObliviousMedia};
 use onetdns_proto::Message;
 use onetdns_tls::hpke::{
@@ -579,8 +579,8 @@ type ConfigKey = (KeySource, String, SocketAddr, crate::trust::TlsCacheScope);
 struct CachedConfig {
     keys: TargetKeys,
     trust: TrustStore,
-    refresh_at: Instant,
-    used_at: Instant,
+    refresh_at: Uptime,
+    used_at: Uptime,
 }
 
 /// Shared by every thread, so a target's keys are fetched once rather than once per thread.
@@ -595,7 +595,7 @@ fn random_between((low, high): (Duration, Duration)) -> Duration {
     low + Duration::from_millis(draw % span)
 }
 
-fn next_refresh(now: Instant) -> Instant {
+fn next_refresh(now: Uptime) -> Uptime {
     now + random_between((CONFIG_LIFETIME / 2, CONFIG_LIFETIME / 10 * 9))
 }
 
@@ -607,7 +607,7 @@ fn start_refresher() {
             .name("oblivious-key-refresh".into())
             .spawn(|| loop {
                 std::thread::sleep(REFRESH_POLL);
-                refresh_due(Instant::now(), None);
+                refresh_due(Uptime::now(), None);
             });
         if let Err(error) = spawned {
             onetdns_core::warn!(event = "forward.oblivious_refresh_spawn_failed", %error, "Could not start ODoH and OHTTP key refreshes; a target's new key is picked up only after a restart");
@@ -617,7 +617,7 @@ fn start_refresher() {
 
 /// Fetches the keys due by `now` and forgets the ones no query has used for a lifetime. `target`
 /// limits this to one target's address, so a test refreshes only its own.
-pub(crate) fn refresh_due(now: Instant, target: Option<SocketAddr>) {
+pub(crate) fn refresh_due(now: Uptime, target: Option<SocketAddr>) {
     let mut due = Vec::new();
     config_cache().lock_recover().retain(|key, cached| {
         if target.is_some_and(|target| target != key.2) {
@@ -641,11 +641,11 @@ pub(crate) fn refresh_due(now: Instant, target: Option<SocketAddr>) {
         match fetched {
             Ok(keys) => {
                 cached.keys = keys;
-                cached.refresh_at = next_refresh(Instant::now());
+                cached.refresh_at = next_refresh(Uptime::now());
             }
             Err(error) => {
                 onetdns_core::debug!(event = "forward.oblivious_keys_refresh_failed", kind = key.0.name(), target = %key.1, %error, "Could not refresh a target's key config; keeping the cached one");
-                cached.refresh_at = Instant::now() + random_between(RETRY_FAILED_FETCH);
+                cached.refresh_at = Uptime::now() + random_between(RETRY_FAILED_FETCH);
             }
         }
     }
@@ -783,11 +783,11 @@ pub(crate) fn target_keys(
         crate::trust::tls_cache_scope(trust),
     );
     if let Some(cached) = config_cache().lock_recover().get_mut(&key) {
-        cached.used_at = Instant::now();
+        cached.used_at = Uptime::now();
         return Ok(cached.keys.clone());
     }
     let keys = fetch_keys(source, (name, addr), deadline, trust)?;
-    let now = Instant::now();
+    let now = Uptime::now();
     config_cache().lock_recover().put(
         key,
         CachedConfig {
@@ -815,7 +815,7 @@ pub(crate) fn refetch_later(
         crate::trust::tls_cache_scope(trust),
     );
     if let Some(cached) = config_cache().lock_recover().peek_mut(&key) {
-        let now = Instant::now();
+        let now = Uptime::now();
         if cached.refresh_at > now + REFETCH_AFTER_UNKNOWN_KEY.1 {
             cached.refresh_at = now + random_between(REFETCH_AFTER_UNKNOWN_KEY);
         }
@@ -1035,7 +1035,7 @@ pub(crate) mod tests {
                 "a fetch right after the 401 would tie this server's address to the query"
             );
             refresh_due(
-                Instant::now() + REFETCH_AFTER_UNKNOWN_KEY.1,
+                Uptime::now() + REFETCH_AFTER_UNKNOWN_KEY.1,
                 Some(server.addr),
             );
             assert_eq!(server.config_fetches.load(Ordering::Relaxed), 2);

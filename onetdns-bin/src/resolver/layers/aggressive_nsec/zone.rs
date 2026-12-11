@@ -2,8 +2,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
+use onetdns_core::Uptime;
 use onetdns_proto::{Name, Record, RecordType, ResponseCode};
 
 use super::chunks::Chunks;
@@ -31,7 +31,7 @@ impl NsecZoneEntry {
 
     /// Replaces the stored RRset of the same owner and type. An NSEC3 with other parameters
     /// replaces every stored NSEC3.
-    pub(super) fn put(&mut self, proof: Arc<Proof>, now: Instant) {
+    pub(super) fn put(&mut self, proof: Arc<Proof>, now: Uptime) {
         let target = proof.clone();
         match proof.rtype {
             RecordType::SOA => self.soa = Some(proof),
@@ -60,7 +60,7 @@ impl NsecZoneEntry {
     }
 
     /// Drops expired proofs, when any are held.
-    pub(super) fn purge(&mut self, now: Instant) {
+    pub(super) fn purge(&mut self, now: Uptime) {
         for chunks in [&mut self.nsec, &mut self.nsec3] {
             if chunks.next_expiry.is_some_and(|next| next <= now) {
                 chunks.purge(now);
@@ -194,7 +194,7 @@ impl NsecZone {
         &self,
         qname: &Name,
         qtype: RecordType,
-        now: Instant,
+        now: Uptime,
     ) -> Option<(u16, Vec<Record>, Vec<Record>)> {
         if !self.used.load(Ordering::Relaxed) {
             self.used.store(true, Ordering::Relaxed);
@@ -260,9 +260,9 @@ mod tests {
     /// When the immediate predecessor does not cover the name, it does not fall back to an older,
     /// wider proof.
     fn aggressive_denial_covering_never_skips_a_closer_owner() {
-        let expiry = Instant::now() + Duration::from_secs(60);
+        let expiry = Uptime::now() + Duration::from_secs(60);
 
-        let now = Instant::now();
+        let now = Uptime::now();
         let mut nsec_zone = NsecZoneEntry::default();
         for record in [
             nsec_record("a.example", "z.example", &[47]),
@@ -314,7 +314,7 @@ mod tests {
     fn aggressive_nsec3_candidate_lookup_has_a_total_hash_budget() {
         let qname = Name::from_labels((0..127).map(|_| vec![b'a']).collect()).unwrap();
         let root = Name::from_labels(Vec::new()).unwrap();
-        let expiry = Instant::now() + Duration::from_secs(60);
+        let expiry = Uptime::now() + Duration::from_secs(60);
         let build_zone = |iterations: u16| {
             let nsec3_record = |owner: [u8; 20], next: [u8; 20]| {
                 let mut rdata = vec![1, 0];
@@ -338,7 +338,7 @@ mod tests {
             ] {
                 zone.put(
                     Arc::new(Proof::new(vec![(record, expiry)], vec![]).unwrap()),
-                    Instant::now(),
+                    Uptime::now(),
                 );
             }
             zone

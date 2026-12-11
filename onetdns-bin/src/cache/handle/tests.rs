@@ -30,7 +30,7 @@ fn stale_wire_promotion_cannot_replace_a_newer_structured_answer() {
     );
     let request_wire = request.try_encode().unwrap();
     let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
-    let now = Instant::now();
+    let now = Uptime::now();
     let candidate = handle
         .wire_candidate(scanned.key(), now)
         .expect("기존 구조화 응답");
@@ -95,7 +95,7 @@ fn wire_lookup_uses_filter_generation_without_a_second_lru() {
     );
     let request_wire = request.try_encode().unwrap();
     let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
-    let now = Instant::now();
+    let now = Uptime::now();
     let candidate = handle.wire_candidate(scanned.key(), now).unwrap();
     let mut response = request.clone();
     response.header.response = true;
@@ -179,7 +179,7 @@ fn writes_that_started_before_a_clear_do_not_land_after_it() {
     );
     let request_wire = request.try_encode().unwrap();
     let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
-    let now = Instant::now();
+    let now = Uptime::now();
     let candidate = handle
         .wire_candidate(scanned.key(), now)
         .expect("비운 뒤에 담긴 답");
@@ -225,7 +225,7 @@ fn promoted_wire_answers_age_on_the_structured_path() {
     native.put(&request, 0, std::slice::from_ref(&answer), &[], &[], false);
     let request_wire = request.try_encode().unwrap();
     let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
-    let now = Instant::now();
+    let now = Uptime::now();
     let candidate = handle.wire_candidate(scanned.key(), now).unwrap();
     let mut response = request.clone();
     response.header.response = true;

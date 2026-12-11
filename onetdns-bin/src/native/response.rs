@@ -1303,14 +1303,19 @@ mod tests {
 
         let mut out = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
-            server.handle_udp_wire(&packet, &blocked_ctx, &mut out, std::time::Instant::now()),
+            server.handle_udp_wire(
+                &packet,
+                &blocked_ctx,
+                &mut out,
+                onetdns_runtime::Now::read()
+            ),
             WireDisposition::Fallback,
             "클라이언트별 규칙이 있으면 공유 wire 표현을 만들지 않는다"
         );
 
         let mut out2 = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
-            server.handle_udp_wire(&packet, &ctx(), &mut out2, std::time::Instant::now()),
+            server.handle_udp_wire(&packet, &ctx(), &mut out2, onetdns_runtime::Now::read()),
             WireDisposition::Fallback
         );
 
@@ -1357,7 +1362,7 @@ mod tests {
         )));
         let mut out3 = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
-            plain.handle_udp_wire(&packet, &ctx(), &mut out3, std::time::Instant::now()),
+            plain.handle_udp_wire(&packet, &ctx(), &mut out3, onetdns_runtime::Now::read()),
             WireDisposition::Respond,
             "클라이언트별 규칙이 없으면 기존대로 wire 경로가 동작한다"
         );

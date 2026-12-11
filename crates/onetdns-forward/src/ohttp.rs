@@ -470,9 +470,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         use std::thread;
-        use std::time::Instant;
 
-        use onetdns_core::MutexExt;
+        use onetdns_core::{MutexExt, Uptime};
         use onetdns_http2::{bhttp, DohAnswer, GatewayReply, ObliviousHttp, ObliviousReply};
         use onetdns_proto::{Name, RData, Record, RecordType};
         use onetdns_tls::{server_handshake, TlsStream};
@@ -637,7 +636,7 @@ mod tests {
                 "a fetch right after the 422 would tie this server's address to the query"
             );
             refresh_due(
-                Instant::now() + REFETCH_AFTER_UNKNOWN_KEY.1,
+                Uptime::now() + REFETCH_AFTER_UNKNOWN_KEY.1,
                 Some(server.addr),
             );
             assert_eq!(server.key_fetches.load(Ordering::Relaxed), 2);

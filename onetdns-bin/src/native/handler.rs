@@ -69,10 +69,10 @@ impl Handler for NativeServer {
         packet: &[u8],
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
-        now: std::time::Instant,
+        now: onetdns_runtime::Now,
     ) -> onetdns_runtime::WireDisposition {
         let mut loaded = None;
-        let authority = self.authority_wire_dispatch(packet, ctx, out, now, &mut loaded);
+        let authority = self.authority_wire_dispatch(packet, ctx, out, now.instant, &mut loaded);
         if authority != onetdns_runtime::WireDisposition::Fallback {
             return authority;
         }
@@ -85,9 +85,9 @@ impl Handler for NativeServer {
         packet: &[u8],
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
-        now: std::time::Instant,
+        now: onetdns_runtime::Now,
     ) -> onetdns_runtime::WireDisposition {
-        self.authority_wire_dispatch(packet, ctx, out, now, &mut None)
+        self.authority_wire_dispatch(packet, ctx, out, now.instant, &mut None)
     }
 
     fn handle_preencoded_stream(
@@ -106,7 +106,7 @@ impl Handler for NativeServer {
         packet: &[u8],
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
-        now: std::time::Instant,
+        now: onetdns_runtime::Now,
     ) -> onetdns_runtime::WireDisposition {
         self.wire_dispatch(packet, ctx, out, now, true, &mut None)
     }
@@ -583,7 +583,7 @@ impl NativeServer {
         packet: &[u8],
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
-        now: std::time::Instant,
+        now: onetdns_runtime::Now,
         hit_only: bool,
         loaded: &mut Option<onetdns_core::Snapshot<NativeFeatures>>,
     ) -> onetdns_runtime::WireDisposition {
@@ -621,12 +621,15 @@ impl NativeServer {
 
         let trivial = filter.is_trivially_allow();
 
-        if let Some((entry, elapsed_secs)) = runtime.cache.wire_get(scanned.key(), filter_tag, now)
+        if let Some((entry, elapsed_secs)) =
+            runtime
+                .cache
+                .wire_get(scanned.key(), filter_tag, now.uptime)
         {
             let events = self.events();
             let timer = events
                 .is_some()
-                .then(|| onetdns_control::RequestTimer::start_at(now));
+                .then(|| onetdns_control::RequestTimer::start_at(now.instant));
             let client = self.identify(ctx);
             if self.acl.check(&client) != AclDecision::Allow {
                 return Wire::Fallback;
@@ -723,7 +726,7 @@ impl NativeServer {
                     let timer = self
                         .events()
                         .is_some()
-                        .then(|| onetdns_control::RequestTimer::start_at(now));
+                        .then(|| onetdns_control::RequestTimer::start_at(now.instant));
                     if self.acl.check(&client) != AclDecision::Allow
                         || self
                             .rate_limiters
@@ -792,7 +795,7 @@ impl NativeServer {
             &out.buf,
             filter_tag,
             &log_answers,
-            now,
+            now.uptime,
         );
         Wire::Respond
     }

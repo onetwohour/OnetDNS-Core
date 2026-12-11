@@ -1,8 +1,8 @@
 //! What a cache slot holds: a parsed answer, or the answer already encoded.
 
 use std::sync::Arc;
-use std::time::Instant;
 
+use onetdns_core::Uptime;
 use onetdns_proto::Record;
 
 /// Sections are sized exactly; spare capacity would cost memory in every entry.
@@ -10,7 +10,7 @@ pub(super) struct StructuredEntry {
     pub(super) answers: Box<[Record]>,
     pub(super) authorities: Box<[Record]>,
     pub(super) additionals: Box<[Record]>,
-    pub(super) inserted: Instant,
+    pub(super) inserted: Uptime,
 
     pub(super) lifetime_secs: u32,
     pub(super) rcode: u16,
@@ -22,7 +22,7 @@ pub(super) struct StructuredEntry {
 pub(super) struct LocalWireMarker;
 
 impl StructuredEntry {
-    fn elapsed_secs(&self, now: Instant) -> u32 {
+    fn elapsed_secs(&self, now: Uptime) -> u32 {
         u32::try_from(now.saturating_duration_since(self.inserted).as_secs()).unwrap_or(u32::MAX)
     }
 
@@ -30,7 +30,7 @@ impl StructuredEntry {
         elapsed_secs >= self.lifetime_secs
     }
 
-    fn remaining_lifetime(&self, now: Instant) -> Option<u32> {
+    fn remaining_lifetime(&self, now: Uptime) -> Option<u32> {
         let elapsed = self.elapsed_secs(now);
         let remaining = self.lifetime_secs.saturating_sub(elapsed);
         (remaining > 0).then_some(remaining)
@@ -58,7 +58,7 @@ pub(super) enum Entry {
 }
 
 impl Entry {
-    pub(super) fn elapsed_secs(&self, now: Instant) -> u32 {
+    pub(super) fn elapsed_secs(&self, now: Uptime) -> u32 {
         match self {
             Self::Structured(entry) => entry.elapsed_secs(now),
             Self::Wire(entry) => entry.elapsed_secs(now),
@@ -76,7 +76,7 @@ impl Entry {
         }
     }
 
-    pub(super) fn remaining_lifetime(&self, now: Instant) -> Option<u32> {
+    pub(super) fn remaining_lifetime(&self, now: Uptime) -> Option<u32> {
         match self {
             Self::Structured(entry) => entry.remaining_lifetime(now),
             Self::Wire(entry) => entry.remaining_lifetime(now),
@@ -133,7 +133,7 @@ mod tests {
         );
         assert_eq!(
             std::mem::size_of::<StructuredEntry>(),
-            72,
+            64,
             "구조화 캐시 payload가 불변 answers의 16B owner보다 넓어졌습니다"
         );
     }
@@ -146,11 +146,11 @@ mod tests {
             answers: Vec<Record>,
             authorities: Box<[Record]>,
             additionals: Box<[Record]>,
-            inserted: Instant,
+            inserted: Uptime,
             lifetime_secs: u32,
         }
 
-        fn legacy_hit(entry: &Arc<LegacyStructuredEntry>, now: Instant) -> usize {
+        fn legacy_hit(entry: &Arc<LegacyStructuredEntry>, now: Uptime) -> usize {
             let entry = Arc::clone(std::hint::black_box(entry));
             let elapsed = now.saturating_duration_since(entry.inserted).as_secs();
             if elapsed >= u64::from(entry.lifetime_secs) {
@@ -167,7 +167,7 @@ mod tests {
             )
         }
 
-        fn packed_hit(entry: &Arc<StructuredEntry>, now: Instant) -> usize {
+        fn packed_hit(entry: &Arc<StructuredEntry>, now: Uptime) -> usize {
             let entry = Arc::clone(std::hint::black_box(entry));
             let elapsed = entry.elapsed_secs(now);
             if entry.is_expired_at(elapsed) {
@@ -185,7 +185,7 @@ mod tests {
         }
 
         fn measure(mut hit: impl FnMut() -> usize, iterations: usize) -> (f64, usize) {
-            let started = Instant::now();
+            let started = std::time::Instant::now();
             let mut sink = 0usize;
             for _ in 0..iterations {
                 sink = sink.wrapping_add(hit());
@@ -197,7 +197,7 @@ mod tests {
         }
 
         let answer = rec("structured-bench.example", 300);
-        let inserted = Instant::now();
+        let inserted = Uptime::now();
         let now = inserted + Duration::from_secs(10);
         let legacy = Arc::new(LegacyStructuredEntry {
             answers: vec![answer.clone()],

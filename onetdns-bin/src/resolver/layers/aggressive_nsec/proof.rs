@@ -2,8 +2,9 @@
 //! response, and read back with the TTL each record has left.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use onetdns_core::Uptime;
 use onetdns_proto::{Name, Record, RecordType};
 
 /// One RRset with the signatures over it, each record with its expiry. Versions of a zone share it.
@@ -12,17 +13,17 @@ pub(super) struct Proof {
     pub(super) rtype: RecordType,
     /// The owner hash of an NSEC3; empty for other types.
     pub(super) hash: Box<[u8]>,
-    pub(super) records: Vec<(Record, Instant)>,
-    pub(super) signatures: Vec<(Record, Instant)>,
+    pub(super) records: Vec<(Record, Uptime)>,
+    pub(super) signatures: Vec<(Record, Uptime)>,
     /// When the last record expires.
-    pub(super) expiry: Instant,
+    pub(super) expiry: Uptime,
 }
 
 impl Proof {
     /// None without records, or for an NSEC3 whose owner is not a hash.
     pub(super) fn new(
-        records: Vec<(Record, Instant)>,
-        signatures: Vec<(Record, Instant)>,
+        records: Vec<(Record, Uptime)>,
+        signatures: Vec<(Record, Uptime)>,
     ) -> Option<Self> {
         let first = &records.first()?.0;
         let hash = if first.rtype == RecordType::NSEC3 {
@@ -46,16 +47,13 @@ impl Proof {
         self.records.len() + self.signatures.len()
     }
 
-    pub(super) fn expired(&self, now: Instant) -> bool {
+    pub(super) fn expired(&self, now: Uptime) -> bool {
         self.expiry <= now
     }
 }
 
 /// TTLs set to the time left until expiry; expired records are left out.
-pub(super) fn aged(
-    records: &[(Record, Instant)],
-    now: Instant,
-) -> impl Iterator<Item = Record> + '_ {
+pub(super) fn aged(records: &[(Record, Uptime)], now: Uptime) -> impl Iterator<Item = Record> + '_ {
     records
         .iter()
         .filter(move |(_, expiry)| *expiry > now)
@@ -69,7 +67,7 @@ pub(super) fn aged(
 /// Groups records into RRsets with the signatures over them; None when an RRset has no signature
 /// valid now. A signature over an RRset the response does not carry is dropped: kept, it could
 /// pair with an older copy it never signed.
-pub(super) fn signed_proofs(eligible: Vec<Record>, now: Instant) -> Option<Vec<Arc<Proof>>> {
+pub(super) fn signed_proofs(eligible: Vec<Record>, now: Uptime) -> Option<Vec<Arc<Proof>>> {
     let now_secs = onetdns_core::unix_now() as u32;
     let mut keyed: Vec<(Vec<u8>, u16, bool, Record)> = eligible
         .into_iter()

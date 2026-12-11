@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use onetdns_core::MutexExt;
+use onetdns_core::{MutexExt, Uptime};
 use onetdns_proto::{Message, RData, Record, RecordType};
 
 use super::{answer_message, configured_name_key, outcome_to_option};
@@ -29,7 +29,7 @@ struct DynRec {
     probe_port: u16,
     rr: std::sync::atomic::AtomicUsize,
     /// Last probe result and time, per address.
-    health: Arc<Mutex<HashMap<IpAddr, (bool, Instant)>>>,
+    health: Arc<Mutex<HashMap<IpAddr, (bool, Uptime)>>>,
     /// Keeps one address from being probed twice at once.
     probing: Arc<Mutex<HashSet<IpAddr>>>,
 }
@@ -74,7 +74,7 @@ impl DynRec {
                 if port == 0 {
                     return self.values.iter().map(|(ip, _)| *ip).collect();
                 }
-                let now = Instant::now();
+                let now = Uptime::now();
                 let mut known_up = Vec::new();
                 let should_probe = {
                     let health = self.health.lock_recover();
@@ -111,7 +111,7 @@ impl DynRec {
                         let up = tcp_reachable(ip, port);
                         let previous = health
                             .lock_recover()
-                            .insert(ip, (up, Instant::now()))
+                            .insert(ip, (up, Uptime::now()))
                             .map(|state| state.0);
                         match (previous, up) {
                             (Some(false), true) => onetdns_core::info!(

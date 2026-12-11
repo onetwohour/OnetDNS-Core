@@ -1,7 +1,8 @@
 //! The sorted list a zone keeps its NSEC or NSEC3 proofs in.
 
 use std::sync::Arc;
-use std::time::Instant;
+
+use onetdns_core::Uptime;
 
 use super::proof::Proof;
 
@@ -16,7 +17,7 @@ pub(super) struct Chunks {
     /// Records and signatures held, expired ones included until they are dropped.
     pub(super) records: usize,
     /// No proof held expires before this.
-    pub(super) next_expiry: Option<Instant>,
+    pub(super) next_expiry: Option<Uptime>,
 }
 
 impl Chunks {
@@ -67,7 +68,7 @@ impl Chunks {
         &mut self,
         proof: Arc<Proof>,
         order: impl Fn(&Proof) -> std::cmp::Ordering,
-        now: Instant,
+        now: Uptime,
     ) {
         let index = self
             .chunks
@@ -114,7 +115,7 @@ impl Chunks {
     }
 
     /// Drops every expired proof.
-    pub(super) fn purge(&mut self, now: Instant) {
+    pub(super) fn purge(&mut self, now: Uptime) {
         let mut kept = Chunks::default();
         let mut proofs = Vec::with_capacity(CHUNK);
         for proof in self.chunks.iter().flat_map(|chunk| chunk.iter()) {
@@ -154,10 +155,10 @@ mod tests {
             seed ^= seed << 17;
             seed % below
         };
-        let now = Instant::now();
+        let now = Uptime::now();
         let live = now + Duration::from_secs(60);
         let gone = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
-        let proof = |key: u16, records: usize, expiry: Instant| {
+        let proof = |key: u16, records: usize, expiry: Uptime| {
             let owner = Name::from_labels(Vec::new()).unwrap();
             let record = Record::new(owner.clone(), 60, RData::Unknown(1, Vec::new()));
             Arc::new(Proof {

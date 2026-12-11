@@ -1,9 +1,8 @@
 //! The cache as the fast paths and other layers reach it, without the resolver layer.
 
 use std::sync::Arc;
-use std::time::Instant;
 
-use onetdns_core::MutexExt;
+use onetdns_core::{MutexExt, Uptime};
 use onetdns_proto::Message;
 
 use super::entry::{Entry, LocalWireMarker};
@@ -54,7 +53,7 @@ impl CacheHandle {
         &self,
         key: &[u8],
         filter_tag: usize,
-        now: Instant,
+        now: Uptime,
     ) -> Option<(super::wire::WireEntry, u32)> {
         let (shard, hash) = self.cache.place(key);
         let mut shard = shard.lock_recover();
@@ -84,11 +83,7 @@ impl CacheHandle {
         None
     }
 
-    pub(crate) fn wire_candidate(
-        &self,
-        key: &[u8],
-        now: Instant,
-    ) -> Option<WirePromotionCandidate> {
+    pub(crate) fn wire_candidate(&self, key: &[u8], now: Uptime) -> Option<WirePromotionCandidate> {
         let (shard, hash) = self.cache.place(key);
         let mut shard = shard.lock_recover();
         let entry = shard.get_hashed(hash, key)?.clone();

@@ -1219,7 +1219,6 @@ mod tests {
     use crate::native::tests::{ctx, q, shaped_server, update_features};
     use std::net::IpAddr;
     use std::sync::Arc;
-    use std::time::Instant;
 
     use onetdns_core::Transport;
     use onetdns_proto::{
@@ -1313,7 +1312,7 @@ mod tests {
                 &plain.try_encode().unwrap(),
                 &ctx(),
                 &mut output,
-                Instant::now()
+                onetdns_runtime::Now::read()
             ),
             WireDisposition::Respond,
             "쿠키를 보내지 않은 질의는 기존 wire 레인을 유지합니다"
@@ -1332,7 +1331,7 @@ mod tests {
                 &cookie_request.try_encode().unwrap(),
                 &ctx(),
                 &mut output,
-                Instant::now()
+                onetdns_runtime::Now::read()
             ),
             WireDisposition::Fallback,
             "COOKIE 옵션은 서버 쿠키를 만들 수 있는 구조적 경로가 맡습니다"

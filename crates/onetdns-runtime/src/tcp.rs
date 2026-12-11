@@ -12,7 +12,7 @@ use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::IpNet;
 use onetdns_proto::{Message, Writer};
 
-use crate::{Handler, RequestCtx, Transmit, Transport, WireDisposition};
+use crate::{Handler, Now, RequestCtx, Transmit, Transport, WireDisposition};
 
 const PROXY_HEADER_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -454,7 +454,7 @@ fn handle_conn<H: Handler>(
             auth_identity: None,
         };
         writer.clear();
-        match handler.handle_tcp_wire(&body, &ctx, &mut writer, Instant::now()) {
+        match handler.handle_tcp_wire(&body, &ctx, &mut writer, Now::read()) {
             WireDisposition::Respond => {
                 if write_dns_frame(&mut stream, &writer.buf).is_err() {
                     return;

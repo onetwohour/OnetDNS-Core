@@ -847,7 +847,7 @@ fn each_answered_query_counts_its_rule_once() {
             &request.try_encode().unwrap(),
             &ctx(),
             &mut out,
-            Instant::now(),
+            onetdns_runtime::Now::read(),
         );
         (request, disposition)
     };

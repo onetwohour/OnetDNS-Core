@@ -10,7 +10,7 @@ fn backdate(cache: &NativeCache, request: &Message, secs: u64) {
     let Entry::Structured(entry) = shard.get_mut(&key).unwrap() else {
         panic!("직접 삽입한 응답은 구조화 항목이어야 합니다");
     };
-    Arc::get_mut(entry).unwrap().inserted = Instant::now() - Duration::from_secs(secs);
+    Arc::get_mut(entry).unwrap().inserted = Uptime::now() - Duration::from_secs(secs);
 }
 
 #[test]
@@ -278,7 +278,7 @@ fn repeated_failures_increase_backoff_after_expiry() {
         let mut failures = cache.failures.lock(key.as_slice());
         let entry = failures.get_mut(&key).unwrap();
         assert_eq!(entry.attempts, 1);
-        entry.expiry = Instant::now() - Duration::from_secs(1);
+        entry.expiry = Uptime::now() - Duration::from_secs(1);
     }
     assert!(cache.failure(key.as_slice(), &request).is_none());
 
@@ -286,7 +286,7 @@ fn repeated_failures_increase_backoff_after_expiry() {
     let mut failures = cache.failures.lock(key.as_slice());
     let entry = failures.get_mut(&key).unwrap();
     assert_eq!(entry.attempts, 2);
-    assert!(entry.expiry > Instant::now() + FAILURE_CACHE_BASE_TTL);
+    assert!(entry.expiry > Uptime::now() + FAILURE_CACHE_BASE_TTL);
 }
 
 #[test]

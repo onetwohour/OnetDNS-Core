@@ -2,7 +2,7 @@ use super::proof::Proof;
 use super::*;
 use crate::resolver::layers::test_support::*;
 use std::sync::atomic::AtomicU32;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_proto::{DnsClass, Name};
 
@@ -396,12 +396,12 @@ fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
 
     let key = zone_key("b.test");
     let mut entry = layer.zones.get(key.as_slice()).unwrap().entry.clone();
-    let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+    let past = Uptime::now().checked_sub(Duration::from_secs(1)).unwrap();
     let nsec3 = nsec3_nodata_record("x.b.test", "b.test", &[]);
     let signature = rrsig_record(&nsec3);
     entry.put(
         Arc::new(Proof::new(vec![(nsec3, past)], vec![(signature, past)]).unwrap()),
-        Instant::now(),
+        Uptime::now(),
     );
     {
         let mut store = layer.store.lock_recover();

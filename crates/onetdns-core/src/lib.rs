@@ -143,28 +143,83 @@ fn since_epoch() -> std::time::Duration {
 /// Time since boot. Unlike the wall clock it never steps, and unlike `Instant` on Linux and macOS
 /// it keeps counting while the system sleeps.
 pub fn uptime() -> std::time::Duration {
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetTickCount64() -> u64;
-        }
-        // SAFETY: GetTickCount64 takes no arguments and cannot fail.
-        std::time::Duration::from_millis(unsafe { GetTickCount64() })
+    Uptime::now().since_boot()
+}
+
+/// A point on the [`uptime`] clock in nanoseconds, to measure ages with as `Instant` does.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Uptime(u64);
+
+impl Uptime {
+    pub fn now() -> Self {
+        #[cfg(windows)]
+        let since_boot = {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetTickCount64() -> u64;
+            }
+            // SAFETY: GetTickCount64 takes no arguments and cannot fail.
+            std::time::Duration::from_millis(unsafe { GetTickCount64() })
+        };
+        #[cfg(unix)]
+        let since_boot = {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+            // Apple's CLOCK_MONOTONIC counts sleep.
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+            // SAFETY: All-zero bits are a valid timespec.
+            let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+            // SAFETY: `now` is a live timespec for the call to fill.
+            let rc = unsafe { libc::clock_gettime(CLOCK, &mut now) };
+            assert_eq!(rc, 0, "every supported kernel has this clock");
+            std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+        };
+        Uptime(Self::nanos(since_boot).unwrap_or(u64::MAX))
     }
-    #[cfg(unix)]
-    {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
-        // Apple's CLOCK_MONOTONIC counts sleep.
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
-        // SAFETY: All-zero bits are a valid timespec.
-        let mut now: libc::timespec = unsafe { std::mem::zeroed() };
-        // SAFETY: `now` is a live timespec for the call to fill.
-        let rc = unsafe { libc::clock_gettime(CLOCK, &mut now) };
-        assert_eq!(rc, 0, "every supported kernel has this clock");
-        std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+
+    /// None past the 584 years that a `u64` of nanoseconds holds.
+    fn nanos(duration: std::time::Duration) -> Option<u64> {
+        u64::try_from(duration.as_nanos()).ok()
+    }
+
+    pub fn since_boot(self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.0)
+    }
+
+    /// Zero when `earlier` is later.
+    pub fn saturating_duration_since(self, earlier: Uptime) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.0.saturating_sub(earlier.0))
+    }
+
+    pub fn elapsed(self) -> std::time::Duration {
+        Uptime::now().saturating_duration_since(self)
+    }
+
+    pub fn checked_add(self, duration: std::time::Duration) -> Option<Uptime> {
+        self.0.checked_add(Self::nanos(duration)?).map(Uptime)
+    }
+
+    pub fn checked_sub(self, duration: std::time::Duration) -> Option<Uptime> {
+        self.0.checked_sub(Self::nanos(duration)?).map(Uptime)
+    }
+}
+
+/// Saturates: a lifetime too long to count never ends.
+impl std::ops::Add<std::time::Duration> for Uptime {
+    type Output = Uptime;
+
+    fn add(self, duration: std::time::Duration) -> Uptime {
+        self.checked_add(duration).unwrap_or(Uptime(u64::MAX))
+    }
+}
+
+/// Stops at boot.
+impl std::ops::Sub<std::time::Duration> for Uptime {
+    type Output = Uptime;
+
+    fn sub(self, duration: std::time::Duration) -> Uptime {
+        self.checked_sub(duration).unwrap_or(Uptime(0))
     }
 }
 
@@ -253,6 +308,22 @@ mod tests {
         assert!(
             moved + step >= Duration::from_millis(100) && moved <= real + step,
             "부팅 이후 시계가 실제 시간과 다르게 흐릅니다: {moved:?}, 실제 {real:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uptime_is_the_kernels_uptime() {
+        use std::time::Duration;
+        let before = uptime();
+        let proc = std::fs::read_to_string("/proc/uptime").unwrap();
+        let after = uptime();
+        let kernel =
+            Duration::from_secs_f64(proc.split_whitespace().next().unwrap().parse().unwrap());
+        // The kernel cuts its figure to hundredths of a second.
+        assert!(
+            before.saturating_sub(Duration::from_millis(10)) <= kernel && kernel <= after,
+            "부팅 이후 시계가 커널의 가동 시간과 다릅니다: {before:?}..{after:?}, 커널 {kernel:?}"
         );
     }
 

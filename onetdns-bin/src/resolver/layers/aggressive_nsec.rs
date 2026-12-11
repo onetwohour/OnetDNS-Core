@@ -6,9 +6,8 @@ mod zone;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
-use onetdns_core::{BoundedMap, MutexExt};
+use onetdns_core::{BoundedMap, MutexExt, Uptime};
 use onetdns_proto::{Edns, Message, RData, Record, RecordType, ResponseCode};
 
 use super::{
@@ -74,7 +73,7 @@ impl AggressiveNsecLayer {
         let Some(zone_name) = name_class_key(&soa.name, soa.class, &mut zone_name) else {
             return;
         };
-        let now = Instant::now();
+        let now = Uptime::now();
         if let Some(proofs) = signed_proofs(records, now) {
             self.add_proofs(zone_name, &proofs, now);
         }
@@ -187,7 +186,7 @@ impl AggressiveNsecLayer {
 
     /// Adds `proofs` to their zone, then keeps the zone within `per_zone` and the store within
     /// `cap`.
-    fn add_proofs(&self, zone_name: &[u8], proofs: &[Arc<Proof>], now: Instant) {
+    fn add_proofs(&self, zone_name: &[u8], proofs: &[Arc<Proof>], now: Uptime) {
         let build = |stored: Option<&NsecZone>| {
             let mut zone =
                 stored.map_or_else(NsecZoneEntry::default, |stored| stored.entry.clone());
@@ -248,7 +247,7 @@ impl AggressiveNsecLayer {
         let question = request.questions.first()?;
         let qname = &question.name;
         let qtype = question.qtype;
-        let now = Instant::now();
+        let now = Uptime::now();
         let mut key = [0u8; 257];
         let key = name_class_key(qname, question.qclass, &mut key)?;
         // The longest stored zone answers or nothing does; a shorter one is not tried.

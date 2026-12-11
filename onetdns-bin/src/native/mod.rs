@@ -896,7 +896,7 @@ impl LaneRuntime {
         response_wire: &[u8],
         filter_tag: usize,
         log_answers: &[u8],
-        now: std::time::Instant,
+        now: onetdns_core::Uptime,
     ) {
         let Some(factory) = self.factory.as_ref() else {
             return;

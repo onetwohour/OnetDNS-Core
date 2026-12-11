@@ -5,10 +5,10 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_core::{MutexExt, SnapshotCell, Uptime};
 use onetdns_forward::odoh::{OdohError, Relay, RelayError, Relayed, TargetKey};
 use onetdns_forward::ohttp::GatewayKey;
 use onetdns_http2::{DohAnswer, Oblivious, ObliviousMedia, ObliviousReply};
@@ -97,7 +97,7 @@ pub(crate) struct Destination {
     path: String,
     server_name: String,
     /// With when it expires; an IP literal never does.
-    addr: Mutex<Option<(SocketAddr, Option<Instant>)>>,
+    addr: Mutex<Option<(SocketAddr, Option<Uptime>)>>,
 }
 
 impl Destination {
@@ -180,7 +180,7 @@ impl Forwarder {
     fn address(&self, to: &Destination, protocol: &'static str) -> Option<SocketAddr> {
         let cached = *to.addr.lock_recover();
         if let Some((addr, expires)) = cached {
-            if expires.is_none_or(|at| Instant::now() < at) {
+            if expires.is_none_or(|at| Uptime::now() < at) {
                 return Some(addr);
             }
         }
@@ -211,7 +211,7 @@ impl Forwarder {
                 (stale?.0, MIN_TARGET_ADDR_LIFETIME)
             }
         };
-        *to.addr.lock_recover() = Some((addr, Instant::now().checked_add(lifetime)));
+        *to.addr.lock_recover() = Some((addr, Uptime::now().checked_add(lifetime)));
         Some(addr)
     }
 }

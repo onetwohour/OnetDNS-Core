@@ -131,6 +131,23 @@ pub enum WireDisposition {
     Drop,
 }
 
+/// Both clocks, read once for the requests handled together: `instant` times the work, and
+/// `uptime` ages cached answers, since only it counts the time the system slept.
+#[derive(Debug, Clone, Copy)]
+pub struct Now {
+    pub instant: Instant,
+    pub uptime: onetdns_core::Uptime,
+}
+
+impl Now {
+    pub fn read() -> Self {
+        Now {
+            instant: Instant::now(),
+            uptime: onetdns_core::Uptime::now(),
+        }
+    }
+}
+
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReactorDisposition {
@@ -173,7 +190,7 @@ pub trait Handler: Send + Sync + 'static {
         _packet: &[u8],
         _ctx: &RequestCtx<'_>,
         _out: &mut onetdns_proto::Writer,
-        _now: std::time::Instant,
+        _now: Now,
     ) -> WireDisposition {
         WireDisposition::Fallback
     }
@@ -183,7 +200,7 @@ pub trait Handler: Send + Sync + 'static {
         _packet: &[u8],
         _ctx: &RequestCtx<'_>,
         _out: &mut onetdns_proto::Writer,
-        _now: std::time::Instant,
+        _now: Now,
     ) -> WireDisposition {
         WireDisposition::Fallback
     }
@@ -225,7 +242,7 @@ pub trait Handler: Send + Sync + 'static {
         _packet: &[u8],
         _ctx: &RequestCtx<'_>,
         _out: &mut onetdns_proto::Writer,
-        _now: std::time::Instant,
+        _now: Now,
     ) -> WireDisposition {
         WireDisposition::Fallback
     }
@@ -709,7 +726,7 @@ mod tests {
             packet: &[u8],
             ctx: &RequestCtx<'_>,
             out: &mut Writer,
-            _now: Instant,
+            _now: Now,
         ) -> WireDisposition {
             assert_eq!(ctx.transport, Transport::Do53Tcp);
             out.clear();

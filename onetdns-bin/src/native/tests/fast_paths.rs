@@ -111,7 +111,7 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
         .unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&first_wire, &ctx(), &mut out, std::time::Instant::now()),
+        server.handle_udp_wire(&first_wire, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
     let first = Message::parse(&out.buf).expect("미스 경로 응답");
@@ -123,7 +123,12 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
         .unwrap();
     let mut out2 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&second_wire, &ctx(), &mut out2, std::time::Instant::now()),
+        server.handle_udp_wire(
+            &second_wire,
+            &ctx(),
+            &mut out2,
+            onetdns_runtime::Now::read()
+        ),
         WireDisposition::Respond
     );
     let second = Message::parse(&out2.buf).expect("히트 경로 응답");
@@ -144,7 +149,12 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
     .unwrap();
     let mut out3 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&blocked_wire, &ctx(), &mut out3, std::time::Instant::now()),
+        server.handle_udp_wire(
+            &blocked_wire,
+            &ctx(),
+            &mut out3,
+            onetdns_runtime::Now::read()
+        ),
         WireDisposition::Respond,
         "차단 응답은 빠른 경로가 직접 만듭니다"
     );
@@ -162,7 +172,7 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
         .unwrap();
     let mut out4 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&third_wire, &ctx(), &mut out4, std::time::Instant::now()),
+        server.handle_udp_wire(&third_wire, &ctx(), &mut out4, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
     assert_eq!(Message::parse(&out4.buf).unwrap().header.id, 0x0404);
@@ -171,7 +181,7 @@ fn wire_lane_hits_patch_id_and_respect_filter_generation() {
     server.features.take_test_loads();
     let mut out5 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&third_wire, &ctx(), &mut out5, std::time::Instant::now()),
+        server.handle_udp_wire(&third_wire, &ctx(), &mut out5, onetdns_runtime::Now::read()),
         WireDisposition::Fallback,
         "경로 조건이 닫히면 담아 둔 답이 있어도 내보내지 않습니다"
     );
@@ -218,12 +228,12 @@ fn wire_cache_hits_are_timed_from_the_datagram_arrival() {
         .unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&wire, &ctx(), &mut out, Instant::now()),
+        server.handle_udp_wire(&wire, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
 
     std::thread::sleep(Duration::from_millis(5));
-    let arrived = Instant::now();
+    let arrived = onetdns_runtime::Now::read();
     std::thread::sleep(Duration::from_millis(20));
     out.clear();
     assert_eq!(
@@ -257,7 +267,7 @@ fn wire_lane_long_key_falls_back_to_structured_response() {
     let mut output = onetdns_proto::Writer::with_limit(1232);
 
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, Instant::now()),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         WireDisposition::Fallback,
         "긴 키는 할당 없는 wire 레인 대신 구조화 경로가 맡습니다"
     );
@@ -302,7 +312,7 @@ fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
             .unwrap();
         let mut out = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
-            server.handle_udp_wire(&packet, &ctx(), &mut out, Instant::now()),
+            server.handle_udp_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
             WireDisposition::Respond
         );
         let answer = Message::parse(&out.buf).unwrap();
@@ -320,7 +330,9 @@ fn an_answer_blocked_behind_a_cname_is_not_stored_for_the_wire_path() {
             .wire_tag(server.filter.load().as_arc());
         let scanned = crate::cache::wire::scan_query(&packet).unwrap();
         assert!(
-            cache.wire_get(scanned.key(), tag, Instant::now()).is_none(),
+            cache
+                .wire_get(scanned.key(), tag, onetdns_core::Uptime::now())
+                .is_none(),
             "{response:?}: CNAME 뒤에서 막힌 답이 빠른 경로 캐시에 담겼습니다"
         );
     }
@@ -407,7 +419,7 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
     ] {
         let mut output = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
-            server.handle_udp_wire(&packet, &ctx(), &mut output, Instant::now()),
+            server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
             onetdns_runtime::WireDisposition::Respond
         );
         let started = Instant::now();
@@ -417,7 +429,7 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
                     std::hint::black_box(&packet),
                     &ctx(),
                     &mut output,
-                    Instant::now(),
+                    onetdns_runtime::Now::read(),
                 ),
                 onetdns_runtime::WireDisposition::Respond
             );
@@ -471,7 +483,11 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
         RecordType::A,
     );
     let packet = request.try_encode().unwrap();
-    let now = Instant::now();
+    let now = onetdns_runtime::Now::read();
+    let later = |secs| onetdns_runtime::Now {
+        instant: now.instant + Duration::from_secs(secs),
+        uptime: now.uptime + Duration::from_secs(secs),
+    };
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
         server.handle_udp_wire(&packet, &ctx(), &mut output, now),
@@ -481,12 +497,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     let old_wire = handle.wire_entry_for(&request).expect("고정 로컬 wire");
 
     assert_eq!(
-        server.handle_udp_wire(
-            &packet,
-            &ctx(),
-            &mut output,
-            now + Duration::from_secs(3_600),
-        ),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, later(3_600),),
         onetdns_runtime::WireDisposition::Respond
     );
     assert_eq!(
@@ -499,12 +510,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     update_features(&server, |features| features.wire_epoch += 1);
     assert!(handle.install_local_wire_for_test(&request, old_wire.clone()));
     assert_eq!(
-        server.handle_udp_wire(
-            &packet,
-            &ctx(),
-            &mut output,
-            now + Duration::from_secs(7_200),
-        ),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, later(7_200),),
         onetdns_runtime::WireDisposition::Respond
     );
     assert_eq!(
@@ -518,12 +524,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     ));
 
     assert_eq!(
-        server.handle_udp_wire(
-            &packet,
-            &ctx(),
-            &mut output,
-            now + Duration::from_secs(86_400),
-        ),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, later(86_400),),
         onetdns_runtime::WireDisposition::Respond
     );
     assert_eq!(Message::parse(&output.buf).unwrap().answers[0].ttl, 0);
@@ -533,12 +534,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     ttl.store(u32::MAX, Ordering::Release);
     update_features(&server, |features| features.wire_epoch += 1);
     assert_eq!(
-        server.handle_udp_wire(
-            &packet,
-            &ctx(),
-            &mut output,
-            now + Duration::from_secs(172_800),
-        ),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, later(172_800),),
         onetdns_runtime::WireDisposition::Respond
     );
     assert_eq!(
@@ -553,12 +549,7 @@ fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     );
     let txt_packet = txt.try_encode().unwrap();
     assert_eq!(
-        server.handle_udp_wire(
-            &txt_packet,
-            &ctx(),
-            &mut output,
-            now + Duration::from_secs(172_801),
-        ),
+        server.handle_udp_wire(&txt_packet, &ctx(), &mut output, later(172_801),),
         onetdns_runtime::WireDisposition::Respond
     );
     assert!(Message::parse(&output.buf).unwrap().answers.is_empty());
@@ -619,7 +610,7 @@ fn outer_override_is_not_mislabeled_as_local_wire() {
     let packet = request.try_encode().unwrap();
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, Instant::now()),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Respond
     );
     let response = Message::parse(&output.buf).unwrap();
@@ -649,7 +640,7 @@ fn wire_fast_path_answers_match_the_normal_path() {
 
         let mut warm = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
-            wire_server.handle_udp_wire(&packet, &ctx(), &mut warm, std::time::Instant::now()),
+            wire_server.handle_udp_wire(&packet, &ctx(), &mut warm, onetdns_runtime::Now::read()),
             WireDisposition::Respond,
             "{name}: 미스도 응답해야 한다"
         );
@@ -659,7 +650,7 @@ fn wire_fast_path_answers_match_the_normal_path() {
 
         let mut hit = onetdns_proto::Writer::with_limit(1232);
         let disposition =
-            wire_server.handle_udp_wire(&packet, &ctx(), &mut hit, std::time::Instant::now());
+            wire_server.handle_udp_wire(&packet, &ctx(), &mut hit, onetdns_runtime::Now::read());
         let plain = plain_server
             .handle(&request, &ctx())
             .expect("일반 경로 히트");
@@ -733,7 +724,7 @@ fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
         .unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&miss, &ctx(), &mut out, std::time::Instant::now()),
+        server.handle_udp_wire(&miss, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
     let first = Message::parse(&out.buf).expect("미스 응답");
@@ -744,7 +735,7 @@ fn wire_lane_trivial_filter_serves_hit_via_fast_path() {
         .unwrap();
     let mut out2 = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&hit, &ctx(), &mut out2, std::time::Instant::now()),
+        server.handle_udp_wire(&hit, &ctx(), &mut out2, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
     let second = Message::parse(&out2.buf).expect("히트 응답");
@@ -779,14 +770,19 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
     let scanned = crate::cache::wire::scan_query(&request_wire).unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&request_wire, &ctx(), &mut out, std::time::Instant::now()),
+        server.handle_udp_wire(
+            &request_wire,
+            &ctx(),
+            &mut out,
+            onetdns_runtime::Now::read()
+        ),
         WireDisposition::Respond
     );
 
     let filter = server.filter.load();
     let filter_tag = server.features.load().wire_tag(filter.as_arc());
     let (wire_entry, _) = response_cache
-        .wire_get(scanned.key(), filter_tag, std::time::Instant::now())
+        .wire_get(scanned.key(), filter_tag, onetdns_core::Uptime::now())
         .expect("응답 캐시의 wire 항목");
     let response_entry = response_cache
         .wire_entry_for(&request)
@@ -850,7 +846,7 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
         .unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&miss, &ctx(), &mut out, std::time::Instant::now()),
+        server.handle_udp_wire(&miss, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond
     );
 
@@ -869,7 +865,7 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
         auth_identity: None,
     };
     assert_eq!(
-        server.handle_udp_wire(&hit, &ss_ctx, &mut out2, std::time::Instant::now()),
+        server.handle_udp_wire(&hit, &ss_ctx, &mut out2, onetdns_runtime::Now::read()),
         WireDisposition::Fallback
     );
     assert_eq!(
@@ -920,7 +916,7 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
 
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, Instant::now()),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Fallback,
         "512바이트를 넘는 답을 EDNS 없는 UDP 로 그대로 내보냈습니다"
     );
@@ -936,7 +932,7 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
     };
     let mut tcp_output = onetdns_proto::Writer::with_limit(65535);
     assert_eq!(
-        server.handle_tcp_wire(&packet, &tcp, &mut tcp_output, Instant::now()),
+        server.handle_tcp_wire(&packet, &tcp, &mut tcp_output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Respond,
         "TCP 에는 512바이트 상한이 없습니다"
     );
@@ -955,7 +951,7 @@ fn wire_fast_path_stops_answering_a_cached_name_that_gets_noresponse() {
     for attempt in ["담는 질의", "담아 둔 답을 쓰는 질의"] {
         let mut out = onetdns_proto::Writer::with_limit(1232);
         assert_eq!(
-            server.handle_udp_wire(&wire, &ctx(), &mut out, Instant::now()),
+            server.handle_udp_wire(&wire, &ctx(), &mut out, onetdns_runtime::Now::read()),
             WireDisposition::Respond,
             "대조군이 무효입니다: {attempt}가 고속 경로로 답하지 않았습니다"
         );
@@ -968,7 +964,7 @@ fn wire_fast_path_stops_answering_a_cached_name_that_gets_noresponse() {
     )));
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_ne!(
-        server.handle_udp_wire(&wire, &ctx(), &mut out, Instant::now()),
+        server.handle_udp_wire(&wire, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond,
         "무응답 규칙을 건 이름에 고속 경로가 답했습니다"
     );
@@ -1001,7 +997,7 @@ fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
             .try_encode()
             .unwrap();
         let mut out = onetdns_proto::Writer::with_limit(1232);
-        server.handle_udp_wire(&packet, &ctx(), &mut out, std::time::Instant::now())
+        server.handle_udp_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read())
     };
     for _ in 0..2 {
         assert_eq!(send("printer.lan", ApRt::A), WireDisposition::Respond);
@@ -1106,7 +1102,7 @@ fn wire_lane_block_answers_match_the_normal_path() {
 
                 let mut fast = onetdns_proto::Writer::with_limit(1232);
                 assert_eq!(
-                    server.handle_udp_wire(&wire, &ctx(), &mut fast, Instant::now()),
+                    server.handle_udp_wire(&wire, &ctx(), &mut fast, onetdns_runtime::Now::read()),
                     WireDisposition::Respond,
                     "{case}"
                 );

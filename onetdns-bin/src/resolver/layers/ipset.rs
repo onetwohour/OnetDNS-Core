@@ -5,7 +5,6 @@ use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use onetdns_proto::{Message, RData};
 
@@ -44,7 +43,7 @@ const TAG_BITS: u64 = !(u32::MAX as u64);
 
 /// Addresses added recently, each until the answer that added it expires. A slot holds one address:
 /// a tag in the high 32 bits (the IPv4 address itself, or the low half of a keyed hash for IPv6)
-/// and the expiry in seconds in the low 32. An address landing on a taken slot replaces it, which
+/// and the expiry in seconds since boot in the low 32. An address landing on a taken slot replaces it, which
 /// costs only an extra add later. A check only loads, so an answer repeated on many cores leaves
 /// the cache line shared.
 struct Fresh {
@@ -110,8 +109,6 @@ pub struct IpsetLayer {
     domains: TrackedDomains,
     v4: Option<Target>,
     v6: Option<Target>,
-    /// Second zero of the expiries in `Fresh`.
-    epoch: Instant,
 }
 
 impl IpsetLayer {
@@ -126,7 +123,6 @@ impl IpsetLayer {
             domains: TrackedDomains::new(domains)?,
             v4: Target::new(set_v4),
             v6: Target::new(set_v6),
-            epoch: Instant::now(),
         })
     }
 
@@ -166,7 +162,7 @@ impl IpsetLayer {
     }
 
     fn add_answers(&self, resp: &Message) {
-        let now = u32::try_from(self.epoch.elapsed().as_secs()).unwrap_or(u32::MAX);
+        let now = u32::try_from(onetdns_core::uptime().as_secs()).unwrap_or(u32::MAX);
         let due = self.due(resp, now);
         if !due.is_empty() {
             settle(&due, add_to_sets(&due));

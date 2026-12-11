@@ -7,11 +7,12 @@ use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Instant;
 
 use onetdns_proto::{Edns, Message, Writer};
 
-use crate::{Handler, RequestCtx, Transmit, Transport};
+use crate::{Handler, Now, RequestCtx, Transmit, Transport};
 
 /// Only samples are logged to avoid log floods; the total accumulates here.
 static SEND_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -150,7 +151,7 @@ fn single_worker<H: Handler>(
         }
 
         handler.begin_round();
-        if process_datagram(handler, &recv[..n], src, Instant::now(), &mut writer) {
+        if process_datagram(handler, &recv[..n], src, Now::read(), &mut writer) {
             if let Err(error) = sock.send_to(&writer.buf, src) {
                 record_send_error(src, writer.buf.len(), &error);
             }
@@ -167,7 +168,7 @@ fn process_datagram<H: Handler>(
     handler: &H,
     packet: &[u8],
     src: std::net::SocketAddr,
-    now: Instant,
+    now: Now,
     writer: &mut Writer,
 ) -> bool {
     writer.clear();
@@ -250,7 +251,7 @@ fn reactor_worker<H: Handler>(sock: &UdpSocket, handler: &H, shutdown: &AtomicBo
 
         let timeout = handler.reactor_deadline_ms(now).clamp(1, 500);
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-        let now = Instant::now();
+        let now = Now::read();
 
         handler.begin_round();
         if rc > 0 && fds[0].revents & libc::POLLIN != 0 {
@@ -295,7 +296,7 @@ fn reactor_worker<H: Handler>(sock: &UdpSocket, handler: &H, shutdown: &AtomicBo
                     crate::WireDisposition::Fallback => {}
                 }
                 writer.clear();
-                match handler.reactor_submit(packet, &ctx, &mut writer, now) {
+                match handler.reactor_submit(packet, &ctx, &mut writer, now.instant) {
                     crate::ReactorDisposition::Respond => {
                         if !writer.buf.is_empty() {
                             send_or_record(sock, &writer.buf, src);
@@ -312,9 +313,9 @@ fn reactor_worker<H: Handler>(sock: &UdpSocket, handler: &H, shutdown: &AtomicBo
         }
 
         if rc > 0 {
-            handler.reactor_pump(&fds, 1, &map, now, &mut outq);
+            handler.reactor_pump(&fds, 1, &map, now.instant, &mut outq);
         }
-        handler.reactor_tick(now, &mut outq);
+        handler.reactor_tick(now.instant, &mut outq);
         for (dst, wire) in outq.drain(..) {
             send_or_record(sock, &wire, dst);
         }
@@ -596,7 +597,7 @@ mod batch {
             let mut out = 0usize;
 
             handler.begin_round();
-            let batch_now = Instant::now();
+            let batch_now = Now::read();
             for slot in 0..received as usize {
                 if received_message_is_truncated(recv_hdrs[slot].msg_hdr.msg_flags) {
                     continue;
@@ -789,7 +790,7 @@ mod tests {
             _packet: &[u8],
             _ctx: &RequestCtx<'_>,
             _out: &mut Writer,
-            _now: Instant,
+            _now: Now,
         ) -> crate::WireDisposition {
             self.0.fetch_add(1, Ordering::Relaxed);
             crate::WireDisposition::Drop
@@ -828,7 +829,7 @@ mod tests {
             &FormErrHandler,
             &packet,
             "192.0.2.1:53000".parse().unwrap(),
-            Instant::now(),
+            Now::read(),
             &mut writer,
         ));
         let response = Message::parse(&writer.buf).expect("응답을 읽지 못했습니다");
@@ -855,7 +856,7 @@ mod tests {
             &handler,
             &packet,
             "192.0.2.1:53000".parse().unwrap(),
-            Instant::now(),
+            Now::read(),
             &mut writer,
         ));
         assert_eq!(handler.0.load(Ordering::Relaxed), 0);
@@ -865,7 +866,7 @@ mod tests {
             &handler,
             &max_sized_packet,
             "192.0.2.1:53000".parse().unwrap(),
-            Instant::now(),
+            Now::read(),
             &mut writer,
         ));
         assert_eq!(handler.0.load(Ordering::Relaxed), 1);

@@ -179,7 +179,7 @@ fn cached_host_resolver(
     let success_ttl_cap_secs = max_ttl.min(HOST_RESOLVER_CACHE_TTL_MAX_SECS);
     let cache = Mutex::new(onetdns_core::BoundedMap::<
         String,
-        (std::time::Instant, Duration, Result<Vec<IpAddr>, String>),
+        (onetdns_core::Uptime, Duration, Result<Vec<IpAddr>, String>),
     >::new(HOST_RESOLVER_CACHE_CAPACITY));
     Arc::new(move |host: &str, timeout: Duration| {
         let cache_key = host.trim_end_matches('.').to_ascii_lowercase();
@@ -196,9 +196,10 @@ fn cached_host_resolver(
             Err(error) => (HOST_RESOLVER_FAILURE_CACHE_TTL, Err(error)),
         };
         if !ttl.is_zero() {
-            cache
-                .lock_recover()
-                .put(cache_key, (std::time::Instant::now(), ttl, result.clone()));
+            cache.lock_recover().put(
+                cache_key,
+                (onetdns_core::Uptime::now(), ttl, result.clone()),
+            );
         }
         result
     })

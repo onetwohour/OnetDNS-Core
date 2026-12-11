@@ -1127,7 +1127,7 @@ fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
             "{name}: 레인이 답해야 합니다"
         );
         let mut hit = onetdns_proto::Writer::with_limit(1232);
-        server.handle_udp_wire_hit(&packet, &ctx(), &mut hit, Instant::now())
+        server.handle_udp_wire_hit(&packet, &ctx(), &mut hit, onetdns_runtime::Now::read())
     };
 
     assert_eq!(

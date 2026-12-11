@@ -111,7 +111,7 @@ fn acl_drop_withholds_cached_wire_answers() {
     let packet = request.try_encode().unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut out, Instant::now()),
+        server.handle_udp_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond,
         "대조군이 무효입니다. 허용된 클라이언트의 답이 담기지 않았습니다"
     );
@@ -119,7 +119,7 @@ fn acl_drop_withholds_cached_wire_answers() {
     server.acl = dropping_loopback();
     let mut out = onetdns_proto::Writer::with_limit(1232);
     assert_ne!(
-        server.handle_udp_wire(&packet, &ctx(), &mut out, Instant::now()),
+        server.handle_udp_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
         WireDisposition::Respond,
         "담아 둔 답을 버린 클라이언트에게 내보냈습니다"
     );
@@ -160,7 +160,7 @@ fn acl_drop_withholds_authoritative_wire_answers() {
     let packet = request.try_encode().unwrap();
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_eq!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, Instant::now()),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Respond,
         "대조군이 무효입니다. 허용된 클라이언트에게 권한 영역의 답이 나가지 않았습니다"
     );
@@ -168,7 +168,7 @@ fn acl_drop_withholds_authoritative_wire_answers() {
     server.acl = dropping_loopback();
     let mut output = onetdns_proto::Writer::with_limit(1232);
     assert_ne!(
-        server.handle_udp_wire(&packet, &ctx(), &mut output, Instant::now()),
+        server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
         onetdns_runtime::WireDisposition::Respond,
         "권한 영역의 답을 버린 클라이언트에게 내보냈습니다"
     );

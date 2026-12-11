@@ -2,9 +2,9 @@
 
 use std::collections::HashSet;
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use onetdns_core::{BoundedMap, MutexExt, Sharded};
+use onetdns_core::{BoundedMap, MutexExt, Sharded, Uptime};
 use onetdns_proto::{ede_code, Edns, Message, Record, RecordType, ResponseCode};
 
 use super::{cap_message_ttls, outcome_to_option, retarget_message};
@@ -15,11 +15,11 @@ use crate::native::{ResolveOutcome, Resolver};
 #[derive(Clone)]
 struct StaleEntry {
     response: Arc<Message>,
-    inserted: Instant,
+    inserted: Uptime,
     /// Served as a normal fresh answer until then.
-    fresh_until: Instant,
+    fresh_until: Uptime,
     /// Until then, served only when the upstream fails.
-    stale_until: Instant,
+    stale_until: Uptime,
     original_ttl: Duration,
 }
 
@@ -233,7 +233,7 @@ impl ServeStaleLayer {
         if ttl == 0 {
             return;
         }
-        let now = Instant::now();
+        let now = Uptime::now();
         let fresh_until = now + Duration::from_secs(u64::from(ttl));
         let stale_until = fresh_until + max_stale;
         let entry = StaleEntry {
@@ -261,7 +261,7 @@ impl ServeStaleLayer {
 
     /// Removes the entry once its stale window has passed too.
     fn cached(&self, key: &[u8]) -> Option<StaleEntry> {
-        let now = Instant::now();
+        let now = Uptime::now();
         let hash = self.store.hash(key);
         let mut store = self.store.lock_hashed(hash);
         let entry = store.get_mut_hashed(hash, key)?;
@@ -274,7 +274,7 @@ impl ServeStaleLayer {
 
     /// With TTLs reduced by the time passed.
     fn build_fresh(&self, request: &Message, entry: &StaleEntry) -> Message {
-        let elapsed = Instant::now()
+        let elapsed = Uptime::now()
             .saturating_duration_since(entry.inserted)
             .as_secs();
         let mut response = retarget_message(Message::clone(&entry.response), request);
@@ -290,7 +290,7 @@ impl ServeStaleLayer {
         let mut response = retarget_message(Message::clone(&entry.response), request);
 
         response.header.authentic_data = false;
-        let now = Instant::now();
+        let now = Uptime::now();
         let keep_stale = |records: &mut Vec<Record>| {
             records.retain_mut(|record| {
                 if record.rtype == RecordType::OPT {
@@ -339,7 +339,7 @@ impl ServeStaleLayer {
             return;
         }
         if let Some(entry) = self.store.lock(key).get_mut(key) {
-            entry.stale_until = Instant::now() + self.max_stale;
+            entry.stale_until = Uptime::now() + self.max_stale;
         }
     }
 
@@ -490,7 +490,7 @@ impl Resolver for ServeStaleLayer {
         let Some(key) = NormalizedRequestKey::from_request(request) else {
             return self.inner.resolve_outcome(request);
         };
-        let now = Instant::now();
+        let now = Uptime::now();
         let cached = self.cached(key.as_slice());
 
         if let Some(entry) = &cached {
@@ -519,7 +519,7 @@ impl Resolver for ServeStaleLayer {
 
         match self.inner.resolve_outcome(request) {
             ResolveOutcome::Response(answer) if answer.header.rcode == ResponseCode::ServFail.0 => {
-                if let Some(entry) = cached.filter(|entry| entry.stale_until > Instant::now()) {
+                if let Some(entry) = cached.filter(|entry| entry.stale_until > Uptime::now()) {
                     self.extend_stale_if_configured(key.as_slice());
                     ResolveOutcome::Response(self.build_stale(request, &entry))
                 } else {
@@ -531,7 +531,7 @@ impl Resolver for ServeStaleLayer {
                 ResolveOutcome::Response(answer)
             }
 
-            failure => match cached.filter(|entry| entry.stale_until > Instant::now()) {
+            failure => match cached.filter(|entry| entry.stale_until > Uptime::now()) {
                 Some(entry) => {
                     self.extend_stale_if_configured(key.as_slice());
                     ResolveOutcome::Response(self.build_stale(request, &entry))
@@ -648,9 +648,9 @@ mod tests {
                     RData::A(Ipv4Addr::new(192, 0, 2, 1)),
                 )],
             )),
-            inserted: Instant::now(),
-            fresh_until: Instant::now(),
-            stale_until: Instant::now() + Duration::from_secs(60),
+            inserted: Uptime::now(),
+            fresh_until: Uptime::now(),
+            stale_until: Uptime::now() + Duration::from_secs(60),
             original_ttl: Duration::from_secs(300),
         };
 
@@ -926,7 +926,7 @@ mod tests {
         let entry = store.get(&key).expect("serve-stale 캐시 저장");
         assert_eq!(entry.original_ttl, Duration::from_secs(5));
         assert_eq!(entry.response.answers[0].ttl, 5);
-        assert!(entry.fresh_until <= Instant::now() + Duration::from_secs(5));
+        assert!(entry.fresh_until <= Uptime::now() + Duration::from_secs(5));
     }
 
     #[test]
@@ -1062,7 +1062,7 @@ mod tests {
             .lock(key.as_slice())
             .get_mut(&key)
             .unwrap()
-            .inserted = Instant::now() - Duration::from_secs(2);
+            .inserted = Uptime::now() - Duration::from_secs(2);
         let aged = layer.resolve(&request).unwrap();
         assert_eq!(aged.additionals[0].ttl, 3);
         assert!(aged.answers[0].ttl <= 98);
@@ -1072,7 +1072,7 @@ mod tests {
             .lock(key.as_slice())
             .get_mut(&key)
             .unwrap()
-            .inserted = Instant::now() - Duration::from_secs(6);
+            .inserted = Uptime::now() - Duration::from_secs(6);
         let expired = layer.resolve(&request).unwrap();
         assert!(expired.additionals.is_empty());
         assert!(expired.answers[0].ttl <= 94);
@@ -1109,9 +1109,9 @@ mod tests {
         ));
         let entry = StaleEntry {
             response: Arc::new(response),
-            inserted: Instant::now(),
-            fresh_until: Instant::now(),
-            stale_until: Instant::now() + Duration::from_secs(60),
+            inserted: Uptime::now(),
+            fresh_until: Uptime::now(),
+            stale_until: Uptime::now() + Duration::from_secs(60),
             original_ttl: Duration::from_secs(100),
         };
 
@@ -1160,9 +1160,9 @@ mod tests {
         ));
         let entry = StaleEntry {
             response: Arc::new(response),
-            inserted: Instant::now(),
-            fresh_until: Instant::now(),
-            stale_until: Instant::now() + Duration::from_secs(60),
+            inserted: Uptime::now(),
+            fresh_until: Uptime::now(),
+            stale_until: Uptime::now() + Duration::from_secs(60),
             original_ttl: Duration::from_secs(100),
         };
 

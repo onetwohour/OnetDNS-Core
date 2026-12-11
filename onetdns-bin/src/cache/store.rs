@@ -4,9 +4,9 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use onetdns_core::{BoundedMap, MutexExt, Sharded};
+use onetdns_core::{BoundedMap, MutexExt, Sharded, Uptime};
 use onetdns_proto::alias::answers_question;
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
@@ -30,7 +30,7 @@ pub(super) fn slot_bytes(key: &[u8], entry: &Entry) -> usize {
 
 #[derive(Clone, Copy)]
 struct FailureEntry {
-    expiry: Instant,
+    expiry: Uptime,
     attempts: u8,
 }
 
@@ -134,7 +134,7 @@ impl NativeCache {
     /// records that ran out are dropped.
     pub(super) fn answer(&self, key: &[u8], request: &Message) -> Option<Message> {
         let (shard, hash) = self.place(key);
-        let now = Instant::now();
+        let now = Uptime::now();
         let mut shard = shard.lock_recover();
         let entry = shard.get_hashed(hash, key)?.clone();
         let elapsed_secs = entry.elapsed_secs(now);
@@ -268,7 +268,7 @@ impl NativeCache {
             authorities: authorities.into_boxed_slice(),
             additionals: additionals.into_boxed_slice(),
             authentic,
-            inserted: Instant::now(),
+            inserted: Uptime::now(),
             lifetime_secs: ttl,
         }));
         let bytes = slot_bytes(key.as_slice(), &entry);
@@ -286,7 +286,7 @@ impl NativeCache {
             .lock_hashed(hash)
             .get_hashed(hash, key)?
             .expiry;
-        (Instant::now() < expiry).then(|| servfail(request))
+        (Uptime::now() < expiry).then(|| servfail(request))
     }
 
     /// Each repeat doubles the period, since retrying a dead upstream at a fixed interval costs
@@ -294,7 +294,7 @@ impl NativeCache {
     ///
     /// `epoch` is taken before the failed resolution started.
     pub(super) fn remember_failure(&self, epoch: CacheEpoch, key: FailureKey) {
-        let now = Instant::now();
+        let now = Uptime::now();
         let mut failures = self.failures.lock(key.as_slice());
         if !self.is_current(epoch) {
             return;

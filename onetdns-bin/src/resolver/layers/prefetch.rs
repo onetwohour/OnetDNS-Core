@@ -1,9 +1,9 @@
 //! Refreshes popular answers in the background before they expire.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use onetdns_core::{BoundedMap, Sharded};
+use onetdns_core::{BoundedMap, Sharded, Uptime};
 use onetdns_proto::{Message, ResponseCode};
 
 use super::outcome_to_option;
@@ -11,7 +11,7 @@ use crate::cache::{FlightKey, NormalizedRequestKey};
 use crate::native::{ResolveOutcome, Resolver};
 
 /// When `pct` percent of the TTL has passed, clamped to 10–99.
-fn refresh_at_pct(now: Instant, ttl: u32, pct: u32) -> Instant {
+fn refresh_at_pct(now: Uptime, ttl: u32, pct: u32) -> Uptime {
     let pct = pct.clamp(10, 99) as u64;
     now + Duration::from_secs(((ttl as u64) * pct / 100).max(1))
 }
@@ -23,16 +23,16 @@ const SAME_ANSWER_DRIFT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 struct PrefetchEntry {
-    refresh_at: Instant,
+    refresh_at: Uptime,
     /// Expiry of the answer `refresh_at` was set from; tells whether a later answer is the same
     /// one.
-    expires_at: Instant,
+    expires_at: Uptime,
     hits: u32,
     request: Message,
 }
 
 impl PrefetchEntry {
-    fn new(now: Instant, ttl: u32, pct: u32, request: Message) -> Self {
+    fn new(now: Uptime, ttl: u32, pct: u32, request: Message) -> Self {
         PrefetchEntry {
             refresh_at: refresh_at_pct(now, ttl, pct),
             expires_at: now + Duration::from_secs(u64::from(ttl)),
@@ -41,13 +41,13 @@ impl PrefetchEntry {
         }
     }
 
-    fn schedule(&mut self, now: Instant, ttl: u32, pct: u32) {
+    fn schedule(&mut self, now: Uptime, ttl: u32, pct: u32) {
         self.refresh_at = refresh_at_pct(now, ttl, pct);
         self.expires_at = now + Duration::from_secs(u64::from(ttl));
     }
 
     /// Judged by expiry time.
-    fn same_answer(&self, now: Instant, ttl: u32) -> bool {
+    fn same_answer(&self, now: Uptime, ttl: u32) -> bool {
         let expires_at = now + Duration::from_secs(u64::from(ttl));
         let drift = expires_at
             .saturating_duration_since(self.expires_at)
@@ -127,7 +127,7 @@ fn refresh_due(
     ttl_pct: u32,
     stop: &std::sync::atomic::AtomicBool,
 ) {
-    let now = Instant::now();
+    let now = Uptime::now();
     let mut due: Vec<(FlightKey, Message)> = Vec::new();
     for mut shard in tracked.each() {
         shard.retain(|key, entry| {
@@ -160,7 +160,7 @@ fn refresh_due(
                     shard.pop(&key);
                 } else if let Some(entry) = shard.peek_mut(&key) {
                     // A prefetch is not a client query, so it does not count as a use.
-                    entry.schedule(Instant::now(), ttl, ttl_pct);
+                    entry.schedule(Uptime::now(), ttl, ttl_pct);
                     entry.hits = 0;
                 }
             }
@@ -209,7 +209,7 @@ impl Resolver for PrefetchLayer {
                 tracked.pop(key.as_slice());
                 return ResolveOutcome::Response(resp);
             }
-            let now = Instant::now();
+            let now = Uptime::now();
             match tracked.get_mut_hashed(hash, key.as_slice()) {
                 Some(entry) => {
                     entry.hits = entry.hits.saturating_add(1);
@@ -343,8 +343,8 @@ mod tests {
             tracked.lock(key.as_slice()).put(
                 key,
                 PrefetchEntry {
-                    refresh_at: Instant::now(),
-                    expires_at: Instant::now(),
+                    refresh_at: Uptime::now(),
+                    expires_at: Uptime::now(),
                     hits: 1,
                     request,
                 },
@@ -389,8 +389,8 @@ mod tests {
         whole(&layer).put(
             FlightKey::from_request(&request).unwrap(),
             PrefetchEntry {
-                refresh_at: Instant::now(),
-                expires_at: Instant::now(),
+                refresh_at: Uptime::now(),
+                expires_at: Uptime::now(),
                 hits: 1,
                 request,
             },
@@ -538,7 +538,7 @@ mod tests {
         let tracked = whole(&layer);
         let entry = tracked.peek(&key).unwrap();
         assert!(
-            entry.refresh_at < first && entry.refresh_at <= Instant::now() + Duration::from_secs(9),
+            entry.refresh_at < first && entry.refresh_at <= Uptime::now() + Duration::from_secs(9),
             "다른 답을 받았는데 처음 답의 일정대로 갱신합니다"
         );
         assert_eq!(entry.hits, 2);
@@ -597,8 +597,8 @@ mod tests {
         whole(&layer).put(
             key("unasked.test"),
             PrefetchEntry {
-                refresh_at: Instant::now(),
-                expires_at: Instant::now(),
+                refresh_at: Uptime::now(),
+                expires_at: Uptime::now(),
                 hits: 0,
                 request: query("unasked.test", RecordType::A),
             },
@@ -611,7 +611,7 @@ mod tests {
         let refreshed = || {
             whole(&layer)
                 .peek(&key("unasked.test"))
-                .is_some_and(|entry| entry.refresh_at > Instant::now())
+                .is_some_and(|entry| entry.refresh_at > Uptime::now())
         };
         for _ in 0..100 {
             if refreshed() {

@@ -1,8 +1,9 @@
 //! RFC 8020: answers names below an NXDOMAIN name with a synthesized NXDOMAIN.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use onetdns_core::Uptime;
 use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
 use super::{
@@ -14,7 +15,7 @@ use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
 #[derive(Clone)]
 struct BelowNxEntry {
-    expiry: Instant,
+    expiry: Uptime,
     /// Copied as is into synthesized answers.
     proof: Arc<[Record]>,
 }
@@ -53,7 +54,7 @@ impl BelowNxdomainLayer {
     fn ancestor_nx(&self, qname: &Name, qclass: DnsClass) -> Option<BelowNxEntry> {
         let mut key = [0u8; 257];
         let key = name_class_key(qname, qclass, &mut key)?;
-        let now = Instant::now();
+        let now = Uptime::now();
         for start in suffix_starts(key).skip(1) {
             let ancestor = &key[start..];
             if ancestor[0] == 0 {
@@ -172,7 +173,7 @@ impl Resolver for BelowNxdomainLayer {
             m.header.authentic_data = true;
             let ttl = entry
                 .expiry
-                .saturating_duration_since(Instant::now())
+                .saturating_duration_since(Uptime::now())
                 .as_secs() as u32;
             let dnssec_ok = req
                 .opt()
@@ -235,7 +236,7 @@ impl BelowNxdomainLayer {
                     return;
                 };
                 let entry = BelowNxEntry {
-                    expiry: Instant::now() + Duration::from_secs(u64::from(ttl)),
+                    expiry: Uptime::now() + Duration::from_secs(u64::from(ttl)),
                     proof: proof.into(),
                 };
                 let bytes = entry.footprint();
@@ -251,7 +252,7 @@ mod tests {
     use crate::resolver::layers::test_support::*;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
@@ -268,7 +269,7 @@ mod tests {
         layer.nx.insert(
             key,
             BelowNxEntry {
-                expiry: Instant::now() + Duration::from_secs(60),
+                expiry: Uptime::now() + Duration::from_secs(60),
                 proof: Arc::from(vec![soa_record("example")]),
             },
             0,
@@ -521,7 +522,7 @@ mod tests {
                 .ttl,
             5
         );
-        assert!(entry.expiry <= Instant::now() + Duration::from_secs(5));
+        assert!(entry.expiry <= Uptime::now() + Duration::from_secs(5));
     }
 
     #[test]

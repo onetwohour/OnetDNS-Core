@@ -1,9 +1,7 @@
 //! How long cached state lives: the TTL it came with, capped by the configured maximum.
 
-use std::time::Instant;
-
 #[derive(Clone, Copy)]
-/// In monotonic process milliseconds, so a system clock change does not skew expiry.
+/// In [`cache_now_millis`] milliseconds.
 pub(crate) struct TtlLifetime {
     expires_at_millis: u64,
 }
@@ -41,14 +39,9 @@ impl TtlLifetime {
     }
 }
 
-/// Monotonic, unaffected by system clock changes.
+/// Since boot, so setting the system clock does not move expiry and a sleep counts toward it.
 pub(crate) fn cache_now_millis() -> u64 {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    EPOCH
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
+    onetdns_core::uptime().as_millis() as u64
 }
 
 pub(crate) fn min_optional_ttl(left: Option<u32>, right: Option<u32>) -> Option<u32> {
@@ -69,6 +62,17 @@ mod tests {
 
     use crate::testing::name_key;
     use crate::Recursor;
+
+    #[test]
+    fn cache_time_is_uptime_in_milliseconds() {
+        let before = onetdns_core::uptime().as_millis();
+        let now = u128::from(cache_now_millis());
+        let after = onetdns_core::uptime().as_millis();
+        assert!(
+            (before..=after).contains(&now),
+            "재귀 캐시의 시각이 부팅 이후 밀리초가 아닙니다: {now}, 앞뒤 {before}..{after}"
+        );
+    }
 
     #[test]
     fn configured_max_ttl_bounds_every_recursive_cache() {

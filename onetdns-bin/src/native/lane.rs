@@ -377,7 +377,7 @@ impl NativeServer {
                         &w.buf,
                         f.wire_tag(filter),
                         &log_answers,
-                        std::time::Instant::now(),
+                        onetdns_core::Uptime::now(),
                     );
                 }
             }

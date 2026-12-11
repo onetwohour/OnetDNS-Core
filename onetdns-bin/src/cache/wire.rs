@@ -9,9 +9,8 @@
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicU32, Ordering};
-use std::sync::OnceLock;
-use std::time::Instant;
 
+use onetdns_core::Uptime;
 use onetdns_proto::{Message, Writer};
 
 /// Longest cache key the wire lane handles without allocating; the same as the structured cache's
@@ -258,8 +257,7 @@ pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
 /// Header of one block holding the response bytes, TTL table, and logged answers together, so a cache
 /// entry is one allocation.
 struct WireAllocation {
-    /// Nanoseconds since the process epoch.
-    inserted_nanos: i64,
+    inserted: Uptime,
 
     /// Filter and config generation at storage.
     filter_tag: usize,
@@ -322,7 +320,7 @@ impl Drop for WireEntry {
 impl WireEntry {
     fn allocate_with(
         storage_len: usize,
-        inserted: Instant,
+        inserted: Uptime,
         filter_tag: usize,
         lifetime_secs: u32,
         wire_len: u16,
@@ -341,7 +339,7 @@ impl WireEntry {
         // SAFETY: `pointer` is a fresh allocation sized and aligned for the header.
         unsafe {
             pointer.as_ptr().write(WireAllocation {
-                inserted_nanos: wire_timestamp_nanos(inserted),
+                inserted,
                 filter_tag,
                 refs: AtomicU32::new(1),
                 storage_len: storage_len_u32,
@@ -418,8 +416,9 @@ impl WireEntry {
         &self.storage()[self.ttl_metadata_end()..]
     }
 
-    pub(crate) fn elapsed_secs(&self, now: Instant) -> u32 {
-        u32::try_from(wire_elapsed_secs(self.header().inserted_nanos, now)).unwrap_or(u32::MAX)
+    pub(crate) fn elapsed_secs(&self, now: Uptime) -> u32 {
+        let elapsed = now.saturating_duration_since(self.header().inserted);
+        u32::try_from(elapsed.as_secs()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn is_expired_at(&self, elapsed_secs: u32) -> bool {
@@ -427,7 +426,7 @@ impl WireEntry {
     }
 
     /// None once expired.
-    pub(crate) fn remaining_lifetime(&self, now: Instant) -> Option<u32> {
+    pub(crate) fn remaining_lifetime(&self, now: Uptime) -> Option<u32> {
         let header = self.header();
         let elapsed = self.elapsed_secs(now);
         let remaining = header.lifetime_secs.saturating_sub(elapsed);
@@ -482,46 +481,6 @@ impl WireEntry {
     }
 }
 
-const NANOS_PER_SEC: i64 = 1_000_000_000;
-
-/// Signed, so a time before the epoch still fits when an entry is made before the first call fixes
-/// the epoch.
-fn wire_timestamp_nanos(now: Instant) -> i64 {
-    /// The first time the process asked; all timestamps count from it.
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    let epoch = *EPOCH.get_or_init(|| now);
-    if now >= epoch {
-        duration_nanos(now.saturating_duration_since(epoch))
-    } else {
-        -duration_nanos(epoch.saturating_duration_since(now))
-    }
-}
-
-/// Saturates on overflow.
-fn duration_nanos(duration: std::time::Duration) -> i64 {
-    let secs = duration.as_secs();
-    if secs > i64::MAX as u64 / NANOS_PER_SEC as u64 {
-        return i64::MAX;
-    }
-    let nanos = secs * NANOS_PER_SEC as u64 + u64::from(duration.subsec_nanos());
-    i64::try_from(nanos).unwrap_or(i64::MAX)
-}
-
-/// Either side at the saturated maximum counts as expired; computing with an overflowed value would
-/// keep an expired entry alive forever.
-fn wire_elapsed_secs_at(inserted_nanos: i64, now_nanos: i64) -> u64 {
-    if inserted_nanos.unsigned_abs() == i64::MAX as u64
-        || now_nanos.unsigned_abs() == i64::MAX as u64
-    {
-        return u64::MAX;
-    }
-    now_nanos.saturating_sub(inserted_nanos).max(0) as u64 / NANOS_PER_SEC as u64
-}
-
-fn wire_elapsed_secs(inserted_nanos: i64, now: Instant) -> u64 {
-    wire_elapsed_secs_at(inserted_nanos, wire_timestamp_nanos(now))
-}
-
 fn wire_allocation_layout(storage_len: usize) -> Option<Layout> {
     let size = std::mem::size_of::<WireAllocation>().checked_add(storage_len)?;
     Layout::from_size_align(size, std::mem::align_of::<WireAllocation>()).ok()
@@ -549,7 +508,7 @@ impl WireEntryFactory {
         response_wire: &[u8],
         filter_tag: usize,
         log_answers: &[u8],
-        now: Instant,
+        now: Uptime,
         lifetime_cap: u32,
     ) -> Option<WireEntry> {
         if self.min_ttl != 0 {
@@ -610,7 +569,7 @@ impl WireEntryFactory {
         response_wire: &[u8],
         filter_tag: usize,
         log_answers: &[u8],
-        now: Instant,
+        now: Uptime,
     ) -> Option<WireEntry> {
         if response_wire.len() < 12
             || response_wire[2] & 0x02 != 0
@@ -734,33 +693,32 @@ mod tests {
     }
 
     #[test]
-    /// The compact timestamp keeps expiry boundaries and leans toward expired on overflow.
-    fn compact_timestamp_preserves_ttl_boundaries_and_fails_closed() {
-        let inserted = 123_456_789;
+    /// An age keeps the TTL boundaries, never runs backwards, and past the clock's end counts as
+    /// expired.
+    fn entry_age_keeps_ttl_boundaries_and_fails_closed() {
+        let request = Message::query(7, Name::from_str("age.example").unwrap(), RecordType::A);
+        let inserted = Uptime::now();
+        let entry = WireEntryFactory::new(0, 86_400)
+            .prepare(&response_wire(&request, 300), 1, &[], inserted, u32::MAX)
+            .unwrap();
         assert_eq!(
-            wire_elapsed_secs_at(inserted, inserted + 5 * NANOS_PER_SEC - 1),
+            entry.elapsed_secs(inserted + Duration::from_nanos(4_999_999_999)),
             4,
             "TTL 경계 직전에는 아직 다음 초로 넘어가면 안 됩니다"
         );
         assert_eq!(
-            wire_elapsed_secs_at(inserted, inserted + 5 * NANOS_PER_SEC),
+            entry.elapsed_secs(inserted + Duration::from_secs(5)),
             5,
             "정확한 TTL 경계에서는 만료 초에 도달해야 합니다"
         );
         assert_eq!(
-            wire_elapsed_secs_at(inserted, inserted - 1),
+            entry.elapsed_secs(inserted - Duration::from_nanos(1)),
             0,
-            "호출자가 더 이른 Instant를 넘겨도 수명을 늘리지 않습니다"
+            "저장한 때보다 이른 시각을 넘겨도 수명을 늘리지 않습니다"
         );
-        assert_eq!(
-            wire_elapsed_secs_at(inserted, i64::MAX),
-            u64::MAX,
-            "단조시계 표현 범위를 넘기면 캐시를 보수적으로 만료합니다"
-        );
-        assert_eq!(
-            wire_elapsed_secs_at(-i64::MAX, -i64::MAX),
-            u64::MAX,
-            "기준점보다 이른 방향의 범위 초과도 보수적으로 만료합니다"
+        assert!(
+            entry.is_expired_at(entry.elapsed_secs(inserted + Duration::MAX)),
+            "시계 범위를 넘긴 시각에서는 캐시를 만료해야 합니다"
         );
     }
 
@@ -907,7 +865,7 @@ mod tests {
         let scanned = scan_query(&request_wire).unwrap();
         let wire = response_wire(&request, 300);
 
-        let t0 = Instant::now();
+        let t0 = Uptime::now();
         let entry = WireEntryFactory::new(0, 86_400)
             .prepare(&wire, 1, b"answers", t0, u32::MAX)
             .expect("저장 가능한 wire 응답");
@@ -943,7 +901,7 @@ mod tests {
         let request = Message::query(7, Name::from_str("clone.example").unwrap(), RecordType::A);
         let wire = response_wire(&request, 300);
         let entry = WireEntryFactory::new(0, 86_400)
-            .prepare(&wire, 7, b"answers", Instant::now(), u32::MAX)
+            .prepare(&wire, 7, b"answers", Uptime::now(), u32::MAX)
             .unwrap();
         let survivor = entry.clone();
         assert!(WireEntry::ptr_eq(&entry, &survivor));
@@ -969,7 +927,7 @@ mod tests {
     fn zero_max_ttl_disables_wire_storage() {
         let request = Message::query(7, Name::from_str("host.example").unwrap(), RecordType::A);
         let wire = response_wire(&request, 300);
-        let now = Instant::now();
+        let now = Uptime::now();
 
         assert!(
             WireEntryFactory::new(0, 0)
@@ -985,7 +943,7 @@ mod tests {
         let request_wire = request.try_encode().unwrap();
         let scanned = scan_query(&request_wire).unwrap();
         let wire = response_wire(&request, 300);
-        let now = Instant::now();
+        let now = Uptime::now();
         let entry = WireEntryFactory::new(0, 5)
             .prepare(&wire, 0, &[], now, u32::MAX)
             .expect("wire 항목 생성");
@@ -1004,7 +962,7 @@ mod tests {
         let request_wire = request.try_encode().unwrap();
         let scanned = scan_query(&request_wire).unwrap();
         let wire = response_wire(&request, 300);
-        let now = Instant::now();
+        let now = Uptime::now();
         let entry = WireEntryFactory::new(0, 86_400)
             .prepare(&wire, 0, &[], now, 5)
             .expect("구조화 캐시 수명으로 제한된 wire 항목");
@@ -1030,7 +988,7 @@ mod tests {
         let request = Message::query(3, Name::from_str("ttl.example").unwrap(), RecordType::A);
         let wire = response_wire(&request, 5);
 
-        let t0 = Instant::now();
+        let t0 = Uptime::now();
         let entry = WireEntryFactory::new(0, 86_400)
             .prepare(&wire, 1, &[], t0, u32::MAX)
             .unwrap();
@@ -1049,7 +1007,7 @@ mod tests {
         negative.header.response = true;
         negative.header.rcode = 3;
         let factory = WireEntryFactory::new(0, 86_400);
-        let t0 = Instant::now();
+        let t0 = Uptime::now();
         assert!(
             factory
                 .prepare(&negative.try_encode().unwrap(), 1, &[], t0, u32::MAX,)
@@ -1084,7 +1042,7 @@ mod tests {
         let request_wire = request.try_encode().unwrap();
         let scanned = scan_query(&request_wire).unwrap();
         let response = response_wire(&request, 300);
-        let now = Instant::now();
+        let now = Uptime::now();
         struct Noop;
         impl crate::native::Resolver for Noop {
             fn resolve(&self, _request: &Message) -> Option<Message> {
@@ -1139,10 +1097,11 @@ mod tests {
         }
         let scan_get = t.elapsed().as_nanos() as f64 / iters as f64;
 
+        // What a round of requests pays to read both clocks.
         let t = Instant::now();
         for _ in 0..iters {
-            sink =
-                sink.wrapping_add(black_box(Instant::now()).duration_since(now).as_nanos() as u64);
+            let read = black_box(onetdns_runtime::Now::read());
+            sink = sink.wrapping_add(read.uptime.saturating_duration_since(now).as_nanos() as u64);
         }
         let clock = t.elapsed().as_nanos() as f64 / iters as f64;
 
@@ -1164,7 +1123,7 @@ mod tests {
             response_wire(&req, 300)
         };
         let factory = WireEntryFactory::new(0, 3600);
-        let now = Instant::now();
+        let now = Uptime::now();
         let mut rng = Rng::new(0x0BAD_F00D_1234_5678);
         for i in 0..20_000u32 {
             let b = match i % 3 {
