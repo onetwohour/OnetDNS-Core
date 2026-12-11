@@ -352,48 +352,55 @@ fn explain_reports_stage_and_matched() {
     assert!(matches!(def.verdict, FilterVerdict::Allow));
 }
 
+const LIST: &str = "https://lists.example/malware.txt";
+
+/// Parts with `lines` as one subscribed list, and `user` rules entered by hand.
+fn from_list(lines: &[&str], user: &[&str]) -> EngineParts {
+    let lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    crate::loader::load_parts_with_subscriptions(
+        &[] as &[std::path::PathBuf],
+        &[] as &[std::path::PathBuf],
+        &[crate::loader::SubscriptionSource {
+            name: LIST,
+            rules: crate::loader::SubscriptionRules::Lines(&lines),
+        }],
+        user,
+        &[],
+    )
+    .unwrap()
+}
+
 #[test]
 /// Building the engine freezes lists into automata, so sources must survive freezing. Rules
 /// entered by hand are not a list and have no source.
 fn explain_reports_source_list_after_freezing() {
-    let lines = vec![
-        "||listed.example^".to_string(),
-        "@@||ok.listed.example^".to_string(),
-        "||hidden.example^$dnsrewrite=NORESPONSE".to_string(),
-    ];
-    let parts = crate::loader::load_parts_with_subscriptions(
-        &[] as &[std::path::PathBuf],
-        &[] as &[std::path::PathBuf],
-        &[crate::loader::SubscriptionSource {
-            name: "https://lists.example/malware.txt",
-            rules: crate::loader::SubscriptionRules::Lines(&lines),
-        }],
+    let parts = from_list(
+        &[
+            "||listed.example^",
+            "@@||ok.listed.example^",
+            "||hidden.example^$dnsrewrite=NORESPONSE",
+        ],
         &["||typed.example^"],
-        &[],
-    )
-    .unwrap();
+    );
     let eng = engine_with(parts);
 
     let listed = eng.explain(&name("a.listed.example."), RecordType::A, &client());
     assert_eq!(listed.stage, MatchStage::Block);
+    assert_eq!(listed.source.as_deref(), Some(LIST));
+    let logged = eng.verdict_with_rule(&name("a.listed.example."), RecordType::A, &client());
     assert_eq!(
-        listed.source.as_deref(),
-        Some("https://lists.example/malware.txt")
+        logged.source.as_deref(),
+        Some(LIST),
+        "질의 기록에도 같은 목록이 출처로 남아야 합니다"
     );
 
     let allowed = eng.explain(&name("ok.listed.example."), RecordType::A, &client());
     assert_eq!(allowed.stage, MatchStage::Allow);
-    assert_eq!(
-        allowed.source.as_deref(),
-        Some("https://lists.example/malware.txt")
-    );
+    assert_eq!(allowed.source.as_deref(), Some(LIST));
 
     let hidden = eng.explain(&name("a.hidden.example."), RecordType::A, &client());
     assert_eq!(hidden.stage, MatchStage::NoResponse);
-    assert_eq!(
-        hidden.source.as_deref(),
-        Some("https://lists.example/malware.txt")
-    );
+    assert_eq!(hidden.source.as_deref(), Some(LIST));
 
     let typed = eng.explain(&name("typed.example."), RecordType::A, &client());
     assert_eq!(typed.stage, MatchStage::Block);
@@ -401,6 +408,65 @@ fn explain_reports_source_list_after_freezing() {
 
     let unmatched = eng.explain(&name("other.example."), RecordType::A, &client());
     assert!(unmatched.source.is_none());
+}
+
+#[test]
+/// A `$dnsrewrite` rule an exception lifts does not answer, so when an RPZ trigger or a local zone
+/// answers at its stage, the list of the lifted rule is not the source.
+fn explain_names_the_list_of_the_rule_that_answered() {
+    let mut parts = from_list(
+        &[
+            "||lifted.example^$dnsrewrite=NXDOMAIN",
+            "@@||lifted.example^$dnsrewrite",
+            "||zoned.example^$dnsrewrite=REFUSED",
+            "@@||zoned.example^$dnsrewrite",
+        ],
+        &[],
+    );
+    crate::parse_rpz_text("lifted.example CNAME .\n", &mut parts);
+    parts
+        .local_zones
+        .insert("zoned.example", LocalZoneAction::Refuse)
+        .unwrap();
+    let eng = engine_with(parts);
+
+    for (asked, stage) in [
+        ("lifted.example", MatchStage::Block),
+        ("zoned.example", MatchStage::Refuse),
+    ] {
+        let found = eng.explain(&name(asked), RecordType::A, &client());
+        assert_eq!(
+            (found.stage, found.matched.as_deref()),
+            (stage, Some(asked))
+        );
+        assert_eq!(
+            found.source, None,
+            "예외로 거둔 규칙의 목록을 출처로 보이면 안 됩니다: {asked}"
+        );
+    }
+}
+
+#[test]
+/// A `$dnsrewrite` rule counts once for each query it answers, and not at all when an exception
+/// lifts it.
+fn a_dnsrewrite_rule_counts_only_the_queries_it_answers() {
+    let parts = from_list(
+        &[
+            "||gone.example^$dnsrewrite=NXDOMAIN",
+            "||lifted.example^$dnsrewrite=NXDOMAIN",
+            "@@||lifted.example^$dnsrewrite",
+        ],
+        &[],
+    );
+    let engine = engine_with(parts).with_hit_tracking(true);
+    for asked in ["gone.example.", "a.gone.example.", "lifted.example."] {
+        engine.verdict(&name(asked), RecordType::A, &client());
+    }
+    assert_eq!(
+        engine.top_rule_hits(10),
+        vec![("gone.example".to_string(), 2)],
+        "답한 규칙은 질의마다 한 번 세고, 예외로 거둔 규칙은 세지 않아야 합니다"
+    );
 }
 
 #[test]

@@ -192,11 +192,11 @@ impl RpzQnames {
     fn pick<'a>(&'a self, normalized: &'a str) -> Option<RpzTrigger<'a>> {
         let ((owner, at), wildcard) = self
             .exact
-            .matched_with_source(normalized)
+            .find(normalized, false)
             .map(|found| (found, false))
             .or_else(|| {
                 let (_, parent) = normalized.split_once('.')?;
-                Some((self.wildcard.matched_with_source(parent)?, true))
+                Some((self.wildcard.find(parent, false)?, true))
             })?;
         let verdict = self.actions.get(at as usize)?;
         Some(RpzTrigger {

@@ -36,12 +36,29 @@ impl FilterEngine for BlockEngine {
         };
 
         let (verdict, stage, matched) = self.classify(&key, qtype, client, false);
-        let source = matched.and_then(|_| self.source_name(stage, &key));
         FilterExplanation {
             verdict,
             stage,
-            matched: matched.map(String::from),
-            source,
+            matched: matched.map(|m| m.rule.to_string()),
+            source: matched.and_then(|m| self.source_name(m.source)),
+        }
+    }
+}
+
+/// The rule behind a verdict and the list it came from.
+#[derive(Clone, Copy)]
+struct Matched<'a> {
+    rule: &'a str,
+    /// NO_SOURCE for a rule from no list.
+    source: u32,
+}
+
+impl<'a> Matched<'a> {
+    /// A rule whose list is not kept, such as a regex, a local zone, or an RPZ trigger.
+    fn unlisted(rule: &'a str) -> Self {
+        Self {
+            rule,
+            source: NO_SOURCE,
         }
     }
 }
@@ -123,33 +140,16 @@ impl BlockEngine {
         FilterExplanation {
             verdict,
             stage,
-            matched: matched.map(String::from),
-            source: matched.and_then(|_| self.source_name(stage, &key)),
+            matched: matched.map(|m| m.rule.to_string()),
+            source: matched.and_then(|m| self.source_name(m.source)),
         }
     }
 
-    /// The list that held the rule behind the verdict, looked up in the set that stage checks.
-    /// Stages without list sources, such as regexes, local zones, and client rules, answer None.
-    /// Diagnostic path only.
-    fn source_name(&self, stage: MatchStage, key: &str) -> Option<String> {
-        let p = &self.parts;
-        let (set, rewrite_set) = match stage {
-            MatchStage::Block => (&p.block, Some(&p.rewrite_nxdomain)),
-            MatchStage::ImportantBlock => (&p.block_important, None),
-            MatchStage::Allow => (&p.allow, None),
-            MatchStage::ImportantAllow => (&p.allow_important, None),
-            MatchStage::NoResponse => (&p.no_response, None),
-            MatchStage::Refuse => (&p.refuse, Some(&p.rewrite_refuse)),
-            MatchStage::NoData => (&p.rewrite_nodata, None),
-            _ => return None,
-        };
-        let id = set
-            .source_of(key)
-            .or_else(|| rewrite_set.and_then(|set| set.source_of(key)))?;
-        if id == NO_SOURCE {
+    fn source_name(&self, source: u32) -> Option<String> {
+        if source == NO_SOURCE {
             return None;
         }
-        p.sources.get(id as usize).cloned()
+        self.parts.sources.get(source as usize).cloned()
     }
 
     /// Walks the priority ladder; the core of the engine. The order is client policy, RPZ, client
@@ -173,7 +173,7 @@ impl BlockEngine {
         qtype: RecordType,
         client: &ClientInfo,
         count: bool,
-    ) -> (FilterVerdict, MatchStage, Option<&'a str>) {
+    ) -> (FilterVerdict, MatchStage, Option<Matched<'a>>) {
         let p = &self.parts;
         // Only the most specific local zone applies to a name, so it is looked up once whichever
         // stage uses it.
@@ -216,7 +216,7 @@ impl BlockEngine {
             return (
                 rule.verdict.clone(),
                 MatchStage::RpzClientIp,
-                Some(&rule.display),
+                Some(Matched::unlisted(&rule.display)),
             );
         }
 
@@ -245,14 +245,14 @@ impl BlockEngine {
                 return (
                     FilterVerdict::Allow,
                     MatchStage::ClientRuleAllow,
-                    rule_key(&p.client_rules[i]),
+                    rule_key(&p.client_rules[i]).map(Matched::unlisted),
                 );
             }
             if let Some(i) = block {
                 return (
                     FilterVerdict::Block(self.default_block),
                     MatchStage::ClientRuleBlock,
-                    rule_key(&p.client_rules[i]),
+                    rule_key(&p.client_rules[i]).map(Matched::unlisted),
                 );
             }
         }
@@ -261,7 +261,11 @@ impl BlockEngine {
             return (FilterVerdict::Allow, MatchStage::ImportantAllow, Some(m));
         }
         if let Some(m) = self.regex_allow_important.find(key) {
-            return (FilterVerdict::Allow, MatchStage::ImportantAllow, Some(m));
+            return (
+                FilterVerdict::Allow,
+                MatchStage::ImportantAllow,
+                Some(Matched::unlisted(m)),
+            );
         }
 
         let rpz = p.rpz_qnames.lookup(key);
@@ -288,7 +292,7 @@ impl BlockEngine {
             return (
                 FilterVerdict::Block(self.default_block),
                 MatchStage::ImportantBlock,
-                Some(m),
+                Some(Matched::unlisted(m)),
             );
         }
 
@@ -317,7 +321,7 @@ impl BlockEngine {
             return (
                 FilterVerdict::Block(BlockResponse::Refused),
                 MatchStage::Refuse,
-                Some(zone),
+                Some(Matched::unlisted(zone)),
             );
         }
 
@@ -350,7 +354,7 @@ impl BlockEngine {
             return (
                 FilterVerdict::Rewrite(t.clone()),
                 MatchStage::Rewrite,
-                Some(zone),
+                Some(Matched::unlisted(zone)),
             );
         }
         if let Some((zone, LocalZoneAction::Static(data))) = local_zone_of(key) {
@@ -360,7 +364,7 @@ impl BlockEngine {
                 StaticAnswer::NoData => FilterVerdict::Block(BlockResponse::NoData),
                 StaticAnswer::NxDomain => FilterVerdict::Block(BlockResponse::NxDomain),
             };
-            return (verdict, MatchStage::Rewrite, Some(zone));
+            return (verdict, MatchStage::Rewrite, Some(Matched::unlisted(zone)));
         }
         if let Some((pattern, _, t)) = self
             .regex_rewrites
@@ -370,7 +374,7 @@ impl BlockEngine {
             return (
                 FilterVerdict::Rewrite(t.clone()),
                 MatchStage::Rewrite,
-                Some(pattern),
+                Some(Matched::unlisted(pattern)),
             );
         }
 
@@ -381,7 +385,11 @@ impl BlockEngine {
             return self.rpz_answer(trigger, count);
         }
         if let Some(m) = self.regex_allow.find(key) {
-            return (FilterVerdict::Allow, MatchStage::RegexAllow, Some(m));
+            return (
+                FilterVerdict::Allow,
+                MatchStage::RegexAllow,
+                Some(Matched::unlisted(m)),
+            );
         }
         for (excluded, set) in &p.typed_allow_except {
             if !excluded.contains(&qtype) {
@@ -399,12 +407,20 @@ impl BlockEngine {
         }
         for (excluded, pattern, re) in &self.regex_typed_allow_except {
             if !excluded.contains(&qtype) && re.is_match(key) {
-                return (FilterVerdict::Allow, MatchStage::RegexAllow, Some(pattern));
+                return (
+                    FilterVerdict::Allow,
+                    MatchStage::RegexAllow,
+                    Some(Matched::unlisted(pattern)),
+                );
             }
         }
         for (t, pattern, re) in &self.regex_typed_allow {
             if *t == qtype && re.is_match(key) {
-                return (FilterVerdict::Allow, MatchStage::RegexAllow, Some(pattern));
+                return (
+                    FilterVerdict::Allow,
+                    MatchStage::RegexAllow,
+                    Some(Matched::unlisted(pattern)),
+                );
             }
         }
 
@@ -430,14 +446,14 @@ impl BlockEngine {
             return (
                 FilterVerdict::Block(self.default_block),
                 MatchStage::Block,
-                Some(zone),
+                Some(Matched::unlisted(zone)),
             );
         }
         if let Some(m) = self.regex_block.find(key) {
             return (
                 FilterVerdict::Block(self.default_block),
                 MatchStage::RegexBlock,
-                Some(m),
+                Some(Matched::unlisted(m)),
             );
         }
         if let Some(m) = self.coded_regex(&self.regex_nxdomain, key, RewriteValue::NxDomain) {
@@ -474,7 +490,7 @@ impl BlockEngine {
                 return (
                     FilterVerdict::Block(self.default_block),
                     MatchStage::TypedBlock,
-                    Some(pattern),
+                    Some(Matched::unlisted(pattern)),
                 );
             }
         }
@@ -483,7 +499,7 @@ impl BlockEngine {
                 return (
                     FilterVerdict::Block(self.default_block),
                     MatchStage::TypedBlock,
-                    Some(pattern),
+                    Some(Matched::unlisted(pattern)),
                 );
             }
         }
@@ -498,15 +514,15 @@ impl BlockEngine {
         key: &'a str,
         code: RewriteValue,
         count: bool,
-    ) -> Option<&'a str> {
-        let found = set.matched(key)?;
+    ) -> Option<Matched<'a>> {
+        let (rule, source) = set.find(key, false)?;
         if self.rewrite_exceptions.lift(key, |v| *v == code) {
             return None;
         }
         if count {
             set.hit(key);
         }
-        Some(found)
+        Some(Matched { rule, source })
     }
 
     /// The answer of an RPZ trigger at the stage that takes its action. Cold, so that the checks
@@ -516,7 +532,7 @@ impl BlockEngine {
         &self,
         trigger: &RpzTrigger<'a>,
         count: bool,
-    ) -> (FilterVerdict, MatchStage, Option<&'a str>) {
+    ) -> (FilterVerdict, MatchStage, Option<Matched<'a>>) {
         if count {
             self.parts.rpz_qnames.record_hit(trigger);
         }
@@ -524,7 +540,11 @@ impl BlockEngine {
             MatchStage::Block => FilterVerdict::Block(self.default_block),
             _ => trigger.verdict.clone(),
         };
-        (verdict, trigger.stage, Some(trigger.owner))
+        (
+            verdict,
+            trigger.stage,
+            Some(Matched::unlisted(trigger.owner)),
+        )
     }
 
     /// The same for the regexes of such rules.
@@ -533,20 +553,18 @@ impl BlockEngine {
         regexes: &'a RegexMatcher,
         key: &str,
         code: RewriteValue,
-    ) -> Option<&'a str> {
+    ) -> Option<Matched<'a>> {
         regexes
             .find(key)
             .filter(|_| !self.rewrite_exceptions.lift(key, |v| *v == code))
+            .map(Matched::unlisted)
     }
 
     #[inline]
     /// Counts the hit when `count` is set.
-    fn lookup<'a>(&'a self, set: &'a DomainSet, key: &'a str, count: bool) -> Option<&'a str> {
-        if count {
-            set.hit(key)
-        } else {
-            set.matched(key)
-        }
+    fn lookup<'a>(&'a self, set: &'a DomainSet, key: &'a str, count: bool) -> Option<Matched<'a>> {
+        let (rule, source) = set.find(key, count)?;
+        Some(Matched { rule, source })
     }
 }
 

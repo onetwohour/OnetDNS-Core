@@ -263,24 +263,28 @@ impl DomainSet {
     }
 
     pub fn source_of(&self, normalized: &str) -> Option<u32> {
-        self.matched_with_source(normalized)
-            .map(|(_, source)| source)
+        self.find(normalized, false).map(|(_, source)| source)
     }
 
-    /// The matching rule's name and source from one lookup.
-    pub(super) fn matched_with_source<'a>(&self, normalized: &'a str) -> Option<(&'a str, u32)> {
+    /// The matching rule's name and source from one lookup, counting the hit when `count` is set.
+    /// Inline, so that a miss costs the rule ladder one call per set.
+    #[inline(always)]
+    pub(super) fn find<'a>(&self, normalized: &'a str, count: bool) -> Option<(&'a str, u32)> {
         let found = self.matched_kv(normalized)?;
-        let source = match found.compact_index {
-            Some(index) if found.is_exact => self.exact_compact.source(index)?,
-            Some(index) => self.suffix_compact.source(index)?,
-            None => found.source,
-        };
-        Some((found.key, source))
+        if count {
+            self.count_hit(&found);
+        }
+        Some((found.key, found.source))
     }
 
     /// Also counts the hit.
     pub fn hit<'a>(&self, normalized: &'a str) -> Option<&'a str> {
-        let found = self.matched_kv(normalized)?;
+        self.find(normalized, true).map(|(key, _)| key)
+    }
+
+    /// Out of line, so that a lookup that counts nothing does not save the registers counting uses.
+    #[inline(never)]
+    fn count_hit(&self, found: &DomainMatch<'_>) {
         let counters = if found.is_exact {
             self.exact_hits.as_ref()
         } else {
@@ -289,7 +293,6 @@ impl DomainSet {
         if let Some(counters) = counters {
             counters.increment(found.compact_index, found.key);
         }
-        Some(found.key)
     }
 
     /// Exact match first, then the longest suffix. Suffixes match only at label boundaries;
@@ -339,8 +342,7 @@ impl DomainSet {
     fn compact_match<'a>(found: CompactMatch<'a>, is_exact: bool) -> DomainMatch<'a> {
         DomainMatch {
             key: found.key,
-
-            source: NO_SOURCE,
+            source: found.source,
             is_exact,
             compact_index: Some(found.index),
         }

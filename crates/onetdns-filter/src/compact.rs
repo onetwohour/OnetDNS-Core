@@ -43,6 +43,7 @@ pub(crate) struct CompactDomainMap {
 pub(crate) struct CompactMatch<'a> {
     pub(crate) key: &'a str,
     pub(crate) index: usize,
+    pub(crate) source: u32,
 }
 
 impl CompactDomainMap {
@@ -185,8 +186,8 @@ impl CompactDomainMap {
 
     fn matched_entry<'a>(&self, rank: u32, key: &'a str) -> Option<CompactMatch<'a>> {
         let index = rank as usize;
-        self.sources.get(index)?;
-        Some(CompactMatch { key, index })
+        let source = self.sources.get(index)?;
+        Some(CompactMatch { key, index, source })
     }
 
     /// Reads the name from the end and advances one edge. Returns the next state, the summed rank,
