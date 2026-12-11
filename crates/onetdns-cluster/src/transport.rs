@@ -42,15 +42,31 @@ pub struct Peer {
     pub public_key: [u8; 32],
 }
 
-/// What the replicated log changes. An error from any of these stops Raft on this node.
+/// What the replicated log changes.
 pub trait StateMachine: Send + 'static {
-    fn apply(&mut self, entry: &[u8]) -> Result<(), String>;
+    fn apply(&mut self, entry: &[u8]) -> Result<(), ApplyError>;
 
-    /// Stands in for every entry applied so far.
+    /// Stands in for every entry applied so far. An error stops Raft on this node.
     fn snapshot(&self) -> Result<Vec<u8>, String>;
 
     /// Replaces the state with a snapshot another node took.
-    fn install(&mut self, snapshot: &[u8]) -> Result<(), String>;
+    fn install(&mut self, snapshot: &[u8]) -> Result<(), ApplyError>;
+}
+
+/// Why a state machine did not take an entry or a snapshot.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ApplyError {
+    /// Its owner is stopping this node. The node stops too, and what it did not take applies when
+    /// it starts again.
+    Stopping,
+    /// Raft stops on this node until it starts again.
+    Failed(String),
+}
+
+impl From<String> for ApplyError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
 }
 
 /// A node that has not started.
@@ -222,7 +238,7 @@ impl Shared {
         self.stopped.load(Ordering::Acquire)
     }
 
-    /// Waits until every proposal has its answer and the log is applied.
+    /// Waits until every proposal has its answer and the log is applied, or the node stops.
     fn drain(&self) {
         let deadline = Instant::now() + PROPOSAL_TIMEOUT;
         loop {
@@ -230,7 +246,7 @@ impl Shared {
             let pending = self.proposals.pending();
             let node = self.node.lock_recover();
             let (id, applied, last) = (node.id(), node.last_applied(), node.last_index());
-            if node.fatal_error().is_some() || (pending == 0 && applied >= last) {
+            if self.stopped() || node.fatal_error().is_some() || (pending == 0 && applied >= last) {
                 return;
             }
             drop(node);
@@ -249,12 +265,17 @@ impl Shared {
         }
     }
 
-    fn stop(&self) {
+    /// Tells every thread to stop, without waiting for them.
+    fn halt(&self) {
         self.stopped.store(true, Ordering::Release);
         self.progress.signal();
         for outbox in self.outboxes.values() {
             outbox.wake();
         }
+    }
+
+    fn stop(&self) {
+        self.halt();
         self.threads.join();
     }
 }

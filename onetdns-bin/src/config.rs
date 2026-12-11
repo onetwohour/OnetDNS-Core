@@ -10,6 +10,9 @@ pub(crate) mod edit;
 pub(crate) mod keys;
 /// Checks a config against this machine before use.
 pub(crate) mod preflight;
+mod write_lock;
+
+pub(crate) use write_lock::{config_write_lock, ConfigWriteGuard};
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -236,12 +239,6 @@ pub(crate) fn changed_config_keys(current: &str, proposed: &str) -> Result<Vec<S
     Ok(keys)
 }
 
-/// Serializes config file edits.
-pub(crate) fn config_write_lock() -> &'static Mutex<()> {
-    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
 /// Swaps in or restarts, depending only on what changed.
 pub(crate) fn apply_config_edit_smart(
     path: &Option<std::path::PathBuf>,
@@ -251,8 +248,7 @@ pub(crate) fn apply_config_edit_smart(
     hot_apply: &HotConfigApply,
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<ConfigApplyResult, String> {
-    use onetdns_core::MutexExt;
-    let _write_guard = config_write_lock().lock_recover();
+    let _write_guard = config_write_lock().lock();
     apply_config_edit_smart_locked(path, prev, applied, reload, hot_apply, edit)
 }
 
@@ -323,8 +319,7 @@ pub(crate) fn apply_config_edit(
     reload: &Arc<std::sync::atomic::AtomicBool>,
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
-    use onetdns_core::MutexExt;
-    let _write_guard = config_write_lock().lock_recover();
+    let _write_guard = config_write_lock().lock();
     apply_config_edit_locked(path, prev, reload, edit)
 }
 

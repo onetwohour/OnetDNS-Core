@@ -239,7 +239,7 @@ impl ZoneState {
         let zones = self.clone();
         let hot_state = native_hot_state.clone();
         Arc::new(move || -> Result<(), String> {
-            let _write_guard = config_write_lock().lock_recover();
+            let _write_guard = config_write_lock().lock();
             let cfg = runtime.load();
             let settings = build_authority_settings(&cfg)?;
             let native = hot_state.lock_recover().clone();

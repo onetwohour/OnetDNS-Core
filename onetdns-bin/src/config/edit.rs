@@ -10,8 +10,7 @@ pub(crate) fn persist_config_string_array(
     key: &str,
     values: &[String],
 ) -> std::io::Result<()> {
-    use onetdns_core::MutexExt;
-    let _write_guard = config_write_lock().lock_recover();
+    let _write_guard = config_write_lock().lock();
     let text =
         onetdns_core::SecretString::from(Config::read_text(path).map_err(std::io::Error::other)?);
     let updated = onetdns_core::SecretString::from(

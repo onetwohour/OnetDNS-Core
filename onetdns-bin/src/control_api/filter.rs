@@ -101,7 +101,7 @@ impl ControlDeps {
 
     pub(super) fn safesearch_set(&self, enable: bool) -> Result<(), String> {
         if let Some(path) = self.config_path.as_deref() {
-            let _write_guard = config_write_lock().lock_recover();
+            let _write_guard = config_write_lock().lock();
             let text = onetdns_core::SecretString::from(
                 Config::read_text(path).map_err(|e| e.to_string())?,
             );
@@ -153,7 +153,7 @@ impl ControlDeps {
         let previous_services = service_set.lock_recover().clone();
         let previous_refused = refused_domains.lock_recover().clone();
         let previous_safe_search = safe_search_flag.load(std::sync::atomic::Ordering::Relaxed);
-        let _write_guard = config_write_lock().lock_recover();
+        let _write_guard = config_write_lock().lock();
         let previous_text = if let Some(path) = self.config_path.as_deref() {
             Some(onetdns_core::SecretString::from(
                 Config::read_text(path).map_err(|e| e.to_string())?,

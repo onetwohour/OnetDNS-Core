@@ -121,7 +121,7 @@ impl Record {
 }
 
 impl StateMachine for Record {
-    fn apply(&mut self, entry: &[u8]) -> Result<(), String> {
+    fn apply(&mut self, entry: &[u8]) -> Result<(), ApplyError> {
         self.0.lock_recover().extend_from_slice(entry);
         Ok(())
     }
@@ -130,7 +130,7 @@ impl StateMachine for Record {
         Ok(self.bytes())
     }
 
-    fn install(&mut self, snapshot: &[u8]) -> Result<(), String> {
+    fn install(&mut self, snapshot: &[u8]) -> Result<(), ApplyError> {
         *self.0.lock_recover() = snapshot.to_vec();
         Ok(())
     }
@@ -141,9 +141,9 @@ struct OnApply<F>(F);
 
 impl<F> StateMachine for OnApply<F>
 where
-    F: FnMut(&[u8]) -> Result<(), String> + Send + 'static,
+    F: FnMut(&[u8]) -> Result<(), ApplyError> + Send + 'static,
 {
-    fn apply(&mut self, entry: &[u8]) -> Result<(), String> {
+    fn apply(&mut self, entry: &[u8]) -> Result<(), ApplyError> {
         (self.0)(entry)
     }
 
@@ -151,7 +151,7 @@ where
         Ok(b"test-snapshot".to_vec())
     }
 
-    fn install(&mut self, _: &[u8]) -> Result<(), String> {
+    fn install(&mut self, _: &[u8]) -> Result<(), ApplyError> {
         Ok(())
     }
 }
@@ -210,6 +210,33 @@ fn shutdown_drains_an_already_appended_proposal() {
     assert_eq!(proposal.join().unwrap(), Ok(2));
     assert!(applied.load(Ordering::Acquire));
     assert_eq!(node.shared.node.lock_recover().last_applied(), 2);
+}
+
+#[test]
+/// A machine that waits on what its owner holds while stopping the node gives the entry up. Waiting
+/// for it to apply would wait out the whole drain, and calling it a failure would report one.
+fn shutdown_does_not_wait_for_an_entry_the_machine_gives_up() {
+    let cluster = Cluster::single(OnApply(|_: &[u8]| Err(ApplyError::Stopping)));
+    let node = cluster.node(1);
+
+    let proposer = node.clone();
+    let proposal = std::thread::spawn(move || proposer.propose(b"change".to_vec(), |_| Ok(())));
+    assert!(wait_until(|| node.shared.stopped()));
+    let started = Instant::now();
+    node.shutdown();
+
+    assert!(
+        started.elapsed() < PROPOSAL_TIMEOUT,
+        "포기한 항목을 기다렸습니다"
+    );
+    assert!(proposal.join().unwrap().is_err());
+    let state = node.shared.node.lock_recover();
+    assert_eq!(state.fatal_error(), None, "포기를 실패로 다뤘습니다");
+    assert_eq!(
+        state.last_applied(),
+        1,
+        "포기한 항목을 적용했다고 적었습니다"
+    );
 }
 
 #[test]
@@ -419,7 +446,7 @@ fn an_entry_that_fails_to_apply_is_not_applied_again() {
     let calls_in_machine = calls.clone();
     let cluster = Cluster::single(OnApply(move |_: &[u8]| {
         calls_in_machine.fetch_add(1, Ordering::Relaxed);
-        Err("refused".into())
+        Err(ApplyError::Failed("refused".into()))
     }));
 
     let proposal = cluster.node(1).propose(b"change".to_vec(), |_| Ok(()));

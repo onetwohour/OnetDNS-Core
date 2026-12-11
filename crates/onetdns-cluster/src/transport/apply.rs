@@ -2,7 +2,7 @@
 
 use onetdns_core::MutexExt;
 
-use super::{Shared, StateMachine};
+use super::{ApplyError, Shared, StateMachine};
 
 pub(super) fn run(shared: &Shared, machine: &mut impl StateMachine) {
     loop {
@@ -11,7 +11,11 @@ pub(super) fn run(shared: &Shared, machine: &mut impl StateMachine) {
             match advance(shared, machine) {
                 Ok(true) => shared.progress.signal(),
                 Ok(false) => break,
-                Err(reason) => {
+                Err(ApplyError::Stopping) => {
+                    shared.halt();
+                    return;
+                }
+                Err(ApplyError::Failed(reason)) => {
                     shared.node.lock_recover().fail_stop(reason);
                     shared.progress.signal();
                 }
@@ -26,7 +30,7 @@ pub(super) fn run(shared: &Shared, machine: &mut impl StateMachine) {
 
 /// Takes one step, or returns false when there is none to take. The node is unlocked while the
 /// state machine works, so a slow one does not hold up heartbeats.
-fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, String> {
+fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, ApplyError> {
     let pending = {
         let node = shared.node.lock_recover();
         if node.fatal_error().is_some() {
@@ -36,10 +40,10 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, Str
     };
     if let Some(snapshot) = pending {
         machine.install(&snapshot.data).map_err(|error| {
-            format!(
-                "Could not install Raft snapshot {} into the state machine: {error}",
+            error.context(format_args!(
+                "Could not install Raft snapshot {} into the state machine",
                 snapshot.index
-            )
+            ))
         })?;
         let mut node = shared.node.lock_recover();
         let response = node.finish_snapshot_install(snapshot)?;
@@ -58,13 +62,26 @@ fn advance(shared: &Shared, machine: &mut impl StateMachine) -> Result<bool, Str
         return Ok(false);
     };
     for entry in entries.iter().filter(|entry| !entry.data.is_empty()) {
-        machine
-            .apply(&entry.data)
-            .map_err(|error| format!("Could not apply Raft log entry {}: {error}", entry.index))?;
+        machine.apply(&entry.data).map_err(|error| {
+            error.context(format_args!(
+                "Could not apply Raft log entry {}",
+                entry.index
+            ))
+        })?;
     }
     shared
         .node
         .lock_recover()
         .mark_applied(first.index, last.index)?;
     Ok(true)
+}
+
+impl ApplyError {
+    /// Puts what failed before the reason.
+    fn context(self, what: std::fmt::Arguments) -> Self {
+        match self {
+            Self::Failed(reason) => Self::Failed(format!("{what}: {reason}")),
+            Self::Stopping => Self::Stopping,
+        }
+    }
 }

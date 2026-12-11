@@ -46,7 +46,7 @@ pub(crate) fn mutate_user_rule(
 
     let persisted_change =
         if let Some(path) = config_path.filter(|_| block_changed || allow_changed) {
-            let _write_guard = config_write_lock().lock_recover();
+            let _write_guard = config_write_lock().lock();
             let previous_text = onetdns_core::SecretString::from(
                 Config::read_text(path).map_err(|error| error.to_string())?,
             );
@@ -77,7 +77,7 @@ pub(crate) fn mutate_user_rule(
             *overlay.lock_recover() = previous;
             let error = if let Some((path, previous_text, updated_text)) = persisted_change {
                 let rollback = (|| -> Result<(), String> {
-                    let _write_guard = config_write_lock().lock_recover();
+                    let _write_guard = config_write_lock().lock();
                     let current = onetdns_core::SecretString::from(
                         Config::read_text(&path)
                             .map_err(|rollback_error| rollback_error.to_string())?,
@@ -110,7 +110,7 @@ pub(crate) fn persist_subscription_state(
     let Some(p) = path else {
         return Err("There is no configuration file path".to_string());
     };
-    let _write_guard = config_write_lock().lock_recover();
+    let _write_guard = config_write_lock().lock();
     let current =
         onetdns_core::SecretString::from(Config::read_text(p).map_err(|error| error.to_string())?);
     let text = onetdns_core::SecretString::from(rewrite_config_kv(

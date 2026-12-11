@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_cluster::transport::{Peer, RaftHandle, RaftServer, StateMachine};
+use onetdns_cluster::transport::{ApplyError, Peer, RaftHandle, RaftServer, StateMachine};
 use onetdns_config::{Config, RaftPeer};
 use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,8 @@ use crate::config::edit::{
 };
 use crate::config::keys;
 use crate::config::{
-    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, HotConfigApply,
+    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, ConfigWriteGuard,
+    HotConfigApply,
 };
 use crate::generation::ConfigTextSlot;
 
@@ -52,6 +53,8 @@ struct RaftApplyContext {
     generation: Mutex<RaftGenerationApply>,
     /// What the applied entries agreed on; a proposal is checked against it.
     state: Mutex<RaftConfigSnapshot>,
+    /// Set when this node's Raft stops; see [`Self::stop_waiting`].
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 impl RaftApplyContext {
@@ -68,7 +71,23 @@ impl RaftApplyContext {
             applied,
             generation: Mutex::new(generation),
             state: Mutex::new(state),
+            stopping: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Makes the apply thread give up a wait for the config write lock, and so the entry it was
+    /// applying: whoever stops Raft may hold that lock while it waits for the thread to end.
+    fn stop_waiting(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Release);
+        config_write_lock().wake();
+    }
+
+    /// The config write lock, unless this node's Raft stops while it waits.
+    fn write_lock(&self) -> Result<ConfigWriteGuard<'static>, ApplyError> {
+        config_write_lock()
+            .lock_unless(&self.stopping)
+            .ok_or(ApplyError::Stopping)
     }
 
     /// A new generation checks whether the config file changed while it started, and if so marks a
@@ -85,7 +104,7 @@ impl RaftApplyContext {
         expected_text: Option<&str>,
         generation: RaftGenerationApply,
     ) -> Result<bool, String> {
-        let _write_guard = expected_text.map(|_| config_write_lock().lock_recover());
+        let _write_guard = expected_text.map(|_| config_write_lock().lock());
         let changed_during_start = match (self.path.as_deref(), expected_text) {
             (Some(path), Some(expected)) => {
                 let current = onetdns_core::SecretString::from(
@@ -115,7 +134,7 @@ impl RaftApplyContext {
         after: Option<&str>,
         previous_slot: Option<onetdns_core::SecretString>,
     ) -> Result<(), String> {
-        let _write_guard = config_write_lock().lock_recover();
+        let _write_guard = config_write_lock().lock();
         let generation = self.generation.lock_recover().clone();
         let result = apply_config_edit_smart_locked(
             &self.path,
@@ -142,9 +161,9 @@ impl RaftApplyContext {
 
     /// The file and the state change under one config write lock, so a revert never sees one
     /// without the other.
-    fn apply_command(&self, data: &[u8]) -> Result<(), String> {
+    fn apply_command(&self, data: &[u8]) -> Result<(), ApplyError> {
         let patch = decode_raft_command_patch(data)?;
-        let _write_guard = config_write_lock().lock_recover();
+        let _write_guard = self.write_lock()?;
         apply_raft_patch_locked(self, &patch)?;
         self.state.lock_recover().merge(patch);
         Ok(())
@@ -163,7 +182,7 @@ struct ReplicatedConfig {
 }
 
 impl StateMachine for ReplicatedConfig {
-    fn apply(&mut self, entry: &[u8]) -> Result<(), String> {
+    fn apply(&mut self, entry: &[u8]) -> Result<(), ApplyError> {
         self.context.apply_command(entry)
     }
 
@@ -171,9 +190,9 @@ impl StateMachine for ReplicatedConfig {
         self.context.state.lock_recover().encode()
     }
 
-    fn install(&mut self, snapshot: &[u8]) -> Result<(), String> {
+    fn install(&mut self, snapshot: &[u8]) -> Result<(), ApplyError> {
         let next = RaftConfigSnapshot::decode(snapshot)?;
-        let _write_guard = config_write_lock().lock_recover();
+        let _write_guard = self.context.write_lock()?;
         if !next.values.is_empty() {
             apply_raft_patch_locked(&self.context, &next.patch())?;
         }
@@ -186,6 +205,13 @@ struct RaftRuntime {
     identity: RaftRuntimeIdentity,
     apply: Arc<RaftApplyContext>,
     handle: RaftHandle,
+}
+
+impl RaftRuntime {
+    fn stop(self) {
+        self.apply.stop_waiting();
+        self.handle.shutdown();
+    }
 }
 
 static RAFT: std::sync::OnceLock<Mutex<Option<RaftRuntime>>> = std::sync::OnceLock::new();
@@ -211,7 +237,7 @@ pub(crate) fn stop_raft() {
             .take()
     };
     if let Some(runtime) = runtime {
-        runtime.handle.shutdown();
+        runtime.stop();
     }
 }
 
@@ -292,10 +318,7 @@ pub(crate) fn ensure_raft_runtime(
         }
     }
 
-    let previous = { raft_slot().lock_recover().take() };
-    if let Some(previous) = previous {
-        previous.handle.shutdown();
-    }
+    stop_raft();
 
     let node = onetdns_cluster::RaftNode::new_persistent(
         cfg.cluster_node_id,

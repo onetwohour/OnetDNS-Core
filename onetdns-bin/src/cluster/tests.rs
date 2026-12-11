@@ -537,3 +537,147 @@ fn a_revert_undoes_only_the_request() {
     }
     std::fs::remove_file(file_path).unwrap();
 }
+
+#[test]
+/// A hot apply that changes cluster keys stops Raft while it holds the config write lock, and waits
+/// for the apply thread to end. An entry or a snapshot waiting for that lock must give up, or
+/// neither would ever go on.
+fn an_apply_waiting_for_the_config_lock_gives_up_when_raft_stops() {
+    const INITIAL: &str = "cache_size = 4096\n";
+    let (file_path, context) = applying_to_file("raft-stop", INITIAL);
+    let mut agreed = RaftConfigSnapshot::default();
+    agreed.merge(decode_raft_command_patch(br#"{"patch":{"cache_size":2048}}"#).unwrap());
+    let snapshot = agreed.encode().unwrap();
+
+    let held = config_write_lock().lock();
+    let entry = {
+        let context = context.clone();
+        std::thread::spawn(move || context.apply_command(br#"{"patch":{"cache_size":8192}}"#))
+    };
+    let install = {
+        let mut machine = ReplicatedConfig {
+            context: context.clone(),
+        };
+        std::thread::spawn(move || machine.install(&snapshot))
+    };
+    // Lets both reach the wait, so the stop has to wake them.
+    std::thread::sleep(Duration::from_millis(100));
+    context.stop_waiting();
+    let gave_up = within(|| entry.is_finished() && install.is_finished());
+    drop(held);
+
+    assert!(gave_up, "Raft 를 멈춘 뒤에도 잠금을 기다렸습니다");
+    assert_eq!(entry.join().unwrap(), Err(ApplyError::Stopping));
+    assert_eq!(install.join().unwrap(), Err(ApplyError::Stopping));
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), INITIAL);
+    assert!(context.state.lock().unwrap().values.is_empty());
+    std::fs::remove_file(file_path).unwrap();
+}
+
+#[test]
+/// The same on a running node: stopping it while holding the config write lock, with a committed
+/// entry waiting for that lock, must end.
+fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
+    use onetdns_core::json::Json;
+    const INITIAL: &str = "cache_size = 4096\n";
+    const SECRET: &[u8] = &[7; 32];
+    let (file_path, context) = applying_to_file("raft-node-stop", INITIAL);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let identity = RaftRuntimeIdentity {
+        node_id: 1,
+        listen: listener.local_addr().unwrap(),
+        peers: HashMap::new(),
+        node_seed: [1; 32],
+        secret_digest: Sha256::digest(SECRET).into(),
+        state_path: PathBuf::new(),
+    };
+    let handle = RaftServer {
+        version: crate::update::VERSION,
+        listener,
+        peers: HashMap::new(),
+        node: onetdns_cluster::RaftNode::new(1, vec![1], onetdns_cluster::Config::default()),
+        tick: Duration::from_millis(10),
+        secret: SECRET,
+        seed: &identity.node_seed,
+    }
+    .spawn(ReplicatedConfig {
+        context: context.clone(),
+    })
+    .unwrap();
+    let runtime = RaftRuntime {
+        identity,
+        apply: context,
+        handle,
+    };
+    assert!(
+        within(|| runtime.handle.is_leader()),
+        "노드가 리더가 되지 못했습니다"
+    );
+
+    let held = config_write_lock().lock();
+    let proposal = {
+        let handle = runtime.handle.clone();
+        std::thread::spawn(move || {
+            handle.propose(br#"{"patch":{"cache_size":8192}}"#.to_vec(), |_| Ok(()))
+        })
+    };
+    let committed = || {
+        let status = onetdns_core::json::parse(&runtime.handle.status_json("Native", 1)).unwrap();
+        let index = |key| {
+            status
+                .get("self")
+                .and_then(|node| node.get(key))
+                .and_then(Json::as_u64)
+                .unwrap()
+        };
+        index("commit_index") > index("last_applied")
+    };
+    assert!(within(committed), "항목이 커밋되지 않았습니다");
+    // Lets the apply thread reach the wait, so the stop has to wake it.
+    std::thread::sleep(Duration::from_millis(100));
+    let stop = std::thread::spawn(move || runtime.stop());
+    let stopped = within(|| stop.is_finished());
+    drop(held);
+
+    assert!(stopped, "설정 쓰기 잠금을 쥔 채 노드를 멈추지 못했습니다");
+    stop.join().unwrap();
+    assert!(
+        proposal.join().unwrap().is_err(),
+        "적용하지 않은 항목을 성공으로 알렸습니다"
+    );
+    assert_eq!(std::fs::read_to_string(&file_path).unwrap(), INITIAL);
+    std::fs::remove_file(file_path).unwrap();
+}
+
+/// A config file holding `text`, and a context that applies entries to it.
+fn applying_to_file(name: &str, text: &str) -> (PathBuf, Arc<RaftApplyContext>) {
+    let file_path = std::env::temp_dir().join(format!(
+        "onetdns-{name}-{}-{}.toml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&file_path, text).unwrap();
+    let context = Arc::new(RaftApplyContext::new(
+        Some(file_path.clone()),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
+        RaftGenerationApply {
+            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hot_apply: Arc::new(|_, changed| Ok((true, changed.to_vec()))),
+        },
+        RaftConfigSnapshot::default(),
+    ));
+    (file_path, context)
+}
+
+/// Whether `done` comes true within ten seconds, far longer than any of these waits takes.
+fn within(done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !done() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    done()
+}
