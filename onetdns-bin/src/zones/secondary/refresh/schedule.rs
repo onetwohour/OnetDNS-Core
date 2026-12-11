@@ -45,6 +45,9 @@ pub(super) struct Tracked {
     /// The held zone is dropped once this time has passed; listed in `Schedule::expiring`. None
     /// while nothing is held.
     pub(super) expires: Option<u64>,
+    /// Uptime second of the last good check, negative when that was before boot. The zone's
+    /// `.state` file holds it on the wall clock.
+    pub(super) refreshed: Option<i64>,
     /// NOTIFY arrived: the next job goes first, and the zone is checked again once the job out
     /// returns.
     urgent: bool,
@@ -98,7 +101,12 @@ pub(super) struct Schedule {
 
 impl Schedule {
     /// `expires` is when the zone held, if one is, expires.
-    pub(super) fn add(&mut self, entry: Arc<XferEntry>, next_check: u64, expires: Option<u64>) {
+    pub(super) fn add(
+        &mut self,
+        entry: Arc<XferEntry>,
+        next_check: u64,
+        expires: Option<u64>,
+    ) -> &mut Tracked {
         self.arrivals += 1;
         let arrival = self.arrivals;
         self.due.insert((next_check, arrival), entry.clone());
@@ -107,6 +115,7 @@ impl Schedule {
             arrival,
             stage: Stage::Idle(next_check),
             expires: None,
+            refreshed: None,
             urgent: false,
             notify_at: 0,
             notify_wait: 0,
@@ -114,7 +123,10 @@ impl Schedule {
         };
         zone.expire_at(&mut self.expiring, expires);
         *self.primaries.entry(entry.primary_addr()).or_default() += 1;
-        self.zones.insert(entry.name.clone(), zone);
+        self.zones
+            .entry(entry.name.clone())
+            .insert_entry(zone)
+            .into_mut()
     }
 
     pub(super) fn len(&self) -> usize {
@@ -142,9 +154,14 @@ impl Schedule {
         self.current(job).is_some()
     }
 
-    /// When the zone of `entry` was due and when its held copy expires, if this schedule tracked
-    /// the zone in the same role. A zone with a job out or waiting is due at once.
-    pub(super) fn timers(&self, entry: &XferEntry, now: u64) -> Option<(u64, Option<u64>)> {
+    /// When the zone of `entry` was due, when its held copy expires, and when it was last
+    /// refreshed, if this schedule tracked the zone in the same role. A zone with a job out or
+    /// waiting is due at once.
+    pub(super) fn timers(
+        &self,
+        entry: &XferEntry,
+        now: u64,
+    ) -> Option<(u64, Option<u64>, Option<i64>)> {
         let zone = self
             .zones
             .get(&entry.name)
@@ -153,7 +170,7 @@ impl Schedule {
             Stage::Idle(at) => at,
             Stage::Waiting(_) | Stage::Out => now,
         };
-        Some((due, zone.expires))
+        Some((due, zone.expires, zone.refreshed))
     }
 
     /// It went first from the start, or NOTIFY arrived since.
@@ -295,6 +312,9 @@ impl Schedule {
             _ => now.saturating_add(expire),
         });
         zone.expire_at(&mut self.expiring, expires);
+        if checked != Checked::Failed {
+            zone.refreshed = Some(now as i64);
+        }
         zone.stage = Stage::Idle(next_check);
         self.due
             .insert((next_check, zone.arrival), zone.entry.clone());

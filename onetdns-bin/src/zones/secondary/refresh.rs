@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
 use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
-use onetdns_core::{unix_now, uptime, MutexExt, SnapshotCell};
+use onetdns_core::{unix_now, uptime, Clocks, MutexExt, SnapshotCell};
 use onetdns_proto::{Name, RData, Soa};
 
 use super::admission::{
@@ -149,9 +149,20 @@ fn secondary_needs_transfer(job: &SecondaryRefreshJob, remote_serial: u32) -> bo
 }
 
 /// What a stopped refresh task leaves for the one that starts next: its schedule, so a zone both
-/// keep is checked and expires on the times it had, and the ZONEMD policy its zones passed.
+/// keep is checked and expires on the times it had; the ZONEMD policy its zones passed; and the
+/// clocks its `.state` files were written against.
 #[derive(Default)]
-pub(crate) struct ParkedRefresh(Mutex<Option<(Schedule, ZonemdPolicy)>>);
+pub(crate) struct ParkedRefresh(Mutex<Option<(Schedule, ZonemdPolicy, Clocks)>>);
+
+/// Records in the zone's `.state` file, if it has one, the wall-clock second of its last good check.
+fn save_refresh_state(entry: &XferEntry, wall: u64) {
+    let Some(path) = &entry.file else {
+        return;
+    };
+    if let Err(error) = mark_secondary_refresh(path, wall) {
+        onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save secondary zone refresh state");
+    }
+}
 
 /// Builds the schedule for `entries` and adopts the transferred zones in `held` they own: a
 /// configured secondary's zone, and a member of a configured catalog. Also returns the transferred
@@ -200,26 +211,26 @@ fn adopt(
     let mut schedule = Schedule::default();
     for entry in entries.into_iter().chain(members) {
         let kept = last.timers(&entry, now);
+        // A zone restored from its file is as old as its state file says; only the wall clock
+        // outlives a restart.
+        let refreshed = kept.and_then(|(.., refreshed)| refreshed).or_else(|| {
+            let at = entry.file.as_deref().and_then(secondary_last_refresh)?;
+            Some(now as i64 - wall.saturating_sub(at) as i64)
+        });
         let expires = held_expire(held, &entry)
             .filter(|_| !gone.contains(&entry.name))
             .map(|expire| match kept {
-                Some((_, Some(at))) => at,
-                // A zone restored from its file is as old as its state file says; only the wall
-                // clock outlives a restart.
+                Some((_, Some(at), _)) => at,
                 _ => {
-                    let age = entry
-                        .file
-                        .as_deref()
-                        .and_then(secondary_last_refresh)
-                        .map_or(0, |at| wall.saturating_sub(at));
+                    let age = refreshed.map_or(0, |at| (now as i64 - at).max(0) as u64);
                     now.saturating_add(expire.saturating_sub(age))
                 }
             });
         // A zone not held is wanted at once, and so is a catalog, whose member list is not kept.
         let due = kept
             .filter(|_| expires.is_some())
-            .map_or(now, |(due, _)| due);
-        schedule.add(Arc::new(entry), due, expires);
+            .map_or(now, |(due, ..)| due);
+        schedule.add(Arc::new(entry), due, expires).refreshed = refreshed;
     }
     (schedule, dropped)
 }
@@ -234,6 +245,8 @@ struct Refresh {
     tsig_keys: Arc<TsigKeys>,
     timeout: Duration,
     schedule: Schedule,
+    /// The clocks the `.state` files were written against.
+    state_clocks: Clocks,
     prober: SecondarySoaProber,
     admission: SecondaryXfrAdmission,
     /// Received through the closing SOA, waiting for a parser.
@@ -261,9 +274,12 @@ impl Refresh {
         // Zones that passed another policy are checked again under this one.
         let recheck = last
             .as_ref()
-            .is_some_and(|(_, policy)| *policy != zonemd)
+            .is_some_and(|(_, policy, _)| *policy != zonemd)
             .then_some(zonemd);
-        let last = last.map(|(schedule, _)| schedule).unwrap_or_default();
+        let state_clocks = last
+            .as_ref()
+            .map_or_else(Clocks::now, |(.., clocks)| *clocks);
+        let last = last.map(|(schedule, ..)| schedule).unwrap_or_default();
         let schedule = {
             let mut journals = zones.journal.lock_recover();
             let (schedule, dropped) = adopt(entries, &zones.store.load(), &last, recheck);
@@ -281,6 +297,7 @@ impl Refresh {
             tsig_keys: Arc::new(tsig_keys),
             timeout,
             schedule,
+            state_clocks,
             prober,
             admission: SecondaryXfrAdmission::default(),
             prepared: VecDeque::new(),
@@ -313,7 +330,9 @@ impl Refresh {
     /// Handles what happened since the last round and starts what that made possible.
     fn round(&mut self, kick: &native::NotifyKick) {
         // One time for the round: the kicks since the last, expiry, and due checks.
-        let now = uptime().as_secs();
+        let clocks = Clocks::now();
+        self.follow_wall_clock(clocks);
+        let now = clocks.uptime;
         for origin in kick.take(self.bell.addr()) {
             self.schedule.kick(&origin, now);
         }
@@ -331,9 +350,25 @@ impl Refresh {
         self.admit_waiting();
     }
 
-    /// Leaves the schedule and the ZONEMD policy for the task that starts next.
+    /// Writes each `.state` file again once the wall clock has moved against uptime: a restart takes
+    /// the zone's age from that file and the wall clock it finds.
+    fn follow_wall_clock(&mut self, clocks: Clocks) {
+        if !clocks.wall_moved_since(self.state_clocks) {
+            return;
+        }
+        self.state_clocks = clocks;
+        for zone in self.schedule.zones.values() {
+            if let Some(at) = zone.refreshed {
+                let wall = clocks.wall.saturating_add_signed(at - clocks.uptime as i64);
+                save_refresh_state(&zone.entry, wall);
+            }
+        }
+    }
+
+    /// Leaves the schedule, the ZONEMD policy, and the clocks of the `.state` files for the task
+    /// that starts next.
     fn park(self) {
-        *self.parked.0.lock_recover() = Some((self.schedule, self.zonemd));
+        *self.parked.0.lock_recover() = Some((self.schedule, self.zonemd, self.state_clocks));
     }
 
     /// Brings the job up to the SOA held now, the zone's or the one of the member list a catalog
@@ -609,11 +644,7 @@ impl Refresh {
         };
 
         if checked != Checked::Failed {
-            if let Some(path) = &job.entry.file {
-                if let Err(error) = mark_secondary_refresh(path, unix_now()) {
-                    onetdns_core::warn!(event = "authority.secondary_state_save_failed", origin = %job.entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save secondary zone refresh state");
-                }
-            }
+            save_refresh_state(&job.entry, unix_now());
         }
         let delay = if checked == Checked::Failed {
             retry_delay(job.retry)

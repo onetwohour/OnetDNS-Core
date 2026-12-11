@@ -154,11 +154,11 @@ fn a_new_task_keeps_the_times_of_the_zones_it_tracks_in_the_same_role() {
     ] {
         assert_eq!(
             next.schedule.timers(&entry, now),
-            Some((checked + 3_600, Some(checked + 7_200))),
-            "멈춘 작업이 잡아 둔 확인 시각과 만료 시각을 이어 써야 합니다"
+            Some((checked + 3_600, Some(checked + 7_200), Some(checked as i64))),
+            "멈춘 작업이 잡아 둔 확인 시각과 만료 시각, 마지막으로 확인한 시각을 이어 써야 합니다"
         );
     }
-    let (due, _) = next.schedule.timers(&catalog, now).unwrap();
+    let (due, ..) = next.schedule.timers(&catalog, now).unwrap();
     assert!(
         due <= now,
         "구성원 목록은 넘겨받지 않으므로 카탈로그는 바로 다시 받아야 합니다"
@@ -169,13 +169,57 @@ fn a_new_task_keeps_the_times_of_the_zones_it_tracks_in_the_same_role() {
     let before = uptime().as_secs();
     let moved = start(vec![zone_entry("member.test", primary)], &zones, policy);
     let now = uptime().as_secs();
-    let (due, expires) = moved
+    let (due, expires, _) = moved
         .schedule
         .timers(&zone_entry("member.test", primary), now)
         .unwrap();
     assert!(
         due <= now && expires.is_some_and(|at| at >= before + 86_400),
         "역할이 바뀐 영역은 받아 둔 영역의 SOA 로 시각을 새로 잡아야 합니다"
+    );
+}
+
+#[test]
+fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_last_wrote_them() {
+    let primary = PRIMARY.parse().unwrap();
+    let path = std::env::temp_dir().join(format!("onetdns-handed-{}.zone", std::process::id()));
+    let mut state = path.clone().into_os_string();
+    state.push(".state");
+    let kept = || XferEntry {
+        file: Some(path.clone()),
+        ..zone_entry("kept.test", primary)
+    };
+    let zones = serving(ZoneStore::from_iter([transferred(&kept(), "kept.test")]));
+    let policy = ZonemdPolicy::of(&Config::default());
+    mark_secondary_refresh(&path, unix_now() - 100).unwrap();
+    let mut stopped = start(vec![kept()], &zones, policy);
+    // A failed check keeps the last good one and puts the next an hour off, so the round below
+    // sends nothing.
+    let job = take(&mut stopped, "kept.test");
+    stopped.schedule.finish(
+        &job,
+        uptime().as_secs(),
+        Checked::Failed,
+        3_600,
+        Some(86_400),
+    );
+    // It wrote the file before the wall clock went an hour ahead.
+    let clocks = Clocks::now();
+    stopped.state_clocks = Clocks {
+        wall: clocks.wall - 3_600,
+        ..clocks
+    };
+    mark_secondary_refresh(&path, 7).unwrap();
+    stopped.park();
+
+    let mut next = start(vec![kept()], &zones, policy);
+    next.round(&native::NotifyKick::default());
+    let written = std::fs::read_to_string(&state);
+    let _ = std::fs::remove_file(&state);
+    let age = unix_now() as i64 - written.unwrap().trim().parse::<i64>().unwrap();
+    assert!(
+        (100..=110).contains(&age),
+        "새 작업은 멈춘 작업이 파일을 쓸 때 본 시계를 이어 받아, 그사이 움직인 벽시계에 맞춰 파일을 다시 써야 합니다: {age}"
     );
 }
 
@@ -214,7 +258,7 @@ fn zones_adopted_under_another_zonemd_policy_are_checked_again() {
     assert_eq!(
         next.schedule
             .timers(&zone_entry("kept.test", primary), uptime().as_secs())
-            .map(|(_, expires)| expires),
+            .map(|(_, expires, _)| expires),
         Some(None),
         "내린 영역도 항목은 남아서 다시 받아야 합니다"
     );
@@ -251,7 +295,7 @@ fn a_task_that_stops_leaves_its_schedule_for_the_next() {
             .0
             .lock_recover()
             .as_ref()
-            .is_some_and(|(schedule, _)| schedule.zones.contains_key(&zone_name("kept.test"))),
+            .is_some_and(|(schedule, ..)| schedule.zones.contains_key(&zone_name("kept.test"))),
         "멈춘 작업이 다음 작업에 일정을 남기지 않았습니다"
     );
 }

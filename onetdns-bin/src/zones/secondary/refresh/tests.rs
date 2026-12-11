@@ -1342,3 +1342,48 @@ fn a_restored_zone_counts_its_saved_age_toward_expiry() {
         "확인에 성공하면 재시작 뒤에도 쓰도록 벽시계 시각을 남기고, 만료 시각을 다시 잡습니다"
     );
 }
+
+#[test]
+fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
+    let path = std::env::temp_dir().join(format!("onetdns-moved-{}.zone", std::process::id()));
+    let mut state = path.clone().into_os_string();
+    state.push(".state");
+    mark_secondary_refresh(&path, unix_now() - 100).unwrap();
+    let mut entry = zone_entry("moved.test", PRIMARY.parse().unwrap());
+    entry.file = Some(path.clone());
+    let zones =
+        onetdns_authority::ZoneStore::from_iter([soa_zone("moved.test", 1, [300, 60, 600])]);
+    let mut refresh = refresh_for(vec![entry], zones, Duration::from_secs(1));
+    // What the file holds after the task reads `clocks`, when it held 7 before.
+    let mut written = |clocks: Clocks| {
+        mark_secondary_refresh(&path, 7)?;
+        refresh.follow_wall_clock(clocks);
+        std::fs::read_to_string(&state)
+    };
+    let clocks = Clocks::now();
+    let ahead = Clocks {
+        wall: clocks.wall + 3_600,
+        ..clocks
+    };
+    let still = written(clocks);
+    let moved = written(ahead);
+    let again = written(ahead);
+    let _ = std::fs::remove_file(&state);
+    let seconds = |text: std::io::Result<String>| text.unwrap().trim().parse::<i64>().unwrap();
+
+    assert_eq!(
+        seconds(still),
+        7,
+        "벽시계가 그대로면 파일을 다시 쓰지 않습니다"
+    );
+    let age = ahead.wall as i64 - seconds(moved);
+    assert!(
+        (100..=110).contains(&age),
+        "벽시계가 한 시간 앞으로 가면 파일을 다시 써서, 재시작한 뒤에 읽는 영역의 나이가 그대로 100초여야 합니다: {age}"
+    );
+    assert_eq!(
+        seconds(again),
+        7,
+        "벽시계가 한 번 움직이면 파일도 한 번만 다시 씁니다"
+    );
+}
