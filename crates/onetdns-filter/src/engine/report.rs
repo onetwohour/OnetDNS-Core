@@ -69,7 +69,7 @@ impl BlockEngine {
     pub fn top_rule_hits(&self, n: usize) -> Vec<(String, u64)> {
         let p = &self.parts;
         let mut out: Vec<(String, u64)> = Vec::new();
-        for set in p.domain_sets() {
+        for set in p.domain_sets().into_iter().chain(self.clients.rule_sets()) {
             for (k, c) in set.hit_entries() {
                 if c > 0 {
                     out.push((k.to_string(), c));
@@ -144,13 +144,9 @@ impl BlockEngine {
         self.parts
             .domain_sets()
             .into_iter()
+            .chain(self.clients.rule_sets())
             .map(DomainSet::storage_bytes)
-            .sum::<usize>()
-            + self
-                .clients
-                .iter()
-                .map(|client| client.block.storage_bytes() + client.allow.storage_bytes())
-                .sum::<usize>()
+            .sum()
     }
 
     pub fn allow_count(&self) -> usize {
@@ -172,11 +168,11 @@ impl BlockEngine {
 
 #[cfg(test)]
 mod tests {
-    use onetdns_core::{BlockResponse, FilterEngine};
+    use onetdns_core::{BlockResponse, ClientInfo, FilterEngine};
     use onetdns_proto::RecordType;
 
     use crate::engine::testing::{client, engine_with, name};
-    use crate::engine::EngineParts;
+    use crate::engine::{ClientPolicy, EngineParts};
 
     #[test]
     fn counts_include_rules_limited_to_record_types() {
@@ -216,6 +212,36 @@ mod tests {
 
         eng.verdict_with_rule(&name("x.ads.example.com."), RecordType::A, &client());
         assert_eq!(eng.top_rule_hits(10)[0], ("ads.example.com".to_string(), 4));
+    }
+
+    #[test]
+    fn client_policy_rules_count_their_hits() {
+        let net = "10.0.0.0/8".parse().unwrap();
+        let policy = ClientPolicy::with_options(
+            vec![net],
+            vec![],
+            vec![],
+            &["ads.test".to_string()],
+            &["ok.ads.test".to_string()],
+            false,
+            None,
+        );
+        let eng = crate::build_from_str("", "", BlockResponse::NxDomain)
+            .with_clients(vec![policy])
+            .with_hit_tracking(true);
+        let member = ClientInfo {
+            source_ip: "10.0.0.5".parse().unwrap(),
+            ..client()
+        };
+        for asked in ["x.ads.test.", "ads.test.", "ok.ads.test."] {
+            eng.verdict(&name(asked), RecordType::A, &member);
+        }
+        eng.verdict(&name("x.ads.test."), RecordType::A, &client());
+        assert_eq!(
+            eng.top_rule_hits(10),
+            vec![("ads.test".to_string(), 2), ("ok.ads.test".to_string(), 1)],
+            "정책의 차단과 허용 규칙이 그 정책의 클라이언트에게 쓰인 만큼 보여야 합니다"
+        );
     }
 
     #[test]

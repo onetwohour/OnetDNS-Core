@@ -274,8 +274,11 @@ impl ClientPolicies {
         self.affects_verdict
     }
 
-    pub(super) fn iter(&self) -> std::slice::Iter<'_, ClientPolicy> {
-        self.list.iter()
+    /// Every policy's block and allow rules.
+    pub(super) fn rule_sets(&self) -> impl Iterator<Item = &DomainSet> {
+        self.list
+            .iter()
+            .flat_map(|policy| [&policy.block, &policy.allow])
     }
 
     pub(super) fn enable_hits(&mut self) {
