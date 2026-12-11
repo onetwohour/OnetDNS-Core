@@ -132,6 +132,23 @@ fn main() {
     measure("verdict(32 정규식)", &regexes, &names, &cl);
     measure("verdict(100k 서픽스 + 32 정규식)", &combined, &names, &cl);
 
+    for n in [0usize, 10_000] {
+        let exceptions: String = (0..n)
+            .map(|i| format!("@@||ex{i}.example^$dnsrewrite\n"))
+            .collect();
+        let engine = build_from_str(
+            &make_block_text(1_000, false),
+            &exceptions,
+            BlockResponse::NxDomain,
+        );
+        measure(
+            &format!("verdict({n} $dnsrewrite 예외)"),
+            &engine,
+            &names,
+            &cl,
+        );
+    }
+
     // Synthetic `||dNNNNNN.block.test^` lists, one name asked repeatedly per case. The names
     // share one suffix, so the automaton is far smaller than for a real list.
     for n in [100_000usize, 500_000, 1_000_000] {

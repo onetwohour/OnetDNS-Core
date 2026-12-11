@@ -4,7 +4,9 @@ use std::collections::HashMap;
 
 use onetdns_core::RewriteTarget;
 
-use super::name::normalize_str;
+use super::name::{normalize_str, suffixes};
+use super::pattern::compile_isolated;
+use crate::regex::Regex;
 
 #[derive(Debug, Default)]
 pub struct RewriteSet {
@@ -68,23 +70,13 @@ impl RewriteSet {
         if let Some(t) = self.exact.get(normalized) {
             return Some(t);
         }
-        let mut rest = normalized;
-        loop {
-            if let Some(target) = self.suffix.get(rest) {
-                return Some(target);
-            }
-            if let Some(target) = self
-                .rules
-                .get(rest)
-                .and_then(|targets| targets.iter().rev().find(|t| !lifted(t)))
-            {
-                return Some(target);
-            }
-            rest = match rest.find('.') {
-                Some(index) => &rest[index + 1..],
-                None => return None,
-            };
-        }
+        suffixes(normalized).find_map(|name| {
+            self.suffix.get(name).or_else(|| {
+                self.rules
+                    .get(name)
+                    .and_then(|targets| targets.iter().rev().find(|t| !lifted(t)))
+            })
+        })
     }
 }
 
@@ -106,4 +98,50 @@ pub struct RewriteException {
     pub pattern: String,
     pub regex: bool,
     pub value: Option<RewriteValue>,
+}
+
+/// [`RewriteException`]s by the name they cover, so a query looks up only its own name and its
+/// parents.
+#[derive(Debug, Default)]
+pub(super) struct RewriteExceptions {
+    names: HashMap<Box<str>, Vec<Option<RewriteValue>>>,
+    regexes: Vec<(Regex, Option<RewriteValue>)>,
+}
+
+impl RewriteExceptions {
+    /// Leaves out a regex that does not compile.
+    pub(super) fn new(exceptions: &[RewriteException]) -> Self {
+        let mut index = Self::default();
+        for exception in exceptions {
+            let value = exception.value.clone();
+            if !exception.regex {
+                index
+                    .names
+                    .entry(exception.pattern.as_str().into())
+                    .or_default()
+                    .push(value);
+            } else if let Some(regex) = compile_isolated(&exception.pattern) {
+                index.regexes.push((regex, value));
+            }
+        }
+        index
+    }
+
+    /// Whether an exception covering `key` lifts the `$dnsrewrite` rules whose value passes
+    /// `is_value`.
+    pub(super) fn lift(&self, key: &str, is_value: impl Fn(&RewriteValue) -> bool) -> bool {
+        let lifts = |value: &Option<RewriteValue>| value.as_ref().is_none_or(&is_value);
+        let by_name = || {
+            suffixes(key).any(|name| {
+                self.names
+                    .get(name)
+                    .is_some_and(|values| values.iter().any(lifts))
+            })
+        };
+        (!self.names.is_empty() && by_name())
+            || self
+                .regexes
+                .iter()
+                .any(|(regex, value)| lifts(value) && regex.is_match(key))
+    }
 }

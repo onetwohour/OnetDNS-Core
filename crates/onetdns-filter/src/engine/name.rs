@@ -41,6 +41,16 @@ pub fn normalize_str(domain: &str) -> String {
     s
 }
 
+/// The normalized `key`, then each parent of it, nearest first.
+pub(super) fn suffixes(key: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(key);
+    std::iter::from_fn(move || {
+        let current = rest?;
+        rest = current.find('.').map(|dot| &current[dot + 1..]);
+        Some(current)
+    })
+}
+
 /// Whether the normalized `name` is `key` or a parent of it.
 pub(super) fn covers(name: &str, key: &str) -> bool {
     key.strip_suffix(name)

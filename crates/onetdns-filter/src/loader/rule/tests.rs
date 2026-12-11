@@ -278,6 +278,28 @@ fn allow_dnsrewrite_without_value_lifts_every_rewrite_below_it() {
 }
 
 #[test]
+fn allow_dnsrewrite_on_one_name_lifts_each_value_and_covers_only_names_under_it() {
+    let eng = build_from_str(
+        "||example.net^$dnsrewrite=REFUSED\n\
+             ||example.net^$dnsrewrite=NODATA\n\
+             ||notexample.net^$dnsrewrite=REFUSED\n",
+        "@@||example.net^$dnsrewrite=REFUSED\n@@||example.net^$dnsrewrite=NODATA\n",
+        BlockResponse::NxDomain,
+    );
+    assert!(
+        matches!(verdict(&eng, "a.b.example.net."), FilterVerdict::Allow),
+        "같은 이름의 예외 둘이 각자의 값을 모두 풀어야 합니다"
+    );
+    assert!(
+        matches!(
+            verdict(&eng, "notexample.net."),
+            FilterVerdict::Block(BlockResponse::Refused)
+        ),
+        "이름 끝만 같은 다른 이름에는 예외가 미치지 않습니다"
+    );
+}
+
+#[test]
 fn allow_dnsrewrite_lifts_response_codes() {
     let eng = build_from_str(
         "||quiet.example^$dnsrewrite=NORESPONSE\n\

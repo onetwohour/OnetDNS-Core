@@ -219,6 +219,24 @@ mod tests {
     }
 
     #[test]
+    /// A `$dnsrewrite` rule that an exception lifts did not answer the query.
+    fn a_lifted_dnsrewrite_rule_is_not_counted() {
+        let eng = crate::build_from_str(
+            "||code.example^$dnsrewrite=REFUSED\n",
+            "@@||kept.code.example^$dnsrewrite=REFUSED\n",
+            BlockResponse::NxDomain,
+        )
+        .with_hit_tracking(true);
+        eng.verdict(&name("a.code.example."), RecordType::A, &client());
+        eng.verdict(&name("kept.code.example."), RecordType::A, &client());
+        assert_eq!(
+            eng.top_rule_hits(10),
+            vec![("code.example".to_string(), 1)],
+            "예외로 풀린 질의까지 세었습니다"
+        );
+    }
+
+    #[test]
     /// Turning it on costs memory and time.
     fn hit_tracking_off_by_default() {
         let mut parts = EngineParts::default();

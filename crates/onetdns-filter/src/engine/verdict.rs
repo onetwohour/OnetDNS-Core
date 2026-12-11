@@ -9,7 +9,8 @@ use onetdns_proto::{Name, RecordType};
 use super::client::{rule_key, ClientRule};
 use super::domain_set::{DomainSet, NO_SOURCE};
 use super::local_zone::{LocalZoneAction, StaticAnswer};
-use super::name::{covers, normalize_into, MAX_NAME};
+use super::name::{normalize_into, MAX_NAME};
+use super::pattern::RegexMatcher;
 use super::rewrite::RewriteValue;
 use super::BlockEngine;
 
@@ -259,13 +260,11 @@ impl BlockEngine {
             return (FilterVerdict::Allow, MatchStage::ImportantAllow, Some(m));
         }
 
-        if !self.rewrite_lifted(key, |v| *v == RewriteValue::NoResponse) {
-            if let Some(m) = self.lookup(&p.no_response, key, count) {
-                return (FilterVerdict::Drop, MatchStage::NoResponse, Some(m));
-            }
-            if let Some(m) = self.regex_no_response.find(key) {
-                return (FilterVerdict::Drop, MatchStage::NoResponse, Some(m));
-            }
+        if let Some(m) = self
+            .coded(&p.no_response, key, RewriteValue::NoResponse, count)
+            .or_else(|| self.coded_regex(&self.regex_no_response, key, RewriteValue::NoResponse))
+        {
+            return (FilterVerdict::Drop, MatchStage::NoResponse, Some(m));
         }
 
         if let Some(m) = self.lookup(&p.block_important, key, count) {
@@ -290,21 +289,15 @@ impl BlockEngine {
                 Some(m),
             );
         }
-        if !self.rewrite_lifted(key, |v| *v == RewriteValue::Refused) {
-            if let Some(m) = self.lookup(&p.rewrite_refuse, key, count) {
-                return (
-                    FilterVerdict::Block(BlockResponse::Refused),
-                    MatchStage::Refuse,
-                    Some(m),
-                );
-            }
-            if let Some(m) = self.regex_refuse.find(key) {
-                return (
-                    FilterVerdict::Block(BlockResponse::Refused),
-                    MatchStage::Refuse,
-                    Some(m),
-                );
-            }
+        if let Some(m) = self
+            .coded(&p.rewrite_refuse, key, RewriteValue::Refused, count)
+            .or_else(|| self.coded_regex(&self.regex_refuse, key, RewriteValue::Refused))
+        {
+            return (
+                FilterVerdict::Block(BlockResponse::Refused),
+                MatchStage::Refuse,
+                Some(m),
+            );
         }
         if let Some((zone, LocalZoneAction::Refuse)) = local_zone_of(key) {
             local_zone_hit(zone);
@@ -322,25 +315,20 @@ impl BlockEngine {
                 Some(m),
             );
         }
-        if !self.rewrite_lifted(key, |v| *v == RewriteValue::NoData) {
-            if let Some(m) = self.lookup(&p.rewrite_nodata, key, count) {
-                return (
-                    FilterVerdict::Block(BlockResponse::NoData),
-                    MatchStage::NoData,
-                    Some(m),
-                );
-            }
-            if let Some(m) = self.regex_nodata.find(key) {
-                return (
-                    FilterVerdict::Block(BlockResponse::NoData),
-                    MatchStage::NoData,
-                    Some(m),
-                );
-            }
+        if let Some(m) = self
+            .coded(&p.rewrite_nodata, key, RewriteValue::NoData, count)
+            .or_else(|| self.coded_regex(&self.regex_nodata, key, RewriteValue::NoData))
+        {
+            return (
+                FilterVerdict::Block(BlockResponse::NoData),
+                MatchStage::NoData,
+                Some(m),
+            );
         }
 
         let answer_lifted = |t: &RewriteTarget| {
-            self.rewrite_lifted(key, |v| matches!(v, RewriteValue::Answer(a) if a == t))
+            self.rewrite_exceptions
+                .lift(key, |v| matches!(v, RewriteValue::Answer(a) if a == t))
         };
         if let Some(t) = p.rewrites.get(key, answer_lifted) {
             return (FilterVerdict::Rewrite(t.clone()), MatchStage::Rewrite, None);
@@ -405,7 +393,6 @@ impl BlockEngine {
             }
         }
 
-        let nxdomain_lifted = self.rewrite_lifted(key, |v| *v == RewriteValue::NxDomain);
         if let Some(m) = self.lookup(&p.block, key, count) {
             return (
                 FilterVerdict::Block(self.default_block),
@@ -413,14 +400,12 @@ impl BlockEngine {
                 Some(m),
             );
         }
-        if !nxdomain_lifted {
-            if let Some(m) = self.lookup(&p.rewrite_nxdomain, key, count) {
-                return (
-                    FilterVerdict::Block(self.default_block),
-                    MatchStage::Block,
-                    Some(m),
-                );
-            }
+        if let Some(m) = self.coded(&p.rewrite_nxdomain, key, RewriteValue::NxDomain, count) {
+            return (
+                FilterVerdict::Block(self.default_block),
+                MatchStage::Block,
+                Some(m),
+            );
         }
         if let Some((zone, LocalZoneAction::Deny)) = local_zone_of(key) {
             local_zone_hit(zone);
@@ -437,14 +422,12 @@ impl BlockEngine {
                 Some(m),
             );
         }
-        if !nxdomain_lifted {
-            if let Some(m) = self.regex_nxdomain.find(key) {
-                return (
-                    FilterVerdict::Block(self.default_block),
-                    MatchStage::RegexBlock,
-                    Some(m),
-                );
-            }
+        if let Some(m) = self.coded_regex(&self.regex_nxdomain, key, RewriteValue::NxDomain) {
+            return (
+                FilterVerdict::Block(self.default_block),
+                MatchStage::RegexBlock,
+                Some(m),
+            );
         }
         for (excluded, set) in &p.typed_block_except {
             if !excluded.contains(&qtype) {
@@ -489,16 +472,35 @@ impl BlockEngine {
         (FilterVerdict::Allow, MatchStage::DefaultAllow, None)
     }
 
-    /// Whether an `@@` rule with `$dnsrewrite` covering `key` lifts the `$dnsrewrite` rules whose
-    /// value passes `is_value`.
-    fn rewrite_lifted(&self, key: &str, is_value: impl Fn(&RewriteValue) -> bool) -> bool {
-        self.rewrite_exceptions.iter().any(|(regex, exception)| {
-            exception.value.as_ref().is_none_or(&is_value)
-                && match regex {
-                    Some(re) => re.is_match(key),
-                    None => covers(&exception.pattern, key),
-                }
-        })
+    /// What `key` matches in `set`, a set of `$dnsrewrite` rules answering `code`, unless an
+    /// exception lifts them. The hit counts only when the match applies.
+    fn coded<'a>(
+        &'a self,
+        set: &'a DomainSet,
+        key: &'a str,
+        code: RewriteValue,
+        count: bool,
+    ) -> Option<&'a str> {
+        let found = set.matched(key)?;
+        if self.rewrite_exceptions.lift(key, |v| *v == code) {
+            return None;
+        }
+        if count {
+            set.hit(key);
+        }
+        Some(found)
+    }
+
+    /// The same for the regexes of such rules.
+    fn coded_regex<'a>(
+        &'a self,
+        regexes: &'a RegexMatcher,
+        key: &str,
+        code: RewriteValue,
+    ) -> Option<&'a str> {
+        regexes
+            .find(key)
+            .filter(|_| !self.rewrite_exceptions.lift(key, |v| *v == code))
     }
 
     #[inline]

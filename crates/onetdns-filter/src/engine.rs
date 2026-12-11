@@ -35,6 +35,7 @@ use onetdns_proto::RecordType;
 use crate::regex::Regex;
 use client::ClientRuleIndex;
 use pattern::{build_regexes, compile_isolated, RegexMatcher};
+use rewrite::RewriteExceptions;
 
 #[derive(Debug)]
 /// Immutable once built. Replacing lists builds a new engine and swaps it whole, which is why the
@@ -59,8 +60,7 @@ pub struct BlockEngine {
     regex_typed_allow: Vec<(RecordType, String, Regex)>,
     regex_typed_allow_except: Vec<(Vec<RecordType>, String, Regex)>,
 
-    /// `rewrite_exceptions` with their regexes compiled; None for a name.
-    rewrite_exceptions: Vec<(Option<Regex>, RewriteException)>,
+    rewrite_exceptions: RewriteExceptions,
 
     /// Precompiled per client rule.
     client_rule_regex: Vec<Option<Regex>>,
@@ -129,18 +129,7 @@ impl BlockEngine {
             .iter()
             .filter_map(|(ex, p)| compile_isolated(p).map(|re| (ex.clone(), p.clone(), re)))
             .collect();
-        let rewrite_exceptions = parts
-            .rewrite_exceptions
-            .iter()
-            .filter_map(|exception| {
-                let regex = if exception.regex {
-                    Some(compile_isolated(&exception.pattern)?)
-                } else {
-                    None
-                };
-                Some((regex, exception.clone()))
-            })
-            .collect();
+        let rewrite_exceptions = RewriteExceptions::new(&parts.rewrite_exceptions);
         let client_rule_regex = parts
             .client_rules
             .iter()

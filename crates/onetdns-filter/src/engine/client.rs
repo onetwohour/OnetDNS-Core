@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use onetdns_core::{ClientInfo, IpNet};
 
 use super::domain_set::DomainSet;
-use super::name::covers;
+use super::name::{covers, suffixes};
 use super::BlockEngine;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,19 +58,13 @@ impl ClientRuleIndex {
         index
     }
 
-    /// In no particular order. A rule's domain covers `key` exactly when it is `key` or what follows
-    /// one of its dots.
+    /// In no particular order.
     pub(super) fn candidates<'a>(&'a self, key: &'a str) -> impl Iterator<Item = usize> + 'a {
-        let mut rest = Some(key);
-        std::iter::from_fn(move || {
-            let current = rest?;
-            rest = current.find('.').map(|dot| &current[dot + 1..]);
-            Some(current)
-        })
-        .filter_map(|suffix| self.by_domain.get(suffix))
-        .flatten()
-        .chain(&self.any_domain)
-        .map(|&position| position as usize)
+        suffixes(key)
+            .filter_map(|suffix| self.by_domain.get(suffix))
+            .flatten()
+            .chain(&self.any_domain)
+            .map(|&position| position as usize)
     }
 }
 
