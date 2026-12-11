@@ -1,6 +1,6 @@
 use super::*;
 use onetdns_core::{
-    BlockResponse, ClientInfo, FilterEngine, FilterVerdict, RewriteTarget, Transport,
+    BlockResponse, ClientInfo, CnameTarget, FilterEngine, FilterVerdict, RewriteTarget, Transport,
 };
 use onetdns_proto::{Name, RData};
 use sha2::Digest;
@@ -89,8 +89,8 @@ fn engine_cache_roundtrip_keeps_noresponse_rules() {
 }
 
 #[test]
-/// If owners and `*.` owners were read back into one set, or an action into another trigger, a
-/// restarted server would judge RPZ names differently from the one that wrote the cache.
+/// If owners, `*.` owners, and the `*` owner were read back into one set, or an action into another
+/// trigger, a restarted server would judge RPZ names differently from the one that wrote the cache.
 fn engine_cache_roundtrip_keeps_rpz_qname_triggers() {
     let mut parts = EngineParts::default();
     crate::parse_rpz_text(
@@ -99,6 +99,8 @@ fn engine_cache_roundtrip_keeps_rpz_qname_triggers() {
 host.test A 192.0.2.1
 host.test AAAA 2001:db8::1
 nd.test CNAME *.
+garden.test CNAME *.walled.example.
+* A 192.0.2.9
 ",
         &mut parts,
     );
@@ -119,6 +121,14 @@ nd.test CNAME *.
         RData::Aaaa("2001:db8::1".parse().unwrap()),
     ]));
     assert_eq!(ask("host.test"), format!("{host:?}"));
+    let garden = FilterVerdict::Rewrite(RewriteTarget::Cname(CnameTarget::Wildcard(
+        Name::from_str("walled.example").unwrap(),
+    )));
+    assert_eq!(ask("garden.test"), format!("{garden:?}"));
+    let rest = FilterVerdict::Rewrite(RewriteTarget::Records(vec![RData::A(
+        "192.0.2.9".parse().unwrap(),
+    )]));
+    assert_eq!(ask("other.test"), format!("{rest:?}"));
     assert_eq!((engine.block_count(), engine.allow_count()), (2, 1));
 }
 
@@ -319,7 +329,7 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     );
     parts.regex_rewrites.push((
         "^alias\\.".into(),
-        RewriteTarget::Cname(Name::from_str("target.example").unwrap()),
+        RewriteTarget::cname(Name::from_str("target.example").unwrap()),
     ));
     parts.client_rules.push(ClientRule {
         domain: "clients.example".into(),
@@ -373,7 +383,7 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
         ("lan", LocalZoneAction::Refuse),
         (
             "static.example",
-            LocalZoneAction::Rewrite(RewriteTarget::Cname(
+            LocalZoneAction::Rewrite(RewriteTarget::cname(
                 Name::from_str("target.example").unwrap(),
             )),
         ),
@@ -390,7 +400,7 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     listed
         .insert(
             "mail.dept.hosts.example",
-            RewriteTarget::Cname(Name::from_str("www.hosts.example").unwrap()),
+            RewriteTarget::cname(Name::from_str("www.hosts.example").unwrap()),
         )
         .unwrap();
     parts
@@ -483,7 +493,7 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
     );
     parts.regex_rewrites.push((
         "^alias\\.".into(),
-        RewriteTarget::Cname(Name::from_str("target.example").unwrap()),
+        RewriteTarget::cname(Name::from_str("target.example").unwrap()),
     ));
     parts.client_rules.push(ClientRule {
         domain: "clients.example".into(),

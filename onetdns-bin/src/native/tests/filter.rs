@@ -218,6 +218,61 @@ fn a_nameserver_rule_yields_to_rules_on_the_query_name_and_answer() {
 }
 
 #[test]
+/// A name that passes 255 octets under the garden is YXDOMAIN, as a DNAME substitution is; any
+/// other alias would send the client to a name the rule does not name.
+fn an_rpz_wildcard_target_puts_the_query_name_before_the_garden() {
+    let mut parts = onetdns_filter::EngineParts::default();
+    onetdns_filter::parse_rpz_text("*.bad.test CNAME *.garden.example.\n", &mut parts);
+    let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
+    let s = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(NativeBackend::Forward(Forwarder::new(
+            vec![mock_upstream()],
+            Duration::from_secs(2),
+        ))),
+        60,
+    );
+    let garden = ApName::from_str("www.bad.test.garden.example").unwrap();
+    let response = s.handle(&q("www.bad.test"), &ctx()).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::NoError.0);
+    assert!(
+        matches!(&response.answers[0].rdata, ApRData::Cname(to) if to.eq_ignore_case(&garden)),
+        "{:?}",
+        response.answers
+    );
+    assert!(
+        response.answers[1].name.eq_ignore_case(&garden),
+        "가든 이름을 해석한 답이 CNAME 뒤에 와야 합니다"
+    );
+
+    // 243 octets asked, 258 with the garden appended.
+    let long = format!(
+        "{}.{}.bad.test",
+        vec!["x".repeat(63); 3].join("."),
+        "y".repeat(40)
+    );
+    let response = s.handle(&q(&long), &ctx()).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::YXDomain.0);
+    assert!(response.answers.is_empty());
+
+    let target = RewriteTarget::Cname(onetdns_core::CnameTarget::Wildcard(
+        ApName::from_str("garden.example").unwrap(),
+    ));
+    let qname = ApName::from_str("www.bad.test").unwrap();
+    let response = ns_rpz_rewrite(&q("www.bad.test"), &qname, RecordType::A, &target, 30);
+    assert!(
+        matches!(&response.answers[..], [cname] if cname.rdata == ApRData::Cname(garden.clone())),
+        "NS 규칙의 답도 질의 이름을 앞에 붙여야 합니다: {:?}",
+        response.answers
+    );
+    let long_name = ApName::from_str(&long).unwrap();
+    let response = ns_rpz_rewrite(&q(&long), &long_name, RecordType::A, &target, 30);
+    assert_eq!(response.header.rcode, ResponseCode::YXDomain.0);
+}
+
+#[test]
 fn rpz_ip_check_reads_every_answer_address() {
     let mut parts = onetdns_filter::EngineParts::default();
     for (net, response) in [

@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use onetdns_core::{BlockResponse, FilterVerdict, IpNet, RewriteTarget};
+use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, IpNet, RewriteTarget};
 use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::Name;
 
@@ -112,24 +112,31 @@ fn below<'a>(name: &'a str, apex: &str) -> Option<&'a str> {
 /// rpz-drop means no answer, but it is answered with the configured block response: silence from a
 /// fetched zone makes clients treat the block as an outage and retry until they time out. Silence
 /// is used only for names the operator chose with NORESPONSE. rpz-tcp-only is not supported and the
-/// rule is skipped. Neither is taken as a CNAME target, with or without the final dot.
+/// rule is skipped. Neither is taken as a CNAME target, with or without the final dot. Of the other
+/// targets, the root is NXDOMAIN, `*.` is NODATA, and `*.suffix` puts the query name before suffix.
 fn action(rtype: &str, rdata: &str, origin: &str) -> Option<FilterVerdict> {
     if rtype.eq_ignore_ascii_case("CNAME") {
         let special = rdata.strip_suffix('.').unwrap_or(rdata);
-        return Some(match rdata {
-            "." => FilterVerdict::Block(BlockResponse::NxDomain),
-            "*." => FilterVerdict::Block(BlockResponse::NoData),
-            _ if special.eq_ignore_ascii_case("rpz-passthru") => FilterVerdict::Allow,
-            _ if special.eq_ignore_ascii_case("rpz-drop") => {
-                FilterVerdict::Block(BlockResponse::NxDomain)
-            }
-            _ if special.eq_ignore_ascii_case("rpz-tcp-only") => return None,
-            _ => {
-                let mut target = String::new();
-                absolute_into(origin, rdata, &mut target);
-                FilterVerdict::Rewrite(RewriteTarget::Cname(Name::from_str(&target).ok()?))
-            }
-        });
+        if special.eq_ignore_ascii_case("rpz-passthru") {
+            return Some(FilterVerdict::Allow);
+        }
+        if special.eq_ignore_ascii_case("rpz-drop") {
+            return Some(FilterVerdict::Block(BlockResponse::NxDomain));
+        }
+        if special.eq_ignore_ascii_case("rpz-tcp-only") {
+            return None;
+        }
+        let mut target = String::new();
+        absolute_into(origin, rdata, &mut target);
+        let alias = match target.as_str() {
+            "" => return Some(FilterVerdict::Block(BlockResponse::NxDomain)),
+            "*" => return Some(FilterVerdict::Block(BlockResponse::NoData)),
+            _ => match target.strip_prefix("*.") {
+                Some(suffix) => CnameTarget::Wildcard(Name::from_str(suffix).ok()?),
+                None => CnameTarget::Name(Name::from_str(&target).ok()?),
+            },
+        };
+        return Some(FilterVerdict::Rewrite(RewriteTarget::Cname(alias)));
     }
     if !rtype.eq_ignore_ascii_case("A") && !rtype.eq_ignore_ascii_case("AAAA") {
         return None;
@@ -172,8 +179,12 @@ fn add_net(rules: &mut Vec<RpzIpRule>, encoded: &str, verdict: FilterVerdict) {
 }
 
 /// The name a QNAME or NSDNAME trigger stands for, and whether it began with `*.`, which covers
-/// only the names under it. None unless every label is a nonempty hostname label.
+/// only the names under it. `*` alone is `*.` over the root, the empty name, so it covers every
+/// name. None unless every label is a nonempty hostname label.
 fn hostname(name: &str) -> Option<(&str, bool)> {
+    if name == "*" {
+        return Some(("", true));
+    }
     let (name, subdomains) = match name.strip_prefix("*.") {
         Some(parent) => (parent, true),
         None => (name, false),

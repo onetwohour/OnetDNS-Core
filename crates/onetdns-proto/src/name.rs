@@ -372,6 +372,27 @@ impl Name {
         }
     }
 
+    /// The name with its rightmost `n` labels replaced by `with`, the substitution a DNAME makes
+    /// (RFC 6672); an `n` of 0 appends `with`. None when the result would pass 255 octets.
+    pub fn replace_suffix(&self, n: usize, with: &Name) -> Option<Name> {
+        let mut kept = self.num_labels().saturating_sub(n);
+        let mut end = 0;
+        while kept != 0 {
+            end += usize::from(self.wire[end]) + 1;
+            kept -= 1;
+        }
+        let len = end + with.wire.len();
+        if len > MAX_NAME_LEN {
+            return None;
+        }
+        let mut wire = [0u8; MAX_NAME_LEN];
+        wire[..end].copy_from_slice(&self.wire[..end]);
+        wire[end..len].copy_from_slice(&with.wire);
+        Some(Name {
+            wire: Arc::from(&wire[..len]),
+        })
+    }
+
     /// DNS name comparison: label octets compared ASCII case-insensitively.
     pub fn eq_ignore_case(&self, other: &Name) -> bool {
         self.wire.eq_ignore_ascii_case(&other.wire)
@@ -965,6 +986,35 @@ mod tests {
         assert_eq!(
             name.canonical_suffix_key_into(2, &mut suffix).unwrap(),
             name.suffix(2).canonical_key()
+        );
+    }
+
+    #[test]
+    fn a_replaced_suffix_keeps_the_labels_in_front_and_fits_in_255_octets() {
+        let name = |text: &str| Name::from_str(text).unwrap();
+        for (of, n, with, expected) in [
+            ("a.b.Old.test", 2, "new.example", "a.b.new.example"),
+            ("Bad.test", 0, "garden.example", "Bad.test.garden.example"),
+            ("a.test", 5, "other.example", "other.example"),
+            ("a.test", 0, ".", "a.test"),
+        ] {
+            assert_eq!(
+                name(of).replace_suffix(n, &name(with)),
+                Some(name(expected)),
+                "{of} {n} {with}"
+            );
+        }
+
+        let three_full_labels = name(&vec!["x".repeat(63); 3].join("."));
+        let fits = three_full_labels.replace_suffix(0, &name(&"y".repeat(61)));
+        assert_eq!(
+            fits.map(|name| name.as_uncompressed_wire().len()),
+            Some(MAX_NAME_LEN)
+        );
+        assert_eq!(
+            three_full_labels.replace_suffix(0, &name(&"y".repeat(62))),
+            None,
+            "255옥텟을 넘는 이름은 만들면 안 됩니다"
         );
     }
 

@@ -790,10 +790,13 @@ fn ns_rpz_rewrite(
                 .collect();
             records_resp(request, recs)
         }
-        RewriteTarget::Cname(t) => {
-            let cname = ApRecord::new(qname.clone(), ttl, ApRData::Cname(t.clone()));
-            records_resp(request, vec![cname])
-        }
+        RewriteTarget::Cname(target) => match target.for_query(qname) {
+            Some(alias) => {
+                let cname = ApRecord::new(qname.clone(), ttl, ApRData::Cname(alias));
+                records_resp(request, vec![cname])
+            }
+            None => error_resp(request, onetdns_proto::ResponseCode::YXDomain),
+        },
     }
 }
 

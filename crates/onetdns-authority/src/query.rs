@@ -285,14 +285,7 @@ impl Zone {
             let RData::Dname(target_suffix) = &record.rdata else {
                 continue;
             };
-            let prefix_len = qname.num_labels() - labels;
-            let mut target_labels: Vec<Vec<u8>> = qname
-                .labels()
-                .take(prefix_len)
-                .map(<[u8]>::to_vec)
-                .collect();
-            target_labels.extend(target_suffix.labels().map(<[u8]>::to_vec));
-            let Ok(target) = Name::from_labels(target_labels) else {
+            let Some(target) = qname.replace_suffix(labels, target_suffix) else {
                 return Some(Response {
                     rcode: 6,
                     authoritative: true,

@@ -131,7 +131,8 @@ fn malformed_names_are_not_triggers() {
 
 #[test]
 /// A zone without an SOA is the origin's. A CNAME target without the final dot is relative to the
-/// origin, as in any zone, and the special targets are known with or without it.
+/// origin, as in any zone, and the special targets are known with or without it. A target that
+/// starts with `*.` stands for the query name followed by the rest.
 fn cname_targets_follow_the_origin() {
     let mut parts = EngineParts::default();
     parse_rpz_text(
@@ -139,26 +140,94 @@ fn cname_targets_follow_the_origin() {
 walled CNAME garden
 far CNAME garden.example.
 pass CNAME rpz-passthru
+wild CNAME *.garden
+far-wild CNAME *.Garden.Example.
 ",
         &mut parts,
     );
-    assert_eq!(parts.rpz_qnames.len(), 3);
+    assert_eq!(parts.rpz_qnames.len(), 5);
     let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
-    let cname = |target: &str| {
-        format!(
-            "{:?}",
-            FilterVerdict::Rewrite(RewriteTarget::Cname(Name::from_str(target).unwrap()))
-        )
+    let alias = |asked: &str| match verdict(&eng, asked) {
+        FilterVerdict::Rewrite(RewriteTarget::Cname(target)) => Some(target),
+        _ => None,
     };
-    assert_eq!(
-        format!("{:?}", verdict(&eng, "walled.")),
-        cname("garden.rpz.example")
-    );
-    assert_eq!(
-        format!("{:?}", verdict(&eng, "far.")),
-        cname("garden.example")
-    );
+    let name = |text: &str| Name::from_str(text).unwrap();
+    for (asked, expected) in [
+        ("walled.", CnameTarget::Name(name("garden.rpz.example"))),
+        ("far.", CnameTarget::Name(name("garden.example"))),
+        ("wild.", CnameTarget::Wildcard(name("garden.rpz.example"))),
+        ("far-wild.", CnameTarget::Wildcard(name("Garden.Example"))),
+    ] {
+        assert_eq!(alias(asked), Some(expected), "{asked}");
+    }
     assert!(matches!(verdict(&eng, "pass."), FilterVerdict::Allow));
+}
+
+#[test]
+/// The root and `*.` over it are the NXDOMAIN and NODATA targets however the zone writes them. `*.`
+/// as a wildcard target would point every name at itself.
+fn special_targets_are_known_after_the_origin_is_applied() {
+    let mut parts = EngineParts::default();
+    parse_rpz_text("nx.test CNAME @\nnd.test CNAME *\n", &mut parts);
+    let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+    assert!(matches!(
+        verdict(&eng, "nx.test."),
+        FilterVerdict::Block(BlockResponse::NxDomain)
+    ));
+    assert!(matches!(
+        verdict(&eng, "nd.test."),
+        FilterVerdict::Block(BlockResponse::NoData)
+    ));
+}
+
+#[test]
+/// The `*` owner right below the apex covers every name but the root. Allow-list zones block all
+/// names with it and open a few with `rpz-passthru.`.
+fn the_apex_wildcard_covers_every_name_but_the_root() {
+    let mut parts = EngineParts::default();
+    parse_rpz_text(
+        "$ORIGIN rpz.example.
+@ SOA ns admin 1 3600 600 86400 60
+* CNAME .
+ok.test CNAME rpz-passthru.
+*.open.test CNAME rpz-passthru.
+",
+        &mut parts,
+    );
+    let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+    for (asked, expected) in [
+        ("com.", true),
+        ("bad.test.", true),
+        ("ok.test.", false),
+        ("www.ok.test.", true),
+        ("www.open.test.", false),
+        ("open.test.", true),
+        (".", false),
+    ] {
+        assert_eq!(blocked(&eng, asked), expected, "{asked}");
+    }
+
+    let mut alone = EngineParts::default();
+    parse_rpz_text("* CNAME .\n", &mut alone);
+    assert!(
+        blocked(&BlockEngine::new(alone, BlockResponse::NxDomain), "x.test."),
+        "`*` 트리거 하나뿐인 영역도 모든 이름을 막아야 합니다"
+    );
+}
+
+#[test]
+fn the_apex_wildcard_nsdname_covers_every_nameserver_but_the_root() {
+    let mut parts = EngineParts::default();
+    parse_rpz_text("*.rpz-nsdname CNAME .\n", &mut parts);
+    let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+    let asked = Name::from_str("www.example").unwrap();
+    let listed = |ns: &str| {
+        eng.rpz_ns_verdict(&asked, &[Name::from_str(ns).unwrap()], &[], [])
+            .is_some()
+    };
+    assert!(listed("ns.example"));
+    assert!(listed("com"));
+    assert!(!listed("."), "루트 이름에는 맞지 않아야 합니다");
 }
 
 #[test]

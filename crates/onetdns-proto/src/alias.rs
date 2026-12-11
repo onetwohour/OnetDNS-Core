@@ -39,10 +39,9 @@ pub fn next_alias<'a>(
     let Some((record, suffix)) = dname_above(name, class, answers)? else {
         return Ok(cname.map(Alias::Cname));
     };
-    let kept = name.num_labels() - record.name.num_labels();
-    let labels = name.labels().take(kept).chain(suffix.labels());
-    let target =
-        Name::from_labels(labels.map(<[u8]>::to_vec).collect()).map_err(|_| AliasConflict)?;
+    let target = name
+        .replace_suffix(record.name.num_labels(), suffix)
+        .ok_or(AliasConflict)?;
     if cname.is_some_and(|cname| !cname.eq_ignore_case(&target)) {
         return Err(AliasConflict);
     }

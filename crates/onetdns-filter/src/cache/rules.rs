@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use onetdns_core::{BlockResponse, FilterVerdict, RewriteTarget};
+use onetdns_core::{BlockResponse, CnameTarget, FilterVerdict, RewriteTarget};
 
 use super::codec::{
     decode_name, decode_option, decode_rdata, decode_strings, decode_vec, encode_name,
@@ -369,9 +369,13 @@ pub(super) fn encode_rewrite_target(
             w.u8(0);
             encode_vec(w, records, encode_rdata)
         }
-        RewriteTarget::Cname(name) => {
+        RewriteTarget::Cname(CnameTarget::Name(name)) => {
             w.u8(1);
             encode_name(w, name)
+        }
+        RewriteTarget::Cname(CnameTarget::Wildcard(suffix)) => {
+            w.u8(2);
+            encode_name(w, suffix)
         }
     }
 }
@@ -381,7 +385,8 @@ pub(super) fn decode_rewrite_target(
 ) -> Result<RewriteTarget, CacheError> {
     match r.u8()? {
         0 => Ok(RewriteTarget::Records(decode_vec(r, decode_rdata)?)),
-        1 => Ok(RewriteTarget::Cname(decode_name(r)?)),
+        1 => Ok(RewriteTarget::cname(decode_name(r)?)),
+        2 => Ok(RewriteTarget::Cname(CnameTarget::Wildcard(decode_name(r)?))),
         _ => Err(CacheError::new(
             "Invalid rewrite type in compiled filter cache",
         )),

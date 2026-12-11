@@ -69,17 +69,14 @@ impl BlockEngine {
     pub fn top_rule_hits(&self, n: usize) -> Vec<(String, u64)> {
         let p = &self.parts;
         let mut out: Vec<(String, u64)> = Vec::new();
-        let sets = p.domain_sets().into_iter().chain(p.rpz_qnames.sets());
-        for set in sets.chain(self.clients.rule_sets()) {
-            for (k, c) in set.hit_entries() {
-                if c > 0 {
-                    out.push((k.to_string(), c));
-                }
-            }
-        }
-        for (zone, c) in p.local_zones.hit_entries() {
+        let sets = p.domain_sets().into_iter().chain(self.clients.rule_sets());
+        let entries = sets
+            .flat_map(DomainSet::hit_entries)
+            .chain(p.rpz_qnames.hit_entries())
+            .chain(p.local_zones.hit_entries());
+        for (rule, c) in entries {
             if c > 0 {
-                out.push((zone.to_string(), c));
+                out.push((rule.to_string(), c));
             }
         }
         out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

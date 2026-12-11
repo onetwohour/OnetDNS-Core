@@ -45,7 +45,7 @@ fn parse_rewrite_answer(answer: &str) -> Option<RewriteTarget> {
     } else {
         onetdns_proto::Name::from_str(a)
             .ok()
-            .map(RewriteTarget::Cname)
+            .map(RewriteTarget::cname)
     }
 }
 
@@ -73,7 +73,7 @@ fn local_answer_target(answer: &onetdns_config::LocalAnswer) -> Result<RewriteTa
                 })
                 .collect(),
         ),
-        onetdns_config::LocalAnswer::Alias(name) => RewriteTarget::Cname(
+        onetdns_config::LocalAnswer::Alias(name) => RewriteTarget::cname(
             onetdns_proto::Name::from_str(name)
                 .map_err(|_| format!("CNAME target '{name}' is not a valid DNS name"))?,
         ),

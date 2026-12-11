@@ -52,6 +52,43 @@ fn a_wildcard_owner_covers_only_the_names_under_it() {
 }
 
 #[test]
+/// The `*` owner right below the apex is the farthest `*.` owner: it covers one-label names, any
+/// nearer trigger wins over it, and the root itself is not under it.
+fn the_root_wildcard_is_the_farthest_wildcard() {
+    let engine = engine_with(rpz_parts(
+        "* CNAME .
+*.near.test CNAME rpz-passthru.
+exact.test CNAME *.
+",
+    ))
+    .with_hit_tracking(true);
+    for (asked, expected) in [
+        ("com.", "Block(NxDomain) Block *"),
+        ("a.b.test.", "Block(NxDomain) Block *"),
+        ("near.test.", "Block(NxDomain) Block *"),
+        ("x.near.test.", "Allow Allow near.test"),
+        ("exact.test.", "Block(NoData) NoData exact.test"),
+        (".", "Allow DefaultAllow -"),
+    ] {
+        assert_eq!(judged(&engine, asked), expected, "{asked}");
+    }
+    for asked in ["com.", "a.b.test.", "x.near.test."] {
+        engine.verdict(&name(asked), RecordType::A, &client());
+    }
+    assert_eq!(
+        engine.top_rule_hits(10),
+        vec![("*".to_string(), 2), ("near.test".to_string(), 1)]
+    );
+    let inline = engine
+        .source_stats()
+        .into_iter()
+        .find(|stat| stat.source == "inline")
+        .expect("RPZ 트리거는 inline 출처로 보여야 합니다");
+    assert_eq!((inline.rules, inline.hits), (3, 3));
+    assert_eq!((engine.block_count(), engine.allow_count()), (2, 1));
+}
+
+#[test]
 /// RPZ looks at the owner equal to the name first, whatever the actions; ordering by action would
 /// let a wildcard passthru open a blocked owner or a wildcard rewrite cover an exempted one.
 fn an_owner_beats_a_wildcard_above_it() {
@@ -289,7 +326,8 @@ kept.test CNAME .
 #[test]
 /// A trigger inserted after freezing must still replace or join the one on its owner.
 fn triggers_added_after_freezing_join_the_frozen_ones() {
-    let mut parts = rpz_parts("host.test A 192.0.2.1\nold.test CNAME .\n*.w.test CNAME .\n");
+    let mut parts =
+        rpz_parts("host.test A 192.0.2.1\nold.test CNAME .\n*.w.test CNAME .\n* CNAME *.\n");
     parts.finalize_domain_sets();
     parse_rpz_text(
         "host.test A 192.0.2.2\nold.test CNAME rpz-passthru.\n",
@@ -307,8 +345,8 @@ fn triggers_added_after_freezing_join_the_frozen_ones() {
     assert_eq!(judged(&engine, "a.w.test."), "Block(NxDomain) Block w.test");
     assert_eq!(
         judged(&engine, "w.test."),
-        "Allow DefaultAllow -",
-        "녹였다 다시 얼린 `*.` 소유자도 그 이름 자체에는 맞지 않아야 합니다"
+        "Block(NoData) NoData *",
+        "트리거를 조회용 집합으로 만든 뒤에 영역을 더 읽어도 `*.` 소유자는 그 이름 자체에 맞지 않고, `*` 소유자는 남아 있어야 합니다"
     );
 }
 
@@ -318,11 +356,16 @@ fn frozen_triggers_must_point_at_an_action() {
     let mut exact = DomainSet::default();
     exact.add_exact_src("a.test", 1);
     exact.finalize();
-    assert!(RpzQnames::frozen(exact, DomainSet::default(), vec![FilterVerdict::Allow]).is_err());
+    let allow = || vec![FilterVerdict::Allow];
+    assert!(RpzQnames::frozen(exact, DomainSet::default(), None, allow()).is_err());
+    assert!(
+        RpzQnames::frozen(DomainSet::default(), DomainSet::default(), Some(1), allow()).is_err(),
+        "루트 와일드카드도 처분을 가리켜야 합니다"
+    );
 
     let mut exact = DomainSet::default();
     exact.add_exact_src("a.test", 0);
     exact.finalize();
-    let frozen = RpzQnames::frozen(exact, DomainSet::default(), vec![FilterVerdict::Allow]);
-    assert_eq!(frozen.map(|triggers| triggers.allow_count()), Ok(1));
+    let frozen = RpzQnames::frozen(exact, DomainSet::default(), Some(0), allow());
+    assert_eq!(frozen.map(|triggers| triggers.allow_count()), Ok(2));
 }

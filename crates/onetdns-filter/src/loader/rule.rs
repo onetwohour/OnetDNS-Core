@@ -514,7 +514,7 @@ fn parse_dnsrewrite(value: &str) -> Option<RewriteValue> {
     }
     if looks_like_domain(val) {
         if let Ok(name) = Name::from_str(val) {
-            return Some(RewriteValue::Answer(RewriteTarget::Cname(name)));
+            return Some(RewriteValue::Answer(RewriteTarget::cname(name)));
         }
     }
     None

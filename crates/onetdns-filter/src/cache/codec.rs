@@ -42,7 +42,7 @@ impl<'a> Encoder<'a> {
         self.write(&value.to_le_bytes());
     }
 
-    fn u32(&mut self, value: u32) {
+    pub(super) fn u32(&mut self, value: u32) {
         self.write(&value.to_le_bytes());
     }
 
@@ -119,7 +119,7 @@ impl<I: DecodeInput> Decoder<I> {
         )?))
     }
 
-    fn u32(&mut self) -> Result<u32, CacheError> {
+    pub(super) fn u32(&mut self) -> Result<u32, CacheError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(
             |_| CacheError::new("Could not read a 32-bit integer from the compiled filter cache"),
         )?))

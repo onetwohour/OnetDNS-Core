@@ -6,8 +6,9 @@ use onetdns_proto::RecordType;
 use sha2::{Digest, Sha256};
 
 use super::codec::{
-    decode_name, decode_record_types, decode_report, decode_strings, decode_vec, encode_name,
-    encode_record_types, encode_report, encode_strings, encode_vec, Decoder, Encoder, MAX_ITEMS,
+    decode_name, decode_option, decode_record_types, decode_report, decode_strings, decode_vec,
+    encode_name, encode_option, encode_record_types, encode_report, encode_strings, encode_vec,
+    Decoder, Encoder, MAX_ITEMS,
 };
 use super::rules::{
     decode_client_rule, decode_local_zones, decode_rewrite_set, decode_rewrite_target,
@@ -26,7 +27,7 @@ pub(super) const MAGIC: &[u8; 8] = b"ONETFST\0";
 /// to bump. Its hash is written in the header and compared on read, so editing this text along with
 /// the layout makes older files get rejected and rebuilt. The cache can always be rebuilt, so there
 /// is no reason to migrate it.
-const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets:block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_typed:block,block_except,allow,allow_except|rewrites:exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite,drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_nsdname:name,subdomains,verdict|sources";
+const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets:block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_typed:block,block_except,allow,allow_except|rewrites:exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_nsdname:name,subdomains,verdict|sources";
 
 pub fn encode_engine_cache(
     parts: &mut EngineParts,
@@ -238,6 +239,10 @@ fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Cac
     encode_local_zones(w, &parts.local_zones)?;
     encode_vec(w, &parts.client_rules, encode_client_rule)?;
     encode_vec(w, parts.rpz_qnames.actions(), encode_verdict)?;
+    encode_option(w, parts.rpz_qnames.root_wildcard().as_ref(), |w, &at| {
+        w.u32(at);
+        Ok(())
+    })?;
     for rules in [&parts.rpz_client_ip, &parts.rpz_ip, &parts.rpz_nsip] {
         encode_vec(w, rules, encode_rpz_ip)?;
     }
@@ -302,10 +307,13 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
     })?;
     let local_zones = decode_local_zones(r)?;
     let client_rules = decode_vec(r, decode_client_rule)?;
+    let rpz_qname_actions = decode_vec(r, decode_verdict)?;
+    let rpz_qname_root_wildcard = decode_option(r, |r| r.u32())?;
     let rpz_qnames = RpzQnames::frozen(
         rpz_qname,
         rpz_qname_wildcard,
-        decode_vec(r, decode_verdict)?,
+        rpz_qname_root_wildcard,
+        rpz_qname_actions,
     )
     .map_err(CacheError::new)?;
     let rpz_client_ip = decode_vec(r, decode_rpz_ip)?;

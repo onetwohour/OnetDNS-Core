@@ -55,8 +55,8 @@ pub use ipnet::{is_globally_routable, IpNet, NetIndex};
 pub use key_counts::KeyCounts;
 pub use origin::{dashboard_path_overlap, HttpsOrigin, DASHBOARD_PATHS};
 pub use policy::{
-    AccessControl, AclDecision, BlockResponse, DropReason, FilterEngine, FilterExplanation,
-    FilterVerdict, MatchStage, RateDecision, RateLimiter, RewriteTarget,
+    AccessControl, AclDecision, BlockResponse, CnameTarget, DropReason, FilterEngine,
+    FilterExplanation, FilterVerdict, MatchStage, RateDecision, RateLimiter, RewriteTarget,
 };
 pub use rng::{
     ephemeral_random_array, fill_ephemeral_random, fill_random, random_array, try_fill_random,

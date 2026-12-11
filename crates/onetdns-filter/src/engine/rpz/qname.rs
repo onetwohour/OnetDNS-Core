@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use onetdns_core::{BlockResponse, FilterVerdict, MatchStage, RewriteTarget};
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
@@ -13,18 +14,26 @@ use crate::engine::name::normalize_str;
 /// record with its owner compressed to a pointer, after the 12-byte header.
 const MAX_OWNER_RECORDS: usize = (MAX_DNS_WIRE_LEN - 12) / 16;
 
+/// How the `*` owner right below the apex is shown, as the zone writes it.
+const ROOT_WILDCARD: &str = "*";
+
 /// RPZ QNAME triggers. They are kept apart from list rules because RPZ gives a name one trigger:
 /// the owner equal to it, else the nearest `*.` owner above it. The engine takes that trigger's
 /// action at the stage of a list rule with the same action, as it does for a local zone.
 #[derive(Debug, Default)]
 pub struct RpzQnames {
-    /// While loading: each owner's action, keyed by the owner and whether it began with `*.`.
+    /// While loading: each owner's action, keyed by the owner and whether it began with `*.`. The
+    /// `*` owner right below the apex is `*.` over the root, so its owner is empty.
     pending: HashMap<(Box<str>, bool), FilterVerdict>,
     /// Owners; each keeps as its source the position of its action in `actions`.
     exact: DomainSet,
     /// `*.D` owners as the suffix D, looked up with the parent of the query name so that D itself
     /// does not match.
     wildcard: DomainSet,
+    /// The `*` owner right below the apex, which covers every name but the root. A domain set has
+    /// no entry for the root.
+    root_wildcard: Option<u32>,
+    root_wildcard_hits: AtomicU64,
     actions: Vec<FilterVerdict>,
     /// Triggers that block, and triggers that allow, for the dashboard counts.
     blocks: usize,
@@ -38,7 +47,8 @@ pub(crate) struct RpzTrigger<'a> {
     pub(crate) verdict: &'a FilterVerdict,
     /// The stage of a list rule with the same action.
     pub(crate) stage: MatchStage,
-    wildcard: bool,
+    /// The set the owner is in; None for the root wildcard.
+    set: Option<&'a DomainSet>,
 }
 
 fn stage_of(verdict: &FilterVerdict) -> MatchStage {
@@ -78,11 +88,14 @@ impl RpzQnames {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty() && self.exact.is_empty() && self.wildcard.is_empty()
+        self.len() == 0
     }
 
     pub fn len(&self) -> usize {
-        self.pending.len() + self.exact.len() + self.wildcard.len()
+        self.pending.len()
+            + self.exact.len()
+            + self.wildcard.len()
+            + usize::from(self.root_wildcard.is_some())
     }
 
     /// Freezes the triggers loaded so far into the sets.
@@ -113,10 +126,10 @@ impl RpzQnames {
                     at
                 }
             };
-            if subdomains {
-                self.wildcard.add_suffix_src(&owner, at);
-            } else {
-                self.exact.add_exact_src(&owner, at);
+            match (subdomains, owner.is_empty()) {
+                (false, _) => self.exact.add_exact_src(&owner, at),
+                (true, false) => self.wildcard.add_suffix_src(&owner, at),
+                (true, true) => self.root_wildcard = Some(at),
             }
         }
         self.exact.finalize();
@@ -139,19 +152,26 @@ impl RpzQnames {
                     .insert((owner.into(), subdomains), actions[at as usize].clone());
             }
         }
+        if let Some(at) = self.root_wildcard.take() {
+            self.pending
+                .insert(("".into(), true), actions[at as usize].clone());
+        }
     }
 
     /// Counts the triggers that block and allow, after checking that each points at an action.
     fn count_actions(&mut self) -> Result<(), &'static str> {
         let (mut blocks, mut allows) = (0, 0);
-        for set in [&self.exact, &self.wildcard] {
-            for (at, _) in set.source_entries() {
-                match self.actions.get(at as usize) {
-                    Some(FilterVerdict::Allow) => allows += 1,
-                    Some(FilterVerdict::Block(_) | FilterVerdict::Drop) => blocks += 1,
-                    Some(FilterVerdict::Rewrite(_)) => {}
-                    None => return Err("RPZ trigger without an action"),
-                }
+        let positions = [&self.exact, &self.wildcard]
+            .into_iter()
+            .flat_map(DomainSet::source_entries)
+            .map(|(at, _)| at)
+            .chain(self.root_wildcard);
+        for at in positions {
+            match self.actions.get(at as usize) {
+                Some(FilterVerdict::Allow) => allows += 1,
+                Some(FilterVerdict::Block(_) | FilterVerdict::Drop) => blocks += 1,
+                Some(FilterVerdict::Rewrite(_)) => {}
+                None => return Err("RPZ trigger without an action"),
             }
         }
         (self.blocks, self.allows) = (blocks, allows);
@@ -163,15 +183,22 @@ impl RpzQnames {
         &self.actions
     }
 
+    /// The position of the root wildcard's action; frozen, the compiled cache stores it.
+    pub(crate) fn root_wildcard(&self) -> Option<u32> {
+        self.root_wildcard
+    }
+
     /// Triggers the compiled cache read back, checked so that each points at an action.
     pub(crate) fn frozen(
         exact: DomainSet,
         wildcard: DomainSet,
+        root_wildcard: Option<u32>,
         actions: Vec<FilterVerdict>,
     ) -> Result<Self, &'static str> {
         let mut triggers = Self {
             exact,
             wildcard,
+            root_wildcard,
             actions,
             ..Self::default()
         };
@@ -189,32 +216,37 @@ impl RpzQnames {
         self.pick(normalized)
     }
 
+    /// The owner, else the nearest `*.` owner above it, of which the root wildcard is the farthest.
     fn pick<'a>(&'a self, normalized: &'a str) -> Option<RpzTrigger<'a>> {
-        let ((owner, at), wildcard) = self
-            .exact
-            .find(normalized, false)
-            .map(|found| (found, false))
+        let in_set = |set: &'a DomainSet, name: &'a str| {
+            let (owner, at) = set.find(name, false)?;
+            Some((owner, at, Some(set)))
+        };
+        let (owner, at, set) = in_set(&self.exact, normalized)
+            .or_else(|| in_set(&self.wildcard, normalized.split_once('.')?.1))
             .or_else(|| {
-                let (_, parent) = normalized.split_once('.')?;
-                Some((self.wildcard.find(parent, false)?, true))
+                let at = self.root_wildcard.filter(|_| !normalized.is_empty())?;
+                Some((ROOT_WILDCARD, at, None))
             })?;
         let verdict = self.actions.get(at as usize)?;
         Some(RpzTrigger {
             owner,
             verdict,
             stage: stage_of(verdict),
-            wildcard,
+            set,
         })
     }
 
     /// For a trigger whose action was taken.
     pub(crate) fn record_hit(&self, trigger: &RpzTrigger<'_>) {
-        let set = if trigger.wildcard {
-            &self.wildcard
-        } else {
-            &self.exact
-        };
-        set.hit(trigger.owner);
+        match trigger.set {
+            Some(set) => {
+                set.hit(trigger.owner);
+            }
+            None => {
+                self.root_wildcard_hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     pub(crate) fn enable_hits(&mut self) {
@@ -227,12 +259,26 @@ impl RpzQnames {
         [&self.exact, &self.wildcard]
     }
 
+    /// Each trigger's owner and hits, as the dashboard lists them.
+    pub(crate) fn hit_entries(&self) -> impl Iterator<Item = (&str, u64)> + '_ {
+        self.sets()
+            .into_iter()
+            .flat_map(DomainSet::hit_entries)
+            .chain(self.root_wildcard_hit().map(|hits| (ROOT_WILDCARD, hits)))
+    }
+
     /// The hits of each trigger.
     pub(crate) fn rule_hits(&self) -> impl Iterator<Item = u64> + '_ {
         self.sets()
             .into_iter()
             .flat_map(DomainSet::source_entries)
             .map(|(_, hits)| hits)
+            .chain(self.root_wildcard_hit())
+    }
+
+    fn root_wildcard_hit(&self) -> Option<u64> {
+        self.root_wildcard
+            .map(|_| self.root_wildcard_hits.load(Ordering::Relaxed))
     }
 
     pub(crate) fn block_count(&self) -> usize {

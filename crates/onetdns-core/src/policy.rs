@@ -84,7 +84,7 @@ pub enum RewriteTarget {
     Records(Vec<RData>),
 
     /// Resolution continues normally from the target.
-    Cname(Name),
+    Cname(CnameTarget),
 }
 
 impl RewriteTarget {
@@ -95,6 +95,27 @@ impl RewriteTarget {
             std::net::IpAddr::V6(v6) => RData::Aaaa(v6),
         };
         RewriteTarget::Records(vec![rdata])
+    }
+
+    pub fn cname(target: Name) -> Self {
+        RewriteTarget::Cname(CnameTarget::Name(target))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CnameTarget {
+    Name(Name),
+    /// RPZ's `*.suffix` target, which stands for the query name with `suffix` appended.
+    Wildcard(Name),
+}
+
+impl CnameTarget {
+    /// Where the CNAME for `qname` points; None when a wildcard target makes it pass 255 octets.
+    pub fn for_query(&self, qname: &Name) -> Option<Name> {
+        match self {
+            CnameTarget::Name(target) => Some(target.clone()),
+            CnameTarget::Wildcard(suffix) => qname.replace_suffix(0, suffix),
+        }
     }
 }
 

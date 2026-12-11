@@ -5,7 +5,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 
 use onetdns_control::{Action, Answers, EventDiag, Rcode};
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, IpNet, RewriteTarget};
+use onetdns_core::{
+    BlockResponse, ClientInfo, CnameTarget, FilterEngine, FilterVerdict, IpNet, RewriteTarget,
+};
 use onetdns_filter::BlockEngine;
 use onetdns_proto::{
     DnsClass, Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
@@ -138,13 +140,16 @@ impl NativeServer {
                     .collect();
                 records_resp(request, recs)
             }
-            RewriteTarget::Cname(target_name) => {
+            RewriteTarget::Cname(target) => {
+                let Some(target_name) = target.for_query(qname) else {
+                    return error_resp(request, ResponseCode::YXDomain);
+                };
                 let cname = ApRecord::new(qname.clone(), ttl, ApRData::Cname(target_name.clone()));
                 let mut recs = vec![cname];
                 if qtype != ApRt::CNAME {
                     let mut sub = request.clone();
                     if let Some(question) = sub.questions.first_mut() {
-                        question.name = target_name.clone();
+                        question.name = target_name;
                         question.qtype = qtype;
                     }
                     let Some(ans) = self.resolve_message_for(&sub, client) else {
@@ -459,7 +464,10 @@ fn rewrite_target_summary(target: &RewriteTarget) -> String {
         RewriteTarget::Records(rdatas) => {
             rdata_summary(rdatas.iter().map(|rdata| (rdata.record_type(), rdata)))
         }
-        RewriteTarget::Cname(name) => format!("CNAME {}", name.to_ascii_lower()),
+        RewriteTarget::Cname(CnameTarget::Name(name)) => format!("CNAME {}", name.to_ascii_lower()),
+        RewriteTarget::Cname(CnameTarget::Wildcard(suffix)) => {
+            format!("CNAME *.{}", suffix.to_ascii_lower())
+        }
     }
 }
 
