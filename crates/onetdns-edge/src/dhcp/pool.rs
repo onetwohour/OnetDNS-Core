@@ -559,7 +559,7 @@ impl LeasePool {
             self.address_use.vacate(removed_ip);
         }
         if owns && self.in_dynamic_range(ip) {
-            let expiry = now.saturating_add(600);
+            let expiry = lease_expiry(now, self.lease_secs);
             if self.declined.insert(ip, expiry).is_none() {
                 self.address_use.occupy(ip);
             }

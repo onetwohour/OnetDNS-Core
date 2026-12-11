@@ -508,9 +508,15 @@ fn decline_requires_our_server_and_the_owned_requested_address() {
     assert!(pool.offers.contains_key(&identity));
 
     decline.options.last_mut().unwrap().1 = c.server_ip.octets().to_vec();
+    let before = uptime().as_secs();
     assert!(handle(&decline, &mut pool, &c).is_none());
+    let after = uptime().as_secs();
     assert!(!pool.offers.contains_key(&identity));
-    assert!(pool.declined.contains_key(&ip));
+    let lease = u64::from(c.lease_secs);
+    assert!(
+        (before + lease..=after + lease).contains(&pool.declined[&ip]),
+        "DECLINE 한 주소는 임대 하나의 수명만큼 보류합니다"
+    );
 }
 
 #[test]
