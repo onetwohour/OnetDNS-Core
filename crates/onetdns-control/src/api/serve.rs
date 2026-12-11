@@ -25,7 +25,7 @@ pub(super) const CONTROL_READ_TIMEOUT_SECS: u64 = 15;
 /// For the whole response, not each write.
 const CONTROL_WRITE_TIMEOUT_SECS: u64 = 30;
 
-/// How long shutdown waits for open connections.
+/// How long a stopped listener waits for requests still arriving.
 const CONTROL_DRAIN_GRACE_SECS: u64 = 5;
 
 /// Flags that end a connection early. `drain`: the listener stopped accepting, and a read with
@@ -51,7 +51,7 @@ fn spawn_control_connection(
     pending: PendingControlConnection,
     state: &AppState,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
-    connections: &mut Vec<(SharedTcp, std::thread::JoinHandle<()>)>,
+    connections: &mut Vec<std::thread::JoinHandle<()>>,
 ) {
     let PendingControlConnection {
         stream,
@@ -70,7 +70,6 @@ fn spawn_control_connection(
         return;
     }
     let st = state.clone();
-    let shutdown_stream = stream.clone();
     let connection_shutdown = shutdown.clone();
     match std::thread::Builder::new()
         .name("onetdns-control-client".to_string())
@@ -116,7 +115,7 @@ fn spawn_control_connection(
             };
             record_connection_end(peer, served);
         }) {
-        Ok(thread) => connections.push((shutdown_stream, thread)),
+        Ok(thread) => connections.push(thread),
         Err(error) => record_control_error("thread_spawn", Some(peer), error),
     }
 }
@@ -164,7 +163,7 @@ fn promote_control_connections(
     pending: &mut Vec<PendingControlConnection>,
     state: &AppState,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
-    connections: &mut Vec<(SharedTcp, std::thread::JoinHandle<()>)>,
+    connections: &mut Vec<std::thread::JoinHandle<()>>,
     scratch: &mut [u8],
 ) {
     let mut index = 0;
@@ -504,19 +503,19 @@ fn serve_listener_with(
         .spawn(move || drain_control_connections(pending, connections, &state, &shutdown))
 }
 
-/// Answers the connections the listener took. Pending ones go on through admission, and one that
-/// sent nothing within DRAIN_IDLE of being accepted is closed. Whatever is left after
-/// CONTROL_DRAIN_GRACE_SECS is cut.
+/// Answers the connections the listener took. Pending ones go on through admission: one that sent
+/// nothing within DRAIN_IDLE of being accepted is closed, and one still sending its request after
+/// CONTROL_DRAIN_GRACE_SECS is cut. A received request is answered however long that takes, since
+/// cutting its connection would lose the answer without stopping the work.
 fn drain_control_connections(
     mut pending: Vec<PendingControlConnection>,
-    mut connections: Vec<(SharedTcp, std::thread::JoinHandle<()>)>,
+    mut connections: Vec<std::thread::JoinHandle<()>>,
     state: &AppState,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let drain_deadline = Instant::now() + Duration::from_secs(CONTROL_DRAIN_GRACE_SECS);
     let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
     loop {
-        reap_control_connections(&mut connections);
         pending.retain(|waiting| {
             let idle = waiting.received.is_empty() && waiting.accepted.elapsed() >= DRAIN_IDLE;
             if idle {
@@ -531,7 +530,7 @@ fn drain_control_connections(
             &mut connections,
             &mut scratch,
         );
-        if (pending.is_empty() && connections.is_empty()) || Instant::now() >= drain_deadline {
+        if pending.is_empty() || Instant::now() >= drain_deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(CONTROL_ADMISSION_POLL_MS));
@@ -539,20 +538,17 @@ fn drain_control_connections(
     for waiting in &pending {
         let _ = waiting.stream.shutdown(std::net::Shutdown::Both);
     }
-    for (stream, _) in &connections {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-    }
-    for (_, thread) in connections {
+    for thread in connections {
         let _ = thread.join();
     }
 }
 
 /// Joins finished connection threads, whose handles would pile up otherwise.
-fn reap_control_connections(connections: &mut Vec<(SharedTcp, std::thread::JoinHandle<()>)>) {
+fn reap_control_connections(connections: &mut Vec<std::thread::JoinHandle<()>>) {
     let mut index = 0;
     while index < connections.len() {
-        if connections[index].1.is_finished() {
-            let (_, thread) = connections.swap_remove(index);
+        if connections[index].is_finished() {
+            let thread = connections.swap_remove(index);
             let _ = thread.join();
         } else {
             index += 1;
@@ -1072,6 +1068,55 @@ mod tests {
             "다 오지 않은 요청을 유예 시간이 지나도 기다림: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    /// A reload that moves the management address runs on a connection of the listener it stops;
+    /// its answer is written even when the apply outlasts the grace.
+    fn stopping_answers_a_request_whose_work_outlasts_the_grace() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut state = test_state("adm", "ro");
+        let stop = shutdown.clone();
+        Arc::get_mut(&mut state.controls).unwrap().config_reload = Box::new(move || {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_secs(CONTROL_DRAIN_GRACE_SECS + 1));
+            Ok("{\"accepted\":true}".to_string())
+        });
+        let server_shutdown = shutdown.clone();
+        let server = std::thread::spawn(move || {
+            let draining = serve_listener(listener, state, server_shutdown).unwrap();
+            draining.join().unwrap();
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(CONTROL_DRAIN_GRACE_SECS + 10)))
+            .unwrap();
+        client
+            .write_all(
+                concat!(
+                    "POST /v1/config/reload HTTP/1.1\r\n",
+                    "Host: localhost\r\n",
+                    "Authorization: Bearer adm\r\n",
+                    "Content-Length: 0\r\n",
+                    "Connection: close\r\n",
+                    "\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut response = String::new();
+        let _ = client.read_to_string(&mut response);
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "유예 시간이 지나도록 일한 요청이 응답 없이 끊김: {:?}",
+            &response[..response.len().min(60)]
+        );
+        server.join().unwrap();
     }
 
     #[test]
