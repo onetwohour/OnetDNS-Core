@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use onetdns_core::{ClientInfo, IpNet};
+use onetdns_core::{ClientInfo, IpNet, NetIndex};
 
 use super::domain_set::DomainSet;
 use super::name::{covers, suffixes};
@@ -212,33 +212,88 @@ impl ClientPolicy {
     pub fn tags(&self) -> &[String] {
         &self.tags
     }
+}
 
-    pub(super) fn matches(&self, client: &ClientInfo) -> bool {
-        if self.nets.iter().any(|n| n.contains(&client.source_ip)) {
-            return true;
+/// Client policies, indexed by network and client ID so a lookup does not scan them. Of the
+/// policies a client matches, the first in the list wins; IDs ignore ASCII case.
+#[derive(Debug, Default)]
+pub(super) struct ClientPolicies {
+    list: Vec<ClientPolicy>,
+    /// Every policy's networks, each at its policy's position.
+    nets: NetIndex,
+    /// Lowercase client IDs, sorted, each with the first policy that names it.
+    ids: Vec<(Box<str>, usize)>,
+    affects_verdict: bool,
+}
+
+impl ClientPolicies {
+    pub(super) fn new(list: Vec<ClientPolicy>) -> Self {
+        let nets = NetIndex::with_positions(
+            list.iter()
+                .enumerate()
+                .flat_map(|(at, policy)| policy.nets.iter().map(move |net| (net, at))),
+        );
+        let mut ids: Vec<(Box<str>, usize)> = list
+            .iter()
+            .enumerate()
+            .flat_map(|(at, policy)| {
+                let lowercase = |id: &String| id.to_ascii_lowercase().into_boxed_str();
+                policy.ids.iter().map(move |id| (lowercase(id), at))
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup_by(|later, kept| later.0 == kept.0);
+        let affects_verdict = list.iter().any(ClientPolicy::affects_verdict);
+        Self {
+            list,
+            nets,
+            ids,
+            affects_verdict,
         }
-        if let Some(id) = &client.client_id {
-            if self.ids.iter().any(|x| x.eq_ignore_ascii_case(id)) {
-                return true;
-            }
+    }
+
+    pub(super) fn find(&self, client: &ClientInfo) -> Option<&ClientPolicy> {
+        let by_address = self.nets.first(&client.source_ip);
+        let by_id = client.client_id.as_deref().and_then(|id| {
+            let lowercase = id.bytes().map(|byte| byte.to_ascii_lowercase());
+            let at = self
+                .ids
+                .binary_search_by(|(key, _)| key.bytes().cmp(lowercase.clone()))
+                .ok()?;
+            Some(self.ids[at].1)
+        });
+        self.list.get(by_address.into_iter().chain(by_id).min()?)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// Whether a policy can change a verdict, rather than only safe search or logging.
+    pub(super) fn affects_verdict(&self) -> bool {
+        self.affects_verdict
+    }
+
+    pub(super) fn iter(&self) -> std::slice::Iter<'_, ClientPolicy> {
+        self.list.iter()
+    }
+
+    pub(super) fn enable_hits(&mut self) {
+        for policy in &mut self.list {
+            policy.enable_hits();
         }
-        false
     }
 }
 
 impl BlockEngine {
     pub fn client_safe_search(&self, client: &ClientInfo) -> Option<bool> {
-        self.clients
-            .iter()
-            .find(|p| p.matches(client))
-            .and_then(|p| p.safe_search)
+        self.clients.find(client).and_then(|p| p.safe_search)
     }
 
     /// Whether to leave this client out of the query log and stats.
     pub fn client_log_stat(&self, client: &ClientInfo) -> (bool, bool) {
         self.clients
-            .iter()
-            .find(|p| p.matches(client))
+            .find(client)
             .map(|p| (!p.ignore_querylog, !p.ignore_stats))
             .unwrap_or((true, true))
     }
@@ -251,3 +306,6 @@ pub(super) fn rule_key(r: &ClientRule) -> Option<&str> {
         r.regex.as_deref()
     }
 }
+
+#[cfg(test)]
+mod tests;

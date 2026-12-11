@@ -2,7 +2,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, Transport};
-use onetdns_filter::{build_from_str, BlockEngine, EngineParts, RpzNameRule};
+use onetdns_filter::{build_from_str, BlockEngine, ClientPolicy, EngineParts, RpzNameRule};
 use onetdns_proto::{Name, RecordType};
 
 fn make_block_text(n: usize, regexes: bool) -> String {
@@ -172,6 +172,29 @@ fn main() {
         time(&format!("rpz_ns_verdict({n} nsdname)"), 1, || {
             black_box(engine.rpz_ns_verdict(black_box(&servers), &[]));
         });
+    }
+
+    // One client policy per address; the client asking holds the last one's.
+    for n in [1_000u32, 100_000] {
+        let address = |i: u32| std::net::Ipv4Addr::from(0x0a00_0000 + i);
+        let policies = (0..n)
+            .map(|i| {
+                let net = format!("{}/32", address(i)).parse().unwrap();
+                ClientPolicy::new(vec![net], &[], &[], false)
+            })
+            .collect();
+        let engine = build_from_str(&make_block_text(1_000, false), "", BlockResponse::NxDomain)
+            .with_clients(policies);
+        let last = ClientInfo {
+            source_ip: address(n - 1).into(),
+            ..client()
+        };
+        measure(
+            &format!("verdict({n} 클라이언트 정책)"),
+            &engine,
+            &names[2..3],
+            &last,
+        );
     }
 
     // Synthetic `||dNNNNNN.block.test^` lists, one name asked repeatedly per case. The names

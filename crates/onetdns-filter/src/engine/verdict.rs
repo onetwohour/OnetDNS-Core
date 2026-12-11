@@ -190,7 +190,7 @@ impl BlockEngine {
             }
         };
 
-        let cpol = self.clients.iter().find(|pol| pol.matches(client));
+        let cpol = self.clients.find(client);
         if let Some(pol) = cpol {
             if pol.disable_filtering {
                 return (FilterVerdict::Allow, MatchStage::ClientPolicyDisable, None);

@@ -33,7 +33,7 @@ use onetdns_core::{BlockResponse, NetIndex, RewriteTarget};
 use onetdns_proto::RecordType;
 
 use crate::regex::Regex;
-use client::ClientRuleIndex;
+use client::{ClientPolicies, ClientRuleIndex};
 use pattern::{build_regexes, compile_isolated, RegexMatcher};
 use rewrite::RewriteExceptions;
 use rpz::NsdnameIndex;
@@ -73,7 +73,7 @@ pub struct BlockEngine {
     rpz_nsdname: NsdnameIndex,
 
     default_block: BlockResponse,
-    clients: Vec<ClientPolicy>,
+    clients: ClientPolicies,
 
     track_hits: bool,
 }
@@ -167,7 +167,7 @@ impl BlockEngine {
             rpz_nsip_nets,
             rpz_nsdname,
             default_block,
-            clients: Vec::new(),
+            clients: ClientPolicies::default(),
             track_hits: false,
         }
     }
@@ -176,7 +176,7 @@ impl BlockEngine {
         self.has_verdict_rules |= clients
             .iter()
             .any(|client| !client.block.is_empty() || !client.allow.is_empty());
-        self.clients = clients;
+        self.clients = ClientPolicies::new(clients);
         self
     }
 
@@ -186,9 +186,7 @@ impl BlockEngine {
             for set in self.parts.domain_sets_mut() {
                 set.enable_hits();
             }
-            for client in &mut self.clients {
-                client.enable_hits();
-            }
+            self.clients.enable_hits();
         }
         self
     }
@@ -210,7 +208,7 @@ impl BlockEngine {
     pub fn has_client_specific_rules(&self) -> bool {
         !self.parts.client_rules.is_empty()
             || !self.parts.rpz_client_ip.is_empty()
-            || self.clients.iter().any(|policy| policy.affects_verdict())
+            || self.clients.affects_verdict()
     }
 
     /// The wire fast path trusts this and skips the filter; a wrong true bypasses every block.
@@ -273,6 +271,32 @@ mod tests {
             ss.client_safe_search(&ss_client),
             Some(true),
             "그 클라는 실제로 safe_search 대상"
+        );
+    }
+
+    #[test]
+    /// If wrong, the wire cache serves one client's answer to a client whose policy filters it.
+    fn client_specific_rules_include_policies_that_change_a_verdict() {
+        let engine = |block: &[String], allow: &[String], disable_filtering, safe_search| {
+            let net = "10.0.0.0/8".parse().unwrap();
+            let policy = ClientPolicy::with_options(
+                vec![net],
+                vec![],
+                vec![],
+                block,
+                allow,
+                disable_filtering,
+                safe_search,
+            );
+            crate::build_from_str("", "", BlockResponse::NxDomain).with_clients(vec![policy])
+        };
+        let rule = ["ads.test".to_string()];
+        assert!(engine(&rule, &[], false, None).has_client_specific_rules());
+        assert!(engine(&[], &rule, false, None).has_client_specific_rules());
+        assert!(engine(&[], &[], true, None).has_client_specific_rules());
+        assert!(
+            !engine(&[], &[], false, Some(true)).has_client_specific_rules(),
+            "safe search 만 정하는 정책은 판정을 바꾸지 않으므로 빠른 경로를 닫지 않아야 합니다"
         );
     }
 }

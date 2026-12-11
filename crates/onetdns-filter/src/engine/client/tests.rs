@@ -1,0 +1,138 @@
+use super::*;
+
+use crate::engine::testing::client;
+
+/// A policy known by its one tag.
+fn policy(tag: &str, nets: Vec<IpNet>, ids: Vec<String>) -> ClientPolicy {
+    ClientPolicy::with_options(nets, ids, vec![tag.to_string()], &[], &[], false, None)
+}
+
+fn nets(list: &[&str]) -> Vec<IpNet> {
+    list.iter().map(|net| net.parse().unwrap()).collect()
+}
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|id| id.to_string()).collect()
+}
+
+fn asking(address: &str, id: Option<&str>) -> ClientInfo {
+    ClientInfo {
+        source_ip: address.parse().unwrap(),
+        client_id: id.map(str::to_string),
+        ..client()
+    }
+}
+
+fn tag(found: Option<&ClientPolicy>) -> Option<&str> {
+    found.map(|policy| policy.tags()[0].as_str())
+}
+
+#[test]
+fn the_first_listed_policy_wins_by_address_or_id() {
+    let policies = ClientPolicies::new(vec![
+        policy("wide", nets(&["10.1.0.0/16"]), ids(&[])),
+        policy("narrow", nets(&["10.1.2.0/24"]), ids(&["Kids"])),
+        policy("later", nets(&["192.0.2.0/24"]), ids(&["kids", "tv"])),
+    ]);
+    let found = |address: &str, id: Option<&str>| tag(policies.find(&asking(address, id)));
+
+    assert_eq!(
+        found("10.1.2.3", None),
+        Some("wide"),
+        "접두사 길이가 아니라 목록 순서로 골라야 합니다"
+    );
+    assert_eq!(
+        found("192.0.2.1", Some("KIDS")),
+        Some("narrow"),
+        "id 로 맞은 앞 정책이 주소로 맞은 뒤 정책보다 앞서야 합니다"
+    );
+    assert_eq!(found("198.51.100.1", Some("kids")), Some("narrow"));
+    assert_eq!(found("198.51.100.1", Some("TV")), Some("later"));
+    assert_eq!(found("198.51.100.1", Some("tv2")), None);
+    assert_eq!(found("198.51.100.1", None), None);
+}
+
+/// Picks the same small spaces of addresses, networks, and IDs over and over, so policies overlap.
+struct Picker(u64);
+
+impl Picker {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound as u64) as usize
+    }
+
+    fn address(&mut self) -> String {
+        if self.below(4) == 0 {
+            format!("2001:db8:{:x}::{:x}", self.below(3), self.below(3))
+        } else {
+            format!("10.{}.{}.{}", self.below(3), self.below(3), self.below(3))
+        }
+    }
+
+    fn net(&mut self) -> IpNet {
+        let address = self.address();
+        let prefixes = if address.contains(':') {
+            [0, 32, 48, 128]
+        } else {
+            [8, 16, 24, 32]
+        };
+        let prefix = prefixes[self.below(4)];
+        format!("{address}/{prefix}").parse().unwrap()
+    }
+
+    /// One of a few IDs, each ASCII letter in either case.
+    fn id(&mut self) -> String {
+        let id = ["kids", "Guest-1", "tv", "ÄÖ-x", "lab"][self.below(5)];
+        id.chars()
+            .map(|c| {
+                if self.below(2) == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    }
+}
+
+/// The first policy whose networks hold the address or whose IDs name the client, by a scan.
+fn scanned<'a>(list: &'a [ClientPolicy], client: &ClientInfo) -> Option<&'a ClientPolicy> {
+    list.iter().find(|policy| {
+        policy
+            .nets
+            .iter()
+            .any(|net| net.contains(&client.source_ip))
+            || client.client_id.as_deref().is_some_and(|id| {
+                policy
+                    .ids
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(id))
+            })
+    })
+}
+
+#[test]
+fn indexed_lookup_agrees_with_a_scan_of_the_list() {
+    let mut pick = Picker(0x2545_f491_4f6c_dd1d);
+    let list = (0..60)
+        .map(|at| {
+            let nets = (0..pick.below(3)).map(|_| pick.net()).collect();
+            let ids = (0..pick.below(2)).map(|_| pick.id()).collect();
+            policy(&format!("p{at}"), nets, ids)
+        })
+        .collect();
+    let policies = ClientPolicies::new(list);
+
+    for _ in 0..3_000 {
+        let address = pick.address();
+        let id = (pick.below(2) == 0).then(|| pick.id());
+        let client = asking(&address, id.as_deref());
+        assert_eq!(
+            tag(policies.find(&client)),
+            tag(scanned(&policies.list, &client)),
+            "{client:?}"
+        );
+    }
+}

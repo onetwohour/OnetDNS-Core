@@ -39,20 +39,31 @@ impl IpNet {
     }
 }
 
-/// Longest-prefix lookup over a fixed list of networks, for lists too long to scan per query.
-/// Among equal networks the later one wins, as `max_by_key` over the list would pick.
+/// Lookups over a fixed list of networks, for lists too long to scan per query. Each network keeps
+/// its list position; among equal networks `longest` picks the later one, as `max_by_key` over the
+/// list would.
 #[derive(Clone, Debug, Default)]
 pub struct NetIndex {
-    /// Per prefix length, longest first: each network with its list position, sorted by network.
+    /// Per prefix length, longest first: each network with its list position, sorted by network
+    /// and then position.
     v4: Vec<(u8, Vec<(u32, u32)>)>,
     v6: Vec<(u8, Vec<(u128, u32)>)>,
 }
 
 impl NetIndex {
     pub fn new<'a>(nets: impl IntoIterator<Item = &'a IpNet>) -> Self {
+        Self::with_positions(
+            nets.into_iter()
+                .enumerate()
+                .map(|(position, net)| (net, position)),
+        )
+    }
+
+    /// Each network at the position given with it; several networks may share one.
+    pub fn with_positions<'a>(nets: impl IntoIterator<Item = (&'a IpNet, usize)>) -> Self {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
-        for (position, net) in nets.into_iter().enumerate() {
+        for (net, position) in nets {
             let position = u32::try_from(position).expect("network lists stay under 2^32 entries");
             match net.network {
                 IpAddr::V4(address) => bucket(&mut v4, net.prefix)
@@ -82,6 +93,14 @@ impl NetIndex {
             IpAddr::V6(address) => longest_in(&self.v6, u128::from(*address), v6_mask),
         }
     }
+
+    /// The earliest list position among the networks holding `addr`.
+    pub fn first(&self, addr: &IpAddr) -> Option<usize> {
+        match addr {
+            IpAddr::V4(address) => first_in(&self.v4, u32::from(*address), v4_mask),
+            IpAddr::V6(address) => first_in(&self.v6, u128::from(*address), v6_mask),
+        }
+    }
 }
 
 fn bucket<T>(buckets: &mut Vec<(u8, Vec<T>)>, prefix: u8) -> &mut Vec<T> {
@@ -98,13 +117,13 @@ fn bucket<T>(buckets: &mut Vec<(u8, Vec<T>)>, prefix: u8) -> &mut Vec<T> {
 fn sorted<T: Ord>(mut buckets: Vec<(u8, Vec<(T, u32)>)>) -> Vec<(u8, Vec<(T, u32)>)> {
     buckets.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     for (_, nets) in &mut buckets {
-        nets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-        nets.dedup_by(|later, kept| later.0 == kept.0);
+        nets.sort_unstable();
         nets.shrink_to_fit();
     }
     buckets
 }
 
+/// Equal networks sit together in position order, so the latest one ends the run.
 fn longest_in<T: Ord + Copy + std::ops::BitAnd<Output = T>>(
     buckets: &[(u8, Vec<(T, u32)>)],
     address: T,
@@ -112,10 +131,27 @@ fn longest_in<T: Ord + Copy + std::ops::BitAnd<Output = T>>(
 ) -> Option<(u8, usize)> {
     buckets.iter().find_map(|(prefix, nets)| {
         let network = address & mask(*prefix);
-        nets.binary_search_by(|(candidate, _)| candidate.cmp(&network))
-            .ok()
-            .map(|at| (*prefix, nets[at].1 as usize))
+        let end = nets.partition_point(|&(candidate, _)| candidate <= network);
+        let &(candidate, position) = nets.get(end.checked_sub(1)?)?;
+        (candidate == network).then_some((*prefix, position as usize))
     })
+}
+
+/// Equal networks sit together in position order, so the earliest one starts the run.
+fn first_in<T: Ord + Copy + std::ops::BitAnd<Output = T>>(
+    buckets: &[(u8, Vec<(T, u32)>)],
+    address: T,
+    mask: fn(u8) -> T,
+) -> Option<usize> {
+    buckets
+        .iter()
+        .filter_map(|(prefix, nets)| {
+            let network = address & mask(*prefix);
+            let start = nets.partition_point(|&(candidate, _)| candidate < network);
+            let &(candidate, position) = nets.get(start)?;
+            (candidate == network).then_some(position as usize)
+        })
+        .min()
 }
 
 /// 0 and 32 or more are handled apart, since shifting a u32 by 32 overflows.
@@ -317,6 +353,43 @@ mod tests {
             NetIndex::new(&[]).longest(&"10.0.0.1".parse().unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn net_index_first_picks_what_a_scan_for_the_earliest_network_picks() {
+        let nets: Vec<IpNet> = [
+            "10.1.2.0/24",
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "10.9.9.9/8",
+            "2001:db8:1::/48",
+            "::/0",
+        ]
+        .iter()
+        .map(|net| net.parse().unwrap())
+        .collect();
+        let index = NetIndex::new(&nets);
+        for address in [
+            "10.1.2.3",
+            "10.1.3.3",
+            "10.2.0.1",
+            "11.0.0.1",
+            "2001:db8:1::5",
+            "2001:db9::1",
+        ] {
+            let address: IpAddr = address.parse().unwrap();
+            let scanned = nets.iter().position(|net| net.contains(&address));
+            assert_eq!(index.first(&address), scanned, "{address}");
+        }
+
+        let shared = NetIndex::with_positions([(&nets[2], 7), (&nets[1], 7), (&nets[0], 3)]);
+        assert_eq!(
+            shared.first(&"10.1.2.3".parse().unwrap()),
+            Some(3),
+            "여러 네트워크가 같은 위치를 가질 수 있어야 합니다"
+        );
+        assert_eq!(shared.first(&"10.1.9.9".parse().unwrap()), Some(7));
+        assert_eq!(shared.first(&"11.0.0.1".parse().unwrap()), None);
     }
 
     #[test]
