@@ -8,6 +8,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::from_hex;
+use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
 use crate::{Zone, MAX_ZONE_RECORDS};
@@ -37,7 +38,6 @@ pub fn parse_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
 ///
 /// Fails when the record count exceeds the zone limit or when a line is malformed.
 pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut origin = Name::from_str(default_origin).map_err(|_| "Invalid origin".to_string())?;
     let mut default_ttl: u32 = 3600;
     let mut last_owner: Option<Name> = Some(origin.clone());
@@ -471,89 +471,6 @@ fn parse_ttl(s: &str) -> Result<u32, String> {
     Ok(total.min(u32::MAX as u64) as u32)
 }
 
-/// Joins physical lines continued with parentheses, as long records like SOA use. Counts
-/// parenthesis depth outside quotes. If the text ends with a parenthesis still open, the last piece
-/// is passed on anyway; swallowing it would let a truncated file pass silently. `emit` also gets
-/// whether the logical line started with whitespace, which decides whether the owner is inherited.
-fn for_each_logical_line(
-    text: &str,
-    mut emit: impl FnMut(bool, &str) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut cur = String::new();
-    let mut line = String::new();
-    let mut cur_ws = false;
-    let mut paren: i32 = 0;
-    let mut in_logical = false;
-    for raw in text.lines() {
-        strip_comment_into(raw, &mut line);
-        if !in_logical {
-            if line.trim().is_empty() {
-                continue;
-            }
-            cur.clear();
-            cur_ws = line.starts_with([' ', '\t']);
-            in_logical = true;
-        } else {
-            cur.push(' ');
-        }
-        cur.push_str(line.trim());
-        paren += count_unquoted(&line, '(') - count_unquoted(&line, ')');
-        if paren <= 0 {
-            paren = 0;
-            cur.retain(|c| c != '(' && c != ')');
-            emit(cur_ws, &cur)?;
-            in_logical = false;
-        }
-    }
-    if in_logical {
-        cur.retain(|c| c != '(' && c != ')');
-        emit(cur_ws, &cur)?;
-    }
-    Ok(())
-}
-
-/// Semicolons inside quotes or after a backslash are not comments. Reuses the buffer, so lines do
-/// not allocate.
-fn strip_comment_into(line: &str, out: &mut String) {
-    out.clear();
-    let mut in_q = false;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                out.push(c);
-                if let Some(n) = chars.next() {
-                    out.push(n);
-                }
-            }
-            '"' => {
-                in_q = !in_q;
-                out.push(c);
-            }
-            ';' if !in_q => break,
-            _ => out.push(c),
-        }
-    }
-}
-
-/// Skips the character after a backslash.
-fn count_unquoted(s: &str, target: char) -> i32 {
-    let mut n = 0;
-    let mut in_q = false;
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                chars.next();
-            }
-            '"' => in_q = !in_q,
-            _ if c == target && !in_q => n += 1,
-            _ => {}
-        }
-    }
-    n
-}
-
 /// Spaces inside quotes do not split, and backslash escapes are left for each type's parser. An
 /// empty quoted pair is one token: TXT's empty string.
 fn tokenize(s: &str) -> Vec<String> {
@@ -953,6 +870,16 @@ mod tests {
     fn tokenize_quoted_txt() {
         let t = tokenize(r#"@ IN TXT "hello world" "more""#);
         assert_eq!(t, vec!["@", "IN", "TXT", "hello world", "more"]);
+    }
+
+    #[test]
+    /// Grouping parentheses go, but quoted and escaped ones are part of the string.
+    fn txt_keeps_quoted_and_escaped_parentheses() {
+        let records = parse_records("note TXT ( \"a (b)\" c\\(d )\n", "example.test.").unwrap();
+        assert_eq!(
+            records[0].rdata,
+            RData::Txt(vec![b"a (b)".to_vec(), b"c(d".to_vec()])
+        );
     }
 
     #[test]

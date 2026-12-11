@@ -6,6 +6,7 @@
 //! No path here panics because of input bytes; all indexing goes through get or checked_*.
 
 pub mod alias;
+pub mod master_file;
 pub mod message;
 pub mod name;
 pub mod rdata;
