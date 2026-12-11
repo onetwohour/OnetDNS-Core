@@ -168,7 +168,7 @@ pub fn uptime() -> std::time::Duration {
     }
 }
 
-/// Both clocks in seconds, read together to move deadlines between them: the wall clock outlives a
+/// Both clocks in one unit, read together to move deadlines between them: the wall clock outlives a
 /// restart, and uptime does not move when the wall clock is set. On both, `u64::MAX` means never.
 #[derive(Clone, Copy, Debug)]
 pub struct Clocks {
@@ -177,10 +177,19 @@ pub struct Clocks {
 }
 
 impl Clocks {
+    /// In seconds.
     pub fn now() -> Self {
         Clocks {
             wall: unix_now(),
             uptime: uptime().as_secs(),
+        }
+    }
+
+    /// In milliseconds.
+    pub fn now_ms() -> Self {
+        Clocks {
+            wall: unix_now_ms(),
+            uptime: uptime().as_millis() as u64,
         }
     }
 
@@ -200,9 +209,9 @@ impl Clocks {
         self.wall.saturating_add(uptime.saturating_sub(self.uptime))
     }
 
-    /// Whether the wall clock moved against uptime since `earlier`: someone set it, or a time
-    /// service slewed it. Whole-second reads taken one after the other differ by up to two seconds
-    /// without either.
+    /// Whether the wall clock moved against uptime since `earlier`, both read by [`Clocks::now`]:
+    /// someone set it, or a time service slewed it. Whole-second reads taken one after the other
+    /// differ by up to two seconds without either.
     pub fn wall_moved_since(self, earlier: Clocks) -> bool {
         let now = self.wall.saturating_add(earlier.uptime);
         let then = earlier.wall.saturating_add(self.uptime);
@@ -244,6 +253,18 @@ mod tests {
         assert!(
             moved + step >= Duration::from_millis(100) && moved <= real + step,
             "부팅 이후 시계가 실제 시간과 다르게 흐릅니다: {moved:?}, 실제 {real:?}"
+        );
+    }
+
+    #[test]
+    fn milliseconds_read_the_same_clocks_as_seconds() {
+        let before = Clocks::now();
+        let ms = Clocks::now_ms();
+        let after = Clocks::now();
+        assert!(
+            (before.wall..=after.wall).contains(&(ms.wall / 1000))
+                && (before.uptime..=after.uptime).contains(&(ms.uptime / 1000)),
+            "밀리초로 읽은 시계가 초로 읽은 시계와 어긋납니다: {before:?}, {ms:?}, {after:?}"
         );
     }
 

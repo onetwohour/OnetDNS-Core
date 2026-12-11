@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hmac::{Hmac, Mac};
-use onetdns_core::{from_lower_hex_array, json, push_hex, unix_now_ms, MutexExt, SecretString};
+use onetdns_core::{from_lower_hex_array, json, push_hex, Clocks, MutexExt, SecretString};
 use sha2::Sha256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,9 +81,40 @@ impl SessionStore {
 /// Bumped with the handoff protocol version when the format changes.
 const SESSIONS_VERSION: u64 = 1;
 
-/// `{"version":1,"sessions":[[key, role, name, credential, idle_expires_ms, absolute_expires_ms]]}`;
-/// rejects the whole state on any deviation.
-fn decode_sessions(state: &[u8]) -> Result<Vec<([u8; 32], Session)>, String> {
+/// `{"version":1,"sessions":[[key, role, name, credential, idle_expires_ms, absolute_expires_ms]]}`
+/// for the sessions still valid, with the expiries on the wall clock as earlier versions write them.
+fn encode_sessions(
+    sessions: &std::collections::HashMap<[u8; 32], Session>,
+    clocks: Clocks,
+) -> Vec<u8> {
+    let entries: Vec<String> = sessions
+        .iter()
+        .filter(|(_, session)| {
+            session.idle_expires_ms > clocks.uptime && session.absolute_expires_ms > clocks.uptime
+        })
+        .map(|(digest, session)| {
+            let mut key = String::with_capacity(64);
+            push_hex(&mut key, digest);
+            format!(
+                "[\"{key}\",\"{}\",{},{},\"{}\",\"{}\"]",
+                session.role.as_str(),
+                json::escape(&session.name),
+                json::escape(&session.credential_id),
+                clocks.wall_of(session.idle_expires_ms),
+                clocks.wall_of(session.absolute_expires_ms)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"version\":{SESSIONS_VERSION},\"sessions\":[{}]}}",
+        entries.join(",")
+    )
+    .into_bytes()
+}
+
+/// Reads `encode_sessions`, moving the expiries onto uptime; rejects the whole state on any
+/// deviation.
+fn decode_sessions(state: &[u8], clocks: Clocks) -> Result<Vec<([u8; 32], Session)>, String> {
     let text = std::str::from_utf8(state).map_err(|_| "The sessions are not valid text")?;
     let top = json::parse(text)?;
     let json::Json::Obj(fields) = &top else {
@@ -122,8 +153,11 @@ fn decode_sessions(state: &[u8]) -> Result<Vec<([u8; 32], Session)>, String> {
                 .ok_or_else(|| fail("the key must be 64 lowercase hex digits"))?;
             let role = Role::from_name(text(1, "the role must be a string")?)
                 .ok_or_else(|| fail("unknown role"))?;
-            let expiry =
-                |at: usize| crate::persist::exact_u64(&values[at]).map_err(|reason| fail(&reason));
+            let expiry = |at: usize| {
+                crate::persist::exact_u64(&values[at])
+                    .map(|wall| clocks.uptime_of(wall))
+                    .map_err(|reason| fail(&reason))
+            };
             Ok((
                 digest,
                 Session {
@@ -136,6 +170,12 @@ fn decode_sessions(state: &[u8]) -> Result<Vec<([u8; 32], Session)>, String> {
             ))
         })
         .collect()
+}
+
+/// Milliseconds since boot, which sessions and sign-in limits are timed by: setting the wall clock
+/// neither stretches nor ends them.
+fn now_ms() -> u64 {
+    onetdns_core::uptime().as_millis() as u64
 }
 
 const SESSION_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
@@ -304,7 +344,7 @@ impl Auth {
     /// Drops sessions of users whose credential was removed or changed, which would otherwise keep
     /// access.
     fn reconcile_sessions(&self) {
-        let now = unix_now_ms();
+        let now = now_ms();
         let users = self.users.lock_recover().clone();
         let mut valid = std::collections::HashMap::<String, Role>::new();
         for digest in self.admin.lock_recover().iter() {
@@ -332,37 +372,13 @@ impl Auth {
     /// The sessions still valid, for a successor process. They are keyed by digests under this
     /// process's credential key, so only a process sharing that key can use them.
     pub fn export_sessions(&self) -> Vec<u8> {
-        let now = unix_now_ms();
-        let sessions = self.sessions.0.lock_recover();
-        let entries: Vec<String> = sessions
-            .iter()
-            .filter(|(_, session)| {
-                session.idle_expires_ms > now && session.absolute_expires_ms > now
-            })
-            .map(|(digest, session)| {
-                let mut key = String::with_capacity(64);
-                push_hex(&mut key, digest);
-                format!(
-                    "[\"{key}\",\"{}\",{},{},\"{}\",\"{}\"]",
-                    session.role.as_str(),
-                    json::escape(&session.name),
-                    json::escape(&session.credential_id),
-                    session.idle_expires_ms,
-                    session.absolute_expires_ms
-                )
-            })
-            .collect();
-        format!(
-            "{{\"version\":{SESSIONS_VERSION},\"sessions\":[{}]}}",
-            entries.join(",")
-        )
-        .into_bytes()
+        encode_sessions(&self.sessions.0.lock_recover(), Clocks::now_ms())
     }
 
     /// Adds the sessions a predecessor exported, then drops those this process's tokens and
     /// accounts no longer allow.
     pub fn adopt_sessions(&self, state: &[u8]) -> Result<(), String> {
-        let adopted = decode_sessions(state)?;
+        let adopted = decode_sessions(state, Clocks::now_ms())?;
         {
             let mut sessions = self.sessions.0.lock_recover();
             for (digest, session) in adopted {
@@ -450,7 +466,7 @@ impl Auth {
         if token.is_empty() {
             return None;
         }
-        let now = unix_now_ms();
+        let now = now_ms();
         let mut map = self.sessions.0.lock_recover();
 
         map.retain(|_, s| s.idle_expires_ms > now && s.absolute_expires_ms > now);
@@ -466,7 +482,7 @@ impl Auth {
     fn issue_session(&self, role: Role, name: String, credential_id: String) -> String {
         let token = crate::password::new_session_token();
         let token_digest = credential_digest("session", &[&token]);
-        let now = unix_now_ms();
+        let now = now_ms();
         let mut sessions = self.sessions.0.lock_recover();
         sessions.retain(|_, session| {
             session.idle_expires_ms > now && session.absolute_expires_ms > now
@@ -568,7 +584,7 @@ impl Auth {
         proxy: Option<&str>,
         user: &str,
     ) -> Option<u64> {
-        let now = unix_now_ms();
+        let now = now_ms();
         let mut attempts = self.login_attempts.lock_recover();
         attempts.retain(|_, attempt| {
             attempt.blocked_until_ms > now
@@ -681,7 +697,7 @@ impl Auth {
         user: &str,
         success: bool,
     ) {
-        let now = unix_now_ms();
+        let now = now_ms();
         if success {
             self.login_attempts
                 .lock_recover()
@@ -932,6 +948,20 @@ mod tests {
     }
 
     #[test]
+    fn sessions_are_timed_from_boot() {
+        let auth = Auth::single_admin("tok".into());
+        let before = onetdns_core::uptime().as_millis() as u64;
+        let token = auth.issue_session(Role::Admin, "admin".into(), bearer_actor("tok"));
+        let after = onetdns_core::uptime().as_millis() as u64;
+        let expires = auth.sessions.0.lock_recover()[&credential_digest("session", &[&token])]
+            .absolute_expires_ms;
+        assert!(
+            (before + SESSION_ABSOLUTE_TTL_MS..=after + SESSION_ABSOLUTE_TTL_MS).contains(&expires),
+            "세션 만료를 부팅 이후 시간으로 재지 않습니다"
+        );
+    }
+
+    #[test]
     fn login_throttle_isolates_users_but_caps_rotation_per_source() {
         let auth = Auth::default();
         let source = "127.0.0.1";
@@ -1005,6 +1035,15 @@ mod tests {
         let successor = Auth::new(vec![], vec![]).with_users(vec![alice.clone()]);
         successor.adopt_sessions(&exported).unwrap();
         assert_eq!(successor.role_for_session(&session), Some(Role::Admin));
+        let expires = |auth: &Auth| {
+            auth.sessions.0.lock_recover()[&credential_digest("session", &[&session])]
+                .absolute_expires_ms
+        };
+        // Each side reads its two clocks one after the other; a minute covers any delay between.
+        assert!(
+            expires(&successor).abs_diff(expires(&running)) < 60_000,
+            "넘겨받은 세션의 만료 시각이 넘긴 쪽과 다릅니다"
+        );
 
         let changed = UserCred {
             hash: "new-password-hash".into(),
@@ -1026,11 +1065,58 @@ mod tests {
     }
 
     #[test]
+    /// Earlier versions write and read the expiries on the wall clock; each side moves them from and
+    /// onto its own uptime.
+    fn handed_over_sessions_keep_their_time_left() {
+        let session = |idle_expires_ms, absolute_expires_ms| Session {
+            role: Role::Admin,
+            name: "alice".into(),
+            credential_id: "user-1".into(),
+            idle_expires_ms,
+            absolute_expires_ms,
+        };
+        let sessions = std::collections::HashMap::from([
+            ([1; 32], session(61_000, 91_000)),
+            ([2; 32], session(1_000, 91_000)),
+        ]);
+        let sent = encode_sessions(
+            &sessions,
+            Clocks {
+                wall: 1_800_000_000_000,
+                uptime: 1_000,
+            },
+        );
+        let text = String::from_utf8(sent.clone()).unwrap();
+        assert!(
+            text.contains(r#""1800000060000","1800000090000""#),
+            "넘기는 만료 시각이 벽시계 시각이 아닙니다: {text}"
+        );
+        let adopted = decode_sessions(
+            &sent,
+            Clocks {
+                wall: 1_800_000_002_000,
+                uptime: 3_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(adopted.len(), 1, "끝난 세션까지 넘겼습니다");
+        assert_eq!(
+            (
+                adopted[0].1.idle_expires_ms,
+                adopted[0].1.absolute_expires_ms
+            ),
+            (61_000, 91_000),
+            "넘겨받은 세션의 남은 시간이 달라졌습니다"
+        );
+    }
+
+    #[test]
     fn exported_sessions_off_the_format_are_rejected_whole() {
         let key = "ab".repeat(32);
         let good =
             format!(r#"{{"version":1,"sessions":[["{key}","admin","alice","user-1","1","2"]]}}"#);
-        assert_eq!(decode_sessions(good.as_bytes()).unwrap().len(), 1);
+        let decode = |state: &str| decode_sessions(state.as_bytes(), Clocks::now_ms());
+        assert_eq!(decode(&good).unwrap().len(), 1);
         for broken in [
             good.replace(r#""version":1"#, r#""version":2"#),
             good.replace(r#""sessions":"#, r#""extra":0,"sessions":"#),
@@ -1041,7 +1127,7 @@ mod tests {
             good.replace(r#""1","2""#, r#""1","2","3""#),
             good.replace(r#""alice""#, "7"),
         ] {
-            assert!(decode_sessions(broken.as_bytes()).is_err(), "{broken}");
+            assert!(decode(&broken).is_err(), "{broken}");
         }
     }
 
@@ -1177,11 +1263,6 @@ mod tests {
         let auth = Auth::default();
         auth.record_login_result("192.0.2.1", None, "admin", true);
         auth.record_login_result("192.0.2.2", None, "ops", true);
-        auth.remember_login_network(
-            "192.0.2.3",
-            "admin",
-            unix_now_ms() - KNOWN_LOGIN_NETWORK_MS - 1,
-        );
         for i in 0..ACCOUNT_LOGIN_FAILURE_BURST {
             auth.record_login_result(&format!("198.51.100.{i}"), None, "admin", false);
         }
@@ -1198,12 +1279,15 @@ mod tests {
             "a sign-in to another account exempted the network"
         );
         assert!(
-            !auth.login_allowed("192.0.2.3", None, "admin"),
-            "a sign-in older than the exemption still exempted the network"
-        );
-        assert!(
             auth.login_allowed("203.0.113.9", None, "ops"),
             "pacing one account slowed another"
+        );
+        // Shortly after boot, uptime does not reach back that far, so the times are given.
+        auth.remember_login_network("192.0.2.3", "admin", 0);
+        assert!(auth.login_network_known("192.0.2.3", "admin", KNOWN_LOGIN_NETWORK_MS));
+        assert!(
+            !auth.login_network_known("192.0.2.3", "admin", KNOWN_LOGIN_NETWORK_MS + 1),
+            "a sign-in older than the exemption still exempted the network"
         );
     }
 
