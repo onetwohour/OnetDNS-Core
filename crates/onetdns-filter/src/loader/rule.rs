@@ -553,7 +553,7 @@ fn parse_rtype(s: &str) -> Option<RecordType> {
     })
 }
 
-pub(super) fn looks_like_domain(s: &str) -> bool {
+fn looks_like_domain(s: &str) -> bool {
     !s.is_empty()
         && s.contains('.')
         && s.chars()

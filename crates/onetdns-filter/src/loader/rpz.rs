@@ -1,126 +1,192 @@
 //! Response policy zone text: its triggers, and the verdict each action gives.
 
+use std::convert::Infallible;
 use std::net::IpAddr;
 
 use onetdns_core::{BlockResponse, FilterVerdict, IpNet, RewriteTarget};
+use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::Name;
 
-use super::rule::{is_unspecified_or_loopback, looks_like_domain};
+use super::rule::is_unspecified_or_loopback;
 use crate::engine::{EngineParts, RpzIpRule, RpzNameRule};
 
-/// Handles the subset this server supports: name-based and address-based rules.
+/// Reads the zone as a master file (RFC 1035), so `$ORIGIN`, `@`, absolute names, and lines that
+/// leave out the owner mean what they mean in any zone. A trigger is its owner's name below the
+/// apex: the owner of the SOA when the zone starts with one, and otherwise the origin at the first
+/// record. Records at the apex or outside it, and actions this server does not take, are skipped.
 pub fn parse_rpz_text(text: &str, parts: &mut EngineParts) {
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty()
-            || line.starts_with(';')
-            || line.starts_with('$')
-            || line.starts_with("@")
-        {
-            continue;
-        }
-        let mut toks = line.split_whitespace();
-        let owner = match toks.next() {
-            Some(o) => o.trim_end_matches('.'),
-            None => continue,
-        };
+    let mut zone = ZoneReader::default();
+    let Ok(()) = for_each_logical_line(text, |omits_owner, line| {
+        zone.read(omits_owner, line, parts);
+        Ok::<_, Infallible>(())
+    });
+}
 
-        let rest: Vec<&str> = toks.collect();
-        let (rtype, rdata) = match find_type(&rest) {
-            Some(x) => x,
-            None => continue,
-        };
+/// Names are absolute and without the final dot, so the root is empty. Owners and the origin are
+/// lowercase.
+#[derive(Default)]
+struct ZoneReader {
+    origin: String,
+    /// Fixed by the first record.
+    apex: Option<String>,
+    /// The owner of the last record, which a line without one takes.
+    owner: String,
+}
 
-        let verdict = match rpz_action_verdict(rtype, rdata) {
-            Some(v) => v,
-            None => continue,
-        };
-
-        if let Some(enc) = rpz_ip_owner(owner, "rpz-client-ip") {
-            if let Some(net) = rpz_ip_to_net(enc) {
-                parts.rpz_client_ip.push(RpzIpRule::new(net, verdict));
-            }
-            continue;
-        }
-        if let Some(enc) = rpz_ip_owner(owner, "rpz-ip") {
-            if let Some(net) = rpz_ip_to_net(enc) {
-                parts.rpz_ip.push(RpzIpRule::new(net, verdict));
-            }
-            continue;
-        }
-
-        if let Some(enc) = rpz_ip_owner(owner, "rpz-nsip") {
-            if let Some(net) = rpz_ip_to_net(enc) {
-                parts.rpz_nsip.push(RpzIpRule::new(net, verdict));
-            }
-            continue;
-        }
-
-        if let Some(nsd) = rpz_ip_owner(owner, "rpz-nsdname") {
-            let (dom, subdomains) = split_wildcard(nsd);
-            if looks_like_domain(dom) {
-                if let Some(rule) = RpzNameRule::new(dom, subdomains, verdict) {
-                    parts.rpz_nsdname.push(rule);
+impl ZoneReader {
+    fn read(&mut self, omits_owner: bool, line: &str, parts: &mut EngineParts) {
+        let mut tokens = line.split_whitespace();
+        if line.starts_with('$') {
+            // Other directives are ignored; `$INCLUDE` would read a local file.
+            if let (Some(directive), Some(origin)) = (tokens.next(), tokens.next()) {
+                if directive.eq_ignore_ascii_case("$ORIGIN") {
+                    let mut absolute = String::new();
+                    absolute_into(&self.origin, origin, &mut absolute);
+                    absolute.make_ascii_lowercase();
+                    self.origin = absolute;
                 }
             }
-            continue;
+            return;
         }
-
-        if owner.starts_with("rpz-") || owner.is_empty() {
-            continue;
+        if !omits_owner {
+            let Some(owner) = tokens.next() else {
+                return;
+            };
+            absolute_into(&self.origin, owner, &mut self.owner);
+            self.owner.make_ascii_lowercase();
         }
-        let (dom, subdomains) = split_wildcard(owner);
-        if looks_like_domain(dom) {
-            parts.rpz_qnames.insert(dom, subdomains, verdict);
+        let (Some(rtype), Some(rdata)) =
+            (tokens.find(|token| !is_ttl_or_class(token)), tokens.next())
+        else {
+            return;
+        };
+        let apex = self.apex.get_or_insert_with(|| {
+            if rtype.eq_ignore_ascii_case("SOA") {
+                self.owner.clone()
+            } else {
+                self.origin.clone()
+            }
+        });
+        let Some(owner) = below(&self.owner, apex) else {
+            return;
+        };
+        if let Some(verdict) = action(rtype, rdata, &self.origin) {
+            add_trigger(owner, verdict, parts);
         }
     }
+}
+
+/// TTL and class come before the type in either order. A TTL starts with a digit, and no type does.
+fn is_ttl_or_class(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_ascii_digit())
+        || ["IN", "CH", "HS", "CS"]
+            .iter()
+            .any(|class| token.eq_ignore_ascii_case(class))
+}
+
+/// Writes `name` as an absolute name without the final dot. `@` is the origin, and a name without
+/// the final dot is relative to it.
+fn absolute_into(origin: &str, name: &str, out: &mut String) {
+    out.clear();
+    if name == "@" {
+        out.push_str(origin);
+    } else if let Some(absolute) = name.strip_suffix('.') {
+        out.push_str(absolute);
+    } else {
+        out.push_str(name);
+        if !origin.is_empty() {
+            out.push('.');
+            out.push_str(origin);
+        }
+    }
+}
+
+/// The part of `name` below `apex`; None for the apex itself and for names outside it.
+fn below<'a>(name: &'a str, apex: &str) -> Option<&'a str> {
+    if apex.is_empty() {
+        return (!name.is_empty()).then_some(name);
+    }
+    name.strip_suffix(apex)?.strip_suffix('.')
 }
 
 /// rpz-drop means no answer, but it is answered with the configured block response: silence from a
 /// fetched zone makes clients treat the block as an outage and retry until they time out. Silence
 /// is used only for names the operator chose with NORESPONSE. rpz-tcp-only is not supported and the
-/// rule is skipped. Neither is taken as a CNAME target.
-fn rpz_action_verdict(rtype: &str, rdata: &[&str]) -> Option<FilterVerdict> {
-    match rtype.to_ascii_uppercase().as_str() {
-        "CNAME" => {
-            let target = rdata.first().copied().unwrap_or(".");
-            Some(match target.to_ascii_lowercase().as_str() {
-                "." => FilterVerdict::Block(BlockResponse::NxDomain),
-                "*." => FilterVerdict::Block(BlockResponse::NoData),
-                "rpz-passthru." | "rpz-passthru" => FilterVerdict::Allow,
-                "rpz-drop." | "rpz-drop" => FilterVerdict::Block(BlockResponse::NxDomain),
-                "rpz-tcp-only." | "rpz-tcp-only" => return None,
-                t => FilterVerdict::Rewrite(RewriteTarget::Cname(
-                    Name::from_str(t.trim_end_matches('.')).ok()?,
-                )),
-            })
-        }
-        "A" | "AAAA" => {
-            let ip: IpAddr = rdata.first()?.parse().ok()?;
-            if is_unspecified_or_loopback(&ip) {
-                Some(FilterVerdict::Block(BlockResponse::NxDomain))
-            } else {
-                Some(FilterVerdict::Rewrite(RewriteTarget::ip(ip)))
+/// rule is skipped. Neither is taken as a CNAME target, with or without the final dot.
+fn action(rtype: &str, rdata: &str, origin: &str) -> Option<FilterVerdict> {
+    if rtype.eq_ignore_ascii_case("CNAME") {
+        let special = rdata.strip_suffix('.').unwrap_or(rdata);
+        return Some(match rdata {
+            "." => FilterVerdict::Block(BlockResponse::NxDomain),
+            "*." => FilterVerdict::Block(BlockResponse::NoData),
+            _ if special.eq_ignore_ascii_case("rpz-passthru") => FilterVerdict::Allow,
+            _ if special.eq_ignore_ascii_case("rpz-drop") => {
+                FilterVerdict::Block(BlockResponse::NxDomain)
+            }
+            _ if special.eq_ignore_ascii_case("rpz-tcp-only") => return None,
+            _ => {
+                let mut target = String::new();
+                absolute_into(origin, rdata, &mut target);
+                FilterVerdict::Rewrite(RewriteTarget::Cname(Name::from_str(&target).ok()?))
+            }
+        });
+    }
+    if !rtype.eq_ignore_ascii_case("A") && !rtype.eq_ignore_ascii_case("AAAA") {
+        return None;
+    }
+    let ip: IpAddr = rdata.parse().ok()?;
+    Some(if is_unspecified_or_loopback(&ip) {
+        FilterVerdict::Block(BlockResponse::NxDomain)
+    } else {
+        FilterVerdict::Rewrite(RewriteTarget::ip(ip))
+    })
+}
+
+/// Files a trigger by its last label, the one right below the apex, which marks the kinds other
+/// than QNAME.
+fn add_trigger(owner: &str, verdict: FilterVerdict, parts: &mut EngineParts) {
+    let (encoded, mark) = owner.rsplit_once('.').unwrap_or(("", owner));
+    match mark {
+        "rpz-client-ip" => add_net(&mut parts.rpz_client_ip, encoded, verdict),
+        "rpz-ip" => add_net(&mut parts.rpz_ip, encoded, verdict),
+        "rpz-nsip" => add_net(&mut parts.rpz_nsip, encoded, verdict),
+        "rpz-nsdname" => {
+            let rule = hostname(encoded)
+                .and_then(|(name, subdomains)| RpzNameRule::new(name, subdomains, verdict));
+            if let Some(rule) = rule {
+                parts.rpz_nsdname.push(rule);
             }
         }
-        _ => None,
+        _ => {
+            if let Some((name, subdomains)) = hostname(owner) {
+                parts.rpz_qnames.insert(name, subdomains, verdict);
+            }
+        }
     }
 }
 
-/// The name an owner stands for, and whether it began with `*.`, which covers only the names
-/// under it.
-fn split_wildcard(owner: &str) -> (&str, bool) {
-    match owner.strip_prefix("*.") {
+fn add_net(rules: &mut Vec<RpzIpRule>, encoded: &str, verdict: FilterVerdict) {
+    if let Some(net) = rpz_ip_to_net(encoded) {
+        rules.push(RpzIpRule::new(net, verdict));
+    }
+}
+
+/// The name a QNAME or NSDNAME trigger stands for, and whether it began with `*.`, which covers
+/// only the names under it. None unless every label is a nonempty hostname label.
+fn hostname(name: &str) -> Option<(&str, bool)> {
+    let (name, subdomains) = match name.strip_prefix("*.") {
         Some(parent) => (parent, true),
-        None => (owner, false),
-    }
-}
-
-fn rpz_ip_owner<'a>(owner: &'a str, marker: &str) -> Option<&'a str> {
-    let pat = format!(".{marker}");
-    let idx = owner.find(&pat)?;
-    let enc = &owner[..idx];
-    (!enc.is_empty()).then_some(enc)
+        None => (name, false),
+    };
+    let hostname_label = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    name.split('.')
+        .all(hostname_label)
+        .then_some((name, subdomains))
 }
 
 /// Decodes RPZ's reversed address notation into a network.
@@ -175,16 +241,6 @@ fn rpz_ip_to_net(enc: &str) -> Option<IpNet> {
         return None;
     }
     format!("{}/{}", groups.join(":"), prefix).parse().ok()
-}
-
-fn find_type<'a>(rest: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
-    for (i, t) in rest.iter().enumerate() {
-        let up = t.to_ascii_uppercase();
-        if matches!(up.as_str(), "CNAME" | "A" | "AAAA" | "PTR" | "TXT") {
-            return Some((rest[i], &rest[i + 1..]));
-        }
-    }
-    None
 }
 
 #[cfg(test)]
