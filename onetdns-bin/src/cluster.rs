@@ -169,10 +169,21 @@ impl RaftApplyContext {
         Ok(())
     }
 
-    /// Refuses an entry that would not apply or would leave a state the snapshot cannot hold.
-    fn check_state_after(&self, entry: &[u8]) -> Result<(), String> {
+    /// Refuses an entry that would not apply here or would leave a state the snapshot cannot hold;
+    /// otherwise the config it would leave this node with. Applying writes values in its own form,
+    /// which can be longer than the form a request wrote, so the leader's own file is checked too.
+    fn config_after(&self, entry: &[u8]) -> Result<Config, String> {
         let patch = decode_raft_command_patch(entry)?;
-        self.state.lock_recover().check_change(&patch)
+        self.state.lock_recover().check_change(&patch)?;
+        let path = self
+            .path
+            .as_deref()
+            .ok_or("There is no configuration file for a Raft change to apply to")?;
+        let current =
+            onetdns_core::SecretString::from(Config::read_text(path).map_err(|e| e.to_string())?);
+        let edited = onetdns_core::SecretString::from(raft_patch_edit(&current, &patch)?);
+        Config::from_toml_str(&edited)
+            .map_err(|e| format!("The changed configuration is invalid: {e}"))
     }
 }
 
@@ -573,7 +584,7 @@ pub(crate) fn cluster_routed_write(
             // later, applying writes it to this node again and all nodes agree; if it is dropped,
             // the reverted state is right.
             match handle.propose(command.into_bytes(), |entry| {
-                context.check_state_after(entry)
+                context.config_after(entry).map(drop)
             }) {
                 Ok(_) => return response,
                 Err(onetdns_cluster::transport::ProposalError::Refused(reason)) => (
@@ -931,29 +942,11 @@ fn raft_patch_edit(
     Ok(output)
 }
 
-/// Runs the checks applying `patch` would run, without writing anything.
-fn check_raft_patch(
-    context: &RaftApplyContext,
-    patch: &[(String, onetdns_core::json::Json)],
-) -> Result<(), String> {
-    let path = context
-        .path
-        .as_deref()
-        .ok_or("There is no configuration file for a Raft change to apply to")?;
-    let current =
-        onetdns_core::SecretString::from(Config::read_text(path).map_err(|e| e.to_string())?);
-    let edited = onetdns_core::SecretString::from(raft_patch_edit(&current, patch)?);
-    let config = Config::from_toml_str(&edited)
-        .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
-    crate::config::preflight::runtime_preflight(&config)
-        .map_err(|e| format!("The changed configuration is invalid: {e}"))
-}
-
 /// Handles `/v1/cluster/propose`. Every node applies a committed entry, and one that fails to
-/// apply stops Raft on each of them, so the patch must apply here before it is proposed.
+/// apply stops Raft on each of them, so the patch must apply here before it is proposed. No request
+/// handler has checked these values, so the runtime checks run too.
 pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
     parse_cluster_proposal(body)?;
-    let entries = decode_raft_command_patch(body.as_bytes())?;
     let (handle, context) = raft_slot()
         .lock_recover()
         .as_ref()
@@ -961,8 +954,8 @@ pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
         .ok_or("Raft is not configured")?;
     let _proposal = cluster_proposal_lock().lock_recover();
     Ok(handle.propose(body.as_bytes().to_vec(), |entry| {
-        check_raft_patch(&context, &entries)?;
-        context.check_state_after(entry)
+        crate::config::preflight::runtime_preflight(&context.config_after(entry)?)
+            .map_err(|e| format!("The changed configuration is invalid: {e}"))
     })?)
 }
 

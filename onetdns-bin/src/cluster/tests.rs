@@ -113,43 +113,32 @@ fn an_empty_state_still_snapshots() {
 fn an_entry_whose_state_the_snapshot_cannot_hold_is_refused() {
     use onetdns_core::json::Json;
     let rules = Json::Arr(vec![Json::Str("x".repeat(1000)); 240]);
-    let command = |n: usize| {
-        Json::Obj(vec![(
-            "patch".to_string(),
-            Json::Obj(vec![(format!("key{n}"), rules.clone())]),
-        )])
-        .to_text()
-    };
-    let context = context_holding(RaftConfigSnapshot::default());
+    let change = |n: usize| vec![(format!("key{n}"), rules.clone())];
+    let mut state = RaftConfigSnapshot::default();
 
     let mut accepted = 0;
-    while accepted < 16
-        && context
-            .check_state_after(command(accepted).as_bytes())
-            .is_ok()
-    {
-        let patch = decode_raft_command_patch(command(accepted).as_bytes()).unwrap();
-        context.state.lock().unwrap().merge(patch);
+    while accepted < 16 && state.check_change(&change(accepted)).is_ok() {
+        state.merge(change(accepted));
         accepted += 1;
     }
     assert!(
         (2..16).contains(&accepted),
         "항목마다 작지만 쌓인 상태는 상한에 닿아야 합니다: {accepted}"
     );
-    context.state.lock().unwrap().encode().unwrap();
+    state.encode().unwrap();
     assert!(
-        context.check_state_after(command(0).as_bytes()).is_ok(),
+        state.check_change(&change(0)).is_ok(),
         "같은 키의 값을 바꾸면 크기가 그대로입니다"
     );
+    assert_eq!(state.values.len(), accepted);
     let keys = (0..129)
         .map(|n| (format!("key{n}"), Json::Bool(true)))
         .collect();
     let too_many = Json::Obj(vec![("patch".to_string(), Json::Obj(keys))]).to_text();
     assert!(
-        context.check_state_after(too_many.as_bytes()).is_err(),
+        decode_raft_command_patch(too_many.as_bytes()).is_err(),
         "적용할 수 없는 항목을 받아들였습니다"
     );
-    assert_eq!(context.state.lock().unwrap().values.len(), accepted);
 }
 
 /// Mixes table arrays and per-node settings; shared by the replication tests.
@@ -370,7 +359,8 @@ fn raft_config_patch_uses_hot_apply_without_restart() {
 }
 
 #[test]
-fn a_patch_that_would_not_apply_is_refused_before_it_is_proposed() {
+fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
+    use onetdns_core::json::Json;
     let file_path = std::env::temp_dir().join(format!(
         "onetdns-raft-check-{}-{}.toml",
         std::process::id(),
@@ -378,7 +368,7 @@ fn a_patch_that_would_not_apply_is_refused_before_it_is_proposed() {
     ));
     std::fs::write(&file_path, "blocked_response_ttl = 10\n").unwrap();
     let hot_apply: HotConfigApply = Arc::new(|_, _| panic!("a check applies nothing"));
-    let context = |path| {
+    let context = |path, state| {
         RaftApplyContext::new(
             path,
             Arc::new(Mutex::new(None)),
@@ -387,36 +377,69 @@ fn a_patch_that_would_not_apply_is_refused_before_it_is_proposed() {
                 reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 hot_apply: hot_apply.clone(),
             },
-            RaftConfigSnapshot::default(),
+            state,
         )
     };
-    let with_file = context(Some(file_path.clone()));
-    let check = |body: &str| {
-        check_raft_patch(
-            &with_file,
-            &decode_raft_command_patch(body.as_bytes()).unwrap(),
-        )
+    let with_file = context(Some(file_path.clone()), RaftConfigSnapshot::default());
+    let rules_entry = |rule: &str| {
+        Json::Obj(vec![(
+            "patch".to_string(),
+            Json::Obj(vec![(
+                "block_rules".to_string(),
+                Json::Arr(vec![Json::Str(rule.to_string())]),
+            )]),
+        )])
+        .to_text()
     };
 
-    check(r#"{"patch":{"blocked_response_ttl":11}}"#).unwrap();
-    check(r#"{"patch":{"blocked_response_ttl":null}}"#).unwrap();
+    let config = with_file
+        .config_after(br#"{"patch":{"blocked_response_ttl":11}}"#)
+        .unwrap();
+    assert_eq!(config.blocked_response_ttl, 11);
+    with_file
+        .config_after(br#"{"patch":{"blocked_response_ttl":null}}"#)
+        .unwrap();
     for refused in [
         r#"{"patch":{"blocked_response_ttl":"11"}}"#,
         r#"{"patch":{"version":1}}"#,
         r#"{"patch":{"block_rules":[1]}}"#,
         r#"{"patch":{"no_such_setting":1}}"#,
     ] {
-        assert!(check(refused).is_err(), "{refused}");
+        assert!(
+            with_file.config_after(refused.as_bytes()).is_err(),
+            "{refused}"
+        );
     }
+
+    let large = rules_entry(&"x".repeat(200_000));
+    with_file.config_after(large.as_bytes()).unwrap();
+    let mut nearly_full = RaftConfigSnapshot::default();
+    nearly_full.merge(vec![(
+        "key0".to_string(),
+        Json::Str("x".repeat(onetdns_cluster::raft::MAX_SNAPSHOT_BYTES - 100_000)),
+    )]);
+    assert!(
+        context(Some(file_path.clone()), nearly_full)
+            .config_after(large.as_bytes())
+            .is_err(),
+        "스냅숏에 담지 못할 상태를 받아들였습니다"
+    );
     assert_eq!(
         std::fs::read_to_string(&file_path).unwrap(),
         "blocked_response_ttl = 10\n"
     );
-    assert!(check_raft_patch(
-        &context(None),
-        &decode_raft_command_patch(br#"{"patch":{"blocked_response_ttl":11}}"#).unwrap(),
-    )
-    .is_err());
+    assert!(context(None, RaftConfigSnapshot::default())
+        .config_after(br#"{"patch":{"blocked_response_ttl":11}}"#)
+        .is_err());
+
+    // A request wrote this rule raw and it fits; applying escapes each character, six bytes for
+    // two, and the file no longer fits.
+    let rule = "\u{85}".repeat(200_000);
+    std::fs::write(&file_path, format!("block_rules = [\"{rule}\"]\n")).unwrap();
+    let error = with_file
+        .config_after(rules_entry(&rule).as_bytes())
+        .unwrap_err();
+    assert!(error.contains("size limit"), "{error}");
     std::fs::remove_file(file_path).unwrap();
 }
 
