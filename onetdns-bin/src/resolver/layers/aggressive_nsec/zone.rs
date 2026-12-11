@@ -6,19 +6,19 @@ use std::sync::Arc;
 use onetdns_core::Uptime;
 use onetdns_proto::{Name, Record, RecordType, ResponseCode};
 
-use super::chunks::Chunks;
 use super::proof::{aged, Proof};
+use super::tree::ProofTree;
 
-/// Denial proofs collected from one zone. Cloning it copies only chunk pointers, so a write costs
-/// the same whatever the zone holds.
+/// Denial proofs collected from one zone. Cloning it copies two root pointers, and a write then
+/// copies one path of a tree, not the zone.
 #[derive(Clone, Default)]
 pub(super) struct NsecZoneEntry {
     /// Source of the negative TTL.
     soa: Option<Arc<Proof>>,
     /// By owner name in canonical order.
-    nsec: Chunks,
+    nsec: ProofTree,
     /// By owner hash.
-    nsec3: Chunks,
+    nsec3: ProofTree,
     /// Hash algorithm, iterations, and salt that every stored NSEC3 shares. Mixing parameters would
     /// deny names that exist, or the reverse.
     nsec3_parameters: Option<(u8, u16, Vec<u8>)>,
@@ -26,7 +26,7 @@ pub(super) struct NsecZoneEntry {
 
 impl NsecZoneEntry {
     pub(super) fn records(&self) -> usize {
-        self.soa.as_ref().map_or(0, |soa| soa.len()) + self.nsec.records + self.nsec3.records
+        self.soa.as_ref().map_or(0, |soa| soa.len()) + self.nsec.records() + self.nsec3.records()
     }
 
     /// Replaces the stored RRset of the same owner and type. An NSEC3 with other parameters
@@ -49,7 +49,7 @@ impl NsecZoneEntry {
                 };
                 let parameters = (nsec3.hash_alg, nsec3.iterations, nsec3.salt);
                 if self.nsec3_parameters.as_ref() != Some(&parameters) {
-                    self.nsec3 = Chunks::default();
+                    self.nsec3 = ProofTree::default();
                     self.nsec3_parameters = Some(parameters);
                 }
                 self.nsec3
@@ -59,12 +59,23 @@ impl NsecZoneEntry {
         }
     }
 
-    /// Drops expired proofs, when any are held.
+    /// Drops expired proofs.
     pub(super) fn purge(&mut self, now: Uptime) {
-        for chunks in [&mut self.nsec, &mut self.nsec3] {
-            if chunks.next_expiry.is_some_and(|next| next <= now) {
-                chunks.purge(now);
-            }
+        self.nsec.drop_expiring(now);
+        self.nsec3.drop_expiring(now);
+    }
+
+    /// Drops the NSEC and NSEC3 proofs that expire first until the zone holds at most `room`
+    /// records.
+    pub(super) fn trim_to(&mut self, room: usize) {
+        while self.records() > room {
+            let tree = match (self.nsec.next_expiry(), self.nsec3.next_expiry()) {
+                (Some(nsec), Some(nsec3)) if nsec3 < nsec => &mut self.nsec3,
+                (Some(_), _) => &mut self.nsec,
+                (None, Some(_)) => &mut self.nsec3,
+                (None, None) => return,
+            };
+            tree.drop_next_expiring();
         }
     }
 
@@ -123,7 +134,7 @@ impl NsecZoneEntry {
             .nsec3_parameters
             .as_ref()
             .filter(|(_, iterations, _)| *iterations <= onetdns_dnssec::MAX_NSEC3_ITERATIONS)
-            .filter(|_| self.nsec3.first().is_some())
+            .filter(|_| !self.nsec3.is_empty())
         else {
             return (nsecs, nsec3s);
         };

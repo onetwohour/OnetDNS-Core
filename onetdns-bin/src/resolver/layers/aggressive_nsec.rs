@@ -1,7 +1,7 @@
 //! RFC 8198: synthesizes negative answers from cached NSEC and NSEC3 proofs.
 
-mod chunks;
 mod proof;
+mod tree;
 mod zone;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,8 +38,6 @@ pub struct AggressiveNsecLayer {
 
     /// Total records.
     cap: usize,
-    /// Records one zone may hold.
-    per_zone: usize,
     neg_min_ttl: u32,
     neg_max_ttl: u32,
 }
@@ -55,7 +53,6 @@ impl AggressiveNsecLayer {
                 records: 0,
             }),
             cap,
-            per_zone: cap.min(4096),
             neg_min_ttl,
             neg_max_ttl,
         }
@@ -156,7 +153,7 @@ impl AggressiveNsecLayer {
             })
             .collect();
         if eligible.is_empty()
-            || eligible.len() > self.per_zone
+            || eligible.len() > self.cap
             || eligible.iter().any(|record| record.ttl == 0)
         {
             return None;
@@ -184,8 +181,9 @@ impl AggressiveNsecLayer {
         replayable.then_some(eligible)
     }
 
-    /// Adds `proofs` to their zone, then keeps the zone within `per_zone` and the store within
-    /// `cap`.
+    /// Adds `proofs` to their zone, then keeps the store within `cap`: other zones go whole, least
+    /// recently used first, and a zone that alone outgrows the cap gives up the proofs that expire
+    /// first.
     fn add_proofs(&self, zone_name: &[u8], proofs: &[Arc<Proof>], now: Uptime) {
         let build = |stored: Option<&NsecZone>| {
             let mut zone =
@@ -193,9 +191,7 @@ impl AggressiveNsecLayer {
             for proof in proofs {
                 zone.put(proof.clone(), now);
             }
-            if zone.records() > self.per_zone {
-                zone.purge(now);
-            }
+            zone.trim_to(self.cap);
             zone
         };
         // Built outside the lock; rebuilt under it only when another write replaced the zone.
@@ -210,11 +206,6 @@ impl AggressiveNsecLayer {
         store.records = store.records.saturating_sub(held);
         if store.records.saturating_add(zone.records()) > self.cap {
             zone.purge(now);
-        }
-        if zone.records() > self.per_zone {
-            store.order.pop(zone_name);
-            self.zones.remove(zone_name);
-            return;
         }
         while store.records.saturating_add(zone.records()) > self.cap {
             let zones = &self.zones;

@@ -425,6 +425,129 @@ fn a_zone_drops_its_expired_proofs_before_other_zones_are_evicted() {
 }
 
 #[test]
+fn a_zone_that_outgrows_the_store_gives_up_the_proofs_that_expire_first() {
+    // Room for the SOA, the apex NSEC, and two more NSEC, each with its signature.
+    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 8, 0, 86_400);
+    let response = |span: u32| {
+        let mut message = answer_message(
+            1,
+            Name::from_str(&format!("x{span}a.example")).unwrap(),
+            RecordType::A,
+            vec![],
+        );
+        message.header.rcode = ResponseCode::NXDomain.0;
+        message.header.authentic_data = true;
+        let mut records = vec![
+            soa_record("example"),
+            nsec_record("example", "a.example", &[6, 47]),
+            nsec_record(
+                &format!("x{span}.example"),
+                &format!("x{span}z.example"),
+                &[1, 47],
+            ),
+        ];
+        // Each response lives a second longer than the one before.
+        for record in &mut records {
+            record.ttl = 1_000 + span;
+        }
+        message.authorities = with_rrsigs(records);
+        message
+    };
+    for span in 0..10 {
+        layer.maybe_cache(&response(span));
+    }
+
+    let synthesized = |span: u32| {
+        layer
+            .try_synthesize(&query(&format!("x{span}a.example"), RecordType::A))
+            .is_some()
+    };
+    assert!(
+        synthesized(9) && synthesized(8),
+        "상한을 넘긴 영역도 가장 늦게 만료하는 증명으로는 계속 합성해야 합니다"
+    );
+    assert!(
+        !synthesized(0),
+        "가장 먼저 만료하는 증명부터 내보내야 합니다"
+    );
+    assert_eq!(layer.store.lock_recover().records, 8);
+}
+
+#[test]
+fn a_trimmed_zone_gives_up_the_next_expiring_proof_of_either_kind_and_keeps_its_soa() {
+    let now = Uptime::now();
+    let signed = |record: Record, secs: u64| {
+        let expiry = now + Duration::from_secs(secs);
+        let signature = rrsig_record(&record);
+        Arc::new(Proof::new(vec![(record, expiry)], vec![(signature, expiry)]).unwrap())
+    };
+    let soa = soa_record("example");
+    let nsec = nsec_record("c.example", "d.example", &[1, 47]);
+    let nsec3 = nsec3_nodata_record("y.example", "example", &[]);
+    let mut entry = NsecZoneEntry::default();
+    entry.put(signed(soa.clone(), 50), now);
+    entry.put(
+        signed(nsec_record("a.example", "b.example", &[1, 47]), 10),
+        now,
+    );
+    entry.put(
+        signed(nsec3_nodata_record("x.example", "example", &[]), 20),
+        now,
+    );
+    entry.put(signed(nsec.clone(), 30), now);
+    entry.put(signed(nsec3.clone(), 40), now);
+    let kept = |entry: &NsecZoneEntry| -> Vec<Name> {
+        entry
+            .stored()
+            .filter(|record| record.rtype != RecordType::RRSIG)
+            .map(|record| record.name.clone())
+            .collect()
+    };
+
+    entry.trim_to(6);
+    assert_eq!(
+        kept(&entry),
+        [&soa, &nsec, &nsec3].map(|record| record.name.clone()),
+        "NSEC 과 NSEC3 를 가리지 않고 가장 먼저 만료하는 증명부터 내보내야 합니다"
+    );
+    entry.trim_to(4);
+    assert_eq!(
+        kept(&entry),
+        [&soa, &nsec3].map(|record| record.name.clone())
+    );
+    entry.trim_to(0);
+    assert_eq!(kept(&entry), [soa.name], "SOA 는 줄이지 않고 남겨야 합니다");
+}
+
+#[test]
+fn a_response_with_more_proof_records_than_the_store_holds_is_not_stored() {
+    let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 7, 0, 86_400);
+    let mut response = answer_message(
+        1,
+        Name::from_str("b.example.com").unwrap(),
+        RecordType::A,
+        vec![],
+    );
+    response.header.rcode = ResponseCode::NXDomain.0;
+    response.header.authentic_data = true;
+    response.authorities = with_rrsigs(vec![
+        soa_record("example.com"),
+        nsec_record("example.com", "a.example.com", &[6, 47]),
+        nsec_record("a.example.com", "c.example.com", &[1, 47]),
+        nsec_record("x.example.com", "y.example.com", &[1, 47]),
+    ]);
+    layer.maybe_cache(&response);
+    assert!(
+        layer
+            .zones
+            .get(zone_key("example.com").as_slice())
+            .is_none(),
+        "저장소 전체보다 많은 증명 레코드를 실은 응답은 저장하지 않아야 합니다"
+    );
+    assert_eq!(layer.store.lock_recover().records, 0);
+}
+
+#[test]
 fn concurrent_writes_to_one_zone_lose_no_proof() {
     let layer = AggressiveNsecLayer::new(Mock::new(1, 0), 1 << 16, 0, 86_400);
     let response = |span: usize| {
