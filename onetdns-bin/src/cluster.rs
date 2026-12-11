@@ -225,28 +225,24 @@ impl RaftRuntime {
     }
 }
 
-static RAFT: std::sync::OnceLock<Mutex<Option<RaftRuntime>>> = std::sync::OnceLock::new();
+type RaftSlot = Mutex<Option<RaftRuntime>>;
 
-fn raft_slot() -> &'static Mutex<Option<RaftRuntime>> {
-    RAFT.get_or_init(|| Mutex::new(None))
-}
+/// The cluster node this process runs.
+static RAFT: RaftSlot = Mutex::new(None);
 
 /// None when not running.
 pub fn raft_handle() -> Option<RaftHandle> {
-    raft_slot()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
+    RAFT.lock_recover()
         .as_ref()
         .map(|runtime| runtime.handle.clone())
 }
 
 pub(crate) fn stop_raft() {
-    let runtime = {
-        raft_slot()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-    };
+    stop(&RAFT);
+}
+
+fn stop(slot: &RaftSlot) {
+    let runtime = slot.lock_recover().take();
     if let Some(runtime) = runtime {
         runtime.stop();
     }
@@ -261,16 +257,22 @@ impl Drop for RaftProcessCleanup {
     }
 }
 
-/// Starts the cluster node, or reuses the one already running.
-pub(crate) fn ensure_raft_runtime(
+/// Starts the cluster node `cfg` asks for, keeps the one running when it is the same node, and
+/// stops it when `cfg` asks for none. A kept leader stays leader, so a new generation does not
+/// cost the cluster an election.
+fn ensure_raft_runtime(
+    slot: &RaftSlot,
     cfg: &Config,
     expected_text: Option<&str>,
     path: Option<PathBuf>,
     prev: ConfigTextSlot,
     applied: ConfigTextSlot,
-    reload: Arc<std::sync::atomic::AtomicBool>,
-    hot_apply: HotConfigApply,
+    generation: RaftGenerationApply,
 ) -> Result<(), String> {
+    if !cfg.cluster_raft || cfg.cluster_node_id == 0 {
+        stop(slot);
+        return Ok(());
+    }
     let listen = cfg.raft_listen().map_err(|error| error.to_string())?;
     let mut peers = HashMap::new();
     for peer in cfg.raft_peers().map_err(|error| error.to_string())? {
@@ -310,26 +312,27 @@ pub(crate) fn ensure_raft_runtime(
         secret_digest: Sha256::digest(cfg.cluster_raft_secret.as_bytes()).into(),
         state_path: state_path.clone(),
     };
-    let generation = RaftGenerationApply { reload, hot_apply };
 
     {
-        let slot = raft_slot().lock_recover();
-        if let Some(runtime) = slot.as_ref().filter(|runtime| runtime.identity == identity) {
+        let running = slot.lock_recover();
+        if let Some(runtime) = running
+            .as_ref()
+            .filter(|runtime| runtime.identity == identity)
+        {
             let apply = runtime.apply.clone();
-            drop(slot);
-            let changed_during_start =
-                apply.install_generation(expected_text, generation.clone())?;
+            drop(running);
+            let changed_during_start = apply.install_generation(expected_text, generation)?;
             onetdns_core::info!(
                 event = "raft.consensus_reused",
                 node = cfg.cluster_node_id,
                 changed_during_start,
-                "Keeping the running Raft consensus runtime across the DNS service restart"
+                "Keeping the running Raft node for the new configuration"
             );
             return Ok(());
         }
     }
 
-    stop_raft();
+    stop(slot);
 
     let node = onetdns_cluster::RaftNode::new_persistent(
         cfg.cluster_node_id,
@@ -359,7 +362,7 @@ pub(crate) fn ensure_raft_runtime(
         generation.clone(),
         state,
     ));
-    let changed_during_start = context.install_generation(expected_text, generation.clone())?;
+    let changed_during_start = context.install_generation(expected_text, generation)?;
     let listener = onetdns_core::listen::tcp(listen)
         .map_err(|error| format!("Could not open the Raft listening address {listen}: {error}"))?;
     let handle = RaftServer {
@@ -375,7 +378,7 @@ pub(crate) fn ensure_raft_runtime(
         context: context.clone(),
     })
     .map_err(|error| format!("Could not start Raft: {error}"))?;
-    *raft_slot().lock_recover() = Some(RaftRuntime {
+    *slot.lock_recover() = Some(RaftRuntime {
         identity,
         apply: context,
         handle,
@@ -390,9 +393,9 @@ pub(crate) fn ensure_raft_runtime(
     Ok(())
 }
 
-/// Restarts the cluster node per the config. The second argument is the raw text to check against
-/// the agreed config: a generation start passes the text that opened the generation, and a
-/// hot-apply restart has none.
+/// Brings the cluster node in line with the config, as [`ensure_raft_runtime`] does. The second
+/// argument is the raw text to check against the agreed config: a generation start passes the text
+/// that opened the generation, and a hot-apply restart has none.
 pub(crate) type RaftRestart =
     Arc<dyn Fn(&Config, Option<&str>) -> Result<(), String> + Send + Sync>;
 
@@ -403,21 +406,17 @@ pub(crate) fn raft_restart(
     reload: Arc<std::sync::atomic::AtomicBool>,
     hot_apply: HotConfigApply,
 ) -> RaftRestart {
+    let generation = RaftGenerationApply { reload, hot_apply };
     Arc::new(
         move |next: &Config, expected_text: Option<&str>| -> Result<(), String> {
-            // Always stops first; restarting while running would collide on the listen address.
-            stop_raft();
-            if !next.cluster_raft || next.cluster_node_id == 0 {
-                return Ok(());
-            }
             ensure_raft_runtime(
+                &RAFT,
                 next,
                 expected_text,
                 path.clone(),
                 prev.clone(),
                 applied.clone(),
-                reload.clone(),
-                hot_apply.clone(),
+                generation.clone(),
             )
         },
     )
@@ -536,7 +535,7 @@ pub(crate) fn cluster_routed_write(
     body: &str,
     dispatch: &mut dyn FnMut() -> onetdns_control::ApiResponse,
 ) -> onetdns_control::ApiResponse {
-    let runtime = raft_slot()
+    let runtime = RAFT
         .lock_recover()
         .as_ref()
         .map(|runtime| (runtime.handle.clone(), runtime.apply.clone()));
@@ -962,7 +961,7 @@ fn raft_patch_edit(
 /// handler has checked these values, so the runtime checks run too.
 pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
     let command = raft_command(parse_cluster_proposal(body)?);
-    let (handle, context) = raft_slot()
+    let (handle, context) = RAFT
         .lock_recover()
         .as_ref()
         .map(|runtime| (runtime.handle.clone(), runtime.apply.clone()))

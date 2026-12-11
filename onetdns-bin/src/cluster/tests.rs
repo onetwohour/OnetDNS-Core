@@ -711,6 +711,100 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
     std::fs::remove_file(file_path).unwrap();
 }
 
+#[test]
+/// A generation that asks for the node already running keeps it, so its leader stays leader. A
+/// changed identity replaces the node, and a config without Raft stops it.
+fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
+    // The node keeps its state and log beside the config file.
+    let dir = std::env::temp_dir().join(format!(
+        "onetdns-raft-kept-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("onetdns.toml");
+    let config = |raft: bool, secret: &str| {
+        Config::from_toml_str(&format!(
+            "cluster_raft = {raft}\ncluster_node_id = 1\ncluster_raft_listen = \"127.0.0.1:0\"\n\
+             cluster_raft_secret = \"{}\"\ncluster_raft_node_key = \"{}\"\n",
+            secret.repeat(32),
+            "11".repeat(32)
+        ))
+        .unwrap()
+    };
+    let slot: RaftSlot = Mutex::new(None);
+    let ensure = |cfg: &Config, reload: &Arc<std::sync::atomic::AtomicBool>| {
+        ensure_raft_runtime(
+            &slot,
+            cfg,
+            None,
+            Some(file_path.clone()),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            RaftGenerationApply {
+                reload: reload.clone(),
+                hot_apply: Arc::new(|_, changed| Ok((true, changed.to_vec()))),
+            },
+        )
+        .unwrap()
+    };
+    let running = || {
+        slot.lock()
+            .unwrap()
+            .as_ref()
+            .map(|runtime| (runtime.apply.clone(), runtime.handle.clone()))
+    };
+    let term = |handle: &RaftHandle| {
+        onetdns_core::json::parse(&handle.status_json("Native", 1))
+            .unwrap()
+            .get("self")
+            .and_then(|node| node.get("term"))
+            .and_then(onetdns_core::json::Json::as_u64)
+            .unwrap()
+    };
+
+    ensure(&config(true, "a"), &Arc::default());
+    let (started, handle) = running().unwrap();
+    assert!(
+        within(|| handle.is_leader()),
+        "혼자인 노드는 리더가 되어야 합니다"
+    );
+    let elected = term(&handle);
+
+    let reload = Arc::default();
+    ensure(&config(true, "a"), &reload);
+    let (kept, _) = running().unwrap();
+    assert!(
+        Arc::ptr_eq(&started, &kept),
+        "같은 노드를 요구하는 세대는 돌고 있는 노드를 그대로 써야 합니다"
+    );
+    assert!(
+        Arc::ptr_eq(&kept.generation.lock().unwrap().reload, &reload),
+        "남긴 노드는 새 세대에 항목을 적용해야 합니다"
+    );
+    assert!(
+        handle.is_leader() && term(&handle) == elected,
+        "남긴 리더는 선거 없이 리더로 남아야 합니다"
+    );
+
+    ensure(&config(true, "b"), &Arc::default());
+    let (replaced, _) = running().unwrap();
+    assert!(
+        !Arc::ptr_eq(&kept, &replaced),
+        "공유 비밀이 바뀌면 노드를 새로 시작해야 합니다"
+    );
+
+    ensure(&config(false, "b"), &Arc::default());
+    assert!(
+        running().is_none(),
+        "Raft 를 끈 설정에서는 노드를 멈춰야 합니다"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A config file holding `text`, and a context that applies entries to it.
 fn applying_to_file(name: &str, text: &str) -> (PathBuf, Arc<RaftApplyContext>) {
     let file_path = std::env::temp_dir().join(format!(

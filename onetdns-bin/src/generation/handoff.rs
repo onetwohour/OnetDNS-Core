@@ -355,7 +355,7 @@ impl Exclusive {
         ] {
             group.retire_all();
         }
-        // Raft runs once per process, so only the generation that started it stops it.
+        // The successor process opens the same Raft address and state file.
         if cfg.cluster_raft {
             crate::cluster::stop_raft();
         }
