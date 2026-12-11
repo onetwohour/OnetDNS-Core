@@ -4,13 +4,13 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType, Soa};
 
 use super::denial::dnssec_name_cmp;
 use super::layout::{
-    build_owner_index, full_record_groups, full_records_for_key, owner_group_end,
-    parent_canonical_key, OwnerIndex, RecordLocation, StoredRecord, NAME_EXISTS, NAME_HAS_DNAME,
-    NAME_HAS_WILDCARD,
+    build_owner_index, full_record_groups, full_records_for_key, owner_group_end, OwnerIndex,
+    RecordLocation, StoredRecord, NAME_EXISTS, NAME_HAS_DNAME, NAME_HAS_WILDCARD,
 };
 use super::{is_subdomain_or_eq, Zone, MAX_ZONE_RECORDS};
 

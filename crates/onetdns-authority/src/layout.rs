@@ -16,15 +16,6 @@ pub(super) const NAME_EXISTS: u8 = 1;
 pub(super) const NAME_HAS_WILDCARD: u8 = 2;
 pub(super) const NAME_HAS_DNAME: u8 = 4;
 
-/// Drops the first label; None at the root.
-pub(super) fn parent_canonical_key(key: &[u8]) -> Option<&[u8]> {
-    let label_len = usize::from(*key.first()?);
-    if label_len == 0 {
-        return None;
-    }
-    key.get(label_len.checked_add(1)?..)
-}
-
 #[derive(Clone)]
 pub(super) struct RecordLocation {
     pub(super) owner: Vec<u8>,

@@ -1,9 +1,10 @@
 //! How one zone answers a query: referrals, CNAME and DNAME chains, wildcards and negative
 //! answers.
 
+use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
-use super::layout::{parent_canonical_key, StoredRecord, NAME_EXISTS};
+use super::layout::{StoredRecord, NAME_EXISTS};
 use super::Zone;
 
 /// Where an in-zone CNAME chase stopped. Each ending answers differently: RFC 6604 sets the rcode

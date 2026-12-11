@@ -139,6 +139,15 @@ impl std::borrow::Borrow<[u8]> for Name {
     }
 }
 
+/// Drops the first label of a [`Name::canonical_key_into`] key; None at the root.
+pub fn parent_canonical_key(key: &[u8]) -> Option<&[u8]> {
+    let label_len = usize::from(*key.first()?);
+    if label_len == 0 {
+        return None;
+    }
+    key.get(label_len.checked_add(1)?..)
+}
+
 impl Name {
     /// Allocates instead of sharing one global root: every EDNS message has a root owner, and a
     /// shared one would have every core write its reference count.
@@ -344,25 +353,6 @@ impl Name {
         let lowered: Vec<u8> = self.wire.iter().map(|b| b.to_ascii_lowercase()).collect();
         Cow::Owned(Self {
             wire: Arc::from(lowered),
-        })
-    }
-
-    /// This name and then each ancestor down to the root, as lowercase wire forms written into
-    /// `buf`. A map keyed by lowercase names finds each one through `Borrow<[u8]>`.
-    pub fn lowercase_ancestors<'b>(
-        &self,
-        buf: &'b mut [u8; MAX_NAME_LEN],
-    ) -> impl Iterator<Item = &'b [u8]> {
-        let wire = &mut buf[..self.wire.len()];
-        wire.copy_from_slice(&self.wire);
-        wire.make_ascii_lowercase();
-        let wire: &'b [u8] = wire;
-        let mut next = Some(0);
-        std::iter::from_fn(move || {
-            let at = next?;
-            let len = usize::from(wire[at]);
-            next = (len != 0).then_some(at + len + 1);
-            Some(&wire[at..])
         })
     }
 
@@ -1064,23 +1054,21 @@ mod tests {
     }
 
     #[test]
-    fn lowercase_ancestors_finds_lowercase_keys_from_the_name_to_the_root() {
+    fn parent_canonical_keys_reach_lowercase_names_up_to_the_root() {
         let keys: HashMap<Name, usize> = ["www.example.com", "com", ""]
             .iter()
             .enumerate()
             .map(|(at, s)| (Name::from_str(s).unwrap(), at))
             .collect();
         let mut buf = [0; MAX_NAME_LEN];
-        let found: Vec<Option<usize>> = Name::from_str("WWW.Example.COM")
+        let key = Name::from_str("WWW.Example.COM")
             .unwrap()
-            .lowercase_ancestors(&mut buf)
-            .map(|wire| keys.get(wire).copied())
+            .canonical_key_into(&mut buf);
+        let found: Vec<Option<usize>> = std::iter::successors(key, |key| parent_canonical_key(key))
+            .map(|key| keys.get(key).copied())
             .collect();
         assert_eq!(found, [Some(0), None, Some(1), Some(2)]);
-
-        let mut buf = [0; MAX_NAME_LEN];
-        let root: Vec<&[u8]> = Name::root().lowercase_ancestors(&mut buf).collect();
-        assert_eq!(root, [&[0u8][..]]);
+        assert_eq!(parent_canonical_key(&[0]), None);
     }
 
     #[test]

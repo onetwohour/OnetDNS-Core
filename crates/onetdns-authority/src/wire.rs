@@ -1,11 +1,12 @@
 //! The allocation-free UDP path: exact A and AAAA answers and a flat zone's absence answers,
 //! written straight to the wire.
 
+use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{DnsClass, RData, Record, RecordType, Writer};
 
 use super::layout::{
-    parent_canonical_key, stored_rrset, StoredRecord, NAME_EXISTS, NAME_HAS_DNAME,
-    NAME_HAS_WILDCARD, STORED_TAG_A, STORED_TAG_AAAA,
+    stored_rrset, StoredRecord, NAME_EXISTS, NAME_HAS_DNAME, NAME_HAS_WILDCARD, STORED_TAG_A,
+    STORED_TAG_AAAA,
 };
 use super::store::ZoneStore;
 use super::Zone;

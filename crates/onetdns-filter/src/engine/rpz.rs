@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use onetdns_core::{FilterVerdict, IpNet};
-use onetdns_proto::name::MAX_NAME_LEN;
+use onetdns_proto::name::{parent_canonical_key, MAX_NAME_LEN};
 use onetdns_proto::Name;
 
 use super::BlockEngine;
@@ -64,8 +64,10 @@ impl NsdnameIndex {
         }
         let labels = ns.num_labels();
         let mut buf = [0; MAX_NAME_LEN];
-        let mut ancestors = ns.lowercase_ancestors(&mut buf).enumerate();
-        ancestors.find_map(|(dropped, wire)| self.0.get(wire).map(|&at| (labels - dropped, at)))
+        let key = ns.canonical_key_into(&mut buf);
+        std::iter::successors(key, |key| parent_canonical_key(key))
+            .enumerate()
+            .find_map(|(dropped, key)| self.0.get(key).map(|&at| (labels - dropped, at)))
     }
 }
 

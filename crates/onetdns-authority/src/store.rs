@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{Name, RecordType};
 
-use super::layout::{owner_hash, parent_canonical_key};
+use super::layout::owner_hash;
 use super::query::Response;
 use super::Zone;
 
