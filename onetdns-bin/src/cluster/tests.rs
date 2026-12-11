@@ -471,3 +471,69 @@ fn raft_generation_switch_cannot_lose_a_concurrent_restart_change() {
     );
     std::fs::remove_file(file_path).unwrap();
 }
+
+#[test]
+/// A request the cluster did not take reverts only what it changed. What the cluster committed
+/// meanwhile stays, and a key both touched goes back to the cluster's value, or this node's file
+/// would no longer hold what the cluster agreed on.
+fn a_revert_undoes_only_the_request() {
+    const BEFORE: &str = "workers = 2\ncache_size = 4096\nblocked_response_ttl = 10\nmin_ttl = 5\n";
+    const AFTER: &str = "workers = 4\ncache_size = 4096\nblocked_response_ttl = 20\nmin_ttl = 6\nlist_refresh_secs = 7200\n";
+    // Written by another writer once the request was done; only `after` tells it from the request.
+    const OTHER: &str = "max_ttl = 100\n";
+    let file_path = std::env::temp_dir().join(format!(
+        "onetdns-raft-revert-{}-{}.toml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let hot_apply: HotConfigApply = Arc::new(|_, changed| Ok((true, changed.to_vec())));
+    for after in [Some(AFTER), None] {
+        std::fs::write(&file_path, format!("{AFTER}{OTHER}")).unwrap();
+        let previous = Arc::new(Mutex::new(None));
+        let context = RaftApplyContext::new(
+            Some(file_path.clone()),
+            previous.clone(),
+            Arc::new(Mutex::new(None)),
+            RaftGenerationApply {
+                reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hot_apply: hot_apply.clone(),
+            },
+            RaftConfigSnapshot::default(),
+        );
+        context
+            .apply_command(br#"{"patch":{"cache_size":8192}}"#)
+            .unwrap();
+        context
+            .apply_command(br#"{"patch":{"blocked_response_ttl":30}}"#)
+            .unwrap();
+
+        context.revert_request(BEFORE, after, None).unwrap();
+        let text = std::fs::read_to_string(&file_path).unwrap();
+        let config = Config::from_toml_str(&text).unwrap();
+        assert_eq!(config.cache_size, 8192, "커밋된 값을 지웠습니다: {text}");
+        assert_eq!(
+            config.blocked_response_ttl, 30,
+            "클러스터가 합의한 값으로 돌아가지 않았습니다: {text}"
+        );
+        assert_eq!(
+            config.min_ttl, 5,
+            "요청이 바꾼 공유 키가 남았습니다: {text}"
+        );
+        assert_eq!(
+            config.workers, 2,
+            "요청이 바꾼 노드 키가 남았습니다: {text}"
+        );
+        assert!(
+            !text.contains("list_refresh_secs"),
+            "요청이 더한 키가 남았습니다: {text}"
+        );
+        if after.is_some() {
+            assert_eq!(config.max_ttl, 100, "다른 쓰기를 되돌렸습니다: {text}");
+        }
+        assert!(previous.lock().unwrap().is_none());
+    }
+    std::fs::remove_file(file_path).unwrap();
+}

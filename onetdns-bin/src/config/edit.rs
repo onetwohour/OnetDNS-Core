@@ -189,13 +189,6 @@ pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<Strin
     let current = base.as_str();
     let cur_entries = onetdns_config::toml::top_entries(current)
         .map_err(|error| format!("Could not parse the current configuration: {error}"))?;
-    let fragment = |source: &str, start: usize, end: usize| {
-        let mut piece = source[start..end].to_string();
-        if !piece.ends_with('\n') {
-            piece.push('\n');
-        }
-        piece
-    };
 
     let snip_blocks = toml_blocks(&snip_entries);
     let replaced_tables: std::collections::HashSet<&str> = snip_blocks
@@ -257,6 +250,46 @@ pub(crate) fn merge_config_snippet(current: &str, snippet: &str) -> Result<Strin
         out.push_str(&tail);
     }
     Ok(out)
+}
+
+/// Gives `key` in `text` what `source` holds for it, a value or tables, or removes it when `source`
+/// has neither. Other keys and comments stay as they are.
+pub(crate) fn copy_config_key(text: &str, source: &str, key: &str) -> Result<String, String> {
+    let entries = onetdns_config::toml::top_entries(source)?;
+    let value: String = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TomlEntry::Assign {
+                key: existing,
+                table: None,
+                start,
+                end,
+                ..
+            } if existing == key => Some(fragment(source, *start, *end)),
+            _ => None,
+        })
+        .collect();
+    let tables: String = toml_blocks(&entries)
+        .iter()
+        .filter(|block| block.root == key)
+        .map(|block| fragment(source, block.start, block.end))
+        .collect();
+    // A value takes the old one's line; tables, or nothing, need that line gone.
+    let text = if value.is_empty() {
+        remove_config_key(text, key)?
+    } else {
+        text.to_string()
+    };
+    merge_config_snippet(&text, &(value + &tables))
+}
+
+/// `source[start..end]`, ending its line.
+fn fragment(source: &str, start: usize, end: usize) -> String {
+    let mut piece = source[start..end].to_string();
+    if !piece.ends_with('\n') {
+        piece.push('\n');
+    }
+    piece
 }
 
 pub(crate) fn toml_quote(s: &str) -> String {
@@ -1076,6 +1109,37 @@ mod tests {
         assert!(out.contains("10.0.0.2"));
         assert!(!out.contains("10.0.0.1"), "기존 블록 전부 교체: {out}");
         Config::from_toml_str(&out).unwrap();
+    }
+
+    #[test]
+    /// A key goes back to the form it had, a value in its old line or tables, and the keys
+    /// around it keep what they hold now.
+    fn copy_config_key_brings_back_one_key_as_it_was() {
+        let source = "cache_size = 1024\n# 주석\nmin_ttl = 5\n[[clients]]\nname = \"old\"\nids = [\"10.0.0.1\"]\nupstreams = [\"9.9.9.9\"]\n";
+        let text = "cache_size = 2048\nmin_ttl = 7\nclients = []\n";
+
+        let value = copy_config_key(text, source, "min_ttl").unwrap();
+        assert_eq!(value, "cache_size = 2048\nmin_ttl = 5\nclients = []\n");
+
+        let tables = copy_config_key(text, source, "clients").unwrap();
+        let config = Config::from_toml_str(&tables).unwrap();
+        assert_eq!(
+            config.clients.len(),
+            1,
+            "블록을 되돌리지 않았습니다: {tables}"
+        );
+        assert!(!tables.contains("clients = []"), "{tables}");
+        assert!(tables.contains("cache_size = 2048") && tables.contains("min_ttl = 7"));
+
+        let back = copy_config_key(&tables, text, "clients").unwrap();
+        assert_eq!(Config::from_toml_str(&back).unwrap().clients.len(), 0);
+        assert!(!back.contains("[[clients]]"), "{back}");
+
+        let gone = copy_config_key(text, source, "upstreams").unwrap();
+        assert_eq!(gone, text, "어느 쪽에도 없는 키가 글을 바꿨습니다");
+        let inline = copy_config_key(source, text, "clients").unwrap();
+        assert!(inline.contains("# 주석") && inline.contains("clients = []"));
+        assert!(!inline.contains("[[clients]]"), "{inline}");
     }
 
     #[test]

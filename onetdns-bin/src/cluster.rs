@@ -12,8 +12,8 @@ use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
 use crate::config::edit::{
-    json_to_raft_toml_literal, materialize_mode_acl_patch, remove_config_key, rewrite_config_kv,
-    toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
+    copy_config_key, json_to_raft_toml_literal, materialize_mode_acl_patch, remove_config_key,
+    rewrite_config_kv, toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
 };
 use crate::config::keys;
 use crate::config::{
@@ -104,12 +104,15 @@ impl RaftApplyContext {
         Ok(changed_during_start)
     }
 
-    /// Restores the config file as it was before the request, cancelling an uncommitted change on
-    /// this node. `previous_slot`: the rollback text from before the request; restoring it too
-    /// keeps the config rollback API from reapplying the uncommitted change.
-    fn restore_text(
+    /// Undoes a request the cluster did not take: each key it changed goes back to the value the
+    /// cluster agreed on, or to its value before the request where the cluster never set one.
+    /// `after`: the file as the request left it, when that could be read. `previous_slot`: the
+    /// rollback text from before the request; restoring it too keeps the config rollback API from
+    /// reapplying the change.
+    fn revert_request(
         &self,
-        text: &str,
+        before: &str,
+        after: Option<&str>,
         previous_slot: Option<onetdns_core::SecretString>,
     ) -> Result<(), String> {
         let _write_guard = config_write_lock().lock_recover();
@@ -120,22 +123,31 @@ impl RaftApplyContext {
             &self.applied,
             &generation.reload,
             &generation.hot_apply,
-            |_: &str| Ok(text.to_string()),
+            |current: &str| {
+                let agreed = self.state.lock_recover();
+                let mut text = current.to_string();
+                for key in changed_config_keys(before, after.unwrap_or(current))? {
+                    text = match agreed.values.get(&key) {
+                        Some(value) => raft_patch_edit(&text, &[(key, value.clone())])?,
+                        None => copy_config_key(&text, before, &key)?,
+                    };
+                }
+                Ok(text)
+            },
         )
         .map(|_| ());
         *self.prev.lock_recover() = previous_slot;
         result
     }
 
+    /// The file and the state change under one config write lock, so a revert never sees one
+    /// without the other.
     fn apply_command(&self, data: &[u8]) -> Result<(), String> {
         let patch = decode_raft_command_patch(data)?;
-        self.apply_patch(&patch)?;
+        let _write_guard = config_write_lock().lock_recover();
+        apply_raft_patch_locked(self, &patch)?;
         self.state.lock_recover().merge(patch);
         Ok(())
-    }
-
-    fn apply_patch(&self, patch: &[(String, onetdns_core::json::Json)]) -> Result<(), String> {
-        apply_raft_patch(self, patch)
     }
 
     /// Refuses an entry that would not apply or would leave a state the snapshot cannot hold.
@@ -161,8 +173,9 @@ impl StateMachine for ReplicatedConfig {
 
     fn install(&mut self, snapshot: &[u8]) -> Result<(), String> {
         let next = RaftConfigSnapshot::decode(snapshot)?;
+        let _write_guard = config_write_lock().lock_recover();
         if !next.values.is_empty() {
-            self.context.apply_patch(&next.patch())?;
+            apply_raft_patch_locked(&self.context, &next.patch())?;
         }
         *self.context.state.lock_recover() = next;
         Ok(())
@@ -472,9 +485,10 @@ fn cluster_config_changes(
 }
 
 /// Routes a state-changing management request through Raft. The leader handles the request first
-/// and, if shared config changed, proposes the new values; when the proposal fails, the config file
-/// reverts and the request fails. Handling first lets every request take one path: requests edit
-/// the config file in different ways, and comparing the file before and after covers them all.
+/// and, if shared config changed, proposes the new values; when the proposal fails, the keys the
+/// request changed revert and the request fails. Handling first lets every request take one path:
+/// requests edit the config file in different ways, and comparing the file before and after covers
+/// them all.
 ///
 /// A follower rejects requests that change shared config before handling them. If one not caught in
 /// advance changed shared config anyway, it is reverted and rejected, since a value changed on a
@@ -518,8 +532,11 @@ pub(crate) fn cluster_routed_write(
     if !response.0.starts_with('2') {
         return response;
     }
-    let changes = read("after handling the request")
-        .and_then(|after| cluster_config_changes(&before, &after));
+    let after = read("after handling the request");
+    let changes = after
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|after| cluster_config_changes(&before, after));
     let (status, message) = match changes {
         Ok(changes) if changes.is_empty() => return response,
         Ok(_) if !leader => ("409 Conflict", cluster_not_leader_message(handle.leader())),
@@ -555,7 +572,7 @@ pub(crate) fn cluster_routed_write(
             format!("Could not submit the change to the Raft cluster, so it was reverted: {error}"),
         ),
     };
-    let message = match context.restore_text(&before, previous_slot) {
+    let message = match context.revert_request(&before, after.as_deref().ok(), previous_slot) {
         Ok(()) => message,
         Err(error) => {
             format!("{message}. Reverting this node's configuration file also failed: {error}")
@@ -926,7 +943,8 @@ pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
     })?)
 }
 
-fn apply_raft_patch(
+/// With the config write lock already held.
+fn apply_raft_patch_locked(
     context: &RaftApplyContext,
     patch: &[(String, onetdns_core::json::Json)],
 ) -> Result<(), String> {
@@ -935,7 +953,6 @@ fn apply_raft_patch(
     }
     validate_raft_patch_scope(&onetdns_core::json::Json::Obj(patch.to_vec()))?;
 
-    let _write_guard = config_write_lock().lock_recover();
     let generation = context.generation.lock_recover().clone();
     let mode = apply_config_edit_smart_locked(
         &context.path,
