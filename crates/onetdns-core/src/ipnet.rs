@@ -14,6 +14,16 @@ pub struct IpNet {
 }
 
 impl IpNet {
+    /// The network of `addr` under a `prefix`-bit mask. None for a prefix longer than the address;
+    /// clamping it would open a wider range than intended.
+    pub fn new(addr: IpAddr, prefix: u8) -> Option<Self> {
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        (prefix <= max).then(|| IpNet {
+            network: mask_addr(addr, prefix),
+            prefix,
+        })
+    }
+
     pub fn prefix_len(&self) -> u8 {
         self.prefix
     }
@@ -187,28 +197,20 @@ impl std::error::Error for ParseIpNetError {}
 impl FromStr for IpNet {
     type Err = ParseIpNetError;
 
-    /// Accepts addr/prefix or a bare address, which becomes a host route (/32 or /128). Rejects a
-    /// prefix past the family's maximum; clamping it would open a wider range than intended.
+    /// Accepts addr/prefix or a bare address, which becomes a host route (/32 or /128).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let invalid = || ParseIpNetError(s.to_string());
         let (addr_str, prefix_str) = match s.split_once('/') {
             Some((a, p)) => (a, Some(p)),
             None => (s, None),
         };
-        let addr: IpAddr = addr_str
-            .parse()
-            .map_err(|_| ParseIpNetError(s.to_string()))?;
-        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let addr: IpAddr = addr_str.parse().map_err(|_| invalid())?;
         let prefix = match prefix_str {
-            Some(p) => p
-                .parse::<u8>()
-                .map_err(|_| ParseIpNetError(s.to_string()))?,
-            None => max,
+            Some(p) => p.parse::<u8>().map_err(|_| invalid())?,
+            None if addr.is_ipv4() => 32,
+            None => 128,
         };
-        if prefix > max {
-            return Err(ParseIpNetError(s.to_string()));
-        }
-        let network = mask_addr(addr, prefix);
-        Ok(IpNet { network, prefix })
+        IpNet::new(addr, prefix).ok_or_else(invalid)
     }
 }
 

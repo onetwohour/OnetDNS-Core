@@ -1,7 +1,7 @@
 //! Response policy zone text: its triggers, and the verdict each action gives.
 
 use std::convert::Infallible;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use onetdns_core::{BlockResponse, FilterVerdict, IpNet, RewriteTarget};
 use onetdns_proto::master_file::for_each_logical_line;
@@ -189,58 +189,50 @@ fn hostname(name: &str) -> Option<(&str, bool)> {
         .then_some((name, subdomains))
 }
 
-/// Decodes RPZ's reversed address notation into a network.
-fn rpz_ip_to_net(enc: &str) -> Option<IpNet> {
-    let labels: Vec<&str> = enc.split('.').collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    let prefix: u8 = labels[0].parse().ok()?;
-    let rev = &labels[1..];
+/// Decodes RPZ's address notation: the prefix length, then the address with its last part first.
+fn rpz_ip_to_net(encoded: &str) -> Option<IpNet> {
+    let (prefix, reversed) = encoded.split_once('.')?;
+    let address = match reversed_v4(reversed) {
+        Some(v4) => IpAddr::V4(v4),
+        None => IpAddr::V6(reversed_v6(reversed)?),
+    };
+    IpNet::new(address, prefix.parse().ok()?)
+}
 
-    if rev.len() == 4
-        && rev
-            .iter()
-            .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
-    {
-        let o: Vec<u8> = rev.iter().filter_map(|l| l.parse::<u8>().ok()).collect();
-        if o.len() == 4 && prefix <= 32 {
-            return format!("{}.{}.{}.{}/{}", o[3], o[2], o[1], o[0], prefix)
-                .parse()
-                .ok();
+fn reversed_v4(reversed: &str) -> Option<Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut labels = reversed.split('.');
+    for octet in octets.iter_mut().rev() {
+        let label = labels.next()?;
+        if !label.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        return None;
+        *octet = label.parse().ok()?;
     }
+    labels.next().is_none().then_some(Ipv4Addr::from(octets))
+}
 
-    if prefix > 128 {
-        return None;
-    }
-    let mut net_order: Vec<&str> = rev.to_vec();
-    net_order.reverse();
-    let zz = net_order.iter().filter(|g| **g == "zz").count();
-    if zz > 1 {
-        return None;
-    }
-    let non_zz = net_order.len() - zz;
-    let mut groups: Vec<String> = Vec::with_capacity(8);
-    for g in &net_order {
-        if *g == "zz" {
-            let zeros = 8usize.checked_sub(non_zz)?;
-            if zeros == 0 {
-                return None;
-            }
-            for _ in 0..zeros {
-                groups.push("0".to_string());
-            }
+/// `zz` stands for the zero groups that `::` would leave out, at least one.
+fn reversed_v6(reversed: &str) -> Option<Ipv6Addr> {
+    let labels = reversed.split('.').count();
+    let mut groups = [0u16; 8];
+    let mut next = groups.len();
+    let mut zeros_seen = false;
+    for label in reversed.split('.') {
+        if label == "zz" {
+            // Every other label is one group.
+            let zeros = groups
+                .len()
+                .checked_sub(labels - 1)
+                .filter(|&zeros| zeros > 0 && !zeros_seen)?;
+            zeros_seen = true;
+            next = next.checked_sub(zeros)?;
         } else {
-            let v = u16::from_str_radix(g, 16).ok()?;
-            groups.push(format!("{v:x}"));
+            next = next.checked_sub(1)?;
+            groups[next] = u16::from_str_radix(label, 16).ok()?;
         }
     }
-    if groups.len() != 8 {
-        return None;
-    }
-    format!("{}/{}", groups.join(":"), prefix).parse().ok()
+    (next == 0).then_some(Ipv6Addr::from(groups))
 }
 
 #[cfg(test)]

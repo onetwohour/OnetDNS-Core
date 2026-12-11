@@ -178,6 +178,23 @@ fn rpz_ip_decoder_v4_and_v6() {
     assert!(rpz_ip_to_net("33.3.2.1.10").is_none());
     assert!(rpz_ip_to_net("64").is_none());
     assert!(rpz_ip_to_net("128.zz.1.zz.2001").is_none());
+
+    let net = |text: &str| Some(text.parse::<IpNet>().unwrap());
+    for (encoded, expected) in [
+        ("24.9.2.0.192", net("192.0.2.0/24")),
+        ("128.8.7.6.5.4.3.2.1", net("1:2:3:4:5:6:7:8/128")),
+        ("48.zz.1.2", net("2:1::/48")),
+        ("128.1.2.zz", net("::2:1/128")),
+        ("0.zz", net("::/0")),
+        ("128.1.2.3.4.5.6.7.8.zz", None),
+        ("128.zz.1.2.3.4.5.zz.6", None),
+        ("128.1.2.3.4.5.6.7.8.9", None),
+        ("128.1.2.3.4.5.6.7", None),
+        ("32.256.2.1.10", None),
+        ("32.+3.2.1.10", None),
+    ] {
+        assert_eq!(rpz_ip_to_net(encoded), expected, "{encoded}");
+    }
 }
 
 #[test]
