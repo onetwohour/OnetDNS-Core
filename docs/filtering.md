@@ -51,6 +51,8 @@ Rules are resolved by these stages rather than by their order in the TOML file. 
 
 Among RPZ rules, a query name matches at most one: the owner equal to the name, or else the nearest `*.` owner above it. `*.example.com` covers the names under `example.com` but not `example.com` itself. That rule's action applies at the stage of a rule with the same answer, so an RPZ passthru beats a general block rule and a general allow rule beats an RPZ block.
 
+RPZ also ranks its rule kinds: a rule on the client address or on the query name comes before a rule on an answer address or on the name servers. A name with an RPZ rule, such as an `rpz-passthru`, is therefore not checked against address and name server rules, and neither is a client with an RPZ client-address rule or `disable_filtering`. Name server rules are applied during recursive resolution, below the response cache, where the client is unknown, so the client exemptions do not cover them.
+
 ## Blocking response versus rule match
 
 `block_response` controls the response produced **after** a domain has been classified as blocked. Accepted modes in the configuration schema include `nxdomain`, `zero_ip`, `refused` and `custom`; NXDOMAIN is the built-in default. The `custom` mode uses `block_ipv4`/`block_ipv6`; `blocked_response_ttl` sets the response TTL. Distinguish the following:

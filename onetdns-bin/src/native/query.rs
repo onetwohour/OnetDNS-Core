@@ -934,7 +934,7 @@ impl NativeServer {
             None => {}
         }
 
-        if let Some(v) = Self::rpz_ip_check(filter, &resp.answers) {
+        if let Some(v) = Self::rpz_ip_check(filter, qname, &scope.client, &resp.answers) {
             match v {
                 FilterVerdict::Allow => {}
                 FilterVerdict::Block(br) => {

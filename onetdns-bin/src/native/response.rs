@@ -111,13 +111,12 @@ impl NativeServer {
 
     pub(crate) fn rpz_ip_check(
         engine: &BlockEngine,
+        qname: &ApName,
+        client: &ClientInfo,
         answers: &[ApRecord],
     ) -> Option<FilterVerdict> {
-        if !engine.has_rpz_ip() {
-            return None;
-        }
         engine
-            .rpz_ip_verdict(answers.iter().filter_map(|record| rdata_ip(&record.rdata)))
+            .rpz_ip_verdict(qname, client, answer_ips(answers))
             .cloned()
     }
 
@@ -280,6 +279,10 @@ pub(crate) fn rdata_ip(rd: &ApRData) -> Option<IpAddr> {
         ApRData::Aaaa(a) => Some(IpAddr::V6(*a)),
         _ => None,
     }
+}
+
+pub(crate) fn answer_ips(answers: &[ApRecord]) -> impl Iterator<Item = IpAddr> + '_ {
+    answers.iter().filter_map(|record| rdata_ip(&record.rdata))
 }
 
 pub(crate) fn rdata_in_nets(rd: &ApRData, nets: &[IpNet]) -> bool {

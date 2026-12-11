@@ -154,11 +154,13 @@ fn main() {
         );
     }
 
-    // The nameservers of one referral: one under a listed name, one not.
+    // The nameservers of one referral, one under a listed name and one not, and the answer.
+    let asked = Name::from_str("www.site.example.").unwrap();
     let servers = [
         Name::from_str("a.ns7.bad.example.").unwrap(),
         Name::from_str("ns1.provider.example.net.").unwrap(),
     ];
+    let answer: [std::net::IpAddr; 1] = ["192.0.2.1".parse().unwrap()];
     for n in [1_000usize, 100_000] {
         let mut parts = EngineParts::default();
         parts.rpz_nsdname = (0..n)
@@ -172,7 +174,7 @@ fn main() {
             .collect();
         let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
         time(&format!("rpz_ns_verdict({n} nsdname)"), 1, || {
-            black_box(engine.rpz_ns_verdict(black_box(&servers), &[]));
+            black_box(engine.rpz_ns_verdict(&asked, black_box(&servers), &[], answer));
         });
     }
 

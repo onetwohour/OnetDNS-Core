@@ -55,8 +55,9 @@ fn rpz_ip_triggers_parsed() {
     ));
 
     let eng = BlockEngine::new(parts, BlockResponse::NxDomain);
+    let asked = Name::from_str("www.example").unwrap();
     let listed = |ns: &str| {
-        eng.rpz_ns_verdict(&[Name::from_str(ns).unwrap()], &[])
+        eng.rpz_ns_verdict(&asked, &[Name::from_str(ns).unwrap()], &[], [])
             .is_some()
     };
     assert!(

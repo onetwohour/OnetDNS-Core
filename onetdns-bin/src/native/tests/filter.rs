@@ -129,12 +129,14 @@ fn ede_on_filter_block() {
 }
 
 #[test]
-fn rpz_ip_blocks_resolved_answer() {
+fn rpz_ip_blocks_resolved_answer_unless_a_higher_trigger_matched() {
     let mut parts = onetdns_filter::EngineParts::default();
-    parts.rpz_ip.push(onetdns_filter::RpzIpRule::new(
-        "7.7.7.7/32".parse().unwrap(),
-        FilterVerdict::Block(BlockResponse::NxDomain),
-    ));
+    onetdns_filter::parse_rpz_text(
+        "32.7.7.7.7.rpz-ip CNAME .\n\
+         ok.example CNAME rpz-passthru.\n\
+         32.9.2.0.192.rpz-client-ip CNAME rpz-passthru.\n",
+        &mut parts,
+    );
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let srv = NativeServer::new(
         shared_filter(SnapshotCell::from_pointee(engine)),
@@ -152,6 +154,22 @@ fn rpz_ip_blocks_resolved_answer() {
         ResponseCode::NXDomain.0,
         "응답 IP가 rpz-ip 트리거에 걸려 NXDOMAIN"
     );
+    let passed = srv.handle(&q("ok.example."), &ctx()).unwrap();
+    assert_eq!(
+        passed.header.rcode,
+        ResponseCode::NoError.0,
+        "rpz-passthru 로 푼 이름의 답은 답 주소 규칙에 막히지 않아야 합니다"
+    );
+    let exempt = RequestCtx {
+        src: "192.0.2.9:5555".parse().unwrap(),
+        ..ctx()
+    };
+    let passed = srv.handle(&q("anything.example."), &exempt).unwrap();
+    assert_eq!(
+        passed.header.rcode,
+        ResponseCode::NoError.0,
+        "주소 트리거가 맞은 클라이언트의 답은 답 주소 규칙에 막히지 않아야 합니다"
+    );
 
     let resp2 = server("").handle(&q("anything.example."), &ctx()).unwrap();
     assert_eq!(resp2.header.rcode, ResponseCode::NoError.0);
@@ -162,39 +180,39 @@ fn rpz_ip_blocks_resolved_answer() {
 }
 
 #[test]
-fn an_answer_address_rule_beats_a_nameserver_rule() {
+fn a_nameserver_rule_yields_to_rules_on_the_query_name_and_answer() {
     let mut parts = onetdns_filter::EngineParts::default();
-    parts.rpz_nsdname.push(
-        onetdns_filter::RpzNameRule::new(
-            "ns.evil.example",
-            false,
-            FilterVerdict::Block(BlockResponse::NxDomain),
-        )
-        .unwrap(),
+    onetdns_filter::parse_rpz_text(
+        "ns.evil.example.rpz-nsdname CNAME .\n\
+         32.7.2.0.192.rpz-ip CNAME rpz-passthru.\n\
+         ok.example CNAME rpz-passthru.\n",
+        &mut parts,
     );
-    parts.rpz_ip.push(onetdns_filter::RpzIpRule::new(
-        "192.0.2.7/32".parse().unwrap(),
-        FilterVerdict::Allow,
-    ));
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
     let ns = onetdns_recurse::NsContext {
         names: vec![ApName::from_str("ns.evil.example.").unwrap()],
         ips: vec![],
     };
-    let answer = |ip: &str| {
-        vec![ApRecord::new(
-            ApName::from_str("www.example.").unwrap(),
+    let verdict = |asked: &str, ip: &str| {
+        let qname = ApName::from_str(asked).unwrap();
+        let answer = [ApRecord::new(
+            qname.clone(),
             60,
             ApRData::A(ip.parse().unwrap()),
-        )]
+        )];
+        ns_rpz_verdict(&engine, &qname, &ns, &answer)
     };
 
     assert!(
-        ns_rpz_verdict(&engine, &ns, &answer("192.0.2.7")).is_none(),
+        verdict("www.example.", "192.0.2.7").is_none(),
         "답 주소 규칙(rpz-ip)이 맞으면 NS 이름 규칙은 물러나야 합니다"
     );
+    assert!(
+        verdict("ok.example.", "192.0.2.8").is_none(),
+        "질의 이름에 트리거가 있으면 NS 이름 규칙은 물러나야 합니다"
+    );
     assert!(matches!(
-        ns_rpz_verdict(&engine, &ns, &answer("192.0.2.8")),
+        verdict("www.example.", "192.0.2.8"),
         Some(FilterVerdict::Block(BlockResponse::NxDomain))
     ));
 }
@@ -215,10 +233,16 @@ fn rpz_ip_check_reads_every_answer_address() {
     let name = ApName::from_str("www.example.").unwrap();
     let answers = ["192.0.2.1", "198.51.100.7"]
         .map(|ip| ApRecord::new(name.clone(), 60, ApRData::A(ip.parse().unwrap())));
+    let client = ClientInfo {
+        source_ip: "127.0.0.1".parse().unwrap(),
+        client_id: None,
+        transport: onetdns_core::Transport::Do53Udp,
+        authenticated: false,
+    };
 
     assert!(
         matches!(
-            NativeServer::rpz_ip_check(&engine, &answers),
+            NativeServer::rpz_ip_check(&engine, &name, &client, &answers),
             Some(FilterVerdict::Block(BlockResponse::Refused))
         ),
         "뒤의 답 주소에 맞은 /32 규칙이 앞 주소의 /24 규칙보다 앞서야 합니다"

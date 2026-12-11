@@ -38,10 +38,10 @@ mod response;
 use authority::AuthorityWirePath;
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
 pub(crate) use query::RelayAdmission;
+use response::{answer_ips, block_resp, records_resp};
 pub(crate) use response::{
     block_rcode, error_resp, local_only_negative_response, rcode_str, rdata_brief,
 };
-use response::{block_resp, records_resp};
 
 const OPT_COOKIE: u16 = 10;
 
@@ -665,7 +665,9 @@ impl Resolver for NativeBackend {
                 };
 
                 if let Some(filter) = ns_rpz {
-                    if let Some(verdict) = ns_rpz_verdict(&filter.load(), &ns, &message.answers) {
+                    if let Some(verdict) =
+                        ns_rpz_verdict(&filter.load(), &q.name, &ns, &message.answers)
+                    {
                         match verdict {
                             FilterVerdict::Allow => {}
                             FilterVerdict::Block(block) => {
@@ -759,16 +761,16 @@ pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Me
     response.additionals.retain(keep);
 }
 
-/// The nameserver rule that decides the answer. RPZ ranks a rule on an answer address above it, so
-/// the nameserver rule yields to that one, which the response policy applies.
+/// The nameserver rule that decides the answer. A rule on an answer address outranks it and is
+/// left to the response policy. Below the response cache the client is unknown, so neither a
+/// trigger on the client's address nor the client's disabled filtering can outrank it.
 fn ns_rpz_verdict(
     engine: &BlockEngine,
+    qname: &ApName,
     ns: &NsContext,
     answers: &[ApRecord],
 ) -> Option<FilterVerdict> {
-    engine
-        .rpz_ns_verdict(&ns.names, &ns.ips)
-        .filter(|_| NativeServer::rpz_ip_check(engine, answers).is_none())
+    engine.rpz_ns_verdict(qname, &ns.names, &ns.ips, answer_ips(answers))
 }
 
 /// Rewrites the answer when a name server in it is blocked.
