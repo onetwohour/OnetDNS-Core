@@ -28,16 +28,10 @@ const SNAPSHOT_LOG_BYTES: usize = MAX_SNAPSHOT_BYTES;
 #[cfg(test)]
 const SNAPSHOT_LOG_BYTES: usize = 256;
 
-/// Keeps a large snapshot from going out as one message.
-pub(crate) const SNAPSHOT_CHUNK_BYTES: usize = 256 * 1024;
-
 pub const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
 
-/// Checked when an entry is proposed.
-pub(crate) const MAX_ENTRY_BYTES: usize = 256 * 1024;
-
-/// Entry headers included.
-pub(crate) const MAX_APPEND_BYTES: usize = 512 * 1024;
+#[cfg(test)]
+pub(crate) const TEST_MAX_ENTRY_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -53,12 +47,12 @@ pub struct LogEntry {
     pub data: Vec<u8>,
 }
 
-/// Whether `entries` go on after `index` without a gap, and none is too large.
-fn follows(index: u64, entries: &[LogEntry]) -> bool {
+/// Whether `entries` go on after `index` without a gap, and none is longer than `max_entry_bytes`.
+fn follows(index: u64, entries: &[LogEntry], max_entry_bytes: usize) -> bool {
     entries
         .iter()
         .zip((1..).map(|step| index.saturating_add(step)))
-        .all(|(entry, index)| entry.index == index && entry.data.len() <= MAX_ENTRY_BYTES)
+        .all(|(entry, index)| entry.index == index && entry.data.len() <= max_entry_bytes)
 }
 
 /// State applied up to a point; the result of log compaction.
@@ -134,22 +128,39 @@ pub struct Output {
     pub msg: Msg,
 }
 
-/// Timing, in ticks. The election timeout must stay well above the heartbeat; otherwise
-/// followers start elections under a healthy leader and terms climb without progress.
+/// Timing, in ticks, and the longest entry. The election timeout must stay well above the
+/// heartbeat; otherwise followers start elections under a healthy leader and terms climb without
+/// progress.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Base election timeout; each node adds random jitter.
     pub election_base: u32,
     pub heartbeat: u32,
+    /// The longest entry the application proposes. One message carries it, and a snapshot goes out
+    /// in chunks no longer.
+    pub max_entry_bytes: usize,
 }
 
-impl Default for Config {
+impl Config {
     /// Elections take at least three heartbeats.
-    fn default() -> Self {
+    pub fn new(max_entry_bytes: usize) -> Self {
         Self {
             election_base: 10,
             heartbeat: 3,
+            max_entry_bytes,
         }
+    }
+
+    /// Entry headers included.
+    pub(crate) fn max_append_bytes(&self) -> usize {
+        bytes::ENTRY_HEADER_LEN + self.max_entry_bytes
+    }
+}
+
+#[cfg(test)]
+impl Default for Config {
+    fn default() -> Self {
+        Self::new(TEST_MAX_ENTRY_BYTES)
     }
 }
 
@@ -232,7 +243,7 @@ impl RaftNode {
         cfg: Config,
         storage_path: PathBuf,
     ) -> Result<Self, String> {
-        let loaded = load_state(&storage_path)?;
+        let loaded = load_state(&storage_path, cfg.max_entry_bytes)?;
         let mut node = Self::from_stable(id, peers, cfg, Some(storage_path), loaded.state);
         node.base_digest = loaded.base_digest;
         node.wal_len = loaded.wal_len;
@@ -283,6 +294,10 @@ impl RaftNode {
 
     pub fn id(&self) -> NodeId {
         self.id
+    }
+
+    pub(crate) fn config(&self) -> &Config {
+        &self.cfg
     }
 
     /// The longest election timeout: a follower that hears nothing from the leader for this
@@ -397,10 +412,11 @@ impl RaftNode {
 
     /// The entries after `index` that one message takes.
     fn batch_after(&self, index: u64) -> impl Iterator<Item = &LogEntry> {
+        let max = self.cfg.max_append_bytes();
         let mut bytes = 0;
         self.log_after(index).iter().take_while(move |entry| {
             bytes += entry.encoded_len();
-            bytes <= MAX_APPEND_BYTES
+            bytes <= max
         })
     }
 

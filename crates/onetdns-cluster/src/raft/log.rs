@@ -4,7 +4,7 @@ use std::ops::Deref;
 
 use super::bytes::encoded_len;
 use super::storage::{MAX_STATE_BYTES, STATE_OVERHEAD};
-use super::{LogEntry, MAX_ENTRY_BYTES, MAX_SNAPSHOT_BYTES};
+use super::{LogEntry, MAX_SNAPSHOT_BYTES};
 
 /// What a state file has room for beside the largest snapshot.
 const MAX_LOG_BYTES: usize = MAX_STATE_BYTES - STATE_OVERHEAD - MAX_SNAPSHOT_BYTES;
@@ -40,12 +40,13 @@ impl Log {
         self.durable = self.entries.len();
     }
 
-    /// Changes leave room for the empty entries of new leaders: nothing commits without them.
-    pub(super) fn has_room(&self, entry: &LogEntry) -> bool {
+    /// Changes leave room for the empty entries of new leaders, as much as the longest entry:
+    /// nothing commits without them.
+    pub(super) fn has_room(&self, entry: &LogEntry, max_entry_bytes: usize) -> bool {
         let reserved = if entry.data.is_empty() {
             0
         } else {
-            MAX_ENTRY_BYTES
+            max_entry_bytes
         };
         self.bytes + entry.encoded_len() + reserved <= MAX_LOG_BYTES
     }

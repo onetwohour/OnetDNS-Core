@@ -6,7 +6,7 @@ use sha2::Digest;
 
 use crate::raft::bytes::encoded_len;
 use crate::raft::log::Log;
-use crate::raft::{Config, Msg, Output};
+use crate::raft::{Config, Msg, Output, TEST_MAX_ENTRY_BYTES};
 
 #[test]
 fn stable_state_roundtrip_and_checksum() {
@@ -350,9 +350,45 @@ fn non_current_state_version_is_rejected() {
         .encode_state()
         .unwrap();
     let sealed = |bytes: &[u8]| [bytes, &Sha256::digest(bytes)].concat();
-    assert!(decode_state(&sealed(&bytes)).is_ok());
+    assert!(decode_state(&sealed(&bytes), TEST_MAX_ENTRY_BYTES).is_ok());
     bytes[STATE_MAGIC.len() - 1] = 2;
-    assert!(decode_state(&sealed(&bytes)).is_err());
+    assert!(decode_state(&sealed(&bytes), TEST_MAX_ENTRY_BYTES).is_err());
+}
+
+#[test]
+/// A node reads back only the entries its own limit admits, from the WAL and from the state file.
+fn stored_entries_over_the_limit_are_refused() {
+    let dir = std::env::temp_dir().join(format!("onetdns-raft-entry-limit-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("node.state");
+    let start = |max| RaftNode::new_persistent(1, vec![1], Config::new(max), path.clone());
+    let mut node = start(64).unwrap();
+    for _ in 0..20 {
+        node.tick();
+    }
+    node.propose(vec![1; 64]).unwrap();
+    drop(node);
+    assert_eq!(start(64).unwrap().last_index(), 2);
+    let Err(error) = start(63) else {
+        panic!("WAL 에 남은 긴 항목을 받아들이면 안 됩니다");
+    };
+    assert!(error.contains("WAL"), "{error}");
+    let _ = fs::remove_dir_all(dir);
+
+    let mut node = RaftNode::new(1, vec![1], Config::new(64));
+    node.log = Log::stored(vec![LogEntry {
+        term: 1,
+        index: 1,
+        data: vec![1; 64],
+    }]);
+    let bytes = node.encode_state().unwrap();
+    let sealed = [bytes.as_slice(), &Sha256::digest(&bytes)].concat();
+    assert!(decode_state(&sealed, 64).is_ok());
+    assert!(
+        decode_state(&sealed, 63).is_err(),
+        "상태 파일의 긴 항목을 받아들이면 안 됩니다"
+    );
 }
 
 #[test]

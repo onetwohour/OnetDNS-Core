@@ -174,7 +174,13 @@ impl RaftNode {
     /// Refuses what `decode_state` would not read back.
     fn encode_state(&self) -> Result<Vec<u8>, String> {
         let snapshot = self.snapshot.as_ref();
-        if !consistent(self.commit_index, self.last_applied, snapshot, &self.log) {
+        if !consistent(
+            self.commit_index,
+            self.last_applied,
+            snapshot,
+            &self.log,
+            self.cfg.max_entry_bytes,
+        ) {
             return Err("Raft persistent state has an invalid value range".into());
         }
         let mut out = STATE_MAGIC.to_vec();
@@ -190,7 +196,8 @@ impl RaftNode {
     fn encode_wal_frame(&self) -> Result<Vec<u8>, String> {
         let kept = self.log.durable();
         let entries = &self.log[kept..];
-        if !follows(self.snapshot_index().saturating_add(kept as u64), entries) {
+        let first = self.snapshot_index().saturating_add(kept as u64);
+        if !follows(first, entries, self.cfg.max_entry_bytes) {
             return Err("Invalid Raft WAL entry index or size".into());
         }
         let mut body = Vec::new();
@@ -253,13 +260,14 @@ fn consistent(
     last_applied: u64,
     snapshot: Option<&Snapshot>,
     log: &[LogEntry],
+    max_entry_bytes: usize,
 ) -> bool {
     let base = snapshot.map_or(0, |snapshot| snapshot.index);
     snapshot.is_none_or(|snapshot| {
         snapshot.index != 0
             && snapshot.term != 0
             && (1..=MAX_SNAPSHOT_BYTES).contains(&snapshot.data.len())
-    }) && follows(base, log)
+    }) && follows(base, log, max_entry_bytes)
         && base <= last_applied
         && last_applied <= commit_index
         && commit_index <= base.saturating_add(log.len() as u64)
@@ -267,7 +275,10 @@ fn consistent(
 
 /// Treats the file as untrusted: a damaged or edited one cannot force a huge allocation or a
 /// panic.
-fn decode_state(bytes: &[u8]) -> Result<(StableState, [u8; DIGEST_LEN]), String> {
+fn decode_state(
+    bytes: &[u8],
+    max_entry_bytes: usize,
+) -> Result<(StableState, [u8; DIGEST_LEN]), String> {
     let (body, digest) = bytes
         .split_last_chunk()
         .ok_or("Invalid Raft state file size")?;
@@ -286,6 +297,7 @@ fn decode_state(bytes: &[u8]) -> Result<(StableState, [u8; DIGEST_LEN]), String>
                     state.last_applied,
                     state.snapshot.as_ref(),
                     &state.log,
+                    max_entry_bytes,
                 )
         })
         .ok_or("Malformed Raft state file")?;
@@ -301,7 +313,11 @@ fn wal_path(path: &Path) -> PathBuf {
 }
 
 /// Called in order while restoring.
-fn apply_wal_frame(state: &mut StableState, body: &[u8]) -> Result<(), String> {
+fn apply_wal_frame(
+    state: &mut StableState,
+    body: &[u8],
+    max_entry_bytes: usize,
+) -> Result<(), String> {
     let mut body = Reader::new(body);
     let (next, kept, entries) = StableState::read_progress(&mut body)
         .and_then(|next| Some((next, body.u64()?, body.entries()?)))
@@ -326,7 +342,7 @@ fn apply_wal_frame(state: &mut StableState, body: &[u8]) -> Result<(), String> {
     if kept > state.log.len() as u64 || last_kept < state.commit_index {
         return Err("Invalid Raft WAL truncate range".into());
     }
-    if !follows(last_kept, &entries) {
+    if !follows(last_kept, &entries, max_entry_bytes) {
         return Err("Malformed Raft WAL entry".into());
     }
     let mut log = std::mem::take(&mut state.log);
@@ -349,6 +365,7 @@ fn load_wal(
     path: &Path,
     base_digest: &[u8; DIGEST_LEN],
     state: &mut StableState,
+    max_entry_bytes: usize,
 ) -> Result<u64, String> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -389,13 +406,13 @@ fn load_wal(
             }
             return Err("Checksum mismatch in a middle Raft WAL frame".into());
         }
-        apply_wal_frame(state, body)?;
+        apply_wal_frame(state, body, max_entry_bytes)?;
         frames = rest;
     }
     Ok((bytes.len() - frames.len()) as u64)
 }
 
-pub(super) fn load_state(path: &Path) -> Result<LoadedState, String> {
+pub(super) fn load_state(path: &Path, max_entry_bytes: usize) -> Result<LoadedState, String> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -414,8 +431,8 @@ pub(super) fn load_state(path: &Path) -> Result<LoadedState, String> {
             format!("Could not read the Raft state file: {error}")
         }
     })?;
-    let (mut state, base_digest) = decode_state(&bytes)?;
-    let wal_len = load_wal(&wal_path(path), &base_digest, &mut state)?;
+    let (mut state, base_digest) = decode_state(&bytes, max_entry_bytes)?;
+    let wal_len = load_wal(&wal_path(path), &base_digest, &mut state, max_entry_bytes)?;
     Ok(LoadedState {
         state,
         base_digest: Some(base_digest),

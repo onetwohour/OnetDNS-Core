@@ -1,10 +1,12 @@
 //! Raft messages as bytes.
 
 use crate::raft::bytes::{put_bytes, put_entries, put_u64, Reader};
-use crate::raft::{Msg, MAX_APPEND_BYTES};
+use crate::raft::{Config, Msg};
 
-/// An AppendEntries that is full. A snapshot chunk is shorter.
-pub(super) const MAX_MESSAGE: usize = 1 + 8 * 5 + 4 + MAX_APPEND_BYTES;
+/// An AppendEntries that is full. A snapshot chunk is no longer than an entry, so it is shorter.
+pub(super) fn max_message(cfg: &Config) -> usize {
+    1 + 8 * 5 + 4 + cfg.max_append_bytes()
+}
 
 pub fn encode_msg(message: &Msg) -> Vec<u8> {
     let mut out = Vec::new();

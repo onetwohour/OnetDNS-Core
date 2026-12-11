@@ -1,7 +1,7 @@
 //! Log replication: proposals, AppendEntries both ways, the commit index, and handing committed
 //! entries to the state machine.
 
-use super::{follows, LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, MAX_ENTRY_BYTES};
+use super::{follows, LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role};
 
 impl RaftNode {
     /// Heartbeats when there is nothing to send.
@@ -52,8 +52,9 @@ impl RaftNode {
                 .clone()
                 .unwrap_or_else(|| "This node is not the leader".to_string()));
         }
-        if data.is_empty() || data.len() > MAX_ENTRY_BYTES {
-            return Err(format!("A Raft entry must be 1..={MAX_ENTRY_BYTES} bytes"));
+        let max = self.cfg.max_entry_bytes;
+        if data.is_empty() || data.len() > max {
+            return Err(format!("A Raft entry must be 1..={max} bytes"));
         }
         let index = self
             .last_index()
@@ -64,7 +65,7 @@ impl RaftNode {
             index,
             data,
         };
-        if !self.log.has_room(&entry) {
+        if !self.log.has_room(&entry, max) {
             return Err("The Raft log is full; earlier changes are not applied yet".into());
         }
         self.log.push(entry);
@@ -115,7 +116,7 @@ impl RaftNode {
         let agrees = prev_log_index < base
             || (prev_log_index <= self.last_index()
                 && self.term_at(prev_log_index) == prev_log_term);
-        if !agrees || !follows(prev_log_index, &entries) {
+        if !agrees || !follows(prev_log_index, &entries, self.cfg.max_entry_bytes) {
             return vec![self.append_response(leader, false, self.last_index())];
         }
 
@@ -136,7 +137,7 @@ impl RaftNode {
             }
             if offset == self.log.len() {
                 // The leader keeps offering what does not fit yet.
-                if !self.log.has_room(&entry) {
+                if !self.log.has_room(&entry, self.cfg.max_entry_bytes) {
                     break;
                 }
                 self.log.push(entry);

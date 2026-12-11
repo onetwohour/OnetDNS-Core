@@ -14,7 +14,6 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::codec::MAX_MESSAGE;
 use super::Peer;
 use crate::raft::NodeId;
 
@@ -35,8 +34,6 @@ const SIGNATURE_LEN: usize = 64;
 const BODY_AT: usize = CONTEXT_LEN + HEADER_LEN;
 
 const MIN_FRAME: usize = HEADER_LEN + TAG_LEN + SIGNATURE_LEN;
-
-const MAX_FRAME: usize = MIN_FRAME + 1 + MAX_VERSION_LEN + MAX_MESSAGE;
 
 /// Bump when the header or sealed body layout changes. Frames with another number are dropped
 /// before authentication, so nodes on different numbers cannot even see each other's product
@@ -61,6 +58,8 @@ pub(super) struct FrameKeys {
     peers: HashMap<NodeId, VerifyingKey>,
     /// Binds frames to this cluster so they cannot be replayed into another.
     context: [u8; CONTEXT_LEN],
+    /// The longest message in a frame with the longest product version.
+    max_frame: usize,
 }
 
 impl FrameKeys {
@@ -71,6 +70,7 @@ impl FrameKeys {
         secret: &[u8],
         seed: &[u8; 32],
         peers: &HashMap<NodeId, Peer>,
+        max_message: usize,
     ) -> Result<Self, String> {
         if secret.len() < 32 {
             return Err("The Raft secret must be at least 32 bytes".into());
@@ -100,6 +100,7 @@ impl FrameKeys {
             id,
             signing,
             peers: verifying,
+            max_frame: MIN_FRAME + 1 + MAX_VERSION_LEN + max_message,
         })
     }
 
@@ -113,7 +114,7 @@ impl FrameKeys {
         let mut length = [0u8; LENGTH_LEN];
         stream.read_exact(&mut length).ok()?;
         let length = u32::from_be_bytes(length) as usize;
-        if !(MIN_FRAME..=MAX_FRAME).contains(&length) {
+        if !(MIN_FRAME..=self.max_frame).contains(&length) {
             return None;
         }
         buffer.clear();
@@ -222,7 +223,7 @@ impl FrameSealer {
 
         let body_len = 1 + self.version.len() + message.len();
         let frame_len = MIN_FRAME + body_len;
-        if frame_len > MAX_FRAME {
+        if frame_len > self.keys.max_frame {
             return None;
         }
         let mut buffer = Vec::with_capacity(CONTEXT_LEN + frame_len);

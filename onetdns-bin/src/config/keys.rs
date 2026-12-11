@@ -285,6 +285,28 @@ pub(crate) fn node_local(name: &str) -> bool {
     spec(&name.to_ascii_lowercase()).is_some_and(|spec| spec.scope == Scope::Node)
 }
 
+/// The keys the cluster replicates: how many, and how long their names are together.
+pub(crate) struct SharedKeys {
+    pub(crate) count: usize,
+    pub(crate) name_bytes: usize,
+}
+
+pub(crate) const SHARED: SharedKeys = {
+    let mut shared = SharedKeys {
+        count: 0,
+        name_bytes: 0,
+    };
+    let mut index = 0;
+    while index < KEYS.len() {
+        if matches!(KEYS[index].scope, Scope::Shared) {
+            shared.count += 1;
+            shared.name_bytes += KEYS[index].key.len();
+        }
+        index += 1;
+    }
+    shared
+};
+
 #[derive(Clone, Copy)]
 pub(crate) enum Lane {
     /// UDP fast path for cache hits.

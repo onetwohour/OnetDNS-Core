@@ -4,7 +4,7 @@
 use super::LogEntry;
 
 /// The term, index and length before an entry's data.
-const ENTRY_HEADER_LEN: usize = 8 + 8 + 4;
+pub(super) const ENTRY_HEADER_LEN: usize = 8 + 8 + 4;
 
 impl LogEntry {
     pub(crate) fn encoded_len(&self) -> usize {

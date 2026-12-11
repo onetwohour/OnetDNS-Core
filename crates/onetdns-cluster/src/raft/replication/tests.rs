@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use crate::raft::log::Log;
 use crate::raft::testing::{tick_until_vote_request, Cluster};
-use crate::raft::{Config, Snapshot};
+use crate::raft::{Config, Snapshot, TEST_MAX_ENTRY_BYTES};
 
 #[test]
 /// A minority committing would give two answers.
@@ -145,7 +145,7 @@ fn proposed_entries_are_handed_out_and_marked_in_order() {
 
     let before = node.last_index();
     assert!(node.propose(Vec::new()).is_err());
-    assert!(node.propose(vec![0; MAX_ENTRY_BYTES + 1]).is_err());
+    assert!(node.propose(vec![0; TEST_MAX_ENTRY_BYTES + 1]).is_err());
     assert_eq!(node.last_index(), before);
 }
 
@@ -210,6 +210,7 @@ fn failed_append_uses_follower_tail_hint_without_skipping_backtracking() {
         Config {
             election_base: 2,
             heartbeat: 1,
+            ..Config::default()
         },
     );
     let entries = (1..=100)
@@ -365,7 +366,7 @@ fn malformed_appends_leave_the_log_alone() {
         ("첫 항목이 이어지지 않음", vec![entry(2, 1)]),
         ("번호를 건너뜀", vec![entry(1, 1), entry(3, 1)]),
         ("번호가 겹침", vec![entry(1, 1), entry(1, 1)]),
-        ("항목이 너무 큼", vec![entry(1, MAX_ENTRY_BYTES + 1)]),
+        ("항목이 너무 큼", vec![entry(1, TEST_MAX_ENTRY_BYTES + 1)]),
     ];
     for (case, entries) in cases {
         let mut node = RaftNode::new(1, vec![1, 2], Config::default());
@@ -429,7 +430,7 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
         assert_eq!(sent(&node), expected);
     }
 
-    node.log = Log::stored(entries(MAX_ENTRY_BYTES));
+    node.log = Log::stored(entries(TEST_MAX_ENTRY_BYTES));
     node.peer_mut(2).unwrap().next = 11;
     assert_eq!(sent(&node), (10, 1), "머리까지 더하면 둘은 들어가지 않는다");
 }
@@ -439,10 +440,10 @@ fn fill(node: &mut RaftNode, smallest: usize) {
     let mut entry = LogEntry {
         term: 1,
         index: 1,
-        data: vec![0; MAX_ENTRY_BYTES],
+        data: vec![0; TEST_MAX_ENTRY_BYTES],
     };
     while entry.data.len() >= smallest {
-        while node.log.has_room(&entry) {
+        while node.log.has_room(&entry, TEST_MAX_ENTRY_BYTES) {
             node.log.push(entry.clone());
             entry.index += 1;
         }
@@ -480,13 +481,13 @@ fn a_full_log_refuses_changes_and_takes_the_no_op() {
 /// Stopping instead would take down a node that only applies slowly.
 fn a_follower_takes_what_its_log_has_room_for() {
     let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
-    fill(&mut node, MAX_ENTRY_BYTES);
+    fill(&mut node, TEST_MAX_ENTRY_BYTES);
     let full = node.last_index();
     node.log.truncate(full as usize - 1);
     let entry = |index| LogEntry {
         term: 1,
         index,
-        data: vec![0; MAX_ENTRY_BYTES],
+        data: vec![0; TEST_MAX_ENTRY_BYTES],
     };
     let offer = |prev_log_index, entries| Msg::AppendEntries {
         term: 1,

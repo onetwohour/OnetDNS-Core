@@ -23,5 +23,5 @@ pub use settings::{
     CookieMode, DynamicRecord, EcsMode, LocalAnswer, LocalZone, LocalZoneKind, NotifyTarget,
     ObliviousUpstreamPath, OhttpRelay, PolicyRule, RaftPeer, Rewrite, ScheduleWindow,
     SecondaryZone, SplitTarget, StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule,
-    UpstreamStrategy, UserConfig, ViewConfig, WasmPluginConfig, ZoneConfig,
+    UpstreamStrategy, UserConfig, ViewConfig, WasmPluginConfig, ZoneConfig, MAX_CONFIG_BYTES,
 };

@@ -2,7 +2,7 @@ use super::*;
 use std::fs;
 
 use crate::raft::log::Log;
-use crate::raft::Config;
+use crate::raft::{Config, TEST_MAX_ENTRY_BYTES};
 
 #[test]
 fn state_machine_snapshot_compacts_prefix_and_survives_restart() {
@@ -72,7 +72,7 @@ fn lagging_follower_installs_chunked_snapshot_before_log_suffix() {
     leader.log = Log::stored(entries.collect());
     leader.commit_index = 4;
     leader.last_applied = 3;
-    let snapshot_data = vec![0x5a; SNAPSHOT_CHUNK_BYTES * 2 + 17];
+    let snapshot_data = vec![0x5a; TEST_MAX_ENTRY_BYTES * 2 + 17];
     leader.compact(snapshot_data.clone()).unwrap();
 
     let mut follower = RaftNode::new(2, vec![1, 2], Config::default());
@@ -214,30 +214,32 @@ fn a_snapshot_behind_the_applied_index_is_not_installed() {
 #[test]
 fn snapshot_receiver_rejects_out_of_order_and_over_budget_chunks() {
     let mut follower = RaftNode::new(2, vec![1, 2], Config::default());
-    let out_of_order = follower.step(
-        1,
-        Msg::InstallSnapshot {
-            term: 1,
-            leader: 1,
-            last_included_index: 10,
-            last_included_term: 1,
-            offset: 1,
-            data: vec![1],
-            done: false,
-        },
-    );
-    assert!(matches!(
-        out_of_order.first().map(|output| &output.msg),
-        Some(Msg::InstallSnapshotResp {
-            next_offset: 0,
-            installed: false,
-            ..
-        })
-    ));
-    assert!(follower.incoming_snapshot.is_none());
+    for (offset, data) in [(1, vec![1]), (0, vec![1; TEST_MAX_ENTRY_BYTES + 1])] {
+        let refused = follower.step(
+            1,
+            Msg::InstallSnapshot {
+                term: 1,
+                leader: 1,
+                last_included_index: 10,
+                last_included_term: 1,
+                offset,
+                data,
+                done: false,
+            },
+        );
+        assert!(matches!(
+            refused.first().map(|output| &output.msg),
+            Some(Msg::InstallSnapshotResp {
+                next_offset: 0,
+                installed: false,
+                ..
+            })
+        ));
+        assert!(follower.incoming_snapshot.is_none());
+    }
 
-    for chunk in 0..(MAX_SNAPSHOT_BYTES / SNAPSHOT_CHUNK_BYTES) {
-        let offset = chunk * SNAPSHOT_CHUNK_BYTES;
+    for chunk in 0..(MAX_SNAPSHOT_BYTES / TEST_MAX_ENTRY_BYTES) {
+        let offset = chunk * TEST_MAX_ENTRY_BYTES;
         let responses = follower.step(
             1,
             Msg::InstallSnapshot {
@@ -246,7 +248,7 @@ fn snapshot_receiver_rejects_out_of_order_and_over_budget_chunks() {
                 last_included_index: 10,
                 last_included_term: 1,
                 offset: offset as u64,
-                data: vec![2; SNAPSHOT_CHUNK_BYTES],
+                data: vec![2; TEST_MAX_ENTRY_BYTES],
                 done: false,
             },
         );

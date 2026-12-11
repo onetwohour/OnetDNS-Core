@@ -104,8 +104,8 @@ impl Json {
     }
 }
 
-/// Quoted JSON string literal. Control characters become \uXXXX escapes; missing one lets outside
-/// input break the JSON structure.
+/// Quoted JSON string literal, in its shortest form. Control characters become escapes; missing one
+/// lets outside input break the JSON structure.
 pub fn escape(s: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
@@ -117,6 +117,8 @@ pub fn escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -425,6 +427,7 @@ mod tests {
     fn escape_quotes() {
         assert_eq!(escape("a\"b"), "\"a\\\"b\"");
         assert_eq!(escape("a\\c\n\u{1}"), "\"a\\\\c\\n\\u0001\"");
+        assert_eq!(escape("\u{8}\u{c}"), "\"\\b\\f\"");
     }
 
     #[test]

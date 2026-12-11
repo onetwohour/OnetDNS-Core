@@ -110,7 +110,14 @@ impl RaftServer<'_> {
         if let Some(error) = node.fatal_error() {
             return Err(error.to_string());
         }
-        let keys = Arc::new(FrameKeys::new(node.id(), secret, seed, &peers)?);
+        let max_message = codec::max_message(node.config());
+        let keys = Arc::new(FrameKeys::new(
+            node.id(),
+            secret,
+            seed,
+            &peers,
+            max_message,
+        )?);
         let session = node
             .next_boot_session()
             .map_err(|error| format!("Could not prepare the Raft session counter: {error}"))?;

@@ -4,12 +4,13 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Barrier;
 
 use super::*;
-use crate::raft::Config;
+use crate::raft::{Config, TEST_MAX_ENTRY_BYTES};
 use crate::transport::testing::{peer, seed, TEST_VERSION};
 
 const QUICK_ELECTION: Config = Config {
     election_base: 2,
     heartbeat: 1,
+    max_entry_bytes: TEST_MAX_ENTRY_BYTES,
 };
 
 /// Nodes 1 and up on loopback ports. Every listener is bound up front, so no other socket takes the
@@ -357,6 +358,7 @@ fn offline_follower_recovers_state_through_authenticated_snapshot_transport() {
         Config {
             election_base: 20,
             heartbeat: 2,
+            ..Config::default()
         },
     );
     for (id, record) in (1..).zip(&records[..2]) {
@@ -411,6 +413,7 @@ fn slow_state_machine_application_does_not_starve_heartbeats() {
         Config {
             election_base: 10,
             heartbeat: 1,
+            ..Config::default()
         },
     );
     for id in 1..=3 {
@@ -555,6 +558,7 @@ fn nodes_with_a_different_version_are_kept_out_of_the_cluster() {
         Config {
             election_base: 10,
             heartbeat: 1,
+            ..Config::default()
         },
     );
     let versions = [TEST_VERSION, TEST_VERSION, "2.0.0"];

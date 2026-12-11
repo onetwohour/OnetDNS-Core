@@ -334,7 +334,7 @@ pub(crate) fn ensure_raft_runtime(
     let node = onetdns_cluster::RaftNode::new_persistent(
         cfg.cluster_node_id,
         peers.keys().copied().collect(),
-        onetdns_cluster::Config::default(),
+        onetdns_cluster::Config::new(MAX_RAFT_COMMAND_BYTES),
         state_path.clone(),
     )
     .map_err(|error| {
@@ -575,15 +575,11 @@ pub(crate) fn cluster_routed_write(
         Ok(changes) if changes.is_empty() => return response,
         Ok(_) if !leader => ("409 Conflict", cluster_not_leader_message(handle.leader())),
         Ok(changes) => {
-            let command = onetdns_core::json::Json::Obj(vec![(
-                "patch".to_string(),
-                onetdns_core::json::Json::Obj(changes),
-            )])
-            .to_text();
+            let command = raft_command(onetdns_core::json::Json::Obj(changes));
             // Even when the outcome is unknown, this node's change is reverted: if it commits
             // later, applying writes it to this node again and all nodes agree; if it is dropped,
             // the reverted state is right.
-            match handle.propose(command.into_bytes(), |entry| {
+            match handle.propose(command, |entry| {
                 context.config_after(entry).map(drop)
             }) {
                 Ok(_) => return response,
@@ -889,10 +885,29 @@ pub(crate) fn parse_cluster_proposal(body: &str) -> Result<onetdns_core::json::J
     let onetdns_core::json::Json::Obj(entries) = &patch else {
         return Err("The patch in a Raft configuration change must be an object".into());
     };
-    if entries.is_empty() || entries.len() > 128 {
+    if entries.is_empty() || entries.len() > MAX_RAFT_COMMAND_KEYS {
         return Err("A Raft configuration change has too many or too few entries".into());
     }
     Ok(patch)
+}
+
+/// A change names each shared key at most once: JSON refuses a repeated key and the config an
+/// unknown one.
+const MAX_RAFT_COMMAND_KEYS: usize = keys::SHARED.count;
+
+/// The longest change that can apply. Applying writes each value as a `key = value` line, never
+/// shorter than the `"key":value,` the command carries, so the values fit in the config file's
+/// limit; only deleted keys add `"key":null,` beyond it.
+const MAX_RAFT_COMMAND_BYTES: usize = onetdns_config::MAX_CONFIG_BYTES
+    + r#"{"patch":{}}"#.len()
+    + keys::SHARED.name_bytes
+    + MAX_RAFT_COMMAND_KEYS * r#""":null,"#.len();
+
+/// The entry a patch goes into the log as, in the form `MAX_RAFT_COMMAND_BYTES` counts.
+fn raft_command(patch: onetdns_core::json::Json) -> Vec<u8> {
+    onetdns_core::json::Json::Obj(vec![("patch".to_string(), patch)])
+        .to_text()
+        .into_bytes()
 }
 
 fn decode_raft_command_patch(
@@ -900,7 +915,7 @@ fn decode_raft_command_patch(
 ) -> Result<Vec<(String, onetdns_core::json::Json)>, String> {
     let text = std::str::from_utf8(data)
         .map_err(|error| format!("Raft command is not valid UTF-8: {error}"))?;
-    let json = onetdns_core::json::parse(text)
+    let json = onetdns_core::json::parse_with_limit(text, MAX_RAFT_COMMAND_BYTES)
         .map_err(|error| format!("Raft command JSON is invalid: {error}"))?;
     let onetdns_core::json::Json::Obj(fields) = &json else {
         return Err("A Raft command must contain exactly one patch object".into());
@@ -915,7 +930,7 @@ fn decode_raft_command_patch(
     let onetdns_core::json::Json::Obj(patch) = patch_value else {
         return Err("The Raft configuration change has no patch object".into());
     };
-    if patch.is_empty() || patch.len() > 128 {
+    if patch.is_empty() || patch.len() > MAX_RAFT_COMMAND_KEYS {
         return Err("A Raft configuration change has too many or too few entries".into());
     }
     let mut patch = patch.clone();
@@ -946,14 +961,14 @@ fn raft_patch_edit(
 /// apply stops Raft on each of them, so the patch must apply here before it is proposed. No request
 /// handler has checked these values, so the runtime checks run too.
 pub(crate) fn propose_config_patch(body: &str) -> Result<u64, String> {
-    parse_cluster_proposal(body)?;
+    let command = raft_command(parse_cluster_proposal(body)?);
     let (handle, context) = raft_slot()
         .lock_recover()
         .as_ref()
         .map(|runtime| (runtime.handle.clone(), runtime.apply.clone()))
         .ok_or("Raft is not configured")?;
     let _proposal = cluster_proposal_lock().lock_recover();
-    Ok(handle.propose(body.as_bytes().to_vec(), |entry| {
+    Ok(handle.propose(command, |entry| {
         crate::config::preflight::runtime_preflight(&context.config_after(entry)?)
             .map_err(|e| format!("The changed configuration is invalid: {e}"))
     })?)

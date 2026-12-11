@@ -34,7 +34,7 @@ pub use entries::{
 };
 pub(crate) use formats::valid_dns_name;
 pub use listen::dns_endpoint_conflicts;
-pub use load::{decode_config, ConfigError};
+pub use load::{decode_config, ConfigError, MAX_CONFIG_BYTES};
 pub use tls::validate_acme_request;
 pub use upstream::{parse_oblivious_upstream_path, redact_url_credentials, ObliviousUpstreamPath};
 pub(crate) use upstream::{parse_upstream_proxy, valid_upstream_spec, DEFAULT_UPSTREAM_URLS};

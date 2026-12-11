@@ -8,12 +8,12 @@ use crate::keys::{Config, KEYS};
 use crate::mode::Mode;
 use crate::toml::Value;
 
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 impl Config {
     /// Refuses unknown keys.
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
-        if s.len() as u64 > MAX_CONFIG_BYTES {
+        if s.len() > MAX_CONFIG_BYTES {
             return Err(ConfigError::Invalid(
                 "The configuration file exceeds the size limit".into(),
             ));
@@ -70,7 +70,8 @@ impl Config {
 
     /// Checks the size limit before parsing.
     pub fn read_text(path: &std::path::Path) -> Result<String, ConfigError> {
-        let bytes = onetdns_core::fs::read_bytes_limited(path, MAX_CONFIG_BYTES).map_err(|e| {
+        let limit = MAX_CONFIG_BYTES as u64;
+        let bytes = onetdns_core::fs::read_bytes_limited(path, limit).map_err(|e| {
             if e.kind() == std::io::ErrorKind::FileTooLarge {
                 ConfigError::Invalid("The configuration file exceeds the size limit".into())
             } else {
@@ -291,7 +292,7 @@ blocked_services = ["youtube"]
 
     #[test]
     fn rejects_oversized_config_before_parsing() {
-        let oversized = " ".repeat(MAX_CONFIG_BYTES as usize + 1);
+        let oversized = " ".repeat(MAX_CONFIG_BYTES + 1);
         assert!(Config::from_toml_str(&oversized).is_err());
     }
 

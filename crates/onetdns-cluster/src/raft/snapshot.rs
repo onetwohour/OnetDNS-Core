@@ -3,7 +3,7 @@
 use super::bytes::encoded_len;
 use super::{
     LogEntry, Msg, NodeId, Output, Peer, RaftNode, Role, Snapshot, MAX_SNAPSHOT_BYTES,
-    SNAPSHOT_CHUNK_BYTES, SNAPSHOT_LOG_BYTES,
+    SNAPSHOT_LOG_BYTES,
 };
 
 /// A snapshot arriving in chunks. Remembers the leader and term so chunks from different
@@ -76,7 +76,7 @@ impl RaftNode {
             Some(rest) => (peer.snapshot_offset, rest),
             None => (0, snapshot.data.as_slice()),
         };
-        let chunk = &rest[..rest.len().min(SNAPSHOT_CHUNK_BYTES)];
+        let chunk = &rest[..rest.len().min(self.cfg.max_entry_bytes)];
         Output {
             to: peer.id,
             msg: Msg::InstallSnapshot {
@@ -107,7 +107,7 @@ impl RaftNode {
         if term != self.current_term
             || last_included_index == 0
             || last_included_term == 0
-            || data.len() > SNAPSHOT_CHUNK_BYTES
+            || data.len() > self.cfg.max_entry_bytes
         {
             return vec![self.snapshot_response(leader, last_included_index, 0, false)];
         }

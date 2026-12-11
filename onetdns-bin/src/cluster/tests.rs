@@ -131,14 +131,43 @@ fn an_entry_whose_state_the_snapshot_cannot_hold_is_refused() {
         "같은 키의 값을 바꾸면 크기가 그대로입니다"
     );
     assert_eq!(state.values.len(), accepted);
-    let keys = (0..129)
-        .map(|n| (format!("key{n}"), Json::Bool(true)))
-        .collect();
-    let too_many = Json::Obj(vec![("patch".to_string(), Json::Obj(keys))]).to_text();
+}
+
+#[test]
+/// One that fills the config file and deletes every other shared key is as long as a change gets.
+fn the_longest_change_that_applies_fits_in_an_entry() {
+    use onetdns_core::json::Json;
+    let (file_path, context) = applying_to_file("raft-longest", "");
+    let change = |rule_len: usize| {
+        let mut patch: Vec<_> = onetdns_config::KEYS
+            .iter()
+            .map(|key| key.name)
+            .filter(|&name| !keys::node_local(name) && name != "block_rules")
+            .map(|name| (name.to_string(), Json::Null))
+            .collect();
+        let rule = Json::Str("x".repeat(rule_len));
+        patch.push(("block_rules".to_string(), Json::Arr(vec![rule])));
+        assert_eq!(patch.len(), MAX_RAFT_COMMAND_KEYS);
+        raft_command(Json::Obj(patch))
+    };
+    let filled = onetdns_config::MAX_CONFIG_BYTES - "block_rules = [\"\"]\n".len();
+
+    let longest = change(filled);
+    context.config_after(&longest).unwrap();
     assert!(
-        decode_raft_command_patch(too_many.as_bytes()).is_err(),
-        "적용할 수 없는 항목을 받아들였습니다"
+        longest.len() <= MAX_RAFT_COMMAND_BYTES,
+        "{} > {MAX_RAFT_COMMAND_BYTES}",
+        longest.len()
     );
+    assert!(context.config_after(&change(filled + 1)).is_err());
+
+    let mut too_many = vec![("cache_size".to_string(), Json::Num(1.0))];
+    too_many.extend((0..MAX_RAFT_COMMAND_KEYS).map(|n| (format!("key{n}"), Json::Null)));
+    assert!(
+        decode_raft_command_patch(&raft_command(Json::Obj(too_many))).is_err(),
+        "공유 키보다 많은 키를 댄 항목을 받아들였습니다"
+    );
+    std::fs::remove_file(file_path).unwrap();
 }
 
 /// Mixes table arrays and per-node settings; shared by the replication tests.
@@ -298,7 +327,8 @@ fn cluster_status_shows_the_node_public_key_and_peer_entry() {
 
 #[test]
 fn cluster_proposal_accepts_only_the_current_patch_envelope() {
-    assert!(parse_cluster_proposal(r#"{"patch":{"cache_size":4096}}"#).is_ok());
+    let patch = parse_cluster_proposal(r#" { "patch" : { "cache_size" : 4.096e3 } } "#).unwrap();
+    assert_eq!(raft_command(patch), br#"{"patch":{"cache_size":4096}}"#);
     for invalid in [
         r#"{"cache_size":4096}"#,
         r#"{"op":"config_set","patch":{"cache_size":4096}}"#,
@@ -308,6 +338,11 @@ fn cluster_proposal_accepts_only_the_current_patch_envelope() {
     ] {
         assert!(parse_cluster_proposal(invalid).is_err(), "{invalid}");
     }
+    let keys = (0..=MAX_RAFT_COMMAND_KEYS)
+        .map(|n| (format!("key{n}"), onetdns_core::json::Json::Null))
+        .collect();
+    let too_many = raft_command(onetdns_core::json::Json::Obj(keys));
+    assert!(parse_cluster_proposal(std::str::from_utf8(&too_many).unwrap()).is_err());
 }
 
 #[test]
@@ -618,7 +653,11 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
         version: crate::update::VERSION,
         listener,
         peers: HashMap::new(),
-        node: onetdns_cluster::RaftNode::new(1, vec![1], onetdns_cluster::Config::default()),
+        node: onetdns_cluster::RaftNode::new(
+            1,
+            vec![1],
+            onetdns_cluster::Config::new(MAX_RAFT_COMMAND_BYTES),
+        ),
         tick: Duration::from_millis(10),
         secret: SECRET,
         seed: &identity.node_seed,
