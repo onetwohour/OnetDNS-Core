@@ -46,6 +46,20 @@ struct CachedChain {
     anchor_tag: u64,
 }
 
+impl CachedChain {
+    /// Bytes the entry holds in memory. The names of one zone share its key set, and each is
+    /// charged for all of it.
+    fn footprint(&self) -> usize {
+        let verdict = match &self.verdict {
+            ChainVerdict::Secure { keys, apex } => {
+                keys.iter().map(Dnskey::footprint).sum::<usize>() + apex.heap_bytes()
+            }
+            ChainVerdict::Insecure => 0,
+        };
+        std::mem::size_of::<Self>() + verdict
+    }
+}
+
 /// Layers above it, the caches, see only validated responses; everything below it, fallback
 /// upstreams included, goes through it.
 pub struct ForwardValidateLayer {
@@ -334,7 +348,8 @@ impl ForwardValidateLayer {
             expires,
             anchor_tag,
         };
-        self.chains.insert(key, entry);
+        let bytes = entry.footprint();
+        self.chains.insert(key, entry, bytes);
     }
 
     fn expiry(now: u32, ttl: u32) -> u32 {

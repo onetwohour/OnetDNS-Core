@@ -19,6 +19,13 @@ struct BelowNxEntry {
     proof: Arc<[Record]>,
 }
 
+impl BelowNxEntry {
+    /// Bytes the entry holds in memory, itself and the proof.
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>() + self.proof.iter().map(Record::footprint).sum::<usize>()
+    }
+}
+
 /// When a name does not exist, no name below it can, so one confirmed NXDOMAIN answers every query
 /// below it without asking upstream.
 pub struct BelowNxdomainLayer {
@@ -231,7 +238,8 @@ impl BelowNxdomainLayer {
                     expiry: Instant::now() + Duration::from_secs(u64::from(ttl)),
                     proof: proof.into(),
                 };
-                self.nx.insert(key, entry);
+                let bytes = entry.footprint();
+                self.nx.insert(key, entry, bytes);
             }
         }
     }
@@ -263,6 +271,7 @@ mod tests {
                 expiry: Instant::now() + Duration::from_secs(60),
                 proof: Arc::from(vec![soa_record("example")]),
             },
+            0,
         );
 
         let first_child = Name::from_labels(vec![b"child".to_vec(), vec![0xff]]).unwrap();
@@ -513,6 +522,54 @@ mod tests {
             5
         );
         assert!(entry.expiry <= Instant::now() + Duration::from_secs(5));
+    }
+
+    #[test]
+    /// A signer can attach signatures far larger than an answer to a proof, so each proof is
+    /// charged what it holds and the layer keeps no more than its count of datagram-sized proofs
+    /// would.
+    fn below_nxdomain_charges_what_a_proof_holds() {
+        const SIGNATURE: usize = 1_200;
+        struct HeavyNx;
+        impl Resolver for HeavyNx {
+            fn resolve(&self, req: &Message) -> Option<Message> {
+                let q = req.questions.first()?;
+                let mut message = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+                message.header.rcode = ResponseCode::NXDomain.0;
+                message.header.authentic_data = true;
+                let records = vec![
+                    soa_record("example"),
+                    nsec_record("example", "a.example", &[6, 46, 47]),
+                    nsec_record("a.example", "z.example", &[6, 46, 47]),
+                ];
+                let signatures: Vec<Record> = records
+                    .iter()
+                    .map(|record| {
+                        let mut signature = rrsig_record(record);
+                        let RData::Unknown(_, rdata) = &mut signature.rdata else {
+                            unreachable!();
+                        };
+                        rdata.resize(rdata.len() + SIGNATURE, 0);
+                        signature
+                    })
+                    .collect();
+                message.authorities = records.into_iter().chain(signatures).collect();
+                Some(message)
+            }
+        }
+
+        let cap = 64;
+        let layer = BelowNxdomainLayer::new(Arc::new(HeavyNx), cap, 0, 86_400);
+        for index in 0..1_024 {
+            layer.resolve(&query(&format!("n{index}.example"), RecordType::A));
+        }
+        // Each proof holds at least its three signatures.
+        let held = layer.nx.len();
+        assert!(held > 0, "예산 안에 드는 증명도 저장하지 않았습니다");
+        assert!(
+            held * 3 * SIGNATURE <= cap * crate::cache::ENTRY_ALLOWANCE,
+            "무거운 증명이 예산을 넘게 남았습니다: {held}"
+        );
     }
 
     #[test]

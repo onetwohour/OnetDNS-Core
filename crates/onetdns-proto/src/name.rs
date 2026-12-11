@@ -153,7 +153,7 @@ impl Name {
     }
 
     /// Its allocation's size, counted whole even when other names share it.
-    pub(crate) fn heap_bytes(&self) -> usize {
+    pub fn heap_bytes(&self) -> usize {
         crate::heap_block(2 * std::mem::size_of::<usize>() + self.wire.len())
     }
 

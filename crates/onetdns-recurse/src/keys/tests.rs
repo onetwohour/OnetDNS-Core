@@ -114,6 +114,55 @@ fn dnskey_cache_honors_zero_ttl_and_expiry() {
 }
 
 #[test]
+/// A hostile zone can publish a key set far larger than an answer, so the key caches charge each
+/// set what it holds and keep no more than their count of datagram-sized sets would.
+fn key_caches_charge_what_a_key_set_holds() {
+    const BLOB: usize = 512;
+    let cap = 64;
+    let budget = cap * usize::from(onetdns_forward::UPSTREAM_UDP_PAYLOAD);
+    let rec = Recursor::new(vec![], Duration::from_secs(1)).with_ns_cache_max(cap);
+    let anchors = Arc::new(Vec::new());
+    let key = onetdns_dnssec::Dnskey {
+        flags: 257,
+        protocol: 3,
+        algorithm: 8,
+        public_key: vec![7; BLOB],
+    };
+    for index in 0..1_024 {
+        let zone = Name::from_str(&format!("z{index}.example")).unwrap();
+        let rdata = RData::Unknown(RecordType::DNSKEY.0, key.rdata_bytes());
+        let records = vec![Record::new(zone.clone(), 3600, rdata); 4];
+        let signature = onetdns_dnssec::Rrsig {
+            type_covered: RecordType::DNSKEY.0,
+            algorithm: 8,
+            labels: 2,
+            original_ttl: 3600,
+            expiration: 0,
+            inception: 0,
+            key_tag: 1,
+            signer: zone.clone(),
+            signature: vec![0; BLOB],
+        };
+        rec.dnskey_store(zone.canonical_key(), records, vec![signature; 4], 3600);
+        let trust = ZoneTrust::Secure(vec![key.clone(); 8].into());
+        rec.validated_keys_store(zone.canonical_key(), trust, anchors.clone(), 3600);
+    }
+    // Each set holds at least its key and signature bytes, whatever else it costs.
+    let held = |lens: &mut dyn Iterator<Item = usize>| lens.sum::<usize>();
+    let fetched = held(&mut rec.dnskey_cache.each().map(|shard| shard.len()));
+    let validated = held(&mut rec.validated_keys.each().map(|shard| shard.len()));
+    assert!(fetched > 0 && validated > 0);
+    assert!(
+        fetched * 8 * BLOB <= budget,
+        "가져온 키 집합이 예산을 넘게 남았습니다: {fetched}"
+    );
+    assert!(
+        validated * 8 * BLOB <= budget,
+        "검증한 키 집합이 예산을 넘게 남았습니다: {validated}"
+    );
+}
+
+#[test]
 fn ds_rrsig_ttl_bounds_validated_key_cache_lifetime() {
     let child = Name::from_str("child.example").unwrap();
     let ds = onetdns_dnssec::Ds {

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use onetdns_core::{is_globally_routable, IpNet, Sharded};
+use onetdns_core::{is_globally_routable, BoundedMap, IpNet, Sharded};
 use onetdns_proto::{Message, Name, RecordType, ResponseCode};
 
 use crate::exchange::{lowercase_name, randomize_name_case};
@@ -15,6 +15,12 @@ use crate::response::is_within;
 use crate::Recursor;
 
 const MAX_NS_CACHE_CONFIGURED: usize = 1_000_000;
+
+/// A cache of zone data. The zone decides how big an entry gets, so entries are charged their
+/// memory against a budget of one datagram's largest answer per entry.
+fn zone_cache<V>(entries: usize) -> Sharded<BoundedMap<Vec<u8>, V>> {
+    Sharded::weighted_maps(entries, usize::from(onetdns_forward::UPSTREAM_UDP_PAYLOAD))
+}
 
 /// The zone sets the iteration count and the validator must hash that often, so without a cap one
 /// query forces arbitrary hashing (CVE-2023-50868, CVE-2026-1519). NSEC3 records above it are left
@@ -57,10 +63,10 @@ impl Recursor {
             recursive_cache_ttl_max: u32::MAX,
             infra: Sharded::maps(MAX_INFRA),
             rtt: Sharded::maps(MAX_INFRA),
-            ns_addr_cache: Sharded::maps(NS_ADDR_CACHE_MAX),
-            deleg_cache: Sharded::maps(DELEGATION_CACHE_MAX),
-            dnskey_cache: Sharded::maps(DNSKEY_CACHE_MAX),
-            validated_keys: Sharded::maps(VALIDATED_KEY_CACHE_MAX),
+            ns_addr_cache: zone_cache(NS_ADDR_CACHE_MAX),
+            deleg_cache: zone_cache(DELEGATION_CACHE_MAX),
+            dnskey_cache: zone_cache(DNSKEY_CACHE_MAX),
+            validated_keys: zone_cache(VALIDATED_KEY_CACHE_MAX),
             background: std::sync::Mutex::new(HashSet::new()),
         }
     }
@@ -91,10 +97,10 @@ impl Recursor {
             let max = max.min(MAX_NS_CACHE_CONFIGURED);
             self.infra = Sharded::maps(max);
             self.rtt = Sharded::maps(max);
-            self.ns_addr_cache = Sharded::maps(max);
-            self.deleg_cache = Sharded::maps(max);
-            self.dnskey_cache = Sharded::maps(max);
-            self.validated_keys = Sharded::maps(max);
+            self.ns_addr_cache = zone_cache(max);
+            self.deleg_cache = zone_cache(max);
+            self.dnskey_cache = zone_cache(max);
+            self.validated_keys = zone_cache(max);
         }
         self
     }

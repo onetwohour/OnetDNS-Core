@@ -35,6 +35,11 @@ impl Dnskey {
         }
     }
 
+    /// Bytes the key holds in memory, itself and its allocation.
+    pub fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>() + onetdns_proto::heap_block(self.public_key.capacity())
+    }
+
     pub fn rdata_bytes(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(4 + self.public_key.len());
         v.extend_from_slice(&self.flags.to_be_bytes());
@@ -179,6 +184,13 @@ impl Rrsig {
             RData::Unknown(_, raw) => Rrsig::parse(raw),
             _ => None,
         }
+    }
+
+    /// Bytes the signature holds in memory, itself and its allocations.
+    pub fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.signer.heap_bytes()
+            + onetdns_proto::heap_block(self.signature.capacity())
     }
 
     /// The signed data uses the RDATA without the signature.

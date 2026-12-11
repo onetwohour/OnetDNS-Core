@@ -432,6 +432,20 @@ impl Message {
         self.additionals.iter().find(|r| r.rtype == RecordType::OPT)
     }
 
+    /// Bytes the message holds in memory, itself and its allocations, each record counted as
+    /// `Record::footprint` counts it.
+    pub fn footprint(&self) -> usize {
+        let questions = self
+            .questions
+            .iter()
+            .map(|question| std::mem::size_of::<Question>() + question.name.heap_bytes());
+        let records = [&self.answers, &self.authorities, &self.additionals]
+            .into_iter()
+            .flatten()
+            .map(Record::footprint);
+        std::mem::size_of::<Self>() + questions.sum::<usize>() + records.sum::<usize>()
+    }
+
     pub fn requested_padding(&self) -> bool {
         self.opt()
             .and_then(Edns::from_record)

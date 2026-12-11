@@ -19,18 +19,13 @@ use super::ttl::cache_dnssec_ttl_cap;
 const FAILURE_CACHE_BASE_TTL: Duration = Duration::from_secs(5);
 const FAILURE_CACHE_MAX_TTL: Duration = Duration::from_secs(300);
 
-/// What an entry may hold on average: the largest answer one datagram brings. Most answers are far
-/// smaller, so `cache_size` still counts answers.
-const ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
+/// What an entry of a cache holding answers may hold on average: the largest answer one datagram
+/// brings. Most answers are far smaller, so such a cache still counts answers.
+pub(crate) const ENTRY_ALLOWANCE: usize = onetdns_forward::UPSTREAM_UDP_PAYLOAD as usize;
 
-/// Weights count units of this size, so the heaviest entry a 65,535-byte answer can build fits in
-/// sixteen bits.
-const WEIGHT_UNIT: usize = 64;
-
-/// What a slot is charged against its shard's budget, key and entry together, or None when that
-/// does not fit in sixteen bits.
-pub(super) fn slot_weight(key: &[u8], entry: &Entry) -> Option<u16> {
-    u16::try_from((key.len() + entry.footprint()).div_ceil(WEIGHT_UNIT)).ok()
+/// What a slot is charged against its shard's budget, key and entry together.
+pub(super) fn slot_bytes(key: &[u8], entry: &Entry) -> usize {
+    key.len() + entry.footprint()
 }
 
 #[derive(Clone, Copy)]
@@ -84,7 +79,7 @@ impl NativeCache {
         let shards = (0..nshards)
             .map(|index| {
                 let part = base + usize::from(index < remainder);
-                let budget = part.saturating_mul(ENTRY_ALLOWANCE) / WEIGHT_UNIT;
+                let budget = part.saturating_mul(ENTRY_ALLOWANCE);
                 Mutex::new(BoundedMap::weighted(part, budget, hasher.clone()))
             })
             .collect();
@@ -276,12 +271,10 @@ impl NativeCache {
             inserted: Instant::now(),
             lifetime_secs: ttl,
         }));
-        let Some(weight) = slot_weight(key.as_slice(), &entry) else {
-            return;
-        };
+        let bytes = slot_bytes(key.as_slice(), &entry);
         let mut shard = self.place(key.as_slice()).0.lock_recover();
         if self.is_current(epoch) {
-            shard.put_weighted(key.clone(), entry, weight);
+            shard.put_weighted(key.clone(), entry, bytes);
         }
     }
 

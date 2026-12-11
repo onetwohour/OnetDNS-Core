@@ -8,7 +8,7 @@ use onetdns_proto::Message;
 
 use super::entry::{Entry, LocalWireMarker};
 use super::key::{FlightKey, NormalizedRequestKey};
-use super::store::{slot_weight, CacheEpoch, NativeCache};
+use super::store::{slot_bytes, CacheEpoch, NativeCache};
 
 #[derive(Clone)]
 pub struct CacheHandle {
@@ -130,8 +130,8 @@ impl CacheHandle {
             } else {
                 Entry::Wire(wire)
             };
-            let weight = slot_weight(key, &entry)?;
-            Some((entry, weight))
+            let bytes = slot_bytes(key, &entry);
+            Some((entry, bytes))
         })
     }
 
@@ -149,10 +149,8 @@ impl CacheHandle {
             return;
         }
         let marker = Entry::LocalWireMarker(Arc::new(LocalWireMarker));
-        let Some(weight) = slot_weight(key.as_slice(), &marker) else {
-            return;
-        };
-        shard.put_weighted(key, marker, weight);
+        let bytes = slot_bytes(key.as_slice(), &marker);
+        shard.put_weighted(key, marker, bytes);
     }
 
     #[cfg(test)]
@@ -176,14 +174,12 @@ impl CacheHandle {
             return false;
         };
         let entry = Entry::LocalWire(wire);
-        let Some(weight) = slot_weight(key.as_slice(), &entry) else {
-            return false;
-        };
+        let bytes = slot_bytes(key.as_slice(), &entry);
         self.cache
             .place(key.as_slice())
             .0
             .lock_recover()
-            .put_weighted(key, entry, weight);
+            .put_weighted(key, entry, bytes);
         true
     }
 

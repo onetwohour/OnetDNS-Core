@@ -62,6 +62,13 @@ impl<K: Hash + Eq, V> Sharded<BoundedMap<K, V>> {
             BoundedMap::with_hasher(part, hasher.clone())
         })
     }
+
+    /// `maps` for values charged their memory, `allowance` bytes per entry on average.
+    pub fn weighted_maps(capacity: usize, allowance: usize) -> Self {
+        Self::with_hasher(capacity, |part, hasher| {
+            BoundedMap::weighted(part, part.saturating_mul(allowance), hasher.clone())
+        })
+    }
 }
 
 impl<T> Sharded<T> {

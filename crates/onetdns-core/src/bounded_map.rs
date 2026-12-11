@@ -1,5 +1,5 @@
 //! Bounded map with S3-FIFO eviction, the storage behind the response cache, rate-limit counters,
-//! and the other caches sized by entry count, and by weight where values vary in size. A hit only
+//! and the other caches sized by entry count, and by memory where values vary in size. A hit only
 //! counts a use in its node; queues change only on insert and eviction. Nodes live in an arena (Vec)
 //! linked by 32-bit indexes instead of pointers, which halves the per-node link cost that dominates
 //! resident memory once a cache holds millions of entries.
@@ -21,6 +21,10 @@ const MAX_USES: u8 = 3;
 /// Entries one eviction may keep before it evicts regardless, so an insert does bounded work however
 /// many entries are in use.
 const MAX_KEPT_PER_EVICTION: u32 = 16;
+
+/// Weights count memory in units of this many bytes, so the heaviest entry a 65,535-byte answer can
+/// build fits the sixteen bits a node keeps.
+const UNIT: usize = 64;
 
 pub(crate) use identity::IdentityHasher;
 
@@ -71,7 +75,8 @@ struct Node<K, V> {
     prev: NodeIndex,
     next: NodeIndex,
     hash_next: NodeIndex,
-    /// At least 1. Sixteen bits fill the padding after the links, so weighing costs no memory.
+    /// In units, at least 1. Sixteen bits fill the padding after the links, so weighing costs no
+    /// memory.
     weight: u16,
     uses: u8,
     main: bool,
@@ -107,11 +112,13 @@ impl Queue {
 /// Every index in free is None in nodes.
 pub struct BoundedMap<K, V> {
     cap: usize,
-    /// What the entries may weigh together.
+    /// What the entries may weigh together, in units.
     budget: usize,
-    /// The small queue's share: a tenth of the budget, but never less than what an entry weighs on
-    /// average, just as a map bounded by count gives it at least one entry. It is also the most one
-    /// entry may weigh: room for a heavier one would come out of the main queue, from entries in use.
+    /// The small queue's share of the count: a tenth, but at least one entry.
+    small_cap: usize,
+    /// Its share of the budget: a tenth, but never less than what an entry weighs on average, just
+    /// as `small_cap` is at least one entry. It is also the most one entry may weigh: room for a
+    /// heavier one would come out of the main queue, from entries in use.
     small_budget: usize,
     map: HashIndex,
     hash_builder: RandomState,
@@ -139,22 +146,23 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     /// Maps built from clones of one hasher hash a key alike, so a caller that picks among them by
     /// `hasher.hash_one(key)` can pass that hash on to the `_hashed` lookups.
     pub fn with_hasher(cap: usize, hasher: RandomState) -> Self {
-        Self::weighted(cap, cap, hasher)
+        Self::weighted(cap, cap.saturating_mul(UNIT), hasher)
     }
 
-    /// `with_hasher` for values of varying size: the entries also weigh at most `budget` together,
-    /// each what `put_weighted` gave it, and 1 when `put` stored it.
+    /// `with_hasher` for values of varying size: the entries also hold at most `budget` bytes
+    /// together, each charged what `put_weighted` gave it.
     pub fn weighted(cap: usize, budget: usize, hasher: RandomState) -> Self {
         let cap = cap.max(1);
         assert!(
             cap < NIL as usize,
             "map capacity must be less than u32::MAX"
         );
-        let budget = budget.max(1);
+        let budget = (budget / UNIT).max(1);
         let reserve = cap.min(INITIAL_RESERVE);
         Self {
             cap,
             budget,
+            small_cap: (cap / 10).max(1),
             small_budget: (budget / 10).max(budget / cap).max(1),
             map: HashMap::with_capacity_and_hasher(reserve, BuildHasherDefault::default()),
             hash_builder: hasher,
@@ -175,8 +183,8 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.cap
     }
 
-    /// Of the entries together; their count unless `put_weighted` stored them.
-    pub fn weight(&self) -> usize {
+    /// Of the entries together, in units.
+    fn units(&self) -> usize {
         self.small.weight + self.main.weight
     }
 
@@ -383,37 +391,62 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         Some(&mut self.use_node(idx).val)
     }
 
-    /// `put_weighted` with weight 1.
+    /// `put_weighted` charging one unit, the least an entry is charged, so a map from `with_hasher`
+    /// is bounded by its count alone.
     pub fn put(&mut self, key: K, val: V) {
-        self.put_weighted(key, val, 1);
+        self.put_weighted(key, val, UNIT);
     }
 
-    /// Inserts, or overwrites and counts a use. It evicts until the entry fits the count and the
-    /// budget; if growing the arena then fails to allocate, it evicts once more to make room. With
-    /// still no slot it returns without inserting: a missed cache insert is not a correctness
-    /// problem, but panicking under memory pressure kills the server. A value heavier than the small
-    /// queue's share is not stored, and the key's old value is removed with it.
-    pub fn put_weighted(&mut self, key: K, val: V, weight: u16) {
-        let weight = weight.max(1);
+    /// Inserts, or overwrites and counts a use, charging the value `bytes` of memory. It evicts
+    /// until the entry fits the count and the budget; if growing the arena then fails to allocate,
+    /// it evicts once more to make room. With still no slot it returns without inserting: a missed
+    /// cache insert is not a correctness problem, but panicking under memory pressure kills the
+    /// server. A value heavier than the small queue's share is not stored, and the key's old value
+    /// is removed with it.
+    pub fn put_weighted(&mut self, key: K, val: V, bytes: usize) {
+        self.put_weighted_with(key, val, bytes, |_, _| false, |_, _| {});
+    }
+
+    /// `put_weighted` for a caller that also keeps the entries elsewhere, such as for reads that
+    /// skip its lock. `used` counts the uses that caller sees, as in `evict_with`, and `gone`
+    /// receives every entry that leaves the map, and the new one when it is not stored.
+    pub fn put_weighted_with(
+        &mut self,
+        key: K,
+        val: V,
+        bytes: usize,
+        mut used: impl FnMut(&K, &V) -> bool,
+        mut gone: impl FnMut(K, V),
+    ) {
         let hash = self.key_hash(&key);
-        if let Some(idx) = self.find_index_with_hash(hash, &key) {
-            self.overwrite(idx, val, weight);
+        let existing = self.find_index_with_hash(hash, &key);
+        let Some(weight) = self.charge(bytes) else {
+            if let Some(idx) = existing {
+                let old = self.remove_index(idx, hash);
+                gone(old.key, old.val);
+            }
+            gone(key, val);
             return;
-        }
-        if usize::from(weight) > self.small_budget {
+        };
+        if let Some(idx) = existing {
+            self.overwrite(idx, val, weight, used, gone);
             return;
         }
         // Before evicting, so the eviction this insert causes cannot overwrite the key's own slot.
         let main = self.recall(hash);
-        while self.len() >= self.cap || self.weight() + usize::from(weight) > self.budget {
-            if self.evict().is_none() {
+        while self.len() >= self.cap || self.units() + usize::from(weight) > self.budget {
+            let Some((old_key, old_val)) = self.evict_with(&mut used) else {
                 break;
-            }
+            };
+            gone(old_key, old_val);
         }
 
         if self.free.is_empty() && self.try_grow_one().is_err() {
-            self.evict();
+            if let Some((old_key, old_val)) = self.evict_with(&mut used) {
+                gone(old_key, old_val);
+            }
             if self.free.is_empty() {
+                gone(key, val);
                 return;
             }
         }
@@ -441,14 +474,14 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.push_head(idx, main);
     }
 
-    /// Replaces a value and its weight in place when `replace`, shown the current value, returns
-    /// them, and counts a use; returns whether it did. Mutating a value through `get_mut` keeps its
-    /// weight, so a value that changes size is replaced here or by `put_weighted`.
+    /// Replaces a value in place when `replace`, shown the current value, returns it with the bytes
+    /// it holds, and counts a use; returns whether it did. Mutating a value through `get_mut` keeps
+    /// its charge, so a value that changes size is replaced here or by `put_weighted`.
     pub fn replace_hashed<Q>(
         &mut self,
         hash: u64,
         key: &Q,
-        replace: impl FnOnce(&V) -> Option<(V, u16)>,
+        replace: impl FnOnce(&V) -> Option<(V, usize)>,
     ) -> bool
     where
         K: Borrow<Q>,
@@ -457,28 +490,44 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         let Some(idx) = self.find_index_with_hash(hash as Digest, key) else {
             return false;
         };
-        let Some((val, weight)) = replace(&self.node(idx).val) else {
+        let Some((val, bytes)) = replace(&self.node(idx).val) else {
             return false;
         };
-        self.overwrite(idx, val, weight.max(1));
+        match self.charge(bytes) {
+            Some(weight) => self.overwrite(idx, val, weight, |_, _| false, |_, _| {}),
+            None => drop(self.remove_index(idx, hash as Digest)),
+        }
         true
     }
 
+    /// The weight of `bytes` of memory, or None for a value too heavy to store.
+    fn charge(&self, bytes: usize) -> Option<u16> {
+        let units = u16::try_from(bytes.div_ceil(UNIT).max(1)).ok()?;
+        (usize::from(units) <= self.small_budget).then_some(units)
+    }
+
     /// Evicts others while the new weight puts the entries over budget, which may evict this entry
-    /// too. A weight `put_weighted` would refuse removes the entry instead.
-    fn overwrite(&mut self, idx: NodeIndex, val: V, weight: u16) {
-        if usize::from(weight) > self.small_budget {
-            let hash = self.key_hash(&self.node(idx).key);
-            self.remove_index(idx, hash);
-            return;
-        }
+    /// too.
+    fn overwrite(
+        &mut self,
+        idx: NodeIndex,
+        val: V,
+        weight: u16,
+        mut used: impl FnMut(&K, &V) -> bool,
+        mut gone: impl FnMut(K, V),
+    ) {
         let node = self.use_node(idx);
         node.val = val;
         let old = std::mem::replace(&mut node.weight, weight);
         let main = node.main;
         let queue = self.queue_mut(main);
         queue.weight = queue.weight - usize::from(old) + usize::from(weight);
-        while self.weight() > self.budget && self.evict().is_some() {}
+        while self.units() > self.budget {
+            let Some((old_key, old_val)) = self.evict_with(&mut used) else {
+                break;
+            };
+            gone(old_key, old_val);
+        }
     }
 
     pub fn pop<Q>(&mut self, key: &Q) -> Option<V>
@@ -502,8 +551,10 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     pub fn evict_with(&mut self, mut used: impl FnMut(&K, &V) -> bool) -> Option<(K, V)> {
         let mut kept = 0;
         loop {
-            let from_small = self.small.len > 0
-                && (self.small.weight >= self.small_budget || self.main.len == 0);
+            // At either share, so the main queue keeps nine tenths of whichever limit binds.
+            let at_share =
+                self.small.len >= self.small_cap || self.small.weight >= self.small_budget;
+            let from_small = self.small.len > 0 && (at_share || self.main.len == 0);
             let tail = if from_small {
                 self.small.tail
             } else {
@@ -633,7 +684,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{HashMap as ReferenceMap, VecDeque};
+    use std::collections::{HashMap as ReferenceMap, HashSet, VecDeque};
     use std::hash::Hasher;
 
     #[derive(Debug, PartialEq, Eq)]
@@ -911,6 +962,7 @@ mod tests {
     struct Reference {
         cap: usize,
         budget: usize,
+        small_cap: usize,
         small_budget: usize,
         small: VecDeque<u16>,
         main: VecDeque<u16>,
@@ -923,6 +975,7 @@ mod tests {
             Self {
                 cap,
                 budget,
+                small_cap: (cap / 10).max(1),
                 small_budget: (budget / 10).max(budget / cap).max(1),
                 small: VecDeque::new(),
                 main: VecDeque::new(),
@@ -1000,8 +1053,9 @@ mod tests {
         fn evict(&mut self, digest_of: &dyn Fn(u16) -> Digest) -> Option<(u16, u32)> {
             let mut kept = 0;
             loop {
-                let from_small = !self.small.is_empty()
-                    && (self.weight_of(&self.small) >= self.small_budget || self.main.is_empty());
+                let at_share = self.small.len() >= self.small_cap
+                    || self.weight_of(&self.small) >= self.small_budget;
+                let from_small = !self.small.is_empty() && (at_share || self.main.is_empty());
                 let queue = if from_small {
                     &mut self.small
                 } else {
@@ -1049,7 +1103,7 @@ mod tests {
             (40, 400, 50),
         ];
         for (capacity, budget, heaviest) in shapes {
-            let mut map = BoundedMap::weighted(capacity, budget, RandomState::new());
+            let mut map = BoundedMap::weighted(capacity, budget * UNIT, RandomState::new());
             let mut reference = Reference::new(capacity, budget);
             let mut state = 0x6a09_e667_f3bc_c909u64;
 
@@ -1059,13 +1113,15 @@ mod tests {
                     .wrapping_add(1_442_695_040_888_963_407);
                 let key = ((state >> 32) as u16) & 63;
                 let weight = 1 + (state >> 48) as u16 % heaviest;
+                // Any size within the weight's last unit rounds up to the weight.
+                let bytes = usize::from(weight - 1) * UNIT + 1 + (state >> 16) as usize % UNIT;
                 match state & 15 {
                     0..=5 => {
                         reference.put(key, step, weight, &|key| map.key_hash(&key));
                         if heaviest == 1 {
                             map.put(key, step);
                         } else {
-                            map.put_weighted(key, step, weight);
+                            map.put_weighted(key, step, bytes);
                         }
                     }
                     6 => {
@@ -1074,7 +1130,7 @@ mod tests {
                             reference.put(key, step, weight, &|key| map.key_hash(&key));
                         }
                         let hash = map.hash_builder.hash_one(key);
-                        let replaced = map.replace_hashed(hash, &key, |_| Some((step, weight)));
+                        let replaced = map.replace_hashed(hash, &key, |_| Some((step, bytes)));
                         assert_eq!(replaced, present);
                     }
                     7..=10 => {
@@ -1126,8 +1182,8 @@ mod tests {
                 assert_eq!(map.len(), reference.entries.len());
                 assert_eq!(map.small.len, reference.small.len());
                 assert_eq!(map.small.weight, reference.weight_of(&reference.small));
-                assert_eq!(map.weight(), reference.weight());
-                assert!(map.weight() <= budget, "가중치 합이 예산을 넘었습니다");
+                assert_eq!(map.units(), reference.weight());
+                assert!(map.units() <= budget, "가중치 합이 예산을 넘었습니다");
                 assert_eq!(map.is_empty(), reference.entries.is_empty());
                 for candidate in 0..64u16 {
                     assert_eq!(
@@ -1147,26 +1203,100 @@ mod tests {
     /// Room for a value heavier than the small queue's share would come out of the main queue, so a
     /// flood of such values seen once would push out the values in use.
     fn a_value_heavier_than_the_small_share_is_refused_without_evicting() {
-        let mut map = BoundedMap::weighted(100, 100, RandomState::new());
+        let mut map = BoundedMap::weighted(100, 100 * UNIT, RandomState::new());
         for key in 0..95u32 {
             map.put(key, key);
         }
 
-        map.put_weighted(1000, 0, 11);
+        map.put_weighted(1000, 0, 10 * UNIT + 1);
         assert!(!map.contains_key(&1000));
         assert_eq!(map.len(), 95, "거절한 값이 다른 항목을 밀어냈습니다");
 
-        map.put_weighted(1001, 0, 10);
+        map.put_weighted(1001, 0, 10 * UNIT);
         assert!(
             map.contains_key(&1001),
             "작은 큐 몫만큼 무거운 값은 받아야 합니다"
         );
-        assert!(map.weight() <= 100);
+        assert!(map.units() <= 100);
 
-        map.put_weighted(1001, 1, 11);
+        let mut gone = Vec::new();
+        map.put_weighted_with(
+            1001,
+            1,
+            10 * UNIT + 1,
+            |_, _| false,
+            |key, val| {
+                gone.push((key, val));
+            },
+        );
         assert!(
             !map.contains_key(&1001),
             "너무 무거운 값으로 덮어쓴 키에 옛 값이 남았습니다"
+        );
+        assert_eq!(
+            gone,
+            [(1001, 0), (1001, 1)],
+            "지운 옛 값과 거절한 새 값을 모두 알려야 합니다"
+        );
+    }
+
+    #[test]
+    /// Entries far lighter than the budget allows leave the count to bind. The small queue must
+    /// still stop at a tenth of the count, or keys seen once would push out the keys in use.
+    fn light_keys_seen_once_leave_the_used_ones_in_place() {
+        let mut map = BoundedMap::weighted(100, 100 * 20 * UNIT, RandomState::new());
+        for key in 0..10u32 {
+            map.put_weighted(key, key, UNIT);
+            map.get(&key);
+        }
+        for key in 1_000..11_000u32 {
+            map.put_weighted(key, key, UNIT);
+        }
+        let kept = (0..10u32).filter(|key| map.contains_key(key)).count();
+        assert_eq!(kept, 10, "한 번만 온 키들이 쓰이는 키를 밀어냈습니다");
+    }
+
+    #[test]
+    /// A caller that also keeps the entries elsewhere must hear of each one that leaves, or its copy
+    /// would outgrow the map.
+    fn put_weighted_with_reports_every_entry_that_leaves() {
+        let mut map = BoundedMap::weighted(16, 16 * 4 * UNIT, RandomState::new());
+        let mut copy = HashSet::new();
+        let mut state = 0x3c6e_f372_fe94_f82bu64;
+        for step in 0..20_000u32 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let key = ((state >> 32) as u16) & 63;
+            // Up to about three times the small queue's share, so some values are refused.
+            let bytes = 1 + (state >> 48) as usize % (16 * UNIT);
+            copy.insert(key);
+            map.put_weighted_with(
+                key,
+                step,
+                bytes,
+                |_, _| false,
+                |gone, _| {
+                    copy.remove(&gone);
+                },
+            );
+            let held: HashSet<u16> = map.iter().map(|(key, _)| *key).collect();
+            assert_eq!(copy, held, "맵을 떠난 항목을 알리지 않았습니다");
+        }
+    }
+
+    #[test]
+    /// Uses only the caller sees keep an entry one more round, as in `evict_with`.
+    fn put_weighted_with_counts_the_callers_uses() {
+        let mut map = BoundedMap::new(2);
+        map.put(1u32, 1u32);
+        map.put(2, 2);
+        let mut gone = Vec::new();
+        map.put_weighted_with(3, 3, UNIT, |key, _| *key == 1, |key, _| gone.push(key));
+        assert_eq!(
+            gone,
+            [2],
+            "쓰인 항목 대신 쓰이지 않은 항목을 내보내야 합니다"
         );
     }
 }

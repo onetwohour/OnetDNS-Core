@@ -22,7 +22,7 @@ pub use wire::{Reader, Writer};
 
 /// What an allocation of `bytes` takes from the heap: allocators round it up to 16 bytes and add a
 /// header.
-pub(crate) fn heap_block(bytes: usize) -> usize {
+pub fn heap_block(bytes: usize) -> usize {
     match bytes {
         0 => 0,
         _ => bytes.next_multiple_of(16) + 16,

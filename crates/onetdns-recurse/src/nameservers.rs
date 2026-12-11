@@ -12,18 +12,35 @@ use crate::walk::IterationState;
 use crate::{RecurseError, Recursor};
 
 pub(crate) struct NsAddrEntry {
-    addrs: Vec<IpAddr>,
+    addrs: Box<[IpAddr]>,
     pub(crate) lifetime: TtlLifetime,
+}
+
+impl NsAddrEntry {
+    /// Bytes the entry holds in memory, itself and its allocation.
+    fn footprint(&self) -> usize {
+        let addrs = self.addrs.len() * std::mem::size_of::<IpAddr>();
+        std::mem::size_of::<Self>() + onetdns_proto::heap_block(addrs)
+    }
 }
 
 pub(crate) const NS_ADDR_CACHE_MAX: usize = 4_096;
 
-/// Keeps an answer packed with addresses from filling the cache.
+/// An answer packed with addresses keeps this many in the cache, rather than being refused for
+/// what it would hold.
 pub(crate) const MAX_CACHED_NS_ADDRS: usize = 64;
 
 pub(crate) struct DelegationEntry {
-    servers: Vec<SocketAddr>,
+    servers: Box<[SocketAddr]>,
     pub(crate) lifetime: TtlLifetime,
+}
+
+impl DelegationEntry {
+    /// Bytes the entry holds in memory, itself and its allocation.
+    fn footprint(&self) -> usize {
+        let servers = self.servers.len() * std::mem::size_of::<SocketAddr>();
+        std::mem::size_of::<Self>() + onetdns_proto::heap_block(servers)
+    }
 }
 
 pub(crate) const DELEGATION_CACHE_MAX: usize = 4_096;
@@ -201,7 +218,7 @@ impl Recursor {
                     .lifetime
                     .remaining_secs(now)
                     .expect("A live TTL must have time remaining");
-                Some((entry.addrs.clone(), remaining))
+                Some((entry.addrs.to_vec(), remaining))
             }
             Some(_) => {
                 cache.pop(key);
@@ -220,13 +237,14 @@ impl Recursor {
         if ttl == 0 {
             return;
         }
-        self.ns_addr_cache.lock(&key).put(
-            key,
-            NsAddrEntry {
-                addrs,
-                lifetime: TtlLifetime::new(ttl),
-            },
-        );
+        let entry = NsAddrEntry {
+            addrs: addrs.into_boxed_slice(),
+            lifetime: TtlLifetime::new(ttl),
+        };
+        let bytes = key.len() + entry.footprint();
+        self.ns_addr_cache
+            .lock(&key)
+            .put_weighted(key, entry, bytes);
     }
 
     /// Deeper means fewer steps left. DS is parent data, so for DS a cut at `qname` itself is
@@ -250,7 +268,7 @@ impl Recursor {
             let mut cache = self.deleg_cache.lock_hashed(hash);
             match cache.get_hashed(hash, key) {
                 Some(entry) if entry.lifetime.is_live(now) => {
-                    return Some((qname.suffix(k), entry.servers.clone()));
+                    return Some((qname.suffix(k), entry.servers.to_vec()));
                 }
                 Some(_) => {
                     cache.pop(key);
@@ -270,7 +288,7 @@ impl Recursor {
         let mut cache = self.deleg_cache.lock_hashed(hash);
         let now = cache_now_millis();
         match cache.get_hashed(hash, key) {
-            Some(entry) if entry.lifetime.is_live(now) => Some(entry.servers.clone()),
+            Some(entry) if entry.lifetime.is_live(now) => Some(entry.servers.to_vec()),
             Some(_) => {
                 cache.pop(key);
                 None
@@ -292,13 +310,12 @@ impl Recursor {
             return;
         }
         let key = zone.canonical_key();
-        self.deleg_cache.lock(&key).put(
-            key,
-            DelegationEntry {
-                servers,
-                lifetime: TtlLifetime::new(ttl),
-            },
-        );
+        let entry = DelegationEntry {
+            servers: servers.into_boxed_slice(),
+            lifetime: TtlLifetime::new(ttl),
+        };
+        let bytes = key.len() + entry.footprint();
+        self.deleg_cache.lock(&key).put_weighted(key, entry, bytes);
     }
 
     /// Called when an attempt from a cached delegation fails. Which step is stale is unknown, so

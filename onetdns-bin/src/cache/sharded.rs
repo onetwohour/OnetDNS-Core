@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use onetdns_core::{BoundedMap, KeyCounts, Sharded, SnapshotCell};
 
+use super::store::ENTRY_ALLOWANCE;
+
 /// Capacity per shard of a `ReadMostly` while it has fewer than the maximum.
 const READ_MOSTLY_PER_SHARD: usize = 256;
 
@@ -247,8 +249,9 @@ impl<V> ReadMostly<V> {
     }
 }
 
-/// A `ReadMostly` of at most `capacity` keys. A read marks its entry used without a lock, writing
-/// only the first time after each eviction pass, and eviction gives a used entry another round, as
+/// A `ReadMostly` of at most `capacity` values taken from answers, charged their memory as the
+/// response cache charges its entries. A read marks its entry used without a lock, writing only the
+/// first time after each eviction pass, and eviction gives a used entry another round, as
 /// `BoundedMap` does for the reads it sees.
 pub(crate) struct BoundedReadMostly<V> {
     map: ReadMostly<Marked<V>>,
@@ -266,7 +269,7 @@ impl<V> BoundedReadMostly<V> {
         let capacity = capacity.max(1);
         Self {
             map: ReadMostly::new(capacity),
-            order: Sharded::maps(capacity),
+            order: Sharded::weighted_maps(capacity, ENTRY_ALLOWANCE),
         }
     }
 
@@ -279,21 +282,29 @@ impl<V> BoundedReadMostly<V> {
         })
     }
 
-    pub(crate) fn insert(&self, key: &[u8], value: V) {
+    /// Charges the entry its key and the `bytes` its value holds. Readers see the value only once
+    /// the order has taken it.
+    pub(crate) fn insert(&self, key: &[u8], value: V, bytes: usize) {
         let mut order = self.order.lock(key);
-        if !order.contains_key(key) && order.len() >= order.cap() {
-            let map = &self.map;
-            let evicted = order.evict_with(|stored, _| {
-                map.with(stored, |entry| entry.used.swap(false, Ordering::Relaxed))
+        let map = &self.map;
+        let mut taken = true;
+        order.put_weighted_with(
+            key.into(),
+            (),
+            key.len() + bytes,
+            |held, ()| {
+                map.with(held, |entry| entry.used.swap(false, Ordering::Relaxed))
                     .unwrap_or(false)
-            });
-            if let Some((evicted, ())) = evicted {
-                self.map.remove(&evicted);
-            }
+            },
+            |gone, ()| {
+                taken &= *gone != *key;
+                map.remove(&gone);
+            },
+        );
+        if taken {
+            let used = AtomicBool::new(false);
+            map.insert(key, Arc::new(Marked { value, used }));
         }
-        order.put(key.into(), ());
-        let used = AtomicBool::new(false);
-        self.map.insert(key, Arc::new(Marked { value, used }));
     }
 
     #[cfg(test)]
@@ -425,10 +436,10 @@ mod tests {
     fn a_bounded_map_keeps_what_reads_use() {
         let map = BoundedReadMostly::new(64);
         let hot = u32::MAX.to_be_bytes();
-        map.insert(&hot, u32::MAX);
+        map.insert(&hot, u32::MAX, 0);
         for key in 0..4_096u32 {
             assert_eq!(map.with(&hot, |value| *value), Some(u32::MAX));
-            map.insert(&key.to_be_bytes(), key);
+            map.insert(&key.to_be_bytes(), key, 0);
             assert!(map.len() <= 64, "상한을 넘었습니다: {}", map.len());
         }
         assert_eq!(
@@ -437,5 +448,53 @@ mod tests {
             "계속 읽히는 항목이 새로 쓰인 항목들에 밀려났습니다"
         );
         assert_eq!(map.with(&0u32.to_be_bytes(), |value| *value), None);
+    }
+
+    #[test]
+    /// Values from a hostile zone can be far larger than an answer, so each is charged what it holds
+    /// and the map holds no more than its count of answers would.
+    fn a_bounded_map_charges_what_values_hold() {
+        let map = BoundedReadMostly::new(64);
+        let heavy = 6 * ENTRY_ALLOWANCE;
+        for key in 0..4_096u32 {
+            map.insert(&key.to_be_bytes(), key, heavy);
+        }
+        assert!(
+            map.len() <= 64 * ENTRY_ALLOWANCE / heavy,
+            "무거운 값이 예산을 넘게 남았습니다: {}",
+            map.len()
+        );
+
+        let refused = u32::MAX.to_be_bytes();
+        map.insert(&refused, 0, 64 * ENTRY_ALLOWANCE);
+        assert_eq!(
+            map.with(&refused, |value| *value),
+            None,
+            "저장하지 않은 값이 읽기 쪽에 남았습니다"
+        );
+        map.insert(&refused, 1, 0);
+        map.insert(&refused, 2, 64 * ENTRY_ALLOWANCE);
+        assert_eq!(
+            map.with(&refused, |value| *value),
+            None,
+            "너무 무거운 값으로 덮어쓴 키에 옛 값이 남았습니다"
+        );
+    }
+
+    #[test]
+    /// A key can be as long as a name, so it is charged along with its value.
+    fn a_bounded_map_charges_the_key_too() {
+        let map = BoundedReadMostly::new(64);
+        let value = ENTRY_ALLOWANCE - 100;
+        let mut key = [b'k'; 250];
+        for index in 0..4_096u32 {
+            key[..4].copy_from_slice(&index.to_be_bytes());
+            map.insert(&key, index, value);
+        }
+        assert!(
+            map.len() * (key.len() + value) <= 64 * ENTRY_ALLOWANCE,
+            "긴 키를 매기지 않았습니다: {}",
+            map.len()
+        );
     }
 }

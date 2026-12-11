@@ -25,7 +25,7 @@ fn ns_addr_cache_reuses_until_expiry() {
         rec.ns_addr_cache.lock(&key).put(
             key,
             NsAddrEntry {
-                addrs: vec![ip],
+                addrs: [ip].into(),
                 lifetime: TtlLifetime::expired(),
             },
         );
@@ -217,11 +217,60 @@ fn delegation_cache_deepest_evict_and_expiry() {
     rec.deleg_cache.lock(&key).put(
         key,
         DelegationEntry {
-            servers: com_srv.clone(),
+            servers: com_srv.clone().into(),
             lifetime: TtlLifetime::expired(),
         },
     );
     assert!(rec.deleg_cached(&com).is_none());
+}
+
+#[test]
+/// A referral or an address answer can carry a thousand addresses under a long name. The caches
+/// keep a part of them and charge each entry what it holds.
+fn server_caches_charge_what_they_keep() {
+    let cap = 64;
+    let budget = cap * usize::from(onetdns_forward::UPSTREAM_UDP_PAYLOAD);
+    let rec = Recursor::new(vec![], Duration::from_secs(1)).with_ns_cache_max(cap);
+    let addrs: Vec<IpAddr> = (0..1_000u32)
+        .map(|host| IpAddr::V4(Ipv4Addr::from(host)))
+        .collect();
+    let servers: Vec<SocketAddr> = addrs
+        .iter()
+        .map(|addr| SocketAddr::new(*addr, 53))
+        .collect();
+    let label = "a".repeat(63);
+    let zone = |index: usize| Name::from_str(&format!("z{index}.{label}.{label}.{label}")).unwrap();
+    for index in 0..256 {
+        rec.deleg_store(&zone(index), &servers, 300);
+        rec.ns_addr_store(zone(index).canonical_key(), addrs.clone(), 300);
+    }
+    let last = zone(255);
+    assert_eq!(
+        rec.deleg_cached(&last).map(|servers| servers.len()),
+        Some(MAX_CACHED_NS_ADDRS),
+        "주소가 많은 위임을 잘라서 담지 않았습니다"
+    );
+    assert_eq!(
+        rec.ns_addr_cached(&last.canonical_key())
+            .map(|addrs| addrs.len()),
+        Some(MAX_CACHED_NS_ADDRS),
+        "주소가 많은 답을 잘라서 담지 않았습니다"
+    );
+
+    // Each entry holds at least its name and the addresses it keeps.
+    let name = zone(0).canonical_key().len();
+    let held = |lens: &mut dyn Iterator<Item = usize>| lens.sum::<usize>();
+    let delegations = held(&mut rec.deleg_cache.each().map(|shard| shard.len()));
+    let addresses = held(&mut rec.ns_addr_cache.each().map(|shard| shard.len()));
+    let kept = |size: usize| name + MAX_CACHED_NS_ADDRS * size;
+    assert!(
+        delegations * kept(std::mem::size_of::<SocketAddr>()) <= budget,
+        "위임이 예산을 넘게 남았습니다: {delegations}"
+    );
+    assert!(
+        addresses * kept(std::mem::size_of::<IpAddr>()) <= budget,
+        "서버 주소가 예산을 넘게 남았습니다: {addresses}"
+    );
 }
 
 #[test]

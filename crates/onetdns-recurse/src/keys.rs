@@ -20,6 +20,15 @@ pub(crate) struct DnskeyEntry {
     pub(crate) lifetime: TtlLifetime,
 }
 
+impl DnskeyEntry {
+    /// Bytes the entry holds in memory, itself and its allocations.
+    fn footprint(&self) -> usize {
+        let records = self.records.iter().map(Record::footprint);
+        let signatures = self.signatures.iter().map(onetdns_dnssec::Rrsig::footprint);
+        std::mem::size_of::<Self>() + records.sum::<usize>() + signatures.sum::<usize>()
+    }
+}
+
 pub(crate) const DNSKEY_CACHE_MAX: usize = 4_096;
 
 #[derive(Clone)]
@@ -28,6 +37,17 @@ pub(crate) struct ValidatedKeyEntry {
     trust: ZoneTrust,
     anchors: std::sync::Arc<Vec<onetdns_dnssec::Ds>>,
     lifetime: TtlLifetime,
+}
+
+impl ValidatedKeyEntry {
+    /// Bytes the entry holds in memory. Every entry shares the anchors, so they are not counted.
+    fn footprint(&self) -> usize {
+        let keys = match &self.trust {
+            ZoneTrust::Secure(keys) => keys.iter().map(onetdns_dnssec::Dnskey::footprint).sum(),
+            ZoneTrust::Insecure => 0,
+        };
+        std::mem::size_of::<Self>() + keys
+    }
 }
 
 #[derive(Clone)]
@@ -266,14 +286,13 @@ impl Recursor {
         if ttl == 0 {
             return;
         }
-        self.dnskey_cache.lock(&key).put(
-            key,
-            DnskeyEntry {
-                records,
-                signatures,
-                lifetime: TtlLifetime::new(ttl),
-            },
-        );
+        let entry = DnskeyEntry {
+            records,
+            signatures,
+            lifetime: TtlLifetime::new(ttl),
+        };
+        let bytes = key.len() + entry.footprint();
+        self.dnskey_cache.lock(&key).put_weighted(key, entry, bytes);
     }
 
     pub(crate) fn validated_keys_cached(
@@ -321,14 +340,15 @@ impl Recursor {
         if ttl == 0 {
             return;
         }
-        self.validated_keys.lock(&zone_key).put(
-            zone_key,
-            ValidatedKeyEntry {
-                trust,
-                anchors,
-                lifetime: TtlLifetime::new(ttl),
-            },
-        );
+        let entry = ValidatedKeyEntry {
+            trust,
+            anchors,
+            lifetime: TtlLifetime::new(ttl),
+        };
+        let bytes = zone_key.len() + entry.footprint();
+        self.validated_keys
+            .lock(&zone_key)
+            .put_weighted(zone_key, entry, bytes);
     }
 
     pub(crate) fn cached_chain_trust(&self, chain: &[ZoneStep]) -> Option<ZoneTrust> {

@@ -23,6 +23,13 @@ struct StaleEntry {
     original_ttl: Duration,
 }
 
+impl StaleEntry {
+    /// Bytes the entry holds in memory, itself and the response.
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<Self>() + self.response.footprint()
+    }
+}
+
 /// Keyed like the response cache below it.
 type StaleKey = FlightKey;
 type StaleStore = Arc<Sharded<BoundedMap<StaleKey, StaleEntry>>>;
@@ -150,7 +157,7 @@ impl ServeStaleLayer {
         let cap = cap.max(1);
         ServeStaleLayer {
             inner,
-            store: Arc::new(Sharded::maps(cap)),
+            store: Arc::new(Sharded::weighted_maps(cap, crate::cache::ENTRY_ALLOWANCE)),
             max_stale,
             min_ttl,
             max_ttl,
@@ -229,16 +236,15 @@ impl ServeStaleLayer {
         let now = Instant::now();
         let fresh_until = now + Duration::from_secs(u64::from(ttl));
         let stale_until = fresh_until + max_stale;
-        store.lock(key.as_slice()).put(
-            key,
-            StaleEntry {
-                response: Arc::new(stored),
-                inserted: now,
-                fresh_until,
-                stale_until,
-                original_ttl: Duration::from_secs(u64::from(ttl)),
-            },
-        );
+        let entry = StaleEntry {
+            response: Arc::new(stored),
+            inserted: now,
+            fresh_until,
+            stale_until,
+            original_ttl: Duration::from_secs(u64::from(ttl)),
+        };
+        let bytes = key.as_slice().len() + entry.footprint();
+        store.lock(key.as_slice()).put_weighted(key, entry, bytes);
     }
 
     fn store_answer(&self, request: &Message, key: StaleKey, answer: &Message) {
@@ -850,6 +856,42 @@ mod tests {
         );
         assert!(layer.cached(c_key.as_slice()).is_some());
         assert_eq!(stored(&layer), 2);
+    }
+
+    #[test]
+    /// An authority can put thousands of records in one answer, so the store charges each answer
+    /// what it holds and keeps no more than its count of datagram-sized answers would.
+    fn serve_stale_store_charges_what_answers_hold() {
+        const RECORDS: u32 = 40;
+        let cap = 64;
+        let layer = ServeStaleLayer::new(
+            Mock::new(1, ResponseCode::NoError.0),
+            Duration::from_secs(3600),
+            cap,
+            0,
+            86_400,
+            30,
+            false,
+            None,
+            false,
+        );
+        for index in 0..1_024u32 {
+            let request = query(&format!("n{index}.test"), RecordType::A);
+            let name = request.questions[0].name.clone();
+            let records = (0..RECORDS)
+                .map(|host| Record::new(name.clone(), 300, RData::A(Ipv4Addr::from(host))))
+                .collect();
+            let answer = answer_message(request.header.id, name, RecordType::A, records);
+            layer.store_answer(&request, key(&request), &answer);
+        }
+        // Each answer holds at least its records, whatever else it costs.
+        let least = RECORDS as usize * std::mem::size_of::<Record>();
+        let held = stored(&layer);
+        assert!(held > 0, "예산 안에 드는 응답도 저장하지 않았습니다");
+        assert!(
+            held * least <= cap * crate::cache::ENTRY_ALLOWANCE,
+            "무거운 응답이 예산을 넘게 남았습니다: {held}"
+        );
     }
 
     #[test]
