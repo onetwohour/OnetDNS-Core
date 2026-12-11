@@ -356,6 +356,48 @@ fn stale_success_response_cannot_regress_peer_progress() {
 }
 
 #[test]
+/// Kept, its progress would send each heartbeat one batch and then jump past the follower's log.
+fn a_follower_that_lost_its_log_catches_up_without_waiting_for_heartbeats() {
+    let mut node = RaftNode::new(1, vec![1, 2, 3], Config::default());
+    node.role = Role::Leader;
+    node.current_term = 1;
+    node.log = Log::stored(
+        (1..=3)
+            .map(|index| LogEntry {
+                term: 1,
+                index,
+                data: vec![1; TEST_MAX_ENTRY_BYTES],
+            })
+            .collect(),
+    );
+    let peer = node.peer_mut(2).unwrap();
+    (peer.matched, peer.next) = (3, 4);
+    let mut answer = |success, match_index| match node
+        .handle_append_resp(2, 1, success, match_index)
+        .as_slice()
+    {
+        [Output {
+            msg: Msg::AppendEntries { prev_log_index, .. },
+            ..
+        }] => Some(*prev_log_index),
+        [] => None,
+        output => panic!("{output:?}"),
+    };
+
+    assert_eq!(answer(false, 0), Some(0));
+    for taken in 1..=2 {
+        assert_eq!(
+            answer(true, taken),
+            Some(taken),
+            "다음 묶음은 하트비트를 기다리지 않고 받은 곳 다음부터 보내야 합니다"
+        );
+    }
+    assert_eq!(answer(true, 3), None);
+    let peer = node.peer(2).unwrap();
+    assert_eq!((peer.matched, peer.next), (3, 4));
+}
+
+#[test]
 fn malformed_appends_leave_the_log_alone() {
     let entry = |index, len| LogEntry {
         term: 1,

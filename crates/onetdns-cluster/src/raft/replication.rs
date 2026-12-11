@@ -165,7 +165,8 @@ impl RaftNode {
     }
 
     /// On success moves the follower's progress forward and recomputes the commit index. A follower
-    /// that took nothing new waits for the next heartbeat.
+    /// that took nothing new waits for the next heartbeat. One that refuses with fewer entries than
+    /// it acknowledged lost its log with its state file, and its progress starts over.
     pub(super) fn handle_append_resp(
         &mut self,
         from: NodeId,
@@ -187,6 +188,9 @@ impl RaftNode {
             peer.next = peer.matched.saturating_add(1);
             peer.matched > known && peer.matched < last
         } else {
+            if match_index < peer.matched {
+                peer.matched = 0;
+            }
             peer.next = match_index.saturating_add(1).min(peer.next - 1).max(1);
             true
         };
