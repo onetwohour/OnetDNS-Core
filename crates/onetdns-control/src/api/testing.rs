@@ -444,6 +444,17 @@ pub(super) fn call(st: &AppState, m: &str, p: &str, tok: &str, body: &str) -> (u
     (status_code(s), String::from_utf8(b).expect("텍스트 응답"))
 }
 
+pub(super) fn test_certificate() -> Arc<onetdns_tls::ServerConfig> {
+    let ck = rcgen::generate_simple_self_signed(vec!["admin.example.com".to_string()]).unwrap();
+    Arc::new(
+        onetdns_tls::ServerConfig::from_pkcs8(
+            ck.cert.der().as_ref().to_vec(),
+            &ck.key_pair.serialize_der(),
+        )
+        .unwrap(),
+    )
+}
+
 /// If the test client dies on a failed assertion, no connection comes; without a deadline the
 /// test would hang instead of failing.
 pub(super) fn accept_before_deadline(

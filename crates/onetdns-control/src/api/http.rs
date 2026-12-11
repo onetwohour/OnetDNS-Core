@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
 
@@ -14,7 +14,7 @@ use super::controls::FilterApply;
 use super::failures::record_control_error;
 use super::login::{handle_auth, handle_login, handle_logout, handle_setup};
 use super::route::route;
-use super::serve::ConnectionEnd;
+use super::serve::{ConnectionEnd, CONTROL_WRITE_TIMEOUT_SECS};
 use super::websocket::handle_dashboard_websocket;
 use super::AppState;
 
@@ -634,6 +634,7 @@ pub(super) fn write_simple(
         control_security_headers(),
         body.len()
     );
+    stream.set_write_deadline(Instant::now() + Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS));
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
@@ -660,6 +661,23 @@ mod tests {
     use crate::api::testing::{
         exchange, handle_conn, hash_eventually, login_eventually, raw_control_request, test_state,
     };
+
+    #[test]
+    /// However many writes a response takes, a client reading slowly cannot hold it past the limit.
+    fn a_response_has_until_the_write_limit_to_go_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let stream = SharedTcp::new(server);
+        let limit = Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS);
+        let before = Instant::now();
+        write_simple(stream.clone(), "200 OK", "text/plain", "", "x").unwrap();
+        let deadline = stream.write_deadline().expect("응답에 쓰기 기한이 없음");
+        assert!(
+            deadline >= before + limit && deadline <= Instant::now() + limit,
+            "응답 쓰기 기한이 상한과 다름"
+        );
+    }
 
     #[test]
     /// Ambiguous body framing is what request smuggling exploits.

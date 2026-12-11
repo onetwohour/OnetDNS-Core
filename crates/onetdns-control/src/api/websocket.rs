@@ -11,7 +11,7 @@ use super::audit::audit_actor;
 use super::caller::Caller;
 use super::failures::record_control_error;
 use super::http::write_simple;
-use super::serve::{ConnectionEnd, CONTROL_CONNECTION_STACK_BYTES};
+use super::serve::{ConnectionEnd, CONTROL_CONNECTION_STACK_BYTES, CONTROL_WRITE_TIMEOUT_SECS};
 use super::stats::{event_json, metrics_only_json, stats_history_json, top_json};
 use super::AppState;
 
@@ -453,6 +453,9 @@ fn ws_write_frame(stream: &mut SharedTcp, opcode: u8, payload: &[u8]) -> std::io
             header.extend_from_slice(&(length as u64).to_be_bytes());
         }
     }
+    stream.set_write_deadline(
+        std::time::Instant::now() + std::time::Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS),
+    );
     stream.write_all(&header)?;
     stream.write_all(payload)?;
     stream.flush()
@@ -548,6 +551,25 @@ mod tests {
 
     use crate::api::testing::{accept_before_deadline, handle_conn, test_state};
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
+
+    #[test]
+    /// A dashboard stays open for hours, so each frame gets the write limit from when it starts.
+    fn every_frame_has_until_the_write_limit_to_go_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut stream = SharedTcp::new(server);
+        let limit = Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS);
+        ws_write_text(&mut stream, "first").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let before = Instant::now();
+        ws_write_text(&mut stream, "second").unwrap();
+        let deadline = stream.write_deadline().expect("프레임에 쓰기 기한이 없음");
+        assert!(
+            deadline >= before + limit && deadline <= Instant::now() + limit,
+            "프레임마다 쓰기 기한을 새로 정하지 않음"
+        );
+    }
 
     #[test]
     /// Control tokens are API-only: they must not become browser credentials, yet API clients

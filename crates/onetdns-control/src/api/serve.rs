@@ -22,8 +22,8 @@ use super::AppState;
 pub(super) const CONTROL_CONNECTION_STACK_BYTES: usize = 1024 * 1024;
 /// For the whole request, not each read.
 pub(super) const CONTROL_READ_TIMEOUT_SECS: u64 = 15;
-/// For the whole response, not each write.
-const CONTROL_WRITE_TIMEOUT_SECS: u64 = 30;
+/// For the whole response, not each write; a WebSocket gets it per frame.
+pub(super) const CONTROL_WRITE_TIMEOUT_SECS: u64 = 30;
 
 /// How long a stopped listener waits for requests still arriving.
 const CONTROL_DRAIN_GRACE_SECS: u64 = 5;
@@ -569,7 +569,9 @@ mod tests {
     use crate::api::controls::Controls;
     use crate::api::failures::control_error_count;
     use crate::api::http::SECURE_SESSION_COOKIE;
-    use crate::api::testing::{accept_before_deadline, proxied_policy, test_state};
+    use crate::api::testing::{
+        accept_before_deadline, proxied_policy, test_certificate, test_state,
+    };
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
     #[test]
@@ -609,17 +611,6 @@ mod tests {
 
         shutdown.store(true, Ordering::Relaxed);
         server.join().unwrap();
-    }
-
-    fn test_certificate() -> Arc<onetdns_tls::ServerConfig> {
-        let ck = rcgen::generate_simple_self_signed(vec!["admin.example.com".to_string()]).unwrap();
-        Arc::new(
-            onetdns_tls::ServerConfig::from_pkcs8(
-                ck.cert.der().as_ref().to_vec(),
-                &ck.key_pair.serialize_der(),
-            )
-            .unwrap(),
-        )
     }
 
     #[test]

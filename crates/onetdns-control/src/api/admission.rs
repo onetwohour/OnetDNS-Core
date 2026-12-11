@@ -25,9 +25,15 @@ pub(super) struct SharedTcp {
 /// The socket itself, below any TLS layer.
 #[derive(Clone)]
 enum RawTcp {
-    Socket(Arc<TcpStream>),
+    Socket(Arc<Socket>),
     /// An HTTP/2 request relayed by DoH: reads return EOF and writes are collected.
     Relayed(Arc<Relayed>),
+}
+
+/// The write deadline lives with the socket, so the writes the TLS layer makes keep it too.
+struct Socket {
+    stream: TcpStream,
+    write_deadline: Mutex<Option<Instant>>,
 }
 
 pub(super) struct Relayed {
@@ -39,7 +45,7 @@ pub(super) struct Relayed {
 impl Read for RawTcp {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
-            Self::Socket(stream) => (&**stream).read(buf),
+            Self::Socket(socket) => (&socket.stream).read(buf),
             Self::Relayed(_) => Ok(0),
         }
     }
@@ -48,7 +54,14 @@ impl Read for RawTcp {
 impl Write for RawTcp {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Self::Socket(stream) => (&**stream).write(buf),
+            Self::Socket(socket) => {
+                let deadline = *socket.write_deadline.lock_recover();
+                if let Some(deadline) = deadline {
+                    let left = onetdns_core::tcp::time_left(deadline)?;
+                    socket.stream.set_write_timeout(Some(left))?;
+                }
+                (&socket.stream).write(buf)
+            }
             Self::Relayed(relayed) => {
                 relayed.response.lock_recover().extend_from_slice(buf);
                 Ok(buf.len())
@@ -58,7 +71,7 @@ impl Write for RawTcp {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Self::Socket(stream) => (&**stream).flush(),
+            Self::Socket(socket) => (&socket.stream).flush(),
             Self::Relayed(_) => Ok(()),
         }
     }
@@ -67,7 +80,10 @@ impl Write for RawTcp {
 impl SharedTcp {
     pub(super) fn new(stream: TcpStream) -> Self {
         Self {
-            socket: RawTcp::Socket(Arc::new(stream)),
+            socket: RawTcp::Socket(Arc::new(Socket {
+                stream,
+                write_deadline: Mutex::new(None),
+            })),
             tls: None,
         }
     }
@@ -103,7 +119,22 @@ impl SharedTcp {
 
     fn socket(&self) -> Option<&TcpStream> {
         match &self.socket {
-            RawTcp::Socket(stream) => Some(stream),
+            RawTcp::Socket(socket) => Some(&socket.stream),
+            RawTcp::Relayed(_) => None,
+        }
+    }
+
+    /// From now on, writes through any handle of this connection, TLS included, end by `deadline`.
+    pub(super) fn set_write_deadline(&self, deadline: Instant) {
+        if let RawTcp::Socket(socket) = &self.socket {
+            *socket.write_deadline.lock_recover() = Some(deadline);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_deadline(&self) -> Option<Instant> {
+        match &self.socket {
+            RawTcp::Socket(socket) => *socket.write_deadline.lock_recover(),
             RawTcp::Relayed(_) => None,
         }
     }
@@ -117,14 +148,14 @@ impl SharedTcp {
 
     pub(super) fn peer_addr(&self) -> std::io::Result<SocketAddr> {
         match &self.socket {
-            RawTcp::Socket(stream) => stream.peer_addr(),
+            RawTcp::Socket(socket) => socket.stream.peer_addr(),
             RawTcp::Relayed(relayed) => Ok(relayed.peer),
         }
     }
 
     pub(super) fn local_addr(&self) -> std::io::Result<SocketAddr> {
         match &self.socket {
-            RawTcp::Socket(stream) => stream.local_addr(),
+            RawTcp::Socket(socket) => socket.stream.local_addr(),
             RawTcp::Relayed(relayed) => Ok(relayed.local),
         }
     }
@@ -550,6 +581,96 @@ mod tests {
         server.read_exact(&mut byte).unwrap();
         assert_eq!(byte, *b"x");
         clone.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+
+    #[test]
+    fn a_write_after_its_deadline_fails_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut writer = SharedTcp::new(server);
+        writer.set_write_deadline(Instant::now() + Duration::from_secs(10));
+        writer.write_all(b"in time").unwrap();
+        writer.set_write_deadline(Instant::now());
+        let late = writer.write_all(b"late");
+        assert!(
+            matches!(&late, Err(error) if error.kind() == std::io::ErrorKind::TimedOut),
+            "기한이 지난 쓰기가 성공함: {late:?}"
+        );
+    }
+
+    /// Windows loopback takes even 64 MiB into its buffers at once, so a writer never waits on a
+    /// slow reader there.
+    #[cfg(unix)]
+    mod slow_reader {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::api::testing::test_certificate;
+
+        /// Reads 256 KiB every 25 ms until `done`: often enough that no single write waits long,
+        /// slowly enough that a 64 MiB response takes seconds. Only a deadline on the whole
+        /// response ends it in time.
+        fn read_slowly(mut peer: TcpStream, done: Arc<AtomicBool>) {
+            let mut chunk = vec![0u8; 256 * 1024];
+            while !done.load(Ordering::Relaxed) && matches!(peer.read(&mut chunk), Ok(1..)) {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        fn assert_write_ends_by_its_deadline(mut writer: SharedTcp, done: &AtomicBool) {
+            let started = Instant::now();
+            writer.set_write_deadline(started + Duration::from_millis(500));
+            let written = writer.write_all(&vec![0u8; 64 * 1024 * 1024]);
+            let took = started.elapsed();
+            done.store(true, Ordering::Relaxed);
+            assert!(
+                written.is_err() && took < Duration::from_secs(3),
+                "기한이 지나도 응답을 계속 씀: {written:?}, {took:?}"
+            );
+        }
+
+        #[test]
+        fn a_response_write_ends_by_its_deadline_however_the_client_reads() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let reader_done = done.clone();
+            let reader = std::thread::spawn(move || read_slowly(client, reader_done));
+            assert_write_ends_by_its_deadline(SharedTcp::new(server), &done);
+            reader.join().unwrap();
+        }
+
+        #[test]
+        /// The TLS layer writes a whole response in one call, a record at a time; every record
+        /// still ends by the deadline.
+        fn a_tls_response_write_ends_by_its_deadline_too() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let client_done = done.clone();
+            let client = std::thread::spawn(move || {
+                let mut tcp = TcpStream::connect(addr).unwrap();
+                let config = onetdns_tls::ClientConfig {
+                    server_name: "admin.example.com".to_string(),
+                    verify_name: true,
+                    roots: None,
+                    insecure_verifier: Some(
+                        onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(
+                        ),
+                    ),
+                    ..Default::default()
+                };
+                onetdns_tls::client_handshake(&mut tcp, &config).expect("TLS 핸드셰이크");
+                read_slowly(tcp, client_done);
+            });
+            let (mut server, _) = listener.accept().unwrap();
+            let conn = onetdns_tls::server_handshake(&mut server, &test_certificate())
+                .expect("TLS 핸드셰이크");
+            assert_write_ends_by_its_deadline(SharedTcp::new(server).with_tls(conn, &[]), &done);
+            client.join().unwrap();
+        }
     }
 
     #[test]
