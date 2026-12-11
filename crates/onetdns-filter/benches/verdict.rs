@@ -1,8 +1,8 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, Transport};
-use onetdns_filter::build_from_str;
+use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, Transport};
+use onetdns_filter::{build_from_str, BlockEngine, EngineParts, RpzNameRule};
 use onetdns_proto::{Name, RecordType};
 
 fn make_block_text(n: usize, regexes: bool) -> String {
@@ -28,25 +28,28 @@ fn client() -> ClientInfo {
     }
 }
 
-fn measure(label: &str, eng: &onetdns_filter::BlockEngine, names: &[Name], cl: &ClientInfo) {
-    let run_once = || {
+fn measure(label: &str, eng: &BlockEngine, names: &[Name], cl: &ClientInfo) {
+    time(label, names.len(), || {
         for n in names {
             black_box(eng.verdict(black_box(n), RecordType::A, cl));
         }
-    };
+    });
+}
 
-    for _ in 0..(12_000 / names.len()).max(1) {
+/// Repeats `run_once`, which asks `per_run` queries, and prints the cost of one query.
+fn time(label: &str, per_run: usize, run_once: impl Fn()) {
+    for _ in 0..(12_000 / per_run).max(1) {
         run_once();
     }
 
-    let iters = (1_200_000 / names.len()).max(1);
+    let iters = (1_200_000 / per_run).max(1);
     let start = Instant::now();
     for _ in 0..iters {
         run_once();
     }
     let elapsed = start.elapsed();
 
-    let total = iters * names.len();
+    let total = iters * per_run;
     let per_ns = elapsed.as_nanos() as f64 / total as f64;
     let mqps = if per_ns > 0.0 {
         1_000.0 / per_ns
@@ -147,6 +150,27 @@ fn main() {
             &names,
             &cl,
         );
+    }
+
+    // The nameservers of one referral: one under a listed name, one not.
+    let servers = [
+        Name::from_str("a.ns7.bad.example.").unwrap(),
+        Name::from_str("ns1.provider.example.net.").unwrap(),
+    ];
+    for n in [1_000usize, 100_000] {
+        let mut parts = EngineParts::default();
+        parts.rpz_nsdname = (0..n)
+            .filter_map(|i| {
+                RpzNameRule::new(
+                    &format!("ns{i}.bad.example"),
+                    FilterVerdict::Block(BlockResponse::NxDomain),
+                )
+            })
+            .collect();
+        let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
+        time(&format!("rpz_ns_verdict({n} nsdname)"), 1, || {
+            black_box(engine.rpz_ns_verdict(black_box(&servers), &[]));
+        });
     }
 
     // Synthetic `||dNNNNNN.block.test^` lists, one name asked repeatedly per case. The names

@@ -36,6 +36,7 @@ use crate::regex::Regex;
 use client::ClientRuleIndex;
 use pattern::{build_regexes, compile_isolated, RegexMatcher};
 use rewrite::RewriteExceptions;
+use rpz::NsdnameIndex;
 
 #[derive(Debug)]
 /// Immutable once built. Replacing lists builds a new engine and swaps it whole, which is why the
@@ -69,6 +70,7 @@ pub struct BlockEngine {
     rpz_client_ip_nets: NetIndex,
     rpz_ip_nets: NetIndex,
     rpz_nsip_nets: NetIndex,
+    rpz_nsdname: NsdnameIndex,
 
     default_block: BlockResponse,
     clients: Vec<ClientPolicy>,
@@ -140,6 +142,7 @@ impl BlockEngine {
         let rpz_client_ip_nets = nets(&parts.rpz_client_ip);
         let rpz_ip_nets = nets(&parts.rpz_ip);
         let rpz_nsip_nets = nets(&parts.rpz_nsip);
+        let rpz_nsdname = NsdnameIndex::new(&parts.rpz_nsdname);
         Self {
             parts,
             has_verdict_rules,
@@ -162,6 +165,7 @@ impl BlockEngine {
             rpz_client_ip_nets,
             rpz_ip_nets,
             rpz_nsip_nets,
+            rpz_nsdname,
             default_block,
             clients: Vec::new(),
             track_hits: false,

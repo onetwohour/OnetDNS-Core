@@ -1,6 +1,9 @@
 //! Response policy zone rules on addresses and nameservers.
 
+use std::collections::HashMap;
+
 use onetdns_core::{FilterVerdict, IpNet};
+use onetdns_proto::name::MAX_NAME_LEN;
 use onetdns_proto::Name;
 
 use super::BlockEngine;
@@ -25,7 +28,7 @@ impl RpzIpRule {
 }
 
 #[derive(Debug, Clone)]
-/// Nameserver-based RPZ rule.
+/// Nameserver-based RPZ rule. It covers its name and every name under it.
 pub struct RpzNameRule {
     pub(crate) suffix: Name,
     pub verdict: FilterVerdict,
@@ -36,14 +39,33 @@ impl RpzNameRule {
         let suffix = Name::from_str(domain.trim_end_matches('.')).ok()?;
         Some(Self { suffix, verdict })
     }
+}
 
-    pub fn matches(&self, ns: &Name) -> bool {
-        ns.ends_with_ignore_case(&self.suffix)
+/// rpz-nsdname rule positions by lowercase name, so a nameserver looks up only its own name and
+/// its parents. Of two rules on one name, the later stays.
+#[derive(Debug, Default)]
+pub(super) struct NsdnameIndex(HashMap<Name, usize>);
+
+impl NsdnameIndex {
+    pub(super) fn new(rules: &[RpzNameRule]) -> Self {
+        Self(
+            rules
+                .iter()
+                .enumerate()
+                .map(|(at, rule)| (rule.suffix.to_ascii_lower_name().into_owned(), at))
+                .collect(),
+        )
     }
 
-    /// When several match, the more specific wins.
-    fn specificity(&self) -> usize {
-        self.suffix.labels().len()
+    /// The most specific rule covering `ns`, with how many labels its name has.
+    fn most_specific(&self, ns: &Name) -> Option<(usize, usize)> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let labels = ns.num_labels();
+        let mut buf = [0; MAX_NAME_LEN];
+        let mut ancestors = ns.lowercase_ancestors(&mut buf).enumerate();
+        ancestors.find_map(|(dropped, wire)| self.0.get(wire).map(|&at| (labels - dropped, at)))
     }
 }
 
@@ -80,14 +102,9 @@ impl BlockEngine {
         }
         ns_names
             .iter()
-            .flat_map(|name| {
-                self.parts
-                    .rpz_nsdname
-                    .iter()
-                    .filter(move |rule| rule.matches(name))
-            })
-            .max_by_key(|rule| rule.specificity())
-            .map(|rule| rule.verdict.clone())
+            .filter_map(|name| self.rpz_nsdname.most_specific(name))
+            .max_by_key(|&(labels, _)| labels)
+            .map(|(_, at)| self.parts.rpz_nsdname[at].verdict.clone())
     }
 }
 

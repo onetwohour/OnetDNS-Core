@@ -86,8 +86,46 @@ fn rpz_ns_verdict_uses_global_most_specific_rule() {
         ),
         Some(FilterVerdict::Block(BlockResponse::Refused))
     ));
+    for servers in [
+        [name("ns.example."), name("a.evil.example.")],
+        [name("a.evil.example."), name("ns.example.")],
+    ] {
+        assert!(
+            matches!(
+                eng.rpz_ns_verdict(&servers, &[]),
+                Some(FilterVerdict::Block(BlockResponse::Refused))
+            ),
+            "NS 이름의 순서와 상관없이 가장 구체적인 규칙이 이겨야 합니다"
+        );
+    }
+}
+
+#[test]
+fn rpz_nsdname_ignores_case_and_keeps_the_later_rule_on_one_name() {
+    let mut parts = EngineParts::default();
+    for (domain, verdict) in [
+        (
+            "Evil.Example",
+            FilterVerdict::Block(BlockResponse::NxDomain),
+        ),
+        ("evil.example", FilterVerdict::Block(BlockResponse::Refused)),
+        ("EXAMPLE", FilterVerdict::Allow),
+    ] {
+        parts
+            .rpz_nsdname
+            .push(RpzNameRule::new(domain, verdict).unwrap());
+    }
+    let eng = engine_with(parts);
+    assert!(
+        matches!(
+            eng.rpz_ns_verdict(&[name("NS1.EVIL.example.")], &[]),
+            Some(FilterVerdict::Block(BlockResponse::Refused))
+        ),
+        "대소문자만 다른 규칙 중 나중 규칙이 이겨야 합니다"
+    );
     assert!(matches!(
-        eng.rpz_ns_verdict(&[name("ns.example."), name("a.evil.example.")], &[]),
-        Some(FilterVerdict::Block(BlockResponse::Refused))
+        eng.rpz_ns_verdict(&[name("ns.other.EXAMPLE.")], &[]),
+        Some(FilterVerdict::Allow)
     ));
+    assert!(eng.rpz_ns_verdict(&[name("example.net.")], &[]).is_none());
 }

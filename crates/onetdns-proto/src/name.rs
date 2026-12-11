@@ -17,7 +17,7 @@ use crate::ProtoError;
 const MAX_JUMPS: usize = 20;
 
 /// Including length octets and the root label (RFC 1035).
-const MAX_NAME_LEN: usize = 255;
+pub const MAX_NAME_LEN: usize = 255;
 
 /// Entries NameMap::clear keeps for reuse. Compression state is discarded per message; keeping the
 /// capacity left by one pathological message would tie up that memory for the worker's lifetime, so
@@ -344,6 +344,25 @@ impl Name {
         let lowered: Vec<u8> = self.wire.iter().map(|b| b.to_ascii_lowercase()).collect();
         Cow::Owned(Self {
             wire: Arc::from(lowered),
+        })
+    }
+
+    /// This name and then each ancestor down to the root, as lowercase wire forms written into
+    /// `buf`. A map keyed by lowercase names finds each one through `Borrow<[u8]>`.
+    pub fn lowercase_ancestors<'b>(
+        &self,
+        buf: &'b mut [u8; MAX_NAME_LEN],
+    ) -> impl Iterator<Item = &'b [u8]> {
+        let wire = &mut buf[..self.wire.len()];
+        wire.copy_from_slice(&self.wire);
+        wire.make_ascii_lowercase();
+        let wire: &'b [u8] = wire;
+        let mut next = Some(0);
+        std::iter::from_fn(move || {
+            let at = next?;
+            let len = usize::from(wire[at]);
+            next = (len != 0).then_some(at + len + 1);
+            Some(&wire[at..])
         })
     }
 
@@ -1042,6 +1061,26 @@ mod tests {
         let long = Name::from_labels(vec![vec![b'A'; 63]]).unwrap();
         assert_eq!(long.to_ascii_lower_name().to_ascii_lower(), "a".repeat(63));
         assert_eq!(long.to_ascii_lower_name().num_labels(), 1);
+    }
+
+    #[test]
+    fn lowercase_ancestors_finds_lowercase_keys_from_the_name_to_the_root() {
+        let keys: HashMap<Name, usize> = ["www.example.com", "com", ""]
+            .iter()
+            .enumerate()
+            .map(|(at, s)| (Name::from_str(s).unwrap(), at))
+            .collect();
+        let mut buf = [0; MAX_NAME_LEN];
+        let found: Vec<Option<usize>> = Name::from_str("WWW.Example.COM")
+            .unwrap()
+            .lowercase_ancestors(&mut buf)
+            .map(|wire| keys.get(wire).copied())
+            .collect();
+        assert_eq!(found, [Some(0), None, Some(1), Some(2)]);
+
+        let mut buf = [0; MAX_NAME_LEN];
+        let root: Vec<&[u8]> = Name::root().lowercase_ancestors(&mut buf).collect();
+        assert_eq!(root, [&[0u8][..]]);
     }
 
     #[test]
