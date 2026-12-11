@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use onetdns_core::tcp::DeadlineTcp;
-use onetdns_core::BoundedMap;
+use onetdns_core::{BoundedMap, Uptime};
 use onetdns_proto::Message;
 use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsSession, TrustStore};
 
@@ -19,7 +19,8 @@ pub(crate) struct DotConn {
     /// Lives with the connection, so it is not reallocated per query.
     buf: Vec<u8>,
 
-    last_used: Instant,
+    /// Servers drop idle connections in real time, so this counts time spent suspended.
+    last_used: Uptime,
 }
 
 impl DotConn {
@@ -32,7 +33,7 @@ impl DotConn {
             tcp,
             tls,
             buf: Vec::new(),
-            last_used: Instant::now(),
+            last_used: Uptime::now(),
         }
     }
 }
@@ -95,7 +96,7 @@ pub(crate) fn exchange(
                 let conn = p.get_mut(&key).expect("Just inserted");
                 let r = roundtrip(conn, wire, wire_id, request, rt_deadline);
                 if r.is_ok() {
-                    conn.last_used = Instant::now();
+                    conn.last_used = Uptime::now();
                 }
                 (r, conn.tls.take_sessions().pop())
             };

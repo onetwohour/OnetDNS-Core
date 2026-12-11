@@ -4,10 +4,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use onetdns_config::Config;
-use onetdns_core::{MutexExt, SnapshotCell};
+use onetdns_core::{MutexExt, SnapshotCell, Uptime};
 use onetdns_filter::{BlockEngine, SharedFilter};
 
 use super::service_catalog;
@@ -248,7 +248,7 @@ pub(crate) struct FilterState {
     blocklist_resolver: onetdns_http::HostResolver,
     runtime_cfg: Arc<SnapshotCell<Config>>,
     /// When the service catalog is next fetched.
-    services_due: Arc<Mutex<Instant>>,
+    services_due: Arc<Mutex<Uptime>>,
     lists_progress: Arc<Mutex<RefreshProgress>>,
     rpz_progress: Arc<Mutex<RefreshProgress>>,
     /// The stop signal `spawn_refresh` last got; the generation's until then.
@@ -517,13 +517,13 @@ impl FilterState {
             refresh_url_lists,
             blocklist_resolver: blocklist_resolver.clone(),
             runtime_cfg: runtime_cfg.clone(),
-            services_due: Arc::new(Mutex::new(Instant::now())),
+            services_due: Arc::new(Mutex::new(Uptime::now())),
             lists_progress: Arc::new(Mutex::new(RefreshProgress {
-                settled: subscriptions_settled,
+                fetched_at: subscriptions_settled.then(Uptime::now),
                 ..RefreshProgress::default()
             })),
             rpz_progress: Arc::new(Mutex::new(RefreshProgress {
-                settled: all_rpz_cached,
+                fetched_at: all_rpz_cached.then(Uptime::now),
                 urls: cfg.rpz_urls.clone(),
                 ..RefreshProgress::default()
             })),
@@ -574,7 +574,6 @@ impl FilterState {
                     if sleep_or_shutdown(LIST_REFRESH_TICK_SECS, &sd) {
                         break;
                     }
-                    progress.lock_recover().waited(LIST_REFRESH_TICK_SECS);
                 })
                 .with_context(|| "Could not start the URL blocklist refresh thread")?;
             threads.push(("blocklist-refresh", thread));
@@ -641,7 +640,6 @@ impl FilterState {
                     if sleep_or_shutdown(LIST_REFRESH_TICK_SECS, &sd) {
                         break;
                     }
-                    progress.lock_recover().waited(LIST_REFRESH_TICK_SECS);
                 })
                 .with_context(|| "Could not start the RPZ refresh thread")?;
             threads.push(("rpz-refresh", thread));
@@ -668,7 +666,7 @@ impl FilterState {
                             .clients
                             .iter()
                             .any(|client| !client.blocked_services.is_empty());
-                    if !in_use || Instant::now() < *due.lock_recover() {
+                    if !in_use || Uptime::now() < *due.lock_recover() {
                         continue;
                     }
                     let result = service_catalog::refresh(&resolver, cache_dir.as_deref(), &sd);
@@ -679,7 +677,7 @@ impl FilterState {
                         Ok(_) => service_catalog::CHECK_INTERVAL,
                         Err(_) => service_catalog::RETRY_INTERVAL,
                     };
-                    *due.lock_recover() = Instant::now() + wait;
+                    *due.lock_recover() = Uptime::now() + wait;
                     match result {
                         Ok(false) => {}
                         Ok(true) => {
@@ -713,29 +711,25 @@ impl FilterState {
 /// Where a refresh job left off, so a restarted one neither fetches again nor skips a due fetch.
 #[derive(Debug, Default)]
 struct RefreshProgress {
-    /// The lists were fetched once, or found complete in the cache.
-    settled: bool,
+    /// When the lists were last fetched, or found complete in the cache; until then a fetch is due.
+    fetched_at: Option<Uptime>,
     /// `list_generation` the last fetch saw.
     generation: u64,
-    /// Seconds since the last fetch.
-    waited: u64,
     /// RPZ only: the URLs whose texts `rpz_texts` holds.
     urls: Vec<String>,
 }
 
 impl RefreshProgress {
     fn due(&self, generation: u64, period: u64) -> bool {
-        !self.settled || generation != self.generation || (period > 0 && self.waited >= period)
+        self.fetched_at.is_none_or(|at| {
+            generation != self.generation
+                || (period > 0 && at.elapsed() >= Duration::from_secs(period))
+        })
     }
 
     fn fetched(&mut self, generation: u64) {
-        self.settled = true;
+        self.fetched_at = Some(Uptime::now());
         self.generation = generation;
-        self.waited = 0;
-    }
-
-    fn waited(&mut self, secs: u64) {
-        self.waited = self.waited.saturating_add(secs);
     }
 }
 
@@ -839,6 +833,24 @@ mod tests {
     }
 
     #[test]
+    fn lists_are_fetched_first_then_when_they_change_or_their_period_passes() {
+        let mut progress = RefreshProgress::default();
+        assert!(progress.due(1, 2), "가져온 적 없는 목록은 가져와야 합니다");
+        progress.fetched(1);
+        assert!(
+            !progress.due(1, 2),
+            "방금 가져온 목록을 다시 가져오면 안 됩니다"
+        );
+        assert!(progress.due(2, 2), "목록이 바뀌면 가져와야 합니다");
+        progress.fetched_at = Some(Uptime::now() - Duration::from_secs(2));
+        assert!(progress.due(1, 2), "주기가 지나면 가져와야 합니다");
+        assert!(
+            !progress.due(1, 0),
+            "주기가 0 이면 시간이 지나도 가져오면 안 됩니다"
+        );
+    }
+
+    #[test]
     fn the_worker_stops_on_shutdown_without_a_request() {
         let deferred = Arc::new(DeferredRebuild::default());
         run_until(&deferred, || Ok((0, 0)), || true);
@@ -856,7 +868,7 @@ mod tests {
         let mut filters =
             FilterState::start(&cfg, &runtime_cfg, None, &resolver, &shutdown, &cleanup).unwrap();
         filters.refresh_url_lists = refresh;
-        filters.lists_progress.lock_recover().settled = false;
+        filters.lists_progress.lock_recover().fetched_at = None;
         (filters, cleanup)
     }
 

@@ -6,11 +6,11 @@
 
 use std::path::Path;
 use std::sync::{Mutex, Once};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
 use onetdns_config::UpdateChannel;
-use onetdns_core::MutexExt;
+use onetdns_core::{MutexExt, Uptime};
 use onetdns_http::HostResolver;
 
 use super::apply::{self, Swapped};
@@ -327,7 +327,7 @@ pub(crate) fn schedule(
     });
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
-        let first = Instant::now() + FIRST_CHECK_DELAY;
+        let first = Uptime::now() + FIRST_CHECK_DELAY;
         if let Err(error) = std::thread::Builder::new()
             .name("update-check".to_string())
             .spawn(move || run_schedule(first))
@@ -343,10 +343,10 @@ pub(crate) fn schedule(
 
 /// Checks when due. When checks are off or another update task runs, it looks again next tick. The
 /// next due time is set only after a check finishes.
-fn run_schedule(mut due: Instant) {
+fn run_schedule(mut due: Uptime) {
     loop {
         std::thread::sleep(SCHEDULE_TICK);
-        if Instant::now() < due {
+        if Uptime::now() < due {
             continue;
         }
         let due_check = FEED
@@ -360,7 +360,7 @@ fn run_schedule(mut due: Instant) {
             continue;
         };
         let _ = check(&running, &resolver, channel);
-        due = Instant::now() + CHECK_INTERVAL;
+        due = Uptime::now() + CHECK_INTERVAL;
     }
 }
 

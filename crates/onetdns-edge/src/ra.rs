@@ -323,7 +323,9 @@ mod linux {
     use std::os::raw::{c_int, c_void};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    use onetdns_core::Uptime;
 
     /// Anyone on the link can trigger solicited advertisements, so failures can be just as
     /// frequent; only powers of two are logged, so logging adds no load.
@@ -616,7 +618,8 @@ mod linux {
         };
 
         send(fd);
-        let mut last = Instant::now();
+        // Hosts age the advertised lifetimes in real time, so time spent suspended counts.
+        let mut last = Uptime::now();
         let mut buf = [0u8; 1500];
         while !shutdown.load(Ordering::Relaxed) {
             if ancillary_ready && recv_rs(fd, &cfg, &mut buf) {
@@ -626,7 +629,7 @@ mod linux {
             }
             if last.elapsed() >= Duration::from_secs(cfg.interval) {
                 send(fd);
-                last = Instant::now();
+                last = Uptime::now();
             }
         }
         unsafe {

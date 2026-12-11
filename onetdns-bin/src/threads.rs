@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use onetdns_core::MutexExt;
+use onetdns_core::{MutexExt, Uptime};
 
 /// Holds every thread a generation started, to stop them together.
 pub(crate) struct ServiceCleanup {
@@ -66,25 +66,31 @@ pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
 /// Returns early on shutdown.
 pub(crate) fn sleep_or_shutdown(secs: u64, shutdown: &AtomicBool) -> bool {
-    for _ in 0..Duration::from_secs(secs).as_millis() / SHUTDOWN_POLL.as_millis() {
-        if shutdown.load(Ordering::Relaxed) {
-            return true;
-        }
-        std::thread::sleep(SHUTDOWN_POLL);
-    }
-    shutdown.load(Ordering::Relaxed)
+    sleep_or(secs, || shutdown.load(Ordering::Relaxed))
 }
 
 /// Also watches this job's own stop signal, since removing a source from the config stops only
 /// its watcher. True when either is set; the loop should end.
 pub(crate) fn sleep_or_retire(secs: u64, shutdown: &AtomicBool, retire: &AtomicBool) -> bool {
-    for _ in 0..Duration::from_secs(secs).as_millis() / SHUTDOWN_POLL.as_millis() {
-        if shutdown.load(Ordering::Relaxed) || retire.load(Ordering::Relaxed) {
+    sleep_or(secs, || {
+        shutdown.load(Ordering::Relaxed) || retire.load(Ordering::Relaxed)
+    })
+}
+
+/// Sleeps `secs` on the uptime clock, so time spent suspended counts. Returns true as soon as
+/// `stop` does.
+fn sleep_or(secs: u64, stop: impl Fn() -> bool) -> bool {
+    let until = Uptime::now() + Duration::from_secs(secs);
+    loop {
+        if stop() {
             return true;
         }
-        std::thread::sleep(SHUTDOWN_POLL);
+        let left = until.saturating_duration_since(Uptime::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(SHUTDOWN_POLL));
     }
-    shutdown.load(Ordering::Relaxed) || retire.load(Ordering::Relaxed)
 }
 
 /// Background jobs stopped together. A job's stop signal is registered under a key, and its thread
@@ -224,6 +230,42 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             done.store(true, Ordering::Release);
         })
+    }
+
+    #[test]
+    fn a_sleep_lasts_its_time_and_a_stop_wakes_it_within_a_poll() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Uptime::now();
+        assert!(
+            !sleep_or_shutdown(1, &stop),
+            "종료 신호가 없으면 다 자고 false 를 돌려줘야 합니다"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "정한 시간을 채우기 전에 깨면 안 됩니다: {:?}",
+            started.elapsed()
+        );
+
+        let stopper = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = Uptime::now();
+        let stopped = sleep_or_shutdown(5, &stop);
+        let slept = started.elapsed();
+        stopper.join().unwrap();
+        assert!(
+            stopped,
+            "자는 동안 종료 신호가 오면 true 를 돌려줘야 합니다"
+        );
+        // 100 ms to the signal and one poll; the rest is slack for a loaded machine.
+        assert!(
+            slept < SHUTDOWN_POLL * 3,
+            "종료 신호가 오면 한 번의 SHUTDOWN_POLL 안에 깨어나야 합니다: {slept:?}"
+        );
     }
 
     #[test]

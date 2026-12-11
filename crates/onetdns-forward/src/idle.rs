@@ -3,15 +3,16 @@
 
 use std::net::TcpStream;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use onetdns_core::{Hashed, HashedMap, Sharded};
+use onetdns_core::{Hashed, HashedMap, Sharded, Uptime};
 
 use crate::deadline::tcp_idle_reuse_max;
 
 struct Idle<C> {
     conn: C,
-    last_used: Instant,
+    /// Servers drop idle connections in real time, so this counts time spent suspended.
+    last_used: Uptime,
 }
 
 /// Connections between queries to authoritative servers. Shared by the process, so a resolver
@@ -80,7 +81,7 @@ struct IdlePool<K, C> {
     total: usize,
     cap: usize,
     /// Servers whose connections are not kept, and until when.
-    no_reuse: HashedMap<K, Instant>,
+    no_reuse: HashedMap<K, Uptime>,
     no_reuse_max: usize,
 }
 
@@ -116,7 +117,7 @@ impl<K: Eq + Clone, C> IdlePool<K, C> {
     fn stop_reusing(&mut self, key: &Hashed<K>) -> Vec<Idle<C>> {
         let dropped = self.idle.remove(key).unwrap_or_default();
         self.total -= dropped.len();
-        let now = Instant::now();
+        let now = Uptime::now();
         if self.no_reuse.len() >= self.no_reuse_max {
             self.no_reuse.retain(|_, until| now < *until);
         }
@@ -130,14 +131,13 @@ impl<K: Eq + Clone, C> IdlePool<K, C> {
                 self.no_reuse.remove(&earliest);
             }
         }
-        self.no_reuse
-            .insert(key.clone(), now.checked_add(NO_REUSE_FOR).unwrap_or(now));
+        self.no_reuse.insert(key.clone(), now + NO_REUSE_FOR);
         dropped
     }
 
     /// Returns the connections no longer usable.
     fn sweep(&mut self, open: fn(&C) -> bool) -> Vec<Idle<C>> {
-        let now = Instant::now();
+        let now = Uptime::now();
         self.no_reuse.retain(|_, until| now < *until);
         let mut closing = Vec::new();
         self.idle.retain(|_, conns| {
@@ -177,7 +177,7 @@ impl<K: Eq + Clone, C> IdlePool<K, C> {
             || self
                 .no_reuse
                 .get(&key)
-                .is_some_and(|until| Instant::now() < *until)
+                .is_some_and(|until| Uptime::now() < *until)
         {
             return Some(conn);
         }
@@ -199,7 +199,7 @@ impl<K: Eq + Clone, C> IdlePool<K, C> {
         }
         self.idle.entry(key).or_default().push(Idle {
             conn,
-            last_used: Instant::now(),
+            last_used: Uptime::now(),
         });
         self.total += 1;
         evicted
@@ -260,6 +260,7 @@ mod tests {
     use std::io::Write;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     #[test]
     fn idle_pool_keeps_no_connection_for_a_server_that_left_one_unanswered() {
@@ -274,7 +275,8 @@ mod tests {
         assert!(pool.pop(&key(1)).is_none());
         assert_eq!(pool.pop(&key(2)).map(|idle| idle.conn), Some(20));
 
-        *pool.no_reuse.get_mut(&key(1)).unwrap() -= NO_REUSE_FOR;
+        let until = pool.no_reuse.get_mut(&key(1)).unwrap();
+        *until = *until - NO_REUSE_FOR;
         pool.sweep(|_| true);
         assert_eq!(pool.put(key(1), 12), None);
         assert_eq!(
@@ -332,7 +334,8 @@ mod tests {
         for server in 0..IDLE_TOTAL {
             assert_eq!(pool.put(key(server), server), None);
         }
-        pool.idle.get_mut(&key(7)).unwrap()[0].last_used -= Duration::from_secs(1);
+        let idle = &mut pool.idle.get_mut(&key(7)).unwrap()[0];
+        idle.last_used = idle.last_used - Duration::from_secs(1);
         assert_eq!(pool.put(key(IDLE_TOTAL), IDLE_TOTAL), Some(7));
         assert_eq!(pool.total, IDLE_TOTAL);
         assert!(pool.pop(&key(7)).is_none());

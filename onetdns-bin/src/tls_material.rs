@@ -629,7 +629,7 @@ impl AcmeRenewal {
         self,
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
-        static NEXT_CHECK: std::sync::Mutex<Option<std::time::Instant>> =
+        static NEXT_CHECK: std::sync::Mutex<Option<onetdns_core::Uptime>> =
             std::sync::Mutex::new(None);
         std::thread::Builder::new()
             .name("acme-renew".into())
@@ -637,7 +637,7 @@ impl AcmeRenewal {
                 if crate::threads::sleep_or_shutdown(60, &stop) {
                     break;
                 }
-                let now = std::time::Instant::now();
+                let now = onetdns_core::Uptime::now();
                 {
                     let mut next = NEXT_CHECK.lock_recover();
                     if now < *next.get_or_insert(now + ACME_RENEWAL_FIRST_CHECK) {
