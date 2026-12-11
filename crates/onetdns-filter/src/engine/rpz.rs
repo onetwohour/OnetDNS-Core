@@ -1,8 +1,10 @@
 //! Response policy zone rules on addresses and nameservers.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::net::IpAddr;
 
-use onetdns_core::{FilterVerdict, IpNet};
+use onetdns_core::{FilterVerdict, IpNet, NetIndex};
 use onetdns_proto::name::{parent_canonical_key, MAX_NAME_LEN};
 use onetdns_proto::Name;
 
@@ -90,10 +92,10 @@ impl BlockEngine {
         !self.parts.rpz_ip.is_empty()
     }
 
-    pub fn rpz_ip_verdict(&self, ip: std::net::IpAddr) -> Option<&FilterVerdict> {
-        self.rpz_ip_nets
-            .longest(&ip)
-            .map(|(_, at)| &self.parts.rpz_ip[at].verdict)
+    /// The rule the answer addresses `ips` trigger. RPZ precedence: the longest prefix, an IPv4 one
+    /// counted inside IPv4-mapped IPv6, then the rule that matches the smallest address.
+    pub fn rpz_ip_verdict(&self, ips: impl IntoIterator<Item = IpAddr>) -> Option<&FilterVerdict> {
+        address_trigger(&self.rpz_ip_nets, ips).map(|at| &self.parts.rpz_ip[at].verdict)
     }
 
     pub fn has_rpz_ns(&self) -> bool {
@@ -101,12 +103,9 @@ impl BlockEngine {
     }
 
     /// RPZ precedence: a name rule beats an address rule. Of the nameservers whose names trigger a
-    /// rule, the one last in DNSSEC canonical order decides; of address rules, the longest prefix.
-    pub fn rpz_ns_verdict(
-        &self,
-        ns_names: &[Name],
-        ns_ips: &[std::net::IpAddr],
-    ) -> Option<FilterVerdict> {
+    /// rule, the one last in DNSSEC canonical order decides; address rules are chosen as
+    /// [`Self::rpz_ip_verdict`] chooses them.
+    pub fn rpz_ns_verdict(&self, ns_names: &[Name], ns_ips: &[IpAddr]) -> Option<FilterVerdict> {
         if !self.has_rpz_ns() {
             return None;
         }
@@ -116,14 +115,26 @@ impl BlockEngine {
             .max_by(|(a, _), (b, _)| a.canonical_cmp(b))
             .map(|(_, at)| &self.parts.rpz_nsdname[at].verdict);
         let by_address = || {
-            ns_ips
-                .iter()
-                .filter_map(|ip| self.rpz_nsip_nets.longest(ip))
-                .max_by_key(|&(prefix, _)| prefix)
-                .map(|(_, at)| &self.parts.rpz_nsip[at].verdict)
+            address_trigger(&self.rpz_nsip_nets, ns_ips.iter().copied())
+                .map(|at| &self.parts.rpz_nsip[at].verdict)
         };
         by_name.or_else(by_address).cloned()
     }
+}
+
+/// The position of the rule [`BlockEngine::rpz_ip_verdict`] describes.
+fn address_trigger(nets: &NetIndex, ips: impl IntoIterator<Item = IpAddr>) -> Option<usize> {
+    ips.into_iter()
+        .filter_map(|ip| {
+            let (prefix, at) = nets.longest(&ip)?;
+            let (prefix, address) = match ip {
+                IpAddr::V4(v4) => (prefix + 96, v4.to_ipv6_mapped()),
+                IpAddr::V6(v6) => (prefix, v6),
+            };
+            Some(((prefix, Reverse(address)), at))
+        })
+        .max_by_key(|&(order, _)| order)
+        .map(|(_, at)| at)
 }
 
 #[cfg(test)]

@@ -162,6 +162,70 @@ fn rpz_ip_blocks_resolved_answer() {
 }
 
 #[test]
+fn an_answer_address_rule_beats_a_nameserver_rule() {
+    let mut parts = onetdns_filter::EngineParts::default();
+    parts.rpz_nsdname.push(
+        onetdns_filter::RpzNameRule::new(
+            "ns.evil.example",
+            false,
+            FilterVerdict::Block(BlockResponse::NxDomain),
+        )
+        .unwrap(),
+    );
+    parts.rpz_ip.push(onetdns_filter::RpzIpRule::new(
+        "192.0.2.7/32".parse().unwrap(),
+        FilterVerdict::Allow,
+    ));
+    let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
+    let ns = onetdns_recurse::NsContext {
+        names: vec![ApName::from_str("ns.evil.example.").unwrap()],
+        ips: vec![],
+    };
+    let answer = |ip: &str| {
+        vec![ApRecord::new(
+            ApName::from_str("www.example.").unwrap(),
+            60,
+            ApRData::A(ip.parse().unwrap()),
+        )]
+    };
+
+    assert!(
+        ns_rpz_verdict(&engine, &ns, &answer("192.0.2.7")).is_none(),
+        "답 주소 규칙(rpz-ip)이 맞으면 NS 이름 규칙은 물러나야 합니다"
+    );
+    assert!(matches!(
+        ns_rpz_verdict(&engine, &ns, &answer("192.0.2.8")),
+        Some(FilterVerdict::Block(BlockResponse::NxDomain))
+    ));
+}
+
+#[test]
+fn rpz_ip_check_reads_every_answer_address() {
+    let mut parts = onetdns_filter::EngineParts::default();
+    for (net, response) in [
+        ("192.0.2.0/24", BlockResponse::NxDomain),
+        ("198.51.100.7/32", BlockResponse::Refused),
+    ] {
+        parts.rpz_ip.push(onetdns_filter::RpzIpRule::new(
+            net.parse().unwrap(),
+            FilterVerdict::Block(response),
+        ));
+    }
+    let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
+    let name = ApName::from_str("www.example.").unwrap();
+    let answers = ["192.0.2.1", "198.51.100.7"]
+        .map(|ip| ApRecord::new(name.clone(), 60, ApRData::A(ip.parse().unwrap())));
+
+    assert!(
+        matches!(
+            NativeServer::rpz_ip_check(&engine, &answers),
+            Some(FilterVerdict::Block(BlockResponse::Refused))
+        ),
+        "뒤의 답 주소에 맞은 /32 규칙이 앞 주소의 /24 규칙보다 앞서야 합니다"
+    );
+}
+
+#[test]
 fn blocked_returns_nxdomain() {
     let s = server("||blocked.test^\n");
     let resp = s.handle(&q("blocked.test"), &ctx()).unwrap();

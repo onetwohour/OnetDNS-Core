@@ -17,12 +17,12 @@ use onetdns_core::{
     AccessControl, BlockResponse, BoundedMap, ClientInfo, FilterVerdict, IpNet, RateLimiter,
     RewriteTarget, SnapshotCell,
 };
-use onetdns_filter::SharedFilter;
+use onetdns_filter::{BlockEngine, SharedFilter};
 use onetdns_forward::Forwarder;
 use onetdns_proto::{
     Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
 };
-use onetdns_recurse::Recursor;
+use onetdns_recurse::{NsContext, Recursor};
 use onetdns_security::CookieKeeper;
 
 mod authority;
@@ -665,7 +665,7 @@ impl Resolver for NativeBackend {
                 };
 
                 if let Some(filter) = ns_rpz {
-                    if let Some(verdict) = filter.load().rpz_ns_verdict(&ns.names, &ns.ips) {
+                    if let Some(verdict) = ns_rpz_verdict(&filter.load(), &ns, &message.answers) {
                         match verdict {
                             FilterVerdict::Allow => {}
                             FilterVerdict::Block(block) => {
@@ -757,6 +757,18 @@ pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Me
     response.answers.retain(keep);
     response.authorities.retain(keep);
     response.additionals.retain(keep);
+}
+
+/// The nameserver rule that decides the answer. RPZ ranks a rule on an answer address above it, so
+/// the nameserver rule yields to that one, which the response policy applies.
+fn ns_rpz_verdict(
+    engine: &BlockEngine,
+    ns: &NsContext,
+    answers: &[ApRecord],
+) -> Option<FilterVerdict> {
+    engine
+        .rpz_ns_verdict(&ns.names, &ns.ips)
+        .filter(|_| NativeServer::rpz_ip_check(engine, answers).is_none())
 }
 
 /// Rewrites the answer when a name server in it is blocked.

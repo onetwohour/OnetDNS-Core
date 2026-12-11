@@ -116,17 +116,9 @@ impl NativeServer {
         if !engine.has_rpz_ip() {
             return None;
         }
-        for rec in answers {
-            let ip = match &rec.rdata {
-                ApRData::A(a) => IpAddr::V4(*a),
-                ApRData::Aaaa(a) => IpAddr::V6(*a),
-                _ => continue,
-            };
-            if let Some(v) = engine.rpz_ip_verdict(ip) {
-                return Some(v.clone());
-            }
-        }
-        None
+        engine
+            .rpz_ip_verdict(answers.iter().filter_map(|record| rdata_ip(&record.rdata)))
+            .cloned()
     }
 
     pub(crate) fn rewrite_resp(

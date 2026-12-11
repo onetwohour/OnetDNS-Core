@@ -24,8 +24,85 @@ fn rpz_ip_verdict_matches_answer_ip() {
     ));
     let eng = engine_with(parts);
     assert!(eng.has_rpz_ip());
-    assert!(eng.rpz_ip_verdict("203.0.113.5".parse().unwrap()).is_some());
-    assert!(eng.rpz_ip_verdict("8.8.8.8".parse().unwrap()).is_none());
+    assert!(eng
+        .rpz_ip_verdict(["203.0.113.5".parse().unwrap()])
+        .is_some());
+    assert!(eng.rpz_ip_verdict(["8.8.8.8".parse().unwrap()]).is_none());
+}
+
+/// The block response of the rpz-ip rule these answer addresses trigger.
+fn answer_ip_verdict(rules: &[(&str, BlockResponse)], answers: &[&str]) -> Option<BlockResponse> {
+    let mut parts = EngineParts::default();
+    for (net, response) in rules {
+        parts.rpz_ip.push(RpzIpRule::new(
+            net.parse().unwrap(),
+            FilterVerdict::Block(*response),
+        ));
+    }
+    let eng = engine_with(parts);
+    match eng.rpz_ip_verdict(answers.iter().map(|ip| ip.parse().unwrap())) {
+        Some(FilterVerdict::Block(response)) => Some(*response),
+        _ => None,
+    }
+}
+
+#[test]
+fn rpz_ip_takes_the_longest_prefix_over_all_answer_addresses() {
+    let rules = [
+        ("203.0.113.0/24", BlockResponse::NxDomain),
+        ("198.51.100.7/32", BlockResponse::Refused),
+    ];
+    for answers in [
+        ["203.0.113.5", "198.51.100.7"],
+        ["198.51.100.7", "203.0.113.5"],
+    ] {
+        assert_eq!(
+            answer_ip_verdict(&rules, &answers),
+            Some(BlockResponse::Refused),
+            "답 주소의 순서와 상관없이 접두사가 가장 긴 규칙이 이겨야 합니다: {answers:?}"
+        );
+    }
+}
+
+#[test]
+fn rpz_ip_counts_an_ipv4_prefix_inside_ipv6() {
+    let rules = [
+        ("192.0.2.0/24", BlockResponse::NxDomain),
+        ("2001:db8::/64", BlockResponse::Refused),
+    ];
+    assert_eq!(
+        answer_ip_verdict(&rules, &["2001:db8::1", "192.0.2.1"]),
+        Some(BlockResponse::NxDomain),
+        "IPv4 /24 는 IPv6 안에서 /120 으로 세어 /64 보다 길어야 합니다"
+    );
+}
+
+#[test]
+fn rpz_ip_breaks_a_prefix_tie_with_the_smallest_address() {
+    let rules = [
+        ("198.51.100.0/24", BlockResponse::Refused),
+        ("192.0.2.0/24", BlockResponse::NxDomain),
+        ("2001:db8::1/128", BlockResponse::NoData),
+        ("203.0.113.9/32", BlockResponse::Refused),
+    ];
+    for answers in [["198.51.100.1", "192.0.2.1"], ["192.0.2.1", "198.51.100.1"]] {
+        assert_eq!(
+            answer_ip_verdict(&rules, &answers),
+            Some(BlockResponse::NxDomain),
+            "{answers:?}"
+        );
+    }
+    // ::ffff:203.0.113.9 sorts before 2001:db8::1.
+    for answers in [
+        ["2001:db8::1", "203.0.113.9"],
+        ["203.0.113.9", "2001:db8::1"],
+    ] {
+        assert_eq!(
+            answer_ip_verdict(&rules, &answers),
+            Some(BlockResponse::Refused),
+            "{answers:?}"
+        );
+    }
 }
 
 #[test]
