@@ -8,7 +8,7 @@ use super::domain_set::DomainSet;
 use super::local_zone::LocalZoneSet;
 use super::report::FilterLoadReport;
 use super::rewrite::{RewriteException, RewriteSet};
-use super::rpz::{RpzIpRule, RpzNameRule};
+use super::rpz::{RpzIpRule, RpzNameRule, RpzQnames};
 
 #[derive(Default)]
 /// Every set and rule that makes up an engine: the result of loading, and what the cache stores.
@@ -19,11 +19,8 @@ pub struct EngineParts {
     pub block_important: DomainSet,
     pub allow_important: DomainSet,
 
-    /// Refused names and RPZ rules.
+    /// The config's refused names.
     pub refuse: DomainSet,
-
-    /// RPZ rules.
-    pub nodata: DomainSet,
 
     /// `$dnsrewrite` rules that answer with a response code. They have sets of their own so
     /// `rewrite_exceptions` lifts them and nothing else.
@@ -68,6 +65,9 @@ pub struct EngineParts {
 
     pub client_rules: Vec<ClientRule>,
 
+    /// Matched on the query name.
+    pub rpz_qnames: RpzQnames,
+
     /// Matched on the client's address.
     pub rpz_client_ip: Vec<RpzIpRule>,
 
@@ -92,7 +92,6 @@ impl EngineParts {
             &self.block,
             &self.block_important,
             &self.refuse,
-            &self.nodata,
             &self.no_response,
             &self.rewrite_refuse,
             &self.rewrite_nodata,
@@ -123,7 +122,6 @@ impl EngineParts {
             &mut self.block_important,
             &mut self.allow_important,
             &mut self.refuse,
-            &mut self.nodata,
             &mut self.no_response,
             &mut self.rewrite_refuse,
             &mut self.rewrite_nodata,
@@ -140,6 +138,7 @@ impl EngineParts {
         for set in self.domain_sets_mut() {
             set.finalize();
         }
+        self.rpz_qnames.finalize();
     }
 }
 
@@ -151,7 +150,6 @@ impl std::fmt::Debug for EngineParts {
             .field("block_important", &self.block_important.len())
             .field("allow_important", &self.allow_important.len())
             .field("refuse", &self.refuse.len())
-            .field("nodata", &self.nodata.len())
             .field("no_response", &self.no_response.len())
             .field("typed_block", &self.typed_block.len())
             .field("regex_block", &self.regex_block.len())
@@ -159,6 +157,7 @@ impl std::fmt::Debug for EngineParts {
             .field("rewrites", &self.rewrites.len())
             .field("rewrite_exceptions", &self.rewrite_exceptions.len())
             .field("local_zones", &self.local_zones.len())
+            .field("rpz_qnames", &self.rpz_qnames.len())
             .field("rules_total", &self.report.rules_total)
             .field("rules_skipped", &self.report.rules_skipped)
             .finish()

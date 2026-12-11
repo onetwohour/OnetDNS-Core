@@ -17,7 +17,7 @@ use super::rules::{
 use super::seal::{open_sealed, seal, unseal, PayloadStream, HEADER_BYTES};
 use super::{CacheError, CacheWriteError, MAX_CACHE_BYTES};
 use crate::compact::DecodeInput;
-use crate::engine::{DomainSet, EngineParts, RewriteException, RpzNameRule};
+use crate::engine::{DomainSet, EngineParts, RewriteException, RpzNameRule, RpzQnames};
 
 /// File identifier.
 pub(super) const MAGIC: &[u8; 8] = b"ONETFST\0";
@@ -26,7 +26,7 @@ pub(super) const MAGIC: &[u8; 8] = b"ONETFST\0";
 /// to bump. Its hash is written in the header and compared on read, so editing this text along with
 /// the layout makes older files get rejected and rebuilt. The cache can always be rebuilt, so there
 /// is no reason to migrate it.
-const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,nodata,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain|typed:block,block_except,allow,allow_except|regex_sets:block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_typed:block,block_except,allow,allow_except|rewrites:exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite,drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_nsdname:name,subdomains,verdict|sources";
+const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets:block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_typed:block,block_except,allow,allow_except|rewrites:exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite,drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_nsdname:name,subdomains,verdict|sources";
 
 pub fn encode_engine_cache(
     parts: &mut EngineParts,
@@ -121,19 +121,25 @@ fn encode_parts(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheErr
     encode_parts_tail(w, parts)
 }
 
-fn encode_domain_sets(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheError> {
-    for set in [
+/// The sets stored one after another, in the order `decode_parts` reads them.
+fn plain_sets(parts: &EngineParts) -> impl Iterator<Item = &DomainSet> {
+    [
         &parts.block,
         &parts.allow,
         &parts.block_important,
         &parts.allow_important,
         &parts.refuse,
-        &parts.nodata,
         &parts.no_response,
         &parts.rewrite_refuse,
         &parts.rewrite_nodata,
         &parts.rewrite_nxdomain,
-    ] {
+    ]
+    .into_iter()
+    .chain(parts.rpz_qnames.sets())
+}
+
+fn encode_domain_sets(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), CacheError> {
+    for set in plain_sets(parts) {
         set.encode_compact(&mut w.bytes).map_err(CacheError::new)?;
     }
     for family in [&parts.typed_block, &parts.typed_allow] {
@@ -156,18 +162,7 @@ fn encode_domain_sets_streaming<W: Write>(
     w: &mut PayloadStream<'_, W>,
     parts: &EngineParts,
 ) -> Result<(), CacheError> {
-    for set in [
-        &parts.block,
-        &parts.allow,
-        &parts.block_important,
-        &parts.allow_important,
-        &parts.refuse,
-        &parts.nodata,
-        &parts.no_response,
-        &parts.rewrite_refuse,
-        &parts.rewrite_nodata,
-        &parts.rewrite_nxdomain,
-    ] {
+    for set in plain_sets(parts) {
         set.encode_compact_chunks(&mut |bytes| w.write(bytes))
             .map_err(CacheError::new)?;
     }
@@ -242,6 +237,7 @@ fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Cac
     })?;
     encode_local_zones(w, &parts.local_zones)?;
     encode_vec(w, &parts.client_rules, encode_client_rule)?;
+    encode_vec(w, parts.rpz_qnames.actions(), encode_verdict)?;
     for rules in [&parts.rpz_client_ip, &parts.rpz_ip, &parts.rpz_nsip] {
         encode_vec(w, rules, encode_rpz_ip)?;
     }
@@ -260,11 +256,12 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
     let block_important = decode_domain_set(r)?;
     let allow_important = decode_domain_set(r)?;
     let refuse = decode_domain_set(r)?;
-    let nodata = decode_domain_set(r)?;
     let no_response = decode_domain_set(r)?;
     let rewrite_refuse = decode_domain_set(r)?;
     let rewrite_nodata = decode_domain_set(r)?;
     let rewrite_nxdomain = decode_domain_set(r)?;
+    let rpz_qname = decode_domain_set(r)?;
+    let rpz_qname_wildcard = decode_domain_set(r)?;
     let typed_block = decode_vec(r, |r| Ok((RecordType(r.u16()?), decode_domain_set(r)?)))?;
     let typed_allow = decode_vec(r, |r| Ok((RecordType(r.u16()?), decode_domain_set(r)?)))?;
     let typed_block_except =
@@ -305,6 +302,12 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
     })?;
     let local_zones = decode_local_zones(r)?;
     let client_rules = decode_vec(r, decode_client_rule)?;
+    let rpz_qnames = RpzQnames::frozen(
+        rpz_qname,
+        rpz_qname_wildcard,
+        decode_vec(r, decode_verdict)?,
+    )
+    .map_err(CacheError::new)?;
     let rpz_client_ip = decode_vec(r, decode_rpz_ip)?;
     let rpz_ip = decode_vec(r, decode_rpz_ip)?;
     let rpz_nsip = decode_vec(r, decode_rpz_ip)?;
@@ -323,7 +326,6 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
         block_important,
         allow_important,
         refuse,
-        nodata,
         no_response,
         rewrite_refuse,
         rewrite_nodata,
@@ -349,6 +351,7 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
         rewrite_exceptions,
         local_zones,
         client_rules,
+        rpz_qnames,
         rpz_client_ip,
         rpz_ip,
         rpz_nsdname,

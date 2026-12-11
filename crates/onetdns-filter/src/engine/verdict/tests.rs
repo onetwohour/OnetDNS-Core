@@ -318,7 +318,7 @@ fn explain_reports_stage_and_matched() {
     let mut parts = EngineParts::default();
     parts.block_important.add_suffix("ads.example.com");
     parts.refuse.add_exact("refused.test");
-    parts.nodata.add_suffix("nd.test");
+    parts.rewrite_nodata.add_suffix("nd.test");
     parts.allow.add_exact("ok.test");
     let eng = engine_with(parts);
 
@@ -410,7 +410,7 @@ fn explain_verdict_agrees_with_verdict() {
     parts.block.add_suffix("block.test");
     parts.allow.add_exact("allow.test");
     parts.refuse.add_exact("refuse.test");
-    parts.nodata.add_suffix("nodata.test");
+    parts.rewrite_nodata.add_suffix("nodata.test");
     parts.no_response.add_suffix("quiet.test");
     let eng = engine_with(parts);
     for q in [

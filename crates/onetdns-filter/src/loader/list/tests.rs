@@ -90,7 +90,7 @@ fn tail(parts: &mut EngineParts) -> std::io::Result<()> {
     parts.block.add_suffix("cross-cancel.example");
     parts.block.add_suffix("tail.example");
     parts.block.add_suffix("ads.example");
-    parts.nodata.add_exact("user-cancelled.example");
+    parts.refuse.add_exact("user-cancelled.example");
     Ok(())
 }
 
@@ -221,7 +221,6 @@ fn describe(parts: EngineParts) -> Vec<String> {
         set("block_important".into(), &parts.block_important),
         set("allow_important".into(), &parts.allow_important),
         set("refuse".into(), &parts.refuse),
-        set("nodata".into(), &parts.nodata),
         set("no_response".into(), &parts.no_response),
         set("rewrite_refuse".into(), &parts.rewrite_refuse),
         set("rewrite_nodata".into(), &parts.rewrite_nodata),

@@ -26,7 +26,7 @@ pub use name::{normalize_name, normalize_str};
 pub use parts::EngineParts;
 pub use report::{FilterLoadReport, SourceStat};
 pub use rewrite::{RewriteException, RewriteSet, RewriteValue};
-pub use rpz::{RpzIpRule, RpzNameRule};
+pub use rpz::{RpzIpRule, RpzNameRule, RpzQnames};
 pub use shared::SharedFilter;
 
 use onetdns_core::{BlockResponse, NetIndex, RewriteTarget};
@@ -97,6 +97,7 @@ impl BlockEngine {
             || !parts.rewrites.is_empty()
             || !parts.local_zones.is_empty()
             || !parts.client_rules.is_empty()
+            || !parts.rpz_qnames.is_empty()
             || !parts.rpz_client_ip.is_empty();
         let regex_block = build_regexes(&parts.regex_block);
         let regex_allow = build_regexes(&parts.regex_allow);
@@ -186,6 +187,7 @@ impl BlockEngine {
             for set in self.parts.domain_sets_mut() {
                 set.enable_hits();
             }
+            self.parts.rpz_qnames.enable_hits();
             self.clients.enable_hits();
         }
         self

@@ -41,8 +41,8 @@ fn rpz_ip_triggers_parsed() {
         .contains(&"127.0.0.1".parse().unwrap()));
     assert_eq!(parts.rpz_nsdname.len(), 2, "rpz-nsdname 트리거 2건");
     assert!(
-        parts.block.is_empty(),
-        "NS 트리거가 qname 차단으로 새지 않음"
+        parts.rpz_qnames.is_empty(),
+        "NS 트리거가 qname 트리거로 새지 않음"
     );
     assert!(parts.rpz_ip[0].net.contains(&"10.1.2.3".parse().unwrap()));
     assert!(matches!(parts.rpz_ip[0].verdict, FilterVerdict::Block(_)));

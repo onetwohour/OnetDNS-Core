@@ -70,10 +70,9 @@ pub fn parse_rpz_text(text: &str, parts: &mut EngineParts) {
             continue;
         }
         let (dom, subdomains) = split_wildcard(owner);
-        if !looks_like_domain(dom) {
-            continue;
+        if looks_like_domain(dom) {
+            parts.rpz_qnames.insert(dom, subdomains, verdict);
         }
-        apply_rpz_verdict_qname(parts, dom, subdomains, verdict);
     }
 }
 
@@ -105,37 +104,6 @@ fn rpz_action_verdict(rtype: &str, rdata: &[&str]) -> Option<FilterVerdict> {
             }
         }
         _ => None,
-    }
-}
-
-/// An RPZ owner name covers only that name; subdomains are covered by a separate owner starting
-/// with `*.`. The engine's suffix rules also cover the parent name itself, so a `*.example` rule
-/// matches example too: the domain sets have no rule that covers subdomains only.
-fn apply_rpz_verdict_qname(
-    parts: &mut EngineParts,
-    dom: &str,
-    subdomains: bool,
-    verdict: FilterVerdict,
-) {
-    let set = match verdict {
-        FilterVerdict::Allow => &mut parts.allow,
-        FilterVerdict::Block(BlockResponse::NoData) => &mut parts.nodata,
-        FilterVerdict::Block(BlockResponse::Refused) => &mut parts.refuse,
-        FilterVerdict::Block(_) => &mut parts.block,
-        FilterVerdict::Drop => &mut parts.no_response,
-        FilterVerdict::Rewrite(target) => {
-            if subdomains {
-                parts.rewrites.add_suffix(dom, target);
-            } else {
-                parts.rewrites.add_exact(dom, target);
-            }
-            return;
-        }
-    };
-    if subdomains {
-        set.add_suffix(dom);
-    } else {
-        set.add_exact(dom);
     }
 }
 

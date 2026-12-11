@@ -89,6 +89,40 @@ fn engine_cache_roundtrip_keeps_noresponse_rules() {
 }
 
 #[test]
+/// If owners and `*.` owners were read back into one set, or an action into another trigger, a
+/// restarted server would judge RPZ names differently from the one that wrote the cache.
+fn engine_cache_roundtrip_keeps_rpz_qname_triggers() {
+    let mut parts = EngineParts::default();
+    crate::parse_rpz_text(
+        "example.test CNAME .
+*.example.test CNAME rpz-passthru.
+host.test A 192.0.2.1
+host.test AAAA 2001:db8::1
+nd.test CNAME *.
+",
+        &mut parts,
+    );
+    let encoded = encode_engine_cache(&mut parts, [5; 32]).unwrap();
+    let restored = decode_engine_cache(&encoded, [5; 32]).unwrap();
+    let engine = crate::BlockEngine::new(restored, BlockResponse::NxDomain);
+    let ask = |q: &str| {
+        format!(
+            "{:?}",
+            engine.verdict(&Name::from_str(q).unwrap(), RecordType::A, &client())
+        )
+    };
+    assert_eq!(ask("example.test"), "Block(NxDomain)");
+    assert_eq!(ask("www.example.test"), "Allow");
+    assert_eq!(ask("nd.test"), "Block(NoData)");
+    let host = FilterVerdict::Rewrite(RewriteTarget::Records(vec![
+        RData::A("192.0.2.1".parse().unwrap()),
+        RData::Aaaa("2001:db8::1".parse().unwrap()),
+    ]));
+    assert_eq!(ask("host.test"), format!("{host:?}"));
+    assert_eq!((engine.block_count(), engine.allow_count()), (2, 1));
+}
+
+#[test]
 /// Moving one would misread files written earlier.
 fn encoded_header_fields_sit_at_pinned_offsets() {
     let mut parts = EngineParts::default();
@@ -138,6 +172,10 @@ fn streaming_cache_is_byte_identical_to_the_in_memory_encoder() {
         parts.regex_block.push("^ads[0-9]+\\.".into());
         parts.no_response.add_suffix_src("quiet.example", 7);
         parts.regex_no_response.push("^scan[0-9]+\\.".into());
+        crate::parse_rpz_text(
+            "rpz.example CNAME .\n*.rpz.example A 192.0.2.9\n",
+            &mut parts,
+        );
         parts.rpz_ip.push(RpzIpRule::new(
             "192.0.2.0/24".parse().unwrap(),
             FilterVerdict::Block(BlockResponse::Custom {
@@ -465,6 +503,10 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
     parts
         .rpz_nsdname
         .push(RpzNameRule::new("ns.example", false, FilterVerdict::Allow).unwrap());
+    crate::parse_rpz_text(
+        "rpz.example CNAME .\n*.rpz.example A 192.0.2.9\nok.rpz.example CNAME rpz-passthru.\n",
+        &mut parts,
+    );
     parts.sources = vec!["block.txt".into(), "allow.txt".into()];
     parts.report.rules_total = 9;
     parts.report.unsupported_modifier.insert("foo".into(), 2);
@@ -520,6 +562,9 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
                 "rewrite.example",
                 "alias.example",
                 "clients.example",
+                "rpz.example",
+                "a.rpz.example",
+                "ok.rpz.example",
             ] {
                 let Ok(name) = Name::from_str(name) else {
                     continue;

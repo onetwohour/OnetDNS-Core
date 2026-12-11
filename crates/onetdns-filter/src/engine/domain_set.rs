@@ -263,16 +263,19 @@ impl DomainSet {
     }
 
     pub fn source_of(&self, normalized: &str) -> Option<u32> {
+        self.matched_with_source(normalized)
+            .map(|(_, source)| source)
+    }
+
+    /// The matching rule's name and source from one lookup.
+    pub(super) fn matched_with_source<'a>(&self, normalized: &'a str) -> Option<(&'a str, u32)> {
         let found = self.matched_kv(normalized)?;
-        if let Some(index) = found.compact_index {
-            if found.is_exact {
-                self.exact_compact.source(index)
-            } else {
-                self.suffix_compact.source(index)
-            }
-        } else {
-            Some(found.source)
-        }
+        let source = match found.compact_index {
+            Some(index) if found.is_exact => self.exact_compact.source(index)?,
+            Some(index) => self.suffix_compact.source(index)?,
+            None => found.source,
+        };
+        Some((found.key, source))
     }
 
     /// Also counts the hit.

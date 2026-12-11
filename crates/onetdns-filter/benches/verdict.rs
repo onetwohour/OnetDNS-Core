@@ -2,7 +2,9 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, FilterVerdict, Transport};
-use onetdns_filter::{build_from_str, BlockEngine, ClientPolicy, EngineParts, RpzNameRule};
+use onetdns_filter::{
+    build_from_str, parse_rpz_text, BlockEngine, ClientPolicy, EngineParts, RpzNameRule,
+};
 use onetdns_proto::{Name, RecordType};
 
 fn make_block_text(n: usize, regexes: bool) -> String {
@@ -172,6 +174,24 @@ fn main() {
         time(&format!("rpz_ns_verdict({n} nsdname)"), 1, || {
             black_box(engine.rpz_ns_verdict(black_box(&servers), &[]));
         });
+    }
+
+    // RPZ QNAME triggers on owners and on `*.` owners, asked by an owner, a name under a `*.`
+    // owner, and a name no trigger covers.
+    let n = 100_000;
+    let zone: String = (0..n)
+        .map(|i| format!("d{i}.rpz.test CNAME .\n*.w{i}.rpz.test CNAME .\n"))
+        .collect();
+    let mut parts = EngineParts::default();
+    parse_rpz_text(&zone, &mut parts);
+    let engine = BlockEngine::new(parts, BlockResponse::NxDomain);
+    for (case, name) in [
+        ("owner", format!("d{}.rpz.test.", n / 2)),
+        ("under *.", format!("a.w{}.rpz.test.", n / 3)),
+        ("miss", "miss.example.test.".to_string()),
+    ] {
+        let name = [Name::from_str(&name).unwrap()];
+        measure(&format!("verdict(RPZ {n}, {case})"), &engine, &name, &cl);
     }
 
     // One client policy per address; the client asking holds the last one's.

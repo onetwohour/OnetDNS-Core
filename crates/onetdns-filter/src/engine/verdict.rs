@@ -12,6 +12,7 @@ use super::local_zone::{LocalZoneAction, StaticAnswer};
 use super::name::{normalize_into, MAX_NAME};
 use super::pattern::RegexMatcher;
 use super::rewrite::RewriteValue;
+use super::rpz::RpzTrigger;
 use super::BlockEngine;
 
 impl FilterEngine for BlockEngine {
@@ -139,7 +140,7 @@ impl BlockEngine {
             MatchStage::ImportantAllow => (&p.allow_important, None),
             MatchStage::NoResponse => (&p.no_response, None),
             MatchStage::Refuse => (&p.refuse, Some(&p.rewrite_refuse)),
-            MatchStage::NoData => (&p.nodata, Some(&p.rewrite_nodata)),
+            MatchStage::NoData => (&p.rewrite_nodata, None),
             _ => return None,
         };
         let id = set
@@ -161,6 +162,9 @@ impl BlockEngine {
     ///
     /// Only the most specific local zone is looked up, and its action is used at the refuse,
     /// rewrite, or block stage that fits. A transparent zone leaves no local zone action.
+    ///
+    /// RPZ gives a name one QNAME trigger, also looked up once; its action is used in the stage
+    /// that gives the same answer.
     ///
     /// This order is what the rules mean; changing it changes what the operator expects.
     fn classify<'a>(
@@ -260,6 +264,12 @@ impl BlockEngine {
             return (FilterVerdict::Allow, MatchStage::ImportantAllow, Some(m));
         }
 
+        let rpz = p.rpz_qnames.lookup(key);
+        let rpz_at = |stage: MatchStage| rpz.as_ref().filter(|trigger| trigger.stage == stage);
+
+        if let Some(trigger) = rpz_at(MatchStage::NoResponse) {
+            return self.rpz_answer(trigger, count);
+        }
         if let Some(m) = self
             .coded(&p.no_response, key, RewriteValue::NoResponse, count)
             .or_else(|| self.coded_regex(&self.regex_no_response, key, RewriteValue::NoResponse))
@@ -289,6 +299,9 @@ impl BlockEngine {
                 Some(m),
             );
         }
+        if let Some(trigger) = rpz_at(MatchStage::Refuse) {
+            return self.rpz_answer(trigger, count);
+        }
         if let Some(m) = self
             .coded(&p.rewrite_refuse, key, RewriteValue::Refused, count)
             .or_else(|| self.coded_regex(&self.regex_refuse, key, RewriteValue::Refused))
@@ -308,12 +321,8 @@ impl BlockEngine {
             );
         }
 
-        if let Some(m) = self.lookup(&p.nodata, key, count) {
-            return (
-                FilterVerdict::Block(BlockResponse::NoData),
-                MatchStage::NoData,
-                Some(m),
-            );
+        if let Some(trigger) = rpz_at(MatchStage::NoData) {
+            return self.rpz_answer(trigger, count);
         }
         if let Some(m) = self
             .coded(&p.rewrite_nodata, key, RewriteValue::NoData, count)
@@ -332,6 +341,9 @@ impl BlockEngine {
         };
         if let Some(t) = p.rewrites.get(key, answer_lifted) {
             return (FilterVerdict::Rewrite(t.clone()), MatchStage::Rewrite, None);
+        }
+        if let Some(trigger) = rpz_at(MatchStage::Rewrite) {
+            return self.rpz_answer(trigger, count);
         }
         if let Some((zone, LocalZoneAction::Rewrite(t))) = local_zone_of(key) {
             local_zone_hit(zone);
@@ -364,6 +376,9 @@ impl BlockEngine {
 
         if let Some(m) = self.lookup(&p.allow, key, count) {
             return (FilterVerdict::Allow, MatchStage::Allow, Some(m));
+        }
+        if let Some(trigger) = rpz_at(MatchStage::Allow) {
+            return self.rpz_answer(trigger, count);
         }
         if let Some(m) = self.regex_allow.find(key) {
             return (FilterVerdict::Allow, MatchStage::RegexAllow, Some(m));
@@ -399,6 +414,9 @@ impl BlockEngine {
                 MatchStage::Block,
                 Some(m),
             );
+        }
+        if let Some(trigger) = rpz_at(MatchStage::Block) {
+            return self.rpz_answer(trigger, count);
         }
         if let Some(m) = self.coded(&p.rewrite_nxdomain, key, RewriteValue::NxDomain, count) {
             return (
@@ -489,6 +507,24 @@ impl BlockEngine {
             set.hit(key);
         }
         Some(found)
+    }
+
+    /// The answer of an RPZ trigger at the stage that takes its action. Cold, so that the checks
+    /// for a trigger do not slow the stages after them.
+    #[cold]
+    fn rpz_answer<'a>(
+        &self,
+        trigger: &RpzTrigger<'a>,
+        count: bool,
+    ) -> (FilterVerdict, MatchStage, Option<&'a str>) {
+        if count {
+            self.parts.rpz_qnames.record_hit(trigger);
+        }
+        let verdict = match trigger.stage {
+            MatchStage::Block => FilterVerdict::Block(self.default_block),
+            _ => trigger.verdict.clone(),
+        };
+        (verdict, trigger.stage, Some(trigger.owner))
     }
 
     /// The same for the regexes of such rules.

@@ -69,7 +69,8 @@ impl BlockEngine {
     pub fn top_rule_hits(&self, n: usize) -> Vec<(String, u64)> {
         let p = &self.parts;
         let mut out: Vec<(String, u64)> = Vec::new();
-        for set in p.domain_sets().into_iter().chain(self.clients.rule_sets()) {
+        let sets = p.domain_sets().into_iter().chain(p.rpz_qnames.sets());
+        for set in sets.chain(self.clients.rule_sets()) {
             for (k, c) in set.hit_entries() {
                 if c > 0 {
                     out.push((k.to_string(), c));
@@ -96,7 +97,7 @@ impl BlockEngine {
                 e.1 += hits;
             }
         }
-        for hits in p.local_zones.rule_hits() {
+        for hits in p.local_zones.rule_hits().chain(p.rpz_qnames.rule_hits()) {
             let e = agg.entry(NO_SOURCE).or_default();
             e.0 += 1;
             e.1 += hits;
@@ -138,12 +139,14 @@ impl BlockEngine {
             + p.regex_nxdomain.len()
             + p.regex_typed_block.len()
             + p.regex_typed_block_except.len()
+            + p.rpz_qnames.block_count()
     }
 
     pub fn domain_storage_bytes(&self) -> usize {
         self.parts
             .domain_sets()
             .into_iter()
+            .chain(self.parts.rpz_qnames.sets())
             .chain(self.clients.rule_sets())
             .map(DomainSet::storage_bytes)
             .sum()
@@ -159,6 +162,7 @@ impl BlockEngine {
             + p.regex_allow_important.len()
             + p.regex_typed_allow.len()
             + p.regex_typed_allow_except.len()
+            + p.rpz_qnames.allow_count()
     }
 
     pub fn load_report(&self) -> &FilterLoadReport {

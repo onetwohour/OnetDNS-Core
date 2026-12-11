@@ -49,6 +49,8 @@ The filter evaluates matching rules in the following priority order:
 
 Rules are resolved by these stages rather than by their order in the TOML file. To diagnose a conflict, inspect the matched stage and rule in Query log.
 
+Among RPZ rules, a query name matches at most one: the owner equal to the name, or else the nearest `*.` owner above it. `*.example.com` covers the names under `example.com` but not `example.com` itself. That rule's action applies at the stage of a rule with the same answer, so an RPZ passthru beats a general block rule and a general allow rule beats an RPZ block.
+
 ## Blocking response versus rule match
 
 `block_response` controls the response produced **after** a domain has been classified as blocked. Accepted modes in the configuration schema include `nxdomain`, `zero_ip`, `refused` and `custom`; NXDOMAIN is the built-in default. The `custom` mode uses `block_ipv4`/`block_ipv6`; `blocked_response_ttl` sets the response TTL. Distinguish the following:

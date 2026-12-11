@@ -1,4 +1,9 @@
-//! Response policy zone rules on addresses and nameservers.
+//! Response policy zone rules on query names, addresses, and nameservers.
+
+mod qname;
+
+pub use qname::RpzQnames;
+pub(super) use qname::RpzTrigger;
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
