@@ -48,42 +48,34 @@ pub fn next_alias<'a>(
     Ok(Some(Alias::Dname { record, target }))
 }
 
-/// Whether `answers` hold the asked type at the end of the alias chain from the question; ANY
-/// takes any record. False on a conflict or a chain longer than `MAX_ALIASES`: caching such a
-/// response as an answer would let a peer that sent only unrelated records occupy the cache.
+/// Whether `answers` answer the question: the walk from it reaches a name holding the asked type.
+/// False on a conflict or a chain longer than `MAX_ALIASES`: caching such a response as an answer
+/// would let a peer that sent only unrelated records occupy the cache.
 pub fn answers_question(request: &Message, answers: &[Record]) -> bool {
-    let Some(question) = request.questions.first() else {
-        return false;
-    };
-    let mut current = question.name.clone();
-    for _ in 0..MAX_ALIASES {
-        let Ok(alias) = next_alias(&current, question.qclass, answers) else {
-            return false;
-        };
-        if answers.iter().any(|record| {
-            record.class == question.qclass
-                && record.name.eq_ignore_case(&current)
-                && (question.qtype == RecordType::ANY || record.rtype == question.qtype)
-        }) {
-            return true;
-        }
-        let Some(alias) = alias else {
-            return false;
-        };
-        current = alias.target().clone();
-    }
-    false
+    walk(request, answers).is_some_and(|(_, answered)| answered)
 }
 
-/// The name the alias chain from the question ends at. None on a conflict or a chain longer than
-/// `MAX_ALIASES`.
+/// The name the walk from the question stops at, which a negative answer is about. None on a
+/// conflict or a chain longer than `MAX_ALIASES`.
 pub fn chain_end(request: &Message, answers: &[Record]) -> Option<Name> {
+    walk(request, answers).map(|(end, _)| end)
+}
+
+/// Follows the aliases from the question until a name holds the asked type, ANY taking any record
+/// and so a CNAME too (RFC 1034), or no alias leads on. Returns that name and whether it answers.
+fn walk(request: &Message, answers: &[Record]) -> Option<(Name, bool)> {
     let question = request.questions.first()?;
     let mut current = question.name.clone();
     for _ in 0..MAX_ALIASES {
-        match next_alias(&current, question.qclass, answers).ok()? {
-            Some(alias) => current = alias.target().clone(),
-            None => return Some(current),
+        let alias = next_alias(&current, question.qclass, answers).ok()?;
+        let answered = answers.iter().any(|record| {
+            record.class == question.qclass
+                && record.name.eq_ignore_case(&current)
+                && (question.qtype == RecordType::ANY || record.rtype == question.qtype)
+        });
+        match alias {
+            Some(alias) if !answered => current = alias.target().clone(),
+            _ => return Some((current, answered)),
         }
     }
     None
@@ -225,5 +217,33 @@ mod tests {
             panic!("DNAME 을 찾지 못했습니다");
         };
         assert_eq!(record.name.to_ascii_lower(), "deep.old.test");
+    }
+
+    #[test]
+    fn the_walk_stops_where_the_question_is_answered() {
+        let answers = [
+            cname("a.test", "b.test"),
+            Record::new(name("b.test"), 300, RData::A([192, 0, 2, 1].into())),
+        ];
+        let walked = |qtype| {
+            let request = Message::query(1, name("a.test"), qtype);
+            (
+                answers_question(&request, &answers),
+                chain_end(&request, &answers).map(|end| end.to_ascii_lower()),
+            )
+        };
+        assert_eq!(walked(RecordType::A), (true, Some("b.test".into())));
+        assert_eq!(
+            walked(RecordType::AAAA),
+            (false, Some("b.test".into())),
+            "답이 없으면 별칭이 더 이어지지 않는 이름에서 멈춰야 합니다"
+        );
+        for qtype in [RecordType::ANY, RecordType::CNAME] {
+            assert_eq!(
+                walked(qtype),
+                (true, Some("a.test".into())),
+                "{qtype:?} 질문은 질문 이름의 CNAME 이 답이므로 그 이름에서 멈춰야 합니다"
+            );
+        }
     }
 }
