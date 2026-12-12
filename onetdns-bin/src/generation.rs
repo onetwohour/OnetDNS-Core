@@ -782,7 +782,6 @@ pub(crate) fn serve(
     listeners.close_all();
 
     service_cleanup.shutdown_and_join();
-    std::thread::sleep(Duration::from_millis(500));
     // A reload keeps the recorder and a successor took over the files; only a stop ends them here.
     if stopped {
         if let Err(error) = handover.recorder.save_now() {
