@@ -45,7 +45,7 @@ fn type_bitmap_lookup_stays_inside_its_window() {
     for absent in [15, 8, 9, 257, 43, 65] {
         assert!(
             !type_bitmap_has(&two_windows, absent),
-            "타입 {absent} 는 다음 window 의 머리를 읽어 있다고 나오면 안 됩니다"
+            "타입 {absent} 는 다음 window 의 헤더를 비트맵으로 읽지 않고 없다고 판단해야 합니다"
         );
     }
 

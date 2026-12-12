@@ -301,7 +301,7 @@ mod tests {
                 "192.168.1.1 aa:bb:cc:dd:ee:0f",
                 "192.168.1.255 ff:ff:ff:ff:ff:ff"
             ],
-            "arp -a 의 주소는 소문자와 콜론으로 읽고, 머리글 줄은 건너뛰어야 합니다"
+            "arp -a 의 주소는 소문자와 콜론으로 읽고, 헤더 줄은 건너뛰어야 합니다"
         );
 
         let linux = "IP address   HW type   Flags   HW address          Mask   Device\n\

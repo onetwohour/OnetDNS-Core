@@ -474,7 +474,7 @@ fn appends_start_after_the_snapshot_and_stop_at_the_limit() {
 
     node.log = Log::stored(entries(TEST_MAX_ENTRY_BYTES));
     node.peer_mut(2).unwrap().next = 11;
-    assert_eq!(sent(&node), (10, 1), "머리까지 더하면 둘은 들어가지 않는다");
+    assert_eq!(sent(&node), (10, 1), "헤더까지 더하면 둘은 들어가지 않는다");
 }
 
 /// Fills an empty log with the largest changes, then smaller ones, down to `smallest` bytes.

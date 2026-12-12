@@ -624,7 +624,7 @@ mod tests {
         let error = conn.recv().unwrap_err();
         assert!(
             error.contains("size limit"),
-            "머리도 예산에서 빼야 합니다: {error}"
+            "헤더도 예산에서 빼야 합니다: {error}"
         );
         conn.budget = 1 << 20;
         let error = conn.recv().unwrap_err();

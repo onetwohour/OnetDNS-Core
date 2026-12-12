@@ -467,7 +467,7 @@ mod tests {
         assert!(relay.accept(&sealed).is_none(), "익명화 아님");
         assert!(
             relay.accept(&wrap(target, &sealed)[..27]).is_none(),
-            "잘린 머리"
+            "잘린 헤더"
         );
     }
 

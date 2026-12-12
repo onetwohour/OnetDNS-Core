@@ -683,7 +683,7 @@ mod tests {
             let mut head = [0u8; 2];
             stream
                 .read_exact(&mut head)
-                .expect("프레임 머리를 읽지 못했다");
+                .expect("프레임 헤더를 읽지 못했다");
             let len = match head[1] & 0x7f {
                 126 => {
                     let mut len = [0u8; 2];

@@ -481,7 +481,7 @@ mod tests {
         assert_eq!(&answer[..3], &[0x00, 0x09, 0x81]);
         assert!(
             ask_padded(server_addr, 4096).is_some(),
-            "가장 큰 질의를 릴레이 머리와 함께 받지 못했습니다"
+            "가장 큰 질의를 릴레이 헤더와 함께 받지 못했습니다"
         );
         let elsewhere = SocketAddr::new(server_addr.ip(), server_addr.port().wrapping_add(1));
         assert!(

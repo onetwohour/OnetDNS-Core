@@ -603,7 +603,7 @@ mod tests {
         for byte in &raw[..raw.len() - 1] {
             assert!(!parser.push(&[*byte]).unwrap());
             let HeadState::Reading(scan) = &parser.head else {
-                panic!("머리가 다 오기 전에 끝났다고 판단했습니다");
+                panic!("헤더가 다 오기 전에 끝났다고 판단했습니다");
             };
             assert_eq!(scan.searched, parser.raw.len());
         }
@@ -644,7 +644,7 @@ mod tests {
 
         let mut parser = ResponseParser::new(1 << 20);
         assert!(!parser.push(&head).unwrap());
-        assert!(parser.push(b"v\r\n\r\n").is_err(), "한 바이트 넘는 머리");
+        assert!(parser.push(b"v\r\n\r\n").is_err(), "한 바이트 넘는 헤더");
     }
 
     #[test]
