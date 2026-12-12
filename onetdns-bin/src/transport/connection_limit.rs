@@ -9,10 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ClientCounts;
+use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::MutexExt;
 
 use super::observe;
+use crate::threads;
 
 pub(crate) const MAX_ENCRYPTED_TCP_CONNECTIONS: usize = 512;
 /// Shared by every encrypted TCP transport.
@@ -457,10 +459,6 @@ impl Drop for ConnectionActivity {
     }
 }
 
-/// How long an idle accept loop waits before checking its stop signals again; stopping a listener
-/// waits up to this long.
-const ACCEPT_WAIT: Duration = Duration::from_millis(100);
-
 /// What ends an admitted connection. `shutdown` and `stop` close it at once; once `drain` is set it
 /// answers what it receives and closes when idle (`DeadlineTcp::drain_on`).
 #[derive(Clone, Default)]
@@ -528,6 +526,8 @@ pub(crate) struct ConnectionHold {
 pub(crate) struct EncryptedTcpListener {
     addr: SocketAddr,
     signals: ConnectionSignals,
+    /// The accept loop waits on it along with the listening socket.
+    bell: SocketAddr,
     thread: Option<thread::JoinHandle<()>>,
     /// Signalled once the accept loop no longer reads the listening socket.
     stopped_accepting: Option<mpsc::Receiver<()>>,
@@ -555,16 +555,19 @@ impl EncryptedTcpListener {
         listener.set_nonblocking(true)?;
         let addr = listener.local_addr()?;
         let socket = listener.try_clone()?;
+        let bell = Bell::new()?;
         let signals = ConnectionSignals {
             shutdown,
             ..ConnectionSignals::default()
         };
+        let ring_at = bell.addr();
         let accept = AcceptLoop {
             transport,
             protocol,
             admission,
             drops_source,
             signals: signals.clone(),
+            bell,
         };
         let (stopped, stopped_accepting) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -573,6 +576,7 @@ impl EncryptedTcpListener {
         Ok(Self {
             addr,
             signals,
+            bell: ring_at,
             thread: Some(thread),
             stopped_accepting: Some(stopped_accepting),
             socket: Some(socket),
@@ -593,7 +597,9 @@ impl EncryptedTcpListener {
 
     /// Tells the accept loop to stop, without waiting for it.
     pub(crate) fn signal_stop(&self) {
-        self.signals.drain.store(true, Ordering::Release);
+        if !self.signals.drain.swap(true, Ordering::AcqRel) {
+            onetdns_core::poll::ring(self.bell);
+        }
     }
 
     /// Stops accepting and closes this listener's handles to the socket, returning once nothing in
@@ -616,7 +622,7 @@ impl EncryptedTcpListener {
 
 impl Drop for EncryptedTcpListener {
     fn drop(&mut self) {
-        self.signals.drain.store(true, Ordering::Release);
+        self.signal_stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -629,6 +635,7 @@ struct AcceptLoop<D> {
     admission: Arc<ConnectionLimiter>,
     drops_source: D,
     signals: ConnectionSignals,
+    bell: Bell,
 }
 
 impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
@@ -640,15 +647,27 @@ impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
     ) {
         let tracker = ConnectionTracker::new();
         let mut pending = Vec::new();
+        let mut waiting = PollSet::default();
         while !self.signals.stopping() {
+            // A stop rings the bell, so an idle wait only bounds a lost ring.
             let wait = if pending.is_empty() {
-                ACCEPT_WAIT
+                threads::SHUTDOWN_POLL
             } else {
                 MIN_PREFIX_POLL
             };
-            match onetdns_core::poll::readable(&listener, wait) {
-                Ok(true) => self.accept_batch(&listener, &mut pending),
-                Ok(false) => {}
+            let watched = [
+                (&listener as &dyn AsSocket, Interest::Read),
+                (self.bell.socket() as &dyn AsSocket, Interest::Read),
+            ];
+            match waiting.wait(watched, wait) {
+                Ok(()) => {
+                    if waiting.ready(1) {
+                        self.bell.drain();
+                    }
+                    if waiting.ready(0) {
+                        self.accept_batch(&listener, &mut pending);
+                    }
+                }
                 Err(error) => {
                     observe::record_error(self.transport, "accept", None, error);
                     thread::sleep(MIN_PREFIX_POLL);
@@ -783,6 +802,26 @@ mod tests {
         let mut tag = [0u8; 1];
         stream.read_exact(&mut tag).ok()?;
         Some(tag[0])
+    }
+
+    #[test]
+    /// A stop rings the accept loop's bell, so it does not wait out the loop's idle wait.
+    fn stopping_an_idle_listener_returns_at_once() {
+        let mut listener = tagging_listener(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            1,
+            Arc::new(ConnectionLimiter::default()),
+        );
+        // Answered, so the accept loop has gone back to waiting.
+        assert_eq!(ask(listener.addr()), Some(1));
+
+        let started = Instant::now();
+        listener.stop_reading();
+        let stopped = started.elapsed();
+        assert!(
+            stopped < threads::SHUTDOWN_POLL / 2,
+            "멈추라는 신호를 받은 수락 반복은 다음 확인 시각을 기다리지 않고 끝나야 합니다: {stopped:?}"
+        );
     }
 
     #[test]

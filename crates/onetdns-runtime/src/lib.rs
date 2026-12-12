@@ -538,6 +538,8 @@ impl Server {
             )?;
             workers.connections.extend(connection_handles);
             for (i, listener) in listeners.into_iter().enumerate() {
+                let bell = onetdns_core::poll::Bell::new()?;
+                workers.bells.push(bell.addr());
                 let sd = stop.shutdown.clone();
                 let pin = cfg.pin_cores;
                 let poll = cfg.poll_interval;
@@ -550,7 +552,7 @@ impl Server {
                             if pin {
                                 sys::pin_to_core(i);
                             }
-                            tcp::accept_worker(listener, sd, poll, limiter, connections);
+                            tcp::accept_worker(listener, bell, sd, poll, limiter, connections);
                         })?,
                 );
             }
@@ -613,6 +615,8 @@ fn report_panicked(workers: usize) {
 struct Workers {
     udp: Vec<JoinHandle<()>>,
     acceptors: Vec<JoinHandle<()>>,
+    /// One per acceptor, which waits on it along with its listening socket.
+    bells: Vec<SocketAddr>,
     connections: Vec<JoinHandle<()>>,
     /// When the listening sockets stopped being read.
     draining_since: Option<Instant>,
@@ -620,7 +624,11 @@ struct Workers {
 
 impl Workers {
     fn signal(&mut self, stop: &tcp::ConnectionStop) {
-        stop.shutdown.store(true, Ordering::SeqCst);
+        if !stop.shutdown.swap(true, Ordering::SeqCst) {
+            for bell in &self.bells {
+                onetdns_core::poll::ring(*bell);
+            }
+        }
         self.draining_since.get_or_insert_with(Instant::now);
     }
 
@@ -1343,20 +1351,44 @@ mod tests {
         drop(rebound_tcp);
     }
 
+    fn ask(stream: &mut TcpStream, id: u16) -> Option<u16> {
+        let q = query_bytes(id, "drain.example.com");
+        stream.write_all(&(q.len() as u16).to_be_bytes()).ok()?;
+        stream.write_all(&q).ok()?;
+        let mut lenb = [0u8; 2];
+        stream.read_exact(&mut lenb).ok()?;
+        let mut rb = vec![0u8; u16::from_be_bytes(lenb) as usize];
+        stream.read_exact(&mut rb).ok()?;
+        Some(Message::parse(&rb).ok()?.header.id)
+    }
+
+    #[test]
+    /// A stop rings the acceptor's bell, so it does not wait out the acceptor's poll interval.
+    fn stopping_wakes_an_idle_acceptor_at_once() {
+        let poll = Duration::from_secs(1);
+        let mut cfg = test_cfg();
+        cfg.udp = false;
+        cfg.poll_interval = poll;
+        let mut server = Server::bind(local(0), EchoA::new(), cfg).unwrap();
+        let mut stream = TcpStream::connect(server.tcp_addr().unwrap()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // Answered, so the acceptor has gone back to waiting.
+        assert_eq!(ask(&mut stream, 1), Some(1));
+
+        let started = Instant::now();
+        server.stop_reading();
+        let stopped = started.elapsed();
+        assert!(
+            stopped < poll / 2,
+            "멈추라는 신호를 받은 수락 스레드는 확인 주기를 기다리지 않고 끝나야 합니다: {stopped:?}"
+        );
+    }
+
     #[test]
     /// A connection accepted before the stop is still answered, and closes once it goes idle.
     fn stopping_answers_open_connections_then_closes_them_when_idle() {
-        fn ask(stream: &mut TcpStream, id: u16) -> Option<u16> {
-            let q = query_bytes(id, "drain.example.com");
-            stream.write_all(&(q.len() as u16).to_be_bytes()).ok()?;
-            stream.write_all(&q).ok()?;
-            let mut lenb = [0u8; 2];
-            stream.read_exact(&mut lenb).ok()?;
-            let mut rb = vec![0u8; u16::from_be_bytes(lenb) as usize];
-            stream.read_exact(&mut rb).ok()?;
-            Some(Message::parse(&rb).ok()?.header.id)
-        }
-
         let mut cfg = test_cfg();
         cfg.udp = false;
         let server = Server::bind(local(0), EchoA::new(), cfg).unwrap();

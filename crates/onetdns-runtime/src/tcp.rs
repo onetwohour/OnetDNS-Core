@@ -8,6 +8,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ClientCounts;
+use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::IpNet;
 use onetdns_proto::{Message, Writer};
@@ -300,53 +301,32 @@ pub(crate) fn spawn_connection_workers<H: Handler>(
     Ok((tx, workers))
 }
 
-/// Waits up to `timeout` for a connection, so the non-blocking listener neither spins nor misses
-/// shutdown.
-#[cfg(unix)]
-fn wait_for_incoming(listener: &TcpListener, timeout: Duration) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
-
-    let millis = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
-    let mut descriptor = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
-        if ready >= 0 {
-            return Ok(ready > 0);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
-/// Accepts at once; the caller sleeps briefly on WouldBlock.
-#[cfg(not(unix))]
-fn wait_for_incoming(_listener: &TcpListener, _timeout: Duration) -> io::Result<bool> {
-    Ok(true)
-}
-
 /// Accepts and queues; requests are served elsewhere. A full queue closes the connection: waiting
-/// here would stop accepting and push the backlog into the kernel.
+/// here would stop accepting and push the backlog into the kernel. A stop rings `bell`; `poll`
+/// bounds the wait should the ring be lost.
 pub(crate) fn accept_worker(
     listener: TcpListener,
+    bell: Bell,
     shutdown: Arc<AtomicBool>,
     poll: Duration,
     limiter: Arc<ConnectionLimiter>,
     tx: mpsc::SyncSender<Accepted>,
 ) {
+    let mut waiting = PollSet::default();
     while !shutdown.load(Ordering::Relaxed) {
-        match wait_for_incoming(&listener, poll) {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(_) => {
-                std::thread::sleep(poll.min(Duration::from_millis(10)));
-                continue;
-            }
+        let watched = [
+            (&listener as &dyn AsSocket, Interest::Read),
+            (bell.socket() as &dyn AsSocket, Interest::Read),
+        ];
+        if waiting.wait(watched, poll).is_err() {
+            std::thread::sleep(poll.min(Duration::from_millis(10)));
+            continue;
+        }
+        if waiting.ready(1) {
+            bell.drain();
+        }
+        if !waiting.ready(0) {
+            continue;
         }
         match listener.accept() {
             Ok((stream, peer)) => {
@@ -362,9 +342,8 @@ pub(crate) fn accept_worker(
                     note_tcp_drop("connection_queue", peer, "no connection thread can take it");
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(poll.min(Duration::from_millis(10)));
-            }
+            // Another reader of the socket took the connection.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(_) => std::thread::sleep(poll.min(Duration::from_millis(10))),
         }
     }
@@ -786,11 +765,14 @@ mod limit_tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let limiter = ConnectionLimiter::new(8, 8);
         let (tx, rx) = mpsc::sync_channel(1);
+        let bell = Bell::new().unwrap();
+        let ring_at = bell.addr();
         let worker_shutdown = shutdown.clone();
         let worker_limiter = limiter.clone();
         let worker = std::thread::spawn(move || {
             accept_worker(
                 listener,
+                bell,
                 worker_shutdown,
                 Duration::from_millis(500),
                 worker_limiter,
@@ -809,7 +791,7 @@ mod limit_tests {
         drop(client);
 
         shutdown.store(true, Ordering::Relaxed);
-        let _wake = TcpStream::connect(address);
+        onetdns_core::poll::ring(ring_at);
         worker.join().unwrap();
     }
 
@@ -826,6 +808,7 @@ mod limit_tests {
         let worker = std::thread::spawn(move || {
             accept_worker(
                 listener,
+                Bell::new().unwrap(),
                 worker_shutdown,
                 Duration::from_millis(50),
                 limiter,
@@ -838,6 +821,7 @@ mod limit_tests {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         let closed = client.read(&mut [0u8; 1]).is_ok_and(|read| read == 0);
+        // Unrung, the acceptor sees the stop within its poll interval.
         shutdown.store(true, Ordering::Relaxed);
         worker.join().unwrap();
         drop(held);
