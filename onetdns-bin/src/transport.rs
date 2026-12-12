@@ -550,6 +550,7 @@ struct DnscryptListener {
 impl DnscryptListener {
     fn stop_reading(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        threads::wake(&self.stop);
         if let Some(thread) = self.udp_thread.take() {
             let _ = thread.join();
         }

@@ -38,12 +38,9 @@ pub(crate) type ListRefresh =
 
 /// How long a requested rebuild waits for more changes, so a burst costs one build.
 const DEFERRED_REBUILD_SETTLE: Duration = Duration::from_millis(250);
-/// How often the idle worker checks for shutdown.
-const DEFERRED_REBUILD_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct DeferredState {
-    queued: bool,
     running: bool,
     /// Why the latest build failed; the running filter stays as it was.
     error: Option<String>,
@@ -53,43 +50,33 @@ struct DeferredState {
 /// merge into one later build, which reads the newest inputs.
 #[derive(Default)]
 pub(crate) struct DeferredRebuild {
+    /// A signal for `threads::wake`. A build clears it under `state` as it starts, so the status
+    /// never reads idle in between.
+    queued: AtomicBool,
     state: Mutex<DeferredState>,
-    wake: Condvar,
 }
 
 impl DeferredRebuild {
     pub(crate) fn request(&self) {
-        self.state.lock_recover().queued = true;
-        self.wake.notify_all();
+        self.queued.store(true, Ordering::Release);
+        crate::threads::wake(&self.queued);
     }
 
     pub(crate) fn status_json(&self) -> String {
         let state = self.state.lock_recover();
+        let pending = state.running || self.queued.load(Ordering::Acquire);
         let error = state
             .error
             .as_deref()
             .map_or_else(|| "null".to_string(), onetdns_core::json::escape);
-        format!(
-            "{{\"pending\":{},\"error\":{error}}}",
-            state.queued || state.running
-        )
+        format!("{{\"pending\":{pending},\"error\":{error}}}")
     }
 
-    /// False once `shutdown` is set.
-    fn wait_for_request(&self, shutdown: &AtomicBool) -> bool {
-        let mut state = self.state.lock_recover();
-        loop {
-            if shutdown.load(Ordering::Relaxed) {
-                return false;
-            }
-            if state.queued {
-                return true;
-            }
-            state = match self.wake.wait_timeout(state, DEFERRED_REBUILD_POLL) {
-                Ok((state, _)) => state,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
-        }
+    /// False once `shutdown` is set. A request still waiting then is dropped: the next generation
+    /// builds its filter from the config.
+    fn wait_for_request(&self, shutdown: &AtomicBool, settle: Duration) -> bool {
+        crate::threads::wait_for_any(&[shutdown, &self.queued]);
+        !crate::threads::sleep_or(settle, &[shutdown])
     }
 
     fn run(
@@ -98,12 +85,11 @@ impl DeferredRebuild {
         shutdown: &AtomicBool,
         settle: Duration,
     ) {
-        while self.wait_for_request(shutdown) {
-            std::thread::sleep(settle);
+        while self.wait_for_request(shutdown, settle) {
             {
                 let mut state = self.state.lock_recover();
-                state.queued = false;
                 state.running = true;
+                self.queued.store(false, Ordering::Relaxed);
             }
             // A panic must not leave `running` set, or the dashboard waits forever.
             let result = catch_unwind(AssertUnwindSafe(rebuild))
@@ -740,26 +726,59 @@ mod tests {
 
     const NO_SETTLE: Duration = Duration::ZERO;
 
-    /// Runs the worker until `done`, then stops it.
-    fn run_until(
-        deferred: &Arc<DeferredRebuild>,
-        rebuild: impl Fn() -> Result<(usize, usize), String> + Send + Sync,
-        done: impl Fn() -> bool,
-    ) {
-        let shutdown = AtomicBool::new(false);
-        std::thread::scope(|scope| {
-            scope.spawn(|| deferred.run(&rebuild, &shutdown, NO_SETTLE));
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            while !done() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "worker did not finish"
-                );
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            shutdown.store(true, Ordering::Relaxed);
-            deferred.wake.notify_all();
-        });
+    /// The worker on its own thread. A failing test leaves it behind rather than waiting on it.
+    struct Worker {
+        shutdown: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl Worker {
+        /// Returns once the worker sleeps, so what wakes it is what the test does next.
+        fn spawn(
+            deferred: &Arc<DeferredRebuild>,
+            settle: Duration,
+            rebuild: impl Fn() -> Result<(usize, usize), String> + Send + 'static,
+        ) -> Self {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let thread = {
+                let (deferred, shutdown) = (deferred.clone(), shutdown.clone());
+                std::thread::spawn(move || deferred.run(&rebuild, &shutdown, settle))
+            };
+            std::thread::sleep(Duration::from_millis(100));
+            Self { shutdown, thread }
+        }
+
+        /// Stops the worker once `done` holds.
+        fn stop_when(self, done: impl Fn() -> bool) {
+            crate::testing::wait_until("작업자가 요청을 처리하지 못했습니다", done);
+            self.stop();
+        }
+
+        /// How long the worker takes to end once stopped.
+        fn stop(self) -> Duration {
+            let stopping = std::time::Instant::now();
+            self.shutdown.store(true, Ordering::Relaxed);
+            crate::threads::wake(&self.shutdown);
+            crate::testing::wait_until(
+                "멈추라는 신호가 작업자를 깨우지 않았습니다",
+                || self.thread.is_finished(),
+            );
+            let stopped = stopping.elapsed();
+            self.thread.join().unwrap();
+            stopped
+        }
+    }
+
+    /// A build that counts itself and ends with `result`.
+    fn counted(
+        builds: &Arc<AtomicUsize>,
+        result: Result<(usize, usize), String>,
+    ) -> impl Fn() -> Result<(usize, usize), String> + Send + 'static {
+        let builds = builds.clone();
+        move || {
+            builds.fetch_add(1, Ordering::SeqCst);
+            result.clone()
+        }
     }
 
     fn pending(deferred: &DeferredRebuild) -> bool {
@@ -769,67 +788,102 @@ mod tests {
     #[test]
     fn requests_made_during_a_build_merge_into_one_later_build() {
         let deferred = Arc::new(DeferredRebuild::default());
-        let builds = AtomicUsize::new(0);
-        deferred.request();
-        run_until(
-            &deferred,
-            || {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let rebuild = {
+            let (deferred, builds) = (deferred.clone(), builds.clone());
+            move || {
                 if builds.fetch_add(1, Ordering::SeqCst) == 0 {
                     for _ in 0..5 {
                         deferred.request();
                     }
                 }
                 Ok((0, 0))
-            },
-            || builds.load(Ordering::SeqCst) >= 2 && !pending(&deferred),
-        );
+            }
+        };
+        deferred.request();
+        Worker::spawn(&deferred, NO_SETTLE, rebuild)
+            .stop_when(|| builds.load(Ordering::SeqCst) >= 2 && !pending(&deferred));
         assert_eq!(builds.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn a_failed_build_is_reported_and_the_next_success_clears_it() {
         let deferred = Arc::new(DeferredRebuild::default());
-        let builds = AtomicUsize::new(0);
+        let builds = Arc::new(AtomicUsize::new(0));
         deferred.request();
-        run_until(
-            &deferred,
-            || {
-                builds.fetch_add(1, Ordering::SeqCst);
-                Err("bad \"rule\"".to_string())
-            },
-            || builds.load(Ordering::SeqCst) == 1 && !pending(&deferred),
-        );
+        let failing = counted(&builds, Err("bad \"rule\"".to_string()));
+        Worker::spawn(&deferred, NO_SETTLE, failing)
+            .stop_when(|| builds.load(Ordering::SeqCst) == 1 && !pending(&deferred));
         assert_eq!(
             deferred.status_json(),
             "{\"pending\":false,\"error\":\"bad \\\"rule\\\"\"}"
         );
 
         deferred.request();
-        run_until(
-            &deferred,
-            || {
-                builds.fetch_add(1, Ordering::SeqCst);
-                Ok((0, 0))
-            },
-            || builds.load(Ordering::SeqCst) == 2 && !pending(&deferred),
-        );
+        Worker::spawn(&deferred, NO_SETTLE, counted(&builds, Ok((0, 0))))
+            .stop_when(|| builds.load(Ordering::SeqCst) == 2 && !pending(&deferred));
         assert_eq!(deferred.status_json(), "{\"pending\":false,\"error\":null}");
     }
 
     #[test]
     fn a_panicking_build_does_not_stay_pending() {
         let deferred = Arc::new(DeferredRebuild::default());
-        let builds = AtomicUsize::new(0);
-        deferred.request();
-        run_until(
-            &deferred,
-            || {
+        let builds = Arc::new(AtomicUsize::new(0));
+        let rebuild = {
+            let builds = builds.clone();
+            move || -> Result<(usize, usize), String> {
                 builds.fetch_add(1, Ordering::SeqCst);
                 panic!("build panicked");
-            },
+            }
+        };
+        deferred.request();
+        Worker::spawn(&deferred, NO_SETTLE, rebuild)
+            .stop_when(|| builds.load(Ordering::SeqCst) == 1 && !pending(&deferred));
+        assert!(deferred.status_json().contains("stopped unexpectedly"));
+    }
+
+    #[test]
+    fn a_request_or_a_stop_wakes_the_idle_worker_at_once() {
+        let deferred = Arc::new(DeferredRebuild::default());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let worker = Worker::spawn(&deferred, NO_SETTLE, counted(&builds, Ok((0, 0))));
+        let requested = std::time::Instant::now();
+        deferred.request();
+        crate::testing::wait_until(
+            "요청이 쉬던 작업자를 깨우지 않았습니다",
             || builds.load(Ordering::SeqCst) == 1 && !pending(&deferred),
         );
-        assert!(deferred.status_json().contains("stopped unexpectedly"));
+        let built = requested.elapsed();
+        std::thread::sleep(Duration::from_millis(100));
+        let stopped = worker.stop();
+        assert!(
+            built.max(stopped) < crate::threads::SHUTDOWN_POLL / 2,
+            "요청과 멈추라는 신호는 쉬던 작업자를 바로 깨워야 합니다: {built:?}, {stopped:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_drops_the_request_the_worker_is_waiting_out() {
+        let deferred = Arc::new(DeferredRebuild::default());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let settle = Duration::from_secs(3600);
+        let worker = Worker::spawn(&deferred, settle, counted(&builds, Ok((0, 0))));
+        deferred.request();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            pending(&deferred),
+            "요청을 모으는 동안에도 반영할 변경이 남았다고 알려야 합니다"
+        );
+        let stopped = worker.stop();
+        assert!(
+            stopped < crate::threads::SHUTDOWN_POLL / 2,
+            "더 올 요청을 기다리던 작업자도 멈추라는 신호에 바로 깨야 합니다: {stopped:?}"
+        );
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            0,
+            "멈출 때 기다리던 요청은 빌드하지 않아야 합니다"
+        );
     }
 
     #[test]
@@ -853,7 +907,9 @@ mod tests {
     #[test]
     fn the_worker_stops_on_shutdown_without_a_request() {
         let deferred = Arc::new(DeferredRebuild::default());
-        run_until(&deferred, || Ok((0, 0)), || true);
+        let builds = Arc::new(AtomicUsize::new(0));
+        Worker::spawn(&deferred, NO_SETTLE, counted(&builds, Ok((0, 0)))).stop();
+        assert_eq!(builds.load(Ordering::SeqCst), 0);
         assert!(!pending(&deferred));
     }
 

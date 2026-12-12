@@ -66,10 +66,10 @@ pub(crate) fn track_service_thread(
 /// count time suspended, and a signal set without `wake` wakes nothing.
 pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
-/// Jobs asleep until a stop signal, each under the address of a signal it watches.
+/// Jobs asleep until a signal, each under the address of a signal it watches.
 static SLEEPERS: Mutex<Vec<(usize, Waker)>> = Mutex::new(Vec::new());
 
-/// A thread asleep in `sleep_or` or `wait_for_stop` is unparked; a job that waits on sockets has
+/// A thread asleep in `sleep_or` or `wait_for_any` is unparked; a job that waits on sockets has
 /// its bell rung.
 #[derive(Clone)]
 enum Waker {
@@ -94,20 +94,20 @@ impl Waker {
     }
 }
 
-fn id(stop: &AtomicBool) -> usize {
-    stop as *const AtomicBool as usize
+fn id(signal: &AtomicBool) -> usize {
+    signal as *const AtomicBool as usize
 }
 
-/// Wakes the jobs asleep on `stop`; call it after setting `stop`. A sleeper registers before it
-/// looks at its signal, so it either sees the signal or is woken.
-pub(crate) fn wake(stop: &AtomicBool) {
-    let id = id(stop);
+/// Wakes the jobs asleep on `signal`; call it after setting `signal`. A sleeper registers before
+/// it looks at its signals, so it either sees the signal or is woken.
+pub(crate) fn wake(signal: &AtomicBool) {
+    let id = id(signal);
     for (_, waker) in SLEEPERS.lock_recover().iter().filter(|(on, _)| *on == id) {
         waker.wake();
     }
 }
 
-/// A job asleep on its stop signals while held: `wake` on any of them wakes it.
+/// A job asleep on its signals while held: `wake` on any of them wakes it.
 pub(crate) struct Sleeper(Waker);
 
 impl Sleeper {
@@ -116,13 +116,13 @@ impl Sleeper {
         Self::on(&[stop], Waker::Bell(bell))
     }
 
-    fn thread(stops: &[&AtomicBool]) -> Self {
-        Self::on(stops, Waker::Thread(std::thread::current()))
+    fn thread(signals: &[&AtomicBool]) -> Self {
+        Self::on(signals, Waker::Thread(std::thread::current()))
     }
 
-    fn on(stops: &[&AtomicBool], waker: Waker) -> Self {
+    fn on(signals: &[&AtomicBool], waker: Waker) -> Self {
         let mut sleepers = SLEEPERS.lock_recover();
-        sleepers.extend(stops.iter().map(|stop| (id(stop), waker.clone())));
+        sleepers.extend(signals.iter().map(|signal| (id(signal), waker.clone())));
         Self(waker)
     }
 }
@@ -135,32 +135,32 @@ impl Drop for Sleeper {
     }
 }
 
-/// Waits until `stop` is set; its setter must call `wake`.
-pub(crate) fn wait_for_stop(stop: &AtomicBool) {
-    let _sleeper = Sleeper::thread(&[stop]);
-    while !stop.load(Ordering::Relaxed) {
+/// Waits until one of `signals` is set; their setters must call `wake`.
+pub(crate) fn wait_for_any(signals: &[&AtomicBool]) {
+    let _sleeper = Sleeper::thread(signals);
+    while !signals.iter().any(|signal| signal.load(Ordering::Acquire)) {
         std::thread::park();
     }
 }
 
 /// Returns early on shutdown.
 pub(crate) fn sleep_or_shutdown(secs: u64, shutdown: &AtomicBool) -> bool {
-    sleep_or(secs, &[shutdown])
+    sleep_or(Duration::from_secs(secs), &[shutdown])
 }
 
 /// Also watches this job's own stop signal, since removing a source from the config stops only
 /// its watcher. True when either is set; the loop should end.
 pub(crate) fn sleep_or_retire(secs: u64, shutdown: &AtomicBool, retire: &AtomicBool) -> bool {
-    sleep_or(secs, &[shutdown, retire])
+    sleep_or(Duration::from_secs(secs), &[shutdown, retire])
 }
 
-/// Sleeps `secs` on the uptime clock, so time spent suspended counts. Returns true as soon as one
-/// of `stops` is set.
-fn sleep_or(secs: u64, stops: &[&AtomicBool]) -> bool {
-    let until = Uptime::now() + Duration::from_secs(secs);
-    let _sleeper = Sleeper::thread(stops);
+/// Sleeps `time` on the uptime clock, so time spent suspended counts. Returns true as soon as one
+/// of `signals` is set.
+pub(crate) fn sleep_or(time: Duration, signals: &[&AtomicBool]) -> bool {
+    let until = Uptime::now() + time;
+    let _sleeper = Sleeper::thread(signals);
     loop {
-        if stops.iter().any(|stop| stop.load(Ordering::Relaxed)) {
+        if signals.iter().any(|signal| signal.load(Ordering::Relaxed)) {
             return true;
         }
         let left = until.saturating_duration_since(Uptime::now());
@@ -472,7 +472,7 @@ mod tests {
             let waiting = signal.clone();
             time_to_stop(
                 move || {
-                    wait_for_stop(&waiting);
+                    wait_for_any(&[&AtomicBool::new(false), &waiting]);
                     true
                 },
                 move |waiter| {
@@ -529,7 +529,7 @@ mod tests {
         };
         assert!(!sleep_or_shutdown(0, &stop));
         stop.store(true, Ordering::Relaxed);
-        wait_for_stop(&stop);
+        wait_for_any(&[&stop]);
         assert!(!registered(), "깨어난 작업은 등록에서 빠져야 합니다");
     }
 }

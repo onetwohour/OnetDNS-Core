@@ -105,7 +105,7 @@ impl GenerationJobs {
         std::thread::Builder::new()
             .name("generation-retire".into())
             .spawn(move || {
-                crate::threads::wait_for_stop(&shutdown);
+                crate::threads::wait_for_any(&[&shutdown]);
                 jobs.edge.retire_all();
                 jobs.recursor.retire_all();
                 // During a reload the control listener keeps running; stopping it here would leave
