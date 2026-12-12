@@ -246,7 +246,7 @@ fn an_ack_is_matched_by_its_header_id_before_its_signature() {
         tsig_key: Some(Arc::new(key.clone())),
     }];
     let origin = onetdns_proto::Name::from_str("ack-id.test").unwrap();
-    let outstanding = outstanding_notify(origin.clone(), 1, &targets[0], Duration::ZERO).unwrap();
+    let outstanding = outstanding_notify(origin.clone(), 1, &targets[0], Instant::now()).unwrap();
     let job_key = NotifyJobKey {
         origin: origin.canonical_key(),
         target: targets[0].address,
@@ -285,23 +285,24 @@ fn a_target_removed_while_its_notification_is_outstanding_is_dropped() {
         tsig_key: None,
     };
     let origin = onetdns_proto::Name::from_str("removed.test").unwrap();
-    let outstanding = outstanding_notify(origin.clone(), 1, &removed, Duration::ZERO).unwrap();
+    let outstanding = outstanding_notify(origin.clone(), 1, &removed, Instant::now()).unwrap();
     let key = NotifyJobKey {
         origin: origin.canonical_key(),
         target: removed.address,
     };
-    let mut in_flight = InFlight::default();
-    in_flight.insert(key, outstanding);
+    let mut outbox = Outbox::default();
+    outbox.insert(key, outstanding);
+    queue_change(&mut outbox, "waiting.test", &removed, 1, Instant::now());
     notify_round(
-        &mut in_flight,
+        &mut outbox,
         &mut NotifySockets([Some(socket), None]),
-        std::collections::HashMap::new(),
+        HashMap::new(),
         &[],
         NotifyRetryPolicy::default(),
     );
     assert!(
-        in_flight.jobs.is_empty(),
-        "목록에서 빠진 대상의 알림이 남았습니다"
+        outbox.jobs.is_empty() && outbox.lanes.is_empty(),
+        "목록에서 빠진 대상의 알림이나 기다리던 알림이 남았습니다"
     );
     receiver
         .set_read_timeout(Some(Duration::from_millis(300)))
@@ -327,8 +328,9 @@ fn notify_round_collects_arrived_acks_before_retransmitting() {
     }];
     let origin = onetdns_proto::Name::from_str("late-ack.test").unwrap();
     let mut outstanding =
-        outstanding_notify(origin.clone(), 3, &targets[0], Duration::ZERO).unwrap();
+        outstanding_notify(origin.clone(), 3, &targets[0], Instant::now()).unwrap();
     outstanding.transmissions = 1;
+    outstanding.sent = Some(Instant::now());
 
     let mut ack = onetdns_proto::Message::parse(&outstanding.wire).unwrap();
     ack.header.response = true;
@@ -349,16 +351,16 @@ fn notify_round_collects_arrived_acks_before_retransmitting() {
         origin: origin.canonical_key(),
         target: targets[0].address,
     };
-    let mut in_flight = InFlight::default();
-    in_flight.insert(key, outstanding);
+    let mut outbox = Outbox::default();
+    outbox.insert(key, outstanding);
     notify_round(
-        &mut in_flight,
+        &mut outbox,
         &mut NotifySockets([Some(socket), None]),
-        std::collections::HashMap::new(),
+        HashMap::new(),
         &targets,
         NotifyRetryPolicy::default(),
     );
-    assert!(in_flight.jobs.is_empty(), "도착한 답을 거두지 않았습니다");
+    assert!(outbox.jobs.is_empty(), "도착한 답을 거두지 않았습니다");
     receiver
         .set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
@@ -381,7 +383,9 @@ fn notify_pending_work_is_coalesced_per_zone_and_target() {
         ]))),
     };
     let origin = onetdns_proto::Name::from_str("coalesce.test").unwrap();
-    for serial in 1..=10_000 {
+    sender.enqueue(&origin, 1);
+    let after_first = Instant::now();
+    for serial in 2..=10_000 {
         sender.enqueue(&origin, serial);
     }
     let queue = queue.lock_recover();
@@ -390,7 +394,12 @@ fn notify_pending_work_is_coalesced_per_zone_and_target() {
         1,
         "중복 변경 폭주가 큐 메모리를 늘리면 안 됨"
     );
-    assert_eq!(queue.jobs.values().next().unwrap().serial, 10_000);
+    let job = queue.jobs.values().next().unwrap();
+    assert_eq!(job.serial, 10_000);
+    assert!(
+        job.queued <= after_first,
+        "이어지는 변경이 첫 변경의 알림을 미루면 안 됩니다"
+    );
 }
 
 /// The worker sleeps until a ring; a job queued without one waits out the whole sleep.
@@ -434,60 +443,63 @@ fn a_queued_job_rings_the_waiting_worker_once_and_no_target_rings_nothing() {
     assert_eq!(sender.queued(), [("ring.test".to_owned(), 3)]);
 }
 
-/// Every job sits once in each index, so removing it leaves nothing behind.
+/// Every job sits once in each index and holds at most one place in its target's window, so
+/// removing it leaves nothing behind.
 #[test]
-fn in_flight_keeps_its_indexes_in_step_with_its_jobs() {
-    let v4 = NotifyRuntimeTarget {
-        address: "192.0.2.1:53".parse().unwrap(),
-        tsig_key: None,
-    };
-    let v6 = NotifyRuntimeTarget {
-        address: "[2001:db8::1]:53".parse().unwrap(),
-        tsig_key: None,
-    };
-    let origin = onetdns_proto::Name::from_str("index.test").unwrap();
+fn the_outbox_keeps_its_indexes_in_step_with_its_jobs() {
+    let v4 = target("192.0.2.1:53");
+    let v6 = target("[2001:db8::1]:53");
     let key = |target: &NotifyRuntimeTarget| NotifyJobKey {
-        origin: origin.canonical_key(),
+        origin: origin("index.test"),
         target: target.address,
     };
-    let job = |target, delay| outstanding_notify(origin.clone(), 1, target, delay).unwrap();
-    let mut in_flight = InFlight::default();
-    in_flight.insert(key(&v4), job(&v4, Duration::ZERO));
-    in_flight.insert(key(&v6), job(&v6, Duration::from_secs(60)));
-    in_flight.insert(key(&v4), job(&v4, Duration::ZERO));
-    let entries = |in_flight: &InFlight| {
+    let job = |target, due| {
+        let name = onetdns_proto::Name::from_str("index.test").unwrap();
+        outstanding_notify(name, 1, target, due).unwrap()
+    };
+    let start = Instant::now();
+    let mut outbox = Outbox::default();
+    outbox.insert(key(&v4), job(&v4, start));
+    outbox.insert(key(&v6), job(&v6, start + Duration::from_secs(60)));
+    outbox.insert(key(&v4), job(&v4, start));
+    let entries = |outbox: &Outbox| {
         (
-            in_flight.due.len(),
-            in_flight.by_reply.values().map(Vec::len).sum::<usize>(),
-            in_flight.families,
+            outbox.due.len(),
+            outbox.by_reply.values().map(Vec::len).sum::<usize>(),
+            outbox.families,
+            outbox
+                .lanes
+                .values()
+                .map(|lane| lane.window.in_flight())
+                .sum::<usize>(),
         )
     };
     assert_eq!(
-        entries(&in_flight),
-        (2, 2, [1, 1]),
+        entries(&outbox),
+        (2, 2, [1, 1], 2),
         "교체한 알림이 남았습니다"
     );
 
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let mut handed = Vec::new();
-    in_flight.send_due(now, |key, _| {
+    outbox.send_due(now, |key, _| {
         handed.push(key.target);
         Some(now + Duration::from_secs(1))
     });
     assert_eq!(handed, [v4.address], "때가 되지 않은 알림을 넘겼습니다");
-    assert_eq!(in_flight.next_due(), Some(now + Duration::from_secs(1)));
+    assert_eq!(outbox.next_due(), Some(now + Duration::from_secs(1)));
 
-    assert!(in_flight.remove(&key(&v4)).is_some());
+    assert!(outbox.remove(&key(&v4)).is_some());
     assert_eq!(
-        entries(&in_flight),
-        (1, 1, [0, 1]),
-        "다시 잡은 일정이 남았습니다"
+        entries(&outbox),
+        (1, 1, [0, 1], 1),
+        "다시 잡은 일정이나 창의 자리가 남았습니다"
     );
-    in_flight.send_due(now + Duration::from_secs(120), |_, _| None);
-    assert!(in_flight.jobs.is_empty());
+    outbox.send_due(now + Duration::from_secs(120), |_, _| None);
+    assert!(outbox.jobs.is_empty());
     assert_eq!(
-        entries(&in_flight),
-        (0, 0, [0, 0]),
+        entries(&outbox),
+        (0, 0, [0, 0], 0),
         "포기한 알림이 남았습니다"
     );
 }
@@ -495,50 +507,47 @@ fn in_flight_keeps_its_indexes_in_step_with_its_jobs() {
 /// Message IDs are random per notification, so two in flight to one target can share one.
 #[test]
 fn an_answer_finds_its_notification_among_those_sharing_its_id() {
-    let target = NotifyRuntimeTarget {
-        address: "192.0.2.1:53".parse().unwrap(),
-        tsig_key: None,
-    };
-    let mut in_flight = InFlight::default();
-    for zone in ["a.test", "b.test"] {
+    let target = target("192.0.2.1:53");
+    let mut outbox = Outbox::default();
+    for zone in ["a.test", "b.test", "unsent.test"] {
         let origin = onetdns_proto::Name::from_str(zone).unwrap();
-        let mut job = outstanding_notify(origin.clone(), 1, &target, Duration::ZERO).unwrap();
+        let mut job = outstanding_notify(origin.clone(), 1, &target, Instant::now()).unwrap();
         job.id = 7;
         job.wire = notify_wire(&origin, 7, &target).unwrap().0;
+        if zone != "unsent.test" {
+            job.transmissions = 1;
+            job.sent = Some(Instant::now());
+        }
         let key = NotifyJobKey {
             origin: origin.canonical_key(),
             target: target.address,
         };
-        in_flight.insert(key, job);
+        outbox.insert(key, job);
     }
-    let mut ack = onetdns_proto::Message::parse(
-        &notify_wire(
-            &onetdns_proto::Name::from_str("b.test").unwrap(),
-            7,
-            &target,
-        )
-        .unwrap()
-        .0,
-    )
-    .unwrap();
-    ack.header.response = true;
-    let wire = ack.try_encode().unwrap();
+    let ack = |zone: &str| {
+        let name = onetdns_proto::Name::from_str(zone).unwrap();
+        let mut ack =
+            onetdns_proto::Message::parse(&notify_wire(&name, 7, &target).unwrap().0).unwrap();
+        ack.header.response = true;
+        ack.try_encode().unwrap()
+    };
     let targets = [target.clone()];
-    let (key, verdict) = in_flight
-        .answered(&wire, target.address, &targets)
+    let (key, verdict) = outbox
+        .answered(&ack("b.test"), target.address, &targets)
         .expect("같은 ID 를 쓰는 알림 가운데 답의 영역을 찾지 못했습니다");
-    assert_eq!(
-        key.origin,
-        onetdns_proto::Name::from_str("b.test")
-            .unwrap()
-            .canonical_key()
-    );
+    assert_eq!(key.origin, origin("b.test"));
     assert!(verdict.is_ok());
     assert!(
-        in_flight
-            .answered(&wire, "192.0.2.2:53".parse().unwrap(), &targets)
+        outbox
+            .answered(&ack("b.test"), "192.0.2.2:53".parse().unwrap(), &targets)
             .is_none(),
         "다른 주소에서 온 답을 받았습니다"
+    );
+    assert!(
+        outbox
+            .answered(&ack("unsent.test"), target.address, &targets)
+            .is_none(),
+        "아직 보내지 않은 알림의 답을 받았습니다"
     );
 }
 
@@ -553,20 +562,20 @@ fn notify_sockets_are_open_only_for_families_in_flight() {
         origin: origin.canonical_key(),
         target: target.address,
     };
-    let mut in_flight = InFlight::default();
+    let mut outbox = Outbox::default();
     let mut sockets = NotifySockets::default();
-    sockets.fit(&in_flight);
+    sockets.fit(&outbox);
     assert_eq!(
         sockets.open().count(),
         0,
         "알릴 것이 없는데 소켓을 열었습니다"
     );
 
-    in_flight.insert(
+    outbox.insert(
         key.clone(),
-        outstanding_notify(origin, 1, &target, Duration::ZERO).unwrap(),
+        outstanding_notify(origin, 1, &target, Instant::now()).unwrap(),
     );
-    sockets.fit(&in_flight);
+    sockets.fit(&outbox);
     assert!(sockets.for_target(target.address).is_some());
     assert_eq!(
         sockets.open().count(),
@@ -574,8 +583,8 @@ fn notify_sockets_are_open_only_for_families_in_flight() {
         "알림이 없는 주소 체계의 소켓을 열었습니다"
     );
 
-    in_flight.remove(&key);
-    sockets.fit(&in_flight);
+    outbox.remove(&key);
+    sockets.fit(&outbox);
     assert_eq!(
         sockets.open().count(),
         0,
@@ -614,4 +623,310 @@ fn notify_dispatcher_uses_an_ipv6_socket_for_ipv6_targets() {
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
     sender.wake();
     worker.join().unwrap();
+}
+
+fn target(address: &str) -> NotifyRuntimeTarget {
+    NotifyRuntimeTarget {
+        address: address.parse().unwrap(),
+        tsig_key: None,
+    }
+}
+
+fn origin(zone: &str) -> Vec<u8> {
+    onetdns_proto::Name::from_str(zone).unwrap().canonical_key()
+}
+
+/// A change to `zone` for `target`, first made at `queued`, as the worker takes it from the queue.
+fn queue_change(
+    outbox: &mut Outbox,
+    zone: &str,
+    target: &NotifyRuntimeTarget,
+    serial: u32,
+    queued: Instant,
+) {
+    let key = NotifyJobKey {
+        origin: origin(zone),
+        target: target.address,
+    };
+    let origin = onetdns_proto::Name::from_str(zone).unwrap();
+    outbox.queue(
+        key,
+        NotifyJob {
+            origin,
+            serial,
+            queued,
+        },
+    );
+}
+
+/// One round in the order `notify_round` takes it, without the wire: every notification sent to a
+/// target in `answering` is answered first. Returns the zones that went out for the first time.
+fn round(
+    outbox: &mut Outbox,
+    targets: &[NotifyRuntimeTarget],
+    answering: &[std::net::SocketAddr],
+    now: Instant,
+) -> Vec<(std::net::SocketAddr, String)> {
+    let answered: Vec<NotifyJobKey> = outbox
+        .jobs
+        .iter()
+        .filter(|(key, job)| answering.contains(&key.target) && job.sent.is_some())
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in answered {
+        outbox.answer(&key, now);
+    }
+    let policy = NotifyRetryPolicy::default();
+    let mut first = Vec::new();
+    let mut send = |key: &NotifyJobKey, job: &mut OutstandingNotify| {
+        job.transmissions += 1;
+        if job.sent.is_none() {
+            job.sent = Some(now);
+            first.push((key.target, job.origin.to_ascii_lower()));
+        }
+        Some(now + retry_delay(policy, job.transmissions))
+    };
+    outbox.send_due(now, &mut send);
+    outbox.admit(targets, policy.initial);
+    outbox.send_due(now, &mut send);
+    first.sort();
+    first
+}
+
+/// A burst to one target leaves as its answers come back: one at first, then one more for each
+/// answer, up to the fewest in flight that send the whole burst within one resend interval. A
+/// target that does not answer gets one new notification per resend interval and holds back no
+/// other.
+#[test]
+fn a_burst_leaves_as_answers_come_back() {
+    let near = target("192.0.2.1:53");
+    let far = target("192.0.2.2:53");
+    let targets = [near.clone(), far.clone()];
+    let start = Instant::now();
+    let mut outbox = Outbox::default();
+    for index in 0..40 {
+        for target in &targets {
+            queue_change(&mut outbox, &format!("z{index:02}.test"), target, 1, start);
+        }
+    }
+    // `near` answers in each round what it was sent in the one before, 100ms earlier, so 4 in
+    // flight send the 40 within the 1s resend interval.
+    let rounds: Vec<_> = (0..13u64)
+        .map(|step| {
+            let now = start + Duration::from_millis(1000 + 100 * step);
+            round(&mut outbox, &targets, &[near.address], now)
+        })
+        .collect();
+    let sent_to = |address| {
+        rounds
+            .iter()
+            .map(|sent| sent.iter().filter(|(to, _)| *to == address).count())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sent_to(near.address),
+        [1, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 1, 0],
+        "답 하나마다 하나씩 넓히다가, 몰린 알림을 재전송 간격 안에 보낼 만큼에서 멈춰야 합니다. 보낼수록 창이 줄면 안 됩니다"
+    );
+    assert_eq!(
+        sent_to(far.address),
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+        "답하지 않는 대상에는 재전송 간격마다 새 알림을 하나씩만 보내야 합니다"
+    );
+    let near_order: Vec<String> = rounds
+        .iter()
+        .flatten()
+        .filter(|(to, _)| *to == near.address)
+        .map(|(_, zone)| zone.clone())
+        .collect();
+    let queued_order: Vec<String> = (0..40).map(|index| format!("z{index:02}.test")).collect();
+    assert_eq!(near_order, queued_order, "기다린 순서대로 보내야 합니다");
+    assert!(
+        !outbox.lanes.contains_key(&near.address),
+        "보낼 것이 없는 대상의 창이 남았습니다"
+    );
+}
+
+/// The notification carries no serial, so a change merges into its zone's notification while that
+/// waits or is not yet sent. One already sent may have reached the target before the change, so
+/// the change goes out anew, behind the notifications already waiting.
+#[test]
+fn a_change_merges_until_sent_then_goes_out_anew_behind_the_waiting_ones() {
+    let near = target("192.0.2.1:53");
+    let targets = [near.clone()];
+    let start = Instant::now();
+    let mut outbox = Outbox::default();
+    for zone in ["a.test", "b.test", "c.test"] {
+        queue_change(&mut outbox, zone, &near, 1, start);
+    }
+    assert!(
+        round(&mut outbox, &targets, &[], start).is_empty(),
+        "변경을 모으는 동안에는 보내지 않습니다"
+    );
+    queue_change(&mut outbox, "a.test", &near, 2, start);
+    queue_change(&mut outbox, "b.test", &near, 2, start);
+    let lane = &outbox.lanes[&near.address];
+    let a = NotifyJobKey {
+        origin: origin("a.test"),
+        target: near.address,
+    };
+    assert_eq!(
+        (
+            outbox.jobs[&a].serial,
+            lane.window.in_flight(),
+            lane.waiting[&origin("b.test")].serial,
+            lane.order.iter().cloned().collect::<Vec<_>>(),
+        ),
+        (2, 1, 2, vec![origin("b.test"), origin("c.test")]),
+        "보내기 전의 알림에는 새 변경을 합쳐야 합니다"
+    );
+
+    let now = start + NOTIFY_COALESCE_DELAY;
+    assert_eq!(
+        round(&mut outbox, &targets, &[], now),
+        [(near.address, "a.test".to_owned())]
+    );
+    queue_change(&mut outbox, "a.test", &near, 3, now);
+    let lane = &outbox.lanes[&near.address];
+    assert_eq!(
+        (
+            outbox.jobs.contains_key(&a),
+            lane.window.in_flight(),
+            lane.order.iter().cloned().collect::<Vec<_>>(),
+        ),
+        (
+            false,
+            0,
+            vec![origin("b.test"), origin("c.test"), origin("a.test")]
+        ),
+        "보낸 알림 뒤의 변경은 기다리는 알림 뒤에 새로 서야 합니다"
+    );
+    assert_eq!(
+        round(&mut outbox, &targets, &[], now),
+        [(near.address, "b.test".to_owned())]
+    );
+}
+
+/// An answer to a resent notification could be to any copy, so it neither times the round trip
+/// nor widens the window (Karn's rule).
+#[test]
+fn only_a_notification_sent_once_times_the_round_trip() {
+    let near = target("192.0.2.1:53");
+    let targets = [near.clone()];
+    let start = Instant::now();
+    let mut outbox = Outbox::default();
+    for index in 0..100 {
+        queue_change(&mut outbox, &format!("z{index:02}.test"), &near, 1, start);
+    }
+    let first = start + Duration::from_secs(1);
+    round(&mut outbox, &targets, &[], first);
+    let resent = first + Duration::from_secs(1);
+    assert_eq!(
+        round(&mut outbox, &targets, &[], resent),
+        [(near.address, "z01.test".to_owned())],
+        "다시 보낸 알림은 창의 자리를 다음 알림에 넘겨야 합니다"
+    );
+    let late = resent + Duration::from_millis(100);
+    let z00 = NotifyJobKey {
+        origin: origin("z00.test"),
+        target: near.address,
+    };
+    assert!(outbox.answer(&z00, late).is_some());
+    let window = &outbox.lanes[&near.address].window;
+    assert_eq!(
+        (window.round_trip(), window.in_flight()),
+        (None, 1),
+        "다시 보낸 알림의 답으로 응답 시간을 재면 안 됩니다"
+    );
+    assert!(
+        round(&mut outbox, &targets, &[], late).is_empty(),
+        "다시 보낸 알림의 답으로 창을 넓히면 안 됩니다"
+    );
+    round(&mut outbox, &targets, &[near.address], late);
+    assert_eq!(
+        outbox.lanes[&near.address].window.round_trip(),
+        Some(Duration::from_millis(100)),
+        "한 번 보낸 알림의 답은 응답 시간을 재야 합니다"
+    );
+}
+
+/// The zones that reach `receiver`, `count` datagrams of them, sorted.
+fn received(receiver: &std::net::UdpSocket, count: usize) -> Vec<String> {
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut wire = [0u8; 512];
+    let mut zones: Vec<String> = (0..count)
+        .map(|_| {
+            let (length, _) = receiver.recv_from(&mut wire).unwrap();
+            let message = onetdns_proto::Message::parse(&wire[..length]).unwrap();
+            message.questions[0].name.to_ascii_lower()
+        })
+        .collect();
+    zones.sort();
+    zones
+}
+
+/// With nothing else in flight no socket is open, so the round that lets in a notification already
+/// past its delay must open one before sending it.
+#[test]
+fn a_notification_let_in_when_due_goes_out_in_that_round() {
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let targets = [target(&receiver.local_addr().unwrap().to_string())];
+    let mut outbox = Outbox::default();
+    queue_change(&mut outbox, "due.test", &targets[0], 1, Instant::now());
+    std::thread::sleep(NOTIFY_COALESCE_DELAY);
+    notify_round(
+        &mut outbox,
+        &mut NotifySockets::default(),
+        HashMap::new(),
+        &targets,
+        NotifyRetryPolicy::default(),
+    );
+    let key = NotifyJobKey {
+        origin: origin("due.test"),
+        target: targets[0].address,
+    };
+    assert_eq!(
+        outbox.jobs.get(&key).map(|job| job.transmissions),
+        Some(1),
+        "들인 라운드에 보내지 않았거나, 소켓이 없어 포기했습니다"
+    );
+    assert_eq!(received(&receiver, 1), ["due.test"]);
+}
+
+/// A resend gives up its place before waiting notifications are let in, so the next one goes out
+/// in the same round instead of at the next wake.
+#[test]
+fn a_resend_hands_its_place_on_in_the_same_round() {
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let targets = [target(&receiver.local_addr().unwrap().to_string())];
+    let key = |zone| NotifyJobKey {
+        origin: origin(zone),
+        target: targets[0].address,
+    };
+    let name = onetdns_proto::Name::from_str("lost.test").unwrap();
+    let mut lost = outstanding_notify(name, 1, &targets[0], Instant::now()).unwrap();
+    lost.transmissions = 1;
+    lost.sent = Some(Instant::now());
+    let mut outbox = Outbox::default();
+    outbox.insert(key("lost.test"), lost);
+    queue_change(&mut outbox, "next.test", &targets[0], 1, Instant::now());
+    std::thread::sleep(NOTIFY_COALESCE_DELAY);
+    notify_round(
+        &mut outbox,
+        &mut NotifySockets([Some(socket), None]),
+        HashMap::new(),
+        &targets,
+        NotifyRetryPolicy::default(),
+    );
+    let transmissions = |zone| outbox.jobs.get(&key(zone)).map(|job| job.transmissions);
+    assert_eq!(
+        (transmissions("lost.test"), transmissions("next.test")),
+        (Some(2), Some(1)),
+        "다시 보낸 알림이 비운 자리로 다음 알림을 같은 라운드에 보내야 합니다"
+    );
+    assert_eq!(received(&receiver, 2), ["lost.test", "next.test"]);
 }

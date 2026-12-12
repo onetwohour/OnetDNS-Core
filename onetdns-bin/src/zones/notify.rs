@@ -1,12 +1,14 @@
 //! Sends NOTIFY to secondaries when a zone changes, and resends until answered.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_core::MutexExt;
 
 use super::tsig::TsigKeys;
+use super::window::Window;
 use crate::threads::SHUTDOWN_POLL;
 
 #[derive(Clone)]
@@ -41,11 +43,13 @@ struct NotifyJobKey {
 struct NotifyJob {
     origin: onetdns_proto::Name,
     serial: u32,
+    /// When the first change it reports was queued.
+    queued: Instant,
 }
 
 #[derive(Default)]
 struct NotifyQueue {
-    jobs: std::collections::HashMap<NotifyJobKey, NotifyJob>,
+    jobs: HashMap<NotifyJobKey, NotifyJob>,
     /// The worker's bell, set each time it takes the jobs; whoever queues a job next rings it.
     bell: Option<std::net::SocketAddr>,
 }
@@ -83,18 +87,21 @@ impl NotifySender {
             return;
         }
         let origin_key = origin.canonical_key();
+        let queued = Instant::now();
         let mut queue = queue.lock_recover();
         for target in targets.iter() {
-            queue.jobs.insert(
-                NotifyJobKey {
+            queue
+                .jobs
+                .entry(NotifyJobKey {
                     origin: origin_key.clone(),
                     target: target.address,
-                },
-                NotifyJob {
+                })
+                .and_modify(|job| job.serial = serial)
+                .or_insert_with(|| NotifyJob {
                     origin: origin.clone(),
                     serial,
-                },
-            );
+                    queued,
+                });
         }
         let bell = queue.bell.take();
         drop(queue);
@@ -160,7 +167,17 @@ struct OutstandingNotify {
     /// The request's TSIG MAC, for checking the ack.
     request_mac: Option<Vec<u8>>,
     transmissions: u8,
-    next_send: std::time::Instant,
+    /// When it first went out; no answer can be for it before.
+    sent: Option<Instant>,
+    next_send: Instant,
+}
+
+impl OutstandingNotify {
+    /// Holds a place in its target's window: once resent it is likely lost, and letting it go
+    /// keeps it from holding back the notifications behind it for more than one resend interval.
+    fn windowed(&self) -> bool {
+        self.transmissions <= 1
+    }
 }
 
 /// Changes in quick succession go out as one notification.
@@ -206,7 +223,7 @@ fn outstanding_notify(
     origin: onetdns_proto::Name,
     serial: u32,
     target: &NotifyRuntimeTarget,
-    delay: Duration,
+    next_send: Instant,
 ) -> Result<OutstandingNotify, String> {
     let id = u16::from_ne_bytes(onetdns_core::random_array());
     let (wire, request_mac) = notify_wire(&origin, id, target)?;
@@ -217,7 +234,8 @@ fn outstanding_notify(
         wire,
         request_mac,
         transmissions: 0,
-        next_send: std::time::Instant::now() + delay,
+        sent: None,
+        next_send,
     })
 }
 
@@ -272,23 +290,99 @@ fn family(address: std::net::SocketAddr) -> usize {
     usize::from(address.is_ipv6())
 }
 
-/// Notifications sent or about to be, until answered or given up. Answers and resends find theirs
-/// through an index, not a scan: at startup every zone goes to every target at once.
+/// One target's window, and the notifications waiting for room in it, oldest first.
 #[derive(Default)]
-struct InFlight {
-    jobs: std::collections::HashMap<NotifyJobKey, OutstandingNotify>,
-    /// Each job once, by when it is next due.
-    due: std::collections::BTreeSet<(std::time::Instant, NotifyJobKey)>,
-    /// By target and message ID, for matching answers.
-    by_reply: std::collections::HashMap<(std::net::SocketAddr, u16), Vec<NotifyJobKey>>,
-    /// Jobs per address family, for opening and closing the sockets.
-    families: [usize; 2],
+struct Lane {
+    window: Window,
+    /// The most notifications it held at once since it last fell idle: the burst its window paces.
+    burst: usize,
+    order: VecDeque<Vec<u8>>,
+    /// By origin, each once in `order`.
+    waiting: HashMap<Vec<u8>, NotifyJob>,
 }
 
-impl InFlight {
+/// Every notification the worker holds: waiting for room in its target's window, or in flight until
+/// answered or given up. Answers and resends find theirs through an index, not a scan: one target's
+/// window can hold thousands.
+#[derive(Default)]
+struct Outbox {
+    jobs: HashMap<NotifyJobKey, OutstandingNotify>,
+    /// Each job once, by when it is next due.
+    due: std::collections::BTreeSet<(Instant, NotifyJobKey)>,
+    /// By target and message ID, for matching answers.
+    by_reply: HashMap<(std::net::SocketAddr, u16), Vec<NotifyJobKey>>,
+    /// Jobs per address family, for opening and closing the sockets.
+    families: [usize; 2],
+    /// Dropped once empty, so a target's window starts over after it falls idle.
+    lanes: HashMap<std::net::SocketAddr, Lane>,
+}
+
+impl Outbox {
+    /// Takes a change to report: merged into a notification of the same zone and target that is
+    /// still waiting or not yet sent, else queued behind the target's waiting ones. One already
+    /// sent may have reached the target before the change, so the change goes out anew.
+    fn queue(&mut self, key: NotifyJobKey, job: NotifyJob) {
+        if let Some(outstanding) = self.jobs.get_mut(&key) {
+            if outstanding.sent.is_none() {
+                outstanding.serial = job.serial;
+                return;
+            }
+            self.remove(&key);
+        }
+        let lane = self.lanes.entry(key.target).or_default();
+        match lane.waiting.entry(key.origin) {
+            std::collections::hash_map::Entry::Occupied(mut waiting) => {
+                waiting.get_mut().serial = job.serial;
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                lane.order.push_back(slot.key().clone());
+                slot.insert(job);
+            }
+        }
+    }
+
+    /// Lets waiting notifications into their targets' windows as far as each has room, sized to
+    /// send each target's burst within `within`, and drops those waiting for a target a reload
+    /// removed. Each goes out `NOTIFY_COALESCE_DELAY` after the first change it reports, or at once
+    /// if it waited that long.
+    fn admit(&mut self, targets: &[NotifyRuntimeTarget], within: Duration) {
+        let mut admitted = Vec::new();
+        for (&address, lane) in &mut self.lanes {
+            let Some(target) = find_target(targets, address) else {
+                lane.order.clear();
+                lane.waiting.clear();
+                continue;
+            };
+            lane.burst = lane.burst.max(lane.window.in_flight() + lane.order.len());
+            let room = lane.window.room(lane.burst, within);
+            for origin in lane.order.drain(..room.min(lane.order.len())) {
+                if let Some(job) = lane.waiting.remove(&origin) {
+                    let key = NotifyJobKey {
+                        origin,
+                        target: address,
+                    };
+                    admitted.push((key, job, target));
+                }
+            }
+        }
+        for (key, job, target) in admitted {
+            let next_send = job.queued + NOTIFY_COALESCE_DELAY;
+            match outstanding_notify(job.origin, job.serial, target, next_send) {
+                Ok(outstanding) => self.insert(key, outstanding),
+                Err(error) => {
+                    onetdns_core::error!(event = "authority.notify_encode_failed", serial = job.serial, %error, "Could not encode DNS NOTIFY")
+                }
+            }
+        }
+        self.lanes
+            .retain(|_, lane| lane.window.in_flight() > 0 || !lane.order.is_empty());
+    }
+
+    /// Puts a notification not yet resent in flight, holding a place in its target's window.
     /// Replaces any notification `key` had.
     fn insert(&mut self, key: NotifyJobKey, job: OutstandingNotify) {
         self.remove(&key);
+        self.lanes.entry(key.target).or_default().window.departed();
         self.families[family(key.target)] += 1;
         self.due.insert((job.next_send, key.clone()));
         self.by_reply
@@ -298,7 +392,18 @@ impl InFlight {
         self.jobs.insert(key, job);
     }
 
+    /// Takes the notification out of flight unanswered.
     fn remove(&mut self, key: &NotifyJobKey) -> Option<OutstandingNotify> {
+        self.take(key, None)
+    }
+
+    /// Takes the notification out of flight, answered at `at`. Only one sent once times its
+    /// target's round trip: an answer to one resent could be to any of its copies (Karn's rule).
+    fn answer(&mut self, key: &NotifyJobKey, at: Instant) -> Option<OutstandingNotify> {
+        self.take(key, Some(at))
+    }
+
+    fn take(&mut self, key: &NotifyJobKey, answered: Option<Instant>) -> Option<OutstandingNotify> {
         let job = self.jobs.remove(key)?;
         self.families[family(key.target)] -= 1;
         self.due.remove(&(job.next_send, key.clone()));
@@ -310,10 +415,22 @@ impl InFlight {
                 keys.remove();
             }
         }
+        if job.windowed() {
+            let round_trip = answered
+                .zip(job.sent)
+                .map(|(at, sent)| at.saturating_duration_since(sent));
+            self.release(key.target, round_trip);
+        }
         Some(job)
     }
 
-    fn next_due(&self) -> Option<std::time::Instant> {
+    fn release(&mut self, target: std::net::SocketAddr, round_trip: Option<Duration>) {
+        if let Some(lane) = self.lanes.get_mut(&target) {
+            lane.window.landed(round_trip);
+        }
+    }
+
+    fn next_due(&self) -> Option<Instant> {
         self.due.first().map(|(at, _)| *at)
     }
 
@@ -321,8 +438,8 @@ impl InFlight {
     /// to give it up.
     fn send_due(
         &mut self,
-        now: std::time::Instant,
-        mut send: impl FnMut(&NotifyJobKey, &mut OutstandingNotify) -> Option<std::time::Instant>,
+        now: Instant,
+        mut send: impl FnMut(&NotifyJobKey, &mut OutstandingNotify) -> Option<Instant>,
     ) {
         let mut later = Vec::new();
         while self.due.first().is_some_and(|(at, _)| *at <= now) {
@@ -332,9 +449,14 @@ impl InFlight {
             let Some(job) = self.jobs.get_mut(&key) else {
                 continue;
             };
+            let windowed = job.windowed();
             match send(&key, job) {
                 Some(at) => {
                     job.next_send = at;
+                    let resent = windowed && !job.windowed();
+                    if resent {
+                        self.release(key.target, None);
+                    }
                     later.push((at, key));
                 }
                 None => {
@@ -346,7 +468,8 @@ impl InFlight {
         self.due.extend(later);
     }
 
-    /// The notification `wire` from `source` answers, and whether the answer holds.
+    /// The notification `wire` from `source` answers, and whether the answer holds. Nothing
+    /// answers a notification not yet sent.
     fn answered(
         &self,
         wire: &[u8],
@@ -355,7 +478,7 @@ impl InFlight {
     ) -> Option<(NotifyJobKey, Result<(), onetdns_dnssec::tsig::TsigError>)> {
         let id = u16::from_be_bytes([*wire.first()?, *wire.get(1)?]);
         self.by_reply.get(&(source, id))?.iter().find_map(|key| {
-            let outstanding = self.jobs.get(key)?;
+            let outstanding = self.jobs.get(key).filter(|job| job.sent.is_some())?;
             notify_ack(wire, source, key, outstanding, targets).map(|ack| (key.clone(), ack))
         })
     }
@@ -365,11 +488,12 @@ impl InFlight {
 /// flood of them cannot keep the worker from sending.
 fn receive_notify_acks(
     socket: &std::net::UdpSocket,
-    in_flight: &mut InFlight,
+    outbox: &mut Outbox,
     targets: &[NotifyRuntimeTarget],
+    now: Instant,
 ) {
     let mut wire = [0u8; 65_535];
-    for _ in 0..in_flight.jobs.len() {
+    for _ in 0..outbox.jobs.len() {
         let (length, source) = match socket.recv_from(&mut wire) {
             Ok(received) => received,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -378,10 +502,10 @@ fn receive_notify_acks(
                 break;
             }
         };
-        let Some((job_key, ack)) = in_flight.answered(&wire[..length], source, targets) else {
+        let Some((job_key, ack)) = outbox.answered(&wire[..length], source, targets) else {
             continue;
         };
-        if let Some(done) = in_flight.remove(&job_key) {
+        if let Some(done) = outbox.answer(&job_key, now) {
             let target = job_key.target;
             match ack {
                 Ok(()) => {
@@ -410,10 +534,10 @@ impl NotifySockets {
         self.0[family(address)].as_ref()
     }
 
-    /// Opens the families `in_flight` needs and closes the rest.
-    fn fit(&mut self, in_flight: &InFlight) {
+    /// Opens the families `outbox` has in flight and closes the rest.
+    fn fit(&mut self, outbox: &Outbox) {
         for (index, slot) in self.0.iter_mut().enumerate() {
-            if in_flight.families[index] == 0 {
+            if outbox.families[index] == 0 {
                 *slot = None;
                 continue;
             }
@@ -445,66 +569,73 @@ fn retry_delay(policy: NotifyRetryPolicy, transmissions: u8) -> Duration {
         .unwrap_or(Duration::MAX)
 }
 
-/// Collects answers that already arrived before choosing what to resend, so a worker that wakes
-/// late, past a resend time, does not resend a notification already answered. A target a reload
-/// removed is dropped when its notification next comes due.
+/// Sends `outstanding` if it may go again, and returns when it is next due, or None to give it up.
+fn send_notification(
+    sockets: &NotifySockets,
+    targets: &[NotifyRuntimeTarget],
+    policy: NotifyRetryPolicy,
+    now: Instant,
+    job_key: &NotifyJobKey,
+    outstanding: &mut OutstandingNotify,
+) -> Option<Instant> {
+    find_target(targets, job_key.target)?;
+    let address = job_key.target;
+    let socket = sockets
+        .for_target(address)
+        .filter(|_| outstanding.transmissions <= policy.retransmissions);
+    let Some(socket) = socket else {
+        onetdns_core::warn!(event = "authority.notify_timeout", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %address, transmissions = outstanding.transmissions, "DNS NOTIFY expired without an ACK");
+        return None;
+    };
+    Some(match socket.send_to(&outstanding.wire, address) {
+        Ok(length) if length == outstanding.wire.len() => {
+            outstanding.transmissions += 1;
+            outstanding.sent.get_or_insert(now);
+            onetdns_core::info!(event = "authority.notify_sent", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %address, transmission = outstanding.transmissions, "Sent DNS NOTIFY");
+            now + retry_delay(policy, outstanding.transmissions)
+        }
+        Ok(_) => now + Duration::from_millis(10),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            now + Duration::from_millis(10)
+        }
+        Err(error) => {
+            outstanding.transmissions += 1;
+            onetdns_core::warn!(event = "authority.notify_send_failed", zone = %outstanding.origin.to_ascii_lower(), target = %address, transmission = outstanding.transmissions, %error, "Failed to send DNS NOTIFY");
+            now + retry_delay(policy, outstanding.transmissions)
+        }
+    })
+}
+
+/// Collects answers that already arrived before anything is resent, so a worker that wakes late,
+/// past a resend time, does not resend a notification already answered. Resends and give-ups free
+/// their places before waiting notifications are let in, and those let in that are due go out in
+/// the same round. Each target's window is sized to send its burst within one resend interval, the
+/// delay one lost notification already costs. A target a reload removed is dropped when its
+/// notification next comes due.
 fn notify_round(
-    in_flight: &mut InFlight,
+    outbox: &mut Outbox,
     sockets: &mut NotifySockets,
-    jobs: std::collections::HashMap<NotifyJobKey, NotifyJob>,
+    jobs: HashMap<NotifyJobKey, NotifyJob>,
     targets: &[NotifyRuntimeTarget],
     policy: NotifyRetryPolicy,
 ) {
+    let now = Instant::now();
     for socket in sockets.open() {
-        receive_notify_acks(socket, in_flight, targets);
+        receive_notify_acks(socket, outbox, targets, now);
     }
     for (job_key, job) in jobs {
-        let Some(target) = find_target(targets, job_key.target) else {
-            continue;
-        };
-        if let Some(outstanding) = in_flight.jobs.get_mut(&job_key) {
-            if outstanding.transmissions == 0 {
-                outstanding.serial = job.serial;
-                continue;
-            }
-        }
-        match outstanding_notify(job.origin, job.serial, target, NOTIFY_COALESCE_DELAY) {
-            Ok(outstanding) => in_flight.insert(job_key, outstanding),
-            Err(error) => {
-                onetdns_core::error!(event = "authority.notify_encode_failed", serial = job.serial, %error, "Could not encode DNS NOTIFY")
-            }
+        if find_target(targets, job_key.target).is_some() {
+            outbox.queue(job_key, job);
         }
     }
-
-    let now = std::time::Instant::now();
-    in_flight.send_due(now, |job_key, outstanding| {
-        find_target(targets, job_key.target)?;
-        let address = job_key.target;
-        let socket = sockets
-            .for_target(address)
-            .filter(|_| outstanding.transmissions <= policy.retransmissions);
-        let Some(socket) = socket else {
-            onetdns_core::warn!(event = "authority.notify_timeout", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %address, transmissions = outstanding.transmissions, "DNS NOTIFY expired without an ACK");
-            return None;
-        };
-        Some(match socket.send_to(&outstanding.wire, address) {
-            Ok(length) if length == outstanding.wire.len() => {
-                outstanding.transmissions += 1;
-                onetdns_core::info!(event = "authority.notify_sent", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %address, transmission = outstanding.transmissions, "Sent DNS NOTIFY");
-                now + retry_delay(policy, outstanding.transmissions)
-            }
-            Ok(_) => now + Duration::from_millis(10),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                now + Duration::from_millis(10)
-            }
-            Err(error) => {
-                outstanding.transmissions += 1;
-                onetdns_core::warn!(event = "authority.notify_send_failed", zone = %outstanding.origin.to_ascii_lower(), target = %address, transmission = outstanding.transmissions, %error, "Failed to send DNS NOTIFY");
-                now + retry_delay(policy, outstanding.transmissions)
-            }
-        })
+    outbox.send_due(now, |job_key, outstanding| {
+        send_notification(sockets, targets, policy, now, job_key, outstanding)
     });
-    sockets.fit(in_flight);
+    outbox.admit(targets, policy.initial);
+    sockets.fit(outbox);
+    outbox.send_due(now, |job_key, outstanding| {
+        send_notification(sockets, targets, policy, now, job_key, outstanding)
+    });
 }
 
 /// The worker waits on its bell and on the sockets with notifications in flight, until the next one
@@ -524,7 +655,7 @@ fn spawn_notify_worker(
     let thread = std::thread::Builder::new()
         .name("dns-notify".into())
         .spawn(move || {
-            let mut in_flight = InFlight::default();
+            let mut outbox = Outbox::default();
             let mut sockets = NotifySockets::default();
             let mut waiting = onetdns_core::poll::PollSet::default();
             let mut wait_failures = 0u64;
@@ -534,10 +665,12 @@ fn spawn_notify_worker(
                     queue.bell = Some(bell.addr());
                     std::mem::take(&mut queue.jobs)
                 };
-                notify_round(&mut in_flight, &mut sockets, jobs, &targets.load(), policy);
+                notify_round(&mut outbox, &mut sockets, jobs, &targets.load(), policy);
                 // Nothing rings on shutdown, so no wait outlasts the stop signal's poll interval.
-                let timeout = in_flight.next_due().map_or(SHUTDOWN_POLL, |due| {
-                    due.saturating_duration_since(std::time::Instant::now())
+                // Room opens only on an answer, a resend, a give-up or a new change, each of which
+                // ends the wait.
+                let timeout = outbox.next_due().map_or(SHUTDOWN_POLL, |due| {
+                    due.saturating_duration_since(Instant::now())
                         .min(SHUTDOWN_POLL)
                 });
                 let watched = std::iter::once(bell.socket())

@@ -51,68 +51,6 @@ fn job(origin: &str, primary: std::net::SocketAddr, notified: bool) -> Secondary
 }
 
 #[test]
-fn the_window_asks_every_zone_within_one_timeout() {
-    let timeout = Duration::from_secs(10);
-    let at = |round_trip_ms, zones| {
-        Primary {
-            round_trip: Some(Duration::from_millis(round_trip_ms)),
-            ..Primary::default()
-        }
-        .window(zones, timeout)
-    };
-    assert_eq!(
-        Primary::default().window(1_000_000, timeout),
-        1,
-        "첫 답이 오기 전에는 하나만 보냅니다"
-    );
-    assert_eq!(
-        (at(1, 50_000), at(50, 50_000)),
-        (5, 250),
-        "영역 5만 개를 10초 안에 묻는 데 필요한 만큼만 함께 보냅니다"
-    );
-    assert_eq!(at(1, 50_001), 6, "모자라면 올려서 시간 제한을 지킵니다");
-    assert_eq!(at(50, 3), 1, "영역이 적으면 하나씩 묻습니다");
-    assert_eq!(
-        at(10_000, 1_000_000),
-        QUERY_IDS,
-        "질의 ID 수보다 많이 보내지 않습니다"
-    );
-    let window = |round_trip, zones, timeout| {
-        Primary {
-            round_trip: Some(round_trip),
-            ..Primary::default()
-        }
-        .window(zones, timeout)
-    };
-    assert_eq!(
-        (
-            window(Duration::from_millis(1), 1, Duration::ZERO),
-            window(Duration::MAX, usize::MAX, timeout)
-        ),
-        (QUERY_IDS, QUERY_IDS),
-        "시간 제한이 0이거나 곱이 넘쳐도 질의 ID 수에서 멈춥니다"
-    );
-
-    let mut primary = Primary {
-        in_flight: 2,
-        ..Primary::default()
-    };
-    primary.landed(Some(Duration::from_millis(80)));
-    primary.landed(Some(Duration::from_millis(160)));
-    assert_eq!(
-        (primary.in_flight, primary.round_trip),
-        (0, Some(Duration::from_millis(90))),
-        "응답 시간은 RFC 6298 처럼 새 값을 1/8 만큼 반영합니다"
-    );
-    primary.landed(None);
-    assert_eq!(
-        (primary.in_flight, primary.round_trip),
-        (0, Some(Duration::from_millis(90))),
-        "답 없이 끝난 질의는 응답 시간을 바꾸지 않습니다"
-    );
-}
-
-#[test]
 fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     silent
@@ -197,7 +135,7 @@ fn a_query_that_cannot_be_sent_fails_at_once_and_takes_no_place() {
 }
 
 #[test]
-fn the_first_answer_opens_the_window() {
+fn each_answer_opens_the_window_by_one() {
     let (primary, server) = soa_test_server(5, Duration::ZERO, None);
     let mut prober =
         SecondarySoaProber::new(&[zone_entry("z0.test", primary)], Duration::from_secs(3)).unwrap();
@@ -208,8 +146,8 @@ fn the_first_answer_opens_the_window() {
     assert_eq!(first.result, Ok(1));
     assert_eq!(
         prober.queries.pending.len(),
-        4,
-        "첫 답으로 응답 시간을 알면, 모든 영역을 시간 제한 안에 물을 만큼 함께 보냅니다"
+        2,
+        "창이 모든 영역을 담을 만큼 커도, 첫 답 뒤에는 그 자리와 하나를 더해 둘만 보냅니다"
     );
     let mut rest = Vec::new();
     let limit = std::time::Instant::now() + Duration::from_secs(3);

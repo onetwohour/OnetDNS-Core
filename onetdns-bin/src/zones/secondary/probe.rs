@@ -10,6 +10,7 @@ use onetdns_dnssec::tsig::TsigKey;
 
 use super::{SecondaryRefreshJob, XferEntry};
 use crate::zones::tsig::TsigKeys;
+use crate::zones::window::Window;
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct SecondarySoaProbeKey {
@@ -31,46 +32,13 @@ pub(super) struct SecondarySoaProbeResult {
     pub(super) result: Result<u32, String>,
 }
 
-/// Queries one primary can tell apart.
-const QUERY_IDS: usize = 1 << 16;
-
-/// One primary's queries in flight, how long its answers take, and the zones waiting their turn.
+/// One primary's window and the zones waiting their turn.
 #[derive(Default)]
 struct Primary {
-    in_flight: usize,
-    /// From sending a query to handling its answer, smoothed as RFC 6298 smooths round trips.
-    round_trip: Option<Duration>,
+    window: Window,
     /// NOTIFY'd zones and zones not held go before `background`; each in the order they came due.
     priority: VecDeque<SecondaryRefreshJob>,
     background: VecDeque<SecondaryRefreshJob>,
-}
-
-impl Primary {
-    /// The fewest queries in flight that still ask `zones` zones within `timeout` at this round
-    /// trip (Little's law), so zones due together are spread over the timeout instead of sent at
-    /// once. One until the first answer; the query IDs cap it.
-    fn window(&self, zones: usize, timeout: Duration) -> usize {
-        let Some(round_trip) = self.round_trip else {
-            return 1;
-        };
-        let needed = (zones as u128)
-            .saturating_mul(round_trip.as_nanos())
-            .div_ceil(timeout.as_nanos().max(1));
-        usize::try_from(needed)
-            .unwrap_or(QUERY_IDS)
-            .clamp(1, QUERY_IDS)
-    }
-
-    /// A query left flight, answered after `round_trip` or not at all.
-    fn landed(&mut self, round_trip: Option<Duration>) {
-        self.in_flight = self.in_flight.saturating_sub(1);
-        if let Some(sample) = round_trip {
-            self.round_trip = Some(
-                self.round_trip
-                    .map_or(sample, |smoothed| smoothed * 7 / 8 + sample / 8),
-            );
-        }
-    }
 }
 
 /// The queries out, by key and by deadline, and the primaries they and the waiting zones go to, so
@@ -95,7 +63,9 @@ impl Queries {
         let probe = self.pending.remove(key)?;
         self.deadlines.remove(&(probe.deadline, *key));
         if let Some(primary) = self.primaries.get_mut(&key.source) {
-            primary.landed(answered.map(|at| at.saturating_duration_since(probe.sent)));
+            primary
+                .window
+                .landed(answered.map(|at| at.saturating_duration_since(probe.sent)));
         }
         self.touched.insert(key.source);
         Some(probe)
@@ -263,7 +233,8 @@ impl SecondarySoaProber {
     }
 
     /// Collects answers and drops queries past their deadline, then sends waiting queries while
-    /// their primaries have room. `zones_at` is how many zones a primary serves.
+    /// their primaries have room: a window that asks every zone `zones_at` says a primary serves
+    /// within one timeout.
     pub(super) fn poll(
         &mut self,
         tsig_keys: &TsigKeys,
@@ -296,8 +267,9 @@ impl SecondarySoaProber {
             let Some(primary) = self.queries.primaries.get_mut(&address) else {
                 continue;
             };
-            let window = primary.window(zones_at(address), self.timeout);
-            while primary.in_flight < window {
+            let limit =
+                primary.window.in_flight() + primary.window.room(zones_at(address), self.timeout);
+            while primary.window.in_flight() < limit {
                 let Some(job) = primary
                     .priority
                     .pop_front()
@@ -312,7 +284,7 @@ impl SecondarySoaProber {
                 };
                 match send(socket, &self.queries.pending, job, tsig_keys, self.timeout) {
                     Ok((key, probe)) => {
-                        primary.in_flight += 1;
+                        primary.window.departed();
                         self.queries.deadlines.insert((probe.deadline, key));
                         self.queries.pending.insert(key, probe);
                     }

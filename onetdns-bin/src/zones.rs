@@ -17,6 +17,7 @@ mod sources;
 mod testing;
 /// TSIG keys from the config.
 pub(crate) mod tsig;
+mod window;
 mod zonemd;
 
 pub(crate) use api::{resolve_zone_name, zone_api_target, zone_record_json, zone_record_value};
