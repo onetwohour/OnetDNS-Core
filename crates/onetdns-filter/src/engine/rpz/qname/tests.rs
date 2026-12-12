@@ -300,7 +300,9 @@ kept.test CNAME .
     ] {
         engine.verdict(&name(asked), RecordType::A, &client());
     }
-    engine.verdict_uncounted(&name("a.test."), RecordType::A, &client());
+    engine
+        .client(client())
+        .verdict_uncounted(&name("a.test."), RecordType::A);
     assert_eq!(
         engine.top_rule_hits(10),
         vec![

@@ -6,7 +6,7 @@ use onetdns_core::{
 };
 use onetdns_proto::{Name, RecordType};
 
-use super::client::{rule_key, ClientRule};
+use super::client::{rule_key, ClientPolicy, ClientRule, FilterClient};
 use super::domain_set::{DomainSet, NO_SOURCE};
 use super::local_zone::{LocalZoneAction, StaticAnswer};
 use super::name::{normalize_into, MAX_NAME};
@@ -17,31 +17,11 @@ use super::BlockEngine;
 
 impl FilterEngine for BlockEngine {
     fn verdict(&self, name: &Name, qtype: RecordType, client: &ClientInfo) -> FilterVerdict {
-        self.verdict_counting(name, qtype, client, self.track_hits)
+        self.client(*client).verdict(name, qtype)
     }
 
-    /// Also tells which stage matched and on what.
     fn explain(&self, name: &Name, qtype: RecordType, client: &ClientInfo) -> FilterExplanation {
-        let mut buf = [0u8; MAX_NAME];
-        let key = match normalize_into(name, &mut buf) {
-            Some(k) => k,
-            None => {
-                return FilterExplanation {
-                    verdict: FilterVerdict::Allow,
-                    stage: MatchStage::DefaultAllow,
-                    matched: None,
-                    source: None,
-                }
-            }
-        };
-
-        let (verdict, stage, matched) = self.classify(&key, qtype, client, false);
-        FilterExplanation {
-            verdict,
-            stage,
-            matched: matched.map(|m| m.rule.to_string()),
-            source: matched.and_then(|m| self.source_name(m.source)),
-        }
+        self.client(*client).explain(name, qtype)
     }
 }
 
@@ -63,77 +43,56 @@ impl<'a> Matched<'a> {
     }
 }
 
-impl BlockEngine {
-    /// `verdict` without counting a rule hit, for a check after which the query may still go to
-    /// the path that applies the verdict and counts it.
-    pub fn verdict_uncounted(
-        &self,
-        name: &Name,
-        qtype: RecordType,
-        client: &ClientInfo,
-    ) -> FilterVerdict {
-        self.verdict_counting(name, qtype, client, false)
+impl FilterClient<'_, '_> {
+    pub fn verdict(&self, name: &Name, qtype: RecordType) -> FilterVerdict {
+        self.verdict_counting(name, qtype, self.engine.track_hits)
     }
 
-    fn verdict_counting(
-        &self,
-        name: &Name,
-        qtype: RecordType,
-        client: &ClientInfo,
-        count: bool,
-    ) -> FilterVerdict {
-        if !self.has_verdict_rules {
+    /// `verdict` without counting a rule hit, for a check after which the query may still go to
+    /// the path that applies the verdict and counts it.
+    pub fn verdict_uncounted(&self, name: &Name, qtype: RecordType) -> FilterVerdict {
+        self.verdict_counting(name, qtype, false)
+    }
+
+    fn verdict_counting(&self, name: &Name, qtype: RecordType, count: bool) -> FilterVerdict {
+        if !self.engine.has_verdict_rules {
             return FilterVerdict::Allow;
         }
         let mut buf = [0u8; MAX_NAME];
         let Some(key) = normalize_into(name, &mut buf) else {
             return FilterVerdict::Allow;
         };
-        self.classify(&key, qtype, client, count).0
+        self.engine
+            .classify(&key, qtype, self, self.policy, count)
+            .0
     }
 
     /// `verdict` with the stage, rule, and list behind it from the same lookup. The rule and list
     /// are filled in only for a verdict other than Allow, so allowed queries still do not allocate.
-    pub fn verdict_with_rule(
-        &self,
-        name: &Name,
-        qtype: RecordType,
-        client: &ClientInfo,
-    ) -> FilterExplanation {
-        self.explain_counting(name, qtype, client, self.track_hits)
+    pub fn verdict_with_rule(&self, name: &Name, qtype: RecordType) -> FilterExplanation {
+        self.explain_counting(name, qtype, self.engine.track_hits)
     }
 
     /// `verdict_with_rule` without counting the hit, like `verdict_uncounted`.
-    pub fn verdict_with_rule_uncounted(
-        &self,
-        name: &Name,
-        qtype: RecordType,
-        client: &ClientInfo,
-    ) -> FilterExplanation {
-        self.explain_counting(name, qtype, client, false)
+    pub fn verdict_with_rule_uncounted(&self, name: &Name, qtype: RecordType) -> FilterExplanation {
+        self.explain_counting(name, qtype, false)
     }
 
-    fn explain_counting(
-        &self,
-        name: &Name,
-        qtype: RecordType,
-        client: &ClientInfo,
-        count: bool,
-    ) -> FilterExplanation {
+    fn explain_counting(&self, name: &Name, qtype: RecordType, count: bool) -> FilterExplanation {
         let allow = FilterExplanation {
             verdict: FilterVerdict::Allow,
             stage: MatchStage::DefaultAllow,
             matched: None,
             source: None,
         };
-        if !self.has_verdict_rules {
+        if !self.engine.has_verdict_rules {
             return allow;
         }
         let mut buf = [0u8; MAX_NAME];
         let Some(key) = normalize_into(name, &mut buf) else {
             return allow;
         };
-        let (verdict, stage, matched) = self.classify(&key, qtype, client, count);
+        let (verdict, stage, matched) = self.engine.classify(&key, qtype, self, self.policy, count);
         if matches!(verdict, FilterVerdict::Allow) {
             return FilterExplanation { stage, ..allow };
         }
@@ -141,10 +100,32 @@ impl BlockEngine {
             verdict,
             stage,
             matched: matched.map(|m| m.rule.to_string()),
-            source: matched.and_then(|m| self.source_name(m.source)),
+            source: matched.and_then(|m| self.engine.source_name(m.source)),
         }
     }
 
+    /// Also tells which stage matched and on what, for an allowed name too. Counts no hit.
+    pub fn explain(&self, name: &Name, qtype: RecordType) -> FilterExplanation {
+        let mut buf = [0u8; MAX_NAME];
+        let Some(key) = normalize_into(name, &mut buf) else {
+            return FilterExplanation {
+                verdict: FilterVerdict::Allow,
+                stage: MatchStage::DefaultAllow,
+                matched: None,
+                source: None,
+            };
+        };
+        let (verdict, stage, matched) = self.engine.classify(&key, qtype, self, self.policy, false);
+        FilterExplanation {
+            verdict,
+            stage,
+            matched: matched.map(|m| m.rule.to_string()),
+            source: matched.and_then(|m| self.engine.source_name(m.source)),
+        }
+    }
+}
+
+impl BlockEngine {
     fn source_name(&self, source: u32) -> Option<String> {
         if source == NO_SOURCE {
             return None;
@@ -172,6 +153,7 @@ impl BlockEngine {
         key: &'a str,
         qtype: RecordType,
         client: &ClientInfo,
+        policy: Option<&'a ClientPolicy>,
         count: bool,
     ) -> (FilterVerdict, MatchStage, Option<Matched<'a>>) {
         let p = &self.parts;
@@ -194,8 +176,7 @@ impl BlockEngine {
             }
         };
 
-        let cpol = self.clients.find(client);
-        if let Some(pol) = cpol {
+        if let Some(pol) = policy {
             if pol.disable_filtering {
                 return (FilterVerdict::Allow, MatchStage::ClientPolicyDisable, None);
             }
@@ -221,7 +202,7 @@ impl BlockEngine {
         }
 
         if !p.client_rules.is_empty() {
-            let tags: &[String] = cpol.map(|pol| pol.tags()).unwrap_or(&[]);
+            let tags: &[String] = policy.map(|pol| pol.tags()).unwrap_or(&[]);
 
             let applies = |i: usize, r: &ClientRule| {
                 if r.regex.is_some() {

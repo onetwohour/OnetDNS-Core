@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use onetdns_control::Action;
-use onetdns_core::{unix_now, ClientInfo, MutexExt};
+use onetdns_core::{unix_now, MutexExt};
+use onetdns_filter::FilterClient;
 use onetdns_proto::{
     DnsClass, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
     ResponseCode,
@@ -164,7 +165,7 @@ impl NativeServer {
         &self,
         request: &Message,
         ctx: &RequestCtx,
-        client: &ClientInfo,
+        client: &FilterClient,
     ) -> Option<Message> {
         let authority = self.authority.load();
         let reply = |rcode: u16| Some(update_response(request, rcode, None));

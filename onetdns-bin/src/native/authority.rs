@@ -182,8 +182,9 @@ impl NativeServer {
             Some(client) => client,
             None => self.identify(ctx),
         };
+        let filter = self.filter.load();
+        let client = filter.client(client);
         let qname = onetdns_control::QueryName::Wire(scanned.qname);
-        let (log, stat) = self.filter.load().client_log_stat(&client);
         self.rec_rc_diag_with(
             recorder,
             &client,
@@ -192,8 +193,6 @@ impl NativeServer {
             Some(ApRt(scanned.qtype)),
             crate::native::observe::wire_rcode(&out.buf),
             "",
-            log,
-            stat,
             None,
             onetdns_control::EventDiag {
                 flags: crate::native::observe::scanned_query_flags(scanned)
@@ -202,6 +201,7 @@ impl NativeServer {
                 ..Default::default()
             },
         );
+        let (_, stat) = client.log_stat();
         recorder.record_latency_for(timer.elapsed_us(), stat, qname);
     }
 }

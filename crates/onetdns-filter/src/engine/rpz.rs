@@ -9,10 +9,11 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use onetdns_core::{ClientInfo, FilterVerdict, IpNet, NetIndex};
+use onetdns_core::{FilterVerdict, IpNet, NetIndex};
 use onetdns_proto::name::{parent_canonical_key, MAX_NAME_LEN};
 use onetdns_proto::Name;
 
+use super::client::FilterClient;
 use super::name::{normalize_into, MAX_NAME};
 use super::BlockEngine;
 
@@ -93,28 +94,27 @@ impl NsdnameIndex {
     }
 }
 
-impl BlockEngine {
-    pub fn has_rpz_ip(&self) -> bool {
-        !self.parts.rpz_ip.is_empty()
-    }
-
-    /// The rule the answer addresses `ips` trigger for a query from `client` for `name`. RPZ ranks
+impl<'e> FilterClient<'e, '_> {
+    /// The rule the answer addresses `ips` trigger for this client's query for `name`. RPZ ranks
     /// a trigger on the client's address or on the query name above it, and none applies to a
     /// client whose filtering is off.
     pub fn rpz_ip_verdict(
         &self,
         name: &Name,
-        client: &ClientInfo,
         ips: impl IntoIterator<Item = IpAddr>,
-    ) -> Option<&FilterVerdict> {
-        let rule = self.answer_rule(ips)?;
-        let outranked = self
-            .clients
-            .find(client)
-            .is_some_and(|policy| policy.disable_filtering)
-            || self.rpz_client_ip_nets.longest(&client.source_ip).is_some()
-            || self.has_qname_trigger(name);
+    ) -> Option<&'e FilterVerdict> {
+        let engine = self.engine;
+        let rule = engine.answer_rule(ips)?;
+        let outranked = self.policy.is_some_and(|policy| policy.disable_filtering)
+            || engine.rpz_client_ip_nets.longest(&self.source_ip).is_some()
+            || engine.has_qname_trigger(name);
         (!outranked).then_some(rule)
+    }
+}
+
+impl BlockEngine {
+    pub fn has_rpz_ip(&self) -> bool {
+        !self.parts.rpz_ip.is_empty()
     }
 
     pub fn has_rpz_ns(&self) -> bool {

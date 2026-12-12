@@ -19,7 +19,7 @@ mod shared;
 mod testing;
 mod verdict;
 
-pub use client::{ClientCond, ClientPolicy, ClientRule};
+pub use client::{ClientCond, ClientPolicy, ClientRule, FilterClient};
 pub use domain_set::{DomainSet, NO_SOURCE};
 pub use local_zone::{LocalZoneAction, LocalZoneSet, StaticAnswer, StaticZone};
 pub use name::{normalize_name, normalize_str};
@@ -237,7 +237,7 @@ mod tests {
             empty.verdict(&name("anything.test"), RecordType::A, &client()),
             FilterVerdict::Allow
         ));
-        assert_eq!(empty.client_safe_search(&client()), None);
+        assert_eq!(empty.client(client()).safe_search(), None);
 
         assert!(
             !build_from_str("||blocked.test^", "", BlockResponse::NxDomain).is_trivially_allow()
@@ -270,7 +270,7 @@ mod tests {
             ..client()
         };
         assert_eq!(
-            ss.client_safe_search(&ss_client),
+            ss.client(ss_client).safe_search(),
             Some(true),
             "그 클라는 실제로 safe_search 대상"
         );

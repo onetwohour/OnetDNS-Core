@@ -21,7 +21,7 @@ pub use cache::{
     write_engine_cache, write_parsed_list, CacheError, CacheWriteError, MAX_CACHE_BYTES,
 };
 pub use engine::{
-    normalize_name, normalize_str, BlockEngine, ClientPolicy, DomainSet, EngineParts,
+    normalize_name, normalize_str, BlockEngine, ClientPolicy, DomainSet, EngineParts, FilterClient,
     FilterLoadReport, LocalZoneAction, LocalZoneSet, RewriteSet, RpzIpRule, RpzNameRule,
     SharedFilter, SourceStat, StaticAnswer, StaticZone,
 };

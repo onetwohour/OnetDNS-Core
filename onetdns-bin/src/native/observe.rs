@@ -8,6 +8,7 @@ use onetdns_control::{
     flag, Action, Answers, DnstapProtocol, DnstapWriter, EventDiag, QueryName, Rcode, Recorder,
 };
 use onetdns_core::{ClientInfo, DropReason, MatchStage};
+use onetdns_filter::FilterClient;
 use onetdns_forward::ResponseSource;
 use onetdns_proto::{Message, Name as ApName, RecordType as ApRt, ResponseCode};
 use onetdns_runtime::RequestCtx;
@@ -156,7 +157,7 @@ impl NativeServer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rec_failure(
         &self,
-        client: &ClientInfo,
+        client: &FilterClient,
         name: Option<&ApName>,
         qtype: Option<ApRt>,
         reason: &'static str,
@@ -165,7 +166,7 @@ impl NativeServer {
     ) {
         resolution_failed(reason, stage, name);
         if let Some(r) = self.events() {
-            let (log, stat) = self.filter.load().client_log_stat(client);
+            let (log, stat) = client.log_stat();
             r.record_detailed(
                 client.transport,
                 Action::ServFail,
@@ -190,7 +191,7 @@ impl NativeServer {
 
     pub(crate) fn rec_final_answer(
         &self,
-        client: &ClientInfo,
+        client: &FilterClient,
         request: &Message,
         qname: &ApName,
         qtype: ApRt,
@@ -224,7 +225,7 @@ impl NativeServer {
         } else {
             Action::Resolved
         };
-        let (log, stat) = self.filter.load().client_log_stat(client);
+        let (log, _) = client.log_stat();
         let mut flags = query_flags(request) | response_flags(resp);
         let upstream = match &source {
             Some(ResponseSource::Cache) => {
@@ -244,8 +245,6 @@ impl NativeServer {
             Some(qtype),
             Rcode::Code(resp.header.rcode),
             "",
-            log,
-            stat,
             None,
             EventDiag {
                 answers: Answers::Records(&resp.answers),
@@ -256,16 +255,21 @@ impl NativeServer {
         );
     }
 
-    pub(crate) fn rec_latency(&self, client: &ClientInfo, qname: Option<&ApName>, elapsed_us: u64) {
+    pub(crate) fn rec_latency(
+        &self,
+        client: &FilterClient,
+        qname: Option<&ApName>,
+        elapsed_us: u64,
+    ) {
         if let Some(r) = self.events() {
-            let (_, stat) = self.filter.load().client_log_stat(client);
+            let (_, stat) = client.log_stat();
             r.record_latency_for(elapsed_us, stat, qname);
         }
     }
 
     pub(crate) fn rec(
         &self,
-        client: &ClientInfo,
+        client: &FilterClient,
         action: Action,
         name: Option<&ApName>,
         qtype: Option<ApRt>,
@@ -282,7 +286,7 @@ impl NativeServer {
 
     pub(crate) fn rec_rc(
         &self,
-        client: &ClientInfo,
+        client: &FilterClient,
         action: Action,
         name: Option<&ApName>,
         qtype: Option<ApRt>,
@@ -293,7 +297,7 @@ impl NativeServer {
 
     pub(crate) fn rec_rc_diag<'r>(
         &self,
-        client: &ClientInfo,
+        client: &FilterClient,
         action: Action,
         name: Option<&ApName>,
         qtype: Option<ApRt>,
@@ -302,7 +306,6 @@ impl NativeServer {
     ) {
         note_rejection(action, client);
         if let Some(recorder) = self.events() {
-            let (log, stat) = self.filter.load().client_log_stat(client);
             self.rec_rc_diag_with(
                 recorder,
                 client,
@@ -311,8 +314,6 @@ impl NativeServer {
                 qtype,
                 rcode,
                 rule,
-                log,
-                stat,
                 None,
                 EventDiag::default(),
             );
@@ -321,10 +322,9 @@ impl NativeServer {
 
     /// Counted as Throttled like rate limiting, but the reason differs, and it tells the operator
     /// whether to look at the client or at server capacity.
-    pub(crate) fn rec_overloaded(&self, client: &ClientInfo, name: &ApName, qtype: ApRt) {
+    pub(crate) fn rec_overloaded(&self, client: &FilterClient, name: &ApName, qtype: ApRt) {
         note_rejection(Action::Throttled, client);
         if let Some(recorder) = self.events() {
-            let (log, stat) = self.filter.load().client_log_stat(client);
             self.rec_rc_diag_with(
                 recorder,
                 client,
@@ -333,8 +333,6 @@ impl NativeServer {
                 Some(qtype),
                 Rcode::Code(ResponseCode::ServFail.0),
                 "",
-                log,
-                stat,
                 Some("MAX_INFLIGHT"),
                 EventDiag::default(),
             );
@@ -345,13 +343,12 @@ impl NativeServer {
     /// never went out would tell the operator the client got it.
     pub(crate) fn rec_dropped<'r>(
         &self,
-        client: &ClientInfo,
+        client: &FilterClient,
         name: &ApName,
         qtype: ApRt,
         rule: impl Into<RuleMatch<'r>>,
     ) {
         if let Some(recorder) = self.events() {
-            let (log, stat) = self.filter.load().client_log_stat(client);
             self.rec_rc_diag_with(
                 recorder,
                 client,
@@ -360,8 +357,6 @@ impl NativeServer {
                 Some(qtype),
                 Rcode::Dropped,
                 rule,
-                log,
-                stat,
                 None,
                 EventDiag::default(),
             );
@@ -374,17 +369,16 @@ impl NativeServer {
     pub(crate) fn rec_rc_diag_with<'r, 'n>(
         &self,
         recorder: &Recorder,
-        client: &ClientInfo,
+        client: &FilterClient,
         action: Action,
         name: impl Into<QueryName<'n>>,
         qtype: Option<ApRt>,
         rcode: Rcode,
         rule: impl Into<RuleMatch<'r>>,
-        log: bool,
-        stat: bool,
         reason: Option<&'static str>,
         diag: EventDiag<'_>,
     ) {
+        let (log, stat) = client.log_stat();
         let reason = reason.unwrap_or(match action {
             Action::ServFail => "UNSPECIFIED_SERVFAIL",
             Action::Refused | Action::Denied => "POLICY_REFUSED",

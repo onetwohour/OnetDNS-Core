@@ -297,10 +297,42 @@ fn rpz_ip_check_reads_every_answer_address() {
 
     assert!(
         matches!(
-            NativeServer::rpz_ip_check(&engine, &name, &client, &answers),
+            NativeServer::rpz_ip_check(&engine.client(client), &name, &answers),
             Some(FilterVerdict::Block(BlockResponse::Refused))
         ),
         "뒤의 답 주소에 맞은 /32 규칙이 앞 주소의 /24 규칙보다 앞서야 합니다"
+    );
+}
+
+#[test]
+fn a_client_policy_blocks_only_for_the_clients_it_lists() {
+    let engine =
+        onetdns_filter::build_from_str("", "", BlockResponse::NxDomain).with_clients(vec![
+            onetdns_filter::ClientPolicy::new(
+                vec!["10.0.0.0/8".parse().unwrap()],
+                &["ads.test".to_string()],
+                &[],
+                false,
+            ),
+        ]);
+    let s = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(FixedAnswer),
+        60,
+    );
+    let listed = RequestCtx {
+        src: "10.0.0.1:5555".parse().unwrap(),
+        ..ctx()
+    };
+    let blocked = s.handle(&q("x.ads.test"), &listed).unwrap();
+    assert_eq!(blocked.header.rcode, ResponseCode::NXDomain.0);
+    let answered = s.handle(&q("x.ads.test"), &ctx()).unwrap();
+    assert_eq!(
+        answered.header.rcode,
+        ResponseCode::NoError.0,
+        "정책에 없는 클라이언트는 답을 받아야 합니다"
     );
 }
 

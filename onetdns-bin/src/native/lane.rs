@@ -182,23 +182,24 @@ impl NativeServer {
         out: &mut Vec<(std::net::SocketAddr, Vec<u8>)>,
     ) {
         let f = &cl.features;
+        let client = cl.filter.client(cl.client);
         let qname = cl.request.questions.first().map(|q| &q.name);
         let (reason, class, ede) = failure_diagnosis(failure);
         let detail = format!(
             "The DNS query was handled but no response was produced. backend={}, query class={class}",
-            self.resolver_mode(&cl.client)
+            self.resolver_mode(&client)
         );
         let timer = onetdns_control::RequestTimer::start_at(cl.submitted);
         let mut pending = onetdns_control::PendingResponse::open(self.events());
         self.rec_failure(
-            &cl.client,
+            &client,
             qname,
             cl.request.questions.first().map(|q| q.qtype),
             reason,
             "resolver",
             &detail,
         );
-        self.rec_latency(&cl.client, qname, timer.elapsed_us());
+        self.rec_latency(&client, qname, timer.elapsed_us());
         let mut resp = error_resp(&cl.request, ResponseCode::ServFail);
         if let Some(code) = ede {
             let edns = with_ede(None, &cl.request, f.edns_buffer, code, ede_text(code));
@@ -308,8 +309,9 @@ impl NativeServer {
             }
             runtime.cache.store(cl.epoch, req, &resp);
 
+            let client = filter.client(cl.client);
             let uncloaked = (!filter.is_trivially_allow())
-                .then(|| Self::cname_uncloak(filter, &resp.answers, &cl.client, true))
+                .then(|| Self::cname_uncloak(&client, &resp.answers, true))
                 .flatten();
             let blocked = uncloaked.is_some();
             let q = &req.questions[0];
@@ -324,7 +326,7 @@ impl NativeServer {
                         self.block_ttl.load(Ordering::Acquire),
                     );
                     self.rec_rc(
-                        &cl.client,
+                        &client,
                         Action::Blocked,
                         Some(&q.name),
                         Some(q.qtype),
@@ -332,12 +334,12 @@ impl NativeServer {
                     );
                 }
                 Some(CloakedBlock::Drop) => {
-                    self.rec_dropped(&cl.client, &q.name, q.qtype, "");
+                    self.rec_dropped(&client, &q.name, q.qtype, "");
                     continue;
                 }
-                None => self.rec_final_answer(&cl.client, req, &q.name, q.qtype, &resp),
+                None => self.rec_final_answer(&client, req, &q.name, q.qtype, &resp),
             }
-            self.rec_latency(&cl.client, Some(&q.name), timer.elapsed_us());
+            self.rec_latency(&client, Some(&q.name), timer.elapsed_us());
             w.clear();
             pending.sent(onetdns_runtime::encode_limited(req, &resp, &mut w));
             if w.buf.is_empty() {
@@ -352,13 +354,10 @@ impl NativeServer {
             ) {
                 let storable = filter.is_trivially_allow()
                     || (!filter.has_client_specific_rules()
-                        && !filter.client_safe_search(&cl.client).unwrap_or(false)
+                        && !client.safe_search().unwrap_or(false)
                         && matches!(
-                            filter.verdict_uncounted(
-                                &req.questions[0].name,
-                                req.questions[0].qtype,
-                                &cl.client
-                            ),
+                            client
+                                .verdict_uncounted(&req.questions[0].name, req.questions[0].qtype),
                             FilterVerdict::Allow
                         ));
                 if storable {

@@ -1,8 +1,9 @@
 use super::*;
 
-use onetdns_core::canonical_client_id;
+use onetdns_core::{canonical_client_id, BlockResponse, FilterVerdict};
+use onetdns_proto::RecordType;
 
-use crate::engine::testing::client;
+use crate::engine::testing::{client, name};
 
 /// A policy known by its one tag.
 fn policy(tag: &str, nets: Vec<IpNet>, ids: Vec<String>) -> ClientPolicy {
@@ -150,4 +151,55 @@ fn indexed_lookup_agrees_with_a_scan_of_the_list() {
             "{client:?}"
         );
     }
+}
+
+#[test]
+fn a_bound_client_takes_every_setting_from_the_policy_it_matches_first() {
+    let engine = BlockEngine::empty(BlockResponse::NxDomain).with_clients(vec![
+        ClientPolicy::with_options(
+            nets(&["10.0.0.0/8"]),
+            vec![],
+            vec![],
+            &["ads.test".to_string()],
+            &[],
+            false,
+            Some(true),
+        )
+        .with_log_flags(true, false),
+        ClientPolicy::with_options(
+            nets(&["10.0.0.5/32"]),
+            vec![],
+            vec![],
+            &[],
+            &[],
+            false,
+            Some(false),
+        )
+        .with_log_flags(false, true),
+    ]);
+    let ad = name("x.ads.test");
+
+    let listed = engine.client(asking("10.0.0.5", None));
+    assert!(matches!(
+        listed.verdict(&ad, RecordType::A),
+        FilterVerdict::Block(_)
+    ));
+    assert_eq!(listed.safe_search(), Some(true));
+    assert_eq!(
+        listed.log_stat(),
+        (false, true),
+        "질의 기록에서는 빠지고 통계에는 남아야 합니다"
+    );
+
+    let unlisted = engine.client(asking("192.0.2.1", None));
+    assert!(matches!(
+        unlisted.verdict(&ad, RecordType::A),
+        FilterVerdict::Allow
+    ));
+    assert_eq!(
+        unlisted.safe_search(),
+        None,
+        "정책이 없는 클라이언트는 전역 설정을 따라야 합니다"
+    );
+    assert_eq!(unlisted.log_stat(), (true, true));
 }

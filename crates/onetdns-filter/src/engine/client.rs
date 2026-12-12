@@ -263,17 +263,49 @@ impl ClientPolicies {
     }
 }
 
+/// A query's client with the engine that judges it and the policy it matches there, found once.
+/// Everything asked of it comes from that one engine, so a reload during the query cannot mix
+/// the verdict of one engine with the settings of another.
+#[derive(Clone, Copy)]
+pub struct FilterClient<'e, 'c> {
+    pub(super) engine: &'e BlockEngine,
+    pub(super) policy: Option<&'e ClientPolicy>,
+    info: ClientInfo<'c>,
+}
+
 impl BlockEngine {
-    pub fn client_safe_search(&self, client: &ClientInfo) -> Option<bool> {
-        self.clients.find(client).and_then(|p| p.safe_search)
+    pub fn client<'c>(&self, info: ClientInfo<'c>) -> FilterClient<'_, 'c> {
+        FilterClient {
+            engine: self,
+            policy: self.clients.find(&info),
+            info,
+        }
+    }
+}
+
+impl<'e> FilterClient<'e, '_> {
+    pub fn engine(&self) -> &'e BlockEngine {
+        self.engine
     }
 
-    /// Whether to leave this client out of the query log and stats.
-    pub fn client_log_stat(&self, client: &ClientInfo) -> (bool, bool) {
-        self.clients
-            .find(client)
-            .map(|p| (!p.ignore_querylog, !p.ignore_stats))
-            .unwrap_or((true, true))
+    /// None follows the global setting.
+    pub fn safe_search(&self) -> Option<bool> {
+        self.policy.and_then(|policy| policy.safe_search)
+    }
+
+    /// Whether this client's queries go to the query log and to the stats.
+    pub fn log_stat(&self) -> (bool, bool) {
+        self.policy.map_or((true, true), |policy| {
+            (!policy.ignore_querylog, !policy.ignore_stats)
+        })
+    }
+}
+
+impl<'c> std::ops::Deref for FilterClient<'_, 'c> {
+    type Target = ClientInfo<'c>;
+
+    fn deref(&self) -> &ClientInfo<'c> {
+        &self.info
     }
 }
 

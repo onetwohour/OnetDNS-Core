@@ -124,9 +124,7 @@ pub(crate) fn explain_query(
     zones: &onetdns_authority::ZoneStore,
     body: &str,
 ) -> String {
-    use onetdns_core::{
-        canonical_client_id, ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport,
-    };
+    use onetdns_core::{canonical_client_id, ClientId, ClientInfo, FilterVerdict, Transport};
     let esc = onetdns_core::json::escape;
     let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
     let gets = |k: &str, d: &str| -> String {
@@ -183,7 +181,8 @@ pub(crate) fn explain_query(
     };
 
     let eng = filter.load();
-    let exp = eng.explain(&name, onetdns_proto::RecordType(qtype), &ci);
+    let filter_client = eng.client(ci);
+    let exp = filter_client.explain(&name, onetdns_proto::RecordType(qtype));
     let flt = match &exp.verdict {
         FilterVerdict::Allow => "allow",
         FilterVerdict::Block(_) | FilterVerdict::Drop => "block",
@@ -200,7 +199,7 @@ pub(crate) fn explain_query(
         .as_deref()
         .map(esc)
         .unwrap_or_else(|| "null".to_string());
-    let safe_search = eng.client_safe_search(&ci);
+    let safe_search = filter_client.safe_search();
 
     let decision = if pol != "continue" {
         pol.clone()

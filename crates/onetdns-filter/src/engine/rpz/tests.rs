@@ -1,5 +1,5 @@
 use super::*;
-use onetdns_core::{BlockResponse, FilterEngine};
+use onetdns_core::{BlockResponse, ClientInfo, FilterEngine};
 use onetdns_proto::RecordType;
 
 use crate::engine::testing::{client, engine_with, name};
@@ -331,7 +331,7 @@ fn a_query_name_trigger_outranks_answer_and_nameserver_rules() {
     ] {
         let q = name(asked);
         assert_eq!(
-            eng.rpz_ip_verdict(&q, &client(), answer).is_none(),
+            eng.client(client()).rpz_ip_verdict(&q, answer).is_none(),
             outranked,
             "답 주소 규칙: {asked}"
         );
@@ -363,7 +363,7 @@ fn a_client_trigger_or_disabled_filtering_outranks_an_answer_rule() {
             ..client()
         };
         assert_eq!(
-            eng.rpz_ip_verdict(&q, &from, answer).is_none(),
+            eng.client(from).rpz_ip_verdict(&q, answer).is_none(),
             outranked,
             "{source}"
         );

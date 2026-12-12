@@ -5,10 +5,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
 
 use onetdns_control::{Action, Answers, EventDiag, Rcode};
-use onetdns_core::{
-    BlockResponse, ClientInfo, CnameTarget, FilterEngine, FilterVerdict, IpNet, RewriteTarget,
-};
-use onetdns_filter::BlockEngine;
+use onetdns_core::{BlockResponse, ClientInfo, CnameTarget, FilterVerdict, IpNet, RewriteTarget};
+use onetdns_filter::FilterClient;
 use onetdns_proto::{
     DnsClass, Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
@@ -24,7 +22,7 @@ impl NativeServer {
     /// no records, and the log would not show what the rule answers with.
     pub(crate) fn rec_rewrite_response<'r>(
         &self,
-        client: &ClientInfo,
+        client: &FilterClient,
         name: &ApName,
         qtype: ApRt,
         target: &RewriteTarget,
@@ -44,7 +42,6 @@ impl NativeServer {
         } else if rcode == ResponseCode::Refused {
             self.rec_rc(client, Action::Refused, Some(name), Some(qtype), rcode);
         } else if let Some(recorder) = self.events() {
-            let (log, stat) = self.filter.load().client_log_stat(client);
             let detail = rewrite_target_summary(target);
             self.rec_rc_diag_with(
                 recorder,
@@ -54,8 +51,6 @@ impl NativeServer {
                 Some(qtype),
                 Rcode::Code(rcode.0),
                 rule,
-                log,
-                stat,
                 Some(""),
                 EventDiag {
                     detail: &detail,
@@ -73,17 +68,16 @@ impl NativeServer {
     ///
     /// `count` is false for a check after which the query may still go to a path that counts.
     pub(crate) fn cname_uncloak(
-        engine: &BlockEngine,
+        client: &FilterClient,
         answers: &[ApRecord],
-        client: &ClientInfo,
         count: bool,
     ) -> Option<CloakedBlock> {
         for rec in answers {
             if let ApRData::Cname(cn) = &rec.rdata {
                 let verdict = if count {
-                    engine.verdict(cn, ApRt::CNAME, client)
+                    client.verdict(cn, ApRt::CNAME)
                 } else {
-                    engine.verdict_uncounted(cn, ApRt::CNAME, client)
+                    client.verdict_uncounted(cn, ApRt::CNAME)
                 };
                 match verdict {
                     FilterVerdict::Block(br) => return Some(CloakedBlock::Respond(br)),
@@ -98,28 +92,24 @@ impl NativeServer {
     /// A fast path checks without counting, since it may still hand the query on; when it answers
     /// by itself, it counts here the rules it applied.
     pub(crate) fn count_fast_answer(
-        engine: &BlockEngine,
+        client: &FilterClient,
         qname: &ApName,
         qtype: ApRt,
-        client: &ClientInfo,
         answers: &[ApRecord],
     ) {
-        if !engine.hits_enabled() {
+        if !client.engine().hits_enabled() {
             return;
         }
-        engine.verdict(qname, qtype, client);
-        Self::cname_uncloak(engine, answers, client, true);
+        client.verdict(qname, qtype);
+        Self::cname_uncloak(client, answers, true);
     }
 
     pub(crate) fn rpz_ip_check(
-        engine: &BlockEngine,
+        client: &FilterClient,
         qname: &ApName,
-        client: &ClientInfo,
         answers: &[ApRecord],
     ) -> Option<FilterVerdict> {
-        engine
-            .rpz_ip_verdict(qname, client, answer_ips(answers))
-            .cloned()
+        client.rpz_ip_verdict(qname, answer_ips(answers)).cloned()
     }
 
     pub(crate) fn rewrite_resp(

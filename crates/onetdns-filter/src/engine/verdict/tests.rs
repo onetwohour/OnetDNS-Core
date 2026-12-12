@@ -387,7 +387,9 @@ fn explain_reports_source_list_after_freezing() {
     let listed = eng.explain(&name("a.listed.example."), RecordType::A, &client());
     assert_eq!(listed.stage, MatchStage::Block);
     assert_eq!(listed.source.as_deref(), Some(LIST));
-    let logged = eng.verdict_with_rule(&name("a.listed.example."), RecordType::A, &client());
+    let logged = eng
+        .client(client())
+        .verdict_with_rule(&name("a.listed.example."), RecordType::A);
     assert_eq!(
         logged.source.as_deref(),
         Some(LIST),
@@ -496,7 +498,9 @@ fn explain_verdict_agrees_with_verdict() {
             "{q}: verdict/explain 일치하지 않습니다"
         );
         // The query path logs this instead of asking explain a second time.
-        let r = eng.verdict_with_rule(&name(q), RecordType::A, &client());
+        let r = eng
+            .client(client())
+            .verdict_with_rule(&name(q), RecordType::A);
         assert_eq!(
             std::mem::discriminant(&v),
             std::mem::discriminant(&r.verdict),

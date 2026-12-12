@@ -4,7 +4,8 @@ use std::sync::atomic::AtomicU64;
 
 use onetdns_control::Action;
 use onetdns_core::log::sampled;
-use onetdns_core::{unix_now, AclDecision, ClientInfo, MutexExt};
+use onetdns_core::{unix_now, AclDecision, MutexExt};
+use onetdns_filter::FilterClient;
 use onetdns_proto::{
     DnsClass, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
     ResponseCode,
@@ -112,7 +113,7 @@ impl NativeServer {
         request: &Message,
         ctx: &RequestCtx,
         qname: &ApName,
-        client: &ClientInfo,
+        client: &FilterClient,
         emit: &mut dyn FnMut(Message) -> bool,
     ) -> Option<()> {
         let authority = self.authority.load();

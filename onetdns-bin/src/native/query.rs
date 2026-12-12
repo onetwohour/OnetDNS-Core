@@ -12,7 +12,7 @@ use onetdns_core::{
     AclDecision, ClientId, ClientInfo, FilterExplanation, FilterVerdict, RateDecision,
     RewriteTarget, Transport,
 };
-use onetdns_filter::BlockEngine;
+use onetdns_filter::FilterClient;
 use onetdns_proto::{
     DnsClass, Edns, Message, Name as ApName, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
@@ -171,7 +171,7 @@ impl NativeServer {
         request: &Message,
         ctx: &RequestCtx,
         f: &NativeFeatures,
-        access: (ClientInfo, AclDecision),
+        access: (FilterClient, AclDecision),
     ) -> Stage<Option<Message>> {
         let policy = self.policy.load_present();
         let block_ttl = self.block_ttl.load(Ordering::Acquire);
@@ -185,14 +185,14 @@ impl NativeServer {
         f: &NativeFeatures,
         policy: Option<&onetdns_policy::PolicyEngine>,
         block_ttl: u32,
-        access: (ClientInfo, AclDecision),
+        access: (FilterClient, AclDecision),
     ) -> Stage<Option<Message>> {
         let mut scope = self.admit(request, ctx, f, block_ttl, access)?;
-        let filter = self.apply_request_policy(&mut scope, ctx, f, policy)?;
+        self.apply_request_policy(&mut scope, ctx, f, policy)?;
         let _permit = self.acquire_inflight(&mut scope, f)?;
-        let resolved = self.resolve_query(&mut scope, &filter)?;
+        let resolved = self.resolve_query(&mut scope)?;
         let resolved = self.complete_answer(&mut scope, f, resolved)?;
-        let mut response = self.apply_response_policy(&mut scope, f, policy, &filter, resolved)?;
+        let mut response = self.apply_response_policy(&mut scope, f, policy, resolved)?;
 
         self.rec_final_answer(&scope.client, request, &scope.qname, scope.qtype, &response);
         normalize_recursive_response(&mut response, request);
@@ -208,7 +208,7 @@ impl NativeServer {
         ctx: &RequestCtx,
         f: &NativeFeatures,
         block_ttl: u32,
-        (client, acl): (ClientInfo<'r>, AclDecision),
+        (client, acl): (FilterClient<'r, 'r>, AclDecision),
     ) -> Stage<QueryScope<'r>> {
         if request.header.response {
             return ControlFlow::Break(None);
@@ -406,15 +406,14 @@ impl NativeServer {
     }
 
     /// Rules that can decide before resolution, in order: zone transfer, CHAOS, minimal ANY, local
-    /// answers, AAAA blocking, policy engine, filter. On pass, returns the filter snapshot so later
-    /// stages use the same one.
+    /// answers, AAAA blocking, policy engine, filter.
     fn apply_request_policy(
         &self,
         scope: &mut QueryScope<'_>,
         ctx: &RequestCtx,
         f: &NativeFeatures,
         policy: Option<&onetdns_policy::PolicyEngine>,
-    ) -> Stage<onetdns_core::Snapshot<BlockEngine>> {
+    ) -> Stage<()> {
         let request = scope.request;
         let qname = &scope.qname;
         let qtype = scope.qtype;
@@ -478,7 +477,6 @@ impl NativeServer {
             ));
         }
 
-        let filter = self.filter.load();
         let mut policy_allow = false;
         if let Some(policy) = policy.filter(|policy| !policy.is_empty()) {
             if let Some(qn) = normalized_text_name(qname) {
@@ -497,7 +495,7 @@ impl NativeServer {
                     onetdns_policy::Action::Continue => {}
                     onetdns_policy::Action::Allow => policy_allow = true,
                     onetdns_policy::Action::Block => {
-                        let br = filter.default_block();
+                        let br = scope.client.engine().default_block();
                         self.rec_rc(
                             &scope.client,
                             Action::Blocked,
@@ -541,7 +539,7 @@ impl NativeServer {
                 stage,
                 matched,
                 source,
-            } = filter.verdict_with_rule(qname, qtype, &scope.client);
+            } = scope.client.verdict_with_rule(qname, qtype);
             match verdict {
                 FilterVerdict::Allow => {}
                 FilterVerdict::Block(br) => {
@@ -580,7 +578,7 @@ impl NativeServer {
             }
         }
 
-        ControlFlow::Continue(filter)
+        ControlFlow::Continue(())
     }
 
     /// Returns the slot to hold until resolution ends; None without a limit.
@@ -605,17 +603,14 @@ impl NativeServer {
 
     /// When safe search rewrites the name, the chain is asked for the rewritten one. A failure logs
     /// its reason and ends in SERVFAIL.
-    fn resolve_query<'r>(
-        &self,
-        scope: &mut QueryScope<'r>,
-        filter: &BlockEngine,
-    ) -> Stage<Resolved<'r>> {
+    fn resolve_query<'r>(&self, scope: &mut QueryScope<'r>) -> Stage<Resolved<'r>> {
         let request = scope.request;
         let qname = &scope.qname;
         let qtype = scope.qtype;
 
-        let ss = filter
-            .client_safe_search(&scope.client)
+        let ss = scope
+            .client
+            .safe_search()
             .unwrap_or_else(|| self.safe_search.load(Ordering::Relaxed));
         let mut resolve_name = qname.clone();
         let mut safe_cname: Option<ApRecord> = None;
@@ -819,7 +814,6 @@ impl NativeServer {
         scope: &mut QueryScope<'_>,
         f: &NativeFeatures,
         policy: Option<&onetdns_policy::PolicyEngine>,
-        filter: &BlockEngine,
         resolved: Resolved<'_>,
     ) -> Stage<Message> {
         let request = scope.request;
@@ -899,7 +893,7 @@ impl NativeServer {
             clear_dnssec_assertion(&mut resp);
         }
 
-        match Self::cname_uncloak(filter, &resp.answers, &scope.client, true) {
+        match Self::cname_uncloak(&scope.client, &resp.answers, true) {
             Some(CloakedBlock::Respond(br)) => {
                 self.rec_rc(
                     &scope.client,
@@ -919,7 +913,7 @@ impl NativeServer {
             None => {}
         }
 
-        if let Some(v) = Self::rpz_ip_check(filter, qname, &scope.client, &resp.answers) {
+        if let Some(v) = Self::rpz_ip_check(&scope.client, qname, &resp.answers) {
             match v {
                 FilterVerdict::Allow => {}
                 FilterVerdict::Block(br) => {
@@ -995,7 +989,7 @@ impl NativeServer {
                 match policy.evaluate_response(&rin) {
                     onetdns_policy::ResponseVerdict::Pass => {}
                     onetdns_policy::ResponseVerdict::Block => {
-                        let br = filter.default_block();
+                        let br = scope.client.engine().default_block();
                         self.rec_rc(
                             &scope.client,
                             Action::Blocked,
@@ -1038,7 +1032,7 @@ struct QueryScope<'r> {
     request: &'r Message,
     edns_buffer: u16,
     block_ttl: u32,
-    client: ClientInfo<'r>,
+    client: FilterClient<'r, 'r>,
     /// None when the request had no OPT and no NSID is attached.
     resp_edns: Option<Edns>,
     qname: ApName,

@@ -55,6 +55,80 @@ fn a_failure_on_a_client_route_is_logged_as_that_route() {
     );
 }
 
+/// Swaps an engine in, as a reload would, while a query resolves. Names under `failed.` get
+/// SERVFAIL, which is logged on a path of its own.
+struct ReloadWhileResolving {
+    filter: Arc<SharedFilter>,
+    next: Arc<BlockEngine>,
+}
+
+impl Resolver for ReloadWhileResolving {
+    fn resolve(&self, request: &Message) -> Option<Message> {
+        self.filter.store(self.next.clone());
+        if request
+            .questions
+            .first()?
+            .name
+            .to_ascii_lower()
+            .starts_with("failed.")
+        {
+            FixedRcode(ResponseCode::ServFail.0).resolve(request)
+        } else {
+            FixedAnswer.resolve(request)
+        }
+    }
+}
+
+#[test]
+/// A reload can land while a query resolves, and the new engine may log the client differently.
+fn a_query_is_logged_as_the_engine_that_judged_it_says() {
+    let engine = |ignore_querylog| {
+        Arc::new(
+            BlockEngine::empty(BlockResponse::NxDomain).with_clients(vec![
+                onetdns_filter::ClientPolicy::new(
+                    vec!["127.0.0.1/32".parse().unwrap()],
+                    &[],
+                    &[],
+                    false,
+                )
+                .with_log_flags(ignore_querylog, false),
+            ]),
+        )
+    };
+    let quiet = engine(true);
+    let filter = Arc::new(SharedFilter::new(quiet.clone()));
+    let reload = ReloadWhileResolving {
+        filter: filter.clone(),
+        next: engine(false),
+    };
+    let (recorder, stats) = querylog_recorder();
+    let s = NativeServer::new(
+        filter.clone(),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(reload),
+        60,
+    )
+    .with_recorder(Some(recorder));
+    for name in ["answered.test", "failed.test"] {
+        filter.store(quiet.clone());
+        s.handle(&q(name), &ctx()).unwrap();
+    }
+    s.handle(&q("after.test"), &ctx()).unwrap();
+
+    wait_for_event(&stats, "after.test.");
+    let logged: Vec<String> = stats
+        .recent(8)
+        .iter()
+        .filter_map(|event| event.name.as_ref().map(ApName::to_string))
+        .collect();
+    assert_eq!(
+        logged,
+        ["after.test."],
+        "판정한 엔진이 질의 기록에서 뺀 질의는 기록되지 않아야 합니다"
+    );
+}
+
 #[test]
 /// A query of a type the rule has no records for gets none, so only the detail shows the target.
 fn rewrite_log_names_the_rule_target() {

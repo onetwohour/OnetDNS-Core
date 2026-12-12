@@ -250,12 +250,13 @@ impl Handler for NativeServer {
         if filter.has_rpz_ns() || filter.has_rpz_ip() {
             return R::Fallback;
         }
+        let client = filter.client(client);
         if !filter.is_trivially_allow() {
-            if filter.client_safe_search(&client).unwrap_or(false) {
+            if client.safe_search().unwrap_or(false) {
                 return R::Fallback;
             }
             if !matches!(
-                filter.verdict_uncounted(&request.questions[0].name, qtype, &client),
+                client.verdict_uncounted(&request.questions[0].name, qtype),
                 FilterVerdict::Allow
             ) {
                 return R::Fallback;
@@ -268,7 +269,7 @@ impl Handler for NativeServer {
             .or_else(|| runtime.cache.lane_failure(&request))
         {
             if !filter.is_trivially_allow()
-                && Self::cname_uncloak(&filter, &resp.answers, &client, false).is_some()
+                && Self::cname_uncloak(&client, &resp.answers, false).is_some()
             {
                 return R::Fallback;
             }
@@ -299,7 +300,7 @@ impl Handler for NativeServer {
                 self.rec_latency(&client, Some(qname), timer.elapsed_us());
             }
             let qname = &request.questions[0].name;
-            Self::count_fast_answer(&filter, qname, qtype, &client, &resp.answers);
+            Self::count_fast_answer(&client, qname, qtype, &resp.answers);
             return R::Respond;
         }
 
@@ -343,13 +344,7 @@ impl Handler for NativeServer {
             ) {
                 SubmitOutcome::Accepted | SubmitOutcome::Merged => {
                     // The completion counts the CNAME chain.
-                    Self::count_fast_answer(
-                        &filter,
-                        &request.questions[0].name,
-                        qtype,
-                        &client,
-                        &[],
-                    );
+                    Self::count_fast_answer(&client, &request.questions[0].name, qtype, &[]);
                     st.next = st.next.wrapping_add(1);
                     if let Some(recorder) = self.events() {
                         recorder.record_cache(false);
@@ -360,7 +355,7 @@ impl Handler for NativeServer {
                             src: ctx.src,
                             raw: packet.to_vec(),
                             request,
-                            client,
+                            client: *client,
                             submitted: now,
                             epoch,
                             features: f.as_arc().clone(),
@@ -496,7 +491,9 @@ impl NativeServer {
         // Ahead of TSIG errors, which go out before admission, so a dropped client gets no response
         // at all. With client-ID rules the ID decides whether a client is listed, not just the
         // address.
-        let access = self.access(ctx)?;
+        let (client, acl) = self.access(ctx)?;
+        let filter = self.filter.load();
+        let client = filter.client(client);
         let timer = onetdns_control::RequestTimer::start();
         let ordinary_query = request.header.opcode == 0
             && request
@@ -511,10 +508,11 @@ impl NativeServer {
         } else {
             None
         };
-        let (mut resp, mut completed) = match self.handle_inner(request, ctx, features, access) {
-            std::ops::ControlFlow::Continue(reply) => (reply?, true),
-            std::ops::ControlFlow::Break(reply) => (reply?, false),
-        };
+        let (mut resp, mut completed) =
+            match self.handle_inner(request, ctx, features, (client, acl)) {
+                std::ops::ControlFlow::Continue(reply) => (reply?, true),
+                std::ops::ControlFlow::Break(reply) => (reply?, false),
+            };
         if let Err(error) = postprocess(features, &mut resp, request, ctx) {
             onetdns_core::error!(event = "dns.response_postprocess_failed", %error,
                 "EDNS post-processing of the response failed; replacing it with SERVFAIL");
@@ -542,7 +540,6 @@ impl NativeServer {
             }
         }
         if self.events().is_some() {
-            let client = self.identify(ctx);
             self.rec_latency(
                 &client,
                 request.questions.first().map(|q| &q.name),
@@ -637,6 +634,7 @@ impl NativeServer {
             if self.acl.check(&client) != AclDecision::Allow {
                 return Wire::Fallback;
             }
+            let client = filter.client(client);
 
             let qname = if trivial {
                 None
@@ -647,12 +645,12 @@ impl NativeServer {
                 }
             };
             if !trivial {
-                if filter.client_safe_search(&client).unwrap_or(false) {
+                if client.safe_search().unwrap_or(false) {
                     return Wire::Fallback;
                 }
 
                 if let Some(name) = &qname {
-                    match filter.verdict_uncounted(name, ApRt(scanned.qtype), &client) {
+                    match client.verdict_uncounted(name, ApRt(scanned.qtype)) {
                         FilterVerdict::Allow => {}
                         _ => return Wire::Fallback,
                     }
@@ -667,10 +665,9 @@ impl NativeServer {
             entry.emit_at_age(&scanned, elapsed_secs, out);
             // Stored answers passed the CNAME check when they were stored.
             if let Some(name) = &qname {
-                Self::count_fast_answer(&filter, name, ApRt(scanned.qtype), &client, &[]);
+                Self::count_fast_answer(&client, name, ApRt(scanned.qtype), &[]);
             }
             if let Some(recorder) = events {
-                let (log, stat) = filter.client_log_stat(&client);
                 recorder.record_cache(true);
                 self.rec_rc_diag_with(
                     recorder,
@@ -680,8 +677,6 @@ impl NativeServer {
                     Some(ApRt(scanned.qtype)),
                     wire_rcode(&out.buf),
                     "",
-                    log,
-                    stat,
                     None,
                     EventDiag {
                         answers: Answers::Encoded(entry.log_answers()),
@@ -693,6 +688,7 @@ impl NativeServer {
                     },
                 );
                 if let Some(timer) = timer {
+                    let (_, stat) = client.log_stat();
                     recorder.record_latency_for(
                         timer.elapsed_us(),
                         stat,
@@ -707,20 +703,19 @@ impl NativeServer {
             return Wire::Fallback;
         }
 
-        let client = self.identify(ctx);
-
         if !trivial {
             if filter.has_client_specific_rules() {
                 return Wire::Fallback;
             }
-            if filter.client_safe_search(&client).unwrap_or(false) {
+            let client = filter.client(self.identify(ctx));
+            if client.safe_search().unwrap_or(false) {
                 return Wire::Fallback;
             }
             let Some(qname) = ApName::from_uncompressed_wire(scanned.qname) else {
                 return Wire::Fallback;
             };
             let qtype = ApRt(scanned.qtype);
-            let explained = filter.verdict_with_rule_uncounted(&qname, qtype, &client);
+            let explained = client.verdict_with_rule_uncounted(&qname, qtype);
             match explained.verdict {
                 FilterVerdict::Allow => {}
                 FilterVerdict::Block(block) => {
@@ -748,7 +743,7 @@ impl NativeServer {
                         f.edns_buffer,
                         out,
                     );
-                    Self::count_fast_answer(&filter, &qname, qtype, &client, &[]);
+                    Self::count_fast_answer(&client, &qname, qtype, &[]);
                     if let Some(timer) = timer {
                         let rule = FilterRuleLabel::new(
                             explained.stage,
@@ -825,6 +820,8 @@ impl NativeServer {
             note_dropped(client.source_ip, reason);
             return None;
         }
+        let filter = self.filter.load();
+        let client = filter.client(client);
         if request.questions[0].qclass != DnsClass::IN {
             return emit(edns_error_resp(
                 request,

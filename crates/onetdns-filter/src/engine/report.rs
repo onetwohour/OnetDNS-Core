@@ -208,10 +208,12 @@ mod tests {
         );
 
         eng.explain(&name("x.ads.example.com."), RecordType::A, &client());
-        eng.verdict_uncounted(&name("x.ads.example.com."), RecordType::A, &client());
+        eng.client(client())
+            .verdict_uncounted(&name("x.ads.example.com."), RecordType::A);
         assert_eq!(eng.top_rule_hits(10)[0], ("ads.example.com".to_string(), 3));
 
-        eng.verdict_with_rule(&name("x.ads.example.com."), RecordType::A, &client());
+        eng.client(client())
+            .verdict_with_rule(&name("x.ads.example.com."), RecordType::A);
         assert_eq!(eng.top_rule_hits(10)[0], ("ads.example.com".to_string(), 4));
     }
 
