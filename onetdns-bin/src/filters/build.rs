@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 
 use onetdns_config::Config;
-use onetdns_core::mac::normalize_mac;
 use onetdns_filter::{BlockEngine, EngineParts};
 
 use super::compiled_cache::{
@@ -183,7 +182,7 @@ pub(crate) fn build_filter_engine_for_config(
         .iter()
         .map(|client| -> Result<_, String> {
             let mut ids = client.client_ids.clone();
-            ids.extend(client.mac.iter().map(|mac| normalize_mac(mac)));
+            ids.extend(client.mac.iter().cloned());
             let mut block = client.block.clone();
             if !services_paused {
                 block.extend(expand_services(&client.blocked_services)?);
@@ -318,5 +317,55 @@ mod tests {
             .block_count();
         assert!(paused < blocking, "{paused} < {blocking}");
         assert!(paused >= 1, "사용자 규칙은 남아야 한다");
+    }
+
+    #[test]
+    fn a_client_profile_finds_its_device_by_the_mac_it_names() {
+        use onetdns_core::mac::MacText;
+        use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
+
+        let input = FilterBuildInputs {
+            blocked_services: &[],
+            subscriptions: &[],
+            overlay_block: &[],
+            overlay_allow: &[],
+            refused_domains: &[],
+            rpz_texts: &[],
+            compiled_filter_cache: None,
+            subscription_cache_dir: None,
+            stop: &|| false,
+        };
+        let mut config = Config::default();
+        config.clients.push(onetdns_config::ClientConfig {
+            name: "tv".to_string(),
+            mac: vec!["AA-BB-CC-DD-EE-0F".to_string()],
+            block: vec!["tracker.example".to_string()],
+            ..Default::default()
+        });
+        let engine = build_filter_engine_for_config(&config, &input).unwrap();
+        let name = onetdns_proto::Name::from_str("tracker.example").unwrap();
+        let verdict = |mac: [u8; 6]| {
+            let client = ClientInfo {
+                source_ip: "192.0.2.1".parse().unwrap(),
+                client_id: Some(ClientId::Mac(MacText::new(mac))),
+                transport: Transport::Do53Udp,
+                authenticated: false,
+            };
+            engine.verdict(&name, onetdns_proto::RecordType::A, &client)
+        };
+        assert!(
+            matches!(
+                verdict([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
+                FilterVerdict::Block(_)
+            ),
+            "프로필에 적은 MAC 의 장치에는 그 프로필의 규칙이 적용돼야 합니다"
+        );
+        assert!(
+            matches!(
+                verdict([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10]),
+                FilterVerdict::Allow
+            ),
+            "대조군이 무효입니다: 다른 장치에는 프로필의 규칙이 적용되지 않아야 합니다"
+        );
     }
 }

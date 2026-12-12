@@ -231,7 +231,7 @@ fn valid_router_solicitation_context(
 /// Option 1 holds only a 6-byte Ethernet address, so devices with other lengths are filtered here.
 /// An all-zero address means none and is left out.
 fn parse_link_layer_address(text: &str) -> Option<[u8; 6]> {
-    onetdns_core::mac::parse_mac(text.trim()).filter(|mac| *mac != [0; 6])
+    onetdns_core::mac::parse_mac(text).filter(|mac| *mac != [0; 6])
 }
 
 #[cfg(target_os = "linux")]

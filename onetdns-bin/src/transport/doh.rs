@@ -184,14 +184,14 @@ pub(crate) fn serve_doh(
 
 /// A query's client ID is the identity its connection authenticated, never the one in the path;
 /// otherwise anyone could write another client's ID there and get its policy. A path naming a
-/// client other than the authenticated one is refused.
+/// client other than the authenticated one is refused; case does not tell clients apart.
 pub(crate) fn path_identity_conflicts(
     path_identity: Option<&str>,
     auth_identity: Option<&str>,
 ) -> bool {
     path_identity
         .zip(auth_identity)
-        .is_some_and(|(path, auth)| path != auth)
+        .is_some_and(|(path, auth)| !path.eq_ignore_ascii_case(auth))
 }
 
 fn serve_conn(
@@ -598,6 +598,10 @@ mod tests {
             "인증하지 않은 연결의 경로 ID 는 거절하지 않고 무시해야 합니다"
         );
         assert!(!path_identity_conflicts(Some("device-a"), Some("device-a")));
+        assert!(
+            !path_identity_conflicts(Some("MTLS:04AB"), Some("mtls:04ab")),
+            "대소문자만 다른 경로 ID 는 같은 클라이언트로 봐야 합니다"
+        );
         assert!(!path_identity_conflicts(None, Some("device-a")));
         assert!(
             path_identity_conflicts(Some("admin"), Some("device-a")),

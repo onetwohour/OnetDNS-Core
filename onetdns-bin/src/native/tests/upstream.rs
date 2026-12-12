@@ -439,6 +439,37 @@ fn per_client_upstream_match_prefers_specific_resolver() {
 }
 
 #[test]
+fn a_client_upstream_route_matches_its_clients_by_id_however_the_ids_were_written() {
+    let s = server("").with_client_upstreams(vec![ClientUpstream::new(
+        vec![],
+        vec!["MTLS:04AB".to_string()],
+        vec!["route".to_string()],
+        Arc::new(FixedAnswer),
+    )]);
+    let answer = |name: &str, auth_identity: Option<&str>| {
+        let ctx = RequestCtx {
+            transport: RtTransport::DoT,
+            auth_identity,
+            ..ctx()
+        };
+        match &s.handle(&q(name), &ctx).unwrap().answers[0].rdata {
+            ApRData::A(ip) => *ip,
+            other => panic!("A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+        }
+    };
+    assert_eq!(
+        answer("route.test", Some("mtls:04ab")),
+        Ipv4Addr::new(1, 2, 3, 4),
+        "대문자로 적은 ID 도 인증서 신원과 맞아야 합니다"
+    );
+    assert_eq!(
+        answer("default.test", None),
+        Ipv4Addr::new(7, 7, 7, 7),
+        "대조군이 무효입니다: 신원이 없는 클라이언트는 기본 업스트림으로 가야 합니다"
+    );
+}
+
+#[test]
 fn allowed_forwards_to_upstream() {
     let s = server("||blocked.test^\n");
     let resp = s.handle(&q("allowed.test"), &ctx()).unwrap();

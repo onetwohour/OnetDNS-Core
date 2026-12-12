@@ -233,15 +233,13 @@ fn read_arp_a() -> std::io::Result<HashMap<IpAddr, MacText>> {
 /// Interface headers and column titles do not parse as an address pair and are skipped.
 #[cfg(any(windows, test))]
 fn arp_a_neighbors(text: &str) -> HashMap<IpAddr, MacText> {
-    use onetdns_core::mac::normalize_mac;
-
     let mut out = HashMap::new();
     for line in text.lines() {
         let mut toks = line.split_whitespace();
         let (Some(ip), Some(mac)) = (toks.next(), toks.next()) else {
             continue;
         };
-        if let (Ok(ip), Some(mac)) = (ip.parse::<IpAddr>(), parse_mac(&normalize_mac(mac))) {
+        if let (Ok(ip), Some(mac)) = (ip.parse::<IpAddr>(), parse_mac(mac)) {
             out.insert(ip, MacText::new(mac));
             if out.len() >= MAX_NEIGHBORS {
                 break;

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use onetdns_core::{ClientInfo, IpNet, NetIndex};
+use onetdns_core::{canonical_client_id, ClientInfo, IpNet, NetIndex};
 
 use super::domain_set::DomainSet;
 use super::name::{covers, suffixes};
@@ -89,7 +89,7 @@ impl ClientRule {
                         client
                             .client_id
                             .as_deref()
-                            .is_some_and(|x| x.eq_ignore_ascii_case(id)),
+                            .is_some_and(|x| x == id.as_str()),
                     ),
                 };
                 if neg {
@@ -237,8 +237,8 @@ impl ClientPolicies {
             .iter()
             .enumerate()
             .flat_map(|(at, policy)| {
-                let lowercase = |id: &String| id.to_ascii_lowercase().into_boxed_str();
-                policy.ids.iter().map(move |id| (lowercase(id), at))
+                let canonical = |id: &String| canonical_client_id(id).into_boxed_str();
+                policy.ids.iter().map(move |id| (canonical(id), at))
             })
             .collect();
         ids.sort_unstable();
@@ -255,10 +255,9 @@ impl ClientPolicies {
     pub(super) fn find(&self, client: &ClientInfo) -> Option<&ClientPolicy> {
         let by_address = self.nets.first(&client.source_ip);
         let by_id = client.client_id.as_deref().and_then(|id| {
-            let lowercase = id.bytes().map(|byte| byte.to_ascii_lowercase());
             let at = self
                 .ids
-                .binary_search_by(|(key, _)| key.bytes().cmp(lowercase.clone()))
+                .binary_search_by(|(key, _)| key.as_ref().cmp(id))
                 .ok()?;
             Some(self.ids[at].1)
         });

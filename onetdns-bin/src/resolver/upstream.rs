@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use onetdns_config::{Config, UpstreamStrategy};
-use onetdns_core::mac::normalize_mac;
 use onetdns_forward::{Endpoint, Socks5Proxy, Transport, Upstream};
 
 use crate::native;
@@ -409,7 +408,7 @@ pub(crate) fn build_client_upstream_routes(
             &format!("dedicated upstream DNS servers for client '{}'", c.name),
         )?;
         let mut ids = c.client_ids.clone();
-        ids.extend(c.mac.iter().map(|m| normalize_mac(m)));
+        ids.extend(c.mac.iter().cloned());
         let fwd = onetdns_forward::Forwarder::with_upstreams(ups, timeout)
             .with_strategy(forward_strategy(cfg.upstream_strategy))
             .with_parallel_limit(cfg.upstream_concurrency);
@@ -901,5 +900,38 @@ mod tests {
             ..Default::default()
         });
         assert!(build_client_upstream_routes(&cfg, Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn a_client_route_finds_its_device_by_the_mac_it_names() {
+        use onetdns_core::mac::MacText;
+        use onetdns_core::{ClientId, ClientInfo};
+
+        let mut cfg = Config::default();
+        cfg.clients.push(onetdns_config::ClientConfig {
+            name: "tv".to_string(),
+            mac: vec!["AA-BB-CC-DD-EE-0F".to_string()],
+            upstreams: vec!["192.0.2.53".to_string()],
+            ..Default::default()
+        });
+        let routes = build_client_upstream_routes(&cfg, Duration::from_secs(1)).unwrap();
+        let device = |mac: [u8; 6]| ClientInfo {
+            source_ip: "198.51.100.1".parse().unwrap(),
+            client_id: Some(ClientId::Mac(MacText::new(mac))),
+            transport: onetdns_core::Transport::Do53Udp,
+            authenticated: false,
+        };
+        assert!(
+            routes[0]
+                .ids
+                .matches(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
+            "프로필에 적은 MAC 의 장치는 그 프로필의 업스트림으로 가야 합니다"
+        );
+        assert!(
+            !routes[0]
+                .ids
+                .matches(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10])),
+            "대조군이 무효입니다: 다른 장치는 그 프로필의 업스트림으로 가지 않아야 합니다"
+        );
     }
 }

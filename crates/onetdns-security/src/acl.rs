@@ -1,7 +1,8 @@
-use std::collections::HashSet;
 use std::net::IpAddr;
 
-use onetdns_core::{AccessControl, AclDecision, ClientInfo, DropReason, IpNet, NetIndex};
+use onetdns_core::{
+    AccessControl, AclDecision, ClientIds, ClientInfo, DropReason, IpNet, NetIndex,
+};
 
 /// Drop beats deny and deny beats allow, whatever order the rules were added in. Without this,
 /// adding a rule could open or weaken an existing block. Dropping unlisted requests only touches
@@ -11,8 +12,8 @@ pub struct IpAcl {
     deny: NetIndex,
     drop: NetIndex,
 
-    allow_ids: HashSet<String>,
-    deny_ids: HashSet<String>,
+    allow_ids: ClientIds,
+    deny_ids: ClientIds,
     default_allow: bool,
     /// Drop rather than refuse requests no rule matched. Has no effect when `default_allow` is set.
     drop_unlisted: bool,
@@ -26,15 +27,13 @@ impl IpAcl {
             allow: NetIndex::new(&allow),
             deny: NetIndex::new(&deny),
             drop: NetIndex::default(),
-            allow_ids: HashSet::new(),
-            deny_ids: HashSet::new(),
+            allow_ids: ClientIds::default(),
+            deny_ids: ClientIds::default(),
             default_allow,
             drop_unlisted: false,
         }
     }
 
-    /// Client IDs come only from encrypted transports (DoH path suffix, DNSCrypt name and so on).
-    /// Plain Do53 has no ID, so only address rules apply to it.
     pub fn with_ids(mut self, allow_ids: Vec<String>, deny_ids: Vec<String>) -> Self {
         self.allow_ids = allow_ids.into_iter().collect();
         self.deny_ids = deny_ids.into_iter().collect();
@@ -82,27 +81,15 @@ impl AccessControl for IpAcl {
     /// broad allow rule would hide a narrow deny rule.
     fn check(&self, client: &ClientInfo) -> AclDecision {
         let ip = client.source_ip;
-        let id = client.client_id.as_deref();
 
         if let Some(reason) = self.drops(ip) {
             return AclDecision::Drop(reason);
         }
-        if Self::contained(&self.deny, ip) {
+        if Self::contained(&self.deny, ip) || self.deny_ids.matches(client) {
             return AclDecision::Deny;
         }
-        if let Some(id) = id {
-            if self.deny_ids.contains(id) {
-                return AclDecision::Deny;
-            }
-        }
-
-        if Self::contained(&self.allow, ip) {
+        if Self::contained(&self.allow, ip) || self.allow_ids.matches(client) {
             return AclDecision::Allow;
-        }
-        if let Some(id) = id {
-            if self.allow_ids.contains(id) {
-                return AclDecision::Allow;
-            }
         }
         if self.default_allow {
             AclDecision::Allow
@@ -349,6 +336,29 @@ mod tests {
         assert_eq!(
             acl2.check(&client_id("8.8.8.8", "banned")),
             AclDecision::Deny
+        );
+    }
+
+    #[test]
+    fn listed_ids_match_however_they_were_written() {
+        let acl =
+            IpAcl::new(vec![], vec![], true).with_ids(vec![], vec!["AA-BB-CC-DD-EE-0F".into()]);
+        let device = ClientInfo {
+            client_id: Some(onetdns_core::ClientId::Mac(
+                onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
+            )),
+            ..client("8.8.8.8")
+        };
+        assert_eq!(
+            acl.check(&device),
+            AclDecision::Deny,
+            "하이픈으로 적은 MAC 도 이웃 표의 주소와 맞아야 합니다"
+        );
+        let closed = IpAcl::new(vec![], vec![], false).with_ids(vec!["MTLS:04AB".into()], vec![]);
+        assert_eq!(
+            closed.check(&client_id("8.8.8.8", "mtls:04ab")),
+            AclDecision::Allow,
+            "대문자로 적은 ID 도 인증서 신원과 맞아야 합니다"
         );
     }
 }

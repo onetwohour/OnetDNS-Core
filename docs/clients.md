@@ -17,6 +17,8 @@ A NAT router, VPN gateway or proxy may hide the individual device address. Obliv
 
 Send a query from the device, inspect its identity in Query log, and match that identity with `ids`, `client_ids`, or `mac`.
 
+Client IDs match regardless of case, and a MAC address may be written with colons or hyphens (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`). A `mac` value in any other form matches no device; `OnetDNS --cli check` and the startup log warn about it.
+
 ## Client profile syntax
 
 ```toml

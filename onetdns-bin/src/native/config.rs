@@ -25,7 +25,7 @@ pub(crate) fn build_views(cfg: &Config) -> Result<Vec<native::NativeView>, Strin
             for c in &v.clients {
                 match c.parse::<onetdns_core::IpNet>() {
                     Ok(n) => nets.push(n),
-                    Err(_) => ids.push(c.clone()),
+                    Err(_) => ids.push(c),
                 }
             }
             let local_a = v
@@ -52,7 +52,7 @@ pub(crate) fn build_views(cfg: &Config) -> Result<Vec<native::NativeView>, Strin
                 .collect::<Result<Vec<_>, String>>()?;
             Ok(native::NativeView {
                 nets,
-                ids,
+                ids: ids.into_iter().collect(),
                 local_a,
                 local_aaaa,
             })

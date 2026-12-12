@@ -8,7 +8,7 @@ pub(crate) mod writer;
 use std::io::Write;
 
 use onetdns_core::ipnet::IpNet;
-use onetdns_core::Transport;
+use onetdns_core::{canonical_client_id, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::Action;
@@ -125,7 +125,7 @@ impl LogQuery {
                         Some(record::named_qtype(&value.to_ascii_uppercase()).ok_or_else(invalid)?);
                 }
                 "upstream" => query.upstream = Some(lower),
-                "client_id" => query.client_id = Some(value),
+                "client_id" => query.client_id = Some(canonical_client_id(&value)),
                 "flags" => {
                     query.flags_set = bits(&lower, &FLAG_NAMES.map(|(bit, name)| (name, bit)))
                         .ok_or_else(invalid)?
@@ -319,6 +319,17 @@ mod tests {
             (Some(1_000_000), Some(2_000_000))
         );
         assert_eq!(query.before, Some(50));
+    }
+
+    #[test]
+    fn a_client_id_is_searched_in_the_spelling_it_is_logged_in() {
+        for (written, logged) in [
+            ("AA-BB-CC-DD-EE-0F", "aa:bb:cc:dd:ee:0f"),
+            ("MTLS:04AB", "mtls:04ab"),
+        ] {
+            let (query, _) = LogQuery::from_params(&format!("client_id={written}")).unwrap();
+            assert_eq!(query.client_id.as_deref(), Some(logged), "{written}");
+        }
     }
 
     #[test]

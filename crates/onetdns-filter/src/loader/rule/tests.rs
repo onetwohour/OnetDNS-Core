@@ -668,14 +668,29 @@ fn client_modifier_targets_matching_client() {
 #[test]
 fn client_modifier_matches_client_id() {
     let eng = build_from_str(
-        "||g.example.com^$client=kids-tablet\n",
+        "||g.example.com^$client=Kids-Tablet\n||m.example.com^$client=AA-BB-CC-DD-EE-0F\n",
         "",
         BlockResponse::NxDomain,
     );
-    assert!(matches!(
-        verdict_from(&eng, "g.example.com.", "10.0.0.1", Some("kids-tablet")),
-        FilterVerdict::Block(_)
-    ));
+    assert!(
+        matches!(
+            verdict_from(&eng, "g.example.com.", "10.0.0.1", Some("kids-tablet")),
+            FilterVerdict::Block(_)
+        ),
+        "대문자로 적은 ID 도 질의의 ID 와 맞아야 합니다"
+    );
+    assert!(
+        matches!(
+            verdict_from(
+                &eng,
+                "m.example.com.",
+                "10.0.0.1",
+                Some("aa:bb:cc:dd:ee:0f")
+            ),
+            FilterVerdict::Block(_)
+        ),
+        "하이픈으로 적은 MAC 도 이웃 표의 주소와 맞아야 합니다"
+    );
     assert!(matches!(
         verdict_from(&eng, "g.example.com.", "10.0.0.1", None),
         FilterVerdict::Allow

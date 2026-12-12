@@ -33,7 +33,7 @@ pub(super) struct CompiledFilterInputs<'a> {
 
 /// Bump when rule parsing changes meaning, so the compiled cache and every parsed list built by the
 /// old parser are rebuilt.
-const FILTER_PARSE_FORMAT: &[u8] = b"onetdns-compiled-filter-input-v3";
+const FILTER_PARSE_FORMAT: &[u8] = b"onetdns-compiled-filter-input-v4";
 
 /// The compiled cache is reused only when this matches.
 pub(super) fn compiled_filter_fingerprint(input: &CompiledFilterInputs<'_>) -> [u8; 32] {

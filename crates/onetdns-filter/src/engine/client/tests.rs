@@ -32,7 +32,11 @@ fn the_first_listed_policy_wins_by_address_or_id() {
     let policies = ClientPolicies::new(vec![
         policy("wide", nets(&["10.1.0.0/16"]), ids(&[])),
         policy("narrow", nets(&["10.1.2.0/24"]), ids(&["Kids"])),
-        policy("later", nets(&["192.0.2.0/24"]), ids(&["kids", "tv"])),
+        policy(
+            "later",
+            nets(&["192.0.2.0/24"]),
+            ids(&["kids", "TV", "AA-BB-CC-DD-EE-0F"]),
+        ),
     ]);
     let found = |address: &str, id: Option<&str>| tag(policies.find(&asking(address, id)));
 
@@ -42,12 +46,21 @@ fn the_first_listed_policy_wins_by_address_or_id() {
         "접두사 길이가 아니라 목록 순서로 골라야 합니다"
     );
     assert_eq!(
-        found("192.0.2.1", Some("KIDS")),
+        found("192.0.2.1", Some("kids")),
         Some("narrow"),
         "id 로 맞은 앞 정책이 주소로 맞은 뒤 정책보다 앞서야 합니다"
     );
     assert_eq!(found("198.51.100.1", Some("kids")), Some("narrow"));
-    assert_eq!(found("198.51.100.1", Some("TV")), Some("later"));
+    assert_eq!(
+        found("198.51.100.1", Some("tv")),
+        Some("later"),
+        "대문자로 적은 ID 도 질의의 ID 와 맞아야 합니다"
+    );
+    assert_eq!(
+        found("198.51.100.1", Some("aa:bb:cc:dd:ee:0f")),
+        Some("later"),
+        "하이픈으로 적은 MAC 도 이웃 표의 주소와 맞아야 합니다"
+    );
     assert_eq!(found("198.51.100.1", Some("tv2")), None);
     assert_eq!(found("198.51.100.1", None), None);
 }
@@ -82,9 +95,9 @@ impl Picker {
         format!("{address}/{prefix}").parse().unwrap()
     }
 
-    /// One of a few IDs, each ASCII letter in either case.
+    /// One of a few IDs, a hardware address among them, each ASCII letter in either case.
     fn id(&mut self) -> String {
-        let id = ["kids", "Guest-1", "tv", "ÄÖ-x", "lab"][self.below(5)];
+        let id = ["kids", "Guest-1", "tv", "ÄÖ-x", "lab", "aa-bb:cc-dd:ee-0f"][self.below(6)];
         id.chars()
             .map(|c| {
                 if self.below(2) == 0 {
@@ -108,7 +121,7 @@ fn scanned<'a>(list: &'a [ClientPolicy], client: &ClientInfo) -> Option<&'a Clie
                 policy
                     .ids
                     .iter()
-                    .any(|known| known.eq_ignore_ascii_case(id))
+                    .any(|known| canonical_client_id(known) == id)
             })
     })
 }
@@ -127,7 +140,7 @@ fn indexed_lookup_agrees_with_a_scan_of_the_list() {
 
     for _ in 0..3_000 {
         let address = pick.address();
-        let id = (pick.below(2) == 0).then(|| pick.id());
+        let id = (pick.below(2) == 0).then(|| canonical_client_id(&pick.id()));
         let client = asking(&address, id.as_deref());
         assert_eq!(
             tag(policies.find(&client)),

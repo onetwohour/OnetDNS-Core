@@ -2,6 +2,8 @@
 
 use std::net::IpAddr;
 
+use onetdns_core::mac::parse_mac;
+
 use super::choices::BlockResponseKind;
 use super::entries::LocalZoneKind;
 use super::formats::{normalized_dns_name, valid_dns_name};
@@ -110,6 +112,15 @@ impl Config {
                 return Err(ConfigError::Invalid(format!(
                     "rewrites[{index}].answer needs an IP address or DNS name: '{answer}'"
                 )));
+            }
+        }
+        // Released versions accepted any text here, so a bad address is reported, not refused.
+        for client in &self.clients {
+            for mac in client.mac.iter().filter(|mac| parse_mac(mac).is_none()) {
+                soft.push(format!(
+                    "Client '{}' has `mac` '{mac}', which is not an address like aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff; it matches no device",
+                    client.name
+                ));
             }
         }
 
@@ -237,6 +248,25 @@ answer = \"target.example\"
 ",
         )
         .expect("쓸 수 있는 값은 받아들인다");
+    }
+
+    #[test]
+    fn a_client_mac_that_matches_no_device_is_reported_not_refused() {
+        for mac in ["aa:bb:cc:dd:ee:0f", "AA-BB-CC-DD-EE-0F"] {
+            let toml = format!("[[clients]]\nname = \"tv\"\nmac = [\"{mac}\"]\n");
+            let cfg = Config::from_toml_str(&toml).expect("하드웨어 주소는 받아들여야 합니다");
+            assert!(cfg.advisories().is_empty(), "{mac}: {:?}", cfg.advisories());
+        }
+        for mac in ["aabb.ccdd.eeff", "aabbccddeeff", "aa:bb:cc:dd:ee"] {
+            let toml = format!("[[clients]]\nname = \"tv\"\nmac = [\"{mac}\"]\n");
+            let cfg = Config::from_toml_str(&toml)
+                .expect("이전 릴리스가 받아들인 설정이므로 거부하지 않아야 합니다");
+            let advisories = cfg.advisories();
+            assert!(
+                advisories.iter().any(|advisory| advisory.contains(mac)),
+                "어떤 장치와도 맞지 않는 주소는 알려야 합니다: {mac}: {advisories:?}"
+            );
+        }
     }
 
     #[test]

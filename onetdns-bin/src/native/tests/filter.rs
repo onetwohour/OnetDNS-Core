@@ -480,7 +480,7 @@ fn query_policy_block_answers_with_the_configured_block_response() {
 fn view_local_overrides_for_matching_client() {
     let s = server("").with_views(vec![NativeView {
         nets: vec!["127.0.0.1/32".parse().unwrap()],
-        ids: vec![],
+        ids: Default::default(),
         local_a: vec![(
             ApName::from_str("printer.lan").unwrap().canonical_key(),
             Ipv4Addr::new(192, 168, 1, 5),
@@ -515,7 +515,7 @@ fn view_local_key_preserves_raw_name_octets() {
     let configured = ApName::from_str("�").unwrap();
     let s = server("").with_views(vec![NativeView {
         nets: vec!["127.0.0.1/32".parse().unwrap()],
-        ids: vec![],
+        ids: Default::default(),
         local_a: vec![(configured.canonical_key(), Ipv4Addr::new(192, 168, 1, 5))],
         local_aaaa: vec![],
     }]);
@@ -537,6 +537,45 @@ fn view_local_key_preserves_raw_name_octets() {
         raw_response.answers[0].rdata,
         ApRData::A(ip) if ip == Ipv4Addr::new(7, 7, 7, 7)
     ));
+}
+
+#[test]
+fn a_view_matches_its_clients_by_id_however_the_ids_were_written() {
+    let mut cfg = onetdns_config::Config::default();
+    cfg.views.push(onetdns_config::ViewConfig {
+        name: "kids".to_string(),
+        clients: vec!["AA-BB-CC-DD-EE-0F".to_string()],
+        local_a: vec![("printer.lan".to_string(), "192.168.1.5".parse().unwrap())],
+        local_aaaa: vec![],
+    });
+    let neighbors = crate::os::mac::NeighborCache::new();
+    neighbors.replace(std::collections::HashMap::from([(
+        "127.0.0.1".parse().unwrap(),
+        onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
+    )]));
+    let s = server("")
+        .with_views(crate::native::config::build_views(&cfg).unwrap())
+        .with_mac_cache(Some(neighbors));
+    let answer = |src: &str| {
+        let ctx = RequestCtx {
+            src: src.parse().unwrap(),
+            ..ctx()
+        };
+        match &s.handle(&q("printer.lan"), &ctx).unwrap().answers[0].rdata {
+            ApRData::A(ip) => *ip,
+            other => panic!("A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+        }
+    };
+    assert_eq!(
+        answer("127.0.0.1:5555"),
+        Ipv4Addr::new(192, 168, 1, 5),
+        "하이픈으로 적은 MAC 도 이웃 표의 주소와 맞아야 합니다"
+    );
+    assert_eq!(
+        answer("127.0.0.2:5555"),
+        Ipv4Addr::new(7, 7, 7, 7),
+        "대조군이 무효입니다: 이웃 표에 없는 클라이언트는 뷰 밖이어야 합니다"
+    );
 }
 
 #[test]

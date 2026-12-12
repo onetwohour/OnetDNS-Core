@@ -13,7 +13,9 @@ pub(crate) fn simulate_policy(
     filter: &onetdns_filter::SharedFilter,
     body: &str,
 ) -> String {
-    use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
+    use onetdns_core::{
+        canonical_client_id, ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport,
+    };
     let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
     let gets = |k: &str, d: &str| -> String {
         j.get(k)
@@ -24,7 +26,10 @@ pub(crate) fn simulate_policy(
         .parse()
         .unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    let client_id = j.get("client_id").and_then(|v| v.as_str());
+    let client_id = j
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(canonical_client_id);
     let qname = gets("qname", "");
     if qname.is_empty() {
         return "{\"error\":\"qname is required\"}".to_string();
@@ -51,7 +56,7 @@ pub(crate) fn simulate_policy(
         unix_time: localtime::unix_seconds(now),
         local_minute_of_week: localtime::local_minute_of_week(now),
         transport: onetdns_policy::QueryTransport::Do53Udp,
-        client_id,
+        client_id: client_id.as_deref(),
         authenticated: false,
     };
     let pol = match policy.evaluate(&pin) {
@@ -63,7 +68,7 @@ pub(crate) fn simulate_policy(
     };
     let ci = ClientInfo {
         source_ip: client,
-        client_id: client_id.map(ClientId::Name),
+        client_id: client_id.as_deref().map(ClientId::Name),
         transport: Transport::Do53Udp,
         authenticated: false,
     };
@@ -119,7 +124,9 @@ pub(crate) fn explain_query(
     zones: &onetdns_authority::ZoneStore,
     body: &str,
 ) -> String {
-    use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
+    use onetdns_core::{
+        canonical_client_id, ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport,
+    };
     let esc = onetdns_core::json::escape;
     let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
     let gets = |k: &str, d: &str| -> String {
@@ -130,7 +137,10 @@ pub(crate) fn explain_query(
     let client: std::net::IpAddr = gets("client", "127.0.0.1")
         .parse()
         .unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let client_id = j.get("client_id").and_then(|v| v.as_str());
+    let client_id = j
+        .get("client_id")
+        .and_then(|v| v.as_str())
+        .map(canonical_client_id);
     let qname = gets("qname", "");
     if qname.is_empty() {
         return "{\"error\":\"qname is required\"}".to_string();
@@ -144,7 +154,7 @@ pub(crate) fn explain_query(
     };
     let ci = ClientInfo {
         source_ip: client,
-        client_id: client_id.map(ClientId::Name),
+        client_id: client_id.as_deref().map(ClientId::Name),
         transport: Transport::Do53Udp,
         authenticated: false,
     };
@@ -161,7 +171,7 @@ pub(crate) fn explain_query(
         unix_time: localtime::unix_seconds(now),
         local_minute_of_week: localtime::local_minute_of_week(now),
         transport: onetdns_policy::QueryTransport::Do53Udp,
-        client_id,
+        client_id: client_id.as_deref(),
         authenticated: false,
     };
     let pol = match policy.evaluate(&pin) {
@@ -258,7 +268,10 @@ pub(crate) fn explain_query(
     let ss = safe_search
         .map(|b| b.to_string())
         .unwrap_or_else(|| "null".to_string());
-    let cid = client_id.map(esc).unwrap_or_else(|| "null".to_string());
+    let cid = client_id
+        .as_deref()
+        .map(esc)
+        .unwrap_or_else(|| "null".to_string());
 
     format!(
         "{{\"client\":{},\"client_id\":{cid},\"qname\":{qn},\"qtype\":{qt},\
@@ -442,14 +455,14 @@ mod tests {
     }
 
     #[test]
-    fn simulate_policy_honors_client_id_like_explain() {
+    fn policy_previews_find_a_client_however_its_id_is_typed() {
         let policy =
             onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
         let filter = onetdns_filter::SharedFilter::from_pointee(
             onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain)
                 .with_clients(vec![onetdns_filter::ClientPolicy::with_options(
                     vec![],
-                    vec!["kid".to_string()],
+                    vec!["Kid".to_string(), "AA-BB-CC-DD-EE-0F".to_string()],
                     vec![],
                     &["tracker.example".to_string()],
                     &[],
@@ -457,20 +470,33 @@ mod tests {
                     None,
                 )]),
         );
-        let without = simulate_policy(&policy, &filter, "{\"qname\":\"tracker.example\"}");
-        let with_id = simulate_policy(
-            &policy,
-            &filter,
-            "{\"qname\":\"tracker.example\",\"client_id\":\"kid\"}",
-        );
-        assert!(
-            !without.contains("\"filter\":\"block"),
-            "클라이언트 ID가 없으면 그 클라이언트 규칙은 적용되지 않는다: {without}"
-        );
-        assert!(
-            with_id.contains("\"filter\":\"block"),
-            "클라이언트 ID를 주면 그 클라이언트 규칙이 반영돼야 한다: {with_id}"
-        );
+        let cfg =
+            Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
+        let zones = onetdns_authority::ZoneStore::new();
+        let previews: [(&str, &dyn Fn(&str) -> String); 2] = [
+            ("simulate_policy", &|body| {
+                simulate_policy(&policy, &filter, body)
+            }),
+            ("explain_query", &|body| {
+                explain_query(&policy, &filter, &cfg, &zones, body)
+            }),
+        ];
+        for (preview, run) in previews {
+            let without = run("{\"qname\":\"tracker.example\"}");
+            assert!(
+                !without.contains("\"filter\":\"block"),
+                "대조군이 무효입니다: ID 가 없으면 그 클라이언트 규칙은 적용되지 않아야 합니다({preview}): {without}"
+            );
+            for typed in ["kid", "KID", "aa:bb:cc:dd:ee:0f", "AA-BB-CC-DD-EE-0F"] {
+                let with_id = run(&format!(
+                    "{{\"qname\":\"tracker.example\",\"client_id\":\"{typed}\"}}"
+                ));
+                assert!(
+                    with_id.contains("\"filter\":\"block"),
+                    "클라이언트 ID 를 어떻게 적든 그 클라이언트 규칙이 반영돼야 합니다({preview}): {typed}: {with_id}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -291,7 +291,7 @@ Reads the query log directory, or the recent query log while the directory is of
 | `q` | query | string | Text in the name, client, answers, or rule, ignoring case |
 | `domain` | query | string | This name and names below it |
 | `client` | query | string | Client address or CIDR range |
-| `client_id` | query | string | Client ID, exact |
+| `client_id` | query | string | Client ID, ignoring case; a MAC address may use colons or hyphens |
 | `action` | query | string | Comma-separated: resolved, blocked, rewritten, denied, throttled, servfail, refused |
 | `transport` | query | string | Comma-separated: do53-udp, do53-tcp, dot, doh, doh3, doq, dnscrypt |
 | `rcode` | query | string | Response code name, such as NXDOMAIN |

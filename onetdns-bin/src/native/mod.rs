@@ -14,8 +14,8 @@ use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::{
-    AccessControl, BlockResponse, BoundedMap, ClientInfo, FilterVerdict, IpNet, RateLimiter,
-    RewriteTarget, SnapshotCell,
+    AccessControl, BlockResponse, BoundedMap, ClientIds, ClientInfo, FilterVerdict, IpNet,
+    RateLimiter, RewriteTarget, SnapshotCell,
 };
 use onetdns_filter::{BlockEngine, SharedFilter};
 use onetdns_forward::Forwarder;
@@ -511,7 +511,7 @@ impl Resolver for ResolverSlot {
 /// layers; otherwise matching a client alone would skip policy and this server's zones.
 pub struct ClientUpstream {
     pub nets: Vec<IpNet>,
-    pub ids: Vec<String>,
+    pub ids: ClientIds,
     pub resolver: Arc<dyn Resolver>,
     /// Separates this route's answers in the shared cache.
     upstreams: Vec<String>,
@@ -526,7 +526,7 @@ impl ClientUpstream {
     ) -> Self {
         ClientUpstream {
             nets,
-            ids,
+            ids: ids.into_iter().collect(),
             resolver,
             upstreams,
         }
@@ -543,13 +543,7 @@ impl ClientUpstream {
     }
 
     fn matches(&self, client: &ClientInfo) -> bool {
-        if self.nets.iter().any(|n| n.contains(&client.source_ip)) {
-            return true;
-        }
-        client
-            .client_id
-            .as_deref()
-            .is_some_and(|id| self.ids.iter().any(|x| x == id))
+        self.nets.iter().any(|n| n.contains(&client.source_ip)) || self.ids.matches(client)
     }
 }
 
@@ -997,7 +991,7 @@ pub struct AuthoritySettings {
 /// Names answered differently for chosen clients.
 pub struct NativeView {
     pub nets: Vec<IpNet>,
-    pub ids: Vec<String>,
+    pub ids: ClientIds,
 
     pub local_a: Vec<(Vec<u8>, Ipv4Addr)>,
     pub local_aaaa: Vec<(Vec<u8>, Ipv6Addr)>,
@@ -1005,13 +999,7 @@ pub struct NativeView {
 
 impl NativeView {
     fn matches(&self, client: &ClientInfo) -> bool {
-        if self.nets.iter().any(|n| n.contains(&client.source_ip)) {
-            return true;
-        }
-        client
-            .client_id
-            .as_deref()
-            .is_some_and(|id| self.ids.iter().any(|x| x == id))
+        self.nets.iter().any(|n| n.contains(&client.source_ip)) || self.ids.matches(client)
     }
 }
 

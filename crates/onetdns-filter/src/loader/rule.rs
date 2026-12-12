@@ -83,7 +83,7 @@ fn parse_mods<'a>(mods: &[&'a str], acc: &mut Accum, line: &str) -> Option<RuleM
                         .push(crate::engine::ClientCond::Net { negated, net }),
                     Err(_) => out.client_conds.push(crate::engine::ClientCond::Id {
                         negated,
-                        id: val.to_string(),
+                        id: onetdns_core::canonical_client_id(val),
                     }),
                 }
             }
