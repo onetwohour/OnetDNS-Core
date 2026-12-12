@@ -183,9 +183,13 @@ pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Ve
     reply[signed..signed + 40].to_vec()
 }
 
-/// Polls `done` until it holds, failing with `failure` after 30 seconds.
+/// Longest a test waits for what should already have happened; past it the test fails rather
+/// than hangs.
+pub(crate) const WAIT: Duration = Duration::from_secs(30);
+
+/// Polls `done` until it holds, failing with `failure` after `WAIT`.
 pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + WAIT;
     while !done() {
         assert!(Instant::now() < deadline, "{failure}");
         std::thread::sleep(Duration::from_millis(20));

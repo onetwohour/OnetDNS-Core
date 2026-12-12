@@ -708,10 +708,10 @@ mod tests {
     fn close_notify_does_not_wait_for_a_full_send_buffer() {
         let tls = self_signed_tls();
         let handshake = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = handshake.local_addr().unwrap();
+        // Connected here, so a failed connect fails the test instead of leaving accept waiting.
+        let mut client_stream = TcpStream::connect(handshake.local_addr().unwrap()).unwrap();
         let client = thread::spawn(move || {
-            let mut stream = TcpStream::connect(addr).unwrap();
-            client_handshake(&mut stream, &client_config()).expect("클라 핸드셰이크");
+            client_handshake(&mut client_stream, &client_config()).expect("클라 핸드셰이크");
         });
         let (mut stream, _) = handshake.accept().unwrap();
         let mut conn = server_handshake(&mut stream, &tls).expect("서버 핸드셰이크");
