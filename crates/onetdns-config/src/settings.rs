@@ -39,6 +39,8 @@ pub use tls::validate_acme_request;
 pub use upstream::{parse_oblivious_upstream_path, redact_url_credentials, ObliviousUpstreamPath};
 pub(crate) use upstream::{parse_upstream_proxy, valid_upstream_spec, DEFAULT_UPSTREAM_URLS};
 
+use std::collections::HashSet;
+
 use crate::key::Shown;
 use crate::keys::{Config, KEYS};
 
@@ -50,10 +52,18 @@ impl Config {
     }
 
     /// Settings that will not work under current conditions, and risky choices. Not refused: the
-    /// operator decides. Shown in the startup log and the dashboard.
+    /// operator decides. Logged when a generation starts and printed by `check`.
     pub fn advisories(&self) -> Vec<String> {
         let mut out = Vec::new();
         let _ = self.check(&mut out);
+        out
+    }
+
+    /// The advisories this config has and `previous` did not: what a change brought.
+    pub fn advisories_since(&self, previous: &Config) -> Vec<String> {
+        let before: HashSet<String> = previous.advisories().into_iter().collect();
+        let mut out = self.advisories();
+        out.retain(|advisory| !before.contains(advisory));
         out
     }
 
@@ -95,6 +105,30 @@ fn invalid(message: String) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_reports_only_the_advisories_it_brings() {
+        let before =
+            Config::from_toml_str("[[clients]]\nname = \"tv\"\nmac = [\"tv-1\"]\n").unwrap();
+        let after = Config::from_toml_str(
+            "[[clients]]\nname = \"tv\"\nmac = [\"tv-1\"]\nblock = [\"/ads/\"]\n",
+        )
+        .unwrap();
+        let brought = after.advisories_since(&before);
+        assert_eq!(
+            brought.len(),
+            1,
+            "바뀌기 전에도 있던 경고는 다시 알리지 않아야 합니다: {brought:?}"
+        );
+        assert!(
+            brought[0].contains("/ads/"),
+            "바뀐 설정이 새로 만든 경고는 알려야 합니다: {brought:?}"
+        );
+        assert!(
+            before.advisories_since(&after).is_empty(),
+            "경고를 없애기만 한 변경에는 알릴 것이 없어야 합니다"
+        );
+    }
 
     #[test]
     fn defaults_validate() {

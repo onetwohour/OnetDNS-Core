@@ -307,6 +307,8 @@ impl HotApplyDeps {
             keys = ?changed,
             "Updated the running configuration"
         );
+        // A generation logs every advisory when it starts; a change logs the ones it brought.
+        super::warn_advisories(next.advisories_since(&previous_cfg));
         Ok((true, changed))
     }
 

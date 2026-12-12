@@ -127,6 +127,26 @@ fn hot_apply_redecides_whether_to_collect() {
 }
 
 #[test]
+/// A hot-applied change starts no generation, so the advisories it brings (a `mac` that is no
+/// address, a client entry that names no domain) would reach the log only at the next restart.
+///
+/// Removing this call loses them silently; nothing else fails.
+fn hot_apply_logs_the_advisories_a_change_brings() {
+    let done = HOT_APPLY_RS
+        .find("event = \"config.runtime_hot_applied\"")
+        .expect("교체 성공 지점을 찾지 못했습니다");
+    let rest = &HOT_APPLY_RS[done..];
+    let end = rest
+        .find("Ok((true, changed))")
+        .expect("교체 성공 반환을 찾지 못했습니다");
+    assert!(
+        rest[..end].contains("warn_advisories(next.advisories_since(&previous_cfg))"),
+        "교체 성공 경로가 바뀐 설정이 새로 만든 경고를 남기지 않습니다. 대시보드나 API 로 \
+         바꾼 설정의 경고가 다음 재시작 전까지 기록되지 않습니다."
+    );
+}
+
+#[test]
 /// The feature set holds the path conditions and the chain and wire generations. Visible before the
 /// chain, a request tagged with the new generation would build an answer with the old chain and
 /// store it in the new cache, and a lane would resolve a newly added stub zone's name by plain

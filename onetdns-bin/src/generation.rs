@@ -896,8 +896,12 @@ fn log_generation_settings(cfg: &Config, rate_state: &DynamicRateLimiter) {
             "Check the configuration of this publicly reachable recursive resolver"
         );
     }
-    // Settings that will not work under current conditions are reported, not refused.
-    for advisory in cfg.advisories() {
+    warn_advisories(cfg.advisories());
+}
+
+/// Settings that will not work under current conditions are reported, not refused.
+pub(crate) fn warn_advisories(advisories: Vec<String>) {
+    for advisory in advisories {
         onetdns_core::warn!(
             event = "config.advisory",
             detail = %advisory,

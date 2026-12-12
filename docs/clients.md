@@ -17,7 +17,7 @@ A NAT router, VPN gateway or proxy may hide the individual device address. Obliv
 
 Send a query from the device, inspect its identity in Query log, and match that identity with `ids`, `client_ids`, or `mac`.
 
-Client IDs match regardless of case, and a MAC address may be written with colons or hyphens (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`). A `mac` value in any other form matches no device; `OnetDNS --cli check` and the startup log warn about it.
+Client IDs match regardless of case, and a MAC address may be written with colons or hyphens (`aa:bb:cc:dd:ee:ff` or `AA-BB-CC-DD-EE-FF`). A `mac` value in any other form matches no device; `OnetDNS --cli check` and the server log warn about it.
 
 ## Client profile syntax
 
@@ -53,7 +53,7 @@ Each `[[clients]]` starts a new profile. Put unrelated top-level settings before
 | `ignore_querylog`, `ignore_stats` | Exclude the client from corresponding telemetry | These are separate settings. |
 | `tags` | Label for rule/policy matching | A descriptive name alone does not select a profile. |
 
-Each `block` or `allow` entry names a domain and covers its subdomains. Write it as `ads.example` or `||ads.example^`; an `allow` entry may also be written `@@||ads.example^`. A profile cannot hold rule modifiers or regular expressions, so such an entry matches nothing; `OnetDNS --cli check` and the startup log warn about it.
+Each `block` or `allow` entry names a domain and covers its subdomains. Write it as `ads.example` or `||ads.example^`; an `allow` entry may also be written `@@||ads.example^`. A profile cannot hold rule modifiers or regular expressions, so such an entry matches nothing; `OnetDNS --cli check` and the server log warn about it.
 
 Use `OnetDNS --cli services` to list the service identifiers recognized by the build. A service may require multiple hostnames; its DNS behavior can change as the service changes its infrastructure.
 
