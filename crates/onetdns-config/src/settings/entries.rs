@@ -7,7 +7,7 @@ use std::str::FromStr;
 use onetdns_core::json::escape;
 use onetdns_core::{IpNet, SecretString};
 
-use super::formats::normalized_dns_name;
+use super::formats::{normalized_dns_name, valid_dns_name};
 use super::load::table;
 use crate::key::{Item, Kind, Problem, Shown};
 use crate::toml::Value;
@@ -48,6 +48,37 @@ pub struct ClientConfig {
     pub ignore_querylog: bool,
 
     pub ignore_stats: bool,
+}
+
+impl ClientConfig {
+    /// The domains `block` names, each with its subdomains. An entry is a name, `*.name` or the
+    /// rule spelling `||name^`; anything else names nothing.
+    pub fn blocked_domains(&self) -> impl Iterator<Item = &str> {
+        self.block
+            .iter()
+            .filter_map(|entry| listed_domain(entry, false))
+    }
+
+    /// As `blocked_domains`; an entry may also be the exception spelling `@@||name^`.
+    pub fn allowed_domains(&self) -> impl Iterator<Item = &str> {
+        self.allow
+            .iter()
+            .filter_map(|entry| listed_domain(entry, true))
+    }
+}
+
+/// The domain a client's `block` or `allow` entry names.
+pub(super) fn listed_domain(entry: &str, allow: bool) -> Option<&str> {
+    let entry = entry.trim();
+    let entry = match entry.strip_prefix("@@") {
+        Some(rule) if allow => rule,
+        _ => entry,
+    };
+    let name = match entry.strip_prefix("||") {
+        Some(rule) => rule.strip_suffix('^')?,
+        None => entry.strip_prefix("*.").unwrap_or(entry),
+    };
+    valid_dns_name(name).then_some(name)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -698,6 +729,42 @@ impl Item for WasmPluginConfig {
 mod tests {
     use super::*;
     use crate::keys::Config;
+
+    #[test]
+    fn client_lists_read_names_and_the_rule_spelling_of_names() {
+        let client = ClientConfig {
+            block: [
+                "ads.example",
+                " *.track.example ",
+                "||Spy.Example^",
+                "@@||ok.example^",
+                "||prefix.example",
+                "||x.example^$important",
+                "/ads/",
+            ]
+            .map(String::from)
+            .to_vec(),
+            allow: [
+                "safe.example",
+                "@@||ok.example^",
+                "||fine.example^",
+                "@@/ok/",
+            ]
+            .map(String::from)
+            .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(
+            client.blocked_domains().collect::<Vec<_>>(),
+            ["ads.example", "track.example", "Spy.Example"],
+            "차단 목록의 예외 표기, ^ 로 끝나지 않는 규칙, 수식어, 정규식은 도메인으로 읽지 않아야 합니다"
+        );
+        assert_eq!(
+            client.allowed_domains().collect::<Vec<_>>(),
+            ["safe.example", "ok.example", "fine.example"],
+            "허용 목록은 예외 표기도 도메인으로 읽어야 합니다"
+        );
+    }
 
     #[test]
     fn wasm_plugins_accepts_paths_and_tables() {

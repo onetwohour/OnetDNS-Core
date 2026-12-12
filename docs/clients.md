@@ -53,6 +53,8 @@ Each `[[clients]]` starts a new profile. Put unrelated top-level settings before
 | `ignore_querylog`, `ignore_stats` | Exclude the client from corresponding telemetry | These are separate settings. |
 | `tags` | Label for rule/policy matching | A descriptive name alone does not select a profile. |
 
+Each `block` or `allow` entry names a domain and covers its subdomains. Write it as `ads.example` or `||ads.example^`; an `allow` entry may also be written `@@||ads.example^`. A profile cannot hold rule modifiers or regular expressions, so such an entry matches nothing; `OnetDNS --cli check` and the startup log warn about it.
+
 Use `OnetDNS --cli services` to list the service identifiers recognized by the build. A service may require multiple hostnames; its DNS behavior can change as the service changes its infrastructure.
 
 ## How precedence affects profiles

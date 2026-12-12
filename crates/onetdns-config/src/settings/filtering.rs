@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use onetdns_core::mac::parse_mac;
 
 use super::choices::BlockResponseKind;
-use super::entries::LocalZoneKind;
+use super::entries::{listed_domain, LocalZoneKind};
 use super::formats::{normalized_dns_name, valid_dns_name};
 use super::load::ConfigError;
 use crate::keys::Config;
@@ -114,13 +114,28 @@ impl Config {
                 )));
             }
         }
-        // Released versions accepted any text here, so a bad address is reported, not refused.
+        // Released versions accepted any text in these lists, so an entry that matches nothing is
+        // reported, not refused.
         for client in &self.clients {
             for mac in client.mac.iter().filter(|mac| parse_mac(mac).is_none()) {
                 soft.push(format!(
                     "Client '{}' has `mac` '{mac}', which is not an address like aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff; it matches no device",
                     client.name
                 ));
+            }
+            for (key, entries, allow) in [
+                ("block", &client.block, false),
+                ("allow", &client.allow, true),
+            ] {
+                for entry in entries
+                    .iter()
+                    .filter(|entry| listed_domain(entry, allow).is_none())
+                {
+                    soft.push(format!(
+                        "Client '{}' has `{key}` entry '{entry}', which is not a domain name or a ||name^ rule; it matches nothing",
+                        client.name
+                    ));
+                }
             }
         }
 
@@ -267,6 +282,28 @@ answer = \"target.example\"
                 "어떤 장치와도 맞지 않는 주소는 알려야 합니다: {mac}: {advisories:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_client_list_entry_that_names_no_domain_is_reported_not_refused() {
+        let cfg = Config::from_toml_str(
+            "[[clients]]\nname = \"kids\"\n\
+             block = [\"ads.example\", \"||spy.example^\", \"/ads/\"]\n\
+             allow = [\"@@||ok.example^\", \"@@/ok/\"]\n",
+        )
+        .expect("이전 릴리스가 받아들인 설정이므로 거부하지 않아야 합니다");
+        let advisories = cfg.advisories();
+        for entry in ["/ads/", "@@/ok/"] {
+            assert!(
+                advisories.iter().any(|advisory| advisory.contains(entry)),
+                "아무 도메인도 가리키지 않는 항목은 알려야 합니다: {entry}: {advisories:?}"
+            );
+        }
+        assert_eq!(
+            advisories.len(),
+            2,
+            "도메인이나 ||이름^ 규칙은 알리지 않아야 합니다: {advisories:?}"
+        );
     }
 
     #[test]

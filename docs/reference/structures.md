@@ -281,8 +281,8 @@ disable_filtering = false
 | `client_ids` | `["laptop"]` | encrypted DNS identities |
 | `mac` | `["aa:bb:cc:dd:ee:ff"]` | MAC addresses where available, with colons or hyphens |
 | `tags` | `["home"]` | labels |
-| `block` | `["||ads.example.com^"]` | client-specific blocking rules |
-| `allow` | `["@@||allowed.example.com^"]` | client-specific allow rules |
+| `block` | `["\|\|ads.example.com^"]` | domains blocked for this client, with their subdomains |
+| `allow` | `["@@\|\|allowed.example.com^"]` | domains allowed for this client, with their subdomains |
 | `disable_filtering` | `false` | skip filtering for this client |
 | `safe_search` | `true` | optional override |
 | `blocked_services` | `["youtube"]` | service identifiers |

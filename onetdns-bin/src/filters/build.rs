@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use onetdns_config::Config;
+use onetdns_filter::services::{Catalog, Service};
 use onetdns_filter::{BlockEngine, EngineParts};
 
 use super::compiled_cache::{
@@ -16,16 +17,15 @@ use super::SubMeta;
 use crate::native;
 use crate::native::config::{days_mask, map_block, parse_hhmm};
 
-fn expand_services(services: &[String]) -> Result<Vec<String>, String> {
-    let catalog = onetdns_filter::services::current();
-    let mut out = vec![];
-    for svc in services {
-        let service = catalog
-            .get(svc)
-            .ok_or_else(|| format!("Unsupported blocked service: {svc}"))?;
-        out.extend(service.rules());
-    }
-    Ok(out)
+fn named_services<'c>(catalog: &'c Catalog, names: &[String]) -> Result<Vec<&'c Service>, String> {
+    names
+        .iter()
+        .map(|name| {
+            catalog
+                .get(name)
+                .ok_or_else(|| format!("Unsupported blocked service: {name}"))
+        })
+        .collect()
 }
 
 pub(crate) struct FilterBuildInputs<'a> {
@@ -80,10 +80,14 @@ pub(crate) fn build_filter_engine_for_config(
     let compiled_filter_cache = input.compiled_filter_cache;
     let subscription_cache_dir = input.subscription_cache_dir;
     let services_paused = service_blocking_paused(config, std::time::SystemTime::now());
+    let catalog = onetdns_filter::services::current();
     let service_rules = if services_paused {
         Vec::new()
     } else {
-        expand_services(blocked_services)?
+        named_services(&catalog, blocked_services)?
+            .into_iter()
+            .flat_map(Service::rules)
+            .collect()
     };
     let fingerprint = compiled_filter_fingerprint(&CompiledFilterInputs {
         blocklists: &config.blocklists,
@@ -183,16 +187,22 @@ pub(crate) fn build_filter_engine_for_config(
         .map(|client| -> Result<_, String> {
             let mut ids = client.client_ids.clone();
             ids.extend(client.mac.iter().cloned());
-            let mut block = client.block.clone();
+            let mut block: Vec<String> = client.blocked_domains().map(String::from).collect();
             if !services_paused {
-                block.extend(expand_services(&client.blocked_services)?);
+                let services = named_services(&catalog, &client.blocked_services)?;
+                block.extend(
+                    services
+                        .iter()
+                        .flat_map(|service| service.domains.iter().cloned()),
+                );
             }
+            let allow: Vec<String> = client.allowed_domains().map(String::from).collect();
             Ok(onetdns_filter::ClientPolicy::with_options(
                 client.ids.clone(),
                 ids,
                 client.tags.clone(),
                 &block,
-                &client.allow,
+                &allow,
                 client.disable_filtering,
                 client.safe_search,
             )
@@ -207,9 +217,10 @@ pub(crate) fn build_filter_engine_for_config(
 
 /// Checks what a filter build can reject, except list files, without paying for the lists.
 pub(crate) fn validate_filter_config(config: &Config) -> Result<(), String> {
-    expand_services(&config.blocked_services)?;
+    let catalog = onetdns_filter::services::current();
+    named_services(&catalog, &config.blocked_services)?;
     for client in &config.clients {
-        expand_services(&client.blocked_services)?;
+        named_services(&catalog, &client.blocked_services)?;
     }
     merge_config_filters(
         &mut EngineParts::default(),
@@ -224,6 +235,8 @@ pub(crate) fn validate_filter_config(config: &Config) -> Result<(), String> {
 mod tests {
     use super::*;
     use onetdns_config::Rewrite;
+    use onetdns_core::mac::MacText;
+    use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
 
     #[test]
     fn a_deferred_change_is_rejected_for_what_a_build_would_reject() {
@@ -235,6 +248,17 @@ mod tests {
         };
         let error = validate_filter_config(&unknown_service).unwrap_err();
         assert!(error.contains("no-such-service"), "{error}");
+
+        let unknown_client_service = Config {
+            clients: vec![onetdns_config::ClientConfig {
+                name: "kids".to_string(),
+                blocked_services: vec!["no-such-client-service".to_string()],
+                ..Default::default()
+            }],
+            ..Config::default()
+        };
+        let error = validate_filter_config(&unknown_client_service).unwrap_err();
+        assert!(error.contains("no-such-client-service"), "{error}");
 
         let bad_rewrite = Config {
             rewrites: vec![Rewrite {
@@ -249,7 +273,11 @@ mod tests {
 
     #[test]
     fn invalid_filter_sources_and_services_cannot_fail_open() {
-        assert!(expand_services(&["unknown-service".to_string()]).is_err());
+        assert!(named_services(
+            &onetdns_filter::services::current(),
+            &["unknown-service".to_string()]
+        )
+        .is_err());
 
         let mut config = Config::default();
         config.blocklists.push(std::env::temp_dir().join(format!(
@@ -299,15 +327,7 @@ mod tests {
             .unwrap()
             .block_count();
 
-        config.service_schedule = ["00:00", "12:00"]
-            .iter()
-            .zip(["12:00", "00:00"])
-            .map(|(start, end)| onetdns_config::ScheduleWindow {
-                days: vec!["all".to_string()],
-                start: start.to_string(),
-                end: end.to_string(),
-            })
-            .collect();
+        config.service_schedule = paused_all_day();
         assert!(service_blocking_paused(
             &config,
             std::time::SystemTime::now()
@@ -319,11 +339,20 @@ mod tests {
         assert!(paused >= 1, "사용자 규칙은 남아야 한다");
     }
 
-    #[test]
-    fn a_client_profile_finds_its_device_by_the_mac_it_names() {
-        use onetdns_core::mac::MacText;
-        use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
+    fn paused_all_day() -> Vec<onetdns_config::ScheduleWindow> {
+        ["00:00", "12:00"]
+            .iter()
+            .zip(["12:00", "00:00"])
+            .map(|(start, end)| onetdns_config::ScheduleWindow {
+                days: vec!["all".to_string()],
+                start: start.to_string(),
+                end: end.to_string(),
+            })
+            .collect()
+    }
 
+    /// The engine `config` builds with no list files or user rules.
+    fn engine_for(config: &Config) -> BlockEngine {
         let input = FilterBuildInputs {
             blocked_services: &[],
             subscriptions: &[],
@@ -335,6 +364,25 @@ mod tests {
             subscription_cache_dir: None,
             stop: &|| false,
         };
+        build_filter_engine_for_config(config, &input).unwrap()
+    }
+
+    fn from_address(source: &str) -> ClientInfo<'static> {
+        ClientInfo {
+            source_ip: source.parse().unwrap(),
+            client_id: None,
+            transport: Transport::Do53Udp,
+            authenticated: false,
+        }
+    }
+
+    fn verdict_for(engine: &BlockEngine, name: &str, client: &ClientInfo) -> FilterVerdict {
+        let name = onetdns_proto::Name::from_str(name).unwrap();
+        engine.verdict(&name, onetdns_proto::RecordType::A, client)
+    }
+
+    #[test]
+    fn a_client_profile_finds_its_device_by_the_mac_it_names() {
         let mut config = Config::default();
         config.clients.push(onetdns_config::ClientConfig {
             name: "tv".to_string(),
@@ -342,30 +390,102 @@ mod tests {
             block: vec!["tracker.example".to_string()],
             ..Default::default()
         });
-        let engine = build_filter_engine_for_config(&config, &input).unwrap();
-        let name = onetdns_proto::Name::from_str("tracker.example").unwrap();
-        let verdict = |mac: [u8; 6]| {
-            let client = ClientInfo {
-                source_ip: "192.0.2.1".parse().unwrap(),
-                client_id: Some(ClientId::Mac(MacText::new(mac))),
-                transport: Transport::Do53Udp,
-                authenticated: false,
-            };
-            engine.verdict(&name, onetdns_proto::RecordType::A, &client)
+        let engine = engine_for(&config);
+        let device = |mac: [u8; 6]| ClientInfo {
+            client_id: Some(ClientId::Mac(MacText::new(mac))),
+            ..from_address("192.0.2.1")
         };
         assert!(
             matches!(
-                verdict([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
+                verdict_for(
+                    &engine,
+                    "tracker.example",
+                    &device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])
+                ),
                 FilterVerdict::Block(_)
             ),
             "프로필에 적은 MAC 의 장치에는 그 프로필의 규칙이 적용돼야 합니다"
         );
         assert!(
             matches!(
-                verdict([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10]),
+                verdict_for(
+                    &engine,
+                    "tracker.example",
+                    &device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10])
+                ),
                 FilterVerdict::Allow
             ),
             "대조군이 무효입니다: 다른 장치에는 프로필의 규칙이 적용되지 않아야 합니다"
+        );
+    }
+
+    #[test]
+    fn a_client_profile_blocks_its_services_unless_service_blocking_is_paused() {
+        let mut config = Config::default();
+        config.clients.push(onetdns_config::ClientConfig {
+            name: "kids".to_string(),
+            ids: vec!["192.0.2.1/32".parse().unwrap()],
+            blocked_services: vec!["youtube".to_string()],
+            ..Default::default()
+        });
+        let engine = engine_for(&config);
+        let catalog = onetdns_filter::services::current();
+        let name = format!("www.{}", catalog.get("youtube").unwrap().domains[0]);
+        let kid = from_address("192.0.2.1");
+        assert!(
+            matches!(verdict_for(&engine, &name, &kid), FilterVerdict::Block(_)),
+            "프로필에 적은 서비스는 그 클라이언트에게 막혀야 합니다: {name}"
+        );
+        assert!(
+            matches!(
+                verdict_for(&engine, &name, &from_address("192.0.2.2")),
+                FilterVerdict::Allow
+            ),
+            "대조군이 무효입니다: 다른 클라이언트에게는 막지 않아야 합니다"
+        );
+
+        config.service_schedule = paused_all_day();
+        assert!(
+            matches!(
+                verdict_for(&engine_for(&config), &name, &kid),
+                FilterVerdict::Allow
+            ),
+            "서비스 차단을 멈춘 시간에는 프로필에 적은 서비스도 막지 않아야 합니다"
+        );
+    }
+
+    #[test]
+    fn a_client_profile_reads_its_lists_in_the_rule_spelling() {
+        let mut config = Config::default();
+        config.clients.push(onetdns_config::ClientConfig {
+            name: "kids".to_string(),
+            ids: vec!["192.0.2.1/32".parse().unwrap()],
+            block: vec!["||tracker.example^".to_string()],
+            allow: vec!["@@||ok.tracker.example^".to_string()],
+            ..Default::default()
+        });
+        let engine = engine_for(&config);
+        let kid = from_address("192.0.2.1");
+        assert!(
+            matches!(
+                verdict_for(&engine, "www.tracker.example", &kid),
+                FilterVerdict::Block(_)
+            ),
+            "||이름^ 으로 적은 차단 항목은 그 이름과 하위 도메인을 막아야 합니다"
+        );
+        assert!(
+            matches!(
+                verdict_for(&engine, "ok.tracker.example", &kid),
+                FilterVerdict::Allow
+            ),
+            "@@||이름^ 으로 적은 허용 항목은 차단 항목보다 우선해야 합니다"
+        );
+        assert!(
+            matches!(
+                verdict_for(&engine, "www.tracker.example", &from_address("192.0.2.2")),
+                FilterVerdict::Allow
+            ),
+            "대조군이 무효입니다: 다른 클라이언트에게는 막지 않아야 합니다"
         );
     }
 }
