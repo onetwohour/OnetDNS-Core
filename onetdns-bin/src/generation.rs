@@ -633,7 +633,7 @@ pub(crate) fn serve(
         let cache = mac::NeighborCache::new();
         let thread = cache
             .clone()
-            .spawn_refresh(Duration::from_secs(30), shutdown.clone())
+            .spawn_refresh(30, shutdown.clone())
             .with_context(|| "Could not start the MAC neighbor refresh thread")?;
         service_cleanup.track(thread);
         onetdns_core::info!(

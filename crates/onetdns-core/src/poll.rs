@@ -197,7 +197,12 @@ pub struct Bell {
 }
 
 impl Bell {
+    /// Also opens the socket `ring` sends from, so a bell that exists can be rung.
     pub fn new() -> io::Result<Self> {
+        if RINGER.get().is_none() {
+            let ringer = crate::udp::bind((Ipv4Addr::LOCALHOST, 0))?;
+            RINGER.get_or_init(|| ringer);
+        }
         let socket = crate::udp::bind((Ipv4Addr::LOCALHOST, 0))?;
         socket.set_nonblocking(true)?;
         let addr = socket.local_addr()?;
@@ -223,17 +228,13 @@ impl Bell {
     }
 }
 
+static RINGER: OnceLock<UdpSocket> = OnceLock::new();
+
 /// Ends the wait of the thread holding the `Bell` at `addr`.
 pub fn ring(addr: SocketAddr) {
-    static RINGER: OnceLock<UdpSocket> = OnceLock::new();
-    let ringer = match RINGER.get() {
-        Some(ringer) => ringer,
-        None => match crate::udp::bind((Ipv4Addr::LOCALHOST, 0)) {
-            Ok(socket) => RINGER.get_or_init(|| socket),
-            Err(_) => return,
-        },
-    };
-    let _ = ringer.send_to(&[0], addr);
+    if let Some(ringer) = RINGER.get() {
+        let _ = ringer.send_to(&[0], addr);
+    }
 }
 
 /// Rounds up, so a short timeout does not become a zero-length poll that never waits.
@@ -344,12 +345,15 @@ mod tests {
             .unwrap();
         assert!(
             set.ready(0) && started.elapsed() < Duration::from_secs(2),
-            "종이 기다림을 끝내지 못했습니다"
+            "ring 으로 보낸 데이터그램이 기다림을 끝내야 합니다"
         );
         ringer.join().unwrap();
         bell.drain();
         set.wait([reading(bell.socket())], Duration::ZERO).unwrap();
-        assert!(!set.ready(0), "읽어 낸 종이 다시 깨웠습니다");
+        assert!(
+            !set.ready(0),
+            "drain 으로 비운 Bell 은 다시 깨우지 않아야 합니다"
+        );
     }
 
     #[test]

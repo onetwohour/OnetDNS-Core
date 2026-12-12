@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::mac::{parse_mac, MacText};
@@ -40,7 +39,7 @@ impl NeighborCache {
 
     pub fn spawn_refresh(
         self: Arc<Self>,
-        interval: Duration,
+        interval_secs: u64,
         shutdown: Arc<std::sync::atomic::AtomicBool>,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
         let mut healthy = true;
@@ -65,26 +64,10 @@ impl NeighborCache {
                         }
                     }
                 }
-                if wait_or_shutdown(interval, &shutdown) {
+                if crate::threads::sleep_or_shutdown(interval_secs, &shutdown) {
                     break;
                 }
             })
-    }
-}
-
-/// True on shutdown. Sleeps in short slices, so shutdown never waits out a whole period.
-fn wait_or_shutdown(duration: Duration, shutdown: &std::sync::atomic::AtomicBool) -> bool {
-    use std::sync::atomic::Ordering;
-    let deadline = Instant::now().checked_add(duration);
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return true;
-        }
-        let Some(remaining) = deadline.and_then(|end| end.checked_duration_since(Instant::now()))
-        else {
-            return false;
-        };
-        std::thread::sleep(remaining.min(Duration::from_millis(250)));
     }
 }
 
@@ -279,21 +262,6 @@ fn proc_arp_neighbors(text: &str) -> HashMap<IpAddr, MacText> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn long_neighbor_refresh_wait_stops_promptly() {
-        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_shutdown = shutdown.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            tx.send(wait_or_shutdown(Duration::from_secs(60), &worker_shutdown))
-                .unwrap();
-        });
-        std::thread::sleep(Duration::from_millis(20));
-        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
-        worker.join().unwrap();
-    }
 
     #[test]
     fn cache_lookup() {

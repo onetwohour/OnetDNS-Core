@@ -3,7 +3,6 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use onetdns_config::Config;
 
@@ -106,9 +105,7 @@ impl GenerationJobs {
         std::thread::Builder::new()
             .name("generation-retire".into())
             .spawn(move || {
-                while !shutdown.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(200));
-                }
+                crate::threads::wait_for_stop(&shutdown);
                 jobs.edge.retire_all();
                 jobs.recursor.retire_all();
                 // During a reload the control listener keeps running; stopping it here would leave

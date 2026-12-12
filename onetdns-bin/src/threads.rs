@@ -2,9 +2,10 @@
 //! together, and joining them when the generation ends.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, Thread};
 use std::time::Duration;
 
 use onetdns_core::{MutexExt, Uptime};
@@ -35,6 +36,7 @@ impl ServiceCleanup {
     /// meets the next generation binding the same port.
     pub(crate) fn shutdown_and_join(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        wake(&self.shutdown);
         loop {
             let threads = std::mem::take(&mut *self.threads.lock_recover());
             if threads.is_empty() {
@@ -60,36 +62,112 @@ pub(crate) fn track_service_thread(
     threads.lock_recover().push(thread);
 }
 
-/// How long a sleeping job goes without looking at its stop signal, which is how long a shutdown
-/// may wait for it.
+/// Longest a sleeping job waits between looks at its clock and its stop signal: a wait does not
+/// count time suspended, and a signal set without `wake` wakes nothing.
 pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
+
+/// Jobs asleep until a stop signal, each under the address of a signal it watches.
+static SLEEPERS: Mutex<Vec<(usize, Waker)>> = Mutex::new(Vec::new());
+
+/// A thread asleep in `sleep_or` or `wait_for_stop` is unparked; a job that waits on sockets has
+/// its bell rung.
+#[derive(Clone)]
+enum Waker {
+    Thread(Thread),
+    Bell(SocketAddr),
+}
+
+impl Waker {
+    fn wake(&self) {
+        match self {
+            Waker::Thread(thread) => thread.unpark(),
+            Waker::Bell(bell) => onetdns_core::poll::ring(*bell),
+        }
+    }
+
+    fn is(&self, other: &Waker) -> bool {
+        match (self, other) {
+            (Waker::Thread(a), Waker::Thread(b)) => a.id() == b.id(),
+            (Waker::Bell(a), Waker::Bell(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+fn id(stop: &AtomicBool) -> usize {
+    stop as *const AtomicBool as usize
+}
+
+/// Wakes the jobs asleep on `stop`; call it after setting `stop`. A sleeper registers before it
+/// looks at its signal, so it either sees the signal or is woken.
+pub(crate) fn wake(stop: &AtomicBool) {
+    let id = id(stop);
+    for (_, waker) in SLEEPERS.lock_recover().iter().filter(|(on, _)| *on == id) {
+        waker.wake();
+    }
+}
+
+/// A job asleep on its stop signals while held: `wake` on any of them wakes it.
+pub(crate) struct Sleeper(Waker);
+
+impl Sleeper {
+    /// For a job that waits on sockets along with `bell`.
+    pub(crate) fn bell(bell: SocketAddr, stop: &AtomicBool) -> Self {
+        Self::on(&[stop], Waker::Bell(bell))
+    }
+
+    fn thread(stops: &[&AtomicBool]) -> Self {
+        Self::on(stops, Waker::Thread(std::thread::current()))
+    }
+
+    fn on(stops: &[&AtomicBool], waker: Waker) -> Self {
+        let mut sleepers = SLEEPERS.lock_recover();
+        sleepers.extend(stops.iter().map(|stop| (id(stop), waker.clone())));
+        Self(waker)
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        SLEEPERS
+            .lock_recover()
+            .retain(|(_, waker)| !waker.is(&self.0));
+    }
+}
+
+/// Waits until `stop` is set; its setter must call `wake`.
+pub(crate) fn wait_for_stop(stop: &AtomicBool) {
+    let _sleeper = Sleeper::thread(&[stop]);
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::park();
+    }
+}
 
 /// Returns early on shutdown.
 pub(crate) fn sleep_or_shutdown(secs: u64, shutdown: &AtomicBool) -> bool {
-    sleep_or(secs, || shutdown.load(Ordering::Relaxed))
+    sleep_or(secs, &[shutdown])
 }
 
 /// Also watches this job's own stop signal, since removing a source from the config stops only
 /// its watcher. True when either is set; the loop should end.
 pub(crate) fn sleep_or_retire(secs: u64, shutdown: &AtomicBool, retire: &AtomicBool) -> bool {
-    sleep_or(secs, || {
-        shutdown.load(Ordering::Relaxed) || retire.load(Ordering::Relaxed)
-    })
+    sleep_or(secs, &[shutdown, retire])
 }
 
-/// Sleeps `secs` on the uptime clock, so time spent suspended counts. Returns true as soon as
-/// `stop` does.
-fn sleep_or(secs: u64, stop: impl Fn() -> bool) -> bool {
+/// Sleeps `secs` on the uptime clock, so time spent suspended counts. Returns true as soon as one
+/// of `stops` is set.
+fn sleep_or(secs: u64, stops: &[&AtomicBool]) -> bool {
     let until = Uptime::now() + Duration::from_secs(secs);
+    let _sleeper = Sleeper::thread(stops);
     loop {
-        if stop() {
+        if stops.iter().any(|stop| stop.load(Ordering::Relaxed)) {
             return true;
         }
         let left = until.saturating_duration_since(Uptime::now());
         if left.is_zero() {
             return false;
         }
-        std::thread::sleep(left.min(SHUTDOWN_POLL));
+        std::thread::park_timeout(left.min(SHUTDOWN_POLL));
     }
 }
 
@@ -174,6 +252,7 @@ impl JobGroupLock<'_> {
             let picked = pick(key);
             if picked {
                 stop.store(true, Ordering::Release);
+                wake(stop);
                 stopped.push(key.clone());
             }
             !picked
@@ -348,5 +427,109 @@ mod tests {
         assert!(late_finished.load(Ordering::SeqCst));
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// How long `stop` takes once a job has slept 100 ms of an hour. A sleeper left to its poll
+    /// would take most of `SHUTDOWN_POLL`.
+    fn time_to_stop(
+        sleep: impl FnOnce() -> bool + Send + 'static,
+        stop: impl FnOnce(JoinHandle<()>),
+    ) -> Duration {
+        let sleeper =
+            std::thread::spawn(move || assert!(sleep(), "멈추라는 신호에 깨어나야 합니다"));
+        std::thread::sleep(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        stop(sleeper);
+        started.elapsed()
+    }
+
+    #[test]
+    fn a_stop_wakes_the_jobs_asleep_on_it_at_once() {
+        let jobs = Arc::new(JobGroup::default());
+        let retire = jobs.restart();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let retired = {
+            let shutdown = shutdown.clone();
+            let jobs = jobs.clone();
+            time_to_stop(
+                move || sleep_or_retire(3600, &shutdown, &retire),
+                move |sleeper| {
+                    jobs.keep("sleeper", sleeper);
+                    jobs.retire_all();
+                },
+            )
+        };
+        let cleanup = ServiceCleanup::new(shutdown.clone());
+        let cleaned = time_to_stop(
+            move || sleep_or_shutdown(3600, &shutdown),
+            move |sleeper| {
+                cleanup.track(sleeper);
+                drop(cleanup);
+            },
+        );
+        let signal = Arc::new(AtomicBool::new(false));
+        let waited = {
+            let waiting = signal.clone();
+            time_to_stop(
+                move || {
+                    wait_for_stop(&waiting);
+                    true
+                },
+                move |waiter| {
+                    signal.store(true, Ordering::Relaxed);
+                    wake(&signal);
+                    crate::testing::wait_until(
+                        "신호만 기다리는 스레드가 깨지 않았습니다",
+                        || waiter.is_finished(),
+                    );
+                    waiter.join().unwrap();
+                },
+            )
+        };
+        assert!(
+            retired.max(cleaned).max(waited) < SHUTDOWN_POLL / 2,
+            "멈추라는 신호를 켜면 기다리지 않고 깨워야 합니다: {retired:?}, {cleaned:?}, {waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_job_waiting_on_sockets_hears_only_its_own_stop_on_its_bell() {
+        let bell = onetdns_core::poll::Bell::new().unwrap();
+        let (mine, other) = (AtomicBool::new(false), AtomicBool::new(false));
+        // A ring that came would be readable at once; the short wait only bounds a silent one.
+        let rung = |wait| onetdns_core::poll::readable(bell.socket(), wait).unwrap();
+        let sleeper = Sleeper::bell(bell.addr(), &mine);
+        wake(&other);
+        assert!(
+            !rung(Duration::from_millis(100)),
+            "다른 작업의 신호로는 이 작업을 깨우지 않아야 합니다"
+        );
+        wake(&mine);
+        assert!(
+            rung(Duration::from_secs(5)),
+            "자기 신호로는 작업을 깨워야 합니다"
+        );
+        bell.drain();
+        drop(sleeper);
+        wake(&mine);
+        assert!(
+            !rung(Duration::from_millis(100)),
+            "등록을 푼 작업은 더 깨우지 않아야 합니다"
+        );
+    }
+
+    #[test]
+    fn a_job_that_wakes_leaves_nothing_registered() {
+        let stop = AtomicBool::new(false);
+        let registered = || {
+            SLEEPERS
+                .lock_recover()
+                .iter()
+                .any(|(on, _)| *on == id(&stop))
+        };
+        assert!(!sleep_or_shutdown(0, &stop));
+        stop.store(true, Ordering::Relaxed);
+        wait_for_stop(&stop);
+        assert!(!registered(), "깨어난 작업은 등록에서 빠져야 합니다");
     }
 }

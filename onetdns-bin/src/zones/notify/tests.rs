@@ -38,7 +38,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
     while sender.queue.as_ref().unwrap().lock_recover().bell.is_none() {
         assert!(
             std::time::Instant::now() < deadline,
-            "작업이 다음 일을 받을 때 깨울 종을 남기지 않았습니다"
+            "작업은 다음 일을 기다릴 때 자기를 깨울 Bell 주소를 남겨야 합니다"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -76,9 +76,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
         receiver.recv_from(&mut wire).is_err(),
         "일치하는 ACK 뒤에는 재전송을 중단해야 함"
     );
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    sender.wake();
-    worker.join().unwrap();
+    stop_worker(&shutdown, worker);
 }
 
 #[test]
@@ -158,9 +156,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
         .set_read_timeout(Some(Duration::from_millis(900)))
         .unwrap();
     assert!(receiver.recv_from(&mut wire).is_err());
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    sender.wake();
-    worker.join().unwrap();
+    stop_worker(&shutdown, worker);
     assert_eq!(verified.mac().len(), 32);
 }
 
@@ -227,9 +223,7 @@ fn a_signed_badtime_refusal_ends_the_notification() {
         receiver.recv_from(&mut wire).is_err(),
         "시각을 거절한 대상에게는 다시 보내지 않습니다"
     );
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    sender.wake();
-    worker.join().unwrap();
+    stop_worker(&shutdown, worker);
 }
 
 #[test]
@@ -621,8 +615,32 @@ fn notify_dispatcher_uses_an_ipv6_socket_for_ipv6_targets() {
     let (length, _) = receiver.recv_from(&mut wire).unwrap();
     let request = onetdns_proto::Message::parse(&wire[..length]).unwrap();
     assert_eq!(request.questions[0].name.to_ascii_lower(), "notify-v6.test");
+    stop_worker(&shutdown, worker);
+}
+
+#[test]
+fn a_stop_wakes_an_idle_worker_at_once() {
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (_sender, worker) =
+        spawn_notify_worker(Vec::new(), NotifyRetryPolicy::default(), shutdown.clone()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let stopped = Instant::now();
+    stop_worker(&shutdown, worker);
+    assert!(
+        stopped.elapsed() < SHUTDOWN_POLL / 2,
+        "멈추라는 신호로 깨우면 기다리지 않고 바로 멈춰야 합니다: {:?}",
+        stopped.elapsed()
+    );
+}
+
+/// Stops the worker the way a generation does, failing instead of hanging if it never wakes.
+fn stop_worker(shutdown: &std::sync::atomic::AtomicBool, worker: std::thread::JoinHandle<()>) {
     shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    sender.wake();
+    crate::threads::wake(shutdown);
+    crate::testing::wait_until(
+        "작업자가 멈추라는 신호에 깨지 않았습니다",
+        || worker.is_finished(),
+    );
     worker.join().unwrap();
 }
 

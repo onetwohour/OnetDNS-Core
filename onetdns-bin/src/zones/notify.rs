@@ -145,18 +145,6 @@ impl NotifySender {
         queued.sort();
         queued
     }
-
-    #[cfg(test)]
-    /// Ends the worker's wait, so it sees its stop signal at once.
-    fn wake(&self) {
-        let bell = self
-            .queue
-            .as_ref()
-            .and_then(|queue| queue.lock_recover().bell.take());
-        if let Some(bell) = bell {
-            onetdns_core::poll::ring(bell);
-        }
-    }
 }
 
 struct OutstandingNotify {
@@ -658,6 +646,7 @@ fn spawn_notify_worker(
     let thread = std::thread::Builder::new()
         .name("dns-notify".into())
         .spawn(move || {
+            let _sleeper = crate::threads::Sleeper::bell(bell.addr(), &shutdown);
             let mut outbox = Outbox::default();
             let mut sockets = NotifySockets::default();
             let mut waiting = onetdns_core::poll::PollSet::default();
@@ -669,12 +658,10 @@ fn spawn_notify_worker(
                     std::mem::take(&mut queue.jobs)
                 };
                 notify_round(&mut outbox, &mut sockets, jobs, &targets.load(), policy);
-                // Nothing rings on shutdown, so no wait outlasts the stop signal's poll interval.
-                // Room opens only on an answer, a resend, a give-up or a new change, each of which
-                // ends the wait.
-                let timeout = outbox.next_due().map_or(SHUTDOWN_POLL, |due| {
+                // A stop rings the bell. Room opens only on an answer, a resend, a give-up or a new
+                // change, each of which ends the wait.
+                let timeout = outbox.next_due().map_or(Duration::MAX, |due| {
                     due.saturating_duration_since(Instant::now())
-                        .min(SHUTDOWN_POLL)
                 });
                 let watched = std::iter::once(bell.socket())
                     .chain(sockets.open())
@@ -687,7 +674,8 @@ fn spawn_notify_worker(
                         if wait_failures.is_power_of_two() {
                             onetdns_core::warn!(event = "authority.notify_wait_failed", %error, failures = wait_failures, "Could not wait on the DNS NOTIFY sockets; checking them on a timer instead");
                         }
-                        std::thread::sleep(timeout);
+                        // Without the wait the bell goes unheard, so the stop signal is polled.
+                        std::thread::sleep(timeout.min(SHUTDOWN_POLL));
                     }
                 }
             }

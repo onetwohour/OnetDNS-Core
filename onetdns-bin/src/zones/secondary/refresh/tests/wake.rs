@@ -1,5 +1,5 @@
-//! What a round starts, and what ends the wait after it: what the task waits on, and the stop
-//! signal's interval.
+//! What a round starts, and what ends the wait after it: what the task waits on, a stop, and the
+//! poll interval.
 
 use super::*;
 
@@ -51,7 +51,7 @@ fn a_round_gives_waiting_transfers_the_places_its_parsers_free() {
     );
 }
 
-/// Well under the stop signal's poll interval, so a wait this short was ended by a wake.
+/// Well under the poll interval, so a wait this short was ended by a wake.
 const PROMPT: Duration = Duration::from_millis(250);
 
 fn waited(refresh: &mut Refresh) -> Duration {
@@ -72,7 +72,7 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
     let job = take(&mut refresh, "idle.test");
     assert!(
         waited(&mut refresh) >= SHUTDOWN_POLL / 2,
-        "할 일이 없으면 멈춤 신호를 확인하는 간격까지 잠들어야 합니다"
+        "할 일이 없으면 시계를 다시 보는 간격까지 잠들어야 합니다"
     );
 
     let kick = Arc::new(native::NotifyKick::default());
@@ -86,7 +86,7 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
     };
     assert!(
         waited(&mut refresh) < PROMPT,
-        "NOTIFY 가 종을 울려 바로 깨워야 합니다"
+        "NOTIFY 가 들어오면 작업을 바로 깨워야 합니다"
     );
     pusher.join().unwrap();
 
@@ -166,11 +166,57 @@ fn an_answer_a_connection_and_an_ended_parser_wake_the_task_at_once() {
     let slept = waited(&mut refresh);
     assert!(
         slept < PROMPT,
-        "파서가 끝나면 종을 울려 바로 깨워야 합니다: {slept:?}"
+        "파서가 끝나면 작업을 바로 깨워야 합니다: {slept:?}"
     );
     refresh.reap_parsers(&mut done);
     assert!(
         refresh.active.is_empty() && done.len() == 1,
         "깨어난 회차에 끝난 파서의 결과를 거둬야 합니다"
     );
+}
+
+#[test]
+fn a_stop_wakes_the_running_task_at_once() {
+    let (address, server) = soa_test_server(1, Duration::ZERO, None);
+    let mut config = Config::default();
+    config.secondary.push(onetdns_config::SecondaryZone {
+        origin: "stopped.test".to_string(),
+        file: None,
+        primary: Some(address.ip()),
+        primary_port: Some(address.port()),
+        tsig_key: None,
+    });
+    let zones = onetdns_authority::ZoneStore::from_iter([soa_zone(
+        "stopped.test",
+        1,
+        [86_400, 3_600, 604_800],
+    )]);
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task = spawn_secondary_refresh_with_timeout(
+        &config,
+        Default::default(),
+        &serving(zones),
+        Arc::new(native::NotifyKick::default()),
+        shutdown.clone(),
+        Duration::from_secs(2),
+    )
+    .unwrap()
+    .unwrap();
+    server.join().unwrap();
+    // The answer is in, so the task waits out its poll interval with nothing due for a day.
+    std::thread::sleep(Duration::from_millis(100));
+
+    let stopping = std::time::Instant::now();
+    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::threads::wake(&shutdown);
+    crate::testing::wait_until(
+        "작업이 멈추라는 신호에 깨지 않았습니다",
+        || task.is_finished(),
+    );
+    assert!(
+        stopping.elapsed() < PROMPT,
+        "멈추라는 신호로 작업을 바로 깨워야 합니다: {:?}",
+        stopping.elapsed()
+    );
+    task.join().unwrap();
 }

@@ -317,6 +317,7 @@ impl Refresh {
             admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
             "Started secondary zone refresh with bounded parallelism"
         );
+        let _sleeper = crate::threads::Sleeper::bell(self.bell.addr(), shutdown);
         while !shutdown.load(Ordering::Relaxed) {
             self.round(kick);
             self.wait();
@@ -569,7 +570,8 @@ impl Refresh {
             .schedule
             .wake_at()
             .map(|at| Duration::from_secs(at).saturating_sub(since_boot));
-        // Nothing rings on shutdown, so no wait outlasts the stop signal's poll interval.
+        // A stop rings the bell, but the schedule counts time suspended and a wait does not, and each
+        // round follows the wall clock, so no wait outlasts the poll interval.
         let timeout = timers.chain(schedule).fold(SHUTDOWN_POLL, Duration::min);
         let watched = std::iter::once(self.bell.socket())
             .chain(self.prober.sockets())
