@@ -53,10 +53,7 @@ fn partial_listener_failure_releases_previously_bound_port() {
 /// A handoff retires the control group before the successor serves the management socket; by
 /// then this process must no longer accept on it.
 fn the_management_api_stops_accepting_before_its_group_retires() {
-    let control = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let control = tcp_udp_test_listeners().2;
     let mut cfg = Config::default();
     cfg.control_listen = Some(control);
     cfg.listen = vec![tcp_udp_test_listeners().2];
@@ -112,13 +109,7 @@ fn the_management_api_stops_accepting_before_its_group_retires() {
 fn the_management_api_answers_over_http_and_https_together() {
     use std::io::{Read as _, Write as _};
 
-    let free = || {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-    };
-    let (control, https) = (free(), free());
+    let (control, https) = (tcp_udp_test_listeners().2, tcp_udp_test_listeners().2);
     let mut cfg = Config::default();
     cfg.control_listen = Some(control);
     cfg.control_listen_https = Some(https);
@@ -220,14 +211,8 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
     )
     .unwrap();
 
-    let dot = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let doq = std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dot = tcp_udp_test_listeners().2;
+    let doq = tcp_udp_test_listeners().2;
     let mut cfg = Config::default();
     cfg.listen = vec![tcp_udp_test_listeners().2];
     cfg.listen_dot = vec![dot];
@@ -369,10 +354,7 @@ fn occupied_enabled_tftp_listener_fails_before_readiness() {
 fn every_generation_fails_when_privileges_cannot_be_dropped() {
     for generation in 1..=2 {
         let mut cfg = Config::default();
-        cfg.listen = vec![UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()];
+        cfg.listen = vec![tcp_udp_test_listeners().2];
         cfg.do_tcp = false;
         cfg.workers = 1;
         cfg.run_as_user = Some("onetdns-missing-test-user".into());
@@ -398,6 +380,21 @@ fn every_generation_fails_when_privileges_cannot_be_dropped() {
             "{generation}번째 세대가 권한과 무관한 이유로 실패했다: {error}"
         );
     }
+}
+
+/// Waits until `serve` says it is ready, failing with what it returned if it stopped first.
+fn until_ready<T: std::fmt::Debug>(
+    ready: &std::sync::atomic::AtomicBool,
+    server: std::thread::JoinHandle<T>,
+) -> std::thread::JoinHandle<T> {
+    let is_ready = || ready.load(std::sync::atomic::Ordering::SeqCst);
+    crate::testing::wait_until("server did not start", || {
+        is_ready() || server.is_finished()
+    });
+    if !is_ready() {
+        panic!("server stopped before it was ready: {:?}", server.join());
+    }
+    server
 }
 
 fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
@@ -430,14 +427,8 @@ fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> St
 /// file and silently vanish at the next restart. Preflight does not read zone file contents, so
 /// this config is refused only on the swap path.
 fn failed_hot_apply_leaves_the_running_configuration_alone() {
-    let dns = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let control = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dns = tcp_udp_test_listeners().2;
+    let control = tcp_udp_test_listeners().2;
     let root = std::env::temp_dir().join(format!(
         "onetdns-hot-apply-{}-{}",
         std::process::id(),
@@ -476,12 +467,7 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
             )
         })
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "server did not start");
-        assert!(!server.is_finished(), "server stopped before it was ready");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let server = until_ready(&ready, server);
     let before = std::fs::read_to_string(&path).unwrap();
 
     let zone = root.join("broken.zone");
@@ -521,18 +507,9 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
 /// fails. A leftover new address would answer for a config not in the file; the original
 /// address must keep answering with the old blocking rules.
 fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
-    let dns = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let added = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let control = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dns = tcp_udp_test_listeners().2;
+    let added = tcp_udp_test_listeners().2;
+    let control = tcp_udp_test_listeners().2;
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let occupied_addr = occupied.local_addr().unwrap();
     let root = std::env::temp_dir().join(format!(
@@ -574,12 +551,7 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
             )
         })
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "server did not start");
-        assert!(!server.is_finished(), "server stopped before it was ready");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let server = until_ready(&ready, server);
     let before = std::fs::read_to_string(&path).unwrap();
 
     let snippet = format!(
@@ -645,14 +617,8 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
 /// Secondaries hear of a zone a hot apply added only through NOTIFY: they have no refresh timer for
 /// a zone they have never transferred.
 fn hot_applied_zones_are_notified() {
-    let dns = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let control = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dns = tcp_udp_test_listeners().2;
+    let control = tcp_udp_test_listeners().2;
     let secondary = UdpSocket::bind("127.0.0.1:0").unwrap();
     secondary
         .set_read_timeout(Some(Duration::from_millis(200)))
@@ -711,12 +677,7 @@ fn hot_applied_zones_are_notified() {
             )
         })
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "server did not start");
-        assert!(!server.is_finished(), "server stopped before it was ready");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let server = until_ready(&ready, server);
 
     let snippet = format!("{first}{}", zone("added.test"));
     let applied = control_request(control, "POST", "/v1/config/apply", &snippet);
@@ -756,14 +717,8 @@ fn hot_applied_zones_are_notified() {
 /// option is echoed; a feature set left on the old config would skip the echo RFC 7871 requires
 /// after ECS is turned on.
 fn hot_applied_chain_keys_reach_the_response_features() {
-    let dns = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let control = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dns = tcp_udp_test_listeners().2;
+    let control = tcp_udp_test_listeners().2;
     let root = std::env::temp_dir().join(format!(
         "onetdns-hot-apply-features-{}-{}",
         std::process::id(),
@@ -803,12 +758,7 @@ fn hot_applied_chain_keys_reach_the_response_features() {
             )
         })
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "server did not start");
-        assert!(!server.is_finished(), "server stopped before it was ready");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let server = until_ready(&ready, server);
 
     // Family 1 (IPv4), source prefix 24, scope prefix 0, address 192.0.2.
     let subnet = vec![0, 1, 24, 0, 192, 0, 2];
@@ -866,14 +816,8 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 /// status classification. Any of them answering hot applies without asking, so all must match
 /// what applying does.
 fn client_routes_make_chain_changes_announce_a_restart() {
-    let dns = UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
-    let control = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let dns = tcp_udp_test_listeners().2;
+    let control = tcp_udp_test_listeners().2;
     let root = std::env::temp_dir().join(format!(
         "onetdns-route-restart-{}-{}",
         std::process::id(),
@@ -914,12 +858,7 @@ fn client_routes_make_chain_changes_announce_a_restart() {
             )
         })
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "server did not start");
-        assert!(!server.is_finished(), "server stopped before it was ready");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let server = until_ready(&ready, server);
 
     let keys = |response: &str, name: &str| -> Vec<String> {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -1014,10 +953,7 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
     use std::net::Ipv4Addr;
 
     let dns = tcp_udp_test_listeners().2;
-    let control = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let control = tcp_udp_test_listeners().2;
     let upstream = upstream_answering(Ipv4Addr::new(7, 7, 7, 7));
     let root = std::env::temp_dir().join(format!(
         "onetdns-view-cache-{}-{}",
@@ -1066,12 +1002,7 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
             )
         })
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        assert!(std::time::Instant::now() < deadline, "server did not start");
-        assert!(!server.is_finished(), "server stopped before it was ready");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let server = until_ready(&ready, server);
 
     let check = |stage: &str, view_address: Ipv4Addr, id: u16| {
         let ask = |source: Ipv4Addr, id: u16| {

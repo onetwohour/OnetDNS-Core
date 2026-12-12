@@ -466,10 +466,7 @@ fn bad_key_on_reload_keeps_the_doh_listener(key_file: &str, enable: fn(Config) -
     ));
     std::fs::create_dir(&dir).unwrap();
     let config_path = dir.join(CONFIG_FILE_NAME);
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let addr = crate::testing::tcp_udp_test_listeners().2;
     let plain = Config {
         listen: vec![],
         listen_doh: vec![addr],
