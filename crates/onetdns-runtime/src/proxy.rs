@@ -12,8 +12,16 @@ const V2_SIG: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
 ];
 
+/// The longest v1 line the specification allows, CRLF included.
+const V1_MAX: usize = 107;
+
+/// The most `parse` looks at: a whole v1 line, or the fixed v2 part and an IPv6 address block.
+pub const MAX_PARSED: usize = V1_MAX;
+const _: () = assert!(16 + 36 <= MAX_PARSED);
+
 pub enum ProxyParse {
-    /// Original client address and the header length.
+    /// Original client address and the header length. A v2 header's TLVs come after the address
+    /// and are counted in the length, whether or not they were in the bytes parsed.
     Addr(SocketAddr, usize),
 
     /// The proxy's own connection, such as a health check: skip the header and keep the address.
@@ -46,46 +54,46 @@ pub fn parse(buf: &[u8]) -> ProxyParse {
     ProxyParse::NotProxy
 }
 
-/// At most 107 bytes by the specification; without a CRLF inside that, it is not a header.
-/// Otherwise a connection that never sends the terminator would grow the buffer without bound. A
-/// protocol and address family that disagree are rejected: accepting IPv6 in a TCP4 header leaves
-/// address parsing to differ by implementation.
+/// Without a CRLF within `V1_MAX` bytes it is not a header, so a connection that never sends one
+/// cannot grow the buffer. A protocol and address family that disagree are rejected: accepting
+/// IPv6 in a TCP4 header leaves address parsing to differ by implementation. The fields after
+/// UNKNOWN are optional and ignored; the connection keeps its real address.
 fn parse_v1(buf: &[u8]) -> ProxyParse {
-    let end = match buf.windows(2).position(|w| w == b"\r\n") {
-        Some(p) => p,
-        None => {
-            return if buf.len() > 107 {
-                ProxyParse::NotProxy
-            } else {
-                ProxyParse::Incomplete
-            }
-        }
+    let window = &buf[..buf.len().min(V1_MAX)];
+    let Some(end) = window.windows(2).position(|w| w == b"\r\n") else {
+        return if window.len() == V1_MAX {
+            ProxyParse::NotProxy
+        } else {
+            ProxyParse::Incomplete
+        };
     };
     let consumed = end + 2;
-    let line = match std::str::from_utf8(&buf[..end]) {
-        Ok(s) => s,
-        Err(_) => return ProxyParse::NotProxy,
+    let Ok(line) = std::str::from_utf8(&buf[..end]) else {
+        return ProxyParse::NotProxy;
     };
-    let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-    if fields.first().copied() != Some("PROXY") {
+    let mut fields = line.split_ascii_whitespace();
+    if fields.next() != Some("PROXY") {
         return ProxyParse::NotProxy;
     }
-    if fields.get(1).copied() == Some("UNKNOWN") {
-        return if fields.len() == 2 {
-            ProxyParse::Local(consumed)
-        } else {
-            ProxyParse::NotProxy
-        };
+    let proto = fields.next();
+    if proto == Some("UNKNOWN") {
+        return ProxyParse::Local(consumed);
     }
-    if fields.len() != 6 {
+    let (Some(proto), Some(src), Some(dst), Some(sport), Some(dport), None) = (
+        proto,
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
         return ProxyParse::NotProxy;
-    }
-    let proto = fields[1];
+    };
     let (Ok(src), Ok(dst), Ok(sport), Ok(_dport)) = (
-        fields[2].parse::<IpAddr>(),
-        fields[3].parse::<IpAddr>(),
-        fields[4].parse::<u16>(),
-        fields[5].parse::<u16>(),
+        src.parse::<IpAddr>(),
+        dst.parse::<IpAddr>(),
+        sport.parse::<u16>(),
+        dport.parse::<u16>(),
     ) else {
         return ProxyParse::NotProxy;
     };
@@ -99,9 +107,9 @@ fn parse_v1(buf: &[u8]) -> ProxyParse {
     ProxyParse::Addr(SocketAddr::new(src, sport), consumed)
 }
 
-/// The length field gives the size of the address block; until that much has arrived it is
-/// `Incomplete`. Only TCP over IPv4 (0x11) and IPv6 (0x21) are accepted; this server never receives
-/// UDP or Unix socket families over PROXY.
+/// Settled once the address block has arrived; the length field also counts the TLVs after it,
+/// which are not parsed. Only TCP over IPv4 (0x11) and IPv6 (0x21) are accepted; this server never
+/// receives UDP or Unix socket families over PROXY.
 fn parse_v2(buf: &[u8]) -> ProxyParse {
     if buf.len() < 16 {
         return ProxyParse::Incomplete;
@@ -115,39 +123,37 @@ fn parse_v2(buf: &[u8]) -> ProxyParse {
         return ProxyParse::NotProxy;
     }
     let fam_proto = buf[13];
-    let len = u16::from_be_bytes([buf[14], buf[15]]) as usize;
-    let Some(total) = 16usize.checked_add(len) else {
-        return ProxyParse::NotProxy;
-    };
-    if buf.len() < total {
-        return ProxyParse::Incomplete;
-    }
+    let len = usize::from(u16::from_be_bytes([buf[14], buf[15]]));
+    let total = 16 + len;
     if cmd == 0 {
         return ProxyParse::Local(total);
     }
-    let addr = &buf[16..total];
-    match fam_proto {
-        0x11 if addr.len() >= 12 => {
-            let ip = Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]);
-            let port = u16::from_be_bytes([addr[8], addr[9]]);
-            if port == 0 {
-                ProxyParse::NotProxy
-            } else {
-                ProxyParse::Addr(SocketAddr::new(IpAddr::V4(ip), port), total)
-            }
-        }
-        0x21 if addr.len() >= 36 => {
-            let mut o = [0u8; 16];
-            o.copy_from_slice(&addr[..16]);
-            let ip = Ipv6Addr::from(o);
-            let port = u16::from_be_bytes([addr[32], addr[33]]);
-            if port == 0 {
-                ProxyParse::NotProxy
-            } else {
-                ProxyParse::Addr(SocketAddr::new(IpAddr::V6(ip), port), total)
-            }
-        }
-        _ => ProxyParse::NotProxy,
+    let address_len = match fam_proto {
+        0x11 => 12,
+        0x21 => 36,
+        _ => return ProxyParse::NotProxy,
+    };
+    if len < address_len {
+        return ProxyParse::NotProxy;
+    }
+    let Some(addr) = buf.get(16..16 + address_len) else {
+        return ProxyParse::Incomplete;
+    };
+    let (ip, port) = if fam_proto == 0x11 {
+        let ip = Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]);
+        (IpAddr::V4(ip), u16::from_be_bytes([addr[8], addr[9]]))
+    } else {
+        let mut o = [0u8; 16];
+        o.copy_from_slice(&addr[..16]);
+        (
+            IpAddr::V6(Ipv6Addr::from(o)),
+            u16::from_be_bytes([addr[32], addr[33]]),
+        )
+    };
+    if port == 0 {
+        ProxyParse::NotProxy
+    } else {
+        ProxyParse::Addr(SocketAddr::new(ip, port), total)
     }
 }
 
@@ -183,6 +189,21 @@ mod tests {
     }
 
     #[test]
+    /// The specification's longest line: UNKNOWN followed by addresses, which are ignored.
+    fn v1_unknown_ignores_the_rest_of_its_line_up_to_the_longest_line() {
+        let max = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+        let line = format!("PROXY UNKNOWN {max} {max} 65535 65535\r\n");
+        assert_eq!(line.len(), V1_MAX);
+        assert!(matches!(parse(line.as_bytes()), ProxyParse::Local(n) if n == V1_MAX));
+
+        let longer = line.replace("\r\n", " \r\n");
+        assert!(
+            matches!(parse(longer.as_bytes()), ProxyParse::NotProxy),
+            "명세보다 긴 v1 줄은 헤더로 받지 않아야 합니다"
+        );
+    }
+
+    #[test]
     fn v1_incomplete_then_complete() {
         assert!(matches!(parse(b"PRO"), ProxyParse::Incomplete));
         assert!(matches!(
@@ -205,6 +226,24 @@ mod tests {
         let (a, n) = addr(parse(&h));
         assert_eq!(a, "203.0.113.7:55555".parse().unwrap());
         assert_eq!(n, h.len() - 3);
+    }
+
+    #[test]
+    /// TLVs can be longer than anything worth buffering; the reader skips them by the length.
+    fn v2_address_is_known_before_its_tlvs_arrive() {
+        let tlvs = 300u16;
+        let mut h = V2_SIG.to_vec();
+        h.push(0x21);
+        h.push(0x21);
+        h.extend_from_slice(&(36 + tlvs).to_be_bytes());
+        h.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        h.extend_from_slice(&Ipv6Addr::UNSPECIFIED.octets());
+        h.extend_from_slice(&5353u16.to_be_bytes());
+        h.extend_from_slice(&53u16.to_be_bytes());
+        assert_eq!(h.len(), 16 + 36);
+        let (a, n) = addr(parse(&h));
+        assert_eq!(a, "[::1]:5353".parse().unwrap());
+        assert_eq!(n, 16 + 36 + usize::from(tlvs));
     }
 
     #[test]

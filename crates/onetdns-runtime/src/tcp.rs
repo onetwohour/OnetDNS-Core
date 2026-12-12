@@ -498,39 +498,62 @@ fn note_tcp_drop(reason: &'static str, peer: SocketAddr, detail: &str) {
     }
 }
 
-/// Reads a byte at a time so nothing past the header is consumed, within 256 bytes and a deadline.
-/// `Some(Some(addr))` names the client, `Some(None)` is the proxy's own connection, and `None`
-/// means close.
+/// Peeks for the header's length, then reads exactly the header so the query after it stays in
+/// the socket. Bytes of an incomplete header are read out before waiting: peeking them again would
+/// return at once and spin. v2 TLVs are read and dropped. `Some(Some(addr))` names the client,
+/// `Some(None)` is the proxy's own connection, and `None` means close.
 fn read_proxy_header(stream: &mut TcpStream, abort: &AtomicBool) -> Option<Option<SocketAddr>> {
-    use crate::proxy::{parse, ProxyParse};
+    use crate::proxy::{parse, ProxyParse, MAX_PARSED};
     let deadline = Instant::now() + PROXY_HEADER_DEADLINE;
-    let mut buf: Vec<u8> = Vec::with_capacity(64);
-    let mut one = [0u8; 1];
+    let mut buf = [0u8; MAX_PARSED];
+    let mut have = 0;
+    let (client, len) = loop {
+        let seen = have + header_io(deadline, abort, || stream.peek(&mut buf[have..]))?;
+        match parse(&buf[..seen]) {
+            ProxyParse::Addr(addr, len) => break (Some(addr), len),
+            ProxyParse::Local(len) => break (None, len),
+            ProxyParse::Incomplete if seen < MAX_PARSED => {
+                while have < seen {
+                    let read = header_io(deadline, abort, || stream.read(&mut buf[have..seen]))?;
+                    have += read;
+                }
+            }
+            ProxyParse::Incomplete | ProxyParse::NotProxy => return None,
+        }
+    };
+    let mut left = len.checked_sub(have)?;
+    while left > 0 {
+        let chunk = left.min(MAX_PARSED);
+        left -= header_io(deadline, abort, || stream.read(&mut buf[..chunk]))?;
+    }
+    Some(client)
+}
+
+/// One peek or read of a PROXY header, retried on each read timeout until `deadline` or `abort`.
+/// `None` on end of stream or error.
+fn header_io(
+    deadline: Instant,
+    abort: &AtomicBool,
+    mut io: impl FnMut() -> io::Result<usize>,
+) -> Option<usize> {
     loop {
-        if Instant::now() >= deadline || buf.len() > 256 {
+        if Instant::now() >= deadline {
             return None;
         }
-        match stream.read(&mut one) {
+        match io() {
             Ok(0) => return None,
-            Ok(_) => {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                buf.push(one[0]);
-            }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            Ok(n) => return Some(n),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
                 if abort.load(Ordering::Relaxed) {
                     return None;
                 }
-                continue;
             }
             Err(_) => return None,
-        }
-        match parse(&buf) {
-            ProxyParse::Incomplete => continue,
-            ProxyParse::Addr(a, _) => return Some(Some(a)),
-            ProxyParse::Local(_) => return Some(None),
-            ProxyParse::NotProxy => return None,
         }
     }
 }
@@ -568,6 +591,134 @@ fn read_exact_until(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod proxy_header_tests {
+    use super::*;
+    use crate::proxy::MAX_PARSED;
+    use std::net::Shutdown;
+
+    /// The server end reads with a short timeout, as a connection worker's does.
+    fn connected() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nodelay(true).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        (client, server)
+    }
+
+    /// Sends each piece in its own segment, then closes the sending side so the server reads to
+    /// the end.
+    fn send(mut client: TcpStream, pieces: &[&[u8]]) {
+        for piece in pieces {
+            client.write_all(piece).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        client.shutdown(Shutdown::Write).unwrap();
+    }
+
+    fn header_then_rest(pieces: Vec<Vec<u8>>) -> (Option<Option<SocketAddr>>, Vec<u8>) {
+        let (client, mut server) = connected();
+        let sender = std::thread::spawn(move || {
+            let pieces: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+            send(client, &pieces);
+        });
+        let header = read_proxy_header(&mut server, &AtomicBool::new(false));
+        sender.join().unwrap();
+        let mut rest = Vec::new();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let _ = server.read_to_end(&mut rest);
+        (header, rest)
+    }
+
+    fn v2_ipv4(tlvs: usize) -> Vec<u8> {
+        let mut header = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+        header.extend_from_slice(&[0x21, 0x11]);
+        header.extend_from_slice(&u16::try_from(12 + tlvs).unwrap().to_be_bytes());
+        header.extend_from_slice(&[192, 0, 2, 7, 198, 51, 100, 1]);
+        header.extend_from_slice(&5300u16.to_be_bytes());
+        header.extend_from_slice(&53u16.to_be_bytes());
+        header.resize(header.len() + tlvs, 0x04);
+        header
+    }
+
+    #[test]
+    fn a_header_sent_at_once_is_read_without_the_query_after_it() {
+        let mut sent = b"PROXY TCP4 192.0.2.7 198.51.100.1 5300 53\r\n".to_vec();
+        sent.extend_from_slice(b"QUERY");
+        let (header, rest) = header_then_rest(vec![sent]);
+        assert_eq!(header, Some(Some("192.0.2.7:5300".parse().unwrap())));
+        assert_eq!(
+            rest, b"QUERY",
+            "the query after the header must stay unread"
+        );
+    }
+
+    #[test]
+    fn a_header_sent_in_pieces_is_still_read() {
+        let line = b"PROXY TCP6 2001:db8::7 2001:db8::1 5300 53\r\n";
+        let mut pieces: Vec<Vec<u8>> = line.chunks(10).map(<[u8]>::to_vec).collect();
+        pieces.push(b"QUERY".to_vec());
+        let (header, rest) = header_then_rest(pieces);
+        assert_eq!(header, Some(Some("[2001:db8::7]:5300".parse().unwrap())));
+        assert_eq!(rest, b"QUERY");
+    }
+
+    #[test]
+    /// TLVs are skipped by the length in the header, however long, without being buffered.
+    fn v2_tlvs_longer_than_what_is_parsed_are_skipped() {
+        let sent = v2_ipv4(4 * MAX_PARSED);
+        // The TLVs arrive partly with the address and partly later.
+        let (first, second) = sent.split_at(40);
+        let mut second = second.to_vec();
+        second.extend_from_slice(b"QUERY");
+        let (header, rest) = header_then_rest(vec![first.to_vec(), second]);
+        assert_eq!(header, Some(Some("192.0.2.7:5300".parse().unwrap())));
+        assert_eq!(
+            rest, b"QUERY",
+            "the TLVs must be skipped and the query after them stay unread"
+        );
+    }
+
+    #[test]
+    /// A header that stops arriving is given up once the server stops, not at its deadline.
+    fn a_stalled_header_ends_when_the_server_stops() {
+        let (mut client, mut server) = connected();
+        client.write_all(b"PROXY TCP4 192.0.2.7").unwrap();
+        let abort = Arc::new(AtomicBool::new(false));
+        let stopping = abort.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stopping.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        assert_eq!(read_proxy_header(&mut server, &abort), None);
+        let waited = started.elapsed();
+        stopper.join().unwrap();
+        drop(client);
+        assert!(
+            waited < PROXY_HEADER_DEADLINE / 2,
+            "a stopping server must not wait out the deadline on an incomplete header: {waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_v1_line_longer_than_the_specification_is_refused() {
+        let mut line = b"PROXY TCP4 ".to_vec();
+        line.resize(MAX_PARSED + 20, b'1');
+        line.extend_from_slice(b"\r\n");
+        let (header, _) = header_then_rest(vec![line]);
+        assert_eq!(
+            header, None,
+            "a v1 line longer than the specification must be refused"
+        );
+    }
 }
 
 #[cfg(test)]
