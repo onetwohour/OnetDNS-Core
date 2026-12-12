@@ -3,9 +3,10 @@
 use onetdns_proto::{RData, Record};
 
 use super::signer::{ZoneSigner, VALIDITY};
+use crate::Dnskey;
 
-/// A signature is reused only when the signer, algorithm, key tag, remaining lifetime, original
-/// TTL and RRset contents all match.
+/// A signature is reused only when the signer, algorithm, key, remaining lifetime, original TTL
+/// and RRset contents all match.
 pub(super) struct ReusableSignatures<'a> {
     /// Keyed by flat `Name::canonical_key` bytes: per-label vectors would make building this table
     /// cost more than the signing.
@@ -45,11 +46,24 @@ fn rrsig_reuse_header(record: &Record, apex_wire: &[u8]) -> Option<(u16, u8, u32
 impl<'a> ReusableSignatures<'a> {
     pub(super) fn new(previous: &'a [Record], signer: &ZoneSigner, now: u64) -> Self {
         let mut entries = std::collections::HashMap::new();
-        if previous.is_empty() {
+        // An RRSIG names its key only by tag and algorithm. It counts as a key's only when the
+        // previous DNSKEY set held that key and no other with its tag; else a retired key's
+        // signature would stay under a new key sharing its tag.
+        let published: Vec<Dnskey> = previous
+            .iter()
+            .filter(|record| record.rtype.0 == 48 && record.name.eq_ignore_case(&signer.owner))
+            .filter_map(Dnskey::from_record)
+            .collect();
+        let sole_tag = |key: Dnskey| {
+            let tag = key.key_tag();
+            let mut same = published.iter().filter(|other| other.key_tag() == tag);
+            (same.next() == Some(&key) && same.next().is_none()).then_some(tag)
+        };
+        let zsk_tag = sole_tag(signer.dnskey());
+        let ksk_tag = signer.ksk_dnskey().map(sole_tag);
+        if zsk_tag.is_none() && ksk_tag.flatten().is_none() {
             return Self { entries };
         }
-        let zsk_tag = signer.dnskey().key_tag();
-        let ksk_tag = signer.ksk_dnskey().map(|key| key.key_tag());
         let expected_algorithm = signer.algorithm().number();
         let apex_wire = signer.owner.canonical_key();
 
@@ -76,7 +90,7 @@ impl<'a> ReusableSignatures<'a> {
             };
             let alive = u64::from(expiration) > now.saturating_add(REUSE_MIN_REMAINING)
                 && u64::from(inception) <= now;
-            if algorithm != expected_algorithm || key_tag != expected_tag || !alive {
+            if algorithm != expected_algorithm || Some(key_tag) != expected_tag || !alive {
                 continue;
             }
             let key = (record.name.canonical_key(), type_covered);

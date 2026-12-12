@@ -834,3 +834,91 @@ fn ksk_zsk_split_signs_and_validates() {
     assert_eq!(asigs[0].key_tag, signer.dnskey().key_tag(), "A는 ZSK 서명");
     crate::validate_rrset(&rrset, &asigs, &keys, now as u32).expect("A(ZSK) 검증");
 }
+
+/// Seeds of two keys sharing a key tag: 65,537 keys cannot all have different 16-bit tags.
+fn seeds_sharing_a_tag() -> ([u8; 32], [u8; 32]) {
+    let mut first_with_tag = std::collections::HashMap::new();
+    (0u32..=65_536)
+        .find_map(|index| {
+            let mut seed = [0u8; 32];
+            seed[..4].copy_from_slice(&index.to_le_bytes());
+            let tag = ZoneSigner::generate(n("example.com"), seed)
+                .dnskey()
+                .key_tag();
+            first_with_tag
+                .insert(tag, seed)
+                .map(|earlier| (earlier, seed))
+        })
+        .unwrap()
+}
+
+#[test]
+/// A new key can share the old key's tag, and an RRSIG names its key only by tag. The old key's
+/// signatures kept under the new key fail once the old key leaves the DNSKEY set.
+fn resigning_with_a_new_key_of_the_old_tag_signs_everything_again() {
+    let (old_seed, new_seed) = seeds_sharing_a_tag();
+    let old = ZoneSigner::generate(n("example.com"), old_seed);
+    let new = ZoneSigner::generate(n("example.com"), new_seed);
+    let now = 1_700_000_000u64;
+    let records = zone_records();
+    let all = sign_zone_reusing(&records, &new, now, &DenialMode::Nsec, &[]).new_signatures;
+    let previous = sign_zone(&records, &old, now);
+    assert_eq!(
+        sign_zone_reusing(&records, &new, now + 60, &DenialMode::Nsec, &previous).new_signatures,
+        all,
+        "옛 키의 서명을 새 키의 서명으로 다시 썼습니다"
+    );
+
+    // The set also holding the new key does not make the old key's signatures its own.
+    let mut both: Vec<Record> = previous
+        .iter()
+        .filter(|record| record.rtype.0 != 48)
+        .cloned()
+        .collect();
+    both.extend(new.dnskey_records(300));
+    both.extend(old.dnskey_records(300));
+    assert_eq!(
+        sign_zone_reusing(&records, &new, now + 60, &DenialMode::Nsec, &both).new_signatures,
+        all,
+        "같은 태그의 키가 둘인 DNSKEY 의 서명을 새 키의 서명으로 다시 썼습니다"
+    );
+}
+
+#[test]
+/// A KSK rollover publishes both KSKs, so the DNSKEY RRset stays the same. The old KSK's signature
+/// kept under a new KSK of its tag leaves no signature by the key the DS names.
+fn a_new_ksk_of_the_old_tag_signs_the_dnskey_rrset_again() {
+    let (old_seed, new_seed) = seeds_sharing_a_tag();
+    let ksk = |seed| ZoneSigner::generate(n("example.com"), seed).dnskey();
+    let old = ZoneSigner::generate_split(n("example.com"), [31u8; 32], old_seed)
+        .with_published_keys(vec![ksk(new_seed)]);
+    let new = ZoneSigner::generate_split(n("example.com"), [31u8; 32], new_seed)
+        .with_published_keys(vec![ksk(old_seed)]);
+    let now = 1_700_000_000u64;
+    let previous = sign_zone(&zone_records(), &old, now);
+    let resigned = sign_zone_reusing(
+        &zone_records(),
+        &new,
+        now + 60,
+        &DenialMode::Nsec,
+        &previous,
+    );
+    assert_eq!(
+        resigned.new_signatures, 3,
+        "DNSKEY 와, 새 KSK 를 가리키는 CDS·CDNSKEY 만 새로 서명해야 합니다"
+    );
+    let keyset: Vec<Record> = resigned
+        .records
+        .iter()
+        .filter(|record| record.rtype.0 == 48)
+        .cloned()
+        .collect();
+    let signatures: Vec<Rrsig> = resigned
+        .records
+        .iter()
+        .filter_map(Rrsig::from_record)
+        .filter(|signature| signature.type_covered == 48)
+        .collect();
+    crate::validate_rrset(&keyset, &signatures, &[ksk(new_seed)], (now + 60) as u32)
+        .expect("DS 가 가리키는 새 KSK 로 DNSKEY RRset 을 검증하지 못했습니다");
+}
