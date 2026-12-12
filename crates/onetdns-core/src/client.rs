@@ -5,6 +5,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::ops::Deref;
 
+use crate::ipnet::{IpNet, NetIndex};
 use crate::mac::{parse_mac, MacText};
 
 /// Not onetdns_runtime::Transport: same name, different variants, and neither re-exports the other.
@@ -172,6 +173,51 @@ impl<S: AsRef<str>> FromIterator<S> for ClientIds {
     }
 }
 
+/// Finds the first entry of a list whose networks hold a query's source address or whose IDs name
+/// its client, without scanning the list.
+#[derive(Clone, Debug, Default)]
+pub struct ClientIndex {
+    nets: NetIndex,
+    /// In `canonical_client_id` spelling and sorted, each with the first entry naming it.
+    ids: Box<[(Box<str>, usize)]>,
+}
+
+impl ClientIndex {
+    /// `entries` gives each entry's networks and IDs, in list order.
+    pub fn new<'a, I>(entries: impl IntoIterator<Item = (&'a [IpNet], I)>) -> Self
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let mut nets = Vec::new();
+        let mut ids = Vec::new();
+        for (at, (entry_nets, entry_ids)) in entries.into_iter().enumerate() {
+            nets.extend(entry_nets.iter().map(|net| (net, at)));
+            ids.extend(
+                entry_ids
+                    .into_iter()
+                    .map(|id| (canonical_client_id(id.as_ref()).into_boxed_str(), at)),
+            );
+        }
+        ids.sort_unstable();
+        ids.dedup_by(|later, kept| later.0 == kept.0);
+        Self {
+            nets: NetIndex::with_positions(nets),
+            ids: ids.into_boxed_slice(),
+        }
+    }
+
+    /// The list position of the first entry `client` matches.
+    pub fn first(&self, client: &ClientInfo) -> Option<usize> {
+        let by_address = self.nets.first(&client.source_ip);
+        let by_id = client.client_id.as_deref().and_then(|id| {
+            let at = self.ids.binary_search_by(|(key, _)| (**key).cmp(id)).ok()?;
+            Some(self.ids[at].1)
+        });
+        by_address.into_iter().chain(by_id).min()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +266,58 @@ mod tests {
                 "목록에 없는 ID 나 ID 가 없는 질의는 맞지 않아야 합니다: {other:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_client_index_finds_the_first_entry_a_client_matches() {
+        let nets =
+            |list: &[&str]| -> Vec<IpNet> { list.iter().map(|net| net.parse().unwrap()).collect() };
+        let entries = [
+            (nets(&["192.0.2.0/24"]), vec!["Kids"]),
+            (nets(&["192.0.2.7/32"]), vec!["TV", "kids"]),
+            (nets(&[]), vec!["AA-BB-CC-DD-EE-0F"]),
+            (nets(&["198.51.100.0/24"]), vec![]),
+        ];
+        let index = ClientIndex::new(entries.iter().map(|(nets, ids)| (nets.as_slice(), ids)));
+        let first = |source: &str, client_id| {
+            index.first(&ClientInfo {
+                source_ip: source.parse().unwrap(),
+                client_id,
+                transport: Transport::DoT,
+                authenticated: false,
+            })
+        };
+        assert_eq!(
+            first("192.0.2.7", None),
+            Some(0),
+            "접두사가 더 긴 네트워크가 뒤에 있어도 앞 항목이 이겨야 합니다"
+        );
+        assert_eq!(
+            first("198.51.100.1", Some(ClientId::Name("tv"))),
+            Some(1),
+            "주소로 맞는 뒤 항목보다 ID 로 맞는 앞 항목이 이겨야 합니다"
+        );
+        assert_eq!(
+            first("203.0.113.1", Some(ClientId::Name("kids"))),
+            Some(0),
+            "여러 항목이 적은 ID 는 그 가운데 앞 항목으로 찾아야 합니다"
+        );
+        assert_eq!(
+            first(
+                "203.0.113.1",
+                Some(ClientId::Mac(MacText::new([
+                    0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f
+                ])))
+            ),
+            Some(2),
+            "하이픈으로 적은 MAC 도 이웃 표가 주는 주소로 찾아야 합니다"
+        );
+        assert_eq!(first("198.51.100.1", None), Some(3));
+        assert_eq!(
+            first("203.0.113.1", Some(ClientId::Name("laptop"))),
+            None,
+            "주소와 ID 가 모두 목록에 없으면 찾지 않아야 합니다"
+        );
     }
 
     #[test]

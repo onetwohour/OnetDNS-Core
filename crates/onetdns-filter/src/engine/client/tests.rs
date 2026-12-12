@@ -1,5 +1,7 @@
 use super::*;
 
+use onetdns_core::canonical_client_id;
+
 use crate::engine::testing::client;
 
 /// A policy known by its one tag.

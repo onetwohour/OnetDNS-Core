@@ -17,7 +17,7 @@ use onetdns_filter::BlockEngine;
 use onetdns_proto::{DnsClass, Edns, RecordType, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
 use onetdns_security::IpAcl;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 struct FailBackend;

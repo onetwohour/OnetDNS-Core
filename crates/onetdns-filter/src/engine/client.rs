@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use onetdns_core::{canonical_client_id, ClientInfo, IpNet, NetIndex};
+use onetdns_core::{ClientIndex, ClientInfo, IpNet};
 
 use super::domain_set::DomainSet;
 use super::name::{covers, suffixes};
@@ -214,54 +214,30 @@ impl ClientPolicy {
     }
 }
 
-/// Client policies, indexed by network and client ID so a lookup does not scan them. Of the
-/// policies a client matches, the first in the list wins; IDs ignore ASCII case.
+/// Client policies. Of the policies a client matches, the first in the list wins.
 #[derive(Debug, Default)]
 pub(super) struct ClientPolicies {
     list: Vec<ClientPolicy>,
-    /// Every policy's networks, each at its policy's position.
-    nets: NetIndex,
-    /// Lowercase client IDs, sorted, each with the first policy that names it.
-    ids: Vec<(Box<str>, usize)>,
+    index: ClientIndex,
     affects_verdict: bool,
 }
 
 impl ClientPolicies {
     pub(super) fn new(list: Vec<ClientPolicy>) -> Self {
-        let nets = NetIndex::with_positions(
+        let index = ClientIndex::new(
             list.iter()
-                .enumerate()
-                .flat_map(|(at, policy)| policy.nets.iter().map(move |net| (net, at))),
+                .map(|policy| (policy.nets.as_slice(), &policy.ids)),
         );
-        let mut ids: Vec<(Box<str>, usize)> = list
-            .iter()
-            .enumerate()
-            .flat_map(|(at, policy)| {
-                let canonical = |id: &String| canonical_client_id(id).into_boxed_str();
-                policy.ids.iter().map(move |id| (canonical(id), at))
-            })
-            .collect();
-        ids.sort_unstable();
-        ids.dedup_by(|later, kept| later.0 == kept.0);
         let affects_verdict = list.iter().any(ClientPolicy::affects_verdict);
         Self {
             list,
-            nets,
-            ids,
+            index,
             affects_verdict,
         }
     }
 
     pub(super) fn find(&self, client: &ClientInfo) -> Option<&ClientPolicy> {
-        let by_address = self.nets.first(&client.source_ip);
-        let by_id = client.client_id.as_deref().and_then(|id| {
-            let at = self
-                .ids
-                .binary_search_by(|(key, _)| key.as_ref().cmp(id))
-                .ok()?;
-            Some(self.ids[at].1)
-        });
-        self.list.get(by_address.into_iter().chain(by_id).min()?)
+        self.list.get(self.index.first(client)?)
     }
 
     pub(super) fn is_empty(&self) -> bool {

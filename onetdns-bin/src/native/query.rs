@@ -47,26 +47,19 @@ impl NativeServer {
         qname: &ApName,
         qtype: ApRt,
     ) -> Option<Vec<ApRecord>> {
+        if !matches!(qtype, ApRt::A | ApRt::AAAA) {
+            return None;
+        }
         let views = self.views.load_present()?;
         let mut key = [0u8; 255];
         let key = qname.canonical_key_into(&mut key)?;
+        let rdata = if qtype == ApRt::A {
+            ApRData::A(views.a(key, client)?)
+        } else {
+            ApRData::Aaaa(views.aaaa(key, client)?)
+        };
         let ttl = self.local_ttl.load(Ordering::Acquire);
-        for v in views.iter().filter(|v| v.matches(client)) {
-            match qtype {
-                ApRt::A => {
-                    if let Some((_, ip)) = v.local_a.iter().find(|(n, _)| n.as_slice() == key) {
-                        return Some(vec![ApRecord::new(qname.clone(), ttl, ApRData::A(*ip))]);
-                    }
-                }
-                ApRt::AAAA => {
-                    if let Some((_, ip)) = v.local_aaaa.iter().find(|(n, _)| n.as_slice() == key) {
-                        return Some(vec![ApRecord::new(qname.clone(), ttl, ApRData::Aaaa(*ip))]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+        Some(vec![ApRecord::new(qname.clone(), ttl, rdata)])
     }
 
     /// Answers CHAOS name and version queries, unless they are configured hidden.

@@ -4,22 +4,51 @@ use super::*;
 
 #[test]
 fn gated_swap_tracks_emptiness() {
-    let views: GatedSwap<Vec<NativeView>> = GatedSwap::from_pointee(Vec::new());
+    let printer = || {
+        Views::new(vec![NativeView {
+            nets: vec!["127.0.0.1/32".parse().unwrap()],
+            local_a: vec![(
+                ApName::from_str("printer.lan").unwrap().canonical_key(),
+                Ipv4Addr::new(192, 168, 1, 5),
+            )],
+            ..NativeView::default()
+        }])
+    };
+    let printer_for = |views: &Views| {
+        let key = ApName::from_str("printer.lan").unwrap().canonical_key();
+        let client = ClientInfo {
+            source_ip: "127.0.0.1".parse().unwrap(),
+            client_id: None,
+            transport: onetdns_core::Transport::Do53Udp,
+            authenticated: false,
+        };
+        views.a(&key, &client)
+    };
+    let views: GatedSwap<Views> = GatedSwap::from_pointee(Views::default());
     assert!(!views.present(), "빈 값은 present=false");
     assert!(
         views.load_present().is_none(),
         "비어 있으면 값을 읽지 않아야 합니다"
     );
 
-    views.store(Arc::new(vec![NativeView::default()]));
+    views.store(Arc::new(printer()));
     assert!(views.present(), "채워지면 present=true");
-    assert_eq!(views.load().len(), 1);
-    assert_eq!(views.load_present().map(|views| views.len()), Some(1));
+    assert_eq!(
+        views.load_present().and_then(|views| printer_for(&views)),
+        Some(Ipv4Addr::new(192, 168, 1, 5)),
+        "채운 값을 읽어야 합니다"
+    );
 
-    views.store(Arc::new(Vec::new()));
-    assert!(!views.present(), "다시 비우면 present=false");
+    views.store(Arc::new(Views::new(vec![NativeView {
+        nets: vec!["0.0.0.0/0".parse().unwrap()],
+        ..NativeView::default()
+    }])));
+    assert!(
+        !views.present(),
+        "이름이 없는 뷰는 아무것도 답하지 않으므로 present=false 여야 합니다"
+    );
 
-    let seeded = GatedSwap::from_pointee(vec![NativeView::default()]);
+    let seeded = GatedSwap::from_pointee(printer());
     assert!(seeded.present(), "비어 있지 않게 생성하면 처음부터 true");
 
     let policy = GatedSwap::from_pointee(onetdns_policy::PolicyEngine::default());

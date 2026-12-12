@@ -470,6 +470,55 @@ fn a_client_upstream_route_matches_its_clients_by_id_however_the_ids_were_writte
 }
 
 #[test]
+fn the_first_client_upstream_route_a_client_matches_takes_it() {
+    struct Gives(Ipv4Addr);
+    impl Resolver for Gives {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            let mut response = base_response(request);
+            let name = request.questions.first()?.name.clone();
+            response
+                .answers
+                .push(ApRecord::new(name, 300, ApRData::A(self.0)));
+            Some(response)
+        }
+    }
+    let route = |nets: &[&str], ids: &[&str], last: u8| {
+        ClientUpstream::new(
+            nets.iter().map(|net| net.parse().unwrap()).collect(),
+            ids.iter().map(|id| id.to_string()).collect(),
+            vec![format!("route-{last}")],
+            Arc::new(Gives(Ipv4Addr::new(192, 0, 2, last))),
+        )
+    };
+    let s = server("").with_client_upstreams(vec![
+        route(&[], &["MTLS:04AB"], 1),
+        route(&["127.0.0.0/8"], &[], 2),
+        route(&["127.0.0.1/32"], &[], 3),
+    ]);
+    let answer = |name: &str, auth_identity: Option<&str>| {
+        let ctx = RequestCtx {
+            transport: RtTransport::DoT,
+            auth_identity,
+            ..ctx()
+        };
+        match &s.handle(&q(name), &ctx).unwrap().answers[0].rdata {
+            ApRData::A(ip) => *ip,
+            other => panic!("A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+        }
+    };
+    assert_eq!(
+        answer("one.test", Some("mtls:04ab")),
+        Ipv4Addr::new(192, 0, 2, 1),
+        "ID 로 맞는 앞 경로가 주소로 맞는 뒤 경로보다 이겨야 합니다"
+    );
+    assert_eq!(
+        answer("two.test", None),
+        Ipv4Addr::new(192, 0, 2, 2),
+        "접두사가 더 긴 경로가 뒤에 있어도 앞 경로가 이겨야 합니다"
+    );
+}
+
+#[test]
 fn allowed_forwards_to_upstream() {
     let s = server("||blocked.test^\n");
     let resp = s.handle(&q("allowed.test"), &ctx()).unwrap();

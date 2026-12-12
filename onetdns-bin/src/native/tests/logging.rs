@@ -35,6 +35,27 @@ fn filter_noresponse_answers_nothing_and_logs_the_drop() {
 }
 
 #[test]
+fn a_failure_on_a_client_route_is_logged_as_that_route() {
+    let (recorder, stats) = querylog_recorder();
+    let s = server("")
+        .with_client_upstreams(vec![ClientUpstream::new(
+            vec!["127.0.0.1/32".parse().unwrap()],
+            vec![],
+            vec!["route".to_string()],
+            Arc::new(FixedRcode(ResponseCode::ServFail.0)),
+        )])
+        .with_recorder(Some(recorder));
+    let response = s.handle(&q("route-fail.test"), &ctx()).unwrap();
+    assert_eq!(response.header.rcode, ResponseCode::ServFail.0);
+    let event = wait_for_event(&stats, "route-fail.test.");
+    assert!(
+        event.detail.ends_with("backend=client_route"),
+        "클라이언트 경로의 실패는 그 경로의 실패로 기록되어야 합니다: {}",
+        event.detail
+    );
+}
+
+#[test]
 /// A query of a type the rule has no records for gets none, so only the detail shows the target.
 fn rewrite_log_names_the_rule_target() {
     let (recorder, stats) = querylog_recorder();

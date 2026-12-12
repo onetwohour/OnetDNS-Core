@@ -7,14 +7,13 @@
 //! cache-hit UDP queries without parsing and simple queries for this server's zones without
 //! assembly; any feature that changes the response turns them off.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::{
-    AccessControl, BlockResponse, BoundedMap, ClientIds, ClientInfo, FilterVerdict, IpNet,
+    AccessControl, BlockResponse, BoundedMap, ClientIndex, ClientInfo, FilterVerdict, IpNet,
     RateLimiter, RewriteTarget, SnapshotCell,
 };
 use onetdns_filter::{BlockEngine, SharedFilter};
@@ -34,6 +33,7 @@ mod lane;
 mod observe;
 mod query;
 mod response;
+mod views;
 
 use authority::AuthorityWirePath;
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
@@ -42,6 +42,7 @@ use response::{answer_ips, block_resp, records_resp};
 pub(crate) use response::{
     block_rcode, error_resp, local_only_negative_response, rcode_str, rdata_brief,
 };
+pub use views::{NativeView, Views};
 
 const OPT_COOKIE: u16 = 10;
 
@@ -511,7 +512,7 @@ impl Resolver for ResolverSlot {
 /// layers; otherwise matching a client alone would skip policy and this server's zones.
 pub struct ClientUpstream {
     pub nets: Vec<IpNet>,
-    pub ids: ClientIds,
+    pub ids: Vec<String>,
     pub resolver: Arc<dyn Resolver>,
     /// Separates this route's answers in the shared cache.
     upstreams: Vec<String>,
@@ -526,7 +527,7 @@ impl ClientUpstream {
     ) -> Self {
         ClientUpstream {
             nets,
-            ids: ids.into_iter().collect(),
+            ids,
             resolver,
             upstreams,
         }
@@ -541,9 +542,23 @@ impl ClientUpstream {
         upstreams.dedup();
         upstreams.join(",")
     }
+}
 
-    fn matches(&self, client: &ClientInfo) -> bool {
-        self.nets.iter().any(|n| n.contains(&client.source_ip)) || self.ids.matches(client)
+/// Client upstream routes. Of the routes a client matches, the first in the list takes it.
+#[derive(Default)]
+pub struct ClientRoutes {
+    list: Vec<ClientUpstream>,
+    index: ClientIndex,
+}
+
+impl ClientRoutes {
+    pub fn new(list: Vec<ClientUpstream>) -> Self {
+        let index = ClientIndex::new(list.iter().map(|route| (route.nets.as_slice(), &route.ids)));
+        Self { list, index }
+    }
+
+    pub fn find(&self, client: &ClientInfo) -> Option<&ClientUpstream> {
+        self.list.get(self.index.first(client)?)
     }
 }
 
@@ -797,12 +812,6 @@ pub trait GatePresence {
     fn gate_present(&self) -> bool;
 }
 
-impl GatePresence for Vec<NativeView> {
-    fn gate_present(&self) -> bool {
-        !self.is_empty()
-    }
-}
-
 impl GatePresence for onetdns_policy::PolicyEngine {
     fn gate_present(&self) -> bool {
         !self.is_empty()
@@ -925,7 +934,7 @@ pub struct NativeServer {
 
     pub backend: Arc<dyn Resolver>,
 
-    pub client_upstreams: Vec<ClientUpstream>,
+    pub client_upstreams: ClientRoutes,
 
     /// None disables it.
     reactor_lane: Option<ReactorLaneShared>,
@@ -961,7 +970,7 @@ pub struct NativeServer {
     pub journal: crate::zones::ZoneJournals,
 
     /// Per-client answer views.
-    pub views: Arc<GatedSwap<Vec<NativeView>>>,
+    pub views: Arc<GatedSwap<Views>>,
 
     /// None disables it.
     authority_wire_path: Option<AuthorityWirePath>,
@@ -987,22 +996,6 @@ pub struct AuthoritySettings {
     pub zone_signers: Vec<(ApName, crate::zones::signing::ZoneSigningCtx)>,
 }
 
-#[derive(Clone, Default)]
-/// Names answered differently for chosen clients.
-pub struct NativeView {
-    pub nets: Vec<IpNet>,
-    pub ids: ClientIds,
-
-    pub local_a: Vec<(Vec<u8>, Ipv4Addr)>,
-    pub local_aaaa: Vec<(Vec<u8>, Ipv6Addr)>,
-}
-
-impl NativeView {
-    fn matches(&self, client: &ClientInfo) -> bool {
-        self.nets.iter().any(|n| n.contains(&client.source_ip)) || self.ids.matches(client)
-    }
-}
-
 impl NativeServer {
     pub fn new(
         filter: Arc<SharedFilter>,
@@ -1016,7 +1009,7 @@ impl NativeServer {
             acl,
             rate_limiters,
             backend,
-            client_upstreams: Vec::new(),
+            client_upstreams: ClientRoutes::default(),
             reactor_lane: None,
             block_ttl: Arc::new(AtomicU32::new(block_ttl)),
             local_ttl: Arc::new(AtomicU32::new(300)),
@@ -1035,7 +1028,7 @@ impl NativeServer {
             update_notify: None,
             notify_kick: Arc::new(NotifyKick::default()),
             journal: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            views: Arc::new(GatedSwap::from_pointee(Vec::new())),
+            views: Arc::new(GatedSwap::from_pointee(Views::default())),
             authority_wire_path: None,
         }
     }
@@ -1126,7 +1119,7 @@ impl NativeServer {
         self
     }
 
-    pub fn with_views(mut self, views: Vec<NativeView>) -> Self {
+    pub fn with_views(mut self, views: Views) -> Self {
         self.views = Arc::new(GatedSwap::from_pointee(views));
         self
     }
@@ -1180,7 +1173,7 @@ impl NativeServer {
     }
 
     pub fn with_client_upstreams(mut self, client_upstreams: Vec<ClientUpstream>) -> Self {
-        self.client_upstreams = client_upstreams;
+        self.client_upstreams = ClientRoutes::new(client_upstreams);
         self
     }
 
@@ -1245,7 +1238,7 @@ impl NativeServer {
     }
 
     fn resolve_for(&self, request: &Message, client: &ClientInfo) -> ResolveOutcome {
-        if let Some(route) = self.client_upstreams.iter().find(|r| r.matches(client)) {
+        if let Some(route) = self.client_upstreams.find(client) {
             return route.resolver.resolve_outcome(request);
         }
         self.backend.resolve_outcome(request)
@@ -1260,7 +1253,7 @@ impl NativeServer {
 
     /// Recorded in the query log.
     fn resolver_mode(&self, client: &ClientInfo) -> &'static str {
-        if self.client_upstreams.iter().any(|r| r.matches(client)) {
+        if self.client_upstreams.find(client).is_some() {
             "client_route"
         } else {
             "backend"

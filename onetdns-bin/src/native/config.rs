@@ -15,8 +15,9 @@ use crate::error::BoxResult;
 use crate::zones::signing::load_zone_signer;
 use crate::{config::keys, native, resolver::layers, zones::tsig, PRODUCT_NAME};
 
-pub(crate) fn build_views(cfg: &Config) -> Result<Vec<native::NativeView>, String> {
-    cfg.views
+pub(crate) fn build_views(cfg: &Config) -> Result<native::Views, String> {
+    let views = cfg
+        .views
         .iter()
         .enumerate()
         .map(|(index, v)| {
@@ -57,7 +58,8 @@ pub(crate) fn build_views(cfg: &Config) -> Result<Vec<native::NativeView>, Strin
                 local_aaaa,
             })
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    Ok(native::Views::new(views))
 }
 
 fn build_update_policy(cfg: &Config) -> Result<Vec<native::UpdateRule>, String> {
@@ -197,7 +199,7 @@ pub(crate) struct NativeHotState {
     /// Also carries the fast-path gates and the chain generation.
     pub(crate) features: Arc<native::NativeFeatureSwap>,
     pub(crate) policy: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
-    pub(crate) views: Arc<native::GatedSwap<Vec<native::NativeView>>>,
+    pub(crate) views: Arc<native::GatedSwap<native::Views>>,
     pub(crate) block_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_ttl: Arc<std::sync::atomic::AtomicU32>,
     pub(crate) local_only_names: Arc<layers::LocalOnlyNames>,

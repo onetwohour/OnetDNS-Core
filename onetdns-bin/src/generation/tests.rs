@@ -1004,3 +1004,96 @@ fn client_routes_make_chain_changes_announce_a_restart() {
     server.join().unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+/// The fast paths answer from the shared cache before any view is asked, so a view that lists
+/// names must close them, at start and after a hot apply. Another client caches the name first:
+/// with nothing cached, a fast path left open would miss and the view would answer anyway.
+fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
+    use crate::testing::{ask_udp_from, upstream_answering};
+    use std::net::Ipv4Addr;
+
+    let dns = tcp_udp_test_listeners().2;
+    let control = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let upstream = upstream_answering(Ipv4Addr::new(7, 7, 7, 7));
+    let root = std::env::temp_dir().join(format!(
+        "onetdns-view-cache-{}-{}",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("OnetDNS.toml");
+    let view = |address: &str| {
+        format!(
+            "views = [{{ name = \"lab\", clients = [\"127.0.0.2/32\"], \
+             local_a = [[\"printer.test\", \"{address}\"]] }}]\n"
+        )
+    };
+    let text = format!(
+        "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://{upstream}\"]\n\
+             release_check = false\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n\
+             {}",
+        view("192.168.1.5")
+    );
+    std::fs::write(&path, &text).unwrap();
+    let cfg = Config::from_toml_str(&text).unwrap();
+
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let ready = ready.clone();
+        let stop = stop.clone();
+        let path = path.clone();
+        std::thread::spawn(move || {
+            serve(
+                cfg,
+                Some(onetdns_core::SecretString::from(text)),
+                Some(path),
+                Default::default(),
+                Some(stop),
+                Some(Box::new(move || {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                })),
+            )
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(std::time::Instant::now() < deadline, "server did not start");
+        assert!(!server.is_finished(), "server stopped before it was ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let check = |stage: &str, view_address: Ipv4Addr, id: u16| {
+        let ask = |source: Ipv4Addr, id: u16| {
+            ask_udp_from(source, dns, id, "printer.test").unwrap_or_else(|error| panic!("{error}"))
+        };
+        assert_eq!(
+            ask(Ipv4Addr::new(127, 0, 0, 1), id),
+            Ipv4Addr::new(7, 7, 7, 7),
+            "{stage}: 대조군이 무효입니다: 뷰 밖의 클라이언트는 업스트림의 답을 받아야 합니다"
+        );
+        assert_eq!(
+            ask(Ipv4Addr::new(127, 0, 0, 2), id + 1),
+            view_address,
+            "{stage}: 다른 클라이언트가 캐시에 넣은 이름이라도 뷰가 맡은 클라이언트는 뷰의 주소를 받아야 합니다"
+        );
+    };
+    check("시작", Ipv4Addr::new(192, 168, 1, 5), 1);
+    let applied = control_request(control, "POST", "/v1/config/apply", &view("192.168.1.6"));
+    assert!(applied.contains("\"mode\":\"hot_reload\""), "{applied}");
+    check("핫 적용", Ipv4Addr::new(192, 168, 1, 6), 3);
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    server.join().unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

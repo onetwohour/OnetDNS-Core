@@ -478,7 +478,7 @@ fn query_policy_block_answers_with_the_configured_block_response() {
 
 #[test]
 fn view_local_overrides_for_matching_client() {
-    let s = server("").with_views(vec![NativeView {
+    let s = server("").with_views(Views::new(vec![NativeView {
         nets: vec!["127.0.0.1/32".parse().unwrap()],
         ids: Default::default(),
         local_a: vec![(
@@ -486,7 +486,7 @@ fn view_local_overrides_for_matching_client() {
             Ipv4Addr::new(192, 168, 1, 5),
         )],
         local_aaaa: vec![],
-    }]);
+    }]));
     s.local_ttl.store(27, Ordering::Release);
 
     let resp = s.handle(&q("printer.lan"), &ctx()).unwrap();
@@ -511,14 +511,44 @@ fn view_local_overrides_for_matching_client() {
 }
 
 #[test]
+fn a_view_answers_only_address_queries() {
+    let s = server("").with_views(Views::new(vec![NativeView {
+        nets: vec!["127.0.0.1/32".parse().unwrap()],
+        local_aaaa: vec![(
+            ApName::from_str("nas.lan").unwrap().canonical_key(),
+            "fd00::5".parse().unwrap(),
+        )],
+        ..NativeView::default()
+    }]));
+    let ask = |qtype| {
+        s.handle(
+            &Message::query(1, ApName::from_str("nas.lan").unwrap(), qtype),
+            &ctx(),
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        ask(RecordType::AAAA).answers[0].rdata,
+        ApRData::Aaaa(ip) if ip == "fd00::5".parse::<Ipv6Addr>().unwrap()
+    ));
+    assert!(
+        !ask(RecordType::MX)
+            .answers
+            .iter()
+            .any(|record| matches!(record.rdata, ApRData::Aaaa(_))),
+        "뷰는 주소가 아닌 질의에 주소로 답하지 않아야 합니다"
+    );
+}
+
+#[test]
 fn view_local_key_preserves_raw_name_octets() {
     let configured = ApName::from_str("�").unwrap();
-    let s = server("").with_views(vec![NativeView {
+    let s = server("").with_views(Views::new(vec![NativeView {
         nets: vec!["127.0.0.1/32".parse().unwrap()],
         ids: Default::default(),
         local_a: vec![(configured.canonical_key(), Ipv4Addr::new(192, 168, 1, 5))],
         local_aaaa: vec![],
-    }]);
+    }]));
 
     let configured_query = Message::query(1, configured, RecordType::A);
     let configured_response = s.handle(&configured_query, &ctx()).unwrap();

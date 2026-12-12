@@ -112,7 +112,17 @@ fn failed_at(step: &'static str) -> impl Fn(std::io::Error) -> String {
 }
 
 pub(crate) fn ask_udp(server: SocketAddr, id: u16, name: &str) -> Result<Ipv4Addr, String> {
-    let client = UdpSocket::bind("127.0.0.1:0").map_err(failed_at("바인드"))?;
+    ask_udp_from(Ipv4Addr::LOCALHOST, server, id, name)
+}
+
+/// Asks from `source`, so one host can be several clients: all of 127.0.0.0/8 is loopback.
+pub(crate) fn ask_udp_from(
+    source: Ipv4Addr,
+    server: SocketAddr,
+    id: u16,
+    name: &str,
+) -> Result<Ipv4Addr, String> {
+    let client = UdpSocket::bind((source, 0)).map_err(failed_at("바인드"))?;
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(failed_at("제한 시간 설정"))?;

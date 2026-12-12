@@ -171,7 +171,7 @@ struct Prepared {
     /// `None` until the query handler exists.
     native: Option<native::NativeFeatures>,
     policy: Option<Arc<onetdns_policy::PolicyEngine>>,
-    views: Option<Vec<native::NativeView>>,
+    views: Option<native::Views>,
     users: Option<Vec<onetdns_control::UserCred>>,
     /// Taken by `run_effects`.
     authority: Option<PreparedAuthority>,

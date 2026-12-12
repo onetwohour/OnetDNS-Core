@@ -914,7 +914,9 @@ mod tests {
             upstreams: vec!["192.0.2.53".to_string()],
             ..Default::default()
         });
-        let routes = build_client_upstream_routes(&cfg, Duration::from_secs(1)).unwrap();
+        let routes = native::ClientRoutes::new(
+            build_client_upstream_routes(&cfg, Duration::from_secs(1)).unwrap(),
+        );
         let device = |mac: [u8; 6]| ClientInfo {
             source_ip: "198.51.100.1".parse().unwrap(),
             client_id: Some(ClientId::Mac(MacText::new(mac))),
@@ -922,15 +924,15 @@ mod tests {
             authenticated: false,
         };
         assert!(
-            routes[0]
-                .ids
-                .matches(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
+            routes
+                .find(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]))
+                .is_some(),
             "프로필에 적은 MAC 의 장치는 그 프로필의 업스트림으로 가야 합니다"
         );
         assert!(
-            !routes[0]
-                .ids
-                .matches(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10])),
+            routes
+                .find(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10]))
+                .is_none(),
             "대조군이 무효입니다: 다른 장치는 그 프로필의 업스트림으로 가지 않아야 합니다"
         );
     }

@@ -13,6 +13,7 @@ use crate::native::config::{
     build_authority_settings, build_native_features, build_views, evaluate_lane_gates,
     recursion_offered_by, LaneFacts, NativeHotState,
 };
+use crate::native::GatePresence;
 use crate::resolver::upstream::build_client_upstream_routes;
 use crate::threads::JobGroup;
 use crate::zones::ZoneState;
@@ -156,7 +157,7 @@ pub(super) fn build_native_server(
     });
 
     let lane_facts = LaneFacts {
-        views_present: !views.is_empty(),
+        views_present: views.gate_present(),
         policy_present: policy_engine.present(),
     };
     let lane_gates = evaluate_lane_gates(cfg, &lane_facts);
