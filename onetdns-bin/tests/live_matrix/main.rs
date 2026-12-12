@@ -189,6 +189,9 @@ fn run_matrix(mode: Mode) {
                 }
             }
         }
+        if !row_failures.is_empty() {
+            server.settle_log();
+        }
         row_failures.extend(
             unexpected_lines(&server.log_text())
                 .into_iter()

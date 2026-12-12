@@ -124,6 +124,22 @@ impl Server {
         after[after.len().saturating_sub(count)..].join("\n")
     }
 
+    /// Waits until nothing new has been logged for a second, for at most five, so a failure's
+    /// report has what the server wrote just before it, such as a panic or the supervisor
+    /// restarting the service.
+    pub fn settle_log(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = self.log_lines();
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_secs(1));
+            let now = self.log_lines();
+            if now == seen {
+                return;
+            }
+            seen = now;
+        }
+    }
+
     /// `server.ready` is an INFO event, so under a quieter `log_level` the listeners are asked
     /// instead.
     pub fn wait_ready(&mut self, cfg: &Config) -> Result<(), String> {
