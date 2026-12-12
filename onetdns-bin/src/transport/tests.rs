@@ -116,6 +116,55 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
 }
 
 #[test]
+/// Listeners that stopped reading are drained only once the connections they accepted have closed.
+fn stopped_listeners_are_drained_once_their_connections_close() {
+    use std::io::{Read, Write};
+    let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let addr = udp.local_addr().unwrap();
+    let Ok(tcp) = TcpListener::bind(addr) else {
+        return;
+    };
+    let mut pool = SocketPool::default();
+    pool.put(SocketRole::Do53, addr, ListeningSocket::Udp(udp));
+    pool.put(SocketRole::Do53, addr, ListeningSocket::Tcp(tcp));
+    let cfg = Config {
+        listen: vec![addr],
+        workers: 2,
+        ..Config::default()
+    };
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    generation.open(&cfg, pool);
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let wire = crate::testing::query(1, "drain.handover.test");
+    let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&wire);
+    stream.write_all(&framed).unwrap();
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).unwrap();
+    stream
+        .read_exact(&mut vec![0u8; usize::from(u16::from_be_bytes(len))])
+        .unwrap();
+    // Half a length prefix: a request has started, so the connection does not close when idle.
+    stream.write_all(&[0]).unwrap();
+
+    generation.set.stop_reading();
+    assert!(
+        !generation.set.drained(),
+        "수락한 연결이 열려 있는 동안에는 다 비웠다고 알리지 않아야 합니다"
+    );
+    drop(stream);
+    crate::testing::wait_until(
+        "수락한 연결이 닫히면 다 비웠다고 알려야 합니다",
+        || generation.set.drained(),
+    );
+    generation.close();
+}
+
+#[test]
 /// When another service holds the port, the error alone points at the config, especially for a
 /// wildcard address that is blocked while every specific address is free. The message must name
 /// a command to find the holder and mention binding a specific address instead.

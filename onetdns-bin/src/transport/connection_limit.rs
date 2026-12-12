@@ -600,6 +600,13 @@ impl EncryptedTcpListener {
         }
         self.socket = None;
     }
+
+    /// After `stop_reading`, whether every connection this listener accepted has ended.
+    pub(crate) fn drained(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
 }
 
 impl Drop for EncryptedTcpListener {

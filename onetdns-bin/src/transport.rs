@@ -590,6 +590,26 @@ impl ListenerSet {
         }
     }
 
+    /// After `stop_reading`, whether every connection the listeners accepted has ended. QUIC
+    /// listeners end theirs before they stop reading.
+    pub(crate) fn drained(&self) -> bool {
+        self.plain
+            .lock_recover()
+            .iter()
+            .all(|(_, server)| server.drained())
+            && [&self.dot, &self.doh].iter().all(|listeners| {
+                listeners
+                    .lock_recover()
+                    .iter()
+                    .all(|(_, listener)| listener.drained())
+            })
+            && self
+                .dnscrypt
+                .lock_recover()
+                .iter()
+                .all(|listener| listener.tcp.drained())
+    }
+
     /// QUIC connection state lives in this process, so a successor reads these sockets only after
     /// this returns. Every QUIC listener drains at the same time.
     pub(crate) fn stop_reading_quic(&self) {

@@ -581,6 +581,11 @@ impl Server {
         self.sockets = ServerSockets::default();
     }
 
+    /// After `stop_reading`, whether every TCP connection this server accepted has closed.
+    pub fn drained(&self) -> bool {
+        self.workers.connections.iter().all(JoinHandle::is_finished)
+    }
+
     /// Joining is required: otherwise a worker still alive holds the port when the next generation
     /// binds it.
     fn stop(&mut self) {

@@ -542,11 +542,26 @@ impl Handoff {
             .map_err(|error| error.to_string())?;
         expect(link, FromSuccessor::Reading, abort)?;
         self.listeners.stop_reading();
+        self.wait_for_drain(link, abort)?;
+        self.listeners.close_all();
         self.exclusive.release(cfg);
         *released = true;
         link.send(FromPredecessor::Released(self.carry_out()))
             .map_err(|error| error.to_string())?;
         expect(link, FromSuccessor::Ready, abort)
+    }
+
+    /// Waits, at most DRAIN_LIMIT, until the connections this generation accepted have ended, so
+    /// the statistics it hands over count what they answered. Fails as soon as the successor ends,
+    /// so this generation serves again without waiting the drain out.
+    fn wait_for_drain(&self, link: &SuccessorLink, abort: &dyn Fn() -> bool) -> Result<(), String> {
+        let until = Instant::now() + onetdns_core::tcp::DRAIN_LIMIT;
+        match link.recv(until, &|| abort() || self.listeners.drained()) {
+            Err(LinkError::TimedOut) => Ok(()),
+            Err(LinkError::Aborted) if !abort() => Ok(()),
+            Ok(_) => Err(OUT_OF_ORDER.to_string()),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Exports the statistics, which counts everything still queued, then stops saving them, which

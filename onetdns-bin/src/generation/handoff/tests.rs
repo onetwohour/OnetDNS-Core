@@ -257,7 +257,8 @@ fn a_failed_successor_hands_the_service_back() {
 /// connection to drain.
 struct AskingConnection {
     stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<()>,
+    /// Ends with how many answers the connection got.
+    thread: std::thread::JoinHandle<u64>,
 }
 
 impl AskingConnection {
@@ -281,47 +282,59 @@ impl AskingConnection {
         let thread = {
             let stop = stop.clone();
             std::thread::spawn(move || {
+                let mut answered = 1;
                 let mut id = 0u16;
                 while !stop.load(Ordering::Acquire) {
                     id = id.wrapping_add(1);
                     if ask(id).is_err() {
                         break;
                     }
+                    answered += 1;
                     std::thread::sleep(PACE);
                 }
+                answered
             })
         };
         Self { stop, thread }
     }
 
-    fn close(self) {
+    /// How many answers the connection got.
+    fn close(self) -> u64 {
         self.stop.store(true, Ordering::Release);
-        self.thread.join().unwrap();
+        self.thread.join().unwrap()
     }
 }
 
 #[test]
-/// When the handoff fails, the running generation listens again before the connections it is
-/// draining end, so a busy one does not leave UDP unanswered meanwhile.
+/// The successor ends while the running generation waits for its connections to drain. The
+/// running generation listens again at once, so a busy connection does not leave UDP unanswered
+/// for the rest of the drain.
 fn a_failed_handoff_serves_again_before_its_connections_drain() {
     let _serial = one_at_a_time();
-    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let dns = dns_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
     let asking = AskingConnection::open(dns);
 
-    let failing = format!("control_listen = \"{}\"\n", busy.local_addr().unwrap());
     let new = start_successor(
-        config(dns, NEW_ANSWER, &failing),
+        config(dns, NEW_ANSWER, ""),
         None,
         &old_links,
         crate::generation::ServeShared::default(),
     );
-    wait_until("the successor did not end", || new.thread.is_finished());
+    // Once the successor reads the sockets, the running generation drains the busy connection.
+    wait_until(
+        "새 세대가 소켓을 넘겨받아 답해야 합니다",
+        || crate::testing::ask_udp(dns, 1, "q1.handover.test") == Ok(NEW_ANSWER),
+    );
+    new.stop.store(true, Ordering::SeqCst);
+    wait_until(
+        "멈추라는 신호를 받은 새 세대는 끝나야 합니다",
+        || new.thread.is_finished(),
+    );
     let asked = Instant::now();
-    let answer = crate::testing::ask_udp(dns, 1, "q1.handover.test");
+    let answer = crate::testing::ask_udp(dns, 2, "q2.handover.test");
     let waited = asked.elapsed();
 
     asking.close();
@@ -336,6 +349,70 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
         waited < onetdns_core::tcp::DRAIN_LIMIT / 2,
         "the running generation answered only after {waited:?}"
     );
+}
+
+#[test]
+/// A connection the running generation accepted goes on answering during the handoff. The running
+/// generation hands its statistics over only once that connection has ended, so the successor
+/// counts those answers too.
+fn the_successor_counts_what_the_draining_connections_answer() {
+    let _serial = one_at_a_time();
+    // Without a statistics file or a management listener nothing is counted.
+    let dir = std::env::temp_dir().join(format!(
+        "onetdns-handoff-drain-{}-{}",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let counting = format!(
+        "stats_file = \"{}\"\n",
+        dir.join("stats.json")
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    );
+    let dns = dns_addr();
+    let old_shared = crate::generation::ServeShared::default();
+    let old_links = old_shared.links.clone();
+    let old = start_serving(config(dns, OLD_ANSWER, &counting), None, old_shared);
+    let asking = AskingConnection::open(dns);
+
+    let new_shared = crate::generation::ServeShared::default();
+    let new = start_successor(
+        config(dns, NEW_ANSWER, &counting),
+        None,
+        &old_links,
+        new_shared.clone(),
+    );
+    wait_until("새 세대가 통계를 열어야 합니다", || {
+        new_shared.metrics.lock_recover().is_some()
+    });
+    let (_, stats) = new_shared.metrics.lock_recover().clone().unwrap();
+    // Nothing asks the successor, so what it counts is what the running generation handed over.
+    wait_until(
+        "실행 중인 세대가 통계를 넘겨야 합니다",
+        || stats.metrics.snapshot().total > 0,
+    );
+    // Had the statistics left before the connection ended, the answers from here on would go
+    // uncounted.
+    std::thread::sleep(PACE * 5);
+    let answered = asking.close();
+    wait_until("통계를 넘긴 세대는 끝나야 합니다", || {
+        old.thread.is_finished()
+    });
+    old.thread
+        .join()
+        .unwrap()
+        .expect("the running generation failed");
+    assert_eq!(
+        stats.metrics.snapshot().total,
+        answered,
+        "인계하는 동안 이미 맺은 연결이 답한 질의도 새 세대가 세어야 합니다"
+    );
+
+    new.stop.store(true, Ordering::SeqCst);
+    new.thread.join().unwrap().expect("the successor failed");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
