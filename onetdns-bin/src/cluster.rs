@@ -424,15 +424,21 @@ pub(crate) fn raft_restart(
 }
 
 /// Rejects per-node settings: replicating them would give every node the same secret or overlapping
-/// identities.
+/// identities. Anything but the exact name of a shared setting is rejected too, since a key that is
+/// not a setting name can carry text that sets a per-node one.
 pub(crate) fn validate_raft_patch_scope(value: &onetdns_core::json::Json) -> Result<(), String> {
     let onetdns_core::json::Json::Obj(pairs) = value else {
         return Err("A configuration change sent through Raft must be a JSON object".to_string());
     };
-    if let Some((key, _)) = pairs.iter().find(|(key, _)| keys::node_local(key)) {
-        return Err(format!(
-            "{key} is a per-node setting and cannot be replicated through Raft; set it on each node"
-        ));
+    for (key, _) in pairs {
+        if keys::node_local(key) {
+            return Err(format!(
+                "{key} is a per-node setting and cannot be replicated through Raft; set it on each node"
+            ));
+        }
+        if !keys::shared(key) {
+            return Err(format!("{key:?} is not a setting the cluster shares"));
+        }
     }
     Ok(())
 }
@@ -620,8 +626,6 @@ pub(crate) fn cluster_routed_write(
 
 const RAFT_CONFIG_SNAPSHOT_MAGIC: &[u8; 12] = b"ONETCFGSNAP1";
 
-const MAX_RAFT_SNAPSHOT_KEYS: usize = 1_024;
-
 #[derive(Default)]
 struct RaftConfigSnapshot {
     values: std::collections::BTreeMap<String, onetdns_core::json::Json>,
@@ -645,17 +649,16 @@ impl RaftConfigSnapshot {
     /// An empty state encodes too: a log of only new leaders' empty entries still comes due for a
     /// snapshot.
     fn encode(&self) -> Result<Vec<u8>, String> {
-        if self.values.len() > MAX_RAFT_SNAPSHOT_KEYS {
+        if self.values.len() > MAX_RAFT_KEYS {
             return Err("Raft configuration snapshot has too many entries".into());
         }
         let mut out = Vec::new();
         out.extend_from_slice(RAFT_CONFIG_SNAPSHOT_MAGIC);
         out.extend_from_slice(&(self.values.len() as u32).to_be_bytes());
         for (key, value) in &self.values {
-            if key.is_empty() || key.len() > 128 || key.len() > u16::MAX as usize {
-                return Err("Raft configuration snapshot has an invalid key".into());
-            }
-            out.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            let len = u16::try_from(key.len())
+                .map_err(|_| "Raft configuration snapshot key is too long")?;
+            out.extend_from_slice(&len.to_be_bytes());
             out.extend_from_slice(key.as_bytes());
             encode_raft_snapshot_value(value, &mut out, 0)?;
             if out.len() > onetdns_cluster::raft::MAX_SNAPSHOT_BYTES {
@@ -674,15 +677,12 @@ impl RaftConfigSnapshot {
         }
         let mut pos = RAFT_CONFIG_SNAPSHOT_MAGIC.len();
         let count = raft_snapshot_take_u32(bytes, &mut pos)? as usize;
-        if count > MAX_RAFT_SNAPSHOT_KEYS {
+        if count > MAX_RAFT_KEYS {
             return Err("Raft configuration snapshot has too many entries".into());
         }
         let mut values = std::collections::BTreeMap::new();
         for _ in 0..count {
             let key_len = raft_snapshot_take_u16(bytes, &mut pos)? as usize;
-            if key_len == 0 || key_len > 128 {
-                return Err("Raft configuration snapshot has an invalid key length".into());
-            }
             let key = std::str::from_utf8(raft_snapshot_take(bytes, &mut pos, key_len)?)
                 .map_err(|_| "Raft configuration snapshot key is not UTF-8")?
                 .to_string();
@@ -878,15 +878,15 @@ pub(crate) fn parse_cluster_proposal(body: &str) -> Result<onetdns_core::json::J
     let onetdns_core::json::Json::Obj(entries) = &patch else {
         return Err("The patch in a Raft configuration change must be an object".into());
     };
-    if entries.is_empty() || entries.len() > MAX_RAFT_COMMAND_KEYS {
+    if entries.is_empty() || entries.len() > MAX_RAFT_KEYS {
         return Err("A Raft configuration change has too many or too few entries".into());
     }
     Ok(patch)
 }
 
-/// A change names each shared key at most once: JSON refuses a repeated key and the config an
-/// unknown one.
-const MAX_RAFT_COMMAND_KEYS: usize = keys::SHARED.count;
+/// A change names each shared setting at most once: JSON refuses a repeated key and the scope
+/// check any other name. The agreed state merges changes by key, so it holds no more.
+const MAX_RAFT_KEYS: usize = keys::SHARED.count;
 
 /// The longest change that can apply. Applying writes each value as a `key = value` line, never
 /// shorter than the `"key":value,` the command carries, so the values fit in the config file's
@@ -894,7 +894,7 @@ const MAX_RAFT_COMMAND_KEYS: usize = keys::SHARED.count;
 const MAX_RAFT_COMMAND_BYTES: usize = onetdns_config::MAX_CONFIG_BYTES
     + r#"{"patch":{}}"#.len()
     + keys::SHARED.name_bytes
-    + MAX_RAFT_COMMAND_KEYS * r#""":null,"#.len();
+    + MAX_RAFT_KEYS * r#""":null,"#.len();
 
 /// The entry a patch goes into the log as, in the form `MAX_RAFT_COMMAND_BYTES` counts.
 fn raft_command(patch: onetdns_core::json::Json) -> Vec<u8> {
@@ -919,13 +919,14 @@ fn decode_raft_command_patch(
     let patch_value = json
         .get("patch")
         .ok_or_else(|| "The Raft configuration change has no patch object".to_string())?;
-    validate_raft_patch_scope(patch_value)?;
     let onetdns_core::json::Json::Obj(patch) = patch_value else {
         return Err("The Raft configuration change has no patch object".into());
     };
-    if patch.is_empty() || patch.len() > MAX_RAFT_COMMAND_KEYS {
+    // Counted before the scope check, so a long patch costs no key lookups.
+    if patch.is_empty() || patch.len() > MAX_RAFT_KEYS {
         return Err("A Raft configuration change has too many or too few entries".into());
     }
+    validate_raft_patch_scope(patch_value)?;
     let mut patch = patch.clone();
     materialize_mode_acl_patch(&mut patch)?;
     Ok(patch)
@@ -937,9 +938,6 @@ fn raft_patch_edit(
 ) -> Result<String, String> {
     let mut output = text.to_string();
     for (key, value) in patch {
-        if key.is_empty() || key.len() > 128 {
-            return Err("Raft configuration key length is out of range".into());
-        }
         output = match value {
             // null is agreement to delete the key; writing an empty value would not restore the
             // default.
@@ -972,7 +970,7 @@ fn apply_raft_patch_locked(
     context: &RaftApplyContext,
     patch: &[(String, onetdns_core::json::Json)],
 ) -> Result<(), String> {
-    if patch.is_empty() || patch.len() > MAX_RAFT_SNAPSHOT_KEYS {
+    if patch.is_empty() || patch.len() > MAX_RAFT_KEYS {
         return Err("Raft configuration state has too many or too few entries".into());
     }
     validate_raft_patch_scope(&onetdns_core::json::Json::Obj(patch.to_vec()))?;

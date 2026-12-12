@@ -147,7 +147,7 @@ fn the_longest_change_that_applies_fits_in_an_entry() {
             .collect();
         let rule = Json::Str("x".repeat(rule_len));
         patch.push(("block_rules".to_string(), Json::Arr(vec![rule])));
-        assert_eq!(patch.len(), MAX_RAFT_COMMAND_KEYS);
+        assert_eq!(patch.len(), MAX_RAFT_KEYS);
         raft_command(Json::Obj(patch))
     };
     let filled = onetdns_config::MAX_CONFIG_BYTES - "block_rules = [\"\"]\n".len();
@@ -162,7 +162,7 @@ fn the_longest_change_that_applies_fits_in_an_entry() {
     assert!(context.config_after(&change(filled + 1)).is_err());
 
     let mut too_many = vec![("cache_size".to_string(), Json::Num(1.0))];
-    too_many.extend((0..MAX_RAFT_COMMAND_KEYS).map(|n| (format!("key{n}"), Json::Null)));
+    too_many.extend((0..MAX_RAFT_KEYS).map(|n| (format!("key{n}"), Json::Null)));
     assert!(
         decode_raft_command_patch(&raft_command(Json::Obj(too_many))).is_err(),
         "공유 키보다 많은 키를 댄 항목을 받아들였습니다"
@@ -285,6 +285,26 @@ fn a_long_array_of_short_values_replicates() {
 }
 
 #[test]
+/// A key that is not a setting name could end its line in the config file and set a per-node
+/// setting on every node.
+fn only_shared_setting_names_replicate() {
+    use onetdns_core::json::Json;
+    let (file_path, context) = applying_to_file("raft-names", "blocked_response_ttl = 10\n");
+    let listen = Json::Arr(vec![Json::Str("127.0.0.1:5353".to_string())]);
+    for key in ["cache_size = 1\nlisten", "Cache_Size", "no_such_setting"] {
+        let entry = raft_command(Json::Obj(vec![(key.to_string(), listen.clone())]));
+        assert!(context.config_after(&entry).is_err(), "{key:?}");
+        let mut state = RaftConfigSnapshot::default();
+        state.merge(vec![(key.to_string(), listen.clone())]);
+        assert!(
+            RaftConfigSnapshot::decode(&state.encode().unwrap()).is_err(),
+            "{key:?}"
+        );
+    }
+    std::fs::remove_file(file_path).unwrap();
+}
+
+#[test]
 fn snapshot_tables_reject_duplicate_keys() {
     let table = |second: &[u8]| {
         let mut bytes = vec![6];
@@ -373,7 +393,7 @@ fn cluster_proposal_accepts_only_the_current_patch_envelope() {
     ] {
         assert!(parse_cluster_proposal(invalid).is_err(), "{invalid}");
     }
-    let keys = (0..=MAX_RAFT_COMMAND_KEYS)
+    let keys = (0..=MAX_RAFT_KEYS)
         .map(|n| (format!("key{n}"), onetdns_core::json::Json::Null))
         .collect();
     let too_many = raft_command(onetdns_core::json::Json::Obj(keys));

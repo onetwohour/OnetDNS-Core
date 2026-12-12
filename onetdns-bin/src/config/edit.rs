@@ -132,9 +132,21 @@ fn drop_config_tables(text: &str, key: &str) -> Result<String, String> {
     Ok(splice_config_edits(text, cuts))
 }
 
+/// Whether TOML reads `key` unquoted as exactly this key.
+fn bare_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
 /// Replaces the top-level value, or adds it before the first table header when absent, since a
-/// key after a header would belong to that table.
+/// key after a header would belong to that table. Only a bare key is written: other text could end
+/// the line and set another key.
 pub(crate) fn rewrite_config_kv(text: &str, key: &str, rhs: &str) -> Result<String, String> {
+    if !bare_key(key) {
+        return Err(format!("{key:?} is not a setting name"));
+    }
     let text = &drop_config_tables(text, key)?;
     let entries = onetdns_config::toml::top_entries(text)?;
     let line = format!("{key} = {rhs}\n");
@@ -569,11 +581,11 @@ pub(crate) fn json_to_raft_toml_literal(
         Json::Obj(fields) => {
             let mut parts = Vec::with_capacity(fields.len());
             for (key, value) in fields {
-                let bare = !key.is_empty()
-                    && key
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
-                let key = if bare { key.clone() } else { toml_quote(key) };
+                let key = if bare_key(key) {
+                    key.clone()
+                } else {
+                    toml_quote(key)
+                };
                 parts.push(format!(
                     "{key} = {}",
                     json_to_raft_toml_literal(value, depth + 1)?
@@ -1057,6 +1069,15 @@ mod tests {
         assert!(!out.contains("a]b.txt"), "기존 배열 완전 제거");
         assert!(!out.contains("c.txt"));
         assert!(out.contains("upstreams = [\"1.1.1.1\"]"), "다른 키 보존");
+    }
+
+    #[test]
+    fn only_setting_names_are_written() {
+        for key in ["cache_size = 1\nlisten", "cache size", ""] {
+            assert!(rewrite_config_kv("", key, "1").is_err(), "{key:?}");
+        }
+        let out = rewrite_config_kv("", "cache_size", "1").unwrap();
+        assert!(out.contains("cache_size = 1\n"), "{out:?}");
     }
 
     #[test]

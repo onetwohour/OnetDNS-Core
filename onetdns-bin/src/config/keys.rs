@@ -285,6 +285,11 @@ pub(crate) fn node_local(name: &str) -> bool {
     spec(&name.to_ascii_lowercase()).is_some_and(|spec| spec.scope == Scope::Node)
 }
 
+/// Exact names only: config keys are case-sensitive, so no other spelling names the setting.
+pub(crate) fn shared(name: &str) -> bool {
+    spec(name).is_some_and(|spec| spec.scope == Scope::Shared)
+}
+
 /// The keys the cluster replicates: how many, and how long their names are together.
 pub(crate) struct SharedKeys {
     pub(crate) count: usize,
