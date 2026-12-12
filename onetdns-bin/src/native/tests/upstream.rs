@@ -88,7 +88,7 @@ fn the_forward_backend_does_not_echo_the_upstream_authoritative_bit() {
     };
     assert!(
         !response.header.authoritative,
-        "업스트림의 권한 표시를 그대로 되울렸습니다"
+        "업스트림 응답의 AA 플래그를 그대로 전달하지 않아야 합니다"
     );
     assert!(!response.header.authentic_data);
 }

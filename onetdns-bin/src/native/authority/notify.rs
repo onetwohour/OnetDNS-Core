@@ -212,24 +212,24 @@ mod tests {
         kick.push(&zone("early.test"));
         assert!(
             !rang(&bell, Duration::ZERO),
-            "종을 두기 전의 push 가 종을 울렸습니다"
+            "Bell 주소를 맡기기 전에 들어온 push 는 작업을 깨우지 않아야 합니다"
         );
         assert_eq!(
             kick.take(bell.addr()),
             HashSet::from([zone("early.test")]),
-            "종을 두기 전에 들어온 영역도 가져가야 합니다"
+            "Bell 주소를 맡기기 전에 들어온 영역도 가져가야 합니다"
         );
 
         kick.push(&zone("First.TEST"));
         assert!(
             rang(&bell, Duration::from_secs(5)),
-            "종을 둔 뒤의 첫 push 가 종을 울리지 않았습니다"
+            "Bell 주소를 맡긴 뒤의 첫 push 는 작업을 깨워야 합니다"
         );
         kick.push(&zone("second.test"));
         kick.push(&zone("first.test"));
         assert!(
             !rang(&bell, Duration::from_millis(50)),
-            "가져가기 전에 다시 울려 대기를 헛되이 깨웠습니다"
+            "가져가기 전에 다시 들어온 push 는 작업을 또 깨우지 않아야 합니다"
         );
         assert_eq!(
             kick.take(bell.addr()),
