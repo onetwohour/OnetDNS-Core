@@ -30,7 +30,8 @@ const CHUNK_HEADER: usize = 24;
 const ENTRY_FIXED: usize = 80;
 /// Appends are cut into chunks of about this size.
 const CHUNK_TARGET: usize = 64 * 1024;
-/// A block is sealed into the index once its chunks reach this size.
+/// A block is sealed when its chunks reach this size or the next chunk would take it over. Filters
+/// are capped at `BLOOM_MAX`, so a bigger block would pass more searches it cannot match.
 const BLOCK_TARGET: u64 = 64 * 1024;
 /// Anything longer is not a chunk this store wrote.
 const MAX_CHUNK: usize = 1 << 20;
@@ -517,6 +518,15 @@ impl SegmentFiles {
         records: &[RecordView<'_>],
         chunk_len: u64,
     ) -> io::Result<()> {
+        let ended = if self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.len + chunk_len > BLOCK_TARGET)
+        {
+            self.seal()
+        } else {
+            Ok(())
+        };
         let key = self.header.key;
         let offset = self.data_len;
         let open = self.open.get_or_insert_with(|| OpenBlock {
@@ -531,6 +541,8 @@ impl SegmentFiles {
         }
         open.len += chunk_len;
         self.data_len += chunk_len;
+        // The chunk is in the data file either way, so it is indexed before a failed seal is reported.
+        ended?;
         if open.len >= BLOCK_TARGET {
             self.seal()?;
         }

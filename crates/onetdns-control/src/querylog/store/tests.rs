@@ -221,10 +221,36 @@ fn an_index_that_does_not_fit_is_rebuilt_from_the_data() {
 }
 
 #[test]
-fn filters_match_and_unmatched_blocks_are_not_read() {
-    let dir = Dir::new("filters");
+fn blocks_stay_within_the_target_however_records_arrive() {
+    let dir = Dir::new("blocks");
     let mut store = open(&dir, unlimited());
     append(&mut store, 5000);
+    for _ in 0..300 {
+        append(&mut store, 7);
+    }
+    let catalog = store.catalog.load();
+    let sealed = &catalog.segments[0].sealed;
+    for block in sealed.iter() {
+        assert!(
+            block.len <= BLOCK_TARGET + CHUNK_HEADER as u64,
+            "블록이 목표 크기를 넘었다: {}",
+            block.len
+        );
+    }
+    assert!(
+        sealed.len() >= 6,
+        "블록이 봉인되지 않았다: {}",
+        sealed.len()
+    );
+}
+
+#[test]
+fn filters_match_and_unmatched_blocks_are_not_read() {
+    // Many blocks, so the few a filter lets through by chance stay far from half the data.
+    const RECORDS: u64 = 20_000;
+    let dir = Dir::new("filters");
+    let mut store = open(&dir, unlimited());
+    append(&mut store, RECORDS);
     let total = store.catalog.load().segments[0].data_len;
 
     let query = LogQuery {
@@ -249,9 +275,9 @@ fn filters_match_and_unmatched_blocks_are_not_read() {
         ),
         ..Default::default()
     };
-    let host7: Vec<u64> = (0..5000).rev().filter(|id| id % 50 == 7).collect();
+    let host7: Vec<u64> = (0..RECORDS).rev().filter(|id| id % 50 == 7).collect();
     assert_eq!(find(&store, &domain("HOST7.example")), host7);
-    assert_eq!(find(&store, &domain("example")).len(), 5000);
+    assert_eq!(find(&store, &domain("example")).len() as u64, RECORDS);
     assert!(
         find(&store, &domain("xample")).is_empty(),
         "레이블 경계를 무시했다"
@@ -261,20 +287,20 @@ fn filters_match_and_unmatched_blocks_are_not_read() {
         actions: 1 << Action::Blocked.index(),
         ..Default::default()
     };
-    let tenth: Vec<u64> = (0..5000).rev().filter(|id| id % 10 == 0).collect();
+    let tenth: Vec<u64> = (0..RECORDS).rev().filter(|id| id % 10 == 0).collect();
     assert_eq!(find(&store, &blocked), tenth);
 
     let contains = LogQuery {
         contains: Some("st49.ex".into()),
         ..Default::default()
     };
-    assert_eq!(find(&store, &contains).len(), 100);
+    assert_eq!(find(&store, &contains).len() as u64, RECORDS / 50);
 
     let upstream = LogQuery {
         upstream: Some("192.0.2.53".into()),
         ..Default::default()
     };
-    assert_eq!(find(&store, &upstream).len(), 5000);
+    assert_eq!(find(&store, &upstream).len() as u64, RECORDS);
     let wrong_qtype = LogQuery {
         qtype: Some(RecordType::AAAA),
         ..Default::default()
