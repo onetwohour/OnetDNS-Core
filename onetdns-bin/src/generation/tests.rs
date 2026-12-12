@@ -1,5 +1,6 @@
 use super::*;
 use std::net::{SocketAddr, UdpSocket};
+use std::time::Duration;
 
 use onetdns_core::MutexExt;
 
@@ -99,7 +100,7 @@ fn the_management_api_stops_accepting_before_its_group_retires() {
         "the management API still listened after its group retired"
     );
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     generation.join().unwrap().unwrap();
 }
 
@@ -180,7 +181,7 @@ fn the_management_api_answers_over_http_and_https_together() {
     tls.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     generation.join().unwrap().unwrap();
     shared.control_jobs.retire_all();
 }
@@ -280,7 +281,7 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
         );
     }
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     generation.join().unwrap().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -497,7 +498,7 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
     assert!(!effective.contains("broken.test"), "{effective}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     server.join().unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -607,7 +608,7 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     assert!(!effective.contains(&added.to_string()), "{effective}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     server.join().unwrap().unwrap();
     drop(occupied);
     std::fs::remove_dir_all(root).unwrap();
@@ -707,7 +708,7 @@ fn hot_applied_zones_are_notified() {
         }
     }
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     server.join().unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -804,7 +805,7 @@ fn hot_applied_chain_keys_reach_the_response_features() {
         "ECS 를 켠 뒤에는 클라이언트가 보낸 옵션을 SCOPE 0 으로 되돌려 줘야 합니다"
     );
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     server.join().unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -939,7 +940,7 @@ fn client_routes_make_chain_changes_announce_a_restart() {
         "{applied}"
     );
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     server.join().unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1024,7 +1025,43 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
     assert!(applied.contains("\"mode\":\"hot_reload\""), "{applied}");
     check("핫 적용", Ipv4Addr::new(192, 168, 1, 6), 3);
 
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::testing::raise(&stop);
     server.join().unwrap().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_wait_ends_as_soon_as_a_stop_a_reload_or_a_successor_arrives() {
+    use std::sync::atomic::AtomicBool;
+    type Raise = fn(&AtomicBool, &AtomicBool, &handoff::Links);
+    let raises: [(&str, Raise); 3] = [
+        ("stop", |stop, _, _| crate::testing::raise(stop)),
+        ("reload", |_, reload, _| crate::testing::raise(reload)),
+        ("successor", |_, _, links| links.offer(handoff::link().0)),
+    ];
+    for (name, raise) in raises {
+        let (stop, reload) = (AtomicBool::new(false), AtomicBool::new(false));
+        let links = handoff::Links::default();
+        let (ended, waited) = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let wake = wait_for_wake(&reload, Some(&stop), &links);
+                (wake, std::time::Instant::now())
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            let raised = std::time::Instant::now();
+            raise(&stop, &reload, &links);
+            let (wake, ended) = waiter.join().unwrap();
+            (wake, ended.saturating_duration_since(raised))
+        });
+        let ended = match ended {
+            Wake::Stop => "stop",
+            Wake::Reload => "reload",
+            Wake::Successor(_) => "successor",
+        };
+        assert_eq!(ended, name, "대기는 알린 요청으로 끝나야 합니다");
+        assert!(
+            waited < crate::threads::SHUTDOWN_POLL / 2,
+            "{name} 요청이 오면 대기는 시간 한도를 채우지 않고 바로 끝나야 합니다: {waited:?}"
+        );
+    }
 }

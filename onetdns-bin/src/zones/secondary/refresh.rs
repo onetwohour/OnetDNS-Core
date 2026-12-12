@@ -317,7 +317,7 @@ impl Refresh {
             admission_max_in_flight = SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
             "Started secondary zone refresh with bounded parallelism"
         );
-        let _sleeper = crate::threads::Sleeper::bell(self.bell.addr(), shutdown);
+        let _sleeper = crate::threads::Sleeper::bell(self.bell.addr(), &[shutdown]);
         while !shutdown.load(Ordering::Relaxed) {
             self.round(kick);
             self.wait();

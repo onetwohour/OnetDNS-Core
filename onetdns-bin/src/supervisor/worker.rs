@@ -96,7 +96,7 @@ pub(crate) fn request_successor() -> Requested {
         onetdns_core::warn!(event = "handoff.introduce_failed", %error, "Could not introduce this process to the new version");
     }
     if let Some(links) = LINKS.get() {
-        *links.successor.lock_recover() = Some(Link::over(stream));
+        links.offer(Link::over(stream));
     }
     Requested::Linked
 }

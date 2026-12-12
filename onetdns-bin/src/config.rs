@@ -291,6 +291,7 @@ pub(crate) fn apply_config_edit_smart_locked(
         Ok((true, effective_changed)) => (ConfigApplyMode::HotReload, effective_changed),
         Ok((false, effective_changed)) => {
             reload.store(true, Ordering::Release);
+            crate::threads::wake(reload);
             (ConfigApplyMode::ServiceRestart, effective_changed)
         }
         Err(error) => {
@@ -346,6 +347,7 @@ pub(crate) fn apply_config_edit_locked(
     write_config_text(p, &new_text, &current)?;
     *prev.lock_recover() = Some(current);
     reload.store(true, Ordering::Relaxed);
+    crate::threads::wake(reload);
     Ok(())
 }
 

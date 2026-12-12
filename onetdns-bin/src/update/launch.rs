@@ -79,6 +79,7 @@ pub(crate) fn request_restart() -> bool {
 fn restart(stop: &AtomicBool) {
     RESTART.store(true, Ordering::SeqCst);
     stop.store(true, Ordering::SeqCst);
+    crate::threads::wake(stop);
 }
 
 /// Asks from its own thread, so the update job that called this finishes first and its result is

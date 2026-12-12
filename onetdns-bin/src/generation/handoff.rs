@@ -3,6 +3,7 @@
 //! channel between the two, and the order in which the successor takes over.
 
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -282,8 +283,29 @@ impl<Out, In> Link<Out, In> {
 pub(crate) struct Links {
     /// Set when this process starts as a successor; its first generation takes it.
     pub(crate) predecessor: Mutex<Option<PredecessorLink>>,
-    /// Set when a successor asks to take over; the running generation takes it.
-    pub(crate) successor: Mutex<Option<SuccessorLink>>,
+    successor: Mutex<Option<SuccessorLink>>,
+    /// Whether `successor` holds a link; the running generation sleeps on it.
+    offered: AtomicBool,
+}
+
+impl Links {
+    /// For a successor that asks to take over: the running generation wakes and takes it.
+    pub(crate) fn offer(&self, link: SuccessorLink) {
+        *self.successor.lock_recover() = Some(link);
+        self.offered.store(true, Ordering::Release);
+        crate::threads::wake(&self.offered);
+    }
+
+    pub(crate) fn take_successor(&self) -> Option<SuccessorLink> {
+        if !self.offered.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.successor.lock_recover().take()
+    }
+
+    pub(crate) fn offered(&self) -> &AtomicBool {
+        &self.offered
+    }
 }
 
 type RestartSlot = Arc<Mutex<Option<RestartHook>>>;

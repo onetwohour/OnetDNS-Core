@@ -646,7 +646,7 @@ fn spawn_notify_worker(
     let thread = std::thread::Builder::new()
         .name("dns-notify".into())
         .spawn(move || {
-            let _sleeper = crate::threads::Sleeper::bell(bell.addr(), &shutdown);
+            let _sleeper = crate::threads::Sleeper::bell(bell.addr(), &[&shutdown]);
             let mut outbox = Outbox::default();
             let mut sockets = NotifySockets::default();
             let mut waiting = onetdns_core::poll::PollSet::default();

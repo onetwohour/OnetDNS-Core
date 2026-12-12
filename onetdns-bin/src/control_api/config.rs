@@ -182,6 +182,7 @@ impl ControlDeps {
         *self.config_prev.lock_recover() = previous_text;
         self.reload
             .store(true, std::sync::atomic::Ordering::Release);
+        crate::threads::wake(&self.reload);
         onetdns_core::info!(
             event = "config.disk_restart_requested",
             path = %path.display(),

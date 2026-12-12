@@ -126,7 +126,7 @@ fn start_successor(
 ) -> Running {
     let (successor, predecessor) = link();
     *shared.links.predecessor.lock_recover() = Some(predecessor);
-    *links.successor.lock_recover() = Some(successor);
+    links.offer(successor);
     start(cfg, config_path, shared)
 }
 
@@ -209,7 +209,7 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
     load.wait_for_more(NEW_ANSWER, "the successor did not answer");
 
     let unanswered = load.finish();
-    new.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
     assert!(
         unanswered.is_empty(),
@@ -242,7 +242,7 @@ fn a_failed_successor_hands_the_service_back() {
     load.wait_for_more(OLD_ANSWER, "the running generation did not serve again");
 
     let unanswered = load.finish();
-    old.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&old.stop);
     old.thread
         .join()
         .unwrap()
@@ -328,7 +328,7 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
         "새 세대가 소켓을 넘겨받아 답해야 합니다",
         || crate::testing::ask_udp(dns, 1, "q1.handover.test") == Ok(NEW_ANSWER),
     );
-    new.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&new.stop);
     wait_until(
         "멈추라는 신호를 받은 새 세대는 끝나야 합니다",
         || new.thread.is_finished(),
@@ -339,7 +339,7 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
 
     asking.close();
     assert!(new.thread.join().unwrap().is_err(), "the successor started");
-    old.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&old.stop);
     old.thread
         .join()
         .unwrap()
@@ -410,7 +410,7 @@ fn the_successor_counts_what_the_draining_connections_answer() {
         "인계하는 동안 이미 맺은 연결이 답한 질의도 새 세대가 세어야 합니다"
     );
 
-    new.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -498,7 +498,7 @@ fn the_statistics_carry_over_to_the_successor() {
         "the successor did not save the merged totals"
     );
 
-    new.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -581,7 +581,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
         "forwarded queries counted (all, answered, failed)"
     );
 
-    new.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -667,7 +667,7 @@ fn a_signed_in_session_carries_over_to_the_successor() {
     let forged = format!("{cookie}x");
     assert!(stats_status(control, &forged).starts_with("HTTP/1.1 401"));
 
-    new.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
 }
 
@@ -702,7 +702,7 @@ fn the_job_list_carries_over_to_the_successor() {
         .get_json(unfinished)
         .is_some_and(|job| job.contains("\"status\":\"failed\"")));
 
-    new.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
 }
 
@@ -792,7 +792,7 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
         "the successor serves another resolver key"
     );
 
-    new.stop.store(true, Ordering::SeqCst);
+    crate::testing::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
     let _ = std::fs::remove_dir_all(dir);
 }

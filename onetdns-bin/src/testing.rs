@@ -11,6 +11,12 @@ use onetdns_core::MutexExt;
 /// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;
 
+/// Sets `signal` and wakes whoever sleeps on it, as the server's own setters do.
+pub(crate) fn raise(signal: &AtomicBool) {
+    signal.store(true, Ordering::SeqCst);
+    crate::threads::wake(signal);
+}
+
 /// Below every default ephemeral range (32768 on Linux, 49152 on Windows and macOS): a caller that
 /// keeps only the address leaves the port free until its server binds it, and in that gap a socket
 /// bound to port 0 or a connection another test opens may take any ephemeral port. Above the ports

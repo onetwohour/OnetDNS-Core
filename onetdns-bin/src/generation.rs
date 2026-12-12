@@ -14,7 +14,6 @@ pub(crate) use jobs::GenerationJobs;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use onetdns_config::{AclUnlisted, Config};
 use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
@@ -803,12 +802,31 @@ enum Wake {
     Successor(handoff::SuccessorLink),
 }
 
+/// Whoever sets a stop or a reload, or offers a successor, ends the wait at once. `SHUTDOWN_POLL`
+/// only bounds a wake that went missing, and is all a generation without a bell has.
 fn wait_for_wake(
     reload: &std::sync::atomic::AtomicBool,
     external_stop: Option<&std::sync::atomic::AtomicBool>,
     links: &handoff::Links,
 ) -> Wake {
+    use crate::threads::SHUTDOWN_POLL;
     use std::sync::atomic::Ordering;
+    let on_timer = |error: std::io::Error| {
+        onetdns_core::warn!(event = "server.wake_bell_failed", %error, "Could not use the socket that wakes the server for a stop, reload or handoff; checking on a timer instead");
+    };
+    let mut bell = onetdns_core::poll::Bell::new().map_err(on_timer).ok();
+    let signals: Vec<_> = [Some(reload), Some(links.offered()), external_stop]
+        .into_iter()
+        .flatten()
+        .collect();
+    let _sleeper = bell
+        .as_ref()
+        .map(|bell| crate::threads::Sleeper::bell(bell.addr(), &signals));
+    #[cfg(unix)]
+    let _signal = bell
+        .as_ref()
+        .zip(external_stop)
+        .and_then(|(bell, stop)| crate::os::shutdown::ring_on_signal(stop, bell.addr()));
     loop {
         if external_stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
             onetdns_core::info!(
@@ -826,14 +844,25 @@ fn wait_for_wake(
             );
             return Wake::Reload;
         }
-        if let Some(link) = links.successor.lock_recover().take() {
+        if let Some(link) = links.take_successor() {
             onetdns_core::info!(
                 event = "handoff.started",
                 "Handing the DNS service over to a new process"
             );
             return Wake::Successor(link);
         }
-        std::thread::sleep(Duration::from_millis(200));
+        let Some(ringing) = &bell else {
+            std::thread::sleep(SHUTDOWN_POLL);
+            continue;
+        };
+        match onetdns_core::poll::readable(ringing.socket(), SHUTDOWN_POLL) {
+            Ok(true) => ringing.drain(),
+            Ok(false) => {}
+            Err(error) => {
+                on_timer(error);
+                bell = None;
+            }
+        }
     }
 }
 

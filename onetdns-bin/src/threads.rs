@@ -112,8 +112,8 @@ pub(crate) struct Sleeper(Waker);
 
 impl Sleeper {
     /// For a job that waits on sockets along with `bell`.
-    pub(crate) fn bell(bell: SocketAddr, stop: &AtomicBool) -> Self {
-        Self::on(&[stop], Waker::Bell(bell))
+    pub(crate) fn bell(bell: SocketAddr, signals: &[&AtomicBool]) -> Self {
+        Self::on(signals, Waker::Bell(bell))
     }
 
     fn thread(signals: &[&AtomicBool]) -> Self {
@@ -498,7 +498,7 @@ mod tests {
         let (mine, other) = (AtomicBool::new(false), AtomicBool::new(false));
         // A ring that came would be readable at once; the short wait only bounds a silent one.
         let rung = |wait| onetdns_core::poll::readable(bell.socket(), wait).unwrap();
-        let sleeper = Sleeper::bell(bell.addr(), &mine);
+        let sleeper = Sleeper::bell(bell.addr(), &[&mine]);
         wake(&other);
         assert!(
             !rung(Duration::from_millis(100)),

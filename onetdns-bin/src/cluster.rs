@@ -119,6 +119,7 @@ impl RaftApplyContext {
             generation
                 .reload
                 .store(true, std::sync::atomic::Ordering::Release);
+            crate::threads::wake(&generation.reload);
         }
         Ok(changed_during_start)
     }
