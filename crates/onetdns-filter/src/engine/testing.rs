@@ -5,7 +5,7 @@ use onetdns_proto::Name;
 
 use crate::engine::{BlockEngine, EngineParts};
 
-pub(super) fn client() -> ClientInfo {
+pub(super) fn client() -> ClientInfo<'static> {
     ClientInfo {
         source_ip: "127.0.0.1".parse().unwrap(),
         client_id: None,

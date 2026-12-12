@@ -321,14 +321,63 @@ fn acl_unlisted_drop_with_client_ids_checks_the_id_before_any_answer() {
     );
     let vip = RequestCtx {
         transport: RtTransport::DoT,
-        client_id: Some("vip".into()),
         authenticated: true,
+        auth_identity: Some("vip"),
         ..ctx()
     };
     let answered = s
         .handle(&q("x.test"), &vip)
         .expect("허용된 ID 를 가진 클라이언트를 버렸습니다");
     assert_eq!(answered.header.rcode, ResponseCode::NoError.0);
+}
+
+#[test]
+fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_source() {
+    let neighbors = crate::os::mac::NeighborCache::new();
+    neighbors.replace(std::collections::HashMap::from([(
+        "127.0.0.1".parse().unwrap(),
+        onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
+    )]));
+    let s = server("").with_mac_cache(Some(neighbors));
+    let identity = String::from("laptop");
+    let verified = RequestCtx {
+        transport: RtTransport::DoT,
+        authenticated: true,
+        auth_identity: Some(&identity),
+        ..ctx()
+    };
+
+    let client = s.identify(&verified);
+    let id = client
+        .client_id
+        .as_deref()
+        .expect("인증한 클라이언트는 ID 가 있어야 합니다");
+    assert_eq!(
+        id, "laptop",
+        "인증한 신원이 이웃 표의 하드웨어 주소보다 먼저여야 합니다"
+    );
+    assert!(
+        std::ptr::eq(id, identity.as_str()),
+        "인증한 신원은 복사하지 않고 연결의 것을 빌려야 합니다"
+    );
+
+    let unverified = RequestCtx {
+        authenticated: false,
+        ..verified
+    };
+    assert_eq!(
+        s.identify(&unverified).client_id.as_deref(),
+        Some("aa:bb:cc:dd:ee:0f"),
+        "인증하지 않은 신원은 쓰지 않고 이웃 표의 하드웨어 주소를 써야 합니다"
+    );
+    let unknown = RequestCtx {
+        src: "127.0.0.2:5555".parse().unwrap(),
+        ..ctx()
+    };
+    assert!(
+        s.identify(&unknown).client_id.is_none(),
+        "이웃 표에 없는 주소에는 ID 가 없어야 합니다"
+    );
 }
 
 #[test]

@@ -87,26 +87,23 @@ impl QuicService for Doh3 {
                 }
             };
             let authenticated = h3.client_authenticated();
-            let auth_identity = h3.client_auth_identity().map(str::to_string);
-            let client_id = match super::doh::authenticated_path_identity(
+            let auth_identity = h3.client_auth_identity().cloned();
+            if super::doh::path_identity_conflicts(
                 path_identity.as_deref(),
                 authenticated,
                 auth_identity.as_deref(),
             ) {
-                Ok(id) => id,
-                Err(()) => {
-                    onetdns_core::warn!(event = "doh3.client_id_mismatch",
-                        peer = %intake.peer(),
-                        path_identity = %path_identity.as_deref().unwrap_or(""),
-                        auth_identity = %auth_identity.as_deref().unwrap_or(""),
-                        "Client ID in the DoH3 URL does not match the client ID in the mTLS certificate"
-                    );
-                    if !send_status(h3, intake.peer(), r.stream_id, b"403") {
-                        return;
-                    }
-                    continue;
+                onetdns_core::warn!(event = "doh3.client_id_mismatch",
+                    peer = %intake.peer(),
+                    path_identity = %path_identity.as_deref().unwrap_or(""),
+                    auth_identity = %auth_identity.as_deref().unwrap_or(""),
+                    "Client ID in the DoH3 URL does not match the client ID in the mTLS certificate"
+                );
+                if !send_status(h3, intake.peer(), r.stream_id, b"403") {
+                    return;
                 }
-            };
+                continue;
+            }
             let job = QueryJob {
                 conn_key: intake.key(),
                 epoch: intake.epoch(),
@@ -114,7 +111,6 @@ impl QuicService for Doh3 {
                 query: r.wire,
                 peer: intake.peer(),
                 transport: RtTransport::DoH3,
-                client_id,
                 authenticated,
                 auth_identity,
             };

@@ -13,7 +13,7 @@ pub(crate) fn simulate_policy(
     filter: &onetdns_filter::SharedFilter,
     body: &str,
 ) -> String {
-    use onetdns_core::{ClientInfo, FilterEngine, FilterVerdict, Transport};
+    use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
     let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
     let gets = |k: &str, d: &str| -> String {
         j.get(k)
@@ -24,10 +24,7 @@ pub(crate) fn simulate_policy(
         .parse()
         .unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    let client_id = j
-        .get("client_id")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let client_id = j.get("client_id").and_then(|v| v.as_str());
     let qname = gets("qname", "");
     if qname.is_empty() {
         return "{\"error\":\"qname is required\"}".to_string();
@@ -54,7 +51,7 @@ pub(crate) fn simulate_policy(
         unix_time: localtime::unix_seconds(now),
         local_minute_of_week: localtime::local_minute_of_week(now),
         transport: onetdns_policy::QueryTransport::Do53Udp,
-        client_id: None,
+        client_id,
         authenticated: false,
     };
     let pol = match policy.evaluate(&pin) {
@@ -66,7 +63,7 @@ pub(crate) fn simulate_policy(
     };
     let ci = ClientInfo {
         source_ip: client,
-        client_id,
+        client_id: client_id.map(ClientId::Name),
         transport: Transport::Do53Udp,
         authenticated: false,
     };
@@ -122,7 +119,7 @@ pub(crate) fn explain_query(
     zones: &onetdns_authority::ZoneStore,
     body: &str,
 ) -> String {
-    use onetdns_core::{ClientInfo, FilterEngine, FilterVerdict, Transport};
+    use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
     let esc = onetdns_core::json::escape;
     let j = onetdns_core::json::parse(body).unwrap_or(onetdns_core::json::Json::Null);
     let gets = |k: &str, d: &str| -> String {
@@ -133,10 +130,7 @@ pub(crate) fn explain_query(
     let client: std::net::IpAddr = gets("client", "127.0.0.1")
         .parse()
         .unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
-    let client_id = j
-        .get("client_id")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let client_id = j.get("client_id").and_then(|v| v.as_str());
     let qname = gets("qname", "");
     if qname.is_empty() {
         return "{\"error\":\"qname is required\"}".to_string();
@@ -150,7 +144,7 @@ pub(crate) fn explain_query(
     };
     let ci = ClientInfo {
         source_ip: client,
-        client_id: client_id.clone(),
+        client_id: client_id.map(ClientId::Name),
         transport: Transport::Do53Udp,
         authenticated: false,
     };
@@ -167,7 +161,7 @@ pub(crate) fn explain_query(
         unix_time: localtime::unix_seconds(now),
         local_minute_of_week: localtime::local_minute_of_week(now),
         transport: onetdns_policy::QueryTransport::Do53Udp,
-        client_id: client_id.as_deref(),
+        client_id,
         authenticated: false,
     };
     let pol = match policy.evaluate(&pin) {
@@ -264,10 +258,7 @@ pub(crate) fn explain_query(
     let ss = safe_search
         .map(|b| b.to_string())
         .unwrap_or_else(|| "null".to_string());
-    let cid = client_id
-        .as_deref()
-        .map(esc)
-        .unwrap_or_else(|| "null".to_string());
+    let cid = client_id.map(esc).unwrap_or_else(|| "null".to_string());
 
     format!(
         "{{\"client\":{},\"client_id\":{cid},\"qname\":{qn},\"qtype\":{qt},\
@@ -480,5 +471,56 @@ mod tests {
             with_id.contains("\"filter\":\"block"),
             "클라이언트 ID를 주면 그 클라이언트 규칙이 반영돼야 한다: {with_id}"
         );
+    }
+
+    #[test]
+    fn policy_previews_give_the_client_id_to_policy_plugins() {
+        const BLOCK_WITH_ID: &str = r#"
+            (module
+              (memory (export "memory") 1)
+              (global $next (mut i32) (i32.const 1024))
+              (func (export "alloc") (param $len i32) (result i32)
+                (local $p i32)
+                (local.set $p (global.get $next))
+                (global.set $next (i32.add (global.get $next) (local.get $len)))
+                (local.get $p))
+              (func (export "evaluate") (param $ptr i32) (param $len i32) (result i32)
+                (if (result i32)
+                    (i32.load16_u (i32.add (local.get $ptr) (i32.const 34)))
+                  (then (i32.const 2))
+                  (else (i32.const 0)))))
+        "#;
+        let plugin =
+            onetdns_policy::WasmPolicy::from_wasm(&wat::parse_str(BLOCK_WITH_ID).unwrap()).unwrap();
+        let policy = onetdns_policy::PolicyEngine::new(
+            onetdns_policy::RuleEngine::new(vec![]),
+            vec![plugin],
+        );
+        let filter = onetdns_filter::SharedFilter::from_pointee(
+            onetdns_filter::BlockEngine::empty(onetdns_core::BlockResponse::NxDomain),
+        );
+        let cfg =
+            Config::from_toml_str("backend = \"forward\"\nupstreams = [\"192.0.2.1\"]\n").unwrap();
+        let zones = onetdns_authority::ZoneStore::new();
+        let previews: [(&str, &dyn Fn(&str) -> String); 2] = [
+            ("simulate_policy", &|body| {
+                simulate_policy(&policy, &filter, body)
+            }),
+            ("explain_query", &|body| {
+                explain_query(&policy, &filter, &cfg, &zones, body)
+            }),
+        ];
+        for (preview, run) in previews {
+            let without = run("{\"qname\":\"tv.example\"}");
+            let with_id = run("{\"qname\":\"tv.example\",\"client_id\":\"tv\"}");
+            assert!(
+                without.contains("\"policy\":\"continue\""),
+                "대조군이 무효입니다: ID 가 없으면 플러그인이 차단하지 않아야 합니다({preview}): {without}"
+            );
+            assert!(
+                with_id.contains("\"policy\":\"block\""),
+                "미리보기도 실제 질의처럼 클라이언트 ID 를 플러그인에 넘겨야 합니다({preview}): {with_id}"
+            );
+        }
     }
 }

@@ -9,8 +9,8 @@ use std::time::SystemTime;
 
 use onetdns_control::Action;
 use onetdns_core::{
-    AclDecision, ClientInfo, FilterExplanation, FilterVerdict, RateDecision, RewriteTarget,
-    Transport,
+    AclDecision, ClientId, ClientInfo, FilterExplanation, FilterVerdict, RateDecision,
+    RewriteTarget, Transport,
 };
 use onetdns_filter::BlockEngine;
 use onetdns_proto::{
@@ -105,26 +105,19 @@ impl NativeServer {
         Some(m)
     }
 
-    pub(crate) fn identify(&self, ctx: &RequestCtx) -> ClientInfo {
-        let transport = core_transport(ctx.transport);
-        let mut client = ClientInfo {
-            source_ip: canonical_source_ip(ctx.src.ip()),
-
-            client_id: if ctx.authenticated {
-                ctx.auth_identity.clone().or_else(|| ctx.client_id.clone())
-            } else {
-                None
-            },
-            transport,
-
+    /// The ID is the connection's verified identity, else the hardware address of the source.
+    pub(crate) fn identify<'a>(&self, ctx: &RequestCtx<'a>) -> ClientInfo<'a> {
+        let source_ip = canonical_source_ip(ctx.src.ip());
+        let verified = ctx.auth_identity.filter(|_| ctx.authenticated);
+        ClientInfo {
+            source_ip,
+            client_id: verified.map(ClientId::Name).or_else(|| {
+                let mac = self.mac_cache.as_ref()?.lookup(source_ip)?;
+                Some(ClientId::Mac(mac))
+            }),
+            transport: core_transport(ctx.transport),
             authenticated: ctx.authenticated,
-        };
-        if client.client_id.is_none() {
-            if let Some(mc) = &self.mac_cache {
-                client.client_id = mc.lookup(client.source_ip);
-            }
         }
-        client
     }
 
     /// Logs when it drops. Transports call this before reading a query or handshaking: a single
@@ -144,7 +137,7 @@ impl NativeServer {
     /// drops_source, this also checks the client ID. With ID rules, the ID decides whether a client
     /// is listed, so clients the address check could not drop reach this point. Called after the
     /// query is read and before any response goes out.
-    pub(crate) fn access(&self, ctx: &RequestCtx) -> Option<(ClientInfo, AclDecision)> {
+    pub(crate) fn access<'a>(&self, ctx: &RequestCtx<'a>) -> Option<(ClientInfo<'a>, AclDecision)> {
         let client = self.identify(ctx);
         match self.acl.check(&client) {
             AclDecision::Drop(reason) => {
@@ -223,7 +216,7 @@ impl NativeServer {
         ctx: &RequestCtx,
         f: &NativeFeatures,
         block_ttl: u32,
-        (client, acl): (ClientInfo, AclDecision),
+        (client, acl): (ClientInfo<'r>, AclDecision),
     ) -> Stage<QueryScope<'r>> {
         if request.header.response {
             return ControlFlow::Break(None);
@@ -1053,7 +1046,7 @@ struct QueryScope<'r> {
     request: &'r Message,
     edns_buffer: u16,
     block_ttl: u32,
-    client: ClientInfo,
+    client: ClientInfo<'r>,
     /// None when the request had no OPT and no NSID is attached.
     resp_edns: Option<Edns>,
     qname: ApName,

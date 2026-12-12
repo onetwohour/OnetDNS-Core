@@ -45,7 +45,7 @@ pub(crate) struct LaneState {
 /// answer.
 struct LaneFallback {
     /// Bounded; submission fails when full.
-    jobs: std::sync::mpsc::SyncSender<(u64, Message, ClientInfo)>,
+    jobs: std::sync::mpsc::SyncSender<(u64, Message, ClientInfo<'static>)>,
     /// Failures keep their kind. Collapsing them to None would report permanent failures as
     /// transport failures, and the client would get the wrong reason.
     done: LaneFallbackResults,
@@ -57,8 +57,9 @@ type LaneFallbackResults = Arc<std::sync::Mutex<Vec<(u64, Result<Message, Resolv
 #[cfg(unix)]
 impl LaneFallback {
     fn new(chain: Arc<dyn Resolver>) -> Self {
-        let (jobs, rx) =
-            std::sync::mpsc::sync_channel::<(u64, Message, ClientInfo)>(MAX_FALLBACK_QUEUE);
+        let (jobs, rx) = std::sync::mpsc::sync_channel::<(u64, Message, ClientInfo<'static>)>(
+            MAX_FALLBACK_QUEUE,
+        );
         let done: LaneFallbackResults = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = done.clone();
 
@@ -110,7 +111,7 @@ pub(crate) struct LaneClient {
 
     pub(crate) raw: Vec<u8>,
     pub(crate) request: Message,
-    pub(crate) client: ClientInfo,
+    pub(crate) client: ClientInfo<'static>,
 
     pub(crate) submitted: std::time::Instant,
     /// Taken before submission; this query's answer and failure are stored under this generation
@@ -272,30 +273,24 @@ impl NativeServer {
                     strip_dnssec_unless_requested(req, &mut resp);
                     resp
                 }
-                None => {
-                    match st
-                        .fallback
-                        .jobs
-                        .try_send((token, req.clone(), cl.client.clone()))
-                    {
-                        Ok(()) => {
-                            st.clients.insert(token, cl);
-                            continue;
-                        }
+                None => match st.fallback.jobs.try_send((token, req.clone(), cl.client)) {
+                    Ok(()) => {
+                        st.clients.insert(token, cl);
+                        continue;
+                    }
 
-                        Err(_) => {
-                            reactor_fallback_unavailable();
-                            onetdns_forward::clear_response_source();
-                            match self.resolve_for(req, &cl.client) {
-                                ResolveOutcome::Response(response) => response,
-                                ResolveOutcome::Failure(failure) => {
-                                    self.lane_fail(cl, &failure, out);
-                                    continue;
-                                }
+                    Err(_) => {
+                        reactor_fallback_unavailable();
+                        onetdns_forward::clear_response_source();
+                        match self.resolve_for(req, &cl.client) {
+                            ResolveOutcome::Response(response) => response,
+                            ResolveOutcome::Failure(failure) => {
+                                self.lane_fail(cl, &failure, out);
+                                continue;
                             }
                         }
                     }
-                }
+                },
             };
             resp.header.id = req.header.id;
             resp.header.response = true;

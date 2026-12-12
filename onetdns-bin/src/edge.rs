@@ -8,7 +8,7 @@ use std::time::Duration;
 use onetdns_config::Config;
 use onetdns_control::ChangeError;
 use onetdns_core::fs::read_text_limited;
-use onetdns_core::mac::{mac_text, parse_mac};
+use onetdns_core::mac::{parse_mac, MacText};
 use onetdns_core::{from_hex, MutexExt};
 use onetdns_edge::dnr::Instance;
 use onetdns_edge::{dhcp, dhcp6, ra, tftp};
@@ -373,7 +373,7 @@ pub(crate) fn leases_json(
         .iter()
         .map(|l| {
             let identity = esc(&l.identity.to_text());
-            let mac = mac_text(l.mac);
+            let mac = MacText::new(l.mac);
             let vn = vendor.lookup(l.mac).map(esc).unwrap_or_else(|| "null".to_string());
             let host = l.hostname.as_deref().map(esc).unwrap_or_else(|| "null".to_string());
             let time = lease_time_json(l.expiry_unix, now);
@@ -510,7 +510,7 @@ pub(crate) fn spawn_lease_sync(
                 .iter()
                 .map(|l| {
                     let identity = onetdns_core::json::escape(&l.identity.to_text());
-                    let mac = mac_text(l.mac);
+                    let mac = MacText::new(l.mac);
                     let host = l
                         .hostname
                         .as_deref()

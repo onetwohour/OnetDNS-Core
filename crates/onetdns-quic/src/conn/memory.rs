@@ -133,11 +133,7 @@ impl Connection {
                     .map_or(0, |close| close.reason.capacity()),
             )
             .saturating_add(self.alpn.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(
-                self.client_auth_identity
-                    .as_ref()
-                    .map_or(0, String::capacity),
-            )
+            .saturating_add(self.client_auth_identity.as_ref().map_or(0, |id| id.len()))
             .saturating_add(
                 self.out_datagrams
                     .capacity()

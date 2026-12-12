@@ -124,7 +124,6 @@ pub(crate) fn ctx<'a>() -> RequestCtx<'a> {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Udp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     }

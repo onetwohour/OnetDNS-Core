@@ -11,7 +11,7 @@ use crate::engine::{
     ClientCond, ClientRule, LocalZoneAction, LocalZoneSet, RewriteValue, RpzIpRule, StaticZone,
 };
 
-fn client() -> ClientInfo {
+fn client() -> ClientInfo<'static> {
     ClientInfo {
         source_ip: "127.0.0.1".parse().unwrap(),
         client_id: None,

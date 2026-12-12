@@ -38,7 +38,6 @@ fn make_handler(
             src,
             transport,
             raw: Some(dns_query.as_slice()),
-            client_id: None,
             authenticated: false,
             auth_identity: None,
         };
@@ -59,7 +58,6 @@ fn make_gate(handler: Arc<NativeServer>, transport: RtTransport) -> impl Fn(Sock
             src,
             transport,
             raw: None,
-            client_id: None,
             authenticated: false,
             auth_identity: None,
         })

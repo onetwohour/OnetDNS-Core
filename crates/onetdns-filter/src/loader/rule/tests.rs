@@ -632,7 +632,7 @@ fn client_modifier_skipped() {
 fn verdict_from(engine: &BlockEngine, q: &str, ip: &str, id: Option<&str>) -> FilterVerdict {
     let client = ClientInfo {
         source_ip: ip.parse().unwrap(),
-        client_id: id.map(String::from),
+        client_id: id.map(Into::into),
         transport: Transport::Do53Udp,
         authenticated: false,
     };

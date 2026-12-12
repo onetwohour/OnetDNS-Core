@@ -1,6 +1,7 @@
 //! The server side of DoH3: requests in, DNS answers and status codes out.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::control::{hold_blocked, send_critical, QpackCtx};
 use super::frames::{encode_frame, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS};
@@ -305,7 +306,7 @@ impl H3Connection {
         self.conn.client_authenticated()
     }
 
-    pub fn client_auth_identity(&self) -> Option<&str> {
+    pub fn client_auth_identity(&self) -> Option<&Arc<str>> {
         self.conn.client_auth_identity()
     }
 

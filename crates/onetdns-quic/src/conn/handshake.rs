@@ -1,5 +1,7 @@
 //! The TLS handshake over CRYPTO frames, Retry, transport parameters, 0-RTT, and its results.
 
+use std::sync::Arc;
+
 use onetdns_tls::engine::{ClientHandshake, Level, ServerHandshake};
 use onetdns_tls::TlsError;
 
@@ -216,7 +218,7 @@ impl Connection {
             self.handshake_resumed = resumed;
             self.handshake_early_accepted = early_accepted;
             self.client_authenticated = client_auth;
-            self.client_auth_identity = client_identity;
+            self.client_auth_identity = client_identity.map(Arc::from);
             if self.local_max_data < MAX_CONNECTION_REASSEMBLY {
                 self.local_max_data = MAX_CONNECTION_REASSEMBLY;
                 self.out_frames_app
@@ -407,8 +409,9 @@ impl Connection {
         self.client_authenticated
     }
 
-    pub fn client_auth_identity(&self) -> Option<&str> {
-        self.client_auth_identity.as_deref()
+    /// Shared, so each query can hold it without a copy.
+    pub fn client_auth_identity(&self) -> Option<&Arc<str>> {
+        self.client_auth_identity.as_ref()
     }
 
     pub fn peer_transport_params(&self) -> Option<&TransportParams> {

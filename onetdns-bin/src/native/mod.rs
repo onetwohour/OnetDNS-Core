@@ -546,12 +546,10 @@ impl ClientUpstream {
         if self.nets.iter().any(|n| n.contains(&client.source_ip)) {
             return true;
         }
-        if let Some(id) = &client.client_id {
-            if self.ids.iter().any(|x| x == id) {
-                return true;
-            }
-        }
-        false
+        client
+            .client_id
+            .as_deref()
+            .is_some_and(|id| self.ids.iter().any(|x| x == id))
     }
 }
 
@@ -1012,7 +1010,7 @@ impl NativeView {
         }
         client
             .client_id
-            .as_ref()
+            .as_deref()
             .is_some_and(|id| self.ids.iter().any(|x| x == id))
     }
 }

@@ -182,25 +182,18 @@ pub(crate) fn serve_doh(
     )
 }
 
-/// A client ID in the path counts only on an authenticated connection; otherwise anyone could write
-/// another client's ID there and get its policy.
-pub(crate) fn authenticated_path_identity(
+/// A query's client ID is the identity its connection authenticated, never the one in the path;
+/// otherwise anyone could write another client's ID there and get its policy. A path naming a
+/// client other than the authenticated one is refused.
+pub(crate) fn path_identity_conflicts(
     path_identity: Option<&str>,
     authenticated: bool,
     auth_identity: Option<&str>,
-) -> Result<Option<String>, ()> {
-    if !authenticated {
-        return Ok(None);
-    }
-    let Some(auth_identity) = auth_identity else {
-        return Ok(None);
-    };
-    if let Some(path_identity) = path_identity {
-        if path_identity != auth_identity {
-            return Err(());
-        }
-    }
-    Ok(Some(auth_identity.to_string()))
+) -> bool {
+    authenticated
+        && path_identity
+            .zip(auth_identity)
+            .is_some_and(|(path, auth)| path != auth)
 }
 
 fn serve_conn(
@@ -225,9 +218,7 @@ fn serve_conn(
     // Failures are HTTP statuses. An unreadable body is the request's fault, so it gets a 4xx; a
     // 5xx means a server fault, and clients would resend to the same server. A query the handler
     // chose not to answer gets no status; the connection just ends.
-    let resolve = |q: &[u8],
-                   client_id: Option<String>|
-     -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
+    let resolve = |q: &[u8]| -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
         let request = match Message::parse(q) {
             Ok(request) => request,
             Err(error) => {
@@ -248,9 +239,8 @@ fn serve_conn(
             src,
             transport: RtTransport::DoH,
             raw: Some(q),
-            client_id,
             authenticated: tls_authenticated,
-            auth_identity: tls_auth_identity.clone(),
+            auth_identity: tls_auth_identity.as_deref(),
         };
         let mut body = Body(None);
         handler.respond(&request, &ctx, &mut body);
@@ -259,47 +249,34 @@ fn serve_conn(
     let dns = |q: &[u8],
                path_client_id: Option<&str>|
      -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
-        let client_id = match authenticated_path_identity(
+        if path_identity_conflicts(
             path_client_id,
             tls_authenticated,
             tls_auth_identity.as_deref(),
         ) {
-            Ok(identity) => identity,
-            Err(()) => {
-                observe::record_error(
-                    "doh",
-                    "client_identity_mismatch",
-                    Some(src),
-                    "path identity does not match authenticated identity",
-                );
-                onetdns_core::warn!(event = "doh.client_id_mismatch",
-                    peer = %src,
-                    path_identity = path_client_id.unwrap_or(""),
-                    auth_identity = tls_auth_identity.as_deref().unwrap_or(""),
-                    "Client ID in the DoH URL does not match the client ID in the mTLS certificate"
-                );
-                return Err("403");
-            }
-        };
-        resolve(q, client_id)
-    };
-    // A relayed message names no client in the path; the connection's own identity is the only
-    // one.
-    let connection_identity =
-        authenticated_path_identity(None, tls_authenticated, tls_auth_identity.as_deref())
-            .ok()
-            .flatten();
-    let relayed = |q: &[u8]| -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
-        resolve(q, connection_identity.clone())
+            observe::record_error(
+                "doh",
+                "client_identity_mismatch",
+                Some(src),
+                "path identity does not match authenticated identity",
+            );
+            onetdns_core::warn!(event = "doh.client_id_mismatch",
+                peer = %src,
+                path_identity = path_client_id.unwrap_or(""),
+                auth_identity = tls_auth_identity.as_deref().unwrap_or(""),
+                "Client ID in the DoH URL does not match the client ID in the mTLS certificate"
+            );
+            return Err("403");
+        }
+        resolve(q)
     };
     let admit_relay = || {
         handler.admit_relay(&RequestCtx {
             src,
             transport: RtTransport::DoH,
             raw: None,
-            client_id: connection_identity.clone(),
             authenticated: tls_authenticated,
-            auth_identity: tls_auth_identity.clone(),
+            auth_identity: tls_auth_identity.as_deref(),
         })
     };
     let ohttp = oblivious
@@ -309,7 +286,7 @@ fn serve_conn(
             relays: service.ohttp_relays.as_ref(),
             peer: src,
             doh_path: path,
-            resolve: relayed,
+            resolve,
             admit_relay,
         });
     let ohttp = ohttp
@@ -320,7 +297,7 @@ fn serve_conn(
         .map(|service| ObliviousConn {
             service,
             peer: src,
-            resolve: relayed,
+            resolve,
             admit_relay,
         });
     let oblivious = oblivious
@@ -624,20 +601,20 @@ mod tests {
     }
 
     #[test]
-    fn path_identity_requires_transport_authentication() {
-        assert_eq!(
-            authenticated_path_identity(Some("admin"), false, None),
-            Ok(None),
-            "비인증 URL ID는 정책 ID가 되어서는 안 됨"
+    fn a_path_identity_is_refused_only_when_it_names_another_authenticated_client() {
+        assert!(
+            !path_identity_conflicts(Some("admin"), false, None),
+            "인증하지 않은 연결의 경로 ID 는 거절하지 않고 무시해야 합니다"
         );
-        assert_eq!(
-            authenticated_path_identity(Some("device-a"), true, Some("device-a")),
-            Ok(Some("device-a".to_string()))
-        );
-        assert_eq!(
-            authenticated_path_identity(Some("admin"), true, Some("device-a")),
-            Err(()),
-            "mTLS ID와 URL ID 충돌은 거부"
+        assert!(!path_identity_conflicts(
+            Some("device-a"),
+            true,
+            Some("device-a")
+        ));
+        assert!(!path_identity_conflicts(None, true, Some("device-a")));
+        assert!(
+            path_identity_conflicts(Some("admin"), true, Some("device-a")),
+            "mTLS 신원과 다른 경로 ID 는 거절해야 합니다"
         );
     }
 

@@ -21,7 +21,7 @@ fn make_block_text(n: usize, regexes: bool) -> String {
     s
 }
 
-fn client() -> ClientInfo {
+fn client() -> ClientInfo<'static> {
     ClientInfo {
         source_ip: "192.168.1.10".parse().unwrap(),
         client_id: None,

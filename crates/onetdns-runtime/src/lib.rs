@@ -97,13 +97,10 @@ pub struct RequestCtx<'a> {
     /// The wire bytes before parsing, for paths that need them.
     pub raw: Option<&'a [u8]>,
 
-    /// From a DoH path suffix and similar.
-    pub client_id: Option<String>,
-
     pub authenticated: bool,
 
     /// Display name of the verified identity, such as a client certificate subject.
-    pub auth_identity: Option<String>,
+    pub auth_identity: Option<&'a str>,
 }
 
 impl RequestCtx<'_> {
@@ -112,7 +109,6 @@ impl RequestCtx<'_> {
             src,
             transport,
             raw: None,
-            client_id: None,
             authenticated: false,
             auth_identity: None,
         }

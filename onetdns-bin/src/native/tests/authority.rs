@@ -776,8 +776,6 @@ fn axfr_large_zone_streams_multiple_envelopes() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
-
         authenticated: false,
         auth_identity: None,
     };
@@ -1043,7 +1041,6 @@ fn notify_uses_the_secondary_specific_tsig_identity() {
         src: "127.0.0.1:53000".parse().unwrap(),
         transport: RtTransport::Do53Udp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -1118,7 +1115,6 @@ fn a_primary_of_several_catalogs_may_sign_with_any_of_their_keys() {
             src: SocketAddr::new(primary, 53000),
             transport: RtTransport::Do53Udp,
             raw: Some(&wire),
-            client_id: None,
             authenticated: false,
             auth_identity: None,
         };
@@ -1166,7 +1162,6 @@ fn an_unverifiable_tsig_is_a_format_error() {
         src: "127.0.0.1:53000".parse().unwrap(),
         transport: RtTransport::Do53Udp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };

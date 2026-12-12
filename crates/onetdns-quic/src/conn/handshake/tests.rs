@@ -628,3 +628,53 @@ fn resumed_connection_without_early_data() {
     }
     assert_eq!(server2.take_stream_requests().len(), 1);
 }
+
+#[test]
+fn a_server_keeps_the_identity_its_client_certificate_proved() {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["client.example".to_string()])
+        .unwrap()
+        .signed_by(&leaf_key, &ca, &ca_key)
+        .unwrap();
+    let server_cfg = ServerConfig {
+        client_ca: Some(onetdns_tls::TrustStore::from_ders([ca.der().as_ref()])),
+        ..(*server_cfg(vec![b"doq".to_vec()])).clone()
+    };
+    let mut server = Connection::new_server(
+        Arc::new(server_cfg),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let client_cert =
+        onetdns_tls::ClientCert::from_pkcs8(vec![leaf.der().to_vec()], &leaf_key.serialize_der())
+            .unwrap();
+    let mut client = Connection::new_client(
+        onetdns_tls::ClientConfig {
+            client_cert: Some(client_cert),
+            ..client_cfg(vec![b"doq".to_vec()])
+        },
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    pump(&mut client, &mut server);
+
+    assert!(
+        server.is_handshake_complete() && server.client_authenticated(),
+        "대조군이 무효입니다: 클라이언트 인증서로 인증해야 합니다"
+    );
+    let identity = server
+        .client_auth_identity()
+        .expect("인증서로 인증한 연결은 그 신원을 가져야 합니다");
+    assert!(
+        identity.starts_with("mtls:"),
+        "신원은 인증서 공개 키에서 나와야 합니다: {identity}"
+    );
+}

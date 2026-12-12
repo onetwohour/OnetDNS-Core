@@ -12,7 +12,6 @@ fn ddns_update_applies_and_bumps_serial() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -55,7 +54,6 @@ fn ddns_update_applies_and_bumps_serial() {
         src: "192.168.1.9:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -78,7 +76,6 @@ fn ddns_finds_the_zone_without_case() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -120,7 +117,6 @@ fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -237,7 +233,6 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -382,7 +377,6 @@ fn ddns_skips_only_the_conflicting_record() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -562,7 +556,6 @@ fn ddns_prerequisites_fail_with_their_own_rcode() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -664,7 +657,6 @@ fn ddns_deletes_keep_the_apex_soa_and_ns() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -745,7 +737,6 @@ fn ddns_policy_covers_every_update_record() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -824,7 +815,6 @@ fn ddns_refuses_a_replayed_signed_update() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: Some(&wire),
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -855,7 +845,6 @@ fn ddns_reports_a_foreign_zone_class_as_notauth() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -909,7 +898,6 @@ fn ddns_keeps_an_explicit_soa_serial() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -1049,7 +1037,6 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -1106,7 +1093,6 @@ fn ixfr_returns_incremental_after_ddns() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };

@@ -30,11 +30,9 @@ pub struct QueryJob {
     pub query: Vec<u8>,
     pub peer: SocketAddr,
     pub transport: RtTransport,
-    /// From the path or the certificate.
-    pub client_id: Option<String>,
     pub authenticated: bool,
-    /// Identity named in the certificate.
-    pub auth_identity: Option<String>,
+    /// Identity named in the certificate, shared with the connection.
+    pub auth_identity: Option<Arc<str>>,
 }
 
 #[derive(Debug)]
@@ -294,9 +292,8 @@ pub fn handler_resolver(handler: Arc<NativeServer>) -> ResolveFn {
             src: job.peer,
             transport: job.transport,
             raw: Some(job.query.as_slice()),
-            client_id: job.client_id.clone(),
             authenticated: job.authenticated,
-            auth_identity: job.auth_identity.clone(),
+            auth_identity: job.auth_identity.as_deref(),
         };
         let mut reply = Reply(None);
         handler.respond(&req, &ctx, &mut reply);
@@ -375,7 +372,6 @@ mod tests {
             query: vec![id, id, id],
             peer: "127.0.0.1:0".parse().unwrap(),
             transport: RtTransport::DoQ,
-            client_id: None,
             authenticated: false,
             auth_identity: None,
         }
@@ -636,6 +632,57 @@ mod tests {
         assert_eq!(
             plain_dns_worker_counts(0, BackendKind::Recurse, usize::MAX),
             (MAX_PLAIN_DNS_WORKERS, MAX_PLAIN_DNS_WORKERS)
+        );
+    }
+
+    #[test]
+    fn a_job_is_answered_as_the_identity_its_connection_proved() {
+        let only_vip = onetdns_security::IpAcl::new(vec![], vec![], false)
+            .with_ids(vec!["vip".into()], vec![])
+            .with_unlisted_drop(true);
+        let server = NativeServer::new(
+            Arc::new(onetdns_filter::SharedFilter::from_pointee(
+                onetdns_filter::build_from_str(
+                    "||blocked.test^\n",
+                    "",
+                    onetdns_core::BlockResponse::NxDomain,
+                ),
+            )),
+            Arc::new(only_vip),
+            vec![],
+            Arc::new(crate::native::NativeBackend::Forward(
+                onetdns_forward::Forwarder::new(
+                    vec!["127.0.0.1:9".parse().unwrap()],
+                    std::time::Duration::from_secs(1),
+                ),
+            )),
+            60,
+        );
+        let resolve = handler_resolver(Arc::new(server));
+        let query = Message::query(
+            7,
+            onetdns_proto::Name::from_str("blocked.test").unwrap(),
+            onetdns_proto::RecordType::A,
+        )
+        .try_encode()
+        .unwrap();
+        let verified = QueryJob {
+            query,
+            authenticated: true,
+            auth_identity: Some(Arc::from("vip")),
+            ..job(1)
+        };
+        assert!(
+            resolve(&verified).is_some(),
+            "연결이 인증한 신원이 질의의 클라이언트 ID 가 되어야 합니다"
+        );
+        let unverified = QueryJob {
+            authenticated: false,
+            ..verified
+        };
+        assert!(
+            resolve(&unverified).is_none(),
+            "인증하지 않은 신원은 클라이언트 ID 가 되지 않아야 합니다"
         );
     }
 }

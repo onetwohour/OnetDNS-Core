@@ -238,7 +238,10 @@ impl Handler for NativeServer {
         if qtype == ApRt(251) || qtype == ApRt(252) {
             return R::Fallback;
         }
-        let client = self.identify(ctx);
+        // The lane keeps the client until the answer arrives.
+        let Some(client) = self.identify(ctx).detached() else {
+            return R::Fallback;
+        };
         if self.acl.check(&client) != AclDecision::Allow {
             return R::Fallback;
         }

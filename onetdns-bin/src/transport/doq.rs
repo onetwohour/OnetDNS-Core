@@ -92,7 +92,6 @@ impl QuicService for Doq {
                 conn.close(doq::PROTOCOL_ERROR, reason);
                 return;
             }
-            let auth_identity = conn.client_auth_identity().map(str::to_string);
             let job = QueryJob {
                 conn_key: intake.key(),
                 epoch: intake.epoch(),
@@ -100,9 +99,8 @@ impl QuicService for Doq {
                 query,
                 peer: intake.peer(),
                 transport: RtTransport::DoQ,
-                client_id: auth_identity.clone(),
                 authenticated: conn.client_authenticated(),
-                auth_identity,
+                auth_identity: conn.client_auth_identity().cloned(),
             };
             if !intake.submit::<Self>(conn, &req, job) {
                 return;

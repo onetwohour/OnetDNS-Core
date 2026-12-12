@@ -155,7 +155,7 @@ pub struct Connection {
     peer_tp: Option<TransportParams>,
     alpn: Option<Vec<u8>>,
     client_authenticated: bool,
-    client_auth_identity: Option<String>,
+    client_auth_identity: Option<Arc<str>>,
     out_datagrams: VecDeque<Vec<u8>>,
 
     out_frames_app: Vec<Frame>,

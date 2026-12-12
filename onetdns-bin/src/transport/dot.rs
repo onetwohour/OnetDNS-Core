@@ -171,9 +171,8 @@ fn serve_queries(
                     src,
                     transport: RtTransport::DoT,
                     raw: Some(msg_bytes.as_slice()),
-                    client_id: None,
                     authenticated: tls_authenticated,
-                    auth_identity: tls_auth_identity.clone(),
+                    auth_identity: tls_auth_identity.as_deref(),
                 };
                 if msg_bytes[2] & 0x80 == 0 {
                     if let Some(response) = handler.handle_unparsable(&msg_bytes, &ctx) {
@@ -201,9 +200,8 @@ fn serve_queries(
             src,
             transport: RtTransport::DoT,
             raw: Some(msg_bytes.as_slice()),
-            client_id: None,
             authenticated: tls_authenticated,
-            auth_identity: tls_auth_identity.clone(),
+            auth_identity: tls_auth_identity.as_deref(),
         };
 
         let mut out = Frames {

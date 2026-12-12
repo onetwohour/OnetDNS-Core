@@ -329,10 +329,10 @@ mod tests {
             .is_trivially_allow());
     }
 
-    fn client_id(ip: &str, id: &str) -> ClientInfo {
+    fn client_id<'a>(ip: &str, id: &'a str) -> ClientInfo<'a> {
         ClientInfo {
             source_ip: ip.parse().unwrap(),
-            client_id: Some(id.to_string()),
+            client_id: Some(id.into()),
             transport: Transport::DoT,
             authenticated: true,
         }

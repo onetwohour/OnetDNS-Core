@@ -860,7 +860,6 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
         src: "10.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Udp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
@@ -926,7 +925,6 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };

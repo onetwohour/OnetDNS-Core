@@ -15,10 +15,10 @@ fn ids(list: &[&str]) -> Vec<String> {
     list.iter().map(|id| id.to_string()).collect()
 }
 
-fn asking(address: &str, id: Option<&str>) -> ClientInfo {
+fn asking<'a>(address: &str, id: Option<&'a str>) -> ClientInfo<'a> {
     ClientInfo {
         source_ip: address.parse().unwrap(),
-        client_id: id.map(str::to_string),
+        client_id: id.map(Into::into),
         ..client()
     }
 }

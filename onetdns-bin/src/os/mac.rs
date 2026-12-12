@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::fs::read_text_limited;
-use onetdns_core::mac::normalize_mac;
+use onetdns_core::mac::{parse_mac, MacText};
 use onetdns_core::SnapshotCell;
 
 const MAX_VENDOR_DB_FILE: u64 = 16 * 1024 * 1024;
@@ -20,7 +20,7 @@ const MAX_NEIGHBORS: usize = 65_536;
 
 pub struct NeighborCache {
     /// Swapped as a whole on refresh.
-    map: SnapshotCell<HashMap<IpAddr, String>>,
+    map: SnapshotCell<HashMap<IpAddr, MacText>>,
 }
 
 impl NeighborCache {
@@ -30,8 +30,12 @@ impl NeighborCache {
         })
     }
 
-    pub fn lookup(&self, ip: IpAddr) -> Option<String> {
-        self.map.load().get(&ip).cloned()
+    pub fn lookup(&self, ip: IpAddr) -> Option<MacText> {
+        self.map.load().get(&ip).copied()
+    }
+
+    pub(crate) fn replace(&self, neighbors: HashMap<IpAddr, MacText>) {
+        self.map.store(Arc::new(neighbors));
     }
 
     pub fn spawn_refresh(
@@ -52,7 +56,7 @@ impl NeighborCache {
                             healthy = true;
                             onetdns_core::info!(event = "mac.neighbors_recovered", entries = m.len(), "Reading the neighbor table again; device names are back");
                         }
-                        self.map.store(Arc::new(m));
+                        self.replace(m);
                     }
                     Err(e) => {
                         if healthy {
@@ -196,7 +200,7 @@ fn parse_oui_line(line: &str) -> Option<(u32, String)> {
     Some((oui, name.to_string()))
 }
 
-fn read_neighbors() -> std::io::Result<HashMap<IpAddr, String>> {
+fn read_neighbors() -> std::io::Result<HashMap<IpAddr, MacText>> {
     #[cfg(windows)]
     {
         read_arp_a()
@@ -208,12 +212,11 @@ fn read_neighbors() -> std::io::Result<HashMap<IpAddr, String>> {
 }
 
 #[cfg(windows)]
-fn read_arp_a() -> std::io::Result<HashMap<IpAddr, String>> {
+fn read_arp_a() -> std::io::Result<HashMap<IpAddr, MacText>> {
     use std::os::windows::process::CommandExt;
 
     /// No console window when running as a service.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut out = HashMap::new();
     let Some(exe) = super::net::resolve_tool("arp") else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -224,45 +227,55 @@ fn read_arp_a() -> std::io::Result<HashMap<IpAddr, String>> {
     command.arg("-a").creation_flags(CREATE_NO_WINDOW);
     super::net::harden_child_env(&mut command);
     let output = command.output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(arp_a_neighbors(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Interface headers and column titles do not parse as an address pair and are skipped.
+#[cfg(any(windows, test))]
+fn arp_a_neighbors(text: &str) -> HashMap<IpAddr, MacText> {
+    use onetdns_core::mac::normalize_mac;
+
+    let mut out = HashMap::new();
     for line in text.lines() {
         let mut toks = line.split_whitespace();
-        let (Some(ip_s), Some(mac_s)) = (toks.next(), toks.next()) else {
+        let (Some(ip), Some(mac)) = (toks.next(), toks.next()) else {
             continue;
         };
-        if let Ok(ip) = ip_s.parse::<IpAddr>() {
-            if mac_s.contains('-') || mac_s.contains(':') {
-                out.insert(ip, normalize_mac(mac_s));
-                if out.len() >= MAX_NEIGHBORS {
-                    break;
-                }
+        if let (Ok(ip), Some(mac)) = (ip.parse::<IpAddr>(), parse_mac(&normalize_mac(mac))) {
+            out.insert(ip, MacText::new(mac));
+            if out.len() >= MAX_NEIGHBORS {
+                break;
             }
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(not(windows))]
-fn read_proc_arp() -> std::io::Result<HashMap<IpAddr, String>> {
-    let mut out = HashMap::new();
+fn read_proc_arp() -> std::io::Result<HashMap<IpAddr, MacText>> {
     let text = read_text_limited(Path::new("/proc/net/arp"), 8 * 1024 * 1024)?;
+    Ok(proc_arp_neighbors(&text))
+}
 
+/// An incomplete entry shows an all-zero address.
+#[cfg(any(not(windows), test))]
+fn proc_arp_neighbors(text: &str) -> HashMap<IpAddr, MacText> {
+    let mut out = HashMap::new();
     for line in text.lines().skip(1) {
         let toks: Vec<&str> = line.split_whitespace().collect();
         if toks.len() < 4 {
             continue;
         }
-        if let Ok(ip) = toks[0].parse::<IpAddr>() {
-            let mac = toks[3];
-            if mac != "00:00:00:00:00:00" && (mac.contains(':') || mac.contains('-')) {
-                out.insert(ip, normalize_mac(mac));
+        if let (Ok(ip), Some(mac)) = (toks[0].parse::<IpAddr>(), parse_mac(toks[3])) {
+            if mac != [0; 6] {
+                out.insert(ip, MacText::new(mac));
                 if out.len() >= MAX_NEIGHBORS {
                     break;
                 }
             }
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -287,17 +300,53 @@ mod tests {
     #[test]
     fn cache_lookup() {
         let c = NeighborCache::new();
-        let mut m = HashMap::new();
-        m.insert(
+        c.replace(HashMap::from([(
             "192.168.1.5".parse().unwrap(),
-            "aa:bb:cc:dd:ee:ff".to_string(),
-        );
-        c.map.store(Arc::new(m));
+            MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+        )]));
         assert_eq!(
-            c.lookup("192.168.1.5".parse().unwrap()).as_deref(),
+            c.lookup("192.168.1.5".parse().unwrap())
+                .as_ref()
+                .map(MacText::as_str),
             Some("aa:bb:cc:dd:ee:ff")
         );
         assert!(c.lookup("10.0.0.1".parse().unwrap()).is_none());
+    }
+
+    fn texts(neighbors: HashMap<IpAddr, MacText>) -> Vec<String> {
+        let mut texts: Vec<_> = neighbors
+            .into_iter()
+            .map(|(ip, mac)| format!("{ip} {mac}"))
+            .collect();
+        texts.sort();
+        texts
+    }
+
+    #[test]
+    fn neighbor_tables_give_six_byte_addresses_in_one_spelling() {
+        let windows = "\r\n\
+                       Interface: 192.168.1.10 --- 0x5\r\n\
+                       Internet Address      Physical Address      Type\r\n\
+                       192.168.1.1           AA-BB-CC-DD-EE-0F     dynamic\r\n\
+                       192.168.1.255         ff-ff-ff-ff-ff-ff     static\r\n";
+        assert_eq!(
+            texts(arp_a_neighbors(windows)),
+            [
+                "192.168.1.1 aa:bb:cc:dd:ee:0f",
+                "192.168.1.255 ff:ff:ff:ff:ff:ff"
+            ],
+            "arp -a 의 주소는 소문자와 콜론으로 읽고, 머리글 줄은 건너뛰어야 합니다"
+        );
+
+        let linux = "IP address   HW type   Flags   HW address          Mask   Device\n\
+                     192.168.1.1  0x1       0x2     aa:bb:cc:dd:ee:0f   *      eth0\n\
+                     192.168.1.2  0x1       0x0     00:00:00:00:00:00   *      eth0\n\
+                     10.0.0.3     0x20      0x2     80:00:02:08:fe:80:00:00:00:00:00:00:00:02:c9:03:00:0e:7a:41   *   ib0\n";
+        assert_eq!(
+            texts(proc_arp_neighbors(linux)),
+            ["192.168.1.1 aa:bb:cc:dd:ee:0f"],
+            "불완전한 항목과 6바이트가 아닌 하드웨어 주소는 건너뛰어야 합니다"
+        );
     }
 
     #[test]

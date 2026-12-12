@@ -247,7 +247,6 @@ fn resolve_probe(
         src: SocketAddr::new(target.ip(), 0),
         transport: onetdns_runtime::Transport::Do53Tcp,
         raw: Some(&wire),
-        client_id: None,
         authenticated: false,
         auth_identity: None,
     };
