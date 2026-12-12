@@ -38,7 +38,6 @@ fn make_handler(
             src,
             transport,
             raw: Some(dns_query.as_slice()),
-            authenticated: false,
             auth_identity: None,
         };
         let mut writer = Writer::new();
@@ -58,7 +57,6 @@ fn make_gate(handler: Arc<NativeServer>, transport: RtTransport) -> impl Fn(Sock
             src,
             transport,
             raw: None,
-            authenticated: false,
             auth_identity: None,
         })
     }

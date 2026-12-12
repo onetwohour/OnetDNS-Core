@@ -133,7 +133,6 @@ fn serve_queries(
     src: SocketAddr,
     io_timeout: Duration,
 ) -> Result<(), ConnError> {
-    let tls_authenticated = conn.client_authenticated();
     let tls_auth_identity = conn.client_auth_identity().map(|s| s.to_string());
 
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
@@ -171,7 +170,6 @@ fn serve_queries(
                     src,
                     transport: RtTransport::DoT,
                     raw: Some(msg_bytes.as_slice()),
-                    authenticated: tls_authenticated,
                     auth_identity: tls_auth_identity.as_deref(),
                 };
                 if msg_bytes[2] & 0x80 == 0 {
@@ -200,7 +198,6 @@ fn serve_queries(
             src,
             transport: RtTransport::DoT,
             raw: Some(msg_bytes.as_slice()),
-            authenticated: tls_authenticated,
             auth_identity: tls_auth_identity.as_deref(),
         };
 

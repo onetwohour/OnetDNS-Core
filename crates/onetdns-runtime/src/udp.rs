@@ -184,7 +184,6 @@ fn process_datagram<H: Handler>(
             src,
             transport: Transport::Do53Udp,
             raw: Some(packet),
-            authenticated: false,
             auth_identity: None,
         };
 
@@ -277,7 +276,6 @@ fn reactor_worker<H: Handler>(sock: &UdpSocket, handler: &H, shutdown: &AtomicBo
                     src,
                     transport: Transport::Do53Udp,
                     raw: Some(packet),
-                    authenticated: false,
                     auth_identity: None,
                 };
                 writer.clear();

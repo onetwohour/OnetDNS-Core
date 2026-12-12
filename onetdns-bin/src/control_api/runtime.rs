@@ -247,7 +247,6 @@ fn resolve_probe(
         src: SocketAddr::new(target.ip(), 0),
         transport: onetdns_runtime::Transport::Do53Tcp,
         raw: Some(&wire),
-        authenticated: false,
         auth_identity: None,
     };
     let started = std::time::Instant::now();

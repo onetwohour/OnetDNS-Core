@@ -302,10 +302,6 @@ impl H3Connection {
         self.conn.peer_transport_params()
     }
 
-    pub fn client_authenticated(&self) -> bool {
-        self.conn.client_authenticated()
-    }
-
     pub fn client_auth_identity(&self) -> Option<&Arc<str>> {
         self.conn.client_auth_identity()
     }

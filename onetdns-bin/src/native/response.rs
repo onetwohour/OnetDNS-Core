@@ -856,7 +856,6 @@ mod tests {
             src: "127.0.0.1:5555".parse().unwrap(),
             transport: RtTransport::Do53Tcp,
             raw: None,
-            authenticated: false,
             auth_identity: None,
         };
 
@@ -872,7 +871,6 @@ mod tests {
             src: "127.0.0.1:5555".parse().unwrap(),
             transport: RtTransport::Do53Tcp,
             raw: Some(signed_wire.as_slice()),
-            authenticated: false,
             auth_identity: None,
         };
         let resp = srv.handle(&signed, &tcp_raw).unwrap();
@@ -1089,7 +1087,6 @@ mod tests {
             src: "127.0.0.1:5555".parse().unwrap(),
             transport: RtTransport::Do53Tcp,
             raw: Some(&raw),
-            authenticated: false,
             auth_identity: None,
         };
 
@@ -1122,7 +1119,6 @@ mod tests {
             src: "127.0.0.1:5555".parse().unwrap(),
             transport: RtTransport::Do53Tcp,
             raw: Some(wire.as_slice()),
-            authenticated: false,
             auth_identity: None,
         };
         let msgs = srv.handle_multi(&signed, &tcp_raw).expect("AXFR 응답");
@@ -1298,7 +1294,6 @@ mod tests {
             src: "10.0.0.1:5555".parse().unwrap(),
             transport: RtTransport::Do53Udp,
             raw: None,
-            authenticated: false,
             auth_identity: None,
         };
 

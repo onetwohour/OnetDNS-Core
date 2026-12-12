@@ -155,7 +155,6 @@ fn edns_request_gets_an_opt_back_and_a_plain_one_does_not() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Udp,
         raw: None,
-        authenticated: false,
         auth_identity: None,
     };
     let name = ApName::from_str("allowed.test").unwrap();
@@ -191,7 +190,6 @@ fn a_multi_question_query_gets_formerr_without_echoing_it() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Udp,
         raw: None,
-        authenticated: false,
         auth_identity: None,
     };
 
@@ -227,7 +225,6 @@ fn unimplemented_opcodes_answer_not_implemented() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Udp,
         raw: None,
-        authenticated: false,
         auth_identity: None,
     };
 
@@ -264,7 +261,6 @@ fn special_opcodes_require_exactly_one_well_formed_zone_question() {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
         raw: None,
-        authenticated: false,
         auth_identity: None,
     };
     let zone_question = onetdns_proto::Question {

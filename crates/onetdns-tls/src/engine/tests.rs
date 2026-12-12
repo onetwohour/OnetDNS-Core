@@ -190,9 +190,26 @@ fn quic_engine_mtls_client_auth() {
     let client_secrets = client.take_secrets();
 
     for (lvl, d) in client.take_crypto().drain(..) {
-        server.provide(lvl, &d).unwrap();
+        assert_eq!(
+            d[0], 11,
+            "대조군이 무효입니다: 클라이언트의 첫 메시지가 Certificate 여야 합니다"
+        );
+        let certificate =
+            4 + (usize::from(d[1]) << 16 | usize::from(d[2]) << 8 | usize::from(d[3]));
+        server.provide(lvl, &d[..certificate]).unwrap();
+        assert!(
+            server.client_auth_identity().is_none(),
+            "CertificateVerify 와 Finished 전에는 신원을 내주지 않아야 합니다"
+        );
+        server.provide(lvl, &d[certificate..]).unwrap();
     }
     assert!(server.is_complete(), "mTLS 서버 완료");
+    assert!(
+        server
+            .client_auth_identity()
+            .is_some_and(|id| id.starts_with("mtls:")),
+        "핸드셰이크가 끝나면 인증서의 신원을 내줘야 합니다"
+    );
     assert!(client.is_complete(), "mTLS 클라 완료");
     let s_app = server_secrets
         .iter()

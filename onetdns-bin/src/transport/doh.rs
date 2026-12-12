@@ -187,13 +187,11 @@ pub(crate) fn serve_doh(
 /// client other than the authenticated one is refused.
 pub(crate) fn path_identity_conflicts(
     path_identity: Option<&str>,
-    authenticated: bool,
     auth_identity: Option<&str>,
 ) -> bool {
-    authenticated
-        && path_identity
-            .zip(auth_identity)
-            .is_some_and(|(path, auth)| path != auth)
+    path_identity
+        .zip(auth_identity)
+        .is_some_and(|(path, auth)| path != auth)
 }
 
 fn serve_conn(
@@ -211,7 +209,6 @@ fn serve_conn(
     let conn = server_handshake(&mut tcp, tls).map_err(|_| "tls_handshake")?;
 
     let alpn = conn.alpn().map(|a| a.to_vec());
-    let tls_authenticated = conn.client_authenticated();
     let tls_auth_identity = conn.client_auth_identity().map(|s| s.to_string());
     let mut stream = TlsStream::new(conn, tcp);
 
@@ -239,7 +236,6 @@ fn serve_conn(
             src,
             transport: RtTransport::DoH,
             raw: Some(q),
-            authenticated: tls_authenticated,
             auth_identity: tls_auth_identity.as_deref(),
         };
         let mut body = Body(None);
@@ -249,11 +245,7 @@ fn serve_conn(
     let dns = |q: &[u8],
                path_client_id: Option<&str>|
      -> Result<Option<onetdns_http2::DohAnswer>, &'static str> {
-        if path_identity_conflicts(
-            path_client_id,
-            tls_authenticated,
-            tls_auth_identity.as_deref(),
-        ) {
+        if path_identity_conflicts(path_client_id, tls_auth_identity.as_deref()) {
             observe::record_error(
                 "doh",
                 "client_identity_mismatch",
@@ -275,7 +267,6 @@ fn serve_conn(
             src,
             transport: RtTransport::DoH,
             raw: None,
-            authenticated: tls_authenticated,
             auth_identity: tls_auth_identity.as_deref(),
         })
     };
@@ -603,17 +594,13 @@ mod tests {
     #[test]
     fn a_path_identity_is_refused_only_when_it_names_another_authenticated_client() {
         assert!(
-            !path_identity_conflicts(Some("admin"), false, None),
+            !path_identity_conflicts(Some("admin"), None),
             "인증하지 않은 연결의 경로 ID 는 거절하지 않고 무시해야 합니다"
         );
-        assert!(!path_identity_conflicts(
-            Some("device-a"),
-            true,
-            Some("device-a")
-        ));
-        assert!(!path_identity_conflicts(None, true, Some("device-a")));
+        assert!(!path_identity_conflicts(Some("device-a"), Some("device-a")));
+        assert!(!path_identity_conflicts(None, Some("device-a")));
         assert!(
-            path_identity_conflicts(Some("admin"), true, Some("device-a")),
+            path_identity_conflicts(Some("admin"), Some("device-a")),
             "mTLS 신원과 다른 경로 ID 는 거절해야 합니다"
         );
     }

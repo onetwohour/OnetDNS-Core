@@ -260,7 +260,6 @@ mod tests {
             src: src.parse().unwrap(),
             transport: RtTransport::Do53Udp,
             raw: None,
-            authenticated: false,
             auth_identity: None,
         };
 
@@ -309,7 +308,6 @@ mod tests {
                 src: "192.0.2.1:53000".parse().unwrap(),
                 transport: RtTransport::Do53Udp,
                 raw: None,
-                authenticated: false,
                 auth_identity: None,
             };
             srv.handle(&request, &context)
@@ -350,7 +348,6 @@ mod tests {
             src: "127.0.0.1:53000".parse().unwrap(),
             transport: RtTransport::Do53Udp,
             raw: None,
-            authenticated: false,
             auth_identity: None,
         };
 

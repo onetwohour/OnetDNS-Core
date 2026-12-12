@@ -29,7 +29,6 @@ pub(super) fn test_tls13_connection() -> TlsConnection {
         write: RecordLayer::Tls13(RecordCrypto::new(Aead::Aes128Gcm, key, iv12(iv))),
         version: TLS13,
         alpn: None,
-        client_authenticated: false,
         client_auth_identity: None,
         verified_chain: Vec::new(),
         is_client: true,

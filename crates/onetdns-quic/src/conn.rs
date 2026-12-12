@@ -154,7 +154,6 @@ pub struct Connection {
     peer_close: Option<PeerClose>,
     peer_tp: Option<TransportParams>,
     alpn: Option<Vec<u8>>,
-    client_authenticated: bool,
     client_auth_identity: Option<Arc<str>>,
     out_datagrams: VecDeque<Vec<u8>>,
 
@@ -309,7 +308,6 @@ impl Connection {
             peer_close: None,
             peer_tp: None,
             alpn: None,
-            client_authenticated: false,
             client_auth_identity: None,
             out_datagrams: VecDeque::new(),
             out_frames_app: Vec::new(),
@@ -420,7 +418,6 @@ impl Connection {
             peer_close: None,
             peer_tp: None,
             alpn: None,
-            client_authenticated: false,
             client_auth_identity: None,
             out_datagrams: VecDeque::new(),
             out_frames_app: Vec::new(),

@@ -108,15 +108,14 @@ impl NativeServer {
     /// The ID is the connection's verified identity, else the hardware address of the source.
     pub(crate) fn identify<'a>(&self, ctx: &RequestCtx<'a>) -> ClientInfo<'a> {
         let source_ip = canonical_source_ip(ctx.src.ip());
-        let verified = ctx.auth_identity.filter(|_| ctx.authenticated);
         ClientInfo {
             source_ip,
-            client_id: verified.map(ClientId::Name).or_else(|| {
+            client_id: ctx.auth_identity.map(ClientId::Name).or_else(|| {
                 let mac = self.mac_cache.as_ref()?.lookup(source_ip)?;
                 Some(ClientId::Mac(mac))
             }),
             transport: core_transport(ctx.transport),
-            authenticated: ctx.authenticated,
+            authenticated: ctx.auth_identity.is_some(),
         }
     }
 

@@ -83,7 +83,6 @@ impl Connection {
             early_secret,
             resumed,
             early_accepted,
-            client_auth,
             client_identity,
         ) = match self.role {
             Role::Server => {
@@ -99,7 +98,6 @@ impl Connection {
                     e.take_early_secret(),
                     e.is_resumed(),
                     e.early_data_accepted(),
-                    e.client_authenticated(),
                     e.client_auth_identity(),
                 )
             }
@@ -116,7 +114,6 @@ impl Connection {
                     e.take_early_secret(),
                     e.is_resumed(),
                     e.early_data_accepted(),
-                    false,
                     None,
                 )
             }
@@ -217,7 +214,6 @@ impl Connection {
             self.handshake_complete = true;
             self.handshake_resumed = resumed;
             self.handshake_early_accepted = early_accepted;
-            self.client_authenticated = client_auth;
             self.client_auth_identity = client_identity.map(Arc::from);
             if self.local_max_data < MAX_CONNECTION_REASSEMBLY {
                 self.local_max_data = MAX_CONNECTION_REASSEMBLY;
@@ -405,11 +401,8 @@ impl Connection {
         self.alpn.as_deref()
     }
 
-    pub fn client_authenticated(&self) -> bool {
-        self.client_authenticated
-    }
-
-    /// Shared, so each query can hold it without a copy.
+    /// Some only when the client proved a certificate from the client CA. Shared, so each query can
+    /// hold it without a copy.
     pub fn client_auth_identity(&self) -> Option<&Arc<str>> {
         self.client_auth_identity.as_ref()
     }

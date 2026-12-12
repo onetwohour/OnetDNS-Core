@@ -321,7 +321,6 @@ fn acl_unlisted_drop_with_client_ids_checks_the_id_before_any_answer() {
     );
     let vip = RequestCtx {
         transport: RtTransport::DoT,
-        authenticated: true,
         auth_identity: Some("vip"),
         ..ctx()
     };
@@ -342,12 +341,15 @@ fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_sourc
     let identity = String::from("laptop");
     let verified = RequestCtx {
         transport: RtTransport::DoT,
-        authenticated: true,
         auth_identity: Some(&identity),
         ..ctx()
     };
 
     let client = s.identify(&verified);
+    assert!(
+        client.authenticated,
+        "신원을 증명한 클라이언트는 인증된 클라이언트여야 합니다"
+    );
     let id = client
         .client_id
         .as_deref()
@@ -361,14 +363,14 @@ fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_sourc
         "인증한 신원은 복사하지 않고 연결의 것을 빌려야 합니다"
     );
 
-    let unverified = RequestCtx {
-        authenticated: false,
+    let anonymous = s.identify(&RequestCtx {
+        auth_identity: None,
         ..verified
-    };
+    });
     assert_eq!(
-        s.identify(&unverified).client_id.as_deref(),
-        Some("aa:bb:cc:dd:ee:0f"),
-        "인증하지 않은 신원은 쓰지 않고 이웃 표의 하드웨어 주소를 써야 합니다"
+        (anonymous.client_id.as_deref(), anonymous.authenticated),
+        (Some("aa:bb:cc:dd:ee:0f"), false),
+        "신원이 없는 클라이언트는 이웃 표의 하드웨어 주소를 쓰고, 인증되지 않아야 합니다"
     );
     let unknown = RequestCtx {
         src: "127.0.0.2:5555".parse().unwrap(),

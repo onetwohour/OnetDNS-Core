@@ -667,8 +667,8 @@ fn a_server_keeps_the_identity_its_client_certificate_proved() {
     pump(&mut client, &mut server);
 
     assert!(
-        server.is_handshake_complete() && server.client_authenticated(),
-        "대조군이 무효입니다: 클라이언트 인증서로 인증해야 합니다"
+        server.is_handshake_complete(),
+        "대조군이 무효입니다: 핸드셰이크가 끝나야 합니다"
     );
     let identity = server
         .client_auth_identity()

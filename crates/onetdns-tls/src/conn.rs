@@ -49,8 +49,6 @@ pub struct TlsConnection {
 
     alpn: Option<Vec<u8>>,
 
-    client_authenticated: bool,
-
     client_auth_identity: Option<String>,
 
     verified_chain: Vec<X509>,
@@ -135,10 +133,7 @@ impl TlsConnection {
         self.version
     }
 
-    pub fn client_authenticated(&self) -> bool {
-        self.client_authenticated
-    }
-
+    /// Some only when the client proved a certificate from the configured client CA.
     pub fn client_auth_identity(&self) -> Option<&str> {
         self.client_auth_identity.as_deref()
     }

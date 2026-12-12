@@ -30,8 +30,7 @@ pub struct QueryJob {
     pub query: Vec<u8>,
     pub peer: SocketAddr,
     pub transport: RtTransport,
-    pub authenticated: bool,
-    /// Identity named in the certificate, shared with the connection.
+    /// The identity the client's certificate proved, shared with the connection.
     pub auth_identity: Option<Arc<str>>,
 }
 
@@ -292,7 +291,6 @@ pub fn handler_resolver(handler: Arc<NativeServer>) -> ResolveFn {
             src: job.peer,
             transport: job.transport,
             raw: Some(job.query.as_slice()),
-            authenticated: job.authenticated,
             auth_identity: job.auth_identity.as_deref(),
         };
         let mut reply = Reply(None);
@@ -372,7 +370,6 @@ mod tests {
             query: vec![id, id, id],
             peer: "127.0.0.1:0".parse().unwrap(),
             transport: RtTransport::DoQ,
-            authenticated: false,
             auth_identity: None,
         }
     }
@@ -668,7 +665,6 @@ mod tests {
         .unwrap();
         let verified = QueryJob {
             query,
-            authenticated: true,
             auth_identity: Some(Arc::from("vip")),
             ..job(1)
         };
@@ -676,13 +672,13 @@ mod tests {
             resolve(&verified).is_some(),
             "연결이 인증한 신원이 질의의 클라이언트 ID 가 되어야 합니다"
         );
-        let unverified = QueryJob {
-            authenticated: false,
+        let anonymous = QueryJob {
+            auth_identity: None,
             ..verified
         };
         assert!(
-            resolve(&unverified).is_none(),
-            "인증하지 않은 신원은 클라이언트 ID 가 되지 않아야 합니다"
+            resolve(&anonymous).is_none(),
+            "대조군이 무효입니다: 신원이 없는 질의는 ID 로 허용한 클라이언트가 아니므로 버려야 합니다"
         );
     }
 }

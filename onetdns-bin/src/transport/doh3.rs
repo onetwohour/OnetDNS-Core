@@ -86,11 +86,9 @@ impl QuicService for Doh3 {
                     continue;
                 }
             };
-            let authenticated = h3.client_authenticated();
             let auth_identity = h3.client_auth_identity().cloned();
             if super::doh::path_identity_conflicts(
                 path_identity.as_deref(),
-                authenticated,
                 auth_identity.as_deref(),
             ) {
                 onetdns_core::warn!(event = "doh3.client_id_mismatch",
@@ -111,7 +109,6 @@ impl QuicService for Doh3 {
                 query: r.wire,
                 peer: intake.peer(),
                 transport: RtTransport::DoH3,
-                authenticated,
                 auth_identity,
             };
             if !intake.submit::<Self>(h3, &req, job) {

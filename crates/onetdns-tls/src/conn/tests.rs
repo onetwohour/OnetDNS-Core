@@ -279,7 +279,6 @@ fn application_writes_are_fragmented_to_tls_plaintext_limits() {
         write: RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, key.clone(), iv)),
         version: TLS13,
         alpn: None,
-        client_authenticated: false,
         client_auth_identity: None,
         verified_chain: Vec::new(),
         is_client: false,

@@ -686,11 +686,11 @@ impl ServerHandshake {
         self.alpn.as_deref()
     }
 
-    pub fn client_authenticated(&self) -> bool {
-        self.state == SState::Done && self.cfg.client_ca.is_some() && self.client_cert.is_some()
-    }
-
+    /// Some only once the handshake is done and the client proved a certificate from the client CA.
     pub fn client_auth_identity(&self) -> Option<String> {
+        if self.state != SState::Done {
+            return None;
+        }
         self.client_cert.as_ref().map(crate::trust::client_identity)
     }
 

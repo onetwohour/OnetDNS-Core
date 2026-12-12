@@ -449,7 +449,6 @@ fn handle_conn<H: Handler>(
             src: peer,
             transport: Transport::Do53Tcp,
             raw: Some(body.as_slice()),
-            authenticated: false,
             auth_identity: None,
         };
         writer.clear();
