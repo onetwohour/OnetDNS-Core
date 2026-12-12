@@ -776,8 +776,6 @@ fn decode_raft_snapshot_value(
     depth: usize,
 ) -> Result<onetdns_core::json::Json, String> {
     use onetdns_core::json::Json;
-    /// Per array or table.
-    const MAX_ITEMS: usize = 100_000;
     if depth > MAX_RAFT_VALUE_DEPTH {
         return Err("Raft configuration snapshot value is nested too deeply".into());
     }
@@ -806,11 +804,9 @@ fn decode_raft_snapshot_value(
                 .map_err(|_| "Raft configuration snapshot string is not UTF-8")?;
             Ok(Json::Str(text.to_string()))
         }
+        // Counts are not checked: every item takes at least a byte of the bounded snapshot.
         5 => {
             let count = raft_snapshot_take_u32(bytes, pos)? as usize;
-            if count > MAX_ITEMS {
-                return Err("Raft configuration snapshot array has too many items".into());
-            }
             let mut items = Vec::with_capacity(count.min(1_024));
             for _ in 0..count {
                 items.push(decode_raft_snapshot_value(bytes, pos, depth + 1)?);
@@ -819,20 +815,17 @@ fn decode_raft_snapshot_value(
         }
         6 => {
             let count = raft_snapshot_take_u32(bytes, pos)? as usize;
-            if count > MAX_ITEMS {
-                return Err("Raft configuration snapshot table has too many entries".into());
-            }
             let mut fields: Vec<(String, Json)> = Vec::with_capacity(count.min(1_024));
+            let mut seen = std::collections::HashSet::new();
             for _ in 0..count {
                 let len = raft_snapshot_take_u16(bytes, pos)? as usize;
                 let key = std::str::from_utf8(raft_snapshot_take(bytes, pos, len)?)
-                    .map_err(|_| "Raft configuration snapshot table key is not UTF-8")?
-                    .to_string();
-                if fields.iter().any(|(existing, _)| *existing == key) {
+                    .map_err(|_| "Raft configuration snapshot table key is not UTF-8")?;
+                if !seen.insert(key) {
                     return Err("Raft configuration snapshot table has a duplicate key".into());
                 }
                 let value = decode_raft_snapshot_value(bytes, pos, depth + 1)?;
-                fields.push((key, value));
+                fields.push((key.to_string(), value));
             }
             Ok(Json::Obj(fields))
         }

@@ -269,6 +269,41 @@ fn raft_snapshot_rejects_nested_null_and_excessive_depth() {
 }
 
 #[test]
+/// The cluster must replicate any value the config file accepts, however many items it has.
+fn a_long_array_of_short_values_replicates() {
+    use onetdns_core::json::Json;
+    let rules = vec![Json::Str("a".to_string()); 150_000];
+    let command = raft_command(Json::Obj(vec![(
+        "block_rules".to_string(),
+        Json::Arr(rules.clone()),
+    )]));
+    assert!(command.len() < onetdns_config::MAX_CONFIG_BYTES);
+    let mut state = RaftConfigSnapshot::default();
+    state.merge(decode_raft_command_patch(&command).unwrap());
+    let restored = RaftConfigSnapshot::decode(&state.encode().unwrap()).unwrap();
+    assert_eq!(restored.values.get("block_rules"), Some(&Json::Arr(rules)));
+}
+
+#[test]
+fn snapshot_tables_reject_duplicate_keys() {
+    let table = |second: &[u8]| {
+        let mut bytes = vec![6];
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        for key in [b"k".as_slice(), second] {
+            bytes.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(key);
+            bytes.push(2);
+        }
+        decode_raft_snapshot_value(&bytes, &mut 0, 0)
+    };
+    assert!(table(b"j").is_ok());
+    assert!(
+        table(b"k").is_err(),
+        "같은 키가 두 번 있는 표를 받아들였습니다"
+    );
+}
+
+#[test]
 fn cluster_follower_rejects_only_shared_config_writes() {
     assert!(cluster_follower_must_reject("/v1/block", ""));
     assert!(cluster_follower_must_reject(

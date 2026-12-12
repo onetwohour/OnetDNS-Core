@@ -1,6 +1,7 @@
 //! JSON parser and serializer for the control API, the etcd client, and dashboard data. Input is
-//! untrusted, so size, depth, and item count are all bounded; without the bounds one short input
-//! could recurse without limit or exhaust memory.
+//! untrusted, so its size and depth are bounded; without the bounds one short input could recurse
+//! without limit or exhaust memory. Item counts are not: nesting splits items across containers,
+//! so only the size bounds them all.
 
 /// Objects are a Vec, not a map, to keep key order; reordering would change signed bodies and
 /// human-readable output on every write. Duplicate keys are rejected at parse time.
@@ -141,9 +142,6 @@ const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// The parser is recursive, so this bound is the stack overflow defense: a few kilobytes of [[[[
 /// would overflow the stack without it.
 const MAX_JSON_DEPTH: usize = 128;
-
-/// Per array or object.
-const MAX_JSON_ITEMS: usize = 100_000;
 
 impl<'a> P<'a> {
     fn ws(&mut self) {
@@ -312,7 +310,6 @@ impl<'a> P<'a> {
             .ok_or_else(|| "JSON number is out of range".to_string())?;
         Ok(Json::Num(number))
     }
-    /// Stops past MAX_JSON_ITEMS.
     fn array(&mut self, depth: usize) -> Result<Json, String> {
         self.i += 1;
         let mut out = vec![];
@@ -321,9 +318,6 @@ impl<'a> P<'a> {
             if self.s.get(self.i) == Some(&b']') {
                 self.i += 1;
                 return Ok(Json::Arr(out));
-            }
-            if out.len() >= MAX_JSON_ITEMS {
-                return Err("JSON array has too many items".into());
             }
             out.push(self.value(depth)?);
             self.ws();
@@ -348,9 +342,6 @@ impl<'a> P<'a> {
             if self.s.get(self.i) == Some(&b'}') {
                 self.i += 1;
                 return Ok(Json::Obj(out));
-            }
-            if out.len() >= MAX_JSON_ITEMS {
-                return Err("JSON object has too many entries".into());
             }
             self.ws();
             if self.s.get(self.i) != Some(&b'"') {
@@ -460,6 +451,27 @@ mod tests {
         );
         assert!(parse(&nested).is_err());
         assert!(parse(r#"{"same":1,"same":2}"#).is_err());
+    }
+
+    #[test]
+    fn only_the_size_bounds_how_many_items_fit() {
+        let array = format!("[{}0]", "0,".repeat(299_999));
+        assert_eq!(
+            parse(&array).unwrap().as_array().map(<[Json]>::len),
+            Some(300_000)
+        );
+        let object = format!(
+            "{{{}}}",
+            (0..150_000)
+                .map(|key| format!("\"{key}\":0"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let Json::Obj(entries) = parse_with_limit(&object, object.len()).unwrap() else {
+            panic!("not an object");
+        };
+        assert_eq!(entries.len(), 150_000);
+        assert!(parse_with_limit(&object, object.len() - 1).is_err());
     }
 
     #[test]
