@@ -481,8 +481,9 @@ fn the_outbox_keeps_its_indexes_in_step_with_its_jobs() {
     );
 
     let now = Instant::now();
+    let initial = NotifyRetryPolicy::default().initial;
     let mut handed = Vec::new();
-    outbox.send_due(now, |key, _| {
+    outbox.send_due(now, initial, |key, _, _| {
         handed.push(key.target);
         Some(now + Duration::from_secs(1))
     });
@@ -495,7 +496,7 @@ fn the_outbox_keeps_its_indexes_in_step_with_its_jobs() {
         (1, 1, [0, 1], 1),
         "다시 잡은 일정이나 창의 자리가 남았습니다"
     );
-    outbox.send_due(now + Duration::from_secs(120), |_, _| None);
+    outbox.send_due(now + Duration::from_secs(120), initial, |_, _, _| None);
     assert!(outbox.jobs.is_empty());
     assert_eq!(
         entries(&outbox),
@@ -676,19 +677,19 @@ fn round(
     for key in answered {
         outbox.answer(&key, now);
     }
-    let policy = NotifyRetryPolicy::default();
+    let initial = NotifyRetryPolicy::default().initial;
     let mut first = Vec::new();
-    let mut send = |key: &NotifyJobKey, job: &mut OutstandingNotify| {
+    let mut send = |key: &NotifyJobKey, job: &mut OutstandingNotify, timeout| {
         job.transmissions += 1;
         if job.sent.is_none() {
-            job.sent = Some(now);
             first.push((key.target, job.origin.to_ascii_lower()));
         }
-        Some(now + retry_delay(policy, job.transmissions))
+        job.sent = Some(now);
+        Some(now + timeout)
     };
-    outbox.send_due(now, &mut send);
-    outbox.admit(targets, policy.initial);
-    outbox.send_due(now, &mut send);
+    outbox.send_due(now, initial, &mut send);
+    outbox.admit(targets, initial);
+    outbox.send_due(now, initial, &mut send);
     first.sort();
     first
 }
@@ -850,6 +851,84 @@ fn only_a_notification_sent_once_times_the_round_trip() {
     );
 }
 
+/// A target that answers only after its timeout would have every notification resent, and Karn's
+/// rule would never time its round trip. The timeout doubles when a notification waits it out and
+/// stays doubled, so the next one is answered before it is resent.
+#[test]
+fn a_target_slower_than_its_timeout_gets_its_round_trip_timed() {
+    let slow = target("192.0.2.1:53");
+    let targets = [slow.clone()];
+    let initial = NotifyRetryPolicy::default().initial;
+    let start = Instant::now();
+    let mut outbox = Outbox::default();
+    queue_change(&mut outbox, "a.test", &slow, 1, start);
+    let first = start + Duration::from_secs(1);
+    round(&mut outbox, &targets, &[], first);
+    let expired = first + Duration::from_secs(1);
+    round(&mut outbox, &targets, &[], expired);
+    assert_eq!(
+        outbox.lanes[&slow.address].window.timeout(initial),
+        Duration::from_secs(2),
+        "답 없이 재전송 시간이 다 지나면 그 시간을 두 배로 늘리고, 다시 보낸 알림만 남은 대상의 창도 지켜야 합니다"
+    );
+
+    queue_change(&mut outbox, "b.test", &slow, 1, expired);
+    let sent = expired + NOTIFY_COALESCE_DELAY;
+    assert_eq!(
+        round(&mut outbox, &targets, &[], sent),
+        [(slow.address, "b.test".to_owned())]
+    );
+    let b = NotifyJobKey {
+        origin: origin("b.test"),
+        target: slow.address,
+    };
+    round(&mut outbox, &targets, &[], sent + initial);
+    assert_eq!(
+        outbox.jobs[&b].transmissions, 1,
+        "늘린 재전송 시간이 지나기 전에는 다시 보내지 않아야 합니다"
+    );
+
+    // The target answers 1.5s after each notification.
+    assert!(outbox
+        .answer(&b, sent + Duration::from_millis(1500))
+        .is_some());
+    let window = &outbox.lanes[&slow.address].window;
+    assert_eq!(
+        (window.round_trip(), window.timeout(initial)),
+        (
+            Some(Duration::from_millis(1500)),
+            Duration::from_millis(4500)
+        ),
+        "늘린 시간 안에 온 답은 응답 시간을 재고, 잰 값으로 재전송 시간을 정해야 합니다"
+    );
+}
+
+/// The window sends a target's burst within the target's resend timeout, the delay one lost
+/// notification already costs.
+#[test]
+fn a_burst_is_paced_over_its_targets_resend_timeout() {
+    let slow = target("192.0.2.1:53");
+    let initial = NotifyRetryPolicy::default().initial;
+    let start = Instant::now();
+    let mut outbox = Outbox::default();
+    for index in 0..10 {
+        queue_change(&mut outbox, &format!("z{index}.test"), &slow, 1, start);
+    }
+    let window = &mut outbox.lanes.get_mut(&slow.address).unwrap().window;
+    for _ in 0..4 {
+        window.departed();
+        window.landed(Some(Duration::from_secs(4)));
+    }
+    // SRTT 4s and RTTVAR 2s x (3/4)^3 make a 7.375s timeout, within which 6 in flight send the 10.
+    assert_eq!(window.timeout(initial), Duration::from_millis(7375));
+    outbox.admit(&[slow.clone()], initial);
+    assert_eq!(
+        outbox.lanes[&slow.address].window.in_flight(),
+        6,
+        "창은 몰린 알림을 대상의 재전송 시간 안에 보낼 만큼이어야 합니다"
+    );
+}
+
 /// The zones that reach `receiver`, `count` datagrams of them, sorted.
 fn received(receiver: &std::net::UdpSocket, count: usize) -> Vec<String> {
     receiver
@@ -915,6 +994,7 @@ fn a_resend_hands_its_place_on_in_the_same_round() {
     outbox.insert(key("lost.test"), lost);
     queue_change(&mut outbox, "next.test", &targets[0], 1, Instant::now());
     std::thread::sleep(NOTIFY_COALESCE_DELAY);
+    let resent = Instant::now();
     notify_round(
         &mut outbox,
         &mut NotifySockets([Some(socket), None]),
@@ -927,6 +1007,12 @@ fn a_resend_hands_its_place_on_in_the_same_round() {
         (transmissions("lost.test"), transmissions("next.test")),
         (Some(2), Some(1)),
         "다시 보낸 알림이 비운 자리로 다음 알림을 같은 라운드에 보내야 합니다"
+    );
+    assert!(
+        outbox.jobs[&key("lost.test")]
+            .sent
+            .is_some_and(|sent| sent >= resent),
+        "다시 보낸 알림은 기다린 시간을 마지막으로 보낸 때부터 재야 합니다"
     );
     assert_eq!(received(&receiver, 2), ["lost.test", "next.test"]);
 }

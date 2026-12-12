@@ -8,7 +8,7 @@ use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_core::MutexExt;
 
 use super::tsig::TsigKeys;
-use super::window::Window;
+use super::window::{Window, INITIAL_TIMEOUT};
 use crate::threads::SHUTDOWN_POLL;
 
 #[derive(Clone)]
@@ -19,6 +19,7 @@ struct NotifyRuntimeTarget {
 
 #[derive(Clone, Copy)]
 struct NotifyRetryPolicy {
+    /// The resend timeout until an answer has timed the target's round trip.
     initial: Duration,
     retransmissions: u8,
 }
@@ -26,7 +27,7 @@ struct NotifyRetryPolicy {
 impl Default for NotifyRetryPolicy {
     fn default() -> Self {
         Self {
-            initial: Duration::from_secs(1),
+            initial: INITIAL_TIMEOUT,
             retransmissions: 5,
         }
     }
@@ -167,14 +168,14 @@ struct OutstandingNotify {
     /// The request's TSIG MAC, for checking the ack.
     request_mac: Option<Vec<u8>>,
     transmissions: u8,
-    /// When it first went out; no answer can be for it before.
+    /// When it last went out; None until it has, and nothing answers it before.
     sent: Option<Instant>,
     next_send: Instant,
 }
 
 impl OutstandingNotify {
     /// Holds a place in its target's window: once resent it is likely lost, and letting it go
-    /// keeps it from holding back the notifications behind it for more than one resend interval.
+    /// keeps it from holding back the notifications behind it for more than one resend timeout.
     fn windowed(&self) -> bool {
         self.transmissions <= 1
     }
@@ -296,6 +297,8 @@ struct Lane {
     window: Window,
     /// The most notifications it held at once since it last fell idle: the burst its window paces.
     burst: usize,
+    /// Notifications out to it, in its window or resent; its window times their resends.
+    outstanding: usize,
     order: VecDeque<Vec<u8>>,
     /// By origin, each once in `order`.
     waiting: HashMap<Vec<u8>, NotifyJob>,
@@ -342,10 +345,10 @@ impl Outbox {
     }
 
     /// Lets waiting notifications into their targets' windows as far as each has room, sized to
-    /// send each target's burst within `within`, and drops those waiting for a target a reload
-    /// removed. Each goes out `NOTIFY_COALESCE_DELAY` after the first change it reports, or at once
-    /// if it waited that long.
-    fn admit(&mut self, targets: &[NotifyRuntimeTarget], within: Duration) {
+    /// send each target's burst within one resend timeout, and drops those waiting for a target a
+    /// reload removed. Each goes out `NOTIFY_COALESCE_DELAY` after the first change it reports, or
+    /// at once if it waited that long.
+    fn admit(&mut self, targets: &[NotifyRuntimeTarget], initial: Duration) {
         let mut admitted = Vec::new();
         for (&address, lane) in &mut self.lanes {
             let Some(target) = find_target(targets, address) else {
@@ -354,6 +357,7 @@ impl Outbox {
                 continue;
             };
             lane.burst = lane.burst.max(lane.window.in_flight() + lane.order.len());
+            let within = lane.window.timeout(initial);
             let room = lane.window.room(lane.burst, within);
             for origin in lane.order.drain(..room.min(lane.order.len())) {
                 if let Some(job) = lane.waiting.remove(&origin) {
@@ -375,14 +379,16 @@ impl Outbox {
             }
         }
         self.lanes
-            .retain(|_, lane| lane.window.in_flight() > 0 || !lane.order.is_empty());
+            .retain(|_, lane| lane.outstanding > 0 || !lane.order.is_empty());
     }
 
     /// Puts a notification not yet resent in flight, holding a place in its target's window.
     /// Replaces any notification `key` had.
     fn insert(&mut self, key: NotifyJobKey, job: OutstandingNotify) {
         self.remove(&key);
-        self.lanes.entry(key.target).or_default().window.departed();
+        let lane = self.lanes.entry(key.target).or_default();
+        lane.window.departed();
+        lane.outstanding += 1;
         self.families[family(key.target)] += 1;
         self.due.insert((job.next_send, key.clone()));
         self.by_reply
@@ -415,31 +421,31 @@ impl Outbox {
                 keys.remove();
             }
         }
-        if job.windowed() {
-            let round_trip = answered
-                .zip(job.sent)
-                .map(|(at, sent)| at.saturating_duration_since(sent));
-            self.release(key.target, round_trip);
+        if let Some(lane) = self.lanes.get_mut(&key.target) {
+            lane.outstanding -= 1;
+            if job.windowed() {
+                lane.window.landed(
+                    answered
+                        .zip(job.sent)
+                        .map(|(at, sent)| at.saturating_duration_since(sent)),
+                );
+            }
         }
         Some(job)
-    }
-
-    fn release(&mut self, target: std::net::SocketAddr, round_trip: Option<Duration>) {
-        if let Some(lane) = self.lanes.get_mut(&target) {
-            lane.window.landed(round_trip);
-        }
     }
 
     fn next_due(&self) -> Option<Instant> {
         self.due.first().map(|(at, _)| *at)
     }
 
-    /// Hands each notification due by `now` to `send`, which returns when it is due again, or None
-    /// to give it up.
+    /// Hands each notification due by `now` to `send`, with how long to wait for its answer, and
+    /// gives up those `send` returns None for. One that went out and comes due went unanswered that
+    /// long, which can back off its target's timeout; `initial` is the timeout until an answer.
     fn send_due(
         &mut self,
         now: Instant,
-        mut send: impl FnMut(&NotifyJobKey, &mut OutstandingNotify) -> Option<Instant>,
+        initial: Duration,
+        mut send: impl FnMut(&NotifyJobKey, &mut OutstandingNotify, Duration) -> Option<Instant>,
     ) {
         let mut later = Vec::new();
         while self.due.first().is_some_and(|(at, _)| *at <= now) {
@@ -449,13 +455,17 @@ impl Outbox {
             let Some(job) = self.jobs.get_mut(&key) else {
                 continue;
             };
+            let lane = self.lanes.entry(key.target).or_default();
+            if let Some(sent) = job.sent {
+                lane.window
+                    .expired(now.saturating_duration_since(sent), initial);
+            }
             let windowed = job.windowed();
-            match send(&key, job) {
+            match send(&key, job, lane.window.timeout(initial)) {
                 Some(at) => {
                     job.next_send = at;
-                    let resent = windowed && !job.windowed();
-                    if resent {
-                        self.release(key.target, None);
+                    if windowed && !job.windowed() {
+                        lane.window.landed(None);
                     }
                     later.push((at, key));
                 }
@@ -560,16 +570,8 @@ impl NotifySockets {
     }
 }
 
-/// Doubles with each transmission.
-fn retry_delay(policy: NotifyRetryPolicy, transmissions: u8) -> Duration {
-    let shift = u32::from(transmissions.saturating_sub(1).min(20));
-    policy
-        .initial
-        .checked_mul(1u32 << shift)
-        .unwrap_or(Duration::MAX)
-}
-
-/// Sends `outstanding` if it may go again, and returns when it is next due, or None to give it up.
+/// Sends `outstanding` if it may go again, and returns when it is next due, `timeout` later once
+/// sent, or None to give it up.
 fn send_notification(
     sockets: &NotifySockets,
     targets: &[NotifyRuntimeTarget],
@@ -577,6 +579,7 @@ fn send_notification(
     now: Instant,
     job_key: &NotifyJobKey,
     outstanding: &mut OutstandingNotify,
+    timeout: Duration,
 ) -> Option<Instant> {
     find_target(targets, job_key.target)?;
     let address = job_key.target;
@@ -590,9 +593,9 @@ fn send_notification(
     Some(match socket.send_to(&outstanding.wire, address) {
         Ok(length) if length == outstanding.wire.len() => {
             outstanding.transmissions += 1;
-            outstanding.sent.get_or_insert(now);
+            outstanding.sent = Some(now);
             onetdns_core::info!(event = "authority.notify_sent", zone = %outstanding.origin.to_ascii_lower(), serial = outstanding.serial, target = %address, transmission = outstanding.transmissions, "Sent DNS NOTIFY");
-            now + retry_delay(policy, outstanding.transmissions)
+            now + timeout
         }
         Ok(_) => now + Duration::from_millis(10),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -601,7 +604,7 @@ fn send_notification(
         Err(error) => {
             outstanding.transmissions += 1;
             onetdns_core::warn!(event = "authority.notify_send_failed", zone = %outstanding.origin.to_ascii_lower(), target = %address, transmission = outstanding.transmissions, %error, "Failed to send DNS NOTIFY");
-            now + retry_delay(policy, outstanding.transmissions)
+            now + timeout
         }
     })
 }
@@ -609,9 +612,9 @@ fn send_notification(
 /// Collects answers that already arrived before anything is resent, so a worker that wakes late,
 /// past a resend time, does not resend a notification already answered. Resends and give-ups free
 /// their places before waiting notifications are let in, and those let in that are due go out in
-/// the same round. Each target's window is sized to send its burst within one resend interval, the
-/// delay one lost notification already costs. A target a reload removed is dropped when its
-/// notification next comes due.
+/// the same round. Each target's window is sized to send its burst within the target's resend
+/// timeout, the delay one lost notification already costs. A target a reload removed is dropped
+/// when its notification next comes due.
 fn notify_round(
     outbox: &mut Outbox,
     sockets: &mut NotifySockets,
@@ -628,13 +631,13 @@ fn notify_round(
             outbox.queue(job_key, job);
         }
     }
-    outbox.send_due(now, |job_key, outstanding| {
-        send_notification(sockets, targets, policy, now, job_key, outstanding)
+    outbox.send_due(now, policy.initial, |job_key, outstanding, timeout| {
+        send_notification(sockets, targets, policy, now, job_key, outstanding, timeout)
     });
     outbox.admit(targets, policy.initial);
     sockets.fit(outbox);
-    outbox.send_due(now, |job_key, outstanding| {
-        send_notification(sockets, targets, policy, now, job_key, outstanding)
+    outbox.send_due(now, policy.initial, |job_key, outstanding, timeout| {
+        send_notification(sockets, targets, policy, now, job_key, outstanding, timeout)
     });
 }
 

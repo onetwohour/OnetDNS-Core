@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::zones::secondary::testing::{soa_query, soa_test_server, zone_entry};
+use crate::zones::secondary::testing::{answer_soa, soa_query, soa_test_server, zone_entry};
 
 /// Uses the real serial prober.
 fn probe_soa_serial(
@@ -99,6 +99,137 @@ fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
         1,
         "시간 제한으로 끝난 질의는 응답 시간에 넣지 않으므로 창을 넓히지 않습니다"
     );
+}
+
+/// Polls `prober` when it next has work no answer brings, or at `until` if that comes first.
+fn poll_when_due(prober: &mut SecondarySoaProber, until: Instant) -> Vec<SecondarySoaProbeResult> {
+    let due = prober
+        .wake_at()
+        .expect("질의가 나가 있어야 합니다")
+        .min(until);
+    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+    prober.poll(&Default::default(), |_| 2)
+}
+
+/// A query unanswered within its primary's timeout goes out again as it was, and gives its place to
+/// the next zone. The answer to a resent query ends its check but, since it could be to either copy,
+/// does not time the round trip (Karn's rule); the answer to one sent once does.
+#[test]
+fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let quiet = silent.local_addr().unwrap();
+    let mut prober =
+        SecondarySoaProber::new(&[zone_entry("lost.test", quiet)], Duration::from_secs(60))
+            .unwrap();
+    prober.start(job("lost.test", quiet, false));
+    prober.start(job("next.test", quiet, false));
+    let sent = Instant::now();
+    assert!(prober.poll(&Default::default(), |_| 2).is_empty());
+    let mut wire = [0u8; 512];
+    let (length, _) = silent.recv_from(&mut wire).unwrap();
+    let first = wire[..length].to_vec();
+
+    assert!(poll_when_due(&mut prober, sent + Duration::from_secs(3)).is_empty());
+    assert!(
+        sent.elapsed() >= INITIAL_TIMEOUT,
+        "처음 재전송 시간이 지나기 전에 다시 보냈습니다"
+    );
+    let resent = prober
+        .queries
+        .pending
+        .values()
+        .find(|probe| probe.job.entry.name.to_ascii_lower() == "lost.test");
+    assert_eq!(
+        (
+            prober.queries.primaries[&quiet]
+                .window
+                .timeout(INITIAL_TIMEOUT),
+            resent.is_some_and(|probe| probe.resent && probe.sent >= sent + INITIAL_TIMEOUT),
+        ),
+        (INITIAL_TIMEOUT * 2, true),
+        "재전송 시간을 답 없이 다 기다린 질의는 그 시간을 두 배로 늘리고, 다시 보낸 때부터 다시 기다려야 합니다"
+    );
+    let (length, _) = silent.recv_from(&mut wire).unwrap();
+    assert_eq!(
+        wire[..length],
+        first[..],
+        "다시 보내는 질의는 처음 보낸 그대로여야 합니다"
+    );
+    let (next, peer) = soa_query(&silent);
+    assert_eq!(
+        next.questions[0].name.to_ascii_lower(),
+        "next.test",
+        "다시 보낸 질의가 비운 자리로 다음 영역을 같은 회차에 보내야 합니다"
+    );
+
+    let lost = onetdns_proto::Message::parse(&first).unwrap();
+    answer_soa(&silent, lost, peer);
+    let answered = next_result(&mut prober, &Default::default(), 2);
+    let window = &prober.queries.primaries[&quiet].window;
+    assert_eq!(
+        (
+            answered.job.entry.name.to_ascii_lower(),
+            answered.result,
+            window.round_trip()
+        ),
+        ("lost.test".to_string(), Ok(1), None),
+        "다시 보낸 질의의 답은 확인을 끝내지만 응답 시간을 재면 안 됩니다"
+    );
+    answer_soa(&silent, next, peer);
+    assert_eq!(
+        next_result(&mut prober, &Default::default(), 2).result,
+        Ok(1)
+    );
+    assert!(
+        prober.queries.primaries[&quiet]
+            .window
+            .round_trip()
+            .is_some(),
+        "한 번 보낸 질의의 답은 응답 시간을 재야 합니다"
+    );
+}
+
+/// An unanswered query goes out again each time its timeout passes, the timeout doubling each
+/// time, until its check fails at its deadline: from the 1s initial timeout, at 0, 1 and 3s within
+/// a 4s deadline.
+#[test]
+fn an_unanswered_query_is_resent_on_a_doubling_timeout_until_its_deadline() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let quiet = silent.local_addr().unwrap();
+    let deadline = INITIAL_TIMEOUT * 4;
+    let mut prober = SecondarySoaProber::new(&[zone_entry("gone.test", quiet)], deadline).unwrap();
+    prober.start(job("gone.test", quiet, false));
+    let sent = Instant::now();
+    let mut finished = prober.poll(&Default::default(), |_| 1);
+    let limit = sent + Duration::from_secs(6);
+    while finished.is_empty() && Instant::now() < limit {
+        finished = poll_when_due(&mut prober, limit);
+    }
+    assert!(
+        sent.elapsed() >= deadline,
+        "마감 시각 전에 실패로 끝났습니다"
+    );
+    assert_eq!(
+        finished
+            .into_iter()
+            .map(|probe| probe.result)
+            .collect::<Vec<_>>(),
+        [Err("SOA query timed out".to_string())]
+    );
+    let ids: Vec<u16> = (0..3).map(|_| soa_query(&silent).0.header.id).collect();
+    assert_eq!(ids, [ids[0]; 3], "다시 보내는 질의는 같은 ID 여야 합니다");
+    silent.set_nonblocking(true).unwrap();
+    assert!(
+        silent.recv_from(&mut [0u8; 512]).is_err(),
+        "재전송 시간을 두 배씩 늘려, 마감 전에 두 번만 다시 보내야 합니다"
+    );
+    assert_eq!(prober.len(), 0, "실패한 질의는 남지 않아야 합니다");
 }
 
 #[test]
@@ -229,8 +360,8 @@ fn the_prober_asks_to_be_woken_only_for_work_it_has() {
     assert!(
         prober
             .wake_at()
-            .is_some_and(|at| at >= sent + Duration::from_secs(60)),
-        "보낸 뒤에는 질의의 마감 시각에 깨어나야 합니다"
+            .is_some_and(|at| at >= sent + INITIAL_TIMEOUT && at < sent + Duration::from_secs(60)),
+        "보낸 뒤에는 답을 기다리다 다시 보낼 때 깨어나야 합니다"
     );
 
     prober.retain(|job| job.entry.name.to_ascii_lower() == "b.test");

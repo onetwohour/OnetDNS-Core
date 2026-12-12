@@ -1,4 +1,5 @@
-//! SOA serial queries for many zones over one UDP socket per address family, paced per primary.
+//! SOA serial queries for many zones over one UDP socket per address family, paced and resent per
+//! primary.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
@@ -10,7 +11,7 @@ use onetdns_dnssec::tsig::TsigKey;
 
 use super::{SecondaryRefreshJob, XferEntry};
 use crate::zones::tsig::TsigKeys;
-use crate::zones::window::Window;
+use crate::zones::window::{Window, INITIAL_TIMEOUT};
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct SecondarySoaProbeKey {
@@ -23,7 +24,15 @@ struct PendingSecondarySoa {
     job: SecondaryRefreshJob,
     tsig_key: Option<Arc<TsigKey>>,
     request_mac: Option<Vec<u8>>,
+    /// Resent as is, so the answer to any copy is its answer.
+    wire: Vec<u8>,
+    /// When it last went out.
     sent: Instant,
+    /// Resent: it no longer holds a place in its primary's window, and its answer, which could be
+    /// to any copy, does not time the round trip (Karn's rule).
+    resent: bool,
+    /// When it is next resent, or fails once that is its deadline.
+    due: Instant,
     deadline: Instant,
 }
 
@@ -41,13 +50,13 @@ struct Primary {
     background: VecDeque<SecondaryRefreshJob>,
 }
 
-/// The queries out, by key and by deadline, and the primaries they and the waiting zones go to, so
-/// a round works only on the queries it answers, times out or sends.
+/// The queries out, by key and by when each is next due, and the primaries they and the waiting
+/// zones go to, so a round works only on the queries it answers, resends, fails or sends.
 #[derive(Default)]
 struct Queries {
     pending: HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
-    /// Each query out once, by its deadline.
-    deadlines: BTreeSet<(Instant, SecondarySoaProbeKey)>,
+    /// Each query out once, by when it is next resent or fails.
+    due: BTreeSet<(Instant, SecondarySoaProbeKey)>,
     primaries: HashMap<SocketAddr, Primary>,
     /// Primaries given a zone or a free place since they last sent: the only ones that can send.
     touched: HashSet<SocketAddr>,
@@ -61,13 +70,15 @@ impl Queries {
         answered: Option<Instant>,
     ) -> Option<PendingSecondarySoa> {
         let probe = self.pending.remove(key)?;
-        self.deadlines.remove(&(probe.deadline, *key));
-        if let Some(primary) = self.primaries.get_mut(&key.source) {
-            primary
-                .window
-                .landed(answered.map(|at| at.saturating_duration_since(probe.sent)));
+        self.due.remove(&(probe.due, *key));
+        if !probe.resent {
+            if let Some(primary) = self.primaries.get_mut(&key.source) {
+                primary
+                    .window
+                    .landed(answered.map(|at| at.saturating_duration_since(probe.sent)));
+            }
+            self.touched.insert(key.source);
         }
-        self.touched.insert(key.source);
         Some(probe)
     }
 }
@@ -128,15 +139,12 @@ impl SecondarySoaProber {
     }
 
     /// When the prober has work no answer brings: at once when a primary got room or a zone since
-    /// the last `poll`, else when the next query out times out.
+    /// the last `poll`, else when the next query out is resent or fails.
     pub(super) fn wake_at(&self) -> Option<Instant> {
         if !self.queries.touched.is_empty() {
             return Some(Instant::now());
         }
-        self.queries
-            .deadlines
-            .first()
-            .map(|&(deadline, _)| deadline)
+        self.queries.due.first().map(|&(due, _)| due)
     }
 
     /// Queries out to `primary`, without the zones waiting their turn.
@@ -232,9 +240,56 @@ impl SecondarySoaProber {
         }
     }
 
-    /// Collects answers and drops queries past their deadline, then sends waiting queries while
-    /// their primaries have room: a window that asks every zone `zones_at` says a primary serves
-    /// within one timeout.
+    /// Resends each query whose answer did not come within its primary's timeout, and fails those
+    /// at their deadline or that cannot be resent, as a first send that cannot go out fails. The
+    /// first resend gives up the query's place in the window: a query that needed one is likely
+    /// lost, and holding the place would hold back the zones behind it.
+    fn resend_due(&mut self, now: Instant, completed: &mut Vec<SecondarySoaProbeResult>) {
+        let mut later = Vec::new();
+        while self.queries.due.first().is_some_and(|&(due, _)| due <= now) {
+            let Some((_, key)) = self.queries.due.pop_first() else {
+                break;
+            };
+            let Some(probe) = self.queries.pending.get_mut(&key) else {
+                continue;
+            };
+            let window = &mut self.queries.primaries.entry(key.source).or_default().window;
+            window.expired(now.saturating_duration_since(probe.sent), INITIAL_TIMEOUT);
+            let socket = if key.source.is_ipv4() {
+                self.ipv4.as_ref()
+            } else {
+                self.ipv6.as_ref()
+            };
+            let resent = if now < probe.deadline {
+                transmit(socket, &probe.wire, key.source)
+            } else {
+                Err("SOA query timed out".to_string())
+            };
+            if let Err(error) = resent {
+                if let Some(probe) = self.queries.land(&key, None) {
+                    completed.push(SecondarySoaProbeResult {
+                        job: probe.job,
+                        result: Err(error),
+                    });
+                }
+                continue;
+            }
+            probe.sent = now;
+            if !probe.resent {
+                probe.resent = true;
+                window.landed(None);
+                self.queries.touched.insert(key.source);
+            }
+            probe.due = (now + window.timeout(INITIAL_TIMEOUT)).min(probe.deadline);
+            later.push((probe.due, key));
+        }
+        // Put back after the loop, so a query due again by `now` waits for the next round.
+        self.queries.due.extend(later);
+    }
+
+    /// Collects answers, resends or fails the queries due, then sends waiting queries while their
+    /// primaries have room: a window that asks every zone `zones_at` says a primary serves within
+    /// one timeout.
     pub(super) fn poll(
         &mut self,
         tsig_keys: &TsigKeys,
@@ -245,22 +300,7 @@ impl SecondarySoaProber {
         for socket in [&self.ipv4, &self.ipv6].into_iter().flatten() {
             Self::receive_socket(socket, now, &mut self.queries, &mut completed);
         }
-        while self
-            .queries
-            .deadlines
-            .first()
-            .is_some_and(|&(deadline, _)| deadline <= now)
-        {
-            let Some((_, key)) = self.queries.deadlines.pop_first() else {
-                break;
-            };
-            if let Some(probe) = self.queries.land(&key, None) {
-                completed.push(SecondarySoaProbeResult {
-                    job: probe.job,
-                    result: Err("SOA query timed out".to_string()),
-                });
-            }
-        }
+        self.resend_due(now, &mut completed);
         // Taken out and put back empty, so the set keeps its room across rounds.
         let mut touched = std::mem::take(&mut self.queries.touched);
         for address in touched.drain() {
@@ -282,10 +322,18 @@ impl SecondarySoaProber {
                 } else {
                     self.ipv6.as_ref()
                 };
-                match send(socket, &self.queries.pending, job, tsig_keys, self.timeout) {
+                let resend_after = primary.window.timeout(INITIAL_TIMEOUT);
+                match send(
+                    socket,
+                    &self.queries.pending,
+                    job,
+                    tsig_keys,
+                    resend_after,
+                    self.timeout,
+                ) {
                     Ok((key, probe)) => {
                         primary.window.departed();
-                        self.queries.deadlines.insert((probe.deadline, key));
+                        self.queries.due.insert((probe.due, key));
                         self.queries.pending.insert(key, probe);
                     }
                     Err(failed) => {
@@ -303,12 +351,14 @@ impl SecondarySoaProber {
     }
 }
 
-/// Signs and sends the zone's SOA query under an ID no other query out to its primary uses.
+/// Signs and sends the zone's SOA query under an ID no other query out to its primary uses, to be
+/// resent if unanswered `resend_after` and failed if unanswered `timeout`.
 fn send(
     socket: Option<&UdpSocket>,
     pending: &HashMap<SecondarySoaProbeKey, PendingSecondarySoa>,
     job: SecondaryRefreshJob,
     tsig_keys: &TsigKeys,
+    resend_after: Duration,
     timeout: Duration,
 ) -> Result<(SecondarySoaProbeKey, PendingSecondarySoa), Box<(SecondaryRefreshJob, String)>> {
     use onetdns_proto::RecordType;
@@ -360,35 +410,35 @@ fn send(
             )));
         }
     };
-    let Some(socket) = socket else {
-        return Err(Box::new((job, "No UDP socket for SOA queries".to_string())));
-    };
-    match socket.send_to(&wire, source) {
-        Ok(written) if written == wire.len() => {}
-        Ok(_) => {
-            return Err(Box::new((
-                job,
-                "SOA UDP query was only partly sent".to_string(),
-            )));
-        }
-        Err(error) => {
-            return Err(Box::new((
-                job,
-                format!("Could not send the SOA query: {error}"),
-            )));
-        }
+    if let Err(error) = transmit(socket, &wire, source) {
+        return Err(Box::new((job, error)));
     }
     let sent = Instant::now();
+    let deadline = sent + timeout;
     Ok((
         key,
         PendingSecondarySoa {
             job,
             tsig_key,
             request_mac,
+            wire,
             sent,
-            deadline: sent + timeout,
+            resent: false,
+            due: (sent + resend_after).min(deadline),
+            deadline,
         },
     ))
+}
+
+fn transmit(socket: Option<&UdpSocket>, wire: &[u8], to: SocketAddr) -> Result<(), String> {
+    let Some(socket) = socket else {
+        return Err("No UDP socket for SOA queries".to_string());
+    };
+    match socket.send_to(wire, to) {
+        Ok(written) if written == wire.len() => Ok(()),
+        Ok(_) => Err("SOA UDP query was only partly sent".to_string()),
+        Err(error) => Err(format!("Could not send the SOA query: {error}")),
+    }
 }
 
 fn soa_serial_from_response(

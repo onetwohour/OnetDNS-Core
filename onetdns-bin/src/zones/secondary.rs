@@ -28,8 +28,11 @@ pub(crate) fn is_transferred(zone: &onetdns_authority::Zone) -> bool {
         .is_some_and(|source| source == SECONDARY_SOURCE || source.starts_with(MEMBER_SOURCE))
 }
 
-/// How long an SOA query may go unanswered before its check fails.
-const SOA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long an SOA query may go unanswered before its check fails: from RFC 6298's initial timeout,
+/// long enough for three resends each awaited in full, the count after which RFC 1122 has TCP warn
+/// that its peer may be unreachable (R1).
+const SOA_TIMEOUT: std::time::Duration =
+    super::window::INITIAL_TIMEOUT.saturating_mul(1 + 2 + 4 + 8);
 
 /// A zone is asked at most once per SOA timeout: the window to its primary is sized for that, and a
 /// primary sending a refresh or retry of 0 would otherwise draw a query every round.
