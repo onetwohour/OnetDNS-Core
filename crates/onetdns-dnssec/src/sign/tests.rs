@@ -240,6 +240,11 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
 
     // With no change every signature is reused, byte for byte.
     let again = sign_zone_reusing(&records, &signer, now + 60, &DenialMode::Nsec, &first);
+    assert_eq!(
+        again.new_signatures, 0,
+        "내용이 그대로면 새로 서명한 RRset 이 없어야 합니다"
+    );
+    let again = again.records;
     let sigs = |zone: &[Record]| -> Vec<Vec<u8>> {
         let mut v: Vec<Vec<u8>> = zone
             .iter()
@@ -263,6 +268,11 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
         }
     }
     let after = sign_zone_reusing(&changed, &signer, now + 60, &DenialMode::Nsec, &first);
+    assert_eq!(
+        after.new_signatures, 1,
+        "바뀐 RRset 하나만 새로 서명해야 합니다"
+    );
+    let after = after.records;
     let target_sig = |zone: &[Record]| -> Option<Vec<u8>> {
         zone.iter()
             .filter(|r| r.name.eq_ignore_case(&n("h007.example.com")) && r.rtype.0 == 46)
@@ -304,7 +314,7 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
 
     // No reuse close to expiry.
     let late = now + VALIDITY - REUSE_MIN_REMAINING / 2;
-    let refreshed = sign_zone_reusing(&records, &signer, late, &DenialMode::Nsec, &first);
+    let refreshed = sign_zone_reusing(&records, &signer, late, &DenialMode::Nsec, &first).records;
     assert_ne!(
         sigs(&first),
         sigs(&refreshed),
@@ -313,7 +323,7 @@ fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
 
     // No reuse across keys.
     let other = ZoneSigner::generate(n("example.com"), [22u8; 32]);
-    let foreign = sign_zone_reusing(&records, &other, now + 60, &DenialMode::Nsec, &first);
+    let foreign = sign_zone_reusing(&records, &other, now + 60, &DenialMode::Nsec, &first).records;
     assert_ne!(
         sigs(&first),
         sigs(&foreign),

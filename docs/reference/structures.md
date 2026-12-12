@@ -146,6 +146,8 @@ file = "/etc/OnetDNS/zones/corp.example.zone"
 
 `dnssec_sign`, signing key files and NSEC3 values are optional. The example at the top is an unsigned, file-backed zone.
 
+With `dnssec_sign`, OnetDNS writes the signed zone back to `file`, raising the serial whenever the signed content changes, the first signing included. The last line of the file is a comment holding the SHA-256 of the text above it. At start, a file that still matches it is served with the signatures in it. A file edited by hand while OnetDNS was stopped no longer matches, so it is signed again in full under a new serial.
+
 ## `secondary`
 
 ```toml

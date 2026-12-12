@@ -975,7 +975,8 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
         onetdns_core::unix_now() - 86_400,
         &onetdns_dnssec::sign::DenialMode::Nsec,
         &[],
-    );
+    )
+    .records;
     let zone = onetdns_authority::Zone::from_records(signed)
         .unwrap()
         .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
@@ -1053,6 +1054,11 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
         signature("keep.sig.test", ApRt::A),
         Some(kept),
         "바뀌지 않은 RRset 은 기존 서명을 그대로 씁니다"
+    );
+    let saved = std::fs::read_to_string(&file.target.1).unwrap();
+    assert!(
+        onetdns_authority::source::SourceDigest::of_marked(&saved).1,
+        "서명해 저장한 파일 끝에 표시가 없어 다음 시작이 영역 전체를 다시 서명합니다"
     );
 }
 

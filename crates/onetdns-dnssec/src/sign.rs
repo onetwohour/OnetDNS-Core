@@ -36,7 +36,14 @@ pub fn sign_zone_with(
     now: u64,
     mode: &DenialMode,
 ) -> Vec<Record> {
-    sign_zone_reusing(records, signer, now, mode, &[])
+    sign_zone_reusing(records, signer, now, mode, &[]).records
+}
+
+/// A signed zone, with how many of its RRsets needed a new signature rather than keeping one from
+/// the previous signing.
+pub struct Signed {
+    pub records: Vec<Record>,
+    pub new_signatures: usize,
 }
 
 /// Re-signing a whole zone for each edit costs time proportional to its size, so an unchanged
@@ -49,7 +56,7 @@ pub fn sign_zone_reusing(
     now: u64,
     mode: &DenialMode,
     previous: &[Record],
-) -> Vec<Record> {
+) -> Signed {
     let mut out: Vec<Record> = records
         .iter()
         .filter(|r| !matches!(r.rtype.0, 46 | 47 | 48 | 50 | 51 | 59 | 60))
@@ -87,8 +94,12 @@ pub fn sign_zone_reusing(
             None => unsigned.push(rrset),
         }
     }
+    let new_signatures = unsigned.len();
     sign_rrsets_into(&mut out, &unsigned, signer, now);
-    out
+    Signed {
+        records: out,
+        new_signatures,
+    }
 }
 
 /// The TTL of the zone's NSEC, NSEC3 and NSEC3PARAM records: the lower of the SOA's TTL and its

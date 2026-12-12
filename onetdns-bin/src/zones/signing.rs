@@ -381,7 +381,7 @@ impl ZoneSigningCtx {
         &self,
         records: &[onetdns_proto::Record],
         previous: &[onetdns_proto::Record],
-    ) -> Vec<onetdns_proto::Record> {
+    ) -> onetdns_dnssec::sign::Signed {
         onetdns_dnssec::sign::sign_zone_reusing(
             records,
             &self.signer,
@@ -695,7 +695,7 @@ mod tests {
         let records = crate::zones::zone_records_without_closing_soa(
             &onetdns_authority::parse_zone(&text, "late.test").unwrap(),
         );
-        let zone = onetdns_authority::Zone::from_records(ctx.sign_reusing(&records, &[]))
+        let zone = onetdns_authority::Zone::from_records(ctx.sign_reusing(&records, &[]).records)
             .unwrap()
             .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
         let zones = crate::zones::testing::serving(

@@ -531,9 +531,13 @@ mod tests {
         };
 
         reload().unwrap();
-        assert_eq!(served(), Some(1));
+        assert_eq!(
+            (served(), saved()),
+            (Some(2), 2),
+            "이 서버가 저장한 적 없는 파일의 serial 을 넘어 저장하지 않았습니다"
+        );
         reload().unwrap();
-        assert_eq!(served(), Some(1), "키가 그대로인데 serial 을 올렸습니다");
+        assert_eq!(served(), Some(2), "키가 그대로인데 serial 을 올렸습니다");
 
         // What a rollover step does to the key file.
         let key = onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [7; 32])
@@ -543,13 +547,13 @@ mod tests {
         reload().unwrap();
         assert_eq!(
             served(),
-            Some(2),
+            Some(3),
             "키를 바꾸고도 serial 을 올리지 않았습니다"
         );
-        assert_eq!(saved(), 2, "올린 serial 을 파일에 적지 않았습니다");
-        assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 2)]);
+        assert_eq!(saved(), 3, "올린 serial 을 파일에 적지 않았습니다");
+        assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 3)]);
         reload().unwrap();
-        assert_eq!(served(), Some(2), "저장한 영역을 다시 서명했습니다");
+        assert_eq!(served(), Some(3), "저장한 영역을 다시 서명했습니다");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -592,14 +596,14 @@ mod tests {
             .rebuild(&mut journals, &cfg, &Default::default(), new_keys)
             .unwrap();
         let served = || zones.store.load().zone_exact(&origin).unwrap().clone();
-        assert_eq!(served().soa().serial, 2);
+        assert_eq!(served().soa().serial, 3);
 
         zones
             .revert(&mut journals, &cfg, old_keys.clone(), before)
             .unwrap();
         assert_eq!(
             served().soa().serial,
-            3,
+            4,
             "되돌린 영역이 방금 답한 serial 을 넘지 않았습니다"
         );
         assert_eq!(
@@ -616,11 +620,11 @@ mod tests {
                 .unwrap()
                 .soa()
                 .serial,
-            3,
+            4,
             "되돌린 영역을 파일에 적지 않았습니다"
         );
         assert!(Arc::ptr_eq(zones.signers.load().as_arc(), &old_keys));
-        assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 3)]);
+        assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 4)]);
         drop(journals);
         let _ = std::fs::remove_dir_all(&dir);
     }

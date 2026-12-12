@@ -64,17 +64,24 @@ pub(crate) fn ensure_zone_file_unchanged(
 }
 
 /// Writes only when the file is as this server last saw it. `base` is the zone in memory, None for
-/// a new zone. Returns the zone with the written content's digest attached.
+/// a new zone. When this server signed `zone`, `signed` marks the file so a start can reuse its
+/// signatures (`mark_signed`). Returns the zone with the saved text's digest attached.
 pub(super) fn persist_zone(
     path: &std::path::Path,
     base: Option<&onetdns_authority::Zone>,
     zone: onetdns_authority::Zone,
+    signed: bool,
 ) -> Result<onetdns_authority::Zone, String> {
     ensure_zone_file_unchanged(path, base)?;
-    let text = zone.to_master_file();
+    let mut text = zone.to_master_file();
+    let digest = if signed {
+        onetdns_authority::source::mark_signed(&mut text)
+    } else {
+        SourceDigest::of(text.as_bytes())
+    };
     crate::atomic_file::atomic_write(path, text.as_bytes())
         .map_err(|e| format!("Could not save to the file ({}): {e}", path.display()))?;
-    Ok(zone.with_source_digest(SourceDigest::of(text.as_bytes())))
+    Ok(zone.with_source_digest(digest))
 }
 
 /// The zone a change replaces, with its records minus the closing SOA.
@@ -93,23 +100,26 @@ pub(crate) fn rebuild_zone(
 ) -> Result<onetdns_authority::Zone, String> {
     bump_soa_serial_if_needed(&mut recs, replaced.map(|old| old.zone.soa().serial));
     if let Some(ctx) = signer {
-        recs = ctx.sign_reusing(&recs, replaced.map(|old| old.records).unwrap_or_default());
+        recs = ctx
+            .sign_reusing(&recs, replaced.map(|old| old.records).unwrap_or_default())
+            .records;
     }
     onetdns_authority::Zone::from_records(recs)
         .map_err(|e| format!("Could not rebuild the DNS zone: {e}"))
 }
 
 /// Saves `zone` to `path` when given, then installs it as `swap_zone_journaled` does. Nothing
-/// changes when saving fails.
+/// changes when saving fails. `signed` says this server signed `zone`.
 pub(crate) fn install_zone(
     store: &onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>,
     journals: &mut ZoneJournalMap,
     zone: onetdns_authority::Zone,
     replaced: Option<Replaced<'_>>,
     path: Option<&std::path::Path>,
+    signed: bool,
 ) -> Result<usize, String> {
     let zone = match path {
-        Some(path) => persist_zone(path, replaced.map(|old| old.zone), zone)?,
+        Some(path) => persist_zone(path, replaced.map(|old| old.zone), zone, signed)?,
         None => zone,
     };
     Ok(swap_zone_journaled(store, journals, zone, replaced))
@@ -183,7 +193,14 @@ pub(crate) fn apply_zone_mutation_locked(
 
     let new_zone = rebuild_zone(zone_records_without_closing_soa(&zone), replaced, signer)?;
     let serial = new_zone.soa().serial;
-    let records = install_zone(store, journals, new_zone, replaced, persist_path)?;
+    let records = install_zone(
+        store,
+        journals,
+        new_zone,
+        replaced,
+        persist_path,
+        signer.is_some(),
+    )?;
     notify.enqueue(&origin, serial);
     let origin = origin.to_ascii_lower();
     let (signed, persisted) = (signer.is_some(), persist_path.is_some());
@@ -308,6 +325,44 @@ mod tests {
             "not yet loaded\n"
         );
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    /// A mark on a zone this server did not sign would vouch for signatures it never made.
+    fn a_zone_change_marks_only_a_zone_this_server_signed() {
+        let dir = std::env::temp_dir().join(format!(
+            "onetdns-signed-mark-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal: ZoneJournals = Arc::default();
+        for (origin, signed) in [("plain.test", false), ("signed.test", true)] {
+            let name = onetdns_proto::Name::from_str(origin).unwrap();
+            let signers: Vec<_> = signed
+                .then(|| {
+                    let signer = onetdns_dnssec::sign::ZoneSigner::generate(name.clone(), [3; 32]);
+                    (name.clone(), ZoneSigningCtx::nsec(signer))
+                })
+                .into_iter()
+                .collect();
+            let path = dir.join(format!("{origin}.zone"));
+            let store =
+                onetdns_core::SnapshotCell::new(Arc::new(onetdns_authority::ZoneStore::default()));
+            apply_zone_mutation(
+                &store,
+                tiny_zone(origin, 1),
+                &signers,
+                &journal,
+                Some(&path),
+                &NotifySender::disabled(),
+                "test",
+            )
+            .unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(SourceDigest::of_marked(&saved).1, signed, "{origin}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

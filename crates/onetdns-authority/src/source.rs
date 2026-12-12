@@ -43,6 +43,24 @@ impl SourceDigest {
         Self(sha2::Sha256::digest(bytes).into())
     }
 
+    /// The digest of `text`, and whether `text` ends with the line [`mark_signed`] wrote, with
+    /// nothing above it changed since.
+    pub fn of_marked(text: &str) -> (Self, bool) {
+        use sha2::Digest;
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        let mark = body.rfind('\n').map_or(0, |end| end + 1);
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(&text.as_bytes()[..mark]);
+        let above: [u8; 32] = hasher.clone().finalize().into();
+        hasher.update(&text.as_bytes()[mark..]);
+        let marked = text[mark..]
+            .strip_prefix(SIGNED_MARK)
+            .and_then(|line| line.strip_suffix('\n'))
+            .and_then(onetdns_core::from_lower_hex_array)
+            == Some(above);
+        (Self(hasher.finalize().into()), marked)
+    }
+
     /// None when the file does not exist; an error when it exists but cannot be read.
     pub fn of_file(path: &Path) -> Result<Option<Self>, String> {
         match std::fs::symlink_metadata(path) {
@@ -53,6 +71,25 @@ impl SourceDigest {
             }
         }
     }
+}
+
+/// Ends each zone file this server signs and saves, before the SHA-256 of the text above it.
+const SIGNED_MARK: &str = ";; SHA-256 of the signed zone above, as OnetDNS saved it: ";
+
+/// Ends `text`, a zone this server signed, with the line [`SourceDigest::of_marked`] looks for, and
+/// returns the digest of the result. A start reuses signatures unverified, and only from a file
+/// that still ends with that line.
+pub fn mark_signed(text: &mut String) -> SourceDigest {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(text.as_bytes());
+    let above: [u8; 32] = hasher.clone().finalize().into();
+    let mark = text.len();
+    text.push_str(SIGNED_MARK);
+    onetdns_core::push_hex(text, &above);
+    text.push('\n');
+    hasher.update(&text.as_bytes()[mark..]);
+    SourceDigest(hasher.finalize().into())
 }
 
 /// Every source parses through this, so a zone read twice from the same text is recognized as
@@ -235,6 +272,35 @@ mod tests {
         let mut f = std::fs::File::create(&p).unwrap();
         f.write_all(text.as_bytes()).unwrap();
         p
+    }
+
+    #[test]
+    /// The digest is what the file is compared with before this server writes it again.
+    fn a_signed_mark_holds_only_for_the_text_it_was_made_for() {
+        let marked = |text: &str| {
+            let (digest, marked) = SourceDigest::of_marked(text);
+            assert_eq!(digest, SourceDigest::of(text.as_bytes()));
+            marked
+        };
+        let mut text =
+            "$ORIGIN mark.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n"
+                .to_string();
+        let digest = mark_signed(&mut text);
+        assert_eq!(digest, SourceDigest::of(text.as_bytes()));
+        assert!(marked(&text));
+        parse_zone(&text, "mark.test").unwrap();
+
+        let edited = text.replacen("192.0.2.1", "192.0.2.2", 1);
+        assert_ne!(edited, text);
+        assert!(
+            !marked(&edited),
+            "고친 파일을 이 서버가 서명한 그대로로 봤습니다"
+        );
+        assert!(!marked(text.trim_end()));
+        assert!(!marked(&format!("{text}; added\n")));
+        let unmarked = text.lines().next().unwrap();
+        assert!(!marked(&format!("{unmarked}\n")));
+        assert!(!marked(""));
     }
 
     #[test]

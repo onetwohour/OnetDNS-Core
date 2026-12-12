@@ -188,7 +188,8 @@ fn incremental(origin: &Name, signer: &ZoneSigner) {
             1_700_000_060,
             &mode,
             &signed,
-        );
+        )
+        .records;
         let secs = started.elapsed().as_secs_f64();
         println!(
             "resign_round{round}_secs,{secs:.3},records_out,{}",

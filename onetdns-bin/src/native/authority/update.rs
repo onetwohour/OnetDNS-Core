@@ -262,8 +262,14 @@ impl NativeServer {
             }
         };
         let new_serial = new_zone.soa().serial;
-        if let Err(error) = install_zone(store_swap, &mut journals, new_zone, replaced, Some(path))
-        {
+        if let Err(error) = install_zone(
+            store_swap,
+            &mut journals,
+            new_zone,
+            replaced,
+            Some(path),
+            signer.is_some(),
+        ) {
             onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex.to_ascii_lower(), path = %path.display(), %error,
                 "Could not save a dynamic DNS update; reverted the change");
             return reply(ResponseCode::ServFail.0);
