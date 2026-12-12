@@ -93,16 +93,25 @@ fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
     refresh.prober.start(job);
     let mut done = Vec::new();
     refresh.collect_probes(&mut done);
-    let slept = waited(&mut refresh);
+    // A wait may end a little early, on a timer tick or a stray datagram, and the task waits
+    // again; one more wait for each still catches a task that wakes early over and over.
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        refresh.wait();
+        refresh.collect_probes(&mut done);
+        if !done.is_empty() {
+            break;
+        }
+    }
+    let slept = started.elapsed();
     assert!(
         slept >= Duration::from_millis(50) && slept < PROMPT,
         "답이 없으면 질의의 마감 시각에 깨어나야 합니다: {slept:?}"
     );
-    refresh.collect_probes(&mut done);
     assert_eq!(
         done.len(),
         1,
-        "마감이 지난 질의는 깨어난 회차에 실패로 끝나야 합니다"
+        "마감이 지난 질의는 마감 뒤의 회차에 실패로 끝나야 합니다"
     );
 
     refresh.schedule.add(
