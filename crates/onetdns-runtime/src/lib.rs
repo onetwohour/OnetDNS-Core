@@ -573,6 +573,12 @@ impl Server {
         self.sockets.try_clone()
     }
 
+    /// Tells the workers that read the listening sockets to stop, without waiting for them. Servers
+    /// stopped together are all told first, so their waits overlap.
+    pub fn signal_stop(&mut self) {
+        self.workers.signal(&self.stop);
+    }
+
     /// Stops reading the listening sockets and closes this server's handles to them, returning
     /// once no worker reads them. TCP connections already accepted are served until the server is
     /// dropped.
@@ -613,11 +619,15 @@ struct Workers {
 }
 
 impl Workers {
+    fn signal(&mut self, stop: &tcp::ConnectionStop) {
+        stop.shutdown.store(true, Ordering::SeqCst);
+        self.draining_since.get_or_insert_with(Instant::now);
+    }
+
     /// Joins the workers that read the listening sockets. Returns how many ended outside a request
     /// boundary.
     fn stop_reading(&mut self, stop: &tcp::ConnectionStop, udp_addr: Option<SocketAddr>) -> usize {
-        stop.shutdown.store(true, Ordering::SeqCst);
-        self.draining_since.get_or_insert_with(Instant::now);
+        self.signal(stop);
         if onetdns_core::udp::shared_read_timeout(Duration::ZERO).is_none() {
             if let Some(addr) = udp_addr {
                 wake_udp_workers(&self.udp, addr);

@@ -548,9 +548,14 @@ struct DnscryptListener {
 }
 
 impl DnscryptListener {
-    fn stop_reading(&mut self) {
+    fn signal_stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         threads::wake(&self.stop);
+        self.tcp.signal_stop();
+    }
+
+    fn stop_reading(&mut self) {
+        self.signal_stop();
         if let Some(thread) = self.udp_thread.take() {
             let _ = thread.join();
         }
@@ -574,8 +579,20 @@ impl ListenerSet {
     }
 
     /// Every listener stops reading its listening sockets and closes its handles to them; returns
-    /// once none reads them. Connections already accepted are served until `close_all`.
+    /// once none reads them. All are told before any is waited for, so their waits overlap.
+    /// Connections already accepted are served until `close_all`.
     pub(crate) fn stop_reading(&self) {
+        for (_, server) in self.plain.lock_recover().iter_mut() {
+            server.signal_stop();
+        }
+        for listeners in [&self.dot, &self.doh] {
+            for (_, listener) in listeners.lock_recover().iter() {
+                listener.signal_stop();
+            }
+        }
+        for listener in self.dnscrypt.lock_recover().iter() {
+            listener.signal_stop();
+        }
         self.stop_reading_quic();
         for (_, server) in self.plain.lock_recover().iter_mut() {
             server.stop_reading();

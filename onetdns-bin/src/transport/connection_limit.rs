@@ -591,10 +591,15 @@ impl EncryptedTcpListener {
         }
     }
 
+    /// Tells the accept loop to stop, without waiting for it.
+    pub(crate) fn signal_stop(&self) {
+        self.signals.drain.store(true, Ordering::Release);
+    }
+
     /// Stops accepting and closes this listener's handles to the socket, returning once nothing in
     /// it reads the socket. Connections already accepted are served until it is dropped.
     pub(crate) fn stop_reading(&mut self) {
-        self.signals.drain.store(true, Ordering::Release);
+        self.signal_stop();
         if let Some(stopped) = self.stopped_accepting.take() {
             let _ = stopped.recv();
         }

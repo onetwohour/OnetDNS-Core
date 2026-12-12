@@ -116,6 +116,37 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
 }
 
 #[test]
+/// Each accept and read loop notices a stop only at its next check, up to a poll interval later.
+/// Every listener is told before any is waited for, so stopping many takes about as long as one.
+fn stopping_many_listeners_waits_about_as_long_as_one() {
+    let mut pool = SocketPool::default();
+    let mut listen = Vec::new();
+    for _ in 0..16 {
+        let (tcp, udp, addr) = crate::testing::tcp_udp_test_listeners();
+        pool.put(SocketRole::Do53, addr, ListeningSocket::Udp(udp));
+        pool.put(SocketRole::Do53, addr, ListeningSocket::Tcp(tcp));
+        listen.push(addr);
+    }
+    let cfg = Config {
+        listen,
+        workers: 2,
+        ..Config::default()
+    };
+    let generation = Generation::new(Ipv4Addr::new(192, 0, 2, 1));
+    generation.open(&cfg, pool);
+
+    let stopping = std::time::Instant::now();
+    generation.set.stop_reading();
+    let stopped = stopping.elapsed();
+    generation.close();
+    let poll = onetdns_runtime::ServerConfig::default().poll_interval;
+    assert!(
+        stopped < poll * 3,
+        "수신 주소 16개를 멈추는 데 하나를 멈출 때만큼만 걸려야 합니다: {stopped:?}"
+    );
+}
+
+#[test]
 /// Listeners that stopped reading are drained only once the connections they accepted have closed.
 fn stopped_listeners_are_drained_once_their_connections_close() {
     use std::io::{Read, Write};
