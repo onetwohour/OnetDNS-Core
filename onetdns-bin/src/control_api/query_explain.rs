@@ -235,10 +235,24 @@ pub(crate) fn explain_query(
         .then(|| zones.zone_for(&name))
         .flatten()
         .map(|zone| zone.origin().to_ascii_lower());
+    // Picked as `ClientRoutes` picks them: the first profile the client matches, if it has any.
+    let routing = cfg.routing_clients();
+    let profile_upstreams = onetdns_core::ClientIndex::new(
+        routing
+            .iter()
+            .map(|profile| (profile.ids.as_slice(), profile.matched_ids())),
+    )
+    .first(&ci)
+    .map(|at| &routing[at].upstreams)
+    .filter(|upstreams| !upstreams.is_empty());
     let (route, resolution) = match decision.as_str() {
-        "allow" | "continue" => match &authority {
-            Some(origin) => ("authority", format!("local authoritative zone {origin}")),
-            None => (
+        "allow" | "continue" => match (&authority, profile_upstreams) {
+            (Some(origin), _) => ("authority", format!("local authoritative zone {origin}")),
+            (None, Some(upstreams)) => (
+                "client_route",
+                format!("forward to [{}]", upstreams.join(", ")),
+            ),
+            (None, None) => (
                 backend,
                 match cfg.backend {
                     BackendKind::Recurse => "recursive root resolution".to_string(),
@@ -371,6 +385,51 @@ mod tests {
         assert_eq!(ask(&nx, &forward, "www.d.test").1, "authority");
         assert_eq!(ask(&nx, &forward, "other.example").1, "forward");
         assert_eq!(ask(&nx, &cfg("recurse"), "other.example").1, "recurse");
+    }
+
+    #[test]
+    /// The live path forwards a client whose profile has upstreams there, whatever the backend; an
+    /// explanation naming the server's path would send the operator to the wrong place.
+    fn explain_names_the_upstreams_of_the_clients_profile() {
+        let policy =
+            onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+        let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
+            "",
+            "",
+            onetdns_core::BlockResponse::NxDomain,
+        ));
+        let cfg = Config::from_toml_str(
+            "backend = \"recurse\"\n\
+             [[clients]]\nname = \"kids\"\nids = [\"192.0.2.0/25\"]\n\
+             [[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"198.51.100.53\"]\n",
+        )
+        .unwrap();
+        let zones = onetdns_authority::ZoneStore::new();
+        let ask = |client: &str| {
+            let out = explain_query(
+                &policy,
+                &filter,
+                &cfg,
+                &zones,
+                &format!("{{\"qname\":\"other.example\",\"client\":\"{client}\"}}"),
+            );
+            let j = onetdns_core::json::parse(&out).unwrap();
+            let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            (field("route"), field("resolution"))
+        };
+        assert_eq!(
+            ask("192.0.2.200"),
+            (
+                "client_route".to_string(),
+                "forward to [198.51.100.53]".to_string()
+            ),
+            "프로필에 업스트림이 있는 클라이언트는 그 업스트림으로 간다고 설명해야 합니다"
+        );
+        assert_eq!(
+            ask("192.0.2.1").0,
+            "recurse",
+            "업스트림이 없는 첫 프로필의 클라이언트는 서버의 방식으로 해석한다고 설명해야 합니다"
+        );
     }
 
     #[test]
