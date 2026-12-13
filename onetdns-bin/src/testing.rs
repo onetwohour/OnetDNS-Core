@@ -59,7 +59,7 @@ pub(crate) fn tcp_udp_test_listeners() -> (
 
 /// Answers every A query with `answer`, so a reply shows which handler produced it.
 pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = socket.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];

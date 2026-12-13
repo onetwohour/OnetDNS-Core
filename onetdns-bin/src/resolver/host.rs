@@ -256,7 +256,7 @@ mod tests {
     #[test]
     /// `bootstrap` points nowhere, so a lookup sent there would fail.
     fn blocklist_hosts_resolve_through_the_upstreams_not_bootstrap() {
-        let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let port = upstream.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];

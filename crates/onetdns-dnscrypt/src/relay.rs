@@ -492,7 +492,7 @@ mod tests {
     fn fake_server(
         answer: impl Fn(&[u8]) -> Vec<Vec<u8>> + Send + 'static,
     ) -> (SocketAddr, UdpSocket) {
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = server.local_addr().unwrap();
         let worker = server.try_clone().unwrap();
         std::thread::spawn(move || {

@@ -173,7 +173,7 @@ fn spawn_truncating_server(
 ) -> SocketAddr {
     let addr: SocketAddr = format!("{bind_ip}:{port}").parse().unwrap();
 
-    let udp = UdpSocket::bind(addr).unwrap();
+    let udp = onetdns_core::udp::bind(addr).unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok((n, from)) = udp.recv_from(&mut buf) {
@@ -500,7 +500,7 @@ mod opportunistic_encryption {
 
     /// Counts the queries it answers.
     fn plain_server(ip: Ipv4Addr) -> (SocketAddr, Arc<AtomicUsize>) {
-        let sock = UdpSocket::bind((ip, 0)).unwrap();
+        let sock = onetdns_core::udp::bind((ip, 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = asked.clone();

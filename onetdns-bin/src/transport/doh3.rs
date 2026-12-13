@@ -165,7 +165,7 @@ mod tests {
     use crate::transport::quic_listener::random_cid;
 
     fn mock_upstream() -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         thread::spawn(move || {
             let mut b = [0u8; 4096];

@@ -21,7 +21,7 @@ fn spawn_mock_answering(
     address: std::net::Ipv4Addr,
     delay: Duration,
 ) -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -168,7 +168,7 @@ fn reactor_refuses_checking_disabled_only_when_cd_is_honored() {
 }
 
 fn spawn_mock_authority_injecting_extras() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -298,7 +298,7 @@ fn authority_reply(req: &Message, truncated: bool, with_answer: bool) -> Vec<u8>
 }
 
 fn spawn_mock_authority_replying(reply: fn(&Message) -> Vec<u8>) -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -413,7 +413,7 @@ fn assert_handed_to_sync_path(root: SocketAddr) {
 #[test]
 /// A target in another family must reopen the socket.
 fn reactor_reaches_ipv6_authority_like_sync_path() {
-    let sock = UdpSocket::bind("[::1]:0").expect("v6 mock bind");
+    let sock = onetdns_core::udp::bind((std::net::Ipv6Addr::LOCALHOST, 0)).expect("v6 mock bind");
     let root = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -468,7 +468,7 @@ fn reactor_reaches_ipv6_authority_like_sync_path() {
 #[test]
 /// A child that took a fresh deadline would stretch the chain without bound.
 fn reactor_bounds_total_wall_time_of_a_glueless_chain() {
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let root = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -562,7 +562,7 @@ fn reactor_bounds_total_wall_time_of_a_glueless_chain() {
 
 #[test]
 fn reactor_bounds_glueless_ns_chain_depth() {
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let root = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -656,7 +656,7 @@ fn reactor_shares_one_deadline_across_the_alias_chain() {
 
     const SESSION_BUDGET: Duration = Duration::from_millis(300);
 
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let root = sock.local_addr().unwrap();
     let served = Arc::new(AtomicUsize::new(0));
     let counter = served.clone();
@@ -751,7 +751,7 @@ fn reactor_shares_one_deadline_across_the_alias_chain() {
 fn reactor_counts_dname_hops_against_the_dname_limit() {
     const HOPS: usize = 3;
 
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let root = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -860,7 +860,7 @@ fn reactor_refuses_internal_delegation_like_sync_path() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let root = sock.local_addr().unwrap();
     let seen = Arc::new(AtomicUsize::new(0));
     let counter = seen.clone();
@@ -899,7 +899,7 @@ fn reactor_refuses_internal_delegation_like_sync_path() {
 }
 
 fn spawn_mock_authority_with_alias() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];

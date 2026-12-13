@@ -125,7 +125,7 @@ pub(crate) fn answer_for(req: &Message, ip: Ipv4Addr) -> Message {
 }
 
 pub(crate) fn mock_udp(ip: Ipv4Addr) -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -162,7 +162,7 @@ fn tcp_udp_listeners() -> (TcpListener, UdpSocket, SocketAddr) {
             Err(error) if taken(&error) => continue,
             Err(error) => panic!("TCP 바인딩 실패: {error}"),
         };
-        match UdpSocket::bind(addr) {
+        match onetdns_core::udp::bind(addr) {
             Ok(udp) => return (tcp, udp, addr),
             Err(error) if taken(&error) => continue,
             Err(error) => panic!("TCP 와 같은 포트의 UDP 바인딩 실패: {error}"),

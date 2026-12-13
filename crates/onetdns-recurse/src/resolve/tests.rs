@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,7 +82,7 @@ fn an_unanswered_resolution_is_finished_in_the_background() {
     const PORT: u16 = 5421;
     let root_ip = Ipv4Addr::new(127, 0, 0, 86);
     let child_ip = Ipv4Addr::new(127, 0, 0, 87);
-    let root_sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(root_ip), PORT)).unwrap();
+    let root_sock = onetdns_core::udp::bind(SocketAddr::new(IpAddr::V4(root_ip), PORT)).unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut first = true;

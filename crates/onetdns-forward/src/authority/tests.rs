@@ -10,7 +10,7 @@ use crate::testing::{answer_for, query};
 #[test]
 /// Lowercasing would remove the spoofing defense.
 fn case_sensitive_authority_queries_do_not_collapse_or_rewrite_questions() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();
     let exchanges = Arc::new(AtomicUsize::new(0));
     let server_exchanges = exchanges.clone();
@@ -121,7 +121,7 @@ fn case_sensitive_authority_query_ignores_mismatch_before_valid_response() {
 
 #[test]
 fn case_merged_authority_queries_collapse_across_case_and_keep_caller_case() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();
     let exchanges = Arc::new(AtomicUsize::new(0));
     let server_exchanges = exchanges.clone();

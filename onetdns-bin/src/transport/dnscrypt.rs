@@ -390,7 +390,7 @@ mod tests {
 
     /// A plain DNS server answering every query with `answers` A records.
     fn many_answers_upstream(answers: u8) -> SocketAddr {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = socket.local_addr().unwrap();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -586,7 +586,7 @@ mod tests {
 
     /// Answers every query after `delay`, each on its own thread.
     fn slow_upstream(delay: Duration) -> SocketAddr {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let socket = Arc::new(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap());
         let addr = socket.local_addr().unwrap();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];

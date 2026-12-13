@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 use std::sync::Barrier;
 
 use onetdns_proto::{RData, Record, RecordType};
@@ -152,7 +152,7 @@ fn authority_single_flight_key_preserves_raw_qname_octets() {
 
 #[test]
 fn concurrent_identical_authority_queries_share_one_exchange() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();
     let exchanges = Arc::new(AtomicUsize::new(0));
     let server_exchanges = exchanges.clone();

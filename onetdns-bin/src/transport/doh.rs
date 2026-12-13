@@ -424,7 +424,6 @@ mod tests {
         );
     }
     use std::io::{Read, Write};
-    use std::net::UdpSocket;
 
     #[test]
     fn dropping_doh_listener_joins_idle_handshake() {
@@ -460,7 +459,7 @@ mod tests {
     use crate::native::NativeBackend;
 
     fn mock_upstream() -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         thread::spawn(move || {
             let mut b = [0u8; 4096];

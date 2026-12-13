@@ -62,7 +62,7 @@ impl Resolver for StaticFirst {
 }
 
 fn mock_private_upstream() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];

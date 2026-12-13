@@ -1,6 +1,6 @@
 //! Test fixtures: fake authoritative servers, signed zone hierarchies, and their records.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use onetdns_proto::{Header, Message, Name, RData, Record, RecordType, ResponseCode};
 
@@ -27,7 +27,7 @@ pub(crate) fn spawn_server(
     respond: impl Fn(&Message) -> Message + Send + 'static,
 ) -> SocketAddr {
     let addr: SocketAddr = format!("{bind_ip}:{port}").parse().unwrap();
-    let sock = UdpSocket::bind(addr).unwrap();
+    let sock = onetdns_core::udp::bind(addr).unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok((n, from)) = sock.recv_from(&mut buf) {

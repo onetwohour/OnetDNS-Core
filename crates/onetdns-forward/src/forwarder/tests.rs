@@ -63,7 +63,7 @@ fn failover_strategies_share_one_overall_deadline() {
 }
 
 fn mock_udp_empty(rcode: u16, delay: Duration) -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -86,7 +86,7 @@ fn mock_udp_empty(rcode: u16, delay: Duration) -> SocketAddr {
 }
 
 fn mock_udp_cname_only() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -171,7 +171,7 @@ fn tcp_fallback_on_reply_cut_without_tc() {
 
 #[test]
 fn a_larger_client_udp_size_is_not_passed_upstream() {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     let (sizes, seen) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -314,7 +314,7 @@ fn no_upstream_errors() {
 }
 
 fn mock_udp_slow(ip: Ipv4Addr, delay: Duration) -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];

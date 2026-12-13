@@ -51,7 +51,7 @@ fn run_authority_query(query: &mut AuthorityQuery) -> Result<Message, ForwardErr
 /// Answers every query after `delay`, counting them; `skip` queries are dropped unanswered
 /// first.
 fn counting_udp(delay: Duration, skip: usize) -> (SocketAddr, Arc<AtomicUsize>) {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let seen = count.clone();

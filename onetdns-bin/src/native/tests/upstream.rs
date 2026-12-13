@@ -3,7 +3,7 @@
 use super::*;
 
 fn mock_upstream_authoritative() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -94,7 +94,7 @@ fn the_forward_backend_does_not_echo_the_upstream_authoritative_bit() {
 }
 
 fn mock_empty_upstream() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -112,7 +112,7 @@ fn mock_empty_upstream() -> SocketAddr {
 /// What real upstreams send when a CNAME chain ends without the requested type, such as AAAA for a
 /// name with no IPv6 address; several public resolvers leave out the SOA.
 fn mock_alias_only_upstream() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -135,7 +135,7 @@ fn mock_alias_only_upstream() -> SocketAddr {
 }
 
 fn mock_upstream_ede() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -531,7 +531,7 @@ fn allowed_forwards_to_upstream() {
 }
 
 fn dns64_upstream() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -605,7 +605,7 @@ fn dns64_synthesizes_aaaa() {
 }
 
 fn dns64_servfail_aaaa_upstream() -> SocketAddr {
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];

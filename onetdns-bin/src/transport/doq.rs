@@ -155,7 +155,7 @@ mod tests {
 
     /// Answers each query `delay` after it arrives.
     fn mock_upstream_after(delay: Duration) -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         thread::spawn(move || {
             let mut b = [0u8; 4096];

@@ -279,7 +279,6 @@ fn read_n<S: Read + Write>(
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::net::UdpSocket;
     use std::sync::atomic::Ordering;
     use std::thread;
 
@@ -311,7 +310,7 @@ mod tests {
     use crate::native::NativeBackend;
 
     fn mock_upstream() -> SocketAddr {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         thread::spawn(move || {
             let mut b = [0u8; 4096];

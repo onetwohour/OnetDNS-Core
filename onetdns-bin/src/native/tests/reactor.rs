@@ -372,7 +372,7 @@ fn reactor_submit_charges_rate_limit_once_across_fallback() {
 }
 
 fn spawn_parity_authority() -> std::net::SocketAddr {
-    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -716,7 +716,7 @@ fn lane_backend_and_cache() -> (Arc<dyn Resolver>, crate::cache::CacheHandle) {
 }
 
 fn spawn_truncating_authority() -> std::net::SocketAddr {
-    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -743,7 +743,7 @@ fn spawn_truncating_authority() -> std::net::SocketAddr {
 }
 
 fn spawn_mixed_truncating_authority() -> std::net::SocketAddr {
-    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
@@ -1152,7 +1152,7 @@ fn reactor_lane_answer_carries_the_generation_it_was_submitted_under() {
 }
 
 fn spawn_cloaking_authority() -> std::net::SocketAddr {
-    let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("mock bind");
+    let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("mock bind");
     let addr = sock.local_addr().unwrap();
     std::thread::spawn(move || {
         let tracker = ApName::from_str("tracker.evil.example").unwrap();
