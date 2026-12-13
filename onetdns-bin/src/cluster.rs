@@ -12,7 +12,7 @@ use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
 use crate::config::edit::{
-    copy_config_key, edit_config_keys, json_to_raft_toml_literal, materialize_mode_acl_patch,
+    copy_config_keys, edit_config_keys, json_to_raft_toml_literal, materialize_mode_acl_patch,
     toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
 };
 use crate::config::keys;
@@ -145,14 +145,17 @@ impl RaftApplyContext {
             &generation.hot_apply,
             |current: &str| {
                 let agreed = self.state.lock_recover();
-                let mut text = current.to_string();
-                for key in changed_config_keys(before, after.unwrap_or(current))? {
-                    text = match agreed.values.get(&key) {
-                        Some(value) => raft_patch_edit(&text, &[(key, value.clone())])?,
-                        None => copy_config_key(&text, before, &key)?,
-                    };
-                }
-                Ok(text)
+                let keys = changed_config_keys(before, after.unwrap_or(current))?;
+                let patch: Vec<_> = keys
+                    .iter()
+                    .filter_map(|key| Some((key.clone(), agreed.values.get(key)?.clone())))
+                    .collect();
+                let own: Vec<&str> = keys
+                    .iter()
+                    .filter(|key| !agreed.values.contains_key(*key))
+                    .map(String::as_str)
+                    .collect();
+                copy_config_keys(&raft_patch_edit(current, &patch)?, before, &own)
             },
         )
         .map(|_| ());
