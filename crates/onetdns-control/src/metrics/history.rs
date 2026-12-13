@@ -2,6 +2,10 @@
 
 use std::collections::VecDeque;
 
+/// The longest range a graph shows. Nothing reads older intervals, so none are kept: they would
+/// only grow memory and the state handed to the next process.
+pub(crate) const LONGEST_RANGE_SECS: u64 = 7 * 24 * 60 * 60;
+
 #[derive(Debug, Clone, Copy, Default)]
 /// Totals for one interval, the unit of history.
 pub(crate) struct MetricBucket {
@@ -124,9 +128,9 @@ impl MetricHistory {
 
     fn trim(&mut self, now_sec: u64) {
         let retention_secs = if self.retention_secs == 0 {
-            7 * 24 * 60 * 60
+            LONGEST_RANGE_SECS
         } else {
-            self.retention_secs.max(60)
+            self.retention_secs.clamp(60, LONGEST_RANGE_SECS)
         };
         let second_cutoff = now_sec.saturating_sub(retention_secs.min(3_600));
         while self
@@ -167,7 +171,7 @@ impl MetricHistory {
         point_count: usize,
     ) -> (u64, Vec<MetricPoint>) {
         let point_count = point_count.clamp(2, 240);
-        let range_secs = range_secs.clamp(60, 7 * 24 * 60 * 60);
+        let range_secs = range_secs.clamp(60, LONGEST_RANGE_SECS);
         // Rounding down keeps the oldest bin inside the retained records, and whole minutes keep
         // a minute record from straddling two bins.
         let width = (range_secs / point_count as u64).max(1);
@@ -303,6 +307,31 @@ mod tests {
             "구간을 나눠도 질의 수의 합은 보존되어야 합니다"
         );
         assert!(points.iter().any(|point| point.avg_latency_ms == 30.0));
+    }
+
+    #[test]
+    fn history_keeps_no_more_than_the_longest_range() {
+        let mut history = MetricHistory::default();
+        history.retention_secs = 30 * 24 * 60 * 60;
+        let start = 1_000_000_000;
+        let end = start + 2 * LONGEST_RANGE_SECS;
+        history.reset_baseline(MetricBucket::default(), start);
+        let mut now = start;
+        while now < end {
+            now += 600;
+            history.sample(
+                MetricBucket {
+                    queries: now - start,
+                    ..MetricBucket::default()
+                },
+                now,
+            );
+        }
+        let (_, minutes) = history.intervals();
+        assert!(
+            minutes.front().unwrap().ts_sec >= end - LONGEST_RANGE_SECS,
+            "그래프가 보여 주지 않는 기록이 남았습니다"
+        );
     }
 
     #[test]

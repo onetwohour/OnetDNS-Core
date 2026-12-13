@@ -288,7 +288,7 @@ impl DashboardReader {
                                 .get("range")
                                 .and_then(|value| value.as_u64())
                                 .unwrap_or(60)
-                                .clamp(60, 604_800);
+                                .clamp(60, crate::metrics::LONGEST_RANGE_SECS);
                             let _ = command_tx.try_send(DashboardCommand::History(range));
                         }
                     }
