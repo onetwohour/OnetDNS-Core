@@ -769,9 +769,10 @@ mod malformed_tests {
     fn a_malformed_message_does_not_end_the_tcp_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("Could not bind the listen address");
         let address = listener.local_addr().expect("Could not read the address");
+        // Connected here, so a failed connect fails the test instead of leaving accept waiting.
+        let mut stream = TcpStream::connect(address).expect("Could not connect");
 
         let client = std::thread::spawn(move || {
-            let mut stream = TcpStream::connect(address).expect("Could not connect");
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("Could not set the deadline");

@@ -108,7 +108,7 @@ fn a_connection_is_watched_for_its_next_step_until_its_deadline() {
         "바이트가 오기 전에는 전체 시간 제한에 깨어납니다"
     );
 
-    let (_peer, _) = listener.accept().unwrap();
+    let _peer = crate::testing::accept(&listener).unwrap();
     let limit = Instant::now() + Duration::from_secs(5);
     while interests(&admission) != [Interest::Read] {
         assert!(Instant::now() < limit, "질의를 보내지 못했습니다");

@@ -524,7 +524,11 @@ mod tests {
         let result = get(&format!("http://{addr}/slow"))
             .timeout(Duration::from_millis(120))
             .call();
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(HttpError::Io(_))),
+            "응답을 읽다가 기한에 끝나지 않았습니다: {:?}",
+            result.err()
+        );
         assert!(started.elapsed() < Duration::from_millis(500));
         server.join().unwrap();
     }

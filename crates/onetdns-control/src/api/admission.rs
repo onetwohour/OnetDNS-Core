@@ -647,11 +647,11 @@ mod tests {
         /// still ends by the deadline.
         fn a_tls_response_write_ends_by_its_deadline_too() {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
+            // Connected here, so a failed connect fails the test instead of leaving accept waiting.
+            let mut tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let done = Arc::new(AtomicBool::new(false));
             let client_done = done.clone();
             let client = std::thread::spawn(move || {
-                let mut tcp = TcpStream::connect(addr).unwrap();
                 let config = onetdns_tls::ClientConfig {
                     server_name: "admin.example.com".to_string(),
                     verify_name: true,

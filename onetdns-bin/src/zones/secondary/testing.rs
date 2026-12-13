@@ -89,11 +89,7 @@ pub(super) fn axfr_test_server(
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let _ = (|| -> std::io::Result<()> {
-            // A client whose connect failed never comes, and the test still joins this thread.
-            if !onetdns_core::poll::readable(&listener, crate::testing::WAIT)? {
-                return Ok(());
-            }
-            let (mut stream, _) = listener.accept()?;
+            let mut stream = crate::testing::accept(&listener)?;
             let mut length = [0u8; 2];
             stream.read_exact(&mut length)?;
             let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];

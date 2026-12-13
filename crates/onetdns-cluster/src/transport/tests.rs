@@ -523,9 +523,16 @@ fn an_address_holds_two_connections_for_each_peer_there() {
 fn a_connection_to_a_silent_peer_is_replaced() {
     let mut cluster = Cluster::new(2, QUICK_ELECTION);
     let silent = cluster.listeners.remove(&2).unwrap();
-    cluster.start(1, TEST_VERSION, Record::default()).unwrap();
-    let first = silent.accept().unwrap();
     silent.set_nonblocking(true).unwrap();
+    cluster.start(1, TEST_VERSION, Record::default()).unwrap();
+    let mut first = None;
+    assert!(
+        wait_until(|| {
+            first = silent.accept().ok();
+            first.is_some()
+        }),
+        "노드는 상대에게 연결한다"
+    );
     assert!(
         wait_until(|| silent.accept().is_ok()),
         "대답이 없으면 새로 연결한다"
