@@ -425,10 +425,18 @@ impl NativeServer {
 
         if qtype == ApRt(252) || qtype == ApRt(251) {
             let mut first = None;
-            let _ = self.handle_axfr(request, ctx, qname, &scope.client, &mut |message| {
-                first = Some(message);
-                false
-            });
+            let recursion_available = f.recursion_available(request.header.opcode);
+            let _ = self.handle_axfr(
+                request,
+                ctx,
+                qname,
+                &scope.client,
+                recursion_available,
+                &mut |message| {
+                    first = Some(message);
+                    false
+                },
+            );
             return ControlFlow::Break(first);
         }
 

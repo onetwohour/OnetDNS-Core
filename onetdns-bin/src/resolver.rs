@@ -24,7 +24,7 @@ use onetdns_core::{MutexExt, SnapshotCell};
 use onetdns_filter::SharedFilter;
 
 use crate::error::{BoxResult, Context};
-use crate::native::config::{ipset_layer_active, recursion_offered_by};
+use crate::native::config::ipset_layer_active;
 use crate::threads::{track_service_thread, JobGroup};
 use crate::{cache, cache::redis, native, tls_material};
 use onetdns_edge::dhcp;
@@ -77,7 +77,8 @@ pub(crate) struct ChainPlan {
     stub_zones: Vec<(String, ForwarderPlan)>,
     dhcp_local_domain: String,
     ipset: Option<IpsetPlan>,
-    authority: Option<AuthorityPlan>,
+    /// Some zone source exists.
+    authority: bool,
     acme_challenge: bool,
     ddr: Option<DdrPlan>,
     dynamic_records: Vec<onetdns_config::DynamicRecord>,
@@ -207,13 +208,6 @@ struct IpsetPlan {
     domains: Vec<String>,
 }
 
-/// Present only when at least one zone source exists.
-#[derive(Clone, Debug, PartialEq)]
-struct AuthorityPlan {
-    /// Set RA on authoritative answers.
-    recursion_offered: bool,
-}
-
 /// The advertised transports come from the encrypted listen addresses.
 #[derive(Clone, Debug, PartialEq)]
 struct DdrPlan {
@@ -319,9 +313,7 @@ impl ChainPlan {
                 name_v6: cfg.ipset_name_v6.clone(),
                 domains: cfg.ipset_domains.clone(),
             }),
-            authority: cfg.has_zone_sources().then(|| AuthorityPlan {
-                recursion_offered: recursion_offered_by(cfg),
-            }),
+            authority: cfg.has_zone_sources(),
             acme_challenge: cfg.acme_directory_url.is_some(),
             ddr: (!cfg.ddr_name.is_empty()).then(|| DdrPlan {
                 name: cfg.ddr_name.clone(),
@@ -1301,11 +1293,8 @@ impl ChainLayers {
             )?);
         }
 
-        if let Some(authority) = &plan.authority {
-            chain = Arc::new(
-                layers::AuthorityLayer::new(chain, zone_store.clone())
-                    .with_recursion_offered(authority.recursion_offered),
-            );
+        if plan.authority {
+            chain = Arc::new(layers::AuthorityLayer::new(chain, zone_store.clone()));
         }
 
         if plan.acme_challenge {

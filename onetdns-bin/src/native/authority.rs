@@ -12,10 +12,9 @@ pub use notify::{NotifyKick, NotifySources};
 pub use update::UpdateRule;
 
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use onetdns_control::Action;
-use onetdns_core::{AclDecision, ClientInfo, RateDecision, SnapshotCell};
+use onetdns_core::{AclDecision, ClientInfo, RateDecision};
 use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
@@ -25,18 +24,12 @@ use crate::native::{
 };
 use crate::resolver::layers::authority_message;
 
-/// What the fast path for plain authoritative queries needs.
-pub(crate) struct AuthorityWirePath {
-    pub(crate) store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
-    pub(crate) recursion_available: bool,
-}
-
 impl NativeServer {
     /// Whether a loaded zone covers `qname`, so the standard lookup can tell whether it exists.
     pub(crate) fn serves_zone_for(&self, qname: &ApName) -> bool {
         self.authority_wire_path
             .as_ref()
-            .is_some_and(|path| path.store.load().zone_for(qname).is_some())
+            .is_some_and(|store| store.load().zone_for(qname).is_some())
     }
 
     /// The answer to a minimal ANY, without the chain: the covering zone's, which keeps its rcode and
@@ -45,14 +38,8 @@ impl NativeServer {
         let qname = &request.questions[0].name;
         self.authority_wire_path
             .as_ref()
-            .and_then(|path| {
-                let response = path.store.load().query_minimal_any(qname)?;
-                Some(authority_message(
-                    request,
-                    response,
-                    path.recursion_available,
-                ))
-            })
+            .and_then(|store| store.load().query_minimal_any(qname))
+            .map(|response| authority_message(request, response))
             .unwrap_or_else(|| records_resp(request, vec![ApRecord::rfc8482_hinfo(qname.clone())]))
     }
 
@@ -69,7 +56,7 @@ impl NativeServer {
     ) -> onetdns_runtime::WireDisposition {
         use onetdns_runtime::WireDisposition as Wire;
 
-        let Some(path) = &self.authority_wire_path else {
+        let Some(store) = &self.authority_wire_path else {
             return Wire::Fallback;
         };
         if !self.features.lanes_hint().authority {
@@ -131,7 +118,7 @@ impl NativeServer {
         let id = u16::from_be_bytes(scanned.id);
         let recursion_desired = packet[2] & 0x01 != 0;
         let request_flags = (u16::from(recursion_desired) << 8)
-            | (u16::from(path.recursion_available) << 7)
+            | (u16::from(features.recursion_available(0)) << 7)
             | u16::from(packet[3] & 0x10);
         out.clear();
         let simple = onetdns_authority::SimpleRequest {
@@ -141,8 +128,7 @@ impl NativeServer {
             request_flags,
             edns,
         };
-        if !path
-            .store
+        if !store
             .load()
             .write_simple_response(scanned.canonical_qname(), &simple, out)
         {
@@ -228,6 +214,7 @@ impl NativeServer {
 mod tests {
     use super::tsig::unsigned_tsig_error_response;
     use super::*;
+    use crate::native::response::edns_error_resp;
     use crate::native::tests::{ctx, q, shaped_server};
 
     use onetdns_proto::{Edns, Message, ResponseCode};
@@ -289,10 +276,9 @@ mod tests {
             .expect("요청 서명");
         let request_tsig = onetdns_dnssec::tsig::request_data(&signed).expect("요청 TSIG");
         let unsigned_error = unsigned_tsig_error_response(
-            &signed,
+            edns_error_resp(&signed, ResponseCode(9), 1232),
             &request_tsig,
             onetdns_dnssec::tsig::UnsignedTsigError::BadKey,
-            1232,
         );
         assert!(
             unsigned_error.opt().is_some(),

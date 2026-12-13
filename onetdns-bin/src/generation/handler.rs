@@ -10,8 +10,8 @@ use onetdns_core::{AccessControl, MutexExt, RateLimiter};
 use crate::config::ChainRebuild;
 use crate::error::BoxResult;
 use crate::native::config::{
-    build_authority_settings, build_native_features, build_views, evaluate_lane_gates,
-    recursion_offered_by, LaneFacts, NativeHotState,
+    build_authority_settings, build_native_features, build_views, evaluate_lane_gates, LaneFacts,
+    NativeHotState,
 };
 use crate::native::GatePresence;
 use crate::resolver::upstream::build_client_upstream_routes;
@@ -197,7 +197,7 @@ pub(super) fn build_native_server(
     .with_notify_kick(notify_kick)
     .with_journal(zones.journal.clone())
     .with_views(views)
-    .with_authority_wire_path(authority_wire_path, recursion_offered_by(cfg))
+    .with_authority_wire_path(authority_wire_path)
     .with_wire_fast_path(wire_fast_path);
     native_server
         .replace_authority(build_authority_settings(cfg).map_err(|error| crate::anyhow!(error))?);

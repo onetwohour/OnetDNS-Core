@@ -7,8 +7,9 @@ use super::Zone;
 /// Bytes per zone transfer message, kept under the TCP message limit.
 pub const XFR_CHUNK_BUDGET: usize = 60_000;
 
-/// Transfers send the same bytes many times, so each message is encoded once as a template and only
-/// the transaction ID is overwritten on send. Only the first message keeps the question section.
+/// Transfers send the same bytes many times, so each message is encoded once as a template, and the
+/// sender writes in the request's ID, the RD and RA flags, and the name's spelling. Only the first
+/// message keeps the question section.
 fn encode_axfr_template(
     origin: &Name,
     answers: Vec<Record>,
@@ -18,7 +19,6 @@ fn encode_axfr_template(
     message.header.response = true;
     message.header.authoritative = true;
     message.header.recursion_desired = false;
-    message.header.recursion_available = true;
     if !first {
         message.questions.clear();
     }

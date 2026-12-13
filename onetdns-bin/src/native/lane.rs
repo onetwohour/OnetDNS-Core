@@ -297,7 +297,6 @@ impl NativeServer {
             resp.header.response = true;
             resp.header.opcode = req.header.opcode;
             resp.header.recursion_desired = req.header.recursion_desired;
-            resp.header.recursion_available = true;
             resp.header.checking_disabled = req.header.checking_disabled;
             resp.questions = req.questions.clone();
             let ctx = RequestCtx::new(cl.src, onetdns_runtime::Transport::Do53Udp);

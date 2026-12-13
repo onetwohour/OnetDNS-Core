@@ -68,7 +68,7 @@ pub(super) fn reply(
             authoritative: false,
             truncated: false,
             recursion_desired: request.header.recursion_desired,
-            recursion_available: true,
+            recursion_available: false,
             authentic_data: authentic,
             checking_disabled: request.header.checking_disabled,
             rcode,

@@ -449,7 +449,10 @@ impl Handler for NativeServer {
         response.header.response = true;
         response.header.opcode = ((flags >> 11) & 0xF) as u8;
         response.header.recursion_desired = flags & 0x0100 != 0;
-        response.header.recursion_available = true;
+        response.header.recursion_available = self
+            .features
+            .load()
+            .recursion_available(response.header.opcode);
         response.header.rcode = ResponseCode::FormErr.0;
         onetdns_core::debug!(
             event = "dns.unparsable_query",
@@ -738,6 +741,7 @@ impl NativeServer {
                     write_block_wire(
                         &scanned,
                         recursion_desired,
+                        f.recursion_available(0),
                         &block,
                         block_ttl,
                         f.edns_buffer,
@@ -822,13 +826,18 @@ impl NativeServer {
         }
         let filter = self.filter.load();
         let client = filter.client(client);
+        // These responses skip `postprocess`, and the transfer is signed as it is built.
+        let recursion_available = features.recursion_available(request.header.opcode);
+        let mut reply = |mut response: Message| {
+            response.header.recursion_available = recursion_available;
+            emit(response).then_some(())
+        };
         if request.questions[0].qclass != DnsClass::IN {
-            return emit(edns_error_resp(
+            return reply(edns_error_resp(
                 request,
                 ResponseCode::FormErr,
                 features.edns_buffer,
-            ))
-            .then_some(());
+            ));
         }
 
         let _timer = onetdns_control::RequestTimer::start();
@@ -841,7 +850,7 @@ impl NativeServer {
                 onetdns_proto::ede_code::PROHIBITED,
                 "access denied by ACL",
             );
-            return emit(finalize(error_resp(request, ResponseCode::Refused), edns)).then_some(());
+            return reply(finalize(error_resp(request, ResponseCode::Refused), edns));
         }
         for rl in &self.rate_limiters {
             if rl.check(&client) == RateDecision::Throttle {
@@ -859,11 +868,10 @@ impl NativeServer {
                     onetdns_proto::ede_code::PROHIBITED,
                     "query rate limit exceeded",
                 );
-                return emit(finalize(error_resp(request, ResponseCode::ServFail), edns))
-                    .then_some(());
+                return reply(finalize(error_resp(request, ResponseCode::ServFail), edns));
             }
         }
         let qname = request.questions.first()?.name.clone();
-        self.handle_axfr(request, ctx, &qname, &client, emit)
+        self.handle_axfr(request, ctx, &qname, &client, recursion_available, emit)
     }
 }

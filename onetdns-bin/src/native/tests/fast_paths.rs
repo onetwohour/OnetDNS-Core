@@ -42,7 +42,8 @@ fn ra_and_rcode_query_bits_share_the_normal_cache() {
         vec![],
         backend,
         60,
-    );
+    )
+    .with_features(recursive());
 
     let plain = Message::query(
         0x1001,
@@ -903,7 +904,7 @@ fn the_allocation_free_path_declines_a_non_edns_udp_answer_over_512_bytes() {
         authority,
         60,
     )
-    .with_authority_wire_path(Some(store), true);
+    .with_authority_wire_path(Some(store));
 
     let request = Message::query(
         0x5150,

@@ -151,7 +151,7 @@ fn acl_drop_withholds_authoritative_wire_answers() {
         authority,
         60,
     )
-    .with_authority_wire_path(Some(store), true);
+    .with_authority_wire_path(Some(store));
     let request = Message::query(
         0x4567,
         ApName::from_str("www.fast.test").unwrap(),

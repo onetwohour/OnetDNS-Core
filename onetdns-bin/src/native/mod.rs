@@ -35,7 +35,6 @@ mod query;
 mod response;
 mod views;
 
-use authority::AuthorityWirePath;
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
 pub(crate) use query::RelayAdmission;
 use response::{answer_ips, block_resp, records_resp};
@@ -202,6 +201,8 @@ pub struct NativeFeatures {
     /// ECS is in use, so responses echo the client's option.
     pub ecs_in_use: bool,
     pub harden_large_queries: bool,
+    /// The server resolves names outside its zones; answers say so with RA.
+    pub(crate) recursion_offered: bool,
 
     /// When on, `_dns.resolver.arpa` skips the fast paths so the DDR layer answers it.
     pub ddr_enabled: bool,
@@ -219,6 +220,12 @@ pub struct NativeFeatures {
 }
 
 impl NativeFeatures {
+    /// RA for a response with this opcode. Only QUERY carries it: UPDATE reserves the bit (RFC
+    /// 2136), and NOTIFY has nothing to recurse.
+    pub(crate) fn recursion_available(&self, opcode: u8) -> bool {
+        self.recursion_offered && opcode == 0
+    }
+
     /// Questions a layer must see even when a fast path has an answer: a stored answer would hide a
     /// lease that came later, or skip filling an ipset. `qname` is uncompressed wire in any case.
     pub(crate) fn chain_only(&self, qname: &[u8], qtype: u16) -> bool {
@@ -972,8 +979,8 @@ pub struct NativeServer {
     /// Per-client answer views.
     pub views: Arc<GatedSwap<Views>>,
 
-    /// None disables it.
-    authority_wire_path: Option<AuthorityWirePath>,
+    /// Zones the authority fast path answers from; None disables it.
+    authority_wire_path: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
 }
 
 #[derive(Clone, Default)]
@@ -1110,12 +1117,8 @@ impl NativeServer {
     pub fn with_authority_wire_path(
         mut self,
         store: Option<Arc<SnapshotCell<onetdns_authority::ZoneStore>>>,
-        recursion_available: bool,
     ) -> Self {
-        self.authority_wire_path = store.map(|store| AuthorityWirePath {
-            store,
-            recursion_available,
-        });
+        self.authority_wire_path = store;
         self
     }
 

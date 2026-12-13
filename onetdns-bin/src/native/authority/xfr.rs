@@ -65,6 +65,7 @@ impl NativeServer {
         let zone = store.zone_exact(&question.name)?;
         let templates = zone.axfr_wire_templates().ok()?;
         let question_wire = question.name.as_uncompressed_wire();
+        let recursion_available = features.recursion_available(request.header.opcode);
         let now = unix_now();
         let mut previous_mac = None;
         for (index, template) in templates.iter().enumerate() {
@@ -76,6 +77,7 @@ impl NativeServer {
             } else {
                 out.buf[2] &= !0x01;
             }
+            out.buf[3] = (out.buf[3] & !0x80) | (u8::from(recursion_available) << 7);
             if index == 0 {
                 let name_end = 12 + question_wire.len();
                 let target = out.buf.get_mut(12..name_end)?;
@@ -114,6 +116,7 @@ impl NativeServer {
         ctx: &RequestCtx,
         qname: &ApName,
         client: &FilterClient,
+        recursion_available: bool,
         emit: &mut dyn FnMut(Message) -> bool,
     ) -> Option<()> {
         let authority = self.authority.load();
@@ -130,7 +133,9 @@ impl NativeServer {
                 onetdns_core::warn!(event = "xfr.refused", peer = %ctx.src.ip(), zone = %qname.to_ascii_lower(), reason = "not_in_xfr_allow", count = count, "Refused zone transfer from an address that is not allowed");
             }
             self.rec(client, Action::Refused, Some(qname), Some(qtype));
-            return emit(error_resp(request, ResponseCode::Refused)).then_some(());
+            let mut refused = error_resp(request, ResponseCode::Refused);
+            refused.header.recursion_available = recursion_available;
+            return emit(refused).then_some(());
         }
 
         let tsig_ctx = match self.check_tsig(request, ctx.raw, authority.xfr_tsig_required, false) {
@@ -152,6 +157,7 @@ impl NativeServer {
             }
             return emit(xfr_single_response(
                 request,
+                recursion_available,
                 ResponseCode(9),
                 None,
                 false,
@@ -165,6 +171,7 @@ impl NativeServer {
             let Some(serial) = ixfr_client_serial(request, qname) else {
                 return emit(xfr_single_response(
                     request,
+                    recursion_available,
                     ResponseCode::FormErr,
                     None,
                     false,
@@ -185,6 +192,7 @@ impl NativeServer {
             if let Some(serial) = ixfr_serial.filter(|_| ctx.transport == RtTransport::Do53Udp) {
                 let m = xfr_single_response(
                     request,
+                    recursion_available,
                     ResponseCode::NoError,
                     Some(zone.soa_record()),
                     behind(serial),
@@ -196,6 +204,7 @@ impl NativeServer {
             self.rec(client, Action::Refused, Some(qname), Some(qtype));
             return emit(xfr_single_response(
                 request,
+                recursion_available,
                 ResponseCode::Refused,
                 None,
                 false,
@@ -216,12 +225,20 @@ impl NativeServer {
             };
             if let Some(records) = records {
                 self.rec(client, Action::Resolved, Some(qname), Some(qtype));
-                return xfr_envelopes_stream(request, records, tsig_ctx, emit).then_some(());
+                return xfr_envelopes_stream(request, recursion_available, records, tsig_ctx, emit)
+                    .then_some(());
             }
         }
 
         self.rec(client, Action::Resolved, Some(qname), Some(qtype));
-        xfr_envelopes_stream(request, zone.axfr_records_iter(), tsig_ctx, emit).then_some(())
+        xfr_envelopes_stream(
+            request,
+            recursion_available,
+            zone.axfr_records_iter(),
+            tsig_ctx,
+            emit,
+        )
+        .then_some(())
     }
 }
 
@@ -246,6 +263,7 @@ const XFR_CHUNK_BUDGET: usize = onetdns_authority::XFR_CHUNK_BUDGET;
 
 fn xfr_single_response(
     request: &Message,
+    recursion_available: bool,
     rcode: ResponseCode,
     answer: Option<ApRecord>,
     truncated: bool,
@@ -254,6 +272,7 @@ fn xfr_single_response(
     let mut response = base_response(request);
     response.additionals.clear();
     response.header.authoritative = true;
+    response.header.recursion_available = recursion_available;
     response.header.rcode = rcode.0;
     response.header.truncated = truncated;
     response.answers.extend(answer);
@@ -266,6 +285,7 @@ fn xfr_single_response(
 
 fn xfr_envelopes_stream<I>(
     request: &Message,
+    recursion_available: bool,
     records: I,
     tsig_ctx: Option<TsigContext>,
     emit: &mut dyn FnMut(Message) -> bool,
@@ -286,6 +306,7 @@ where
         if size + est > XFR_CHUNK_BUDGET && !chunk.is_empty() {
             let message = xfr_envelope(
                 request,
+                recursion_available,
                 std::mem::take(&mut chunk),
                 index,
                 &tsig_ctx,
@@ -302,6 +323,7 @@ where
     }
     emit(xfr_envelope(
         request,
+        recursion_available,
         chunk,
         index,
         &tsig_ctx,
@@ -311,6 +333,7 @@ where
 
 fn xfr_envelope(
     request: &Message,
+    recursion_available: bool,
     answers: Vec<ApRecord>,
     index: usize,
     tsig_ctx: &Option<TsigContext>,
@@ -319,6 +342,7 @@ fn xfr_envelope(
     let mut message = base_response(request);
     message.additionals.clear();
     message.header.authoritative = true;
+    message.header.recursion_available = recursion_available;
     if index > 0 {
         message.questions.clear();
     }

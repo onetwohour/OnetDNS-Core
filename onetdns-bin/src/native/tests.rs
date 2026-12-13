@@ -73,6 +73,15 @@ fn server_with_chain(
         wrap(base),
         60,
     )
+    .with_features(recursive())
+}
+
+/// The features of a server that resolves names outside its zones.
+fn recursive() -> NativeFeatures {
+    NativeFeatures {
+        recursion_offered: true,
+        ..NativeFeatures::default()
+    }
 }
 
 /// A stream transport for tests: encodes each response whole and keeps the last. It takes the

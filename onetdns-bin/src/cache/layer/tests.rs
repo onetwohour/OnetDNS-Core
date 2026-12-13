@@ -294,7 +294,7 @@ fn a_cache_hit_is_counted_and_answers_the_request_that_hit_it() {
         hit.questions[0].name, second.questions[0].name,
         "질문은 대소문자까지 요청과 같아야 합니다"
     );
-    assert!(header.response && header.recursion_available && !header.authoritative);
+    assert!(header.response && !header.authoritative);
     assert!(
         header.recursion_desired && header.checking_disabled,
         "RD와 CD는 요청에서 와야 합니다"

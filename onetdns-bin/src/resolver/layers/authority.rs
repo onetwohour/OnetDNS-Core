@@ -12,9 +12,6 @@ pub struct AuthorityLayer {
     inner: Arc<dyn Resolver>,
     /// Swapped as a whole on reload.
     store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
-
-    /// Whether answers set RA.
-    recursion_offered: bool,
 }
 
 impl AuthorityLayer {
@@ -22,16 +19,7 @@ impl AuthorityLayer {
         inner: Arc<dyn Resolver>,
         store: Arc<onetdns_core::SnapshotCell<onetdns_authority::ZoneStore>>,
     ) -> Self {
-        AuthorityLayer {
-            inner,
-            store,
-            recursion_offered: true,
-        }
-    }
-
-    pub fn with_recursion_offered(mut self, offered: bool) -> Self {
-        self.recursion_offered = offered;
-        self
+        AuthorityLayer { inner, store }
     }
 }
 
@@ -47,7 +35,7 @@ impl Resolver for AuthorityLayer {
         let store = self.store.load();
         match store.query(&q.name, q.qtype) {
             Some(resp) => {
-                let mut m = authority_message(req, resp, self.recursion_offered);
+                let mut m = authority_message(req, resp);
 
                 let dnssec_ok = req
                     .opt()
@@ -332,17 +320,12 @@ fn unique_rrsets(records: &[Record], excluded: &[RecordType]) -> Vec<(Name, u16)
     pairs
 }
 
-pub(crate) fn authority_message(
-    req: &Message,
-    resp: onetdns_authority::Response,
-    recursion_available: bool,
-) -> Message {
+pub(crate) fn authority_message(req: &Message, resp: onetdns_authority::Response) -> Message {
     let mut m = Message::default();
     m.header.id = req.header.id;
     m.header.response = true;
     m.header.opcode = req.header.opcode;
     m.header.recursion_desired = req.header.recursion_desired;
-    m.header.recursion_available = recursion_available;
     m.header.authoritative = resp.authoritative;
     m.header.rcode = resp.rcode as u16;
     m.questions = req.questions.clone();

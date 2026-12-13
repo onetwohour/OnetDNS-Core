@@ -57,7 +57,8 @@ fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() 
         authority,
         60,
     )
-    .with_authority_wire_path(Some(store), true);
+    .with_authority_wire_path(Some(store))
+    .with_features(recursive());
     let mut request = Message::query(
         0x4567,
         ApName::from_str("WWW.fast.test").unwrap(),
@@ -294,7 +295,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
         ddr_enabled: true,
         ..NativeFeatures::default()
     })
-    .with_authority_wire_path(Some(store), true);
+    .with_authority_wire_path(Some(store));
 
     let special = Message::query(
         1,
@@ -370,7 +371,7 @@ fn authority_lane_answers_ignore_settings_that_leave_it_open() {
         padding_block: 128,
         ..NativeFeatures::default()
     })
-    .with_authority_wire_path(Some(store), true);
+    .with_authority_wire_path(Some(store));
 
     let outside = Message::query(1, ApName::from_str("wpad").unwrap(), RecordType::A);
     assert_eq!(
@@ -537,7 +538,7 @@ fn bench_authoritative_exact_wire_vs_structured_path() {
             60,
         );
         if direct {
-            server.with_authority_wire_path(Some(store), true)
+            server.with_authority_wire_path(Some(store))
         } else {
             server
         }
@@ -680,7 +681,7 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
         authority,
         60,
     )
-    .with_authority_wire_path(Some(store), true);
+    .with_authority_wire_path(Some(store));
     let request = Message::query(
         0x4567,
         ApName::from_str("www.fast.test").unwrap(),
@@ -748,7 +749,7 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
         Arc::new(chain),
         60,
     )
-    .with_authority_wire_path(Some(store), true);
+    .with_authority_wire_path(Some(store));
 
     let query = |name: &str| Message::query(0x7788, ApName::from_str(name).unwrap(), ApRt::ANY);
     let ask = |name: &str| -> Message { server.handle(&query(name), &ctx()).expect("응답") };
@@ -984,7 +985,7 @@ fn authority_wire_answers_are_recorded_like_the_structured_path() {
         60,
     )
     .with_recorder(Some(recorder))
-    .with_authority_wire_path(Some(store), true);
+    .with_authority_wire_path(Some(store));
 
     let mut output = onetdns_proto::Writer::with_limit(1232);
     let arrived = onetdns_runtime::Now::read();
@@ -1287,4 +1288,91 @@ fn a_signed_transfer_over_udp_keeps_its_signature() {
         Some(&request_mac),
     )
     .expect("서명한 IXFR 응답은 서명이 맞아야 합니다");
+}
+
+#[test]
+/// RA says whether the server resolves names outside its zones. Every way the native server answers
+/// follows the current features, so an authoritative-only server never claims it and a hot apply
+/// reaches the fast paths too.
+fn ra_follows_whether_the_server_offers_recursion() {
+    let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
+        "$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n",
+        "ra.test",
+    )
+    .unwrap()]);
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
+    let srv = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(crate::resolver::layers::AuthorityLayer::new(
+            Arc::new(FixedAnswer),
+            store.clone(),
+        )),
+        60,
+    )
+    .with_authority_wire_path(Some(store.clone()))
+    .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()]);
+    let tcp = RequestCtx {
+        transport: RtTransport::Do53Tcp,
+        ..ctx()
+    };
+    let address = Message::query(1, ApName::from_str("ns.ra.test").unwrap(), RecordType::A)
+        .try_encode()
+        .unwrap();
+    let soa = Message::query(2, ApName::from_str("ra.test").unwrap(), RecordType::SOA);
+    let axfr = Message::query(3, ApName::from_str("ra.test").unwrap(), ApRt(252));
+    let stranger =
+        onetdns_dnssec::tsig::TsigKey::new(ApName::from_str("stranger.test").unwrap(), vec![7; 32])
+            .unwrap();
+    let mut unknown_key = q("x.ra.test");
+    onetdns_dnssec::tsig::sign_message(&mut unknown_key, &stranger, onetdns_core::unix_now(), None)
+        .unwrap();
+
+    for offered in [false, true] {
+        srv.features.store(Arc::new(NativeFeatures {
+            recursion_offered: offered,
+            ..NativeFeatures::default()
+        }));
+        let mut fast = onetdns_proto::Writer::with_limit(1232);
+        assert_eq!(
+            srv.handle_udp_wire(&address, &ctx(), &mut fast, onetdns_runtime::Now::read()),
+            onetdns_runtime::WireDisposition::Respond,
+            "대조군이 무효입니다: 권한 빠른 경로가 답해야 합니다"
+        );
+        let mut preencoded = Vec::new();
+        srv.handle_preencoded_stream(
+            &axfr,
+            &tcp,
+            &mut onetdns_proto::Writer::new(),
+            &mut |wire| {
+                preencoded.push(wire[3] & 0x80 != 0);
+                true
+            },
+        )
+        .expect("대조군이 무효입니다: 미리 인코딩한 존 전송이 답해야 합니다");
+        let header = |response: Option<Message>| response.unwrap().header.recursion_available;
+        let paths = [
+            ("권한 빠른 경로", header(Message::parse(&fast.buf).ok())),
+            ("일반 경로", header(srv.handle(&soa, &ctx()))),
+            (
+                "존 전송",
+                header(srv.handle_multi(&axfr, &tcp).unwrap().into_iter().next()),
+            ),
+            ("미리 인코딩한 존 전송", preencoded[0]),
+            ("TSIG 오류", header(srv.handle(&unknown_key, &ctx()))),
+            (
+                "해석할 수 없는 질의",
+                header(srv.handle_unparsable(&[0, 1, 1, 0], &ctx())),
+            ),
+        ];
+        for (path, ra) in paths {
+            assert_eq!(
+                ra, offered,
+                "{path} 의 RA 가 서버의 재귀 제공 여부({offered})와 다릅니다"
+            );
+        }
+    }
 }

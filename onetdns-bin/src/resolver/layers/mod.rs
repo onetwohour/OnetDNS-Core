@@ -104,7 +104,6 @@ fn answer_message(id: u16, name: Name, qtype: RecordType, answers: Vec<Record>) 
     let mut m = Message::default();
     m.header.id = id;
     m.header.response = true;
-    m.header.recursion_available = true;
     m.questions = vec![Question {
         name,
         qtype,

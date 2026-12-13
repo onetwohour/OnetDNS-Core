@@ -126,7 +126,7 @@ fn one_query_loads_the_feature_set_once() {
     let zones = Arc::new(SnapshotCell::new(Arc::new(
         onetdns_authority::ZoneStore::new(),
     )));
-    let wire = shaped_server(true).with_authority_wire_path(Some(zones), true);
+    let wire = shaped_server(true).with_authority_wire_path(Some(zones));
     let request = Message::query(0x51, ApName::from_str("ok.example").unwrap(), ApRt::A);
     let packet = request.try_encode().unwrap();
     let mut out = onetdns_proto::Writer::with_limit(1232);

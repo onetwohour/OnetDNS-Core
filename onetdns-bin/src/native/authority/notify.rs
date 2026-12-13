@@ -121,7 +121,6 @@ impl NativeServer {
         let mut m = base_response(request);
         m.header.opcode = 4;
         m.header.authoritative = true;
-        m.header.recursion_available = false;
         m.additionals.clear();
         // RFC 6891 applies here too; the OPT goes before the TSIG so the signature covers it.
         if request.opt().is_some() {
@@ -145,13 +144,12 @@ impl NativeServer {
                 };
                 if let Some((actual, verified)) = tsig_ctx.as_ref() {
                     if !keys.is_empty() && !keys.iter().any(|key| actual.name.eq_ignore_case(key)) {
-                        return Some(signed_tsig_error_response(
+                        let error = edns_error_resp(
                             request,
-                            actual,
-                            verified,
                             ResponseCode(9),
                             self.features.load().edns_buffer,
-                        ));
+                        );
+                        return Some(signed_tsig_error_response(error, actual, verified));
                     }
                 }
                 self.notify_kick.push(origin);

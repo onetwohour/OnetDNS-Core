@@ -309,9 +309,9 @@ pub(crate) fn build_authority_settings(cfg: &Config) -> Result<native::Authority
     })
 }
 
-/// Whether answers advertise recursion (RA). Rechecked with every chain rebuild, so a change of
-/// backend or upstreams changes RA too.
-pub(crate) fn recursion_offered_by(cfg: &Config) -> bool {
+/// Whether the server resolves names outside its zones: a recursive backend, or upstreams to
+/// forward to.
+fn recursion_offered_by(cfg: &Config) -> bool {
     cfg.backend != BackendKind::Forward
         || !cfg.upstreams.is_empty()
         || !cfg.upstream_urls.is_empty()
@@ -659,6 +659,7 @@ pub(crate) fn build_native_features(
             .then(|| (cfg.edns_tcp_keepalive_secs.saturating_mul(10)).min(65535) as u16),
         ecs_in_use: cfg.ecs_mode == EcsMode::Send && cfg.ecs_custom_ip.is_some(),
         harden_large_queries: cfg.harden_large_queries,
+        recursion_offered: recursion_offered_by(cfg),
         ddr_enabled: !cfg.ddr_name.is_empty(),
         lease_names: lease_name_scope(cfg),
         ipset_names: ipset_layer_active(cfg)

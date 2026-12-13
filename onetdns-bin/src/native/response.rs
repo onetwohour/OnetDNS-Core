@@ -183,7 +183,8 @@ fn echoed_client_subnet(raw: &[u8]) -> Option<Vec<u8>> {
     Some(echo)
 }
 
-/// Leaves a signed response as it is: the MAC covers the whole message, and the TSIG must stay last.
+/// Sets RA and what the server adds to every response. A signed response is left as it is: the MAC
+/// covers the whole message and the TSIG must stay last, so whoever signs one sets RA first.
 pub(crate) fn postprocess(
     f: &NativeFeatures,
     msg: &mut Message,
@@ -197,6 +198,7 @@ pub(crate) fn postprocess(
     {
         return Ok(());
     }
+    msg.header.recursion_available = f.recursion_available(msg.header.opcode);
     if f.minimal_responses && msg.header.rcode == ResponseCode::NoError.0 && !msg.answers.is_empty()
     {
         msg.authorities.clear();
@@ -417,7 +419,6 @@ pub(crate) fn normalize_recursive_response(response: &mut Message, request: &Mes
     response.header.response = true;
     response.header.opcode = request.header.opcode;
     response.header.recursion_desired = request.header.recursion_desired;
-    response.header.recursion_available = true;
     response.header.checking_disabled = request.header.checking_disabled;
     let same_questions = response.questions.len() == request.questions.len()
         && response
@@ -487,7 +488,6 @@ pub(crate) fn base_response(request: &Message) -> Message {
     m.header.response = true;
     m.header.opcode = request.header.opcode;
     m.header.recursion_desired = request.header.recursion_desired;
-    m.header.recursion_available = true;
     m.questions = request.questions.clone();
     m
 }
@@ -618,6 +618,7 @@ pub(crate) fn block_resp(
 pub(crate) fn write_block_wire(
     query: &ScannedQuery<'_>,
     recursion_desired: bool,
+    recursion_available: bool,
     br: &BlockResponse,
     block_ttl: u32,
     udp_payload: u16,
@@ -644,7 +645,7 @@ pub(crate) fn write_block_wire(
     let buf = &mut out.buf;
     buf.extend_from_slice(&query.id);
     buf.push(0x80 | u8::from(recursion_desired));
-    buf.push(0x80 | block_rcode(br, qtype).0 as u8);
+    buf.push(u8::from(recursion_available) << 7 | block_rcode(br, qtype).0 as u8);
     for count in [
         1,
         u16::from(address.is_some()),
