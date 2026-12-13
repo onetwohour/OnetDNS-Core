@@ -2,8 +2,9 @@ use super::*;
 use crate::atomic_file::with_rollback_result;
 use crate::config::update_runtime_config;
 use crate::filters::{
-    active_subscription_urls, fetch_blocklist, fetch_blocklists_meta, load_blocklist_cache,
-    persist_subscription_state, preset_list_kind, try_list_refresh_lock, SubMeta,
+    active_subscription_meta, active_subscription_urls, fetch_blocklist, fetch_blocklists_meta,
+    load_blocklist_cache, persist_subscription_state, preset_list_kind, try_list_refresh_lock,
+    SubMeta,
 };
 use onetdns_control::{ApiResponse, FilterApply};
 use std::sync::atomic::Ordering;
@@ -252,8 +253,7 @@ impl ControlDeps {
             &next_disabled,
             &self.filters.preset_urls.lock_recover(),
         );
-        let mut next_meta = previous_meta.clone();
-        next_meta.retain(|item| active.iter().any(|active_url| active_url == &item.url));
+        let mut next_meta = active_subscription_meta(&previous_meta, &active);
         next_meta.retain(|item| &item.url != url);
         next_meta.push(fresh);
         *self.filters.sub_meta.lock_recover() = next_meta;
@@ -338,9 +338,7 @@ impl ControlDeps {
             &next_disabled,
             &self.filters.preset_urls.lock_recover(),
         );
-        let mut next_meta = previous_meta.clone();
-        next_meta.retain(|item| active.contains(&item.url));
-        *self.filters.sub_meta.lock_recover() = next_meta;
+        *self.filters.sub_meta.lock_recover() = active_subscription_meta(&previous_meta, &active);
         if let Err(error) = self.apply_filter(apply) {
             *urls.lock_recover() = previous_urls.clone();
             *titles.lock_recover() = previous_titles.clone();
@@ -435,8 +433,7 @@ impl ControlDeps {
             &next_disabled,
             &self.filters.preset_urls.lock_recover(),
         );
-        let mut next_meta = previous_meta.clone();
-        next_meta.retain(|item| active.contains(&item.url));
+        let mut next_meta = active_subscription_meta(&previous_meta, &active);
         let mut needs_download = false;
         if enabled && !next_meta.iter().any(|item| item.url == url) {
             let (meta, missing) = self.enabled_list_meta(url, apply);

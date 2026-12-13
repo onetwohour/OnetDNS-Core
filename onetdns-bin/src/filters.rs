@@ -116,17 +116,23 @@ pub(crate) fn active_subscription_urls(
     disabled: &[String],
     presets: &[String],
 ) -> Vec<String> {
-    let mut active: Vec<String> = urls
-        .iter()
-        .filter(|url| !disabled.iter().any(|blocked| blocked == *url))
-        .cloned()
-        .collect();
-    for preset in presets {
-        active.push(preset.clone());
-    }
+    let disabled: std::collections::HashSet<&str> = disabled.iter().map(String::as_str).collect();
     let mut seen = std::collections::HashSet::new();
-    active.retain(|url| seen.insert(url.clone()));
-    active
+    urls.iter()
+        .filter(|url| !disabled.contains(url.as_str()))
+        .chain(presets)
+        .filter(|url| seen.insert(url.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// The entries of `meta` whose list is in `active`, in their order.
+pub(crate) fn active_subscription_meta(meta: &[SubMeta], active: &[String]) -> Vec<SubMeta> {
+    let active: std::collections::HashSet<&str> = active.iter().map(String::as_str).collect();
+    meta.iter()
+        .filter(|item| active.contains(item.url.as_str()))
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -152,5 +158,19 @@ mod tests {
                 "https://preset.test/list.txt".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn only_active_lists_keep_their_meta() {
+        let meta: Vec<SubMeta> = ["a", "b", "c"]
+            .into_iter()
+            .map(SubMeta::unavailable)
+            .collect();
+        let active = ["c".to_string(), "a".to_string(), "x".to_string()];
+        let kept: Vec<String> = active_subscription_meta(&meta, &active)
+            .into_iter()
+            .map(|item| item.url)
+            .collect();
+        assert_eq!(kept, ["a", "c"]);
     }
 }

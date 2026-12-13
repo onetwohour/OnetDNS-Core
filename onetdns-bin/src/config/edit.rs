@@ -674,19 +674,25 @@ pub(crate) fn client_block_from_json(body: &str) -> Result<(String, String), Str
 
 pub(crate) fn remove_client_block(text: &str, name: &str) -> Option<String> {
     let entries = onetdns_config::toml::top_entries(text).ok()?;
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    for block in toml_blocks(&entries) {
-        if !(block.is_array && block.root == "clients") {
-            continue;
-        }
-        let name_matches = entries.iter().any(|entry| {
-            matches!(entry, TomlEntry::Assign { key, table: Some(header), value, .. }
-                if key == "name" && *header == block.header_idx && value.as_str() == Some(name))
-        });
-        if name_matches {
-            edits.push((block.start, block.end, String::new()));
-        }
-    }
+    let named: std::collections::HashSet<usize> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TomlEntry::Assign {
+                key,
+                table: Some(header),
+                value,
+                ..
+            } if key == "name" && value.as_str() == Some(name) => Some(*header),
+            _ => None,
+        })
+        .collect();
+    let edits: Vec<(usize, usize, String)> = toml_blocks(&entries)
+        .into_iter()
+        .filter(|block| {
+            block.is_array && block.root == "clients" && named.contains(&block.header_idx)
+        })
+        .map(|block| (block.start, block.end, String::new()))
+        .collect();
     if edits.is_empty() {
         return None;
     }
@@ -1023,6 +1029,17 @@ mod tests {
             remove_client_block(base, "ghost").is_none(),
             "없는 이름 → None"
         );
+    }
+
+    #[test]
+    fn only_the_named_client_blocks_go() {
+        let text = "[[clients]]\nname = \"a\"\n\n[[clients]]\nname = \"b\"\n\n[[views]]\nname = \"a\"\n\n[[clients]]\nname = \"a\"\nids = [\"10.0.0.1\"]\n";
+        let out = remove_client_block(text, "a").unwrap();
+        assert_eq!(out.matches("[[clients]]").count(), 1, "{out}");
+        assert!(out.contains("[[clients]]\nname = \"b\"\n"), "{out}");
+        assert!(out.contains("[[views]]\nname = \"a\"\n"), "{out}");
+        assert!(!out.contains("10.0.0.1"), "{out}");
+        assert!(remove_client_block(text, "c").is_none());
     }
 
     #[test]
