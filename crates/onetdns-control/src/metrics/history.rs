@@ -79,6 +79,8 @@ impl MetricHistory {
         };
         self.previous = counters;
         self.previous_sample_sec = now_sec;
+        // Before appending, so this interval never lands behind a later one.
+        self.trim(now_sec);
 
         if let Some(last) = self
             .seconds
@@ -103,7 +105,6 @@ impl MetricHistory {
         } else {
             self.minutes.push_back(minute_delta);
         }
-        self.trim(now_sec);
     }
 
     /// Adds another process's totals and intervals. The totals move the baseline, so they do not
@@ -126,7 +127,14 @@ impl MetricHistory {
         (&self.seconds, &self.minutes)
     }
 
+    /// Drops intervals older than the retention, and intervals after now, which a clock that moved
+    /// back leaves. The intervals must stay in order: the oldest are found at the front.
     fn trim(&mut self, now_sec: u64) {
+        for intervals in [&mut self.seconds, &mut self.minutes] {
+            while intervals.back().is_some_and(|last| last.ts_sec > now_sec) {
+                intervals.pop_back();
+            }
+        }
         let retention_secs = if self.retention_secs == 0 {
             LONGEST_RANGE_SECS
         } else {
@@ -331,6 +339,74 @@ mod tests {
         assert!(
             minutes.front().unwrap().ts_sec >= end - LONGEST_RANGE_SECS,
             "그래프가 보여 주지 않는 기록이 남았습니다"
+        );
+    }
+
+    #[test]
+    /// The next process reads the history in one line, with the statistics line's limit.
+    fn the_fullest_history_reads_back() {
+        let mut history = MetricHistory::default();
+        let start = 1_000_000_000;
+        history.reset_baseline(MetricBucket::default(), start);
+        for now in start + 1..=start + LONGEST_RANGE_SECS + 3_600 {
+            history.sample(MetricBucket::default(), now);
+        }
+        for intervals in [&mut history.seconds, &mut history.minutes] {
+            let count = intervals.len() as u64;
+            for (index, bucket) in (0..).zip(intervals.iter_mut()) {
+                *bucket = MetricBucket {
+                    ts_sec: u64::MAX - count + index,
+                    span_secs: u64::MAX,
+                    queries: u64::MAX,
+                    blocked: u64::MAX,
+                    latency_sum_us: u64::MAX,
+                    latency_count: u64::MAX,
+                    cache_hits: u64::MAX,
+                    cache_lookups: u64::MAX,
+                };
+            }
+        }
+        let metrics = crate::metrics::Metrics::default();
+        let stats = crate::persist::stats_json(&metrics, &Default::default());
+        let state = crate::persist::encode_carried(
+            &stats,
+            std::iter::empty(),
+            1,
+            &history.seconds,
+            &history.minutes,
+        );
+        let carried = crate::persist::decode_carried(&state, metrics.by_transport.len())
+            .expect("넘겨줄 기록을 다음 프로세스가 읽어야 합니다");
+        assert_eq!(carried.seconds.len(), history.seconds.len());
+        assert_eq!(carried.minutes.len(), history.minutes.len());
+    }
+
+    #[test]
+    fn a_clock_moved_back_keeps_history_in_order() {
+        let mut history = MetricHistory::default();
+        let start = 1_000_000_000;
+        history.reset_baseline(MetricBucket::default(), start);
+        for now in start + 1..=start + 120 {
+            history.sample(MetricBucket::default(), now);
+        }
+        let back = start - 24 * 60 * 60;
+        let end = back + 2 * 3_600;
+        for now in back..=end {
+            history.sample(MetricBucket::default(), now);
+        }
+        let (seconds, minutes) = history.intervals();
+        for intervals in [seconds, minutes] {
+            assert!(
+                intervals
+                    .iter()
+                    .zip(intervals.iter().skip(1))
+                    .all(|(earlier, later)| earlier.ts_sec < later.ts_sec),
+                "기록이 시간순이어야 합니다"
+            );
+        }
+        assert!(
+            seconds.front().unwrap().ts_sec >= end - 3_600,
+            "한 시간보다 오래된 초 단위 기록이 남았습니다"
         );
     }
 
