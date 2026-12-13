@@ -325,15 +325,6 @@ fn prefix(out: &mut Vec<u8>) {
     out.push(0x00);
 }
 
-/// Static references only, so it needs no encoder state.
-pub fn doh_response_headers() -> Vec<u8> {
-    let mut out = Vec::new();
-    prefix(&mut out);
-    out.push(0xC0 | 25);
-    out.push(0xC0 | 44);
-    out
-}
-
 pub fn doh_post_request_headers(authority: &str, path: &str, content_len: usize) -> Vec<u8> {
     let mut out = Vec::new();
     prefix(&mut out);
@@ -1019,17 +1010,6 @@ mod tests {
             Some(b"application/dns-message".as_slice())
         );
         assert_eq!(find(&h, "content-length"), Some(b"33".as_slice()));
-    }
-
-    #[test]
-    fn response_headers_roundtrip() {
-        let enc = doh_response_headers();
-        let h = decode_field_section(&enc).unwrap();
-        assert_eq!(find(&h, ":status"), Some(b"200".as_slice()));
-        assert_eq!(
-            find(&h, "content-type"),
-            Some(b"application/dns-message".as_slice())
-        );
     }
 
     #[test]
