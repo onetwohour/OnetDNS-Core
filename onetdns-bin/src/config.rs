@@ -1183,6 +1183,24 @@ mod tests {
     }
 
     #[test]
+    /// A client takes its upstreams from the first profile it matches, so a profile without
+    /// upstreams changes routes too, but only ahead of one that has them.
+    fn a_profile_ahead_of_a_route_changes_routes() {
+        let current = Config::from_toml_str(CLIENT_ROUTE).unwrap();
+        let profile = "[[clients]]\nname = \"kids\"\nids = [\"192.0.2.0/25\"]\n";
+        let ahead = Config::from_toml_str(&format!("{profile}{CLIENT_ROUTE}")).unwrap();
+        assert!(
+            !keys::swappable("clients", &current, &ahead),
+            "경로 앞에 넣은 프로필은 경로를 바꾸므로 새 세대가 필요합니다"
+        );
+        let behind = Config::from_toml_str(&format!("{CLIENT_ROUTE}{profile}")).unwrap();
+        assert!(
+            keys::swappable("clients", &current, &behind),
+            "대조군이 무효입니다: 마지막 경로 뒤의 프로필은 경로를 바꾸지 않으므로 핫 리로드돼야 합니다"
+        );
+    }
+
+    #[test]
     fn first_mac_client_requires_service_restart() {
         let current = Config::from_toml_str("").unwrap();
         let proposed = Config::from_toml_str(

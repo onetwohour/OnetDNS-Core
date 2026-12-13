@@ -122,21 +122,22 @@ pub(super) fn build_native_server(
         .map_err(|e| crate::anyhow!(e))?
         .into_iter()
         .map(|mut route| {
+            let Some(own) = route.resolver.take() else {
+                return Ok(route);
+            };
             let kind = resolver::ChainBase::Route {
                 upstreams: route.namespace_key(),
                 anchors: recursor_anchors.clone(),
             };
-            route.resolver = default_chain
-                .layers
-                .wrap_common_layers(
-                    &plan,
-                    route.resolver,
-                    false,
-                    false,
-                    kind,
-                    shared_cache.as_ref(),
-                )?
-                .0;
+            let (wrapped, _) = default_chain.layers.wrap_common_layers(
+                &plan,
+                own,
+                false,
+                false,
+                kind,
+                shared_cache.as_ref(),
+            )?;
+            route.resolver = Some(wrapped);
             Ok(route)
         })
         .collect::<Result<_, String>>()

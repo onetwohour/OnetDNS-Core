@@ -99,19 +99,16 @@ impl Reload {
 }
 
 pub(crate) fn has_client_routes(cfg: &Config) -> bool {
-    cfg.clients
-        .iter()
-        .any(|client| !client.upstreams.is_empty())
+    !cfg.routing_clients().is_empty()
 }
 
-/// Client route forwarders and chains are built at generation start and never swapped, so a
-/// change to a route's match or upstreams needs a new generation, as does the first client
+/// Client routes are built at generation start and never swapped, so a change to what a routing
+/// profile matches or where it sends queries needs a new generation, as does the first client
 /// matched by MAC: MAC lookup is enabled only at generation start.
 fn clients_swappable(previous: &Config, next: &Config) -> bool {
     fn routes(cfg: &Config) -> Vec<(&[IpNet], &[String], &[String], &[String])> {
-        cfg.clients
+        cfg.routing_clients()
             .iter()
-            .filter(|client| !client.upstreams.is_empty())
             .map(|client| {
                 (
                     &client.ids[..],

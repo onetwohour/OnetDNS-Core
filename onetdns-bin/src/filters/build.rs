@@ -185,8 +185,7 @@ pub(crate) fn build_filter_engine_for_config(
         .clients
         .iter()
         .map(|client| -> Result<_, String> {
-            let mut ids = client.client_ids.clone();
-            ids.extend(client.mac.iter().cloned());
+            let ids = client.matched_ids().map(String::from).collect();
             let mut block: Vec<String> = client.blocked_domains().map(String::from).collect();
             if !services_paused {
                 let services = named_services(&catalog, &client.blocked_services)?;

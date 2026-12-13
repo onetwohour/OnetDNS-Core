@@ -515,12 +515,14 @@ impl Resolver for ResolverSlot {
 }
 
 #[derive(Clone)]
-/// Sends chosen clients to other upstreams. The route is wrapped in the same safety and cache
-/// layers; otherwise matching a client alone would skip policy and this server's zones.
+/// Where a client profile sends its clients' queries. Its own upstreams are wrapped in the same
+/// safety and cache layers; otherwise matching a client alone would skip policy and this server's
+/// zones.
 pub struct ClientUpstream {
     pub nets: Vec<IpNet>,
     pub ids: Vec<String>,
-    pub resolver: Arc<dyn Resolver>,
+    /// None uses the server's upstreams.
+    pub resolver: Option<Arc<dyn Resolver>>,
     /// Separates this route's answers in the shared cache.
     upstreams: Vec<String>,
 }
@@ -535,8 +537,19 @@ impl ClientUpstream {
         ClientUpstream {
             nets,
             ids,
-            resolver,
+            resolver: Some(resolver),
             upstreams,
+        }
+    }
+
+    /// A profile without upstreams of its own. It still takes the clients it matches, or a later
+    /// profile's upstreams would reach them.
+    pub fn server_upstreams(nets: Vec<IpNet>, ids: Vec<String>) -> Self {
+        ClientUpstream {
+            nets,
+            ids,
+            resolver: None,
+            upstreams: Vec::new(),
         }
     }
 
@@ -551,7 +564,8 @@ impl ClientUpstream {
     }
 }
 
-/// Client upstream routes. Of the routes a client matches, the first in the list takes it.
+/// Client upstream routes. Of the routes a client matches, the first in the list takes it, as the
+/// first matching profile gives its policy.
 #[derive(Default)]
 pub struct ClientRoutes {
     list: Vec<ClientUpstream>,
@@ -564,8 +578,9 @@ impl ClientRoutes {
         Self { list, index }
     }
 
-    pub fn find(&self, client: &ClientInfo) -> Option<&ClientUpstream> {
-        self.list.get(self.index.first(client)?)
+    /// None when the client's profile, if any, uses the server's upstreams.
+    pub fn find(&self, client: &ClientInfo) -> Option<&Arc<dyn Resolver>> {
+        self.list.get(self.index.first(client)?)?.resolver.as_ref()
     }
 }
 
@@ -1241,8 +1256,8 @@ impl NativeServer {
     }
 
     fn resolve_for(&self, request: &Message, client: &ClientInfo) -> ResolveOutcome {
-        if let Some(route) = self.client_upstreams.find(client) {
-            return route.resolver.resolve_outcome(request);
+        if let Some(resolver) = self.client_upstreams.find(client) {
+            return resolver.resolve_outcome(request);
         }
         self.backend.resolve_outcome(request)
     }

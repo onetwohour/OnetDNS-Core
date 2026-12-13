@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use super::choices::BackendKind;
+use super::entries::ClientConfig;
 use super::formats::{valid_dns_name, valid_doh_path};
 use super::load::ConfigError;
 use crate::keys::Config;
@@ -37,6 +38,18 @@ pub fn redact_url_credentials(input: &str) -> String {
 }
 
 impl Config {
+    /// The profiles that decide where clients' queries go. A client uses the first profile it
+    /// matches, and one without `upstreams` sends it to the server's upstreams, so a profile after
+    /// the last one with upstreams of its own changes no client's route.
+    pub fn routing_clients(&self) -> &[ClientConfig] {
+        let end = self
+            .clients
+            .iter()
+            .rposition(|client| !client.upstreams.is_empty())
+            .map_or(0, |last| last + 1);
+        &self.clients[..end]
+    }
+
     /// A forwarding upstream the proxy cannot carry is refused rather than sent around it, since
     /// the proxy is there to hide where queries go.
     fn check_upstream_proxy(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {

@@ -375,14 +375,18 @@ pub(crate) fn ensure_resolution_sources_not_self(cfg: &Config) -> Result<(), Str
     Ok(())
 }
 
+/// One route per routing profile, in list order, so a client takes its upstreams from the profile
+/// its policy comes from.
 pub(crate) fn build_client_upstream_routes(
     cfg: &Config,
     timeout: Duration,
 ) -> Result<Vec<native::ClientUpstream>, String> {
     let mut routes = Vec::new();
     let route = UpstreamRoute::forwarding(cfg);
-    for c in &cfg.clients {
+    for c in cfg.routing_clients() {
+        let ids = c.matched_ids().map(String::from).collect();
         if c.upstreams.is_empty() {
+            routes.push(native::ClientUpstream::server_upstreams(c.ids.clone(), ids));
             continue;
         }
         let ups = servers_to_upstreams(&c.upstreams, &route);
@@ -397,8 +401,6 @@ pub(crate) fn build_client_upstream_routes(
             &ups,
             &format!("dedicated upstream DNS servers for client '{}'", c.name),
         )?;
-        let mut ids = c.client_ids.clone();
-        ids.extend(c.mac.iter().cloned());
         let fwd = onetdns_forward::Forwarder::with_upstreams(ups, timeout)
             .with_strategy(forward_strategy(cfg.upstream_strategy))
             .with_parallel_limit(cfg.upstream_concurrency);
@@ -924,6 +926,43 @@ mod tests {
                 .find(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x10]))
                 .is_none(),
             "대조군이 무효입니다: 다른 장치는 그 프로필의 업스트림으로 가지 않아야 합니다"
+        );
+    }
+
+    #[test]
+    /// A profile without upstreams still takes the clients it matches first, or a later profile's
+    /// upstreams would serve a client its policy did not come from.
+    fn a_client_takes_its_upstreams_from_its_first_profile() {
+        use onetdns_core::{ClientInfo, Transport};
+
+        let mut cfg = Config::default();
+        cfg.clients.push(onetdns_config::ClientConfig {
+            name: "kids".to_string(),
+            ids: vec!["192.0.2.0/25".parse().unwrap()],
+            ..Default::default()
+        });
+        cfg.clients.push(onetdns_config::ClientConfig {
+            name: "lan".to_string(),
+            ids: vec!["192.0.2.0/24".parse().unwrap()],
+            upstreams: vec!["198.51.100.53".to_string()],
+            ..Default::default()
+        });
+        let routes = native::ClientRoutes::new(
+            build_client_upstream_routes(&cfg, Duration::from_secs(1)).unwrap(),
+        );
+        let from = |ip: &str| ClientInfo {
+            source_ip: ip.parse().unwrap(),
+            client_id: None,
+            transport: Transport::Do53Udp,
+            authenticated: false,
+        };
+        assert!(
+            routes.find(&from("192.0.2.1")).is_none(),
+            "업스트림이 없는 첫 프로필의 클라이언트는 서버의 업스트림을 써야 합니다"
+        );
+        assert!(
+            routes.find(&from("192.0.2.200")).is_some(),
+            "대조군이 무효입니다: 뒤 프로필에만 맞는 클라이언트는 그 프로필의 업스트림으로 가야 합니다"
         );
     }
 }

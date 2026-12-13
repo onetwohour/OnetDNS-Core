@@ -59,7 +59,9 @@ Use `OnetDNS --cli services` to list the service identifiers recognized by the b
 
 ## How precedence affects profiles
 
-Client policy is evaluated before general filter rules. `disable_filtering` allows requests past the filter, and client allow rules take precedence over client block rules. If no client rule matches, evaluation continues through the global stages. Profile selection follows the configured match criteria.
+Client policy is evaluated before general filter rules. `disable_filtering` allows requests past the filter, and client allow rules take precedence over client block rules. If no client rule matches, evaluation continues through the global stages.
+
+A client uses the first profile in the file that it matches by `ids`, `client_ids` or `mac`, for both its policy and its upstreams. A profile without `upstreams` sends its clients to the server's upstreams, even when a later profile they also match has its own.
 
 For a surprising result, inspect the matched profile and the winning rule stage rather than reordering entries experimentally. Also distinguish client *policy* from DNS client *admission*: `acl_allow`, `acl_deny` and related settings govern whether queries are permitted; a `[[clients]]` profile changes how an admitted query is treated.
 

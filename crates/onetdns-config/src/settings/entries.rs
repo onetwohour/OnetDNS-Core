@@ -51,6 +51,11 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    /// The IDs that select this profile besides its networks: client IDs and MAC addresses.
+    pub fn matched_ids(&self) -> impl Iterator<Item = &str> {
+        self.client_ids.iter().chain(&self.mac).map(String::as_str)
+    }
+
     /// The domains `block` names, each with its subdomains. An entry is a name, `*.name` or the
     /// rule spelling `||name^`; anything else names nothing.
     pub fn blocked_domains(&self) -> impl Iterator<Item = &str> {

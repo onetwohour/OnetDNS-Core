@@ -519,6 +519,41 @@ fn the_first_client_upstream_route_a_client_matches_takes_it() {
 }
 
 #[test]
+/// A client's policy comes from the first profile it matches, so a later profile's upstreams must
+/// not reach it when that profile has none.
+fn a_profile_without_upstreams_keeps_its_clients_on_the_servers_upstreams() {
+    let s = server("").with_client_upstreams(vec![
+        ClientUpstream::server_upstreams(vec!["127.0.0.1/32".parse().unwrap()], vec![]),
+        ClientUpstream::new(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            vec![],
+            vec!["route".to_string()],
+            Arc::new(FixedAnswer),
+        ),
+    ]);
+    let answer = |name: &str, src: &str| {
+        let ctx = RequestCtx {
+            src: src.parse().unwrap(),
+            ..ctx()
+        };
+        match &s.handle(&q(name), &ctx).unwrap().answers[0].rdata {
+            ApRData::A(ip) => *ip,
+            other => panic!("A 레코드를 예상했지만 실제 값은 {other:?}입니다"),
+        }
+    };
+    assert_eq!(
+        answer("profiled.test", "127.0.0.1:5555"),
+        Ipv4Addr::new(7, 7, 7, 7),
+        "업스트림이 없는 첫 프로필의 클라이언트는 서버의 업스트림으로 가야 합니다"
+    );
+    assert_eq!(
+        answer("routed.test", "127.0.0.2:5555"),
+        Ipv4Addr::new(1, 2, 3, 4),
+        "대조군이 무효입니다: 뒤 프로필에만 맞는 클라이언트는 그 프로필의 업스트림으로 가야 합니다"
+    );
+}
+
+#[test]
 fn allowed_forwards_to_upstream() {
     let s = server("||blocked.test^\n");
     let resp = s.handle(&q("allowed.test"), &ctx()).unwrap();
