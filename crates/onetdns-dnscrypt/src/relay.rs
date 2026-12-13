@@ -148,8 +148,7 @@ impl Relay {
         let rest = packet.strip_prefix(&ANON_MAGIC)?;
         let (address, rest) = rest.split_first_chunk::<16>()?;
         let (port, inner) = rest.split_first_chunk::<2>()?;
-        let ip = Ipv6Addr::from(*address);
-        let ip = ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4);
+        let ip = IpAddr::V6(Ipv6Addr::from(*address)).to_canonical();
         let target = SocketAddr::new(ip, u16::from_be_bytes(*port));
         let kind = kind_of(inner)?;
         (self.allow_target)(target).then(|| Forward {

@@ -315,14 +315,7 @@ fn connect_first(
 /// Private, loopback, and special-purpose ranges. IPv4-mapped IPv6 is unwrapped first, or
 /// the same address written another way would pass.
 fn blocked_target(ip: std::net::IpAddr) -> bool {
-    let ip = match ip {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        ip => ip,
-    };
-    match ip {
+    match ip.to_canonical() {
         std::net::IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();
             ip.is_private()

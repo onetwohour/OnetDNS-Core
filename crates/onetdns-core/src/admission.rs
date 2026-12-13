@@ -27,7 +27,7 @@ impl ClientCounts {
     }
 
     pub fn allows(&self, ip: IpAddr) -> bool {
-        let ip = canonical(ip);
+        let ip = ip.to_canonical();
         self.addresses.get(&ip).copied().unwrap_or(0) < self.per_address
             && prefix64(ip).is_none_or(|prefix| {
                 self.prefixes.get(&prefix).copied().unwrap_or(0) < self.per_prefix
@@ -35,7 +35,7 @@ impl ClientCounts {
     }
 
     pub fn add(&mut self, ip: IpAddr) {
-        let ip = canonical(ip);
+        let ip = ip.to_canonical();
         *self.addresses.entry(ip).or_default() += 1;
         if let Some(prefix) = prefix64(ip) {
             *self.prefixes.entry(prefix).or_default() += 1;
@@ -44,7 +44,7 @@ impl ClientCounts {
 
     /// Drops entries that reach 0, so the maps hold only clients with open connections.
     pub fn remove(&mut self, ip: IpAddr) {
-        let ip = canonical(ip);
+        let ip = ip.to_canonical();
         decrement(&mut self.addresses, ip);
         if let Some(prefix) = prefix64(ip) {
             decrement(&mut self.prefixes, prefix);
@@ -70,15 +70,8 @@ impl ClientCounts {
 /// since one IPv6 host can change addresses within its /64. An IPv4-mapped address counts as its
 /// IPv4 address.
 pub fn client_network(ip: IpAddr) -> IpAddr {
-    match canonical(ip) {
+    match ip.to_canonical() {
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
-        v4 => v4,
-    }
-}
-
-fn canonical(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         v4 => v4,
     }
 }

@@ -87,13 +87,7 @@ pub(crate) fn points_at_listener(target: SocketAddr, listeners: &[SocketAddr]) -
 
 /// Loopback, unspecified, or assigned to this machine.
 pub(crate) fn is_local_ip(ip: IpAddr) -> bool {
-    let ip = match ip {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        ip => ip,
-    };
+    let ip = ip.to_canonical();
     if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }

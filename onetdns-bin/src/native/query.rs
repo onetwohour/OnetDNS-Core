@@ -98,9 +98,10 @@ impl NativeServer {
         Some(m)
     }
 
-    /// The ID is the connection's verified identity, else the hardware address of the source.
+    /// The ID is the connection's verified identity, else the hardware address of the source. A
+    /// dual-stack socket sees IPv4 clients as IPv4-mapped IPv6, which IPv4 rules would not match.
     pub(crate) fn identify<'a>(&self, ctx: &RequestCtx<'a>) -> ClientInfo<'a> {
-        let source_ip = canonical_source_ip(ctx.src.ip());
+        let source_ip = ctx.src.ip().to_canonical();
         ClientInfo {
             source_ip,
             client_id: ctx.auth_identity.map(ClientId::Name).or_else(|| {
@@ -115,7 +116,7 @@ impl NativeServer {
     /// Logs when it drops. Transports call this before reading a query or handshaking: a single
     /// FORMERR or TLS alert would reveal a server at that address.
     pub fn drops_source(&self, source: IpAddr) -> bool {
-        let source = canonical_source_ip(source);
+        let source = source.to_canonical();
         match self.acl.drops(source) {
             Some(reason) => {
                 note_dropped(source, reason);
@@ -1083,17 +1084,6 @@ impl<'a> From<&'a str> for RuleMatch<'a> {
     }
 }
 
-/// Without unmapping IPv4-mapped IPv6, the same address would be limited twice.
-fn canonical_source_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        v4 => v4,
-    }
-}
-
 fn core_transport(t: RtTransport) -> Transport {
     match t {
         RtTransport::Do53Udp => Transport::Do53Udp,
@@ -1199,7 +1189,6 @@ fn clear_dnssec_assertion(message: &mut Message) {
 mod tests {
     use super::*;
     use crate::native::tests::{ctx, q, shaped_server, update_features};
-    use std::net::IpAddr;
     use std::sync::Arc;
 
     use onetdns_core::Transport;
@@ -1211,21 +1200,6 @@ mod tests {
     use onetdns_security::CookieKeeper;
 
     use crate::native::{CookiePolicy, OPT_COOKIE, OPT_NSID};
-
-    #[test]
-    fn ipv4_mapped_v6_canonicalizes_to_v4() {
-        let mapped: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
-        assert_eq!(
-            canonical_source_ip(mapped),
-            "1.2.3.4".parse::<IpAddr>().unwrap()
-        );
-
-        let v6: IpAddr = "2001:db8::1".parse().unwrap();
-        assert_eq!(canonical_source_ip(v6), v6);
-
-        let v4: IpAddr = "1.2.3.4".parse().unwrap();
-        assert_eq!(canonical_source_ip(v4), v4);
-    }
 
     #[test]
     /// Stripping more would change the response.

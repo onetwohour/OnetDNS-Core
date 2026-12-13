@@ -1,7 +1,7 @@
 //! Listen keys: listener addresses and how they collide, DoH, Oblivious DoH, OHTTP, DNSCrypt,
 //! and DDR.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use super::formats::{valid_dns_name, valid_doh_path};
 use super::invalid;
@@ -205,23 +205,12 @@ pub fn dns_endpoint_conflicts(listener: SocketAddr, target: SocketAddr) -> bool 
     if listener.port() != target.port() {
         return false;
     }
-    let listener_ip = normalized_ip(listener.ip());
-    let target_ip = normalized_ip(target.ip());
+    let listener_ip = listener.ip().to_canonical();
+    let target_ip = target.ip().to_canonical();
     listener_ip == target_ip
         || listener_ip.is_unspecified()
             && (target_ip.is_loopback() || target_ip.is_unspecified())
             && (listener_ip.is_ipv6() || listener_ip.is_ipv4() == target_ip.is_ipv4())
-}
-
-/// Unwraps IPv4-mapped IPv6.
-fn normalized_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(ip) => ip
-            .to_ipv4_mapped()
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(ip)),
-        ip => ip,
-    }
 }
 
 fn first_bind_conflict(addrs: &[(SocketAddr, &str)]) -> Option<String> {
@@ -232,8 +221,8 @@ fn first_bind_conflict(addrs: &[(SocketAddr, &str)]) -> Option<String> {
             if a.port() != b.port() {
                 continue;
             }
-            let a_ip = normalized_ip(a.ip());
-            let b_ip = normalized_ip(b.ip());
+            let a_ip = a.ip().to_canonical();
+            let b_ip = b.ip().to_canonical();
             let same_family = a_ip.is_ipv4() == b_ip.is_ipv4();
             let dual_stack_wildcard =
                 a_ip.is_ipv6() && a_ip.is_unspecified() || b_ip.is_ipv6() && b_ip.is_unspecified();
