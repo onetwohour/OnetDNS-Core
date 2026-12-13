@@ -90,24 +90,23 @@ pub(crate) fn detect_dns53_interception(
                 if shutdown.load(Ordering::Relaxed) {
                     return;
                 }
-                let bind = if root.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-                let Ok(sock) = std::net::UdpSocket::bind(bind) else {
+                let Ok(sock) = onetdns_core::udp::connect(*root) else {
                     continue;
                 };
                 let wait = onetdns_core::udp::RecvWait::new(
                     probe_timeout.min(Duration::from_millis(250)),
                 );
-                if wait.install(&sock).is_err() || sock.send_to(&wire, root).is_err() {
+                if wait.install(&sock).is_err() || sock.send(&wire).is_err() {
                     continue;
                 }
                 let mut buf = [0u8; 1500];
                 let deadline = std::time::Instant::now() + probe_timeout;
-                let (n, from) = loop {
+                let n = loop {
                     if shutdown.load(Ordering::Relaxed) {
                         return;
                     }
-                    match wait.recv_from(&sock, &mut buf) {
-                        Ok(received) => break received,
+                    match wait.recv(&sock, &mut buf) {
+                        Ok(n) => break n,
                         Err(error)
                             if matches!(
                                 error.kind(),
@@ -119,9 +118,6 @@ pub(crate) fn detect_dns53_interception(
                         }
                     }
                 };
-                if from != *root {
-                    continue;
-                }
                 let Ok(resp) = Message::parse(&buf[..n]) else {
                     continue;
                 };

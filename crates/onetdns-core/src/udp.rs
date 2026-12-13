@@ -379,6 +379,28 @@ mod tests {
         assert_eq!(from, client.local_addr().unwrap());
     }
 
+    /// Callers of `connect` take what arrives as the target's answer without checking the sender.
+    #[test]
+    fn a_connected_socket_hears_only_its_target() {
+        let target = bind(([127, 0, 0, 1], 0)).expect("bind");
+        let stranger = bind(([127, 0, 0, 1], 0)).expect("bind");
+        let socket = connect(target.local_addr().unwrap()).expect("connect");
+        let socket_addr = socket.local_addr().unwrap();
+        stranger.send_to(b"stranger", socket_addr).unwrap();
+        target.send_to(b"target", socket_addr).unwrap();
+        let wait = RecvWait::new(Duration::from_secs(2));
+        wait.install(&socket).unwrap();
+        let mut buf = [0u8; 16];
+        let n = wait
+            .recv(&socket, &mut buf)
+            .expect("대상이 보낸 데이터그램을 받아야 합니다");
+        assert_eq!(
+            &buf[..n],
+            b"target",
+            "대상이 아닌 곳에서 온 데이터그램을 받았습니다"
+        );
+    }
+
     /// The datagram loss only shows under CPU load, so this checks what was installed.
     #[test]
     fn recv_wait_keeps_windows_sockets_free_of_receive_timeouts() {
