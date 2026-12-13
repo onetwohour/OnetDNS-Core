@@ -8,8 +8,8 @@ use crate::config::{
 use onetdns_control::FilterApply;
 
 use crate::config::edit::{
-    json_to_toml_literal, materialize_mode_acl_patch, merge_config_snippet, remove_config_key,
-    rewrite_config_kv, validate_config_patch_values,
+    edit_config_keys, json_to_toml_literal, materialize_mode_acl_patch, merge_config_snippet,
+    validate_config_patch_values,
 };
 
 impl ControlDeps {
@@ -234,14 +234,17 @@ fn apply_config_patch(
     text: &str,
     pairs: &[(String, onetdns_core::json::Json)],
 ) -> Result<String, String> {
-    let mut out = text.to_string();
-    for (key, value) in pairs {
-        out = match value {
-            onetdns_core::json::Json::Null => remove_config_key(&out, key)?,
-            value => rewrite_config_kv(&out, key, &json_to_toml_literal(value)?)?,
-        };
-    }
-    Ok(out)
+    let edits = pairs
+        .iter()
+        .map(|(key, value)| {
+            let literal = match value {
+                onetdns_core::json::Json::Null => None,
+                value => Some(json_to_toml_literal(value)?),
+            };
+            Ok((key.as_str(), literal))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    edit_config_keys(text, &edits)
 }
 
 /// Judges a change as applying does: unchanged text applies nothing, and changed text compares

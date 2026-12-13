@@ -12,8 +12,8 @@ use onetdns_core::{from_hex_array, to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
 use crate::config::edit::{
-    copy_config_key, json_to_raft_toml_literal, materialize_mode_acl_patch, remove_config_key,
-    rewrite_config_kv, toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
+    copy_config_key, edit_config_keys, json_to_raft_toml_literal, materialize_mode_acl_patch,
+    toml_value_to_json, MAX_RAFT_VALUE_DEPTH,
 };
 use crate::config::keys;
 use crate::config::{
@@ -936,16 +936,19 @@ fn raft_patch_edit(
     text: &str,
     patch: &[(String, onetdns_core::json::Json)],
 ) -> Result<String, String> {
-    let mut output = text.to_string();
-    for (key, value) in patch {
-        output = match value {
-            // null is agreement to delete the key; writing an empty value would not restore the
-            // default.
-            onetdns_core::json::Json::Null => remove_config_key(&output, key)?,
-            value => rewrite_config_kv(&output, key, &json_to_raft_toml_literal(value, 0)?)?,
-        };
-    }
-    Ok(output)
+    let edits = patch
+        .iter()
+        .map(|(key, value)| {
+            let literal = match value {
+                // null is agreement to delete the key; writing an empty value would not restore
+                // the default.
+                onetdns_core::json::Json::Null => None,
+                value => Some(json_to_raft_toml_literal(value, 0)?),
+            };
+            Ok((key.as_str(), literal))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    edit_config_keys(text, &edits)
 }
 
 /// Handles `/v1/cluster/propose`. Every node applies a committed entry, and one that fails to

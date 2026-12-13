@@ -94,27 +94,74 @@ fn splice_config_edits(text: &str, mut edits: Vec<(usize, usize, String)>) -> St
 /// Only top-level keys; a key of the same name inside a table is left alone. Returns the text
 /// unchanged when the key was absent.
 pub(crate) fn remove_config_key(text: &str, key: &str) -> Result<String, String> {
-    let text = &drop_config_tables(text, key)?;
+    edit_config_keys(text, &[(key, None)])
+}
+
+/// Sets (`Some`, the TOML text of the value) or removes (`None`) top-level keys, reading the text
+/// once however many there are. A set replaces the key's first value, or adds it before the first
+/// table header, since a key after a header would belong to that table. Both drop the key's
+/// `[key]` and `[[key]]` tables; left in place, the table would win. A later edit of a key wins.
+pub(crate) fn edit_config_keys(
+    text: &str,
+    edits: &[(&str, Option<String>)],
+) -> Result<String, String> {
+    let mut wanted = std::collections::HashMap::with_capacity(edits.len());
+    let mut order = Vec::with_capacity(edits.len());
+    for (key, value) in edits {
+        // Only a bare key is written: other text could end the line and set another key.
+        if value.is_some() && !bare_key(key) {
+            return Err(format!("{key:?} is not a setting name"));
+        }
+        if wanted.insert(*key, value.as_deref()).is_none() {
+            order.push(*key);
+        }
+    }
     let entries = onetdns_config::toml::top_entries(text)?;
     let mut cuts = Vec::new();
+    let mut placed = std::collections::HashSet::new();
     for entry in &entries {
         if let TomlEntry::Assign {
-            key: existing,
+            key,
             table: None,
             start,
             end,
             ..
         } = entry
         {
-            if existing == key {
-                cuts.push((*start, *end, String::new()));
+            match wanted.get(key.as_str()) {
+                Some(Some(value)) if placed.insert(key.as_str()) => {
+                    cuts.push((*start, *end, format!("{key} = {value}\n")));
+                }
+                Some(None) => cuts.push((*start, *end, String::new())),
+                _ => {}
             }
         }
     }
-    if cuts.is_empty() {
-        return Ok(text.to_string());
+    let mut first_header = None;
+    for block in toml_blocks(&entries) {
+        if wanted.contains_key(block.root.as_str()) {
+            cuts.push((block.start, block.end, String::new()));
+        } else if first_header.is_none() {
+            first_header = Some(block.start);
+        }
     }
-    Ok(splice_config_edits(text, cuts))
+    let added: String = order
+        .iter()
+        .filter(|key| !placed.contains(*key))
+        .filter_map(|key| Some(format!("{key} = {}\n", wanted.get(key).copied().flatten()?)))
+        .collect();
+    if let Some(at) = first_header.filter(|_| !added.is_empty()) {
+        cuts.push((at, at, added));
+        return Ok(splice_config_edits(text, cuts));
+    }
+    let mut out = splice_config_edits(text, cuts);
+    if !added.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&added);
+    }
+    Ok(out)
 }
 
 /// A top-level value for `key` replaces its `[key]` and `[[key]]` blocks. Left in place, the key
@@ -140,45 +187,9 @@ fn bare_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
-/// Replaces the top-level value, or adds it before the first table header when absent, since a
-/// key after a header would belong to that table. Only a bare key is written: other text could end
-/// the line and set another key.
+/// Sets one top-level key; see `edit_config_keys`.
 pub(crate) fn rewrite_config_kv(text: &str, key: &str, rhs: &str) -> Result<String, String> {
-    if !bare_key(key) {
-        return Err(format!("{key:?} is not a setting name"));
-    }
-    let text = &drop_config_tables(text, key)?;
-    let entries = onetdns_config::toml::top_entries(text)?;
-    let line = format!("{key} = {rhs}\n");
-    for entry in &entries {
-        if let TomlEntry::Assign {
-            key: existing,
-            table: None,
-            start,
-            end,
-            ..
-        } = entry
-        {
-            if existing == key {
-                return Ok(splice_config_edits(text, vec![(*start, *end, line)]));
-            }
-        }
-    }
-    let first_header = entries.iter().find_map(|entry| match entry {
-        TomlEntry::Header { start, .. } => Some(*start),
-        _ => None,
-    });
-    Ok(match first_header {
-        Some(pos) => splice_config_edits(text, vec![(pos, pos, line)]),
-        None => {
-            let mut out = text.to_string();
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&line);
-            out
-        }
-    })
+    edit_config_keys(text, &[(key, Some(rhs.to_string()))])
 }
 
 /// Keys the snippet does not touch, and comments, stay as they are.
@@ -1078,6 +1089,41 @@ mod tests {
         }
         let out = rewrite_config_kv("", "cache_size", "1").unwrap();
         assert!(out.contains("cache_size = 1\n"), "{out:?}");
+    }
+
+    #[test]
+    fn many_keys_edit_in_one_pass_as_one_at_a_time() {
+        let text = "# top\ncache_size = 1\nmin_ttl = 5\n\n[upstream_groups]\nname = \"a\"\n\n# clients\n[[clients]]\nname = \"x\"\n";
+        let edits = [
+            ("cache_size", Some("2".to_string())),
+            ("min_ttl", None),
+            ("max_ttl", Some("60".to_string())),
+            ("clients", Some("[]".to_string())),
+            ("absent", None),
+        ];
+        let together = edit_config_keys(text, &edits).unwrap();
+        assert_eq!(
+            together,
+            "# top\ncache_size = 2\n\nmax_ttl = 60\nclients = []\n[upstream_groups]\nname = \"a\"\n\n# clients\n"
+        );
+        let mut one_by_one = text.to_string();
+        for edit in &edits {
+            one_by_one = edit_config_keys(&one_by_one, std::slice::from_ref(edit)).unwrap();
+        }
+        assert_eq!(together, one_by_one);
+
+        let set_then_removed = [("min_ttl", Some("1".to_string())), ("min_ttl", None)];
+        let removed_then_set = [("min_ttl", None), ("min_ttl", Some("1".to_string()))];
+        assert!(!edit_config_keys(text, &set_then_removed)
+            .unwrap()
+            .contains("min_ttl"));
+        let set = edit_config_keys(text, &removed_then_set).unwrap();
+        assert_eq!(
+            set.matches("min_ttl").count(),
+            1,
+            "나중 편집이 이겨야 합니다: {set}"
+        );
+        assert!(set.contains("min_ttl = 1\n"), "{set}");
     }
 
     #[test]
