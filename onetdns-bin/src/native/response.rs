@@ -183,12 +183,20 @@ fn echoed_client_subnet(raw: &[u8]) -> Option<Vec<u8>> {
     Some(echo)
 }
 
+/// Leaves a signed response as it is: the MAC covers the whole message, and the TSIG must stay last.
 pub(crate) fn postprocess(
     f: &NativeFeatures,
     msg: &mut Message,
     request: &Message,
     ctx: &RequestCtx,
 ) -> Result<(), ProtoError> {
+    if msg
+        .additionals
+        .last()
+        .is_some_and(|record| record.rtype.0 == onetdns_dnssec::tsig::TSIG_TYPE)
+    {
+        return Ok(());
+    }
     if f.minimal_responses && msg.header.rcode == ResponseCode::NoError.0 && !msg.answers.is_empty()
     {
         msg.authorities.clear();

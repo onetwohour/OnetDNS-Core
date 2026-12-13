@@ -1222,3 +1222,69 @@ fn an_unverifiable_tsig_is_a_format_error() {
         "8바이트 MAC 은 BADSIG 가 아니라 FORMERR 로 답합니다"
     );
 }
+
+#[test]
+/// A transfer over UDP is signed before the response passes the common post-processing, which must
+/// leave it as signed: minimal responses would otherwise drop the TSIG.
+fn a_signed_transfer_over_udp_keeps_its_signature() {
+    use onetdns_dnssec::tsig;
+
+    let key = tsig::TsigKey::new(
+        ApName::from_str("xfr-key.test").unwrap(),
+        b"0123456789abcdef0123456789abcdef".to_vec(),
+    )
+    .unwrap();
+    let zone = onetdns_authority::parse_zone(
+        "$TTL 300\n@ IN SOA ns admin 5 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
+        "sx.test",
+    )
+    .unwrap();
+    let store = Arc::new(SnapshotCell::from_pointee(
+        onetdns_authority::ZoneStore::from_iter([zone]),
+    ));
+    let srv = server("")
+        .with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()])
+        .with_tsig(vec![key.clone()], false)
+        .with_features(NativeFeatures {
+            minimal_responses: true,
+            ..NativeFeatures::default()
+        });
+    let origin = ApName::from_str("sx.test").unwrap();
+    let mut request = Message::query(9, origin.clone(), ApRt(251));
+    request.authorities.push(ApRecord::new(
+        origin,
+        300,
+        ApRData::soa(onetdns_proto::Soa {
+            mname: ApName::from_str("ns.sx.test").unwrap(),
+            rname: ApName::from_str("admin.sx.test").unwrap(),
+            serial: 5,
+            refresh: 300,
+            retry: 60,
+            expire: 86400,
+            minimum: 60,
+        }),
+    ));
+    let request_mac =
+        tsig::sign_message(&mut request, &key, onetdns_core::unix_now(), None).unwrap();
+    let wire = request.try_encode().unwrap();
+    let udp = RequestCtx {
+        src: "127.0.0.1:53000".parse().unwrap(),
+        transport: RtTransport::Do53Udp,
+        raw: Some(&wire),
+        auth_identity: None,
+    };
+
+    let response = srv.handle(&request, &udp).unwrap();
+    assert_eq!(
+        response.answers.len(),
+        1,
+        "대조군이 무효입니다: 최신 serial 의 IXFR 은 SOA 하나를 받습니다"
+    );
+    tsig::verify_message(
+        &response,
+        &key,
+        onetdns_core::unix_now(),
+        Some(&request_mac),
+    )
+    .expect("서명한 IXFR 응답은 서명이 맞아야 합니다");
+}
