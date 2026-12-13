@@ -1139,3 +1139,22 @@ fn wire_lane_block_answers_match_the_normal_path() {
         }
     }
 }
+
+#[test]
+/// A wire entry carries the tag of the engine that judged it, and a hit does not redo the CNAME
+/// check. The allocator can build a later engine in a freed one's memory, so a tag taken from the
+/// address would let entries the old engine judged hit under the new one.
+fn an_engine_built_in_freed_memory_gets_its_own_wire_tag() {
+    let features = NativeFeatures::default();
+    let first = Arc::new(onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain));
+    let first_tag = features.wire_tag(&first);
+    let freed = Arc::as_ptr(&first);
+    drop(first);
+    let second = Arc::new(onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain));
+    assert_ne!(
+        features.wire_tag(&second),
+        first_tag,
+        "새 엔진이 이전 엔진의 태그를 받았습니다(같은 주소: {})",
+        std::ptr::eq(Arc::as_ptr(&second), freed)
+    );
+}

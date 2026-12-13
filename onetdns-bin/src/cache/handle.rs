@@ -52,7 +52,7 @@ impl CacheHandle {
     pub(crate) fn wire_get(
         &self,
         key: &[u8],
-        filter_tag: usize,
+        filter_tag: u64,
         now: Uptime,
     ) -> Option<(super::wire::WireEntry, u32)> {
         let (shard, hash) = self.cache.place(key);

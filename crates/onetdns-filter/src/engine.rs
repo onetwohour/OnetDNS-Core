@@ -29,6 +29,8 @@ pub use rewrite::{RewriteException, RewriteSet, RewriteValue};
 pub use rpz::{RpzIpRule, RpzNameRule, RpzQnames};
 pub use shared::SharedFilter;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use onetdns_core::{BlockResponse, NetIndex, RewriteTarget};
 use onetdns_proto::RecordType;
 
@@ -42,6 +44,9 @@ use rpz::NsdnameIndex;
 /// Immutable once built. Replacing lists builds a new engine and swaps it whole, which is why the
 /// query path takes no locks.
 pub struct BlockEngine {
+    /// Unique among the engines this process builds; an address can be reused, this cannot.
+    id: u64,
+
     parts: EngineParts,
 
     has_verdict_rules: bool,
@@ -144,7 +149,9 @@ impl BlockEngine {
         let rpz_ip_nets = nets(&parts.rpz_ip);
         let rpz_nsip_nets = nets(&parts.rpz_nsip);
         let rpz_nsdname = NsdnameIndex::new(&parts.rpz_nsdname);
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             parts,
             has_verdict_rules,
             regex_block,
@@ -195,6 +202,12 @@ impl BlockEngine {
 
     pub fn hits_enabled(&self) -> bool {
         self.track_hits
+    }
+
+    /// Tells this engine apart from every other one the process builds, for caches that keep what
+    /// it decided.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn empty(default_block: BlockResponse) -> Self {

@@ -260,7 +260,7 @@ struct WireAllocation {
     inserted: Uptime,
 
     /// Filter and config generation at storage.
-    filter_tag: usize,
+    filter_tag: u64,
 
     refs: AtomicU32,
     /// Length of what follows the header.
@@ -321,7 +321,7 @@ impl WireEntry {
     fn allocate_with(
         storage_len: usize,
         inserted: Uptime,
-        filter_tag: usize,
+        filter_tag: u64,
         lifetime_secs: u32,
         wire_len: u16,
         ttl_count: u16,
@@ -435,7 +435,7 @@ impl WireEntry {
 
     /// A stored answer from another generation is not used: after a blocklist update, serving the
     /// old generation's allowed answers would delay every new block.
-    pub(crate) fn matches_filter(&self, filter_tag: usize) -> bool {
+    pub(crate) fn matches_filter(&self, filter_tag: u64) -> bool {
         self.header().filter_tag == filter_tag
     }
 
@@ -506,7 +506,7 @@ impl WireEntryFactory {
     pub(crate) fn prepare(
         &self,
         response_wire: &[u8],
-        filter_tag: usize,
+        filter_tag: u64,
         log_answers: &[u8],
         now: Uptime,
         lifetime_cap: u32,
@@ -567,7 +567,7 @@ impl WireEntryFactory {
     pub(crate) fn prepare_fixed(
         &self,
         response_wire: &[u8],
-        filter_tag: usize,
+        filter_tag: u64,
         log_answers: &[u8],
         now: Uptime,
     ) -> Option<WireEntry> {

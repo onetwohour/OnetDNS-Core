@@ -216,7 +216,7 @@ pub struct NativeFeatures {
     pub(crate) lanes: LaneGates,
     /// Bumped whenever a setting that changes responses changes, so entries from an earlier
     /// generation carry another tag and do not go out again.
-    pub(crate) wire_epoch: usize,
+    pub(crate) wire_epoch: u32,
 }
 
 impl NativeFeatures {
@@ -239,8 +239,8 @@ impl NativeFeatures {
     }
 
     /// Equal only when both the block engine and the config generation match.
-    pub(crate) fn wire_tag(&self, filter: &Arc<onetdns_filter::BlockEngine>) -> usize {
-        (Arc::as_ptr(filter) as usize).rotate_left(17) ^ self.wire_epoch
+    pub(crate) fn wire_tag(&self, filter: &onetdns_filter::BlockEngine) -> u64 {
+        (filter.id() << 32) | u64::from(self.wire_epoch)
     }
 
     /// Moves the fast paths to the new chain generation's cache and recursive resolver; `recursor`
@@ -905,7 +905,7 @@ impl LaneRuntime {
         epoch: crate::cache::CacheEpoch,
         key: &[u8],
         response_wire: &[u8],
-        filter_tag: usize,
+        filter_tag: u64,
         log_answers: &[u8],
         now: onetdns_core::Uptime,
     ) {
