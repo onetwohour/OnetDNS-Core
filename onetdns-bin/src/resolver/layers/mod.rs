@@ -27,6 +27,7 @@ mod test_support;
 
 pub use acme_challenge::AcmeChallengeLayer;
 pub use aggressive_nsec::AggressiveNsecLayer;
+pub(crate) use authority::authority_message;
 pub use authority::AuthorityLayer;
 pub use below_nxdomain::BelowNxdomainLayer;
 pub use cache_db::{CacheDbLayer, CacheDbScope};

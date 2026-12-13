@@ -316,6 +316,10 @@ impl ZoneStore {
     pub fn query(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
         self.zone_for(qname).map(|z| z.query(qname, qtype))
     }
+
+    pub fn query_minimal_any(&self, qname: &Name) -> Option<Response> {
+        self.zone_for(qname).map(|z| z.query_minimal_any(qname))
+    }
 }
 
 #[cfg(test)]

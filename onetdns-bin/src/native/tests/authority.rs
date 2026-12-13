@@ -704,8 +704,19 @@ fn authority_wire_survives_limiter_activating_mid_dispatch() {
 /// RFC 8482 allows the minimal response only in the answer section and otherwise requires the
 /// standard algorithms. Synthesizing before resolution would turn a missing name into NOERROR,
 /// revealing existence, and set neither a negative cache nor AA. Synthesis is also skipped when
-/// QNAME has a CNAME, per RFC 8482.
+/// QNAME has a CNAME, per RFC 8482. The zone answers without the chain, whose answer would carry
+/// every record of the name.
 fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Counted(Arc<dyn Resolver>, Arc<AtomicUsize>);
+    impl Resolver for Counted {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.resolve(request)
+        }
+    }
+
     let zone_text = concat!(
         "$ORIGIN any.test.\n$TTL 300\n",
         "@ IN SOA ns admin 1 300 60 3600 60\n",
@@ -720,25 +731,27 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
     )
     .unwrap()]);
     let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let authority = Arc::new(crate::resolver::layers::AuthorityLayer::new(
-        Arc::new(FixedAnswer),
-        store.clone(),
-    ));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let chain = Counted(
+        Arc::new(crate::resolver::layers::AuthorityLayer::new(
+            Arc::new(FixedAnswer),
+            store.clone(),
+        )),
+        asked.clone(),
+    );
     let server = NativeServer::new(
         shared_filter(SnapshotCell::from_pointee(
             onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
         )),
         Arc::new(IpAcl::allow_all()),
         vec![],
-        authority,
+        Arc::new(chain),
         60,
     )
     .with_authority_wire_path(Some(store), true);
 
-    let ask = |name: &str| -> Message {
-        let request = Message::query(0x7788, ApName::from_str(name).unwrap(), ApRt::ANY);
-        server.handle(&request, &ctx()).expect("응답")
-    };
+    let query = |name: &str| Message::query(0x7788, ApName::from_str(name).unwrap(), ApRt::ANY);
+    let ask = |name: &str| -> Message { server.handle(&query(name), &ctx()).expect("응답") };
 
     let existing = ask("host.any.test");
     assert_eq!(existing.header.rcode, ResponseCode::NoError.0);
@@ -765,6 +778,26 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
             .iter()
             .any(|record| record.rtype == ApRt::CNAME),
         "QNAME에 CNAME이 있으면 합성하지 않습니다"
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        0,
+        "영역이 답할 minimal ANY 를 체인에 물었습니다"
+    );
+
+    // DO asks for the conventional answer, which only the chain gives.
+    let mut signed = query("host.any.test");
+    let mut edns = Edns::default();
+    edns.dnssec_ok = true;
+    signed.additionals.push(edns.try_to_record().unwrap());
+    let conventional = server.handle(&signed, &ctx()).expect("응답");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let mut types: Vec<_> = conventional.answers.iter().map(|r| r.rtype).collect();
+    types.sort_unstable_by_key(|rtype| rtype.0);
+    assert_eq!(
+        types,
+        [ApRt::A, ApRt::TXT],
+        "DO 질의에 레코드를 모두 주지 않았습니다"
     );
 }
 

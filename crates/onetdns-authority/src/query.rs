@@ -4,8 +4,17 @@
 use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{Name, RData, Record, RecordType};
 
-use super::layout::{StoredRecord, NAME_EXISTS};
+use super::layout::{stored_rrset, StoredRecord, NAME_EXISTS};
 use super::Zone;
+
+/// How ANY is answered at a name with data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnyAnswer {
+    Every,
+    /// RFC 8482's synthesized HINFO in place of the records, unless the name holds a CNAME, which
+    /// must be answered.
+    Hinfo,
+}
 
 /// Where an in-zone CNAME chase stopped. Each ending answers differently: RFC 6604 sets the rcode
 /// from the last step of the chain, so absence and NODATA cannot merge, and both need a negative
@@ -49,6 +58,17 @@ impl Zone {
     /// later would make this server answer names in a child zone itself. Referrals have the
     /// authoritative bit off.
     pub fn query(&self, qname: &Name, qtype: RecordType) -> Response {
+        self.lookup(qname, qtype, AnyAnswer::Every)
+    }
+
+    /// ANY as RFC 8482 lets a server shorten it: a name with data but no CNAME gets a synthesized
+    /// HINFO instead of its records, so the work does not grow with them. Every other answer is the
+    /// one `query` gives ANY, which keeps the rcode and the negative SOA.
+    pub fn query_minimal_any(&self, qname: &Name) -> Response {
+        self.lookup(qname, RecordType::ANY, AnyAnswer::Hinfo)
+    }
+
+    fn lookup(&self, qname: &Name, qtype: RecordType, any: AnyAnswer) -> Response {
         if let Some(deleg) = self.delegation_for(qname) {
             if qname.eq_ignore_case(&deleg)
                 && matches!(
@@ -57,13 +77,13 @@ impl Zone {
                 )
             {
                 let recs = self.owner(&deleg).unwrap_or_default();
-                return self.answer_at(qname, qtype, recs);
+                return self.answer_at(qname, qtype, recs, any);
             }
             return self.referral(deleg);
         }
 
         if let Some(recs) = self.owner(qname) {
-            return self.answer_at(qname, qtype, recs);
+            return self.answer_at(qname, qtype, recs, any);
         }
 
         if let Some(resp) = self.dname(qname, qtype) {
@@ -79,7 +99,7 @@ impl Zone {
             };
         }
 
-        if let Some(resp) = self.wildcard(qname, qtype) {
+        if let Some(resp) = self.wildcard(qname, qtype, any) {
             return resp;
         }
 
@@ -143,17 +163,28 @@ impl Zone {
     /// Response for an existing name: the exact type if present; otherwise a CNAME, unless the
     /// query is for CNAME, where the CNAME itself is the answer; otherwise NODATA, never NXDOMAIN,
     /// since the name exists.
-    fn answer_at(&self, qname: &Name, qtype: RecordType, recs: &[StoredRecord]) -> Response {
+    fn answer_at(
+        &self,
+        qname: &Name,
+        qtype: RecordType,
+        recs: &[StoredRecord],
+        any: AnyAnswer,
+    ) -> Response {
         if qtype == RecordType::ANY {
+            let answers =
+                if any == AnyAnswer::Hinfo && stored_rrset(recs, RecordType::CNAME).is_empty() {
+                    vec![Record::rfc8482_hinfo(qname.clone())]
+                } else {
+                    recs.iter()
+                        .filter_map(|record| {
+                            record.materialize(qname, &self.aaaa_arena, &self.other_arena)
+                        })
+                        .collect()
+                };
             return Response {
                 rcode: 0,
                 authoritative: true,
-                answers: recs
-                    .iter()
-                    .filter_map(|record| {
-                        record.materialize(qname, &self.aaaa_arena, &self.other_arena)
-                    })
-                    .collect(),
+                answers,
                 ..Default::default()
             };
         }
@@ -311,7 +342,7 @@ impl Zone {
 
     /// No wildcard applies when the closest encloser is the query name itself: that name exists and
     /// wins over the wildcard. Synthesized records get the query name as owner, not the asterisk.
-    fn wildcard(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
+    fn wildcard(&self, qname: &Name, qtype: RecordType, any: AnyAnswer) -> Option<Response> {
         let closest = self.closest_encloser(qname)?;
         if closest.eq_ignore_case(qname) {
             return None;
@@ -319,7 +350,7 @@ impl Zone {
         let source = prepend_wildcard(&closest);
         let mut key = [0u8; 255];
         let recs = self.records_for_key(source.canonical_key_into(&mut key)?)?;
-        let resp = self.answer_at(qname, qtype, recs);
+        let resp = self.answer_at(qname, qtype, recs, any);
         Some(synthesize_owner(resp, qname, &source))
     }
 

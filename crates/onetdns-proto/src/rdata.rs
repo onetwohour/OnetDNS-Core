@@ -666,6 +666,18 @@ impl Record {
         }
     }
 
+    /// The HINFO RFC 8482 answers an ANY query with in place of the name's records: CPU "RFC8482",
+    /// OS empty. HINFO has no structured RDATA here, so it is built as wire bytes.
+    pub fn rfc8482_hinfo(name: Name) -> Self {
+        const TTL: u32 = 3600;
+        const CPU: &[u8] = b"RFC8482";
+        let mut wire = Vec::with_capacity(CPU.len() + 2);
+        wire.push(CPU.len() as u8);
+        wire.extend_from_slice(CPU);
+        wire.push(0);
+        Self::new(name, TTL, RData::Unknown(13, wire))
+    }
+
     /// Bytes the record holds in memory, itself and its allocations. Caches charge an answer the
     /// sum, so one of thousands of records counts for what it holds. A name shared with another
     /// record is counted in each.

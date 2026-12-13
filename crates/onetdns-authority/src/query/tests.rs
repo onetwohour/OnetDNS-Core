@@ -415,3 +415,56 @@ fn repeated_service_binding_target_does_not_amplify_additional_rrsets() {
         1
     );
 }
+
+#[test]
+fn minimal_any_puts_one_hinfo_in_place_of_a_names_data_and_answers_the_rest_as_any() {
+    let zone = parse_zone(
+        concat!(
+            "$ORIGIN m.test.\n$TTL 300\n",
+            "@ IN SOA ns admin 1 300 60 3600 60\n",
+            "@ IN NS ns\n",
+            "ns IN A 192.0.2.53\n",
+            "host IN A 192.0.2.9\n",
+            "host IN TXT \"two rrsets\"\n",
+            "alias IN CNAME host\n",
+            "x.ent IN A 192.0.2.10\n",
+            "*.wild IN A 192.0.2.11\n",
+            "*.wild IN TXT \"wild\"\n",
+            "sub IN NS ns.sub\n",
+            "ns.sub IN A 192.0.2.12\n",
+            "old IN DNAME host.m.test.\n",
+        ),
+        "m.test",
+    )
+    .unwrap();
+
+    for name in ["host.m.test", "a.wild.m.test"] {
+        let qname = n(name);
+        let minimal = zone.query_minimal_any(&qname);
+        assert_eq!(
+            minimal.answers,
+            [Record::rfc8482_hinfo(qname.clone())],
+            "{name} 의 레코드 대신 HINFO 하나를 주지 않았습니다"
+        );
+        assert_eq!((minimal.rcode, minimal.authoritative), (0, true), "{name}");
+        assert_eq!(
+            zone.query(&qname, RecordType::ANY).answers.len(),
+            2,
+            "{name}"
+        );
+    }
+    for name in [
+        "alias.m.test",
+        "ent.m.test",
+        "nosuch.m.test",
+        "a.sub.m.test",
+        "a.old.m.test",
+    ] {
+        let qname = n(name);
+        assert_eq!(
+            zone.query_minimal_any(&qname),
+            zone.query(&qname, RecordType::ANY),
+            "{name} 는 ANY 와 같은 답을 받아야 합니다"
+        );
+    }
+}

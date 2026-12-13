@@ -24,7 +24,7 @@ use crate::native::response::{
     base_response, block_rcode, block_resp, dns64_negative_ttl, ede_text, edns_error_resp,
     error_resp, finalize, has_alias_answer, has_negative_soa, is_delegation_referral,
     normalize_recursive_response, policy_negative_resp, rdata_in_nets, rdata_ip, records_resp,
-    rfc8482_hinfo, strip_private_records, synthesize_dns64, with_ede, CloakedBlock,
+    strip_private_records, synthesize_dns64, with_ede, CloakedBlock,
 };
 use crate::native::{
     failure_diagnosis, normalized_text_name, policy_transport, wants_dnssec, InflightGuard,
@@ -190,7 +190,7 @@ impl NativeServer {
         let mut scope = self.admit(request, ctx, f, block_ttl, access)?;
         self.apply_request_policy(&mut scope, ctx, f, policy)?;
         let _permit = self.acquire_inflight(&mut scope, f)?;
-        let resolved = self.resolve_query(&mut scope)?;
+        let resolved = self.resolve_query(&mut scope, f)?;
         let resolved = self.complete_answer(&mut scope, f, resolved)?;
         let mut response = self.apply_response_policy(&mut scope, f, policy, resolved)?;
 
@@ -405,8 +405,8 @@ impl NativeServer {
         ControlFlow::Continue(scope)
     }
 
-    /// Rules that can decide before resolution, in order: zone transfer, CHAOS, minimal ANY, local
-    /// answers, AAAA blocking, policy engine, filter.
+    /// Rules that can decide before resolution, in order: zone transfer, CHAOS, minimal ANY outside
+    /// the served zones, local answers, AAAA blocking, policy engine, filter.
     fn apply_request_policy(
         &self,
         scope: &mut QueryScope<'_>,
@@ -448,14 +448,15 @@ impl NativeServer {
         }
 
         // Outside the zones this server serves, whether the name exists is unknown, so the answer
-        // is synthesized right away. Inside them, the standard algorithm runs first and only the
-        // answer section is replaced: NOERROR for a nonexistent name would claim it exists, and no
-        // negative cache entry would form.
+        // is synthesized right away. Inside them, the zone answers once the request rules have run
+        // (`resolve_query`): NOERROR for a nonexistent name would claim it exists, and no negative
+        // cache entry would form.
         if scope.minimal_any(f) && !self.serves_zone_for(qname) {
             self.rec(&scope.client, Action::Resolved, Some(qname), Some(qtype));
-            return ControlFlow::Break(
-                scope.reply(records_resp(request, vec![rfc8482_hinfo(qname)]), None),
-            );
+            return ControlFlow::Break(scope.reply(
+                records_resp(request, vec![ApRecord::rfc8482_hinfo(qname.clone())]),
+                None,
+            ));
         }
 
         if let Some(recs) = self.view_local_answer(&scope.client, qname, qtype) {
@@ -601,9 +602,13 @@ impl NativeServer {
         ControlFlow::Continue(Some(InflightGuard(&self.inflight)))
     }
 
-    /// When safe search rewrites the name, the chain is asked for the rewritten one. A failure logs
-    /// its reason and ends in SERVFAIL.
-    fn resolve_query<'r>(&self, scope: &mut QueryScope<'r>) -> Stage<Resolved<'r>> {
+    /// When safe search rewrites the name, the chain is asked for the rewritten one. A minimal ANY
+    /// is not asked of the chain at all. A failure logs its reason and ends in SERVFAIL.
+    fn resolve_query<'r>(
+        &self,
+        scope: &mut QueryScope<'r>,
+        f: &NativeFeatures,
+    ) -> Stage<Resolved<'r>> {
         let request = scope.request;
         let qname = &scope.qname;
         let qtype = scope.qtype;
@@ -651,7 +656,12 @@ impl NativeServer {
             };
 
         onetdns_forward::clear_response_source();
-        let response = match self.resolve_for(&resolve_req, &scope.client) {
+        let outcome = if scope.minimal_any(f) {
+            ResolveOutcome::Response(self.minimal_any_answer(&resolve_req))
+        } else {
+            self.resolve_for(&resolve_req, &scope.client)
+        };
+        let response = match outcome {
             ResolveOutcome::Response(response) => response,
             ResolveOutcome::Failure(failure) => {
                 let (reason, class, ede) = failure_diagnosis(&failure);
@@ -681,8 +691,7 @@ impl NativeServer {
         })
     }
 
-    /// Minimal ANY and DNS64 synthesis. An upstream SERVFAIL or REFUSED ends here without the
-    /// filter.
+    /// DNS64 synthesis. An upstream SERVFAIL or REFUSED ends here without the filter.
     fn complete_answer<'r>(
         &self,
         scope: &mut QueryScope<'r>,
@@ -695,20 +704,6 @@ impl NativeServer {
         let resp = &mut resolved.response;
 
         normalize_recursive_response(resp, request);
-
-        // Replaces only the answer section of the standard response with synthesized HINFO;
-        // NXDOMAIN, NODATA, and authority flags stay. RFC 8482 says not to synthesize when the
-        // QNAME has a CNAME, so that case stays too.
-        if scope.minimal_any(f)
-            && resp.header.rcode == ResponseCode::NoError.0
-            && !resp.answers.is_empty()
-            && !resp
-                .answers
-                .iter()
-                .any(|record| record.rtype == ApRt::CNAME && record.name.eq_ignore_case(qname))
-        {
-            resp.answers = vec![rfc8482_hinfo(qname)];
-        }
 
         if let Some(prefix) = f.dns64_prefix {
             let has_aaaa = resp

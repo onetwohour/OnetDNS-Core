@@ -47,8 +47,7 @@ impl Resolver for AuthorityLayer {
         let store = self.store.load();
         match store.query(&q.name, q.qtype) {
             Some(resp) => {
-                let mut m = authority_message(req, resp);
-                m.header.recursion_available = self.recursion_offered;
+                let mut m = authority_message(req, resp, self.recursion_offered);
 
                 let dnssec_ok = req
                     .opt()
@@ -333,13 +332,17 @@ fn unique_rrsets(records: &[Record], excluded: &[RecordType]) -> Vec<(Name, u16)
     pairs
 }
 
-fn authority_message(req: &Message, resp: onetdns_authority::Response) -> Message {
+pub(crate) fn authority_message(
+    req: &Message,
+    resp: onetdns_authority::Response,
+    recursion_available: bool,
+) -> Message {
     let mut m = Message::default();
     m.header.id = req.header.id;
     m.header.response = true;
     m.header.opcode = req.header.opcode;
     m.header.recursion_desired = req.header.recursion_desired;
-    m.header.recursion_available = true;
+    m.header.recursion_available = recursion_available;
     m.header.authoritative = resp.authoritative;
     m.header.rcode = resp.rcode as u16;
     m.questions = req.questions.clone();

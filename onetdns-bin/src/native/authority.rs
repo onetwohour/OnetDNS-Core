@@ -16,13 +16,14 @@ use std::sync::Arc;
 
 use onetdns_control::Action;
 use onetdns_core::{AclDecision, ClientInfo, RateDecision, SnapshotCell};
-use onetdns_proto::{Name as ApName, RecordType as ApRt};
+use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::native::query::advertised_udp_payload;
 use crate::native::{
-    NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN, SERVER_UDP_MAX,
+    records_resp, NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN, SERVER_UDP_MAX,
 };
+use crate::resolver::layers::authority_message;
 
 /// What the fast path for plain authoritative queries needs.
 pub(crate) struct AuthorityWirePath {
@@ -36,6 +37,23 @@ impl NativeServer {
         self.authority_wire_path
             .as_ref()
             .is_some_and(|path| path.store.load().zone_for(qname).is_some())
+    }
+
+    /// The answer to a minimal ANY, without the chain: the covering zone's, which keeps its rcode and
+    /// negative SOA, or the synthesized HINFO when no zone covers the name.
+    pub(crate) fn minimal_any_answer(&self, request: &Message) -> Message {
+        let qname = &request.questions[0].name;
+        self.authority_wire_path
+            .as_ref()
+            .and_then(|path| {
+                let response = path.store.load().query_minimal_any(qname)?;
+                Some(authority_message(
+                    request,
+                    response,
+                    path.recursion_available,
+                ))
+            })
+            .unwrap_or_else(|| records_resp(request, vec![ApRecord::rfc8482_hinfo(qname.clone())]))
     }
 
     /// Answers plain authoritative queries without building a message. Anything that could change

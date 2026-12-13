@@ -8,7 +8,7 @@ use onetdns_control::{Action, Answers, EventDiag, Rcode};
 use onetdns_core::{BlockResponse, ClientInfo, CnameTarget, FilterVerdict, IpNet, RewriteTarget};
 use onetdns_filter::FilterClient;
 use onetdns_proto::{
-    DnsClass, Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
+    Edns, Message, Name as ApName, ProtoError, RData as ApRData, Record as ApRecord,
     RecordType as ApRt, ResponseCode,
 };
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
@@ -496,25 +496,6 @@ pub(crate) fn error_resp(request: &Message, code: ResponseCode) -> Message {
 pub(crate) fn edns_error_resp(request: &Message, code: ResponseCode, udp_payload: u16) -> Message {
     let edns = request.opt().map(|_| base_edns(request, udp_payload));
     finalize(error_resp(request, code), edns)
-}
-
-/// Synthesized HINFO for an ANY not answered in full, shaped as RFC 8482 sets: CPU "RFC8482", OS
-/// empty. TC stays clear, since this is the answer, not a truncation.
-///
-/// Built as wire bytes because the codec has no structured HINFO.
-pub(crate) fn rfc8482_hinfo(qname: &ApName) -> ApRecord {
-    const TTL: u32 = 3600;
-    let mut wire = Vec::with_capacity(9);
-    wire.push(b"RFC8482".len() as u8);
-    wire.extend_from_slice(b"RFC8482");
-    wire.push(0);
-    ApRecord {
-        name: qname.clone(),
-        rtype: ApRt(13),
-        class: DnsClass::IN,
-        ttl: TTL,
-        rdata: ApRData::Unknown(13, wire),
-    }
 }
 
 pub(crate) fn records_resp(request: &Message, answers: Vec<ApRecord>) -> Message {
