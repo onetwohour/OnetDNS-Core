@@ -3,10 +3,6 @@
 
 use onetdns_core::unix_now;
 
-pub(super) const MAX_AXFR_WIRE_BYTES: usize = 64 * 1024 * 1024;
-
-pub(super) const MAX_AXFR_RECORDS: usize = 1_000_000;
-
 pub(super) const MAX_AXFR_MESSAGES: usize = 10_000;
 
 /// Kept to verify the response's TSIG.
@@ -95,7 +91,7 @@ fn accept_xfr_message(
     *transferred_bytes = transferred_bytes
         .checked_add(2 + buffer.len())
         .ok_or_else(|| "AXFR transfer size calculation overflowed".to_string())?;
-    if *transferred_bytes > MAX_AXFR_WIRE_BYTES {
+    if *transferred_bytes > onetdns_authority::budget::ZONE_BYTES {
         return Err("AXFR response exceeds the total size limit".to_string());
     }
 

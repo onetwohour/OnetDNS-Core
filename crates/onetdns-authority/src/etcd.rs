@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TrustStore};
 
+use crate::budget::SourceZones;
 use crate::source::{parse_source_zone, ZoneSource};
 use crate::{DeadlineTcp, ZoneStore};
 const MAX_HTTP_HEADER: usize = 64 * 1024;
@@ -246,7 +247,7 @@ impl ZoneSource for EtcdZoneSource {
             return Err("https etcd endpoints need tls_ca (a trust store)".to_string());
         }
         let (kvs, count, max_mod) = self.range(false)?;
-        let mut zones = Vec::new();
+        let mut zones = SourceZones::default();
         for (key, value, _) in kvs {
             let origin = key.strip_prefix(&self.prefix).unwrap_or(&key);
             if origin.is_empty() || value.is_empty() {
@@ -254,10 +255,10 @@ impl ZoneSource for EtcdZoneSource {
             }
             let z = parse_source_zone(&value, origin)
                 .map_err(|e| format!("Could not parse the DNS zone at etcd key {key}: {e}"))?;
-            zones.push(z);
+            zones.push(z)?;
         }
         *self.seen.lock().unwrap_or_else(|p| p.into_inner()) = (count, max_mod);
-        Ok(ZoneStore::from_iter(zones))
+        Ok(zones.into_store())
     }
 
     /// False when the query fails; treating a brief outage as a change would reload every cycle.

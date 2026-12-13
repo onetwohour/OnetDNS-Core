@@ -5,6 +5,7 @@
 //! Every load path ends in Zone::from_flat_records, so zone data from any source gets the same
 //! validation.
 
+pub mod budget;
 mod build;
 mod denial;
 mod endpoint;
@@ -45,8 +46,6 @@ use std::sync::{Arc, OnceLock};
 use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
 
 use layout::{OwnerIndex, RecordLocation, StoredRecord};
-
-const MAX_ZONE_RECORDS: usize = 1_000_000;
 
 /// Immutable after load. Records live in one arena and the index points at ranges in it, so queries
 /// walk the structure without allocating. A clone shares that storage.

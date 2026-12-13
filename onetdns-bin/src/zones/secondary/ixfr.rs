@@ -1,7 +1,9 @@
 //! Incremental zone transfer (RFC 1995): telling a change list from a full zone, and applying the
 //! changes.
 
-use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo, MAX_AXFR_RECORDS};
+use onetdns_authority::budget::ZONE_RECORDS;
+
+use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo};
 use crate::zones::serial_gt;
 
 pub(super) enum IxfrFetchResult {
@@ -50,7 +52,7 @@ impl IxfrSequence {
 
         let answer_count = message.answers.len();
         for (index, record) in message.answers.iter().enumerate() {
-            if self.record_count >= MAX_AXFR_RECORDS {
+            if self.record_count >= ZONE_RECORDS {
                 return Err("IXFR response has too many records".to_string());
             }
             let last_in_message = index + 1 == answer_count;

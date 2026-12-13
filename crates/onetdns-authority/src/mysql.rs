@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
+use crate::budget::{SOURCE_BYTES, SOURCE_ZONES};
 use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
 use crate::{DeadlineTcp, ZoneStore};
@@ -141,7 +142,8 @@ struct MyConn {
     stream: DeadlineTcp,
     /// Reset to 0 for each command.
     seq: u8,
-    /// Bytes left for the handshake or the current command.
+    /// Bytes left for the handshake or the current command. Headers count too, so this also
+    /// bounds the packet count.
     budget: usize,
 }
 
@@ -154,7 +156,7 @@ impl MyConn {
         Ok(MyConn {
             stream,
             seq: 0,
-            budget: sql::MAX_READ_BYTES,
+            budget: SOURCE_BYTES,
         })
     }
 
@@ -256,7 +258,7 @@ impl MyConn {
     /// EOF, so that slot is checked and skipped.
     fn query(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
         self.seq = 0;
-        self.budget = sql::MAX_READ_BYTES;
+        self.budget = SOURCE_BYTES;
         let mut body = vec![0x03u8];
         body.extend_from_slice(sql.as_bytes());
         self.write_packet(&body)?;
@@ -296,7 +298,7 @@ impl MyConn {
                 return Err(err_packet(&cur));
             }
             let [origin, zone] = parse_text_row(&cur)?.map(Option::unwrap_or_default);
-            if rows.len() >= sql::MAX_ROWS {
+            if rows.len() >= SOURCE_ZONES {
                 return Err("MySQL result exceeds the row limit".into());
             }
             rows.push((origin, zone));

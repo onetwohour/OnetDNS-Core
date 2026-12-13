@@ -6,7 +6,6 @@ use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::unix_now;
 
-use super::xfr::MAX_AXFR_WIRE_BYTES;
 use crate::atomic_file::atomic_write;
 use crate::zones::{zonemd_ok, ZonemdPolicy};
 
@@ -21,7 +20,7 @@ pub(crate) fn load_secondary_cache(
     let path = config.file.as_ref()?;
     let last_ok = secondary_last_refresh(path)?;
     let age = unix_now().checked_sub(last_ok)?;
-    let text = read_text_limited(path, MAX_AXFR_WIRE_BYTES as u64).ok()?;
+    let text = read_text_limited(path, onetdns_authority::budget::ZONE_BYTES as u64).ok()?;
     let zone = onetdns_authority::parse_zone(&text, &config.origin).ok()?;
     if !zone.origin().eq_ignore_case(origin)
         || age > super::served_for(zone.soa())

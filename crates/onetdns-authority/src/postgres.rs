@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use hmac::{Mac, SimpleHmac};
 use sha2::{Digest, Sha256};
 
+use crate::budget::{SOURCE_BYTES, SOURCE_ZONES};
 use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
 use crate::{DeadlineTcp, ZoneStore};
@@ -136,7 +137,8 @@ impl sql::Query for PgConn {
 
 struct PgConn {
     stream: DeadlineTcp,
-    /// Bytes left for startup or the current query.
+    /// Bytes left for startup or the current query. Headers count too, so this also bounds the
+    /// message count.
     budget: usize,
 }
 
@@ -148,7 +150,7 @@ impl PgConn {
         let stream = DeadlineTcp::connect(addr, deadline).map_err(|e| e.to_string())?;
         Ok(PgConn {
             stream,
-            budget: sql::MAX_READ_BYTES,
+            budget: SOURCE_BYTES,
         })
     }
 
@@ -343,7 +345,7 @@ impl PgConn {
     /// Reads up to ReadyForQuery even after an error, so the next query on this connection starts
     /// clean.
     fn simple_query(&mut self, sql: &str) -> Result<Vec<(String, String)>, String> {
-        self.budget = sql::MAX_READ_BYTES;
+        self.budget = SOURCE_BYTES;
         let mut body = sql.as_bytes().to_vec();
         body.push(0);
         self.send(b'Q', &body)?;
@@ -355,7 +357,7 @@ impl PgConn {
             match tag {
                 b'D' => {
                     let [origin, zone] = parse_data_row(&body)?.map(Option::unwrap_or_default);
-                    if rows.len() >= sql::MAX_ROWS {
+                    if rows.len() >= SOURCE_ZONES {
                         return Err("Postgres result exceeds the row limit".into());
                     }
                     rows.push((origin, zone));

@@ -11,7 +11,8 @@ use onetdns_core::from_hex;
 use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
 
-use crate::{Zone, MAX_ZONE_RECORDS};
+use crate::budget::ZONE_RECORDS;
+use crate::Zone;
 
 /// Fails when there is no SOA or more than one, or as `parse_records` does. Exactly one SOA: with
 /// two, the zone's serial is undefined and transfers and updates disagree.
@@ -48,7 +49,7 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
             !line.is_empty() && !line.starts_with(';') && !line.starts_with('$')
         })
         .count()
-        .min(MAX_ZONE_RECORDS);
+        .min(ZONE_RECORDS);
     let mut records = Vec::with_capacity(estimated_records);
 
     for_each_logical_line(text, |started_ws, content| {
@@ -101,9 +102,9 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
         let rtype = toks[i].clone();
         i += 1;
         let rdata = parse_rdata(&rtype, &toks[i..], &origin)?;
-        if records.len() >= MAX_ZONE_RECORDS {
+        if records.len() >= ZONE_RECORDS {
             return Err(format!(
-                "The zone has more records than allowed ({MAX_ZONE_RECORDS})"
+                "The zone has more records than allowed ({ZONE_RECORDS})"
             ));
         }
         records.push(Record::new(owner.clone(), ttl, rdata));

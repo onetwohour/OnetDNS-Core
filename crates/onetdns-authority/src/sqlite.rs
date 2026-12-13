@@ -8,13 +8,11 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use crate::budget::{SourceZones, SOURCE_BYTES, SOURCE_ZONES};
 use crate::source::{parse_source_zone, read_file_limited, ZoneSource};
 use crate::ZoneStore;
-/// The file is read whole.
-const MAX_DATABASE_FILE: u64 = 512 * 1024 * 1024;
 /// SQLite's own BTCURSOR_MAX_DEPTH: SQLite declares a tree with more levels corrupt.
 const MAX_BTREE_LEVELS: usize = 20;
-const MAX_TABLE_ROWS: usize = 1_000_000;
 
 /// Reads the origin and zone columns.
 pub struct SqliteZoneSource {
@@ -51,25 +49,24 @@ impl ZoneSource for SqliteZoneSource {
     /// A missing WAL is normal, but one that exists and cannot be read is an error: reading only
     /// the main file would serve without changes already committed.
     fn load(&self) -> Result<ZoneStore, String> {
-        let data = read_file_limited(&self.path, MAX_DATABASE_FILE, "database")?;
+        // The database and its WAL are both read whole, and share one source budget.
+        let data = read_file_limited(&self.path, SOURCE_BYTES as u64, "database")?;
 
         let wal_path = self.wal_path();
         let wal = match std::fs::metadata(&wal_path) {
             Ok(_) => Some(read_file_limited(
                 &wal_path,
-                MAX_DATABASE_FILE,
+                SOURCE_BYTES.saturating_sub(data.len()) as u64,
                 "SQLite WAL",
             )?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(format!("{}: {error}", wal_path.display())),
         };
         let rows = read_table_wal(&data, wal.as_deref(), &self.table)?;
-        rows.iter()
-            .map(|(origin, text)| {
-                parse_source_zone(text, origin)
-                    .map_err(|e| format!("{}[{}]: {e}", self.path.display(), origin))
-            })
-            .collect()
+        SourceZones::collect(rows.iter().map(|(origin, text)| {
+            parse_source_zone(text, origin)
+                .map_err(|e| format!("{}[{}]: {e}", self.path.display(), origin))
+        }))
     }
 
     /// Checks whichever of the main file and WAL is newer; often only the WAL changes. An
@@ -365,9 +362,9 @@ impl<'a> Db<'a> {
                 }
                 match ptype {
                     0x0D => {
-                        if out.len() >= MAX_TABLE_ROWS {
+                        if out.len() >= SOURCE_ZONES {
                             return Err(format!(
-                                "SQLite table has more rows than allowed ({MAX_TABLE_ROWS})"
+                                "SQLite table has more rows than allowed ({SOURCE_ZONES})"
                             ));
                         }
                         let payload = self.leaf_cell_payload(page, off, visited)?;

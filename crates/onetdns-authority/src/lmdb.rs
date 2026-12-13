@@ -10,11 +10,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use crate::budget::{SourceZones, SOURCE_BYTES, SOURCE_ZONES};
 use crate::source::{parse_source_zone, ZoneSource};
 use crate::ZoneStore;
 
-/// Caps the pages read at this many bytes; everything copied out lies in them.
-const MAX_ZONE_DATA: usize = 512 * 1024 * 1024;
 /// A load that overlapped commits is retried this often; after that the old zones stay.
 const ATTEMPTS: usize = 3;
 /// The page header and `MDB_meta`, which ends with the transaction ID.
@@ -58,7 +57,7 @@ impl ZoneSource for LmdbZoneSource {
             .map_err(|e| e.to_string())
             .and_then(read_snapshot)
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        let mut zones = Vec::new();
+        let mut zones = SourceZones::default();
         let mut missing_origin = 0usize;
         for (key, val) in pairs {
             let origin = String::from_utf8_lossy(&key).to_string();
@@ -71,12 +70,12 @@ impl ZoneSource for LmdbZoneSource {
             };
             let z = parse_source_zone(&text, o)
                 .map_err(|e| format!("Could not parse zone {origin} in LMDB: {e}"))?;
-            zones.push(z);
+            zones.push(z)?;
         }
         if missing_origin > 0 {
             onetdns_core::warn!(event = "authority.lmdb_origin_missing", path = %self.path.display(), entries = missing_origin, "Read an entry with an empty key as the root zone; check the database if this is unintended");
         }
-        Ok(ZoneStore::from_iter(zones))
+        Ok(zones.into_store())
     }
 
     /// An unreadable time counts as changed; missing an update is worse.
@@ -190,7 +189,7 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
     /// In a valid file every page has one owner, so a page claimed twice is a cycle or a shared
     /// value. Everything copied out lies in claimed pages, so their count bounds memory as well.
     fn claim(&mut self, first: u64, count: u64) -> Result<(), String> {
-        let budget = (MAX_ZONE_DATA / self.psize) as u64;
+        let budget = (SOURCE_BYTES / self.psize) as u64;
         if (self.visited.len() as u64).saturating_add(count) > budget {
             return Err("The LMDB data exceeds the size limit".into());
         }
@@ -240,6 +239,11 @@ impl<'a, R: Read + Seek> Reader<'a, R> {
                         .ok_or("LMDB value crosses the page boundary")?
                         .to_vec()
                 };
+                if out.len() >= SOURCE_ZONES {
+                    return Err(format!(
+                        "LMDB has more entries than allowed ({SOURCE_ZONES})"
+                    ));
+                }
                 out.push((key, val));
             } else if flags & P_BRANCH != 0 {
                 let child = lo | (hi << 16) | ((nflags as u64) << 32);

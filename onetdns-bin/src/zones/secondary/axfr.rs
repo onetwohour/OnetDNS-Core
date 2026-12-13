@@ -1,6 +1,8 @@
 //! Full zone transfer (RFC 5936): where the response ends, and the records it carries.
 
-use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo, MAX_AXFR_RECORDS};
+use onetdns_authority::budget::ZONE_RECORDS;
+
+use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo};
 
 /// Tracks only the opening and closing SOA and the record count.
 pub(super) struct AxfrSequence {
@@ -24,7 +26,7 @@ impl AxfrSequence {
 
         let answer_count = message.answers.len();
         for (index, record) in message.answers.iter().enumerate() {
-            if self.record_count >= MAX_AXFR_RECORDS {
+            if self.record_count >= ZONE_RECORDS {
                 return Err("AXFR response has too many records".to_string());
             }
             if self.record_count == 0

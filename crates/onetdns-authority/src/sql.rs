@@ -7,6 +7,7 @@ use std::sync::{Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 
+use crate::budget::SourceZones;
 use crate::source::parse_source_zone;
 use crate::{Zone, ZoneStore};
 
@@ -14,11 +15,6 @@ use crate::{Zone, ZoneStore};
 /// than naming each row.
 const MAX_NAMED_ROWS: usize = 256;
 const MAX_NAMED_QUERY: usize = 64 * 1024;
-
-pub(crate) const MAX_ROWS: usize = 100_000;
-/// What the handshake or one query may read from the server, headers included, so it bounds the
-/// message count as well as memory.
-pub(crate) const MAX_READ_BYTES: usize = 512 * 1024 * 1024;
 
 /// A connection that runs a two-column query and returns the rows as text. A result with any other
 /// column count is an error.
@@ -113,7 +109,7 @@ impl RowCache {
         }
 
         let mut next = HashMap::with_capacity(digests.len());
-        let mut zones = Vec::with_capacity(digests.len());
+        let mut zones = SourceZones::default();
         let mut missing_origin = 0usize;
         for (origin, digest) in digests {
             let zone = match rows.get(&origin) {
@@ -124,12 +120,12 @@ impl RowCache {
                 },
             };
             missing_origin += usize::from(origin.is_empty());
-            zones.push(zone.clone());
+            zones.push(zone.clone())?;
             next.insert(origin, Row { digest, zone });
         }
         *rows = next;
         Ok(Loaded {
-            store: ZoneStore::from_iter(zones),
+            store: zones.into_store(),
             missing_origin,
         })
     }
@@ -138,10 +134,11 @@ impl RowCache {
 fn parse_all(dialect: &Dialect, texts: Vec<(String, String)>) -> Result<Loaded, String> {
     let missing_origin = texts.iter().filter(|(origin, _)| origin.is_empty()).count();
     Ok(Loaded {
-        store: texts
-            .iter()
-            .map(|(origin, text)| parse_row(dialect, origin, text))
-            .collect::<Result<_, _>>()?,
+        store: SourceZones::collect(
+            texts
+                .iter()
+                .map(|(origin, text)| parse_row(dialect, origin, text)),
+        )?,
         missing_origin,
     })
 }

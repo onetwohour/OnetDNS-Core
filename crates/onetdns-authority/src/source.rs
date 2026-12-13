@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-const MAX_ZONE_FILE: u64 = 64 * 1024 * 1024;
-const MAX_ZONE_FILES: usize = 100_000;
+
+use crate::budget::{SourceZones, SOURCE_ZONES, ZONE_BYTES};
 
 /// Regular files only: a device or FIFO has no real length, and opening a FIFO blocks.
 pub(crate) fn read_file_limited(path: &Path, max: u64, kind: &str) -> Result<Vec<u8>, String> {
@@ -26,7 +26,7 @@ pub(crate) fn read_file_limited(path: &Path, max: u64, kind: &str) -> Result<Vec
 
 /// Rejects non-UTF-8.
 pub fn read_zone_text(path: &Path) -> Result<String, String> {
-    let bytes = read_file_limited(path, MAX_ZONE_FILE, "zone")?;
+    let bytes = read_file_limited(path, ZONE_BYTES as u64, "zone")?;
     String::from_utf8(bytes).map_err(|_| format!("{}: not valid UTF-8", path.display()))
 }
 
@@ -66,9 +66,8 @@ impl SourceDigest {
         match std::fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(format!("{}: {error}", path.display())),
-            Ok(_) => {
-                read_file_limited(path, MAX_ZONE_FILE, "zone").map(|bytes| Some(Self::of(&bytes)))
-            }
+            Ok(_) => read_file_limited(path, ZONE_BYTES as u64, "zone")
+                .map(|bytes| Some(Self::of(&bytes))),
         }
     }
 }
@@ -93,8 +92,14 @@ pub fn mark_signed(text: &mut String) -> SourceDigest {
 }
 
 /// Every source parses through this, so a zone read twice from the same text is recognized as
-/// unchanged.
+/// unchanged, and no source takes a zone text another would refuse.
 pub fn parse_source_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
+    if text.len() > ZONE_BYTES {
+        return Err(format!(
+            "The zone text exceeds the size limit ({} MiB)",
+            ZONE_BYTES >> 20
+        ));
+    }
     parse_zone(text, default_origin)
         .map(|zone| zone.with_source_digest(SourceDigest::of(text.as_bytes())))
 }
@@ -137,17 +142,14 @@ impl FileZoneSource {
 impl ZoneSource for FileZoneSource {
     /// An empty origin is the root.
     fn load(&self) -> Result<ZoneStore, String> {
-        self.zones
-            .iter()
-            .map(|(origin, path)| {
-                let o = if origin.is_empty() {
-                    "."
-                } else {
-                    origin.as_str()
-                };
-                load_zone_file(path, o)
-            })
-            .collect()
+        SourceZones::collect(self.zones.iter().map(|(origin, path)| {
+            let o = if origin.is_empty() {
+                "."
+            } else {
+                origin.as_str()
+            };
+            load_zone_file(path, o)
+        }))
     }
 
     fn changed_since(&self, last: SystemTime) -> bool {
@@ -194,7 +196,7 @@ impl DirZoneSource {
     }
 
     fn zone_files(&self) -> Result<Vec<PathBuf>, String> {
-        self.zone_files_with_limit(MAX_ZONE_FILES)
+        self.zone_files_with_limit(SOURCE_ZONES)
     }
 
     /// Includes the directory itself, to catch files added or removed.
@@ -214,13 +216,10 @@ impl DirZoneSource {
 impl ZoneSource for DirZoneSource {
     /// The file name without extension is the origin; a directive in the file can override it.
     fn load(&self) -> Result<ZoneStore, String> {
-        self.zone_files()?
-            .iter()
-            .map(|path| {
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(".");
-                load_zone_file(path, stem)
-            })
-            .collect()
+        SourceZones::collect(self.zone_files()?.iter().map(|path| {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(".");
+            load_zone_file(path, stem)
+        }))
     }
 
     /// A failed scan counts as changed; false would never apply changes made while the directory

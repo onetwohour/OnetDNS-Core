@@ -7,11 +7,12 @@ use std::sync::{Arc, OnceLock};
 use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType, Soa};
 
+use super::budget::ZONE_RECORDS;
 use super::layout::{
     build_owner_index, full_record_groups, full_records_for_key, owner_group_end, OwnerIndex,
     RecordLocation, StoredRecord, NAME_EXISTS, NAME_HAS_DNAME, NAME_HAS_WILDCARD,
 };
-use super::{is_subdomain_or_eq, Zone, MAX_ZONE_RECORDS};
+use super::{is_subdomain_or_eq, Zone};
 
 /// Keeps one of each set of records with equal owner, type, class, and data. RFC 2181 says such
 /// duplicates are meaningless and servers should suppress them; kept, they inflate answers, and in
@@ -101,12 +102,12 @@ impl Zone {
             .try_fold(0usize, |total, owner| total.checked_add(owner.len()))
         else {
             return Err(format!(
-                "The zone has more records than allowed ({MAX_ZONE_RECORDS})"
+                "The zone has more records than allowed ({ZONE_RECORDS})"
             ));
         };
-        if total_records > MAX_ZONE_RECORDS {
+        if total_records > ZONE_RECORDS {
             return Err(format!(
-                "The zone has more records than allowed ({MAX_ZONE_RECORDS})"
+                "The zone has more records than allowed ({ZONE_RECORDS})"
             ));
         }
         let mut records = Vec::with_capacity(total_records);
@@ -124,9 +125,9 @@ impl Zone {
         soa_ttl: u32,
         mut full_records: Vec<Record>,
     ) -> Result<Self, String> {
-        if full_records.len() > MAX_ZONE_RECORDS {
+        if full_records.len() > ZONE_RECORDS {
             return Err(format!(
-                "The zone has more records than allowed ({MAX_ZONE_RECORDS})"
+                "The zone has more records than allowed ({ZONE_RECORDS})"
             ));
         }
         if full_records
@@ -266,9 +267,9 @@ impl Zone {
     /// match and one is dropped; a mismatch means the zone changed mid-transfer. Any owner outside
     /// the zone is rejected, so a peer cannot slip foreign names into its zone.
     pub fn from_records(mut records: Vec<Record>) -> Result<Zone, String> {
-        if records.len() > MAX_ZONE_RECORDS {
+        if records.len() > ZONE_RECORDS {
             return Err(format!(
-                "The zone has more records than allowed ({MAX_ZONE_RECORDS})"
+                "The zone has more records than allowed ({ZONE_RECORDS})"
             ));
         }
         let soa_records: Vec<&Record> = records

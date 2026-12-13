@@ -4,13 +4,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_authority::budget::ZONE_BYTES;
 use onetdns_core::poll::{AsSocket, Interest, PollSet};
 
 use super::axfr::{build_axfr_query, AxfrSequence};
 use super::ixfr::{build_ixfr_query, IxfrSequence};
-use super::xfr::{
-    encode_xfr_request, PreparedXfrIo, XfrFrame, MAX_AXFR_MESSAGES, MAX_AXFR_WIRE_BYTES,
-};
+use super::xfr::{encode_xfr_request, PreparedXfrIo, XfrFrame, MAX_AXFR_MESSAGES};
 use super::SecondaryRefreshJob;
 use crate::zones::tsig::TsigKeys;
 
@@ -73,7 +72,7 @@ pub(super) const SECONDARY_XFR_FRAME_OVERHEAD_BYTES: usize =
 
 /// Shared by the response buffers of every transfer in flight.
 const SECONDARY_XFR_BUFFER_BUDGET_BYTES: usize =
-    MAX_AXFR_WIRE_BYTES + MAX_AXFR_MESSAGES * (SECONDARY_XFR_FRAME_OVERHEAD_BYTES - 2);
+    ZONE_BYTES + MAX_AXFR_MESSAGES * (SECONDARY_XFR_FRAME_OVERHEAD_BYTES - 2);
 
 const _: () = assert!(SECONDARY_XFR_BUFFER_BUDGET_BYTES < 65 * 1024 * 1024);
 
@@ -300,7 +299,7 @@ impl PendingSecondaryXfrAdmission {
                             self.wire_bytes.checked_add(2 + length).ok_or_else(|| {
                                 "AXFR transfer size calculation overflowed".to_string()
                             })?;
-                        if wire_bytes > MAX_AXFR_WIRE_BYTES {
+                        if wire_bytes > ZONE_BYTES {
                             return Err("AXFR response exceeds the total size limit".to_string());
                         }
                         let charge = length
