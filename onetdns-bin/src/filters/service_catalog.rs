@@ -50,7 +50,7 @@ pub(crate) fn refresh(
 ) -> Result<bool, String> {
     let response = onetdns_http::get(CATALOG_URL)
         .timeout(FETCH_TIMEOUT)
-        .max_response(2 * MAX_CATALOG_BYTES as u64)
+        .max_body(MAX_CATALOG_BYTES as u64)
         .resolver(resolver.clone())
         .deny_private_targets()
         .stop_on(stop.clone())

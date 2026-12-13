@@ -62,7 +62,7 @@ pub(crate) fn fetch_blocklist(
     let resp = validators
         .apply(onetdns_http::get(url))
         .timeout(Duration::from_secs(120))
-        .max_response(BLOCKLIST_MAX_RESPONSE)
+        .max_body(BLOCKLIST_MAX_RESPONSE)
         .resolver(resolver.clone())
         .deny_private_targets()
         .stop_on(stop.clone())

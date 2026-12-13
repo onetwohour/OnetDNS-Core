@@ -3,150 +3,282 @@
 
 use super::{valid_header_name, HttpError, Resp};
 
-/// Bounds the head a response keeps and what errors quote from a head. Everything else is
-/// bounded by the response limit alone, since each byte is scanned a fixed number of times.
+/// Bounds each part of a response that must arrive whole before it parses: a head, a chunk size
+/// line, the trailers. It also bounds what errors quote from a head.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
-/// A response as it arrives: says when all of it is here, then parses it. Each search resumes
-/// where the last one stopped, so the work stays linear in the response size however the reads
-/// split it.
+/// A response as it arrives. Heads, chunk size lines and trailers are held until they end, then
+/// dropped; body bytes go straight to the body. So a response takes the memory of its body and one
+/// part, and finding where a part ends reads each byte once, however the reads split it.
 pub(super) struct ResponseParser {
-    raw: Vec<u8>,
-    max_response: u64,
-    head: HeadState,
-    /// Positions are relative to the start of the body.
-    chunks: ChunkState,
-}
-
-enum HeadState {
-    Reading(HeadScan),
-    Done(Head),
-}
-
-/// The head being read starts at `start`, and the search for its end resumes at `searched`.
-#[derive(Default)]
-struct HeadScan {
-    start: usize,
-    searched: usize,
-}
-
-/// The final response's head, which spans `start` to the CRLF CRLF before `body_start`.
-#[derive(Clone, Copy)]
-struct Head {
+    max_body: usize,
+    state: State,
+    /// The head, chunk size line or trailers being read.
+    part: Vec<u8>,
+    /// How many bytes of the end of `part` have arrived.
+    matched: usize,
+    received: bool,
     status: u16,
-    start: usize,
-    body_start: usize,
-    framing: Framing,
+    /// The final response's head, without the CRLF CRLF that ends it.
+    head: Vec<u8>,
+    body: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum State {
+    Head,
+    /// Body bytes still to come.
+    Length(usize),
+    ChunkSize,
+    /// Chunk bytes still to come, before the CRLF that ends the chunk.
+    ChunkData(usize),
+    ChunkEnd,
+    Trailers,
+    /// The body ends when the server closes the connection.
+    UntilClose,
+    Done,
+    /// The body of a status other than success reached the limit; the rest is not read.
+    Cut,
 }
 
 /// How the end of the body is found.
-#[derive(Clone, Copy)]
 enum Framing {
     /// 204 and 304 responses.
     Bodyless,
     Length(usize),
     Chunked,
-    /// The body ends when the server closes the connection.
     CloseDelimited,
 }
 
-/// What a chunked body waits for; a search for a line end resumes at `searched`.
-#[derive(Clone, Copy, Debug)]
-enum ChunkState {
-    /// The size line that starts at `line`.
-    Size { line: usize, searched: usize },
-    /// The data and CRLF of a chunk, which end at `end`.
-    Data { end: usize },
-    /// The trailers after the last chunk, which start at `start`.
-    Trailers { start: usize, searched: usize },
-}
-
 impl ResponseParser {
-    pub(super) fn new(max_response: u64) -> Self {
+    pub(super) fn new(max_body: u64) -> Self {
         ResponseParser {
-            raw: Vec::new(),
-            max_response,
-            head: HeadState::Reading(HeadScan::default()),
-            chunks: ChunkState::Size {
-                line: 0,
-                searched: 0,
-            },
+            max_body: usize::try_from(max_body).unwrap_or(usize::MAX),
+            state: State::Head,
+            part: Vec::new(),
+            matched: 0,
+            received: false,
+            status: 0,
+            head: Vec::new(),
+            body: Vec::new(),
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.raw.is_empty()
+        !self.received
     }
 
     /// Adds received bytes and says whether the whole response is here. An error once the
-    /// response is larger than its limit or malformed.
-    pub(super) fn push(&mut self, bytes: &[u8]) -> Result<bool, HttpError> {
-        self.raw.extend_from_slice(bytes);
-        if self.raw.len() as u64 > self.max_response {
-            return Err(HttpError::Protocol(format!(
-                "Response exceeds the size limit of {} MiB",
-                self.max_response / 1024 / 1024
-            )));
-        }
-        let head = match &mut self.head {
-            HeadState::Done(head) => *head,
-            HeadState::Reading(scan) => {
-                let Some(head) = read_head(&self.raw, scan, self.max_response)? else {
-                    return Ok(false);
-                };
-                self.head = HeadState::Done(head);
-                if let Framing::Length(length) = head.framing {
-                    // One allocation of the final size instead of doubling up to twice it.
-                    let limit = usize::try_from(self.max_response).unwrap_or(usize::MAX);
-                    let total = head.body_start.saturating_add(length).min(limit);
-                    self.raw
-                        .try_reserve_exact(total.saturating_sub(self.raw.len()))
-                        .map_err(|_| {
-                            HttpError::Protocol("Not enough memory for the response".into())
-                        })?;
+    /// response is malformed, or a success body is larger than the limit.
+    pub(super) fn push(&mut self, mut input: &[u8]) -> Result<bool, HttpError> {
+        self.received |= !input.is_empty();
+        loop {
+            match self.state {
+                State::Done if input.is_empty() => return Ok(true),
+                State::Done => {
+                    return Err(HttpError::Protocol(
+                        "Data follows the end of the HTTP response".into(),
+                    ))
                 }
-                head
+                State::Cut => return Ok(true),
+                _ if input.is_empty() => return Ok(false),
+                State::Head => {
+                    let too_long = "Response headers exceed the size limit";
+                    if self.read_part(&mut input, b"\r\n\r\n", too_long)? {
+                        self.end_head()?;
+                    }
+                }
+                State::Length(left) => {
+                    let taken = left.min(input.len());
+                    self.state = if taken == left {
+                        State::Done
+                    } else {
+                        State::Length(left - taken)
+                    };
+                    self.add_body(&input[..taken])?;
+                    input = &input[taken..];
+                }
+                State::ChunkSize => {
+                    let too_long = "A chunk size line exceeds the size limit";
+                    if self.read_part(&mut input, b"\r\n", too_long)? {
+                        let size = parse_chunk_size(&self.part)?;
+                        self.part.clear();
+                        self.state = if size == 0 {
+                            // The size line's CRLF begins the CRLF CRLF that ends empty trailers.
+                            self.matched = 2;
+                            State::Trailers
+                        } else {
+                            State::ChunkData(size)
+                        };
+                    }
+                }
+                State::ChunkData(left) => {
+                    let taken = left.min(input.len());
+                    self.state = if taken == left {
+                        State::ChunkEnd
+                    } else {
+                        State::ChunkData(left - taken)
+                    };
+                    self.add_body(&input[..taken])?;
+                    input = &input[taken..];
+                }
+                State::ChunkEnd => {
+                    let taken = (2 - self.part.len()).min(input.len());
+                    self.part.extend_from_slice(&input[..taken]);
+                    input = &input[taken..];
+                    if !b"\r\n".starts_with(&self.part) {
+                        return Err(HttpError::Protocol(
+                            "Chunk data is missing its trailing CRLF".into(),
+                        ));
+                    }
+                    if self.part.len() == 2 {
+                        self.part.clear();
+                        self.state = State::ChunkSize;
+                    }
+                }
+                State::Trailers => {
+                    let too_long = "Chunk trailers exceed the size limit";
+                    if self.read_part(&mut input, b"\r\n\r\n", too_long)? {
+                        if !self.part.is_empty() {
+                            validate_chunk_trailers(&self.part)?;
+                        }
+                        self.part.clear();
+                        self.state = State::Done;
+                    }
+                }
+                State::UntilClose => {
+                    self.add_body(input)?;
+                    input = &[];
+                }
             }
-        };
-        let body = &self.raw[head.body_start..];
-        Ok(match head.framing {
-            Framing::Bodyless => true,
-            Framing::Length(length) => body.len() >= length,
-            Framing::Chunked => chunked_complete(body, &mut self.chunks)?,
-            Framing::CloseDelimited => false,
-        })
+        }
     }
 
     /// The response, once `push` said it is all here or the server closed the connection.
     pub(super) fn finish(self) -> Result<Resp, HttpError> {
-        let HeadState::Done(head) = self.head else {
-            return Err(HttpError::Protocol("No final HTTP response".into()));
-        };
-        let mut body = self.raw;
-        let kept_head = body[head.start..head.body_start - 4].to_vec();
-        let received = body.len() - head.body_start;
-        match head.framing {
-            Framing::Bodyless if received != 0 => {
-                return Err(HttpError::Protocol(
-                    "An HTTP response that must have no body contains data".into(),
-                ))
-            }
-            Framing::Length(expected) if received != expected => {
-                return Err(HttpError::Protocol(format!(
-                    "Content-Length mismatch: expected {expected}, got {received}"
-                )))
-            }
-            Framing::Chunked => decode_chunked(&mut body, head.body_start)?,
-            Framing::Bodyless | Framing::Length(_) | Framing::CloseDelimited => {
-                body.drain(..head.body_start);
+        match self.state {
+            State::Done | State::Cut | State::UntilClose => Ok(Resp {
+                status: self.status,
+                head: self.head,
+                body: self.body,
+            }),
+            State::Head => Err(HttpError::Protocol("No final HTTP response".into())),
+            State::Length(left) => Err(HttpError::Protocol(format!(
+                "Content-Length mismatch: expected {}, got {}",
+                self.body.len() + left,
+                self.body.len()
+            ))),
+            State::ChunkSize | State::ChunkData(_) | State::ChunkEnd | State::Trailers => {
+                Err(HttpError::Protocol("The chunked body ended early".into()))
             }
         }
-        Ok(Resp {
-            status: head.status,
-            head: kept_head,
-            body,
-        })
     }
+
+    /// Moves input into `part` up to `end`, which ends the part. True once it has: `part` then
+    /// holds the part without `end`.
+    fn read_part(
+        &mut self,
+        input: &mut &[u8],
+        end: &[u8],
+        too_long: &str,
+    ) -> Result<bool, HttpError> {
+        let bytes = *input;
+        let mut taken = bytes.len();
+        for (index, &byte) in bytes.iter().enumerate() {
+            self.matched = if byte == end[self.matched] {
+                self.matched + 1
+            } else {
+                usize::from(byte == b'\r')
+            };
+            if self.matched == end.len() {
+                taken = index + 1;
+                break;
+            }
+        }
+        // The last `matched` bytes are, or may yet be, the end rather than the part.
+        if self.part.len() + taken > MAX_HEADER_BYTES + self.matched {
+            return Err(HttpError::Protocol(too_long.into()));
+        }
+        self.part.extend_from_slice(&bytes[..taken]);
+        *input = &bytes[taken..];
+        let ended = self.matched == end.len();
+        if ended {
+            self.part
+                .truncate(self.part.len().saturating_sub(end.len()));
+            self.matched = 0;
+        }
+        Ok(ended)
+    }
+
+    /// Reads a head in `part`: a 1xx response is skipped, and the final one sets how its body is
+    /// read. A 1xx response with framing headers is rejected, since honoring them would split one
+    /// response in two.
+    fn end_head(&mut self) -> Result<(), HttpError> {
+        let head = std::mem::take(&mut self.part);
+        validate_http_head(&head)?;
+        let mut lines = head.split(|&byte| byte == b'\n');
+        let status = parse_status(trim_cr(lines.next().unwrap_or_default()))?;
+        if status == 101 {
+            return Err(HttpError::Protocol(
+                "HTTP protocol switch responses are not supported".into(),
+            ));
+        }
+        let fields = lines.map(parse_header_line);
+        if (100..200).contains(&status) {
+            for field in fields {
+                if is_framing(field?.0) {
+                    return Err(HttpError::Protocol(
+                        "Informational responses cannot use body framing headers".into(),
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        self.state = match body_framing(status, fields)? {
+            Framing::Bodyless | Framing::Length(0) => State::Done,
+            Framing::Length(length) => {
+                if is_success(status) && length > self.max_body {
+                    return Err(body_too_large(self.max_body));
+                }
+                // One allocation of the final size instead of doubling up to twice it.
+                self.body
+                    .try_reserve_exact(length.min(self.max_body))
+                    .map_err(|_| {
+                        HttpError::Protocol("Not enough memory for the response".into())
+                    })?;
+                State::Length(length)
+            }
+            Framing::Chunked => State::ChunkSize,
+            Framing::CloseDelimited => State::UntilClose,
+        };
+        self.status = status;
+        self.head = head;
+        Ok(())
+    }
+
+    /// The caller acts on a success body, so one past the limit is an error. The body of any other
+    /// status only explains it, so the body ends at the limit.
+    fn add_body(&mut self, bytes: &[u8]) -> Result<(), HttpError> {
+        let room = self.max_body - self.body.len();
+        if bytes.len() > room {
+            if is_success(self.status) {
+                return Err(body_too_large(self.max_body));
+            }
+            self.state = State::Cut;
+        }
+        self.body.extend_from_slice(&bytes[..bytes.len().min(room)]);
+        Ok(())
+    }
+}
+
+fn is_success(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
+fn body_too_large(max_body: usize) -> HttpError {
+    HttpError::Protocol(format!(
+        "The response body exceeds the limit of {max_body} bytes"
+    ))
 }
 
 /// The value of the first field named `name`, matched case-insensitively, in a head that `push`
@@ -159,65 +291,11 @@ pub(super) fn field<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value)
 }
 
-/// Reads on to the head of the final response, past any 1xx responses. `None` while the head is
-/// still arriving. A 1xx response with framing headers is rejected, since honoring them would
-/// split one response in two.
-fn read_head(
-    raw: &[u8],
-    scan: &mut HeadScan,
-    max_response: u64,
-) -> Result<Option<Head>, HttpError> {
-    loop {
-        let Some(end) = find_from(raw, scan.start, &mut scan.searched, b"\r\n\r\n") else {
-            // The last three bytes may begin the CRLF CRLF after a head of the largest size.
-            if raw.len() - scan.start > MAX_HEADER_BYTES + 3 {
-                return Err(HttpError::Protocol(
-                    "Response headers exceed the size limit".into(),
-                ));
-            }
-            return Ok(None);
-        };
-        let head = &raw[scan.start..end];
-        if head.len() > MAX_HEADER_BYTES {
-            return Err(HttpError::Protocol(
-                "Response headers exceed the size limit".into(),
-            ));
-        }
-        validate_http_head(head)?;
-        let mut lines = head.split(|&byte| byte == b'\n');
-        let status = parse_status(trim_cr(lines.next().unwrap_or_default()))?;
-        if status == 101 {
-            return Err(HttpError::Protocol(
-                "HTTP protocol switch responses are not supported".into(),
-            ));
-        }
-        let body_start = end + 4;
-        let fields = lines.map(parse_header_line);
-        if !(100..200).contains(&status) {
-            return Ok(Some(Head {
-                status,
-                start: scan.start,
-                body_start,
-                framing: body_framing(status, fields, max_response)?,
-            }));
-        }
-        for field in fields {
-            if is_framing(field?.0) {
-                return Err(HttpError::Protocol(
-                    "Informational responses cannot use body framing headers".into(),
-                ));
-            }
-        }
-        scan.start = body_start;
-    }
-}
-
 /// Rejects Content-Length together with chunked encoding, and conflicting lengths: devices
 /// disagree on which to trust and split the response differently.
 fn body_framing<'a>(
     status: u16,
     fields: impl Iterator<Item = Result<(&'a str, &'a str), HttpError>>,
-    max_response: u64,
 ) -> Result<Framing, HttpError> {
     let mut chunked = false;
     let mut length = None::<usize>;
@@ -238,12 +316,6 @@ fn body_framing<'a>(
             let parsed = value
                 .parse::<usize>()
                 .map_err(|_| HttpError::Protocol("Invalid Content-Length".into()))?;
-            if parsed as u64 > max_response {
-                return Err(HttpError::Protocol(format!(
-                    "Response exceeds the size limit: Content-Length={parsed}, limit={} MiB",
-                    max_response / 1024 / 1024
-                )));
-            }
             length = Some(parsed);
         }
     }
@@ -321,65 +393,6 @@ fn parse_header_line(line: &[u8]) -> Result<(&str, &str), HttpError> {
     Ok((name, value))
 }
 
-/// Whether the whole chunked body is here: every chunk, the last chunk and its trailers.
-fn chunked_complete(data: &[u8], state: &mut ChunkState) -> Result<bool, HttpError> {
-    loop {
-        *state = match state {
-            ChunkState::Size { line, searched } => {
-                let line = *line;
-                let Some(eol) = find_from(data, line, searched, b"\r\n") else {
-                    return Ok(false);
-                };
-                let size = parse_chunk_size(&data[line..eol])?;
-                let start = eol + 2;
-                if size == 0 {
-                    ChunkState::Trailers {
-                        start,
-                        searched: start,
-                    }
-                } else {
-                    let end = start
-                        .checked_add(size)
-                        .and_then(|value| value.checked_add(2))
-                        .ok_or_else(|| {
-                            HttpError::Protocol("Chunk size calculation overflowed".into())
-                        })?;
-                    ChunkState::Data { end }
-                }
-            }
-            ChunkState::Data { end } => {
-                let end = *end;
-                if data.len() < end {
-                    return Ok(false);
-                }
-                if data[end - 2..end] != *b"\r\n" {
-                    return Err(HttpError::Protocol(
-                        "Chunk data is missing its trailing CRLF".into(),
-                    ));
-                }
-                ChunkState::Size {
-                    line: end,
-                    searched: end,
-                }
-            }
-            ChunkState::Trailers { start, searched } => {
-                let start = *start;
-                if data.len() < start + 2 {
-                    return Ok(false);
-                }
-                if data[start..start + 2] == *b"\r\n" {
-                    return Ok(true);
-                }
-                let Some(end) = find_from(data, start, searched, b"\r\n\r\n") else {
-                    return Ok(false);
-                };
-                validate_chunk_trailers(&data[start..end])?;
-                return Ok(true);
-            }
-        };
-    }
-}
-
 fn parse_status(line: &[u8]) -> Result<u16, HttpError> {
     let s = std::str::from_utf8(line)
         .map_err(|_| HttpError::Protocol("Status line encoding".into()))?;
@@ -403,49 +416,6 @@ fn parse_status(line: &[u8]) -> Result<u16, HttpError> {
         .filter(|code| (100..=599).contains(code))
         .ok_or_else(|| HttpError::Protocol(format!("Could not parse the status code: {s}")))?;
     Ok(code)
-}
-
-/// Decodes the chunked body that starts at `start` and leaves only the decoded body in `data`.
-/// Each chunk moves down over the bytes before it, so no second buffer is needed.
-fn decode_chunked(data: &mut Vec<u8>, start: usize) -> Result<(), HttpError> {
-    let (mut read, mut write) = (start, 0);
-    loop {
-        let rest = &data[read..];
-        let eol = find(rest, b"\r\n")
-            .ok_or_else(|| HttpError::Protocol("Chunk size line is missing".into()))?;
-        let size = parse_chunk_size(&rest[..eol])?;
-        let rest = &rest[eol + 2..];
-        if size == 0 {
-            if rest != b"\r\n" {
-                let end = find(rest, b"\r\n\r\n").ok_or_else(|| {
-                    HttpError::Protocol("Could not find the end of the chunk trailer".into())
-                })?;
-                if end + 4 != rest.len() {
-                    return Err(HttpError::Protocol(
-                        "Extra data after the chunked body".into(),
-                    ));
-                }
-                validate_chunk_trailers(&rest[..end])?;
-            }
-            data.truncate(write);
-            return Ok(());
-        }
-        let chunk_end = size
-            .checked_add(2)
-            .ok_or_else(|| HttpError::Protocol("Chunk size calculation overflowed".into()))?;
-        if rest.len() < chunk_end {
-            return Err(HttpError::Protocol("Chunk data is truncated".into()));
-        }
-        if rest[size..chunk_end] != *b"\r\n" {
-            return Err(HttpError::Protocol(
-                "Chunk data is missing its trailing CRLF".into(),
-            ));
-        }
-        let chunk = read + eol + 2;
-        data.copy_within(chunk..chunk + size, write);
-        write += size;
-        read = chunk + chunk_end;
-    }
 }
 
 fn parse_chunk_size(line: &[u8]) -> Result<usize, HttpError> {
@@ -482,24 +452,6 @@ fn validate_chunk_trailers(trailers: &[u8]) -> Result<(), HttpError> {
     Ok(())
 }
 
-/// Finds `needle` at or after `from`, resuming a search that found nothing before `searched`; on
-/// another miss, `searched` moves to the end.
-fn find_from(hay: &[u8], from: usize, searched: &mut usize, needle: &[u8]) -> Option<usize> {
-    let start = searched.saturating_sub(needle.len() - 1).max(from);
-    let found = find(&hay[start..], needle).map(|at| start + at);
-    if found.is_none() {
-        *searched = hay.len();
-    }
-    found
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
-}
-
 fn trim_cr(line: &[u8]) -> &[u8] {
     match line.strip_suffix(b"\r") {
         Some(l) => l,
@@ -511,8 +463,8 @@ fn trim_cr(line: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
 
-    fn response_is_complete(raw: &[u8], max_response: u64) -> Result<bool, HttpError> {
-        ResponseParser::new(max_response).push(raw)
+    fn response_is_complete(raw: &[u8], max_body: u64) -> Result<bool, HttpError> {
+        ResponseParser::new(max_body).push(raw)
     }
 
     /// Parses `raw` as a response that arrived in one read before the server closed.
@@ -543,6 +495,10 @@ mod tests {
         assert!(parse_response(b"HTTP/2 200 OK\r\nContent-Length: 0\r\n\r\n").is_err());
         assert!(parse_response(b"HTTP/1.1 200 OK\r\n Folded: x\r\n\r\n").is_err());
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc").is_err());
+        assert!(parse_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n"
+        )
+        .is_err());
         for raw in [
             b"HTTP/1.1\t200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
             b"HTTP/1.1 200 OK\r\nContent-Length : 0\r\n\r\n".as_slice(),
@@ -551,6 +507,11 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".as_slice(),
             b"HTTP/1.1 200 OK\r\nContent-Length: +0\r\n\r\n".as_slice(),
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 2\r\nok\r\n0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nokAB2\r\nok\r\n0\r\n\r\n"
+                .as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokX".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nX"
                 .as_slice(),
         ] {
             assert!(response_is_complete(raw, 1024).is_err(), "{raw:?}");
@@ -578,57 +539,38 @@ mod tests {
     }
 
     #[test]
-    fn chunked_completion_resumes_after_the_last_complete_chunk() {
-        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let mut parser = ResponseParser::new(1024 * 1024);
-        assert!(!parser.push(head).unwrap());
-
+    fn chunk_framing_is_dropped_as_it_arrives() {
+        let mut parser = ResponseParser::new(4096);
+        assert!(!parser
+            .push(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap());
         for _ in 0..4096 {
-            assert!(!parser.push(b"1\r\nx\r\n").unwrap());
-            let body = parser.raw.len() - head.len();
+            assert!(!parser.push(b"1;e=1\r\nx\r\n").unwrap());
             assert!(
-                matches!(parser.chunks, ChunkState::Size { line, .. } if line == body),
-                "{:?}",
-                parser.chunks
+                parser.part.is_empty(),
+                "다 읽은 청크의 프레이밍이 남았습니다"
             );
         }
-
         assert!(parser.push(b"0\r\n\r\n").unwrap());
+        assert_eq!(parser.finish().unwrap().body, [b'x'; 4096]);
     }
 
     #[test]
-    fn heads_arriving_a_byte_at_a_time_are_searched_once() {
-        let raw = b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
-        let mut parser = ResponseParser::new(1024);
+    fn a_response_arriving_a_byte_at_a_time_parses() {
+        let raw = b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\nWiki\r\n0\r\nX-T: v\r\n\r\n";
+        let mut parser = ResponseParser::new(4);
         for byte in &raw[..raw.len() - 1] {
             assert!(!parser.push(&[*byte]).unwrap());
-            let HeadState::Reading(scan) = &parser.head else {
-                panic!("헤더가 다 오기 전에 끝났다고 판단했습니다");
-            };
-            assert_eq!(scan.searched, parser.raw.len());
-        }
-        assert!(!parser.push(b"\n").unwrap());
-        assert!(matches!(parser.head, HeadState::Done(_)));
-    }
-
-    #[test]
-    fn chunk_lines_arriving_a_byte_at_a_time_are_searched_once() {
-        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let mut parser = ResponseParser::new(1024);
-        assert!(!parser.push(head).unwrap());
-        for byte in b"4;ext=1\r\nWiki\r\n0\r\nX-T: v\r\n\r" {
-            assert!(!parser.push(&[*byte]).unwrap());
-            if let ChunkState::Size { searched, .. } | ChunkState::Trailers { searched, .. } =
-                parser.chunks
-            {
-                assert!(
-                    searched + 1 >= parser.raw.len() - head.len(),
-                    "{:?}",
-                    parser.chunks
-                );
-            }
         }
         assert!(parser.push(b"\n").unwrap());
+        let response = parser.finish().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"Wiki");
+        assert_eq!(
+            response.header("link"),
+            None,
+            "중간 응답의 헤더를 남겼습니다"
+        );
     }
 
     #[test]
@@ -636,19 +578,27 @@ mod tests {
         let mut head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: ".to_vec();
         head.resize(MAX_HEADER_BYTES, b'v');
 
-        let mut parser = ResponseParser::new(1 << 20);
+        let mut parser = ResponseParser::new(2);
         assert!(!parser.push(&head).unwrap());
         assert!(!parser.push(b"\r\n\r").unwrap());
         assert!(parser.push(b"\nok").unwrap());
         assert_eq!(parser.finish().unwrap().body, b"ok");
 
-        let mut parser = ResponseParser::new(1 << 20);
+        let mut parser = ResponseParser::new(2);
         assert!(!parser.push(&head).unwrap());
         assert!(parser.push(b"v\r\n\r\n").is_err(), "한 바이트 넘는 헤더");
+
+        head.push(b'v');
+        assert!(
+            ResponseParser::new(2).push(&head).is_err(),
+            "끝이 오기 전이라도 한 바이트 넘은 헤더는 거부해야 합니다"
+        );
     }
 
     #[test]
-    fn only_the_head_size_is_limited() {
+    /// What must arrive whole is bounded one part at a time; how many interim responses, header
+    /// fields and chunks a response has is not, and neither counts toward the body.
+    fn each_part_held_whole_is_bounded() {
         let mut raw = Vec::new();
         for _ in 0..20 {
             raw.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -662,10 +612,10 @@ mod tests {
         raw.extend_from_slice(b"\r\n\r\n2;");
         raw.resize(raw.len() + 20_000, b'e');
         raw.extend_from_slice(b"\r\nok\r\n0\r\nX-Trailer: ");
-        raw.resize(raw.len() + 2 * MAX_HEADER_BYTES, b't');
+        raw.resize(raw.len() + 20_000, b't');
         raw.extend_from_slice(b"\r\n\r\n");
 
-        let mut parser = ResponseParser::new(1 << 20);
+        let mut parser = ResponseParser::new(2);
         assert!(parser.push(&raw).unwrap());
         let response = parser.finish().unwrap();
         assert_eq!(response.header("x-999").as_deref(), Some("v"));
@@ -674,6 +624,58 @@ mod tests {
             Some(20_000)
         );
         assert_eq!(response.body, b"ok");
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice();
+        let filler = vec![b'e'; MAX_HEADER_BYTES];
+        let size_line = [
+            chunked,
+            b"2;".as_slice(),
+            filler.as_slice(),
+            b"\r\nok\r\n0\r\n\r\n".as_slice(),
+        ]
+        .concat();
+        assert!(
+            ResponseParser::new(2).push(&size_line).is_err(),
+            "긴 청크 크기 줄"
+        );
+        let trailers = [
+            chunked,
+            b"2\r\nok\r\n0\r\nX: ".as_slice(),
+            filler.as_slice(),
+            b"\r\n\r\n".as_slice(),
+        ]
+        .concat();
+        assert!(
+            ResponseParser::new(2).push(&trailers).is_err(),
+            "긴 트레일러"
+        );
+    }
+
+    #[test]
+    /// The caller acts on a success body, so one past the limit fails. Any other status's body only
+    /// explains the status, so it ends at the limit; a redirect or a 404 page never fails the call.
+    fn only_a_success_body_past_the_limit_fails() {
+        for framing in [
+            "Content-Length: 5\r\n\r\nhello",
+            "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            "\r\nhello",
+        ] {
+            let success = format!("HTTP/1.1 200 OK\r\n{framing}");
+            let mut parser = ResponseParser::new(5);
+            parser.push(success.as_bytes()).unwrap();
+            assert_eq!(parser.finish().unwrap().body, b"hello", "{framing}");
+            assert!(
+                ResponseParser::new(4).push(success.as_bytes()).is_err(),
+                "{framing}"
+            );
+
+            for status in ["302 Found", "404 Not Found"] {
+                let other = format!("HTTP/1.1 {status}\r\n{framing}");
+                let mut parser = ResponseParser::new(4);
+                assert!(parser.push(other.as_bytes()).unwrap(), "{status} {framing}");
+                assert_eq!(parser.finish().unwrap().body, b"hell", "{status} {framing}");
+            }
+        }
     }
 
     #[test]

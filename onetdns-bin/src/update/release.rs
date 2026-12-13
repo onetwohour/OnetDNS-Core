@@ -20,9 +20,6 @@ const MAX_LISTING_BYTES: u64 = 4 * 1024 * 1024;
 const SIGNATURE_BYTES: u64 = 64;
 const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
 const EXECUTABLE_TIMEOUT: Duration = Duration::from_secs(600);
-/// Added to response limits: the http client caps all received bytes, not the body, so this leaves
-/// room for headers and chunk markers. The body size is checked separately afterwards.
-const FRAMING_ALLOWANCE: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// A verified release and the executable this binary takes from it.
@@ -121,16 +118,13 @@ fn fetch(
 ) -> Result<Option<Vec<u8>>, String> {
     let response = onetdns_http::get(url)
         .timeout(timeout)
-        .max_response(limit.saturating_add(FRAMING_ALLOWANCE))
+        .max_body(limit)
         .resolver(resolver.clone())
         .deny_private_targets()
         .call()
         .map_err(|error| format!("Could not download {url}: {error}"))?;
     match response.status {
-        200 if response.body.len() as u64 <= limit => Ok(Some(response.body)),
-        200 => Err(format!(
-            "{url} is larger than the {limit} bytes allowed for it"
-        )),
+        200 => Ok(Some(response.body)),
         404 => Ok(None),
         status => Err(format!("{url} answered with HTTP status {status}")),
     }

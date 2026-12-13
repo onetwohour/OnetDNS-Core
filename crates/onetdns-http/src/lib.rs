@@ -18,7 +18,7 @@ use onetdns_tls::{client_handshake, ClientConfig, TlsError, TrustStore};
 use response::ResponseParser;
 use url::{host_header, parse_url, resolve_redirect, same_origin, Scheme, Url};
 
-const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
+const MAX_BODY: u64 = 64 * 1024 * 1024;
 
 const MAX_REDIRECTS: usize = 6;
 /// Resolves host names; the operating system resolver may be this server itself.
@@ -70,7 +70,7 @@ pub struct Req {
     body: Vec<u8>,
     /// Deadline for the whole call, redirects included.
     timeout: Duration,
-    max_response: u64,
+    max_body: u64,
     deny_private_targets: bool,
     /// Without one, only IP-literal and localhost URLs work.
     resolver: Option<HostResolver>,
@@ -85,7 +85,7 @@ impl Req {
             headers: Vec::new(),
             body: Vec::new(),
             timeout: Duration::from_secs(30),
-            max_response: MAX_RESPONSE,
+            max_body: MAX_BODY,
             deny_private_targets: false,
             resolver: None,
             stop: None,
@@ -103,8 +103,10 @@ impl Req {
         self
     }
 
-    pub fn max_response(mut self, bytes: u64) -> Self {
-        self.max_response = bytes.max(1);
+    /// A success body past this fails the call. The body of any other status only explains the
+    /// status, so it is cut here instead.
+    pub fn max_body(mut self, bytes: u64) -> Self {
+        self.max_body = bytes;
         self
     }
 
@@ -232,8 +234,8 @@ fn send_one(req: &Req, deadline: Instant) -> Result<Resp, HttpError> {
     }
     let request = build_request(req, &url)?;
     match url.scheme {
-        Scheme::Http => send_plain(tcp, &request, req.max_response),
-        Scheme::Https => send_tls(&url.host, tcp, &request, req.max_response),
+        Scheme::Http => send_plain(tcp, &request, req.max_body),
+        Scheme::Https => send_tls(&url.host, tcp, &request, req.max_body),
     }
 }
 
@@ -405,10 +407,10 @@ fn build_request(req: &Req, url: &Url) -> Result<Vec<u8>, HttpError> {
     Ok(bytes)
 }
 
-fn send_plain(mut tcp: DeadlineTcp, request: &[u8], max_response: u64) -> Result<Resp, HttpError> {
+fn send_plain(mut tcp: DeadlineTcp, request: &[u8], max_body: u64) -> Result<Resp, HttpError> {
     tcp.write_all(request)
         .map_err(|e| HttpError::Io(e.to_string()))?;
-    let mut response = ResponseParser::new(max_response);
+    let mut response = ResponseParser::new(max_body);
     let mut chunk = [0u8; 16 * 1024];
     loop {
         let read = tcp
@@ -429,7 +431,7 @@ fn send_tls(
     host: &str,
     mut tcp: DeadlineTcp,
     request: &[u8],
-    max_response: u64,
+    max_body: u64,
 ) -> Result<Resp, HttpError> {
     let cfg = ClientConfig {
         server_name: host.to_string(),
@@ -441,7 +443,7 @@ fn send_tls(
     let mut conn = client_handshake(&mut tcp, &cfg).map_err(|e| HttpError::Tls(e.to_string()))?;
     conn.write_app(&mut tcp, request)
         .map_err(|e| HttpError::Tls(e.to_string()))?;
-    let mut response = ResponseParser::new(max_response);
+    let mut response = ResponseParser::new(max_body);
     loop {
         let chunk = match conn.read_app(&mut tcp) {
             Ok(chunk) => chunk,
