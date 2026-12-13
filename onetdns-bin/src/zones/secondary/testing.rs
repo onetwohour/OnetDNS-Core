@@ -37,13 +37,13 @@ fn configured_entry(origin: &str, primary: std::net::SocketAddr, role: XferRole)
 /// Uses the real nonblocking listener; a test-only receive path would test only itself and
 /// leave the real listener's deadlines and checks untested.
 pub(super) fn admitted_xfr(
+    mut admission: SecondaryXfrAdmission,
     address: std::net::SocketAddr,
     origin: &str,
     current: Option<onetdns_authority::Zone>,
     timeout: Duration,
 ) -> Result<PreparedXfrIo, String> {
     let job = SecondaryRefreshJob::new(Arc::new(zone_entry(origin, address)), true);
-    let mut admission = SecondaryXfrAdmission::default();
     admission
         .start(job, 1, current, &Default::default(), timeout)
         .map_err(|error| error.1.clone())?;
@@ -69,7 +69,13 @@ pub(super) fn axfr_fetch(
     origin: &onetdns_proto::Name,
     timeout: Duration,
 ) -> Result<Vec<onetdns_proto::Record>, String> {
-    let io = admitted_xfr(address, &origin.to_ascii_lower(), None, timeout)?;
+    let io = admitted_xfr(
+        SecondaryXfrAdmission::default(),
+        address,
+        &origin.to_ascii_lower(),
+        None,
+        timeout,
+    )?;
     axfr_fetch_prepared(origin, None, io)
 }
 

@@ -9,7 +9,7 @@ use onetdns_core::poll::{AsSocket, Interest, PollSet};
 
 use super::axfr::{build_axfr_query, AxfrSequence};
 use super::ixfr::{build_ixfr_query, IxfrSequence};
-use super::xfr::{encode_xfr_request, PreparedXfrIo, XfrFrame, MAX_AXFR_MESSAGES};
+use super::xfr::{encode_xfr_request, PreparedXfrIo, XfrFrame};
 use super::SecondaryRefreshJob;
 use crate::zones::tsig::TsigKeys;
 
@@ -66,15 +66,9 @@ impl XfrProgressDeadline {
 /// thread.
 pub(super) const SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT: usize = 64;
 
-/// Conservative per-frame bookkeeping outside the payload.
-pub(super) const SECONDARY_XFR_FRAME_OVERHEAD_BYTES: usize =
-    2 + 2 * std::mem::size_of::<Box<[u8]>>();
-
-/// Shared by the response buffers of every transfer in flight.
-const SECONDARY_XFR_BUFFER_BUDGET_BYTES: usize =
-    ZONE_BYTES + MAX_AXFR_MESSAGES * (SECONDARY_XFR_FRAME_OVERHEAD_BYTES - 2);
-
-const _: () = assert!(SECONDARY_XFR_BUFFER_BUDGET_BYTES < 65 * 1024 * 1024);
+/// What a frame holds besides its message: its slot in the frame list, counted twice because the
+/// list grows by doubling and may have twice the slots it fills.
+pub(super) const SECONDARY_XFR_FRAME_OVERHEAD_BYTES: usize = 2 * size_of::<XfrFrame>();
 
 /// Frames one connection finishes in a round, so the connections share the task. A frame holds at
 /// most 64 KiB, so this also bounds the bytes.
@@ -115,15 +109,19 @@ pub(super) struct XfrBufferReservation {
 }
 
 impl XfrBufferReservation {
-    /// Only within the global limit.
-    pub(super) fn try_grow(&mut self, additional: usize) -> bool {
+    /// Fails when this transfer alone would pass the limit, which no retry fixes, or when the
+    /// transfers in flight together would.
+    pub(super) fn try_grow(&mut self, additional: usize) -> Result<(), String> {
+        if self.bytes.saturating_add(additional) > self.budget.limit {
+            return Err("AXFR response exceeds the total size limit".to_string());
+        }
         let mut used = self.budget.used.load(std::sync::atomic::Ordering::Acquire);
         loop {
-            let Some(next) = used.checked_add(additional) else {
-                return false;
-            };
+            let next = used.saturating_add(additional);
             if next > self.budget.limit {
-                return false;
+                return Err(
+                    "Concurrent XFR response buffers reached the total memory limit".to_string(),
+                );
             }
             match self.budget.used.compare_exchange_weak(
                 used,
@@ -133,7 +131,7 @@ impl XfrBufferReservation {
             ) {
                 Ok(_) => {
                     self.bytes += additional;
-                    return true;
+                    return Ok(());
                 }
                 Err(actual) => used = actual,
             }
@@ -183,8 +181,6 @@ struct PendingSecondaryXfrAdmission {
     messages: Vec<XfrFrame>,
     boundary: SecondaryXfrBoundary,
     reservation: XfrBufferReservation,
-    /// Includes the length prefixes.
-    wire_bytes: usize,
     progress_deadline: XfrProgressDeadline,
     /// Since the last progress.
     idle_deadline: Instant,
@@ -203,6 +199,8 @@ pub(super) struct PreparedSecondaryXfr {
 
 pub(super) struct SecondaryXfrAdmission {
     pending: Vec<PendingSecondaryXfrAdmission>,
+    /// One zone's budget, shared by the frames of every transfer in flight. A single transfer may
+    /// hold all of it, and no more.
     budget: Arc<XfrBufferBudget>,
     /// Which connections `poll` advances, so a round costs one call for those with nothing to do.
     ready: PollSet,
@@ -292,28 +290,8 @@ impl PendingSecondaryXfrAdmission {
                         if length == 0 {
                             return Err("XFR response frame length is zero".to_string());
                         }
-                        if self.messages.len() >= MAX_AXFR_MESSAGES {
-                            return Err("Zone transfer response has no closing SOA".to_string());
-                        }
-                        let wire_bytes =
-                            self.wire_bytes.checked_add(2 + length).ok_or_else(|| {
-                                "AXFR transfer size calculation overflowed".to_string()
-                            })?;
-                        if wire_bytes > ZONE_BYTES {
-                            return Err("AXFR response exceeds the total size limit".to_string());
-                        }
-                        let charge = length
-                            .checked_add(SECONDARY_XFR_FRAME_OVERHEAD_BYTES)
-                            .ok_or_else(|| {
-                                "XFR response buffer size calculation overflowed".to_string()
-                            })?;
-                        if !self.reservation.try_grow(charge) {
-                            return Err(
-                                "Concurrent XFR response buffers reached the total memory limit"
-                                    .to_string(),
-                            );
-                        }
-                        self.wire_bytes = wire_bytes;
+                        self.reservation
+                            .try_grow(length + SECONDARY_XFR_FRAME_OVERHEAD_BYTES)?;
                         self.state = SecondaryXfrAdmissionState::ReadingMessage {
                             bytes: vec![0; length],
                             offset: 0,
@@ -421,7 +399,7 @@ impl Default for SecondaryXfrAdmission {
     fn default() -> Self {
         Self {
             pending: Vec::new(),
-            budget: Arc::new(XfrBufferBudget::new(SECONDARY_XFR_BUFFER_BUDGET_BYTES)),
+            budget: Arc::new(XfrBufferBudget::new(ZONE_BYTES)),
             ready: PollSet::default(),
         }
     }
@@ -522,7 +500,6 @@ impl SecondaryXfrAdmission {
             messages: Vec::new(),
             boundary,
             reservation: self.budget.reservation(),
-            wire_bytes: 0,
             progress_deadline: XfrProgressDeadline::new(now, timeout),
             // Connecting has no bytes to credit, so the base total time applies; after connecting,
             // each read or write moves a short no-progress deadline.

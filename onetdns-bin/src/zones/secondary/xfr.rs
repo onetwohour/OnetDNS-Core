@@ -3,8 +3,6 @@
 
 use onetdns_core::unix_now;
 
-pub(super) const MAX_AXFR_MESSAGES: usize = 10_000;
-
 /// Kept to verify the response's TSIG.
 pub(super) struct EncodedXfrRequest {
     pub(super) query: onetdns_proto::Message,
@@ -55,13 +53,11 @@ pub(super) fn xfr_exchange_prepared(
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
     mut accept: impl FnMut(&onetdns_proto::Message) -> Result<bool, String>,
 ) -> Result<(), String> {
-    let mut transferred_bytes = 0usize;
     let mut previous_mac = prepared.request_mac;
     for (message_index, frame) in prepared.messages.into_iter().enumerate() {
         if accept_xfr_message(
             &prepared.query,
             &mut previous_mac,
-            &mut transferred_bytes,
             message_index,
             &frame,
             tsig,
@@ -73,28 +69,17 @@ pub(super) fn xfr_exchange_prepared(
     Err("Zone transfer response has no closing SOA".to_string())
 }
 
-/// Checks one frame's size, TSIG, and envelope, then hands it to the content consumer.
-#[allow(clippy::too_many_arguments)]
+/// Checks one frame's TSIG and envelope, then hands it to the content consumer. The receiver has
+/// already bounded the frames.
 fn accept_xfr_message(
     query: &onetdns_proto::Message,
     previous_mac: &mut Option<Vec<u8>>,
-    transferred_bytes: &mut usize,
     message_index: usize,
     frame: &XfrFrame,
     tsig: Option<&onetdns_dnssec::tsig::TsigKey>,
     accept: &mut impl FnMut(&onetdns_proto::Message) -> Result<bool, String>,
 ) -> Result<bool, String> {
     let buffer = &*frame.wire;
-    if message_index >= MAX_AXFR_MESSAGES {
-        return Err("Zone transfer response has no closing SOA".to_string());
-    }
-    *transferred_bytes = transferred_bytes
-        .checked_add(2 + buffer.len())
-        .ok_or_else(|| "AXFR transfer size calculation overflowed".to_string())?;
-    if *transferred_bytes > onetdns_authority::budget::ZONE_BYTES {
-        return Err("AXFR response exceeds the total size limit".to_string());
-    }
-
     let stripped_wire;
     let effective = if let Some(key) = tsig {
         let verified = if message_index == 0 {

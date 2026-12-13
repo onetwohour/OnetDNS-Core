@@ -1,6 +1,7 @@
 use super::*;
 use std::time::Duration;
 
+use crate::zones::secondary::admission::SecondaryXfrAdmission;
 use crate::zones::secondary::testing::admitted_xfr;
 
 fn ixfr_fetch(
@@ -9,6 +10,7 @@ fn ixfr_fetch(
     timeout: Duration,
 ) -> Result<IxfrFetchResult, String> {
     let io = admitted_xfr(
+        SecondaryXfrAdmission::default(),
         address,
         &current.origin().to_ascii_lower(),
         Some(current.clone()),

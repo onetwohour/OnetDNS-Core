@@ -194,7 +194,9 @@ fn prepared_xfr_io(
     stream.read_exact(&mut first_message).unwrap();
     let budget = Arc::new(XfrBufferBudget::new(usize::MAX));
     let mut reservation = budget.reservation();
-    assert!(reservation.try_grow(first_message.len() + SECONDARY_XFR_FRAME_OVERHEAD_BYTES));
+    reservation
+        .try_grow(first_message.len() + SECONDARY_XFR_FRAME_OVERHEAD_BYTES)
+        .unwrap();
     (
         PreparedXfrIo {
             query: encoded.query,
