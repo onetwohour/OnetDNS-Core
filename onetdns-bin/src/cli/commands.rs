@@ -256,7 +256,7 @@ pub(crate) fn run_service(action: ServiceAction) -> BoxResult<()> {
 
 pub(crate) fn list_services() -> BoxResult<()> {
     println!("Services that can be blocked:");
-    for service in &onetdns_filter::services::current().services {
+    for service in onetdns_filter::services::current().services() {
         println!("  {:12} {}", service.id, service.name);
     }
     Ok(())

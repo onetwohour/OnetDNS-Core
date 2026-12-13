@@ -312,7 +312,7 @@ impl ControlDeps {
         let blocked = self.filters.service_set.lock_recover().clone();
         let catalog = onetdns_filter::services::current();
         let all: Vec<String> = catalog
-            .services
+            .services()
             .iter()
             .map(|service| {
                 let b = blocked.contains(&service.id);

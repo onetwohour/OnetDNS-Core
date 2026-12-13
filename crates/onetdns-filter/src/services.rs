@@ -29,7 +29,9 @@ impl Service {
 pub struct Catalog {
     /// Raised on every change, so a newer copy replaces an older one.
     pub revision: u64,
-    pub services: Vec<Service>,
+    services: Vec<Service>,
+    /// Positions in `services` in id order, for lookups.
+    by_id: Vec<usize>,
 }
 
 impl Catalog {
@@ -46,24 +48,40 @@ impl Catalog {
             .and_then(Json::as_array)
             .filter(|entries| !entries.is_empty())
             .ok_or("The service catalog lists no services")?;
-        let mut services: Vec<Service> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let service = parse_service(entry)?;
-            if services.iter().any(|seen| seen.id == service.id) {
-                return Err(format!(
-                    "The service catalog lists {} more than once",
-                    service.id
-                ));
-            }
-            services.push(service);
+        let services = entries
+            .iter()
+            .map(parse_service)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut by_id: Vec<usize> = (0..services.len()).collect();
+        by_id.sort_unstable_by(|&a, &b| services[a].id.cmp(&services[b].id));
+        if let Some(pair) = by_id
+            .windows(2)
+            .find(|pair| services[pair[0]].id == services[pair[1]].id)
+        {
+            return Err(format!(
+                "The service catalog lists {} more than once",
+                services[pair[0]].id
+            ));
         }
-        Ok(Self { revision, services })
+        Ok(Self {
+            revision,
+            services,
+            by_id,
+        })
     }
 
+    /// In catalog order.
+    pub fn services(&self) -> &[Service] {
+        &self.services
+    }
+
+    /// Ids are lower case; config may write them in any case.
     pub fn get(&self, id: &str) -> Option<&Service> {
-        self.services
-            .iter()
-            .find(|service| service.id.eq_ignore_ascii_case(id))
+        let id = id.bytes().map(|byte| byte.to_ascii_lowercase());
+        self.by_id
+            .binary_search_by(|&index| self.services[index].id.bytes().cmp(id.clone()))
+            .ok()
+            .map(|found| &self.services[self.by_id[found]])
     }
 
     /// Whether `self` should replace `current`. Config may name any service, so a newer revision
@@ -177,7 +195,7 @@ pub fn adopt(next: Catalog) -> Result<bool, String> {
 mod tests {
     use super::*;
 
-    fn catalog(revision: u64, ids: &[&str]) -> Catalog {
+    fn parse_ids(revision: u64, ids: &[&str]) -> Result<Catalog, String> {
         let services: Vec<String> = ids
             .iter()
             .map(|id| {
@@ -188,7 +206,10 @@ mod tests {
             "{{\"revision\":{revision},\"services\":[{}]}}",
             services.join(",")
         ))
-        .expect("테스트 카탈로그")
+    }
+
+    fn catalog(revision: u64, ids: &[&str]) -> Catalog {
+        parse_ids(revision, ids).expect("테스트 카탈로그")
     }
 
     #[test]
@@ -245,8 +266,26 @@ mod tests {
     }
 
     #[test]
+    fn services_are_found_by_id_in_any_case() {
+        let catalog = catalog(1, &["video", "a", "c2"]);
+        for id in ["video", "VIDEO", "a", "A", "c2", "C2"] {
+            assert!(catalog.get(id).is_some(), "{id} 를 찾아야 합니다");
+        }
+        for id in ["", "b", "c", "video2"] {
+            assert!(catalog.get(id).is_none(), "{id} 는 없어야 합니다");
+        }
+        let ids: Vec<&str> = catalog.services().iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["video", "a", "c2"],
+            "목록은 카탈로그 순서를 지켜야 합니다"
+        );
+    }
+
+    #[test]
     fn duplicate_ids_are_rejected() {
         let duplicate = "{\"revision\":1,\"services\":[{\"id\":\"a\",\"name\":\"A\",\"group\":\"other\",\"domains\":[\"a.example\"]},{\"id\":\"a\",\"name\":\"A\",\"group\":\"other\",\"domains\":[\"b.example\"]}]}";
         assert!(Catalog::parse(duplicate).is_err());
+        assert!(parse_ids(1, &["a", "b", "a"]).is_err());
     }
 }
