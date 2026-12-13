@@ -10,8 +10,8 @@ use super::oblivious::{route_oblivious, route_ohttp, Oblivious, ObliviousHttp, R
 use super::target::{get_dns_param, match_doh_path};
 use super::web::{h2_serves_dns, web_reply, web_request, Web};
 use super::{
-    AppResponse, DohAnswer, HttpReply, Media, ALLOWED_METHODS, MAX_H2_RESPONSE, STATUS_BAD_GATEWAY,
-    STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
+    AppResponse, DohAnswer, DohCacheControl, HttpReply, Media, ALLOWED_METHODS, MAX_H2_RESPONSE,
+    STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
 use crate::frame::{self, error_code, flags, frame_type, settings, DEFAULT_MAX_FRAME};
 use crate::hpack::{self, Decoder};
@@ -767,7 +767,7 @@ fn queue_response<S: Write>(
                     ("content-type".into(), "application/dns-message".to_string()),
                     (
                         "cache-control".into(),
-                        format!("max-age={}", answer.max_age),
+                        DohCacheControl(answer.max_age).to_string(),
                     ),
                 ],
                 body: answer.body,

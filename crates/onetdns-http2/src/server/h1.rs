@@ -10,8 +10,8 @@ use super::oblivious::{
 use super::target::{get_dns_param, match_doh_path};
 use super::web::serves_dns;
 use super::{
-    find_sub, AppResponse, DohAnswer, HttpReply, Media, ALLOWED_METHODS, MAX_H2_RESPONSE,
-    STATUS_METHOD_NOT_ALLOWED,
+    find_sub, AppResponse, DohAnswer, DohCacheControl, HttpReply, Media, ALLOWED_METHODS,
+    MAX_H2_RESPONSE, STATUS_METHOD_NOT_ALLOWED,
 };
 use crate::H2Error;
 
@@ -306,8 +306,9 @@ where
 
 fn write_h1_response<S: Write>(stream: &mut S, body: &[u8], max_age: u32) -> Result<(), H2Error> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nCache-Control: max-age={max_age}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+        DohCacheControl(max_age)
     );
     stream.write_all(head.as_bytes()).map_err(|_| H2Error::Io)?;
     stream.write_all(body).map_err(|_| H2Error::Io)?;

@@ -887,8 +887,8 @@ fn doh_responses_declare_their_freshness() {
     let decoded = Decoder::new(4096).decode(block).unwrap();
     assert_eq!(
         header(&decoded, b"cache-control"),
-        Some(b"max-age=42".as_slice()),
-        "HTTP/2 응답에 신선도가 없습니다"
+        Some(b"private, max-age=42".as_slice()),
+        "HTTP/2 응답이 공유 캐시를 막고 신선도를 알려야 합니다"
     );
 }
 

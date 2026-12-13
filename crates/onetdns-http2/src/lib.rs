@@ -17,10 +17,10 @@ pub(crate) mod wire;
 pub use client::{H2Client, ObliviousMedia};
 pub use server::{
     serve_doh, serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset,
-    serve_shared_h1_with_deadline_reset, serve_shared_with_deadline_reset, DohAnswer, GatewayReply,
-    Oblivious, ObliviousHttp, ObliviousReply, Web, MAX_ODOH_MESSAGE, MAX_OHTTP_RESPONSE,
-    ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE,
-    OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
+    serve_shared_h1_with_deadline_reset, serve_shared_with_deadline_reset, DohAnswer,
+    DohCacheControl, GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, Web, MAX_ODOH_MESSAGE,
+    MAX_OHTTP_RESPONSE, ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH,
+    OHTTP_KEYS_MEDIA_TYPE, OHTTP_REQUEST_MEDIA_TYPE, OHTTP_RESPONSE_MEDIA_TYPE,
 };
 
 /// Whether a header field follows the HTTP/2 rules: a lowercase name of token characters, and a

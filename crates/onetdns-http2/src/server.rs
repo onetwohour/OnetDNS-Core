@@ -124,6 +124,16 @@ pub struct DohAnswer {
     pub max_age: u32,
 }
 
+/// The Cache-Control of a DoH answer with this max-age. Private, because what this server answers
+/// depends on who asks.
+pub struct DohCacheControl(pub u32);
+
+impl std::fmt::Display for DohCacheControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "private, max-age={}", self.0)
+    }
+}
+
 /// The largest DNS message.
 pub(crate) const MAX_H2_RESPONSE: usize = u16::MAX as usize;
 

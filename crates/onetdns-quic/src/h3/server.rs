@@ -258,7 +258,7 @@ impl H3Connection {
         max_age: u32,
     ) -> Result<(), QuicError> {
         self.maybe_send_control()?;
-        let cache_control = format!("max-age={max_age}");
+        let cache_control = onetdns_http2::DohCacheControl(max_age).to_string();
         let headers: [(&[u8], &[u8]); 3] = [
             (b":status", b"200"),
             (b"content-type", b"application/dns-message"),

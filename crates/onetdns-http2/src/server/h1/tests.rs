@@ -209,8 +209,8 @@ fn doh_responses_declare_their_freshness() {
     let resp = String::from_utf8_lossy(&h1_request(addr, raw)).to_ascii_lowercase();
     server.join().unwrap();
     assert!(
-        resp.contains("cache-control: max-age=137"),
-        "HTTP/1.1 응답에 신선도가 없습니다: {resp}"
+        resp.contains("cache-control: private, max-age=137"),
+        "HTTP/1.1 응답이 공유 캐시를 막고 신선도를 알려야 합니다: {resp}"
     );
 }
 

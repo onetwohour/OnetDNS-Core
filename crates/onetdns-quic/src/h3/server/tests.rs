@@ -204,7 +204,7 @@ fn stopped_critical_stream_is_a_connection_error() {
     while let Some(dg) = client.next_datagram() {
         server.recv_datagram(&dg).unwrap();
     }
-    // A new max-age value goes into the dynamic table, so there is something for the encoder
+    // A new cache-control value goes into the dynamic table, so there is something for the encoder
     // stream.
     assert_eq!(
         server.send_response(id, b"\x00\x00 answer", 4242),
@@ -220,6 +220,40 @@ fn stopped_critical_stream_is_a_connection_error() {
     assert_eq!(
         client.conn_mut().peer_close().map(|close| close.error_code),
         Some(H3Error::ClosedCriticalStream.code())
+    );
+}
+
+#[test]
+/// What this server answers depends on who asks, so a shared cache must not keep a DoH3 answer. A
+/// value the encoder has never sent is a literal, which the static-only decoder reads.
+fn doh3_answers_keep_out_of_shared_caches() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let id = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.take_requests().len(), 1);
+
+    server.send_response(id, b"\x00\x00 answer", 137).unwrap();
+    while let Some(dg) = server.next_datagram() {
+        client.conn_mut().recv_datagram(&dg).unwrap();
+    }
+    let (_, stream, _) = client
+        .conn_mut()
+        .take_readable()
+        .into_iter()
+        .find(|(stream_id, ..)| *stream_id == id)
+        .expect("응답 스트림이 와야 합니다");
+    let (_, section) = crate::h3::frames::parse_frames(&stream)
+        .unwrap()
+        .into_iter()
+        .find(|(frame_type, _)| *frame_type == FRAME_HEADERS)
+        .expect("응답에 HEADERS 프레임이 있어야 합니다");
+    let fields = crate::qpack::decode_field_section(&section).expect("정적 디코더가 읽어야 합니다");
+    assert!(
+        fields.contains(&(b"cache-control".to_vec(), b"private, max-age=137".to_vec())),
+        "HTTP/3 응답이 공유 캐시를 막고 신선도를 알려야 합니다: {fields:?}"
     );
 }
 

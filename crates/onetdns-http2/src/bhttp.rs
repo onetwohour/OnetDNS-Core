@@ -3,8 +3,9 @@
 //! whatever RFC 9292 calls invalid; encoding writes the known-length framing.
 
 use crate::server::{
-    get_dns_param, DohAnswer, Media, ALLOWED_METHODS, MAX_H2_RESPONSE, STATUS_BAD_GATEWAY,
-    STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE,
+    get_dns_param, DohAnswer, DohCacheControl, Media, ALLOWED_METHODS, MAX_H2_RESPONSE,
+    STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
+    STATUS_UNSUPPORTED_MEDIA_TYPE,
 };
 use crate::{token_byte, valid_field_value};
 
@@ -187,7 +188,7 @@ pub fn doh_response(answer: Result<DohAnswer, &'static str>) -> Vec<u8> {
                 ),
                 (
                     b"cache-control".to_vec(),
-                    format!("max-age={}", answer.max_age).into_bytes(),
+                    DohCacheControl(answer.max_age).to_string().into_bytes(),
                 ),
             ],
             content: answer.body,
@@ -715,7 +716,7 @@ mod tests {
         assert_eq!(response.control, Control::Response(200));
         assert_eq!(
             response.fields,
-            vec![DNS, ("cache-control", "max-age=60")]
+            vec![DNS, ("cache-control", "private, max-age=60")]
                 .into_iter()
                 .map(|(name, value)| field(name, value))
                 .collect::<Vec<_>>()
