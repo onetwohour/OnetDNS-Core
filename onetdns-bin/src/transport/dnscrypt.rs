@@ -646,18 +646,23 @@ mod tests {
                         onetdns_proto::Name::from_str(&format!("slow{index}.test")).unwrap(),
                         onetdns_proto::RecordType::A,
                     );
-                    client.resolve(&query).is_ok()
+                    client
+                        .resolve(&query)
+                        .err()
+                        .map(|error| format!("{error:?} after {:?}", started.elapsed()))
                 })
             })
             .collect();
-        let answered = clients
+        let failed: Vec<String> = clients
             .into_iter()
-            .filter_map(|client| client.join().ok())
-            .filter(|answered| *answered)
-            .count();
+            .filter_map(|client| client.join().unwrap())
+            .collect();
         let elapsed = started.elapsed();
         stop.store(true, Ordering::Release);
-        assert_eq!(answered, usize::from(CLIENTS));
+        assert!(
+            failed.is_empty(),
+            "답을 받지 못한 질의가 있습니다: {failed:?}"
+        );
         assert!(
             elapsed < DELAY * 4,
             "업스트림을 기다리는 질의 {CLIENTS}개가 차례로 처리됐습니다: {elapsed:?}"
