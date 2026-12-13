@@ -10,7 +10,9 @@ use onetdns_proto::{Name, RData, Record, RecordType};
 
 use super::Zone;
 
-pub(super) const MAX_OWNER_RECORDS: usize = 4_096;
+/// An ANY answer is built from every record of its owner, and no answer needs more records than a
+/// response can carry.
+pub(super) const MAX_OWNER_RECORDS: usize = onetdns_proto::message::MAX_RESPONSE_RECORDS;
 
 pub(super) const NAME_EXISTS: u8 = 1;
 pub(super) const NAME_HAS_WILDCARD: u8 = 2;

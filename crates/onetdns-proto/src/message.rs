@@ -8,6 +8,16 @@ use crate::rdata::{DnsClass, Record, RecordType};
 use crate::wire::{Reader, Writer, MAX_DNS_WIRE_LEN};
 use crate::ProtoError;
 
+const HEADER_LEN: usize = 12;
+/// The root name, type, and class.
+const MIN_QUESTION_LEN: usize = 5;
+/// The root owner, type, class, TTL, and the length of an empty RDATA.
+const MIN_RECORD_LEN: usize = 11;
+
+/// The most records a response can carry, after its header and the smallest question.
+pub const MAX_RESPONSE_RECORDS: usize =
+    (MAX_DNS_WIRE_LEN - HEADER_LEN - MIN_QUESTION_LEN) / MIN_RECORD_LEN;
+
 /// 12 bits, to hold extended rcodes: the low 4 go in the header, the high 8 in the OPT TTL field. A
 /// newtype rather than an enum, so unknown codes pass through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,8 +154,12 @@ impl Message {
         let mut header = Header::from_flags(id, flags);
 
         let remaining = r.remaining();
-        if qd.saturating_mul(5) > remaining
-            || an.saturating_add(ns).saturating_add(ar).saturating_mul(11) > remaining
+        if qd.saturating_mul(MIN_QUESTION_LEN) > remaining
+            || an
+                .saturating_add(ns)
+                .saturating_add(ar)
+                .saturating_mul(MIN_RECORD_LEN)
+                > remaining
         {
             return Err(ProtoError::Message(
                 "DNS section counts exceed the message length".into(),
@@ -1102,6 +1116,20 @@ mod hardening_tests {
         let wire = vec![0u8; crate::wire::MAX_DNS_WIRE_LEN + 1];
         let error = Message::parse(&wire).unwrap_err();
         assert!(error.to_string().contains("65,535"), "{error}");
+    }
+
+    #[test]
+    fn a_response_holds_max_response_records_of_the_smallest_kind_and_no_more() {
+        let response = |records: usize| {
+            let mut message = Message::query(1, Name::root(), RecordType::NS);
+            message.header.response = true;
+            let smallest = Record::new(Name::root(), 0, crate::RData::Unknown(65_280, Vec::new()));
+            message.answers = vec![smallest; records];
+            message.try_encode()
+        };
+        let full = response(MAX_RESPONSE_RECORDS).unwrap();
+        assert!(full.len() + MIN_RECORD_LEN > MAX_DNS_WIRE_LEN);
+        assert!(response(MAX_RESPONSE_RECORDS + 1).is_err());
     }
 
     #[test]
