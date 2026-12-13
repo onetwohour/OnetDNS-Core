@@ -297,6 +297,11 @@ impl AskingConnection {
         Self { stop, thread }
     }
 
+    /// Whether the connection ended on its own, before `close`.
+    fn ended(&self) -> bool {
+        self.thread.is_finished()
+    }
+
     /// How many answers the connection got.
     fn close(self) -> u64 {
         self.stop.store(true, Ordering::Release);
@@ -392,9 +397,9 @@ fn the_successor_counts_what_the_draining_connections_answer() {
         "실행 중인 세대가 통계를 넘겨야 합니다",
         || stats.metrics.snapshot().total > 0,
     );
-    // Had the statistics left before the connection ended, the answers from here on would go
-    // uncounted.
-    std::thread::sleep(PACE * 5);
+    // The running generation closes the connection before it hands the statistics over. Had they
+    // left first, the connection would go on answering uncounted until it closed.
+    wait_until("실행 중인 세대는 연결을 닫아야 합니다", || asking.ended());
     let answered = asking.close();
     wait_until("통계를 넘긴 세대는 끝나야 합니다", || {
         old.thread.is_finished()
