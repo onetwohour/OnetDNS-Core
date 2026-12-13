@@ -6,7 +6,7 @@ use onetdns_core::MutexExt;
 
 #[test]
 fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     // Read timeout for the notification and its resends; shorter than the resend interval, the
     // read would end before a resend arrives.
     receiver
@@ -83,7 +83,7 @@ fn notify_dispatcher_retries_until_a_matching_ack_arrives() {
 fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
     use onetdns_dnssec::tsig::{self, WireVerification};
 
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     // Read timeout for the notification and its resends; shorter than the resend interval, the
     // read would end before a resend arrives.
     receiver
@@ -165,7 +165,7 @@ fn notify_dispatcher_requires_a_valid_tsig_ack_when_configured() {
 fn a_signed_badtime_refusal_ends_the_notification() {
     use onetdns_dnssec::tsig::{self, WireVerification};
 
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     receiver
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -271,7 +271,7 @@ fn an_ack_is_matched_by_its_header_id_before_its_signature() {
 
 #[test]
 fn a_target_removed_while_its_notification_is_outstanding_is_dropped() {
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let socket = onetdns_core::udp::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket.set_nonblocking(true).unwrap();
     let removed = NotifyRuntimeTarget {
@@ -313,7 +313,7 @@ fn a_target_removed_while_its_notification_is_outstanding_is_dropped() {
 /// resends before collecting acks would send the same notification to a target that already
 /// answered.
 fn notify_round_collects_arrived_acks_before_retransmitting() {
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let socket = onetdns_core::udp::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket.set_nonblocking(true).unwrap();
     let targets = vec![NotifyRuntimeTarget {
@@ -589,7 +589,7 @@ fn notify_sockets_are_open_only_for_families_in_flight() {
 
 #[test]
 fn notify_dispatcher_uses_an_ipv6_socket_for_ipv6_targets() {
-    let Ok(receiver) = std::net::UdpSocket::bind("[::1]:0") else {
+    let Ok(receiver) = onetdns_core::udp::bind((std::net::Ipv6Addr::LOCALHOST, 0)) else {
         return;
     };
     // With zero retransmissions, a missed first notification never comes again, so the timeout
@@ -968,7 +968,7 @@ fn received(receiver: &std::net::UdpSocket, count: usize) -> Vec<String> {
 /// past its delay must open one before sending it.
 #[test]
 fn a_notification_let_in_when_due_goes_out_in_that_round() {
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let targets = [target(&receiver.local_addr().unwrap().to_string())];
     let mut outbox = Outbox::default();
     queue_change(&mut outbox, "due.test", &targets[0], 1, Instant::now());
@@ -996,7 +996,7 @@ fn a_notification_let_in_when_due_goes_out_in_that_round() {
 /// in the same round instead of at the next wake.
 #[test]
 fn a_resend_hands_its_place_on_in_the_same_round() {
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let socket = onetdns_core::udp::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     socket.set_nonblocking(true).unwrap();
     let targets = [target(&receiver.local_addr().unwrap().to_string())];

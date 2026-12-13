@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -786,7 +786,7 @@ fn spawn_signed_zone_holding_its_answer(
 
     let keys_first = Arc::new(AtomicBool::new(false));
     let flag = keys_first.clone();
-    let sock = UdpSocket::bind(format!("{test_ip}:{port}")).unwrap();
+    let sock = onetdns_core::udp::bind((test_glue, port)).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     std::thread::spawn(move || {
         let reply = |req: &Message| {

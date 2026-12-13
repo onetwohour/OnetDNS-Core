@@ -594,7 +594,7 @@ mod tests {
     }
 
     fn sockets_frame() -> Frame {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         frame(SOCKETS, &sockets_bytes(), vec![udp.into(), tcp.into()])
     }
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn messages_off_the_format_are_unreadable() {
-        let udp = || -> Passed { UdpSocket::bind("127.0.0.1:0").unwrap().into() };
+        let udp = || -> Passed { onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into() };
         let entry = "00000001 00 00 04 7f000001 0035 00000000 00 00 00 00";
         let cases = [
             ("payload on a step", frame(2, "00", Vec::new())),
@@ -713,7 +713,7 @@ mod tests {
         let (a, b) = stream_pair();
         let mut sent = Frame::new(RELEASED);
         sent.fds
-            .push(UdpSocket::bind("127.0.0.1:0").unwrap().into());
+            .push(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into());
         send(&a, &sent).unwrap();
         drop(a);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -731,7 +731,7 @@ mod tests {
     fn many_descriptors_arrive_with_their_frame() {
         let (a, b) = stream_pair();
         let sockets: Vec<UdpSocket> = (0..300)
-            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .map(|_| onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap())
             .collect();
         let ports: Vec<u16> = sockets
             .iter()
@@ -743,7 +743,7 @@ mod tests {
         let mut second = Frame::new(RELEASED);
         second
             .fds
-            .push(UdpSocket::bind("127.0.0.1:0").unwrap().into());
+            .push(onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into());
         let sender = std::thread::spawn(move || {
             send(&a, &first).unwrap();
             send(&a, &second).unwrap();

@@ -148,7 +148,6 @@ fn send_status(h3: &mut H3Connection, peer: SocketAddr, stream_id: u64, status: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -247,7 +246,7 @@ mod tests {
     }
 
     fn doh3_query(server: SocketAddr, name: &str, qtype: RecordType) -> Message {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         let cfg = ClientConfig {

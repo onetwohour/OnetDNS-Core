@@ -701,13 +701,12 @@ mod tests {
     /// Runs the real listener loop: correct crypto with a wrong wire layout would still lock out
     /// every client.
     fn dnscrypt_listener_answers_over_a_real_socket() {
-        use std::net::UdpSocket;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
         let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86400);
         let provider_pub = provider.provider_public_key();
-        let server_socket = UdpSocket::bind("127.0.0.1:0").expect("서버 소켓");
+        let server_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("서버 소켓");
         let server_addr = server_socket.local_addr().expect("서버 주소");
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -729,7 +728,7 @@ mod tests {
             )
         });
 
-        let client = UdpSocket::bind("127.0.0.1:0").expect("클라이언트 소켓");
+        let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("클라이언트 소켓");
         client
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .expect("수신 제한 시간");

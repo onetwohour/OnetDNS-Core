@@ -149,7 +149,7 @@ impl ForwardStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+    use std::net::{Ipv4Addr, SocketAddr};
 
     use crate::forwarder::{Forwarder, Strategy};
     use crate::testing::{mock_udp, query};
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn stats_record_failures_on_unreachable_upstream() {
-        let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = blackhole.local_addr().unwrap();
         let fwd = Forwarder::new(vec![addr], Duration::from_millis(80));
         let stats = fwd.stats_handle();

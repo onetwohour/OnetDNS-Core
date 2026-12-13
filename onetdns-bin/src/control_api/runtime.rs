@@ -291,7 +291,6 @@ fn resolve_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
 
     use onetdns_filter::SharedFilter;
 
@@ -321,7 +320,7 @@ mod tests {
     #[test]
     /// Nothing listens on the listen address, so only an answer that stays in the process passes.
     fn resolve_probe_answers_without_a_network_round_trip() {
-        let idle = UdpSocket::bind("127.0.0.1:0")
+        let idle = onetdns_core::udp::bind(([127, 0, 0, 1], 0))
             .unwrap()
             .local_addr()
             .unwrap();
@@ -359,7 +358,7 @@ mod tests {
 
     #[test]
     fn resolve_probe_goes_through_access_control() {
-        let idle = UdpSocket::bind("127.0.0.1:0")
+        let idle = onetdns_core::udp::bind(([127, 0, 0, 1], 0))
             .unwrap()
             .local_addr()
             .unwrap();

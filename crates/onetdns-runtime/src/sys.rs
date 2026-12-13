@@ -385,7 +385,7 @@ mod tests {
     #[test]
     fn fan_out_gives_every_worker_a_socket_round_robin() {
         let groups: Vec<UdpSocket> = (0..2)
-            .map(|_| UdpSocket::bind("127.0.0.1:0").expect("bind"))
+            .map(|_| onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("bind"))
             .collect();
         let ports: Vec<u16> = groups
             .iter()
@@ -416,7 +416,7 @@ mod tests {
                 .expect("flags 줄");
             u32::from_str_radix(value.trim(), 8).expect("8진수 플래그")
         };
-        let udp = UdpSocket::bind("127.0.0.1:0")
+        let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0))
             .and_then(|socket| socket.local_addr())
             .expect("빈 UDP 포트");
         for socket in linux::reuseport_udp(udp, 2).expect("UDP 수신 소켓") {

@@ -52,7 +52,7 @@ fn job(origin: &str, primary: std::net::SocketAddr, notified: bool) -> Secondary
 
 #[test]
 fn queries_wait_for_room_at_their_own_primary_and_notified_zones_go_first() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     silent
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -116,7 +116,7 @@ fn poll_when_due(prober: &mut SecondarySoaProber, until: Instant) -> Vec<Seconda
 /// does not time the round trip (Karn's rule); the answer to one sent once does.
 #[test]
 fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     silent
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -197,7 +197,7 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
 /// a 4s deadline.
 #[test]
 fn an_unanswered_query_is_resent_on_a_doubling_timeout_until_its_deadline() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     silent
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -234,7 +234,7 @@ fn an_unanswered_query_is_resent_on_a_doubling_timeout_until_its_deadline() {
 
 #[test]
 fn a_query_that_cannot_be_sent_fails_at_once_and_takes_no_place() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     silent
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -301,7 +301,7 @@ fn each_answer_opens_the_window_by_one() {
 
 #[test]
 fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     silent
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -331,7 +331,7 @@ fn zones_dropped_while_asked_or_waiting_give_back_their_place() {
 
 #[test]
 fn the_prober_asks_to_be_woken_only_for_work_it_has() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     silent
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
@@ -387,7 +387,7 @@ fn secondary_soa_probe_requires_authority_and_verifies_tsig() {
     use onetdns_dnssec::tsig;
     use onetdns_proto::{DnsClass, Message, RData, Record, RecordType, Soa};
 
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let address = socket.local_addr().unwrap();
     let key = tsig::TsigKey::new(
         onetdns_proto::Name::from_str("secondary-key").unwrap(),
@@ -434,7 +434,7 @@ fn secondary_soa_probe_requires_authority_and_verifies_tsig() {
     );
     server.join().unwrap();
 
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let address = socket.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let mut wire = [0u8; 4096];
@@ -457,7 +457,7 @@ fn probe_signed(
     key: onetdns_dnssec::tsig::TsigKey,
     respond: impl FnOnce(&[u8]) -> Vec<u8> + Send + 'static,
 ) -> Result<u32, String> {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let address = socket.local_addr().unwrap();
     let primary = std::thread::spawn(move || {
         let mut wire = [0u8; 4096];
@@ -529,7 +529,7 @@ fn a_primary_with_a_skewed_clock_fails_the_probe_with_its_time() {
 fn multiplexed_soa_probe_ignores_same_id_wrong_question() {
     use onetdns_proto::{DnsClass, Message, RData, Record, RecordType, Soa};
 
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let address = socket.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let mut wire = [0u8; 4096];

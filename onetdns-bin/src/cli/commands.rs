@@ -305,14 +305,13 @@ pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>
 
 #[cfg(test)]
 mod tests {
-    use std::net::UdpSocket;
 
     use super::*;
 
     #[test]
     /// The defaults are public resolvers, so a query that reaches this upstream read the file.
     fn query_asks_the_upstreams_in_the_config_file() {
-        let upstream = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         upstream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

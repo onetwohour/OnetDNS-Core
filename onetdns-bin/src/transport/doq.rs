@@ -133,7 +133,7 @@ impl QuicService for Doq {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{SocketAddr, UdpSocket};
+    use std::net::SocketAddr;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -245,7 +245,7 @@ mod tests {
         blackout: Duration,
         client_cid: Vec<u8>,
     ) -> Message {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         // The blackout test stops the client's timers, so a lost datagram is never recovered. A
         // socket receive timeout on Windows can drop a response that arrives as it fires, failing
         // the test whatever the server does.
@@ -368,7 +368,7 @@ mod tests {
             TransportParams::server_defaults(),
         )
         .unwrap();
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         sock.set_read_timeout(Some(wait)).unwrap();
         let initial = client
             .next_datagram()
@@ -413,7 +413,7 @@ mod tests {
         )
         .unwrap();
 
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let wait = RecvWait::new(Duration::from_millis(50));
         wait.install(&sock).unwrap();
         let cfg = ClientConfig {
@@ -477,7 +477,7 @@ mod tests {
         )
         .unwrap();
         let server = listener.addr();
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let wait = RecvWait::new(Duration::from_millis(50));
         wait.install(&sock).unwrap();
         let cfg = ClientConfig {

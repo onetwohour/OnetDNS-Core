@@ -1027,7 +1027,7 @@ fn soa_zone(origin: &str, serial: u32, [refresh, retry, expire]: [u32; 3]) -> Zo
 /// counting the zones of other primaries would burst queries at a primary that serves few.
 fn the_window_to_a_primary_counts_the_zones_it_serves() {
     let primary = || {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

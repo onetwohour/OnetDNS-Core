@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "std::net::UdpSocket::bind", reason = "use onetdns_core::udp::bind: on Windows a socket from std's bind fails its next receive after an ICMP error, and port 0 hands out ports in sequence" },
+]

@@ -686,7 +686,7 @@ mod tests {
     use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode, Writer};
     use std::collections::HashSet;
     use std::io::{Read, Write};
-    use std::net::{Ipv4Addr, TcpStream, UdpSocket};
+    use std::net::{Ipv4Addr, TcpStream};
     use std::sync::atomic::AtomicUsize;
     use std::sync::{mpsc, Mutex};
     use std::time::Instant;
@@ -804,7 +804,7 @@ mod tests {
             first_round: Mutex::new(None),
         });
         let server = Server::bind(local(0), handler.clone(), test_cfg()).unwrap();
-        let client = UdpSocket::bind(local(0)).unwrap();
+        let client = onetdns_core::udp::bind(local(0)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
@@ -833,7 +833,7 @@ mod tests {
         let server = Server::bind(local(0), EchoA::new(), test_cfg()).unwrap();
         let addr = server.udp_addr().unwrap();
 
-        let client = UdpSocket::bind(local(0)).unwrap();
+        let client = onetdns_core::udp::bind(local(0)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -865,7 +865,7 @@ mod tests {
         let server = Server::bind(local(0), handler.clone(), cfg).unwrap();
         let addr = server.udp_addr().unwrap();
 
-        let client = UdpSocket::bind(local(0)).unwrap();
+        let client = onetdns_core::udp::bind(local(0)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(250)))
             .unwrap();
@@ -911,11 +911,11 @@ mod tests {
         });
         let server = Server::bind(local(0), handler.clone(), cfg).unwrap();
         let address = server.udp_addr().unwrap();
-        let faulting_client = UdpSocket::bind(local(0)).unwrap();
+        let faulting_client = onetdns_core::udp::bind(local(0)).unwrap();
         faulting_client
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
-        let healthy_client = UdpSocket::bind(local(0)).unwrap();
+        let healthy_client = onetdns_core::udp::bind(local(0)).unwrap();
         healthy_client
             .set_read_timeout(Some(Duration::from_millis(250)))
             .unwrap();
@@ -1012,7 +1012,7 @@ mod tests {
         cfg.udp_reactor = true;
         let server = Server::bind(local(0), handler.clone(), cfg).unwrap();
         let addr = server.udp_addr().unwrap();
-        let client = UdpSocket::bind(local(0)).unwrap();
+        let client = onetdns_core::udp::bind(local(0)).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
@@ -1215,7 +1215,7 @@ mod tests {
         let server = Server::bind(local(0), Arc::new(LargeResponder), test_cfg()).unwrap();
         let query = query_bytes(0x5151, "large.example.com");
 
-        let udp = UdpSocket::bind(local(0)).unwrap();
+        let udp = onetdns_core::udp::bind(local(0)).unwrap();
         udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         udp.send_to(&query, server.udp_addr().unwrap()).unwrap();
         let mut udp_buf = [0u8; 512];
@@ -1301,7 +1301,7 @@ mod tests {
         let mut joins = vec![];
         for t in 0..8u16 {
             joins.push(std::thread::spawn(move || {
-                let client = UdpSocket::bind(local(0)).unwrap();
+                let client = onetdns_core::udp::bind(local(0)).unwrap();
                 client
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
@@ -1339,7 +1339,7 @@ mod tests {
         let udp_server = Server::bind(local(0), EchoA::new(), udp_cfg).unwrap();
         let udp_addr = udp_server.udp_addr().unwrap();
         drop(udp_server);
-        let rebound_udp = UdpSocket::bind(udp_addr).expect("UDP port released on drop");
+        let rebound_udp = onetdns_core::udp::bind(udp_addr).expect("UDP port released on drop");
         drop(rebound_udp);
 
         let mut tcp_cfg = test_cfg();
@@ -1438,7 +1438,7 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
-        drop(UdpSocket::bind(addr).expect("UDP port released on drop"));
+        drop(onetdns_core::udp::bind(addr).expect("UDP port released on drop"));
     }
 
     #[test]

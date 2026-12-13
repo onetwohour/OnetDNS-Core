@@ -1,7 +1,7 @@
 //! Sockets, servers, and DNS clients that the tests of several modules share.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,7 +48,7 @@ pub(crate) fn tcp_udp_test_listeners() -> (
             Err(error) if taken(&error) => continue,
             Err(error) => panic!("테스트용 TCP 소켓을 열지 못했습니다: {error}"),
         };
-        match UdpSocket::bind(address) {
+        match onetdns_core::udp::bind(address) {
             Ok(udp) => return (listener, udp, address),
             Err(error) if taken(&error) => continue,
             Err(error) => panic!("TCP와 함께 쓸 UDP 소켓을 열지 못했습니다: {error}"),
@@ -128,7 +128,7 @@ pub(crate) fn ask_udp_from(
     id: u16,
     name: &str,
 ) -> Result<Ipv4Addr, String> {
-    let client = UdpSocket::bind((source, 0)).map_err(failed_at("바인드"))?;
+    let client = onetdns_core::udp::bind((source, 0)).map_err(failed_at("바인드"))?;
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(failed_at("제한 시간 설정"))?;
@@ -169,7 +169,7 @@ pub(crate) fn dnscrypt_resolver_key(addr: SocketAddr, provider_name: &str) -> Ve
         question.extend_from_slice(label.as_bytes());
     }
     question.extend_from_slice(&[0, 0, 16, 0, 1]);
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();

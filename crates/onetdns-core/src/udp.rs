@@ -14,6 +14,7 @@ pub fn bind(addr: impl Into<SocketAddr>) -> io::Result<UdpSocket> {
 
 /// Opens a UDP socket on a random port, connected to `target`. ICMP errors then belong to that
 /// target, so on Windows too they fail the next receive.
+#[allow(clippy::disallowed_methods)]
 pub fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
     let any: SocketAddr = match target {
         SocketAddr::V4(_) => (std::net::Ipv4Addr::UNSPECIFIED, 0).into(),
@@ -28,6 +29,7 @@ pub fn connect(target: SocketAddr) -> io::Result<UdpSocket> {
 }
 
 /// `dual_stack` is for the unspecified IPv6 address only; see `crate::listen`.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn open(addr: SocketAddr, dual_stack: bool) -> io::Result<UdpSocket> {
     #[cfg(windows)]
     {
@@ -337,7 +339,7 @@ mod tests {
 
     #[test]
     fn port_zero_gets_an_unpredictable_port_over_ipv6() {
-        if UdpSocket::bind("[::1]:0").is_err() {
+        if bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_err() {
             return;
         }
         assert!(ports_in_sequence("::1".parse().unwrap()) < 4);
@@ -345,7 +347,7 @@ mod tests {
 
     #[test]
     fn a_fixed_port_is_kept() {
-        let port = UdpSocket::bind("127.0.0.1:0")
+        let port = bind(([127, 0, 0, 1], 0))
             .unwrap()
             .local_addr()
             .unwrap()
@@ -361,7 +363,7 @@ mod tests {
         server
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let closed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed = bind(([127, 0, 0, 1], 0)).unwrap();
         let closed_addr = closed.local_addr().unwrap();
         drop(closed);
         for _ in 0..3 {
@@ -369,7 +371,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(100));
 
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = bind(([127, 0, 0, 1], 0)).unwrap();
         client
             .send_to(b"query", server.local_addr().unwrap())
             .unwrap();
@@ -437,7 +439,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(40));
 
         let target = socket.local_addr().unwrap();
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = bind(([127, 0, 0, 1], 0)).unwrap();
         let late = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             sender.send_to(b"late", target).unwrap();

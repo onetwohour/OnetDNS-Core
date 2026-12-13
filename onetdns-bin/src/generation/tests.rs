@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use onetdns_core::MutexExt;
@@ -314,7 +314,7 @@ fn occupied_control_listener_fails_before_readiness() {
 
 #[test]
 fn occupied_enabled_tftp_listener_fails_before_readiness() {
-    let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let occupied = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let occupied_addr = occupied.local_addr().unwrap();
     let root = std::env::temp_dir().join(format!(
         "onetdns-tftp-startup-{}-{}",
@@ -571,7 +571,7 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     // If the rollback closed the socket, the address can be bound again.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
-        match UdpSocket::bind(added) {
+        match onetdns_core::udp::bind(added) {
             Ok(_) => break,
             Err(error) => assert!(
                 std::time::Instant::now() < deadline,
@@ -581,7 +581,7 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -620,7 +620,7 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
 fn hot_applied_zones_are_notified() {
     let dns = tcp_udp_test_listeners().2;
     let control = tcp_udp_test_listeners().2;
-    let secondary = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let secondary = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     secondary
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
@@ -763,7 +763,7 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 
     // Family 1 (IPv4), source prefix 24, scope prefix 0, address 192.0.2.
     let subnet = vec![0, 1, 24, 0, 192, 0, 2];
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();

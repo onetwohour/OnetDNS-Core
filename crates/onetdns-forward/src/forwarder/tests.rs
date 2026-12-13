@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 
 use onetdns_proto::{Name, RData, Record, ResponseCode};
 
@@ -29,7 +29,7 @@ fn failover_strategies_share_one_overall_deadline() {
     fn blackholes(count: usize) -> Vec<SocketAddr> {
         (0..count)
             .map(|_| {
-                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
                 let address = socket.local_addr().unwrap();
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 512];
@@ -200,7 +200,7 @@ fn a_larger_client_udp_size_is_not_passed_upstream() {
 
 #[test]
 fn fails_over_to_second_upstream() {
-    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let dead = blackhole.local_addr().unwrap();
 
     std::thread::spawn(move || {
@@ -410,7 +410,7 @@ fn parallel_limit_is_concurrency_not_upstream_selection() {
 
 #[test]
 fn parallel_survives_dead_upstream() {
-    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let dead = blackhole.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -461,7 +461,7 @@ fn e2e_runtime_plus_forwarder() {
     let server = Server::bind(([127, 0, 0, 1], 0).into(), handler, cfg).unwrap();
     let addr = server.udp_addr().unwrap();
 
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();

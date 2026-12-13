@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn only_an_open_unix_stream_socket_is_adopted() {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         for named in ["", "x", "1", &udp.as_raw_fd().to_string(), "1000000"] {
             assert!(adopt(named).is_err(), "{named}");
         }

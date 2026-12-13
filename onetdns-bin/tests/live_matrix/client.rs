@@ -2,7 +2,7 @@
 //! the management API.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,12 +45,7 @@ pub fn describe(answer: &Message) -> String {
 }
 
 pub fn udp_exchange(addr: SocketAddr, request: &Message) -> Result<Message, String> {
-    let bind = if addr.is_ipv6() {
-        "[::1]:0"
-    } else {
-        "127.0.0.1:0"
-    };
-    let socket = UdpSocket::bind(bind).map_err(|e| e.to_string())?;
+    let socket = onetdns_core::udp::bind((probe_source(&addr), 0)).map_err(|e| e.to_string())?;
     socket.connect(addr).map_err(|e| e.to_string())?;
     socket
         .set_read_timeout(Some(ANSWER_TIMEOUT))
@@ -161,7 +156,7 @@ pub fn plain_exchange(
 /// Whether a socket holds `addr`. A closed loopback port refuses at once; a row's ACL or rate
 /// limit may leave the probe unanswered, so silence counts as bound.
 pub fn udp_bound(addr: SocketAddr, packet: &[u8]) -> bool {
-    let Ok(socket) = UdpSocket::bind((probe_source(&addr), 0)) else {
+    let Ok(socket) = onetdns_core::udp::bind((probe_source(&addr), 0)) else {
         return false;
     };
     let mut reply = [0u8; 512];
@@ -178,12 +173,7 @@ pub fn udp_bound(addr: SocketAddr, packet: &[u8]) -> bool {
 
 /// Reads one file by TFTP (RFC 1350), octet mode.
 pub fn tftp_read(server: SocketAddr, file: &str) -> Result<Vec<u8>, String> {
-    let bind = if server.is_ipv6() {
-        "[::1]:0"
-    } else {
-        "127.0.0.1:0"
-    };
-    let socket = UdpSocket::bind(bind).map_err(|e| e.to_string())?;
+    let socket = onetdns_core::udp::bind((probe_source(&server), 0)).map_err(|e| e.to_string())?;
     socket
         .set_read_timeout(Some(ANSWER_TIMEOUT))
         .map_err(|e| e.to_string())?;

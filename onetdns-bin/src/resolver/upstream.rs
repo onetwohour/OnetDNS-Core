@@ -4,7 +4,7 @@
 /// Saving and restoring upstream statistics.
 pub(crate) mod stats;
 
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -97,12 +97,8 @@ pub(crate) fn is_local_ip(ip: IpAddr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() {
         return true;
     }
-    let bind = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-    UdpSocket::bind(bind)
-        .and_then(|socket| {
-            socket.connect(SocketAddr::new(ip, 9))?;
-            socket.local_addr()
-        })
+    onetdns_core::udp::connect(SocketAddr::new(ip, 9))
+        .and_then(|socket| socket.local_addr())
         .is_ok_and(|local| local.ip() == ip)
 }
 

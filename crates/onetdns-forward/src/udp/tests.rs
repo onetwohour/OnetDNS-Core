@@ -111,7 +111,7 @@ fn failed_exchange_does_not_leak_pool_capacity() {
 
 #[test]
 fn invalid_udp_flood_cannot_extend_query_deadline() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let addr = socket.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let mut buf = [0u8; 512];
@@ -143,9 +143,9 @@ fn invalid_udp_flood_cannot_extend_query_deadline() {
 
 #[test]
 fn udp_query_ignores_valid_looking_response_from_wrong_source() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();
-    let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let attacker = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let worker = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let (n, client) = socket.recv_from(&mut buf).unwrap();
@@ -184,13 +184,13 @@ fn udp_query_ignores_valid_looking_response_from_wrong_source() {
 /// observation window. Socket reuse looks like a harmless saving of a bind call, so this pins
 /// it.
 fn unanswered_exchange_never_parks_its_socket_for_reuse() {
-    let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let responder = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = responder.local_addr().unwrap();
     let bind = outgoing_bind(server);
     let idle_now = || udp_pool_counts(bind).0;
 
     let dead = {
-        let closed = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = closed.local_addr().unwrap();
         drop(closed);
         addr
@@ -248,7 +248,7 @@ fn unanswered_exchange_never_parks_its_socket_for_reuse() {
 
 #[test]
 fn a_reused_timeout_ending_before_the_deadline_does_not_end_the_exchange() {
-    let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let responder = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let dest = responder.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
         let mut buf = [0u8; 16];

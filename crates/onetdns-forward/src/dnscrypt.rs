@@ -323,7 +323,7 @@ pub(crate) mod tests {
         let mut taken = Vec::new();
         for _ in 0..512 {
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-            match UdpSocket::bind(tcp.local_addr().unwrap()) {
+            match onetdns_core::udp::bind(tcp.local_addr().unwrap()) {
                 Ok(udp) => return (udp, tcp),
                 Err(_) => taken.push(tcp),
             }
@@ -461,7 +461,7 @@ pub(crate) mod tests {
     /// The relay counts what it passes on; the certificate lookup and the query must both be there.
     fn a_relayed_upstream_reaches_its_server_only_through_the_relay() {
         let server = spawn_server(1);
-        let relay_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let relay_addr = relay_socket.local_addr().unwrap();
         let relayed = Arc::new(AtomicUsize::new(0));
         let (count, target, stop) = (relayed.clone(), server.addr, server.stop.clone());

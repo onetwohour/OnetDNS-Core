@@ -425,7 +425,7 @@ mod tests {
             many_answers_upstream(40),
         );
         let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let server_addr = server.local_addr().unwrap();
         let (server_provider, server_handler, server_stop) =
             (provider.clone(), handler.clone(), stop.clone());
@@ -451,7 +451,7 @@ mod tests {
         let mut taken = Vec::new();
         let (relay_tcp, relay_udp) = loop {
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-            match UdpSocket::bind(tcp.local_addr().unwrap()) {
+            match onetdns_core::udp::bind(tcp.local_addr().unwrap()) {
                 Ok(udp) => break (tcp, udp),
                 Err(_) => taken.push(tcp),
             }
@@ -522,7 +522,7 @@ mod tests {
         let mut taken = Vec::new();
         let (tcp, udp) = loop {
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-            match UdpSocket::bind(tcp.local_addr().unwrap()) {
+            match onetdns_core::udp::bind(tcp.local_addr().unwrap()) {
                 Ok(udp) => break (tcp, udp),
                 Err(_) => taken.push(tcp),
             }
@@ -613,7 +613,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let handler = native_handler(onetdns_security::IpAcl::allow_all(), slow_upstream(DELAY));
         let provider = Provider::generate("2.dnscrypt-cert.onetdns", 86_400);
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = server.local_addr().unwrap();
         let (server_provider, server_stop) = (provider.clone(), stop.clone());
         std::thread::spawn(move || {

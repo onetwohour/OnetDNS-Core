@@ -277,7 +277,7 @@ pub(crate) fn edge_service_preflight(cfg: &Config) -> Result<(), String> {
         if !std::path::Path::new(root).is_dir() {
             return Err(format!("tftp_root directory does not exist: {root}"));
         }
-        if std::net::UdpSocket::bind((cfg.tftp_listen.ip(), 0)).is_err() {
+        if onetdns_core::udp::bind((cfg.tftp_listen.ip(), 0)).is_err() {
             return Err(format!(
                 "tftp_listen address {} is not an address of this machine",
                 cfg.tftp_listen.ip()

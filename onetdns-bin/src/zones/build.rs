@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn missing_secondary_cache_never_blocks_service_startup_on_network() {
-        let primary = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let primary = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         primary
             .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();

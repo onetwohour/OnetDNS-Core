@@ -58,6 +58,7 @@ unsafe extern "system" {
 
 /// Opens a socket for `addr`'s family the way std does: overlapped and not inherited by child
 /// processes. The caller owns the handle.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn open(addr: &SocketAddr, kind: i32, protocol: i32) -> io::Result<usize> {
     // std starts Winsock when it opens its first socket. A raw call made while another thread is
     // in the middle of that start fails with WSASYSCALLFAILURE, so every raw call waits for it.

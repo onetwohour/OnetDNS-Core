@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -88,7 +88,7 @@ pub fn udp_completion_notifier(bound: SocketAddr) -> io::Result<(DoneNotify, Soc
         }
         addr => addr,
     };
-    let socket = UdpSocket::bind(bind)?;
+    let socket = onetdns_core::udp::bind(bind)?;
     socket.set_nonblocking(true)?;
     let source = socket.local_addr()?;
     let failures = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn completion_notifier_wakes_udp_listener_once_work_is_ready() {
-        let listener = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let listener = onetdns_core::udp::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         listener
             .set_read_timeout(Some(std::time::Duration::from_secs(1)))
             .unwrap();

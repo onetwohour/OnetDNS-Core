@@ -4,8 +4,6 @@ use std::cell::RefCell;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::net::SocketAddr;
-#[cfg(test)]
-use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use onetdns_core::BoundedMap;
@@ -287,7 +285,7 @@ mod tests {
         one_shot: bool,
     ) -> (SocketAddr, Arc<TrustStore>, Arc<AtomicUsize>) {
         let (scfg, trust) = doh3_server_config();
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
@@ -406,7 +404,7 @@ mod tests {
         std::sync::mpsc::Receiver<onetdns_quic::PeerClose>,
     ) {
         let (scfg, trust) = doh3_server_config();
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
@@ -483,7 +481,7 @@ mod tests {
         std::sync::mpsc::Receiver<onetdns_quic::PeerClose>,
     ) {
         let (scfg, trust) = doh3_server_config();
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();

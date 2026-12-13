@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 
 use onetdns_proto::RecordType;
 
@@ -69,7 +69,7 @@ fn failed_servers_are_asked_last_until_cooldown_expires() {
 fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
     const PORT: u16 = 5425;
     let recovered = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 94)), PORT);
-    let silent_sock = UdpSocket::bind(SocketAddr::new(
+    let silent_sock = onetdns_core::udp::bind(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 95)),
         PORT,
     ))
@@ -112,7 +112,7 @@ fn a_recently_failed_server_is_still_asked_when_the_preferred_one_is_silent() {
 /// failed repeatedly would spend the full timeout on each query, and ending in `NoReachableNs`
 /// would keep the bin from moving to the fallback.
 fn a_zone_whose_servers_all_failed_repeatedly_fails_fast() {
-    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = blackhole.local_addr().unwrap();
     let recursor = Recursor::new(vec![], Duration::from_secs(2))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
@@ -196,7 +196,7 @@ fn the_probe_result_decides_whether_other_queries_ask_again() {
 #[test]
 fn a_server_whose_back_off_ended_is_probed_by_one_query() {
     const QUERIES: usize = 16;
-    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     blackhole
         .set_read_timeout(Some(Duration::from_millis(50)))
         .unwrap();

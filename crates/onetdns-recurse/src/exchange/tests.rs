@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
 use onetdns_proto::{RData, Record, ResponseCode};
@@ -21,7 +21,7 @@ fn recursion_policy_rejection_is_not_reported_as_transport_failure() {
 
 #[test]
 fn authority_exchange_obeys_the_shared_resolution_deadline() {
-    let blackhole = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let blackhole = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = blackhole.local_addr().unwrap();
     let recursor = Recursor::new(vec![], Duration::from_secs(2))
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]);
@@ -115,7 +115,7 @@ fn caps_for_id_exact_match_rejects_case_mismatch() {
 
 #[test]
 fn caps_for_id_rejects_wire_question_case_mismatch_end_to_end() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -333,8 +333,8 @@ fn authority_tcp_switch_bypasses_intercepted_udp() {
 /// turn comes; with it, only after one of the first exchanges times out.
 fn a_query_waits_on_at_most_two_exchanges_at_once() {
     const PORT: u16 = 5423;
-    let silent = |ip: &str| {
-        let sock = UdpSocket::bind(format!("{ip}:{PORT}")).unwrap();
+    let silent = |ip: [u8; 4]| {
+        let sock = onetdns_core::udp::bind((ip, PORT)).unwrap();
         let addr = sock.local_addr().unwrap();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -342,9 +342,9 @@ fn a_query_waits_on_at_most_two_exchanges_at_once() {
         });
         addr
     };
-    let first = silent("127.0.0.90");
-    let second = silent("127.0.0.91");
-    let third_sock = UdpSocket::bind(format!("127.0.0.92:{PORT}")).unwrap();
+    let first = silent([127, 0, 0, 90]);
+    let second = silent([127, 0, 0, 91]);
+    let third_sock = onetdns_core::udp::bind(([127, 0, 0, 92], PORT)).unwrap();
     let third = third_sock.local_addr().unwrap();
     let asked_third = Arc::new(Mutex::new(None::<Instant>));
     let record = asked_third.clone();
@@ -390,7 +390,7 @@ fn authority_tcp_switch_applies_to_servers_asked_after_it_turns_on() {
     const REAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 88);
 
     let switch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let silent = UdpSocket::bind("127.0.0.88:5422").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 88], 5422)).unwrap();
     let first = silent.local_addr().unwrap();
     let flip = switch.clone();
     std::thread::spawn(move || {
@@ -574,7 +574,7 @@ mod opportunistic_encryption {
     }
 
     fn closed_udp_port(ip: Ipv4Addr) -> u16 {
-        UdpSocket::bind((ip, 0))
+        onetdns_core::udp::bind((ip, 0))
             .unwrap()
             .local_addr()
             .unwrap()

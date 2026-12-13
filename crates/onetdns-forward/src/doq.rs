@@ -422,7 +422,7 @@ mod tests {
     ) -> (SocketAddr, Arc<TrustStore>, Arc<AtomicUsize>) {
         let (scfg, trust) = doq_server_config(name);
 
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
@@ -641,7 +641,7 @@ mod tests {
         std::sync::mpsc::Receiver<onetdns_quic::PeerClose>,
     ) {
         let (scfg, trust) = doq_server_config(name);
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();

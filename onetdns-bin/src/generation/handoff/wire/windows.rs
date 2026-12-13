@@ -490,7 +490,7 @@ pub(super) fn attach(bytes: &[u8]) -> Result<Vec<Passed>, LinkError> {
 fn winsock_started() -> Result<(), LinkError> {
     static STARTED: OnceLock<bool> = OnceLock::new();
     let started = *STARTED
-        .get_or_init(|| std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).is_ok());
+        .get_or_init(|| onetdns_core::udp::bind((std::net::Ipv4Addr::LOCALHOST, 0)).is_ok());
     if started {
         Ok(())
     } else {

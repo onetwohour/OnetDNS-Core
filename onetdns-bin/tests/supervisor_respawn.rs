@@ -337,7 +337,7 @@ fn hold_free_port() -> (u16, (UdpSocket, TcpListener)) {
     for _ in 0..ATTEMPTS {
         let tcp = TcpListener::bind("127.0.0.1:0").expect("TCP 포트를 잡지 못했습니다");
         let port = tcp.local_addr().expect("TCP 주소").port();
-        match UdpSocket::bind(("127.0.0.1", port)) {
+        match onetdns_core::udp::bind(([127, 0, 0, 1], port)) {
             Ok(udp) => return (port, (udp, tcp)),
             Err(error)
                 if matches!(
@@ -1060,7 +1060,7 @@ fn check_answer(id: u16, answer: &[u8]) -> Result<(), String> {
 }
 
 fn connected_udp(port: u16) -> UdpSocket {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("UDP 소켓을 열지 못했습니다");
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).expect("UDP 소켓을 열지 못했습니다");
     socket
         .connect(loopback(port))
         .expect("UDP 소켓을 연결하지 못했습니다");

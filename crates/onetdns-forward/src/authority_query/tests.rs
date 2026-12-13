@@ -1,6 +1,6 @@
 use super::*;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -220,7 +220,7 @@ fn a_dropped_query_others_joined_is_finished_for_them() {
 #[test]
 /// The fourth SAD DNS layer on the path recursion takes; see `udp_exchange`'s test.
 fn an_unanswered_or_dropped_authority_query_never_parks_its_socket() {
-    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = silent.local_addr().unwrap();
     let bind = outgoing_bind(server);
     let pooled = || udp_pool_counts(bind);

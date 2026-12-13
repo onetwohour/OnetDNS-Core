@@ -233,7 +233,7 @@ fn an_occupied_listen_address_says_how_to_find_what_holds_it() {
 fn an_address_this_machine_lacks_points_to_the_wildcard() {
     // 192.0.2.1 is reserved for documentation, so no machine running the tests has it.
     let addr: SocketAddr = "192.0.2.1:5443".parse().unwrap();
-    let error = UdpSocket::bind(addr).expect_err("문서용 주소에 바인드됐습니다");
+    let error = onetdns_core::udp::bind(addr).expect_err("문서용 주소에 바인드됐습니다");
     assert_eq!(error.kind(), std::io::ErrorKind::AddrNotAvailable);
     let text = listener_open_error("DNSCrypt", addr, &error);
     assert!(

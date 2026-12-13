@@ -249,20 +249,20 @@ mod tests {
 
     #[test]
     fn waits_for_a_datagram_and_times_out_without_one() {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let started = Instant::now();
         assert!(!readable(&socket, Duration::from_millis(30)).unwrap());
         assert!(started.elapsed() >= Duration::from_millis(25));
 
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         sender.send_to(b"x", socket.local_addr().unwrap()).unwrap();
         assert!(readable(&socket, Duration::from_secs(5)).unwrap());
     }
 
     #[test]
     fn any_ready_wakes_for_any_watched_socket() {
-        let quiet = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let busy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let quiet = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let busy = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let reading = |sockets: &[&UdpSocket], timeout| {
             any_ready(
                 sockets
@@ -275,7 +275,7 @@ mod tests {
         assert!(!reading(&[&quiet, &busy], Duration::from_millis(30)).unwrap());
         assert!(started.elapsed() >= Duration::from_millis(25));
 
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         sender.send_to(b"x", busy.local_addr().unwrap()).unwrap();
         assert!(reading(&[&quiet, &busy], Duration::from_secs(5)).unwrap());
 
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn a_poll_set_tells_which_socket_woke_it_and_a_bell_ends_its_wait() {
         let sockets: Vec<_> = (0..MAX_WATCHED * 4)
-            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .map(|_| crate::udp::bind(([127, 0, 0, 1], 0)).unwrap())
             .collect();
         let mut set = PollSet::default();
         let started = Instant::now();
@@ -321,7 +321,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(25));
         assert!((0..sockets.len()).all(|i| !set.ready(i)));
 
-        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let last = sockets.len() - 1;
         sender
             .send_to(b"x", sockets[last].local_addr().unwrap())
@@ -361,7 +361,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let _accepted = listener.accept().unwrap();
-        let quiet = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let quiet = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let mut set = PollSet::default();
         set.wait(
             [

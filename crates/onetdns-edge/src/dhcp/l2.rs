@@ -904,7 +904,7 @@ mod windows {
 
         #[test]
         fn windows_server_interface_selection_roundtrips_socket_option() {
-            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let socket = onetdns_core::udp::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let raw = socket.as_raw_socket();
             let before = current_interface(raw).unwrap();
             let interface = interface_for(Ipv4Addr::LOCALHOST).unwrap();

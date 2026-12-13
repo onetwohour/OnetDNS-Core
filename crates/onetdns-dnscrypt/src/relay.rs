@@ -616,7 +616,7 @@ mod tests {
     /// waited longest gives way to the new one.
     fn a_full_relay_lets_the_query_waiting_longest_go() {
         let (answering, _server) = answering_target();
-        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let query = [0x11; 256];
         let relay = Relay::start(|_target| true, 2).unwrap();
         for _ in 0..2 {
@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn a_closed_target_port_ends_the_exchange_at_once() {
         // No other test here binds this address, so nothing takes the port while this one runs.
-        let closed = UdpSocket::bind("127.0.0.103:0").unwrap();
+        let closed = onetdns_core::udp::bind(([127, 0, 0, 103], 0)).unwrap();
         let target = closed.local_addr().unwrap();
         drop(closed);
         let forward = open_relay().accept(&wrap(target, &[0x11; 256])).unwrap();

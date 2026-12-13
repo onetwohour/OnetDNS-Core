@@ -197,7 +197,7 @@ pub(super) fn soa_test_server(
     delay: Duration,
     observed: Option<std::sync::mpsc::Sender<std::time::Instant>>,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let address = socket.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         for _ in 0..count {

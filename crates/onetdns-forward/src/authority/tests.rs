@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
@@ -59,7 +59,7 @@ fn case_sensitive_authority_queries_do_not_collapse_or_rewrite_questions() {
 
 #[test]
 fn case_sensitive_authority_query_rejects_case_mismatch() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -82,7 +82,7 @@ fn case_sensitive_authority_query_rejects_case_mismatch() {
 
 #[test]
 fn case_sensitive_authority_query_ignores_mismatch_before_valid_response() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
@@ -170,7 +170,7 @@ fn case_merged_authority_queries_collapse_across_case_and_keep_caller_case() {
 
 #[test]
 fn case_merged_authority_query_ignores_forged_lowercase_echo() {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let server = socket.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];

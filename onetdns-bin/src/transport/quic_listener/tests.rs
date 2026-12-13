@@ -149,7 +149,7 @@ fn conn_table<S: QuicService<Conn = Connection>>(
 fn listener_with<S: QuicService>(service: S, table: ConnTable<S>) -> Listener<S> {
     Listener {
         service,
-        socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+        socket: onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
         tls: Arc::new(onetdns_core::SnapshotCell::new(server_config(b"doq"))),
         pool: WorkerPool::new(Arc::new(|_: &QueryJob| None), 1, 1, None).unwrap(),
         wake_source: "127.0.0.1:9".parse().unwrap(),
@@ -216,8 +216,8 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
     pump(&mut client, &mut server);
     assert_eq!(client.take_stream_requests().len(), 1);
 
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let mut table = conn_table::<Doq>(
         server,
         client_socket.local_addr().unwrap(),
@@ -321,8 +321,8 @@ fn failed_answer_decides_whether_the_connection_survives() {
 fn closed_connection_stays_until_its_closing_period_ends() {
     let (_client, mut server) = handshaked_pair(b"doq");
     Doq::abandon(&mut server, Abandon::Internal);
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let budget = Arc::new(QuicMemoryBudget::default());
     let mut table = conn_table::<Doq>(
         server,
@@ -361,8 +361,8 @@ fn closed_connection_stays_until_its_closing_period_ends() {
 fn late_answer_to_a_closed_connection_keeps_its_closing_period() {
     let (_client, mut server) = handshaked_pair(b"doq");
     Doq::abandon(&mut server, Abandon::Internal);
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let mut table = conn_table::<Probe>(
         server,
         client_socket.local_addr().unwrap(),
@@ -398,7 +398,7 @@ fn late_packet_to_a_closing_connection_gets_the_close_again() {
     Doq::abandon(&mut server, Abandon::Internal);
     while server.next_datagram().is_some() {}
 
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
     let mut listener = listener_with(
         Probe::default(),
@@ -449,7 +449,7 @@ fn exchange_once<S: QuicService>(
 /// A client of a connection from before a restart learns at once that it is gone, instead of
 /// waiting for its idle timeout. A reset made with another key is not accepted.
 fn restarted_listener_resets_a_connection_it_does_not_have() {
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let wait = RecvWait::new(Duration::from_millis(50));
     wait.install(&client_socket).unwrap();
     let key = ResetKey::generate();
@@ -502,7 +502,7 @@ fn next_datagram_on(socket: &UdpSocket) -> Option<Vec<u8>> {
 #[test]
 fn memory_budget_overrun_keeps_only_the_closing_period() {
     let (mut client, server) = handshaked_pair(b"doq");
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
     let budget = Arc::new(QuicMemoryBudget::new(
         crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE,
@@ -560,7 +560,7 @@ fn stays_silent(socket: &UdpSocket) -> bool {
 #[test]
 /// A Retry or ACK would reveal that a server is there.
 fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
     let initial = client_connection(b"doq")
         .next_datagram()
@@ -699,7 +699,7 @@ fn idle_sweep_drops_stale_connections_with_all_their_state() {
 /// the connection at the idle deadline, with every share it held.
 fn quiet_peer_with_unfinished_streams_is_dropped_at_the_idle_deadline() {
     let (mut client, server) = handshaked_pair(b"doq");
-    let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let peer = client_socket.local_addr().unwrap();
     let budget = Arc::new(QuicMemoryBudget::default());
     let mut listener = listener_with(

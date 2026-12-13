@@ -1,5 +1,4 @@
 use super::*;
-use std::net::UdpSocket;
 
 use onetdns_proto::{DnsClass, Header, Question, RData, ResponseCode};
 
@@ -1088,7 +1087,7 @@ fn reactor_races_a_slow_server_with_the_next_one() {
 /// servers stay silent, so the third is asked only after one of them times out.
 fn reactor_waits_on_at_most_two_exchanges_at_once() {
     let silent = || {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         std::thread::spawn(move || {
             let mut buf = [0u8; 1500];
@@ -1098,7 +1097,7 @@ fn reactor_waits_on_at_most_two_exchanges_at_once() {
     };
     let first = silent();
     let second = silent();
-    let third_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let third_sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let third = third_sock.local_addr().unwrap();
     let asked_third = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
     let record = asked_third.clone();

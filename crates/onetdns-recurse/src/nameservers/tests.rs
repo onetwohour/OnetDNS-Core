@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -416,7 +416,7 @@ fn spawn_glueless_delegation(
         }
         m
     });
-    let silent = UdpSocket::bind(SocketAddr::new(IpAddr::V4(dead_ip), port)).unwrap();
+    let silent = onetdns_core::udp::bind(SocketAddr::new(IpAddr::V4(dead_ip), port)).unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while silent.recv_from(&mut buf).is_ok() {}

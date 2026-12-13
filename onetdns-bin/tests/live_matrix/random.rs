@@ -7,7 +7,7 @@
 //! config fails a row: the server starts, reloads, stays up and never panics. What the probes
 //! expected of listed values is printed for a person to judge.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use onetdns_config::{Config, Kind};
@@ -15,6 +15,7 @@ use onetdns_core::fuzz::Rng;
 use onetdns_proto::{Message, Name, RecordType};
 
 use super::client::tcp_exchange;
+use super::net::probe_source;
 use super::pairwise::Row;
 use super::rows::{named_keys, Param};
 
@@ -257,12 +258,7 @@ pub fn traffic(cfg: &Config, rng: &mut Rng) -> Traffic {
 }
 
 fn udp_query(addr: SocketAddr, packet: &[u8], timeout: Duration) -> Option<Vec<u8>> {
-    let bind = if addr.is_ipv6() {
-        "[::1]:0"
-    } else {
-        "127.0.0.1:0"
-    };
-    let socket = UdpSocket::bind(bind).ok()?;
+    let socket = onetdns_core::udp::bind((probe_source(&addr), 0)).ok()?;
     socket.connect(addr).ok()?;
     socket.set_read_timeout(Some(timeout)).ok()?;
     socket.send(packet).ok()?;

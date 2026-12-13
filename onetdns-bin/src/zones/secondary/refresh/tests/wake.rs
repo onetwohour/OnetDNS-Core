@@ -62,7 +62,7 @@ fn waited(refresh: &mut Refresh) -> Duration {
 
 #[test]
 fn an_idle_task_sleeps_until_notify_a_query_deadline_or_a_due_zone() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let quiet = silent.local_addr().unwrap();
     let mut refresh = refresh_for(
         vec![zone_entry("idle.test", quiet)],

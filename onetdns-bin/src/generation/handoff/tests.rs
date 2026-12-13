@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn takes_only_the_matching_role_address_and_kind() {
-    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let udp_addr = udp.local_addr().unwrap();
     let tcp_addr = tcp.local_addr().unwrap();

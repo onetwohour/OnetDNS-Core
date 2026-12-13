@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn wildcard_listener_rejects_local_interface_resolution_sources() {
-        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let socket = onetdns_core::udp::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         if socket.connect("192.0.2.1:9").is_err() {
             return;
         }
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn blocklist_host_lookups_stop_at_the_callers_timeout() {
         // Bound but never read, so queries go unanswered instead of being refused.
-        let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let mut config = Config::default();
         config.upstream_urls = vec![format!("udp://{}", upstream.local_addr().unwrap())];
         let resolve = blocklist_host_resolver(&config);

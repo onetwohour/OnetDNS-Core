@@ -352,7 +352,7 @@ fn ipv6_route_available() -> bool {
         )),
         53,
     );
-    let available = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
+    let available = onetdns_core::udp::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
         .and_then(|sock| sock.connect(probe))
         .is_ok();
     LAST.store((now << 1) | u64::from(available), Ordering::Relaxed);

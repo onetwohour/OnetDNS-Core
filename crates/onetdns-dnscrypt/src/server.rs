@@ -274,7 +274,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let provider = Provider::generate("2.dnscrypt-cert.test", 86_400);
-        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = server.local_addr().unwrap();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -298,7 +298,7 @@ mod tests {
         }
         query.extend_from_slice(&[0, 0, 16, 0, 1]);
 
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         client
             .set_read_timeout(Some(std::time::Duration::from_millis(700)))
             .unwrap();
@@ -411,7 +411,7 @@ mod tests {
         allowed: impl Fn(SocketAddr) -> bool + Send + Sync + 'static,
         relay: Option<Arc<Relay>>,
     ) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = socket.local_addr().unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -459,7 +459,7 @@ mod tests {
         );
 
         let session = crate::client::Session::new(&cert).unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         client
             .set_read_timeout(Some(std::time::Duration::from_millis(700)))
             .unwrap();

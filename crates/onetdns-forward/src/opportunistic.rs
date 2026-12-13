@@ -715,7 +715,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::hash::BuildHasher;
-    use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::thread;
@@ -857,7 +857,7 @@ mod tests {
         let mut resumption = ServerResumption::secure_default();
         resumption.max_early_data = 0xffff_ffff;
         let cfg = server_config(b"doq", Some(resumption));
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let addr = sock.local_addr().unwrap();
         let peers = Arc::new(AtomicUsize::new(0));
         let early = Arc::new(AtomicUsize::new(0));
@@ -908,7 +908,7 @@ mod tests {
     }
 
     fn closed_udp_port() -> u16 {
-        UdpSocket::bind("127.0.0.1:0")
+        onetdns_core::udp::bind(([127, 0, 0, 1], 0))
             .unwrap()
             .local_addr()
             .unwrap()
@@ -1169,7 +1169,7 @@ mod tests {
     /// Whether the server would have answered is unknown, so nothing is recorded; the resolver
     /// reports a query that outlasted its patience instead.
     fn a_dropped_doq_query_records_nothing_and_an_outlasted_one_drops_the_route() {
-        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         let endpoint = silent.local_addr().unwrap();
         let key = (endpoint, Encryption::Doq);
         memory_of(key.0.ip()).record(key, Outcome::Answered, Instant::now());
