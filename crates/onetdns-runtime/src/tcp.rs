@@ -46,7 +46,7 @@ impl<S: Write> Transmit for Frames<'_, S> {
         self.writer.clear();
         if response.try_encode_into(self.writer).is_err() {
             self.writer.clear();
-            crate::encoding_failure_response(self.request)
+            crate::encoding_failure_response(self.request, response)
                 .try_encode_into(self.writer)
                 .ok()?;
         }
@@ -879,34 +879,40 @@ mod limit_tests {
     }
 
     #[test]
+    /// The SERVFAIL keeps the RA the handler set, since it says what the server offers.
     fn an_unencodable_response_goes_out_as_servfail() {
         let request = Message::query(
             11,
             onetdns_proto::Name::from_str("invalid.example").unwrap(),
             onetdns_proto::RecordType::A,
         );
-        let mut response = request.clone();
-        response.header.response = true;
-        response.header.rcode = 0x1fff;
-        let (mut writer, mut stream) = (Writer::new(), Vec::new());
-        let mut out = Frames {
-            request: &request,
-            writer: &mut writer,
-            stream: &mut stream,
-        };
-        let wire = out
-            .send(&response)
-            .expect("the response went out unchanged instead of as SERVFAIL")
-            .to_vec();
-        assert_eq!(
-            Message::parse(&wire).unwrap().header.rcode,
-            onetdns_proto::ResponseCode::ServFail.0
-        );
-        assert_eq!(
-            &stream[2..],
-            wire.as_slice(),
-            "the handler was told other bytes than the ones sent"
-        );
+        for recursion_available in [false, true] {
+            let mut response = request.clone();
+            response.header.response = true;
+            response.header.recursion_available = recursion_available;
+            response.header.rcode = 0x1fff;
+            let (mut writer, mut stream) = (Writer::new(), Vec::new());
+            let mut out = Frames {
+                request: &request,
+                writer: &mut writer,
+                stream: &mut stream,
+            };
+            let wire = out
+                .send(&response)
+                .expect("the response went out unchanged instead of as SERVFAIL")
+                .to_vec();
+            let header = Message::parse(&wire).unwrap().header;
+            assert_eq!(header.rcode, onetdns_proto::ResponseCode::ServFail.0);
+            assert_eq!(
+                header.recursion_available, recursion_available,
+                "the SERVFAIL changed RA"
+            );
+            assert_eq!(
+                &stream[2..],
+                wire.as_slice(),
+                "the handler was told other bytes than the ones sent"
+            );
+        }
     }
 
     #[test]

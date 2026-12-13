@@ -728,7 +728,10 @@ fn encode_cut(request: &Message, response: &Message, writer: &mut Writer, limit:
 
     response.questions.clear();
     if !encode_response(&response, writer) {
-        let encoded = encode_response(&crate::encoding_failure_response(request), writer);
+        let encoded = encode_response(
+            &crate::encoding_failure_response(request, &response),
+            writer,
+        );
         debug_assert!(encoded, "The fixed minimal SERVFAIL must always encode");
     }
 }
@@ -934,23 +937,31 @@ mod tests {
     }
 
     #[test]
+    /// The SERVFAIL keeps the RA the handler set, since it says what the server offers.
     fn invalid_internal_response_never_emits_an_empty_datagram() {
         let request = Message::query(
             11,
             Name::from_str("invalid.example").unwrap(),
             RecordType::A,
         );
-        let mut response = request.clone();
-        response.header.response = true;
-        response.header.rcode = 0x1fff;
-        let mut writer = Writer::with_limit(SERVER_UDP_MAX);
+        for recursion_available in [false, true] {
+            let mut response = request.clone();
+            response.header.response = true;
+            response.header.recursion_available = recursion_available;
+            response.header.rcode = 0x1fff;
+            let mut writer = Writer::with_limit(SERVER_UDP_MAX);
 
-        let wire = encode_limited(&request, &response, &mut writer);
+            let wire = encode_limited(&request, &response, &mut writer);
 
-        assert!(wire.len() <= 512);
-        let parsed = Message::parse(wire).unwrap();
-        assert!(parsed.header.response && !parsed.header.truncated);
-        assert_eq!(parsed.header.rcode, onetdns_proto::ResponseCode::ServFail.0);
+            assert!(wire.len() <= 512);
+            let parsed = Message::parse(wire).unwrap();
+            assert!(parsed.header.response && !parsed.header.truncated);
+            assert_eq!(parsed.header.rcode, onetdns_proto::ResponseCode::ServFail.0);
+            assert_eq!(
+                parsed.header.recursion_available, recursion_available,
+                "the SERVFAIL changed RA"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

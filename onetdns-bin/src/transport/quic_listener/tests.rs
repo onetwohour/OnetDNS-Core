@@ -123,6 +123,19 @@ impl QuicService for Probe {
     }
 }
 
+/// Takes queries and never answers them, for a server that recurses when the field is set.
+struct Idle(bool);
+
+impl qworker::Resolve for Idle {
+    fn resolve(&self, _: &QueryJob) -> Option<qworker::ResolvedAnswer> {
+        None
+    }
+
+    fn recursion_available(&self, opcode: u8) -> bool {
+        self.0 && opcode == 0
+    }
+}
+
 /// The connection's epoch is 7.
 fn conn_table<S: QuicService<Conn = Connection>>(
     server: Connection,
@@ -151,7 +164,7 @@ fn listener_with<S: QuicService>(service: S, table: ConnTable<S>) -> Listener<S>
         service,
         socket: onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
         tls: Arc::new(onetdns_core::SnapshotCell::new(server_config(b"doq"))),
-        pool: WorkerPool::new(Arc::new(|_: &QueryJob| None), 1, 1, None).unwrap(),
+        pool: WorkerPool::new(Arc::new(Idle(false)), 1, 1, None).unwrap(),
         wake_source: "127.0.0.1:9".parse().unwrap(),
         drops: Box::new(|_| false),
         control: QuicRunControl::new(
@@ -257,6 +270,49 @@ fn late_answer_to_a_closed_stream_keeps_the_connection() {
         vec![(4, answer)],
         "같은 연결에 실린 다른 질의의 답이 나가야 합니다"
     );
+}
+
+#[test]
+/// A query no worker takes is answered at once, and the SERVFAIL says what the server offers like
+/// every other answer.
+fn a_query_no_worker_takes_gets_the_servers_ra() {
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    for offered in [false, true] {
+        let (mut client, mut server) = handshaked_pair(b"doq");
+        let query = Message::query(0, Name::from_str("busy.test").unwrap(), RecordType::A);
+        client
+            .send_dns_message(0, &query.try_encode().unwrap())
+            .unwrap();
+        pump(&mut client, &mut server);
+        let (stream_id, raw) = server.take_stream_requests().pop().unwrap();
+        let pool = WorkerPool::new(Arc::new(Idle(offered)), 1, 1, None).unwrap();
+        let mut inflight = MAX_INFLIGHT_PER_CONN;
+        let mut intake = Intake {
+            key: SERVER_KEY,
+            peer,
+            epoch: 7,
+            inflight: &mut inflight,
+            pool: &pool,
+        };
+        let job = QueryJob {
+            conn_key: SERVER_KEY,
+            epoch: 7,
+            stream_id,
+            query: raw,
+            peer,
+            transport: onetdns_runtime::Transport::DoQ,
+            auth_identity: None,
+        };
+        assert!(intake.submit::<Probe>(&mut server, &query, job));
+        pump(&mut client, &mut server);
+        let answered = client.take_stream_requests();
+        let header = Message::parse(&answered[0].1).unwrap().header;
+        assert_eq!(header.rcode, onetdns_proto::ResponseCode::ServFail.0);
+        assert_eq!(
+            header.recursion_available, offered,
+            "작업자가 받지 못한 질의의 SERVFAIL 이 서버의 RA 를 따라야 합니다"
+        );
+    }
 }
 
 #[test]

@@ -224,7 +224,7 @@ impl Intake<'_> {
                 "query worker queue is saturated",
             );
         }
-        let sent = S::send_answer(conn, stream_id, qworker::servfail_wire(req), 0);
+        let sent = S::send_answer(conn, stream_id, self.pool.servfail(req), 0);
         connection_survives::<S>(conn, self.peer, sent)
     }
 }
@@ -292,12 +292,7 @@ pub(crate) fn serve<S: QuicService>(
     wait.install(&socket)?;
     let workers = qworker::default_worker_count();
     let (done_notify, wake_source) = qworker::udp_completion_notifier(bound)?;
-    let pool = WorkerPool::new(
-        qworker::handler_resolver(handler.clone()),
-        workers,
-        workers * 64,
-        Some(done_notify),
-    )?;
+    let pool = WorkerPool::new(handler.clone(), workers, workers * 64, Some(done_notify))?;
     let thread = thread::Builder::new()
         .name(format!("{}-listener", S::NAME))
         .spawn(move || {

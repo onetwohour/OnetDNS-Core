@@ -65,7 +65,16 @@ impl Transmit for Reply {
     }
 }
 
-pub type ResolveFn = Arc<dyn Fn(&QueryJob) -> Option<ResolvedAnswer> + Send + Sync>;
+/// What the workers run.
+pub trait Resolve: Send + Sync + 'static {
+    /// None sends no answer.
+    fn resolve(&self, job: &QueryJob) -> Option<ResolvedAnswer>;
+
+    /// RA of a response to a query with this opcode, for the SERVFAIL the pool sends when no
+    /// worker answers.
+    fn recursion_available(&self, opcode: u8) -> bool;
+}
+
 pub type DoneNotify = Arc<dyn Fn() + Send + Sync>;
 
 const COMPLETION_WAKE: &[u8] = b"\0";
@@ -117,6 +126,7 @@ struct Queue {
 }
 
 struct Shared {
+    resolver: Arc<dyn Resolve>,
     queue: Mutex<Queue>,
     not_empty: Condvar,
     exited: Condvar,
@@ -132,12 +142,13 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     pub fn new(
-        resolve: ResolveFn,
+        resolver: Arc<dyn Resolve>,
         workers: usize,
         capacity: usize,
         done_notify: Option<DoneNotify>,
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared {
+            resolver,
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
                 closed: false,
@@ -152,10 +163,9 @@ impl WorkerPool {
         let mut handles: Vec<JoinHandle<()>> = Vec::new();
         for i in 0..workers.max(1) {
             let worker_shared = shared.clone();
-            let worker_resolve = resolve.clone();
             let handle = match std::thread::Builder::new()
                 .name(format!("qworker-{i}"))
-                .spawn(move || worker_loop(&worker_shared, &worker_resolve))
+                .spawn(move || worker_loop(&worker_shared))
             {
                 Ok(handle) => handle,
                 Err(error) => {
@@ -188,6 +198,21 @@ impl WorkerPool {
         drop(q);
         self.shared.not_empty.notify_one();
         Ok(())
+    }
+
+    /// SERVFAIL for a query no worker will take.
+    pub fn servfail(&self, req: &Message) -> Vec<u8> {
+        let mut m = Message::default();
+        m.header.id = req.header.id;
+        m.header.response = true;
+        m.header.opcode = req.header.opcode;
+        m.header.recursion_desired = req.header.recursion_desired;
+        m.header.recursion_available = self.shared.resolver.recursion_available(req.header.opcode);
+        m.header.checking_disabled = req.header.checking_disabled;
+        m.header.rcode = ResponseCode::ServFail.0;
+        m.questions = req.questions.clone();
+        m.try_encode()
+            .expect("A minimal SERVFAIL built from a parsed request can always be encoded")
     }
 
     pub fn drain_done(&self, out: &mut Vec<QueryDone>) {
@@ -235,7 +260,8 @@ impl Drop for WorkerPool {
 }
 
 /// Catches panics: an uncaught one would kill the worker over a single query and shrink the pool.
-fn worker_loop(shared: &Arc<Shared>, resolve: &ResolveFn) {
+fn worker_loop(shared: &Arc<Shared>) {
+    let resolver = shared.resolver.as_ref();
     loop {
         let job = {
             let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -251,11 +277,10 @@ fn worker_loop(shared: &Arc<Shared>, resolve: &ResolveFn) {
                 q = shared.not_empty.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let answer = match onetdns_core::isolation::catch_request(|| resolve(&job)) {
+        let answer = match onetdns_core::isolation::catch_request(|| resolver.resolve(&job)) {
             Ok(answer) => answer,
-            Err(_) => {
-                servfail_wire_from_raw(&job.query).map(|wire| ResolvedAnswer { wire, max_age: 0 })
-            }
+            Err(_) => servfail_wire_from_raw(&job.query, resolver)
+                .map(|wire| ResolvedAnswer { wire, max_age: 0 }),
         };
         let (wire, max_age) = match answer {
             Some(answer) => (Some(answer.wire), answer.max_age),
@@ -281,8 +306,8 @@ fn worker_loop(shared: &Arc<Shared>, resolve: &ResolveFn) {
     }
 }
 
-pub fn handler_resolver(handler: Arc<NativeServer>) -> ResolveFn {
-    Arc::new(move |job: &QueryJob| {
+impl Resolve for NativeServer {
+    fn resolve(&self, job: &QueryJob) -> Option<ResolvedAnswer> {
         let req = Message::parse(&job.query).ok()?;
         if req.header.response {
             return None;
@@ -294,33 +319,32 @@ pub fn handler_resolver(handler: Arc<NativeServer>) -> ResolveFn {
             auth_identity: job.auth_identity.as_deref(),
         };
         let mut reply = Reply(None);
-        handler.respond(&req, &ctx, &mut reply);
+        self.respond(&req, &ctx, &mut reply);
         reply.0
-    })
-}
+    }
 
-pub fn servfail_wire(req: &Message) -> Vec<u8> {
-    let mut m = Message::default();
-    m.header.id = req.header.id;
-    m.header.response = true;
-    m.header.opcode = req.header.opcode;
-    m.header.recursion_desired = req.header.recursion_desired;
-    m.header.recursion_available = true;
-    m.header.rcode = ResponseCode::ServFail.0;
-    m.questions = req.questions.clone();
-    m.try_encode()
-        .expect("A minimal SERVFAIL built from a parsed request can always be encoded")
+    fn recursion_available(&self, opcode: u8) -> bool {
+        self.features.load().recursion_available(opcode)
+    }
 }
 
 /// The panic may have come from parsing, and parsing again would panic at the same place, so only
 /// the header is patched.
-fn servfail_wire_from_raw(query: &[u8]) -> Option<Vec<u8>> {
+fn servfail_wire_from_raw(query: &[u8], resolver: &dyn Resolve) -> Option<Vec<u8>> {
     if query.len() < 12 || query[2] & 0x80 != 0 {
         return None;
     }
     let request_flags = u16::from_be_bytes([query[2], query[3]]);
-    let response_flags =
-        0x8000 | (request_flags & (0x7800 | 0x0100 | 0x0010)) | 0x0080 | ResponseCode::ServFail.0;
+    let opcode = ((request_flags >> 11) & 0xF) as u8;
+    let recursion_available = if resolver.recursion_available(opcode) {
+        0x0080
+    } else {
+        0
+    };
+    let response_flags = 0x8000
+        | (request_flags & (0x7800 | 0x0100 | 0x0010))
+        | recursion_available
+        | ResponseCode::ServFail.0;
     let mut wire = vec![0u8; 12];
     wire[..2].copy_from_slice(&query[..2]);
     wire[2..4].copy_from_slice(&response_flags.to_be_bytes());
@@ -374,6 +398,29 @@ mod tests {
         }
     }
 
+    /// Resolves with a closure, for a server that recurses when `recursion` is set.
+    struct Fake<F> {
+        resolve: F,
+        recursion: bool,
+    }
+
+    impl<F: Fn(&QueryJob) -> Option<ResolvedAnswer> + Send + Sync + 'static> Resolve for Fake<F> {
+        fn resolve(&self, job: &QueryJob) -> Option<ResolvedAnswer> {
+            (self.resolve)(job)
+        }
+
+        fn recursion_available(&self, opcode: u8) -> bool {
+            self.recursion && opcode == 0
+        }
+    }
+
+    fn resolver(
+        recursion: bool,
+        resolve: impl Fn(&QueryJob) -> Option<ResolvedAnswer> + Send + Sync + 'static,
+    ) -> Arc<dyn Resolve> {
+        Arc::new(Fake { resolve, recursion })
+    }
+
     fn collect_done(pool: &WorkerPool, expected: usize) -> Vec<QueryDone> {
         let mut out = Vec::new();
         for _ in 0..500 {
@@ -388,7 +435,7 @@ mod tests {
 
     #[test]
     fn pool_resolves_and_returns_completions() {
-        let resolve: ResolveFn = Arc::new(|j: &QueryJob| {
+        let resolve = resolver(false, |j: &QueryJob| {
             Some(ResolvedAnswer {
                 wire: j.query.clone(),
                 max_age: 0,
@@ -408,7 +455,7 @@ mod tests {
 
     #[test]
     fn slow_job_does_not_stall_fast_jobs() {
-        let resolve: ResolveFn = Arc::new(|j: &QueryJob| {
+        let resolve = resolver(false, |j: &QueryJob| {
             if j.conn_key == [0xFF; 8] {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
@@ -449,7 +496,7 @@ mod tests {
     fn pool_rejects_when_full() {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let g = gate.clone();
-        let resolve: ResolveFn = Arc::new(move |j: &QueryJob| {
+        let resolve = resolver(false, move |j: &QueryJob| {
             let (lock, cv) = &*g;
             let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
             while !*open {
@@ -488,7 +535,7 @@ mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let g = gate.clone();
-        let resolve: ResolveFn = Arc::new(move |_: &QueryJob| {
+        let resolve = resolver(false, move |_: &QueryJob| {
             let _ = started_tx.send(());
             let (lock, cv) = &*g;
             let open = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,39 +563,51 @@ mod tests {
     }
 
     #[test]
+    /// RA follows the resolver, since it says what the server offers. RFC 4035 has a server copy
+    /// CD into every response.
     fn servfail_echoes_id_and_question() {
-        let req = Message::query(
+        let mut req = Message::query(
             0xBEEF,
             onetdns_proto::Name::from_str("x.test").unwrap(),
             onetdns_proto::RecordType::A,
         );
-        let wire = servfail_wire(&req);
-        let parsed = Message::parse(&wire).unwrap();
-        assert_eq!(parsed.header.id, 0xBEEF);
-        assert!(parsed.header.response);
-        assert_eq!(parsed.header.rcode, ResponseCode::ServFail.0);
-        assert_eq!(parsed.questions.len(), 1);
+        for (recursion, checking_disabled) in [(false, true), (true, false)] {
+            req.header.checking_disabled = checking_disabled;
+            let pool =
+                WorkerPool::new(resolver(recursion, |_: &QueryJob| None), 1, 1, None).unwrap();
+            let parsed = Message::parse(&pool.servfail(&req)).unwrap();
+            assert_eq!(parsed.header.id, 0xBEEF);
+            assert!(parsed.header.response);
+            assert_eq!(parsed.header.rcode, ResponseCode::ServFail.0);
+            assert_eq!(parsed.header.recursion_available, recursion);
+            assert_eq!(parsed.header.checking_disabled, checking_disabled);
+            assert_eq!(parsed.questions.len(), 1);
+        }
     }
 
     #[test]
     /// Reparsing would hit a parser panic again.
     fn raw_panic_fallback_never_reparses_and_emits_minimal_servfail() {
-        assert!(servfail_wire_from_raw(&[0; 11]).is_none());
+        let recursive = resolver(true, |_: &QueryJob| None);
+        assert!(servfail_wire_from_raw(&[0; 11], recursive.as_ref()).is_none());
         let mut response = [0u8; 12];
         response[2] = 0x80;
-        assert!(servfail_wire_from_raw(&response).is_none());
+        assert!(servfail_wire_from_raw(&response, recursive.as_ref()).is_none());
 
         let mut query = [0u8; 12];
         query[..2].copy_from_slice(&0xCAFEu16.to_be_bytes());
         query[2..4].copy_from_slice(&0x0110u16.to_be_bytes());
-        let wire = servfail_wire_from_raw(&query).unwrap();
-        let parsed = Message::parse(&wire).unwrap();
-        assert_eq!(parsed.header.id, 0xCAFE);
-        assert!(parsed.header.response);
-        assert!(parsed.header.recursion_desired);
-        assert!(parsed.header.checking_disabled);
-        assert_eq!(parsed.header.rcode, ResponseCode::ServFail.0);
-        assert!(parsed.questions.is_empty());
+        for recursion in [false, true] {
+            let wire = servfail_wire_from_raw(&query, resolver(recursion, |_| None).as_ref());
+            let parsed = Message::parse(&wire.unwrap()).unwrap();
+            assert_eq!(parsed.header.id, 0xCAFE);
+            assert!(parsed.header.response);
+            assert!(parsed.header.recursion_desired);
+            assert!(parsed.header.checking_disabled);
+            assert_eq!(parsed.header.recursion_available, recursion);
+            assert_eq!(parsed.header.rcode, ResponseCode::ServFail.0);
+            assert!(parsed.questions.is_empty());
+        }
     }
 
     #[test]
@@ -559,7 +618,7 @@ mod tests {
             .unwrap();
         let (notify, wake_source) =
             udp_completion_notifier(listener.local_addr().unwrap()).unwrap();
-        let resolve: ResolveFn = Arc::new(|j: &QueryJob| {
+        let resolve = resolver(false, |j: &QueryJob| {
             Some(ResolvedAnswer {
                 wire: j.query.clone(),
                 max_age: 0,
@@ -578,45 +637,48 @@ mod tests {
     }
 
     #[test]
+    /// The SERVFAIL still says whether the server recurses.
     fn panicking_job_returns_servfail_and_worker_processes_next_job() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let worker_calls = calls.clone();
-        let resolve: ResolveFn = Arc::new(move |job: &QueryJob| {
-            if worker_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-                panic!("simulated resolver panic");
-            }
-            Some(ResolvedAnswer {
-                wire: job.query.clone(),
-                max_age: 0,
-            })
-        });
-        let pool = WorkerPool::new(resolve, 1, 4, None).unwrap();
-        let request1 = Message::query(
-            0x1111,
-            onetdns_proto::Name::from_str("panic.example").unwrap(),
-            onetdns_proto::RecordType::A,
-        );
-        let request2 = Message::query(
-            0x2222,
-            onetdns_proto::Name::from_str("healthy.example").unwrap(),
-            onetdns_proto::RecordType::A,
-        );
-        let mut first = job(1);
-        first.query = request1.try_encode().unwrap();
-        let mut second = job(2);
-        second.query = request2.try_encode().unwrap();
-        pool.submit(first).unwrap();
-        pool.submit(second).unwrap();
+        for recursion in [false, true] {
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let resolve = resolver(recursion, move |job: &QueryJob| {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    panic!("simulated resolver panic");
+                }
+                Some(ResolvedAnswer {
+                    wire: job.query.clone(),
+                    max_age: 0,
+                })
+            });
+            let pool = WorkerPool::new(resolve, 1, 4, None).unwrap();
+            let request1 = Message::query(
+                0x1111,
+                onetdns_proto::Name::from_str("panic.example").unwrap(),
+                onetdns_proto::RecordType::A,
+            );
+            let request2 = Message::query(
+                0x2222,
+                onetdns_proto::Name::from_str("healthy.example").unwrap(),
+                onetdns_proto::RecordType::A,
+            );
+            let mut first = job(1);
+            first.query = request1.try_encode().unwrap();
+            let mut second = job(2);
+            second.query = request2.try_encode().unwrap();
+            pool.submit(first).unwrap();
+            pool.submit(second).unwrap();
 
-        let done = collect_done(&pool, 2);
-        assert_eq!(done.len(), 2);
-        let failed = Message::parse(done[0].wire.as_deref().unwrap()).unwrap();
-        assert_eq!(failed.header.id, 0x1111);
-        assert_eq!(failed.header.rcode, ResponseCode::ServFail.0);
-        let healthy = Message::parse(done[1].wire.as_deref().unwrap()).unwrap();
-        assert_eq!(healthy.header.id, 0x2222);
-        assert!(!healthy.header.response);
-        pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
+            let done = collect_done(&pool, 2);
+            assert_eq!(done.len(), 2);
+            let failed = Message::parse(done[0].wire.as_deref().unwrap()).unwrap();
+            assert_eq!(failed.header.id, 0x1111);
+            assert_eq!(failed.header.rcode, ResponseCode::ServFail.0);
+            assert_eq!(failed.header.recursion_available, recursion);
+            let healthy = Message::parse(done[1].wire.as_deref().unwrap()).unwrap();
+            assert_eq!(healthy.header.id, 0x2222);
+            assert!(!healthy.header.response);
+            pool.shutdown_by(Instant::now() + std::time::Duration::from_secs(5));
+        }
     }
 
     #[test]
@@ -632,12 +694,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_job_is_answered_as_the_identity_its_connection_proved() {
+    /// Answers only the client ID `vip`, and blocks `blocked.test`.
+    fn vip_only_server() -> NativeServer {
         let only_vip = onetdns_security::IpAcl::new(vec![], vec![], false)
             .with_ids(vec!["vip".into()], vec![])
             .with_unlisted_drop(true);
-        let server = NativeServer::new(
+        NativeServer::new(
             Arc::new(onetdns_filter::SharedFilter::from_pointee(
                 onetdns_filter::build_from_str(
                     "||blocked.test^\n",
@@ -654,8 +716,28 @@ mod tests {
                 ),
             )),
             60,
-        );
-        let resolve = handler_resolver(Arc::new(server));
+        )
+    }
+
+    #[test]
+    /// The pool asks on every SERVFAIL, so a hot apply reaches it.
+    fn the_native_server_tells_the_pool_whether_it_recurses() {
+        let server = vip_only_server();
+        for offered in [false, true] {
+            let mut features = (*server.features.load()).clone();
+            features.recursion_offered = offered;
+            server.features.store(Arc::new(features));
+            assert_eq!(server.recursion_available(0), offered);
+            assert!(
+                !server.recursion_available(5),
+                "UPDATE 응답에는 RA 를 붙이지 않아야 합니다"
+            );
+        }
+    }
+
+    #[test]
+    fn a_job_is_answered_as_the_identity_its_connection_proved() {
+        let server = vip_only_server();
         let query = Message::query(
             7,
             onetdns_proto::Name::from_str("blocked.test").unwrap(),
@@ -669,7 +751,7 @@ mod tests {
             ..job(1)
         };
         assert!(
-            resolve(&verified).is_some(),
+            server.resolve(&verified).is_some(),
             "연결이 인증한 신원이 질의의 클라이언트 ID 가 되어야 합니다"
         );
         let anonymous = QueryJob {
@@ -677,7 +759,7 @@ mod tests {
             ..verified
         };
         assert!(
-            resolve(&anonymous).is_none(),
+            server.resolve(&anonymous).is_none(),
             "대조군이 무효입니다: 신원이 없는 질의는 ID 로 허용한 클라이언트가 아니므로 버려야 합니다"
         );
     }

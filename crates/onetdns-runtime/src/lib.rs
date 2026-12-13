@@ -28,10 +28,11 @@ use onetdns_core::IpNet;
 
 pub use onetdns_proto::Message;
 
-/// Minimal SERVFAIL for when the response cannot be encoded, used only at the transport boundary.
+/// Minimal SERVFAIL for when `unencodable` cannot be encoded, used only at the transport boundary.
 /// Staying silent would leave the client waiting for its timeout. It has no question section, so
-/// encoding always succeeds. Called per query, so only powers of two are logged.
-fn encoding_failure_response(request: &Message) -> Message {
+/// encoding always succeeds, and it keeps the handler's RA, which says what the server offers.
+/// Called per query, so only powers of two are logged.
+fn encoding_failure_response(request: &Message, unencodable: &Message) -> Message {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
@@ -52,6 +53,7 @@ fn encoding_failure_response(request: &Message) -> Message {
     response.header.response = true;
     response.header.opcode = request.header.opcode;
     response.header.recursion_desired = request.header.recursion_desired;
+    response.header.recursion_available = unencodable.header.recursion_available;
     response.header.checking_disabled = request.header.checking_disabled;
     response.header.rcode = onetdns_proto::ResponseCode::ServFail.0;
     response
