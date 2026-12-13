@@ -16,7 +16,44 @@ use crate::metrics::{
     intern_action, intern_transport, MetricBucket, Metrics, PersistOpts, QueryEvent, TopCounters,
 };
 
-const MAX_STATS_FILE: usize = 16 * 1024 * 1024;
+/// The counters of the statistics line besides `by_transport`.
+const COUNTER_KEYS: [&str; 16] = [
+    "total",
+    "resolved",
+    "blocked",
+    "rewritten",
+    "denied",
+    "refused",
+    "throttled",
+    "servfail",
+    "latency_sum_us",
+    "latency_count",
+    "cache_hits",
+    "cache_lookups",
+    "dropped_log_events",
+    "dropped_stat_events",
+    "dropped_stream_events",
+    "persist_failures",
+];
+
+const U64_DIGITS: usize = u64::MAX.ilog10() as usize + 1;
+
+/// The longest line `stats_json` writes, so that whatever was saved reads back. Query names make
+/// it long: a name prints each wire byte as at most `\DDD`, and JSON escapes the backslash again.
+const MAX_STATS_LINE: usize = {
+    let entry = r#"["",""],"#.len() + U64_DIGITS;
+    let name = entry + 5 * onetdns_proto::name::MAX_NAME_LEN;
+    let client = entry + "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".len();
+    let mut bytes = r#"{"version":1,"metrics":{"by_transport":[]},"top":{"domains":[],"blocked":[],"clients":[]}}"#.len()
+        + Transport::COUNT * (r#""","#.len() + U64_DIGITS)
+        + crate::metrics::TOP_CAP * (2 * name + client);
+    let mut index = 0;
+    while index < COUNTER_KEYS.len() {
+        bytes += r#""":"","#.len() + COUNTER_KEYS[index].len() + U64_DIGITS;
+        index += 1;
+    }
+    bytes
+};
 const MAX_QUERYLOG_LINE: usize = 64 * 1024;
 
 /// Only the owner can read the result, since the query log holds client addresses. Creates the
@@ -364,7 +401,8 @@ pub(crate) fn load_stats(path: &Path, m: &Metrics, top: &mut TopCounters) {
     }
 }
 
-/// The saved statistics, if the whole file parses. Top lists over their cap keep the largest counts.
+/// The saved statistics, if the whole file parses. Top lists come back whole; adding them to the
+/// live ones trims them to the cap.
 fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnapshot> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -379,13 +417,13 @@ fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnaps
             return None;
         }
     };
-    let bytes = match onetdns_core::fs::read_limited(file, MAX_STATS_FILE as u64) {
+    let bytes = match onetdns_core::fs::read_limited(file, MAX_STATS_LINE as u64) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
             onetdns_core::warn!(
                 event = "stats.restore_too_large",
                 path = %path.display(),
-                limit = MAX_STATS_FILE,
+                limit = MAX_STATS_LINE,
                 "Existing statistics file exceeds the size limit; not restoring it"
             );
             return None;
@@ -412,7 +450,7 @@ fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnaps
             return None;
         }
     };
-    let j = match json::parse_with_limit(&text, MAX_STATS_FILE) {
+    let j = match json::parse_with_limit(&text, MAX_STATS_LINE) {
         Ok(j) => j,
         Err(error) => {
             onetdns_core::warn!(
@@ -424,8 +462,8 @@ fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnaps
             return None;
         }
     };
-    let mut restored = match parse_stats_snapshot(&j, transport_count) {
-        Ok(restored) => restored,
+    match parse_stats_snapshot(&j, transport_count) {
+        Ok(restored) => Some(restored),
         Err(reason) => {
             onetdns_core::warn!(
                 event = "stats.restore_invalid_value",
@@ -433,39 +471,9 @@ fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnaps
                 reason,
                 "Existing statistics file has invalid values; skipping the whole restore"
             );
-            return None;
+            None
         }
-    };
-
-    cap_restored_top(path, "domains", &mut restored.domains);
-    cap_restored_top(path, "blocked", &mut restored.top_blocked);
-    cap_restored_top(path, "clients", &mut restored.clients);
-    Some(restored)
-}
-
-/// Trims a restored top list to its cap, keeping the largest counts. Eviction replaces entries
-/// without shrinking the map, so an oversized restore would stay oversized until exit.
-fn cap_restored_top<K: Eq + std::hash::Hash + Ord + std::fmt::Display>(
-    path: &Path,
-    kind: &'static str,
-    map: &mut HashMap<K, u64>,
-) {
-    if map.len() <= crate::metrics::TOP_CAP {
-        return;
     }
-    let dropped = map.len() - crate::metrics::TOP_CAP;
-    let mut pairs: Vec<(K, u64)> = std::mem::take(map).into_iter().collect();
-    // Ties break by name so the kept entries do not vary between runs.
-    pairs.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-    pairs.truncate(crate::metrics::TOP_CAP);
-    map.extend(pairs);
-    onetdns_core::warn!(
-        event = "stats.restore_top_truncated",
-        path = %path.display(),
-        kind,
-        dropped,
-        "Saved top list exceeds its limit; dropped the entries with the lowest counts"
-    );
 }
 
 #[derive(Default)]
@@ -558,7 +566,8 @@ pub(crate) fn decode_carried(bytes: &[u8], transport_count: usize) -> Result<Car
     let text = std::str::from_utf8(bytes).map_err(|_| "The state is not valid text".to_string())?;
     let mut lines = text.split('\n');
     let header = lines.next().unwrap_or_default();
-    let header = json::parse_with_limit(header, MAX_STATS_FILE)
+    // The graph history it holds is far shorter than the statistics line.
+    let header = json::parse_with_limit(header, MAX_STATS_LINE)
         .map_err(|error| format!("header: {error}"))?;
     let Json::Obj(fields) = &header else {
         return Err("header: must be an object".to_string());
@@ -584,7 +593,7 @@ pub(crate) fn decode_carried(bytes: &[u8], transport_count: usize) -> Result<Car
     let stats = lines
         .next()
         .ok_or_else(|| "The statistics line is missing".to_string())?;
-    let stats = json::parse_with_limit(stats, MAX_STATS_FILE)
+    let stats = json::parse_with_limit(stats, MAX_STATS_LINE)
         .map_err(|error| format!("statistics: {error}"))?;
     let totals = parse_stats_snapshot(&stats, transport_count)?;
 
@@ -723,29 +732,10 @@ fn parse_stats_snapshot(
     let Json::Obj(metric_fields) = metrics else {
         return Err("metrics must be an object".to_string());
     };
-    if metric_fields.len() != 17
-        || metric_fields.iter().any(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "total"
-                    | "resolved"
-                    | "blocked"
-                    | "rewritten"
-                    | "denied"
-                    | "refused"
-                    | "throttled"
-                    | "servfail"
-                    | "latency_sum_us"
-                    | "latency_count"
-                    | "cache_hits"
-                    | "cache_lookups"
-                    | "dropped_log_events"
-                    | "dropped_stat_events"
-                    | "dropped_stream_events"
-                    | "persist_failures"
-                    | "by_transport"
-            )
-        })
+    if metric_fields.len() != COUNTER_KEYS.len() + 1
+        || metric_fields
+            .iter()
+            .any(|(key, _)| key != "by_transport" && !COUNTER_KEYS.contains(&key.as_str()))
     {
         return Err("metrics entries do not match the current format".to_string());
     }
@@ -843,9 +833,6 @@ where
     let array = value
         .as_array()
         .ok_or_else(|| format!("top.{key}: must be an array"))?;
-    if array.len() > 10_000 {
-        return Err(format!("top.{key}: more than 10,000 entries"));
-    }
     let mut out = HashMap::with_capacity(array.len());
     for (index, entry) in array.iter().enumerate() {
         let pair = entry
@@ -859,7 +846,8 @@ where
         let name = pair[0]
             .as_str()
             .ok_or_else(|| format!("top.{key}[{index}][0]: name must be a string"))?;
-        if name.is_empty() || name.len() > 4_096 {
+        // No name prints longer: each wire byte as at most `\DDD`.
+        if name.is_empty() || name.len() > 4 * onetdns_proto::name::MAX_NAME_LEN {
             return Err(format!(
                 "top.{key}[{index}][0]: name length is out of range"
             ));
@@ -946,28 +934,31 @@ mod tests {
     }
 
     #[test]
-    fn restored_top_lists_are_capped() {
+    /// A release that keeps longer top lists writes files this one still reads.
+    fn top_lists_past_the_cap_load_trimmed() {
+        let path = std::env::temp_dir().join(format!(
+            "onetdns-past-cap-stats-test-{}.json",
+            std::process::id()
+        ));
         let cap = crate::metrics::TOP_CAP;
-        let mut map: HashMap<String, u64> = HashMap::new();
-        for i in 0..(cap + 500) {
-            map.insert(format!("d{i:07}.test."), i as u64);
+        let name = |index: usize| Name::from_str(&format!("d{index}.test.")).unwrap();
+        let mut top = TopCounters::default();
+        for index in 0..cap + 500 {
+            top.domains.insert(name(index), index as u64);
         }
-        cap_restored_top(Path::new("/nonexistent/stats.json"), "domains", &mut map);
-
-        assert_eq!(map.len(), cap, "상한을 넘겨 가지고 있으면 안 됩니다");
+        save_stats(&path, &Metrics::default(), &top).unwrap();
+        let mut loaded = TopCounters::default();
+        load_stats(&path, &Metrics::default(), &mut loaded);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.domains.len(), cap, "상한까지만 남아야 합니다");
         assert!(
-            map.contains_key(&format!("d{:07}.test.", cap + 499)),
+            loaded.domains.contains_key(&name(cap + 499)),
             "가장 많이 물은 이름이 남아야 합니다"
         );
         assert!(
-            !map.contains_key("d0000000.test."),
+            !loaded.domains.contains_key(&name(0)),
             "가장 적게 물은 이름은 잘려야 합니다"
         );
-
-        let mut small: HashMap<String, u64> = HashMap::new();
-        small.insert("only.test.".to_string(), 1);
-        cap_restored_top(Path::new("/nonexistent/stats.json"), "domains", &mut small);
-        assert_eq!(small.len(), 1, "상한 아래는 건드리지 않아야 합니다");
     }
 
     fn ev(ts: u64, client: &str, name: &str, action: &'static str) -> QueryEvent {
@@ -1205,6 +1196,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    /// Query names decide how long the top lists get; a file that does not read back loses the
+    /// statistics at the next start.
+    fn the_longest_top_lists_read_back() {
+        let path = std::env::temp_dir().join(format!(
+            "onetdns-longest-stats-test-{}.json",
+            std::process::id()
+        ));
+        let cap = crate::metrics::TOP_CAP;
+        let mut top = TopCounters::default();
+        for index in 0..cap {
+            // Every byte prints as `\DDD`, the longest form, and none is an upper-case letter, as
+            // the live lists hold names in lower case.
+            let mut first = vec![1u8; 63];
+            for (byte, shift) in first.iter_mut().zip([14, 7, 0]) {
+                *byte = 0x80 | ((index >> shift) & 0x7f) as u8;
+            }
+            let labels = vec![first, vec![1; 63], vec![1; 63], vec![1; 61]];
+            let name = Name::from_labels(labels).unwrap();
+            top.domains.insert(name.clone(), u64::MAX);
+            top.blocked.insert(name, u64::MAX);
+            let client = std::net::Ipv6Addr::from(u128::MAX - index as u128);
+            top.clients.insert(client.into(), u64::MAX);
+        }
+        save_stats(&path, &Metrics::default(), &top).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mut loaded = TopCounters::default();
+        load_stats(&path, &Metrics::default(), &mut loaded);
+        let _ = std::fs::remove_file(&path);
+        assert!(size <= MAX_STATS_LINE as u64, "{size} > {MAX_STATS_LINE}");
+        assert_eq!(loaded.domains.len(), cap);
+        assert_eq!(loaded.blocked.len(), cap);
+        assert_eq!(loaded.clients.len(), cap);
     }
 
     #[test]
