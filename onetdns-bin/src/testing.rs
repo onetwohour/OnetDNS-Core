@@ -140,9 +140,11 @@ pub(crate) fn ask_udp_from(
     answered_address(&buf[..n], id)
 }
 
+/// Closes with a reset, so a load of these leaves no client port in TIME_WAIT.
 pub(crate) fn ask_tcp(server: SocketAddr, id: u16, name: &str) -> Result<Ipv4Addr, String> {
     let mut stream =
         TcpStream::connect_timeout(&server, Duration::from_secs(5)).map_err(failed_at("연결"))?;
+    onetdns_core::tcp::reset_on_close(&stream).map_err(failed_at("RST 종료 설정"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(failed_at("제한 시간 설정"))?;
@@ -208,9 +210,10 @@ pub(crate) fn accept(listener: &std::net::TcpListener) -> std::io::Result<TcpStr
     listener.accept().map(|(stream, _)| stream)
 }
 
-/// Four clients asking a server over UDP and TCP in turn until finished. An answer is counted by
-/// the address it carries; a query that gets another address or none is described, so a failed
-/// test says when and how it failed. Dropping it stops the clients.
+/// Four clients asking a server over UDP and TCP in turn until finished, each asking again as soon
+/// as it has an answer, so queries are in flight whenever the server changes hands. An answer is
+/// counted by the address it carries; a query that gets another address or none is described, so a
+/// failed test says when and how it failed. Dropping it stops the clients.
 pub(crate) struct QueryLoad {
     stop: Arc<AtomicBool>,
     clients: Vec<std::thread::JoinHandle<()>>,
@@ -281,9 +284,8 @@ impl Tally {
 }
 
 impl QueryLoad {
-    /// Returns once `answers[0]` has answered; `answers[1]` is whoever takes over. `pace` is the
-    /// pause after each query.
-    pub(crate) fn start(server: SocketAddr, answers: [Ipv4Addr; 2], pace: Duration) -> Self {
+    /// Returns once `answers[0]` has answered; `answers[1]` is whoever takes over.
+    pub(crate) fn start(server: SocketAddr, answers: [Ipv4Addr; 2]) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let tally = Arc::new(Tally {
             started: Instant::now(),
@@ -308,7 +310,6 @@ impl QueryLoad {
                             ask_udp(server, id, &name)
                         };
                         tally.record(tcp, &name, asked, result);
-                        std::thread::sleep(pace);
                     }
                 })
             })

@@ -82,6 +82,12 @@ pub fn connect_from(
     Ok(stream)
 }
 
+/// Makes closing `stream` send a reset instead of a FIN, so this end keeps no TIME_WAIT. Data not
+/// yet sent when it closes is dropped.
+pub fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
+    sys::reset_on_close(stream)
+}
+
 #[cfg(unix)]
 mod sys {
     use std::io;
@@ -134,13 +140,17 @@ mod sys {
             _ => Ok(stream),
         }
     }
+
+    pub(super) fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
+        posix::reset_on_close(stream)
+    }
 }
 
 #[cfg(windows)]
 mod sys {
     use std::io;
     use std::net::{SocketAddr, TcpStream};
-    use std::os::windows::io::{FromRawSocket, RawSocket};
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
 
     use crate::winsock;
 
@@ -158,6 +168,10 @@ mod sys {
             Err(error) if error.raw_os_error() != Some(WSAEWOULDBLOCK) => Err(error),
             _ => Ok(stream),
         }
+    }
+
+    pub(super) fn reset_on_close(stream: &TcpStream) -> io::Result<()> {
+        winsock::reset_on_close(stream.as_raw_socket() as usize)
     }
 }
 
@@ -365,6 +379,23 @@ mod tests {
         connect_from(target, ANY, Duration::from_secs(3)).unwrap();
         let (_, peer) = listener.accept().unwrap();
         assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+    }
+
+    #[test]
+    fn a_stream_that_resets_on_close_resets_its_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        reset_on_close(&client).unwrap();
+        drop(client);
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let read = server.read(&mut [0u8; 1]);
+        assert!(
+            matches!(&read, Err(error) if error.kind() == io::ErrorKind::ConnectionReset),
+            "닫힌 연결이 RST 로 끝나지 않았습니다: {read:?}"
+        );
     }
 
     #[test]

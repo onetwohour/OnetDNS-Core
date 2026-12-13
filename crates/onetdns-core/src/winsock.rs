@@ -14,6 +14,7 @@ pub(crate) const IPV6_V6ONLY: i32 = 27;
 pub(crate) const SOL_SOCKET: i32 = 0xffff;
 pub(crate) const SO_RANDOMIZE_PORT: i32 = 0x3005;
 
+const SO_LINGER: i32 = 0x0080;
 const AF_INET: i32 = 2;
 const AF_INET6: i32 = 23;
 const INVALID_SOCKET: usize = usize::MAX;
@@ -83,14 +84,24 @@ pub(crate) fn open(addr: &SocketAddr, kind: i32, protocol: i32) -> io::Result<us
 }
 
 pub(crate) fn set_option(socket: usize, level: i32, name: i32, value: u32) -> io::Result<()> {
-    // SAFETY: a live socket and a 4-byte option value that outlives the call.
+    set(socket, level, name, &value)
+}
+
+/// See `tcp::reset_on_close`.
+pub(crate) fn reset_on_close(socket: usize) -> io::Result<()> {
+    // LINGER { l_onoff: 1, l_linger: 0 }
+    set(socket, SOL_SOCKET, SO_LINGER, &[1u16, 0])
+}
+
+fn set<T>(socket: usize, level: i32, name: i32, value: &T) -> io::Result<()> {
+    // SAFETY: a live socket and an option value that outlives the call.
     let rc = unsafe {
         setsockopt(
             socket,
             level,
             name,
-            (&value as *const u32).cast(),
-            std::mem::size_of::<u32>() as i32,
+            (value as *const T).cast(),
+            std::mem::size_of::<T>() as i32,
         )
     };
     if rc != 0 {

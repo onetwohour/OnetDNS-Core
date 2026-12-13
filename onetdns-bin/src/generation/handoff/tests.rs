@@ -130,12 +130,11 @@ fn start_successor(
     start(cfg, config_path, shared)
 }
 
-/// Each TCP query leaves a client port in TIME_WAIT for a minute or two; without a pause, a few
-/// runs use up the machine's dynamic ports.
+/// The pause between the questions of an `AskingConnection`.
 const PACE: Duration = Duration::from_millis(10);
 
-/// The tests that put a generation under load run one at a time, so they neither pick the same
-/// port nor add up their client ports.
+/// The tests that put a generation under load run one at a time, so they do not pick the same
+/// port.
 fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());
     SERIAL.lock_recover()
@@ -181,7 +180,7 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
-    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER], PACE);
+    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER]);
 
     let new = start_successor(
         config(dns, NEW_ANSWER, ""),
@@ -227,7 +226,7 @@ fn a_failed_successor_hands_the_service_back() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
-    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER], PACE);
+    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER]);
 
     let failing = format!("control_listen = \"{}\"\n", busy.local_addr().unwrap());
     let new = start_successor(
@@ -438,7 +437,7 @@ fn the_statistics_carry_over_to_the_successor() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(dns, OLD_ANSWER, &files), None, old_shared);
-    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER], PACE);
+    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER]);
     // A successor that also loaded the saved statistics would count them twice; make sure there
     // are some.
     wait_until("the running generation did not save its statistics", || {
@@ -528,7 +527,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
     let old = start_serving(config(), Some(config_path.clone()), old_shared);
-    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER], PACE);
+    let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER]);
     // A successor that added the whole handed-over state on top of its seed would count the
     // saved queries twice; make sure there are some.
     wait_until(

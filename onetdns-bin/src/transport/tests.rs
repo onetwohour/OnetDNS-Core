@@ -82,8 +82,7 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
     let new_answer = Ipv4Addr::new(192, 0, 2, 2);
     let old = Generation::new(old_answer);
     old.open(&cfg, first_pool);
-    // Unpaced, so queries are in flight whenever the sockets change hands.
-    let mut load = QueryLoad::start(addr, [old_answer, new_answer], Duration::ZERO);
+    let mut load = QueryLoad::start(addr, [old_answer, new_answer]);
 
     std::thread::sleep(Duration::from_millis(300));
     let exporting = load.elapsed();

@@ -795,8 +795,10 @@ mod tests {
         .unwrap()
     }
 
+    /// Closes with a reset, so clients asking in a loop leave no port in TIME_WAIT.
     fn ask(addr: SocketAddr) -> Option<u8> {
         let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()?;
+        onetdns_core::tcp::reset_on_close(&stream).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
         stream.write_all(&[0, 4, b'p', b'i', b'n', b'g']).ok()?;
         let mut tag = [0u8; 1];
