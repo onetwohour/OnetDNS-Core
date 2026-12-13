@@ -27,18 +27,15 @@ impl ProxyPolicy {
     /// An unknown client is allowed only when `allow` is empty.
     fn admits(&self, client: Option<IpAddr>) -> bool {
         self.allow.is_empty()
-            || client.is_some_and(|ip| {
-                let ip = ip.to_canonical();
-                self.allow.iter().any(|net| net.contains(&ip))
-            })
+            || client.is_some_and(|ip| self.allow.iter().any(|net| net.contains(&ip)))
     }
 
     /// The first address from the right that is not a trusted proxy: clients can write anything on
-    /// the left, and each proxy appends the address it saw. Stops at a non-address and returns
-    /// `None`.
+    /// the left, and each proxy appends the address it saw, IPv4 perhaps in its mapped form. Stops
+    /// at a non-address and returns `None`.
     fn forwarded_client(&self, forwarded_for: &str) -> Option<IpAddr> {
         for entry in forwarded_for.rsplit(',') {
-            let ip = entry.trim().parse::<IpAddr>().ok()?;
+            let ip = entry.trim().parse::<IpAddr>().ok()?.to_canonical();
             if !self.trusts(ip) {
                 return Some(ip);
             }
@@ -115,7 +112,7 @@ impl Caller {
             Route::Local => return "local".to_string(),
             Route::Proxied { client } => client.or(self.peer.map(|peer| peer.ip())),
             // Loopback peers can reach the HTTPS listener too, so they share the local key.
-            Route::Https => match self.peer.map(|peer| peer.ip().to_canonical()) {
+            Route::Https => match self.peer.map(|peer| peer.ip()) {
                 Some(ip) if ip.is_loopback() => return "local".to_string(),
                 ip => ip,
             },
@@ -257,6 +254,8 @@ pub(super) fn control_caller(
     forwarded_for: &str,
     https: bool,
 ) -> Result<Caller, HostRejection> {
+    // A listener on the unspecified IPv6 address sees IPv4 peers in their mapped form.
+    let peer = peer.map(|peer| SocketAddr::new(peer.ip().to_canonical(), peer.port()));
     let route = if https {
         check_public_origin(policy, host, origin)?;
         Route::Https
@@ -457,6 +456,29 @@ mod tests {
             "루프백 Host 요청에서 X-Forwarded-For를 읽음"
         );
         assert_eq!(local.session_cookie(), SESSION_COOKIE);
+    }
+
+    #[test]
+    /// A listener on `[::]` sees an IPv4 proxy as `::ffff:a.b.c.d`, and a proxy listening the same
+    /// way may write its clients so; both must still match IPv4 networks.
+    fn mapped_ipv4_addresses_match_ipv4_networks() {
+        let policy = ProxyPolicy {
+            allow: vec!["198.51.100.0/24".parse().unwrap()],
+            ..proxied_policy()
+        };
+        let caller = control_caller(
+            &policy,
+            Some("[::ffff:127.0.0.1]:40000".parse().unwrap()),
+            8553,
+            "admin.example.com",
+            None,
+            "::ffff:198.51.100.7, ::ffff:127.0.0.1",
+            false,
+        )
+        .expect("IPv4 매핑 주소로 보인 신뢰 프록시를 거절했습니다");
+        assert!(matches!(caller.route, Route::Proxied { .. }));
+        assert_eq!(caller.login_source(), "198.51.100.7");
+        assert_eq!(caller.login_proxy().as_deref(), Some("127.0.0.1"));
     }
 
     #[test]

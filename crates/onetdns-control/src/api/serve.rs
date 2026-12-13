@@ -229,18 +229,6 @@ fn promote_control_connections(
     }
 }
 
-/// Config validation restricts the address to loopback.
-pub fn serve(
-    addr: SocketAddr,
-    state: AppState,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr)?;
-    let draining = serve_listener(listener, state, shutdown)?;
-    let _ = draining.join();
-    Ok(())
-}
-
 /// Takes an open listener so a config reapply keeps the same socket and dashboard connections
 /// survive. Only connections with a complete request get a thread; partial ones stay in
 /// non-blocking admission.

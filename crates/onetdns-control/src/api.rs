@@ -26,7 +26,7 @@ pub use caller::ProxyPolicy;
 pub use controls::{ChangeError, ClusterWrite, Controls, FilterApply, ListCounts};
 pub use route::{clear_acme_http01, control_mutation_lock, set_acme_http01};
 pub use serve::{
-    serve, serve_https_listener, serve_listener, CertificateSource, HandoffSignals, SharedWeb,
+    serve_https_listener, serve_listener, CertificateSource, HandoffSignals, SharedWeb,
 };
 
 use std::sync::Arc;
