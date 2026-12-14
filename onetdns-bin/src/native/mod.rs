@@ -172,21 +172,21 @@ pub struct NativeFeatures {
     pub nsid: Option<Vec<u8>>,
     pub cookies: CookiePolicy,
 
-    /// dnstap output.
     pub inflight_max: usize,
 
-    /// Advertised UDP receive size.
+    /// dnstap output.
     pub dnstap: Option<Arc<onetdns_control::DnstapWriter>>,
 
+    /// Advertised UDP receive size.
     pub edns_buffer: u16,
 
     pub hide_identity: bool,
     pub hide_version: bool,
 
     pub server_identity: Vec<u8>,
-    /// Accepting it invites amplification through large answers.
     pub server_version: Vec<u8>,
 
+    /// Accepting ANY invites amplification through large answers.
     pub allow_any: bool,
     pub minimal_responses: bool,
     /// So the size does not reveal the content.
