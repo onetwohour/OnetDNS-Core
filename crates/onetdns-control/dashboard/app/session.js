@@ -93,7 +93,6 @@ class Session extends Part {
     const f=this.state.forms;
     const user=(f.setupUser||'').trim(),password=f.setupPassword||'',confirm=f.setupConfirm||'',code=(f.setupCode||'').trim();
     if(!user)return this.toastMsg('아이디를 입력하세요',true);
-    if([...password].length<12)return this.toastMsg('비밀번호는 12자 이상이어야 합니다',true);
     if(password!==confirm)return this.toastMsg('두 비밀번호가 서로 다릅니다',true);
     if(!code)return this.toastMsg('설정 코드를 입력하세요',true);
     this.setState({authPending:true});

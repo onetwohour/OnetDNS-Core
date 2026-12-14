@@ -18,5 +18,5 @@ pub use metrics::{
     channel, Action, AnonymizePrefixes, Metrics, MetricsSnapshot, PendingResponse, PersistOpts,
     QueryEvent, QueryName, Recorder, RecorderOpts, RequestTimer, Stats, StoreOpts, TopLists,
 };
-pub use password::{hash_password, verify_password, PasswordError};
+pub use password::{hash_password, verify_password, PasswordError, MIN_PASSWORD_CHARS};
 pub use querylog::{flag, Answers, EventDiag, Rcode};

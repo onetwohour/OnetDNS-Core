@@ -10,7 +10,7 @@ I18N.ko = {
   "qtype is malformed": "qtype 값의 형식이 올바르지 않습니다",
   "qname is malformed": "qname 값의 형식이 올바르지 않습니다",
   "Names that cannot be written in UTF-8 are excluded from policy evaluation": "UTF-8로 표현할 수 없는 이름은 정책 평가에서 제외됩니다",
-  "Password must be at least 12 characters": "비밀번호는 12자 이상이어야 합니다",
+  "Password must be at least 15 characters": "비밀번호는 15자 이상이어야 합니다",
   "Too many sign-in attempts. Try again shortly": "로그인 시도가 너무 많습니다. 잠시 후 다시 시도하세요",
   "Incorrect username or password": "사용자 이름 또는 비밀번호가 올바르지 않습니다",
   "Too many password checks. Try again shortly": "비밀번호 확인 요청이 많습니다. 잠시 후 다시 시도하세요",

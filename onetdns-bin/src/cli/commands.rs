@@ -25,7 +25,10 @@ pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
     }
 
     eprintln!("Type the password for dashboard account '{login}' and press Enter.");
-    eprintln!("(The characters you type are shown on screen. Use at least 12 characters.)");
+    eprintln!(
+        "(The characters you type are shown on screen. Use at least {} characters.)",
+        onetdns_control::MIN_PASSWORD_CHARS
+    );
 
     let mut line = String::new();
     std::io::stdin()

@@ -80,7 +80,9 @@ fn pbkdf2(password: &[u8], salt: &[u8], iters: u32, out: &mut [u8]) {
     }
 }
 
-const MIN_PASSWORD_CHARS: usize = 12;
+/// NIST SP 800-63B-4 requires this of a password that is the only authentication factor, as here.
+/// Checked only when a password is set, so passwords stored under a lower minimum still sign in.
+pub const MIN_PASSWORD_CHARS: usize = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordError {
@@ -266,16 +268,26 @@ mod tests {
 
     #[test]
     /// A stored account that cannot sign in has no recovery after the first account is created. The
-    /// long password is as large as a whole control API request body.
+    /// long password is about as large as the longest control API request body.
     fn every_accepted_password_can_sign_in() {
+        // Multi-byte, so a length counted in bytes would pass the short one.
+        let short = "가".repeat(MIN_PASSWORD_CHARS - 1);
         assert_eq!(
-            hash_password_eventually("elevenchars"),
+            hash_password_eventually(&short),
             Err(PasswordError::TooShort)
         );
-        assert!(hash_password_eventually("비밀번호는열두글자입니다").is_ok());
+        assert!(hash_password_eventually(&"가".repeat(MIN_PASSWORD_CHARS)).is_ok());
         let long = "😀".repeat(256 * 1024);
         let hash = hash_password_eventually(&long).unwrap();
         assert!(verify_password_eventually(&long, &hash));
+    }
+
+    #[test]
+    /// The setup and password-change fields hint at the minimum enforced here.
+    fn the_dashboard_hints_the_enforced_minimum() {
+        let page = include_str!("../dashboard/index.html");
+        let hint = format!("placeholder=\"{MIN_PASSWORD_CHARS}자 이상\"");
+        assert_eq!(page.matches(&hint).count(), 2, "{hint}");
     }
 
     #[test]

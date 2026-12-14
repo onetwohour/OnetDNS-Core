@@ -465,11 +465,18 @@ fn every_korean_string_the_dashboard_shows_has_a_translation() {
         ));
     }
 
-    let server_errors = server_error_strings();
+    let mut server_errors = server_error_strings();
     assert!(
         !server_errors.is_empty(),
         "관리 API 오류 본문을 하나도 읽지 못했습니다"
     );
+    // Formatted by Display, so the scan of string literals does not see them.
+    for error in [
+        onetdns_control::PasswordError::TooShort,
+        onetdns_control::PasswordError::Busy,
+    ] {
+        server_errors.insert(error.to_string(), "PasswordError".to_string());
+    }
     for (message, origin) in &server_errors {
         for (lang, keys) in server_languages {
             if !resolvable(message, keys) {

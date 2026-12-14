@@ -134,7 +134,7 @@ Request body (`application/json`):
 | Field | Type | Required |
 |---|---|---|
 | `user` | string | yes |
-| `password` | string, at least 12 characters | yes |
+| `password` | string, at least 15 characters | yes |
 | `code` | string | yes |
 
 | Status | Response |
@@ -170,7 +170,7 @@ Request body (`application/json`):
 | Field | Type | Required |
 |---|---|---|
 | `current_password` | string | yes |
-| `new_password` | string, at least 12 characters | yes |
+| `new_password` | string, at least 15 characters | yes |
 
 | Status | Response |
 |---|---|
