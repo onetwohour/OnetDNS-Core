@@ -136,9 +136,6 @@ struct P<'a> {
     i: usize,
 }
 
-/// Larger bodies are rejected before parsing starts.
-const MAX_JSON_BYTES: usize = 1024 * 1024;
-
 /// The parser is recursive, so this bound is the stack overflow defense: a few kilobytes of [[[[
 /// would overflow the stack without it.
 const MAX_JSON_DEPTH: usize = 128;
@@ -371,16 +368,9 @@ impl<'a> P<'a> {
     }
 }
 
+/// Rejects anything but whitespace after the value: accepting trailing data lets implementations
+/// read one body differently. The size of `s` is bounded where it was read.
 pub fn parse(s: &str) -> Result<Json, String> {
-    parse_with_limit(s, MAX_JSON_BYTES)
-}
-
-/// Rejects input over `max_bytes` without reading it, and anything but whitespace after the value:
-/// accepting trailing data lets implementations read one body differently.
-pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json, String> {
-    if s.len() > max_bytes {
-        return Err("JSON input is too large".into());
-    }
     let mut p = P {
         s: s.as_bytes(),
         i: 0,
@@ -391,6 +381,14 @@ pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json, String> {
         return Err("Trailing data after JSON".into());
     }
     Ok(value)
+}
+
+/// `parse` for a value that must also fit `max_bytes`; a longer one is rejected unread.
+pub fn parse_with_limit(s: &str, max_bytes: usize) -> Result<Json, String> {
+    if s.len() > max_bytes {
+        return Err("JSON input is too large".into());
+    }
+    parse(s)
 }
 
 #[cfg(test)]

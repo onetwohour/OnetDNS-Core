@@ -368,6 +368,10 @@ pub enum Provision<'a> {
     Http01(&'a dyn Fn(&str, &str)),
 }
 
+/// No ACME response is larger than the certificate chain, which is kept only if it fits what is
+/// read back.
+const MAX_RESPONSE: u64 = onetdns_tls::MAX_CERT_PEM;
+
 pub struct AcmeClient {
     key: AccountKey,
     dir: Directory,
@@ -389,6 +393,7 @@ impl AcmeClient {
     ) -> Result<Self, String> {
         let resp = onetdns_http::get(directory_url)
             .timeout(timeout)
+            .max_body(MAX_RESPONSE)
             .resolver(resolver.clone())
             .stop_on(stop.clone())
             .call()
@@ -420,6 +425,7 @@ impl AcmeClient {
         }
         let resp = onetdns_http::get(&self.dir.new_nonce)
             .timeout(self.timeout)
+            .max_body(MAX_RESPONSE)
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
             .call()
@@ -440,6 +446,7 @@ impl AcmeClient {
         let resp = onetdns_http::post(url)
             .header("Content-Type", "application/jose+json")
             .timeout(self.timeout)
+            .max_body(MAX_RESPONSE)
             .resolver(self.resolver.clone())
             .stop_on(self.stop.clone())
             .body_bytes(body.into_bytes())

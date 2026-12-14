@@ -752,6 +752,20 @@ mod tests {
     }
 
     #[test]
+    /// The answer is read up to `MAX_HTTP_BODY`; parsing it must not stop shorter.
+    fn a_range_answer_over_a_mebibyte_loads() {
+        let mut text = zone_text("etcd-big.test");
+        for index in 0..6_000 {
+            text.push_str(&format!("t{index} IN TXT \"{}\"\n", "x".repeat(200)));
+        }
+        let (endpoint, _) = fake_etcd(vec![("etcd-big.test", text)]);
+        let store = EtcdZoneSource::with_default_prefix(endpoint)
+            .load()
+            .expect("1 MiB 를 넘는 etcd 응답을 읽지 못했습니다");
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
     fn rejects_https_without_trust_store() {
         let src = EtcdZoneSource::with_default_prefix("https://127.0.0.1:2379");
         let err = match src.load() {
