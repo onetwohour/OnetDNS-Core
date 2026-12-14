@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 type HmacSha256 = Hmac<Sha256>;
 
 const DEFAULT_ITERS: u32 = 600_000;
-/// Stored hashes below this are refused.
+/// Stored hashes below this are refused. No version ever stored fewer, so raising it would lock out
+/// passwords set by older versions.
 const MIN_ITERS: u32 = 100_000;
 /// So a tampered stored value cannot burn this server's CPU.
 const MAX_ITERS: u32 = 1_000_000;

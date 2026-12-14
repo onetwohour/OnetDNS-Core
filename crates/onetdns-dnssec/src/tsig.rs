@@ -42,7 +42,7 @@ pub struct TsigKey {
 }
 
 impl TsigKey {
-    /// Shorter secrets come within reach of brute force.
+    /// 128 bits, the strength of AES-128; shorter secrets come within reach of brute force.
     pub const MIN_SECRET_BYTES: usize = 16;
 
     /// `None` when the secret is shorter than `MIN_SECRET_BYTES`.
