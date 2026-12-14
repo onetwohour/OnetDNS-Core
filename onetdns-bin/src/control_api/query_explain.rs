@@ -235,6 +235,19 @@ pub(crate) fn explain_query(
         .then(|| zones.zone_for(&name))
         .flatten()
         .map(|zone| zone.origin().to_ascii_lower());
+    // The stub layer wraps the server's chain and every client route; the longest suffix wins.
+    let stub = cfg
+        .stub_zones
+        .iter()
+        .filter_map(|zone| {
+            Some((
+                onetdns_proto::Name::from_str(zone.suffix.trim()).ok()?,
+                zone,
+            ))
+        })
+        .filter(|(suffix, _)| name.ends_with_ignore_case(suffix))
+        .max_by_key(|(suffix, _)| suffix.num_labels())
+        .map(|(_, zone)| zone);
     // Picked as `ClientRoutes` picks them: the first profile the client matches, if it has any.
     let routing = cfg.routing_clients();
     let profile_upstreams = onetdns_core::ClientIndex::new(
@@ -246,13 +259,21 @@ pub(crate) fn explain_query(
     .map(|at| &routing[at].upstreams)
     .filter(|upstreams| !upstreams.is_empty());
     let (route, resolution) = match decision.as_str() {
-        "allow" | "continue" => match (&authority, profile_upstreams) {
-            (Some(origin), _) => ("authority", format!("local authoritative zone {origin}")),
-            (None, Some(upstreams)) => (
+        "allow" | "continue" => match (&authority, stub, profile_upstreams) {
+            (Some(origin), _, _) => ("authority", format!("local authoritative zone {origin}")),
+            (None, Some(zone), _) => (
+                "stub_zone",
+                format!(
+                    "forward to [{}] for stub zone {}",
+                    zone.servers.join(", "),
+                    zone.suffix
+                ),
+            ),
+            (None, None, Some(upstreams)) => (
                 "client_route",
                 format!("forward to [{}]", upstreams.join(", ")),
             ),
-            (None, None) => (
+            (None, None, None) => (
                 backend,
                 match cfg.backend {
                     BackendKind::Recurse => "recursive root resolution".to_string(),
@@ -429,6 +450,55 @@ mod tests {
             ask("192.0.2.1").0,
             "recurse",
             "업스트림이 없는 첫 프로필의 클라이언트는 서버의 방식으로 해석한다고 설명해야 합니다"
+        );
+    }
+
+    #[test]
+    /// The stub layer wraps the server's chain and every client route, so a name under a stub zone
+    /// goes to that zone's servers even for a client with its own upstreams.
+    fn explain_sends_names_under_a_stub_zone_to_its_servers() {
+        let policy =
+            onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
+        let filter = onetdns_filter::SharedFilter::from_pointee(onetdns_filter::build_from_str(
+            "",
+            "",
+            onetdns_core::BlockResponse::NxDomain,
+        ));
+        let cfg = Config::from_toml_str(
+            "[[stub_zones]]\nsuffix = \"corp.test\"\nservers = [\"192.0.2.53\"]\n\
+             [[stub_zones]]\nsuffix = \"lab.corp.test\"\nservers = [\"192.0.2.54\"]\n\
+             [[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"198.51.100.53\"]\n",
+        )
+        .unwrap();
+        let zones = onetdns_authority::ZoneStore::new();
+        let route = |qname: &str| {
+            let out = explain_query(
+                &policy,
+                &filter,
+                &cfg,
+                &zones,
+                &format!("{{\"qname\":\"{qname}\",\"client\":\"192.0.2.1\"}}"),
+            );
+            let j = onetdns_core::json::parse(&out).unwrap();
+            let field = |k: &str| j.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            (field("route"), field("resolution"))
+        };
+        assert_eq!(
+            route("host.corp.test"),
+            (
+                "stub_zone".to_string(),
+                "forward to [192.0.2.53] for stub zone corp.test".to_string()
+            )
+        );
+        assert_eq!(
+            route("a.lab.corp.test").1,
+            "forward to [192.0.2.54] for stub zone lab.corp.test",
+            "가장 긴 접미사의 스텁 영역으로 간다고 설명해야 합니다"
+        );
+        assert_eq!(
+            route("notcorp.test").0,
+            "client_route",
+            "레이블 경계가 아닌 접미사는 스텁 영역이 아닙니다"
         );
     }
 

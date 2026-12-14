@@ -13,10 +13,11 @@ impl ControlDeps {
             .map(|c| {
                 let ids: Vec<String> = c.ids.iter().map(|n| n.to_string()).collect();
                 format!(
-                    "{{\"name\":{},\"nets\":{},\"client_ids\":{},\"tags\":{},\"block_rules\":{},\"disable_filtering\":{}}}",
+                    "{{\"name\":{},\"nets\":{},\"client_ids\":{},\"mac\":{},\"tags\":{},\"block_rules\":{},\"disable_filtering\":{}}}",
                     onetdns_core::json::escape(&c.name),
                     json_str_array(&ids),
                     json_str_array(&c.client_ids),
+                    json_str_array(&c.mac),
                     json_str_array(&c.tags),
                     c.block.len(),
                     c.disable_filtering

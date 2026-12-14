@@ -706,7 +706,7 @@ Per-client policies.
 
 | Status | Response |
 |---|---|
-| 200 | `[{name,nets,client_ids,tags,block_rules,disable_filtering}]` |
+| 200 | `[{name,nets,client_ids,mac,tags,block_rules,disable_filtering}]` |
 
 #### `POST /v1/clients`
 
@@ -780,6 +780,7 @@ Request body (`application/json`):
 | Field | Type | Required |
 |---|---|---|
 | `client` | string | no |
+| `client_id` | string | no |
 | `qname` | string | yes |
 | `qtype` | string | no |
 
@@ -800,7 +801,7 @@ Request body (`application/json`):
 
 | Status | Response |
 |---|---|
-| 200 | `{decision,rcode,policy,filter,filter_stage,filter_matched,filter_list,matched,client_safe_search,backend,dnssec,resolution}` |
+| 200 | `{client,client_id,qname,qtype,decision,rcode,policy,filter,filter_stage,filter_matched,filter_list,client_safe_search,matched,backend,route,dnssec,resolution,note}` |
 
 #### `GET /v1/listeners`
 

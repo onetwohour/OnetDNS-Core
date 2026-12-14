@@ -9,7 +9,7 @@ class ClientsView extends View {
   opened(){ this.loadAccess(); }
   async loadClients(){
     const fresh=this.app.api.writeGuard('clients');const r=await this.apiGet('/v1/clients');if(!(r.ok&&Array.isArray(r.body))||!fresh())return false;
-    this.setState({clients:r.body.map((c,i)=>({id:i+1,name:c.name,nets:c.nets||[],clientIds:c.client_ids||[],ids:[...(c.nets||[]),...(c.client_ids||[])],tags:c.tags||[],blockCount:Number(c.block_rules)||0,block:[],disable:!!c.disable_filtering}))});return true;
+    this.setState({clients:r.body.map((c,i)=>({id:i+1,name:c.name,nets:c.nets||[],clientIds:c.client_ids||[],ids:[...(c.nets||[]),...(c.client_ids||[]),...(c.mac||[])],tags:c.tags||[],blockCount:Number(c.block_rules)||0,block:[],disable:!!c.disable_filtering}))});return true;
   }
   async loadAccess(){
     const r=await this.apiGet('/v1/access');
