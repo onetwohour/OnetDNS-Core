@@ -10,8 +10,10 @@ pub(crate) mod edit;
 pub(crate) mod keys;
 /// Checks a config against this machine before use.
 pub(crate) mod preflight;
+mod status;
 mod write_lock;
 
+pub(crate) use status::{config_status_json, desired_config_json, file_runs};
 pub(crate) use write_lock::{config_write_lock, ConfigWriteGuard};
 
 use std::net::SocketAddr;
@@ -448,85 +450,6 @@ pub(crate) fn config_changed_keys(runtime: &Config, desired: &Config) -> Vec<Str
     changed
 }
 
-/// The config as written in the file.
-pub(crate) fn desired_config_json(path: Option<&std::path::Path>, runtime: &Config) -> String {
-    let Some(path) = path else {
-        return runtime.effective_json();
-    };
-    let text = match Config::read_text(path) {
-        Ok(text) => onetdns_core::SecretString::from(text),
-        Err(error) => {
-            return format!(
-                "{{\"_valid\":false,\"_source\":\"disk\",\"_error\":{}}}",
-                onetdns_core::json::escape(&error.to_string())
-            );
-        }
-    };
-    match Config::from_toml_str(&text) {
-        Ok(config) => config.effective_json(),
-        Err(error) => format!(
-            "{{\"_valid\":false,\"_source\":\"disk\",\"_error\":{}}}",
-            onetdns_core::json::escape(&error.to_string())
-        ),
-    }
-}
-
-/// Keys applying the file would change, and those among them that restart the service. Normalized
-/// like the file-apply path and judged by `service_restart_keys`, so what the dashboard asks before
-/// applying matches the actual result.
-fn config_changed_keys_for_status(
-    runtime: &Config,
-    desired: &Config,
-) -> (Vec<String>, Vec<String>) {
-    let desired = normalize_config_for_comparison(runtime, desired);
-    let changed = config_changed_keys(runtime, &desired);
-    let restart = service_restart_keys(runtime, &desired, &changed);
-    (changed, restart)
-}
-
-fn disk_change(
-    path: &std::path::Path,
-    runtime: &Config,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let text = onetdns_core::SecretString::from(
-        Config::read_text(path).map_err(|error| error.to_string())?,
-    );
-    let desired = Config::from_toml_str(&text).map_err(|error| error.to_string())?;
-    Ok(config_changed_keys_for_status(runtime, &desired))
-}
-
-/// Whether the file and the running config diverge, plus the keys that could restart under the
-/// current config. The dashboard polls this. The key classification depends on the current config,
-/// client routes for example, so it travels here to follow config changes made after the page
-/// opened.
-pub(crate) fn config_status_json(path: Option<&std::path::Path>, runtime: &Config) -> String {
-    use onetdns_core::json::escape;
-    let list = |keys: &[String]| keys.iter().map(|key| escape(key)).collect::<Vec<_>>();
-    let conditional: Vec<String> = conditional_hot_reload_keys(runtime)
-        .into_iter()
-        .map(escape)
-        .collect();
-    let (source, pending) = match path {
-        None => ("runtime", Ok((Vec::new(), Vec::new()))),
-        Some(path) => ("disk", disk_change(path, runtime)),
-    };
-    match pending {
-        Ok((changed, restart)) => format!(
-            "{{\"in_sync\":{},\"source\":\"{source}\",\"changed_keys\":[{}],\"service_restart\":[{}],\"restart_required\":{},\"conditional_hot_reload_keys\":[{}]}}",
-            changed.is_empty(),
-            list(&changed).join(","),
-            list(&restart).join(","),
-            !restart.is_empty(),
-            conditional.join(",")
-        ),
-        Err(error) => format!(
-            "{{\"in_sync\":false,\"source\":\"{source}\",\"error\":{},\"changed_keys\":[],\"service_restart\":[],\"restart_required\":false,\"conditional_hot_reload_keys\":[{}]}}",
-            escape(&error),
-            conditional.join(",")
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,7 +461,6 @@ mod tests {
 
     use crate::config::keys::ApplyGroup;
     use crate::generation::ConfigTextSlot;
-    use crate::CONFIG_FILE_NAME;
 
     #[cfg(unix)]
     #[test]
@@ -885,35 +807,6 @@ mod tests {
     }
 
     #[test]
-    fn desired_config_reports_invalid_disk_file_instead_of_runtime_fallback() {
-        let suffix = format!("{}-{}", std::process::id(), onetdns_core::unix_now());
-        let path = std::env::temp_dir().join(format!("onetdns-invalid-config-{suffix}.toml"));
-        std::fs::write(&path, "backend = [broken").unwrap();
-        let runtime =
-            Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
-
-        let desired = desired_config_json(Some(&path), &runtime);
-
-        assert!(desired.contains("\"_valid\":false"));
-        assert!(desired.contains("\"_source\":\"disk\""));
-        assert!(!desired.contains("\"upstreams\":[\"1.1.1.1\"]"));
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn web_dashboard_default_listener_does_not_create_false_config_drift() {
-        let desired = Config::from_toml_str("cache_size = 4096\n").unwrap();
-        let mut runtime = desired.clone();
-        runtime.control_listen = Some(SocketAddr::from(([127, 0, 0, 1], 8553)));
-
-        let (changed, _) = config_changed_keys_for_status(&runtime, &desired);
-        assert!(
-            changed.is_empty(),
-            "runtime-only dashboard default: {changed:?}"
-        );
-    }
-
-    #[test]
     fn runtime_change_comparison_does_not_hide_control_listener_removal() {
         let desired = Config::from_toml_str("cache_size = 4096\n").unwrap();
         let mut runtime = desired.clone();
@@ -924,62 +817,6 @@ mod tests {
             changed.contains(&"control_listen".to_string()),
             "{changed:?}"
         );
-    }
-
-    #[test]
-    fn explicit_control_listener_change_is_still_reported() {
-        let desired = Config::from_toml_str(
-            "control_listen = \"127.0.0.1:9553\"\ncontrol_token = \"unit-test-token-0123456789\"\n",
-        )
-        .unwrap();
-        let mut runtime = desired.clone();
-        runtime.control_listen = Some(SocketAddr::from(([127, 0, 0, 1], 8553)));
-
-        let (changed, _) = config_changed_keys_for_status(&runtime, &desired);
-        assert!(
-            changed.contains(&"control_listen".to_string()),
-            "{changed:?}"
-        );
-    }
-
-    #[test]
-    fn config_status_detects_disk_runtime_divergence() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-cfg-status-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(CONFIG_FILE_NAME);
-        let base = "upstreams = [\"1.1.1.1\"]\ncache_size = 4096\n";
-        std::fs::write(&path, base).unwrap();
-        let runtime = Config::from_toml_str(base).unwrap();
-
-        let status = config_status_json(Some(&path), &runtime);
-        assert!(status.contains("\"in_sync\":true"), "{status}");
-
-        std::fs::write(&path, "upstreams = [\"1.1.1.1\"]\ncache_size = 8192\n").unwrap();
-        let status = config_status_json(Some(&path), &runtime);
-        assert!(status.contains("\"in_sync\":false"), "{status}");
-        assert!(status.contains("cache_size"), "{status}");
-        assert!(
-            status.contains("\"service_restart\":[],\"restart_required\":false"),
-            "클라이언트 경로가 없으면 체인 설정은 무중단입니다: {status}"
-        );
-        assert!(
-            status.contains("\"conditional_hot_reload_keys\":[\"clients\"]"),
-            "{status}"
-        );
-
-        std::fs::write(&path, "cache_size = [broken").unwrap();
-        let status = config_status_json(Some(&path), &runtime);
-        assert!(status.contains("\"in_sync\":false"), "{status}");
-        assert!(status.contains("error"), "{status}");
-
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

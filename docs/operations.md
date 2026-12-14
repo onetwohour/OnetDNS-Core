@@ -94,7 +94,7 @@ OnetDNS --cli update apply --config /etc/OnetDNS/OnetDNS.toml
 OnetDNS --cli update rollback --config /etc/OnetDNS/OnetDNS.toml
 ```
 
-After a command-line update, restart as instructed and inspect the process version and startup logs. Retain a known-working configuration and backups of external state. A source-built binary need not have the same updater behavior as an official release.
+A dashboard update or rollback restarts the service from the configuration file, so it installs nothing until the file holds the settings the server runs: apply or undo the file's changes first (see [Validation, application and rollback](configuration.md#validation-application-and-rollback)). After a command-line update, restart as instructed and inspect the process version and startup logs. Retain a known-working configuration and backups of external state. A source-built binary need not have the same updater behavior as an official release.
 
 ## Backups and restoration
 

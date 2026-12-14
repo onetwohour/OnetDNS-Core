@@ -16,7 +16,7 @@ const BIN_REQUIRED: &[&str] = &[
     "event = \"stats.channel_reused\"",
     "desired_config_json(self.config_path.as_deref(), &self.runtime_cfg.load())",
     "self.runtime_cfg.load().effective_json()",
-    "config_status_json(self.config_path.as_deref(), &self.runtime_cfg.load())",
+    "config_status_json(file, &self.runtime_cfg.load(), &self.start_failure)",
     r#"\"effective_changed\":[{}]"#,
     "let changed = config_changed_keys(&previous_cfg, next);",
     "pending_non_hot_file_change_cannot_be_hidden_by_a_hot_edit",

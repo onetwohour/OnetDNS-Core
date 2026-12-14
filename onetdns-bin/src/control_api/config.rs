@@ -118,7 +118,8 @@ impl ControlDeps {
     }
 
     pub(super) fn config_status(&self) -> String {
-        config_status_json(self.config_path.as_deref(), &self.runtime_cfg.load())
+        let file = self.config_path.as_deref();
+        config_status_json(file, &self.runtime_cfg.load(), &self.start_failure)
     }
 
     /// Applies the saved file. With no key changed, only re-reads certificate files.

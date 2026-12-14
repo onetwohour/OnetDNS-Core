@@ -299,7 +299,9 @@ class Component extends DCLogic {
     const configStatusKeys=configCheckFailed?'':(configStatus.changed_keys||[]).join(', ');
     const configStatusText=configCheckFailed
       ?(this.t('설정 동기화 상태를 확인할 수 없습니다.')+(configStatus.error?' '+configStatus.error:''))
-      :(configStatus.error?(this.t('설정 파일을 읽을 수 없습니다.')+' '+configStatus.error):this.t('현재 서버와 설정 파일이 다릅니다.'));
+      :configStatus.error?(this.t('설정 파일을 읽을 수 없습니다.')+' '+configStatus.error)
+      :configStatus.start_error?(this.t('설정 파일로 시작하지 못해 마지막으로 시작한 설정으로 동작합니다.')+' '+configStatus.start_error)
+      :this.t('현재 서버와 설정 파일이 다릅니다.');
     const updateView=this.updates.updateModel();
     return {
       shell, brand:(this.props.brand||'OnetDNS'),

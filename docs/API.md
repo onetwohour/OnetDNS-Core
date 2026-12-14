@@ -383,7 +383,7 @@ Request body (`text/plain`): string.
 
 | Status | Response |
 |---|---|
-| 200 | `{in_sync,source,changed_keys[],service_restart[],restart_required,conditional_hot_reload_keys[],error?}` |
+| 200 | `{in_sync,source,changed_keys[],service_restart[],restart_required,conditional_hot_reload_keys[],start_error,error?}` |
 
 #### `POST /v1/config/reload`
 

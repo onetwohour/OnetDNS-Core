@@ -54,7 +54,7 @@ class Config extends Part {
     const next=response.body, prev=this.state.configStatus||{};
     this.setState(s=>this.restartClassFrom(s,next));
     const a=JSON.stringify(next.changed_keys||[]),b=JSON.stringify(prev.changed_keys||[]);
-    if(next.in_sync!==prev.in_sync||next.error!==prev.error||a!==b){
+    if(next.in_sync!==prev.in_sync||next.error!==prev.error||next.start_error!==prev.start_error||a!==b){
       // 설정 파일이 외부에서 바뀌거나 다른 관리 경로에서 적용된 경우, 상태 배지만
       // 갱신하지 말고 저장값과 실제 적용값을 함께 다시 읽어 화면 전체를 맞춘다.
       await this.loadConfigState();

@@ -95,6 +95,7 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
     run_generations(
         config_path.as_deref(),
         &shared.applied_config_text,
+        &shared.start_failure,
         |mut cfg, start_file| {
             apply_web_defaults(&mut cfg, no_web, config_path.as_deref());
             let session_checkpoint = shared.sessions.checkpoint();
@@ -133,10 +134,11 @@ pub(crate) struct StartFile {
 
 /// Runs generations until one exits. When the config file cannot start, the next generation runs
 /// the last text that started, and the file stays as it is: it holds what was asked for, including
-/// what the cluster agreed on, and a restarted process reads only the file.
+/// what the cluster agreed on, and a restarted process reads only the file. `failed` then says why.
 fn run_generations(
     path: Option<&std::path::Path>,
     applied: &ConfigTextSlot,
+    failed: &StartFailureSlot,
     mut serve: impl FnMut(Config, Option<StartFile>) -> BoxResult<bool>,
 ) -> BoxResult<()> {
     // The error the file failed with, and the text running in its place.
@@ -146,10 +148,14 @@ fn run_generations(
             None => file_config(path),
             Some((_, last)) => last_config(path, last),
         };
-        match next
-            .map_err(Into::into)
-            .and_then(|(cfg, file)| serve(cfg, file))
-        {
+        let mut tried = None;
+        match next.map_err(Into::into).and_then(|(cfg, file)| {
+            tried = file
+                .as_ref()
+                .filter(|file| file.runs)
+                .map(|file| file.text.clone());
+            serve(cfg, file)
+        }) {
             Ok(false) => return Ok(()),
             Ok(true) => {
                 recovery = None;
@@ -172,6 +178,10 @@ fn run_generations(
                     %error,
                     "Could not start with the configuration file; running the last configuration that started and leaving the file as it is"
                 );
+                *failed.lock_recover() = tried.map(|text| StartFailure {
+                    text,
+                    error: error.to_string(),
+                });
                 recovery = Some((error.to_string(), last));
             }
         }
@@ -240,12 +250,22 @@ pub(crate) struct ServeShared {
     applied_config_text: ConfigTextSlot,
     /// The one before it, for rollback.
     previous_config_text: ConfigTextSlot,
+    /// Why the config file did not start, while the last text that started runs in its place.
+    start_failure: StartFailureSlot,
 
     pub(crate) links: Arc<handoff::Links>,
 }
 
 /// Config text holding credentials, shared and zeroized on drop.
 pub(crate) type ConfigTextSlot = Arc<Mutex<Option<onetdns_core::SecretString>>>;
+
+/// A config file text a generation could not start, and the error it stopped with.
+pub(crate) struct StartFailure {
+    pub(crate) text: onetdns_core::SecretString,
+    pub(crate) error: String,
+}
+
+pub(crate) type StartFailureSlot = Arc<Mutex<Option<StartFailure>>>;
 
 impl ServeShared {
     /// Reuses the previous generation's recorder and store with new settings, so statistics and
@@ -599,6 +619,7 @@ pub(crate) fn serve(
         reload: reload.clone(),
         config_prev: config_prev.clone(),
         applied_config_text: applied_config_text.clone(),
+        start_failure: shared.start_failure.clone(),
         hot_config_apply: hot_appliers.wait.clone(),
         hot_config_apply_background: hot_appliers.background,
         policy_engine: policy_engine.clone(),
@@ -761,6 +782,9 @@ pub(crate) fn serve(
             event = "config.changed_during_start",
             "Configuration changed again during startup; not using this configuration as the recovery baseline"
         );
+    }
+    if start_file.as_ref().is_some_and(|file| file.runs) {
+        *shared.start_failure.lock_recover() = None;
     }
     readiness.store(true, Ordering::Release);
     if let Some(cb) = on_ready {

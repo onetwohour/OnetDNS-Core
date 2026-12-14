@@ -170,16 +170,18 @@ pub(crate) fn confirmed(version: &str, channel: UpdateChannel) -> Result<Release
 }
 
 /// The caller starts the new version. The new binary must accept `config`, the server's config
-/// file, before the swap.
+/// file, before the swap, and `file_runs` must find that the file holds the settings that run.
 pub(crate) fn install_release(
     _running: &Running,
     release: &Release,
     resolver: &HostResolver,
     config: Option<&Path>,
+    file_runs: &dyn Fn() -> Result<(), String>,
 ) -> Result<Swapped, String> {
     apply::ready_to_apply()
         .and_then(|()| release::download(release, resolver))
         .and_then(|executable| {
+            file_runs()?;
             apply::apply(&executable, &release.asset.sha256, &release.version, config)
         })
         .inspect_err(|error| {
@@ -391,7 +393,7 @@ pub(crate) fn run_cli(action: UpdateAction, config: Option<&Path>) -> Result<(),
                     release.version
                 ));
             }
-            let swapped = install_release(&running, &release, &resolver, config)?;
+            let swapped = install_release(&running, &release, &resolver, config, &|| Ok(()))?;
             println!(
                 "Installed version {} in place of version {}.",
                 swapped.to, swapped.from

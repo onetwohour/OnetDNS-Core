@@ -11,6 +11,7 @@ use crate::testing::tcp_udp_test_listeners;
 fn run_generations_over(
     asked: &str,
     last: Option<&str>,
+    failed: &StartFailureSlot,
     mut serve: impl FnMut(u16, Option<StartFile>) -> BoxResult<bool>,
 ) -> BoxResult<()> {
     let path = std::env::temp_dir().join(format!(
@@ -20,7 +21,7 @@ fn run_generations_over(
     ));
     std::fs::write(&path, asked).unwrap();
     let applied: ConfigTextSlot = Arc::new(Mutex::new(last.map(Into::into)));
-    let result = run_generations(Some(&path), &applied, |cfg, file| {
+    let result = run_generations(Some(&path), &applied, failed, |cfg, file| {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             asked,
@@ -38,10 +39,11 @@ const LAST: &str = "listen = [\"127.0.0.1:2\"]\n";
 #[test]
 /// The file holds what was asked for, which can include what the cluster agreed on, so a start that
 /// fails must not overwrite it: the last text that started runs in its place, and a reload tries
-/// the file again.
+/// the file again. Why the file did not start stays for the status to report.
 fn a_config_that_cannot_start_stays_in_the_file_while_the_last_one_runs() {
+    let failed = StartFailureSlot::default();
     let mut started = Vec::new();
-    run_generations_over(ASKED, Some(LAST), |port, file| {
+    run_generations_over(ASKED, Some(LAST), &failed, |port, file| {
         let file = file.expect("파일 텍스트를 넘겨야 합니다");
         assert_eq!(
             file.text.as_str(),
@@ -57,21 +59,35 @@ fn a_config_that_cannot_start_stays_in_the_file_while_the_last_one_runs() {
     })
     .unwrap();
     assert_eq!(started, [(1, true), (2, false), (1, true), (2, false)]);
+    let failure = failed.lock_recover();
+    let failure = failure
+        .as_ref()
+        .expect("시작하지 못한 까닭을 남겨야 합니다");
+    assert_eq!(
+        (failure.text.as_str(), failure.error.as_str()),
+        (ASKED, "could not bind")
+    );
 }
 
 #[test]
 /// A file that does not parse falls back the same way, and the generation still judges later
-/// changes against what the file held.
+/// changes against what the file held. The status reads that error from the file itself, so no
+/// start failure is kept for it.
 fn a_config_that_does_not_parse_also_falls_back() {
     let broken = "listen = [\n";
+    let failed: StartFailureSlot = Arc::new(Mutex::new(Some(StartFailure {
+        text: ASKED.into(),
+        error: "an earlier failure".to_string(),
+    })));
     let mut started = Vec::new();
-    run_generations_over(broken, Some(LAST), |port, file| {
+    run_generations_over(broken, Some(LAST), &failed, |port, file| {
         let file = file.expect("파일 텍스트를 넘겨야 합니다");
         started.push((port, file.text.as_str().to_string(), file.runs));
         Ok(false)
     })
     .unwrap();
     assert_eq!(started, [(2, broken.to_string(), false)]);
+    assert!(failed.lock_recover().is_none());
 }
 
 #[test]
@@ -88,7 +104,7 @@ fn the_loop_gives_up_when_nothing_else_can_start() {
         ),
     ] {
         let mut calls = 0;
-        let result = run_generations_over(ASKED, last, |port, _| {
+        let result = run_generations_over(ASKED, last, &StartFailureSlot::default(), |port, _| {
             calls += 1;
             Err(format!("could not bind {port}").into())
         });
@@ -100,7 +116,8 @@ fn the_loop_gives_up_when_nothing_else_can_start() {
 
 #[test]
 /// A generation that runs the last text in place of the file leaves that text as the last applied
-/// one; recording the file would make the next failure fall back to the text that just failed.
+/// one; recording the file would make the next failure fall back to the text that just failed. The
+/// start failure goes once the file runs.
 fn a_generation_records_only_the_text_it_runs() {
     let dns = tcp_udp_test_listeners().2;
     let last = format!(
@@ -111,6 +128,10 @@ fn a_generation_records_only_the_text_it_runs() {
     for (runs, recorded) in [(false, &last), (true, &asked)] {
         let shared = ServeShared::default();
         *shared.applied_config_text.lock_recover() = Some(last.as_str().into());
+        *shared.start_failure.lock_recover() = Some(StartFailure {
+            text: asked.as_str().into(),
+            error: "could not bind".to_string(),
+        });
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server = {
@@ -135,9 +156,11 @@ fn a_generation_records_only_the_text_it_runs() {
         };
         let server = until_ready(&ready, server);
         let applied = shared.applied_config_text.lock_recover().clone();
+        let failure_kept = shared.start_failure.lock_recover().is_some();
         crate::testing::raise(&stop);
         server.join().unwrap().unwrap();
         assert_eq!(applied.as_deref(), Some(recorded.as_str()), "runs={runs}");
+        assert_eq!(failure_kept, !runs, "runs={runs}");
     }
 }
 

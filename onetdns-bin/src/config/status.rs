@@ -1,0 +1,275 @@
+//! Whether the config file holds the settings that run.
+
+use onetdns_config::Config;
+use onetdns_core::{MutexExt, SecretString};
+
+use super::{
+    conditional_hot_reload_keys, config_changed_keys, normalize_config_for_comparison,
+    service_restart_keys,
+};
+use crate::generation::StartFailureSlot;
+
+/// The config as written in the file.
+pub(crate) fn desired_config_json(path: Option<&std::path::Path>, runtime: &Config) -> String {
+    let Some(path) = path else {
+        return runtime.effective_json();
+    };
+    match read(path).and_then(|text| Config::from_toml_str(&text).map_err(|e| e.to_string())) {
+        Ok(config) => config.effective_json(),
+        Err(error) => format!(
+            "{{\"_valid\":false,\"_source\":\"disk\",\"_error\":{}}}",
+            onetdns_core::json::escape(&error)
+        ),
+    }
+}
+
+/// Keys applying the file would change, and those among them that restart the service. Normalized
+/// like the file-apply path and judged by `service_restart_keys`, so what the dashboard asks before
+/// applying matches the actual result.
+fn config_changed_keys_for_status(
+    runtime: &Config,
+    desired: &Config,
+) -> (Vec<String>, Vec<String>) {
+    let desired = normalize_config_for_comparison(runtime, desired);
+    let changed = config_changed_keys(runtime, &desired);
+    let restart = service_restart_keys(runtime, &desired, &changed);
+    (changed, restart)
+}
+
+fn read(path: &std::path::Path) -> Result<SecretString, String> {
+    Config::read_text(path)
+        .map(SecretString::from)
+        .map_err(|error| error.to_string())
+}
+
+fn pending(text: &str, runtime: &Config) -> Result<(Vec<String>, Vec<String>), String> {
+    let desired = Config::from_toml_str(text).map_err(|error| error.to_string())?;
+    Ok(config_changed_keys_for_status(runtime, &desired))
+}
+
+/// Whether the file and the running config diverge, plus the keys that could restart under the
+/// current config. The dashboard polls this. The key classification depends on the current config,
+/// client routes for example, so it travels here to follow config changes made after the page
+/// opened. `start_error` is why the file as it is now did not start. `failed` is locked only to
+/// compare texts, since a generation becoming ready waits for it.
+pub(crate) fn config_status_json(
+    path: Option<&std::path::Path>,
+    runtime: &Config,
+    failed: &StartFailureSlot,
+) -> String {
+    use onetdns_core::json::escape;
+    let list = |keys: &[String]| keys.iter().map(|key| escape(key)).collect::<Vec<_>>();
+    let conditional: Vec<String> = conditional_hot_reload_keys(runtime)
+        .into_iter()
+        .map(escape)
+        .collect();
+    let mut start_error = "null".to_string();
+    let (source, outcome) = match path {
+        None => ("runtime", Ok((Vec::new(), Vec::new()))),
+        Some(path) => (
+            "disk",
+            read(path).and_then(|text| {
+                if let Some(failure) = failed.lock_recover().as_ref() {
+                    if failure.text == text {
+                        start_error = escape(&failure.error);
+                    }
+                }
+                pending(&text, runtime)
+            }),
+        ),
+    };
+    match outcome {
+        Ok((changed, restart)) => format!(
+            "{{\"in_sync\":{},\"source\":\"{source}\",\"changed_keys\":[{}],\"service_restart\":[{}],\"restart_required\":{},\"conditional_hot_reload_keys\":[{}],\"start_error\":{start_error}}}",
+            changed.is_empty(),
+            list(&changed).join(","),
+            list(&restart).join(","),
+            !restart.is_empty(),
+            conditional.join(",")
+        ),
+        Err(error) => format!(
+            "{{\"in_sync\":false,\"source\":\"{source}\",\"error\":{},\"changed_keys\":[],\"service_restart\":[],\"restart_required\":false,\"conditional_hot_reload_keys\":[{}],\"start_error\":null}}",
+            escape(&error),
+            conditional.join(",")
+        ),
+    }
+}
+
+/// Refuses unless the config file holds the settings that run. Restarting into another version
+/// starts from the file, and a file that never ran here can keep that version from starting: it
+/// would then be blamed and reverted, and the reverted one would fail on the same file.
+pub(crate) fn file_runs(path: Option<&std::path::Path>, runtime: &Config) -> Result<(), String> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let (changed, _) = read(path)
+        .and_then(|text| pending(&text, runtime))
+        .map_err(|error| {
+            format!("Fix the configuration file before restarting into another version: {error}")
+        })?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Apply or undo the configuration file's changes ({}) before restarting into another version; the new process starts from the file",
+        changed.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+
+    use crate::generation::StartFailure;
+    use crate::CONFIG_FILE_NAME;
+
+    /// A file in its own directory, removed with it.
+    struct ConfigFile {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl ConfigFile {
+        fn new(name: &str, text: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "onetdns-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(CONFIG_FILE_NAME);
+            std::fs::write(&path, text).unwrap();
+            Self { dir, path }
+        }
+
+        fn write(&self, text: &str) {
+            std::fs::write(&self.path, text).unwrap();
+        }
+    }
+
+    impl Drop for ConfigFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn desired_config_reports_invalid_disk_file_instead_of_runtime_fallback() {
+        let file = ConfigFile::new("invalid-config", "backend = [broken");
+        let runtime =
+            Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
+
+        let desired = desired_config_json(Some(&file.path), &runtime);
+
+        assert!(desired.contains("\"_valid\":false"));
+        assert!(desired.contains("\"_source\":\"disk\""));
+        assert!(!desired.contains("\"upstreams\":[\"1.1.1.1\"]"));
+    }
+
+    #[test]
+    fn web_dashboard_default_listener_does_not_create_false_config_drift() {
+        let desired = Config::from_toml_str("cache_size = 4096\n").unwrap();
+        let mut runtime = desired.clone();
+        runtime.control_listen = Some(SocketAddr::from(([127, 0, 0, 1], 8553)));
+
+        let (changed, _) = config_changed_keys_for_status(&runtime, &desired);
+        assert!(
+            changed.is_empty(),
+            "runtime-only dashboard default: {changed:?}"
+        );
+    }
+
+    #[test]
+    fn explicit_control_listener_change_is_still_reported() {
+        let desired = Config::from_toml_str(
+            "control_listen = \"127.0.0.1:9553\"\ncontrol_token = \"unit-test-token-0123456789\"\n",
+        )
+        .unwrap();
+        let mut runtime = desired.clone();
+        runtime.control_listen = Some(SocketAddr::from(([127, 0, 0, 1], 8553)));
+
+        let (changed, _) = config_changed_keys_for_status(&runtime, &desired);
+        assert!(
+            changed.contains(&"control_listen".to_string()),
+            "{changed:?}"
+        );
+    }
+
+    #[test]
+    fn config_status_detects_disk_runtime_divergence() {
+        let base = "upstreams = [\"1.1.1.1\"]\ncache_size = 4096\n";
+        let file = ConfigFile::new("cfg-status", base);
+        let runtime = Config::from_toml_str(base).unwrap();
+        let failed = StartFailureSlot::default();
+
+        let status = config_status_json(Some(&file.path), &runtime, &failed);
+        assert!(status.contains("\"in_sync\":true"), "{status}");
+
+        file.write("upstreams = [\"1.1.1.1\"]\ncache_size = 8192\n");
+        let status = config_status_json(Some(&file.path), &runtime, &failed);
+        assert!(status.contains("\"in_sync\":false"), "{status}");
+        assert!(status.contains("cache_size"), "{status}");
+        assert!(
+            status.contains("\"service_restart\":[],\"restart_required\":false"),
+            "클라이언트 경로가 없으면 체인 설정은 무중단입니다: {status}"
+        );
+        assert!(
+            status.contains("\"conditional_hot_reload_keys\":[\"clients\"]"),
+            "{status}"
+        );
+
+        file.write("cache_size = [broken");
+        let status = config_status_json(Some(&file.path), &runtime, &failed);
+        assert!(status.contains("\"in_sync\":false"), "{status}");
+        assert!(status.contains("error"), "{status}");
+    }
+
+    #[test]
+    /// The error belongs to the text that failed; once the file changes, it no longer says why.
+    fn config_status_gives_the_start_error_of_the_file_as_it_is() {
+        let failed = "cache_size = 8192\n";
+        let file = ConfigFile::new("cfg-start-error", failed);
+        let runtime = Config::from_toml_str("cache_size = 4096\n").unwrap();
+        let slot = StartFailureSlot::default();
+        *slot.lock_recover() = Some(StartFailure {
+            text: failed.into(),
+            error: "could not bind 127.0.0.1:53".to_string(),
+        });
+
+        let status = config_status_json(Some(&file.path), &runtime, &slot);
+        assert!(
+            status.contains("\"start_error\":\"could not bind 127.0.0.1:53\""),
+            "{status}"
+        );
+
+        file.write("cache_size = 2048\n");
+        let status = config_status_json(Some(&file.path), &runtime, &slot);
+        assert!(status.contains("\"start_error\":null"), "{status}");
+    }
+
+    #[test]
+    fn only_a_file_holding_the_running_settings_may_be_restarted_into() {
+        let file = ConfigFile::new("cfg-file-runs", "cache_size = 4096\n");
+        let runtime = Config::from_toml_str("cache_size = 4096\n").unwrap();
+        assert_eq!(file_runs(None, &runtime), Ok(()));
+        assert_eq!(file_runs(Some(&file.path), &runtime), Ok(()));
+
+        file.write("# comment\ncache_size = 4096\n");
+        assert_eq!(
+            file_runs(Some(&file.path), &runtime),
+            Ok(()),
+            "같은 설정을 다르게 적은 파일은 그대로 다시 시작할 수 있습니다"
+        );
+
+        file.write("cache_size = 8192\n");
+        let error = file_runs(Some(&file.path), &runtime).unwrap_err();
+        assert!(error.contains("(cache_size)"), "{error}");
+
+        file.write("cache_size = [broken");
+        assert!(file_runs(Some(&file.path), &runtime).is_err());
+    }
+}

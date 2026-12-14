@@ -100,26 +100,41 @@ impl ControlDeps {
         })
     }
 
+    /// Checks the config file now and again after the download, since it can change meanwhile.
     pub(super) fn update_apply(&self, version: &str) -> Result<String, String> {
+        self.file_runs()?;
         let running = crate::update::task::begin(crate::update::task::Task::Apply)?;
         let release =
             crate::update::task::confirmed(version, self.runtime_cfg.load().update_channel)?;
         let resolver = self.blocklist_resolver.clone();
         let config = self.config_path.clone();
+        let runtime = self.runtime_cfg.clone();
         start_update_job(&self.jobs, running, move |running| {
-            crate::update::task::install_release(running, &release, &resolver, config.as_deref())
-                .map(|swapped| crate::update::task::activate(&swapped))
+            let file_runs = || crate::config::file_runs(config.as_deref(), &runtime.load());
+            crate::update::task::install_release(
+                running,
+                &release,
+                &resolver,
+                config.as_deref(),
+                &file_runs,
+            )
+            .map(|swapped| crate::update::task::activate(&swapped))
         })
     }
 
     pub(super) fn update_rollback(&self) -> Result<String, String> {
         crate::update::apply::rollback_ready()?;
+        self.file_runs()?;
         let running = crate::update::task::begin(crate::update::task::Task::Rollback)?;
         let config = self.config_path.clone();
         start_update_job(&self.jobs, running, move |running| {
             crate::update::task::rollback(running, config.as_deref())
                 .map(|swapped| crate::update::task::activate(&swapped))
         })
+    }
+
+    fn file_runs(&self) -> Result<(), String> {
+        crate::config::file_runs(self.config_path.as_deref(), &self.runtime_cfg.load())
     }
 }
 

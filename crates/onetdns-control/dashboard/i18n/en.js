@@ -86,6 +86,7 @@ I18N.en = {
   "설정 동기화 상태를 확인할 수 없습니다.": "The configuration sync status could not be checked.",
   "설정 파일 변경 적용": "Apply configuration-file changes",
   "설정 파일을 읽을 수 없습니다.": "The configuration file cannot be read.",
+  "설정 파일로 시작하지 못해 마지막으로 시작한 설정으로 동작합니다.": "The service could not start with the configuration file and is running the last configuration that started.",
   "이 설정을 적용하면 DNS 서비스를 다시 시작합니다. 계속하시겠습니까?": "Applying this change will restart the DNS service. Continue?",
   "서비스 다시 시작": "Restart service",
   "설명": "Description",
