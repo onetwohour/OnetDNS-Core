@@ -454,9 +454,10 @@ mod tests {
     use onetdns_http2::hpack;
     use onetdns_proto::{Name as ApName, RData as ApRData, RecordType};
     use onetdns_security::IpAcl;
-    use onetdns_tls::{client_handshake, ClientConfig, TlsStream, TrustStore};
+    use onetdns_tls::{client_handshake, ClientCert, ClientConfig, TlsStream, TrustStore};
 
     use crate::native::NativeBackend;
+    use crate::testing::{CertifiedClient, CertifiedClients};
 
     fn mock_upstream() -> SocketAddr {
         let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -526,7 +527,14 @@ mod tests {
         Some((h, p))
     }
 
-    fn doh_post(addr: SocketAddr, trust: Arc<TrustStore>, query: &[u8]) -> Vec<u8> {
+    /// Returns the response's `:status` and body.
+    fn doh_post(
+        addr: SocketAddr,
+        trust: Arc<TrustStore>,
+        path: &str,
+        client_cert: Option<&ClientCert>,
+        query: &[u8],
+    ) -> (String, Vec<u8>) {
         let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -535,6 +543,7 @@ mod tests {
             verify_name: true,
             roots: Some((*trust).clone()),
             alpn: vec![b"h2".to_vec()],
+            client_cert: client_cert.cloned(),
             ..Default::default()
         };
         let conn = client_handshake(&mut tcp, &cfg).expect("클라 핸드셰이크");
@@ -550,7 +559,7 @@ mod tests {
             (":method", "POST"),
             (":scheme", "https"),
             (":authority", "dns.test"),
-            (":path", "/dns-query"),
+            (":path", path),
             ("content-type", "application/dns-message"),
         ]);
         let mut f = Vec::new();
@@ -559,14 +568,14 @@ mod tests {
         s.write_all(&f).unwrap();
 
         let mut body = Vec::new();
-        let mut ok = false;
+        let mut status = String::new();
         let mut dec = hpack::Decoder::new(4096);
         while let Some((h, payload)) = read_frame(&mut s) {
             match h.frame_type {
                 frame_type::HEADERS => {
                     let hs = dec.decode(&payload).unwrap();
-                    if hs.iter().any(|(n, v)| n == b":status" && v == b"200") {
-                        ok = true;
+                    if let Some((_, value)) = hs.into_iter().find(|(n, _)| n == b":status") {
+                        status = String::from_utf8_lossy(&value).into_owned();
                     }
                     if h.has_flag(flags::END_STREAM) {
                         break;
@@ -586,8 +595,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(ok, "200 응답");
-        body
+        (status, body)
     }
 
     #[test]
@@ -629,7 +637,14 @@ mod tests {
             ApName::from_str("allowed.test").unwrap(),
             RecordType::A,
         );
-        let resp_bytes = doh_post(l.addr(), trust, &query.try_encode().unwrap());
+        let (status, resp_bytes) = doh_post(
+            l.addr(),
+            trust,
+            "/dns-query",
+            None,
+            &query.try_encode().unwrap(),
+        );
+        assert_eq!(status, "200");
         let resp = Message::parse(&resp_bytes).unwrap();
         assert_eq!(resp.header.id, 0x7777);
         assert_eq!(resp.answers.len(), 1, "A 레코드 1개");
@@ -640,6 +655,49 @@ mod tests {
         let started = Instant::now();
         drop(l);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    /// A URL may repeat the client ID of the connection's certificate, but not name another client.
+    fn a_client_certificate_identifies_the_doh_client() {
+        let clients = CertifiedClients::new();
+        let (tls, trust) = self_signed();
+        let tls = ServerConfig::clone(&tls).with_client_ca(clients.ca.clone());
+        let l = serve_doh(
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
+            clients.server(),
+            "/dns-query".to_string(),
+            None,
+            Arc::new(ConnectionLimiter::default()),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        let post = |path: &str, name: &str, client: &CertifiedClient| {
+            let query = Message::query(0, ApName::from_str(name).unwrap(), RecordType::A);
+            let query = query.try_encode().unwrap();
+            doh_post(l.addr(), trust.clone(), path, Some(&client.cert), &query)
+        };
+        let answer = |path: &str, name: &str, client: &CertifiedClient| {
+            let (status, body) = post(path, name, client);
+            assert_eq!(status, "200", "{path}");
+            Message::parse(&body).unwrap()
+        };
+
+        clients.assert_told_apart(|name, client| answer("/dns-query", name, client));
+        clients.assert_told_apart(|name, client| {
+            answer(&format!("/dns-query/{}", client.id), name, client)
+        });
+        let (status, _) = post(
+            &format!("/dns-query/{}", clients.other.id),
+            "printer.test",
+            &clients.known,
+        );
+        assert_eq!(
+            status, "403",
+            "URL 이 다른 클라이언트의 ID 를 대면 거절해야 합니다"
+        );
     }
 
     fn doh_post_h1(addr: SocketAddr, trust: Arc<TrustStore>, query: &[u8]) -> Vec<u8> {

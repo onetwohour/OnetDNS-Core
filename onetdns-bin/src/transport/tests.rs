@@ -3,24 +3,8 @@ use onetdns_config::Config;
 use std::net::{Ipv4Addr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::testing::{dnscrypt_resolver_key, upstream_answering, QueryLoad};
+use crate::testing::{dnscrypt_resolver_key, handler_answering, QueryLoad};
 use crate::CONFIG_FILE_NAME;
-
-fn handler_answering(answer: Ipv4Addr) -> Arc<native::NativeServer> {
-    let engine = onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain);
-    Arc::new(native::NativeServer::new(
-        Arc::new(onetdns_filter::SharedFilter::from_pointee(engine)),
-        Arc::new(onetdns_security::IpAcl::allow_all()),
-        vec![],
-        Arc::new(native::NativeBackend::Forward(
-            onetdns_forward::Forwarder::new(
-                vec![upstream_answering(answer)],
-                Duration::from_secs(2),
-            ),
-        )),
-        60,
-    ))
-}
 
 struct Generation {
     set: ListenerSet,
@@ -32,7 +16,7 @@ impl Generation {
     fn new(answer: Ipv4Addr) -> Self {
         Self {
             set: ListenerSet::default(),
-            handler: handler_answering(answer),
+            handler: Arc::new(handler_answering(answer)),
             shutdown: Arc::new(AtomicBool::new(false)),
         }
     }

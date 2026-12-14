@@ -158,9 +158,10 @@ mod tests {
     use onetdns_quic::params::TransportParams;
     use onetdns_quic::{h3, qpack, Connection};
     use onetdns_security::IpAcl;
-    use onetdns_tls::ClientConfig;
+    use onetdns_tls::{ClientCert, ClientConfig};
 
     use crate::native::NativeBackend;
+    use crate::testing::CertifiedClients;
     use crate::transport::quic_listener::random_cid;
 
     fn mock_upstream() -> SocketAddr {
@@ -245,7 +246,26 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    fn doh3_query(server: SocketAddr, name: &str, qtype: RecordType) -> Message {
+    fn doh3_query(
+        server: SocketAddr,
+        path: &str,
+        name: &str,
+        qtype: RecordType,
+        client_cert: Option<&ClientCert>,
+    ) -> Message {
+        let (status, answer) = doh3_post(server, path, name, qtype, client_cert);
+        assert_eq!(status, "200", "{path}");
+        answer.expect("200 응답에는 DNS 답이 있어야 합니다")
+    }
+
+    /// Returns the response's `:status` and DNS answer.
+    fn doh3_post(
+        server: SocketAddr,
+        path: &str,
+        name: &str,
+        qtype: RecordType,
+        client_cert: Option<&ClientCert>,
+    ) -> (String, Option<Message>) {
         let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
@@ -257,6 +277,7 @@ mod tests {
                 onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             alpn: vec![b"h3".to_vec()],
+            client_cert: client_cert.cloned(),
             ..Default::default()
         };
         let mut client = Connection::new_client(
@@ -272,6 +293,7 @@ mod tests {
             .unwrap();
         let mut sent = false;
         let mut stream0: Vec<u8> = Vec::new();
+        let mut finished = false;
         let mut b = [0u8; 2048];
         // The limit is a deadline, not an iteration count. The connection never reads a clock, so
         // time is passed in and retransmission timers run; otherwise one lost client datagram would
@@ -290,7 +312,7 @@ mod tests {
                 h3::encode_frame(
                     &mut payload,
                     h3::FRAME_HEADERS,
-                    &qpack::doh_post_request_headers("dns.test", "/dns-query", query.len()),
+                    &qpack::doh_post_request_headers("dns.test", path, query.len()),
                 );
                 h3::encode_frame(&mut payload, h3::FRAME_DATA, &query);
                 client.send_stream(0, &payload, true).unwrap();
@@ -299,23 +321,45 @@ mod tests {
                     sock.send_to(&dg, server).unwrap();
                 }
             }
-            for (id, data, _fin) in client.take_readable() {
+            for (id, data, fin) in client.take_readable() {
                 if id == 0 {
                     stream0.extend_from_slice(&data);
+                    finished |= fin;
                 }
             }
-            if let Some(frames) = h3::parse_frames(&stream0) {
-                for (t, p) in &frames {
-                    if *t == h3::FRAME_DATA && !p.is_empty() {
-                        return Message::parse(p).unwrap();
-                    }
-                }
+            if finished {
+                return read_response(&stream0);
             }
             if let Ok((n, _)) = sock.recv_from(&mut b) {
                 client.recv_datagram(&b[..n]).unwrap();
             }
         }
         panic!("DoH3 응답 없음");
+    }
+
+    /// The `:status` and DNS answer of a whole response stream.
+    fn read_response(stream: &[u8]) -> (String, Option<Message>) {
+        let mut status = String::new();
+        let mut answer = None;
+        for (kind, payload) in
+            h3::parse_frames(stream).expect("응답이 온전한 HTTP/3 프레임이 아닙니다")
+        {
+            match kind {
+                h3::FRAME_HEADERS => {
+                    let fields = qpack::decode_field_section(&payload).expect("응답 헤더");
+                    if let Some((_, value)) =
+                        fields.into_iter().find(|(name, _)| name == b":status")
+                    {
+                        status = String::from_utf8_lossy(&value).into_owned();
+                    }
+                }
+                h3::FRAME_DATA if !payload.is_empty() => {
+                    answer = Some(Message::parse(&payload).unwrap())
+                }
+                _ => {}
+            }
+        }
+        (status, answer)
     }
 
     #[test]
@@ -330,7 +374,7 @@ mod tests {
             ResetKey::generate(),
         )
         .unwrap();
-        let resp = doh3_query(l.addr(), "allowed.test", RecordType::A);
+        let resp = doh3_query(l.addr(), "/dns-query", "allowed.test", RecordType::A, None);
         assert_eq!(resp.header.id, 0x4242);
         assert_eq!(resp.answers.len(), 1);
         match &resp.answers[0].rdata {
@@ -351,8 +395,50 @@ mod tests {
             ResetKey::generate(),
         )
         .unwrap();
-        let resp = doh3_query(l.addr(), "blocked.test", RecordType::A);
+        let resp = doh3_query(l.addr(), "/dns-query", "blocked.test", RecordType::A, None);
         assert_eq!(resp.header.rcode, onetdns_proto::ResponseCode::NXDomain.0);
         assert!(resp.answers.is_empty());
+    }
+
+    #[test]
+    /// A URL may repeat the client ID of the connection's certificate, but not name another client.
+    fn a_client_certificate_identifies_the_doh3_client() {
+        let clients = CertifiedClients::new();
+        let tls = ServerConfig::clone(&self_signed_h3()).with_client_ca(clients.ca.clone());
+        let l = serve_doh3(
+            onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
+            clients.server(),
+            "/dns-query".into(),
+            Arc::new(AtomicBool::new(false)),
+            memory_budget(),
+            ResetKey::generate(),
+        )
+        .unwrap();
+
+        clients.assert_told_apart(|name, client| {
+            doh3_query(
+                l.addr(),
+                "/dns-query",
+                name,
+                RecordType::A,
+                Some(&client.cert),
+            )
+        });
+        clients.assert_told_apart(|name, client| {
+            let path = format!("/dns-query/{}", client.id);
+            doh3_query(l.addr(), &path, name, RecordType::A, Some(&client.cert))
+        });
+        let (status, _) = doh3_post(
+            l.addr(),
+            &format!("/dns-query/{}", clients.other.id),
+            "printer.test",
+            RecordType::A,
+            Some(&clients.known.cert),
+        );
+        assert_eq!(
+            status, "403",
+            "URL 이 다른 클라이언트의 ID 를 대면 거절해야 합니다"
+        );
     }
 }

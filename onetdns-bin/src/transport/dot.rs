@@ -305,9 +305,10 @@ mod tests {
     use onetdns_forward::Forwarder;
     use onetdns_proto::{Name as ApName, RData as ApRData, RecordType};
     use onetdns_security::IpAcl;
-    use onetdns_tls::{client_handshake, ClientConfig};
+    use onetdns_tls::{client_handshake, ClientCert, ClientConfig};
 
     use crate::native::NativeBackend;
+    use crate::testing::CertifiedClients;
 
     fn mock_upstream() -> SocketAddr {
         let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
@@ -360,7 +361,12 @@ mod tests {
         Arc::new(ServerConfig::from_pkcs8(cert_der, &key_der).expect("ECDSA P-256 서명자"))
     }
 
-    fn dot_query(addr: SocketAddr, name: &str, qtype: RecordType) -> Message {
+    fn dot_query(
+        addr: SocketAddr,
+        name: &str,
+        qtype: RecordType,
+        client_cert: Option<&ClientCert>,
+    ) -> Message {
         let mut stream = TcpStream::connect(addr).unwrap();
         let cfg = ClientConfig {
             server_name: "dns.test".into(),
@@ -370,6 +376,7 @@ mod tests {
                 onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             alpn: vec![],
+            client_cert: client_cert.cloned(),
             ..Default::default()
         };
         let mut conn = client_handshake(&mut stream, &cfg).expect("클라 핸드셰이크");
@@ -774,7 +781,7 @@ mod tests {
         )
         .unwrap();
 
-        let resp = dot_query(l.addr(), "allowed.test", RecordType::A);
+        let resp = dot_query(l.addr(), "allowed.test", RecordType::A, None);
         assert_eq!(resp.header.id, 0x4242);
         assert_eq!(resp.answers.len(), 1, "A 레코드 1개");
         match &resp.answers[0].rdata {
@@ -796,9 +803,27 @@ mod tests {
         )
         .unwrap();
 
-        let resp = dot_query(l.addr(), "blocked.test", RecordType::A);
+        let resp = dot_query(l.addr(), "blocked.test", RecordType::A, None);
         assert_eq!(resp.header.rcode, onetdns_proto::ResponseCode::NXDomain.0);
         assert!(resp.answers.is_empty());
+    }
+
+    #[test]
+    fn a_client_certificate_identifies_the_dot_client() {
+        let clients = CertifiedClients::new();
+        let tls = ServerConfig::clone(&self_signed_tls()).with_client_ca(clients.ca.clone());
+        let l = serve_dot(
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
+            clients.server(),
+            Arc::new(ConnectionLimiter::default()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        clients.assert_told_apart(|name, client| {
+            dot_query(l.addr(), name, RecordType::A, Some(&client.cert))
+        });
     }
 
     /// Counts bytes from the server while passing them through.

@@ -46,6 +46,7 @@ libc.workspace = true
 [dev-dependencies]
 onetdns-core = { workspace = true, features = ["fs-test-faults", "fuzz"] }
 onetdns-http = { workspace = true, features = ["resp-test-parse"] }
+onetdns-transport = { workspace = true, features = ["test-certs"] }
 wat = "1"
 
 [lints]

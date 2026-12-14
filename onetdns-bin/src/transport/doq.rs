@@ -144,9 +144,10 @@ mod tests {
     use onetdns_proto::{Name as ApName, RData as ApRData, RecordType};
     use onetdns_quic::params::TransportParams;
     use onetdns_security::IpAcl;
-    use onetdns_tls::ClientConfig;
+    use onetdns_tls::{ClientCert, ClientConfig};
 
     use crate::native::NativeBackend;
+    use crate::testing::CertifiedClients;
     use crate::transport::quic_listener::random_cid;
 
     fn mock_upstream() -> SocketAddr {
@@ -233,8 +234,20 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    fn doq_query(server: SocketAddr, name: &str, qtype: RecordType) -> Message {
-        doq_query_with_blackout(server, name, qtype, Duration::ZERO, random_cid().to_vec())
+    fn doq_query(
+        server: SocketAddr,
+        name: &str,
+        qtype: RecordType,
+        client_cert: Option<&ClientCert>,
+    ) -> Message {
+        doq_query_with_blackout(
+            server,
+            name,
+            qtype,
+            Duration::ZERO,
+            random_cid().to_vec(),
+            client_cert,
+        )
     }
 
     /// Loses packets for `blackout` after sending the query. `client_cid` may be zero-length.
@@ -244,6 +257,7 @@ mod tests {
         qtype: RecordType,
         blackout: Duration,
         client_cid: Vec<u8>,
+        client_cert: Option<&ClientCert>,
     ) -> Message {
         let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         // The blackout test stops the client's timers, so a lost datagram is never recovered. A
@@ -259,6 +273,7 @@ mod tests {
                 onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             alpn: vec![b"doq".to_vec()],
+            client_cert: client_cert.cloned(),
             ..Default::default()
         };
         let mut client = Connection::new_client(
@@ -331,7 +346,7 @@ mod tests {
             ResetKey::generate(),
         )
         .unwrap();
-        let resp = doq_query(l.addr(), "allowed.test", RecordType::A);
+        let resp = doq_query(l.addr(), "allowed.test", RecordType::A, None);
         assert_eq!(resp.header.id, 0, "RFC 9250: QUIC 위 메시지 ID는 0");
         assert_eq!(resp.answers.len(), 1, "A 레코드 1개");
         match &resp.answers[0].rdata {
@@ -575,7 +590,7 @@ mod tests {
             ResetKey::generate(),
         )
         .unwrap();
-        let resp = doq_query(l.addr(), "blocked.test", RecordType::A);
+        let resp = doq_query(l.addr(), "blocked.test", RecordType::A, None);
         assert_eq!(resp.header.rcode, onetdns_proto::ResponseCode::NXDomain.0);
         assert!(resp.answers.is_empty());
     }
@@ -598,6 +613,7 @@ mod tests {
             RecordType::A,
             Duration::from_millis(400),
             random_cid().to_vec(),
+            None,
         );
         assert_eq!(resp.header.id, 0, "RFC 9250: QUIC 위 메시지 ID는 0");
         assert_eq!(resp.answers.len(), 1);
@@ -621,7 +637,27 @@ mod tests {
             RecordType::A,
             Duration::ZERO,
             Vec::new(),
+            None,
         );
         assert_eq!(resp.answers.len(), 1);
+    }
+
+    #[test]
+    fn a_client_certificate_identifies_the_doq_client() {
+        let clients = CertifiedClients::new();
+        let tls = ServerConfig::clone(&self_signed_doq()).with_client_ca(clients.ca.clone());
+        let l = serve_doq(
+            onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(tls))),
+            clients.server(),
+            Arc::new(AtomicBool::new(false)),
+            memory_budget(),
+            ResetKey::generate(),
+        )
+        .unwrap();
+
+        clients.assert_told_apart(|name, client| {
+            doq_query(l.addr(), name, RecordType::A, Some(&client.cert))
+        });
     }
 }

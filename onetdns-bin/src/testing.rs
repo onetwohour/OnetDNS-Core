@@ -85,6 +85,113 @@ pub(crate) fn upstream_answering(answer: Ipv4Addr) -> SocketAddr {
     addr
 }
 
+/// Forwards every query to an upstream that answers with `answer`.
+pub(crate) fn handler_answering(answer: Ipv4Addr) -> crate::native::NativeServer {
+    let engine = onetdns_filter::build_from_str("", "", onetdns_core::BlockResponse::NxDomain);
+    crate::native::NativeServer::new(
+        Arc::new(onetdns_filter::SharedFilter::from_pointee(engine)),
+        Arc::new(onetdns_security::IpAcl::allow_all()),
+        vec![],
+        Arc::new(crate::native::NativeBackend::Forward(
+            onetdns_forward::Forwarder::new(
+                vec![upstream_answering(answer)],
+                Duration::from_secs(2),
+            ),
+        )),
+        60,
+    )
+}
+
+/// A TLS client certificate and the client ID of the connections that present it.
+pub(crate) struct CertifiedClient {
+    pub(crate) cert: onetdns_tls::ClientCert,
+    pub(crate) id: String,
+}
+
+impl CertifiedClient {
+    /// Also returns the certificate, for a client CA bundle.
+    fn new() -> (Self, Vec<u8>) {
+        let (cert, key) =
+            onetdns_transport::tls::self_signed_client_material("client.test").unwrap();
+        let mut id = String::from("mtls:");
+        onetdns_core::push_hex(
+            &mut id,
+            &onetdns_tls::X509::parse(&cert).unwrap().spki_sha256,
+        );
+        let client = Self {
+            cert: onetdns_tls::ClientCert::from_pkcs8(vec![cert.clone()], &key).unwrap(),
+            id,
+        };
+        (client, cert)
+    }
+}
+
+/// Two clients with certificates of their own, and what a server needs to tell them apart.
+pub(crate) struct CertifiedClients {
+    /// The client the view answers.
+    pub(crate) known: CertifiedClient,
+    pub(crate) other: CertifiedClient,
+    /// A client CA bundle that trusts both.
+    pub(crate) ca: onetdns_tls::TrustStore,
+}
+
+impl CertifiedClients {
+    const VIEW_NAME: &str = "printer.test";
+    const VIEW_ADDRESS: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 5);
+    const UPSTREAM_ADDRESS: Ipv4Addr = Ipv4Addr::new(7, 7, 7, 7);
+
+    pub(crate) fn new() -> Self {
+        let (known, known_cert) = CertifiedClient::new();
+        let (other, other_cert) = CertifiedClient::new();
+        let ca = onetdns_tls::TrustStore::from_ders([known_cert.as_slice(), other_cert.as_slice()]);
+        Self { known, other, ca }
+    }
+
+    /// A server whose view answers the known client alone; the other gets the upstream's address.
+    pub(crate) fn server(&self) -> Arc<crate::native::NativeServer> {
+        let view = crate::native::NativeView {
+            ids: [self.known.id.as_str()].into_iter().collect(),
+            local_a: vec![(
+                onetdns_proto::Name::from_str(Self::VIEW_NAME)
+                    .unwrap()
+                    .canonical_key(),
+                Self::VIEW_ADDRESS,
+            )],
+            ..Default::default()
+        };
+        Arc::new(
+            handler_answering(Self::UPSTREAM_ADDRESS)
+                .with_views(crate::native::Views::new(vec![view])),
+        )
+    }
+
+    /// Asks through `ask`, as each client, for the name the view answers.
+    pub(crate) fn assert_told_apart(
+        &self,
+        ask: impl Fn(&str, &CertifiedClient) -> onetdns_proto::Message,
+    ) {
+        let address = |client: &CertifiedClient| {
+            ask(Self::VIEW_NAME, client)
+                .answers
+                .iter()
+                .find_map(|record| match record.rdata {
+                    onetdns_proto::RData::A(address) => Some(address),
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            address(&self.known),
+            Some(Self::VIEW_ADDRESS),
+            "인증서를 낸 클라이언트는 그 ID 의 뷰로 답을 받아야 합니다"
+        );
+        assert_eq!(
+            address(&self.other),
+            Some(Self::UPSTREAM_ADDRESS),
+            "뷰는 다른 인증서를 낸 클라이언트에게 답하지 않아야 합니다"
+        );
+    }
+}
+
 pub(crate) fn query(id: u16, name: &str) -> Vec<u8> {
     onetdns_proto::Message::query(
         id,

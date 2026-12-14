@@ -87,7 +87,11 @@ const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 
 const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
 
+/// Apple platforms reject a TLS server certificate without it.
 const OID_KP_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+
+#[cfg(feature = "test-certs")]
+const OID_KP_CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 
 /// Apple platforms reject a TLS server certificate valid for longer, even one the user trusts.
 const MAX_VALIDITY_DAYS: i64 = 825;
@@ -119,18 +123,17 @@ fn san_ext(host: &str) -> Vec<u8> {
     seq(&c)
 }
 
-/// Apple platforms also reject a TLS server certificate without serverAuth.
-fn server_auth_ext() -> Vec<u8> {
+fn ext_key_usage(purpose: &[u8]) -> Vec<u8> {
     let mut c = tlv(0x06, OID_EXT_KEY_USAGE);
-    c.extend(tlv(0x04, &seq(&tlv(0x06, OID_KP_SERVER_AUTH))));
+    c.extend(tlv(0x04, &seq(&tlv(0x06, purpose))));
     seq(&c)
 }
 
-/// A self-signed P-256 server certificate and its PKCS#8 key, in DER. The serial is 16 random
-/// bytes kept positive. The validity starts an hour back to absorb client clock skew and stays
-/// under `MAX_VALIDITY_DAYS`, the notAfter second included. The key is drawn in a loop because a
-/// random 32-byte value can fall outside the group order, and reducing it would bias the key.
-fn generate_der(hostname: &str) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
+/// A self-signed P-256 certificate for `purpose` and its PKCS#8 key, in DER. The serial is 16
+/// random bytes kept positive. The validity starts an hour back to absorb client clock skew and
+/// stays under `MAX_VALIDITY_DAYS`, the notAfter second included. The key is drawn in a loop since
+/// a random 32-byte value can fall outside the group order, and reducing it would bias the key.
+fn generate_der(hostname: &str, purpose: &[u8]) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
     use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
     let secret = loop {
@@ -165,7 +168,7 @@ fn generate_der(hostname: &str) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
     let name = x509_name(hostname);
     let extensions = {
         let mut c = san_ext(hostname);
-        c.extend(server_auth_ext());
+        c.extend(ext_key_usage(purpose));
         tlv(0xa3, &seq(&c))
     };
 
@@ -300,12 +303,19 @@ fn der_to_pem(der: &[u8], label: &str) -> String {
 
 /// Returns a one-certificate chain and the PKCS#8 key.
 pub fn self_signed_material(hostname: &str) -> Result<(Vec<Vec<u8>>, Vec<u8>), TlsError> {
-    let (cert, key) = generate_der(hostname)?;
+    let (cert, key) = generate_der(hostname, OID_KP_SERVER_AUTH)?;
     Ok((vec![cert], key))
 }
 
+/// A TLS client certificate and its PKCS#8 key, in DER. Not a CA, so a server whose client CA
+/// bundle holds it pins it.
+#[cfg(feature = "test-certs")]
+pub fn self_signed_client_material(name: &str) -> Result<(Vec<u8>, Vec<u8>), TlsError> {
+    generate_der(name, OID_KP_CLIENT_AUTH)
+}
+
 pub fn generate_self_signed_pem(hostname: &str) -> Result<(String, String), TlsError> {
-    let (cert, key) = generate_der(hostname)?;
+    let (cert, key) = generate_der(hostname, OID_KP_SERVER_AUTH)?;
     Ok((
         der_to_pem(&cert, "CERTIFICATE"),
         der_to_pem(&key, "PRIVATE KEY"),
