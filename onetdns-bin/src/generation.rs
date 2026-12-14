@@ -19,7 +19,6 @@ use onetdns_config::{AclUnlisted, Config};
 use onetdns_core::{AccessControl, MutexExt, RateLimiter, SnapshotCell};
 use onetdns_edge::{dhcp, dhcp6};
 
-use crate::atomic_file::atomic_write;
 use crate::cluster::{raft_restart, RaftProcessCleanup};
 use crate::config::auto::{apply_web_defaults, ensure_auto_config};
 use crate::config::{backend_uses_forward, install_restart, RestartHook, RestartHooks};
@@ -93,100 +92,126 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
         joined.console,
     );
     let ready_callback = Arc::new(Mutex::new(joined.ready));
-    let mut recovery_error: Option<String> = None;
+    run_generations(
+        config_path.as_deref(),
+        &shared.applied_config_text,
+        |mut cfg, start_file| {
+            apply_web_defaults(&mut cfg, no_web, config_path.as_deref());
+            let session_checkpoint = shared.sessions.checkpoint();
+            let ready_slot = ready_callback.clone();
+            let attempt_ready: Box<dyn FnOnce() + Send> = Box::new(move || {
+                update::trial::commit_active();
+                if let Some(callback) = ready_slot.lock_recover().take() {
+                    callback();
+                }
+            });
+            let result = serve(
+                cfg,
+                start_file,
+                config_path.clone(),
+                shared.clone(),
+                Some(stop.clone()),
+                Some(attempt_ready),
+            );
+            if result.is_err() {
+                shared.sessions.restore(session_checkpoint);
+            }
+            result
+        },
+    )
+}
+
+/// The config file as the loop read it for a generation.
+#[derive(Clone)]
+pub(crate) struct StartFile {
+    /// What a later change to the file is judged against.
+    pub(crate) text: onetdns_core::SecretString,
+    /// Whether the generation runs `text`. When the file could not start, the generation runs the
+    /// last text that started instead, which stays the last applied text.
+    pub(crate) runs: bool,
+}
+
+/// Runs generations until one exits. When the config file cannot start, the next generation runs
+/// the last text that started, and the file stays as it is: it holds what was asked for, including
+/// what the cluster agreed on, and a restarted process reads only the file.
+fn run_generations(
+    path: Option<&std::path::Path>,
+    applied: &ConfigTextSlot,
+    mut serve: impl FnMut(Config, Option<StartFile>) -> BoxResult<bool>,
+) -> BoxResult<()> {
+    // The error the file failed with, and the text running in its place.
+    let mut recovery: Option<(String, onetdns_core::SecretString)> = None;
     loop {
-        let loaded = Config::load_or_default(config_path.as_deref());
-        let mut cfg = match loaded {
-            Ok(cfg) => cfg,
-            Err(error) => {
-                if recovery_error.is_none()
-                    && restore_last_applied_config(config_path.as_deref(), &shared)?
-                {
-                    recovery_error = Some(error.to_string());
-                    continue;
-                }
-                if let Some(first_error) = recovery_error.take() {
-                    return Err(crate::anyhow!(format!(
-                        "Could not apply the new configuration, and could not recover the service with the last working configuration either: new configuration error={first_error}; recovery configuration error={error}"
-                    )));
-                }
-                return Err(error.into());
-            }
+        let next = match &recovery {
+            None => file_config(path),
+            Some((_, last)) => last_config(path, last),
         };
-        apply_web_defaults(&mut cfg, no_web, config_path.as_deref());
-        let cfg_text = config_path
-            .as_deref()
-            .and_then(|p| Config::read_text(p).ok())
-            .map(onetdns_core::SecretString::from);
-        let session_checkpoint = shared.sessions.checkpoint();
-        let ready_slot = ready_callback.clone();
-        let attempt_ready: Box<dyn FnOnce() + Send> = Box::new(move || {
-            update::trial::commit_active();
-            if let Some(callback) = ready_slot.lock_recover().take() {
-                callback();
-            }
-        });
-        match serve(
-            cfg,
-            cfg_text,
-            config_path.clone(),
-            shared.clone(),
-            Some(stop.clone()),
-            Some(attempt_ready),
-        ) {
+        match next
+            .map_err(Into::into)
+            .and_then(|(cfg, file)| serve(cfg, file))
+        {
             Ok(false) => return Ok(()),
             Ok(true) => {
-                recovery_error = None;
+                recovery = None;
                 onetdns_core::info!(
                     event = "config.reload_restarted",
                     "Restarted the DNS service after reloading the configuration"
                 );
             }
             Err(error) => {
-                shared.sessions.restore(session_checkpoint);
-                if recovery_error.is_none()
-                    && restore_last_applied_config(config_path.as_deref(), &shared)?
-                {
-                    recovery_error = Some(error.to_string());
-                    continue;
-                }
-                if let Some(first_error) = recovery_error.take() {
+                if let Some((first_error, _)) = recovery {
                     return Err(crate::anyhow!(format!(
                         "Could not apply the new configuration, and could not recover the service with the last working configuration either: new configuration error={first_error}; recovery configuration error={error}"
                     )));
                 }
-                return Err(error);
+                let Some(last) = fallback_text(path, applied) else {
+                    return Err(error);
+                };
+                onetdns_core::error!(
+                    event = "config.start_failed_rollback",
+                    %error,
+                    "Could not start with the configuration file; running the last configuration that started and leaving the file as it is"
+                );
+                recovery = Some((error.to_string(), last));
             }
         }
     }
 }
 
-/// Falls back to the last config that started when the new one fails.
-fn restore_last_applied_config(
+fn file_config(
     path: Option<&std::path::Path>,
-    shared: &ServeShared,
-) -> BoxResult<bool> {
-    let (Some(path), Some(text)) = (path, shared.applied_config_text.lock_recover().clone()) else {
-        return Ok(false);
+) -> Result<(Config, Option<StartFile>), onetdns_config::ConfigError> {
+    let Some(path) = path else {
+        return Ok((Config::load_or_default(None)?, None));
     };
-    let current = Config::read_text(path)
-        .ok()
-        .map(onetdns_core::SecretString::from);
-    if current.as_deref() == Some(text.as_str()) {
-        return Ok(false);
-    }
-    atomic_write(path, text.as_bytes()).with_context(|| {
-        format!(
-            "Could not start the service with the new configuration, and then could not restore the last working configuration: {}",
-            path.display()
-        )
-    })?;
-    onetdns_core::warn!(
-        event = "config.start_failed_rollback",
-        path = %path.display(),
-        "Could not start with the new configuration; restoring the last working configuration"
-    );
-    Ok(true)
+    let text = onetdns_core::SecretString::from(Config::read_text(path)?);
+    let cfg = Config::from_toml_str(&text)?;
+    Ok((cfg, Some(StartFile { text, runs: true })))
+}
+
+/// The last text that started, with the config file as it is now.
+fn last_config(
+    path: Option<&std::path::Path>,
+    last: &onetdns_core::SecretString,
+) -> Result<(Config, Option<StartFile>), onetdns_config::ConfigError> {
+    let file = path
+        .and_then(|path| Config::read_text(path).ok())
+        .map(|text| StartFile {
+            text: text.into(),
+            runs: false,
+        });
+    Ok((Config::from_toml_str(last)?, file))
+}
+
+/// The last text that started, when it can stand in for the config file: unless it is the text that
+/// just failed.
+fn fallback_text(
+    path: Option<&std::path::Path>,
+    applied: &ConfigTextSlot,
+) -> Option<onetdns_core::SecretString> {
+    let path = path?;
+    let last = applied.lock_recover().clone()?;
+    (Config::read_text(path).ok().as_deref() != Some(last.as_str())).then_some(last)
 }
 
 #[derive(Clone, Default)]
@@ -300,7 +325,7 @@ impl ServeShared {
 /// any other thread exists, or privileges cannot be dropped.
 pub(crate) fn serve(
     cfg: Config,
-    cfg_text: Option<onetdns_core::SecretString>,
+    start_file: Option<StartFile>,
     config_path: Option<PathBuf>,
     shared: ServeShared,
     external_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -570,7 +595,7 @@ pub(crate) fn serve(
         filters: filters.clone(),
         runtime_cfg: runtime_cfg.clone(),
         config_path: config_path.clone(),
-        cfg_text: cfg_text.clone(),
+        cfg_text: start_file.as_ref().map(|file| file.text.clone()),
         reload: reload.clone(),
         config_prev: config_prev.clone(),
         applied_config_text: applied_config_text.clone(),
@@ -630,7 +655,8 @@ pub(crate) fn serve(
         let restart_raft = restart_raft.clone();
         Arc::new(move |next: &Config| restart_raft(next, None))
     }) {
-        restart_raft(&cfg, cfg_text.as_deref()).map_err(std::io::Error::other)?;
+        restart_raft(&cfg, start_file.as_ref().map(|file| file.text.as_str()))
+            .map_err(std::io::Error::other)?;
     }
 
     let (native_handler, native_state) = build_native_server(NativeDeps {
@@ -715,7 +741,10 @@ pub(crate) fn serve(
             }
             issue_setup_code(&setup_auth, config_path.as_deref());
             // A change written while the previous process still served is applied by a reload.
-            if config_changed_since(config_path.as_deref(), cfg_text.as_ref()) {
+            if config_changed_since(
+                config_path.as_deref(),
+                start_file.as_ref().map(|file| &file.text),
+            ) {
                 reload.store(true, Ordering::Release);
             }
         }
@@ -724,8 +753,8 @@ pub(crate) fn serve(
     onetdns_core::info!(event = "server.ready", "Now answering queries");
 
     if !reload.load(Ordering::Acquire) {
-        if let Some(text) = cfg_text.as_ref() {
-            *shared.applied_config_text.lock_recover() = Some(text.clone());
+        if let Some(file) = start_file.as_ref().filter(|file| file.runs) {
+            *shared.applied_config_text.lock_recover() = Some(file.text.clone());
         }
     } else {
         onetdns_core::info!(

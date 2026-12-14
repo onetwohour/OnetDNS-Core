@@ -112,6 +112,8 @@ OnetDNS --cli check --config /etc/OnetDNS/OnetDNS.toml
 
 After a successful check, use the dashboard to inspect changes and apply them, or restart the service when needed. When editing directly on a service host, preserve the last known-working file before applying major changes. If the server no longer starts, restore that file and inspect `journalctl -u onetdns` (Linux) or equivalent service logs.
 
+If a running server cannot start a changed configuration, it keeps serving with the last configuration that started and leaves the file as it is; the dashboard and [`GET /v1/config/status`](API.md#get-v1configstatus) show what differs. Fix the file before the service restarts, because a new process starts only from the file.
+
 Validate configuration changes using the installed binary; option availability can differ between releases.
 
 ## Next pages

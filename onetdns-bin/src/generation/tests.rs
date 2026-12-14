@@ -6,24 +6,139 @@ use onetdns_core::MutexExt;
 
 use crate::testing::tcp_udp_test_listeners;
 
-#[test]
-fn failed_restart_restores_last_applied_config_once() {
+/// Runs the generation loop over a file holding `asked`, with `last` as the last text that started.
+/// `serve` sees each generation's listen port and file; the file must never change.
+fn run_generations_over(
+    asked: &str,
+    last: Option<&str>,
+    mut serve: impl FnMut(u16, Option<StartFile>) -> BoxResult<bool>,
+) -> BoxResult<()> {
     let path = std::env::temp_dir().join(format!(
-        "onetdns-config-recovery-{}-{}.toml",
+        "onetdns-config-recovery-{}-{:?}.toml",
         std::process::id(),
-        onetdns_core::unix_now()
+        std::thread::current().id()
     ));
-    std::fs::write(&path, "listen = [\"127.0.0.1:1\"]\n").unwrap();
-    let shared = ServeShared::default();
-    *shared.applied_config_text.lock_recover() = Some("listen = [\"127.0.0.1:0\"]\n".into());
+    std::fs::write(&path, asked).unwrap();
+    let applied: ConfigTextSlot = Arc::new(Mutex::new(last.map(Into::into)));
+    let result = run_generations(Some(&path), &applied, |cfg, file| {
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            asked,
+            "파일을 덮어썼습니다"
+        );
+        serve(cfg.listen[0].port(), file)
+    });
+    std::fs::remove_file(&path).unwrap();
+    result
+}
 
-    assert!(restore_last_applied_config(Some(&path), &shared).unwrap());
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        "listen = [\"127.0.0.1:0\"]\n"
+const ASKED: &str = "listen = [\"127.0.0.1:1\"]\n";
+const LAST: &str = "listen = [\"127.0.0.1:2\"]\n";
+
+#[test]
+/// The file holds what was asked for, which can include what the cluster agreed on, so a start that
+/// fails must not overwrite it: the last text that started runs in its place, and a reload tries
+/// the file again.
+fn a_config_that_cannot_start_stays_in_the_file_while_the_last_one_runs() {
+    let mut started = Vec::new();
+    run_generations_over(ASKED, Some(LAST), |port, file| {
+        let file = file.expect("파일 텍스트를 넘겨야 합니다");
+        assert_eq!(
+            file.text.as_str(),
+            ASKED,
+            "바뀐 파일을 알아챌 기준이 틀렸습니다"
+        );
+        started.push((port, file.runs));
+        match started.len() {
+            1 | 3 => Err("could not bind".into()),
+            2 => Ok(true),
+            _ => Ok(false),
+        }
+    })
+    .unwrap();
+    assert_eq!(started, [(1, true), (2, false), (1, true), (2, false)]);
+}
+
+#[test]
+/// A file that does not parse falls back the same way, and the generation still judges later
+/// changes against what the file held.
+fn a_config_that_does_not_parse_also_falls_back() {
+    let broken = "listen = [\n";
+    let mut started = Vec::new();
+    run_generations_over(broken, Some(LAST), |port, file| {
+        let file = file.expect("파일 텍스트를 넘겨야 합니다");
+        started.push((port, file.text.as_str().to_string(), file.runs));
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(started, [(2, broken.to_string(), false)]);
+}
+
+#[test]
+/// With nothing that started before, or when what failed is the last text itself, there is nothing
+/// to fall back to; when the last text fails too, both errors are reported.
+fn the_loop_gives_up_when_nothing_else_can_start() {
+    for (last, attempts, error) in [
+        (None, 1, "could not bind 1"),
+        (Some(ASKED), 1, "could not bind 1"),
+        (
+            Some(LAST),
+            2,
+            "new configuration error=could not bind 1; recovery configuration error=could not bind 2",
+        ),
+    ] {
+        let mut calls = 0;
+        let result = run_generations_over(ASKED, last, |port, _| {
+            calls += 1;
+            Err(format!("could not bind {port}").into())
+        });
+        let message = result.expect_err("멈춰야 합니다").to_string();
+        assert_eq!(calls, attempts, "{last:?}");
+        assert!(message.ends_with(error), "{message}");
+    }
+}
+
+#[test]
+/// A generation that runs the last text in place of the file leaves that text as the last applied
+/// one; recording the file would make the next failure fall back to the text that just failed.
+fn a_generation_records_only_the_text_it_runs() {
+    let dns = tcp_udp_test_listeners().2;
+    let last = format!(
+        "listen = [\"{dns}\"]\ndo_tcp = false\nworkers = 1\nbackend = \"forward\"\n\
+         upstream_urls = [\"udp://192.0.2.1:53\"]\n"
     );
-    assert!(!restore_last_applied_config(Some(&path), &shared).unwrap());
-    std::fs::remove_file(path).unwrap();
+    let asked = format!("{last}min_ttl = 5\n");
+    for (runs, recorded) in [(false, &last), (true, &asked)] {
+        let shared = ServeShared::default();
+        *shared.applied_config_text.lock_recover() = Some(last.as_str().into());
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = {
+            let cfg = Config::from_toml_str(&last).unwrap();
+            let file = StartFile {
+                text: asked.as_str().into(),
+                runs,
+            };
+            let (shared, ready, stop) = (shared.clone(), ready.clone(), stop.clone());
+            std::thread::spawn(move || {
+                serve(
+                    cfg,
+                    Some(file),
+                    None,
+                    shared,
+                    Some(stop),
+                    Some(Box::new(move || {
+                        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                    })),
+                )
+            })
+        };
+        let server = until_ready(&ready, server);
+        let applied = shared.applied_config_text.lock_recover().clone();
+        crate::testing::raise(&stop);
+        server.join().unwrap().unwrap();
+        assert_eq!(applied.as_deref(), Some(recorded.as_str()), "runs={runs}");
+    }
 }
 
 #[test]
@@ -458,7 +573,10 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
         std::thread::spawn(move || {
             serve(
                 cfg,
-                Some(onetdns_core::SecretString::from(text)),
+                Some(StartFile {
+                    text: text.into(),
+                    runs: true,
+                }),
                 Some(path),
                 Default::default(),
                 Some(stop),
@@ -542,7 +660,10 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
         std::thread::spawn(move || {
             serve(
                 cfg,
-                Some(onetdns_core::SecretString::from(text)),
+                Some(StartFile {
+                    text: text.into(),
+                    runs: true,
+                }),
                 Some(path),
                 Default::default(),
                 Some(stop),
@@ -668,7 +789,10 @@ fn hot_applied_zones_are_notified() {
         std::thread::spawn(move || {
             serve(
                 cfg,
-                Some(onetdns_core::SecretString::from(text)),
+                Some(StartFile {
+                    text: text.into(),
+                    runs: true,
+                }),
                 Some(path),
                 Default::default(),
                 Some(stop),
@@ -749,7 +873,10 @@ fn hot_applied_chain_keys_reach_the_response_features() {
         std::thread::spawn(move || {
             serve(
                 cfg,
-                Some(onetdns_core::SecretString::from(text)),
+                Some(StartFile {
+                    text: text.into(),
+                    runs: true,
+                }),
                 Some(path),
                 Default::default(),
                 Some(stop),
@@ -849,7 +976,10 @@ fn client_routes_make_chain_changes_announce_a_restart() {
         std::thread::spawn(move || {
             serve(
                 cfg,
-                Some(onetdns_core::SecretString::from(text)),
+                Some(StartFile {
+                    text: text.into(),
+                    runs: true,
+                }),
                 Some(path),
                 Default::default(),
                 Some(stop),
@@ -993,7 +1123,10 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
         std::thread::spawn(move || {
             serve(
                 cfg,
-                Some(onetdns_core::SecretString::from(text)),
+                Some(StartFile {
+                    text: text.into(),
+                    runs: true,
+                }),
                 Some(path),
                 Default::default(),
                 Some(stop),
