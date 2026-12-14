@@ -45,13 +45,8 @@ pub use views::{NativeView, Views};
 
 const OPT_COOKIE: u16 = 10;
 
-/// Advertised when the configured size is too small. The IPv6 minimum MTU minus headers, so the
-/// path does not fragment.
-const DEFAULT_EDNS_PAYLOAD: u16 = 1232;
-
-/// Largest UDP response this server sends. A peer advertising less needs the truncation ladder, so
-/// the fast path does not take it.
-const SERVER_UDP_MAX: u16 = 1232;
+/// Advertised when the configured size is too small.
+const DEFAULT_EDNS_PAYLOAD: u16 = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD;
 
 /// Root name 1 + type 2 + class 2 + TTL 4 + length 2.
 const EMPTY_OPT_WIRE_LEN: usize = 11;

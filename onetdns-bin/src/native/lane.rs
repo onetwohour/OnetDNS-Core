@@ -208,7 +208,7 @@ impl NativeServer {
         let ctx = RequestCtx::new(cl.src, onetdns_runtime::Transport::Do53Udp);
         reactor_response_edns(f, &mut resp, &cl.request);
         let _ = postprocess(f, &mut resp, &cl.request, &ctx);
-        let mut w = onetdns_proto::Writer::with_limit(1232);
+        let mut w = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
         pending.sent(onetdns_runtime::encode_limited(&cl.request, &resp, &mut w));
         if !w.buf.is_empty() {
             out.push((cl.src, w.buf));
@@ -227,7 +227,7 @@ impl NativeServer {
             return;
         }
         let runtime = st.runtime.clone();
-        let mut w = onetdns_proto::Writer::with_limit(1232);
+        let mut w = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
         for comp in comps {
             let (token, lane_answer) = match comp {
                 Completion::Answer(token, resp) => (token, Some(resp)),

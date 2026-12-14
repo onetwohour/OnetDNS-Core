@@ -99,7 +99,7 @@ keys! {
     query {
         query_timeout_secs: u64 = 5, meta: "seconds";
         max_inflight: usize = 0;
-        edns_buffer_size: u16 = 1232, meta: "bytes";
+        edns_buffer_size: u16 = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD, meta: "bytes";
         edns_padding_block: u16 = 0, meta: "bytes";
         edns_tcp_keepalive_secs: u64 = 0, meta: "seconds";
         deny_any: bool = true;

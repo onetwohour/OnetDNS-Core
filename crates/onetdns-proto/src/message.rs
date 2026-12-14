@@ -596,12 +596,14 @@ pub struct Edns {
     pub options: Vec<(u16, Vec<u8>)>,
 }
 
+/// The largest UDP payload that crosses any IPv6 path unfragmented: the IPv6 minimum MTU less the
+/// IPv6 and UDP headers. Fragments are often lost, so a larger answer goes over TCP instead.
+pub const UNFRAGMENTED_UDP_PAYLOAD: u16 = 1280 - 40 - 8;
+
 impl Default for Edns {
-    /// 1232 is the IPv6 minimum MTU minus headers, the common safe value that avoids fragmentation;
-    /// larger replies risk fragments and loss.
     fn default() -> Self {
         Self {
-            udp_payload: 1232,
+            udp_payload: UNFRAGMENTED_UDP_PAYLOAD,
             extended_rcode: 0,
             version: 0,
             dnssec_ok: false,

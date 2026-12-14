@@ -175,7 +175,7 @@ pub(crate) fn unpool_udp_socket(bind: SocketAddr, socket: &mut PooledUdpSocket) 
 /// The EDNS UDP size advertised to upstream and authoritative servers. OPT is hop by hop (RFC
 /// 6891), so a client's larger size is not passed on: answers that large would arrive fragmented,
 /// and fragments are often lost. A larger answer comes back truncated and is fetched over TCP.
-pub const UPSTREAM_UDP_PAYLOAD: u16 = 1232;
+pub const UPSTREAM_UDP_PAYLOAD: u16 = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD;
 
 /// Answers whose ID or question does not match the query are dropped. A truncated answer is asked
 /// again over TCP.

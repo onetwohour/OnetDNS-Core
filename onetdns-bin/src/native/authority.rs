@@ -20,7 +20,7 @@ use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::native::query::advertised_udp_payload;
 use crate::native::{
-    records_resp, NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN, SERVER_UDP_MAX,
+    records_resp, NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN,
 };
 use crate::resolver::layers::authority_message;
 
@@ -83,7 +83,7 @@ impl NativeServer {
             Some(edns) => {
                 if edns.dnssec_ok
                     || edns.has_options
-                    || edns.udp_payload < SERVER_UDP_MAX
+                    || usize::from(edns.udp_payload) < onetdns_runtime::SERVER_UDP_MAX
                     || packet.len() != bare_len + EMPTY_OPT_WIRE_LEN
                 {
                     return Wire::Fallback;

@@ -14,6 +14,7 @@ pub use udp::encode_limited;
 pub use udp::recv_batch_counters;
 pub use udp::Datagram;
 pub use udp::NON_EDNS_UDP_MAX;
+pub use udp::SERVER_UDP_MAX;
 
 pub use sys::{bind_tcp, bind_udp};
 

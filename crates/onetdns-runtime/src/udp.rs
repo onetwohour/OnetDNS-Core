@@ -37,8 +37,8 @@ pub fn recv_batch_counters() -> (u64, u64) {
     )
 }
 
-/// Avoids fragmentation on the path and takes precedence over the EDNS size the client offers.
-const SERVER_UDP_MAX: usize = 1232;
+/// Largest UDP response this server sends, whatever size the client offers.
+pub const SERVER_UDP_MAX: usize = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD as usize;
 
 /// RFC 1035 limit for queries without EDNS. A larger answer must be truncated with TC set; a path
 /// that ignores this sends answers the client cannot receive.

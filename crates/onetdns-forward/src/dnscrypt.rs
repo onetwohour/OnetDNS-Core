@@ -31,9 +31,9 @@ const CERT_RETRY_SECS: u32 = 60;
 /// leaves room for most answers; the draft allows starting here.
 const UDP_QUERY_START: usize = 512;
 
-/// Packets are multiples of 64; this is the largest within the IPv6 minimum MTU less the IPv6 and
-/// UDP headers (1232). A larger query risks fragmentation.
-const UDP_QUERY_MAX: usize = 1_216;
+/// The largest multiple of the packet step that does not fragment.
+const UDP_QUERY_MAX: usize =
+    onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD as usize / UDP_QUERY_STEP * UDP_QUERY_STEP;
 
 const UDP_QUERY_STEP: usize = 64;
 
