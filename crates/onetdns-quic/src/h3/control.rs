@@ -17,8 +17,6 @@ pub const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 
 pub(super) const QPACK_CAPACITY: u64 = 4096;
 const QPACK_BLOCKED: u64 = 16;
-/// Caps the expanded header list against compression amplification.
-const MAX_H3_FIELD_SECTION: u64 = 32 * 1024;
 
 const MAX_H3_UNI_STREAMS: usize = 16;
 const MAX_H3_UNI_BUFFER: usize = 64 * 1024;
@@ -118,7 +116,7 @@ pub(super) fn our_settings() -> Vec<u8> {
     varint::write(&mut s, SETTINGS_QPACK_BLOCKED_STREAMS);
     varint::write(&mut s, QPACK_BLOCKED);
     varint::write(&mut s, SETTINGS_MAX_FIELD_SECTION_SIZE);
-    varint::write(&mut s, MAX_H3_FIELD_SECTION);
+    varint::write(&mut s, qpack::MAX_FIELD_SECTION as u64);
     s
 }
 

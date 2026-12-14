@@ -15,7 +15,7 @@ mod testing;
 
 pub use close::{ClosePeriod, PeerClose};
 pub use error::{QuicDiagnostic, QuicError};
-pub use limits::MAX_RECV_UDP_PAYLOAD;
+pub use limits::{MAX_RECV_UDP_PAYLOAD, MIN_INITIAL_DATAGRAM};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

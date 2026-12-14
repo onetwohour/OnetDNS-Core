@@ -315,7 +315,8 @@ fn blocked_messages_respect_the_advertised_limit() {
 
 #[test]
 fn settings_advertise_the_decoder_field_section_limit() {
-    assert!(parse_settings(&our_settings())
-        .unwrap()
-        .contains(&(SETTINGS_MAX_FIELD_SECTION_SIZE, MAX_H3_FIELD_SECTION)));
+    assert!(parse_settings(&our_settings()).unwrap().contains(&(
+        SETTINGS_MAX_FIELD_SECTION_SIZE,
+        qpack::MAX_FIELD_SECTION as u64
+    )));
 }

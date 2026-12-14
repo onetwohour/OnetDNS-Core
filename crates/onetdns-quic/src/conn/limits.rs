@@ -2,9 +2,9 @@
 
 use crate::params::TransportParams;
 
-/// RFC 9000 lets a receiver drop Initial packets in smaller datagrams, so without padding the
-/// handshake stalls silently with some peers.
-pub(super) const MIN_INITIAL_DATAGRAM: usize = 1200;
+/// RFC 9000 floor for a datagram that carries an Initial packet. Servers drop smaller ones, so a
+/// small spoofed datagram cannot draw a larger reply; this side pads its own up to it.
+pub const MIN_INITIAL_DATAGRAM: usize = 1200;
 
 /// RFC 9000 keeps an endpoint that does no path MTU discovery at or below 1200 bytes, and this side
 /// does none. A peer cannot advertise a max_udp_payload_size below 1200, so this also fits what the
@@ -28,7 +28,6 @@ const _: [(); 0] = [(); (MAX_RECV_UDP_PAYLOAD < MAX_DATAGRAM as u64) as usize];
 /// Frame bytes per packet, after header and tag.
 pub(super) const MAX_PACKET_PAYLOAD: usize = 1000;
 pub(super) const STREAM_FRAME_CHUNK: usize = 900;
-pub(super) const MAX_RETRY_TOKEN: usize = 256;
 
 /// Most non-frame bytes in a long header packet, not counting an Initial token: first byte,
 /// version, two length-prefixed connection IDs of up to 20 bytes, a 2-byte length, a 4-byte packet

@@ -29,8 +29,6 @@ use table::{ConnEntry, ConnState, ConnTable};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CONNECTIONS: usize = 2048;
 const MAX_CONNECTIONS_PER_IP: usize = 64;
-/// RFC 9000 minimum. Opening on smaller datagrams would let a small request draw a larger reply.
-const MIN_INITIAL_DATAGRAM: usize = 1200;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const TIMER_INTERVAL: Duration = Duration::from_millis(100);
 /// Length of the connection IDs this server issues; short header packets do not carry it.
@@ -333,7 +331,7 @@ pub(crate) fn random_cid() -> ConnKey {
 
 /// The datagram must meet the RFC minimum and the total and per-client limits must have room.
 fn initial_connection_allowed(datagram_len: usize, total: usize, client_has_room: bool) -> bool {
-    datagram_len >= MIN_INITIAL_DATAGRAM && total < MAX_CONNECTIONS && client_has_room
+    datagram_len >= onetdns_quic::MIN_INITIAL_DATAGRAM && total < MAX_CONNECTIONS && client_has_room
 }
 
 /// Taking packets from another address would let a spoofed migration aim this server's traffic

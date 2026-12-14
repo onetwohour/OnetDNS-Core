@@ -4,13 +4,12 @@ use onetdns_tls::TlsError;
 
 use super::error::{QuicError, APPLICATION_ERROR};
 use super::limits::{
-    MAX_DATAGRAM, MAX_LONG_HEADER_OVERHEAD, MAX_RETRY_TOKEN, MAX_SHORT_HEADER_OVERHEAD,
-    MIN_INITIAL_DATAGRAM,
+    MAX_DATAGRAM, MAX_LONG_HEADER_OVERHEAD, MAX_SHORT_HEADER_OVERHEAD, MIN_INITIAL_DATAGRAM,
 };
 use super::send::seal_padded;
 use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
-use crate::packet::{self, ptype};
+use crate::packet::{self, ptype, MAX_RETRY_TOKEN};
 
 /// Frame type, error code, offending frame type, and reason length.
 const MAX_CLOSE_FRAME_OVERHEAD: usize = 1 + 8 + 8 + 2;

@@ -254,7 +254,7 @@ pub fn decode_field_section(buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut decoded_size = 0usize;
     let mut add = |name: Vec<u8>, value: Vec<u8>| -> Option<()> {
         decoded_size = decoded_size.checked_add(name.len() + value.len() + ENTRY_OVERHEAD)?;
-        if decoded_size > 32 * 1024 || out.len() >= 128 {
+        if decoded_size > MAX_FIELD_SECTION || out.len() >= MAX_FIELDS {
             return None;
         }
         out.push((name, value));
@@ -342,6 +342,11 @@ pub fn doh_post_request_headers(authority: &str, path: &str, content_len: usize)
 
 /// Per-entry overhead from RFC 9204, added in table size accounting.
 const ENTRY_OVERHEAD: usize = 32;
+
+/// Largest decoded field section, counted as table entries are; advertised to the peer as
+/// SETTINGS_MAX_FIELD_SECTION_SIZE.
+pub(crate) const MAX_FIELD_SECTION: usize = 32 * 1024;
+const MAX_FIELDS: usize = 128;
 
 #[derive(Default)]
 /// Evicts the oldest entries when over capacity. Absolute indices keep growing, so a reference to
@@ -720,8 +725,9 @@ impl Decoder {
             })();
             match field {
                 Some(f) => {
-                    decoded_size = match decoded_size.checked_add(f.0.len() + f.1.len() + 32) {
-                        Some(n) if n <= 32 * 1024 && out.len() < 128 => n,
+                    let size = f.0.len() + f.1.len() + ENTRY_OVERHEAD;
+                    decoded_size = match decoded_size.checked_add(size) {
+                        Some(n) if n <= MAX_FIELD_SECTION && out.len() < MAX_FIELDS => n,
                         _ => return DecodeResult::Error,
                     };
                     out.push(f)

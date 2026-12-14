@@ -5,10 +5,9 @@ use std::sync::Arc;
 use onetdns_tls::{ClientConfig, ServerConfig};
 use p256::pkcs8::DecodePrivateKey;
 
-use crate::conn::limits::MAX_RETRY_TOKEN;
 use crate::conn::{Connection, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
-use crate::packet::{self, ptype};
+use crate::packet::{self, ptype, MAX_RETRY_TOKEN};
 use crate::params::TransportParams;
 
 pub(super) fn server_cfg(alpn: Vec<Vec<u8>>) -> Arc<ServerConfig> {

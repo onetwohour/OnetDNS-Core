@@ -10,6 +10,10 @@ use crate::PacketKeys;
 
 pub const VERSION_1: u32 = 0x0000_0001;
 
+/// Longest address validation token accepted or sent. A client repeats the token in every Initial,
+/// so it comes out of each one's payload.
+pub(crate) const MAX_RETRY_TOKEN: usize = 256;
+
 pub mod ptype {
     pub const INITIAL: u8 = 0x00;
     pub const ZERO_RTT: u8 = 0x01;
@@ -96,7 +100,11 @@ pub fn protect_long(
     pn_len: usize,
     payload: &[u8],
 ) -> Vec<u8> {
-    if !(1..=4).contains(&pn_len) || dcid.len() > 20 || scid.len() > 20 || token.len() > 256 {
+    if !(1..=4).contains(&pn_len)
+        || dcid.len() > 20
+        || scid.len() > 20
+        || token.len() > MAX_RETRY_TOKEN
+    {
         return Vec::new();
     }
     let mut pkt = Vec::new();
@@ -282,7 +290,7 @@ fn parse_long_header(pkt: &[u8]) -> Option<LongHeader<'_>> {
     let token: &[u8] = if ptype_val == ptype::INITIAL {
         let (tl, n) = varint::read(pkt.get(pos..)?)?;
         let tl = usize::try_from(tl).ok()?;
-        if tl > 256 {
+        if tl > MAX_RETRY_TOKEN {
             return None;
         }
         pos += n;

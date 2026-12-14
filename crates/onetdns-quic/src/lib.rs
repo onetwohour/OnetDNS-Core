@@ -16,6 +16,7 @@ pub mod varint;
 
 pub use conn::{
     ClosePeriod, Connection, PeerClose, QuicDiagnostic, QuicError, Role, MAX_RECV_UDP_PAYLOAD,
+    MIN_INITIAL_DATAGRAM,
 };
 pub use h3::{H3Client, H3Connection, H3Error, H3Response};
 

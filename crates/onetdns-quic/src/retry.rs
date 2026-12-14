@@ -8,7 +8,7 @@ use std::net::IpAddr;
 
 use sha2::{Digest, Sha256};
 
-use crate::packet::{ptype, VERSION_1};
+use crate::packet::{ptype, MAX_RETRY_TOKEN, VERSION_1};
 use crate::protect::Aead;
 
 /// Bump when the token format changes.
@@ -130,7 +130,7 @@ pub fn parse_initial_header(packet: &[u8]) -> Option<InitialHeader<'_>> {
     pos += scid_len;
     let (token_len, used) = crate::varint::read(packet.get(pos..)?)?;
     let token_len = usize::try_from(token_len).ok()?;
-    if token_len > 256 {
+    if token_len > MAX_RETRY_TOKEN {
         return None;
     }
     pos += used;
