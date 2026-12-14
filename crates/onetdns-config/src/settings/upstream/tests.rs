@@ -218,6 +218,32 @@ fn upstream_schemes_accept_only_canonical_names() {
     }
 }
 
+#[test]
+/// The forwarder would read a userinfo as part of the host name and log it, password included,
+/// when that name does not resolve.
+fn upstreams_carry_no_credentials() {
+    for url in [
+        "https://user:secret@dns.example:443/dns-query",
+        "tls://user@dns.example",
+    ] {
+        for key in ["upstream_urls", "fallback_upstreams"] {
+            let text = format!("{key} = [\"{url}\"]\n");
+            assert!(Config::from_toml_str(&text).is_err(), "{key} = {url}");
+        }
+        let client = format!(
+            "[[clients]]\nname = \"lan\"\nids = [\"192.0.2.0/24\"]\nupstreams = [\"{url}\"]\n"
+        );
+        assert!(
+            Config::from_toml_str(&client).is_err(),
+            "clients.upstreams = {url}"
+        );
+    }
+    assert!(
+        Config::from_toml_str("upstream_urls = [\"https://dns.example:443/dns-query\"]\n").is_ok(),
+        "대조군이 무효입니다: 자격 증명이 없는 같은 주소는 받아야 합니다"
+    );
+}
+
 const ADGUARD_DNSCRYPT: &str = "sdns://AQMAAAAAAAAAETk0LjE0MC4xNC4xNDo1NDQzINErR_JS3PLCu_iZEIbq95zkSV2LFsigxDIuUso_OQhzIjIuZG5zY3J5cHQuZGVmYXVsdC5uczEuYWRndWFyZC5jb20";
 
 #[test]

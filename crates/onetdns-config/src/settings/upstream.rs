@@ -391,7 +391,8 @@ fn valid_odoh_target_host(authority: &str) -> bool {
 
 /// `host[:port]` or `[ipv6][:port]`, with a nonzero port.
 fn valid_authority(authority: &str) -> bool {
-    if authority.is_empty() {
+    // No upstream takes credentials; a userinfo would be read as the host and logged with it.
+    if authority.is_empty() || authority.contains('@') {
         return false;
     }
     if let Some(bracketed) = authority.strip_prefix('[') {
