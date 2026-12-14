@@ -254,6 +254,7 @@ pub(crate) struct ServeShared {
     start_failure: StartFailureSlot,
 
     pub(crate) links: Arc<handoff::Links>,
+    neighbors: Arc<mac::NeighborCache>,
 }
 
 /// Config text holding credentials, shared and zeroized on drop.
@@ -447,9 +448,9 @@ pub(crate) fn serve(
             "Prepared the MAC vendor database for DHCP leases"
         );
     }
-    let mac_cache = mac::NeighborCache::new();
+    let mac_cache = shared.neighbors.clone();
     mac_cache
-        .follow(cfg.matches_by_mac(), &shutdown, &service_cleanup.tracker())
+        .follow(cfg.matches_by_mac())
         .with_context(|| "Could not start the MAC neighbor refresh thread")?;
 
     let dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>> = Arc::new(Mutex::new(None));

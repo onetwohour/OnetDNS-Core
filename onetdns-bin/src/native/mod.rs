@@ -1036,7 +1036,7 @@ impl NativeServer {
             local_ttl: Arc::new(AtomicU32::new(300)),
             features: Arc::new(NativeFeatureSwap::from_pointee(NativeFeatures::default())),
             recorder: None,
-            mac_cache: crate::os::mac::NeighborCache::new(),
+            mac_cache: Arc::default(),
             safe_search: Arc::new(AtomicBool::new(false)),
             inflight: AtomicUsize::new(0),
             rotor: AtomicUsize::new(0),

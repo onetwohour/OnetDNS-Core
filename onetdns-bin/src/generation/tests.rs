@@ -1187,6 +1187,109 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
 }
 
 #[test]
+/// Lookups in the neighbor table are off until a config names a MAC address, so the generation
+/// start and the hot apply must each turn them on for the config they bring.
+fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
+    use crate::testing::{ask_udp_from, upstream_answering};
+    use std::net::Ipv4Addr;
+
+    /// Removes the directory even when an assertion fails.
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let upstream = upstream_answering(Ipv4Addr::new(7, 7, 7, 7));
+    let view = "views = [{ name = \"lab\", clients = [\"AA-BB-CC-DD-EE-0F\"], \
+                local_a = [[\"printer.test\", \"192.168.1.5\"]] }]\n";
+    for (stage, at_start) in [("시작", true), ("핫 적용", false)] {
+        let dns = tcp_udp_test_listeners().2;
+        let control = tcp_udp_test_listeners().2;
+        let root = std::env::temp_dir().join(format!(
+            "onetdns-view-mac-{}-{}-{at_start}",
+            std::process::id(),
+            onetdns_core::unix_now()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let _remove = RemoveOnDrop(root.clone());
+        let path = root.join("OnetDNS.toml");
+        let text = format!(
+            "listen = [\"{dns}\"]\n\
+             do_tcp = false\n\
+             workers = 1\n\
+             backend = \"forward\"\n\
+             upstream_urls = [\"udp://{upstream}\"]\n\
+             release_check = false\n\
+             control_listen = \"{control}\"\n\
+             control_token = \"hot-apply-test-token-0123456789\"\n\
+             {}",
+            if at_start { view } else { "" }
+        );
+        std::fs::write(&path, &text).unwrap();
+        let cfg = Config::from_toml_str(&text).unwrap();
+        let shared = ServeShared {
+            neighbors: crate::os::mac::NeighborCache::fixed(std::collections::HashMap::from([(
+                "127.0.0.2".parse().unwrap(),
+                onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
+            )])),
+            ..ServeShared::default()
+        };
+
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = {
+            let ready = ready.clone();
+            let stop = stop.clone();
+            let path = path.clone();
+            std::thread::spawn(move || {
+                serve(
+                    cfg,
+                    Some(StartFile {
+                        text: text.into(),
+                        runs: true,
+                    }),
+                    Some(path),
+                    shared,
+                    Some(stop),
+                    Some(Box::new(move || {
+                        ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                    })),
+                )
+            })
+        };
+        let server = until_ready(&ready, server);
+
+        let ask = |source: Ipv4Addr, id: u16| {
+            ask_udp_from(source, dns, id, "printer.test").unwrap_or_else(|error| panic!("{error}"))
+        };
+        if !at_start {
+            assert_eq!(
+                ask(Ipv4Addr::new(127, 0, 0, 2), 1),
+                Ipv4Addr::new(7, 7, 7, 7),
+                "대조군이 무효입니다: 뷰가 없는 설정에서는 업스트림의 답을 받아야 합니다"
+            );
+            let applied = control_request(control, "POST", "/v1/config/apply", view);
+            assert!(applied.contains("\"mode\":\"hot_reload\""), "{applied}");
+        }
+        assert_eq!(
+            ask(Ipv4Addr::new(127, 0, 0, 2), 2),
+            Ipv4Addr::new(192, 168, 1, 5),
+            "{stage}: MAC 주소로 적은 뷰는 이웃 표에서 찾은 장치에 뷰의 주소로 답해야 합니다"
+        );
+        assert_eq!(
+            ask(Ipv4Addr::new(127, 0, 0, 1), 3),
+            Ipv4Addr::new(7, 7, 7, 7),
+            "{stage}: 대조군이 무효입니다: 이웃 표에 없는 클라이언트는 업스트림의 답을 받아야 합니다"
+        );
+
+        crate::testing::raise(&stop);
+        server.join().unwrap().unwrap();
+    }
+}
+
+#[test]
 fn the_wait_ends_as_soon_as_a_stop_a_reload_or_a_successor_arrives() {
     use std::sync::atomic::AtomicBool;
     type Raise = fn(&AtomicBool, &AtomicBool, &handoff::Links);

@@ -615,6 +615,7 @@ fn a_view_matches_its_clients_by_id_however_the_ids_were_written() {
         "127.0.0.1".parse().unwrap(),
         onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
     )]));
+    neighbors.follow(cfg.matches_by_mac()).unwrap();
     let s = server("")
         .with_views(crate::native::config::build_views(&cfg).unwrap())
         .with_mac_cache(neighbors);

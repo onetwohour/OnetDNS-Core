@@ -564,7 +564,7 @@ impl HotApplyDeps {
         let mut undo = Undo::default();
         let follow_mac = |cfg: &Config| {
             mac_cache
-                .follow(cfg.matches_by_mac(), shutdown, threads)
+                .follow(cfg.matches_by_mac())
                 .map_err(|error| format!("Could not start reading the neighbor table: {error}"))
         };
         undo.push(move || follow_mac(previous));

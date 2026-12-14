@@ -13,32 +13,49 @@ use std::thread::JoinHandle;
 
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::mac::{parse_mac, MacText};
-use onetdns_core::SnapshotCell;
+use onetdns_core::{MutexExt, SnapshotCell};
 
 const MAX_VENDOR_DB_FILE: u64 = 16 * 1024 * 1024;
 const MAX_VENDOR_ENTRIES: usize = 200_000;
 /// Bounds memory on large networks.
 const MAX_NEIGHBORS: usize = 65_536;
 
+/// The process keeps one (`ServeShared`), so a generation that restarts keeps the table and its
+/// thread.
 pub struct NeighborCache {
     /// Swapped as a whole on refresh.
-    map: SnapshotCell<HashMap<IpAddr, MacText>>,
+    map: Arc<SnapshotCell<HashMap<IpAddr, MacText>>>,
     /// Lookups answer only while the config names a MAC address.
     wanted: AtomicBool,
-    /// Set once the refresh thread runs. It reads until the generation ends, since a later config
-    /// may name a MAC address again.
-    refreshing: AtomicBool,
+    refresh: Mutex<Refresh>,
+    /// Ends the refresh thread when the cache is dropped.
+    stop: Arc<AtomicBool>,
+}
+
+impl Default for NeighborCache {
+    fn default() -> Self {
+        Self {
+            map: Arc::new(SnapshotCell::from_pointee(HashMap::new())),
+            wanted: AtomicBool::new(false),
+            refresh: Mutex::default(),
+            stop: Arc::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+enum Refresh {
+    /// The first config that names a MAC address starts the thread.
+    #[default]
+    Idle,
+    /// Reads until the cache is dropped, since a later config may name a MAC address again.
+    Running(JoinHandle<()>),
+    /// The table was given and nothing reads the system's.
+    #[cfg(test)]
+    Fixed,
 }
 
 impl NeighborCache {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            map: SnapshotCell::from_pointee(HashMap::new()),
-            wanted: AtomicBool::new(false),
-            refreshing: AtomicBool::new(false),
-        })
-    }
-
     pub fn lookup(&self, ip: IpAddr) -> Option<MacText> {
         if !self.wanted.load(Ordering::Relaxed) {
             return None;
@@ -46,64 +63,46 @@ impl NeighborCache {
         self.map.load().get(&ip).copied()
     }
 
-    pub(crate) fn replace(&self, neighbors: HashMap<IpAddr, MacText>) {
-        self.map.store(Arc::new(neighbors));
-    }
-
-    /// Names these neighbors and reads no table.
+    /// Names these neighbors and reads no table. Lookups answer once `follow` wants them.
     #[cfg(test)]
     pub(crate) fn fixed(neighbors: HashMap<IpAddr, MacText>) -> Arc<Self> {
-        let cache = Self::new();
-        cache.replace(neighbors);
-        cache.wanted.store(true, Ordering::Relaxed);
-        cache
+        let cache = Self::default();
+        cache.map.store(Arc::new(neighbors));
+        *cache.refresh.lock_recover() = Refresh::Fixed;
+        Arc::new(cache)
     }
 
     /// Looks clients up while `wanted`, which is whether the config names a MAC address
-    /// (`Config::matches_by_mac`). The first time, starts the refresh thread, which joins
-    /// `threads`.
-    pub(crate) fn follow(
-        self: &Arc<Self>,
-        wanted: bool,
-        shutdown: &Arc<AtomicBool>,
-        threads: &Arc<Mutex<Vec<JoinHandle<()>>>>,
-    ) -> std::io::Result<()> {
-        if wanted && !self.refreshing.swap(true, Ordering::AcqRel) {
-            match Arc::clone(self).spawn_refresh(30, Arc::clone(shutdown)) {
-                Ok(thread) => crate::threads::track_service_thread(threads, thread),
-                Err(error) => {
-                    self.refreshing.store(false, Ordering::Release);
-                    return Err(error);
-                }
+    /// (`Config::matches_by_mac`). The first time, starts the refresh thread.
+    pub(crate) fn follow(&self, wanted: bool) -> std::io::Result<()> {
+        if wanted {
+            let mut refresh = self.refresh.lock_recover();
+            if matches!(*refresh, Refresh::Idle) {
+                *refresh = Refresh::Running(self.spawn_refresh(30)?);
+                onetdns_core::info!(
+                    event = "mac.neighbor_scan_started",
+                    "Started identifying devices by MAC address from the neighbor table (every 30 seconds)"
+                );
             }
-            onetdns_core::info!(
-                event = "mac.neighbor_scan_started",
-                "Started identifying devices by MAC address from the neighbor table (every 30 seconds)"
-            );
         }
         self.wanted.store(wanted, Ordering::Relaxed);
         Ok(())
     }
 
-    fn spawn_refresh(
-        self: Arc<Self>,
-        interval_secs: u64,
-        shutdown: Arc<AtomicBool>,
-    ) -> std::io::Result<JoinHandle<()>> {
+    /// The thread does not hold the cache, so dropping the cache can stop and join it.
+    fn spawn_refresh(&self, interval_secs: u64) -> std::io::Result<JoinHandle<()>> {
+        let (map, stop) = (Arc::clone(&self.map), Arc::clone(&self.stop));
         let mut healthy = true;
         std::thread::Builder::new()
             .name("neighbor-cache-refresh".into())
             .spawn(move || loop {
-                if shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
                 match read_neighbors() {
                     Ok(m) => {
                         if !healthy {
                             healthy = true;
                             onetdns_core::info!(event = "mac.neighbors_recovered", entries = m.len(), "Reading the neighbor table again; devices are named by MAC address again");
                         }
-                        self.replace(m);
+                        map.store(Arc::new(m));
                     }
                     Err(e) => {
                         if healthy {
@@ -112,10 +111,24 @@ impl NeighborCache {
                         }
                     }
                 }
-                if crate::threads::sleep_or_shutdown(interval_secs, &shutdown) {
+                if crate::threads::sleep_or_shutdown(interval_secs, &stop) {
                     break;
                 }
             })
+    }
+}
+
+impl Drop for NeighborCache {
+    fn drop(&mut self) {
+        let refresh = self
+            .refresh
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Refresh::Running(thread) = std::mem::take(refresh) {
+            self.stop.store(true, Ordering::Release);
+            crate::threads::wake(&self.stop);
+            let _ = thread.join();
+        }
     }
 }
 
@@ -312,17 +325,14 @@ mod tests {
     use super::*;
 
     #[test]
-    /// A config that names a MAC address turns lookups on whenever it arrives, and turning them
-    /// off and on again starts no second thread.
-    fn the_cache_follows_the_config() {
-        let c = NeighborCache::new();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let threads = Arc::default();
+    /// A config that names a MAC address turns lookups on whenever it arrives, and off when it
+    /// leaves.
+    fn lookups_follow_the_config() {
+        let c = NeighborCache::fixed(HashMap::from([(
+            "192.168.1.5".parse().unwrap(),
+            MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+        )]));
         let device = || {
-            c.replace(HashMap::from([(
-                "192.168.1.5".parse().unwrap(),
-                MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
-            )]));
             c.lookup("192.168.1.5".parse().unwrap())
                 .map(|mac| mac.as_str().to_owned())
         };
@@ -331,34 +341,50 @@ mod tests {
             None,
             "MAC 주소를 적지 않은 설정에서는 조회하지 않아야 합니다"
         );
-
-        c.follow(true, &shutdown, &threads).unwrap();
-        // The thread overwrites the table with this machine's own, so it stops first.
-        let started = std::mem::take(&mut *threads.lock().unwrap());
-        assert_eq!(
-            started.len(),
-            1,
-            "처음 원할 때 갱신 스레드를 시작해야 합니다"
-        );
-        crate::testing::raise(&shutdown);
-        started
-            .into_iter()
-            .for_each(|thread| thread.join().unwrap());
+        c.follow(true).unwrap();
         assert_eq!(device().as_deref(), Some("aa:bb:cc:dd:ee:ff"));
         assert!(c.lookup("10.0.0.1".parse().unwrap()).is_none());
-
-        c.follow(false, &shutdown, &threads).unwrap();
+        c.follow(false).unwrap();
         assert_eq!(
             device(),
             None,
             "MAC 주소가 설정에서 빠지면 조회를 멈춰야 합니다"
         );
-        c.follow(true, &shutdown, &threads).unwrap();
-        assert!(
-            threads.lock().unwrap().is_empty(),
-            "갱신 스레드는 세대마다 한 번만 시작해야 합니다"
-        );
+        c.follow(true).unwrap();
         assert_eq!(device().as_deref(), Some("aa:bb:cc:dd:ee:ff"));
+    }
+
+    #[test]
+    /// The first config that names a MAC address starts the refresh thread, no later one starts a
+    /// second, and dropping the cache ends it.
+    fn the_refresh_thread_runs_once_until_the_cache_is_dropped() {
+        let c = NeighborCache::default();
+        let running = |c: &NeighborCache| match &*c.refresh.lock_recover() {
+            Refresh::Running(thread) => Some(thread.thread().id()),
+            _ => None,
+        };
+        c.follow(false).unwrap();
+        assert_eq!(
+            running(&c),
+            None,
+            "MAC 주소를 적지 않은 설정은 갱신 스레드를 시작하지 않아야 합니다"
+        );
+        c.follow(true).unwrap();
+        let first = running(&c);
+        assert!(
+            first.is_some(),
+            "처음 MAC 주소를 적은 설정이 갱신 스레드를 시작해야 합니다"
+        );
+        c.follow(false).unwrap();
+        c.follow(true).unwrap();
+        assert_eq!(running(&c), first, "갱신 스레드는 한 번만 시작해야 합니다");
+        let map = Arc::clone(&c.map);
+        drop(c);
+        assert_eq!(
+            Arc::strong_count(&map),
+            1,
+            "캐시를 버리면 갱신 스레드도 끝나야 합니다"
+        );
     }
 
     fn texts(neighbors: HashMap<IpAddr, MacText>) -> Vec<String> {

@@ -341,6 +341,7 @@ fn the_client_id_is_the_verified_identity_else_the_hardware_address_of_the_sourc
         "127.0.0.1".parse().unwrap(),
         onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
     )]));
+    neighbors.follow(true).unwrap();
     let s = server("").with_mac_cache(neighbors);
     let identity = String::from("laptop");
     let verified = RequestCtx {
