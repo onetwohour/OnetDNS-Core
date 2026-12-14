@@ -13,6 +13,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use onetdns_proto::name::MAX_NAME_LEN;
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 use onetdns_proto::{DnsClass, Message, Name, ProtoError, RData, Record, RecordType, Writer};
 
@@ -33,6 +34,15 @@ pub const TSIG_ERROR_BADTIME: u16 = 18;
 const MAX_FUDGE_SECONDS: u16 = 300;
 
 const ALG_HMAC_SHA256_WIRE: &[u8] = b"\x0bhmac-sha256\0";
+
+/// An untruncated HMAC-SHA256.
+const MAX_MAC_LEN: usize = 32;
+
+/// The longest TSIG a request carries: the longest key name; type, class, TTL and RDATA length; then
+/// algorithm, time, fudge, MAC size, MAC, original ID, error, and empty other data, which only
+/// BADTIME responses fill.
+pub const MAX_REQUEST_TSIG_LEN: usize =
+    MAX_NAME_LEN + 10 + ALG_HMAC_SHA256_WIRE.len() + 6 + 2 + 2 + MAX_MAC_LEN + 2 + 2 + 2;
 
 #[derive(Clone)]
 pub struct TsigKey {
@@ -712,7 +722,7 @@ fn validate_hmac_sha256_mac(data: &TsigData, response: bool) -> Result<(), TsigE
     if response && len == 0 && matches!(data.error, TSIG_ERROR_BADSIG | TSIG_ERROR_BADKEY) {
         return Ok(());
     }
-    if !(16..=32).contains(&len) {
+    if !(MAX_MAC_LEN / 2..=MAX_MAC_LEN).contains(&len) {
         return Err(TsigError::InvalidMessage);
     }
     Ok(())

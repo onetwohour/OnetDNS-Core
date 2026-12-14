@@ -11,6 +11,9 @@ use zeroize::Zeroize;
 /// RFC 9018 layout: version 1, reserved 3, timestamp 4, hash 8.
 pub const SERVER_COOKIE_LEN: usize = 16;
 
+/// A client cookie and the longest server cookie RFC 7873 allows; another server's may be that long.
+pub const MAX_COOKIE_LEN: usize = 40;
+
 const COOKIE_VERSION: u8 = 1;
 
 /// RFC 9018 recommends one hour.
@@ -133,7 +136,7 @@ impl CookieKeeper {
 
     /// Takes `now` so tests can pin the epoch and window boundaries.
     fn parse_and_validate_at(&self, cookie: &[u8], ip: IpAddr, now: u32) -> Option<CookieCheck> {
-        if cookie.len() != 8 && !(16..=40).contains(&cookie.len()) {
+        if cookie.len() != 8 && !(16..=MAX_COOKIE_LEN).contains(&cookie.len()) {
             return None;
         }
         let mut client = [0u8; 8];

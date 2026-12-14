@@ -348,7 +348,7 @@ Always sends recursive query names in lowercase. Can be turned on only when quer
 harden_large_queries = false
 ```
 
-Drops queries larger than 1024 bytes without answering.
+Drops queries longer than any legitimate query without answering.
 
 ### `harden_below_nxdomain`
 

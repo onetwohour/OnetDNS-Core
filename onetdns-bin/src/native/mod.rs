@@ -62,8 +62,30 @@ fn ddr_owner(name: &ApName) -> bool {
         .eq_ignore_ascii_case(DDR_OWNER_WIRE)
 }
 
-/// No legitimate query is this large.
-const MAX_LARGE_QUERY_BYTES: usize = 1024;
+/// The longest query this server makes use of; anything longer carries bytes no answer depends on.
+const MAX_LARGE_QUERY_BYTES: usize = {
+    use onetdns_proto::name::MAX_NAME_LEN as NAME;
+    // Type, class, TTL and RDATA length of a record; code and length of an EDNS option.
+    const RR: usize = 10;
+    const OPTION: usize = 4;
+    let header = 12;
+    let question = NAME + 4;
+    // An IXFR request carries the client's SOA record, whose data is two names and five 32-bit fields.
+    let ixfr_soa = NAME + RR + 2 * NAME + 5 * 4;
+    // NSID and TCP keepalive are empty in a query, client subnet holds at most an IPv6 address, and
+    // padding fills to the next 128-octet block, as RFC 8467 asks of clients.
+    let options = OPTION
+        + (OPTION + onetdns_security::cookie::MAX_COOKIE_LEN)
+        + OPTION
+        + (OPTION + 4 + 16)
+        + (OPTION + 127);
+    header
+        + question
+        + ixfr_soa
+        + EMPTY_OPT_WIRE_LEN
+        + options
+        + onetdns_dnssec::tsig::MAX_REQUEST_TSIG_LEN
+};
 
 #[derive(Clone, Default)]
 pub struct CookiePolicy {
