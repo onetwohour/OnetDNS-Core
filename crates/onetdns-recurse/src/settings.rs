@@ -14,8 +14,6 @@ use crate::nameservers::{DELEGATION_CACHE_MAX, NS_ADDR_CACHE_MAX};
 use crate::response::is_within;
 use crate::Recursor;
 
-const MAX_NS_CACHE_CONFIGURED: usize = 1_000_000;
-
 /// A cache of zone data. The zone decides how big an entry gets, so entries are charged their
 /// memory against a budget of one datagram's largest answer per entry.
 fn zone_cache<V>(entries: usize) -> Sharded<BoundedMap<Vec<u8>, V>> {
@@ -85,7 +83,7 @@ impl Recursor {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Never above the hard cap of 150.
+    /// Never above `onetdns_dnssec::MAX_NSEC3_ITERATIONS`.
     pub fn with_nsec3_max_iterations(mut self, max: u16) -> Self {
         self.nsec3_max_iterations = max.min(onetdns_dnssec::MAX_NSEC3_ITERATIONS);
         self
@@ -94,7 +92,6 @@ impl Recursor {
     /// Resizes every cache; 0 keeps the defaults.
     pub fn with_ns_cache_max(mut self, max: usize) -> Self {
         if max > 0 {
-            let max = max.min(MAX_NS_CACHE_CONFIGURED);
             self.infra = Sharded::maps(max);
             self.rtt = Sharded::maps(max);
             self.ns_addr_cache = zone_cache(max);

@@ -2,6 +2,8 @@
 
 use std::net::Ipv6Addr;
 
+use onetdns_runtime::{MAX_UDP_REQUEST, MAX_WORKERS, NON_EDNS_UDP_MAX};
+
 use super::choices::EcsMode;
 use super::invalid;
 use super::load::ConfigError;
@@ -9,9 +11,10 @@ use crate::keys::Config;
 
 impl Config {
     pub(super) fn check_query(&self) -> Result<(), ConfigError> {
-        if !(512..=4096).contains(&self.edns_buffer_size) {
+        let (min, max) = (NON_EDNS_UDP_MAX, MAX_UDP_REQUEST);
+        if !(min..=max).contains(&usize::from(self.edns_buffer_size)) {
             return Err(ConfigError::Invalid(format!(
-                "edns_buffer_size must be within 512..=4096 (got {})",
+                "edns_buffer_size must be within {min}..={max} (got {})",
                 self.edns_buffer_size
             )));
         }
@@ -31,8 +34,10 @@ impl Config {
                 "Set `query_timeout_secs` between 1 and 3,600 seconds".into(),
             ));
         }
-        if self.workers > 256 {
-            return Err(ConfigError::Invalid("Set `workers` to at most 256".into()));
+        if self.workers > MAX_WORKERS {
+            return Err(ConfigError::Invalid(format!(
+                "Set `workers` to at most {MAX_WORKERS}"
+            )));
         }
         if self.max_inflight > 1_000_000 {
             return Err(ConfigError::Invalid(

@@ -8,7 +8,7 @@ use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::time::Duration;
 
 /// Keeps a config typo from exploding into threads.
-pub(crate) const MAX_WORKERS: usize = 256;
+pub const MAX_WORKERS: usize = 256;
 
 /// Shorter wakes up for nothing and burns CPU.
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(1);

@@ -211,7 +211,7 @@ keys! {
         trust_anchor_signaling: bool = true;
         aggressive_nsec: bool = false,
             meta: "Requires DNSSEC validation and recursive resolution";
-        val_nsec3_max_iterations: u16 = 150;
+        val_nsec3_max_iterations: u16 = onetdns_dnssec::MAX_NSEC3_ITERATIONS;
         domain_insecure: Vec<String> = vec![];
     }
     tls {

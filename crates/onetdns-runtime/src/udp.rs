@@ -44,8 +44,8 @@ pub const SERVER_UDP_MAX: usize = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD as usi
 /// that ignores this sends answers the client cannot receive.
 pub const NON_EDNS_UDP_MAX: usize = 512;
 
-/// Larger datagrams are dropped unparsed.
-const MAX_UDP_REQUEST: usize = 4096;
+/// Larger datagrams are dropped unparsed, so this server never advertises a larger EDNS UDP size.
+pub const MAX_UDP_REQUEST: usize = 4096;
 
 const FULL_UDP_BATCH: usize = 32;
 

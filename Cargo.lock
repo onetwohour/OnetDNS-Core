@@ -991,7 +991,9 @@ name = "onetdns-config"
 version = "0.1.7"
 dependencies = [
  "onetdns-core",
+ "onetdns-dnssec",
  "onetdns-proto",
+ "onetdns-runtime",
  "zeroize",
 ]
 

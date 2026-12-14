@@ -360,25 +360,26 @@ pub fn default_worker_count() -> usize {
 
 const RECURSIVE_UDP_WORKERS_PER_CPU: usize = 5;
 const FORWARD_UDP_WORKERS_PER_CPU: usize = 4;
-const MAX_PLAIN_DNS_WORKERS: usize = 256;
 
-/// UDP and TCP worker counts. Recursion waits longer for answers, so it gets more UDP workers.
+/// UDP and TCP worker counts. Recursion waits longer for answers, so it gets more UDP workers. A
+/// configured count was already held to `onetdns_runtime::MAX_WORKERS` when the config loaded.
 pub(crate) fn plain_dns_worker_counts(
     configured: usize,
     backend: BackendKind,
     available_cpus: usize,
 ) -> (usize, usize) {
+    use onetdns_runtime::MAX_WORKERS;
+
     if configured != 0 {
-        let workers = configured.min(MAX_PLAIN_DNS_WORKERS);
-        return (workers, workers);
+        return (configured, configured);
     }
-    let cpus = available_cpus.clamp(1, MAX_PLAIN_DNS_WORKERS);
+    let cpus = available_cpus.clamp(1, MAX_WORKERS);
     let per_cpu = if matches!(backend, BackendKind::Recurse | BackendKind::Split) {
         RECURSIVE_UDP_WORKERS_PER_CPU
     } else {
         FORWARD_UDP_WORKERS_PER_CPU
     };
-    let udp_workers = cpus.saturating_mul(per_cpu).min(MAX_PLAIN_DNS_WORKERS);
+    let udp_workers = cpus.saturating_mul(per_cpu).min(MAX_WORKERS);
     (udp_workers, cpus)
 }
 
@@ -690,7 +691,7 @@ mod tests {
         assert_eq!(plain_dns_worker_counts(7, BackendKind::Recurse, 1), (7, 7));
         assert_eq!(
             plain_dns_worker_counts(0, BackendKind::Recurse, usize::MAX),
-            (MAX_PLAIN_DNS_WORKERS, MAX_PLAIN_DNS_WORKERS)
+            (onetdns_runtime::MAX_WORKERS, onetdns_runtime::MAX_WORKERS)
         );
     }
 

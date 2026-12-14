@@ -13,10 +13,11 @@ mod udp;
 pub use udp::encode_limited;
 pub use udp::recv_batch_counters;
 pub use udp::Datagram;
+pub use udp::MAX_UDP_REQUEST;
 pub use udp::NON_EDNS_UDP_MAX;
 pub use udp::SERVER_UDP_MAX;
 
-pub use sys::{bind_tcp, bind_udp};
+pub use sys::{bind_tcp, bind_udp, MAX_WORKERS};
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};

@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 onetdns-proto.workspace = true
 onetdns-core.workspace = true
+onetdns-runtime.workspace = true
+onetdns-dnssec.workspace = true
 zeroize.workspace = true
 
 [lints]
