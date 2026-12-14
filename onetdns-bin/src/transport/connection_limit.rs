@@ -12,6 +12,7 @@ use onetdns_core::admission::ClientCounts;
 use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::MutexExt;
+use onetdns_dnscrypt::server::MAX_TCP_QUERY;
 
 use super::observe;
 use crate::threads;
@@ -25,7 +26,6 @@ pub(crate) const CONNECTION_THREAD_STACK_BYTES: usize = 512 * 1024;
 /// Accepts per round before pending input and shutdown are checked again.
 pub(crate) const ENCRYPTED_ACCEPT_BATCH: usize = 64;
 
-const MAX_DNSCRYPT_TCP_QUERY_BYTES: usize = 8192;
 const ENCRYPTED_PREFIX_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_PREFIX_POLL: Duration = Duration::from_millis(10);
 const MAX_PREFIX_POLL: Duration = Duration::from_millis(250);
@@ -214,7 +214,7 @@ impl PendingEncryptedConnection {
 
         let limit = match self.protocol {
             AdmissionProtocol::Tls => onetdns_tls::record::MAX_CLIENT_HELLO_PREFIX,
-            AdmissionProtocol::Dnscrypt => MAX_DNSCRYPT_TCP_QUERY_BYTES + 2,
+            AdmissionProtocol::Dnscrypt => MAX_TCP_QUERY + 2,
         };
         let mut scratch = [0u8; 2048];
         loop {
@@ -302,7 +302,7 @@ fn dnscrypt_prefix_state(prefix: &[u8]) -> io::Result<AdmissionState> {
         return Ok(AdmissionState::Pending);
     }
     let frame_len = u16::from_be_bytes([prefix[0], prefix[1]]) as usize;
-    if frame_len == 0 || frame_len > MAX_DNSCRYPT_TCP_QUERY_BYTES {
+    if frame_len == 0 || frame_len > MAX_TCP_QUERY {
         return Err(invalid_admission(
             "DNSCrypt TCP frame length is out of range",
         ));

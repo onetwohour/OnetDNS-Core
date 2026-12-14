@@ -94,7 +94,7 @@ const OID_KP_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x
 const OID_KP_CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 
 /// Apple platforms reject a TLS server certificate valid for longer, even one the user trusts.
-const MAX_VALIDITY_DAYS: i64 = 825;
+pub const MAX_VALIDITY_DAYS: i64 = 825;
 
 /// SubjectPublicKeyInfo header for an uncompressed P-256 point; curve and length are fixed.
 const SPKI_PREFIX: &[u8] = &[
@@ -350,10 +350,6 @@ pub fn verify_key_matches_cert(cert_der: &[u8], key_pkcs8_der: &[u8]) -> Result<
     Ok(())
 }
 
-const MAX_CERT_PEM: u64 = 4 * 1024 * 1024;
-
-const MAX_KEY_PEM: u64 = 1024 * 1024;
-
 /// Regular files only: a device or FIFO has no real length, and opening a FIFO blocks.
 fn read_pem_limited(path: &Path, max: u64) -> Result<String, TlsError> {
     let shown = path.display();
@@ -375,12 +371,12 @@ fn read_pem_limited(path: &Path, max: u64) -> Result<String, TlsError> {
 }
 
 pub fn load_pem(cert_path: &Path, key_path: &Path) -> Result<(Vec<Vec<u8>>, Vec<u8>), TlsError> {
-    let cert_pem = read_pem_limited(cert_path, MAX_CERT_PEM)?;
+    let cert_pem = read_pem_limited(cert_path, onetdns_tls::MAX_CERT_PEM)?;
     let certs = pem_blocks(&cert_pem, "CERTIFICATE");
     if certs.is_empty() {
         return Err(TlsError::NoCert(cert_path.display().to_string()));
     }
-    let key_pem = read_pem_limited(key_path, MAX_KEY_PEM)?;
+    let key_pem = read_pem_limited(key_path, onetdns_tls::MAX_KEY_PEM)?;
     let key = key_der_from_pem(&key_pem)
         .ok_or_else(|| TlsError::NoKey(key_path.display().to_string()))?;
     Ok((certs, key))

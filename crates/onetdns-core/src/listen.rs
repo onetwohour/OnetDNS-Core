@@ -5,6 +5,9 @@
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 
+/// The accept queue std's `TcpListener::bind` asks for; listeners opened here ask for the same.
+pub const LISTEN_BACKLOG: i32 = 128;
+
 /// Whether a listener on `addr` also takes IPv4.
 pub fn is_dual_stack(addr: SocketAddr) -> bool {
     matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified())
@@ -32,10 +35,8 @@ mod sys {
     use std::net::{SocketAddr, TcpListener, UdpSocket};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
+    use super::LISTEN_BACKLOG;
     use crate::posix::{bind, check, set_option as set};
-
-    /// What std's `TcpListener::bind` uses.
-    const LISTEN_BACKLOG: libc::c_int = 128;
 
     /// An IPv6 socket bound to `addr` with `IPV6_V6ONLY` off. Closes on exec like std's sockets, or
     /// the executable an update starts would inherit the listener.

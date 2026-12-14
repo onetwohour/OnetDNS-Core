@@ -12,9 +12,6 @@ use sha2::{Digest, Sha256};
 
 use super::DnscryptIdentity;
 
-/// Apple platforms reject a TLS server certificate valid for longer, even one the user trusts.
-const APPLE_MAX_VALIDITY_SECS: i64 = 825 * 86400;
-
 /// Apple devices have no port setting for DNS over TLS.
 const DOT_PORT: u16 = 853;
 
@@ -353,10 +350,11 @@ impl Endpoints {
             return Err("The tls_self_signed_host certificate could not be kept in a file, so it changes at every start and a profile made from it would stop working after a restart. Run with a config file, or create a certificate with `OnetDNS --cli cert --host <name>` and set tls_cert and tls_key".to_string());
         }
         let leaf = &cert.parsed[0];
+        let max_days = onetdns_transport::tls::MAX_VALIDITY_DAYS;
         if leaf.eku_server_auth != Some(true)
-            || leaf.not_after - leaf.not_before >= APPLE_MAX_VALIDITY_SECS
+            || leaf.not_after - leaf.not_before >= max_days * 86400
         {
-            return Err("Apple devices reject the served certificate: it needs the serverAuth extended key usage and a validity of 825 days or less. Create one with `OnetDNS --cli cert --host <name>`".to_string());
+            return Err(format!("Apple devices reject the served certificate: it needs the serverAuth extended key usage and a validity of {max_days} days or less. Create one with `OnetDNS --cli cert --host <name>`"));
         }
         for ssid in ssids {
             if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(char::is_control) {

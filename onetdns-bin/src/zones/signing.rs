@@ -8,13 +8,14 @@ use std::sync::Arc;
 use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::MutexExt;
+use onetdns_tls::MAX_KEY_PEM;
 use zeroize::Zeroizing;
 
 use super::{apply_zone_mutation_locked, configured_zone_files, StoreReload, ZoneState};
 use crate::atomic_file::{atomic_write_private, replace_file, FileBackup};
 use crate::config::RestartHook;
 use crate::threads::{sleep_or_shutdown, JobGroup};
-use crate::{LOCAL_KEY_MAX_BYTES, LOCAL_STATE_MAX_BYTES};
+use crate::LOCAL_STATE_MAX_BYTES;
 
 pub(crate) fn zsk_path_for(zc: &onetdns_config::ZoneConfig) -> std::path::PathBuf {
     zc.dnssec_key.clone().unwrap_or_else(|| {
@@ -413,7 +414,7 @@ fn load_or_create_key_pem(
     label: &str,
     algorithm: onetdns_dnssec::sign::SignAlgorithm,
 ) -> Result<Zeroizing<String>, String> {
-    match read_text_limited(path, LOCAL_KEY_MAX_BYTES) {
+    match read_text_limited(path, MAX_KEY_PEM) {
         Ok(pem) => return Ok(Zeroizing::new(pem)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
@@ -504,21 +505,19 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
         }
     };
     if let Some(next_path) = &zc.dnssec_key_next {
-        let pem = Zeroizing::new(read_text_limited(next_path, LOCAL_KEY_MAX_BYTES).map_err(
-            |error| {
-                format!(
-                    "Could not read the next ZSK '{}': {error}",
-                    next_path.display()
-                )
-            },
-        )?);
+        let pem = Zeroizing::new(read_text_limited(next_path, MAX_KEY_PEM).map_err(|error| {
+            format!(
+                "Could not read the next ZSK '{}': {error}",
+                next_path.display()
+            )
+        })?);
         add(pem.as_str(), "pre-published next ZSK (dnssec_key_next)")?;
     }
     for slot in [
         rollover::next_path(&zsk_path),
         rollover::prev_path(&zsk_path),
     ] {
-        match read_text_limited(&slot, LOCAL_KEY_MAX_BYTES) {
+        match read_text_limited(&slot, MAX_KEY_PEM) {
             Ok(pem) => {
                 let pem = Zeroizing::new(pem);
                 add(pem.as_str(), "rollover slot key published in DNSKEY")?;
@@ -565,7 +564,6 @@ pub(super) fn ds_record_text(zone: &str, ds: &onetdns_dnssec::Ds) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LOCAL_KEY_MAX_BYTES;
 
     #[test]
     /// A step the zones never served would still start the wait for the next one, so the old key
@@ -772,7 +770,7 @@ mod tests {
             std::process::id(),
             onetdns_core::unix_now()
         ));
-        let original = vec![b'x'; LOCAL_KEY_MAX_BYTES as usize + 1];
+        let original = vec![b'x'; MAX_KEY_PEM as usize + 1];
         std::fs::write(&path, &original).unwrap();
 
         assert!(load_or_create_key_pem(&path, "test key", Default::default()).is_err());

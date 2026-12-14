@@ -6,9 +6,8 @@ pub(crate) use onetdns_core::fs::{
 };
 
 use onetdns_core::fs::read_bytes_limited;
+use onetdns_tls::{MAX_CERT_PEM, MAX_KEY_PEM};
 use zeroize::Zeroizing;
-
-use crate::LOCAL_CA_MAX_BYTES;
 
 #[cfg(windows)]
 pub(crate) use onetdns_core::fs::restrict_to_owner as harden_windows_secret_acl;
@@ -23,7 +22,7 @@ pub(crate) struct FileBackup {
 
 impl FileBackup {
     pub(crate) fn capture(path: &std::path::Path, secret: bool) -> std::io::Result<Self> {
-        match read_bytes_limited(path, LOCAL_CA_MAX_BYTES) {
+        match read_bytes_limited(path, MAX_CERT_PEM.max(MAX_KEY_PEM)) {
             Ok(data) => Ok(Self {
                 data: Some(Zeroizing::new(data)),
                 secret,

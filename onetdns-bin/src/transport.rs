@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 use crate::atomic_file::atomic_write_private;
 use crate::generation::handoff::{ListeningSocket, SocketPool, SocketRole};
 use crate::tls_material::{control_tls_config, native_tls_config, native_tls_material};
-use crate::{native, threads, LOCAL_CA_MAX_BYTES};
+use crate::{native, threads};
 use connection_limit::EncryptedTcpListener;
 use odoh::{ObliviousDoh, OdohProxy, OdohTarget};
 use ohttp::OhttpRelays;
@@ -274,14 +274,14 @@ struct LiveTlsFiles {
 
 fn live_tls_files(cfg: &Config, certs: Vec<Vec<u8>>) -> Result<LiveTlsFiles, String> {
     let client_ca = match &cfg.tls_client_ca {
-        Some(path) => Some(
-            read_bytes_limited(path, LOCAL_CA_MAX_BYTES).map_err(|error| {
+        Some(path) => Some(read_bytes_limited(path, onetdns_tls::MAX_CERT_PEM).map_err(
+            |error| {
                 format!(
                     "Could not read the mTLS CA file ({}): {error}",
                     path.display()
                 )
-            })?,
-        ),
+            },
+        )?),
         None => None,
     };
     Ok(LiveTlsFiles { certs, client_ca })

@@ -52,6 +52,12 @@ pub use trust::{verify_chain, verify_client_chain, TrustStore};
 pub use wire::{Reader, Writer};
 pub use x509::X509;
 
+/// Largest certificate PEM file read from disk: a chain or a CA bundle.
+pub const MAX_CERT_PEM: u64 = 4 * 1024 * 1024;
+
+/// Largest private key PEM file read from disk.
+pub const MAX_KEY_PEM: u64 = 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Each reason maps to exactly one fatal alert, chosen by `alert`. The rejecting site does not pick
 /// an alert, so the same rejection never goes out as different alerts depending on the path.

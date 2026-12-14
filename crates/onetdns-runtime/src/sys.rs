@@ -168,7 +168,6 @@ mod linux {
     const SOL_SOCKET: c_int = 1;
     const SO_REUSEADDR: c_int = 2;
     const SO_REUSEPORT: c_int = 15;
-    const SOMAXCONN: c_int = 128;
     const IPPROTO_IPV6: c_int = 41;
     const IPV6_V6ONLY: c_int = 26;
 
@@ -264,7 +263,7 @@ mod linux {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             let fd = make_reuse_fd(&addr, SOCK_STREAM)?;
-            if unsafe { listen(fd, SOMAXCONN) } < 0 {
+            if unsafe { listen(fd, onetdns_core::listen::LISTEN_BACKLOG) } < 0 {
                 let e = io::Error::last_os_error();
                 unsafe { close(fd) };
                 return Err(e);

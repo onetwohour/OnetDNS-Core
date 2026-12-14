@@ -12,6 +12,7 @@ use std::time::Duration;
 use onetdns_config::Config;
 use onetdns_core::fs::{read_bytes_limited, read_text_limited};
 use onetdns_core::MutexExt;
+use onetdns_tls::{MAX_CERT_PEM, MAX_KEY_PEM};
 use zeroize::Zeroizing;
 
 use crate::atomic_file::{atomic_write_private, commit_cert_key, rollback_cert_key};
@@ -22,7 +23,6 @@ use crate::config::edit::{
 use crate::error::{BoxResult, Context};
 use crate::generation::ConfigTextSlot;
 use crate::transport::TlsSlots;
-use crate::{LOCAL_CA_MAX_BYTES, LOCAL_KEY_MAX_BYTES};
 
 /// One certificate and key for every encrypted transport. Per-transport self-signed certificates
 /// would differ, and a client that pinned one could not connect over another; DDR announcing
@@ -107,7 +107,7 @@ fn kept_self_signed(file: &Path, host: &str) -> Option<(Vec<Vec<u8>>, Vec<u8>)> 
 
 /// Whether `leaf` is the certificate kept in `file`, so it is served again after a restart.
 pub(crate) fn self_signed_is_kept(file: Option<&Path>, leaf: &[u8]) -> bool {
-    let Some(text) = file.and_then(|file| read_text_limited(file, LOCAL_KEY_MAX_BYTES).ok()) else {
+    let Some(text) = file.and_then(|file| read_text_limited(file, MAX_KEY_PEM).ok()) else {
         return false;
     };
     let text = Zeroizing::new(text);
@@ -163,7 +163,7 @@ fn server_config(
 }
 
 pub(crate) fn load_client_ca(path: &std::path::Path) -> Result<onetdns_tls::TrustStore, String> {
-    let pem = read_bytes_limited(path, LOCAL_CA_MAX_BYTES).map_err(|error| {
+    let pem = read_bytes_limited(path, MAX_CERT_PEM).map_err(|error| {
         format!(
             "Could not read the mTLS CA file ({}): {error}",
             path.display()
@@ -181,7 +181,7 @@ pub(crate) fn cachedb_redis_roots(
     let Some(path) = ca else {
         return Ok(onetdns_tls::TrustStore::system());
     };
-    let pem = read_bytes_limited(path, LOCAL_CA_MAX_BYTES).map_err(|error| {
+    let pem = read_bytes_limited(path, MAX_CERT_PEM).map_err(|error| {
         format!(
             "Could not read the shared cache TLS CA file ({}): {error}",
             path.display()
@@ -549,7 +549,7 @@ pub(crate) fn acme_issue(
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(String, bool), String> {
     let account_key_pem = match &files.account_key {
-        Some(path) => match read_text_limited(path, LOCAL_KEY_MAX_BYTES) {
+        Some(path) => match read_text_limited(path, MAX_KEY_PEM) {
             Ok(pem) => Some(Zeroizing::new(pem)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {

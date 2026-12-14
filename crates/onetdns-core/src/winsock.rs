@@ -20,8 +20,6 @@ const AF_INET6: i32 = 23;
 const INVALID_SOCKET: usize = usize::MAX;
 const WSA_FLAG_OVERLAPPED: u32 = 0x01;
 const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
-/// The backlog std's `TcpListener::bind` uses.
-const LISTEN_BACKLOG: i32 = 128;
 
 /// Room for a `SOCKADDR_IN6`, the larger of the two.
 #[repr(C, align(8))]
@@ -152,7 +150,7 @@ fn sockaddr(addr: SocketAddr) -> (RawSockAddr, i32) {
 
 pub(crate) fn listen(socket: usize) -> io::Result<()> {
     // SAFETY: a live, bound socket.
-    if unsafe { listen_socket(socket, LISTEN_BACKLOG) } != 0 {
+    if unsafe { listen_socket(socket, crate::listen::LISTEN_BACKLOG) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

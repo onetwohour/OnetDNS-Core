@@ -11,8 +11,8 @@ use super::notify::NotifySender;
 use super::zonemd::{zonemd_ok, ZonemdPolicy};
 use super::{warn_on_stale_serial, ZoneJournals, ZoneState};
 use crate::native::config::private_resource_id;
+use crate::resolver::upstream;
 use crate::threads::{sleep_or_retire, track_service_thread};
-use crate::{resolver::upstream, LOCAL_CA_MAX_BYTES};
 
 /// Reading the source finishes outside the lock; only comparing and swapping take the zone change
 /// lock. Zones this source gave unchanged stay as they are, and the rest change in one store update.
@@ -183,7 +183,7 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
     };
     src = src.with_connect_ip(ip);
     if let Some(ca) = &cfg.zones_etcd_ca {
-        match read_bytes_limited(ca, LOCAL_CA_MAX_BYTES) {
+        match read_bytes_limited(ca, onetdns_tls::MAX_CERT_PEM) {
             Ok(pem) => {
                 let store = match onetdns_tls::TrustStore::try_from_pem(&pem) {
                     Ok(store) => store,
