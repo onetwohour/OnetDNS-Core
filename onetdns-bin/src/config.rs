@@ -1201,16 +1201,29 @@ mod tests {
     }
 
     #[test]
-    fn first_mac_client_requires_service_restart() {
+    /// Hot apply starts reading the neighbor table, so naming the first device by MAC address
+    /// restarts nothing.
+    fn the_first_mac_address_applies_without_a_restart() {
         let current = Config::from_toml_str("").unwrap();
-        let proposed = Config::from_toml_str(
-            "[[clients]]
-    name = \"phone\"
-    mac = [\"00:11:22:33:44:55\"]
-    ",
-        )
-        .unwrap();
-        assert!(!keys::swappable("clients", &current, &proposed));
+        for (key, toml) in [
+            ("clients", "[[clients]]\nname = \"phone\"\nmac = [\"00:11:22:33:44:55\"]\n"),
+            (
+                "clients",
+                "[[clients]]\nname = \"phone\"\nclient_ids = [\"00-11-22-33-44-55\"]\n",
+            ),
+            (
+                "views",
+                "[[views]]\nname = \"home\"\nclients = [\"00:11:22:33:44:55\"]\nlocal_a = [[\"nas.home.example\", \"192.0.2.20\"]]\n",
+            ),
+            ("acl_deny_ids", "acl_deny_ids = [\"00:11:22:33:44:55\"]\n"),
+        ] {
+            let proposed = Config::from_toml_str(toml).unwrap();
+            assert!(proposed.matches_by_mac(), "{toml}");
+            assert!(
+                keys::swappable(key, &current, &proposed),
+                "{key} 에 처음 적은 MAC 주소는 재시작 없이 적용돼야 합니다"
+            );
+        }
     }
 
     const CLIENT_ROUTE: &str =

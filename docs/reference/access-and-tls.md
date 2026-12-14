@@ -80,10 +80,10 @@ When an allow list is set, whether clients that match no access rule get a refus
 **TOML:**
 
 ```toml
-acl_allow_ids = ["trusted-client"]
+acl_allow_ids = ["mtls:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
 ```
 
-Authenticated client IDs allowed on encrypted transports.
+Identities proven by a client certificate, allowed on encrypted transports. An identity is `mtls:` followed by the hex SHA-256 of the certificate's public key (see [Identify the actual client](../clients.md#identify-the-actual-client)). A MAC address here allows no one, since anyone on the network can forge one.
 
 ### `acl_deny_ids`
 
@@ -93,10 +93,10 @@ Authenticated client IDs allowed on encrypted transports.
 **TOML:**
 
 ```toml
-acl_deny_ids = ["blocked-client"]
+acl_deny_ids = ["mtls:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", "aa:bb:cc:dd:ee:ff"]
 ```
 
-Authenticated client IDs denied on encrypted transports.
+Clients denied by identity: a client certificate's, written as in `acl_allow_ids`, or the MAC address of a device on the server's own network. A device can change its MAC address to get past such an entry.
 
 ### `rate_limit_per_sec`
 

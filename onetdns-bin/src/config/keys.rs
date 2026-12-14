@@ -103,8 +103,7 @@ pub(crate) fn has_client_routes(cfg: &Config) -> bool {
 }
 
 /// Client routes are built at generation start and never swapped, so a change to what a routing
-/// profile matches or where it sends queries needs a new generation, as does the first client
-/// matched by MAC: MAC lookup is enabled only at generation start.
+/// profile matches or where it sends queries needs a new generation.
 fn clients_swappable(previous: &Config, next: &Config) -> bool {
     fn routes(cfg: &Config) -> Vec<(&[IpNet], &[String], &[String], &[String])> {
         cfg.routing_clients()
@@ -119,8 +118,7 @@ fn clients_swappable(previous: &Config, next: &Config) -> bool {
             })
             .collect()
     }
-    let uses_mac = |cfg: &Config| cfg.clients.iter().any(|client| !client.mac.is_empty());
-    routes(previous) == routes(next) && (uses_mac(previous) || !uses_mac(next))
+    routes(previous) == routes(next)
 }
 
 /// Client route forwarders copy the query timeout, upstream strategy and upstream proxy at

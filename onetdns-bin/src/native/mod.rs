@@ -964,8 +964,7 @@ pub struct NativeServer {
     pub local_ttl: Arc<AtomicU32>,
     pub features: Arc<NativeFeatureSwap>,
     recorder: Option<Recorder>,
-    /// Changed by both the schedule task and config swaps.
-    mac_cache: Option<Arc<crate::os::mac::NeighborCache>>,
+    mac_cache: Arc<crate::os::mac::NeighborCache>,
     safe_search: Arc<AtomicBool>,
     /// Round-robin position.
     inflight: AtomicUsize,
@@ -1037,7 +1036,7 @@ impl NativeServer {
             local_ttl: Arc::new(AtomicU32::new(300)),
             features: Arc::new(NativeFeatureSwap::from_pointee(NativeFeatures::default())),
             recorder: None,
-            mac_cache: None,
+            mac_cache: crate::os::mac::NeighborCache::new(),
             safe_search: Arc::new(AtomicBool::new(false)),
             inflight: AtomicUsize::new(0),
             rotor: AtomicUsize::new(0),
@@ -1173,7 +1172,7 @@ impl NativeServer {
         self
     }
 
-    pub fn with_mac_cache(mut self, mac_cache: Option<Arc<crate::os::mac::NeighborCache>>) -> Self {
+    pub fn with_mac_cache(mut self, mac_cache: Arc<crate::os::mac::NeighborCache>) -> Self {
         self.mac_cache = mac_cache;
         self
     }

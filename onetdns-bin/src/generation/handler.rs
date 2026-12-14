@@ -36,8 +36,7 @@ pub(super) struct NativeDeps<'a> {
     pub(super) recorder: Option<onetdns_control::Recorder>,
     pub(super) acl: Arc<dyn AccessControl>,
     pub(super) rate_limiters: Vec<Arc<dyn RateLimiter>>,
-    /// `None` unless some client is matched by MAC.
-    pub(super) mac_cache: Option<Arc<mac::NeighborCache>>,
+    pub(super) mac_cache: Arc<mac::NeighborCache>,
     pub(super) policy_engine: Arc<native::GatedSwap<onetdns_policy::PolicyEngine>>,
     /// Incoming NOTIFY wakes secondary refresh.
     pub(super) notify_kick: Arc<native::NotifyKick>,

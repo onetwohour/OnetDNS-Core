@@ -610,14 +610,13 @@ fn a_view_matches_its_clients_by_id_however_the_ids_were_written() {
         local_a: vec![("printer.lan".to_string(), "192.168.1.5".parse().unwrap())],
         local_aaaa: vec![],
     });
-    let neighbors = crate::os::mac::NeighborCache::new();
-    neighbors.replace(std::collections::HashMap::from([(
+    let neighbors = crate::os::mac::NeighborCache::fixed(std::collections::HashMap::from([(
         "127.0.0.1".parse().unwrap(),
         onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
     )]));
     let s = server("")
         .with_views(crate::native::config::build_views(&cfg).unwrap())
-        .with_mac_cache(Some(neighbors));
+        .with_mac_cache(neighbors);
     let answer = |src: &str| {
         let ctx = RequestCtx {
             src: src.parse().unwrap(),

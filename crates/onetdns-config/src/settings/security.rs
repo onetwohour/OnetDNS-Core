@@ -1,6 +1,8 @@
 //! Security keys: access lists, rate limits, cookies, rebinding protection, identity answers, and
 //! the account the server runs as.
 
+use onetdns_core::mac::parse_mac;
+
 use super::choices::AclUnlisted;
 use super::formats::valid_dns_name;
 use super::load::ConfigError;
@@ -45,6 +47,9 @@ impl Config {
                 }
             }
             (None, None) => {}
+        }
+        if let Some(mac) = self.acl_allow_ids.iter().find(|id| parse_mac(id).is_some()) {
+            soft.push(format!("`acl_allow_ids` has the MAC address '{mac}', which allows no client: anyone on the network can forge one"));
         }
         if self.acl_unlisted == AclUnlisted::Drop && self.acl_default_allow() {
             soft.push("`acl_unlisted = \"drop\"` applies to clients outside `acl_allow` and `acl_allow_ids`; both are empty, so every client is allowed and nothing is dropped".into());

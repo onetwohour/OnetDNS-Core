@@ -104,10 +104,10 @@ impl NativeServer {
         let source_ip = ctx.src.ip().to_canonical();
         ClientInfo {
             source_ip,
-            client_id: ctx.auth_identity.map(ClientId::Name).or_else(|| {
-                let mac = self.mac_cache.as_ref()?.lookup(source_ip)?;
-                Some(ClientId::Mac(mac))
-            }),
+            client_id: ctx
+                .auth_identity
+                .map(ClientId::Name)
+                .or_else(|| self.mac_cache.lookup(source_ip).map(ClientId::Mac)),
             transport: core_transport(ctx.transport),
             authenticated: ctx.auth_identity.is_some(),
         }

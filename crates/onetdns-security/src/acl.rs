@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use onetdns_core::{
-    AccessControl, AclDecision, ClientIds, ClientInfo, DropReason, IpNet, NetIndex,
+    AccessControl, AclDecision, ClientId, ClientIds, ClientInfo, DropReason, IpNet, NetIndex,
 };
 
 /// Drop beats deny and deny beats allow, whatever order the rules were added in. Without this,
@@ -88,7 +88,10 @@ impl AccessControl for IpAcl {
         if Self::contained(&self.deny, ip) || self.deny_ids.matches(client) {
             return AclDecision::Deny;
         }
-        if Self::contained(&self.allow, ip) || self.allow_ids.matches(client) {
+        // Any ID can refuse, but only one the transport verified can allow: anyone on the network
+        // can forge a MAC address.
+        let verified = matches!(client.client_id, Some(ClientId::Name(_)));
+        if Self::contained(&self.allow, ip) || (verified && self.allow_ids.matches(client)) {
             return AclDecision::Allow;
         }
         if self.default_allow {
@@ -339,18 +342,19 @@ mod tests {
         );
     }
 
+    fn device(octets: [u8; 6]) -> ClientInfo<'static> {
+        ClientInfo {
+            client_id: Some(ClientId::Mac(onetdns_core::mac::MacText::new(octets))),
+            ..client("8.8.8.8")
+        }
+    }
+
     #[test]
     fn listed_ids_match_however_they_were_written() {
-        let acl =
+        let open =
             IpAcl::new(vec![], vec![], true).with_ids(vec![], vec!["AA-BB-CC-DD-EE-0F".into()]);
-        let device = ClientInfo {
-            client_id: Some(onetdns_core::ClientId::Mac(
-                onetdns_core::mac::MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f]),
-            )),
-            ..client("8.8.8.8")
-        };
         assert_eq!(
-            acl.check(&device),
+            open.check(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
             AclDecision::Deny,
             "하이픈으로 적은 MAC 도 이웃 표의 주소와 맞아야 합니다"
         );
@@ -359,6 +363,19 @@ mod tests {
             closed.check(&client_id("8.8.8.8", "mtls:04ab")),
             AclDecision::Allow,
             "대문자로 적은 ID 도 인증서 신원과 맞아야 합니다"
+        );
+    }
+
+    #[test]
+    /// The neighbor table reports whatever MAC address a device sends, and anyone on the network
+    /// can send another's.
+    fn a_mac_address_never_allows() {
+        let acl =
+            IpAcl::new(vec![], vec![], false).with_ids(vec!["aa:bb:cc:dd:ee:0f".into()], vec![]);
+        assert_eq!(
+            acl.check(&device([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
+            AclDecision::Deny,
+            "MAC 주소로는 허용 목록을 통과하지 못해야 합니다"
         );
     }
 }

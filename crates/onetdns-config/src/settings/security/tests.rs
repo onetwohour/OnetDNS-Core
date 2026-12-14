@@ -219,3 +219,41 @@ fn acl_unlisted_drop_without_allow_list_is_advised() {
     );
     assert!(!mentions(&closed), "{:?}", closed.advisories());
 }
+
+#[test]
+/// A MAC address allows no client, but a release took one there, so the config still loads.
+fn a_mac_address_in_the_allow_list_is_advised() {
+    let advised = |toml: &str| {
+        Config::from_toml_str(toml)
+            .unwrap()
+            .advisories()
+            .iter()
+            .any(|line| line.contains("`acl_allow_ids` has the MAC address"))
+    };
+    assert!(advised("acl_allow_ids = [\"AA-BB-CC-DD-EE-0F\"]\n"));
+    assert!(
+        !advised("acl_allow_ids = [\"mtls:04ab\"]\nacl_deny_ids = [\"AA-BB-CC-DD-EE-0F\"]\n"),
+        "대조군이 무효입니다: 인증서 신원과 거부 목록의 MAC 주소에는 경고하지 않아야 합니다"
+    );
+}
+
+#[test]
+fn mac_addresses_anywhere_turn_on_mac_lookup() {
+    let matches = |toml: &str| Config::from_toml_str(toml).unwrap().matches_by_mac();
+    assert!(matches(
+        "[[clients]]\nname = \"tv\"\nmac = [\"aa:bb:cc:dd:ee:0f\"]\n"
+    ));
+    assert!(matches(
+        "[[clients]]\nname = \"tv\"\nclient_ids = [\"AA-BB-CC-DD-EE-0F\"]\n"
+    ));
+    assert!(matches(
+        "[[views]]\nname = \"home\"\nclients = [\"aa:bb:cc:dd:ee:0f\"]\nlocal_a = [[\"nas.home.example\", \"192.0.2.20\"]]\n"
+    ));
+    assert!(matches("acl_deny_ids = [\"AA-BB-CC-DD-EE-0F\"]\n"));
+    assert!(
+        !matches(
+            "acl_allow_ids = [\"aa:bb:cc:dd:ee:0f\"]\n[[clients]]\nname = \"tv\"\nids = [\"192.0.2.0/24\"]\nclient_ids = [\"mtls:04ab\"]\nmac = [\"not-a-mac\"]\n"
+        ),
+        "대조군이 무효입니다: 맞출 MAC 주소가 없으면 이웃 표가 필요 없습니다"
+    );
+}

@@ -204,7 +204,7 @@ pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     if cfg.anonymize_client_ip {
         ext.push("query log anonymization".into());
     }
-    if cfg.clients.iter().any(|c| !c.mac.is_empty()) {
+    if cfg.matches_by_mac() {
         ext.push("MAC-based client identification".into());
     }
     if !ext.is_empty() {

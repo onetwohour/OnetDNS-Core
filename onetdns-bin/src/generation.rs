@@ -402,6 +402,10 @@ pub(crate) fn serve(
             "Prepared the MAC vendor database for DHCP leases"
         );
     }
+    let mac_cache = mac::NeighborCache::new();
+    mac_cache
+        .follow(cfg.matches_by_mac(), &shutdown, &service_cleanup.tracker())
+        .with_context(|| "Could not start the MAC neighbor refresh thread")?;
 
     let dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>> = Arc::new(Mutex::new(None));
     let dhcp6_slot: Arc<Mutex<Option<Arc<Mutex<dhcp6::Lease6Pool>>>>> = Arc::new(Mutex::new(None));
@@ -544,14 +548,15 @@ pub(crate) fn serve(
         forward_stats: forward_stats.clone(),
         native_hot_state: native_hot_state.clone(),
         stats: stats.clone(),
-        zone_shutdown: shutdown.clone(),
-        zone_threads: service_cleanup.tracker(),
+        shutdown: shutdown.clone(),
+        threads: service_cleanup.tracker(),
         edge_services: jobs.edge.clone(),
         dhcp_slot: dhcp_slot.clone(),
         dhcp6_slot: dhcp6_slot.clone(),
         tls_slots: tls_slot_handle.clone(),
         self_signed_tls: tls_material::self_signed_file(config_path.as_deref()),
         vendor_db: vendor_db.clone(),
+        mac_cache: mac_cache.clone(),
         blocklist_resolver_slot: blocklist_resolver_slot.clone(),
         revocation_resolver_slot: revocation_resolver_slot.clone(),
         cache_slot: cache_slot.clone(),
@@ -627,22 +632,6 @@ pub(crate) fn serve(
     }) {
         restart_raft(&cfg, cfg_text.as_deref()).map_err(std::io::Error::other)?;
     }
-
-    let mac_cache = if cfg.clients.iter().any(|c| !c.mac.is_empty()) {
-        let cache = mac::NeighborCache::new();
-        let thread = cache
-            .clone()
-            .spawn_refresh(30, shutdown.clone())
-            .with_context(|| "Could not start the MAC neighbor refresh thread")?;
-        service_cleanup.track(thread);
-        onetdns_core::info!(
-            event = "mac.neighbor_scan_started",
-            "Started identifying devices by MAC address from the neighbor table (every 30 seconds)"
-        );
-        Some(cache)
-    } else {
-        None
-    };
 
     let (native_handler, native_state) = build_native_server(NativeDeps {
         cfg: &cfg,

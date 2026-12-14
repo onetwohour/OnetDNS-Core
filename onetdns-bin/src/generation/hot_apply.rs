@@ -132,9 +132,9 @@ pub(crate) struct HotApplyDeps {
     pub(crate) native_hot_state: Arc<Mutex<Option<NativeHotState>>>,
     pub(crate) stats: onetdns_control::Stats,
     /// This generation's shutdown flag.
-    pub(crate) zone_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// Threads to join when this generation ends.
-    pub(crate) zone_threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+    pub(crate) threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
     pub(crate) edge_services: Arc<JobGroup>,
     /// `None` while DHCPv4 is off.
     pub(crate) dhcp_slot: Arc<Mutex<Option<Arc<Mutex<dhcp::LeasePool>>>>>,
@@ -145,6 +145,7 @@ pub(crate) struct HotApplyDeps {
     /// Where the `tls_self_signed_host` certificate is kept; `None` without a config file.
     pub(crate) self_signed_tls: Option<std::path::PathBuf>,
     pub(crate) vendor_db: Arc<SnapshotCell<mac::VendorDb>>,
+    pub(crate) mac_cache: Arc<mac::NeighborCache>,
     /// Resolves the host names in the server's own HTTP requests.
     pub(crate) blocklist_resolver_slot: Arc<Mutex<onetdns_http::HostResolver>>,
     /// Resolves the OCSP and CRL hosts of upstream certificates.
@@ -550,16 +551,24 @@ impl HotApplyDeps {
                 },
             native_hot_state,
             stats,
-            zone_shutdown,
-            zone_threads,
+            shutdown,
+            threads,
             edge_services,
             dhcp_slot,
             dhcp6_slot,
+            mac_cache,
             config_path,
             ..
         } = self;
 
         let mut undo = Undo::default();
+        let follow_mac = |cfg: &Config| {
+            mac_cache
+                .follow(cfg.matches_by_mac(), shutdown, threads)
+                .map_err(|error| format!("Could not start reading the neighbor table: {error}"))
+        };
+        undo.push(move || follow_mac(previous));
+        undo.check(follow_mac(next))?;
         if groups.contains(&ApplyGroup::EdgeServices) {
             undo.push(|| reconcile_edge_services(previous, edge_services, dhcp_slot, dhcp6_slot));
             undo.check(reconcile_edge_services(
@@ -678,9 +687,8 @@ impl HotApplyDeps {
             let notices = replace_zone_store(zone_store, &mut journals, Arc::new(store));
             (sources, notices)
         };
-        let watch = |cfg: &Config, sources| {
-            zones.reconcile_watchers(cfg, sources, zone_shutdown, zone_threads)
-        };
+        let watch =
+            |cfg: &Config, sources| zones.reconcile_watchers(cfg, sources, shutdown, threads);
         undo.push(move || watch(previous, zone_source_specs(previous)));
         undo.check(watch(next, sources))?;
         for slot in [zone_transfer_restart, zsk_rollover_restart] {
