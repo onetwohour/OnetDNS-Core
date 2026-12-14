@@ -552,7 +552,7 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
 }
 
 /// The DS as a zone file line, as the parent zone takes it.
-fn ds_record_text(zone: &str, ds: &onetdns_dnssec::Ds) -> String {
+pub(super) fn ds_record_text(zone: &str, ds: &onetdns_dnssec::Ds) -> String {
     format!(
         "{zone} IN DS {} {} {} {}",
         ds.key_tag,

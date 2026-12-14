@@ -27,6 +27,12 @@ pub fn sign_zone(records: &[Record], signer: &ZoneSigner, now: u64) -> Vec<Recor
     sign_zone_with(records, signer, now, &DenialMode::Nsec)
 }
 
+/// The types signing drops from its input and makes itself: DNSKEY, RRSIG, NSEC, NSEC3,
+/// NSEC3PARAM, CDS and CDNSKEY.
+pub fn made_by_signing(rtype: RecordType) -> bool {
+    matches!(rtype.0, 46 | 47 | 48 | 50 | 51 | 59 | 60)
+}
+
 /// Removes existing DNSSEC records first, so old and new signatures do not mix. Data below a
 /// delegation belongs to the child zone and stays unsigned; at a delegation this server signs only
 /// the DS and the denial records.
@@ -59,7 +65,7 @@ pub fn sign_zone_reusing(
 ) -> Signed {
     let mut out: Vec<Record> = records
         .iter()
-        .filter(|r| !matches!(r.rtype.0, 46 | 47 | 48 | 50 | 51 | 59 | 60))
+        .filter(|r| !made_by_signing(r.rtype))
         .cloned()
         .collect();
     out.extend(signer.dnskey_records(DNSKEY_TTL));

@@ -148,6 +148,8 @@ file = "/etc/OnetDNS/zones/corp.example.zone"
 
 With `dnssec_sign`, OnetDNS writes the signed zone back to `file`, raising the serial whenever the signed content changes, the first signing included. The last line of the file is a comment holding the SHA-256 of the text above it. At start, a file that still matches it is served with the signatures in it. A file edited by hand while OnetDNS was stopped no longer matches, so it is signed again in full under a new serial.
 
+Turning `dnssec_sign` off for a zone whose file still matches that line removes what signing added (DNSKEY, RRSIG, NSEC, NSEC3, NSEC3PARAM, CDS and CDNSKEY records), raises the serial and saves the zone without the line. Any other file is served as written, since its DNSSEC records may come from another signer. Validating resolvers reject the unsigned zone while the parent zone still publishes its DS record, so remove the DS first and wait for its TTL to pass. The key files are kept: turning signing back on publishes the same keys.
+
 ## `secondary`
 
 ```toml

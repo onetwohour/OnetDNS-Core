@@ -24,7 +24,7 @@ The service account needs read access to the zone file. Test SOA and NS queries 
 
 ### DNSSEC for zones
 
-`dnssec_sign` and signing-key settings inside a zone control **publishing signatures for your authoritative data**. This is not the same as setting global `dnssec = true` to validate external responses. For a publicly signed zone, signing and parent DS publication must be coordinated; signature generation without the appropriate chain of trust does not achieve authenticated delegation.
+`dnssec_sign` and signing-key settings inside a zone control **publishing signatures for your authoritative data**. This is not the same as setting global `dnssec = true` to validate external responses. For a publicly signed zone, signing and parent DS publication must be coordinated; signature generation without the appropriate chain of trust does not achieve authenticated delegation. To stop signing such a zone, remove its DS record at the parent and wait for the DS TTL to pass before setting `dnssec_sign = false`.
 
 ## DHCPv4 and device names
 
