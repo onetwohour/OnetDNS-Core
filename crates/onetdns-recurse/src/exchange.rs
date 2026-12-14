@@ -28,6 +28,9 @@ struct Rung {
 /// from sending every query twice.
 const MIN_SERVER_PATIENCE: Duration = Duration::from_millis(100);
 
+const TIMEOUT_SHARES: usize = 4;
+const MIN_SERVER_TIMEOUT: Duration = Duration::from_millis(300);
+
 impl Recursor {
     /// Asks the most responsive servers first. An answer that does not match this server's query is
     /// skipped but kept as a last resort. With 0x20 on, the question must match case for case: that
@@ -71,8 +74,7 @@ impl Recursor {
 
         let per_exchange_deadline = Instant::now().checked_add(self.timeout).unwrap_or(deadline);
         let deadline = deadline.min(per_exchange_deadline);
-        let divisor = (ordered.len() + reserve).clamp(1, 4) as u32;
-        let per_server = (self.timeout / divisor).max(Duration::from_millis(300));
+        let per_server = self.per_server_timeout(ordered.len() + reserve);
         let request = std::sync::Arc::new(sent);
         let mut flying: [Option<(usize, onetdns_forward::AuthorityQuery)>;
             MAX_EXCHANGES_PER_QUERY] = [const { None }; MAX_EXCHANGES_PER_QUERY];
@@ -302,6 +304,12 @@ impl Recursor {
             Some(ms) => Duration::from_millis(u64::from(ms) * 3).max(MIN_SERVER_PATIENCE),
             None => UNKNOWN_SERVER_PATIENCE,
         }
+    }
+
+    /// How long one of `candidates` servers is waited on: the query timeout shared among them, but
+    /// among no more than `TIMEOUT_SHARES`, and never under `MIN_SERVER_TIMEOUT`.
+    pub(crate) fn per_server_timeout(&self, candidates: usize) -> Duration {
+        (self.timeout / candidates.clamp(1, TIMEOUT_SHARES) as u32).max(MIN_SERVER_TIMEOUT)
     }
 
     /// `NoReachableNs` when policy or address family leaves no server to ask. `NoResponse` when

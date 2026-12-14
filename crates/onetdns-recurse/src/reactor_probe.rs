@@ -104,8 +104,7 @@ impl Session {
         let ladder = r
             .ask_order(&self.state.servers, &self.state.zone)
             .map_err(|_| ())?;
-        let per_server =
-            (r.timeout / ladder.len().clamp(1, 4) as u32).max(Duration::from_millis(300));
+        let per_server = r.per_server_timeout(ladder.len());
         self.exchange = None;
         self.fire_attempt(r, ladder, 0, per_server, now)
     }

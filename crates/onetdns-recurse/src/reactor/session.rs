@@ -177,11 +177,8 @@ impl Session {
         let ctx = make_ctx(&self.qname, self.qtype, self.collect_ds);
         self.plan = self.state.next_query(&ctx);
         let ladder = r.ask_order(&self.state.servers, &self.state.zone)?;
-        // Reserve time for names whose addresses are not resolved yet. Same rule as the sync path's
-        // `query_any_reserving`.
-        let candidates = ladder.len() + self.state.unresolved_ns.len();
-        self.per_server =
-            (r.timeout / candidates.clamp(1, 4) as u32).max(Duration::from_millis(300));
+        // Names whose addresses are not resolved yet get a share too, as in `query_any_reserving`.
+        self.per_server = r.per_server_timeout(ladder.len() + self.state.unresolved_ns.len());
         self.ladder = ladder;
         self.next_idx = 0;
         self.attempts.clear();
