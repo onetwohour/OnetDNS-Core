@@ -509,6 +509,7 @@ mod tests {
             ensure_not_listener(&mapped, &["127.0.0.1:53".parse().unwrap()], "upstreams").is_err()
         );
         assert!(is_local_ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        assert!(is_local_ip("::ffff:127.0.0.1".parse().unwrap()));
     }
 
     #[test]

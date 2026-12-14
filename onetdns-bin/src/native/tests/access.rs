@@ -51,7 +51,8 @@ fn dropping_loopback() -> Arc<IpAcl> {
 
 #[test]
 /// Drop wins even over the allow list. UPDATE is admitted elsewhere than ordinary queries, and an
-/// IPv4-mapped IPv6 address must become IPv4 before the check, so both are covered.
+/// IPv4-mapped IPv6 address must become IPv4 before the query's check and the transport's earlier
+/// one, so all are covered.
 fn acl_drop_answers_nothing_even_to_allowed_clients() {
     let mut s = server("");
     s.acl = Arc::new(
@@ -69,6 +70,10 @@ fn acl_drop_answers_nothing_even_to_allowed_clients() {
     assert!(
         s.handle(&q("x.test"), &mapped).is_none(),
         "IPv6 형태로 들어온 IPv4 주소를 놓쳤습니다"
+    );
+    assert!(
+        s.drops_source(mapped.src.ip()),
+        "질의를 읽기 전 검사에서 IPv6 형태로 들어온 IPv4 주소를 놓쳤습니다"
     );
 
     let mut update = Message::default();

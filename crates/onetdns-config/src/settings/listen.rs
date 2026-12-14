@@ -360,6 +360,8 @@ mod tests {
         assert!(reason(&["0.0.0.0:53", "[::]:53"])
             .contains("listen(TCP)=[::]:53 already covers listen(TCP)=0.0.0.0:53"));
         assert!(reason(&["127.0.0.1:53", "127.0.0.1:53"]).contains("are the same address"));
+        assert!(reason(&["127.0.0.1:53", "[::ffff:127.0.0.1]:53"]).contains("are the same address"));
+        assert!(reason(&["0.0.0.0:53", "[::ffff:192.0.2.1]:53"]).contains("already covers"));
     }
 
     #[test]
