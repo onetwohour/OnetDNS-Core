@@ -250,13 +250,13 @@ pub fn verify_client_chain(chain: &[X509], store: &TrustStore, now: i64) -> Resu
     verify_chain_for(chain, store, ChainUsage::Client, now).map(drop)
 }
 
-/// The name a verified client certificate gives its connection: `mtls:` and the hex of the first
-/// 32 bytes of the public key.
+/// The name a verified client certificate gives its connection: `mtls:` and the hex SHA-256 of its
+/// SubjectPublicKeyInfo. A prefix of the key would not do: RSA and ML-DSA keys can be made to share
+/// one.
 pub(crate) fn client_identity(certificate: &X509) -> String {
-    let key = &certificate.public_key[..certificate.public_key.len().min(32)];
-    let mut out = String::with_capacity(5 + key.len() * 2);
+    let mut out = String::with_capacity(5 + certificate.spki_sha256.len() * 2);
     out.push_str("mtls:");
-    onetdns_core::push_hex(&mut out, key);
+    onetdns_core::push_hex(&mut out, &certificate.spki_sha256);
     out
 }
 
@@ -632,14 +632,53 @@ mod tests {
     }
 
     #[test]
-    fn client_identity_is_the_hex_of_the_first_32_key_bytes() {
+    /// The value `openssl pkey -pubin -outform DER | openssl dgst -sha256` prints for the key.
+    fn client_identity_is_the_hex_sha256_of_the_spki() {
+        use sha2::{Digest, Sha256};
+
         let ck = rcgen::generate_simple_self_signed(vec!["client.test".to_string()]).unwrap();
         let cert = X509::parse(ck.cert.der()).unwrap();
-        let hex: String = cert.public_key[..32]
+        let hex: String = Sha256::digest(ck.key_pair.public_key_der())
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(client_identity(&cert), format!("mtls:{hex}"));
+    }
+
+    #[test]
+    /// Two keys that share their leading bytes are two clients: the P-256 point (x, p - y) shares
+    /// the first 33 bytes of its encoding with (x, y).
+    fn client_identity_covers_the_whole_key() {
+        const P256_PRIME: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff,
+        ];
+        let ck = rcgen::generate_simple_self_signed(vec!["client.test".to_string()]).unwrap();
+        let der = ck.cert.der().to_vec();
+        let cert = X509::parse(&der).unwrap();
+        let key = &cert.public_key;
+        let mut negated = key.clone();
+        let mut borrow = 0u16;
+        for at in (0..32).rev() {
+            let difference = u16::from(P256_PRIME[at]) + 256 - u16::from(key[33 + at]) - borrow;
+            negated[33 + at] = difference.to_le_bytes()[0];
+            borrow = u16::from(difference < 256);
+        }
+        let start = der.windows(key.len()).position(|w| w == &key[..]).unwrap();
+        let mut twin = der.clone();
+        twin[start..start + key.len()].copy_from_slice(&negated);
+        let twin = X509::parse(&twin).expect("(x, p - y) 도 P-256 위의 점이어야 합니다");
+        assert_eq!(
+            twin.public_key[..33],
+            key[..33],
+            "대조군이 무효입니다: 두 키의 앞 33바이트가 같아야 합니다"
+        );
+        assert_ne!(
+            client_identity(&twin),
+            client_identity(&cert),
+            "앞부분만 같은 다른 키는 다른 클라이언트여야 합니다"
+        );
     }
 
     #[test]

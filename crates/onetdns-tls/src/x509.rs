@@ -44,6 +44,8 @@ pub struct X509 {
     pub public_key_algorithm: PublicKeyAlgorithm,
     /// For pinning and comparison.
     pub cert_sha256: [u8; 32],
+    /// SHA-256 of the DER SubjectPublicKeyInfo, the usual key pin.
+    pub spki_sha256: [u8; 32],
     pub not_before: i64,
     pub not_after: i64,
     pub san_dns: Vec<String>,
@@ -228,7 +230,11 @@ impl X509 {
         if subject_tlv.tag != der::SEQUENCE {
             return Err(TlsError::BadCert);
         }
-        let spki = t.expect(der::SEQUENCE)?;
+        let (spki_raw, spki_tlv) = t.next_raw()?;
+        if spki_tlv.tag != der::SEQUENCE {
+            return Err(TlsError::BadCert);
+        }
+        let spki = spki_tlv.value;
 
         let mut extensions: Option<&[u8]> = None;
         while !t.is_empty() {
@@ -268,6 +274,7 @@ impl X509 {
             public_key: key,
             public_key_algorithm,
             cert_sha256: Sha256::digest(der).into(),
+            spki_sha256: Sha256::digest(spki_raw).into(),
             not_before,
             not_after,
             san_dns: ext.san_dns,

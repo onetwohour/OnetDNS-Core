@@ -10,7 +10,9 @@ Depending on transport and network topology, OnetDNS may see:
 - an available MAC address on directly observable networks;
 - on DoT, DoH, DoQ and DoH3, the identity a client certificate proves when
   [`tls_client_ca`](reference/access-and-tls.md#tls_client_ca) is set. It reads `mtls:` followed by
-  hex. A client ID written in a DoH URL is never used as the identity; a URL naming a client other
+  the hex SHA-256 of the certificate's public key, which
+  `openssl x509 -in client.pem -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256`
+  prints. A client ID written in a DoH URL is never used as the identity; a URL naming a client other
   than the certificate's gets 403.
 
 A NAT router, VPN gateway or proxy may hide the individual device address. Oblivious DoH hides it by design: a query relayed by an ODoH proxy shows only the proxy's address, so profiles, ACLs, rate limits and the query log apply to the proxy (see [Oblivious DoH](encrypted-dns.md#oblivious-doh)). An Ethernet MAC address is generally not preserved across routed networks. Do not assume a DHCP lease name, hostname or friendly dashboard label provides authenticated client identity.
