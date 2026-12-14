@@ -16,6 +16,7 @@ use onetdns_core::tcp::DeadlineTcp;
 use onetdns_tls::{client_handshake, ClientConfig, TlsError, TrustStore};
 
 use response::ResponseParser;
+pub use response::MAX_HEADER_BYTES;
 use url::{host_header, parse_url, resolve_redirect, same_origin, Scheme, Url};
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;

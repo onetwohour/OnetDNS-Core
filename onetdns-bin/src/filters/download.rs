@@ -83,12 +83,14 @@ impl Validators {
     pub(super) fn read(path: &std::path::Path, url_line: &str) -> Self {
         use std::io::{BufRead, Read};
 
-        const MAX_HEADER: u64 = 64 * 1024;
+        // The URL line and one response head after it: the validators came from one, and a header
+        // that runs longer only loses them.
+        let max_header = url_line.len() + onetdns_http::MAX_HEADER_BYTES;
         let Ok(file) = std::fs::File::open(path) else {
             return Self::default();
         };
         let mut lines = Vec::new();
-        for line in std::io::BufReader::new(file.take(MAX_HEADER)).lines() {
+        for line in std::io::BufReader::new(file.take(max_header as u64)).lines() {
             let Ok(line) = line else {
                 break;
             };

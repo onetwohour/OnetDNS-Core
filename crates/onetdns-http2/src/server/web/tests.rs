@@ -166,40 +166,63 @@ fn web_replies_that_cannot_pass_as_they_are_become_502() {
     assert!(reply.fields.is_empty());
 }
 
+/// One HTTP/1.1 connection on a shared listener whose web server reads heads up to `web_head`:
+/// the request handed to the web server, or else the response.
+fn serve_shared_h1(request: &[u8], web_head: usize) -> (Option<Vec<u8>>, Vec<u8>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut stream = deadline_accept(&listener);
+        serve_shared_h1_with_deadline_reset(
+            &mut stream,
+            "/dns-query",
+            |query: &[u8], _: Option<&str>| answer(query.to_vec()),
+            |_| {},
+            None,
+            None,
+            web_head,
+        )
+        .unwrap()
+    });
+    let mut client = deadline_connect(addr);
+    client.write_all(request).unwrap();
+    let handed = server.join().unwrap();
+    let mut response = Vec::new();
+    if handed.is_none() {
+        let _ = client.read_to_end(&mut response);
+    }
+    (handed, response)
+}
+
 #[test]
 /// HTTP/1.1 is routed by its first request; a non-DNS request is returned unanswered.
 fn a_shared_http1_connection_goes_to_the_web_server_on_its_first_request() {
-    let serve = |request: &'static [u8]| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let mut stream = deadline_accept(&listener);
-            serve_shared_h1_with_deadline_reset(
-                &mut stream,
-                "/dns-query",
-                |query: &[u8], _: Option<&str>| answer(query.to_vec()),
-                |_| {},
-                None,
-                None,
-            )
-            .unwrap()
-        });
-        let mut client = deadline_connect(addr);
-        client.write_all(request).unwrap();
-        let handed = server.join().unwrap();
-        let mut response = Vec::new();
-        if handed.is_none() {
-            let _ = client.read_to_end(&mut response);
-        }
-        (handed, response)
-    };
     let page: &[u8] = b"POST /v1/login HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-    let (handed, _) = serve(page);
+    let (handed, _) = serve_shared_h1(page, 1024);
     assert_eq!(handed.as_deref(), Some(page));
-    let (handed, response) = serve(
+    let (handed, response) = serve_shared_h1(
         b"POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\nContent-Length: 2\r\n\r\nqq",
+        1024,
     );
     assert_eq!(handed, None, "DNS 질의를 웹 서버로 넘김");
     assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
     assert!(response.ends_with(b"qq"));
+}
+
+#[test]
+/// Before routing, a head is bounded by what the web server reads, larger or smaller than DoH's.
+fn a_shared_http1_head_may_be_as_long_as_the_web_server_reads() {
+    let head = |len: usize| {
+        let mut head = b"GET / HTTP/1.1\r\nHost: dns.test\r\nX-Fill: ".to_vec();
+        head.resize(len - b"\r\n\r\n".len(), b'a');
+        head.extend_from_slice(b"\r\n\r\n");
+        head
+    };
+    for web_head in [4 * 1024, 64 * 1024] {
+        let (handed, _) = serve_shared_h1(&head(web_head), web_head);
+        assert_eq!(handed.map(|request| request.len()), Some(web_head));
+        let (handed, response) = serve_shared_h1(&head(web_head + 1), web_head);
+        assert_eq!(handed, None, "웹 서버가 읽지 않을 헤드를 넘김");
+        assert!(response.starts_with(b"HTTP/1.1 431"), "{response:?}");
+    }
 }

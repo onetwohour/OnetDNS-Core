@@ -13,7 +13,9 @@ use super::admission::{
     CONTROL_ADMISSION_POLL_MS, CONTROL_ADMISSION_READ_BYTES,
 };
 use super::failures::record_control_error;
-use super::http::{handle_conn_inner, handle_conn_until_shutdown, write_simple, MAX_REQUEST_BODY};
+use super::http::{
+    handle_conn_inner, handle_conn_until_shutdown, write_simple, MAX_REQUEST_BODY, MAX_REQUEST_HEAD,
+};
 use super::AppState;
 
 /// The connection thread applies config itself, including blocklist compilation and zone
@@ -289,6 +291,11 @@ impl SharedWeb {
     /// Request body limit.
     pub fn max_body(&self) -> usize {
         MAX_REQUEST_BODY
+    }
+
+    /// The longest request head read, its blank line included.
+    pub fn max_head(&self) -> usize {
+        MAX_REQUEST_HEAD
     }
 
     /// Takes over an HTTP/1.1 connection after DoH's TLS handshake. `ciphertext`: bytes DoH read

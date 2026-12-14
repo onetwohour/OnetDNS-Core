@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
 
-use super::http::{MAX_HEADER_BYTES, MAX_REQUEST_BODY, MAX_REQUEST_LINE};
+use super::http::{MAX_REQUEST_BODY, MAX_REQUEST_HEAD};
 
 const MAX_CONTROL_CONNECTIONS: usize = 128;
 
@@ -372,8 +372,6 @@ pub(super) fn acquire_stream_slot() -> Option<StreamSlotGuard> {
     Some(StreamSlotGuard)
 }
 
-/// Bytes admission keeps while looking for the end of the headers.
-const CONTROL_ADMISSION_HEADER_BYTES: usize = MAX_REQUEST_LINE + MAX_HEADER_BYTES + 4;
 pub(super) const CONTROL_ADMISSION_READ_BYTES: usize = 16 * 1024;
 /// Interval for rechecking pending connections.
 pub(super) const CONTROL_ADMISSION_POLL_MS: u64 = 10;
@@ -476,7 +474,8 @@ pub(super) fn control_admission_state(
         {
             control_request_required_bytes(&pending.received, header_end)
         } else {
-            CONTROL_ADMISSION_HEADER_BYTES
+            // A head this long without its end is already too long; the parser answers it.
+            MAX_REQUEST_HEAD
         };
         if pending.received.len() >= required {
             return Ok(ControlAdmissionState::Ready);

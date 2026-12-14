@@ -18,9 +18,12 @@ use super::serve::{ConnectionEnd, CONTROL_WRITE_TIMEOUT_SECS};
 use super::websocket::handle_dashboard_websocket;
 use super::AppState;
 
-pub(super) const MAX_REQUEST_LINE: usize = 8 * 1024;
+const MAX_REQUEST_LINE: usize = 8 * 1024;
 const MAX_HEADER_LINE: usize = 16 * 1024;
-pub(super) const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// The longest request head read: the request line, the header lines and the blank line, each
+/// with its CRLF.
+pub(super) const MAX_REQUEST_HEAD: usize = MAX_REQUEST_LINE + MAX_HEADER_BYTES;
 const MAX_HEADERS: usize = 100;
 pub(super) const MAX_REQUEST_BODY: usize = 1024 * 1024;
 
@@ -694,6 +697,39 @@ mod tests {
                 "ambiguous request was accepted: {response}"
             );
         }
+    }
+
+    #[test]
+    /// A listener that reads the head before handing the connection over reads this much.
+    fn the_longest_head_read_is_max_request_head() {
+        // The longest request line, then header lines that bring the head to the limit plus
+        // `extra`.
+        let request = |extra: usize| {
+            let mut head = b"GET /v1/auth?".to_vec();
+            head.resize(MAX_REQUEST_LINE - b" HTTP/1.1\r\n".len(), b'q');
+            head.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n");
+            let mut fill = MAX_REQUEST_HEAD + extra - head.len() - b"\r\n".len();
+            while fill > 0 {
+                let line = fill.min(MAX_HEADER_LINE);
+                head.extend_from_slice(b"X-Fill: ");
+                head.resize(head.len() + line - b"X-Fill: \r\n".len(), b'a');
+                head.extend_from_slice(b"\r\n");
+                fill -= line;
+            }
+            head.extend_from_slice(b"\r\n");
+            head
+        };
+        let status = |request: &[u8]| {
+            let response = raw_control_request(request);
+            response.lines().next().unwrap_or_default().to_string()
+        };
+        assert_eq!(request(0).len(), MAX_REQUEST_HEAD);
+        assert_eq!(
+            status(&request(0)),
+            status(b"GET /v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            "상한 길이의 헤드를 받지 않았습니다"
+        );
+        assert!(status(&request(1)).starts_with("HTTP/1.1 431"));
     }
 
     #[test]

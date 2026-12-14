@@ -5,7 +5,7 @@ use super::{valid_header_name, HttpError, Resp};
 
 /// Bounds each part of a response that must arrive whole before it parses: a head, a chunk size
 /// line, the trailers. It also bounds what errors quote from a head.
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// A response as it arrives. Heads, chunk size lines and trailers are held until they end, then
 /// dropped; body bytes go straight to the body. So a response takes the memory of its body and one

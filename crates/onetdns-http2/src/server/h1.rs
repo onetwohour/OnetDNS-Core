@@ -15,9 +15,8 @@ use super::{
 };
 use crate::H2Error;
 
-const MAX_H1_HEADERS: usize = 16 * 1024;
-/// Same as the management server's limit.
-const MAX_SHARED_H1_HEADERS: usize = 64 * 1024;
+/// The longest request head read, its blank line included.
+const MAX_H1_HEAD: usize = 16 * 1024;
 
 const MAX_H1_BODY: usize = 64 * 1024;
 
@@ -57,7 +56,8 @@ where
 }
 
 /// `serve_doh_h1_with_deadline_reset` for a shared listener. A non-DNS request is not answered;
-/// the bytes read so far are returned so the web server can take over the connection.
+/// the bytes read so far are returned so the web server can take over the connection. Until the
+/// request is routed, its head may be as long as the web server reads, `web_head`.
 pub fn serve_shared_h1_with_deadline_reset<S, H, R>(
     stream: &mut S,
     expected_path: &str,
@@ -65,6 +65,7 @@ pub fn serve_shared_h1_with_deadline_reset<S, H, R>(
     reset_deadline: R,
     oblivious: Option<&dyn Oblivious>,
     ohttp: Option<&dyn ObliviousHttp>,
+    web_head: usize,
 ) -> Result<Option<Vec<u8>>, H2Error>
 where
     S: Read + Write,
@@ -79,7 +80,7 @@ where
         reset_deadline,
         oblivious,
         ohttp,
-        Some(&mut web),
+        Some((&mut web, web_head)),
     )?;
     Ok(web)
 }
@@ -91,7 +92,7 @@ fn serve_h1<S, H, R>(
     mut reset_deadline: R,
     oblivious: Option<&dyn Oblivious>,
     ohttp: Option<&dyn ObliviousHttp>,
-    web: Option<&mut Option<Vec<u8>>>,
+    web: Option<(&mut Option<Vec<u8>>, usize)>,
 ) -> Result<(), H2Error>
 where
     S: Read + Write,
@@ -99,22 +100,17 @@ where
     R: FnMut(&mut S),
 {
     reset_deadline(stream);
-    // Before routing, allow the web server's header limit.
-    let max_headers = if web.is_some() {
-        MAX_SHARED_H1_HEADERS
-    } else {
-        MAX_H1_HEADERS
-    };
+    let max_head = web.as_ref().map_or(MAX_H1_HEAD, |(_, web_head)| *web_head);
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
     let header_end = loop {
         if let Some(pos) = find_sub(&buf, b"\r\n\r\n") {
-            if pos > max_headers {
+            if pos + 4 > max_head {
                 return write_h1_status(stream, "431 Request Header Fields Too Large");
             }
             break pos;
         }
-        if buf.len() > max_headers {
+        if buf.len() > max_head {
             return write_h1_status(stream, "431 Request Header Fields Too Large");
         }
         let n = stream.read(&mut tmp).map_err(|_| H2Error::Io)?;
@@ -211,7 +207,7 @@ where
     if transfer_encoding || !host_seen {
         return write_h1_status(stream, "400 Bad Request");
     }
-    if let Some(web) = web {
+    if let Some((web, _)) = web {
         if !serves_dns(method, target, content_type, expected_path, ohttp) {
             *web = Some(buf);
             return Ok(());

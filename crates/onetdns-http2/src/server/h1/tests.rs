@@ -127,7 +127,7 @@ fn doh_h1_rejects_malformed_or_ambiguous_requests() {
     assert!(h1_status(control_in_value.to_vec()).starts_with("HTTP/1.1 400"));
 
     let mut oversized = b"GET /dns-query?dns=ZG5z HTTP/1.1\r\nHost: dns.test\r\nX-Fill: ".to_vec();
-    oversized.extend(std::iter::repeat_n(b'a', MAX_H1_HEADERS));
+    oversized.extend(std::iter::repeat_n(b'a', MAX_H1_HEAD));
     oversized.extend_from_slice(b"\r\n\r\n");
     assert!(h1_status(oversized).starts_with("HTTP/1.1 431"));
 }

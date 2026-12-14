@@ -344,6 +344,7 @@ fn serve_conn(
                 reset,
                 oblivious,
                 ohttp,
+                web.max_head(),
             )
             .map_err(|_| "http1_connection")?;
             if let Some(mut request) = handed {
