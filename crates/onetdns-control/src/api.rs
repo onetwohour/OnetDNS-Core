@@ -51,4 +51,7 @@ pub struct AppState {
 
     /// Replaced whole on config reload.
     pub proxy: Arc<SnapshotCell<ProxyPolicy>>,
+
+    /// The longest request body read; it is held in memory before the request is authenticated.
+    pub max_body: usize,
 }

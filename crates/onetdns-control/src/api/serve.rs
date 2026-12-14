@@ -13,9 +13,7 @@ use super::admission::{
     CONTROL_ADMISSION_POLL_MS, CONTROL_ADMISSION_READ_BYTES,
 };
 use super::failures::record_control_error;
-use super::http::{
-    handle_conn_inner, handle_conn_until_shutdown, write_simple, MAX_REQUEST_BODY, MAX_REQUEST_HEAD,
-};
+use super::http::{handle_conn_inner, handle_conn_until_shutdown, write_simple, MAX_REQUEST_HEAD};
 use super::AppState;
 
 /// The connection thread applies config itself, including blocklist compilation and zone
@@ -189,7 +187,8 @@ fn promote_control_connections(
             continue;
         }
         let received_before = pending[index].received.len();
-        let state_now = match control_admission_state(&mut pending[index], scratch) {
+        let state_now = match control_admission_state(&mut pending[index], scratch, state.max_body)
+        {
             Ok(state_now) => state_now,
             Err(error) => {
                 let failed = pending.swap_remove(index);
@@ -290,7 +289,7 @@ impl SharedWeb {
 
     /// Request body limit.
     pub fn max_body(&self) -> usize {
-        MAX_REQUEST_BODY
+        self.state.max_body
     }
 
     /// The longest request head read, its blank line included.
@@ -565,7 +564,7 @@ mod tests {
     use crate::api::failures::control_error_count;
     use crate::api::http::SECURE_SESSION_COOKIE;
     use crate::api::testing::{
-        accept_before_deadline, proxied_policy, test_certificate, test_state,
+        accept_before_deadline, proxied_policy, test_certificate, test_state, TEST_MAX_BODY,
     };
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
@@ -638,7 +637,7 @@ mod tests {
             tls: Some(test_certificate()),
         };
         let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
-        let error = control_admission_state(&mut pending, &mut scratch)
+        let error = control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY)
             .err()
             .expect("한도를 넘는 ClientHello를 기다림");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -900,6 +899,7 @@ mod tests {
             controls: Arc::new(controls),
             readiness: Arc::new(AtomicBool::new(true)),
             proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
+            max_body: TEST_MAX_BODY,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

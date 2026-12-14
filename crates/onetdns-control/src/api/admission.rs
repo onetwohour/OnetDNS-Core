@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
 
-use super::http::{MAX_REQUEST_BODY, MAX_REQUEST_HEAD};
+use super::http::MAX_REQUEST_HEAD;
 
 const MAX_CONTROL_CONNECTIONS: usize = 128;
 
@@ -411,9 +411,9 @@ pub(super) enum ControlAdmissionState {
 
 /// Total bytes the parser will read for a request whose headers are complete. Admits nothing:
 /// only a single valid Content-Length is waited for; duplicates, malformed values,
-/// Transfer-Encoding and oversize bodies count as ready at the headers, so the parser rejects
-/// them at once.
-fn control_request_required_bytes(header: &[u8], header_end: usize) -> usize {
+/// Transfer-Encoding and bodies over `max_body` count as ready at the headers, so the parser
+/// rejects them at once.
+fn control_request_required_bytes(header: &[u8], header_end: usize, max_body: usize) -> usize {
     let Ok(text) = std::str::from_utf8(&header[..header_end]) else {
         return header_end;
     };
@@ -441,7 +441,7 @@ fn control_request_required_bytes(header: &[u8], header_end: usize) -> usize {
         let Ok(length) = value.parse::<usize>() else {
             return header_end;
         };
-        if length > MAX_REQUEST_BODY {
+        if length > max_body {
             return header_end;
         }
         content_length = Some(length);
@@ -455,6 +455,7 @@ fn control_request_required_bytes(header: &[u8], header_end: usize) -> usize {
 pub(super) fn control_admission_state(
     pending: &mut PendingControlConnection,
     scratch: &mut [u8],
+    max_body: usize,
 ) -> std::io::Result<ControlAdmissionState> {
     loop {
         let required = if pending.tls.is_some() {
@@ -472,7 +473,7 @@ pub(super) fn control_admission_state(
             .position(|window| window == b"\r\n\r\n")
             .map(|position| position + 4)
         {
-            control_request_required_bytes(&pending.received, header_end)
+            control_request_required_bytes(&pending.received, header_end, max_body)
         } else {
             // A head this long without its end is already too long; the parser answers it.
             MAX_REQUEST_HEAD
@@ -520,6 +521,7 @@ mod tests {
     use onetdns_core::tcp::DeadlineTcp;
 
     use crate::api::serve::CONTROL_CONNECTION_STACK_BYTES;
+    use crate::api::testing::TEST_MAX_BODY;
 
     #[test]
     fn stream_slots_are_bounded_and_released() {
@@ -735,7 +737,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(matches!(
-                control_admission_state(&mut pending, &mut scratch).unwrap(),
+                control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
                 ControlAdmissionState::Pending
             ));
             if !pending.received.is_empty() {
@@ -754,7 +756,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if matches!(
-                control_admission_state(&mut pending, &mut scratch).unwrap(),
+                control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
                 ControlAdmissionState::Ready
             ) {
                 break;
@@ -812,7 +814,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if matches!(
-                control_admission_state(&mut pending, &mut scratch).unwrap(),
+                control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
                 ControlAdmissionState::Closed
             ) {
                 break;
@@ -878,7 +880,7 @@ mod tests {
 
         let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
         assert!(matches!(
-            control_admission_state(&mut pending, &mut scratch).unwrap(),
+            control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
             ControlAdmissionState::Overloaded
         ));
         assert!(pending.received.is_empty());
@@ -887,7 +889,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(matches!(
-                control_admission_state(&mut pending, &mut scratch).unwrap(),
+                control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY).unwrap(),
                 ControlAdmissionState::Pending
             ));
             if !pending.received.is_empty() {
@@ -904,11 +906,15 @@ mod tests {
 
     #[test]
     fn control_admission_defers_malformed_framing_to_the_authoritative_parser() {
+        let oversize = format!(
+            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            TEST_MAX_BODY + 1
+        );
         for request in [
             b"POST / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n".as_slice(),
             b"POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n".as_slice(),
             b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
-            b"POST / HTTP/1.1\r\nContent-Length: 1048577\r\n\r\n".as_slice(),
+            oversize.as_bytes(),
         ] {
             let header_end = request
                 .windows(4)
@@ -916,7 +922,7 @@ mod tests {
                 .unwrap()
                 + 4;
             assert_eq!(
-                control_request_required_bytes(request, header_end),
+                control_request_required_bytes(request, header_end, TEST_MAX_BODY),
                 header_end
             );
         }

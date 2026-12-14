@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use onetdns_config::Config;
 
+use crate::config::keys::KeyTotals;
 use crate::config::{config_write_lock, write_config_text};
 use crate::native::config::stable_resource_id;
 
@@ -506,6 +507,16 @@ pub(crate) fn json_to_toml_literal(v: &onetdns_core::json::Json) -> Result<Strin
             )
         }
     })
+}
+
+/// The longest compact JSON patch over `keys` whose result fits the config file's limit. Applying
+/// writes each value as a `key = value` line, never shorter than the `"key":value,` the patch
+/// carries, so the values fit in `MAX_CONFIG_BYTES`; only deleted keys add `"key":null,` beyond it.
+pub(crate) const fn max_patch_bytes(keys: &KeyTotals) -> usize {
+    onetdns_config::MAX_CONFIG_BYTES
+        + "{}".len()
+        + keys.name_bytes
+        + keys.count * r#""":null,"#.len()
 }
 
 /// No config value nests deeper.

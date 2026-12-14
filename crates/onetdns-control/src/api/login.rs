@@ -347,7 +347,7 @@ mod tests {
     use crate::api::route::{route, status_code};
     use crate::api::testing::{
         accept_before_deadline, call, exchange, handle_conn, hash_eventually, login_eventually,
-        proxied_policy, test_state,
+        proxied_policy, test_state, TEST_MAX_BODY,
     };
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
@@ -511,6 +511,7 @@ mod tests {
             controls: Arc::new(Controls::noop()),
             readiness: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
+            max_body: TEST_MAX_BODY,
         };
         let LoginResult::Success(session, _, _) =
             login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")

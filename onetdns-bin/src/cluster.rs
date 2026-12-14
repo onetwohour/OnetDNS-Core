@@ -899,13 +899,9 @@ pub(crate) fn parse_cluster_proposal(body: &str) -> Result<onetdns_core::json::J
 /// check any other name. The agreed state merges changes by key, so it holds no more.
 const MAX_RAFT_KEYS: usize = keys::SHARED.count;
 
-/// The longest change that can apply. Applying writes each value as a `key = value` line, never
-/// shorter than the `"key":value,` the command carries, so the values fit in the config file's
-/// limit; only deleted keys add `"key":null,` beyond it.
-const MAX_RAFT_COMMAND_BYTES: usize = onetdns_config::MAX_CONFIG_BYTES
-    + r#"{"patch":{}}"#.len()
-    + keys::SHARED.name_bytes
-    + MAX_RAFT_KEYS * r#""":null,"#.len();
+/// The longest change that can apply, wrapped as the log entry `raft_command` writes.
+const MAX_RAFT_COMMAND_BYTES: usize =
+    crate::config::edit::max_patch_bytes(&keys::SHARED) + r#"{"patch":}"#.len();
 
 /// The entry a patch goes into the log as, in the form `MAX_RAFT_COMMAND_BYTES` counts.
 fn raft_command(patch: onetdns_core::json::Json) -> Vec<u8> {

@@ -36,7 +36,7 @@ A request without valid credentials gets 401, and a read-only caller gets 403 fr
 
 ## Requests and responses
 
-- Request bodies are JSON unless an endpoint lists another type. Send a matching `Content-Type`; a missing or different one gets 415. A body over 1 MiB gets 413.
+- Request bodies are JSON unless an endpoint lists another type. Send a matching `Content-Type`; a missing or different one gets 415. A body longer than the longest settings change gets 413: the 1 MiB config file limit, plus room to delete every key.
 - Responses are JSON unless an endpoint lists otherwise. Most endpoints reject a request with a 4xx status and `{"error":"..."}`. Authentication and access failures (401, 403) come back as plain text.
 - While the server applies new settings, requests that change anything get 503. Retry once `/readyz` returns 200.
 - Every request that changes something, and every authentication or access failure, goes to the audit log (`GET /v1/audit`).

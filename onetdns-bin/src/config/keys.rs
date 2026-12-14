@@ -285,27 +285,33 @@ pub(crate) fn shared(name: &str) -> bool {
     spec(name).is_some_and(|spec| spec.scope == Scope::Shared)
 }
 
-/// The keys the cluster replicates: how many, and how long their names are together.
-pub(crate) struct SharedKeys {
+/// How many keys a set holds, and how long their names are together.
+pub(crate) struct KeyTotals {
     pub(crate) count: usize,
     pub(crate) name_bytes: usize,
 }
 
-pub(crate) const SHARED: SharedKeys = {
-    let mut shared = SharedKeys {
-        count: 0,
-        name_bytes: 0,
-    };
-    let mut index = 0;
-    while index < KEYS.len() {
-        if matches!(KEYS[index].scope, Scope::Shared) {
-            shared.count += 1;
-            shared.name_bytes += KEYS[index].key.len();
+impl KeyTotals {
+    const fn of(shared_only: bool) -> Self {
+        let mut totals = Self {
+            count: 0,
+            name_bytes: 0,
+        };
+        let mut index = 0;
+        while index < KEYS.len() {
+            if !shared_only || matches!(KEYS[index].scope, Scope::Shared) {
+                totals.count += 1;
+                totals.name_bytes += KEYS[index].key.len();
+            }
+            index += 1;
         }
-        index += 1;
+        totals
     }
-    shared
-};
+}
+
+/// The keys the cluster replicates.
+pub(crate) const SHARED: KeyTotals = KeyTotals::of(true);
+pub(crate) const ALL: KeyTotals = KeyTotals::of(false);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Lane {

@@ -25,7 +25,6 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// with its CRLF.
 pub(super) const MAX_REQUEST_HEAD: usize = MAX_REQUEST_LINE + MAX_HEADER_BYTES;
 const MAX_HEADERS: usize = 100;
-pub(super) const MAX_REQUEST_BODY: usize = 1024 * 1024;
 
 /// For direct loopback connections.
 pub(super) const SESSION_COOKIE: &str = "onetdns_session";
@@ -440,7 +439,7 @@ pub(super) fn handle_conn_inner(
         );
     }
     let content_length = content_length.unwrap_or(0);
-    if content_length > MAX_REQUEST_BODY {
+    if content_length > st.max_body {
         record_control_error("body_too_large", peer, content_length);
         return write_simple(
             stream,
@@ -663,6 +662,7 @@ mod tests {
     use crate::api::route::status_code;
     use crate::api::testing::{
         exchange, handle_conn, hash_eventually, login_eventually, raw_control_request, test_state,
+        TEST_MAX_BODY,
     };
 
     #[test]
@@ -817,7 +817,7 @@ mod tests {
         );
         let oversized = format!(
             "POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
-            MAX_REQUEST_BODY + 1
+            TEST_MAX_BODY + 1
         );
         let _ = raw_control_request(oversized.as_bytes());
         let _ = raw_control_request(
