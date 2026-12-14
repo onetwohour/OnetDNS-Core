@@ -1,4 +1,4 @@
-//! HTTP/1.1 client for certificate issuance and list downloads.
+//! HTTP/1.1 client for the requests this server sends itself.
 //! Host names are never resolved through the operating system: this server may be that
 //! machine's DNS, so the caller passes a resolver. Ambiguous response framing is rejected, so
 //! this client and a middlebox cannot split one response differently.
@@ -75,6 +75,9 @@ pub struct Req {
     /// Without one, only IP-literal and localhost URLs work.
     resolver: Option<HostResolver>,
     stop: Option<Arc<AtomicBool>>,
+    /// `None` trusts the system's roots.
+    roots: Option<TrustStore>,
+    follow_redirects: bool,
 }
 
 impl Req {
@@ -89,6 +92,8 @@ impl Req {
             deny_private_targets: false,
             resolver: None,
             stop: None,
+            roots: None,
+            follow_redirects: true,
         }
     }
 
@@ -127,6 +132,18 @@ impl Req {
         self
     }
 
+    /// Verifies HTTPS servers against these roots instead of the system's.
+    pub fn roots(mut self, roots: TrustStore) -> Self {
+        self.roots = Some(roots);
+        self
+    }
+
+    /// Returns a redirect as the response, for a caller that checked where the URL leads.
+    pub fn no_redirects(mut self) -> Self {
+        self.follow_redirects = false;
+        self
+    }
+
     fn stopped(&self) -> bool {
         self.stop
             .as_ref()
@@ -157,7 +174,7 @@ impl Req {
                     error
                 }
             })?;
-            if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if self.follow_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = resp.header("location") {
                     let next = resolve_redirect(&self.url, &loc)?;
                     let current_url = parse_url(&self.url)?;
@@ -235,7 +252,13 @@ fn send_one(req: &Req, deadline: Instant) -> Result<Resp, HttpError> {
     let request = build_request(req, &url)?;
     match url.scheme {
         Scheme::Http => send_plain(tcp, &request, req.max_body),
-        Scheme::Https => send_tls(&url.host, tcp, &request, req.max_body),
+        Scheme::Https => {
+            let roots = match &req.roots {
+                Some(roots) => roots,
+                None => system_roots(),
+            };
+            send_tls(&url.host, roots, tcp, &request, req.max_body)
+        }
     }
 }
 
@@ -422,6 +445,7 @@ fn system_roots() -> &'static TrustStore {
 
 fn send_tls(
     host: &str,
+    roots: &TrustStore,
     mut tcp: DeadlineTcp,
     request: &[u8],
     max_body: u64,
@@ -429,7 +453,7 @@ fn send_tls(
     let cfg = ClientConfig {
         server_name: host.to_string(),
         verify_name: true,
-        roots: Some(system_roots().clone()),
+        roots: Some(roots.clone()),
         alpn: vec![b"http/1.1".to_vec()],
         ..Default::default()
     };
@@ -661,6 +685,52 @@ h",
             .unwrap();
         assert_eq!(resp.status, 200);
         assert_eq!(resp.into_string().unwrap(), "ok");
+    }
+
+    /// A response ends where its framing says, while the server still holds the connection open.
+    #[test]
+    fn a_complete_response_does_not_wait_for_the_close() {
+        for response in [
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".as_slice(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n".as_slice(),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                stream.write_all(response).unwrap();
+                let _ = done_rx.recv();
+            });
+            let result = get(&format!("http://{addr}/"))
+                .timeout(Duration::from_secs(5))
+                .call();
+            let _ = done_tx.send(());
+            server.join().unwrap();
+            let body = result
+                .expect("다 받은 응답에서 연결이 닫히기를 기다렸습니다")
+                .body;
+            assert_eq!(body, b"ok");
+        }
+    }
+
+    #[test]
+    fn a_redirect_is_the_response_when_redirects_are_off() {
+        let url = mock_server(
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\n\r\n",
+        );
+        let resp = post(&url)
+            .no_redirects()
+            .timeout(Duration::from_secs(2))
+            .call()
+            .expect("리디렉트를 따라갔습니다");
+        assert_eq!(resp.status, 307);
+        assert_eq!(
+            resp.header("location").as_deref(),
+            Some("http://192.0.2.1/")
+        );
     }
 
     #[test]

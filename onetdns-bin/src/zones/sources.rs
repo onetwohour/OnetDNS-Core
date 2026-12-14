@@ -1,7 +1,6 @@
 //! Zone sources besides the config's zone files, such as a zone directory or a database, and the
 //! watchers that reread them.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
@@ -164,8 +163,8 @@ pub(crate) fn zone_source_specs(cfg: &Config) -> Vec<ZoneSourceSpec> {
 fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> {
     let ep = cfg.zones_etcd.as_ref()?;
     let mut src = onetdns_authority::EtcdZoneSource::new(ep.clone(), cfg.zones_etcd_prefix.clone());
-    let (host, port) = match src.endpoint_host_port() {
-        Ok(parts) => parts,
+    let host = match src.endpoint_host() {
+        Ok(host) => host,
         Err(error) => {
             onetdns_core::error!(event = "authority.etcd_addr_invalid", endpoint = %ep, %error, "Invalid etcd server address");
             return None;
@@ -182,7 +181,7 @@ fn build_etcd_source(cfg: &Config) -> Option<onetdns_authority::EtcdZoneSource> 
             }
         }
     };
-    src = src.with_connect_addr(SocketAddr::new(ip, port));
+    src = src.with_connect_ip(ip);
     if let Some(ca) = &cfg.zones_etcd_ca {
         match read_bytes_limited(ca, LOCAL_CA_MAX_BYTES) {
             Ok(pem) => {

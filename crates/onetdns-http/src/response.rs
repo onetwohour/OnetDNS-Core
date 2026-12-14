@@ -506,6 +506,8 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Test: ok\x01bad\r\n\r\n".as_slice(),
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n".as_slice(),
             b"HTTP/1.1 200 OK\r\nContent-Length: +0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+                .as_slice(),
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n 2\r\nok\r\n0\r\n\r\n"
                 .as_slice(),
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nokAB2\r\nok\r\n0\r\n\r\n"
@@ -700,5 +702,40 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Test: one\nX-Test: two\r\n\r\n"
         )
         .is_err());
+    }
+
+    /// Feeds the parser as the client does: pieces as they arrive, then `finish` once the
+    /// response is complete or the server has closed.
+    #[test]
+    fn malformed_bytes_never_panic() {
+        use onetdns_core::fuzz::{havoc, Rng};
+
+        let seed = b"HTTP/1.1 103 Early Hints\r\nLink: </x>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n13;e=1\r\n{\"kvs\":[],\"more\":0}\r\n0\r\nX-T: v\r\n\r\n";
+        let mut rng = Rng::new(0xE7CD_0000_0000_0003);
+        for index in 0..20_000u32 {
+            let bytes = if index % 3 == 0 {
+                rng.rand_bytes(300)
+            } else {
+                havoc(&mut rng, seed)
+            };
+            let mut parser = ResponseParser::new(64);
+            let mut rest = bytes.as_slice();
+            let mut failed = false;
+            while !rest.is_empty() {
+                let (piece, tail) = rest.split_at(1 + rng.below(rest.len()));
+                rest = tail;
+                match parser.push(piece) {
+                    Ok(false) => {}
+                    Ok(true) => break,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !failed {
+                let _ = parser.finish();
+            }
+        }
     }
 }
