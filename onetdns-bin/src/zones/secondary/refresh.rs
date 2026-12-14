@@ -697,10 +697,16 @@ impl Refresh {
         &mut self,
         catalog: &SecondaryRefreshJob,
         soa: Box<Soa>,
-        members: Vec<Name>,
+        mut members: Vec<Name>,
         now: u64,
     ) {
         let owner = &catalog.entry.name;
+        // A root member would answer for every name and so take over this server's resolution.
+        let listed = members.len();
+        members.retain(|member| !member.is_root());
+        if members.len() < listed {
+            onetdns_core::warn!(event = "authority.catalog_root_refused", catalog = %owner.to_ascii_lower(), "Ignored the root zone the catalog lists, which would answer for every name");
+        }
         let gone = self.schedule.remove_members(owner, &members);
         if !gone.is_empty() {
             let names: Vec<Name> = gone.iter().map(|entry| entry.name.clone()).collect();

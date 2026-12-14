@@ -220,6 +220,8 @@ See [structured table fields](structures.md#catalog) for the nested field defini
 
 Consumes a remote catalog zone to discover secondary zones.
 
+Whoever produces the catalog decides how names under its member zones resolve on this server, so follow only catalogs from a primary you trust, with a TSIG key. A member at the root is ignored and logged as `authority.catalog_root_refused`, because it would answer for every name; configure a root copy as a [`secondary`](#secondary) zone instead.
+
 ### `catalog_serve`
 
 **Type:** string  

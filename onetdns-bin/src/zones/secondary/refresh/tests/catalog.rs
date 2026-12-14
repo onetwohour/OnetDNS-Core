@@ -104,6 +104,29 @@ fn a_catalog_is_checked_on_the_timers_of_the_soa_it_was_transferred_with() {
 }
 
 #[test]
+/// A root member would answer for every name and so take over this server's resolution.
+fn a_catalog_never_configures_the_root() {
+    let mut refresh = refresh_for(
+        vec![catalog_entry("catalog.test", PRIMARY.parse().unwrap())],
+        onetdns_authority::ZoneStore::from_iter([]),
+        Duration::from_secs(1),
+    );
+    catalog_refreshed(&mut refresh, "catalog.test", 1, &[".", "member.test"]);
+    let mut origins: Vec<String> = refresh
+        .schedule
+        .zones
+        .keys()
+        .map(Name::to_ascii_lower)
+        .collect();
+    origins.sort();
+    assert_eq!(
+        origins,
+        ["catalog.test", "member.test"],
+        "카탈로그가 나열한 루트를 구성원으로 받았습니다"
+    );
+}
+
+#[test]
 fn catalog_configures_and_removes_only_its_own_members() {
     let primary = PRIMARY.parse().unwrap();
     let zone = |origin: &str| soa_zone(origin, 1, [300, 60, 86_400]);
