@@ -13,23 +13,27 @@ pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 impl Config {
     /// Refuses unknown keys.
     pub fn from_toml_str(s: &str) -> Result<Self, ConfigError> {
-        if s.len() > MAX_CONFIG_BYTES {
-            return Err(ConfigError::Invalid(
-                "The configuration file exceeds the size limit".into(),
-            ));
-        }
-        let value = crate::toml::parse(s).map_err(ConfigError::Parse)?;
-        let cfg = decode_config(&value)?;
+        let cfg = Self::from_toml_str_unvalidated(s)?;
         cfg.validate()?;
         Ok(cfg)
     }
 
-    /// Per-key differences between two config texts, shown by the dashboard before applying.
+    /// `from_toml_str` without `validate`: the size, the TOML and the type of every key, which is
+    /// all a config needs to be stored and read back. For a caller that keeps a config whose values
+    /// do not fit together.
+    pub fn from_toml_str_unvalidated(s: &str) -> Result<Self, ConfigError> {
+        check_size(s)?;
+        let value = crate::toml::parse(s).map_err(ConfigError::Parse)?;
+        decode_config(&value)
+    }
+
+    /// Per-key differences between two config texts, shown by the dashboard before applying. Judges
+    /// no value: a caller that needs a valid config parses it.
     pub fn diff_toml(
         current: &str,
         proposed: &str,
     ) -> Result<(Vec<String>, Vec<String>, Vec<String>), ConfigError> {
-        Self::from_toml_str(proposed)?;
+        check_size(proposed)?;
         let cur = crate::toml::parse(current)
             .unwrap_or(crate::toml::Value::Table(std::collections::BTreeMap::new()));
         let new = crate::toml::parse(proposed).map_err(ConfigError::Parse)?;
@@ -101,6 +105,15 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+fn check_size(text: &str) -> Result<(), ConfigError> {
+    if text.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::Invalid(
+            "The configuration file exceeds the size limit".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Refuses negative values in unsigned slots.
 fn reject_negative_ints(v: &Value, path: &str) -> Result<(), ConfigError> {
@@ -305,6 +318,36 @@ blocked_services = ["youtube"]
         assert_eq!(removed, vec!["min_ttl".to_string()]);
         assert_eq!(changed, vec!["cache_size".to_string()]);
 
-        assert!(Config::diff_toml(cur, "no_such_key = 1").is_err());
+        let (added, _, _) = Config::diff_toml(cur, "no_such_key = 1").unwrap();
+        assert_eq!(
+            added,
+            ["no_such_key"],
+            "키를 판단하지 않고 비교만 해야 합니다"
+        );
+        let oversized = format!("min_ttl = 5\n{}", " ".repeat(MAX_CONFIG_BYTES));
+        assert!(Config::diff_toml(cur, &oversized).is_err());
+    }
+
+    #[test]
+    /// Values that do not fit together still read back; anything that would not read back is
+    /// refused.
+    fn unvalidated_reading_skips_only_validation() {
+        let looping = "listen = [\"127.0.0.1:53\"]\nupstreams = [\"127.0.0.1\"]\n";
+        assert!(Config::from_toml_str(looping).is_err());
+        let cfg = Config::from_toml_str_unvalidated(looping).unwrap();
+        assert_eq!(cfg.upstreams, [std::net::IpAddr::from([127, 0, 0, 1])]);
+        let oversized = format!("{looping}{}", " ".repeat(MAX_CONFIG_BYTES));
+        for text in [
+            "no_such_key = 1\n",
+            "listen = 1\n",
+            "listen = [\n",
+            oversized.as_str(),
+        ] {
+            assert!(
+                Config::from_toml_str_unvalidated(text).is_err(),
+                "읽을 수 없는 텍스트를 받아들였습니다: {}",
+                &text[..text.len().min(40)]
+            );
+        }
     }
 }

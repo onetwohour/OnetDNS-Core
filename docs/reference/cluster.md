@@ -38,7 +38,7 @@ cluster_raft = false
 
 Nodes agree on changes and apply the same settings. Settings can be changed only on the leader node, while settings that differ per node, such as listen addresses and certificates, are changed on each node.
 
-A node that cannot run an agreed change, for example because something it needs is missing or unreachable on that node, still saves the change, keeps serving with the settings that ran last and logs `raft.config_not_running` with the reason. [`GET /v1/config/status`](../API.md#get-v1configstatus) then lists the saved keys it is not running. Fix the cause before restarting that node, since it starts only with settings it can run.
+A node that cannot run an agreed change, for example because the change conflicts with that node's own settings or something it needs is missing there, still saves the change, keeps serving with the settings that ran last and logs `raft.config_not_running` with the reason. [`GET /v1/config/status`](../API.md#get-v1configstatus) reports it as well. Fix the cause before restarting that node, since it starts only with settings it can run.
 
 ### `cluster_node_id`
 

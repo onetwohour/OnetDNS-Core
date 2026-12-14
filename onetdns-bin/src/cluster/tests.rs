@@ -497,6 +497,51 @@ fn a_committed_change_this_node_cannot_run_is_saved() {
 }
 
 #[test]
+/// The leader judged the agreed values with its own settings; this node's settings can make them
+/// invalid here, which must not refuse them either.
+fn a_committed_change_that_does_not_fit_this_node_is_saved() {
+    let file_path = std::env::temp_dir().join(format!(
+        "onetdns-raft-misfit-{}-{}.toml",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    // The agreed upstream below is this node's own listener.
+    std::fs::write(&file_path, "listen = [\"127.0.0.1:53\"]\n").unwrap();
+    let applied = Arc::new(Mutex::new(None));
+    let context = RaftApplyContext::new(
+        Some(file_path.clone()),
+        Arc::new(Mutex::new(None)),
+        applied.clone(),
+        RaftGenerationApply {
+            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hot_apply: Arc::new(|_, _| panic!("검증하지 못한 설정을 실행했습니다")),
+        },
+        RaftConfigSnapshot::default(),
+    );
+
+    let result = context.apply_command(br#"{"patch":{"upstreams":["127.0.0.1"]}}"#);
+    let text = std::fs::read_to_string(&file_path).unwrap();
+    std::fs::remove_file(&file_path).unwrap();
+    assert!(
+        result.is_ok(),
+        "맞지 않는 항목도 받아들여야 합니다: {result:?}"
+    );
+    assert!(Config::from_toml_str(&text).is_err());
+    assert_eq!(
+        Config::from_toml_str_unvalidated(&text).unwrap().upstreams,
+        [std::net::IpAddr::from([127, 0, 0, 1])],
+        "합의한 값을 파일에 저장해야 합니다: {text}"
+    );
+    assert!(context
+        .state
+        .lock()
+        .unwrap()
+        .values
+        .contains_key("upstreams"));
+    assert!(applied.lock().unwrap().is_none());
+}
+
+#[test]
 /// The file still goes back to what the cluster agreed on, and the client hears that the change it
 /// asked for keeps serving here.
 fn a_revert_this_node_cannot_run_is_saved_and_reported() {

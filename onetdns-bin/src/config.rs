@@ -250,8 +250,9 @@ pub(crate) enum EditOrigin {
     Request,
     /// The state the cluster agreed on: an entry it committed, or a request it did not take being
     /// undone. Refusing a committed entry would stop Raft here, and every restart would stop at the
-    /// same entry, so a node that cannot run it still saves it and keeps serving the configuration
-    /// that ran last.
+    /// same entry. So a node saves it whenever the text reads back, even when it does not fit this
+    /// node's own settings or this node cannot run it, and keeps serving the configuration that ran
+    /// last.
     Cluster,
 }
 
@@ -297,8 +298,17 @@ pub(crate) fn apply_config_edit_smart_locked(
     let current =
         onetdns_core::SecretString::from(Config::read_text(p).map_err(|e| e.to_string())?);
     let new_text = onetdns_core::SecretString::from(edit(&current)?);
-    let new_cfg = onetdns_config::Config::from_toml_str(&new_text)
+    let decoded = Config::from_toml_str_unvalidated(&new_text)
         .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
+    let new_cfg = match decoded.validate() {
+        Ok(()) => Ok(decoded),
+        // Agreed values passed the leader's validation, so here they fail only with this node's
+        // own settings.
+        Err(e) if origin == EditOrigin::Cluster => Err(format!(
+            "The agreed configuration does not fit this node's own settings: {e}"
+        )),
+        Err(e) => return Err(format!("The changed configuration is invalid: {e}")),
+    };
     let changed = changed_config_keys(&current, &new_text)?;
     if changed.is_empty() {
         return Ok(ConfigApplyResult {
@@ -306,15 +316,14 @@ pub(crate) fn apply_config_edit_smart_locked(
             changed,
         });
     }
-    // Same check as the validate API; letting it through would save a config the server cannot
-    // start with after the next restart.
-    if origin == EditOrigin::Request {
-        runtime_preflight(&new_cfg)
-            .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
+    if let (EditOrigin::Request, Ok(cfg)) = (origin, &new_cfg) {
+        // Same check as the validate API; letting it through would save a config the server
+        // cannot start with after the next restart.
+        runtime_preflight(cfg).map_err(|e| format!("The changed configuration is invalid: {e}"))?;
     }
 
     write_config_text(p, &new_text, &current)?;
-    let (mode, effective_changed) = match hot_apply(&new_cfg, &changed) {
+    let (mode, effective_changed) = match new_cfg.and_then(|cfg| hot_apply(&cfg, &changed)) {
         Ok((true, effective_changed)) => (ConfigApplyMode::HotReload, effective_changed),
         Ok((false, effective_changed)) => {
             reload.store(true, Ordering::Release);
@@ -713,29 +722,41 @@ mod tests {
     }
 
     #[test]
-    /// Unlike a change the cluster agreed on, a request this node cannot run is refused whole.
-    fn a_requested_change_this_node_cannot_run_is_refused() {
+    /// Unlike a change the cluster agreed on, a request is refused whole: before it is written
+    /// when it is invalid here, and undone when this node cannot run it.
+    fn a_request_this_node_cannot_take_is_refused() {
         let path = std::env::temp_dir().join(format!(
-            "onetdns-unrunnable-edit-{}-{}.toml",
+            "onetdns-untakable-edit-{}-{}.toml",
             std::process::id(),
             onetdns_core::unix_now()
         ));
-        let original = "blocked_response_ttl = 10\n";
-        std::fs::write(&path, original).unwrap();
-        let hot_apply: HotConfigApply = Arc::new(|_, _| Err("could not bind".to_string()));
-        let result = apply_config_edit_smart(
-            &Some(path.clone()),
-            &Arc::new(Mutex::new(None)),
-            &Arc::new(Mutex::new(None)),
-            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            &hot_apply,
-            |_| Ok("blocked_response_ttl = 11\n".to_string()),
-        );
-        let written = std::fs::read_to_string(&path).unwrap();
+        let original = "listen = [\"127.0.0.1:53\"]\n";
+        let never: HotConfigApply = Arc::new(|_, _| panic!("검증에 걸린 요청을 실행했습니다"));
+        let fails: HotConfigApply = Arc::new(|_, _| Err("could not bind".to_string()));
+        for (added, hot_apply, error) in [
+            // The upstream is this node's own listener.
+            (
+                "upstreams = [\"127.0.0.1\"]\n",
+                never,
+                "The changed configuration is invalid: ",
+            ),
+            ("blocked_response_ttl = 11\n", fails, "could not bind"),
+        ] {
+            std::fs::write(&path, original).unwrap();
+            let result = apply_config_edit_smart(
+                &Some(path.clone()),
+                &Arc::new(Mutex::new(None)),
+                &Arc::new(Mutex::new(None)),
+                &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                &hot_apply,
+                |text| Ok(format!("{text}{added}")),
+            );
+            let written = std::fs::read_to_string(&path).unwrap();
+            let refused = result.expect_err("받을 수 없는 요청은 거절해야 합니다");
+            assert!(refused.starts_with(error), "{refused}");
+            assert_eq!(written, original, "거절한 요청을 파일에 남겼습니다");
+        }
         let _ = std::fs::remove_file(&path);
-        let error = result.expect_err("실행하지 못하는 요청은 거절해야 합니다");
-        assert_eq!(error, "could not bind");
-        assert_eq!(written, original, "거절한 요청을 파일에 남겼습니다");
     }
 
     #[test]
