@@ -203,6 +203,7 @@ fn rpz_client_ip_triggers_verdict() {
     parts.rpz_client_ip.push(RpzIpRule::new(
         "10.0.0.0/8".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::NxDomain),
+        0,
     ));
     let eng = engine_with(parts);
 

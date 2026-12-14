@@ -14,10 +14,15 @@ use crate::engine::{EngineParts, RpzIpRule, RpzNameRule};
 /// leave out the owner mean what they mean in any zone. A trigger is its owner's name below the
 /// apex: the owner of the SOA when the zone starts with one, and otherwise the origin at the first
 /// record. Records at the apex or outside it, and actions this server does not take, are skipped.
+/// The zone ranks after those read into `parts` before it.
 pub fn parse_rpz_text(text: &str, parts: &mut EngineParts) {
-    let mut zone = ZoneReader::default();
+    let mut reader = ZoneReader {
+        zone: parts.rpz_zones,
+        ..ZoneReader::default()
+    };
+    parts.rpz_zones += 1;
     let Ok(()) = for_each_logical_line(text, |omits_owner, line| {
-        zone.read(omits_owner, line, parts);
+        reader.read(omits_owner, line, parts);
         Ok::<_, Infallible>(())
     });
 }
@@ -26,6 +31,7 @@ pub fn parse_rpz_text(text: &str, parts: &mut EngineParts) {
 /// lowercase.
 #[derive(Default)]
 struct ZoneReader {
+    zone: u32,
     origin: String,
     /// Fixed by the first record.
     apex: Option<String>,
@@ -71,7 +77,7 @@ impl ZoneReader {
             return;
         };
         if let Some(verdict) = action(rtype, rdata, &self.origin) {
-            add_trigger(owner, verdict, parts);
+            add_trigger(owner, verdict, self.zone, parts);
         }
     }
 }
@@ -151,30 +157,30 @@ fn action(rtype: &str, rdata: &str, origin: &str) -> Option<FilterVerdict> {
 
 /// Files a trigger by its last label, the one right below the apex, which marks the kinds other
 /// than QNAME.
-fn add_trigger(owner: &str, verdict: FilterVerdict, parts: &mut EngineParts) {
+fn add_trigger(owner: &str, verdict: FilterVerdict, zone: u32, parts: &mut EngineParts) {
     let (encoded, mark) = owner.rsplit_once('.').unwrap_or(("", owner));
     match mark {
-        "rpz-client-ip" => add_net(&mut parts.rpz_client_ip, encoded, verdict),
-        "rpz-ip" => add_net(&mut parts.rpz_ip, encoded, verdict),
-        "rpz-nsip" => add_net(&mut parts.rpz_nsip, encoded, verdict),
+        "rpz-client-ip" => add_net(&mut parts.rpz_client_ip, encoded, verdict, zone),
+        "rpz-ip" => add_net(&mut parts.rpz_ip, encoded, verdict, zone),
+        "rpz-nsip" => add_net(&mut parts.rpz_nsip, encoded, verdict, zone),
         "rpz-nsdname" => {
             let rule = hostname(encoded)
-                .and_then(|(name, subdomains)| RpzNameRule::new(name, subdomains, verdict));
+                .and_then(|(name, subdomains)| RpzNameRule::new(name, subdomains, verdict, zone));
             if let Some(rule) = rule {
                 parts.rpz_nsdname.push(rule);
             }
         }
         _ => {
             if let Some((name, subdomains)) = hostname(owner) {
-                parts.rpz_qnames.insert(name, subdomains, verdict);
+                parts.rpz_qnames.insert(name, subdomains, verdict, zone);
             }
         }
     }
 }
 
-fn add_net(rules: &mut Vec<RpzIpRule>, encoded: &str, verdict: FilterVerdict) {
+fn add_net(rules: &mut Vec<RpzIpRule>, encoded: &str, verdict: FilterVerdict, zone: u32) {
     if let Some(net) = rpz_ip_to_net(encoded) {
-        rules.push(RpzIpRule::new(net, verdict));
+        rules.push(RpzIpRule::new(net, verdict, zone));
     }
 }
 

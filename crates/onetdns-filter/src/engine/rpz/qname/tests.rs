@@ -203,11 +203,12 @@ blocked.test CNAME .
     parts.block_important.add_exact("important.test");
     parts
         .rpz_qnames
-        .insert("quiet.test", false, FilterVerdict::Drop);
+        .insert("quiet.test", false, FilterVerdict::Drop, 0);
     parts.rpz_qnames.insert(
         "refused.test",
         false,
         FilterVerdict::Block(BlockResponse::Refused),
+        0,
     );
     let engine = BlockEngine::new(parts, BlockResponse::ZeroIp);
     for (asked, expected) in [
@@ -326,13 +327,15 @@ kept.test CNAME .
 }
 
 #[test]
-/// A trigger inserted after freezing must still replace or join the one on its owner.
-fn triggers_added_after_freezing_join_the_frozen_ones() {
+/// A zone read after freezing ranks after the frozen triggers: it neither replaces nor joins one on
+/// their owners, and their `*.` owners still cover its owners.
+fn a_zone_read_after_freezing_ranks_after_the_frozen_triggers() {
     let mut parts =
         rpz_parts("host.test A 192.0.2.1\nold.test CNAME .\n*.w.test CNAME .\n* CNAME *.\n");
     parts.finalize_domain_sets();
     parse_rpz_text(
-        "host.test A 192.0.2.2\nold.test CNAME rpz-passthru.\n",
+        "host.test A 192.0.2.2\nold.test CNAME rpz-passthru.\nb.w.test CNAME rpz-passthru.\n\
+         new.test CNAME .\n",
         &mut parts,
     );
     let engine = engine_with(parts);
@@ -341,14 +344,96 @@ fn triggers_added_after_freezing_join_the_frozen_ones() {
             "{:?}",
             engine.verdict(&name("host.test."), RecordType::A, &client())
         ),
-        format!("{:?}", records(&["192.0.2.1", "192.0.2.2"]))
+        format!("{:?}", records(&["192.0.2.1"]))
     );
-    assert_eq!(judged(&engine, "old.test."), "Allow Allow old.test");
-    assert_eq!(judged(&engine, "a.w.test."), "Block(NxDomain) Block w.test");
+    assert_eq!(
+        judged(&engine, "old.test."),
+        "Block(NxDomain) Block old.test"
+    );
+    assert_eq!(judged(&engine, "b.w.test."), "Block(NxDomain) Block w.test");
     assert_eq!(
         judged(&engine, "w.test."),
         "Block(NoData) NoData *",
         "트리거를 조회용 집합으로 만든 뒤에 영역을 더 읽어도 `*.` 소유자는 그 이름 자체에 맞지 않고, `*` 소유자는 남아 있어야 합니다"
+    );
+    assert_eq!(judged(&engine, "new.test."), "Block(NoData) NoData *");
+
+    let mut parts = rpz_parts("old.test CNAME .\n");
+    parts.finalize_domain_sets();
+    parse_rpz_text("new.test CNAME *.\n", &mut parts);
+    let engine = engine_with(parts);
+    assert_eq!(
+        judged(&engine, "old.test."),
+        "Block(NxDomain) Block old.test"
+    );
+    assert_eq!(
+        judged(&engine, "new.test."),
+        "Block(NoData) NoData new.test"
+    );
+}
+
+/// An engine built from these zones, read in order.
+fn zones_engine(zones: &[&str]) -> BlockEngine {
+    let mut parts = EngineParts::default();
+    for zone in zones {
+        parse_rpz_text(zone, &mut parts);
+    }
+    engine_with(parts)
+}
+
+#[test]
+/// RPZ takes the trigger of the first zone that has one for the name, before an owner equal to
+/// it and before a nearer `*.` owner in a later zone.
+fn the_first_zone_with_a_trigger_decides() {
+    let wildcard = "*.example.test CNAME .\n";
+    let owner = "ads.example.test CNAME rpz-passthru.\n";
+    assert_eq!(
+        judged(&zones_engine(&[wildcard, owner]), "ads.example.test."),
+        "Block(NxDomain) Block example.test",
+        "앞 영역의 `*.` 소유자가 뒤 영역의 같은 이름 소유자보다 앞서야 합니다"
+    );
+    let owner_first = zones_engine(&[owner, wildcard]);
+    assert_eq!(
+        judged(&owner_first, "ads.example.test."),
+        "Allow Allow ads.example.test"
+    );
+    assert_eq!(
+        judged(&owner_first, "www.example.test."),
+        "Block(NxDomain) Block example.test"
+    );
+
+    let (far, near) = ("*.test CNAME .\n", "*.a.test CNAME rpz-passthru.\n");
+    assert_eq!(
+        judged(&zones_engine(&[far, near]), "x.a.test."),
+        "Block(NxDomain) Block test",
+        "뒤 영역의 더 가까운 `*.` 소유자는 앞 영역에 가려야 합니다"
+    );
+    let near_first = zones_engine(&[near, far]);
+    assert_eq!(judged(&near_first, "x.a.test."), "Allow Allow a.test");
+    assert_eq!(
+        judged(&near_first, "x.b.test."),
+        "Block(NxDomain) Block test"
+    );
+
+    assert_eq!(
+        judged(
+            &zones_engine(&["* CNAME *.\n", "free.test CNAME rpz-passthru.\n"]),
+            "free.test."
+        ),
+        "Block(NoData) NoData *"
+    );
+}
+
+#[test]
+/// Local data on one owner adds up within a zone; a later zone's records do not join it.
+fn local_data_of_a_later_zone_does_not_join() {
+    let engine = zones_engine(&["host.test A 192.0.2.1\n", "host.test A 192.0.2.2\n"]);
+    assert_eq!(
+        format!(
+            "{:?}",
+            engine.verdict(&name("host.test."), RecordType::A, &client())
+        ),
+        format!("{:?}", records(&["192.0.2.1"]))
     );
 }
 

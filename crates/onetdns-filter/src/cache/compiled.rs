@@ -27,7 +27,7 @@ pub(super) const MAGIC: &[u8; 8] = b"ONETFST\0";
 /// to bump. Its hash is written in the header and compared on read, so editing this text along with
 /// the layout makes older files get rejected and rebuilt. The cache can always be rebuilt, so there
 /// is no reason to migrate it.
-const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets:block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_typed:block,block_except,allow,allow_except|rewrites:exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_nsdname:name,subdomains,verdict|sources";
+const LAYOUT: &str = "domain_sets:block,allow,block_important,allow_important,refuse,no_response,rewrite_refuse,rewrite_nodata,rewrite_nxdomain,rpz_qname,rpz_qname_wildcard|typed:block,block_except,allow,allow_except|regex_sets:block,allow,block_important,allow_important,refuse,nodata,no_response,nxdomain|regex_typed:block,block_except,allow,allow_except|rewrites:exact,suffix,rules(name,targets)|rewrite_exceptions:pattern,regex,value(nxdomain,refused,nodata,noresponse,answer)|verdicts:allow,block,rewrite(records,cname,wildcard_cname),drop|states:blocks(header,labels,edges(target,output,tail))|tails|rpz_qname_actions:verdict|rpz_qname_root_wildcard:option(action)|rpz_client_ip,rpz_ip,rpz_nsip:zone,net,display,verdict|rpz_nsdname:zone,name,subdomains,verdict|rpz_zones|sources";
 
 pub fn encode_engine_cache(
     parts: &mut EngineParts,
@@ -247,10 +247,12 @@ fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Cac
         encode_vec(w, rules, encode_rpz_ip)?;
     }
     encode_vec(w, &parts.rpz_nsdname, |w, rule| {
+        w.u32(rule.zone);
         encode_name(w, &rule.name)?;
         w.u8(u8::from(rule.subdomains));
         encode_verdict(w, &rule.verdict)
     })?;
+    w.u32(parts.rpz_zones);
     encode_report(w, &parts.report)?;
     encode_strings(w, &parts.sources)
 }
@@ -321,11 +323,13 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
     let rpz_nsip = decode_vec(r, decode_rpz_ip)?;
     let rpz_nsdname = decode_vec(r, |r| {
         Ok(RpzNameRule {
+            zone: r.u32()?,
             name: decode_name(r)?,
             subdomains: r.boolean()?,
             verdict: decode_verdict(r)?,
         })
     })?;
+    let rpz_zones = r.u32()?;
     let report = decode_report(r)?;
     let sources = decode_strings(r)?;
     Ok(EngineParts {
@@ -364,6 +368,7 @@ fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheE
         rpz_ip,
         rpz_nsdname,
         rpz_nsip,
+        rpz_zones,
         report,
         sources,
     })

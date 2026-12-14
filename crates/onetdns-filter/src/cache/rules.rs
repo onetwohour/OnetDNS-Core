@@ -255,12 +255,14 @@ pub(super) fn decode_client_rule(
 }
 
 pub(super) fn encode_rpz_ip(w: &mut Encoder<'_>, rule: &RpzIpRule) -> Result<(), CacheError> {
+    w.u32(rule.zone);
     w.string(&rule.net.to_string())?;
     w.string(&rule.display)?;
     encode_verdict(w, &rule.verdict)
 }
 
 pub(super) fn decode_rpz_ip(r: &mut Decoder<impl DecodeInput>) -> Result<RpzIpRule, CacheError> {
+    let zone = r.u32()?;
     let net = r
         .string()?
         .parse()
@@ -271,6 +273,7 @@ pub(super) fn decode_rpz_ip(r: &mut Decoder<impl DecodeInput>) -> Result<RpzIpRu
         net,
         verdict,
         display,
+        zone,
     })
 }
 

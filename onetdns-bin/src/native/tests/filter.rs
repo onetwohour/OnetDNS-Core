@@ -282,6 +282,7 @@ fn rpz_ip_check_reads_every_answer_address() {
         parts.rpz_ip.push(onetdns_filter::RpzIpRule::new(
             net.parse().unwrap(),
             FilterVerdict::Block(response),
+            0,
         ));
     }
     let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);

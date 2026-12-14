@@ -5,13 +5,22 @@ use onetdns_proto::RecordType;
 use crate::engine::testing::{client, engine_with, name};
 use crate::engine::{ClientPolicy, EngineParts};
 
-/// An engine with these rpz-nsdname rules: owner name, whether it had `*.`, verdict.
+/// An engine with these rpz-nsdname rules of one zone: owner name, whether it had `*.`, verdict.
 fn nsdname_engine(rules: &[(&str, bool, FilterVerdict)]) -> BlockEngine {
     let mut parts = EngineParts::default();
     for (domain, subdomains, verdict) in rules {
         parts
             .rpz_nsdname
-            .push(RpzNameRule::new(domain, *subdomains, verdict.clone()).unwrap());
+            .push(RpzNameRule::new(domain, *subdomains, verdict.clone(), 0).unwrap());
+    }
+    engine_with(parts)
+}
+
+/// An engine built from these zones, read in order.
+fn zones_engine(zones: &[&str]) -> BlockEngine {
+    let mut parts = EngineParts::default();
+    for zone in zones {
+        crate::parse_rpz_text(zone, &mut parts);
     }
     engine_with(parts)
 }
@@ -22,6 +31,7 @@ fn rpz_ip_matches_answer_ip() {
     parts.rpz_ip.push(RpzIpRule::new(
         "203.0.113.0/24".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::NxDomain),
+        0,
     ));
     let eng = engine_with(parts);
     assert!(eng.has_rpz_ip());
@@ -29,13 +39,14 @@ fn rpz_ip_matches_answer_ip() {
     assert!(eng.answer_rule(["8.8.8.8".parse().unwrap()]).is_none());
 }
 
-/// The block response of the rpz-ip rule these answer addresses trigger.
+/// The block response of the rpz-ip rule of one zone these answer addresses trigger.
 fn answer_ip_verdict(rules: &[(&str, BlockResponse)], answers: &[&str]) -> Option<BlockResponse> {
     let mut parts = EngineParts::default();
     for (net, response) in rules {
         parts.rpz_ip.push(RpzIpRule::new(
             net.parse().unwrap(),
             FilterVerdict::Block(*response),
+            0,
         ));
     }
     let eng = engine_with(parts);
@@ -112,12 +123,14 @@ fn rpz_ns_matches_name_and_ip() {
             "evil-ns.example",
             true,
             FilterVerdict::Block(BlockResponse::NxDomain),
+            0,
         )
         .unwrap(),
     );
     parts.rpz_nsip.push(RpzIpRule::new(
         "192.0.2.0/24".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::NxDomain),
+        0,
     ));
     let eng = engine_with(parts);
     assert!(eng.has_rpz_ns());
@@ -150,10 +163,12 @@ fn rpz_nsip_takes_the_longest_prefix() {
     parts.rpz_nsip.push(RpzIpRule::new(
         "192.0.0.0/8".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::NxDomain),
+        0,
     ));
     parts.rpz_nsip.push(RpzIpRule::new(
         "192.0.2.0/24".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::Refused),
+        0,
     ));
     let eng = engine_with(parts);
 
@@ -172,10 +187,11 @@ fn rpz_nsdname_beats_rpz_nsip() {
     parts.rpz_nsip.push(RpzIpRule::new(
         "192.0.2.0/24".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::NxDomain),
+        0,
     ));
     parts
         .rpz_nsdname
-        .push(RpzNameRule::new("ns.example", false, FilterVerdict::Allow).unwrap());
+        .push(RpzNameRule::new("ns.example", false, FilterVerdict::Allow, 0).unwrap());
     let eng = engine_with(parts);
     let address = ["192.0.2.1".parse().unwrap()];
 
@@ -378,12 +394,14 @@ fn an_answer_address_rule_outranks_a_nameserver_rule() {
             "ns.evil.example",
             false,
             FilterVerdict::Block(BlockResponse::NxDomain),
+            0,
         )
         .unwrap(),
     );
     parts.rpz_ip.push(RpzIpRule::new(
         "192.0.2.7/32".parse().unwrap(),
         FilterVerdict::Allow,
+        0,
     ));
     let eng = engine_with(parts);
     let (q, ns) = (name("www.example."), [name("ns.evil.example.")]);
@@ -397,4 +415,104 @@ fn an_answer_address_rule_outranks_a_nameserver_rule() {
         verdict("192.0.2.8"),
         Some(FilterVerdict::Block(BlockResponse::NxDomain))
     ));
+}
+
+/// 10.0.0.0/8 answers NXDOMAIN; 10.0.0.7/32 lets the answer through.
+const WIDE_IP: &str = "8.0.0.0.10.rpz-ip CNAME .\n8.0.0.0.10.rpz-nsip CNAME .\n";
+const NARROW_IP: &str =
+    "32.7.0.0.10.rpz-ip CNAME rpz-passthru.\n32.7.0.0.10.rpz-nsip CNAME rpz-passthru.\n";
+
+#[test]
+/// RPZ takes the rule of the first zone that has one before the longest prefix, for answer and
+/// nameserver addresses alike; a later zone decides only the addresses the earlier ones leave.
+fn an_address_takes_the_first_zones_rule() {
+    let verdicts = |zones: &[&str], ips: &[&str]| {
+        let eng = zones_engine(zones);
+        let ips: Vec<IpAddr> = ips.iter().map(|ip| ip.parse().unwrap()).collect();
+        let answer = format!("{:?}", eng.answer_rule(ips.iter().copied()));
+        let nameserver = format!("{:?}", eng.nameserver_rule(&[], &ips));
+        assert_eq!(answer, nameserver, "{zones:?} {ips:?}");
+        answer
+    };
+    assert_eq!(
+        verdicts(&[WIDE_IP, NARROW_IP], &["10.0.0.7"]),
+        "Some(Block(NxDomain))",
+        "앞 영역의 /8 규칙이 뒤 영역의 /32 규칙보다 앞서야 합니다"
+    );
+    assert_eq!(
+        verdicts(&[NARROW_IP, WIDE_IP], &["10.0.0.7"]),
+        "Some(Allow)"
+    );
+    assert_eq!(
+        verdicts(&[NARROW_IP, WIDE_IP], &["10.0.0.8"]),
+        "Some(Block(NxDomain))"
+    );
+    assert_eq!(
+        verdicts(
+            &[WIDE_IP, WIDE_IP.replace("CNAME .", "CNAME *.").as_str()],
+            &["10.0.0.7"]
+        ),
+        "Some(Block(NxDomain))",
+        "같은 네트워크는 앞 영역의 규칙이 남아야 합니다"
+    );
+    let later_longer = "32.7.100.51.198.rpz-ip CNAME *.\n32.7.100.51.198.rpz-nsip CNAME *.\n";
+    for ips in [["198.51.100.7", "10.0.0.1"], ["10.0.0.1", "198.51.100.7"]] {
+        assert_eq!(
+            verdicts(&[WIDE_IP, later_longer], &ips),
+            "Some(Block(NxDomain))",
+            "여러 주소 사이에서도 영역 순서가 접두사 길이보다 먼저입니다: {ips:?}"
+        );
+    }
+}
+
+#[test]
+/// A client address takes the first zone's rule before the longest prefix.
+fn a_client_address_takes_the_first_zones_rule() {
+    let wide = "16.0.0.168.192.rpz-client-ip CNAME *.\n";
+    let narrow = "32.5.1.168.192.rpz-client-ip CNAME .\n";
+    let verdict = |zones: &[&str], source: &str| {
+        let from = ClientInfo {
+            source_ip: source.parse().unwrap(),
+            ..client()
+        };
+        let eng = zones_engine(zones);
+        format!(
+            "{:?}",
+            eng.verdict(&name("www.example."), RecordType::A, &from)
+        )
+    };
+    assert_eq!(verdict(&[wide, narrow], "192.168.1.5"), "Block(NoData)");
+    assert_eq!(verdict(&[narrow, wide], "192.168.1.5"), "Block(NxDomain)");
+    assert_eq!(verdict(&[narrow, wide], "192.168.2.1"), "Block(NoData)");
+}
+
+#[test]
+/// A nameserver name takes the first zone's rule before an owner equal to it, before the rule
+/// of the same owner in a later zone, and before canonical order among nameservers.
+fn a_nameserver_name_takes_the_first_zones_rule() {
+    let eng = zones_engine(&[
+        "*.evil.example.rpz-nsdname CNAME .\n\
+         a.example.rpz-nsdname CNAME .\n\
+         ns.x.example.rpz-nsdname CNAME .\n",
+        "ns.evil.example.rpz-nsdname CNAME rpz-passthru.\n\
+         z.example.rpz-nsdname CNAME *.\n\
+         ns.x.example.rpz-nsdname CNAME rpz-passthru.\n",
+    ]);
+    let verdict = |servers: &[&str]| {
+        let names: Vec<Name> = servers.iter().map(|ns| name(ns)).collect();
+        format!("{:?}", eng.nameserver_rule(&names, &[]))
+    };
+    assert_eq!(
+        verdict(&["ns.evil.example."]),
+        "Some(Block(NxDomain))",
+        "앞 영역의 `*.` 소유자가 뒤 영역의 같은 이름 규칙보다 앞서야 합니다"
+    );
+    assert_eq!(verdict(&["ns.x.example."]), "Some(Block(NxDomain))");
+    for servers in [["a.example.", "z.example."], ["z.example.", "a.example."]] {
+        assert_eq!(
+            verdict(&servers),
+            "Some(Block(NxDomain))",
+            "NS 이름 사이에서도 영역 순서가 정규 순서보다 먼저입니다: {servers:?}"
+        );
+    }
 }

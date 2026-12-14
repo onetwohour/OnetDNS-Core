@@ -487,4 +487,47 @@ mod tests {
             "대조군이 무효입니다: 다른 클라이언트에게는 막지 않아야 합니다"
         );
     }
+
+    #[test]
+    /// The operator's zone files rank before the zones downloaded from `rpz_urls`.
+    fn an_rpz_file_ranks_before_a_downloaded_zone() {
+        let file = std::env::temp_dir().join(format!(
+            "onetdns-rpz-order-{}-{}.rpz",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&file, "kept.test CNAME rpz-passthru.\n").unwrap();
+        let mut config = Config::default();
+        config.rpz_files.push(file.clone());
+        let downloaded = ["kept.test CNAME .\nfetched.test CNAME .\n".to_string()];
+        let input = FilterBuildInputs {
+            blocked_services: &[],
+            subscriptions: &[],
+            overlay_block: &[],
+            overlay_allow: &[],
+            refused_domains: &[],
+            rpz_texts: &downloaded,
+            compiled_filter_cache: None,
+            subscription_cache_dir: None,
+            stop: &|| false,
+        };
+        let engine = build_filter_engine_for_config(&config, &input);
+        std::fs::remove_file(&file).unwrap();
+        let engine = engine.unwrap();
+        let client = from_address("192.0.2.1");
+        assert!(
+            matches!(
+                verdict_for(&engine, "kept.test", &client),
+                FilterVerdict::Allow
+            ),
+            "설정 파일의 RPZ 영역이 받아 온 영역보다 앞서야 합니다"
+        );
+        assert!(
+            matches!(
+                verdict_for(&engine, "fetched.test", &client),
+                FilterVerdict::Block(_)
+            ),
+            "대조군이 무효입니다: 받아 온 영역을 읽지 않았습니다"
+        );
+    }
 }

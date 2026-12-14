@@ -64,6 +64,7 @@ fn engine_cache_roundtrip_keeps_noresponse_rules() {
     parts.rpz_ip.push(RpzIpRule::new(
         "192.0.2.0/24".parse().unwrap(),
         FilterVerdict::Drop,
+        0,
     ));
     parts.sources = vec!["quiet.txt".into()];
 
@@ -86,6 +87,35 @@ fn engine_cache_roundtrip_keeps_noresponse_rules() {
         matches!(ask("other.example").verdict, FilterVerdict::Allow),
         "대조군이 무효입니다: 규칙에 없는 이름이 막혔습니다"
     );
+}
+
+#[test]
+/// Without each rule's zone a restarted server would let a later zone's rule win over an earlier
+/// one, and a zone read after the cache would rank with the cached ones.
+fn engine_cache_roundtrip_keeps_rpz_zones() {
+    let mut parts = EngineParts::default();
+    crate::parse_rpz_text(
+        "8.0.0.0.10.rpz-ip CNAME .\n*.ns.example.rpz-nsdname CNAME .\n",
+        &mut parts,
+    );
+    crate::parse_rpz_text(
+        "32.7.0.0.10.rpz-ip CNAME rpz-passthru.\na.ns.example.rpz-nsdname CNAME *.\n",
+        &mut parts,
+    );
+    let encoded = encode_engine_cache(&mut parts, [5; 32]).unwrap();
+    let restored = decode_engine_cache(&encoded, [5; 32]).unwrap();
+    let ip_zones: Vec<u32> = restored.rpz_ip.iter().map(|rule| rule.zone).collect();
+    let name_zones: Vec<u32> = restored.rpz_nsdname.iter().map(|rule| rule.zone).collect();
+    assert_eq!(
+        (ip_zones, name_zones, restored.rpz_zones),
+        (vec![0, 1], vec![0, 1], 2)
+    );
+    let engine = crate::BlockEngine::new(restored, BlockResponse::NxDomain);
+    let ns = [Name::from_str("a.ns.example.").unwrap()];
+    assert!(matches!(
+        engine.rpz_ns_verdict(&Name::from_str("www.example.").unwrap(), &ns, &[], []),
+        Some(FilterVerdict::Block(BlockResponse::NxDomain))
+    ));
 }
 
 #[test]
@@ -192,6 +222,7 @@ fn streaming_cache_is_byte_identical_to_the_in_memory_encoder() {
                 v4: Some("192.0.2.1".parse().unwrap()),
                 v6: Some("2001:db8::1".parse().unwrap()),
             }),
+            0,
         ));
         parts.sources = vec!["block.txt".into(), "allow.txt".into()];
         parts
@@ -345,10 +376,11 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     parts.rpz_client_ip.push(RpzIpRule::new(
         "127.0.0.0/8".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::Refused),
+        0,
     ));
     parts
         .rpz_nsdname
-        .push(RpzNameRule::new("ns.example", true, FilterVerdict::Allow).unwrap());
+        .push(RpzNameRule::new("ns.example", true, FilterVerdict::Allow, 0).unwrap());
     parts.report.unsupported_modifier.insert("foo".into(), 2);
     let ip = |text: &str| RewriteTarget::ip(text.parse::<std::net::IpAddr>().unwrap());
     parts.rewrites.add_rule("rule.example", ip("192.0.2.2"));
@@ -509,10 +541,11 @@ fn cache_decoder_never_panics_on_resealed_mutations() {
     parts.rpz_client_ip.push(RpzIpRule::new(
         "127.0.0.0/8".parse().unwrap(),
         FilterVerdict::Block(BlockResponse::Refused),
+        0,
     ));
     parts
         .rpz_nsdname
-        .push(RpzNameRule::new("ns.example", false, FilterVerdict::Allow).unwrap());
+        .push(RpzNameRule::new("ns.example", false, FilterVerdict::Allow, 0).unwrap());
     crate::parse_rpz_text(
         "rpz.example CNAME .\n*.rpz.example A 192.0.2.9\nok.rpz.example CNAME rpz-passthru.\n",
         &mut parts,

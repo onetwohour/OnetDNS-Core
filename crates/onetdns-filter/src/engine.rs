@@ -144,10 +144,9 @@ impl BlockEngine {
             .map(|r| r.regex.as_deref().and_then(compile_isolated))
             .collect();
         let client_rule_index = ClientRuleIndex::new(&parts.client_rules);
-        let nets = |rules: &[RpzIpRule]| NetIndex::new(rules.iter().map(|rule| &rule.net));
-        let rpz_client_ip_nets = nets(&parts.rpz_client_ip);
-        let rpz_ip_nets = nets(&parts.rpz_ip);
-        let rpz_nsip_nets = nets(&parts.rpz_nsip);
+        let rpz_client_ip_nets = rpz::net_index(&parts.rpz_client_ip);
+        let rpz_ip_nets = rpz::net_index(&parts.rpz_ip);
+        let rpz_nsip_nets = rpz::net_index(&parts.rpz_nsip);
         let rpz_nsdname = NsdnameIndex::new(&parts.rpz_nsdname);
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Self {

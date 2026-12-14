@@ -80,6 +80,10 @@ pub struct EngineParts {
     /// Matched on those nameservers' addresses.
     pub rpz_nsip: Vec<RpzIpRule>,
 
+    /// RPZ zones read so far. Each rule keeps the number of its zone, and of the rules that match,
+    /// RPZ takes those of the zone read first.
+    pub(crate) rpz_zones: u32,
+
     pub report: FilterLoadReport,
 
     /// The lists this engine was built from.

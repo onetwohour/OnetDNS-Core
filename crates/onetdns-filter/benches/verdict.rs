@@ -169,6 +169,7 @@ fn main() {
                     &format!("ns{i}.bad.example"),
                     true,
                     FilterVerdict::Block(BlockResponse::NxDomain),
+                    0,
                 )
             })
             .collect();

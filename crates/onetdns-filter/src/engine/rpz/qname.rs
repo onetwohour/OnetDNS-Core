@@ -8,7 +8,7 @@ use onetdns_core::{BlockResponse, FilterVerdict, MatchStage, RewriteTarget};
 use onetdns_proto::wire::MAX_DNS_WIRE_LEN;
 
 use crate::engine::domain_set::DomainSet;
-use crate::engine::name::normalize_str;
+use crate::engine::name::{normalize_str, suffixes};
 
 /// The most local data records one owner keeps: what one message can carry, at 16 bytes for an A
 /// record with its owner compressed to a pointer, after the 12-byte header.
@@ -18,13 +18,14 @@ const MAX_OWNER_RECORDS: usize = (MAX_DNS_WIRE_LEN - 12) / 16;
 const ROOT_WILDCARD: &str = "*";
 
 /// RPZ QNAME triggers. They are kept apart from list rules because RPZ gives a name one trigger:
-/// the owner equal to it, else the nearest `*.` owner above it. The engine takes that trigger's
-/// action at the stage of a list rule with the same action, as it does for a local zone.
+/// in the first zone that has one, the owner equal to it, else the nearest `*.` owner above it.
+/// The engine takes that trigger's action at the stage of a list rule with the same action, as it
+/// does for a local zone.
 #[derive(Debug, Default)]
 pub struct RpzQnames {
-    /// While loading: each owner's action, keyed by the owner and whether it began with `*.`. The
-    /// `*` owner right below the apex is `*.` over the root, so its owner is empty.
-    pending: HashMap<(Box<str>, bool), FilterVerdict>,
+    /// While loading: each owner's zone and action, keyed by the owner and whether it began with
+    /// `*.`. The `*` owner right below the apex is `*.` over the root, so its owner is empty.
+    pending: HashMap<(Box<str>, bool), (u32, FilterVerdict)>,
     /// Owners; each keeps as its source the position of its action in `actions`.
     exact: DomainSet,
     /// `*.D` owners as the suffix D, looked up with the parent of the query name so that D itself
@@ -63,27 +64,40 @@ fn stage_of(verdict: &FilterVerdict) -> MatchStage {
 }
 
 impl RpzQnames {
-    /// A later trigger on an owner replaces the earlier one, except that local data records on one
-    /// owner add up to one answer.
-    pub(crate) fn insert(&mut self, owner: &str, subdomains: bool, verdict: FilterVerdict) {
+    /// Of the triggers on one owner, the first zone's stays. In one zone a later trigger replaces
+    /// the earlier one, except that local data records on one owner add up to one answer.
+    pub(crate) fn insert(
+        &mut self,
+        owner: &str,
+        subdomains: bool,
+        verdict: FilterVerdict,
+        zone: u32,
+    ) {
         self.thaw();
         match self
             .pending
             .entry((normalize_str(owner).into_boxed_str(), subdomains))
         {
             Entry::Vacant(slot) => {
-                slot.insert(verdict);
+                slot.insert((zone, verdict));
             }
-            Entry::Occupied(mut slot) => match (slot.get_mut(), verdict) {
-                (
-                    FilterVerdict::Rewrite(RewriteTarget::Records(kept)),
-                    FilterVerdict::Rewrite(RewriteTarget::Records(more)),
-                ) => {
-                    let room = MAX_OWNER_RECORDS.saturating_sub(kept.len());
-                    kept.extend(more.into_iter().take(room));
+            Entry::Occupied(mut slot) => {
+                let (kept_zone, kept) = slot.get_mut();
+                if zone < *kept_zone {
+                    (*kept_zone, *kept) = (zone, verdict);
+                } else if zone == *kept_zone {
+                    match (kept, verdict) {
+                        (
+                            FilterVerdict::Rewrite(RewriteTarget::Records(kept)),
+                            FilterVerdict::Rewrite(RewriteTarget::Records(more)),
+                        ) => {
+                            let room = MAX_OWNER_RECORDS.saturating_sub(kept.len());
+                            kept.extend(more.into_iter().take(room));
+                        }
+                        (kept, verdict) => *kept = verdict,
+                    }
                 }
-                (kept, verdict) => *kept = verdict,
-            },
+            }
         }
     }
 
@@ -98,16 +112,18 @@ impl RpzQnames {
             + usize::from(self.root_wildcard.is_some())
     }
 
-    /// Freezes the triggers loaded so far into the sets.
+    /// Freezes the triggers loaded so far into the sets, which then give each name the trigger RPZ
+    /// takes for it.
     pub(crate) fn finalize(&mut self) {
         if self.pending.is_empty() {
             return;
         }
+        self.drop_covered();
         let mut triggers: Vec<_> = self.pending.drain().collect();
         triggers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         // Triggers that block or allow alike share one position; each local data answer has its own.
         let mut shared: Vec<u32> = Vec::new();
-        for ((owner, subdomains), verdict) in triggers {
+        for ((owner, subdomains), (_, verdict)) in triggers {
             let same = |&at: &u32| match (&self.actions[at as usize], &verdict) {
                 (FilterVerdict::Allow, FilterVerdict::Allow)
                 | (FilterVerdict::Drop, FilterVerdict::Drop) => true,
@@ -138,8 +154,41 @@ impl RpzQnames {
             .expect("each trigger points at the action pushed for it");
     }
 
+    /// Drops the triggers that a `*.` owner of an earlier zone covers entirely: the owners below it
+    /// and the `*.` owners below it. RPZ never takes them, since it takes the first zone's trigger.
+    fn drop_covered(&mut self) {
+        let (first, last) = self
+            .pending
+            .values()
+            .fold((u32::MAX, 0), |(first, last), &(zone, _)| {
+                (first.min(zone), last.max(zone))
+            });
+        if first == last {
+            return;
+        }
+        let covered: Vec<(Box<str>, bool)> = {
+            let wildcards: HashMap<&str, u32> = self
+                .pending
+                .iter()
+                .filter(|((_, subdomains), _)| *subdomains)
+                .map(|((owner, _), &(zone, _))| (&**owner, zone))
+                .collect();
+            self.pending
+                .iter()
+                .filter(|((owner, _), &(zone, _))| {
+                    above(owner).any(|name| wildcards.get(name).is_some_and(|&other| other < zone))
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        for key in &covered {
+            self.pending.remove(key);
+        }
+    }
+
     /// Moves frozen triggers back into `pending`, so that a trigger inserted after freezing still
-    /// replaces or joins one on the same owner.
+    /// meets those on its owner and above it. They came from zones read before it, so they take
+    /// the first zone's number.
     fn thaw(&mut self) {
         if self.actions.is_empty() {
             return;
@@ -148,13 +197,15 @@ impl RpzQnames {
         for (set, subdomains) in [(&mut self.exact, false), (&mut self.wildcard, true)] {
             let (exact, suffixes) = set.take_tables();
             for (owner, at) in exact.iter().chain(suffixes.iter()) {
-                self.pending
-                    .insert((owner.into(), subdomains), actions[at as usize].clone());
+                self.pending.insert(
+                    (owner.into(), subdomains),
+                    (0, actions[at as usize].clone()),
+                );
             }
         }
         if let Some(at) = self.root_wildcard.take() {
             self.pending
-                .insert(("".into(), true), actions[at as usize].clone());
+                .insert(("".into(), true), (0, actions[at as usize].clone()));
         }
     }
 
@@ -288,6 +339,13 @@ impl RpzQnames {
     pub(crate) fn allow_count(&self) -> usize {
         self.allows
     }
+}
+
+/// The names above a normalized `name`, nearest first, ending with the root, which is empty.
+fn above(name: &str) -> impl Iterator<Item = &str> {
+    suffixes(name)
+        .skip(1)
+        .chain((!name.is_empty()).then_some(""))
 }
 
 #[cfg(test)]

@@ -49,9 +49,11 @@ The filter evaluates matching rules in the following priority order:
 
 Rules are resolved by these stages rather than by their order in the TOML file. To diagnose a conflict, inspect the matched stage and rule in Query log.
 
-Among RPZ rules, a query name matches at most one: the owner equal to the name, or else the nearest `*.` owner above it. `*.example.com` covers the names under `example.com` but not `example.com` itself. That rule's action applies at the stage of a rule with the same answer, so an RPZ passthru beats a general block rule and a general allow rule beats an RPZ block.
+Among RPZ rules, a query name matches at most one. It comes from the first zone with a rule for the name, where zones rank in the order of `rpz_files` and then of `rpz_urls`. In that zone, the owner equal to the name wins, or else the nearest `*.` owner above it. `*.example.com` covers the names under `example.com` but not `example.com` itself. That rule's action applies at the stage of a rule with the same answer, so an RPZ passthru beats a general block rule and a general allow rule beats an RPZ block.
 
-RPZ also ranks its rule kinds: a rule on the client address or on the query name comes before a rule on an answer address or on the name servers. A name with an RPZ rule, such as an `rpz-passthru`, is therefore not checked against address and name server rules, and neither is a client with an RPZ client-address rule or `disable_filtering`. Name server rules are applied during recursive resolution, below the response cache, where the client is unknown, so the client exemptions do not cover them.
+Rules on addresses and name servers follow the same zone order. Within the zone, the longest prefix wins for an address, and for a name server name the equal owner, or else the nearest `*.` owner.
+
+RPZ also ranks its rule kinds, and the kind comes before the zone: a rule on the client address or on the query name comes before a rule on an answer address or on the name servers, even from a later zone. A name with an RPZ rule, such as an `rpz-passthru`, is therefore not checked against address and name server rules, and neither is a client with an RPZ client-address rule or `disable_filtering`. The RPZ draft ranks zones first, but that would mean resolving names that a query-name rule blocks, to check their answers against earlier zones. Name server rules are applied during recursive resolution, below the response cache, where the client is unknown, so the client exemptions do not cover them.
 
 ## Blocking response versus rule match
 

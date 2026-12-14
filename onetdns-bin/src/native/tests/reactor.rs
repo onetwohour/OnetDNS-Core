@@ -146,6 +146,7 @@ fn reactor_lane_defers_closed_gate_and_ns_rpz_to_sync_path() {
             "evil-ns.example",
             true,
             FilterVerdict::Block(BlockResponse::NxDomain),
+            0,
         )
         .unwrap(),
     );
@@ -335,6 +336,7 @@ fn reactor_submit_charges_rate_limit_once_across_fallback() {
             "evil-ns.example",
             true,
             FilterVerdict::Block(BlockResponse::NxDomain),
+            0,
         )
         .unwrap(),
     );
