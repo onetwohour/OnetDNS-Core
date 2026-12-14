@@ -203,6 +203,26 @@ fn control_listen_without_token_is_not_an_advisory() {
 }
 
 #[test]
+/// Plain HTTP carries the token in the clear, and nothing past validation checks the address again.
+fn plain_http_control_listens_only_on_loopback() {
+    let listening_on = |addr: &str| Config {
+        control_listen: Some(addr.parse().unwrap()),
+        ..Config::default()
+    };
+    for addr in ["127.0.0.1:8553", "127.0.0.2:8553", "[::1]:8553"] {
+        assert!(listening_on(addr).validate().is_ok(), "{addr}");
+    }
+    for addr in [
+        "0.0.0.0:8553",
+        "[::]:8553",
+        "192.0.2.1:8553",
+        "[::ffff:127.0.0.1]:8553",
+    ] {
+        assert!(listening_on(addr).validate().is_err(), "{addr}");
+    }
+}
+
+#[test]
 fn control_token_below_min_length_rejected() {
     let mut cfg = Config {
         control_listen: Some("127.0.0.1:8553".parse().unwrap()),

@@ -222,9 +222,6 @@ fn open_control_listener(
     if jobs.lock().contains(&key) {
         return Ok(());
     }
-    if matches!(kind, ControlListener::Http) && !addr.ip().is_loopback() {
-        onetdns_core::warn!(event = "control.non_loopback_bind", %addr, "Management API is listening on a non-loopback address; check your firewall and access control");
-    }
     let listener = match reuse_control_listener(slot, addr) {
         Some(listener) => listener,
         None => onetdns_core::listen::tcp(addr).map_err(|error| {
