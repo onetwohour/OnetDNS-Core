@@ -17,8 +17,8 @@ use crate::config::edit::{
 };
 use crate::config::keys;
 use crate::config::{
-    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, ConfigWriteGuard,
-    HotConfigApply,
+    apply_config_edit_smart_locked, changed_config_keys, config_write_lock, ConfigApplyMode,
+    ConfigWriteGuard, EditOrigin, HotConfigApply,
 };
 use crate::generation::ConfigTextSlot;
 
@@ -143,6 +143,7 @@ impl RaftApplyContext {
             &self.applied,
             &generation.reload,
             &generation.hot_apply,
+            EditOrigin::Cluster,
             |current: &str| {
                 let agreed = self.state.lock_recover();
                 let keys = changed_config_keys(before, after.unwrap_or(current))?;
@@ -157,10 +158,19 @@ impl RaftApplyContext {
                     .collect();
                 copy_config_keys(&raft_patch_edit(current, &patch)?, before, &own)
             },
-        )
-        .map(|_| ());
+        );
         *self.prev.lock_recover() = previous_slot;
-        result
+        match result {
+            Ok(result) => match result.mode {
+                ConfigApplyMode::NotRunning(error) => Err(format!(
+                    "This node could not run the reverted configuration, so the change keeps serving here: {error}"
+                )),
+                _ => Ok(()),
+            },
+            Err(error) => Err(format!(
+                "Reverting this node's configuration file also failed: {error}"
+            )),
+        }
     }
 
     /// The file and the state change under one config write lock, so a revert never sees one
@@ -613,9 +623,7 @@ pub(crate) fn cluster_routed_write(
     };
     let message = match context.revert_request(&before, after.as_deref().ok(), previous_slot) {
         Ok(()) => message,
-        Err(error) => {
-            format!("{message}. Reverting this node's configuration file also failed: {error}")
-        }
+        Err(error) => format!("{message}. {error}"),
     };
     onetdns_core::warn!(
         event = "raft.write_rejected",
@@ -988,15 +996,24 @@ fn apply_raft_patch_locked(
         &context.applied,
         &generation.reload,
         &generation.hot_apply,
+        EditOrigin::Cluster,
         |text: &str| raft_patch_edit(text, patch),
     )?
     .mode;
-    onetdns_core::info!(
-        event = "raft.config_applied",
-        keys = patch.len(),
-        mode = mode.as_str(),
-        "Applied configuration replicated through Raft"
-    );
+    match mode {
+        ConfigApplyMode::NotRunning(error) => onetdns_core::error!(
+            event = "raft.config_not_running",
+            keys = patch.len(),
+            %error,
+            "Saved configuration replicated through Raft, but this node could not run it; the configuration that ran last keeps serving"
+        ),
+        mode => onetdns_core::info!(
+            event = "raft.config_applied",
+            keys = patch.len(),
+            mode = mode.as_str(),
+            "Applied configuration replicated through Raft"
+        ),
+    }
     Ok(())
 }
 

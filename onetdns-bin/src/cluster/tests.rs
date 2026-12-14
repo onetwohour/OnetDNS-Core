@@ -449,6 +449,83 @@ fn raft_config_patch_uses_hot_apply_without_restart() {
 }
 
 #[test]
+/// Refusing a committed entry would stop Raft on this node, and every restart would stop at the
+/// same entry.
+fn a_committed_change_this_node_cannot_run_is_saved() {
+    let name = format!("{}-{}", std::process::id(), onetdns_core::unix_now());
+    let file_path = std::env::temp_dir().join(format!("onetdns-raft-unrunnable-{name}.toml"));
+    // This node's own anchor file is gone, which fails the runtime check for any change.
+    let anchor = std::env::temp_dir().join(format!("onetdns-raft-no-anchor-{name}.txt"));
+    let original = format!("dnssec_anchor_file = '{}'\n", anchor.display());
+    std::fs::write(&file_path, &original).unwrap();
+    let applied = Arc::new(Mutex::new(None));
+    let reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let context = RaftApplyContext::new(
+        Some(file_path.clone()),
+        Arc::new(Mutex::new(None)),
+        applied.clone(),
+        RaftGenerationApply {
+            reload: reload.clone(),
+            hot_apply: Arc::new(|_, _| Err("could not build the new chain".to_string())),
+        },
+        RaftConfigSnapshot::default(),
+    );
+
+    let result = context.apply_command(br#"{"patch":{"blocked_response_ttl":11}}"#);
+    let text = std::fs::read_to_string(&file_path).unwrap();
+    std::fs::remove_file(&file_path).unwrap();
+    assert!(
+        result.is_ok(),
+        "실행하지 못하는 항목도 받아들여야 합니다: {result:?}"
+    );
+    assert_eq!(
+        text,
+        format!("{original}blocked_response_ttl = 11\n"),
+        "합의한 값을 파일에 저장해야 합니다"
+    );
+    assert!(context
+        .state
+        .lock()
+        .unwrap()
+        .values
+        .contains_key("blocked_response_ttl"));
+    assert!(
+        applied.lock().unwrap().is_none(),
+        "실행하지 못한 설정을 실행 중인 설정으로 기록했습니다"
+    );
+    assert!(!reload.load(std::sync::atomic::Ordering::Acquire));
+}
+
+#[test]
+/// The file still goes back to what the cluster agreed on, and the client hears that the change it
+/// asked for keeps serving here.
+fn a_revert_this_node_cannot_run_is_saved_and_reported() {
+    let file_path = std::env::temp_dir().join(format!(
+        "onetdns-raft-revert-unrunnable-{}-{}.toml",
+        std::process::id(),
+        onetdns_core::unix_now()
+    ));
+    std::fs::write(&file_path, "blocked_response_ttl = 20\n").unwrap();
+    let context = RaftApplyContext::new(
+        Some(file_path.clone()),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
+        RaftGenerationApply {
+            reload: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            hot_apply: Arc::new(|_, _| Err("the listener is gone".to_string())),
+        },
+        RaftConfigSnapshot::default(),
+    );
+
+    let result = context.revert_request("blocked_response_ttl = 10\n", None, None);
+    let text = std::fs::read_to_string(&file_path).unwrap();
+    std::fs::remove_file(&file_path).unwrap();
+    let error = result.expect_err("실행하지 못한 되돌림을 알려야 합니다");
+    assert!(error.contains("keeps serving here"), "{error}");
+    assert_eq!(text, "blocked_response_ttl = 10\n");
+}
+
+#[test]
 fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
     use onetdns_core::json::Json;
     let file_path = std::env::temp_dir().join(format!(

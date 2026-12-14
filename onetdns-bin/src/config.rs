@@ -180,25 +180,29 @@ pub(crate) type FilterRebuild =
 pub(crate) type HotConfigApply =
     Arc<dyn Fn(&Config, &[String]) -> Result<(bool, Vec<String>), String> + Send + Sync + 'static>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ConfigApplyMode {
     NoChange,
     /// Swapped in without a restart.
     HotReload,
     /// Needs a restart.
     ServiceRestart,
+    /// Saved, but this node could not run it for the reason given; the configuration that ran
+    /// last keeps serving.
+    NotRunning(String),
 }
 
 impl ConfigApplyMode {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Self::NoChange => "no_change",
             Self::HotReload => "hot_reload",
             Self::ServiceRestart => "service_restart",
+            Self::NotRunning(_) => "not_running",
         }
     }
 
-    pub(crate) fn restart_required(self) -> bool {
+    pub(crate) fn restart_required(&self) -> bool {
         matches!(self, Self::ServiceRestart)
     }
 }
@@ -239,6 +243,18 @@ pub(crate) fn changed_config_keys(current: &str, proposed: &str) -> Result<Vec<S
     Ok(keys)
 }
 
+/// Who asked for a config edit, which decides what may refuse it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditOrigin {
+    /// A request to this node, refused unless this machine can run the result.
+    Request,
+    /// The state the cluster agreed on: an entry it committed, or a request it did not take being
+    /// undone. Refusing a committed entry would stop Raft here, and every restart would stop at the
+    /// same entry, so a node that cannot run it still saves it and keeps serving the configuration
+    /// that ran last.
+    Cluster,
+}
+
 /// Swaps in or restarts, depending only on what changed.
 pub(crate) fn apply_config_edit_smart(
     path: &Option<std::path::PathBuf>,
@@ -249,7 +265,15 @@ pub(crate) fn apply_config_edit_smart(
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<ConfigApplyResult, String> {
     let _write_guard = config_write_lock().lock();
-    apply_config_edit_smart_locked(path, prev, applied, reload, hot_apply, edit)
+    apply_config_edit_smart_locked(
+        path,
+        prev,
+        applied,
+        reload,
+        hot_apply,
+        EditOrigin::Request,
+        edit,
+    )
 }
 
 /// With the config write lock already held.
@@ -259,6 +283,7 @@ pub(crate) fn apply_config_edit_smart_locked(
     applied: &ConfigTextSlot,
     reload: &Arc<std::sync::atomic::AtomicBool>,
     hot_apply: &HotConfigApply,
+    origin: EditOrigin,
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<ConfigApplyResult, String> {
     use onetdns_core::MutexExt;
@@ -283,8 +308,10 @@ pub(crate) fn apply_config_edit_smart_locked(
     }
     // Same check as the validate API; letting it through would save a config the server cannot
     // start with after the next restart.
-    runtime_preflight(&new_cfg)
-        .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
+    if origin == EditOrigin::Request {
+        runtime_preflight(&new_cfg)
+            .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
+    }
 
     write_config_text(p, &new_text, &current)?;
     let (mode, effective_changed) = match hot_apply(&new_cfg, &changed) {
@@ -293,6 +320,9 @@ pub(crate) fn apply_config_edit_smart_locked(
             reload.store(true, Ordering::Release);
             crate::threads::wake(reload);
             (ConfigApplyMode::ServiceRestart, effective_changed)
+        }
+        Err(error) if origin == EditOrigin::Cluster => {
+            (ConfigApplyMode::NotRunning(error), changed)
         }
         Err(error) => {
             let restore = atomic_write(p, current.as_bytes())
@@ -680,6 +710,32 @@ mod tests {
         let error = result.expect_err("원격 PostgreSQL 주소는 거절해야 합니다");
         assert!(error.contains("zones_postgres"), "{error}");
         assert_eq!(written, original);
+    }
+
+    #[test]
+    /// Unlike a change the cluster agreed on, a request this node cannot run is refused whole.
+    fn a_requested_change_this_node_cannot_run_is_refused() {
+        let path = std::env::temp_dir().join(format!(
+            "onetdns-unrunnable-edit-{}-{}.toml",
+            std::process::id(),
+            onetdns_core::unix_now()
+        ));
+        let original = "blocked_response_ttl = 10\n";
+        std::fs::write(&path, original).unwrap();
+        let hot_apply: HotConfigApply = Arc::new(|_, _| Err("could not bind".to_string()));
+        let result = apply_config_edit_smart(
+            &Some(path.clone()),
+            &Arc::new(Mutex::new(None)),
+            &Arc::new(Mutex::new(None)),
+            &Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            &hot_apply,
+            |_| Ok("blocked_response_ttl = 11\n".to_string()),
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let error = result.expect_err("실행하지 못하는 요청은 거절해야 합니다");
+        assert_eq!(error, "could not bind");
+        assert_eq!(written, original, "거절한 요청을 파일에 남겼습니다");
     }
 
     #[test]
