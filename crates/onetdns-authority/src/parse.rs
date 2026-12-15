@@ -5,8 +5,6 @@
 //! not come from this server. It must not panic on any input, and it is one of the panic sweep's
 //! entry points.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-
 use onetdns_core::from_hex;
 use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::{Name, RData, Record, RecordType, Soa};
@@ -119,306 +117,348 @@ const ZONEMD_MIN_DIGEST: usize = 12;
 /// Known types are parsed into structure; unknown types are taken in generic form as uninterpreted
 /// bytes. Everything goes through validate at the end: a value that parses but violates the spec
 /// would otherwise surface only when encoding a response.
-#[expect(clippy::too_many_lines)]
 fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, String> {
-    let need = |n: usize| -> Result<(), String> {
-        if toks.len() < n {
-            Err(format!("{rtype} RDATA is incomplete"))
-        } else {
-            Ok(())
-        }
+    let f = Fields {
+        rtype,
+        toks,
+        origin,
     };
     let rd = match rtype.to_ascii_uppercase().as_str() {
         "A" => {
-            need(1)?;
+            let ([address], _) = f.split()?;
             RData::A(
-                toks[0]
-                    .parse::<Ipv4Addr>()
+                address
+                    .parse()
                     .map_err(|_| "Invalid IPv4 address in A record")?,
             )
         }
         "AAAA" => {
-            need(1)?;
+            let ([address], _) = f.split()?;
             RData::Aaaa(
-                toks[0]
-                    .parse::<Ipv6Addr>()
+                address
+                    .parse()
                     .map_err(|_| "Invalid IPv6 address in AAAA record")?,
             )
         }
-        "NS" => {
-            need(1)?;
-            RData::Ns(parse_name(&toks[0], origin)?)
-        }
-        "CNAME" => {
-            need(1)?;
-            RData::Cname(parse_name(&toks[0], origin)?)
-        }
-        "DNAME" => {
-            need(1)?;
-            RData::Dname(parse_name(&toks[0], origin)?)
-        }
-        "PTR" => {
-            need(1)?;
-            RData::Ptr(parse_name(&toks[0], origin)?)
-        }
-        "MX" => {
-            need(2)?;
-            RData::Mx {
-                preference: toks[0].parse().map_err(|_| "Invalid MX preference")?,
-                exchange: parse_name(&toks[1], origin)?,
-            }
-        }
+        "NS" => RData::Ns(f.first_name()?),
+        "CNAME" => RData::Cname(f.first_name()?),
+        "DNAME" => RData::Dname(f.first_name()?),
+        "PTR" => RData::Ptr(f.first_name()?),
+        "MX" => mx(&f)?,
         "TXT" => RData::Txt(toks.iter().map(|t| unescape_char_string(t)).collect()),
-        "CAA" => {
-            need(3)?;
-            let flags: u8 = toks[0].parse().map_err(|_| "Invalid CAA flags")?;
-            let tag = unescape_char_string(&toks[1]);
-
-            let value = unescape_char_string(&toks[2..].join(" "));
-            RData::Caa {
-                flags,
-                tag: tag.into_boxed_slice(),
-                value: value.into_boxed_slice(),
+        "CAA" => caa(&f)?,
+        "SRV" => srv(&f)?,
+        "SOA" => soa(&f)?,
+        "TLSA" => tlsa(&f)?,
+        "SSHFP" => sshfp(&f)?,
+        "NAPTR" => naptr(&f)?,
+        "URI" => uri(&f)?,
+        "SVCB" => {
+            let (priority, target, params) = service(&f)?;
+            RData::Svcb {
+                priority,
+                target,
+                params,
             }
         }
-        "SRV" => {
-            need(4)?;
-            RData::Srv {
-                priority: toks[0].parse().map_err(|_| "Invalid SRV priority")?,
-                weight: toks[1].parse().map_err(|_| "Invalid SRV weight")?,
-                port: toks[2].parse().map_err(|_| "Invalid SRV port")?,
-                target: parse_name(&toks[3], origin)?,
+        "HTTPS" => {
+            let (priority, target, params) = service(&f)?;
+            RData::Https {
+                priority,
+                target,
+                params,
             }
         }
-        "SOA" => {
-            need(7)?;
-            RData::soa(Soa {
-                mname: parse_name(&toks[0], origin)?,
-                rname: parse_name(&toks[1], origin)?,
-                serial: toks[2].parse().map_err(|_| "Invalid SOA serial")?,
-                refresh: parse_ttl(&toks[3])?,
-                retry: parse_ttl(&toks[4])?,
-                expire: parse_ttl(&toks[5])?,
-                minimum: parse_ttl(&toks[6])?,
-            })
-        }
-        "TLSA" => {
-            need(4)?;
-            RData::Tlsa {
-                usage: toks[0].parse().map_err(|_| "Invalid TLSA usage")?,
-                selector: toks[1].parse().map_err(|_| "Invalid TLSA selector")?,
-                matching: toks[2].parse().map_err(|_| "Invalid TLSA matching type")?,
-                data: from_hex(&toks[3..].join("")).ok_or("Invalid TLSA hex data")?,
-            }
-        }
-        "SSHFP" => {
-            need(3)?;
-            RData::Sshfp {
-                algorithm: toks[0].parse().map_err(|_| "Invalid SSHFP algorithm")?,
-                fp_type: toks[1]
-                    .parse()
-                    .map_err(|_| "Invalid SSHFP fingerprint type")?,
-                fingerprint: from_hex(&toks[2..].join(""))
-                    .ok_or("Invalid SSHFP hex fingerprint")?,
-            }
-        }
-
-        "DNSKEY" | "CDNSKEY" => {
-            need(4)?;
-            let flags: u16 = toks[0]
-                .parse()
-                .map_err(|_| format!("Invalid {rtype} flags"))?;
-            let protocol: u8 = toks[1]
-                .parse()
-                .map_err(|_| format!("Invalid {rtype} protocol"))?;
-            let algorithm: u8 = toks[2]
-                .parse()
-                .map_err(|_| format!("Invalid {rtype} algorithm"))?;
-            let key = base64_decode(&toks[3..].join(""))
-                .ok_or_else(|| format!("{rtype} public key is not valid base64"))?;
-            let mut wire = Vec::with_capacity(4 + key.len());
-            wire.extend_from_slice(&flags.to_be_bytes());
-            wire.push(protocol);
-            wire.push(algorithm);
-            wire.extend_from_slice(&key);
-            RData::Unknown(
-                if rtype.eq_ignore_ascii_case("DNSKEY") {
-                    48
-                } else {
-                    60
-                },
-                wire,
-            )
-        }
-        "RRSIG" => {
-            need(9)?;
-            let covered = rrsig_covered_type(&toks[0])?;
-            let algorithm: u8 = toks[1].parse().map_err(|_| "Invalid RRSIG algorithm")?;
-            let labels: u8 = toks[2].parse().map_err(|_| "Invalid RRSIG label count")?;
-            let original_ttl = parse_ttl(&toks[3])?;
-            let expiration = parse_dnssec_time(&toks[4])?;
-            let inception = parse_dnssec_time(&toks[5])?;
-            let key_tag: u16 = toks[6].parse().map_err(|_| "Invalid RRSIG key tag")?;
-            let signer = parse_name(&toks[7], origin)?;
-            let signature =
-                base64_decode(&toks[8..].join("")).ok_or("RRSIG signature is not valid base64")?;
-            let mut wire = Vec::with_capacity(18 + signature.len());
-            wire.extend_from_slice(&covered.to_be_bytes());
-            wire.push(algorithm);
-            wire.push(labels);
-            wire.extend_from_slice(&original_ttl.to_be_bytes());
-            wire.extend_from_slice(&expiration.to_be_bytes());
-            wire.extend_from_slice(&inception.to_be_bytes());
-            wire.extend_from_slice(&key_tag.to_be_bytes());
-            wire.extend_from_slice(signer.as_uncompressed_wire());
-            wire.extend_from_slice(&signature);
-            RData::Unknown(46, wire)
-        }
-        "NSEC" => {
-            need(1)?;
-            let next = parse_name(&toks[0], origin)?;
-            let mut wire = next.as_uncompressed_wire().to_vec();
-            wire.extend_from_slice(&type_bitmap(&toks[1..])?);
-            RData::Unknown(47, wire)
-        }
-        "NSEC3PARAM" => {
-            need(4)?;
-            let mut wire = nsec3_head(&toks[0], &toks[1], &toks[2], &toks[3], "NSEC3PARAM")?;
-            wire.shrink_to_fit();
-            RData::Unknown(51, wire)
-        }
-        "NSEC3" => {
-            need(5)?;
-            let mut wire = nsec3_head(&toks[0], &toks[1], &toks[2], &toks[3], "NSEC3")?;
-            let next = onetdns_core::from_base32hex(toks[4].as_bytes())
-                .ok_or("NSEC3 next hash is not valid base32hex")?;
-            let len =
-                u8::try_from(next.len()).map_err(|_| "NSEC3 next hash is too long".to_string())?;
-            wire.push(len);
-            wire.extend_from_slice(&next);
-            wire.extend_from_slice(&type_bitmap(&toks[5..])?);
-            RData::Unknown(50, wire)
-        }
-        "DS" | "CDS" => {
-            need(4)?;
-            let key_tag: u16 = toks[0].parse().map_err(|_| "Invalid DS key tag")?;
-            let algorithm: u8 = toks[1].parse().map_err(|_| "Invalid DS algorithm")?;
-            let digest_type: u8 = toks[2].parse().map_err(|_| "Invalid DS digest type")?;
-            let digest = from_hex(&toks[3..].join("")).ok_or("Invalid DS hex digest")?;
-            let mut wire = Vec::with_capacity(4 + digest.len());
-            wire.extend_from_slice(&key_tag.to_be_bytes());
-            wire.push(algorithm);
-            wire.push(digest_type);
-            wire.extend_from_slice(&digest);
-            RData::Unknown(
-                if rtype.eq_ignore_ascii_case("DS") {
-                    43
-                } else {
-                    59
-                },
-                wire,
-            )
-        }
-        "ZONEMD" => {
-            need(4)?;
-            let serial: u32 = toks[0].parse().map_err(|_| "Invalid ZONEMD serial")?;
-            let scheme: u8 = toks[1].parse().map_err(|_| "Invalid ZONEMD scheme")?;
-            let hash_alg: u8 = toks[2]
-                .parse()
-                .map_err(|_| "Invalid ZONEMD hash algorithm")?;
-            let digest = from_hex(&toks[3..].join("")).ok_or("Invalid ZONEMD hex digest")?;
-            if digest.len() < ZONEMD_MIN_DIGEST {
-                return Err(format!(
-                    "ZONEMD digest must be at least {ZONEMD_MIN_DIGEST} bytes"
-                ));
-            }
-            let mut wire = Vec::with_capacity(6 + digest.len());
-            wire.extend_from_slice(&serial.to_be_bytes());
-            wire.push(scheme);
-            wire.push(hash_alg);
-            wire.extend_from_slice(&digest);
-            RData::Unknown(63, wire)
-        }
-        "NAPTR" => {
-            need(6)?;
-            RData::Naptr(Box::new(onetdns_proto::Naptr {
-                order: toks[0].parse().map_err(|_| "Invalid NAPTR order")?,
-                preference: toks[1].parse().map_err(|_| "Invalid NAPTR preference")?,
-                flags: unescape_char_string(&toks[2]),
-                services: unescape_char_string(&toks[3]),
-                regexp: unescape_char_string(&toks[4]),
-                replacement: parse_name(&toks[5], origin)?,
-            }))
-        }
-        "URI" => {
-            need(3)?;
-            RData::Uri {
-                priority: toks[0].parse().map_err(|_| "Invalid URI priority")?,
-                weight: toks[1].parse().map_err(|_| "Invalid URI weight")?,
-                target: unescape_char_string(&toks[2..].join(" ")),
-            }
-        }
-        "SVCB" | "HTTPS" => {
-            need(2)?;
-            let priority: u16 = toks[0].parse().map_err(|_| "Invalid SVCB priority")?;
-            let target = parse_name(&toks[1], origin)?;
-            let mut params = Vec::new();
-            for t in &toks[2..] {
-                let (name, value) = match t.split_once('=') {
-                    Some((name, value)) => (name, Some(value)),
-                    None => (t.as_str(), None),
-                };
-                let (key, wire) = svcb_param(name, value)?;
-                params.push((key, wire.into_boxed_slice()));
-            }
-            params.sort_unstable_by_key(|(key, _)| *key);
-            if rtype.eq_ignore_ascii_case("SVCB") {
-                RData::Svcb {
-                    priority,
-                    target,
-                    params: params.into_boxed_slice(),
-                }
-            } else {
-                RData::Https {
-                    priority,
-                    target,
-                    params: params.into_boxed_slice(),
-                }
-            }
-        }
-        other => {
-            if let Some(num) = other
-                .strip_prefix("TYPE")
-                .and_then(|n| n.parse::<u16>().ok())
-            {
-                if toks.first().map(|t| t.as_str()) == Some("\\#") {
-                    need(2)?;
-                    let len: usize = toks[1]
-                        .parse()
-                        .map_err(|_| "Invalid \\# length".to_string())?;
-                    let hex: String = toks[2..].concat();
-                    let bytes = from_hex(&hex).ok_or("Invalid RFC 3597 hex data")?;
-                    if bytes.len() != len {
-                        return Err(format!(
-                            "\\# length mismatch: declared {len}, actual {}",
-                            bytes.len()
-                        ));
-                    }
-                    RData::Unknown(num, bytes)
-                } else {
-                    return Err(format!(
-                        "TYPE{num} records must use the RFC 3597 \\# format"
-                    ));
-                }
-            } else {
-                return Err(format!("Unsupported record type: {other}"));
-            }
-        }
+        "DNSKEY" => RData::Unknown(48, dnskey(&f)?),
+        "CDNSKEY" => RData::Unknown(60, dnskey(&f)?),
+        "RRSIG" => RData::Unknown(46, rrsig(&f)?),
+        "NSEC" => RData::Unknown(47, nsec(&f)?),
+        "NSEC3" => RData::Unknown(50, nsec3(&f)?),
+        "NSEC3PARAM" => RData::Unknown(51, nsec3param(&f)?),
+        "DS" => RData::Unknown(43, ds(&f)?),
+        "CDS" => RData::Unknown(59, ds(&f)?),
+        "ZONEMD" => RData::Unknown(63, zonemd(&f)?),
+        other => generic(&f, other)?,
     };
-    let _ = RecordType::A;
     rd.validate()
         .map_err(|error| format!("Invalid {rtype} RDATA: {error}"))?;
     Ok(rd)
+}
+
+/// One record's RDATA tokens, and what reading them needs.
+struct Fields<'a> {
+    /// The type as written, for messages.
+    rtype: &'a str,
+    toks: &'a [String],
+    origin: &'a Name,
+}
+
+impl<'a> Fields<'a> {
+    /// The first `N` fields and the tokens after them.
+    fn split<const N: usize>(&self) -> Result<(&'a [String; N], &'a [String]), String> {
+        self.toks
+            .split_first_chunk()
+            .ok_or_else(|| self.incomplete())
+    }
+
+    /// The first `N` fields and the tokens of a last field written across all that follow.
+    fn spanning<const N: usize>(&self) -> Result<(&'a [String; N], &'a [String]), String> {
+        match self.split()? {
+            (_, []) => Err(self.incomplete()),
+            fields => Ok(fields),
+        }
+    }
+
+    fn incomplete(&self) -> String {
+        format!("{} RDATA is incomplete", self.rtype)
+    }
+
+    fn name(&self, tok: &str) -> Result<Name, String> {
+        parse_name(tok, self.origin)
+    }
+
+    fn first_name(&self) -> Result<Name, String> {
+        let ([name], _) = self.split()?;
+        self.name(name)
+    }
+}
+
+fn mx(f: &Fields) -> Result<RData, String> {
+    let ([preference, exchange], _) = f.split()?;
+    Ok(RData::Mx {
+        preference: preference.parse().map_err(|_| "Invalid MX preference")?,
+        exchange: f.name(exchange)?,
+    })
+}
+
+fn caa(f: &Fields) -> Result<RData, String> {
+    let ([flags, tag], value) = f.spanning()?;
+    Ok(RData::Caa {
+        flags: flags.parse().map_err(|_| "Invalid CAA flags")?,
+        tag: unescape_char_string(tag).into_boxed_slice(),
+        value: unescape_char_string(&value.join(" ")).into_boxed_slice(),
+    })
+}
+
+fn srv(f: &Fields) -> Result<RData, String> {
+    let ([priority, weight, port, target], _) = f.split()?;
+    Ok(RData::Srv {
+        priority: priority.parse().map_err(|_| "Invalid SRV priority")?,
+        weight: weight.parse().map_err(|_| "Invalid SRV weight")?,
+        port: port.parse().map_err(|_| "Invalid SRV port")?,
+        target: f.name(target)?,
+    })
+}
+
+fn soa(f: &Fields) -> Result<RData, String> {
+    let ([mname, rname, serial, refresh, retry, expire, minimum], _) = f.split()?;
+    Ok(RData::soa(Soa {
+        mname: f.name(mname)?,
+        rname: f.name(rname)?,
+        serial: serial.parse().map_err(|_| "Invalid SOA serial")?,
+        refresh: parse_ttl(refresh)?,
+        retry: parse_ttl(retry)?,
+        expire: parse_ttl(expire)?,
+        minimum: parse_ttl(minimum)?,
+    }))
+}
+
+fn tlsa(f: &Fields) -> Result<RData, String> {
+    let ([usage, selector, matching], data) = f.spanning()?;
+    Ok(RData::Tlsa {
+        usage: usage.parse().map_err(|_| "Invalid TLSA usage")?,
+        selector: selector.parse().map_err(|_| "Invalid TLSA selector")?,
+        matching: matching.parse().map_err(|_| "Invalid TLSA matching type")?,
+        data: from_hex(&data.join("")).ok_or("Invalid TLSA hex data")?,
+    })
+}
+
+fn sshfp(f: &Fields) -> Result<RData, String> {
+    let ([algorithm, fp_type], fingerprint) = f.spanning()?;
+    Ok(RData::Sshfp {
+        algorithm: algorithm.parse().map_err(|_| "Invalid SSHFP algorithm")?,
+        fp_type: fp_type
+            .parse()
+            .map_err(|_| "Invalid SSHFP fingerprint type")?,
+        fingerprint: from_hex(&fingerprint.join("")).ok_or("Invalid SSHFP hex fingerprint")?,
+    })
+}
+
+fn naptr(f: &Fields) -> Result<RData, String> {
+    let ([order, preference, flags, services, regexp, replacement], _) = f.split()?;
+    Ok(RData::Naptr(Box::new(onetdns_proto::Naptr {
+        order: order.parse().map_err(|_| "Invalid NAPTR order")?,
+        preference: preference.parse().map_err(|_| "Invalid NAPTR preference")?,
+        flags: unescape_char_string(flags),
+        services: unescape_char_string(services),
+        regexp: unescape_char_string(regexp),
+        replacement: f.name(replacement)?,
+    })))
+}
+
+fn uri(f: &Fields) -> Result<RData, String> {
+    let ([priority, weight], target) = f.spanning()?;
+    Ok(RData::Uri {
+        priority: priority.parse().map_err(|_| "Invalid URI priority")?,
+        weight: weight.parse().map_err(|_| "Invalid URI weight")?,
+        target: unescape_char_string(&target.join(" ")),
+    })
+}
+
+/// SVCB and HTTPS: priority, target, and parameters in any order, kept in the key order the wire
+/// form requires.
+fn service(f: &Fields) -> Result<(u16, Name, Box<[(u16, Box<[u8]>)]>), String> {
+    let ([priority, target], written) = f.split()?;
+    let priority: u16 = priority.parse().map_err(|_| "Invalid SVCB priority")?;
+    let target = f.name(target)?;
+    let mut params = Vec::with_capacity(written.len());
+    for param in written {
+        let (name, value) = match param.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (param.as_str(), None),
+        };
+        let (key, wire) = svcb_param(name, value)?;
+        params.push((key, wire.into_boxed_slice()));
+    }
+    params.sort_unstable_by_key(|(key, _)| *key);
+    Ok((priority, target, params.into_boxed_slice()))
+}
+
+/// DNSKEY, and CDNSKEY, which has the same form.
+fn dnskey(f: &Fields) -> Result<Vec<u8>, String> {
+    let rtype = f.rtype;
+    let ([flags, protocol, algorithm], key) = f.spanning()?;
+    let flags: u16 = flags
+        .parse()
+        .map_err(|_| format!("Invalid {rtype} flags"))?;
+    let protocol: u8 = protocol
+        .parse()
+        .map_err(|_| format!("Invalid {rtype} protocol"))?;
+    let algorithm: u8 = algorithm
+        .parse()
+        .map_err(|_| format!("Invalid {rtype} algorithm"))?;
+    let key = base64_decode(&key.join(""))
+        .ok_or_else(|| format!("{rtype} public key is not valid base64"))?;
+    let mut wire = Vec::with_capacity(4 + key.len());
+    wire.extend_from_slice(&flags.to_be_bytes());
+    wire.push(protocol);
+    wire.push(algorithm);
+    wire.extend_from_slice(&key);
+    Ok(wire)
+}
+
+fn rrsig(f: &Fields) -> Result<Vec<u8>, String> {
+    let (
+        [covered, algorithm, labels, original_ttl, expiration, inception, key_tag, signer],
+        signature,
+    ) = f.spanning()?;
+    let covered = rrsig_covered_type(covered)?;
+    let algorithm: u8 = algorithm.parse().map_err(|_| "Invalid RRSIG algorithm")?;
+    let labels: u8 = labels.parse().map_err(|_| "Invalid RRSIG label count")?;
+    let original_ttl = parse_ttl(original_ttl)?;
+    let expiration = parse_dnssec_time(expiration)?;
+    let inception = parse_dnssec_time(inception)?;
+    let key_tag: u16 = key_tag.parse().map_err(|_| "Invalid RRSIG key tag")?;
+    let signer = f.name(signer)?;
+    let signature =
+        base64_decode(&signature.join("")).ok_or("RRSIG signature is not valid base64")?;
+    let signer = signer.as_uncompressed_wire();
+    let mut wire = Vec::with_capacity(18 + signer.len() + signature.len());
+    wire.extend_from_slice(&covered.to_be_bytes());
+    wire.push(algorithm);
+    wire.push(labels);
+    wire.extend_from_slice(&original_ttl.to_be_bytes());
+    wire.extend_from_slice(&expiration.to_be_bytes());
+    wire.extend_from_slice(&inception.to_be_bytes());
+    wire.extend_from_slice(&key_tag.to_be_bytes());
+    wire.extend_from_slice(signer);
+    wire.extend_from_slice(&signature);
+    Ok(wire)
+}
+
+fn nsec(f: &Fields) -> Result<Vec<u8>, String> {
+    let ([next], types) = f.split()?;
+    let mut wire = f.name(next)?.as_uncompressed_wire().to_vec();
+    wire.extend_from_slice(&type_bitmap(types)?);
+    Ok(wire)
+}
+
+fn nsec3(f: &Fields) -> Result<Vec<u8>, String> {
+    let ([hash, flags, iterations, salt, next], types) = f.split()?;
+    let mut wire = nsec3_head(hash, flags, iterations, salt, "NSEC3")?;
+    let next = onetdns_core::from_base32hex(next.as_bytes())
+        .ok_or("NSEC3 next hash is not valid base32hex")?;
+    let len = u8::try_from(next.len()).map_err(|_| "NSEC3 next hash is too long".to_string())?;
+    wire.push(len);
+    wire.extend_from_slice(&next);
+    wire.extend_from_slice(&type_bitmap(types)?);
+    Ok(wire)
+}
+
+fn nsec3param(f: &Fields) -> Result<Vec<u8>, String> {
+    let ([hash, flags, iterations, salt], _) = f.split()?;
+    nsec3_head(hash, flags, iterations, salt, "NSEC3PARAM")
+}
+
+/// DS, and CDS, which has the same form.
+fn ds(f: &Fields) -> Result<Vec<u8>, String> {
+    let ([key_tag, algorithm, digest_type], digest) = f.spanning()?;
+    let key_tag: u16 = key_tag.parse().map_err(|_| "Invalid DS key tag")?;
+    let algorithm: u8 = algorithm.parse().map_err(|_| "Invalid DS algorithm")?;
+    let digest_type: u8 = digest_type.parse().map_err(|_| "Invalid DS digest type")?;
+    let digest = from_hex(&digest.join("")).ok_or("Invalid DS hex digest")?;
+    let mut wire = Vec::with_capacity(4 + digest.len());
+    wire.extend_from_slice(&key_tag.to_be_bytes());
+    wire.push(algorithm);
+    wire.push(digest_type);
+    wire.extend_from_slice(&digest);
+    Ok(wire)
+}
+
+fn zonemd(f: &Fields) -> Result<Vec<u8>, String> {
+    let ([serial, scheme, hash_alg], digest) = f.spanning()?;
+    let serial: u32 = serial.parse().map_err(|_| "Invalid ZONEMD serial")?;
+    let scheme: u8 = scheme.parse().map_err(|_| "Invalid ZONEMD scheme")?;
+    let hash_alg: u8 = hash_alg
+        .parse()
+        .map_err(|_| "Invalid ZONEMD hash algorithm")?;
+    let digest = from_hex(&digest.join("")).ok_or("Invalid ZONEMD hex digest")?;
+    if digest.len() < ZONEMD_MIN_DIGEST {
+        return Err(format!(
+            "ZONEMD digest must be at least {ZONEMD_MIN_DIGEST} bytes"
+        ));
+    }
+    let mut wire = Vec::with_capacity(6 + digest.len());
+    wire.extend_from_slice(&serial.to_be_bytes());
+    wire.push(scheme);
+    wire.push(hash_alg);
+    wire.extend_from_slice(&digest);
+    Ok(wire)
+}
+
+/// RFC 3597 form, `\# <length> <hex>`, for a type known only by number.
+fn generic(f: &Fields, upper: &str) -> Result<RData, String> {
+    let Some(code) = upper
+        .strip_prefix("TYPE")
+        .and_then(|n| n.parse::<u16>().ok())
+    else {
+        return Err(format!("Unsupported record type: {upper}"));
+    };
+    if f.toks.first().map(String::as_str) != Some("\\#") {
+        return Err(format!(
+            "TYPE{code} records must use the RFC 3597 \\# format"
+        ));
+    }
+    let ([_, len], hex) = f.split()?;
+    let len: usize = len.parse().map_err(|_| "Invalid \\# length".to_string())?;
+    let bytes = from_hex(&hex.concat()).ok_or("Invalid RFC 3597 hex data")?;
+    if bytes.len() != len {
+        return Err(format!(
+            "\\# length mismatch: declared {len}, actual {}",
+            bytes.len()
+        ));
+    }
+    Ok(RData::Unknown(code, bytes))
 }
 
 /// @ is the origin, a trailing dot means absolute, and anything else gets the origin appended.
