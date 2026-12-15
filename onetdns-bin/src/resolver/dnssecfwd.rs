@@ -17,6 +17,7 @@ use onetdns_proto::alias::{next_alias, Alias, MAX_ALIASES};
 use onetdns_proto::{ede_code, DnsClass, Edns, Message, Name, Record, RecordType, ResponseCode};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const CHAIN_CACHE_ENTRIES: usize = 4096;
 
@@ -94,6 +95,8 @@ pub struct ForwardValidationPolicy {
     pub root_key_sentinel: bool,
     /// NSEC3 proofs with more iterations are not examined.
     pub nsec3_max_iterations: u16,
+    /// How long validating one response may keep asking upstream; recursion gives one query as long.
+    pub time_limit: Duration,
 }
 
 /// What the walk through a response found.
@@ -145,6 +148,8 @@ struct Budget {
     verification: VerificationBudget,
     /// DS and DNSKEY queries left.
     queries: usize,
+    /// No DS or DNSKEY query starts after this.
+    deadline: Instant,
 }
 
 /// The deepest zone a chain walk has entered.
@@ -272,6 +277,7 @@ impl ForwardValidateLayer {
         Budget {
             verification: VerificationBudget::new(),
             queries: self.max_queries,
+            deadline: Instant::now() + self.policy.time_limit,
         }
     }
 
@@ -308,6 +314,14 @@ impl ForwardValidateLayer {
             );
             return None;
         };
+        if Instant::now() >= budget.deadline {
+            onetdns_core::debug!(
+                event = "dnssec.forward_time_budget",
+                name = %name.to_ascii_lower(),
+                "Validating this response has asked upstream for as long as it may"
+            );
+            return None;
+        }
         budget.queries = left;
         let mut query = Message::query(self.query_id(), name.clone(), qtype);
         query.header.checking_disabled = true;

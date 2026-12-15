@@ -66,6 +66,7 @@ fn strict_policy() -> ForwardValidationPolicy {
         insecure_domains: Vec::new(),
         root_key_sentinel: false,
         nsec3_max_iterations: 0,
+        time_limit: Duration::from_secs(onetdns_config::Config::default().query_timeout_secs),
     }
 }
 
@@ -1156,6 +1157,55 @@ fn the_steps_of_an_alias_chain_share_one_query_budget() {
         queries,
         sent(chain.len() - 1),
         "상한에 닿은 뒤에도 상류에 물었습니다"
+    );
+}
+
+/// Otherwise a zone that answers slowly holds a worker for a query timeout per query the budget
+/// allows.
+#[test]
+fn validating_one_response_stops_asking_once_its_time_is_spent() {
+    struct Slow(Arc<SignedTree>);
+    impl Resolver for Slow {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            std::thread::sleep(Duration::from_millis(40));
+            self.0.resolve(request)
+        }
+    }
+    let tree = SignedTree::new();
+    tree.answer(
+        "www.signed.com",
+        RecordType::A,
+        ResponseCode::NoError,
+        SignedTree::signed_rrset(
+            tree.zone("signed.com"),
+            &name("www.signed.com"),
+            RecordType::A,
+        ),
+        Vec::new(),
+    );
+    let ask = |time_limit| {
+        let layer = ForwardValidateLayer::new(
+            Arc::new(Slow(tree.clone())),
+            Arc::new(onetdns_core::SnapshotCell::new(Arc::new(vec![tree
+                .anchor
+                .clone()]))),
+            ForwardValidationPolicy {
+                time_limit,
+                ..strict_policy()
+            },
+        );
+        let outcome = layer.resolve_outcome(&do_query("www.signed.com", RecordType::A));
+        (outcome, tree.take_asked())
+    };
+
+    let (outcome, all) = ask(strict_policy().time_limit);
+    authenticated(outcome);
+    // At 40 ms a query, only the first few of the chain start within 100 ms.
+    let (outcome, asked) = ask(Duration::from_millis(100));
+    assert!(bogus(&outcome), "시간을 다 쓴 검증을 통과시켰습니다");
+    assert!(
+        asked.len() < all.len() && all.starts_with(&asked),
+        "시간을 다 쓴 뒤에도 상류에 물었습니다: {asked:?}"
     );
 }
 

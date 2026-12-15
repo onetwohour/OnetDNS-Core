@@ -863,6 +863,15 @@ mod tests {
             vec![ApplyGroup::Chain, ApplyGroup::Forward]
         );
 
+        let mut validating = plain.clone();
+        validating.dnssec = true;
+        let mut validating_slower = validating.clone();
+        validating_slower.query_timeout_secs = slower.query_timeout_secs;
+        assert_eq!(
+            hot_reload_groups(&validating, &validating_slower, &timeout),
+            vec![ApplyGroup::Chain, ApplyGroup::Forward]
+        );
+
         let mut with_fallback = plain;
         with_fallback.fallback_upstreams = vec!["192.0.2.54".to_string()];
         let mut fallback_parallel = with_fallback.clone();
