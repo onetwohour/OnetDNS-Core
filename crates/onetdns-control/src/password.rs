@@ -7,7 +7,7 @@
 use hmac::{Hmac, Mac};
 use onetdns_core::{from_hex, to_hex, MutexExt};
 use sha2::Sha256;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -19,12 +19,13 @@ const MIN_ITERS: u32 = 100_000;
 const MAX_ITERS: u32 = 1_000_000;
 const SALT_LEN: usize = 16;
 const HLEN: usize = 32;
-/// So login attempts cannot take all CPUs.
-const MAX_CONCURRENT_KDF: usize = 4;
 /// Who holds each slot: a caller's key, or `None` for a caller without one. A key holds one slot
-/// at most, so one caller cannot keep everyone else's password checks waiting.
-static KDF_SLOTS: Mutex<[Option<Option<[u8; 32]>>; MAX_CONCURRENT_KDF]> =
-    Mutex::new([None; MAX_CONCURRENT_KDF]);
+/// at most, so one caller cannot keep everyone else's password checks waiting. One slot per CPU but
+/// one, so login attempts cannot take every CPU from serving.
+static KDF_SLOTS: LazyLock<Mutex<Box<[Option<Option<[u8; 32]>>]>>> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    Mutex::new(vec![None; cpus.saturating_sub(1).max(1)].into_boxed_slice())
+});
 
 /// One KDF slot, held until dropped.
 pub(crate) struct KdfSlot(usize);
