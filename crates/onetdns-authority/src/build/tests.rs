@@ -19,11 +19,8 @@ fn a_zone_refuses_meta_types_and_keeps_private_use_data() {
     ] {
         let error = parse_zone(&format!("{head}{line}\n"), "meta.test")
             .err()
-            .unwrap_or_else(|| panic!("{line} 가 든 영역이 읽혔습니다"));
-        assert!(
-            error.contains("not data a zone can hold"),
-            "{line}: {error}"
-        );
+            .unwrap_or_else(|| panic!("데이터 타입이 아닌 레코드가 든 영역이 읽혔습니다: {line}"));
+        assert!(error.contains("is not a data type"), "{line}: {error}");
     }
     parse_zone(&format!("{head}x TYPE65280 \\# 1 00\n"), "meta.test")
         .expect("사설 용도 타입은 데이터입니다");

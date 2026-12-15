@@ -68,8 +68,7 @@ impl RecordType {
             .map(|&(code, _)| RecordType(code))
     }
 
-    /// An RFC 6895 data type, one a name can hold; OPT, the query and meta types, and the reserved
-    /// numbers only ever travel in a message.
+    /// An RFC 6895 data type: not OPT, a query or meta type, or a reserved number.
     pub fn is_data(self) -> bool {
         !matches!(self.0, 0 | 41 | 128..=255 | 0xF000..=0xFEFF | 0xFFFF)
     }

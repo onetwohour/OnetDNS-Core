@@ -329,7 +329,7 @@ fn storable(record: &Record) -> Result<(), String> {
     }
     if !record.rtype.is_data() {
         return Err(format!(
-            "Type {} is not data a zone can hold: {}",
+            "TYPE{} is not a data type: {}",
             record.rtype.0,
             record.name.to_ascii_lower()
         ));
