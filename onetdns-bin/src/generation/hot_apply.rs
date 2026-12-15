@@ -176,6 +176,54 @@ struct Prepared {
     notify_targets: Option<NotifyTargets>,
 }
 
+impl Prepared {
+    /// Reopens listening addresses, the cluster and lease sync under `next`.
+    fn reopen_listeners<'a>(
+        &'a self,
+        previous: &'a Config,
+        next: &Config,
+        undo: &mut Undo<'a>,
+    ) -> Result<(), String> {
+        // When sharing starts, the dashboard's own listener must close before DoH can bind the
+        // address.
+        let rebind_first = next
+            .shared_dashboard_addr()
+            .is_some_and(|addr| previous.shared_dashboard_addr() != Some(addr));
+        if let Some(rebind) = self.rebind.as_ref().filter(|_| rebind_first) {
+            undo.push(move || rebind(previous));
+            undo.check(rebind(next))?;
+        }
+        if let Some(sync) = &self.listeners {
+            undo.push(move || sync(previous));
+            undo.check(sync(next))?;
+            onetdns_core::info!(
+                event = "listener.reloaded",
+                plain = next.listen.len(),
+                "Matched listening addresses to the configuration; unchanged addresses stayed up"
+            );
+        }
+        if let Some(restart) = &self.raft {
+            undo.push(move || restart(previous));
+            undo.check(restart(next))?;
+            onetdns_core::info!(
+                event = "cluster.reloaded",
+                raft = next.cluster_raft,
+                peers = next.cluster_raft_peers.len(),
+                "Restarted clustering without stopping DNS"
+            );
+        }
+        if let Some(sync) = &self.lease_sync {
+            undo.push(move || sync(previous));
+            undo.check(sync(next))?;
+        }
+        if let Some(rebind) = self.rebind.as_ref().filter(|_| !rebind_first) {
+            undo.push(move || rebind(previous));
+            undo.check(rebind(next))?;
+        }
+        Ok(())
+    }
+}
+
 /// The query handler state that `publish_native` swaps in.
 struct PreparedNative {
     /// `None` until the query handler exists.
@@ -238,6 +286,50 @@ fn needs_native_state(groups: &[ApplyGroup]) -> bool {
                 | ApplyGroup::BlockTtl
                 | ApplyGroup::LocalTtl
         )
+    })
+}
+
+/// The hook in `slot`, `Some(None)` when `group` did not change, and `None` when it changed before
+/// the hook was set up.
+fn changed_hook<T: Clone>(
+    groups: &[ApplyGroup],
+    group: ApplyGroup,
+    slot: &Mutex<Option<T>>,
+) -> Option<Option<T>> {
+    if !groups.contains(&group) {
+        return Some(None);
+    }
+    slot.lock_recover().clone().map(Some)
+}
+
+/// Features are rebuilt from all of `next` whatever changed, since keys of other groups set them too.
+fn prepare_native(
+    previous: &Config,
+    next: &Config,
+    groups: &[ApplyGroup],
+    state: Option<&NativeHotState>,
+) -> Result<PreparedNative, String> {
+    let features = match state {
+        Some(state) => Some(build_native_features(
+            next,
+            Some((previous, &state.features.load())),
+        )?),
+        None => None,
+    };
+    let policy = if groups.contains(&ApplyGroup::Policy) {
+        Some(Arc::new(build_policy_engine(next)?))
+    } else {
+        None
+    };
+    let views = if groups.contains(&ApplyGroup::Views) {
+        Some(build_views(next)?)
+    } else {
+        None
+    };
+    Ok(PreparedNative {
+        features,
+        policy,
+        views,
     })
 }
 
@@ -320,7 +412,6 @@ impl HotApplyDeps {
 
     /// Builds everything from `next` without touching running state. `None` asks for a restart
     /// because a restart hook is not set up yet.
-    #[expect(clippy::too_many_lines)]
     fn prepare(
         &self,
         previous: &Config,
@@ -328,66 +419,27 @@ impl HotApplyDeps {
         groups: &[ApplyGroup],
         defer_filter: bool,
     ) -> Result<Option<Box<Prepared>>, String> {
-        let HotApplyDeps {
-            restarts:
-                RestartHooks {
-                    chain: chain_rebuild,
-                    lease_sync: lease_sync_restart,
-                    raft: raft_restart,
-                    listeners: listener_sync,
-                    control: control_rebind,
-                    ..
-                },
-            zones:
-                ZoneState {
-                    store: zone_store,
-                    journal: zone_journal,
-                    signers: zone_signers,
-                    catalog_serials,
-                    ..
-                },
-            filters:
-                FilterState {
-                    sub_meta,
-                    rpz_texts,
-                    compiled_filter_cache,
-                    subscription_cache_dir,
-                    ..
-                },
-            forward_stats,
-            native_hot_state,
-            tls_slots,
-            self_signed_tls,
+        let RestartHooks {
+            chain: chain_rebuild,
+            lease_sync: lease_sync_restart,
+            raft: raft_restart,
+            listeners: listener_sync,
+            control: control_rebind,
             ..
-        } = self;
+        } = &self.restarts;
 
-        let native_state = native_hot_state.lock_recover().clone();
+        let native_state = self.native_hot_state.lock_recover().clone();
         if native_state.is_none() && needs_native_state(groups) {
             return Ok(None);
         }
-        let listeners = if groups.contains(&ApplyGroup::Listeners) {
-            let Some(sync) = listener_sync.lock_recover().clone() else {
-                return Ok(None);
-            };
-            Some(sync)
-        } else {
-            None
+        let Some(listeners) = changed_hook(groups, ApplyGroup::Listeners, listener_sync) else {
+            return Ok(None);
         };
-        let raft = if groups.contains(&ApplyGroup::Cluster) {
-            let Some(restart) = raft_restart.lock_recover().clone() else {
-                return Ok(None);
-            };
-            Some(restart)
-        } else {
-            None
+        let Some(raft) = changed_hook(groups, ApplyGroup::Cluster, raft_restart) else {
+            return Ok(None);
         };
-        let chain = if groups.contains(&ApplyGroup::Chain) {
-            let Some(chain) = chain_rebuild.lock_recover().clone() else {
-                return Ok(None);
-            };
-            Some(chain)
-        } else {
-            None
+        let Some(chain) = changed_hook(groups, ApplyGroup::Chain, chain_rebuild) else {
+            return Ok(None);
         };
         // Changing `listen_doh` alone can start or stop sharing.
         let rebind = if next.shared_dashboard_addr() != previous.shared_dashboard_addr()
@@ -416,102 +468,24 @@ impl HotApplyDeps {
         // No slot means no listener uses the certificate yet; opening one later builds it from the
         // config of that time. A config that stops serving TLS may drop the certificate too, and
         // leaves the slots unused.
-        let slots = tls_slots.lock_recover().clone();
+        let slots = self.tls_slots.lock_recover().clone();
         let serves_tls = next.tls_enabled() || next.control_listen_https.is_some();
         let tls = match slots {
-            Some(slots) if groups.contains(&ApplyGroup::Tls) && serves_tls => {
-                Some((TlsSlots::prepare(next, self_signed_tls.as_deref())?, slots))
-            }
+            Some(slots) if groups.contains(&ApplyGroup::Tls) && serves_tls => Some((
+                TlsSlots::prepare(next, self.self_signed_tls.as_deref())?,
+                slots,
+            )),
             _ => None,
         };
-        let filter = if defer_filter {
-            validate_filter_config(next)?;
-            None
-        } else if groups.contains(&ApplyGroup::Filter) {
-            let subscriptions = sub_meta.lock_recover().clone();
-            let rpz_texts_snapshot = rpz_texts.lock_recover().clone();
-            Some(build_filter_engine_for_config(
-                next,
-                &FilterBuildInputs {
-                    blocked_services: &next.blocked_services,
-                    subscriptions: &subscriptions,
-                    overlay_block: &next.block_rules,
-                    overlay_allow: &next.allow_rules,
-                    refused_domains: &next.refused_domains,
-                    rpz_texts: &rpz_texts_snapshot,
-                    compiled_filter_cache: compiled_filter_cache.as_deref(),
-                    subscription_cache_dir: subscription_cache_dir.as_deref(),
-                    stop: &|| false,
-                },
-            )?)
-        } else {
-            None
-        };
-        let forward = if backend_uses_forward(next.backend)
-            && (groups.contains(&ApplyGroup::Forward) || !backend_uses_forward(previous.backend))
-        {
-            let (resolver, stats) = build_forward_backend(next)?;
-            if let Some(previous) = forward_stats.lock_recover().as_ref() {
-                stats.seed(&previous.snapshot());
-            }
-            Some((resolver, stats))
-        } else {
-            None
-        };
-        let features = match &native_state {
-            Some(state) => Some(build_native_features(
-                next,
-                Some((previous, &state.features.load())),
-            )?),
-            None => None,
-        };
-        let policy = if groups.contains(&ApplyGroup::Policy) {
-            Some(Arc::new(build_policy_engine(next)?))
-        } else {
-            None
-        };
-        let views = if groups.contains(&ApplyGroup::Views) {
-            Some(build_views(next)?)
-        } else {
-            None
-        };
+        let filter = self.prepare_filter(next, groups, defer_filter)?;
+        let forward = self.prepare_forward(previous, next, groups)?;
+        let native = prepare_native(previous, next, groups, native_state.as_ref())?;
         let users = if groups.contains(&ApplyGroup::ConsoleAccounts) {
             Some(build_user_creds(next)?)
         } else {
             None
         };
-        let mut notify_targets = None;
-        let authority = if groups.contains(&ApplyGroup::Authority) {
-            let settings = build_authority_settings(next)?;
-            notify_targets = Some(NotifyTargets::from_config(
-                &next.notify,
-                &settings.tsig_keys,
-            )?);
-            // If the store changes before the swap, a dynamic update came in; `run_effects`
-            // rebuilds rather than drop it.
-            let (seen, build) = {
-                let _journals = zone_journal.lock_recover();
-                let seen = zone_store.load_full();
-                let build = build_zone_store(
-                    next,
-                    &settings.tsig_keys,
-                    &settings.zone_signers,
-                    Some(Served {
-                        store: &seen,
-                        signers: &zone_signers.load(),
-                    }),
-                    catalog_serials,
-                )?;
-                (seen, build)
-            };
-            Some(PreparedAuthority {
-                settings,
-                seen,
-                build,
-            })
-        } else {
-            None
-        };
+        let (authority, notify_targets) = self.prepare_authority(next, groups)?.unzip();
         Ok(Some(Box::new(Prepared {
             native_state,
             listeners,
@@ -522,20 +496,116 @@ impl HotApplyDeps {
             tls,
             filter,
             forward,
-            native: PreparedNative {
-                features,
-                policy,
-                views,
-            },
+            native,
             users,
             authority,
             notify_targets,
         })))
     }
 
+    /// `None` when the rules did not change or wait for the deferred build.
+    fn prepare_filter(
+        &self,
+        next: &Config,
+        groups: &[ApplyGroup],
+        defer: bool,
+    ) -> Result<Option<onetdns_filter::BlockEngine>, String> {
+        if defer {
+            validate_filter_config(next)?;
+            return Ok(None);
+        }
+        if !groups.contains(&ApplyGroup::Filter) {
+            return Ok(None);
+        }
+        let FilterState {
+            sub_meta,
+            rpz_texts,
+            compiled_filter_cache,
+            subscription_cache_dir,
+            ..
+        } = &self.filters;
+        let subscriptions = sub_meta.lock_recover().clone();
+        let rpz_texts = rpz_texts.lock_recover().clone();
+        Ok(Some(build_filter_engine_for_config(
+            next,
+            &FilterBuildInputs {
+                blocked_services: &next.blocked_services,
+                subscriptions: &subscriptions,
+                overlay_block: &next.block_rules,
+                overlay_allow: &next.allow_rules,
+                refused_domains: &next.refused_domains,
+                rpz_texts: &rpz_texts,
+                compiled_filter_cache: compiled_filter_cache.as_deref(),
+                subscription_cache_dir: subscription_cache_dir.as_deref(),
+                stop: &|| false,
+            },
+        )?))
+    }
+
+    /// A new forward backend when forwarding starts or its settings change; it keeps counting from
+    /// the running one.
+    fn prepare_forward(
+        &self,
+        previous: &Config,
+        next: &Config,
+        groups: &[ApplyGroup],
+    ) -> Result<Option<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats)>, String> {
+        let rebuilt = backend_uses_forward(next.backend)
+            && (groups.contains(&ApplyGroup::Forward) || !backend_uses_forward(previous.backend));
+        if !rebuilt {
+            return Ok(None);
+        }
+        let (resolver, stats) = build_forward_backend(next)?;
+        if let Some(previous) = self.forward_stats.lock_recover().as_ref() {
+            stats.seed(&previous.snapshot());
+        }
+        Ok(Some((resolver, stats)))
+    }
+
+    /// The zone store and NOTIFY targets of a changed authority config.
+    fn prepare_authority(
+        &self,
+        next: &Config,
+        groups: &[ApplyGroup],
+    ) -> Result<Option<(PreparedAuthority, NotifyTargets)>, String> {
+        if !groups.contains(&ApplyGroup::Authority) {
+            return Ok(None);
+        }
+        let ZoneState {
+            store: zone_store,
+            journal: zone_journal,
+            signers: zone_signers,
+            catalog_serials,
+            ..
+        } = &self.zones;
+        let settings = build_authority_settings(next)?;
+        let notify_targets = NotifyTargets::from_config(&next.notify, &settings.tsig_keys)?;
+        // If the store changes before the swap, a dynamic update came in; `run_effects` rebuilds
+        // rather than drop it.
+        let _journals = zone_journal.lock_recover();
+        let seen = zone_store.load_full();
+        let build = build_zone_store(
+            next,
+            &settings.tsig_keys,
+            &settings.zone_signers,
+            Some(Served {
+                store: &seen,
+                signers: &zone_signers.load(),
+            }),
+            catalog_serials,
+        )?;
+        Ok(Some((
+            PreparedAuthority {
+                settings,
+                seen,
+                build,
+            },
+            notify_targets,
+        )))
+    }
+
     /// Restarts work under `next` and undoes what already restarted if any of it fails. The zone
     /// store is swapped here because zone watchers and secondaries start against the new store.
-    #[expect(clippy::too_many_lines)]
     fn run_effects(
         &self,
         previous: &Config,
@@ -544,24 +614,7 @@ impl HotApplyDeps {
         prepared: &mut Prepared,
     ) -> Result<Effects, String> {
         let HotApplyDeps {
-            restarts:
-                RestartHooks {
-                    zone_transfer: zone_transfer_restart,
-                    zsk_rollover: zsk_rollover_restart,
-                    ..
-                },
-            zones:
-                zones @ ZoneState {
-                    store: zone_store,
-                    journal: zone_journal,
-                    signers: zone_signers,
-                    catalog_serials,
-                    ..
-                },
-            native_hot_state,
             stats,
-            shutdown,
-            threads,
             edge_services,
             dhcp_slot,
             dhcp6_slot,
@@ -569,6 +622,8 @@ impl HotApplyDeps {
             config_path,
             ..
         } = self;
+        let authority = prepared.authority.take();
+        let prepared = &*prepared;
 
         let mut undo = Undo::default();
         let follow_mac = |cfg: &Config| {
@@ -596,42 +651,7 @@ impl HotApplyDeps {
             Some(chain) => Some(undo.check(chain.chain.prepare(&resolver::ChainPlan::new(next)))?),
             None => None,
         };
-        // When sharing starts, the dashboard's own listener must close before DoH can bind the
-        // address.
-        let rebind_first = next
-            .shared_dashboard_addr()
-            .is_some_and(|addr| previous.shared_dashboard_addr() != Some(addr));
-        if let Some(rebind) = prepared.rebind.as_ref().filter(|_| rebind_first) {
-            undo.push(|| rebind(previous));
-            undo.check(rebind(next))?;
-        }
-        if let Some(sync) = &prepared.listeners {
-            undo.push(|| sync(previous));
-            undo.check(sync(next))?;
-            onetdns_core::info!(
-                event = "listener.reloaded",
-                plain = next.listen.len(),
-                "Matched listening addresses to the configuration; unchanged addresses stayed up"
-            );
-        }
-        if let Some(restart) = &prepared.raft {
-            undo.push(|| restart(previous));
-            undo.check(restart(next))?;
-            onetdns_core::info!(
-                event = "cluster.reloaded",
-                raft = next.cluster_raft,
-                peers = next.cluster_raft_peers.len(),
-                "Restarted clustering without stopping DNS"
-            );
-        }
-        if let Some(sync) = &prepared.lease_sync {
-            undo.push(|| sync(previous));
-            undo.check(sync(next))?;
-        }
-        if let Some(rebind) = prepared.rebind.as_ref().filter(|_| !rebind_first) {
-            undo.push(|| rebind(previous));
-            undo.check(rebind(next))?;
-        }
+        prepared.reopen_listeners(previous, next, &mut undo)?;
         if groups.contains(&ApplyGroup::Persistence) {
             fn storage_error(error: std::io::Error) -> String {
                 format!("Could not apply the statistics or query log storage settings: {error}")
@@ -647,17 +667,46 @@ impl HotApplyDeps {
                     .map_err(storage_error),
             )?;
         }
-        let Some(PreparedAuthority {
+        let notices = match authority {
+            Some(authority) => self.swap_zones(previous, next, authority, &mut undo)?,
+            None => Vec::new(),
+        };
+        Ok(Effects { chain, notices })
+    }
+
+    /// Returns the zones the new store added or gave a new serial.
+    fn swap_zones<'a>(
+        &'a self,
+        previous: &'a Config,
+        next: &'a Config,
+        authority: PreparedAuthority,
+        undo: &mut Undo<'a>,
+    ) -> Result<Vec<(onetdns_proto::Name, u32)>, String> {
+        let HotApplyDeps {
+            restarts:
+                RestartHooks {
+                    zone_transfer: zone_transfer_restart,
+                    zsk_rollover: zsk_rollover_restart,
+                    ..
+                },
+            zones:
+                zones @ ZoneState {
+                    store: zone_store,
+                    journal: zone_journal,
+                    signers: zone_signers,
+                    catalog_serials,
+                    ..
+                },
+            native_hot_state,
+            shutdown,
+            threads,
+            ..
+        } = self;
+        let PreparedAuthority {
             settings,
             seen,
             build,
-        }) = prepared.authority.take()
-        else {
-            return Ok(Effects {
-                chain,
-                notices: Vec::new(),
-            });
-        };
+        } = authority;
         // Access settings and zones change under one lock; swapping zones first would let a dynamic
         // update write through the old journal path and overwrite the wrong file.
         let native = native_hot_state.lock_recover().clone();
@@ -682,7 +731,7 @@ impl HotApplyDeps {
             let old_signers = zone_signers.load_full();
             let old_authority = native.as_ref().map(|state| state.authority.load_full());
             let authority_slot = native.as_ref().map(|state| state.authority.clone());
-            undo.push(|| {
+            undo.push(move || {
                 let mut journals = zone_journal.lock_recover();
                 if let (Some(slot), Some(old)) = (authority_slot, old_authority) {
                     slot.store(old);
@@ -697,7 +746,7 @@ impl HotApplyDeps {
             (sources, notices)
         };
         let watch =
-            |cfg: &Config, sources| zones.reconcile_watchers(cfg, sources, shutdown, threads);
+            move |cfg: &Config, sources| zones.reconcile_watchers(cfg, sources, shutdown, threads);
         undo.push(move || watch(previous, zone_source_specs(previous)));
         undo.check(watch(next, sources))?;
         for slot in [zone_transfer_restart, zsk_rollover_restart] {
@@ -707,7 +756,7 @@ impl HotApplyDeps {
                 undo.check(restart(next))?;
             }
         }
-        Ok(Effects { chain, notices })
+        Ok(notices)
     }
 
     /// Only puts prepared parts into their slots, so it cannot fail.
