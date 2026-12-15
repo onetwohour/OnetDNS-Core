@@ -12,9 +12,17 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 use crate::budget::{SOURCE_BYTES, SOURCE_ZONES};
+use crate::endpoint::{DbUrl, UrlForm};
 use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
 use crate::{DeadlineTcp, ZoneStore};
+
+const URL: UrlForm = UrlForm {
+    schemes: ["mysql", "mariadb"],
+    port: 3306,
+    user: "root",
+    database: "",
+};
 
 /// The most one packet carries; a payload this long continues in the next packet.
 const MAX_PACKET_PAYLOAD: usize = 0xFF_FFFF;
@@ -56,30 +64,20 @@ impl MysqlZoneSource {
         sanitize_table(&self.table).map(|_| ())
     }
 
-    /// Without credentials, the user is root.
     pub fn from_url(url: &str, table: &str) -> Option<MysqlZoneSource> {
-        let rest = url
-            .strip_prefix("mysql://")
-            .or_else(|| url.strip_prefix("mariadb://"))?;
-        let (creds, rest) = onetdns_core::split_url_credentials(rest);
-        let (hostport, database) = match rest.split_once('/') {
-            Some((a, b)) => (a, b.split(['?', '&']).next().unwrap_or(b)),
-            None => (rest, ""),
-        };
-        let (user, password) = match creds {
-            Some(c) => match c.split_once(':') {
-                Some((u, p)) => (u.to_string(), p.to_string()),
-                None => (c.to_string(), String::new()),
-            },
-            None => ("root".to_string(), String::new()),
-        };
-        let (host, port) = crate::endpoint::split_host_port(hostport, 3306)?;
+        let DbUrl {
+            user,
+            password,
+            host,
+            port,
+            database,
+        } = DbUrl::parse(url, &URL)?;
         Some(MysqlZoneSource {
             host,
             port,
             user,
-            password: password.into(),
-            database: database.to_string(),
+            password,
+            database,
             table: table.to_string(),
             rows: RowCache::default(),
         })
@@ -554,6 +552,12 @@ mod tests {
         let d = MysqlZoneSource::from_url("mariadb://h/db", "z").unwrap();
         assert_eq!(d.user, "root");
         assert_eq!(d.port, 3306);
+        let encoded = MysqlZoneSource::from_url("mysql://dns:a%2Fb@h/zdb", "z").unwrap();
+        assert_eq!(
+            encoded.password.as_str(),
+            "a/b",
+            "비밀번호의 퍼센트 인코딩을 풀어야 합니다"
+        );
     }
 
     #[test]

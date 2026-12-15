@@ -83,6 +83,8 @@ PostgreSQL connection string used to load authoritative zones.
 
 If the string has a password, the server must authenticate this user with `scram-sha-256`. A server that lets the connection in without checking the password is refused, because another program may have taken its port while the database was down.
 
+Percent-encode special characters in the user name, password, and database name, as in any URL: `%2F` for `/`, `%3A` for `:`, `%25` for `%`.
+
 ### `zones_mysql`
 
 **Type:** string  
@@ -95,6 +97,8 @@ zones_mysql = "mysql://USER:PASSWORD@127.0.0.1:3306/dns"
 ```
 
 MySQL connection string used to load authoritative zones.
+
+Percent-encode special characters in the user name, password, and database name, as in any URL: `%2F` for `/`, `%3A` for `:`, `%25` for `%`.
 
 ### `zones_lmdb`
 

@@ -1,6 +1,79 @@
-//! Database server addresses: host and port, and the loopback rule for unencrypted SQL.
+//! Database server addresses: connection URLs, host and port, and the loopback rule for
+//! unencrypted SQL.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+/// How a SQL backend's URL is written, and what a part left out means.
+pub(super) struct UrlForm {
+    pub(super) schemes: [&'static str; 2],
+    pub(super) port: u16,
+    pub(super) user: &'static str,
+    /// Empty leaves it to the server.
+    pub(super) database: &'static str,
+}
+
+/// A `scheme://user:password@host:port/database` URL. User, password and database are
+/// percent-decoded as in any URL, so each can hold any character.
+pub(super) struct DbUrl {
+    pub(super) user: String,
+    pub(super) password: onetdns_core::SecretString,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) database: String,
+}
+
+impl DbUrl {
+    /// `None` for another scheme, or a host and port that do not parse.
+    pub(super) fn parse(url: &str, form: &UrlForm) -> Option<DbUrl> {
+        let rest = form
+            .schemes
+            .iter()
+            .find_map(|scheme| url.strip_prefix(scheme)?.strip_prefix("://"))?;
+        let (credentials, rest) = onetdns_core::split_url_credentials(rest);
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let database = percent_decode(path.find(['?', '&']).map_or(path, |end| &path[..end]));
+        let (user, password) = match credentials {
+            Some(credentials) => {
+                let (user, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+                (percent_decode(user), percent_decode(password))
+            }
+            None => (form.user.to_string(), String::new()),
+        };
+        let (host, port) = split_host_port(authority, form.port)?;
+        Some(DbUrl {
+            user,
+            password: password.into(),
+            host,
+            port,
+            database: if database.is_empty() {
+                form.database.to_string()
+            } else {
+                database
+            },
+        })
+    }
+}
+
+/// A `%` without two hex digits after it stays as written.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let hex = |at: usize| bytes.get(at).and_then(|&b| char::from(b).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match (bytes[at], hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (byte, ..) => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 /// Handles bracketed IPv6 first, and takes a port only when there is exactly one colon, so colons
 /// inside an address are not read as a port separator. None for port 0 or an empty host.
@@ -66,6 +139,34 @@ mod tests {
         );
         assert!(loopback_socket_addr("db.example", 5432, "SQL").is_err());
         assert!(loopback_socket_addr("192.0.2.10", 5432, "SQL").is_err());
+    }
+
+    #[test]
+    /// Otherwise a password could not hold a '/', a user name a ':', or either a '%' meant as is.
+    fn url_credentials_and_database_are_percent_decoded() {
+        const FORM: UrlForm = UrlForm {
+            schemes: ["mysql", "mariadb"],
+            port: 3306,
+            user: "root",
+            database: "",
+        };
+        let url = DbUrl::parse(
+            "mysql://d%3Ans:a%2Fb%25c%zz@127.0.0.1:3307/zone%20db?ssl=0",
+            &FORM,
+        )
+        .unwrap();
+        assert_eq!(url.user, "d:ns");
+        assert_eq!(url.password.as_str(), "a/b%c%zz");
+        assert_eq!((url.host.as_str(), url.port), ("127.0.0.1", 3307));
+        assert_eq!(url.database, "zone db");
+
+        let bare = DbUrl::parse("mariadb://localhost", &FORM).unwrap();
+        assert_eq!(
+            (bare.user.as_str(), bare.password.as_str(), bare.port),
+            ("root", "", 3306)
+        );
+        assert_eq!(bare.database, "");
+        assert!(DbUrl::parse("postgres://localhost", &FORM).is_none());
     }
 
     #[test]

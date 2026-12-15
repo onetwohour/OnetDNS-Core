@@ -10,11 +10,19 @@ use hmac::{Mac, SimpleHmac};
 use sha2::{Digest, Sha256};
 
 use crate::budget::{SOURCE_BYTES, SOURCE_ZONES};
+use crate::endpoint::{DbUrl, UrlForm};
 use crate::source::ZoneSource;
 use crate::sql::{self, Dialect, RowCache};
 use crate::{DeadlineTcp, ZoneStore};
 
 type HmacSha256 = SimpleHmac<Sha256>;
+
+const URL: UrlForm = UrlForm {
+    schemes: ["postgres", "postgresql"],
+    port: 5432,
+    user: "postgres",
+    database: "postgres",
+};
 
 /// A lower count is a server forcing a weak hash.
 const MIN_SCRAM_ITERATIONS: u32 = 4096;
@@ -55,34 +63,20 @@ impl PostgresZoneSource {
         sanitize_table(&self.table).map(|_| ())
     }
 
-    /// Percent-decodes the password, since special characters must be encoded in a URL.
     pub fn from_url(url: &str, table: &str) -> Option<PostgresZoneSource> {
-        let rest = url
-            .strip_prefix("postgres://")
-            .or_else(|| url.strip_prefix("postgresql://"))?;
-        let (creds, rest) = onetdns_core::split_url_credentials(rest);
-        let (hostport, database) = match rest.split_once('/') {
-            Some((a, b)) => (a, b.split(['?', '&']).next().unwrap_or(b)),
-            None => (rest, "postgres"),
-        };
-        let (user, password) = match creds {
-            Some(c) => match c.split_once(':') {
-                Some((u, p)) => (u.to_string(), pct_decode(p)),
-                None => (c.to_string(), String::new()),
-            },
-            None => ("postgres".to_string(), String::new()),
-        };
-        let (host, port) = crate::endpoint::split_host_port(hostport, 5432)?;
+        let DbUrl {
+            user,
+            password,
+            host,
+            port,
+            database,
+        } = DbUrl::parse(url, &URL)?;
         Some(PostgresZoneSource {
             host,
             port,
             user,
-            password: password.into(),
-            database: if database.is_empty() {
-                "postgres".to_string()
-            } else {
-                database.to_string()
-            },
+            password,
+            database,
             table: table.to_string(),
             rows: RowCache::default(),
         })
@@ -558,27 +552,6 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-fn pct_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(hi), Some(lo)) = (
-                (b[i + 1] as char).to_digit(16),
-                (b[i + 2] as char).to_digit(16),
-            ) {
-                out.push((hi * 16 + lo) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
 }
 
 #[cfg(test)]
