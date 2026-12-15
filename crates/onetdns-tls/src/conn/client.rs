@@ -11,20 +11,21 @@ use super::{
     scheme_is_ecdsa, ClientResumption, Consecutive, ReadWrite, Tls13Traffic, TlsConnection,
     DOWNGRADE_TLS11, DOWNGRADE_TLS12,
 };
-use crate::aead::{aead_for_suite, RecordCrypto};
+use crate::aead::{aead_for_suite, Aead, RecordCrypto};
 use crate::cert::{certificate_verify_content, CertEntry, CertificateMsg, CertificateVerify};
 use crate::config::{client_config_wire_is_valid, ClientConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::keyschedule::{
-    finished_key, finished_verify_data, suite_params, traffic_keys, KeySchedule, Transcript,
+    finished_key, finished_verify_data, suite_params, traffic_keys, Hash, KeySchedule, Transcript,
 };
 use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::negotiate::{
-    client_key_shares, client_shared_secret, new_key_exchange, CLIENT_SIGNATURE_SCHEMES,
-    TLS13_GROUPS, TLS13_SUITES,
+    client_key_shares, client_shared_secret, new_key_exchange, server_resumes,
+    CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES,
 };
+use crate::session::TlsSession;
 use crate::sys::{now_epoch, random_32};
 use crate::tls12::{self, Tls12RecordCrypto};
 use crate::wire::Reader;
@@ -160,22 +161,20 @@ pub fn client_handshake(
 }
 
 /// Everything sent goes through `w`.
-#[expect(clippy::too_many_lines)]
 fn run_client_handshake(
     s: &mut dyn ReadWrite,
     cfg: &ClientConfig,
     w: &mut HandshakeWrite,
 ) -> Result<TlsConnection, TlsError> {
-    let mut shares = client_key_shares(cfg.send_key_share)?;
-
-    let mut offered_session = fresh_client_session(cfg);
-    let ch = build_client_hello(cfg, &shares, None, offered_session);
-    let mut ch_bytes = encode_client_hello(&ch, offered_session, &[])?;
+    let shares = client_key_shares(cfg.send_key_share)?;
+    let session = fresh_client_session(cfg);
+    let ch = build_client_hello(cfg, &shares, None, session);
+    let ch_bytes = encode_client_hello(&ch, session, &[])?;
     w.send(s, &ch_bytes)?;
 
     let mut server_hs = PlainHsReader::new(true);
-    let mut sh_msg = server_hs.next(s)?;
-    let mut sh = ServerHello::from_handshake(&sh_msg)?;
+    let sh_msg = server_hs.next(s)?;
+    let sh = ServerHello::from_handshake(&sh_msg)?;
 
     let server_chose_13 = sh
         .ext(EXT_SUPPORTED_VERSIONS)
@@ -189,235 +188,298 @@ fn run_client_handshake(
     }
     server_hs.ensure_boundary()?;
 
-    let mut hrr_transcript: Option<Transcript> = None;
-    let mut hrr_suite = None;
-    let mut retry_hello: Option<ClientHello> = None;
-    if sh.random == crate::msg::HRR_RANDOM {
-        let retry_group = sh.validate_retry_request(&ch)?;
-        let cookie = match sh.ext(EXT_COOKIE) {
+    let mut hellos = Hellos {
+        hello: ch,
+        hello_bytes: ch_bytes,
+        shares,
+        session,
+        server: sh,
+        server_msg: sh_msg,
+        retried: None,
+    };
+    if hellos.server.random == crate::msg::HRR_RANDOM {
+        hellos = hellos.retry(s, cfg, w)?;
+    }
+    let mut hs = Tls13Client::start(cfg, hellos, w)?;
+    let alpn = hs.encrypted_extensions(s)?;
+    let (verified_chain, requested) = if hs.resumed {
+        (Vec::new(), None)
+    } else {
+        hs.authenticate_server(s)?
+    };
+    let application = hs.server_finished(s)?;
+    if let Some(requested) = requested {
+        hs.send_certificate(s, w, &requested)?;
+    }
+    hs.send_finished(s, w)?;
+    Ok(hs.connection(&application, alpn, verified_chain))
+}
+
+/// The hellos a TLS 1.3 handshake goes on from.
+struct Hellos<'c> {
+    /// The last ClientHello sent, and its encoding.
+    hello: ClientHello,
+    hello_bytes: Vec<u8>,
+    shares: Vec<KeyExchange>,
+    session: Option<&'c TlsSession>,
+    server: ServerHello,
+    server_msg: HandshakeMsg,
+    /// After a HelloRetryRequest, the suite it chose and the transcript through the second hello.
+    retried: Option<(u16, Transcript)>,
+}
+
+impl<'c> Hellos<'c> {
+    /// Answers a HelloRetryRequest with a second hello and reads the ServerHello that follows.
+    fn retry(
+        self,
+        s: &mut dyn ReadWrite,
+        cfg: &'c ClientConfig,
+        w: &mut HandshakeWrite,
+    ) -> Result<Self, TlsError> {
+        let Self {
+            hello: first,
+            hello_bytes,
+            mut shares,
+            mut session,
+            server: hrr,
+            server_msg,
+            ..
+        } = self;
+        let retry_group = hrr.validate_retry_request(&first)?;
+        let cookie = match hrr.ext(EXT_COOKIE) {
             Some(extension) => Some(extension.as_cookie().ok_or(TlsError::Decode)?),
             None => None,
         };
-        let (hash, _) = suite_params(sh.cipher_suite).ok_or(TlsError::IllegalParameter)?;
-        if !ch.cipher_suites.contains(&sh.cipher_suite) {
+        let (hash, _) = suite_params(hrr.cipher_suite).ok_or(TlsError::IllegalParameter)?;
+        if !first.cipher_suites.contains(&hrr.cipher_suite) {
             return Err(TlsError::IllegalParameter);
         }
-        hrr_suite = Some(sh.cipher_suite);
+        let mut transcript = Transcript::new(hash);
+        transcript.update(&hello_bytes);
+        transcript.replace_with_message_hash();
+        transcript.update(&server_msg.encode());
 
-        let mut t = Transcript::new(hash);
-        t.update(&ch_bytes);
-        t.replace_with_message_hash();
-        t.update(&sh_msg.encode());
-
-        if offered_session.is_some_and(|session| session.hash() != Some(hash)) {
-            offered_session = None;
+        if session.is_some_and(|session| session.hash() != Some(hash)) {
+            session = None;
         }
         if let Some(group) = retry_group {
             shares = vec![new_key_exchange(group)?];
         }
-        let mut ch2 = build_client_hello(cfg, &shares, cookie.as_deref(), offered_session);
-        ch2.random = ch.random;
-        ch2.session_id.clone_from(&ch.session_id);
-        ch2.cipher_suites.clone_from(&ch.cipher_suites);
-        ch_bytes = encode_client_hello(&ch2, offered_session, t.as_bytes())?;
-        w.send(s, &ch_bytes)?;
-        t.update(&ch_bytes);
-        hrr_transcript = Some(t);
-        retry_hello = Some(ch2);
+        let mut hello = build_client_hello(cfg, &shares, cookie.as_deref(), session);
+        hello.random = first.random;
+        hello.session_id = first.session_id;
+        hello.cipher_suites = first.cipher_suites;
+        let hello_bytes = encode_client_hello(&hello, session, transcript.as_bytes())?;
+        w.send(s, &hello_bytes)?;
+        transcript.update(&hello_bytes);
 
-        sh_msg = PlainHsReader::new(true).next_at_boundary(s)?;
-        sh = ServerHello::from_handshake(&sh_msg)?;
-        if sh.random == crate::msg::HRR_RANDOM {
+        let server_msg = PlainHsReader::new(true).next_at_boundary(s)?;
+        let server = ServerHello::from_handshake(&server_msg)?;
+        if server.random == crate::msg::HRR_RANDOM {
             return Err(TlsError::UnexpectedMessage);
         }
+        Ok(Self {
+            hello,
+            hello_bytes,
+            shares,
+            session,
+            server,
+            server_msg,
+            retried: Some((hrr.cipher_suite, transcript)),
+        })
     }
-    let hello = retry_hello.as_ref().unwrap_or(&ch);
-    sh.validate_tls13(hello, false)?;
-    let suite = sh.cipher_suite;
-    if hrr_suite.is_some_and(|selected| selected != suite) {
-        return Err(TlsError::IllegalParameter);
-    }
-    let (hash, key_len) = suite_params(suite).ok_or(TlsError::IllegalParameter)?;
-    let aead = aead_for_suite(suite).ok_or(TlsError::Internal)?;
-    let shared = client_shared_secret(&shares, &sh)?;
-    let psk_accepted = match sh.ext(EXT_PRE_SHARED_KEY) {
-        None => false,
-        Some(extension) => {
-            let selected = extension
-                .as_pre_shared_key_server()
-                .ok_or(TlsError::Decode)?;
-            let Some(session) = offered_session else {
-                return Err(TlsError::UnsupportedExtension);
-            };
-            if selected != 0 || session.hash() != Some(hash) {
-                return Err(TlsError::IllegalParameter);
+}
+
+/// A TLS 1.3 client handshake from the ServerHello on.
+struct Tls13Client<'c> {
+    cfg: &'c ClientConfig,
+    /// The ClientHello the ServerHello answered.
+    hello: ClientHello,
+    session: Option<&'c TlsSession>,
+    /// The server accepted `session`.
+    resumed: bool,
+    suite: u16,
+    hash: Hash,
+    key_len: usize,
+    aead: Aead,
+    ks: KeySchedule,
+    transcript: Transcript,
+    client_secret: Zeroizing<Vec<u8>>,
+    server_secret: Zeroizing<Vec<u8>>,
+    read: RecordCrypto,
+    reader: EncReader,
+}
+
+impl<'c> Tls13Client<'c> {
+    /// Checks the ServerHello and switches `w` to the client handshake key.
+    fn start(
+        cfg: &'c ClientConfig,
+        hellos: Hellos<'c>,
+        w: &mut HandshakeWrite,
+    ) -> Result<Self, TlsError> {
+        let Hellos {
+            hello,
+            hello_bytes,
+            shares,
+            session,
+            server: sh,
+            server_msg,
+            retried,
+        } = hellos;
+        sh.validate_tls13(&hello, false)?;
+        let suite = sh.cipher_suite;
+        if retried
+            .as_ref()
+            .is_some_and(|(selected, _)| *selected != suite)
+        {
+            return Err(TlsError::IllegalParameter);
+        }
+        let (hash, key_len) = suite_params(suite).ok_or(TlsError::IllegalParameter)?;
+        let aead = aead_for_suite(suite).ok_or(TlsError::Internal)?;
+        let shared = client_shared_secret(&shares, &sh)?;
+        let resumed = server_resumes(&sh, session, hash)?;
+
+        let mut transcript = match retried {
+            Some((_, transcript)) => transcript,
+            None => {
+                let mut transcript = Transcript::new(hash);
+                transcript.update(&hello_bytes);
+                transcript
             }
-            true
-        }
-    };
+        };
+        transcript.update(&server_msg.encode());
 
-    let mut transcript = match hrr_transcript {
-        Some(t) => t,
-        None => {
-            let mut t = Transcript::new(hash);
-            t.update(&ch_bytes);
-            t
-        }
-    };
-    transcript.update(&sh_msg.encode());
-
-    let mut ks = match offered_session.filter(|_| psk_accepted) {
-        Some(session) => KeySchedule::new_with_psk(hash, &session.psk),
-        None => KeySchedule::new(hash),
-    };
-    ks.enter_handshake(&shared);
-    let th = transcript.hash();
-    let chs = Zeroizing::new(ks.client_handshake_traffic_secret(&th));
-    let shs = Zeroizing::new(ks.server_handshake_traffic_secret(&th));
-    let (ck, civ) = traffic_keys(hash, &chs, key_len);
-    let (sk, siv) = traffic_keys(hash, &shs, key_len);
-    let mut read_c = RecordCrypto::new(aead, sk, iv12(siv));
-    w.protect(RecordLayer::Tls13(RecordCrypto::new(aead, ck, iv12(civ))));
-
-    let mut er = EncReader::new();
-    let ee = er.next(s, &mut read_c)?;
-    if ee.msg_type != HandshakeType::EncryptedExtensions {
-        return Err(TlsError::UnexpectedMessage);
+        let mut ks = match session.filter(|_| resumed) {
+            Some(session) => KeySchedule::new_with_psk(hash, &session.psk),
+            None => KeySchedule::new(hash),
+        };
+        ks.enter_handshake(&shared);
+        let th = transcript.hash();
+        let client_secret = Zeroizing::new(ks.client_handshake_traffic_secret(&th));
+        let server_secret = Zeroizing::new(ks.server_handshake_traffic_secret(&th));
+        let (ck, civ) = traffic_keys(hash, &client_secret, key_len);
+        let (sk, siv) = traffic_keys(hash, &server_secret, key_len);
+        w.protect(RecordLayer::Tls13(RecordCrypto::new(aead, ck, iv12(civ))));
+        Ok(Self {
+            cfg,
+            hello,
+            session,
+            resumed,
+            suite,
+            hash,
+            key_len,
+            aead,
+            ks,
+            transcript,
+            client_secret,
+            server_secret,
+            read: RecordCrypto::new(aead, sk, iv12(siv)),
+            reader: EncReader::new(),
+        })
     }
 
-    let mut negotiated_alpn = None;
-    for extension in Extension::parse_vector(&ee.body)? {
-        match extension.ext_type {
-            EXT_ALPN => negotiated_alpn = Some(extension.selected_alpn(&cfg.alpn)?),
-            EXT_SERVER_NAME => {
-                if hello.ext(EXT_SERVER_NAME).is_none() {
-                    return Err(TlsError::UnsupportedExtension);
+    fn next(&mut self, s: &mut dyn ReadWrite) -> Result<HandshakeMsg, TlsError> {
+        self.reader.next(s, &mut self.read)
+    }
+
+    /// Sends `message` and adds it to the transcript.
+    fn send(
+        &mut self,
+        s: &mut dyn ReadWrite,
+        w: &mut HandshakeWrite,
+        message: &HandshakeMsg,
+    ) -> Result<(), TlsError> {
+        let encoded = message.encode();
+        w.send(s, &encoded)?;
+        self.transcript.update(&encoded);
+        Ok(())
+    }
+
+    /// Returns the server's ALPN choice, which a resumed session must repeat.
+    fn encrypted_extensions(&mut self, s: &mut dyn ReadWrite) -> Result<Option<Vec<u8>>, TlsError> {
+        let ee = self.next(s)?;
+        if ee.msg_type != HandshakeType::EncryptedExtensions {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        let mut alpn = None;
+        for extension in Extension::parse_vector(&ee.body)? {
+            match extension.ext_type {
+                EXT_ALPN => alpn = Some(extension.selected_alpn(&self.cfg.alpn)?),
+                EXT_SERVER_NAME => {
+                    if self.hello.ext(EXT_SERVER_NAME).is_none() {
+                        return Err(TlsError::UnsupportedExtension);
+                    }
+                    if !extension.data.is_empty() {
+                        return Err(TlsError::Decode);
+                    }
                 }
-                if !extension.data.is_empty() {
-                    return Err(TlsError::Decode);
+                EXT_SUPPORTED_GROUPS => {
+                    extension.as_supported_groups().ok_or(TlsError::Decode)?;
                 }
+                other if self.hello.ext(other).is_some() => return Err(TlsError::IllegalParameter),
+                _ => return Err(TlsError::UnsupportedExtension),
             }
-            EXT_SUPPORTED_GROUPS => {
-                extension.as_supported_groups().ok_or(TlsError::Decode)?;
-            }
-            other if hello.ext(other).is_some() => return Err(TlsError::IllegalParameter),
-            _ => return Err(TlsError::UnsupportedExtension),
         }
-    }
-    if psk_accepted && offered_session.is_none_or(|session| session.alpn != negotiated_alpn) {
-        return Err(TlsError::IllegalParameter);
-    }
-    transcript.update(&ee.encode());
-
-    if psk_accepted {
-        let fin_m = er.next_at_boundary(s, &mut read_c)?;
-        let sfk = Zeroizing::new(finished_key(hash, &shs));
-        fin_m.verify_finished(&finished_verify_data(hash, &sfk, &transcript.hash()))?;
-        transcript.update(&fin_m.encode());
-        let application_transcript = transcript.hash();
-
-        let cfk = Zeroizing::new(finished_key(hash, &chs));
-        let cfin_msg = HandshakeMsg::new(
-            HandshakeType::Finished,
-            finished_verify_data(hash, &cfk, &application_transcript),
-        );
-        w.send(s, &cfin_msg.encode())?;
-        transcript.update(&cfin_msg.encode());
-
-        ks.enter_master();
-        let cap = ks.client_application_traffic_secret(&application_transcript);
-        let sap = ks.server_application_traffic_secret(&application_transcript);
-        let master = ks.resumption_master_secret(&transcript.hash());
-        let (cak, caiv) = traffic_keys(hash, &cap, key_len);
-        let (sak, saiv) = traffic_keys(hash, &sap, key_len);
-        return Ok(TlsConnection {
-            read: RecordLayer::Tls13(RecordCrypto::new(aead, sak, iv12(saiv))),
-            write: RecordLayer::Tls13(RecordCrypto::new(aead, cak, iv12(caiv))),
-            version: TLS13,
-            alpn: negotiated_alpn,
-            client_auth_identity: None,
-            verified_chain: Vec::new(),
-            is_client: true,
-            post_handshake: HandshakeReader::new(),
-            traffic: Some(Tls13Traffic {
-                aead,
-                hash,
-                key_len,
-                read_secret: sap,
-                write_secret: cap,
-                write_updates: 0,
-            }),
-            resumed: true,
-            resumption: Some(ClientResumption {
-                server_name: cfg.server_name.clone(),
-                hash,
-                suite,
-                master,
-            }),
-            new_sessions: Vec::new(),
-            failed: None,
-            consecutive: Consecutive::default(),
-        });
-    }
-
-    let mut next_m = er.next(s, &mut read_c)?;
-    let mut requested_schemes = None;
-    if next_m.msg_type == HandshakeType::CertificateRequest {
-        let request = crate::cert::CertificateRequestMsg::parse(&next_m.body)?;
-        requested_schemes = Some(request.handshake_signature_algorithms()?);
-        transcript.update(&next_m.encode());
-        next_m = er.next(s, &mut read_c)?;
-    }
-    let cert_m = next_m;
-    if cert_m.msg_type != HandshakeType::Certificate {
-        return Err(TlsError::UnexpectedMessage);
-    }
-    let cert = CertificateMsg::parse(&cert_m.body)?;
-    let leaf = cert.leaf().ok_or(TlsError::Decode)?;
-    let x = X509::parse(leaf)?;
-    let verified_chain = match &cfg.roots {
-        Some(store) => {
-            let chain: Vec<X509> = cert
-                .entries
-                .iter()
-                .map(|e| X509::parse(&e.cert_data))
-                .collect::<Result<_, _>>()?;
-            crate::trust::verify_chain(&chain, store, &cfg.server_name, now_epoch())?
+        if self.resumed && self.session.is_none_or(|session| session.alpn != alpn) {
+            return Err(TlsError::IllegalParameter);
         }
-
-        None => {
-            if cfg.insecure_verifier.is_none() {
-                return Err(TlsError::BadCert);
-            }
-            if cfg.verify_name && !x.matches_hostname(&cfg.server_name) {
-                return Err(TlsError::BadCert);
-            }
-            Vec::new()
-        }
-    };
-    transcript.update(&cert_m.encode());
-
-    let th_before_cv = transcript.hash();
-    let cv_m = er.next(s, &mut read_c)?;
-    if cv_m.msg_type != HandshakeType::CertificateVerify {
-        return Err(TlsError::UnexpectedMessage);
+        self.transcript.update(&ee.encode());
+        Ok(alpn)
     }
-    let cv = CertificateVerify::parse(&cv_m.body)?;
-    let cv_content = certificate_verify_content(&th_before_cv, true);
-    cv.verify_tls13(&x, &hello.signature_algorithms(), &cv_content)?;
-    transcript.update(&cv_m.encode());
 
-    let th_before_fin = transcript.hash();
-    let fin_m = er.next_at_boundary(s, &mut read_c)?;
-    let sfk = Zeroizing::new(finished_key(hash, &shs));
-    fin_m.verify_finished(&finished_verify_data(hash, &sfk, &th_before_fin))?;
-    transcript.update(&fin_m.encode());
-    let th_after = transcript.hash();
+    /// Reads the server's certificate and its signature over the transcript. Returns the verified
+    /// chain, and the signature schemes of a certificate request if the server sent one.
+    fn authenticate_server(
+        &mut self,
+        s: &mut dyn ReadWrite,
+    ) -> Result<(Vec<X509>, Option<Vec<u16>>), TlsError> {
+        let mut message = self.next(s)?;
+        let mut requested = None;
+        if message.msg_type == HandshakeType::CertificateRequest {
+            let request = crate::cert::CertificateRequestMsg::parse(&message.body)?;
+            requested = Some(request.handshake_signature_algorithms()?);
+            self.transcript.update(&message.encode());
+            message = self.next(s)?;
+        }
+        if message.msg_type != HandshakeType::Certificate {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        let certificate = CertificateMsg::parse(&message.body)?;
+        let (leaf, verified_chain) = server_certificate(self.cfg, &certificate)?;
+        self.transcript.update(&message.encode());
 
-    let mut th_for_fin = th_after.clone();
-    if let Some(requested) = &requested_schemes {
-        // With a key the server does not accept, send an empty Certificate; RFC 8446 has the server
-        // decide whether to continue.
+        let signed = self.transcript.hash();
+        let message = self.next(s)?;
+        if message.msg_type != HandshakeType::CertificateVerify {
+            return Err(TlsError::UnexpectedMessage);
+        }
+        let cv = CertificateVerify::parse(&message.body)?;
+        let content = certificate_verify_content(&signed, true);
+        cv.verify_tls13(&leaf, &self.hello.signature_algorithms(), &content)?;
+        self.transcript.update(&message.encode());
+        Ok((verified_chain, requested))
+    }
+
+    /// Returns the transcript hash through the server's Finished, which the application secrets
+    /// come from.
+    fn server_finished(&mut self, s: &mut dyn ReadWrite) -> Result<Vec<u8>, TlsError> {
+        let signed = self.transcript.hash();
+        let message = self.reader.next_at_boundary(s, &mut self.read)?;
+        let key = Zeroizing::new(finished_key(self.hash, &self.server_secret));
+        message.verify_finished(&finished_verify_data(self.hash, &key, &signed))?;
+        self.transcript.update(&message.encode());
+        Ok(self.transcript.hash())
+    }
+
+    /// With a key the server does not accept, the Certificate is empty; RFC 8446 has the server
+    /// decide whether to continue.
+    fn send_certificate(
+        &mut self,
+        s: &mut dyn ReadWrite,
+        w: &mut HandshakeWrite,
+        requested: &[u16],
+    ) -> Result<(), TlsError> {
+        let cfg = self.cfg;
         let client_cert = cfg
             .client_cert
             .as_ref()
@@ -433,65 +495,117 @@ fn run_client_handshake(
                     .collect()
             })
             .unwrap_or_default();
-        let cmsg = CertificateMsg {
+        let certificate = CertificateMsg {
             request_context: vec![],
             entries,
         };
-        let cert_hs = HandshakeMsg::new(HandshakeType::Certificate, cmsg.encode());
-        w.send(s, &cert_hs.encode())?;
-        transcript.update(&cert_hs.encode());
+        self.send(
+            s,
+            w,
+            &HandshakeMsg::new(HandshakeType::Certificate, certificate.encode()),
+        )?;
         if let Some(cc) = client_cert {
-            let content = certificate_verify_content(&transcript.hash(), false);
+            let content = certificate_verify_content(&self.transcript.hash(), false);
             let cv = CertificateVerify {
                 algorithm: cc.sign_scheme,
                 signature: (cc.sign)(&content),
             };
-            let cv_hs = HandshakeMsg::new(HandshakeType::CertificateVerify, cv.encode());
-            w.send(s, &cv_hs.encode())?;
-            transcript.update(&cv_hs.encode());
+            self.send(
+                s,
+                w,
+                &HandshakeMsg::new(HandshakeType::CertificateVerify, cv.encode()),
+            )?;
         }
-        th_for_fin = transcript.hash();
+        Ok(())
     }
-    let cfk = Zeroizing::new(finished_key(hash, &chs));
-    let cfin = finished_verify_data(hash, &cfk, &th_for_fin);
-    let cfin_msg = HandshakeMsg::new(HandshakeType::Finished, cfin);
-    w.send(s, &cfin_msg.encode())?;
-    transcript.update(&cfin_msg.encode());
 
-    ks.enter_master();
-    let cap = ks.client_application_traffic_secret(&th_after);
-    let sap = ks.server_application_traffic_secret(&th_after);
-    let resumption_master = ks.resumption_master_secret(&transcript.hash());
-    let (cak, caiv) = traffic_keys(hash, &cap, key_len);
-    let (sak, saiv) = traffic_keys(hash, &sap, key_len);
-    Ok(TlsConnection {
-        read: RecordLayer::Tls13(RecordCrypto::new(aead, sak, iv12(saiv))),
-        write: RecordLayer::Tls13(RecordCrypto::new(aead, cak, iv12(caiv))),
-        version: TLS13,
-        alpn: negotiated_alpn,
-        client_auth_identity: None,
-        verified_chain,
-        is_client: true,
-        post_handshake: HandshakeReader::new(),
-        traffic: Some(Tls13Traffic {
-            aead,
-            hash,
-            key_len,
-            read_secret: sap,
-            write_secret: cap,
-            write_updates: 0,
-        }),
-        resumed: false,
-        resumption: Some(ClientResumption {
-            server_name: cfg.server_name.clone(),
-            hash,
-            suite,
-            master: resumption_master,
-        }),
-        new_sessions: Vec::new(),
-        failed: None,
-        consecutive: Consecutive::default(),
-    })
+    fn send_finished(
+        &mut self,
+        s: &mut dyn ReadWrite,
+        w: &mut HandshakeWrite,
+    ) -> Result<(), TlsError> {
+        let key = Zeroizing::new(finished_key(self.hash, &self.client_secret));
+        let verify_data = finished_verify_data(self.hash, &key, &self.transcript.hash());
+        self.send(
+            s,
+            w,
+            &HandshakeMsg::new(HandshakeType::Finished, verify_data),
+        )
+    }
+
+    /// The application keys come from `application`, the transcript hash through the server's
+    /// Finished.
+    fn connection(
+        mut self,
+        application: &[u8],
+        alpn: Option<Vec<u8>>,
+        verified_chain: Vec<X509>,
+    ) -> TlsConnection {
+        let (hash, key_len, aead) = (self.hash, self.key_len, self.aead);
+        self.ks.enter_master();
+        let cap = self.ks.client_application_traffic_secret(application);
+        let sap = self.ks.server_application_traffic_secret(application);
+        let master = self.ks.resumption_master_secret(&self.transcript.hash());
+        let (cak, caiv) = traffic_keys(hash, &cap, key_len);
+        let (sak, saiv) = traffic_keys(hash, &sap, key_len);
+        TlsConnection {
+            read: RecordLayer::Tls13(RecordCrypto::new(aead, sak, iv12(saiv))),
+            write: RecordLayer::Tls13(RecordCrypto::new(aead, cak, iv12(caiv))),
+            version: TLS13,
+            alpn,
+            client_auth_identity: None,
+            verified_chain,
+            is_client: true,
+            post_handshake: HandshakeReader::new(),
+            traffic: Some(Tls13Traffic {
+                aead,
+                hash,
+                key_len,
+                read_secret: sap,
+                write_secret: cap,
+                write_updates: 0,
+            }),
+            resumed: self.resumed,
+            resumption: Some(ClientResumption {
+                server_name: self.cfg.server_name.clone(),
+                hash,
+                suite: self.suite,
+                master,
+            }),
+            new_sessions: Vec::new(),
+            failed: None,
+            consecutive: Consecutive::default(),
+        }
+    }
+}
+
+/// The server's leaf, and its chain verified to a root in this side's store; empty without a
+/// store, which only the insecure verifier allows.
+fn server_certificate(
+    cfg: &ClientConfig,
+    certificate: &CertificateMsg,
+) -> Result<(X509, Vec<X509>), TlsError> {
+    let leaf = X509::parse(certificate.leaf().ok_or(TlsError::Decode)?)?;
+    let verified_chain = match &cfg.roots {
+        Some(store) => {
+            let chain: Vec<X509> = certificate
+                .entries
+                .iter()
+                .map(|e| X509::parse(&e.cert_data))
+                .collect::<Result<_, _>>()?;
+            crate::trust::verify_chain(&chain, store, &cfg.server_name, now_epoch())?
+        }
+        None => {
+            if cfg.insecure_verifier.is_none() {
+                return Err(TlsError::BadCert);
+            }
+            if cfg.verify_name && !leaf.matches_hostname(&cfg.server_name) {
+                return Err(TlsError::BadCert);
+            }
+            Vec::new()
+        }
+    };
+    Ok((leaf, verified_chain))
 }
 
 #[allow(clippy::too_many_arguments)]

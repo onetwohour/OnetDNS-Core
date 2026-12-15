@@ -1,10 +1,13 @@
-//! TLS 1.3 choices conn and engine make alike: suites, groups, signature schemes, and key shares.
+//! TLS 1.3 choices conn and engine make alike: suites, groups, signature schemes, key shares, and
+//! resumption.
 
 use zeroize::Zeroizing;
 
+use crate::keyschedule::Hash;
 use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
+use crate::session::TlsSession;
 use crate::sys::fill_random;
 use crate::TlsError;
 
@@ -76,6 +79,26 @@ pub(crate) fn client_shared_secret(
         .and_then(|kx| kx.shared_secret(&server_share))
         .map(Zeroizing::new)
         .ok_or(TlsError::IllegalParameter)
+}
+
+/// Whether the ServerHello resumes `offered`, the session the client offered; `hash` is that of the
+/// suite the server chose.
+pub(crate) fn server_resumes(
+    sh: &ServerHello,
+    offered: Option<&TlsSession>,
+    hash: Hash,
+) -> Result<bool, TlsError> {
+    let Some(extension) = sh.ext(EXT_PRE_SHARED_KEY) else {
+        return Ok(false);
+    };
+    let selected = extension
+        .as_pre_shared_key_server()
+        .ok_or(TlsError::Decode)?;
+    let session = offered.ok_or(TlsError::UnsupportedExtension)?;
+    if selected != 0 || session.hash() != Some(hash) {
+        return Err(TlsError::IllegalParameter);
+    }
+    Ok(true)
 }
 
 #[derive(Debug, PartialEq)]

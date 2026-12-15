@@ -16,8 +16,8 @@ use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::negotiate::{
-    client_key_shares, client_shared_secret, new_key_exchange, CLIENT_SIGNATURE_SCHEMES,
-    TLS13_GROUPS, TLS13_SUITES,
+    client_key_shares, client_shared_secret, new_key_exchange, server_resumes,
+    CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES,
 };
 use crate::sys::{now_epoch, random_32};
 use crate::x509::X509;
@@ -366,22 +366,7 @@ impl ClientHandshake {
         let (hash, _key_len) = suite_params(suite).ok_or(TlsError::IllegalParameter)?;
         let shared = client_shared_secret(&self.shares, &sh)?;
 
-        let psk_accepted = match sh.ext(EXT_PRE_SHARED_KEY) {
-            None => false,
-            Some(extension) => {
-                let selected = extension
-                    .as_pre_shared_key_server()
-                    .ok_or(TlsError::Decode)?;
-                let session = self
-                    .psk_session
-                    .as_ref()
-                    .ok_or(TlsError::UnsupportedExtension)?;
-                if selected != 0 || session.hash() != Some(hash) {
-                    return Err(TlsError::IllegalParameter);
-                }
-                true
-            }
-        };
+        let psk_accepted = server_resumes(&sh, self.psk_session.as_ref(), hash)?;
 
         let mut transcript = Transcript::new(hash);
         transcript.update(&self.ch_wire);
