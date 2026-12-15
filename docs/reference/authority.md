@@ -81,6 +81,8 @@ zones_postgres = "postgresql://USER:PASSWORD@127.0.0.1:5432/dns"
 
 PostgreSQL connection string used to load authoritative zones.
 
+If the string has a password, the server must authenticate this user with `scram-sha-256`. A server that lets the connection in without checking the password is refused, because another program may have taken its port while the database was down.
+
 ### `zones_mysql`
 
 **Type:** string  

@@ -1,6 +1,7 @@
 //! Zone backend that speaks the PostgreSQL wire protocol. It authenticates with SCRAM-SHA-256
-//! only and checks the server's signature, so the password never goes out in cleartext. Server
-//! bytes are untrusted: every SCRAM parameter has a cap and the parsers never panic.
+//! only and checks the server's signature, so the password never goes out in cleartext and, with a
+//! password set, nothing else passes as the server. Server bytes are untrusted: every SCRAM
+//! parameter has a cap and the parsers never panic.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant, SystemTime};
@@ -19,6 +20,8 @@ type HmacSha256 = SimpleHmac<Sha256>;
 const MIN_SCRAM_ITERATIONS: u32 = 4096;
 /// Keeps a server from burning this host's CPU.
 const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
+
+const UNVERIFIED_SERVER: &str = "The PostgreSQL server let this connection in without checking the password, so it may be another program on that port. Remove the password from zones_postgres, or have the server authenticate this user with scram-sha-256";
 
 /// Reads zones from a PostgreSQL table, one `(origin, zone)` row per zone.
 pub struct PostgresZoneSource {
@@ -193,7 +196,9 @@ impl PgConn {
     }
 
     /// Refuses cleartext and MD5 authentication: the first hands the password to whatever
-    /// answers on the port, the second rests on a hash with practical collisions.
+    /// answers on the port, the second rests on a hash with practical collisions. With a password
+    /// set, the server must prove through SCRAM that it knows it; one that lets the connection in
+    /// without asking could be any program that took the port while the database was down.
     fn startup(&mut self, user: &str, database: &str, password: &str) -> Result<(), String> {
         let mut body = Vec::new();
         body.extend_from_slice(&196608u32.to_be_bytes());
@@ -210,6 +215,7 @@ impl PgConn {
         body.push(0);
         self.send(0, &body)?;
 
+        let mut verified = password.is_empty();
         loop {
             let (tag, body) = self.recv()?;
             match tag {
@@ -217,6 +223,7 @@ impl PgConn {
                     let code = body.get(..4).ok_or("Authentication message is too short")?;
                     let sub = u32::from_be_bytes([code[0], code[1], code[2], code[3]]);
                     match sub {
+                        0 if !verified => return Err(UNVERIFIED_SERVER.into()),
                         0 => {}
                         3 => {
                             return Err(
@@ -224,7 +231,10 @@ impl PgConn {
                                     .into(),
                             )
                         }
-                        10 => self.scram(user, password, &body[4..])?,
+                        10 => {
+                            self.scram(user, password, &body[4..])?;
+                            verified = true;
+                        }
                         5 => {
                             return Err(
                                 "PostgreSQL MD5 authentication is not supported; use SCRAM-SHA-256"
@@ -236,6 +246,7 @@ impl PgConn {
                 }
                 b'E' => return Err(format!("Postgres error: {}", error_text(&body))),
                 b'S' | b'K' | b'N' => {}
+                b'Z' if !verified => return Err(UNVERIFIED_SERVER.into()),
                 b'Z' => return Ok(()),
                 _ => {}
             }
@@ -696,8 +707,8 @@ mod tests {
         assert!(sanitize_table("zones; DROP TABLE x").is_err());
     }
 
-    #[test]
-    fn the_password_never_goes_out_in_cleartext() {
+    /// Answers the startup message with `reply`, then returns what the client sent after it.
+    fn startup_server(reply: Vec<u8>) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -709,11 +720,17 @@ mod tests {
             socket.read_exact(&mut length).unwrap();
             let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
             socket.read_exact(&mut startup).unwrap();
-            socket.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).unwrap();
+            socket.write_all(&reply).unwrap();
             let mut received = Vec::new();
             let _ = socket.read_to_end(&mut received);
             received
         });
+        (port, server)
+    }
+
+    #[test]
+    fn the_password_never_goes_out_in_cleartext() {
+        let (port, server) = startup_server(vec![b'R', 0, 0, 0, 8, 0, 0, 0, 3]);
         let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
         assert!(conn.startup("dns", "zones", "s3cret-pw").is_err());
         drop(conn);
@@ -722,6 +739,28 @@ mod tests {
             !received.windows(9).any(|window| window == b"s3cret-pw"),
             "{received:?}"
         );
+    }
+
+    #[test]
+    fn with_a_password_the_server_must_prove_it_knows_it() {
+        const AUTHENTICATED: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0];
+        const READY: &[u8] = &[b'Z', 0, 0, 0, 5, b'I'];
+        for (reply, password, accepted) in [
+            ([AUTHENTICATED, READY].concat(), "s3cret-pw", false),
+            (READY.to_vec(), "s3cret-pw", false),
+            ([AUTHENTICATED, READY].concat(), "", true),
+        ] {
+            let (port, server) = startup_server(reply.clone());
+            let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+            let result = conn.startup("dns", "zones", password);
+            drop(conn);
+            server.join().unwrap();
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "비밀번호 {password:?}, 서버 답 {reply:?}: {result:?}"
+            );
+        }
     }
 
     #[test]
