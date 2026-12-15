@@ -288,7 +288,7 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
             RData::Unknown(51, wire)
         }
         "NSEC3" => {
-            need(6)?;
+            need(5)?;
             let mut wire = nsec3_head(&toks[0], &toks[1], &toks[2], &toks[3], "NSEC3")?;
             let next = onetdns_core::from_base32hex(toks[4].as_bytes())
                 .ok_or("NSEC3 next hash is not valid base32hex")?;
@@ -892,6 +892,32 @@ mod tests {
             &digest[48..]
         );
         parse_zone(&text, "example").expect("괄호로 나눈 ZONEMD가 든 영역");
+    }
+
+    /// An empty non-terminal's NSEC3 lists no types, and a presigned zone has one for every such
+    /// name.
+    #[test]
+    fn presigned_zone_with_an_empty_non_terminal_loads() {
+        let text = "$ORIGIN example.\n\
+            @ 3600 IN SOA ns admin 1 3600 600 86400 300\n\
+            @ 3600 IN NS ns\n\
+            ns 3600 IN A 192.0.2.1\n\
+            @ 3600 IN NSEC3PARAM 1 0 0 -\n\
+            CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5T 300 IN NSEC3 1 0 0 - CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5U\n";
+        let zone = parse_zone(text, "example").expect("타입 없는 NSEC3가 든 영역을 읽어야 합니다");
+        let nsec3 = zone
+            .axfr_records()
+            .into_iter()
+            .find(|record| record.rtype == RecordType::NSEC3)
+            .expect("NSEC3가 남아야 합니다");
+        let RData::Unknown(50, wire) = &nsec3.rdata else {
+            panic!("NSEC3는 타입 번호와 원래 바이트로 담긴다");
+        };
+        assert_eq!(
+            wire.len(),
+            5 + 1 + 20,
+            "비트맵 없이 다음 해시에서 끝나야 합니다"
+        );
     }
 
     #[test]
