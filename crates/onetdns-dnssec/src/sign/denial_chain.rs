@@ -85,7 +85,7 @@ pub(super) fn build_nsec3_chain(
     for i in 0..n {
         let (hash, types) = &nodes[i];
         let (next_hash, _) = &nodes[(i + 1) % n];
-        let owner_label = crate::base32hex_encode(hash).to_ascii_lowercase();
+        let owner_label = onetdns_core::to_base32hex(hash);
         let mut owner_labels = Vec::with_capacity(apex.labels().len() + 1);
         owner_labels.push(owner_label.into_bytes());
         owner_labels.extend(apex.labels().map(<[u8]>::to_vec));

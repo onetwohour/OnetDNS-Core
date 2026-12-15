@@ -16,12 +16,7 @@ fn zone_key(zone: &str) -> Vec<u8> {
 fn nsec3_nodata_record(name: &str, zone: &str, salt: &[u8]) -> Record {
     let qname = Name::from_str(name).unwrap();
     let hash = onetdns_dnssec::nsec3_hash(&qname, salt, 0);
-    let owner = Name::from_str(&format!(
-        "{}.{}",
-        onetdns_dnssec::base32hex_encode(&hash),
-        zone
-    ))
-    .unwrap();
+    let owner = Name::from_str(&format!("{}.{}", onetdns_core::to_base32hex(&hash), zone)).unwrap();
     let mut rdata = vec![1, 0, 0, 0, salt.len() as u8];
     rdata.extend_from_slice(salt);
     rdata.push(20);

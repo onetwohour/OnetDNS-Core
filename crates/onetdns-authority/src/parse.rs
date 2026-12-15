@@ -289,8 +289,8 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
         "NSEC3" => {
             need(6)?;
             let mut wire = nsec3_head(&toks[0], &toks[1], &toks[2], &toks[3], "NSEC3")?;
-            let next =
-                base32hex_decode(&toks[4]).ok_or("NSEC3 next hash is not valid base32hex")?;
+            let next = onetdns_core::from_base32hex(toks[4].as_bytes())
+                .ok_or("NSEC3 next hash is not valid base32hex")?;
             let len =
                 u8::try_from(next.len()).map_err(|_| "NSEC3 next hash is too long".to_string())?;
             wire.push(len);
@@ -584,29 +584,6 @@ fn nsec3_head(
     wire.push(salt_len);
     wire.extend_from_slice(&salt);
     Ok(wire)
-}
-
-/// For NSEC3 hashed names; no padding.
-fn base32hex_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut acc = 0u64;
-    let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        let v = match c {
-            b'0'..=b'9' => c - b'0',
-            b'A'..=b'V' => c - b'A' + 10,
-            b'a'..=b'v' => c - b'a' + 10,
-            b'=' => continue,
-            _ => return None,
-        };
-        acc = (acc << 5) | u64::from(v);
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// The spec allows both YYYYMMDDHHmmSS and plain seconds. Returns seconds since 1970.
@@ -1094,6 +1071,9 @@ mod tests {
             }
             other => panic!("NSEC3 기대: {other:?}"),
         }
+        // A hash has one spelling, as the validator reads it: no padding, no stray bits.
+        assert!(pr("NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5T= A").is_err());
+        assert!(pr("NSEC3 1 1 0 aabbcc CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5 A").is_err());
         // Unknown types must go into the bitmap as TYPEnnn.
         assert!(pr("NSEC next.sec.test. A TYPE300").is_ok());
         assert!(pr("DNSKEY 256 3 13 !!!not-base64!!!").is_err());

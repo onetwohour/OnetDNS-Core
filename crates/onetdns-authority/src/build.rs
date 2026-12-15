@@ -603,12 +603,8 @@ fn valid_type_bitmaps(raw: &[u8]) -> bool {
     true
 }
 
-/// 32 base32hex characters.
 fn is_sha1_nsec3_owner(label: &[u8]) -> bool {
-    label.len() == 32
-        && label
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte.to_ascii_uppercase(), b'A'..=b'V'))
+    onetdns_core::from_base32hex_array::<20>(label).is_some()
 }
 
 #[cfg(test)]

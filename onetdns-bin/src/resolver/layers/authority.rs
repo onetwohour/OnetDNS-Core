@@ -243,7 +243,7 @@ fn indexed_nsec3_proof(
     let iterations = first_nsec3.iterations;
     let hashed_owner = |name: &Name| -> Option<(Name, Vec<u8>)> {
         let hash = onetdns_dnssec::nsec3_hash(name, &salt, iterations);
-        let mut labels = vec![onetdns_dnssec::base32hex_encode(&hash).into_bytes()];
+        let mut labels = vec![onetdns_core::to_base32hex(&hash).into_bytes()];
         labels.extend(apex.labels().map(<[u8]>::to_vec));
         Some((Name::from_labels(labels).ok()?, hash))
     };
@@ -258,7 +258,7 @@ fn indexed_nsec3_proof(
             .name
             .labels()
             .first()
-            .and_then(onetdns_dnssec::base32hex_decode)?;
+            .and_then(onetdns_core::from_base32hex)?;
         let nsec3 = onetdns_dnssec::Nsec3::from_record(record)?;
         onetdns_dnssec::hash_covers(&owner_hash, &nsec3.next_hashed, &hash).then_some(record)
     };

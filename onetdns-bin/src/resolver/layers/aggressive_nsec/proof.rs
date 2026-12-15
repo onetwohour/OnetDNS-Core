@@ -27,7 +27,7 @@ impl Proof {
     ) -> Option<Self> {
         let first = &records.first()?.0;
         let hash = if first.rtype == RecordType::NSEC3 {
-            onetdns_dnssec::base32hex_decode(first.name.labels().next()?)?.into()
+            onetdns_core::from_base32hex(first.name.labels().next()?)?.into()
         } else {
             Box::default()
         };

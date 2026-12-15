@@ -514,7 +514,7 @@ fn nsec3_signed_zone_validates() {
             .name
             .labels()
             .first()
-            .and_then(crate::base32hex_decode)
+            .and_then(onetdns_core::from_base32hex)
             .is_some_and(|hash| hash == deep_hash)
     }));
 

@@ -9,8 +9,6 @@ use crate::nsec::{
     unique_records, wildcard_name,
 };
 
-const BASE32HEX: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
-
 /// Hard cap on an external zone's NSEC3 iterations.
 pub const MAX_NSEC3_ITERATIONS: u16 = 150;
 
@@ -65,55 +63,6 @@ pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Vec<u8> {
             .into();
     }
     hash.to_vec()
-}
-
-/// Unpadded: owner labels are a fixed 20 bytes, and `=` is not allowed in a DNS name.
-pub fn base32hex_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len() * 8 / 5 + 1);
-    let mut acc = 0u64;
-    let mut nbits = 0u32;
-    for &b in data {
-        acc = (acc << 8) | b as u64;
-        nbits += 8;
-        while nbits >= 5 {
-            nbits -= 5;
-            out.push(BASE32HEX[((acc >> nbits) & 0x1f) as usize] as char);
-        }
-    }
-    if nbits > 0 {
-        out.push(BASE32HEX[((acc << (5 - nbits)) & 0x1f) as usize] as char);
-    }
-    out
-}
-
-/// Case-insensitive. Rejects five or more leftover bits (a wrong length) and nonzero leftover
-/// bits; otherwise one hash would have several spellings and owner comparison could be fooled.
-pub fn base32hex_decode(s: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 5 / 8);
-    let mut acc = 0u64;
-    let mut nbits = 0u32;
-    for &c in s {
-        let v = u64::from(base32hex_value(c)?);
-        acc = (acc << 5) | v;
-        nbits += 5;
-        if nbits >= 8 {
-            nbits -= 8;
-            out.push(((acc >> nbits) & 0xff) as u8);
-        }
-    }
-    if nbits >= 5 || nbits > 0 && acc & ((1u64 << nbits) - 1) != 0 {
-        return None;
-    }
-    Some(out)
-}
-
-fn base32hex_value(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'v' => Some(c - b'a' + 10),
-        b'A'..=b'V' => Some(c - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Hides names behind hashes against zone walking; the parameters must match across the proof.
@@ -211,24 +160,7 @@ impl<'a> Nsec3Ref<'a> {
 
 /// The first label decoded from base32hex; the rest is the zone name.
 fn nsec3_owner_hash_fixed(rec: &Record) -> Option<[u8; 20]> {
-    let label = rec.name.labels().first()?;
-    if label.len() != 32 {
-        return None;
-    }
-    let mut owner = [0u8; 20];
-    let mut acc = 0u32;
-    let mut nbits = 0u32;
-    let mut out = 0usize;
-    for &c in label {
-        acc = (acc << 5) | u32::from(base32hex_value(c)?);
-        nbits += 5;
-        if nbits >= 8 {
-            nbits -= 8;
-            owner[out] = ((acc >> nbits) & 0xff) as u8;
-            out += 1;
-        }
-    }
-    (out == owner.len() && nbits == 0).then_some(owner)
+    onetdns_core::from_base32hex_array(rec.name.labels().first()?)
 }
 
 #[cfg(test)]

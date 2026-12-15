@@ -62,7 +62,10 @@ pub fn pick_denial_nsec3(nsec3s: &[Record], qname: &Name, nxdomain: bool) -> Vec
     };
     let (salt, iters) = (first.salt.clone(), first.iterations);
     let hash_owner = |r: &Record| -> Option<Vec<u8>> {
-        r.name.labels().first().and_then(crate::base32hex_decode)
+        r.name
+            .labels()
+            .first()
+            .and_then(onetdns_core::from_base32hex)
     };
     let covers = |name: &Name| -> Option<Record> {
         let q = crate::nsec3_hash(name, &salt, iters);

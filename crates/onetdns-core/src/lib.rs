@@ -5,6 +5,7 @@
 
 /// Per-client connection limits shared by the TCP and QUIC listeners.
 pub mod admission;
+mod base32hex;
 /// Bounded caches.
 pub mod bounded_map;
 pub mod client;
@@ -48,6 +49,7 @@ pub mod udp;
 #[cfg(windows)]
 mod winsock;
 
+pub use base32hex::{from_base32hex, from_base32hex_array, to_base32hex};
 pub use bounded_map::BoundedMap;
 pub use client::{canonical_client_id, ClientId, ClientIds, ClientIndex, ClientInfo, Transport};
 pub use hex::{from_hex, from_hex_array, from_lower_hex_array, push_hex, to_hex};

@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 use ed25519_dalek::SigningKey;
 use onetdns_proto::{Name, RData, Record};
 
-use crate::{base32hex_encode, signed_data, Dnskey, Rrsig};
+use crate::{signed_data, Dnskey, Rrsig};
 
 pub(crate) fn a_record(name: &str, ttl: u32, ip: [u8; 4]) -> Record {
     Record::new(
@@ -120,7 +120,7 @@ pub(crate) fn nsec3_record(
     rdata.push(0);
     rdata.push(nbytes as u8);
     rdata.extend_from_slice(&bm);
-    let owner = format!("{}.{}", base32hex_encode(owner_hash), zone);
+    let owner = format!("{}.{}", onetdns_core::to_base32hex(owner_hash), zone);
     Record::new(
         Name::from_str(&owner).unwrap(),
         3600,

@@ -156,28 +156,13 @@ fn nsec3_hash_rfc5155_vector() {
         );
         assert_eq!(
             computed,
-            base32hex_decode(hash.as_bytes()).unwrap(),
+            onetdns_core::from_base32hex(hash.as_bytes()).unwrap(),
             "{name} 의 해시가 RFC 5155 부록과 다릅니다"
         );
     }
     assert_eq!(
-        base32hex_encode(&nsec3_hash(&Name::from_str("EXAMPLE").unwrap(), &[], 0)),
+        onetdns_core::to_base32hex(&nsec3_hash(&Name::from_str("EXAMPLE").unwrap(), &[], 0)),
         "3msev9usmd4br9s97v51r2tdvmr9iqo1"
-    );
-}
-
-#[test]
-fn base32hex_roundtrip() {
-    let data = [0x00, 0x44, 0x32, 0x14, 0xc7, 0x42, 0x54, 0xb6, 0x35, 0xcf];
-    let enc = base32hex_encode(&data);
-    assert_eq!(base32hex_decode(enc.as_bytes()).unwrap(), data);
-    assert_eq!(base32hex_decode(b"00"), Some(vec![0]));
-    assert_eq!(base32hex_decode(b"0"), None, "불가능한 5-bit 잔여 길이");
-    assert_eq!(base32hex_decode(b"01"), None, "0이 아닌 padding bit");
-    assert_eq!(
-        base32hex_decode(&[b'0'; 33]),
-        None,
-        "비정규 SHA-1 hash label 길이"
     );
 }
 

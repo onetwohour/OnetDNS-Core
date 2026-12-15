@@ -295,11 +295,7 @@ mod tests {
             let mut rdata = vec![1, 0, 0, 0, 0, 20];
             rdata.extend_from_slice(&next);
             Record::new(
-                Name::from_str(&format!(
-                    "{}.example",
-                    onetdns_dnssec::base32hex_encode(&owner)
-                ))
-                .unwrap(),
+                Name::from_str(&format!("{}.example", onetdns_core::to_base32hex(&owner))).unwrap(),
                 60,
                 RData::Unknown(RecordType::NSEC3.0, rdata),
             )
@@ -333,8 +329,7 @@ mod tests {
                 rdata.extend_from_slice(&[0, 20]);
                 rdata.extend_from_slice(&next);
                 Record::new(
-                    Name::from_str(&format!("{}.", onetdns_dnssec::base32hex_encode(&owner)))
-                        .unwrap(),
+                    Name::from_str(&format!("{}.", onetdns_core::to_base32hex(&owner))).unwrap(),
                     60,
                     RData::Unknown(RecordType::NSEC3.0, rdata),
                 )
