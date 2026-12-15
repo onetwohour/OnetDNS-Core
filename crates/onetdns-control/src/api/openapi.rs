@@ -196,10 +196,6 @@ mod tests {
             }
         }
         for (method, path) in [
-            ("post", "/v1/setup"),
-            ("post", "/v1/login"),
-            ("post", "/v1/logout"),
-            ("get", "/v1/dashboard/ws"),
             ("get", "/v1/stats/history/{range}"),
             ("get", "/v1/jobs/{id}"),
             ("get", "/v1/zones/{origin}"),

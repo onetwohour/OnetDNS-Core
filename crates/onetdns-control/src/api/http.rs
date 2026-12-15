@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use super::failures::record_control_error;
 use super::login::{handle_auth, handle_login, handle_logout, handle_setup};
 use super::route::route;
 use super::serve::{ConnectionEnd, CONTROL_WRITE_TIMEOUT_SECS};
-use super::websocket::handle_dashboard_websocket;
+use super::websocket::{handle_dashboard_websocket, Handshake};
 use super::AppState;
 
 const MAX_REQUEST_LINE: usize = 8 * 1024;
@@ -90,7 +91,6 @@ fn prefers_respond_async(value: &str) -> bool {
 /// Reads the request line and headers within limits, checks Host and Origin, reads the body,
 /// authenticates, then routes. State-changing requests take the mutation lock, or concurrent
 /// config applies overwrite each other.
-#[expect(clippy::too_many_lines)]
 pub(super) fn handle_conn_inner(
     stream: SharedTcp,
     st: &AppState,
@@ -112,434 +112,400 @@ pub(super) fn handle_conn_inner(
         deadline_stream = deadline_stream.stop_on(stop.clone());
     }
     let mut reader = BufReader::new(deadline_stream);
+    let head = match read_head(&mut reader) {
+        Ok(head) => head,
+        Err(halt) => return halt.end(stream),
+    };
+    // The CA sends the domain being issued as Host. This read-only GET returns only values meant
+    // to be public, so rebinding gains nothing and the Host check is skipped.
+    if head.method == "GET" && head.path().starts_with("/.well-known/acme-challenge/") {
+        let (status, content_type, body) = route(
+            &head.method,
+            head.path(),
+            "",
+            "",
+            "",
+            &Caller::direct(peer),
+            st,
+        );
+        return write_simple(stream, status, content_type, "", &body);
+    }
+    match accept(head, &mut reader, peer, local_port, stream.is_tls(), st) {
+        Ok(request) => request.serve(stream, st, end),
+        Err(halt) => halt.end(stream),
+    }
+}
 
+/// How a connection ends before a handler answers it.
+enum Halt {
+    /// The client closed it without sending a request.
+    Closed,
+    /// The request is refused with this status and reason.
+    Refused(&'static str, &'static str),
+    Failed(std::io::Error),
+}
+
+impl From<std::io::Error> for Halt {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl Halt {
+    fn end(self, stream: SharedTcp) -> std::io::Result<()> {
+        match self {
+            Self::Closed => Ok(()),
+            Self::Refused(status, reason) => write_simple(stream, status, "text/plain", "", reason),
+            Self::Failed(error) => Err(error),
+        }
+    }
+}
+
+fn bad_request<T>(reason: &'static str) -> Result<T, Halt> {
+    Err(Halt::Refused("400 Bad Request", reason))
+}
+
+/// A request line and the header fields the control plane reads.
+#[derive(Default)]
+struct Head {
+    method: String,
+    target: String,
+    host: Option<String>,
+    origin: Option<String>,
+    forwarded_for: String,
+    content_length: Option<usize>,
+    content_type: Option<String>,
+    transfer_encoding: bool,
+    authorization: Option<String>,
+    cookie: String,
+    csrf: Option<String>,
+    respond_async: bool,
+    /// The dashboard marks the requests it makes on its own.
+    background: bool,
+    websocket: Handshake,
+}
+
+impl Head {
+    /// Routes match the path alone; with the query string, `/?x=1` and `/healthz?src=lb` would 404
+    /// or 401.
+    fn path(&self) -> &str {
+        self.target
+            .split_once('?')
+            .map_or(self.target.as_str(), |(path, _)| path)
+    }
+
+    fn authorization(&self) -> &str {
+        self.authorization.as_deref().unwrap_or("")
+    }
+
+    /// Takes in one header field; fields the control plane does not read are skipped.
+    fn read_field(&mut self, name: &str, value: &str) -> Result<(), Halt> {
+        let is = |field: &str| name.eq_ignore_ascii_case(field);
+        if is("content-length") {
+            if self.content_length.is_some() {
+                return bad_request("Content-Length header sent more than once");
+            }
+            match value.parse() {
+                Ok(length) if value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    self.content_length = Some(length);
+                }
+                _ => return bad_request("Invalid Content-Length header"),
+            }
+        } else if is("content-type") {
+            let content_type = value.to_ascii_lowercase();
+            once(
+                &mut self.content_type,
+                content_type,
+                "Content-Type header sent more than once",
+            )?;
+        } else if is("transfer-encoding") {
+            self.transfer_encoding = true;
+        } else if is("host") {
+            once(&mut self.host, value, "Host header sent more than once")?;
+        } else if is("origin") {
+            once(&mut self.origin, value, "Origin header sent more than once")?;
+        } else if is("x-forwarded-for") {
+            append_list(&mut self.forwarded_for, value);
+        } else if is("prefer") {
+            self.respond_async |= prefers_respond_async(value);
+        } else if is("authorization") {
+            once(
+                &mut self.authorization,
+                value,
+                "Authorization header sent more than once",
+            )?;
+        } else if is("cookie") {
+            append_cookie_header(&mut self.cookie, value);
+        } else if is("x-onetdns-csrf") {
+            once(&mut self.csrf, value, "CSRF header sent more than once")?;
+        } else if is("x-onetdns-background") {
+            self.background = value == "1";
+        } else if is("upgrade") {
+            self.websocket.upgrade = value.to_string();
+        } else if is("connection") {
+            self.websocket.connection = value.to_string();
+        } else if is("sec-websocket-key") {
+            self.websocket.key = value.to_string();
+        } else if is("sec-websocket-version") {
+            self.websocket.version = value.to_string();
+        } else if is("sec-websocket-protocol") {
+            append_list(&mut self.websocket.protocols, value);
+        }
+        Ok(())
+    }
+}
+
+/// Keeps a header field that may appear only once.
+fn once(
+    field: &mut Option<String>,
+    value: impl Into<String>,
+    repeated: &'static str,
+) -> Result<(), Halt> {
+    if field.is_some() {
+        return bad_request(repeated);
+    }
+    *field = Some(value.into());
+    Ok(())
+}
+
+/// Joins the values of a repeated list field with commas, as one field carries them.
+fn append_list(list: &mut String, value: &str) {
+    if !list.is_empty() {
+        list.push(',');
+    }
+    list.push_str(value);
+}
+
+/// Reads the request line and the header fields, refusing what breaks HTTP/1.1 framing or the
+/// limits.
+fn read_head<R: BufRead>(reader: &mut R) -> Result<Head, Halt> {
     let mut line = String::new();
-    if read_bounded_line(&mut reader, &mut line, MAX_REQUEST_LINE)? == 0 {
-        return Ok(());
+    if read_bounded_line(reader, &mut line, MAX_REQUEST_LINE)? == 0 {
+        return Err(Halt::Closed);
     }
     if line.len() > MAX_REQUEST_LINE {
-        return write_simple(
-            stream,
+        return Err(Halt::Refused(
             "414 URI Too Long",
-            "text/plain",
-            "",
             "Request target is too long",
-        );
+        ));
     }
-    let Some(line) = http_line(&line) else {
-        return write_simple(
-            stream,
-            "400 Bad Request",
-            "text/plain",
-            "",
-            "HTTP request line must end with CRLF",
-        );
+    let Some(request_line) = http_line(&line) else {
+        return bad_request("HTTP request line must end with CRLF");
     };
-    let mut it = line.split(' ');
-    let method = it.next().unwrap_or("").to_string();
-    let target = it.next().unwrap_or("").to_string();
-    let version = it.next().unwrap_or("");
-
-    if method.is_empty()
-        || target.is_empty()
-        || !http_token(&method)
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let version = parts.next().unwrap_or("");
+    if !http_token(method)
         || !target.starts_with('/')
         || !target
             .bytes()
             .all(|byte| byte.is_ascii_graphic() && byte != b'#')
         || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
-        || it.next().is_some()
+        || parts.next().is_some()
     {
-        return write_simple(
-            stream,
-            "400 Bad Request",
-            "text/plain",
-            "",
-            "Malformed HTTP request line",
-        );
+        return bad_request("Malformed HTTP request line");
     }
-    // Routes match the path alone; with the query string, `/?x=1` and `/healthz?src=lb` would 404
-    // or 401. Only the path goes to the audit log.
-    let path = target
-        .split_once('?')
-        .map_or(target.as_str(), |(path, _)| path)
-        .to_string();
-    let mut content_length: Option<usize> = None;
-    let mut content_type: Option<String> = None;
-    let mut auth = String::new();
-    let mut cookie = String::new();
-    let mut csrf = String::new();
-    let mut background = false;
-    let mut ws_upgrade = String::new();
-    let mut ws_connection = String::new();
-    let mut ws_key = String::new();
-    let mut ws_version = String::new();
-    let mut ws_protocols = String::new();
-    let mut auth_seen = false;
-    let mut csrf_seen = false;
-    let mut host: Option<String> = None;
-    let mut origin: Option<String> = None;
-    let mut forwarded_for = String::new();
-    let mut filter_apply = FilterApply::Wait;
-    let mut header_bytes = 0usize;
-    let mut header_count = 0usize;
-    let mut has_transfer_encoding = false;
-    loop {
-        let mut h = String::new();
-        if read_bounded_line(&mut reader, &mut h, MAX_HEADER_LINE)? == 0 {
-            return write_simple(
-                stream,
-                "400 Bad Request",
-                "text/plain",
-                "",
-                "HTTP headers were not fully received",
-            );
-        }
-        header_bytes = header_bytes.saturating_add(h.len());
-        header_count = header_count.saturating_add(1);
-        if h.len() > MAX_HEADER_LINE
-            || header_bytes > MAX_HEADER_BYTES
-            || header_count > MAX_HEADERS
-        {
-            return write_simple(
-                stream,
-                "431 Request Header Fields Too Large",
-                "text/plain",
-                "",
-                "HTTP headers exceed the size or count limit",
-            );
-        }
-        let Some(t) = http_line(&h) else {
-            return write_simple(
-                stream,
-                "400 Bad Request",
-                "text/plain",
-                "",
-                "HTTP header line must end with CRLF",
-            );
-        };
-        if t.is_empty() {
-            break;
-        }
-        if t.starts_with(' ') || t.starts_with('\t') {
-            return write_simple(
-                stream,
-                "400 Bad Request",
-                "text/plain",
-                "",
-                "Folded HTTP headers are not allowed",
-            );
-        }
-        let Some((name, val)) = t.split_once(':') else {
-            return write_simple(
-                stream,
-                "400 Bad Request",
-                "text/plain",
-                "",
-                "Malformed HTTP header",
-            );
-        };
-        if !http_token(name) || !http_field_value(val) {
-            return write_simple(
-                stream,
-                "400 Bad Request",
-                "text/plain",
-                "",
-                "HTTP header name or value contains a disallowed character",
-            );
-        }
-        let val = val.trim_matches([' ', '\t']);
-        if name.eq_ignore_ascii_case("content-length") {
-            if content_length.is_some() {
-                return write_simple(
-                    stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "",
-                    "Content-Length header sent more than once",
-                );
-            }
-            if val.is_empty() || !val.bytes().all(|byte| byte.is_ascii_digit()) {
-                return write_simple(
-                    stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "",
-                    "Invalid Content-Length header",
-                );
-            }
-            content_length = Some(match val.parse::<usize>() {
-                Ok(value) => value,
-                Err(_) => {
-                    return write_simple(
-                        stream,
-                        "400 Bad Request",
-                        "text/plain",
-                        "",
-                        "Invalid Content-Length header",
-                    )
-                }
-            });
-        } else if name.eq_ignore_ascii_case("content-type") {
-            if content_type.is_some() {
-                return write_simple(
-                    stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "",
-                    "Content-Type header sent more than once",
-                );
-            }
-            content_type = Some(val.to_ascii_lowercase());
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            has_transfer_encoding = true;
-        } else if name.eq_ignore_ascii_case("host") {
-            if host.is_some() {
-                return write_simple(
-                    stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "",
-                    "Host header sent more than once",
-                );
-            }
-            host = Some(val.to_string());
-        } else if name.eq_ignore_ascii_case("origin") {
-            if origin.is_some() {
-                return write_simple(
-                    stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "",
-                    "Origin header sent more than once",
-                );
-            }
-            origin = Some(val.to_string());
-        } else if name.eq_ignore_ascii_case("x-forwarded-for") {
-            if !forwarded_for.is_empty() {
-                forwarded_for.push(',');
-            }
-            forwarded_for.push_str(val);
-        } else if name.eq_ignore_ascii_case("prefer") {
-            if prefers_respond_async(val) {
-                filter_apply = FilterApply::Background;
-            }
-        } else if name.eq_ignore_ascii_case("authorization") {
-            if auth_seen {
-                return write_simple(
-                    stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "",
-                    "Authorization header sent more than once",
-                );
-            }
-            auth_seen = true;
-            auth = val.to_string();
-        } else if name.eq_ignore_ascii_case("cookie") {
-            append_cookie_header(&mut cookie, val);
-        } else if name.eq_ignore_ascii_case("x-onetdns-csrf") {
-            if csrf_seen {
-                return write_simple(
-                    stream,
-                    "400 Bad Request",
-                    "text/plain",
-                    "",
-                    "CSRF header sent more than once",
-                );
-            }
-            csrf_seen = true;
-            csrf = val.to_string();
-        } else if name.eq_ignore_ascii_case("x-onetdns-background") {
-            background = val == "1";
-        } else if name.eq_ignore_ascii_case("upgrade") {
-            ws_upgrade = val.to_string();
-        } else if name.eq_ignore_ascii_case("connection") {
-            ws_connection = val.to_string();
-        } else if name.eq_ignore_ascii_case("sec-websocket-key") {
-            ws_key = val.to_string();
-        } else if name.eq_ignore_ascii_case("sec-websocket-version") {
-            ws_version = val.to_string();
-        } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
-            if !ws_protocols.is_empty() {
-                ws_protocols.push(',');
-            }
-            ws_protocols.push_str(val);
-        }
-    }
-    let Some(host) = host else {
-        return write_simple(
-            stream,
-            "400 Bad Request",
-            "text/plain",
-            "",
-            "Missing Host header",
-        );
+    let mut head = Head {
+        method: method.to_string(),
+        target: target.to_string(),
+        ..Head::default()
     };
-    // The CA sends the domain being issued as Host. This read-only GET returns only values meant
-    // to be public, so rebinding gains nothing and the Host check is skipped.
-    if method == "GET" && path.starts_with("/.well-known/acme-challenge/") {
-        let (status, content_type, body) =
-            route(&method, &path, "", "", "", &Caller::direct(peer), st);
-        return write_simple(stream, status, content_type, "", &body);
+    read_fields(reader, &mut head)?;
+    if head.host.is_none() {
+        return bad_request("Missing Host header");
     }
-    let mut caller = match control_caller(
+    Ok(head)
+}
+
+/// Reads header fields up to the empty line that ends them.
+fn read_fields<R: BufRead>(reader: &mut R, head: &mut Head) -> Result<(), Halt> {
+    let mut bytes = 0usize;
+    let mut count = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if read_bounded_line(reader, &mut line, MAX_HEADER_LINE)? == 0 {
+            return bad_request("HTTP headers were not fully received");
+        }
+        bytes = bytes.saturating_add(line.len());
+        count = count.saturating_add(1);
+        if line.len() > MAX_HEADER_LINE || bytes > MAX_HEADER_BYTES || count > MAX_HEADERS {
+            return Err(Halt::Refused(
+                "431 Request Header Fields Too Large",
+                "HTTP headers exceed the size or count limit",
+            ));
+        }
+        let Some(field) = http_line(&line) else {
+            return bad_request("HTTP header line must end with CRLF");
+        };
+        if field.is_empty() {
+            return Ok(());
+        }
+        if field.starts_with([' ', '\t']) {
+            return bad_request("Folded HTTP headers are not allowed");
+        }
+        let Some((name, value)) = field.split_once(':') else {
+            return bad_request("Malformed HTTP header");
+        };
+        if !http_token(name) || !http_field_value(value) {
+            return bad_request("HTTP header name or value contains a disallowed character");
+        }
+        head.read_field(name, value.trim_matches([' ', '\t']))?;
+    }
+}
+
+/// A request that passed every check before its handler.
+struct Request {
+    head: Head,
+    caller: Caller,
+    /// Every session cookie sent; signing out ends them all.
+    sessions: Vec<String>,
+    session: String,
+    body: String,
+}
+
+/// Checks who sent the request, the size of its body, and its CSRF token, then reads the body.
+fn accept<R: Read>(
+    head: Head,
+    reader: &mut R,
+    peer: Option<SocketAddr>,
+    local_port: u16,
+    https: bool,
+    st: &AppState,
+) -> Result<Request, Halt> {
+    let mut caller = control_caller(
         &st.proxy.load(),
         peer,
         local_port,
-        &host,
-        origin.as_deref(),
-        &forwarded_for,
-        stream.is_tls(),
-    ) {
-        Ok(caller) => caller,
-        Err(HostRejection::Misdirected) => {
-            record_control_error(
-                "host_not_loopback",
-                peer,
-                "Management API called with a Host that is neither loopback nor a configured public address. This may be a DNS rebinding attempt",
-            );
-            return write_simple(
-                stream,
-                "421 Misdirected Request",
-                "text/plain",
-                "",
-                "Management API Host must be localhost or a loopback address, or an address in control_public_origins reached over HTTPS or through control_trusted_proxies",
-            );
-        }
-        Err(HostRejection::CrossOrigin) => {
-            record_control_error("cross_origin", peer, "Cross-origin management request");
-            return write_simple(
-                stream,
-                "403 Forbidden",
-                "text/plain",
-                "",
-                "Cross-origin management requests are not allowed",
-            );
-        }
-        Err(HostRejection::NotAllowed) => {
-            record_control_error(
-                "client_not_allowed",
-                peer,
-                "Management request from a client outside control_allow",
-            );
-            return write_simple(
-                stream,
-                "403 Forbidden",
-                "text/plain",
-                "",
-                "This address may not use the management server",
-            );
-        }
-    };
-    caller.filter_apply = filter_apply;
-    if has_transfer_encoding {
-        return write_simple(
-            stream,
-            "400 Bad Request",
-            "text/plain",
-            "",
-            "Transfer-Encoding requests are not supported",
-        );
+        head.host.as_deref().unwrap_or_default(),
+        head.origin.as_deref(),
+        &head.forwarded_for,
+        https,
+    )
+    .map_err(|rejection| host_refusal(rejection, peer))?;
+    if head.respond_async {
+        caller.filter_apply = FilterApply::Background;
     }
-    let content_length = content_length.unwrap_or(0);
-    if content_length > st.max_body {
-        record_control_error("body_too_large", peer, content_length);
-        return write_simple(
-            stream,
+    if head.transfer_encoding {
+        return bad_request("Transfer-Encoding requests are not supported");
+    }
+    let length = head.content_length.unwrap_or(0);
+    if length > st.max_body {
+        record_control_error("body_too_large", peer, length);
+        return Err(Halt::Refused(
             "413 Payload Too Large",
-            "text/plain",
-            "",
             "Request body is too large",
-        );
+        ));
     }
-    let session_candidates = cookie_values(&cookie, caller.session_cookie());
-
-    let session = select_session_cookie(&session_candidates, &st.auth);
-    let bearer = auth.strip_prefix("Bearer ").unwrap_or("");
-    let mutating = !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-    if mutating && path != "/v1/login" && !session.is_empty() && bearer.is_empty() && csrf != "1" {
+    let sessions = cookie_values(&head.cookie, caller.session_cookie());
+    let session = select_session_cookie(&sessions, &st.auth);
+    let bearer = head.authorization().strip_prefix("Bearer ").unwrap_or("");
+    let mutating = !matches!(head.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    if mutating
+        && head.path() != "/v1/login"
+        && !session.is_empty()
+        && bearer.is_empty()
+        && head.csrf.as_deref() != Some("1")
+    {
         record_control_error(
             "csrf_check",
             peer,
             "Cookie-authenticated write request has no CSRF token",
         );
-        return write_simple(
-            stream,
-            "403 Forbidden",
-            "text/plain",
-            "",
-            "CSRF check failed",
-        );
+        return Err(Halt::Refused("403 Forbidden", "CSRF check failed"));
     }
     // The dashboard marks the requests it makes on its own and opens its stream on its own. Counted
     // as activity, they would keep an unattended screen signed in until the absolute limit.
-    if bearer.is_empty() && !background && path != "/v1/dashboard/ws" {
+    if bearer.is_empty() && !head.background && head.path() != "/v1/dashboard/ws" {
         st.auth.note_activity(&session);
     }
+    let body = read_body(&head, reader, length, peer)?;
+    Ok(Request {
+        head,
+        caller,
+        sessions,
+        session,
+        body,
+    })
+}
 
-    if content_length > 0 && !content_type_allowed(&method, &path, content_type.as_deref()) {
+/// Records why `control_caller` turned the request away.
+fn host_refusal(rejection: HostRejection, peer: Option<SocketAddr>) -> Halt {
+    let (stage, detail, status, reason) = match rejection {
+        HostRejection::Misdirected => (
+            "host_not_loopback",
+            "Management API called with a Host that is neither loopback nor a configured public address. This may be a DNS rebinding attempt",
+            "421 Misdirected Request",
+            "Management API Host must be localhost or a loopback address, or an address in control_public_origins reached over HTTPS or through control_trusted_proxies",
+        ),
+        HostRejection::CrossOrigin => (
+            "cross_origin",
+            "Cross-origin management request",
+            "403 Forbidden",
+            "Cross-origin management requests are not allowed",
+        ),
+        HostRejection::NotAllowed => (
+            "client_not_allowed",
+            "Management request from a client outside control_allow",
+            "403 Forbidden",
+            "This address may not use the management server",
+        ),
+    };
+    record_control_error(stage, peer, detail);
+    Halt::Refused(status, reason)
+}
+
+/// Reads a body of `length` bytes once its content type is one the path takes.
+fn read_body<R: Read>(
+    head: &Head,
+    reader: &mut R,
+    length: usize,
+    peer: Option<SocketAddr>,
+) -> Result<String, Halt> {
+    if length > 0 && !content_type_allowed(&head.method, head.path(), head.content_type.as_deref())
+    {
         record_control_error(
             "content_type",
             peer,
             "Content-Type is missing or unsupported",
         );
-        return write_simple(
-            stream,
+        return Err(Halt::Refused(
             "415 Unsupported Media Type",
-            "text/plain",
-            "",
             "Content-Type header is missing or unsupported",
-        );
+        ));
     }
-    let mut body = vec![0u8; content_length];
-    if !body.is_empty() {
-        reader.read_exact(&mut body)?;
-    }
-    let body = match String::from_utf8(body) {
-        Ok(body) => body,
-        Err(_) => {
-            return write_simple(
-                stream,
-                "400 Bad Request",
-                "text/plain",
-                "",
-                "Request body must be valid UTF-8",
-            )
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body)?;
+    String::from_utf8(body).or_else(|_| bad_request("Request body must be valid UTF-8"))
+}
+
+impl Request {
+    /// Hands the request to the handler for its path.
+    fn serve(&self, stream: SharedTcp, st: &AppState, end: &ConnectionEnd) -> std::io::Result<()> {
+        let Self {
+            head,
+            caller,
+            sessions,
+            session,
+            body,
+        } = self;
+        let auth = head.authorization();
+        match (head.method.as_str(), head.path()) {
+            ("POST", "/v1/setup") => handle_setup(stream, body, caller, st),
+            ("POST", "/v1/login") => handle_login(stream, body, caller, st),
+            ("POST", "/v1/logout") => handle_logout(stream, sessions, caller, st),
+            ("GET", "/v1/auth") => handle_auth(stream, auth, session, caller, st),
+            ("GET", "/v1/dashboard/ws") => {
+                handle_dashboard_websocket(stream, auth, session, &head.websocket, caller, st, end)
+            }
+            _ => {
+                let (status, ctype, resp) =
+                    route(&head.method, &head.target, auth, session, body, caller, st);
+                write_simple(stream, status, ctype, "", &resp)
+            }
         }
-    };
-
-    if method == "POST" && path == "/v1/setup" {
-        return handle_setup(stream, &body, &caller, st);
     }
-    if method == "POST" && path == "/v1/login" {
-        return handle_login(stream, &body, &caller, st);
-    }
-    if method == "POST" && path == "/v1/logout" {
-        return handle_logout(stream, &session_candidates, &caller, st);
-    }
-    if method == "GET" && path == "/v1/auth" {
-        return handle_auth(stream, &auth, &session, &caller, st);
-    }
-
-    if method == "GET" && path == "/v1/dashboard/ws" {
-        return handle_dashboard_websocket(
-            stream,
-            &auth,
-            &session,
-            &ws_upgrade,
-            &ws_connection,
-            &ws_key,
-            &ws_version,
-            &ws_protocols,
-            &caller,
-            st,
-            end,
-        );
-    }
-
-    let (status, ctype, resp) = route(&method, &target, &auth, &session, &body, &caller, st);
-    write_simple(stream, status, ctype, "", &resp)
 }
 
 /// Refusing content types a browser can send without a preflight is the CSRF defense.

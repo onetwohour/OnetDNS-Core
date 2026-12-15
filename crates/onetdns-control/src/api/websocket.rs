@@ -26,7 +26,17 @@ enum DashboardCommand {
     Close,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The request header fields a WebSocket upgrade reads.
+#[derive(Default)]
+pub(super) struct Handshake {
+    pub(super) upgrade: String,
+    pub(super) connection: String,
+    pub(super) key: String,
+    pub(super) version: String,
+    /// Every `Sec-WebSocket-Protocol` value, joined with commas.
+    pub(super) protocols: String,
+}
+
 /// Pushes metrics and top lists periodically and query events as they come. These connections
 /// stay open, so their slots are capped to keep a few tabs from taking the whole control plane.
 #[expect(clippy::too_many_lines)]
@@ -34,15 +44,18 @@ pub(super) fn handle_dashboard_websocket(
     mut stream: SharedTcp,
     auth: &str,
     session: &str,
-    upgrade: &str,
-    connection: &str,
-    key: &str,
-    version: &str,
-    protocols: &str,
+    handshake: &Handshake,
     caller: &Caller,
     st: &AppState,
     end: &ConnectionEnd,
 ) -> std::io::Result<()> {
+    let Handshake {
+        upgrade,
+        connection,
+        key,
+        version,
+        protocols,
+    } = handshake;
     let offered = protocols
         .split(',')
         .map(str::trim)
