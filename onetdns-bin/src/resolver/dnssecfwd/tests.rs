@@ -224,7 +224,8 @@ fn existing_opt_keeps_its_payload_size() {
 
 /// Signed root and `com`. `com` delegates `signed.com` with a DS and `example.com` and
 /// `other.com` without one. `signed.com` holds a name five labels below its apex, and next to it
-/// delegates `lab.c.d.e.deep.signed.com` without a DS and `sec.c.d.e.deep.signed.com` with one.
+/// delegates `lab.c.d.e.deep.signed.com` without a DS and `sec.c.d.e.deep.signed.com` with one;
+/// `far.signed.com` is an alias into `sec`.
 /// DNSKEY and DS queries are answered from the signed zones, except that a DS query for a name in
 /// an unsigned zone gets that zone's unsigned SOA, as from a real upstream. Other queries are
 /// answered from the responses set with `answer`, and A queries otherwise with an unsigned record.
@@ -299,6 +300,11 @@ impl SignedTree {
                             "dname.signed.com",
                             RecordType::DNAME,
                             RData::Dname(name("signed.com")),
+                        ),
+                        record(
+                            "far.signed.com",
+                            RecordType::CNAME,
+                            RData::Cname(name("host.sec.c.d.e.deep.signed.com")),
                         ),
                         a("a.b.c.d.e.deep.signed.com"),
                         ns("lab.c.d.e.deep.signed.com"),
@@ -595,7 +601,7 @@ fn a_cached_chain_ends_with_its_expiry_or_its_anchors() {
         "만료된 키를 캐시에서 빌려 썼습니다"
     );
     assert!(matches!(
-        layer.chain_to(&name("b.example.com"), later),
+        layer.chain_to(&name("b.example.com"), later, &mut layer.budget()),
         Some(ChainVerdict::Insecure)
     ));
     assert_eq!(
@@ -1087,6 +1093,69 @@ fn the_steps_of_an_alias_chain_share_one_verification_budget() {
     assert!(
         bogus(&ask(3)),
         "체인의 단계마다 예산을 새로 주어, 응답 하나에서 실패한 검증이 예산을 넘었습니다"
+    );
+}
+
+/// The chain walks of one response share one count of upstream queries, so an alias chain whose
+/// every step leads into a deep chain cannot make a full count of queries at each step.
+#[test]
+fn the_steps_of_an_alias_chain_share_one_query_budget() {
+    let tree = SignedTree::new();
+    let host = "host.sec.c.d.e.deep.signed.com";
+    tree.answer(
+        "far.signed.com",
+        RecordType::A,
+        ResponseCode::NoError,
+        [
+            SignedTree::signed_rrset(
+                tree.zone("signed.com"),
+                &name("far.signed.com"),
+                RecordType::CNAME,
+            ),
+            SignedTree::signed_rrset(
+                tree.zone("sec.c.d.e.deep.signed.com"),
+                &name(host),
+                RecordType::A,
+            ),
+        ]
+        .concat(),
+        Vec::new(),
+    );
+    // Five queries reach `signed.com` for the alias, and three more `sec` for the answer.
+    let chain = [
+        ("", RecordType::DNSKEY),
+        ("com", RecordType::DS),
+        ("com", RecordType::DNSKEY),
+        ("signed.com", RecordType::DS),
+        ("signed.com", RecordType::DNSKEY),
+        ("deep.signed.com", RecordType::DS),
+        ("sec.c.d.e.deep.signed.com", RecordType::DS),
+        ("sec.c.d.e.deep.signed.com", RecordType::DNSKEY),
+    ];
+    // The question itself, then the first `queries` of the chain.
+    let sent = |queries: usize| {
+        asked(&[&[("far.signed.com", RecordType::A)][..], &chain[..queries]].concat())
+    };
+    let ask = |max_queries| {
+        let mut layer = tree.layer();
+        layer.max_queries = max_queries;
+        let outcome = layer.resolve_outcome(&do_query("far.signed.com", RecordType::A));
+        (outcome, tree.take_asked())
+    };
+
+    let (outcome, queries) = ask(chain.len());
+    authenticated(outcome);
+    assert_eq!(queries, sent(chain.len()));
+
+    let (outcome, queries) = ask(chain.len() - 1);
+    assert!(
+        bogus(&outcome),
+        "별칭의 단계마다 질의 수를 새로 주어 응답 하나의 상한을 넘었습니다"
+    );
+    assert_eq!(
+        queries,
+        sent(chain.len() - 1),
+        "상한에 닿은 뒤에도 상류에 물었습니다"
     );
 }
 

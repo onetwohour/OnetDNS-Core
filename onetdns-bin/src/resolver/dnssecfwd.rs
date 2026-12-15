@@ -25,6 +25,10 @@ const CHAIN_CACHE_MAX_TTL: u32 = 3600;
 /// Floor, so a short TTL does not make every query rebuild the chain.
 const CHAIN_CACHE_MIN_TTL: u32 = 60;
 
+/// DS and DNSKEY queries validating one response may make: as many as recursion may send for one
+/// client query, so validating a forwarded answer costs upstream no more than resolving it.
+const MAX_CHAIN_QUERIES: usize = onetdns_recurse::MAX_TOTAL_QUERIES;
+
 /// An unsigned delegation leaves nothing to validate below it. Telling that apart from a validation
 /// failure keeps unsigned zones from being answered SERVFAIL.
 #[derive(Clone)]
@@ -71,6 +75,8 @@ pub struct ForwardValidateLayer {
     chains: BoundedReadMostly<CachedChain>,
     next_id: AtomicU16,
     policy: ForwardValidationPolicy,
+    /// `MAX_CHAIN_QUERIES` except in tests.
+    max_queries: usize,
 }
 
 /// Uses the recursive resolver's config keys. Forwarding is the default, so keys that reached only
@@ -131,6 +137,14 @@ impl Verdict {
             }
         }
     }
+}
+
+/// What validating one response may spend. Every step of its alias chain draws on the same, so a
+/// chain cannot spend a full budget at each step.
+struct Budget {
+    verification: VerificationBudget,
+    /// DS and DNSKEY queries left.
+    queries: usize,
 }
 
 /// The deepest zone a chain walk has entered.
@@ -250,6 +264,14 @@ impl ForwardValidateLayer {
             chains: BoundedReadMostly::new(CHAIN_CACHE_ENTRIES),
             next_id: AtomicU16::new(1),
             policy,
+            max_queries: MAX_CHAIN_QUERIES,
+        }
+    }
+
+    fn budget(&self) -> Budget {
+        Budget {
+            verification: VerificationBudget::new(),
+            queries: self.max_queries,
         }
     }
 
@@ -275,8 +297,18 @@ impl ForwardValidateLayer {
         self.next_id.fetch_add(1, Ordering::Relaxed) | 1
     }
 
-    /// DO to get signatures, CD to keep the upstream from judging. None when unreachable.
-    fn ask(&self, name: &Name, qtype: RecordType) -> Option<Message> {
+    /// DO to get signatures, CD to keep the upstream from judging. None when unreachable, or when
+    /// the response has used up its queries.
+    fn ask(&self, name: &Name, qtype: RecordType, budget: &mut Budget) -> Option<Message> {
+        let Some(left) = budget.queries.checked_sub(1) else {
+            onetdns_core::debug!(
+                event = "dnssec.forward_query_budget",
+                name = %name.to_ascii_lower(),
+                "Validating this response has made as many upstream queries as it may"
+            );
+            return None;
+        };
+        budget.queries = left;
         let mut query = Message::query(self.query_id(), name.clone(), qtype);
         query.header.checking_disabled = true;
         let edns = Edns {
@@ -363,8 +395,9 @@ impl ForwardValidateLayer {
         zone: &Name,
         trusted_ds: &[onetdns_dnssec::Ds],
         now: u32,
+        budget: &mut Budget,
     ) -> Option<(Arc<[Dnskey]>, u32)> {
-        let Some((dnskeys, dnskey_rrsigs)) = self.dnskey_rrset(zone) else {
+        let Some((dnskeys, dnskey_rrsigs)) = self.dnskey_rrset(zone, budget) else {
             onetdns_core::debug!(
                 event = "dnssec.forward_no_dnskey",
                 zone = %zone.to_ascii_lower(),
@@ -397,13 +430,12 @@ impl ForwardValidateLayer {
     /// name, the name sought is asked directly. When that answer comes from a deeper zone, the
     /// zone is placed first from the zone above, so a false one costs a query instead of passing.
     /// An answer naming no zone, as an alias does, is walked toward one label at a time. Each name
-    /// is asked at most once, so the name's length bounds the upstream queries, and an honest chain
-    /// costs about one DS per cut. Every name placed is cached with its verdict, which expires no
-    /// later than the zones it was derived from.
+    /// is asked at most once, and an honest chain costs about one DS per cut. Every name placed is
+    /// cached with its verdict, which expires no later than the zones it was derived from.
     ///
     /// `name` is a signer, the apex an SOA names, or the name whose records came unsigned. None
     /// when the chain cannot be built, which counts as a validation failure.
-    fn chain_to(&self, name: &Name, now: u32) -> Option<ChainVerdict> {
+    fn chain_to(&self, name: &Name, now: u32, budget: &mut Budget) -> Option<ChainVerdict> {
         let anchors = self.anchors.load();
         if anchors.is_empty() {
             return None;
@@ -420,7 +452,7 @@ impl ForwardValidateLayer {
                 },
             ),
             None => {
-                let (keys, ttl) = self.zone_keys(&Name::root(), &anchors, now)?;
+                let (keys, ttl) = self.zone_keys(&Name::root(), &anchors, now, budget)?;
                 let reached = Reached {
                     apex: Name::root(),
                     keys,
@@ -451,7 +483,7 @@ impl ForwardValidateLayer {
                     goals.push((next, None));
                     continue;
                 }
-                None => self.ds_answer(&goal)?,
+                None => self.ds_answer(&goal, budget)?,
             };
             match answer.source(&goal, &reached.apex, placed) {
                 Source::Below(zone) => {
@@ -475,7 +507,7 @@ impl ForwardValidateLayer {
                 }
                 Source::Reached | Source::Unknown => {}
             }
-            match self.place(&mut reached, &goal, &answer, now)? {
+            match self.place(&mut reached, &goal, &answer, now, budget)? {
                 Placement::Inside => {
                     placed = goal.num_labels();
                     self.remember(&goal, &reached.verdict(), reached.expires, anchor_tag);
@@ -505,6 +537,7 @@ impl ForwardValidateLayer {
         name: &Name,
         answer: &DsAnswer,
         now: u32,
+        budget: &mut Budget,
     ) -> Option<Placement> {
         if !answer.ds.is_empty() {
             if onetdns_dnssec::validate_rrset_in_zone(
@@ -532,7 +565,7 @@ impl ForwardValidateLayer {
             if supported.is_empty() {
                 return Some(Placement::Insecure);
             }
-            let (keys, ttl) = self.zone_keys(name, &supported, now)?;
+            let (keys, ttl) = self.zone_keys(name, &supported, now, budget)?;
             *reached = Reached {
                 apex: name.clone(),
                 keys,
@@ -559,8 +592,12 @@ impl ForwardValidateLayer {
     }
 
     /// None unless both the DNSKEY set and its signatures are present.
-    fn dnskey_rrset(&self, zone: &Name) -> Option<(Vec<Record>, Vec<onetdns_dnssec::Rrsig>)> {
-        let response = self.ask(zone, RecordType::DNSKEY)?;
+    fn dnskey_rrset(
+        &self,
+        zone: &Name,
+        budget: &mut Budget,
+    ) -> Option<(Vec<Record>, Vec<onetdns_dnssec::Rrsig>)> {
+        let response = self.ask(zone, RecordType::DNSKEY, budget)?;
         let (dnskeys, dnskey_rrsigs) =
             onetdns_dnssec::anchor::extract_dnskey_rrset(&response.answers, zone);
         if dnskeys.is_empty() || dnskey_rrsigs.is_empty() {
@@ -569,8 +606,8 @@ impl ForwardValidateLayer {
         Some((dnskeys, dnskey_rrsigs))
     }
 
-    fn ds_answer(&self, name: &Name) -> Option<DsAnswer> {
-        let Some(response) = self.ask(name, RecordType::DS) else {
+    fn ds_answer(&self, name: &Name, budget: &mut Budget) -> Option<DsAnswer> {
+        let Some(response) = self.ask(name, RecordType::DS, budget) else {
             onetdns_core::debug!(
                 event = "dnssec.forward_no_ds",
                 zone = %name.to_ascii_lower(),
@@ -583,7 +620,7 @@ impl ForwardValidateLayer {
 
     /// Follows the aliases from the question to the answer or the denial at the end. NXDOMAIN is
     /// taken only for the name the aliases end at, so data riding along with it is never secure.
-    /// Every step is checked against the response's one verification budget.
+    /// Every step draws on the response's one budget.
     fn verdict_for(&self, response: &Message, now: u32) -> Verdict {
         let Some(question) = response.questions.first() else {
             return Verdict::BOGUS;
@@ -597,7 +634,7 @@ impl ForwardValidateLayer {
             answers: Vec::new(),
             authorities: Vec::new(),
         };
-        let budget = &mut VerificationBudget::new();
+        let budget = &mut self.budget();
         let mut current = question.name.clone();
         for _ in 0..MAX_ALIASES {
             let Ok(alias) = next_alias(&current, DnsClass::IN, &response.answers) else {
@@ -649,7 +686,7 @@ impl ForwardValidateLayer {
         owner: &Name,
         rtype: RecordType,
         now: u32,
-        budget: &mut VerificationBudget,
+        budget: &mut Budget,
     ) -> Verdict {
         if self.not_validated(owner) {
             return Verdict::Insecure;
@@ -660,16 +697,16 @@ impl ForwardValidateLayer {
             .filter(|signer| onetdns_dnssec::zone_holds(signer, owner, rtype))
             .max_by_key(Name::num_labels);
         let Some(signer) = signer else {
-            return self.unsigned(owner, rtype, now);
+            return self.unsigned(owner, rtype, now, budget);
         };
-        self.with_keys_at(&signer, now, |keys| {
+        self.with_keys_at(&signer, now, budget, |keys, verification| {
             match onetdns_dnssec::validate_answer(
                 owner,
                 rtype,
                 &response.answers,
                 &response.authorities,
                 &self.zone_for(&signer, keys, now),
-                budget,
+                verification,
             ) {
                 Some(valid) => Verdict::Secure {
                     answers: valid.records,
@@ -697,7 +734,7 @@ impl ForwardValidateLayer {
         qtype: RecordType,
         nxdomain: bool,
         now: u32,
-        budget: &mut VerificationBudget,
+        budget: &mut Budget,
     ) -> Verdict {
         if self.not_validated(name) {
             return Verdict::Insecure;
@@ -713,16 +750,16 @@ impl ForwardValidateLayer {
             .map(|record| &record.name)
             .max_by_key(|apex| apex.num_labels());
         let Some(apex) = apex else {
-            return self.unsigned(name, qtype, now);
+            return self.unsigned(name, qtype, now, budget);
         };
-        self.with_keys_at(apex, now, |keys| {
+        self.with_keys_at(apex, now, budget, |keys, verification| {
             match onetdns_dnssec::validate_denial(
                 name,
                 qtype,
                 nxdomain,
                 &response.authorities,
                 &self.zone_for(apex, keys, now),
-                budget,
+                verification,
             ) {
                 Denial::Proven {
                     records,
@@ -752,9 +789,9 @@ impl ForwardValidateLayer {
     }
 
     /// Nothing signed where `rtype` at `owner` would be: right only below an unsigned delegation.
-    fn unsigned(&self, owner: &Name, rtype: RecordType, now: u32) -> Verdict {
+    fn unsigned(&self, owner: &Name, rtype: RecordType, now: u32, budget: &mut Budget) -> Verdict {
         let holder = onetdns_dnssec::holding_name(owner, rtype);
-        if let Some(ChainVerdict::Insecure) = self.chain_to(&holder, now) {
+        if let Some(ChainVerdict::Insecure) = self.chain_to(&holder, now, budget) {
             return Verdict::Insecure;
         }
         onetdns_core::debug!(
@@ -773,7 +810,8 @@ impl ForwardValidateLayer {
         &self,
         apex: &Name,
         now: u32,
-        mut check: impl FnMut(&[Dnskey]) -> Verdict,
+        budget: &mut Budget,
+        mut check: impl FnMut(&[Dnskey], &mut VerificationBudget) -> Verdict,
     ) -> Verdict {
         let anchor_tag = Self::anchor_tag(&self.anchors.load());
         let mut buffer = [0u8; 255];
@@ -784,7 +822,7 @@ impl ForwardValidateLayer {
                         && entry.expires > now
                         && found.eq_ignore_case(apex) =>
                 {
-                    Some(check(keys))
+                    Some(check(keys, &mut budget.verification))
                 }
                 _ => None,
             })
@@ -792,9 +830,9 @@ impl ForwardValidateLayer {
         if let Some(Some(verdict)) = lent {
             return verdict;
         }
-        match self.chain_to(apex, now) {
+        match self.chain_to(apex, now, budget) {
             Some(ChainVerdict::Secure { keys, apex: found }) if found.eq_ignore_case(apex) => {
-                check(&keys)
+                check(&keys, &mut budget.verification)
             }
             Some(ChainVerdict::Insecure) => Verdict::Insecure,
             Some(ChainVerdict::Secure { apex: found, .. }) => {

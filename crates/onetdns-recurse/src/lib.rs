@@ -19,7 +19,7 @@ mod ttl;
 mod validate;
 mod walk;
 
-pub use resolve::NsContext;
+pub use resolve::{NsContext, MAX_TOTAL_QUERIES};
 pub use settings::default_roots;
 pub use validate::{validation_bogus_total, VALIDATION_BOGUS_TOTAL};
 

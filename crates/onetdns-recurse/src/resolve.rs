@@ -67,7 +67,7 @@ fn unfinished(result: &Result<(Message, NsContext), RecurseError>, deadline: Ins
 /// chasing and NS address resolution feeding each other (NXNSAttack), like BIND's
 /// max-recursion-queries. The normal worst case is about half of it. Unlike `ns_resolves` it is
 /// never refunded, or it would stop being a limit.
-pub(crate) const MAX_TOTAL_QUERIES: usize = 256;
+pub const MAX_TOTAL_QUERIES: usize = 256;
 
 /// Resources one client query may use, passed as `&mut` into nested resolutions such as glueless
 /// NS lookups so the whole tree shares it; a fresh one per level would void the limits. `queries`
