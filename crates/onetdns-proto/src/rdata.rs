@@ -44,37 +44,129 @@ impl RecordType {
     pub const CAA: RecordType = RecordType(257);
     pub const ANY: RecordType = RecordType(255);
 
-    /// Display name: the mnemonic, or "UNKNOWN". For logs and the dashboard only; never parse it
-    /// back.
+    /// The registered mnemonic, or "UNKNOWN".
     pub fn name(self) -> &'static str {
-        match self.0 {
-            1 => "A",
-            2 => "NS",
-            5 => "CNAME",
-            6 => "SOA",
-            12 => "PTR",
-            15 => "MX",
-            16 => "TXT",
-            28 => "AAAA",
-            33 => "SRV",
-            35 => "NAPTR",
-            39 => "DNAME",
-            41 => "OPT",
-            43 => "DS",
-            46 => "RRSIG",
-            47 => "NSEC",
-            48 => "DNSKEY",
-            50 => "NSEC3",
-            59 => "CDS",
-            60 => "CDNSKEY",
-            64 => "SVCB",
-            65 => "HTTPS",
-            257 => "CAA",
-            255 => "ANY",
-            _ => "UNKNOWN",
+        match MNEMONICS.binary_search_by_key(&self.0, |&(code, _)| code) {
+            Ok(at) => MNEMONICS[at].1,
+            Err(_) => "UNKNOWN",
         }
     }
+
+    /// A registered mnemonic in any case, or the RFC 3597 `TYPEnnn` form.
+    pub fn from_name(text: &str) -> Option<RecordType> {
+        let number = text
+            .get(..4)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("TYPE"))
+            .and_then(|_| text.get(4..))
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+        if let Some(digits) = number {
+            return digits.parse().ok().map(RecordType);
+        }
+        MNEMONICS
+            .iter()
+            .find(|(_, name)| name.eq_ignore_ascii_case(text))
+            .map(|&(code, _)| RecordType(code))
+    }
 }
+
+/// Every type IANA registers with a mnemonic, by number, except that 255 reads as ANY.
+const MNEMONICS: [(u16, &str); 95] = [
+    (1, "A"),
+    (2, "NS"),
+    (3, "MD"),
+    (4, "MF"),
+    (5, "CNAME"),
+    (6, "SOA"),
+    (7, "MB"),
+    (8, "MG"),
+    (9, "MR"),
+    (10, "NULL"),
+    (11, "WKS"),
+    (12, "PTR"),
+    (13, "HINFO"),
+    (14, "MINFO"),
+    (15, "MX"),
+    (16, "TXT"),
+    (17, "RP"),
+    (18, "AFSDB"),
+    (19, "X25"),
+    (20, "ISDN"),
+    (21, "RT"),
+    (22, "NSAP"),
+    (23, "NSAP-PTR"),
+    (24, "SIG"),
+    (25, "KEY"),
+    (26, "PX"),
+    (27, "GPOS"),
+    (28, "AAAA"),
+    (29, "LOC"),
+    (30, "NXT"),
+    (31, "EID"),
+    (32, "NIMLOC"),
+    (33, "SRV"),
+    (34, "ATMA"),
+    (35, "NAPTR"),
+    (36, "KX"),
+    (37, "CERT"),
+    (38, "A6"),
+    (39, "DNAME"),
+    (40, "SINK"),
+    (41, "OPT"),
+    (42, "APL"),
+    (43, "DS"),
+    (44, "SSHFP"),
+    (45, "IPSECKEY"),
+    (46, "RRSIG"),
+    (47, "NSEC"),
+    (48, "DNSKEY"),
+    (49, "DHCID"),
+    (50, "NSEC3"),
+    (51, "NSEC3PARAM"),
+    (52, "TLSA"),
+    (53, "SMIMEA"),
+    (55, "HIP"),
+    (56, "NINFO"),
+    (57, "RKEY"),
+    (58, "TALINK"),
+    (59, "CDS"),
+    (60, "CDNSKEY"),
+    (61, "OPENPGPKEY"),
+    (62, "CSYNC"),
+    (63, "ZONEMD"),
+    (64, "SVCB"),
+    (65, "HTTPS"),
+    (66, "DSYNC"),
+    (99, "SPF"),
+    (100, "UINFO"),
+    (101, "UID"),
+    (102, "GID"),
+    (103, "UNSPEC"),
+    (104, "NID"),
+    (105, "L32"),
+    (106, "L64"),
+    (107, "LP"),
+    (108, "EUI48"),
+    (109, "EUI64"),
+    (128, "NXNAME"),
+    (249, "TKEY"),
+    (250, "TSIG"),
+    (251, "IXFR"),
+    (252, "AXFR"),
+    (253, "MAILB"),
+    (254, "MAILA"),
+    (255, "ANY"),
+    (256, "URI"),
+    (257, "CAA"),
+    (258, "AVC"),
+    (259, "DOA"),
+    (260, "AMTRELAY"),
+    (261, "RESINFO"),
+    (262, "WALLET"),
+    (263, "CLA"),
+    (264, "IPN"),
+    (32768, "TA"),
+    (32769, "DLV"),
+];
 
 /// OPT uses this field for the UDP payload size, and UPDATE (RFC 2136) uses 254 and 255 as
 /// operators.
@@ -832,6 +924,36 @@ pub fn normalize_ttls(records: &mut [Record]) {
 #[cfg(test)]
 mod typed_rdata_tests {
     use super::*;
+
+    /// A name that reads back as another number would make a type written in a log, a bitmap, or
+    /// a config a different type.
+    #[test]
+    fn every_mnemonic_reads_back_as_its_own_number() {
+        assert!(
+            MNEMONICS.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "binary search needs the table in number order"
+        );
+        for (code, name) in MNEMONICS {
+            assert_eq!(RecordType(code).name(), name);
+            assert_eq!(RecordType::from_name(name), Some(RecordType(code)));
+            let lower = name.to_ascii_lowercase();
+            assert_eq!(RecordType::from_name(&lower), Some(RecordType(code)));
+        }
+        assert_eq!(RecordType::from_name("TYPE99"), Some(RecordType(99)));
+        assert_eq!(RecordType::from_name("type65535"), Some(RecordType(65535)));
+        for text in [
+            "",
+            "TYPE",
+            "TYPE+5",
+            "TYPE65536",
+            "TYPEx",
+            "UNKNOWN",
+            "€€€€",
+        ] {
+            assert_eq!(RecordType::from_name(text), None, "{text:?}");
+        }
+        assert_eq!(RecordType(54).name(), "UNKNOWN");
+    }
 
     fn roundtrip(rd: RData) -> RData {
         let rec = Record::new(Name::from_str("svc.example.com").unwrap(), 300, rd);

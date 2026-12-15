@@ -352,7 +352,9 @@ fn rrsig(f: &Fields) -> Result<Vec<u8>, String> {
         [covered, algorithm, labels, original_ttl, expiration, inception, key_tag, signer],
         signature,
     ) = f.spanning()?;
-    let covered = rrsig_covered_type(covered)?;
+    let covered = RecordType::from_name(covered)
+        .ok_or_else(|| format!("Unknown type covered by RRSIG: {covered}"))?
+        .0;
     let algorithm: u8 = algorithm.parse().map_err(|_| "Invalid RRSIG algorithm")?;
     let labels: u8 = labels.parse().map_err(|_| "Invalid RRSIG label count")?;
     let original_ttl = parse_ttl(original_ttl)?;
@@ -436,17 +438,15 @@ fn zonemd(f: &Fields) -> Result<Vec<u8>, String> {
     Ok(wire)
 }
 
-/// RFC 3597 form, `\# <length> <hex>`, for a type known only by number.
+/// RFC 3597 form, `\# <length> <hex>`, for a type whose own form this parser does not read.
 fn generic(f: &Fields, upper: &str) -> Result<RData, String> {
-    let Some(code) = upper
-        .strip_prefix("TYPE")
-        .and_then(|n| n.parse::<u16>().ok())
-    else {
+    let Some(RecordType(code)) = RecordType::from_name(upper) else {
         return Err(format!("Unsupported record type: {upper}"));
     };
     if f.toks.first().map(String::as_str) != Some("\\#") {
         return Err(format!(
-            "TYPE{code} records must use the RFC 3597 \\# format"
+            "{} records must use the RFC 3597 \\# format",
+            f.rtype
         ));
     }
     let ([_, len], hex) = f.split()?;
@@ -549,33 +549,15 @@ fn tokenize(s: &str) -> Vec<String> {
     toks
 }
 
-/// Known types by mnemonic, others as TYPEnnn.
-fn rrsig_covered_type(tok: &str) -> Result<u16, String> {
-    type_number(tok).ok_or_else(|| format!("Unknown type covered by RRSIG: {tok}"))
-}
-
-/// Unknown names only in TYPEnnn form. RecordType::name is the only number-to-name table, so this
-/// walks it in reverse.
-fn type_number(tok: &str) -> Option<u16> {
-    if let Some(digits) = tok
-        .strip_prefix("TYPE")
-        .or_else(|| tok.strip_prefix("type"))
-    {
-        return digits.parse().ok();
-    }
-    (1u16..=260).find(|n| {
-        let name = RecordType(*n).name();
-        name != "UNKNOWN" && name.eq_ignore_ascii_case(tok)
-    })
-}
-
 /// RFC 4034 type bitmap for NSEC and NSEC3: windows by the type's high byte, each written only up
 /// to its last used byte. Untrimmed windows make validators read the bitmap differently and break
 /// denial proofs.
 fn type_bitmap(toks: &[String]) -> Result<Vec<u8>, String> {
     let mut windows: std::collections::BTreeMap<u8, [u8; 32]> = std::collections::BTreeMap::new();
     for tok in toks {
-        let number = type_number(tok).ok_or_else(|| format!("Unknown type: {tok}"))?;
+        let number = RecordType::from_name(tok)
+            .ok_or_else(|| format!("Unknown type: {tok}"))?
+            .0;
         let window = (number >> 8) as u8;
         let bit = (number & 0xff) as usize;
         let bytes = windows.entry(window).or_insert([0u8; 32]);
@@ -958,6 +940,33 @@ mod tests {
             5 + 1 + 20,
             "비트맵 없이 다음 해시에서 끝나야 합니다"
         );
+    }
+
+    /// A presigned NSEC3 zone signs its NSEC3PARAM and lists it in the apex bitmap, as a DANE
+    /// zone does TLSA; unread, the zone does not load.
+    #[test]
+    fn signatures_and_bitmaps_read_every_registered_type() {
+        let origin = Name::from_str("example").unwrap();
+        let pr = |line: &str| {
+            parse_rdata(
+                line.split(' ').next().unwrap(),
+                &tokenize(line)[1..],
+                &origin,
+            )
+        };
+        for covered in ["NSEC3PARAM", "TLSA", "SSHFP", "URI", "ZONEMD", "HINFO"] {
+            let line = format!(
+                "RRSIG {covered} 13 1 3600 20260901000000 20260801000000 12345 example. AQIDBA=="
+            );
+            pr(&line).unwrap_or_else(|error| panic!("{covered}: {error}"));
+        }
+        let apex =
+            pr("NSEC3 1 0 0 - CPNMU0BE4E8O6PJ9RGCSNJ4EJ6A6AL5T NS SOA RRSIG DNSKEY NSEC3PARAM");
+        let Ok(RData::Unknown(50, wire)) = apex else {
+            panic!("NSEC3 기대: {apex:?}");
+        };
+        // Window 0, seven bytes: NS(2) SOA(6) RRSIG(46) DNSKEY(48) NSEC3PARAM(51).
+        assert_eq!(wire[wire.len() - 9..], [0, 7, 0x22, 0, 0, 0, 0, 0x02, 0x90]);
     }
 
     #[test]

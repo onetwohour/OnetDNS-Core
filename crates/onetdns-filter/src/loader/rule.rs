@@ -56,10 +56,10 @@ fn parse_mods<'a>(mods: &[&'a str], acc: &mut Accum, line: &str) -> Option<RuleM
                 let t = t.trim();
 
                 if let Some(rest) = t.strip_prefix('~') {
-                    if let Some(rt) = parse_rtype(rest) {
+                    if let Some(rt) = RecordType::from_name(rest.trim()) {
                         out.dnstype_excluded.push(rt);
                     }
-                } else if let Some(rt) = parse_rtype(t) {
+                } else if let Some(rt) = RecordType::from_name(t) {
                     out.dnstypes.push(rt);
                 }
             }
@@ -532,26 +532,6 @@ fn extract_domain(pattern: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-fn parse_rtype(s: &str) -> Option<RecordType> {
-    Some(match s.trim().to_ascii_uppercase().as_str() {
-        "A" => RecordType::A,
-        "AAAA" => RecordType::AAAA,
-        "CNAME" => RecordType::CNAME,
-        "DNAME" => RecordType::DNAME,
-        "MX" => RecordType::MX,
-        "TXT" => RecordType::TXT,
-        "NS" => RecordType::NS,
-        "SOA" => RecordType::SOA,
-        "SRV" => RecordType::SRV,
-        "PTR" => RecordType::PTR,
-        "HTTPS" => RecordType::HTTPS,
-        "SVCB" => RecordType::SVCB,
-        "CAA" => RecordType::CAA,
-        "ANY" => RecordType::ANY,
-        _ => return None,
-    })
 }
 
 fn looks_like_domain(s: &str) -> bool {

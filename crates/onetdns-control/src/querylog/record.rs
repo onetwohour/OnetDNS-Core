@@ -191,28 +191,13 @@ pub fn rcode_name(code: u16) -> Cow<'static, str> {
     }
 }
 
-/// The type with this display name, if one has it.
-pub(crate) fn named_qtype(name: &str) -> Option<RecordType> {
-    static NAMED: std::sync::OnceLock<Vec<(&'static str, u16)>> = std::sync::OnceLock::new();
-    let named = NAMED.get_or_init(|| {
-        (1..=u16::MAX)
-            .map(|code| (RecordType(code).name(), code))
-            .filter(|(name, _)| *name != "UNKNOWN")
-            .collect()
-    });
-    named
-        .iter()
-        .find(|(known, _)| *known == name)
-        .map(|(_, code)| RecordType(*code))
-}
-
 /// The type a log saved as text named. Saved logs kept only the display name, which is
 /// `UNKNOWN` for every type it has none for; those read as 65535, a reserved type.
 pub(crate) fn saved_qtype(name: &str) -> Option<RecordType> {
     if name.is_empty() {
         return None;
     }
-    Some(named_qtype(name).unwrap_or(RecordType(u16::MAX)))
+    Some(RecordType::from_name(name).unwrap_or(RecordType(u16::MAX)))
 }
 
 /// The answer section of the response.

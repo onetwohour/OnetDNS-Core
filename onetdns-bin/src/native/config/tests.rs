@@ -9,8 +9,8 @@ use onetdns_security::IpAcl;
 use crate::{config::keys, native};
 
 #[test]
-/// If the two tables disagree, the asked type is silently filtered and the caller falls back to
-/// A; a CAA query would get an answer about A without a single error.
+/// A displayed name that does not read back is silently filtered and the caller falls back to A;
+/// a CAA query would get an answer about A without a single error.
 fn every_displayed_qtype_name_parses_back_to_its_own_number() {
     for number in 0u16..=u16::MAX {
         let rtype = onetdns_proto::RecordType(number);
@@ -26,7 +26,18 @@ fn every_displayed_qtype_name_parses_back_to_its_own_number() {
     }
     assert_eq!(qtype_numbers(&["TYPE99".to_string()]), vec![99]);
     assert_eq!(qtype_numbers(&["caa".to_string()]), vec![257]);
+    assert_eq!(qtype_numbers(&[" 52 ".to_string()]), vec![52]);
     assert!(qtype_numbers(&["NOSUCHTYPE".to_string()]).is_empty());
+}
+
+#[test]
+/// The query command asks for any registered type, as the server answers any.
+fn query_command_reads_every_registered_type() {
+    use onetdns_proto::RecordType;
+    assert_eq!(parse_qtype(Some("https")).unwrap(), RecordType::HTTPS);
+    assert_eq!(parse_qtype(Some("TYPE52")).unwrap(), RecordType::TLSA);
+    assert_eq!(parse_qtype(None).unwrap(), RecordType::A);
+    assert!(parse_qtype(Some("NOSUCHTYPE")).is_err());
 }
 
 #[test]

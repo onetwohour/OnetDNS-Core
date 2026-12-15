@@ -453,40 +453,16 @@ pub(crate) fn private_resource_id(namespace: &str, value: &str) -> String {
     format!("{namespace}-{}", to_hex(&digest[..12]))
 }
 
-/// Accepts every mnemonic `RecordType::name` produces. A missing mnemonic is filtered out, and
-/// callers usually fall back to A, answering a type other than the one asked. Types without a
-/// mnemonic use the RFC 3597 TYPE form.
+/// Mnemonics, the RFC 3597 TYPE form, and plain numbers. Anything else is filtered out, and
+/// callers usually fall back to A, answering a type other than the one asked.
 pub(crate) fn qtype_numbers(names: &[String]) -> Vec<u16> {
     names
         .iter()
         .filter_map(|s| {
-            let u = s.trim().to_ascii_uppercase();
-            match u.as_str() {
-                "A" => Some(1),
-                "NS" => Some(2),
-                "CNAME" => Some(5),
-                "SOA" => Some(6),
-                "PTR" => Some(12),
-                "MX" => Some(15),
-                "TXT" => Some(16),
-                "AAAA" => Some(28),
-                "SRV" => Some(33),
-                "NAPTR" => Some(35),
-                "DNAME" => Some(39),
-                "OPT" => Some(41),
-                "DS" => Some(43),
-                "RRSIG" => Some(46),
-                "NSEC" => Some(47),
-                "DNSKEY" => Some(48),
-                "NSEC3" => Some(50),
-                "CDS" => Some(59),
-                "CDNSKEY" => Some(60),
-                "SVCB" => Some(64),
-                "HTTPS" => Some(65),
-                "CAA" => Some(257),
-                "ANY" => Some(255),
-                _ => u.strip_prefix("TYPE").unwrap_or(&u).parse::<u16>().ok(),
-            }
+            let s = s.trim();
+            onetdns_proto::RecordType::from_name(s)
+                .map(|rtype| rtype.0)
+                .or_else(|| s.parse().ok())
         })
         .collect()
 }
@@ -750,25 +726,13 @@ pub(crate) fn map_block(cfg: &Config) -> BlockResponse {
 }
 
 pub(crate) fn parse_qtype(s: Option<&str>) -> BoxResult<onetdns_proto::RecordType> {
-    use onetdns_proto::RecordType as Rt;
-    let t = match s {
-        None => return Ok(Rt::A),
-        Some(t) => t.to_uppercase(),
+    let Some(text) = s else {
+        return Ok(onetdns_proto::RecordType::A);
     };
-    Ok(match t.as_str() {
-        "A" => Rt::A,
-        "AAAA" => Rt::AAAA,
-        "CNAME" => Rt::CNAME,
-        "DNAME" => Rt::DNAME,
-        "MX" => Rt::MX,
-        "TXT" => Rt::TXT,
-        "NS" => Rt::NS,
-        "SOA" => Rt::SOA,
-        "PTR" => Rt::PTR,
-        "SRV" => Rt::SRV,
-        "CAA" => Rt::CAA,
-        other => crate::bail!("Unsupported DNS record type: {other}"),
-    })
+    match onetdns_proto::RecordType::from_name(text) {
+        Some(rtype) => Ok(rtype),
+        None => crate::bail!("Unsupported DNS record type: {text}"),
+    }
 }
 
 #[cfg(test)]

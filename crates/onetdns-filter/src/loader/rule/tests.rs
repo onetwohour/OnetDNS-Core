@@ -459,6 +459,25 @@ fn regex_dnstype_blocks_only_listed() {
     assert!(matches!(q(RecordType::A), FilterVerdict::Allow));
 }
 
+/// Every registered type and the TYPE form can be named; a name left unread would drop the rule.
+#[test]
+fn dnstype_reads_every_registered_type() {
+    let eng = build_from_str(
+        "||dane.test^$dnstype=TLSA|type65\n",
+        "",
+        BlockResponse::NxDomain,
+    );
+    let blocked = |rtype| {
+        matches!(
+            verdict_for(&eng, "dane.test.", rtype),
+            FilterVerdict::Block(_)
+        )
+    };
+    assert!(blocked(RecordType::TLSA));
+    assert!(blocked(RecordType::HTTPS));
+    assert!(!blocked(RecordType::A));
+}
+
 #[test]
 fn regex_dnstype_negation() {
     let eng = build_from_str("/^svc\\./$dnstype=~A\n", "", BlockResponse::NxDomain);

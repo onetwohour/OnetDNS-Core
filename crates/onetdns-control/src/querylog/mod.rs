@@ -121,8 +121,7 @@ impl LogQuery {
                     rcode => query.rcode = Some(rcode),
                 },
                 "qtype" => {
-                    query.qtype =
-                        Some(record::named_qtype(&value.to_ascii_uppercase()).ok_or_else(invalid)?);
+                    query.qtype = Some(RecordType::from_name(&value).ok_or_else(invalid)?);
                 }
                 "upstream" => query.upstream = Some(lower),
                 "client_id" => query.client_id = Some(canonical_client_id(&value)),

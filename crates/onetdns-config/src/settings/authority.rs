@@ -308,28 +308,13 @@ pub(super) fn validate_update_policy_values<'a>(
     Ok(())
 }
 
+/// A mnemonic spelled exactly as registered, or a decimal number.
 pub fn parse_update_rtype(raw: &str) -> Option<u16> {
-    let code = match raw {
-        "A" => 1,
-        "NS" => 2,
-        "CNAME" => 5,
-        "SOA" => 6,
-        "PTR" => 12,
-        "MX" => 15,
-        "TXT" => 16,
-        "AAAA" => 28,
-        "SRV" => 33,
-        "NAPTR" => 35,
-        "SSHFP" => 44,
-        "TLSA" => 52,
-        "SVCB" => 64,
-        "HTTPS" => 65,
-        "URI" => 256,
-        "CAA" => 257,
-        "ANY" => 255,
-        numeric => {
-            let code = numeric.parse::<u16>().ok()?;
-            if code.to_string() != numeric {
+    let code = match onetdns_proto::RecordType::from_name(raw) {
+        Some(rtype) if rtype.name() == raw => rtype.0,
+        _ => {
+            let code = raw.parse::<u16>().ok()?;
+            if code.to_string() != raw {
                 return None;
             }
             code
