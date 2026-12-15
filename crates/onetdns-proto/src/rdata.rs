@@ -67,6 +67,12 @@ impl RecordType {
             .find(|(_, name)| name.eq_ignore_ascii_case(text))
             .map(|&(code, _)| RecordType(code))
     }
+
+    /// An RFC 6895 data type, one a name can hold; OPT, the query and meta types, and the reserved
+    /// numbers only ever travel in a message.
+    pub fn is_data(self) -> bool {
+        !matches!(self.0, 0 | 41 | 128..=255 | 0xF000..=0xFEFF | 0xFFFF)
+    }
 }
 
 /// Every type IANA registers with a mnemonic, by number, except that 255 reads as ANY.
@@ -953,6 +959,16 @@ mod typed_rdata_tests {
             assert_eq!(RecordType::from_name(text), None, "{text:?}");
         }
         assert_eq!(RecordType(54).name(), "UNKNOWN");
+    }
+
+    #[test]
+    fn only_data_types_are_data() {
+        for data in [1, 52, 127, 256, 0xEFFF, 0xFF00, 0xFFFE] {
+            assert!(RecordType(data).is_data(), "{data}");
+        }
+        for meta in [0, 41, 128, 250, 252, 255, 0xF000, 0xFEFF, 0xFFFF] {
+            assert!(!RecordType(meta).is_data(), "{meta}");
+        }
     }
 
     fn roundtrip(rd: RData) -> RData {

@@ -321,6 +321,22 @@ impl Zone {
     }
 }
 
+/// IN data only. A meta type stored in a zone would go out in answers and transfers, where it means
+/// something about the message instead.
+fn storable(record: &Record) -> Result<(), String> {
+    if record.class != DnsClass::IN {
+        return Err("Authoritative records in classes other than IN are not supported".to_string());
+    }
+    if !record.rtype.is_data() {
+        return Err(format!(
+            "Type {} is not data a zone can hold: {}",
+            record.rtype.0,
+            record.name.to_ascii_lower()
+        ));
+    }
+    Ok(())
+}
+
 /// Catches violations across the whole zone at load, so the query path never has to handle them:
 /// CNAME beside other data leaves the answer undefined, two DNAMEs send one name two ways, and
 /// mixed NSEC3 parameters make validators reject denial proofs. Any violation fails the load, so a
@@ -331,17 +347,9 @@ fn validate_zone_records(
     records: &[Record],
     index: &OwnerIndex,
 ) -> Result<(), String> {
+    records.iter().try_for_each(storable)?;
     let mut nsec3_parameters: Option<(u8, u16, Vec<u8>)> = None;
     for (_, owner_records) in full_record_groups(records, index) {
-        if owner_records
-            .iter()
-            .any(|record| record.class != DnsClass::IN)
-        {
-            return Err(
-                "Authoritative records in classes other than IN are not supported".to_string(),
-            );
-        }
-
         let cnames: Vec<&Record> = owner_records
             .iter()
             .filter(|record| record.rtype == RecordType::CNAME)

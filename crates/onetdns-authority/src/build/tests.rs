@@ -6,6 +6,30 @@ use crate::parse::parse_zone;
 use crate::testing::{n, zone};
 
 #[test]
+/// OPT in a zone would go out in answers and transfers, where clients read it as the message's
+/// EDNS; meta types only ever describe a message.
+fn a_zone_refuses_meta_types_and_keeps_private_use_data() {
+    let head = "$ORIGIN meta.test.\n@ 3600 IN SOA ns admin 1 3600 600 86400 300\n@ 3600 IN NS ns\n";
+    for line in [
+        "x TYPE41 \\# 0",
+        "x OPT \\# 0",
+        "x TYPE128 \\# 0",
+        "x AXFR \\# 0",
+        "x TYPE65535 \\# 0",
+    ] {
+        let error = parse_zone(&format!("{head}{line}\n"), "meta.test")
+            .err()
+            .unwrap_or_else(|| panic!("{line} 가 든 영역이 읽혔습니다"));
+        assert!(
+            error.contains("not data a zone can hold"),
+            "{line}: {error}"
+        );
+    }
+    parse_zone(&format!("{head}x TYPE65280 \\# 1 00\n"), "meta.test")
+        .expect("사설 용도 타입은 데이터입니다");
+}
+
+#[test]
 /// Kept duplicates inflate answers, and in signed zones the signed set differs from the sent
 /// set. Records differing only in TTL are not duplicates but get their TTLs aligned, so they
 /// are checked too.

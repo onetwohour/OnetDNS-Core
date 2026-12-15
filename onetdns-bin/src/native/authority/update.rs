@@ -116,9 +116,9 @@ fn update_rdata_key(record: &ApRecord) -> Vec<u8> {
     onetdns_dnssec::canonical_rdata(&record.rdata)
 }
 
-/// Signatures and denial proofs: letting an update insert them would break validation.
+/// RFC 2136 refuses query and meta types; ANY stays for the prerequisites and deletes that use it.
 fn prohibited_update_type(rtype: ApRt) -> bool {
-    matches!(rtype.0, 0 | 41 | 249..=254)
+    !rtype.is_data() && rtype != ApRt::ANY
 }
 
 /// The 4-byte address and 1-byte protocol at the start of WKS RDATA, or what there is of them.
@@ -525,6 +525,17 @@ fn refused_by_policy<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    /// A meta type the update stored would fail the zone's next load instead of the request.
+    fn updates_refuse_query_and_meta_types() {
+        for meta in [0, 41, 128, 250, 252, 0xFFFF] {
+            assert!(prohibited_update_type(ApRt(meta)), "{meta}");
+        }
+        for data in [1, 52, 255, 0xFF00] {
+            assert!(!prohibited_update_type(ApRt(data)), "{data}");
+        }
+    }
 
     #[test]
     fn update_policy_grant_deny_matching() {
