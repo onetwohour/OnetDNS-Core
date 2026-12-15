@@ -27,9 +27,9 @@ use crate::native::response::{
     strip_private_records, synthesize_dns64, with_ede, CloakedBlock,
 };
 use crate::native::{
-    failure_diagnosis, normalized_text_name, policy_transport, wants_dnssec, InflightGuard,
-    NativeFeatures, NativeServer, ResolveOutcome, DEFAULT_EDNS_PAYLOAD, MAX_LARGE_QUERY_BYTES,
-    OPT_COOKIE, OPT_NSID,
+    failure_diagnosis, normalized_text_name, policy_transport, wants_dnssec, EdnsBuffer,
+    InflightGuard, NativeFeatures, NativeServer, ResolveOutcome, MAX_LARGE_QUERY_BYTES, OPT_COOKIE,
+    OPT_NSID,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,7 +324,7 @@ impl NativeServer {
             // EDE. This edits the request EDNS already parsed; base_edns would parse the same OPT
             // again and clone options about to be dropped.
             let mut response_edns = request_edns;
-            response_edns.udp_payload = advertised_udp_payload(f.edns_buffer);
+            response_edns.udp_payload = f.edns_buffer.0;
             response_edns.extended_rcode = 0;
             response_edns.version = 0;
             response_edns.options.clear();
@@ -1034,7 +1034,7 @@ type Stage<T> = ControlFlow<Option<Message>, T>;
 /// Values a query carries through the stages after admission.
 struct QueryScope<'r> {
     request: &'r Message,
-    edns_buffer: u16,
+    edns_buffer: EdnsBuffer,
     block_ttl: u32,
     client: FilterClient<'r, 'r>,
     /// None when the request had no OPT and no NSID is attached.
@@ -1146,31 +1146,20 @@ fn strip_client_hop_edns(request: &mut Message) {
     }
 }
 
-/// Below 512, the default is advertised instead. The fast and structured paths must advertise the
-/// same value, or one query would get different bytes per path.
-pub(crate) fn advertised_udp_payload(configured: u16) -> u16 {
-    if configured < 512 {
-        DEFAULT_EDNS_PAYLOAD
-    } else {
-        configured
-    }
-}
-
-pub(crate) fn base_edns(request: &Message, udp_payload: u16) -> Edns {
-    let payload = advertised_udp_payload(udp_payload);
+pub(crate) fn base_edns(request: &Message, buffer: EdnsBuffer) -> Edns {
     let mut edns = request
         .opt()
         .and_then(Edns::from_record)
         .unwrap_or_default();
-    edns.udp_payload = payload;
+    edns.udp_payload = buffer.0;
     edns.extended_rcode = 0;
     edns.version = 0;
     edns.options.clear();
     edns
 }
 
-fn cookie_edns(request: &Message, cookie: Vec<u8>, udp_payload: u16) -> Edns {
-    let mut edns = base_edns(request, udp_payload);
+fn cookie_edns(request: &Message, cookie: Vec<u8>, buffer: EdnsBuffer) -> Edns {
+    let mut edns = base_edns(request, buffer);
     edns.options.push((OPT_COOKIE, cookie));
     edns
 }

@@ -68,7 +68,7 @@ fn bench_native_feature_snapshot_reuse() {
         let started = Instant::now();
         for _ in 0..iters {
             let features = black_box(swap.load());
-            sink ^= black_box(features.edns_buffer as usize);
+            sink ^= black_box(features.edns_buffer.0 as usize);
             sink ^= black_box(features.ddr_enabled as usize);
         }
         black_box(sink);
@@ -80,7 +80,7 @@ fn bench_native_feature_snapshot_reuse() {
         let started = Instant::now();
         for _ in 0..iters {
             let first = black_box(swap.load());
-            sink ^= black_box(first.edns_buffer as usize);
+            sink ^= black_box(first.edns_buffer.0 as usize);
             let second = black_box(swap.load());
             sink ^= black_box(second.ddr_enabled as usize);
         }

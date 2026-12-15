@@ -45,8 +45,16 @@ pub use views::{NativeView, Views};
 
 const OPT_COOKIE: u16 = 10;
 
-/// Advertised when the configured size is too small.
-const DEFAULT_EDNS_PAYLOAD: u16 = onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD;
+/// The UDP receive size this server advertises, from `edns_buffer_size`. Until the config arrives,
+/// the size a response fits in without fragmenting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdnsBuffer(pub u16);
+
+impl Default for EdnsBuffer {
+    fn default() -> Self {
+        EdnsBuffer(onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD)
+    }
+}
 
 /// Root name 1 + type 2 + class 2 + TTL 4 + length 2.
 const EMPTY_OPT_WIRE_LEN: usize = 11;
@@ -199,8 +207,7 @@ pub struct NativeFeatures {
     /// dnstap output.
     pub dnstap: Option<Arc<onetdns_control::DnstapWriter>>,
 
-    /// Advertised UDP receive size.
-    pub edns_buffer: u16,
+    pub edns_buffer: EdnsBuffer,
 
     pub hide_identity: bool,
     pub hide_version: bool,

@@ -18,7 +18,6 @@ use onetdns_core::{AclDecision, ClientInfo, RateDecision};
 use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
-use crate::native::query::advertised_udp_payload;
 use crate::native::{
     records_resp, NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN,
 };
@@ -103,7 +102,7 @@ impl NativeServer {
         {
             return Wire::Fallback;
         }
-        let edns = has_opt.then(|| advertised_udp_payload(features.edns_buffer));
+        let edns = has_opt.then_some(features.edns_buffer.0);
         let acl_trivially_allows = self.acl.is_trivially_allow();
         let rate_limiters_active = self.rate_limiters.iter().any(|limiter| limiter.is_active());
         let client = (!acl_trivially_allows || rate_limiters_active).then(|| self.identify(ctx));
@@ -276,7 +275,11 @@ mod tests {
             .expect("요청 서명");
         let request_tsig = onetdns_dnssec::tsig::request_data(&signed).expect("요청 TSIG");
         let unsigned_error = unsigned_tsig_error_response(
-            edns_error_resp(&signed, ResponseCode(9), 1232),
+            edns_error_resp(
+                &signed,
+                ResponseCode(9),
+                crate::native::EdnsBuffer::default(),
+            ),
             &request_tsig,
             onetdns_dnssec::tsig::UnsignedTsigError::BadKey,
         );

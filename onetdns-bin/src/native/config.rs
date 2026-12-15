@@ -638,7 +638,7 @@ pub(crate) fn build_native_features(
         ),
         inflight_max: cfg.max_inflight,
         dnstap: build_dnstap(cfg)?,
-        edns_buffer: cfg.edns_buffer_size,
+        edns_buffer: super::EdnsBuffer(cfg.edns_buffer_size),
         hide_identity: cfg.hide_identity,
         hide_version: cfg.hide_version,
         server_identity: cfg

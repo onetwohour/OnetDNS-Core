@@ -433,7 +433,7 @@ mod tests {
     #[cfg(unix)]
     fn the_reactor_path_never_forwards_an_upstream_opt() {
         let features = NativeFeatures {
-            edns_buffer: 1232,
+            edns_buffer: crate::native::EdnsBuffer(1232),
             ..NativeFeatures::default()
         };
         // The upstream's own values: not this server's 1232, and DO set.

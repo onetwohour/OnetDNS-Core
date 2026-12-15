@@ -14,8 +14,8 @@ use onetdns_proto::{
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
 use crate::cache::wire::ScannedQuery;
-use crate::native::query::{advertised_udp_payload, base_edns, RuleMatch};
-use crate::native::{NativeFeatures, NativeServer};
+use crate::native::query::{base_edns, RuleMatch};
+use crate::native::{EdnsBuffer, NativeFeatures, NativeServer};
 
 impl NativeServer {
     /// Logs a rewritten answer, with the rule's target as the detail: a query of another type gets
@@ -265,13 +265,13 @@ pub(crate) fn ede_text(code: u16) -> &'static str {
 pub(crate) fn with_ede(
     edns: Option<Edns>,
     request: &Message,
-    buf: u16,
+    buffer: EdnsBuffer,
     code: u16,
     text: &str,
 ) -> Option<Edns> {
     let mut e = match edns {
         Some(e) => e,
-        None if request.opt().is_some() => base_edns(request, buf),
+        None if request.opt().is_some() => base_edns(request, buffer),
         None => return None,
     };
     e.push_ede(code, text);
@@ -501,8 +501,12 @@ pub(crate) fn error_resp(request: &Message, code: ResponseCode) -> Message {
 /// Carries OPT back when the request had one. RFC 6891 requires that; without it the peer takes
 /// this server as EDNS-unaware and drops to 512 bytes, so one format error shrinks the buffer for
 /// every later query.
-pub(crate) fn edns_error_resp(request: &Message, code: ResponseCode, udp_payload: u16) -> Message {
-    let edns = request.opt().map(|_| base_edns(request, udp_payload));
+pub(crate) fn edns_error_resp(
+    request: &Message,
+    code: ResponseCode,
+    buffer: EdnsBuffer,
+) -> Message {
+    let edns = request.opt().map(|_| base_edns(request, buffer));
     finalize(error_resp(request, code), edns)
 }
 
@@ -621,7 +625,7 @@ pub(crate) fn write_block_wire(
     recursion_available: bool,
     br: &BlockResponse,
     block_ttl: u32,
-    udp_payload: u16,
+    edns_buffer: EdnsBuffer,
     out: &mut onetdns_proto::Writer,
 ) {
     const IN: [u8; 2] = 1u16.to_be_bytes();
@@ -692,7 +696,7 @@ pub(crate) fn write_block_wire(
     if let Some(edns) = &query.edns {
         buf.push(0);
         buf.extend_from_slice(&ApRt::OPT.0.to_be_bytes());
-        buf.extend_from_slice(&advertised_udp_payload(udp_payload).to_be_bytes());
+        buf.extend_from_slice(&edns_buffer.0.to_be_bytes());
         buf.extend_from_slice(&[0, 0, if edns.dnssec_ok { 0x80 } else { 0 }, 0]);
         buf.extend_from_slice(&(4 + 2 + EDE_TEXT.len() as u16).to_be_bytes());
         buf.extend_from_slice(&onetdns_proto::EDE_OPTION.to_be_bytes());
