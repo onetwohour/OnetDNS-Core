@@ -169,14 +169,19 @@ struct Prepared {
     tls: Option<(PreparedTls, Arc<TlsSlots>)>,
     filter: Option<onetdns_filter::BlockEngine>,
     forward: Option<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats)>,
-    /// `None` until the query handler exists.
-    native: Option<native::NativeFeatures>,
-    policy: Option<Arc<onetdns_policy::PolicyEngine>>,
-    views: Option<native::Views>,
+    native: PreparedNative,
     users: Option<Vec<onetdns_control::UserCred>>,
     /// Taken by `run_effects`.
     authority: Option<PreparedAuthority>,
     notify_targets: Option<NotifyTargets>,
+}
+
+/// The query handler state that `publish_native` swaps in.
+struct PreparedNative {
+    /// `None` until the query handler exists.
+    features: Option<native::NativeFeatures>,
+    policy: Option<Arc<onetdns_policy::PolicyEngine>>,
+    views: Option<native::Views>,
 }
 
 struct PreparedAuthority {
@@ -453,7 +458,7 @@ impl HotApplyDeps {
         } else {
             None
         };
-        let native = match &native_state {
+        let features = match &native_state {
             Some(state) => Some(build_native_features(
                 next,
                 Some((previous, &state.features.load())),
@@ -517,9 +522,11 @@ impl HotApplyDeps {
             tls,
             filter,
             forward,
-            native,
-            policy,
-            views,
+            native: PreparedNative {
+                features,
+                policy,
+                views,
+            },
             users,
             authority,
             notify_targets,
@@ -704,7 +711,6 @@ impl HotApplyDeps {
     }
 
     /// Only puts prepared parts into their slots, so it cannot fail.
-    #[expect(clippy::too_many_lines)]
     fn commit(
         &self,
         next: &Config,
@@ -713,59 +719,18 @@ impl HotApplyDeps {
         prepared: Prepared,
         effects: Effects,
     ) {
-        let HotApplyDeps {
-            zones: ZoneState {
-                notify: zone_notify,
-                ..
-            },
-            filters:
-                FilterState {
-                    filter,
-                    overlay,
-                    service_set,
-                    refused_domains,
-                    safe_search,
-                    sub_meta,
-                    subscription_cache_dir,
-                    sub_urls,
-                    sub_titles,
-                    sub_disabled,
-                    preset_urls,
-                    rpz_urls: rpz_url_state,
-                    list_refresh_secs,
-                    list_generation,
-                    deferred_rebuild,
-                    ..
-                },
-            console_auth,
-            control_proxy,
-            runtime_cfg,
-            acl_state,
-            rate_state,
-            recorder,
-            forward_slot,
-            forward_stats,
-            native_hot_state,
-            vendor_db,
-            blocklist_resolver_slot,
-            revocation_resolver_slot,
-            cache_slot,
-            ..
-        } = self;
         let Prepared {
             native_state,
             chain,
             tls,
-            filter: prepared_filter,
+            filter,
             forward,
             native,
-            policy,
-            views,
             users,
             notify_targets,
             ..
         } = prepared;
-
+        self.swap_control_plane(next, groups, users);
         if let Some((prepared, slots)) = tls {
             slots.install(prepared);
             onetdns_core::info!(
@@ -773,112 +738,16 @@ impl HotApplyDeps {
                 "Replaced the TLS certificate without closing listening addresses"
             );
         }
-        if groups
-            .iter()
-            .any(|group| matches!(*group, ApplyGroup::Chain | ApplyGroup::Forward))
-        {
-            *blocklist_resolver_slot.lock_recover() = blocklist_host_resolver(next);
-            *revocation_resolver_slot.lock_recover() = revocation_host_resolver(next);
-        }
-        if groups.contains(&ApplyGroup::ControlTokens) {
-            if let Some(auth) = console_auth.lock_recover().as_ref() {
-                let mut admin = next.control_admin_tokens.clone();
-                if !next.control_token.is_empty() {
-                    admin.push(next.control_token.clone());
-                }
-                auth.replace_tokens(admin, next.control_readonly_tokens.clone());
-            }
-            control_proxy.store(Arc::new(super::control_proxy_policy(next)));
-            onetdns_core::info!(
-                event = "control.tokens_reloaded",
-                "Updated the control token without stopping DNS"
-            );
-        }
-        if groups.contains(&ApplyGroup::MacVendor) {
-            vendor_db.store(Arc::new(mac::VendorDb::load(next.mac_vendor_db.as_deref())));
-        }
-        if groups.contains(&ApplyGroup::DnssecClock) {
-            onetdns_dnssec::set_accept_expired(next.dnssec_accept_expired);
-        }
-        if groups.contains(&ApplyGroup::Subscriptions) {
-            *sub_urls.lock_recover() = next.blocklist_urls.clone();
-            let mut titles = next.blocklist_titles.clone();
-            titles.resize(next.blocklist_urls.len(), String::new());
-            *sub_titles.lock_recover() = titles;
-            *sub_disabled.lock_recover() = next.disabled_blocklist_urls.clone();
-            *preset_urls.lock_recover() = preset_list_urls(next);
-            *rpz_url_state.lock_recover() = next.rpz_urls.clone();
-            list_refresh_secs.store(next.list_refresh_secs, Ordering::Release);
-            // A new generation makes the refresh threads fetch on their next tick.
-            list_generation.fetch_add(1, Ordering::AcqRel);
-            onetdns_core::info!(
-                event = "filter.subscriptions_reloaded",
-                lists = next.blocklist_urls.len(),
-                rpz = next.rpz_urls.len(),
-                "Changed blocklist subscriptions without interrupting DNS"
-            );
-        }
-        let filter_changed = groups.contains(&ApplyGroup::Filter);
-        let filter_deferred = filter_changed && prepared_filter.is_none();
-        if filter_changed {
-            *overlay.lock_recover() = (next.block_rules.clone(), next.allow_rules.clone());
-            *service_set.lock_recover() = next.blocked_services.clone();
-            *refused_domains.lock_recover() = next.refused_domains.clone();
-        }
-        if let Some(engine) = prepared_filter {
-            let counts = (engine.block_count(), engine.allow_count());
-            filter.store(Arc::new(engine));
-            if let Some(dir) = subscription_cache_dir.as_deref() {
-                release_subscription_lines(sub_meta, dir);
-            }
-            onetdns_core::info!(
-                event = "filter.rebuilt",
-                block = counts.0,
-                allow = counts.1,
-                "Replaced filter rules with the new configuration"
-            );
-        }
-        if let Some((resolver, stats)) = forward {
-            forward_slot.replace(resolver);
-            *forward_stats.lock_recover() = Some(stats);
-        }
-        if let Some(state) = &native_state {
-            if groups.contains(&ApplyGroup::BlockTtl) {
-                state
-                    .block_ttl
-                    .store(next.blocked_response_ttl, Ordering::Release);
-            }
-            if groups.contains(&ApplyGroup::LocalTtl) {
-                state.local_ttl.store(next.local_ttl, Ordering::Release);
-            }
-        }
+        self.swap_upstreams(next, groups, forward);
+        let filter_deferred = self.swap_filter(next, groups, filter);
         if groups.contains(&ApplyGroup::Acl) {
-            acl_state.replace(runtime_access_control(next));
+            self.acl_state.replace(runtime_access_control(next));
         }
         if groups.contains(&ApplyGroup::RateLimit) {
-            rate_state.replace(runtime_rate_limiters(next));
-        }
-        if groups.contains(&ApplyGroup::QueryLog) {
-            recorder.reconfigure(
-                next.querylog,
-                anonymize_prefixes(next),
-                next.querylog_ignored.clone(),
-                next.querylog_capacity(),
-                next.querylog_retention_secs,
-                next.stats_retention_secs,
-            );
-        }
-        if groups.contains(&ApplyGroup::SafeSearch) {
-            safe_search.store(next.safe_search, Ordering::Release);
-        }
-        if groups.contains(&ApplyGroup::Log) {
-            onetdns_core::log::set_level_str(next.log_level.as_deref().unwrap_or("info"));
-        }
-        if groups.contains(&ApplyGroup::Revocation) {
-            install_revocation_policy(next, slot_host_resolver(revocation_resolver_slot));
+            self.rate_state.replace(runtime_rate_limiters(next));
         }
         if let Some(targets) = notify_targets {
-            zone_notify.replace_targets(targets);
+            self.zones.notify.replace_targets(targets);
             onetdns_core::info!(
                 event = "authority.reloaded",
                 zones = next.zones.len(),
@@ -886,12 +755,13 @@ impl HotApplyDeps {
             );
         }
         for (origin, serial) in effects.notices {
-            zone_notify.enqueue(&origin, serial);
+            self.zones.notify.enqueue(&origin, serial);
         }
 
-        runtime_cfg.store(Arc::new(next.clone()));
+        self.runtime_cfg.store(Arc::new(next.clone()));
+        // The deferred build reads the stored config.
         if filter_deferred {
-            deferred_rebuild.request();
+            self.filters.deferred_rebuild.request();
         }
         let chain_generation = match (chain, effects.chain) {
             (Some(chain), Some(prepared)) => {
@@ -905,96 +775,262 @@ impl HotApplyDeps {
             }
             _ => None,
         };
+        self.publish_native(
+            next,
+            groups,
+            changed,
+            native_state,
+            native,
+            chain_generation,
+        );
+    }
 
-        // The fast path state is published once, after every state that changes answers. Showing
-        // the chain generation first would cache answers made under old conditions; bumping the
-        // wire generation first would tag entries built from old state as new. The gates are
-        // rechecked whatever changed, since the keys that close a path span several groups.
-        let native_state = native_state.or_else(|| native_hot_state.lock_recover().clone());
-        if let Some(state) = native_state {
-            let local_only_changed = native.is_some()
-                && changed
-                    .iter()
-                    .any(|key| LOCAL_ONLY_CONFIG_KEYS.contains(&key.as_str()));
-            if native.is_some() {
-                state
-                    .local_only_names
-                    .set(next.domain_needed, next.bogus_priv, next.empty_zones);
-            }
-            if let Some(policy) = policy {
-                state.policy.store(policy);
-            }
-            if let Some(views) = views {
-                state.views.store(Arc::new(views));
-            }
-            let current = state.features.load();
-            let mut features = native.unwrap_or_else(|| (*current).clone());
-            match chain_generation {
-                Some((cache, recursor)) => features.adopt_chain(
-                    cache::wire::WireEntryFactory::new(next.min_ttl, next.max_ttl),
-                    cache,
-                    recursor,
-                ),
-                None => features.lane_runtime = current.lane_runtime.clone(),
-            }
-            features.lanes = evaluate_lane_gates(
-                next,
-                &LaneFacts {
-                    views_present: state.views.present(),
-                    policy_present: state.policy.present(),
-                },
-            );
-            let responses_changed = groups.iter().any(|group| {
-                matches!(
-                    *group,
-                    ApplyGroup::Chain
-                        | ApplyGroup::Forward
-                        | ApplyGroup::Native
-                        | ApplyGroup::Policy
-                        | ApplyGroup::Views
-                        | ApplyGroup::LocalTtl
-                )
-            });
-            features.wire_epoch = if responses_changed {
-                current.wire_epoch.wrapping_add(1)
-            } else {
-                current.wire_epoch
-            };
-            let lanes = features.lanes;
-            state.features.store(Arc::new(features));
-            if lanes != current.lanes {
-                onetdns_core::debug!(
-                    event = "do53.lane_switch",
-                    wire = lanes.wire,
-                    authority = lanes.authority,
-                    reactor = lanes.reactor,
-                    "Reopened and closed fast paths for the changed configuration"
-                );
-            }
-            // Flush after publishing; flushing first lets a lane still on the old conditions refill
-            // the cache.
-            if local_only_changed {
-                let flushed = cache_slot
-                    .lock_recover()
-                    .as_ref()
-                    .map(|cache| cache.clear())
-                    .unwrap_or(0);
-                onetdns_core::info!(
-                    event = "cache.flushed_for_local_only",
-                    flushed,
-                    "Cleared the response cache because local-only name handling changed"
-                );
-            }
+    /// None of this changes an answer, so its order against the publish does not matter.
+    fn swap_control_plane(
+        &self,
+        next: &Config,
+        groups: &[ApplyGroup],
+        users: Option<Vec<onetdns_control::UserCred>>,
+    ) {
+        if groups.contains(&ApplyGroup::Log) {
+            onetdns_core::log::set_level_str(next.log_level.as_deref().unwrap_or("info"));
         }
-
+        if groups.contains(&ApplyGroup::ControlTokens) {
+            if let Some(auth) = self.console_auth.lock_recover().as_ref() {
+                let mut admin = next.control_admin_tokens.clone();
+                if !next.control_token.is_empty() {
+                    admin.push(next.control_token.clone());
+                }
+                auth.replace_tokens(admin, next.control_readonly_tokens.clone());
+            }
+            self.control_proxy
+                .store(Arc::new(super::control_proxy_policy(next)));
+            onetdns_core::info!(
+                event = "control.tokens_reloaded",
+                "Updated the control token without stopping DNS"
+            );
+        }
         if let Some(users) = users {
-            if let Some(auth) = console_auth.lock_recover().as_ref() {
+            if let Some(auth) = self.console_auth.lock_recover().as_ref() {
                 auth.replace_users(users);
             }
             onetdns_core::info!(
                 event = "console.accounts_reloaded",
                 accounts = next.users.len(),
                 "Updated dashboard accounts without interrupting DNS"
+            );
+        }
+        if groups.contains(&ApplyGroup::MacVendor) {
+            self.vendor_db
+                .store(Arc::new(mac::VendorDb::load(next.mac_vendor_db.as_deref())));
+        }
+        if groups.contains(&ApplyGroup::QueryLog) {
+            self.recorder.reconfigure(
+                next.querylog,
+                anonymize_prefixes(next),
+                next.querylog_ignored.clone(),
+                next.querylog_capacity(),
+                next.querylog_retention_secs,
+                next.stats_retention_secs,
+            );
+        }
+    }
+
+    /// How the server reaches upstreams and list hosts, and what it trusts from them.
+    fn swap_upstreams(
+        &self,
+        next: &Config,
+        groups: &[ApplyGroup],
+        forward: Option<(Arc<dyn native::Resolver>, onetdns_forward::ForwardStats)>,
+    ) {
+        if groups
+            .iter()
+            .any(|group| matches!(*group, ApplyGroup::Chain | ApplyGroup::Forward))
+        {
+            *self.blocklist_resolver_slot.lock_recover() = blocklist_host_resolver(next);
+            *self.revocation_resolver_slot.lock_recover() = revocation_host_resolver(next);
+        }
+        if let Some((resolver, stats)) = forward {
+            self.forward_slot.replace(resolver);
+            *self.forward_stats.lock_recover() = Some(stats);
+        }
+        if groups.contains(&ApplyGroup::DnssecClock) {
+            onetdns_dnssec::set_accept_expired(next.dnssec_accept_expired);
+        }
+        if groups.contains(&ApplyGroup::Revocation) {
+            install_revocation_policy(next, slot_host_resolver(&self.revocation_resolver_slot));
+        }
+    }
+
+    /// Returns whether the rules wait for the deferred build.
+    fn swap_filter(
+        &self,
+        next: &Config,
+        groups: &[ApplyGroup],
+        engine: Option<onetdns_filter::BlockEngine>,
+    ) -> bool {
+        let FilterState {
+            filter,
+            overlay,
+            service_set,
+            refused_domains,
+            safe_search,
+            sub_meta,
+            subscription_cache_dir,
+            sub_urls,
+            sub_titles,
+            sub_disabled,
+            preset_urls,
+            rpz_urls,
+            list_refresh_secs,
+            list_generation,
+            ..
+        } = &self.filters;
+        if groups.contains(&ApplyGroup::Subscriptions) {
+            *sub_urls.lock_recover() = next.blocklist_urls.clone();
+            let mut titles = next.blocklist_titles.clone();
+            titles.resize(next.blocklist_urls.len(), String::new());
+            *sub_titles.lock_recover() = titles;
+            *sub_disabled.lock_recover() = next.disabled_blocklist_urls.clone();
+            *preset_urls.lock_recover() = preset_list_urls(next);
+            *rpz_urls.lock_recover() = next.rpz_urls.clone();
+            list_refresh_secs.store(next.list_refresh_secs, Ordering::Release);
+            // A new generation makes the refresh threads fetch on their next tick.
+            list_generation.fetch_add(1, Ordering::AcqRel);
+            onetdns_core::info!(
+                event = "filter.subscriptions_reloaded",
+                lists = next.blocklist_urls.len(),
+                rpz = next.rpz_urls.len(),
+                "Changed blocklist subscriptions without interrupting DNS"
+            );
+        }
+        let filter_changed = groups.contains(&ApplyGroup::Filter);
+        if filter_changed {
+            *overlay.lock_recover() = (next.block_rules.clone(), next.allow_rules.clone());
+            *service_set.lock_recover() = next.blocked_services.clone();
+            *refused_domains.lock_recover() = next.refused_domains.clone();
+        }
+        let deferred = filter_changed && engine.is_none();
+        if let Some(engine) = engine {
+            let counts = (engine.block_count(), engine.allow_count());
+            filter.store(Arc::new(engine));
+            if let Some(dir) = subscription_cache_dir.as_deref() {
+                release_subscription_lines(sub_meta, dir);
+            }
+            onetdns_core::info!(
+                event = "filter.rebuilt",
+                block = counts.0,
+                allow = counts.1,
+                "Replaced filter rules with the new configuration"
+            );
+        }
+        if groups.contains(&ApplyGroup::SafeSearch) {
+            safe_search.store(next.safe_search, Ordering::Release);
+        }
+        deferred
+    }
+
+    /// Publishes the feature set once, after every other state that changes answers. Showing the
+    /// chain generation first would cache answers made under old conditions; bumping the wire
+    /// generation first would tag entries built from old state as new. The gates are rechecked
+    /// whatever changed, since the keys that close a path span several groups.
+    fn publish_native(
+        &self,
+        next: &Config,
+        groups: &[ApplyGroup],
+        changed: &[String],
+        state: Option<NativeHotState>,
+        native: PreparedNative,
+        chain_generation: Option<(cache::CacheHandle, Option<Arc<onetdns_recurse::Recursor>>)>,
+    ) {
+        let Some(state) = state.or_else(|| self.native_hot_state.lock_recover().clone()) else {
+            return;
+        };
+        let PreparedNative {
+            features: rebuilt,
+            policy,
+            views,
+        } = native;
+        if groups.contains(&ApplyGroup::BlockTtl) {
+            state
+                .block_ttl
+                .store(next.blocked_response_ttl, Ordering::Release);
+        }
+        if groups.contains(&ApplyGroup::LocalTtl) {
+            state.local_ttl.store(next.local_ttl, Ordering::Release);
+        }
+        let local_only_changed = rebuilt.is_some()
+            && changed
+                .iter()
+                .any(|key| LOCAL_ONLY_CONFIG_KEYS.contains(&key.as_str()));
+        if rebuilt.is_some() {
+            state
+                .local_only_names
+                .set(next.domain_needed, next.bogus_priv, next.empty_zones);
+        }
+        if let Some(policy) = policy {
+            state.policy.store(policy);
+        }
+        if let Some(views) = views {
+            state.views.store(Arc::new(views));
+        }
+        let current = state.features.load();
+        let mut features = rebuilt.unwrap_or_else(|| (*current).clone());
+        match chain_generation {
+            Some((cache, recursor)) => features.adopt_chain(
+                cache::wire::WireEntryFactory::new(next.min_ttl, next.max_ttl),
+                cache,
+                recursor,
+            ),
+            None => features.lane_runtime = current.lane_runtime.clone(),
+        }
+        features.lanes = evaluate_lane_gates(
+            next,
+            &LaneFacts {
+                views_present: state.views.present(),
+                policy_present: state.policy.present(),
+            },
+        );
+        let responses_changed = groups.iter().any(|group| {
+            matches!(
+                *group,
+                ApplyGroup::Chain
+                    | ApplyGroup::Forward
+                    | ApplyGroup::Native
+                    | ApplyGroup::Policy
+                    | ApplyGroup::Views
+                    | ApplyGroup::LocalTtl
+            )
+        });
+        features.wire_epoch = if responses_changed {
+            current.wire_epoch.wrapping_add(1)
+        } else {
+            current.wire_epoch
+        };
+        let lanes = features.lanes;
+        state.features.store(Arc::new(features));
+        if lanes != current.lanes {
+            onetdns_core::debug!(
+                event = "do53.lane_switch",
+                wire = lanes.wire,
+                authority = lanes.authority,
+                reactor = lanes.reactor,
+                "Reopened and closed fast paths for the changed configuration"
+            );
+        }
+        // Flush after publishing; flushing first lets a lane still on the old conditions refill
+        // the cache.
+        if local_only_changed {
+            let flushed = self
+                .cache_slot
+                .lock_recover()
+                .as_ref()
+                .map(|cache| cache.clear())
+                .unwrap_or(0);
+            onetdns_core::info!(
+                event = "cache.flushed_for_local_only",
+                flushed,
+                "Cleared the response cache because local-only name handling changed"
             );
         }
     }

@@ -153,22 +153,28 @@ fn hot_apply_logs_the_advisories_a_change_brings() {
 /// recursion and serve it for that TTL. Clearing the cache before publishing would let answers
 /// taken under the old conditions meanwhile be stored under the post-clear generation.
 ///
-/// New response-changing state is changed before the publish and added to the list below.
+/// `commit` ends with the publish, so a write is early enough when `commit` makes it, or a helper
+/// that `commit` calls. New response-changing state is changed before the publish and added to
+/// the list below.
 fn hot_apply_publishes_the_fast_path_snapshot_last() {
-    let start = HOT_APPLY_RS
-        .find("fn commit(")
-        .expect("commit 함수를 찾지 못했습니다");
-    let end = start
-        + HOT_APPLY_RS[start..]
-            .find("#[cfg(test)]")
-            .expect("commit 함수의 끝을 찾지 못했습니다");
-    let commit = &HOT_APPLY_RS[start..end];
-    assert_eq!(
-        commit.matches("features.store(").count(),
-        1,
-        "commit이 기능 세트를 여러 번 게시합니다. 빠른 경로가 중간 상태를 보게 됩니다."
+    let commit = hot_apply_method("commit");
+    let publish_call = commit
+        .find("self.publish_native(")
+        .expect("commit이 기능 세트를 게시하지 않습니다");
+    assert!(
+        commit[publish_call..]
+            .split_once(';')
+            .is_some_and(|(_, rest)| rest.trim().is_empty()),
+        "commit이 기능 세트를 게시한 뒤에도 상태를 바꿉니다. 빠른 경로가 그 상태를 모르는 \
+         세대로 답합니다."
     );
-    let publish = commit.find("features.store(").unwrap();
+    assert_eq!(
+        HOT_APPLY_RS.matches("features.store(").count(),
+        1,
+        "기능 세트를 여러 곳에서 게시합니다. 빠른 경로가 중간 상태를 보게 됩니다."
+    );
+    let publish = hot_apply_method("publish_native");
+    let store = publish.find("features.store(").unwrap();
     for write in [
         "chain.slot.replace(",
         "forward_slot.replace(",
@@ -177,21 +183,47 @@ fn hot_apply_publishes_the_fast_path_snapshot_last() {
         "state.views.store(",
         ".local_only_names",
     ] {
-        let at = commit
-            .find(write)
-            .unwrap_or_else(|| panic!("{write} 지점을 찾지 못했습니다"));
+        let early = match method_holding(write) {
+            "publish_native" => publish.find(write).is_some_and(|at| at < store),
+            "commit" => true,
+            helper => commit.contains(&format!("self.{helper}(")),
+        };
         assert!(
-            at < publish,
+            early,
             "{write} 지점이 기능 세트 게시보다 뒤에 있습니다. 새 세대의 태그를 단 요청이 \
              이전 상태로 답을 만들어 담습니다."
         );
     }
-    let flush = commit
+    let flush = publish
         .find(".clear()")
         .expect("캐시를 비우는 지점을 찾지 못했습니다");
     assert!(
-        publish < flush,
+        store < flush,
         "기능 세트를 게시하기 전에 캐시를 비웁니다. 이전 조건으로 맡은 답이 비운 뒤의 \
          세대로 담깁니다."
     );
+}
+
+/// The `hot_apply.rs` method `name`, from its `fn` to just before its closing brace.
+fn hot_apply_method(name: &str) -> &'static str {
+    let start = HOT_APPLY_RS
+        .find(&format!("    fn {name}("))
+        .unwrap_or_else(|| panic!("{name} 함수를 찾지 못했습니다"));
+    let len = HOT_APPLY_RS[start..]
+        .find("\n    }\n")
+        .unwrap_or_else(|| panic!("{name} 함수의 끝을 찾지 못했습니다"));
+    &HOT_APPLY_RS[start..start + len]
+}
+
+/// The name of the `hot_apply.rs` method that holds the first `needle`.
+fn method_holding(needle: &str) -> &'static str {
+    let at = HOT_APPLY_RS
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle} 지점을 찾지 못했습니다"));
+    let start = HOT_APPLY_RS[..at]
+        .rfind("    fn ")
+        .unwrap_or_else(|| panic!("{needle} 지점을 담은 함수를 찾지 못했습니다"))
+        + "    fn ".len();
+    let rest = &HOT_APPLY_RS[start..];
+    &rest[..rest.find('(').unwrap()]
 }
