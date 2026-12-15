@@ -8,7 +8,7 @@ use crate::wasmrt::Error;
 use ValType::{F32, F64, I32, I64, V128};
 
 impl Compiler<'_, '_, '_> {
-    #[expect(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "one arm per SIMD opcode")]
     pub(super) fn simd(&mut self) -> Result<(), Error> {
         let sub = self.r.u32()?;
         if self.constant.is_some() && sub != 0x0c {

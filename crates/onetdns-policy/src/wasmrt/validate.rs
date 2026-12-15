@@ -597,7 +597,7 @@ impl<'c> Compiler<'c, '_, '_> {
     }
 
     /// Control instructions other than calls.
-    #[expect(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "one arm per control opcode")]
     fn control(&mut self, op: u8) -> Result<(), Error> {
         match op {
             0x00 => {

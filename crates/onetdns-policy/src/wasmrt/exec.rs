@@ -256,7 +256,10 @@ impl Store {
         self.pop().reference()
     }
 
-    #[expect(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the interpreter loop: one arm per opcode, with pc and the frame in locals"
+    )]
     fn run(&mut self, mut f: Frame, entry: usize) -> Result<(), Error> {
         'frames: loop {
             let inst = f.inst.clone();

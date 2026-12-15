@@ -134,7 +134,7 @@ fn demote(x: f64) -> f32 {
     }
 }
 
-#[expect(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, reason = "one arm per numeric opcode")]
 pub(crate) fn exec(op: u16, s: &mut Vec<Value>) -> Result<(), Error> {
     macro_rules! un {
         ($get:ident, |$a:ident| $e:expr) => {{
