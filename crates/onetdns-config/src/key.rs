@@ -456,8 +456,8 @@ macro_rules! named {
 
 named!(Ipv4Addr, Ipv6Addr);
 
-/// An enum written as one of its names, so the names are the only values the key takes. The
-/// effective config shows the variant name in lower case, which is not always the name.
+/// An enum written as one of its names, so the names are the only values the key takes, and the
+/// effective config shows the name the file would hold.
 macro_rules! choices {
     ($($ty:ty { $($variant:ident = $name:literal),* $(,)? })*) => {$(
         impl Setting for $ty {
@@ -471,7 +471,9 @@ macro_rules! choices {
             }
 
             fn show(&self, key: &str, out: &mut Shown) {
-                out.text(key, &format!("{self:?}").to_ascii_lowercase());
+                out.text(key, match self {
+                    $(<$ty>::$variant => $name,)*
+                });
             }
         }
     )*};

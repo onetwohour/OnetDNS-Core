@@ -212,4 +212,26 @@ mod tests {
             Some(1.0)
         );
     }
+
+    /// The dashboard sends shown values back, and the schema's defaults are shown values.
+    #[test]
+    fn enum_values_are_shown_as_the_file_writes_them() {
+        for key in KEYS {
+            let crate::key::Kind::Enum(names) = key.kind() else {
+                continue;
+            };
+            for &name in names {
+                let mut cfg = Config::default();
+                let value = crate::toml::Value::String(zeroize::Zeroizing::new(name.to_string()));
+                key.read(&value, &mut cfg).unwrap();
+                let mut shown = Shown::default();
+                (key.show)(&cfg, &mut shown);
+                assert_eq!(
+                    shown.finish(),
+                    format!("{{\"{}\":\"{name}\"}}", key.name),
+                    "설정 파일에 쓰는 이름과 다르게 보입니다"
+                );
+            }
+        }
+    }
 }

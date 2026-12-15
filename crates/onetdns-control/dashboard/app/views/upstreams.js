@@ -8,15 +8,15 @@ class UpstreamsView extends View {
   help(){ return this.t('업스트림 DNS 서버와 질의 처리 방식'); }
   initial(){
     return {
-      upstreams:[],encryptedAuthorities:[],rootServers:[],strategy:'parallel',backend:'forwarding',dnssec:false,authEnc:false,forms:{upAddr:''}
+      upstreams:[],encryptedAuthorities:[],rootServers:[],strategy:'parallel',backend:'forward',dnssec:false,authEnc:false,forms:{upAddr:''}
     };
   }
   load(){ return [this.loadUpstreams()]; }
   opened(){ this.loadUpstreams(); }
   refresh(){ this.loadUpstreams(true); }
   fromConfig(c,s){
-    return {strategy:({parallel:'parallel',querystatistics:'fastest',userorder:'sequential',roundrobin:'roundrobin'}[String(c.upstream_strategy||'').replace(/_/g,'').toLowerCase()]||s.strategy),
-      backend:({forward:'forwarding',recurse:'recursive',split:'split'}[c.backend]||s.backend),dnssec:settingBool(c.dnssec),authEnc:settingBool(c.recurse_opportunistic_encryption),
+    return {strategy:(c.upstream_strategy||s.strategy),
+      backend:(c.backend||s.backend),dnssec:settingBool(c.dnssec),authEnc:settingBool(c.recurse_opportunistic_encryption),
       rootServers:this.rootRows(c.root_hints)};
   }
   upstreamRow=(u)=>{
@@ -117,8 +117,8 @@ class UpstreamsView extends View {
     const ok=await this.app.api.optimistic('upstreams',{apply:s=>{index=s.upstreams.findIndex(x=>x.addr===u.addr);return {upstreams:s.upstreams.filter(x=>x.addr!==u.addr)};},revert:s=>({upstreams:this.app.api.listInsert(s.upstreams,index,u)}),send:()=>this.apiSend('/v1/upstreams','DELETE',{addr:u.addr}),reload:()=>Promise.all([this.app.config.loadConfigState(),this.loadUpstreams()]),failure:this.t('삭제')+' '+this.t('실패')+': '});
     if(ok){this._upstreamProbeRun=(this._upstreamProbeRun||0)+1;this.toastMsg(this.t('업스트림 DNS 서버를 삭제했습니다'));}
   };
-  setStrategy=(v)=>()=>{ this.setState({strategy:v}); this.app.config.cset({upstream_strategy:({parallel:'parallel',fastest:'query_statistics',sequential:'user_order',roundrobin:'round_robin'}[v]||v)}); };
-  setBackend=(v)=>()=>{ this.setState({backend:v}); this.app.config.cset({backend:({forwarding:'forward',recursive:'recurse',split:'split'}[v]||v)}); };
+  setStrategy=(v)=>()=>{ this.setState({strategy:v}); this.app.config.cset({upstream_strategy:v}); };
+  setBackend=(v)=>()=>{ this.setState({backend:v}); this.app.config.cset({backend:v}); };
   toggleAuthEnc=()=>{ const en=!this.state.authEnc; this.setState({authEnc:en}); this.app.config.cset({recurse_opportunistic_encryption:en}); };
   toggleDnssec=()=>{ const en=!this.state.dnssec; this.setState({dnssec:en}); this.app.config.cset({dnssec:en}); };
   vals(){
@@ -132,9 +132,9 @@ class UpstreamsView extends View {
       protoColor:protoColor[u.proto]||'var(--muted)',
       latColor:speed==null?'var(--muted)':speed<20?'var(--ok)':speed<40?'var(--warn)':'var(--block)',latencyLabel:speed==null?this.t('미측정'):speed+'ms',statusLabel:this.t(u.status==='ok'?'정상':u.status==='error'?'실패':u.status==='unavailable'?'테스트 미지원':'미측정'),statusColor:u.status==='ok'?'var(--ok)':u.status==='error'?'var(--block)':'var(--muted)',
       statsLabel:[u.queries>0?this.tr('{queries} 질의 · 성공 {success}%',{queries:u.queries.toLocaleString(this.app.language.locale()),success:Math.round(u.okCount/u.queries*100)}):'',test].filter(Boolean).join(' · ')};});
-    const strategies=[['parallel','병렬','모든 업스트림 DNS 서버 동시 질의, 최초 응답 채택'],['fastest','가장 빠른 서버','지연 기준 가장 빠른 서버'],['sequential','순차','앞 서버가 실패하면 다음 서버로 전환'],['roundrobin','순환 분배','요청마다 분산']].map(([k,label,desc])=>({k,label:this.t(label),desc:this.t(desc),on:s.strategy===k,onClick:this.setStrategy(k),
+    const strategies=[['parallel','병렬','모든 업스트림 DNS 서버 동시 질의, 최초 응답 채택'],['query_statistics','가장 빠른 서버','지연 기준 가장 빠른 서버'],['user_order','순차','앞 서버가 실패하면 다음 서버로 전환'],['round_robin','순환 분배','요청마다 분산']].map(([k,label,desc])=>({k,label:this.t(label),desc:this.t(desc),on:s.strategy===k,onClick:this.setStrategy(k),
       style:`text-align:left;padding:12px 14px;border-radius:6px;cursor:pointer;font:inherit;border:1.5px solid ${s.strategy===k?'var(--accent)':'var(--border)'};background:${s.strategy===k?'var(--accent-bg)':'var(--surface)'}`}));
-    const backends=[['forwarding','업스트림 서버로 전달','지정한 업스트림 DNS 서버로 질의 전달'],['recursive','재귀','루트부터 직접 해석'],['split','분할','도메인별로 전달 또는 직접 해석']].map(([k,label,desc])=>({k,label:this.t(label),desc:this.t(desc),on:s.backend===k,onClick:this.setBackend(k),
+    const backends=[['forward','업스트림 서버로 전달','지정한 업스트림 DNS 서버로 질의 전달'],['recurse','재귀','루트부터 직접 해석'],['split','분할','도메인별로 전달 또는 직접 해석']].map(([k,label,desc])=>({k,label:this.t(label),desc:this.t(desc),on:s.backend===k,onClick:this.setBackend(k),
       style:`text-align:left;padding:12px 14px;border-radius:6px;cursor:pointer;font:inherit;border:1.5px solid ${s.backend===k?'var(--accent)':'var(--border)'};background:${s.backend===k?'var(--accent-bg)':'var(--surface)'}`}));
     const dnssecSw=switchStyle(s.dnssec,SWITCH_LARGE);
     const authEncSw=switchStyle(s.authEnc,SWITCH_LARGE);
@@ -150,7 +150,7 @@ class UpstreamsView extends View {
       isUpstreams:true,
       upstreams, strategies, backends, dnssec:s.dnssec, dnssecTrack:dnssecSw.track, dnssecKnob:dnssecSw.knob, toggleDnssec:this.toggleDnssec, authEnc:s.authEnc, authEncTrack:authEncSw.track, authEncKnob:authEncSw.knob, toggleAuthEnc:this.toggleAuthEnc, addUpstream:this.addUpstream, testUpstreams:this.testUpstreams,
       rootServers:s.rootServers.map(r=>({...r,enc:encByIp[r.ip]||'',onToggle:this.toggleRoot(r.id),toggleLabel:this.tr(r.enabled?'{name} 비활성화':'{name} 활성화',{name:r.name}),...switchStyle(r.enabled,SWITCH_SMALL),canRemove:!r.canonical,onRemove:this.removeRoot(r.id),removeLabel:this.tr('{addr} 주소 지우기',{addr:r.ip})})),
-      rootActiveLabel:this.tr('{count}개 활성',{count:s.rootServers.filter(r=>r.enabled).length}), isRecursive:s.backend==='recursive'||s.backend==='split', isForwarding:s.backend==='forwarding'||s.backend==='split',
+      rootActiveLabel:this.tr('{count}개 활성',{count:s.rootServers.filter(r=>r.enabled).length}), isRecursive:s.backend==='recurse'||s.backend==='split', isForwarding:s.backend==='forwarding'||s.backend==='split',
       isSplit:s.backend==='split', splitDefaultBtns, splitRecurseValue, splitForwardValue, onSplitRecurse:this.app.config.schemaSetArr('split_recurse'), onSplitForward:this.app.config.schemaSetArr('split_forward'), onSplitRecurseBlur:this.app.config.schemaCommitArr('split_recurse'), onSplitForwardBlur:this.app.config.schemaCommitArr('split_forward')
     };
   }

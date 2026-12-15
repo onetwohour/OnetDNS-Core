@@ -37,7 +37,7 @@ class SettingsView extends View {
   fromConfig(c,s){
     const num=settingNumber,bool=settingBool;
     return {cfg:{...s.cfg,cacheSize:num(c.cache_size,s.cfg.cacheSize),ttlMin:num(c.min_ttl,s.cfg.ttlMin),ttlMax:num(c.max_ttl,s.cfg.ttlMax),
-      negTtl:num(c.neg_min_ttl,s.cfg.negTtl),blockMode:({nxdomain:'nxdomain',zeroip:'zero_ip',refused:'refused',custom:'custom'}[String(c.block_response||'').replace(/_/g,'').toLowerCase()]||s.cfg.blockMode),edns:num(c.edns_buffer_size,1)>0,
+      negTtl:num(c.neg_min_ttl,s.cfg.negTtl),blockMode:(c.block_response||s.cfg.blockMode),edns:num(c.edns_buffer_size,1)>0,
       prefetch:bool(c.prefetch),upstreamTimeout:num(c.query_timeout_secs,3),serveStale:num(c.serve_stale_secs,0)>0,
       negMaxTtl:num(c.neg_max_ttl,86400),maxInflight:num(c.max_inflight,0),ednsBuf:num(c.edns_buffer_size,1232),cacheShards:num(c.cache_shards,0),
       serveStaleSecs:num(c.serve_stale_secs,0),staleReplyTtl:num(c.serve_expired_reply_ttl,30),prefetchInterval:num(c.prefetch_interval_secs,0),
@@ -91,7 +91,6 @@ class SettingsView extends View {
   buildSchemaGroups(){
     const q=(this.state.forms.cfgSearch||'').trim().toLowerCase();
     const raw=this.state.cfgRaw||{};
-    const norm=(x)=>String(x==null?'':x).replace(/_/g,'').toLowerCase();
     const groups={},order=[],rank={},elsewhere=[];
     for(const fd of (this.state.schema||[])){
       const label=this.app.config.fieldText(fd,'label')||fd.key,help=this.settingHelp(fd),group=this.app.config.fieldText(fd,'group')||fd.group,apply=this.schemaApplyMeta(fd.key);
@@ -117,7 +116,7 @@ class SettingsView extends View {
         row.onInput=secret?this.schemaSetSecret(fd.key):this.schemaSetStr(fd);
         row.onBlur=this.schemaCommitStr(fd.key);
       }
-      else if(fd.kind==='enum'){ const opts=Array.isArray(fd.enum_values)?fd.enum_values:String(fd.meta||'').split('|').filter(Boolean); const cv=norm(cur); const sel=(opts.find(o=>norm(o)===cv)||opts[0]||''); row.dd=this.app.mkDropdown('cfgenum_'+fd.key,sel,opts.map(o=>[o,this.enumText(fd,o)]),(v)=>this.app.config.stageConfig({[fd.key]:v})); }
+      else if(fd.kind==='enum'){ const opts=Array.isArray(fd.enum_values)?fd.enum_values:String(fd.meta||'').split('|').filter(Boolean); const sel=opts.includes(cur)?cur:(opts[0]||''); row.dd=this.app.mkDropdown('cfgenum_'+fd.key,sel,opts.map(o=>[o,this.enumText(fd,o)]),(v)=>this.app.config.stageConfig({[fd.key]:v})); }
       else if(fd.kind==='array'&&editable){row.value=(Array.isArray(cur)?cur.join(String.fromCharCode(10)):'');const ints=fd.items==='int';row.onInput=this.app.config.schemaSetArr(fd.key,ints);row.onBlur=this.app.config.schemaCommitArr(fd.key,ints);}else if(fd.kind==='table'||!editable){row.readonlyValue=this.t('여기서는 바꿀 수 없습니다');}
       if(!groups[group]){ groups[group]=[]; order.push(group); rank[group]=GROUP_ORDER.indexOf(fd.group); }
       groups[group].push(row);

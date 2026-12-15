@@ -36,7 +36,7 @@ class Config extends Part {
     this.setState(s=>({
       ...Object.assign({},...this.app.parts.map(part=>part.fromConfig(c,s))),
       security:{anonymize:settingBool(c.anonymize_client_ip),querylog:settingBool(c.querylog)},
-      mode:(String(c.mode).toLowerCase()==='public'?'public':'personal'),cfgRaw:Object.keys(s.configDraftDirty||{}).length?{...d,...s.configDraft}:d,cfgApplied:c,configStatus:status,
+      mode:(c.mode==='public'?'public':'personal'),cfgRaw:Object.keys(s.configDraftDirty||{}).length?{...d,...s.configDraft}:d,cfgApplied:c,configStatus:status,
       ...this.restartClassFrom(s,status)
     }));
     this.app.openView().configRead();
