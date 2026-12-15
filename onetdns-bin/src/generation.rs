@@ -758,7 +758,7 @@ pub(crate) fn serve(
             .map_err(std::io::Error::other)?,
         Some(link) => {
             if let Err(error) = handover.take_over(link, listeners_restart, &cfg, &stopping) {
-                shutdown.store(true, Ordering::Relaxed);
+                crate::threads::raise(&shutdown);
                 listeners.close_all();
                 return Err(crate::anyhow!(error));
             }
@@ -768,7 +768,7 @@ pub(crate) fn serve(
                 config_path.as_deref(),
                 start_file.as_ref().map(|file| &file.text),
             ) {
-                reload.store(true, Ordering::Release);
+                crate::threads::raise(&reload);
             }
         }
     }
@@ -821,7 +821,7 @@ pub(crate) fn serve(
     };
 
     readiness.store(false, Ordering::Release);
-    shutdown.store(true, Ordering::Relaxed);
+    crate::threads::raise(&shutdown);
     listeners.close_all();
 
     service_cleanup.shutdown_and_join();

@@ -633,7 +633,7 @@ extern "system" fn service_control_handler(
     match control {
         win32::SERVICE_CONTROL_STOP => {
             if let Some(stop) = STOP_FLAG.get() {
-                stop.store(true, Ordering::Relaxed);
+                crate::threads::raise(stop);
             }
             0
         }

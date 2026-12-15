@@ -1,6 +1,8 @@
 //! The shutdown flag: Ctrl+C, SIGINT and SIGTERM set it, and the serving loop watches it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
@@ -16,13 +18,12 @@ static SHUTDOWN_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 /// Stops the server the way a shutdown signal does.
 pub(crate) fn request_shutdown() {
     if let Some(flag) = SHUTDOWN_FLAG.get() {
-        flag.store(true, Ordering::SeqCst);
-        crate::threads::wake(flag);
+        crate::threads::raise(flag);
     }
 }
 
 /// Port of the loopback bell the serving loop waits on, or 0. A signal handler cannot take the
-/// lock `threads::wake` takes, so it rings this bell itself.
+/// lock `threads::raise` takes, so it rings this bell itself.
 #[cfg(unix)]
 static SIGNAL_BELL: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 

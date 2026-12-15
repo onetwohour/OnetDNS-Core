@@ -35,8 +35,7 @@ impl ServiceCleanup {
     /// Signals shutdown and waits for every thread; otherwise a listener still holding its port
     /// meets the next generation binding the same port.
     pub(crate) fn shutdown_and_join(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        wake(&self.shutdown);
+        raise(&self.shutdown);
         loop {
             let threads = std::mem::take(&mut *self.threads.lock_recover());
             if threads.is_empty() {
@@ -63,7 +62,7 @@ pub(crate) fn track_service_thread(
 }
 
 /// Longest a sleeping job waits between looks at its clock and its stop signal: a wait does not
-/// count time suspended, and a signal set without `wake` wakes nothing.
+/// count time suspended, and a signal set without `raise` wakes nothing.
 pub(crate) const SHUTDOWN_POLL: Duration = Duration::from_millis(500);
 
 /// Jobs asleep until a signal, each under the address of a signal it watches.
@@ -98,16 +97,18 @@ fn id(signal: &AtomicBool) -> usize {
     signal as *const AtomicBool as usize
 }
 
-/// Wakes the jobs asleep on `signal`; call it after setting `signal`. A sleeper registers before
-/// it looks at its signals, so it either sees the signal or is woken.
-pub(crate) fn wake(signal: &AtomicBool) {
+/// Sets `signal` and wakes the jobs asleep on it; a signal set any other way never ends
+/// `wait_for_any`. A sleeper registers before it looks at its signals, so it either sees the signal
+/// or is woken.
+pub(crate) fn raise(signal: &AtomicBool) {
+    signal.store(true, Ordering::SeqCst);
     let id = id(signal);
     for (_, waker) in SLEEPERS.lock_recover().iter().filter(|(on, _)| *on == id) {
         waker.wake();
     }
 }
 
-/// A job asleep on its signals while held: `wake` on any of them wakes it.
+/// A job asleep on its signals while held: `raise` on any of them wakes it.
 pub(crate) struct Sleeper(Waker);
 
 impl Sleeper {
@@ -135,7 +136,7 @@ impl Drop for Sleeper {
     }
 }
 
-/// Waits until one of `signals` is set; their setters must call `wake`.
+/// Waits until one of `signals` is set; their setters must use `raise`.
 pub(crate) fn wait_for_any(signals: &[&AtomicBool]) {
     let _sleeper = Sleeper::thread(signals);
     while !signals.iter().any(|signal| signal.load(Ordering::Acquire)) {
@@ -251,8 +252,7 @@ impl JobGroupLock<'_> {
         self.signals.retain(|(key, stop)| {
             let picked = pick(key);
             if picked {
-                stop.store(true, Ordering::Release);
-                wake(stop);
+                raise(stop);
                 stopped.push(key.clone());
             }
             !picked
@@ -476,8 +476,7 @@ mod tests {
                     true
                 },
                 move |waiter| {
-                    signal.store(true, Ordering::Relaxed);
-                    wake(&signal);
+                    raise(&signal);
                     crate::testing::wait_until(
                         "신호만 기다리는 스레드가 깨지 않았습니다",
                         || waiter.is_finished(),
@@ -499,19 +498,19 @@ mod tests {
         // A ring that came would be readable at once; the short wait only bounds a silent one.
         let rung = |wait| onetdns_core::poll::readable(bell.socket(), wait).unwrap();
         let sleeper = Sleeper::bell(bell.addr(), &[&mine]);
-        wake(&other);
+        raise(&other);
         assert!(
             !rung(Duration::from_millis(100)),
             "다른 작업의 신호로는 이 작업을 깨우지 않아야 합니다"
         );
-        wake(&mine);
+        raise(&mine);
         assert!(
             rung(Duration::from_secs(5)),
             "자기 신호로는 작업을 깨워야 합니다"
         );
         bell.drain();
         drop(sleeper);
-        wake(&mine);
+        raise(&mine);
         assert!(
             !rung(Duration::from_millis(100)),
             "등록을 푼 작업은 더 깨우지 않아야 합니다"

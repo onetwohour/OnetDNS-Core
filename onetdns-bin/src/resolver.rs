@@ -742,7 +742,7 @@ impl PendingJobs {
 impl Drop for PendingJobs {
     fn drop(&mut self) {
         if let Some(stop) = self.0.take() {
-            stop.store(true, std::sync::atomic::Ordering::Release);
+            crate::threads::raise(&stop);
         }
     }
 }

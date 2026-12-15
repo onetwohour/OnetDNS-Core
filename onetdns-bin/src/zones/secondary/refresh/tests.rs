@@ -290,8 +290,7 @@ fn eight_stalled_secondaries_do_not_block_another_zone_refresh() {
         observed.duration_since(started) < Duration::from_millis(750),
         "8개 느린 primary의 1.5초 대기가 정상 영역의 SOA 확인을 막았습니다"
     );
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push(&zone_name("fast-secondary.test"));
+    crate::threads::raise(&shutdown);
     coordinator.join().unwrap();
     for server in slow_servers {
         server.join().unwrap();
@@ -336,8 +335,7 @@ fn the_running_task_checks_a_notified_zone_at_once() {
     observed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     kick.push(&zone_name("notified.test"));
     let asked = observed_rx.recv_timeout(Duration::from_secs(5));
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push(&zone_name("notified.test"));
+    crate::threads::raise(&shutdown);
     coordinator.join().unwrap();
     assert!(
         asked.is_ok(),
@@ -608,8 +606,7 @@ fn secondary_nonblocking_xfr_preserves_multi_frame_tsig_chain() {
         120
     );
 
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push(&name);
+    crate::threads::raise(&shutdown);
     coordinator.join().unwrap();
     server.join().unwrap();
 }
@@ -714,8 +711,7 @@ fn primaries_that_stall_after_the_first_frame_release_their_parser_slot() {
         "정상 영역은 stalled 원본의 2초 idle timeout 전에 수렴해야 합니다"
     );
 
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push(&fast_name);
+    crate::threads::raise(&shutdown);
     coordinator.join().unwrap();
     for server in servers {
         server.join().unwrap();
@@ -787,7 +783,7 @@ fn secondary_recovers_from_an_ixfr_only_notimp_primary() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::threads::raise(&shutdown);
     let _ = coordinator.join();
     let _ = server.join();
 }
@@ -871,8 +867,7 @@ fn eight_tcp_stalled_secondaries_do_not_consume_xfr_workers() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    kick.push(&fast_name);
+    crate::threads::raise(&shutdown);
     coordinator.join().unwrap();
     for server in servers {
         server.join().unwrap();

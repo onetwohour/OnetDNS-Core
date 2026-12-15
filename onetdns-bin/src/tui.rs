@@ -294,7 +294,7 @@ fn install_panic_hook() {
 /// Ctrl+C reaches a supervisor parent too, which would otherwise start this process again, so
 /// quitting sends it the same way.
 fn quit(stop: &AtomicBool) {
-    stop.store(true, Ordering::SeqCst);
+    crate::threads::raise(stop);
     #[cfg(unix)]
     {
         // SAFETY: sends a signal; no memory is involved.

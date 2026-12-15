@@ -116,10 +116,7 @@ impl RaftApplyContext {
         };
         *self.generation.lock_recover() = generation.clone();
         if changed_during_start {
-            generation
-                .reload
-                .store(true, std::sync::atomic::Ordering::Release);
-            crate::threads::wake(&generation.reload);
+            crate::threads::raise(&generation.reload);
         }
         Ok(changed_during_start)
     }

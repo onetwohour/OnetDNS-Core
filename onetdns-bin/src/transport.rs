@@ -549,8 +549,7 @@ struct DnscryptListener {
 
 impl DnscryptListener {
     fn signal_stop(&self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        threads::wake(&self.stop);
+        threads::raise(&self.stop);
         self.tcp.signal_stop();
     }
 

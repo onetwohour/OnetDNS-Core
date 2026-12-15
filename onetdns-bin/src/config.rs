@@ -290,7 +290,6 @@ pub(crate) fn apply_config_edit_smart_locked(
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<ConfigApplyResult, String> {
     use onetdns_core::MutexExt;
-    use std::sync::atomic::Ordering;
     let Some(p) = path else {
         return Err(
             "There is no configuration file path; the current configuration exists only in memory"
@@ -328,8 +327,7 @@ pub(crate) fn apply_config_edit_smart_locked(
     let (mode, effective_changed) = match new_cfg.and_then(|cfg| hot_apply(&cfg, &changed)) {
         Ok((true, effective_changed)) => (ConfigApplyMode::HotReload, effective_changed),
         Ok((false, effective_changed)) => {
-            reload.store(true, Ordering::Release);
-            crate::threads::wake(reload);
+            crate::threads::raise(reload);
             (ConfigApplyMode::ServiceRestart, effective_changed)
         }
         Err(error) if origin == EditOrigin::Cluster => {
@@ -373,7 +371,6 @@ pub(crate) fn apply_config_edit_locked(
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<(), String> {
     use onetdns_core::MutexExt;
-    use std::sync::atomic::Ordering;
     let Some(p) = path else {
         return Err(
             "There is no configuration file path; the current configuration exists only in memory"
@@ -387,8 +384,7 @@ pub(crate) fn apply_config_edit_locked(
         .map_err(|e| format!("The changed configuration is invalid: {e}"))?;
     write_config_text(p, &new_text, &current)?;
     *prev.lock_recover() = Some(current);
-    reload.store(true, Ordering::Relaxed);
-    crate::threads::wake(reload);
+    crate::threads::raise(reload);
     Ok(())
 }
 

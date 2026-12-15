@@ -50,7 +50,7 @@ struct DeferredState {
 /// merge into one later build, which reads the newest inputs.
 #[derive(Default)]
 pub(crate) struct DeferredRebuild {
-    /// A signal for `threads::wake`. A build clears it under `state` as it starts, so the status
+    /// A signal for `threads::raise`. A build clears it under `state` as it starts, so the status
     /// never reads idle in between.
     queued: AtomicBool,
     state: Mutex<DeferredState>,
@@ -58,8 +58,7 @@ pub(crate) struct DeferredRebuild {
 
 impl DeferredRebuild {
     pub(crate) fn request(&self) {
-        self.queued.store(true, Ordering::Release);
-        crate::threads::wake(&self.queued);
+        crate::threads::raise(&self.queued);
     }
 
     pub(crate) fn status_json(&self) -> String {
@@ -757,8 +756,7 @@ mod tests {
         /// How long the worker takes to end once stopped.
         fn stop(self) -> Duration {
             let stopping = std::time::Instant::now();
-            self.shutdown.store(true, Ordering::Relaxed);
-            crate::threads::wake(&self.shutdown);
+            crate::threads::raise(&self.shutdown);
             crate::testing::wait_until(
                 "멈추라는 신호가 작업자를 깨우지 않았습니다",
                 || self.thread.is_finished(),
@@ -937,7 +935,7 @@ mod tests {
     }
 
     fn stop_and_join(stop: &AtomicBool, threads: Vec<(&'static str, std::thread::JoinHandle<()>)>) {
-        stop.store(true, Ordering::Release);
+        crate::threads::raise(stop);
         for (_, thread) in threads {
             thread.join().unwrap();
         }

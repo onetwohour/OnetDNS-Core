@@ -216,8 +216,7 @@ fn a_stop_wakes_the_running_task_at_once() {
     std::thread::sleep(Duration::from_millis(100));
 
     let stopping = std::time::Instant::now();
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    crate::threads::wake(&shutdown);
+    crate::threads::raise(&shutdown);
     crate::testing::wait_until(
         "작업이 멈추라는 신호에 깨지 않았습니다",
         || task.is_finished(),

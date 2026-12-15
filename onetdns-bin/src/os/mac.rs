@@ -125,8 +125,7 @@ impl Drop for NeighborCache {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Refresh::Running(thread) = std::mem::take(refresh) {
-            self.stop.store(true, Ordering::Release);
-            crate::threads::wake(&self.stop);
+            crate::threads::raise(&self.stop);
             let _ = thread.join();
         }
     }

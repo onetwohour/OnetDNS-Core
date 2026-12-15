@@ -635,8 +635,7 @@ fn a_stop_wakes_an_idle_worker_at_once() {
 
 /// Stops the worker the way a generation does, failing instead of hanging if it never wakes.
 fn stop_worker(shutdown: &std::sync::atomic::AtomicBool, worker: std::thread::JoinHandle<()>) {
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    crate::threads::wake(shutdown);
+    crate::threads::raise(shutdown);
     crate::testing::wait_until(
         "작업자가 멈추라는 신호에 깨지 않았습니다",
         || worker.is_finished(),

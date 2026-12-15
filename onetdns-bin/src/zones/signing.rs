@@ -629,7 +629,7 @@ mod tests {
         let served = reloads
             .recv_timeout(wait)
             .expect("재적재에 실패한 단계를 다시 하지 않았습니다");
-        shutdown.store(true, Ordering::SeqCst);
+        crate::threads::raise(&shutdown);
         thread.join().unwrap();
 
         let activated = (

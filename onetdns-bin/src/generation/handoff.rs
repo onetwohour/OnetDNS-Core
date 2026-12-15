@@ -292,8 +292,7 @@ impl Links {
     /// For a successor that asks to take over: the running generation wakes and takes it.
     pub(crate) fn offer(&self, link: SuccessorLink) {
         *self.successor.lock_recover() = Some(link);
-        self.offered.store(true, Ordering::Release);
-        crate::threads::wake(&self.offered);
+        crate::threads::raise(&self.offered);
     }
 
     pub(crate) fn take_successor(&self) -> Option<SuccessorLink> {

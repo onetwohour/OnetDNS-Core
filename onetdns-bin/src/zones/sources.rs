@@ -319,7 +319,7 @@ impl ZoneState {
         shutdown: &Arc<std::sync::atomic::AtomicBool>,
         tracker: &Arc<std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>>,
     ) -> Result<(), String> {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
 
         let zonemd = ZonemdPolicy::of(cfg);
         let zonemd_tag = format!("#zonemd={}{}", zonemd.check, zonemd.reject_absence);
@@ -332,7 +332,7 @@ impl ZoneState {
         running.retain(|(key, retire)| {
             let keep = keys.contains(key);
             if !keep {
-                retire.store(true, Ordering::Release);
+                crate::threads::raise(retire);
                 onetdns_core::info!(
                     event = "authority.source_watch_retired",
                     source = %key,
