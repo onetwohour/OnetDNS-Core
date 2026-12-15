@@ -1,5 +1,6 @@
 //! Checks the fields of each table-array entry before it is read.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
@@ -12,588 +13,545 @@ use super::load::ConfigError;
 use super::upstream::valid_upstream_spec;
 use crate::toml::Value;
 
-#[expect(clippy::too_many_lines)]
-pub(super) fn validate_nested_config(root: &Value) -> Result<(), ConfigError> {
-    const NESTED_FIELDS: &[(&str, &[&str])] = &[
-        (
-            "clients",
-            &[
-                "name",
-                "ids",
-                "client_ids",
-                "mac",
-                "tags",
-                "block",
-                "allow",
-                "disable_filtering",
-                "safe_search",
-                "blocked_services",
-                "upstreams",
-                "ignore_querylog",
-                "ignore_stats",
-            ],
-        ),
-        (
-            "dynamic_records",
-            &["name", "qtype", "mode", "values", "ttl", "probe_port"],
-        ),
-        ("local_zones", &["name", "kind", "records"]),
-        (
-            "policy",
-            &[
-                "action", "clients", "suffixes", "qtypes", "rewrite", "days", "start", "end",
-            ],
-        ),
-        ("ohttp_relays", &["path", "gateway"]),
-        ("rewrites", &["domain", "answer"]),
-        (
-            "secondary",
-            &["origin", "file", "primary", "primary_port", "tsig_key"],
-        ),
-        ("notify", &["address", "tsig_key"]),
-        ("service_schedule", &["days", "start", "end"]),
-        ("stub_zones", &["suffix", "servers"]),
-        ("tsig_keys", &["name", "secret"]),
-        ("update_policy", &["action", "identity", "name", "types"]),
-        ("users", &["name", "password_hash", "role"]),
-        ("views", &["name", "clients", "local_a", "local_aaaa"]),
-        (
-            "zones",
-            &[
-                "origin",
-                "file",
-                "dnssec_sign",
-                "dnssec_algorithm",
-                "dnssec_key",
-                "dnssec_ksk",
-                "dnssec_key_next",
-                "dnssec_nsec3",
-                "dnssec_nsec3_iterations",
-            ],
-        ),
-        (
-            "catalog",
-            &["origin", "file", "primary", "primary_port", "tsig_key"],
-        ),
-    ];
-    for (array, fields) in NESTED_FIELDS {
-        for (index, table) in garr(root, array).iter().enumerate() {
-            check_nested_fields(table, array, index, fields)?;
-        }
-    }
+type Check = fn(&Entry) -> Result<(), ConfigError>;
 
-    for (index, table) in garr(root, "clients").iter().enumerate() {
-        required_nested_str(table, "clients", index, "name")?;
-        check_nested_string_array(table, "clients", index, "client_ids", false)?;
-        check_nested_string_array(table, "clients", index, "mac", false)?;
-        check_nested_string_array(table, "clients", index, "tags", false)?;
-        check_nested_string_array(table, "clients", index, "block", false)?;
-        check_nested_string_array(table, "clients", index, "allow", false)?;
-        check_nested_string_array(table, "clients", index, "blocked_services", false)?;
-        check_nested_string_array(table, "clients", index, "upstreams", false)?;
-        check_nested_typed_array::<IpNet>(
-            table,
-            "clients",
-            index,
+const SECONDARY_FIELDS: &[&str] = &["origin", "file", "primary", "primary_port", "tsig_key"];
+
+/// Each table array, the keys its entries may hold, and the check each entry must pass.
+const TABLE_ARRAYS: &[(&str, &[&str], Check)] = &[
+    (
+        "clients",
+        &[
+            "name",
             "ids",
-            "CIDR (for example 192.168.0.0/24)",
-            false,
-        )?;
-        for field in [
+            "client_ids",
+            "mac",
+            "tags",
+            "block",
+            "allow",
             "disable_filtering",
             "safe_search",
+            "blocked_services",
+            "upstreams",
             "ignore_querylog",
             "ignore_stats",
-        ] {
-            check_nested_bool(table, "clients", index, field)?;
-        }
-        if let Some(upstreams) = nested_array(table, "clients", index, "upstreams", false)? {
-            for (item, value) in upstreams.iter().enumerate() {
-                let Some(raw) = value.as_str() else {
-                    continue;
-                };
-                if !valid_upstream_spec(raw, true) {
-                    return Err(ConfigError::Invalid(format!(
-                        "clients[{index}].upstreams[{item}]: expected an IP or udp|tcp|tls|https|quic|h3|odoh|ohttp://host[:port] or an sdns:// DNSCrypt stamp"
-                    )));
-                }
-            }
-        }
-    }
-
-    for (index, table) in garr(root, "policy").iter().enumerate() {
-        let action = required_nested_str(table, "policy", index, "action")?;
-        if !matches!(action, "block" | "allow" | "refuse" | "rewrite") {
-            return Err(ConfigError::Invalid(format!(
-                "Set `policy[{index}].action` to one of `block`, `allow`, `refuse`, or `rewrite`"
-            )));
-        }
-        if action == "rewrite" {
-            let raw = required_nested_str(table, "policy", index, "rewrite")?;
-            if raw.parse::<Ipv4Addr>().is_err() {
-                return Err(ConfigError::Invalid(format!(
-                    "Set `policy[{index}].rewrite` to a valid IPv4 address"
-                )));
-            }
-        }
-        check_nested_typed_array::<IpNet>(table, "policy", index, "clients", "CIDR", true)?;
-        check_nested_string_array(table, "policy", index, "suffixes", true)?;
-        if let Some(values) = nested_array(table, "policy", index, "qtypes", true)? {
-            for (item, value) in values.iter().enumerate() {
-                let Some(raw) = value.as_str() else {
-                    return Err(ConfigError::Invalid(format!(
-                        "`policy[{index}].qtypes[{item}]` must be a DNS record type written as a string"
-                    )));
-                };
-                if !valid_qtype(raw) {
-                    return Err(ConfigError::Invalid(format!(
-                        "`policy[{index}].qtypes[{item}]` has an unknown DNS record type: '{raw}'"
-                    )));
-                }
-            }
-        }
-        if let Some(values) = nested_array(table, "policy", index, "days", true)? {
-            for (item, value) in values.iter().enumerate() {
-                let Some(raw) = value.as_str() else {
-                    return Err(ConfigError::Invalid(format!(
-                        "`policy[{index}].days[{item}]` must be a day of the week written as a string"
-                    )));
-                };
-                if !valid_day(raw) {
-                    return Err(ConfigError::Invalid(format!(
-                        "`policy[{index}].days[{item}]` has an unknown day of the week: '{raw}'"
-                    )));
-                }
-            }
-        }
-        validate_optional_time_pair(table, "policy", index)?;
-    }
-
-    for (index, table) in garr(root, "update_policy").iter().enumerate() {
-        let action = required_nested_str(table, "update_policy", index, "action")?;
-        let identity = required_nested_str(table, "update_policy", index, "identity")?;
-        let name = required_nested_str(table, "update_policy", index, "name")?;
-        let types = nested_array(table, "update_policy", index, "types", true)?
-            .map(|values| {
-                values
-                    .iter()
-                    .enumerate()
-                    .map(|(item, value)| {
-                        value.as_str().ok_or_else(|| {
-                            ConfigError::Invalid(format!(
-                                "`update_policy[{index}].types[{item}]` must be a DNS record type written as a string"
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
-        validate_update_policy_values(index, action, identity, name, types)?;
-    }
-
-    for (index, table) in garr(root, "users").iter().enumerate() {
-        required_nested_str(table, "users", index, "name")?;
-        required_nested_str(table, "users", index, "password_hash")?;
-        let role = required_nested_str(table, "users", index, "role")?;
-        if !matches!(role, "admin" | "readonly") {
-            return Err(ConfigError::Invalid(format!(
-                "Set users[{index}].role to exactly `admin` or `readonly`"
-            )));
-        }
-    }
-
-    for (index, table) in garr(root, "views").iter().enumerate() {
-        required_nested_str(table, "views", index, "name")?;
-        let Some(_) = nested_array(table, "views", index, "clients", true)? else {
-            return Err(ConfigError::Invalid(format!(
-                "views[{index}].clients needs at least one target"
-            )));
-        };
-        check_nested_string_array(table, "views", index, "clients", true)?;
-        check_nested_named_ip_array::<Ipv4Addr>(table, "views", index, "local_a", "IPv4")?;
-        check_nested_named_ip_array::<Ipv6Addr>(table, "views", index, "local_aaaa", "IPv6")?;
-    }
-
-    for (index, table) in garr(root, "rewrites").iter().enumerate() {
-        required_nested_str(table, "rewrites", index, "domain")?;
-        required_nested_str(table, "rewrites", index, "answer")?;
-    }
-
-    for (index, table) in garr(root, "local_zones").iter().enumerate() {
-        required_nested_str(table, "local_zones", index, "name")?;
-        check_nested_str(table, "local_zones", index, "kind")?;
-        let kind = table
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("refuse");
-        if !matches!(
-            kind,
-            "deny" | "refuse" | "static" | "redirect" | "always_null" | "transparent"
-        ) {
-            return Err(ConfigError::Invalid(format!(
-                "local_zones[{index}].kind has an unknown value: '{kind}'"
-            )));
-        }
-        let records_required = matches!(kind, "static" | "redirect");
-        check_nested_string_array(table, "local_zones", index, "records", records_required)?;
-        if records_required && table.get("records").is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "local_zones[{index}].records needs at least one answer value"
-            )));
-        }
-    }
-
-    for (index, table) in garr(root, "ohttp_relays").iter().enumerate() {
-        required_nested_str(table, "ohttp_relays", index, "path")?;
-        required_nested_str(table, "ohttp_relays", index, "gateway")?;
-    }
-
-    for (index, table) in garr(root, "stub_zones").iter().enumerate() {
-        required_nested_str(table, "stub_zones", index, "suffix")?;
-        let Some(servers) = nested_array(table, "stub_zones", index, "servers", true)? else {
-            return Err(ConfigError::Invalid(format!(
-                "stub_zones[{index}].servers needs at least one upstream DNS server"
-            )));
-        };
-        for (item, value) in servers.iter().enumerate() {
-            let raw = value.as_str().ok_or_else(|| {
-                ConfigError::Invalid(format!(
-                    "stub_zones[{index}].servers[{item}]: must be a string"
-                ))
-            })?;
-            if !valid_upstream_spec(raw, true) {
-                return Err(ConfigError::Invalid(format!(
-                    "stub_zones[{index}].servers[{item}]: expected an IP or udp|tcp|tls|https|quic|h3|odoh|ohttp://host[:port] or an sdns:// DNSCrypt stamp"
-                )));
-            }
-        }
-    }
-
-    for (index, table) in garr(root, "tsig_keys").iter().enumerate() {
-        required_nested_str(table, "tsig_keys", index, "name")?;
-        required_nested_str(table, "tsig_keys", index, "secret")?;
-    }
-
-    for (index, table) in garr(root, "notify").iter().enumerate() {
-        let address = required_nested_str(table, "notify", index, "address")?;
-        if address.parse::<SocketAddr>().is_err() {
-            return Err(ConfigError::Invalid(format!(
-                "notify[{index}].address must be address:port"
-            )));
-        }
-        check_nested_str(table, "notify", index, "tsig_key")?;
-    }
-
-    for (index, table) in garr(root, "zones").iter().enumerate() {
-        required_nested_str(table, "zones", index, "origin")?;
-        for field in [
+        ],
+        check_client,
+    ),
+    (
+        "dynamic_records",
+        &["name", "qtype", "mode", "values", "ttl", "probe_port"],
+        check_dynamic_record,
+    ),
+    (
+        "local_zones",
+        &["name", "kind", "records"],
+        check_local_zone,
+    ),
+    (
+        "policy",
+        &[
+            "action", "clients", "suffixes", "qtypes", "rewrite", "days", "start", "end",
+        ],
+        check_policy,
+    ),
+    ("ohttp_relays", &["path", "gateway"], check_ohttp_relay),
+    ("rewrites", &["domain", "answer"], check_rewrite),
+    ("secondary", SECONDARY_FIELDS, check_secondary),
+    ("notify", &["address", "tsig_key"], check_notify),
+    (
+        "service_schedule",
+        &["days", "start", "end"],
+        check_service_window,
+    ),
+    ("stub_zones", &["suffix", "servers"], check_stub_zone),
+    ("tsig_keys", &["name", "secret"], check_tsig_key),
+    (
+        "update_policy",
+        &["action", "identity", "name", "types"],
+        check_update_rule,
+    ),
+    ("users", &["name", "password_hash", "role"], check_user),
+    (
+        "views",
+        &["name", "clients", "local_a", "local_aaaa"],
+        check_view,
+    ),
+    (
+        "zones",
+        &[
+            "origin",
             "file",
+            "dnssec_sign",
+            "dnssec_algorithm",
             "dnssec_key",
             "dnssec_ksk",
             "dnssec_key_next",
-            "dnssec_algorithm",
-        ] {
-            check_nested_str(table, "zones", index, field)?;
-        }
-        for field in ["dnssec_sign", "dnssec_nsec3"] {
-            check_nested_bool(table, "zones", index, field)?;
-        }
-    }
+            "dnssec_nsec3",
+            "dnssec_nsec3_iterations",
+        ],
+        check_zone,
+    ),
+    ("catalog", SECONDARY_FIELDS, check_secondary),
+];
 
-    for array in ["secondary", "catalog"] {
+pub(super) fn validate_nested_config(root: &Value) -> Result<(), ConfigError> {
+    for &(array, fields, check) in TABLE_ARRAYS {
         for (index, table) in garr(root, array).iter().enumerate() {
-            required_nested_str(table, array, index, "origin")?;
-            let primary = required_nested_str(table, array, index, "primary")?;
-            if primary.parse::<IpAddr>().is_err() {
-                return Err(ConfigError::Invalid(format!(
-                    "{array}[{index}].primary must be a numeric IP address"
-                )));
-            }
-            for field in ["file", "tsig_key"] {
-                check_nested_str(table, array, index, field)?;
-            }
-        }
-    }
-
-    for (index, table) in garr(root, "service_schedule").iter().enumerate() {
-        let Some(days) = nested_array(table, "service_schedule", index, "days", true)? else {
-            return Err(ConfigError::Invalid(format!(
-                "service_schedule[{index}].days needs at least one day"
-            )));
-        };
-        for (item, value) in days.iter().enumerate() {
-            let Some(raw) = value.as_str() else {
-                return Err(ConfigError::Invalid(format!(
-                    "service_schedule[{index}].days[{item}]: must be a string"
-                )));
+            let entry = Entry {
+                array,
+                index,
+                table,
             };
-            if !valid_day(raw) && raw != "all" {
-                return Err(ConfigError::Invalid(format!(
-                    "service_schedule[{index}].days[{item}]: unknown day '{raw}'"
-                )));
-            }
-        }
-        let start = required_nested_str(table, "service_schedule", index, "start")?;
-        let end = required_nested_str(table, "service_schedule", index, "end")?;
-        let start_min = parse_hhmm_checked(start).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "service_schedule[{index}].start: expected HH:MM (00:00..23:59)"
-            ))
-        })?;
-        let end_min = parse_hhmm_checked(end).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "service_schedule[{index}].end: expected HH:MM (00:00..23:59)"
-            ))
-        })?;
-        if start_min == end_min {
-            return Err(ConfigError::Invalid(format!(
-                "service_schedule[{index}] start and end must differ"
-            )));
-        }
-    }
-
-    for (index, table) in garr(root, "dynamic_records").iter().enumerate() {
-        required_nested_str(table, "dynamic_records", index, "name")?;
-        check_nested_str(table, "dynamic_records", index, "qtype")?;
-        check_nested_str(table, "dynamic_records", index, "mode")?;
-        let qtype = table.get("qtype").and_then(Value::as_str).unwrap_or("A");
-        if !matches!(qtype, "A" | "AAAA") {
-            return Err(ConfigError::Invalid(format!(
-                "dynamic_records[{index}].qtype: only A or AAAA is allowed"
-            )));
-        }
-        let mode = table
-            .get("mode")
-            .and_then(Value::as_str)
-            .unwrap_or("random");
-        if !matches!(mode, "random" | "weighted" | "round_robin" | "failover") {
-            return Err(ConfigError::Invalid(format!(
-                "dynamic_records[{index}].mode: unknown value '{mode}'"
-            )));
-        }
-        let Some(values) = nested_array(table, "dynamic_records", index, "values", true)? else {
-            return Err(ConfigError::Invalid(format!(
-                "dynamic_records[{index}].values needs at least one value"
-            )));
-        };
-        for (item, value) in values.iter().enumerate() {
-            let raw = value.as_str().ok_or_else(|| {
-                ConfigError::Invalid(format!(
-                    "dynamic_records[{index}].values[{item}]: must be a string"
-                ))
-            })?;
-            let (ip_raw, weight_raw) = raw
-                .split_once('|')
-                .map_or((raw, None), |(ip, weight)| (ip, Some(weight)));
-            let ip: IpAddr = ip_raw.trim().parse().map_err(|_| {
-                ConfigError::Invalid(format!(
-                    "dynamic_records[{index}].values[{item}] needs a valid IP address"
-                ))
-            })?;
-            if (qtype == "A" && !ip.is_ipv4()) || (qtype == "AAAA" && !ip.is_ipv6()) {
-                return Err(ConfigError::Invalid(format!(
-                    "dynamic_records[{index}].values[{item}]: IP family does not match qtype"
-                )));
-            }
-            if let Some(weight) = weight_raw {
-                if mode != "weighted" || weight.trim().parse::<u32>().is_err() {
-                    return Err(ConfigError::Invalid(format!(
-                        "dynamic_records[{index}].values[{item}].weight is malformed"
-                    )));
-                }
-            }
-        }
-    }
-
-    check_nested_int_range::<u32>(root, "dynamic_records", "ttl")?;
-    check_nested_int_range::<u16>(root, "dynamic_records", "probe_port")?;
-    check_nested_int_range::<u16>(root, "zones", "dnssec_nsec3_iterations")?;
-    check_nested_int_range::<u16>(root, "secondary", "primary_port")?;
-    check_nested_int_range::<u16>(root, "catalog", "primary_port")?;
-    Ok(())
-}
-
-fn check_nested_fields(
-    table: &Value,
-    array: &str,
-    index: usize,
-    allowed: &[&str],
-) -> Result<(), ConfigError> {
-    let fields = table
-        .as_table()
-        .ok_or_else(|| ConfigError::Invalid(format!("{array}[{index}]: must be a table")))?;
-    for field in fields.keys() {
-        if !allowed.contains(&field.as_str()) {
-            return Err(ConfigError::Invalid(format!(
-                "{array}[{index}]: unknown key '{field}'"
-            )));
+            entry.only(fields)?;
+            check(&entry)?;
         }
     }
     Ok(())
 }
 
-fn required_nested_str<'a>(
-    table: &'a Value,
-    array: &str,
-    index: usize,
-    field: &str,
-) -> Result<&'a str, ConfigError> {
-    table
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            ConfigError::Invalid(format!("{array}[{index}].{field} needs a non-empty string"))
-        })
-}
-
-fn check_nested_str(
-    table: &Value,
-    array: &str,
-    index: usize,
-    field: &str,
-) -> Result<(), ConfigError> {
-    if let Some(value) = table.get(field) {
-        if value.as_str().is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "{array}[{index}].{field}: must be a string"
-            )));
+fn check_client(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("name")?;
+    for field in [
+        "client_ids",
+        "mac",
+        "tags",
+        "block",
+        "allow",
+        "blocked_services",
+        "upstreams",
+    ] {
+        entry.strings(field, false)?;
+    }
+    entry.parsed::<IpNet>("ids", "CIDR (for example 192.168.0.0/24)", false)?;
+    for field in [
+        "disable_filtering",
+        "safe_search",
+        "ignore_querylog",
+        "ignore_stats",
+    ] {
+        entry.bool(field)?;
+    }
+    let upstreams = entry.array("upstreams", false)?.unwrap_or_default();
+    for (item, value) in upstreams.iter().enumerate() {
+        if let Some(raw) = value.as_str() {
+            check_upstream(entry, "upstreams", item, raw)?;
         }
     }
     Ok(())
 }
 
-fn check_nested_bool(
-    table: &Value,
-    array: &str,
-    index: usize,
-    field: &str,
-) -> Result<(), ConfigError> {
-    if let Some(value) = table.get(field) {
-        if value.as_bool().is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "{array}[{index}].{field}: must be true or false"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn check_nested_named_ip_array<T: FromStr>(
-    table: &Value,
-    array: &str,
-    index: usize,
-    field: &str,
-    address_kind: &str,
-) -> Result<(), ConfigError> {
-    let Some(values) = nested_array(table, array, index, field, false)? else {
-        return Ok(());
-    };
-    for (item, value) in values.iter().enumerate() {
-        let pair = value.as_array().ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "{array}[{index}].{field}[{item}]: must be a [name, address] array"
-            ))
-        })?;
-        let valid = pair.len() == 2
-            && pair[0].as_str().is_some_and(|name| !name.trim().is_empty())
-            && pair[1]
-                .as_str()
-                .is_some_and(|address| address.parse::<T>().is_ok());
-        if !valid {
-            return Err(ConfigError::Invalid(format!(
-                "{array}[{index}].{field}[{item}]: expected [DNS name, {address_kind} address]"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn nested_array<'a>(
-    table: &'a Value,
-    array: &str,
-    index: usize,
-    field: &str,
-    reject_empty: bool,
-) -> Result<Option<&'a [Value]>, ConfigError> {
-    let Some(raw) = table.get(field) else {
-        return Ok(None);
-    };
-    let values = raw.as_array().ok_or_else(|| {
-        ConfigError::Invalid(format!("{array}[{index}].{field}: must be an array"))
-    })?;
-    if reject_empty && values.is_empty() {
+fn check_policy(entry: &Entry) -> Result<(), ConfigError> {
+    let action = entry.required_str("action")?;
+    if !matches!(action, "block" | "allow" | "refuse" | "rewrite") {
         return Err(ConfigError::Invalid(format!(
-            "{array}[{index}].{field}: an empty array could be mistaken for matching everything; remove the field or give at least one value"
+            "Set `{entry}.action` to one of `block`, `allow`, `refuse`, or `rewrite`"
         )));
     }
-    Ok(Some(values))
-}
-
-fn check_nested_string_array(
-    table: &Value,
-    array: &str,
-    index: usize,
-    field: &str,
-    reject_empty: bool,
-) -> Result<(), ConfigError> {
-    let Some(values) = nested_array(table, array, index, field, reject_empty)? else {
-        return Ok(());
-    };
-    for (item, value) in values.iter().enumerate() {
-        if value.as_str().is_none_or(|raw| raw.trim().is_empty()) {
+    if action == "rewrite" && entry.required_str("rewrite")?.parse::<Ipv4Addr>().is_err() {
+        return Err(ConfigError::Invalid(format!(
+            "Set `{entry}.rewrite` to a valid IPv4 address"
+        )));
+    }
+    entry.parsed::<IpNet>("clients", "CIDR", true)?;
+    entry.strings("suffixes", true)?;
+    let qtypes = entry.array("qtypes", true)?.unwrap_or_default();
+    for (item, value) in qtypes.iter().enumerate() {
+        let Some(raw) = value.as_str() else {
             return Err(ConfigError::Invalid(format!(
-                "{array}[{index}].{field}[{item}]: must be a non-empty string"
+                "`{entry}.qtypes[{item}]` must be a DNS record type written as a string"
+            )));
+        };
+        if !valid_qtype(raw) {
+            return Err(ConfigError::Invalid(format!(
+                "`{entry}.qtypes[{item}]` has an unknown DNS record type: '{raw}'"
             )));
         }
+    }
+    let days = entry.array("days", true)?.unwrap_or_default();
+    for (item, value) in days.iter().enumerate() {
+        let Some(raw) = value.as_str() else {
+            return Err(ConfigError::Invalid(format!(
+                "`{entry}.days[{item}]` must be a day of the week written as a string"
+            )));
+        };
+        if !valid_day(raw) {
+            return Err(ConfigError::Invalid(format!(
+                "`{entry}.days[{item}]` has an unknown day of the week: '{raw}'"
+            )));
+        }
+    }
+    validate_optional_time_pair(entry.table, entry.array, entry.index)
+}
+
+fn check_update_rule(entry: &Entry) -> Result<(), ConfigError> {
+    let action = entry.required_str("action")?;
+    let identity = entry.required_str("identity")?;
+    let name = entry.required_str("name")?;
+    let types = entry
+        .array("types", true)?
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .map(|(item, value)| {
+            value.as_str().ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "`{entry}.types[{item}]` must be a DNS record type written as a string"
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    validate_update_policy_values(entry.index, action, identity, name, types)
+}
+
+fn check_user(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("name")?;
+    entry.required_str("password_hash")?;
+    if !matches!(entry.required_str("role")?, "admin" | "readonly") {
+        return Err(ConfigError::Invalid(format!(
+            "Set {entry}.role to exactly `admin` or `readonly`"
+        )));
     }
     Ok(())
 }
 
-fn check_nested_typed_array<T: FromStr>(
-    table: &Value,
-    array: &str,
-    index: usize,
-    field: &str,
-    hint: &str,
-    reject_empty: bool,
-) -> Result<(), ConfigError> {
-    let Some(values) = nested_array(table, array, index, field, reject_empty)? else {
-        return Ok(());
+fn check_view(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("name")?;
+    if entry.strings("clients", true)?.is_none() {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.clients needs at least one target"
+        )));
+    }
+    entry.named_ips::<Ipv4Addr>("local_a", "IPv4")?;
+    entry.named_ips::<Ipv6Addr>("local_aaaa", "IPv6")
+}
+
+fn check_rewrite(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("domain")?;
+    entry.required_str("answer")?;
+    Ok(())
+}
+
+fn check_local_zone(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("name")?;
+    let kind = entry.str("kind")?.unwrap_or("refuse");
+    if !matches!(
+        kind,
+        "deny" | "refuse" | "static" | "redirect" | "always_null" | "transparent"
+    ) {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.kind has an unknown value: '{kind}'"
+        )));
+    }
+    let records_required = matches!(kind, "static" | "redirect");
+    if entry.strings("records", records_required)?.is_none() && records_required {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.records needs at least one answer value"
+        )));
+    }
+    Ok(())
+}
+
+fn check_ohttp_relay(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("path")?;
+    entry.required_str("gateway")?;
+    Ok(())
+}
+
+fn check_stub_zone(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("suffix")?;
+    let Some(servers) = entry.array("servers", true)? else {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.servers needs at least one upstream DNS server"
+        )));
     };
-    for (item, value) in values.iter().enumerate() {
-        let valid = value.as_str().is_some_and(|raw| raw.parse::<T>().is_ok());
-        if !valid {
+    for (item, value) in servers.iter().enumerate() {
+        let raw = value.as_str().ok_or_else(|| {
+            ConfigError::Invalid(format!("{entry}.servers[{item}]: must be a string"))
+        })?;
+        check_upstream(entry, "servers", item, raw)?;
+    }
+    Ok(())
+}
+
+fn check_upstream(entry: &Entry, field: &str, item: usize, raw: &str) -> Result<(), ConfigError> {
+    if valid_upstream_spec(raw, true) {
+        return Ok(());
+    }
+    Err(ConfigError::Invalid(format!(
+        "{entry}.{field}[{item}]: expected an IP or udp|tcp|tls|https|quic|h3|odoh|ohttp://host[:port] or an sdns:// DNSCrypt stamp"
+    )))
+}
+
+fn check_tsig_key(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("name")?;
+    entry.required_str("secret")?;
+    Ok(())
+}
+
+fn check_notify(entry: &Entry) -> Result<(), ConfigError> {
+    if entry
+        .required_str("address")?
+        .parse::<SocketAddr>()
+        .is_err()
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.address must be address:port"
+        )));
+    }
+    entry.str("tsig_key")?;
+    Ok(())
+}
+
+fn check_zone(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("origin")?;
+    for field in [
+        "file",
+        "dnssec_key",
+        "dnssec_ksk",
+        "dnssec_key_next",
+        "dnssec_algorithm",
+    ] {
+        entry.str(field)?;
+    }
+    for field in ["dnssec_sign", "dnssec_nsec3"] {
+        entry.bool(field)?;
+    }
+    entry.int::<u16>("dnssec_nsec3_iterations")
+}
+
+/// A secondary zone or a catalog, both transferred from a primary.
+fn check_secondary(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("origin")?;
+    if entry.required_str("primary")?.parse::<IpAddr>().is_err() {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.primary must be a numeric IP address"
+        )));
+    }
+    for field in ["file", "tsig_key"] {
+        entry.str(field)?;
+    }
+    entry.int::<u16>("primary_port")
+}
+
+fn check_service_window(entry: &Entry) -> Result<(), ConfigError> {
+    let Some(days) = entry.array("days", true)? else {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.days needs at least one day"
+        )));
+    };
+    for (item, value) in days.iter().enumerate() {
+        let Some(raw) = value.as_str() else {
             return Err(ConfigError::Invalid(format!(
-                "{array}[{index}].{field}[{item}]: expected {hint}"
+                "{entry}.days[{item}]: must be a string"
+            )));
+        };
+        if !valid_day(raw) && raw != "all" {
+            return Err(ConfigError::Invalid(format!(
+                "{entry}.days[{item}]: unknown day '{raw}'"
             )));
         }
     }
+    let start = entry.required_str("start")?;
+    let end = entry.required_str("end")?;
+    let start_min = parse_hhmm_checked(start).ok_or_else(|| {
+        ConfigError::Invalid(format!("{entry}.start: expected HH:MM (00:00..23:59)"))
+    })?;
+    let end_min = parse_hhmm_checked(end).ok_or_else(|| {
+        ConfigError::Invalid(format!("{entry}.end: expected HH:MM (00:00..23:59)"))
+    })?;
+    if start_min == end_min {
+        return Err(ConfigError::Invalid(format!(
+            "{entry} start and end must differ"
+        )));
+    }
     Ok(())
+}
+
+fn check_dynamic_record(entry: &Entry) -> Result<(), ConfigError> {
+    entry.required_str("name")?;
+    let qtype = entry.str("qtype")?.unwrap_or("A");
+    let mode = entry.str("mode")?.unwrap_or("random");
+    if !matches!(qtype, "A" | "AAAA") {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.qtype: only A or AAAA is allowed"
+        )));
+    }
+    if !matches!(mode, "random" | "weighted" | "round_robin" | "failover") {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.mode: unknown value '{mode}'"
+        )));
+    }
+    let Some(values) = entry.array("values", true)? else {
+        return Err(ConfigError::Invalid(format!(
+            "{entry}.values needs at least one value"
+        )));
+    };
+    for (item, value) in values.iter().enumerate() {
+        let raw = value.as_str().ok_or_else(|| {
+            ConfigError::Invalid(format!("{entry}.values[{item}]: must be a string"))
+        })?;
+        let (ip_raw, weight) = raw
+            .split_once('|')
+            .map_or((raw, None), |(ip, weight)| (ip, Some(weight)));
+        let ip: IpAddr = ip_raw.trim().parse().map_err(|_| {
+            ConfigError::Invalid(format!("{entry}.values[{item}] needs a valid IP address"))
+        })?;
+        if (qtype == "A" && !ip.is_ipv4()) || (qtype == "AAAA" && !ip.is_ipv6()) {
+            return Err(ConfigError::Invalid(format!(
+                "{entry}.values[{item}]: IP family does not match qtype"
+            )));
+        }
+        if weight.is_some_and(|weight| mode != "weighted" || weight.trim().parse::<u32>().is_err())
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{entry}.values[{item}].weight is malformed"
+            )));
+        }
+    }
+    entry.int::<u32>("ttl")?;
+    entry.int::<u16>("probe_port")
 }
 
 fn valid_day(raw: &str) -> bool {
     matches!(raw, "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")
 }
 
-fn check_nested_int_range<T>(root: &Value, array_key: &str, field: &str) -> Result<(), ConfigError>
-where
-    T: TryFrom<i64>,
-{
-    for (idx, value) in garr(root, array_key).iter().enumerate() {
-        if let Some(raw_field) = value.get(field) {
-            let i = raw_field.as_int().ok_or_else(|| {
-                ConfigError::Invalid(format!("{array_key}[{idx}].{field}: must be an integer"))
-            })?;
-            T::try_from(i).map_err(|_| {
-                ConfigError::Invalid(format!(
-                    "{array_key}[{idx}].{field}: integer out of range (={i})"
-                ))
-            })?;
+/// One entry of a table array, named `array[index]` in errors.
+struct Entry<'a> {
+    array: &'a str,
+    index: usize,
+    table: &'a Value,
+}
+
+impl fmt::Display for Entry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}[{}]", self.array, self.index)
+    }
+}
+
+impl<'a> Entry<'a> {
+    fn only(&self, allowed: &[&str]) -> Result<(), ConfigError> {
+        let fields = self
+            .table
+            .as_table()
+            .ok_or_else(|| ConfigError::Invalid(format!("{self}: must be a table")))?;
+        for field in fields.keys() {
+            if !allowed.contains(&field.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "{self}: unknown key '{field}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn required_str(&self, field: &str) -> Result<&'a str, ConfigError> {
+        self.table
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ConfigError::Invalid(format!("{self}.{field} needs a non-empty string")))
+    }
+
+    fn str(&self, field: &str) -> Result<Option<&'a str>, ConfigError> {
+        self.table
+            .get(field)
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    ConfigError::Invalid(format!("{self}.{field}: must be a string"))
+                })
+            })
+            .transpose()
+    }
+
+    fn bool(&self, field: &str) -> Result<(), ConfigError> {
+        match self.table.get(field) {
+            Some(value) if value.as_bool().is_none() => Err(ConfigError::Invalid(format!(
+                "{self}.{field}: must be true or false"
+            ))),
+            _ => Ok(()),
         }
     }
-    Ok(())
+
+    fn int<T: TryFrom<i64>>(&self, field: &str) -> Result<(), ConfigError> {
+        let Some(value) = self.table.get(field) else {
+            return Ok(());
+        };
+        let i = value
+            .as_int()
+            .ok_or_else(|| ConfigError::Invalid(format!("{self}.{field}: must be an integer")))?;
+        T::try_from(i).map_err(|_| {
+            ConfigError::Invalid(format!("{self}.{field}: integer out of range (={i})"))
+        })?;
+        Ok(())
+    }
+
+    fn array(&self, field: &str, reject_empty: bool) -> Result<Option<&'a [Value]>, ConfigError> {
+        let Some(raw) = self.table.get(field) else {
+            return Ok(None);
+        };
+        let values = raw
+            .as_array()
+            .ok_or_else(|| ConfigError::Invalid(format!("{self}.{field}: must be an array")))?;
+        if reject_empty && values.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "{self}.{field}: an empty array could be mistaken for matching everything; remove the field or give at least one value"
+            )));
+        }
+        Ok(Some(values))
+    }
+
+    fn strings(&self, field: &str, reject_empty: bool) -> Result<Option<&'a [Value]>, ConfigError> {
+        let values = self.array(field, reject_empty)?;
+        for (item, value) in values.unwrap_or_default().iter().enumerate() {
+            if value.as_str().is_none_or(|raw| raw.trim().is_empty()) {
+                return Err(ConfigError::Invalid(format!(
+                    "{self}.{field}[{item}]: must be a non-empty string"
+                )));
+            }
+        }
+        Ok(values)
+    }
+
+    fn parsed<T: FromStr>(
+        &self,
+        field: &str,
+        hint: &str,
+        reject_empty: bool,
+    ) -> Result<(), ConfigError> {
+        let values = self.array(field, reject_empty)?.unwrap_or_default();
+        for (item, value) in values.iter().enumerate() {
+            if value.as_str().is_none_or(|raw| raw.parse::<T>().is_err()) {
+                return Err(ConfigError::Invalid(format!(
+                    "{self}.{field}[{item}]: expected {hint}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn named_ips<T: FromStr>(&self, field: &str, address_kind: &str) -> Result<(), ConfigError> {
+        let values = self.array(field, false)?.unwrap_or_default();
+        for (item, value) in values.iter().enumerate() {
+            let pair = value.as_array().ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "{self}.{field}[{item}]: must be a [name, address] array"
+                ))
+            })?;
+            let valid = pair.len() == 2
+                && pair[0].as_str().is_some_and(|name| !name.trim().is_empty())
+                && pair[1]
+                    .as_str()
+                    .is_some_and(|address| address.parse::<T>().is_ok());
+            if !valid {
+                return Err(ConfigError::Invalid(format!(
+                    "{self}.{field}[{item}]: expected [DNS name, {address_kind} address]"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -699,6 +657,38 @@ types = ["A", "AAAA", "CAA", "257"]
             "dynamic_records = [{ name = \"pool.example\", qtype = \"a\", values = [\"192.0.2.1\"] }]\n",
         ] {
             assert!(Config::from_toml_str(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn nested_integers_reject_values_their_field_cannot_hold() {
+        for (text, path) in [
+            (
+                "dynamic_records = [{ name = \"pool.example\", values = [\"192.0.2.1\"], ttl = 4294967296 }]\n",
+                "dynamic_records[0].ttl",
+            ),
+            (
+                "dynamic_records = [{ name = \"pool.example\", values = [\"192.0.2.1\"], probe_port = 65536 }]\n",
+                "dynamic_records[0].probe_port",
+            ),
+            (
+                "zones = [{ origin = \"example.\", dnssec_nsec3_iterations = 65536 }]\n",
+                "zones[0].dnssec_nsec3_iterations",
+            ),
+            (
+                "secondary = [{ origin = \"example.\", primary = \"192.0.2.1\", primary_port = 65536 }]\n",
+                "secondary[0].primary_port",
+            ),
+            (
+                "catalog = [{ origin = \"catalog.example.\", primary = \"192.0.2.1\", primary_port = 65536 }]\n",
+                "catalog[0].primary_port",
+            ),
+        ] {
+            let error = Config::from_toml_str(text).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("{path}: integer out of range")),
+                "{path}가 범위를 벗어난 정수를 거부해야 함: {error}"
+            );
         }
     }
 }
