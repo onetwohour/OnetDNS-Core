@@ -96,6 +96,7 @@ fn decoded<T>(result: qpack::DecodeResult) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Ex
 /// Both header sections are decoded before their content is checked. A bad request leaves the
 /// connection open, so a section dropped undecoded would never be acknowledged to the peer's
 /// encoder.
+#[expect(clippy::too_many_lines)]
 pub(super) fn extract_dns_request(
     dec: &mut qpack::Decoder,
     sid: u64,

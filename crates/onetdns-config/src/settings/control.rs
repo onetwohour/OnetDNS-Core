@@ -23,6 +23,7 @@ impl Config {
         self.querylog_max_bytes.max(MIN_QUERYLOG_MAX_BYTES)
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn check_control(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         for (key, value, max) in [
             (

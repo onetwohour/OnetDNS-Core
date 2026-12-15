@@ -158,6 +158,7 @@ impl Handler for NativeServer {
     #[cfg(unix)]
     /// Not submitted while the lane conditions are closed: the lane skips response-changing
     /// features, so its answers would go out as if they were off.
+    #[expect(clippy::too_many_lines)]
     fn reactor_submit(
         &self,
         packet: &[u8],
@@ -581,6 +582,7 @@ impl NativeServer {
     /// Sends a cached UDP answer without parsing. Access control, rate limits, and blocking are
     /// still checked against the current generation even on a hit; failing that, the query takes
     /// the normal path.
+    #[expect(clippy::too_many_lines)]
     fn wire_dispatch(
         &self,
         packet: &[u8],

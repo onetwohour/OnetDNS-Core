@@ -29,6 +29,7 @@ enum DashboardCommand {
 #[allow(clippy::too_many_arguments)]
 /// Pushes metrics and top lists periodically and query events as they come. These connections
 /// stay open, so their slots are capped to keep a few tabs from taking the whole control plane.
+#[expect(clippy::too_many_lines)]
 pub(super) fn handle_dashboard_websocket(
     mut stream: SharedTcp,
     auth: &str,

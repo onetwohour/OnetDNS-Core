@@ -69,6 +69,7 @@ impl Reactor {
 
     /// A root may chase an alias; a child wakes its parent. Either way the singleflight entry and
     /// the slot must be released, or the slot leaks.
+    #[expect(clippy::too_many_lines)]
     pub(super) fn finish(
         &mut self,
         r: &Recursor,

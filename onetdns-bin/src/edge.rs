@@ -744,6 +744,7 @@ pub(crate) fn edge_service_keys(cfg: &Config) -> Vec<String> {
 /// fails, and the caller must call again with the previous config. A port is never reopened
 /// before the previous thread ends, and the lease pool is kept, so the control API and the DNS
 /// layer see the same pool.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn reconcile_edge_services(
     cfg: &Config,
     services: &JobGroup,

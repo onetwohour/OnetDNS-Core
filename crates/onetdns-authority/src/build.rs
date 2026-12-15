@@ -119,6 +119,7 @@ impl Zone {
 
     /// Every load path ends here. Fails when the apex has no NS or an owner lies outside the zone.
     /// The result is immutable; queries only read it.
+    #[expect(clippy::too_many_lines)]
     pub(super) fn from_flat_records(
         origin: Name,
         soa: Soa,
@@ -324,6 +325,7 @@ impl Zone {
 /// CNAME beside other data leaves the answer undefined, two DNAMEs send one name two ways, and
 /// mixed NSEC3 parameters make validators reject denial proofs. Any violation fails the load, so a
 /// partly broken zone is never served.
+#[expect(clippy::too_many_lines)]
 fn validate_zone_records(
     origin: &Name,
     records: &[Record],

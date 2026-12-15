@@ -90,6 +90,7 @@ fn prefers_respond_async(value: &str) -> bool {
 /// Reads the request line and headers within limits, checks Host and Origin, reads the body,
 /// authenticates, then routes. State-changing requests take the mutation lock, or concurrent
 /// config applies overwrite each other.
+#[expect(clippy::too_many_lines)]
 pub(super) fn handle_conn_inner(
     stream: SharedTcp,
     st: &AppState,

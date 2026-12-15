@@ -228,6 +228,7 @@ impl PendingSecondaryXfrAdmission {
 
     /// Advances a bounded amount; true when done. False leaves the next step waiting on the socket,
     /// for the connect to finish, room to write, or bytes to read.
+    #[expect(clippy::too_many_lines)]
     fn advance(&mut self) -> Result<bool, String> {
         use std::io::{Read, Write};
 

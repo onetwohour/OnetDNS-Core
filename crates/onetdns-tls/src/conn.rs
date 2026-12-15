@@ -319,6 +319,7 @@ impl TlsConnection {
     }
 
     /// `None` when the record carried no application data.
+    #[expect(clippy::too_many_lines)]
     fn open_record<S: Write>(
         &mut self,
         rec: TlsRecord,

@@ -223,6 +223,7 @@ fn ed25519_signed_zone_validates_and_persists() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
     use std::net::Ipv4Addr;
 
@@ -661,6 +662,7 @@ fn delegation_ns_and_glue_are_not_zone_signed() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn dnssec_negative_proof_corpus() {
     let signer = ZoneSigner::generate(n("example.com"), [42u8; 32]);
     let now = 1_700_000_000u64;

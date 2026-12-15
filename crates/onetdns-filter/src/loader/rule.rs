@@ -203,6 +203,7 @@ fn route_regex_rule(pat: &str, m: RuleMods, allow: bool, acc: &mut Accum) {
 
 /// Formats are told apart by prefix: `||` is a domain, `@@` an allow rule, `/` a regex, anything
 /// else a hosts line or a bare domain.
+#[expect(clippy::too_many_lines)]
 pub(super) fn parse_line(line: &str, acc: &mut Accum, into_allow: bool) {
     let line = line.trim();
     if !is_rule_line(line) {

@@ -218,6 +218,7 @@ struct DdrPlan {
 
 impl ChainPlan {
     /// Reads no files or network.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn new(cfg: &Config) -> Self {
         let recursive = || RecursivePlan::new(cfg);
         let base = match cfg.backend {
@@ -775,6 +776,7 @@ impl RecursiveBase {
     /// start with a fresh stop signal and are not registered; previous tasks stop only when this
     /// base is installed, so failing here, or discarding the result, leaves the running resolver's
     /// tasks alone.
+    #[expect(clippy::too_many_lines)]
     fn build(&self, plan: &RecursivePlan) -> BoxResult<PreparedBase> {
         let Self {
             block_ttl,
@@ -1058,6 +1060,7 @@ impl ChainLayers {
     /// adds the Split local address layer; `kind` says what `base` is, which the shared cache uses
     /// for its context and anchors; `shared_cache` is the client the generation's chains share,
     /// required when the plan has a shared cache. Returns the chain and its response cache.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn wrap_common_layers(
         &self,
         plan: &ChainPlan,

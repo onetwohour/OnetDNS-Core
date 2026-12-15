@@ -216,6 +216,7 @@ impl NativeServer {
     }
 
     #[cfg(unix)]
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn lane_finish(
         &self,
         st: &mut LaneState,

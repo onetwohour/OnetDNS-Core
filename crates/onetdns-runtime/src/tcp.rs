@@ -356,6 +356,7 @@ fn trusted_peer(peer: SocketAddr, trusted: &[IpNet]) -> bool {
 /// Serves every query on one connection. With PROXY on, an untrusted peer is closed before its
 /// header is read; otherwise anyone could forge the source address. A message with the response
 /// bit set closes the connection, since servers answering each other would loop.
+#[expect(clippy::too_many_lines)]
 fn handle_conn<H: Handler>(
     accepted: Accepted,
     handler: &Arc<H>,

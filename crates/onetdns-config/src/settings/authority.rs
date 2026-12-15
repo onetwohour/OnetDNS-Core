@@ -23,6 +23,7 @@ impl Config {
             || self.zones_lmdb.is_some()
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn check_authority(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         // Table names go into queries as written, so they take only the characters the store
         // accepts; otherwise a value passing validation would fail on every zone load.

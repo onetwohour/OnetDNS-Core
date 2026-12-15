@@ -110,6 +110,7 @@ impl NormalizedRequestKey {
     }
 
     /// None for a request that cannot be cached.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn from_request(request: &Message) -> Option<Self> {
         if request.header.response
             || request.header.opcode != 0

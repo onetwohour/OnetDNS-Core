@@ -422,6 +422,7 @@ pub fn run_service(
 /// ready or misses its deadline is reverted, a child's update exit starts the swapped executable,
 /// and a successor that took over is handed to the supervisor of its own version where the platform
 /// can exec one.
+#[expect(clippy::too_many_lines)]
 fn supervise(
     config_path: Option<PathBuf>,
     no_web: bool,

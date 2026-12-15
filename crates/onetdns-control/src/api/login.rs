@@ -14,6 +14,7 @@ use super::AppState;
 /// Signs the new account in so the first screen does not ask again. Two requests interleaving
 /// between check and add would create two admins: the control-plane mutation lock guards the
 /// config write and `add_first_user` the in-memory add.
+#[expect(clippy::too_many_lines)]
 pub(super) fn handle_setup(
     stream: SharedTcp,
     body: &str,

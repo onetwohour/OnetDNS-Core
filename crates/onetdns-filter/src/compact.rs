@@ -326,6 +326,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn randomized_suffix_queries_match_naive_longest_suffix() {
         let mut seed = 0x4f4e_4554_444e_5355u64;
         let mut next = || {

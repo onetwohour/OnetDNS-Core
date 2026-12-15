@@ -222,6 +222,7 @@ const REACTOR_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_mill
 /// Receives and sends do not block, but the socket itself stays blocking: its mode is shared by
 /// every handle to it, including the synchronous workers and a process the socket was handed to.
 #[cfg(unix)]
+#[expect(clippy::too_many_lines)]
 fn reactor_worker<H: Handler>(sock: &UdpSocket, handler: &H, shutdown: &AtomicBool) {
     use std::os::fd::AsRawFd;
     let listener_fd = sock.as_raw_fd();
@@ -526,6 +527,7 @@ mod batch {
 
     /// Checks the shutdown flag and `leave` after every batch is sent. MSG_WAITFORONE wakes on a
     /// single datagram, so latency does not grow when idle while batches grow under load.
+    #[expect(clippy::too_many_lines)]
     pub(super) fn worker<H: Handler>(
         sock: &UdpSocket,
         handler: &H,

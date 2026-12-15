@@ -333,6 +333,7 @@ impl Endpoints {
     /// A `.mobileconfig` that sets the system DNS on Apple devices to DoH or DoT. It carries the
     /// root certificate when this machine does not trust the chain. With `ssids`, the setting
     /// applies only on those Wi-Fi networks.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn apple_profile(
         &self,
         transport: Transport,

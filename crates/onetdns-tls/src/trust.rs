@@ -277,6 +277,7 @@ enum ChainUsage<'a> {
 ///
 /// The root is the store's copy; using the peer's would let a copy without constraints escape name
 /// constraints.
+#[expect(clippy::too_many_lines)]
 fn verify_chain_for(
     chain: &[X509],
     store: &TrustStore,

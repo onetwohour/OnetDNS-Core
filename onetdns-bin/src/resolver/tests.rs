@@ -80,6 +80,7 @@ fn shared_context(cfg: &Config, kind: &ChainBase) -> String {
 
 #[test]
 /// Servers sharing a Redis use each other's answers as is when their contexts match.
+#[expect(clippy::too_many_lines)]
 fn external_cache_context_follows_the_resolution_context() {
     let mut base = forward_config();
     base.cachedb_redis_host = Some("127.0.0.1".to_string());

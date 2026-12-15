@@ -148,6 +148,7 @@ impl BlockEngine {
     /// that gives the same answer.
     ///
     /// This order is what the rules mean; changing it changes what the operator expects.
+    #[expect(clippy::too_many_lines)]
     fn classify<'a>(
         &'a self,
         key: &'a str,

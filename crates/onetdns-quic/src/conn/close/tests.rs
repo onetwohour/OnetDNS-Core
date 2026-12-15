@@ -566,6 +566,7 @@ fn transport_code_for(payload: &[u8]) -> u64 {
 
 #[test]
 /// One code for everything would not tell the peer what it sent wrong.
+#[expect(clippy::too_many_lines)]
 fn peer_errors_reach_the_peer_with_their_transport_codes() {
     let count_frame = |frame_type: u64, count: u64| {
         let mut payload = Vec::new();

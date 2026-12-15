@@ -265,6 +265,7 @@ impl Forwarder {
 
     /// Picks by response class, not arrival: a final answer beats a referral or empty answer even
     /// when it arrives later. A fast "don't know" must not become the answer.
+    #[expect(clippy::too_many_lines)]
     fn resolve_parallel(
         &self,
         request: &Message,

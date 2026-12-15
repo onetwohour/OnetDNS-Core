@@ -243,6 +243,7 @@ pub(crate) struct FilterState {
 impl FilterState {
     /// Installs the first engine from the cached lists and starts the background jobs other than
     /// the list refresh, which `spawn_refresh` starts.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn start(
         cfg: &Config,
         runtime_cfg: &Arc<SnapshotCell<Config>>,
@@ -519,6 +520,7 @@ impl FilterState {
     /// Starts the jobs that fetch the URL blocklists and RPZ feeds on their schedule; they end when
     /// `stop` is set, and downloads in progress end with them. Started again, they go on from where
     /// the last ones left off. The caller joins the old jobs before starting new ones.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn spawn_refresh(
         &self,
         stop: &Arc<AtomicBool>,

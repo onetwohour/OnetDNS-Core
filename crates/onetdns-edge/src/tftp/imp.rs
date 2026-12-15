@@ -404,6 +404,7 @@ fn safe_file_name(name: &str) -> Option<&str> {
 }
 
 /// Stops at the size limit; only a complete upload is renamed into place.
+#[expect(clippy::too_many_lines)]
 fn serve_write(
     sock: &UdpSocket,
     client: SocketAddr,
@@ -597,6 +598,7 @@ fn source_allowed(source: IpAddr, nets: &[IpNet]) -> bool {
 /// Each request gets its own transfer socket. A request from outside the list for its operation
 /// is dropped without a reply before it takes a transfer slot, since the source of a UDP request
 /// can be forged.
+#[expect(clippy::too_many_lines)]
 pub fn spawn_tftp(
     root: PathBuf,
     listen: SocketAddr,

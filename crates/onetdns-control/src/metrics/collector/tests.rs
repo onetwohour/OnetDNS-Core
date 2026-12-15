@@ -133,6 +133,7 @@ fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
 #[ignore = "마이크로벤치: cargo test -p onetdns-control --release bench_record_path -- --ignored --nocapture"]
 /// What one record call costs a worker while the collector keeps up, alone and with others on
 /// their own shards, and what the collector spends on each record it takes.
+#[expect(clippy::too_many_lines)]
 fn bench_record_path() {
     const ROUNDS: usize = 200;
     // Well inside a shard's cap, so the rounds measure the push and not the drop.

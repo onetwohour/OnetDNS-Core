@@ -278,6 +278,7 @@ fn denial_validation_ignores_superfluous_signed_nsec_records() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn validated_denial_carries_only_the_proven_records() {
     let (signing_key, key) = ecdsa_key(81);
     let (attacker_key, attacker_pub) = ecdsa_key(82);
@@ -868,6 +869,7 @@ fn reactor_lane_servfails_forged_signature() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
     const PORT: u16 = 5400;
     let (sk_root, k_root) = ecdsa_key(11);
@@ -1139,6 +1141,7 @@ fn dnssec_secure_chain_sets_ad_and_bogus_servfails() {
 #[test]
 /// That verdict must be cached; otherwise the zone's next query cannot start from the cached
 /// delegation and walks from the root again.
+#[expect(clippy::too_many_lines)]
 fn unsigned_delegation_is_insecure_not_servfail() {
     const PORT: u16 = 5402;
     let (sk_root, k_root) = ecdsa_key(21);

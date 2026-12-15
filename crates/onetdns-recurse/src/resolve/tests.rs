@@ -139,6 +139,7 @@ fn an_unanswered_resolution_is_finished_in_the_background() {
 /// or a forwarder validating through it, has nothing to check. The fake authority here adds
 /// signatures only when DO is set, so the test can tell whether this server sets it. The
 /// recursor has no trust anchor: it passes signatures on without validating.
+#[expect(clippy::too_many_lines)]
 fn a_non_validating_recursor_still_carries_signatures_for_do_clients() {
     const PORT: u16 = 5404;
     let (sk_root, k_root) = ecdsa_key(21);

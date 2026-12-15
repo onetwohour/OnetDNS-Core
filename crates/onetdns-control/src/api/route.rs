@@ -183,6 +183,7 @@ const PAGE_FILES: &[(&str, &str, &[u8])] = &[
 /// Static assets and health first, then authentication and the read-only filter, then the
 /// final match maps each path to its callback. A new path must also go into the OpenAPI
 /// document; a test enforces they match.
+#[expect(clippy::too_many_lines)]
 pub(super) fn route(
     method: &str,
     target: &str,
@@ -327,6 +328,7 @@ pub(super) fn route(
 /// Handles a request already authenticated and authorized. The caller writes the audit record,
 /// since cluster consensus can turn the result into a failure and the record must show the
 /// final response.
+#[expect(clippy::too_many_lines)]
 fn route_dispatch(
     method: &str,
     path: &str,

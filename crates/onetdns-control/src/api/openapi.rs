@@ -1,6 +1,7 @@
 //! The OpenAPI document of the control API.
 
 /// Served without authentication.
+#[expect(clippy::too_many_lines)]
 pub(super) fn openapi_json() -> String {
     // Adding a path means updating this and regenerating docs/API.md.
     const SPEC: &str = r##"{

@@ -971,6 +971,7 @@ fn quic_socket(
 
 /// Plain DNS is left alone.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines)]
 fn reconcile_encrypted(
     cfg: &Config,
     set: &ListenerSet,
@@ -1205,6 +1206,7 @@ fn open_when_free<T>(mut open: impl FnMut() -> std::io::Result<T>) -> std::io::R
 /// Keyed by address, provider name, worker count and relay settings; a listener whose key is
 /// unchanged is left alone. Fails when the provider key cannot be read or an address cannot be
 /// opened.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn reconcile_dnscrypt(
     cfg: &Config,
     set: &ListenerSet,

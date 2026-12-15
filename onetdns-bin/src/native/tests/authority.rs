@@ -36,6 +36,7 @@ fn native_server_passes_authority_referral_to_client() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn authoritative_wire_exact_address_is_direct_and_optional_features_fall_back() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.9\n*.wild IN A 192.0.2.99\n";
     let zones = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
@@ -329,6 +330,7 @@ fn ddr_only_preempts_its_owner_in_the_authority_wire_lane() {
 /// A local-only layer blocking every name sits inside the authority layer, with NSID and padding
 /// on. Queries without options get the same bytes from the fast path; queries asking for NSID or
 /// TXT go to the structured path.
+#[expect(clippy::too_many_lines)]
 fn authority_lane_answers_ignore_settings_that_leave_it_open() {
     use onetdns_runtime::WireDisposition;
 
@@ -519,6 +521,7 @@ fn authoritative_external_alias_is_not_replaced_with_servfail() {
 
 #[test]
 #[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+#[expect(clippy::too_many_lines)]
 fn bench_authoritative_exact_wire_vs_structured_path() {
     fn authority_server(
         store: Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
@@ -803,6 +806,7 @@ fn minimal_any_follows_the_standard_algorithm_inside_our_own_zones() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn axfr_large_zone_streams_multiple_envelopes() {
     let store = big_zone_store(2000);
     let mut srv = server("").with_xfr(store, vec!["127.0.0.0/8".parse().unwrap()]);

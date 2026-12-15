@@ -56,6 +56,7 @@ impl Recursor {
     /// Servers known to answer over encryption are asked that way before any server is asked in
     /// plaintext, which follows once they fail or outlast their patience; both count against the
     /// same deadline and in-flight cap.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn query_any_reserving(
         &self,
         servers: &[SocketAddr],

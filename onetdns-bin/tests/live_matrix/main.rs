@@ -75,6 +75,7 @@ fn scratch_root(label: &str) -> PathBuf {
     root
 }
 
+#[expect(clippy::too_many_lines)]
 fn run_matrix(mode: Mode) {
     let external = matches!(mode, Mode::External);
     let root = scratch_root(match mode {

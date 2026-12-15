@@ -46,6 +46,7 @@ impl Probe<'_> {
     }
 
     /// Every failure of the row, one per line.
+    #[expect(clippy::too_many_lines)]
     pub fn run(&self, row: &RowConfig, dir: &Path) -> Vec<String> {
         let cfg = &row.cfg;
         let mut failures = Vec::new();

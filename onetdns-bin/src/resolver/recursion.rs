@@ -41,6 +41,7 @@ pub(crate) fn new_recursor(roots: Vec<SocketAddr>, timeout: Duration) -> onetdns
 /// the path answered instead. Some networks get no UDP answer from any root. Either way the same
 /// root is asked over TCP, and a referral switches authority queries to TCP. If TCP is intercepted
 /// too, recursion cannot work, and only a warning is logged.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn detect_dns53_interception(
     roots: Vec<SocketAddr>,
     timeout: Duration,

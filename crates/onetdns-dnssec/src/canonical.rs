@@ -16,6 +16,7 @@ pub(crate) fn canonical_name_into(name: &Name, out: &mut Vec<u8>) {
 
 /// Lowercases names only in the types RFC 4034 lists; lowercasing others would diverge from the
 /// signer. Unparsed RDATA is used as received, so unknown types still validate.
+#[expect(clippy::too_many_lines)]
 pub fn canonical_rdata(rd: &RData) -> Vec<u8> {
     let mut out = Vec::new();
     match rd {

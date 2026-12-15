@@ -201,6 +201,7 @@ impl Store {
 
     /// The instructions that allocate or read GC objects, shared by bodies and constant
     /// expressions.
+    #[expect(clippy::too_many_lines)]
     pub(super) fn gc_op(&mut self, inst: &InstData, op: &Op) -> Result<(), Error> {
         let types = &inst.module.types;
         match op {

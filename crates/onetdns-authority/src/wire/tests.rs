@@ -116,6 +116,7 @@ fn bench_question_prologue_single_reserve() {
 
 /// A mismatch would make the answer depend on which path a query took.
 #[test]
+#[expect(clippy::too_many_lines)]
 fn simple_wire_matches_structured_answers_and_shaped_responses() {
     let zone_text = "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\nwww IN A 192.0.2.1\nwww IN A 192.0.2.2\nwww IN AAAA 2001:db8::1\n";
     let store = ZoneStore::from_iter([parse_zone(zone_text, "fast.test").unwrap()]);

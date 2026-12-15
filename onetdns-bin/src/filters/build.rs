@@ -67,6 +67,7 @@ pub(crate) fn service_blocking_paused(cfg: &Config, now: std::time::SystemTime) 
 
 /// Compiles every rule source into one engine, so the query path takes no lock and does not
 /// allocate.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn build_filter_engine_for_config(
     config: &Config,
     input: &FilterBuildInputs<'_>,

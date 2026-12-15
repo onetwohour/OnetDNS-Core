@@ -203,6 +203,7 @@ impl NativeServer {
     /// Message format, opcode, access control, EDNS, cookies, and rate limits. UPDATE and NOTIFY
     /// are handed to authority handling here. A query that passes is a normal query with exactly
     /// one question.
+    #[expect(clippy::too_many_lines)]
     fn admit<'r>(
         &self,
         request: &'r Message,
@@ -408,6 +409,7 @@ impl NativeServer {
 
     /// Rules that can decide before resolution, in order: zone transfer, CHAOS, minimal ANY outside
     /// the served zones, local answers, AAAA blocking, policy engine, filter.
+    #[expect(clippy::too_many_lines)]
     fn apply_request_policy(
         &self,
         scope: &mut QueryScope<'_>,
@@ -813,6 +815,7 @@ impl NativeServer {
     /// Filters the finished answer, in order: rebind protection, bogus NXDOMAIN addresses, the
     /// answer address deny list, blocking behind aliases, RPZ IP rules, the response policy engine.
     /// Rules that strip answers build and return their own response.
+    #[expect(clippy::too_many_lines)]
     fn apply_response_policy(
         &self,
         scope: &mut QueryScope<'_>,

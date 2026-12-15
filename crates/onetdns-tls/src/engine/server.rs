@@ -323,6 +323,7 @@ impl ServerHandshake {
     ///
     /// NoApplicationProtocol when this side uses ALPN and nothing was agreed; RFC 9001 makes ALPN
     /// mandatory for QUIC.
+    #[expect(clippy::too_many_lines)]
     fn on_client_hello(&mut self, ch_msg: &HandshakeMsg) -> Result<(), TlsError> {
         let ch = ClientHello::from_handshake(ch_msg)?;
         ch.validate_tls13()?;

@@ -271,6 +271,7 @@ impl Drop for RaftProcessCleanup {
 /// Starts the cluster node `cfg` asks for, keeps the one running when it is the same node, and
 /// stops it when `cfg` asks for none. A kept leader stays leader, so a new generation does not
 /// cost the cluster an election.
+#[expect(clippy::too_many_lines)]
 fn ensure_raft_runtime(
     slot: &RaftSlot,
     cfg: &Config,

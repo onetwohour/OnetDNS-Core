@@ -146,6 +146,7 @@ fn zone_text(host_count: usize) -> String {
 }
 
 /// Measures query cost and the memory one zone takes.
+#[expect(clippy::too_many_lines)]
 fn main() {
     let origin = Name::from_str("bench.test").unwrap();
     let allocation_baseline = CURRENT.load(Ordering::Relaxed);

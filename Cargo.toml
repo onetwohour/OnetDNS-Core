@@ -39,6 +39,7 @@ field_reassign_with_default = "allow" # 테스트 빌더 패턴
 doc_lazy_continuation = "allow"       # 문서 주석 렌더링(기능 무관)
 single_match = "allow"                # match 1-arm 스타일
 len_without_is_empty = "allow"        # Hash::len은 digest 길이(컬렉션 크기 아님)
+too_many_lines = "warn"               # 긴 함수는 책임별로 나눈다. 아직 긴 함수는 #[expect]가 표시한다
 
 [workspace.dependencies]
 onetdns-proto = { version = "0.1.7", path = "crates/onetdns-proto" }

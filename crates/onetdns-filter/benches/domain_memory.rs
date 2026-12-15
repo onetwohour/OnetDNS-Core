@@ -216,6 +216,7 @@ fn benchmark_lookup(engine: &BlockEngine, rule_count: usize) {
     );
 }
 
+#[expect(clippy::too_many_lines)]
 fn cache_benchmark(rule_count: usize, source_count: usize, baseline: usize) {
     let mut parts = EngineParts::default();
     let wide_dawg = std::env::var_os("ONETDNS_DOMAIN_BENCH_WIDE").is_some();

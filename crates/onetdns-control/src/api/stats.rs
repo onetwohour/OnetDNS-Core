@@ -78,6 +78,7 @@ pub(super) fn top_json(st: &AppState) -> String {
 }
 
 /// Prometheus text format.
+#[expect(clippy::too_many_lines)]
 pub(super) fn metrics_text(st: &AppState) -> String {
     let m = st.stats.metrics.snapshot();
     let mut s = String::new();

@@ -32,6 +32,7 @@ pub(super) fn handle_conn(stream: TcpStream, st: &AppState) -> std::io::Result<(
 /// The bin derives the real limit from the config file's; tests only need one.
 pub(super) const TEST_MAX_BODY: usize = 1024 * 1024;
 
+#[expect(clippy::too_many_lines)]
 pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
     let (_rec, stats) = channel(8, 100, 0, RecorderOpts::default(), PersistOpts::default());
     let store: Arc<Mutex<(Vec<String>, Vec<String>)>> = Arc::new(Mutex::new((vec![], vec![])));

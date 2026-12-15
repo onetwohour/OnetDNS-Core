@@ -194,6 +194,7 @@ pub(crate) fn path_identity_conflicts(
         .is_some_and(|(path, auth)| !path.eq_ignore_ascii_case(auth))
 }
 
+#[expect(clippy::too_many_lines)]
 fn serve_conn(
     tcp: PrefixedTcp,
     tls: &ServerConfig,
@@ -854,6 +855,7 @@ mod tests {
     /// A client fetches the key configuration, encapsulates DoH requests to it, and opens the
     /// answers, which went through the same filtering as DoH. The relay's address stands for every
     /// client behind it, so UPDATE is refused.
+    #[expect(clippy::too_many_lines)]
     fn ohttp_requests_resolve_through_the_doh_listener() {
         use onetdns_forward::ohttp::{GatewayKey, KeyConfig};
         use onetdns_http2::bhttp::{Control, Message as Bhttp};
@@ -1000,6 +1002,7 @@ mod tests {
     #[test]
     /// The client reaches the target only through the proxy, which relays to the listed target and
     /// refuses any other.
+    #[expect(clippy::too_many_lines)]
     fn odoh_proxy_relays_only_to_listed_targets() {
         use onetdns_forward::odoh::{PublicConfig, Relay};
         use onetdns_tls::hpke::PrivateKey;
@@ -1145,6 +1148,7 @@ mod tests {
     #[test]
     /// The client reaches the gateway only through a relay resource, which passes the request to
     /// its gateway and the gateway's answer back unchanged.
+    #[expect(clippy::too_many_lines)]
     fn ohttp_relay_passes_requests_to_its_gateway() {
         use crate::transport::ohttp::OhttpRelays;
         use onetdns_forward::odoh::Relay;

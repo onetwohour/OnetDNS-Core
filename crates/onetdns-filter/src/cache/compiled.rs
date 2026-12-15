@@ -257,6 +257,7 @@ fn encode_parts_tail(w: &mut Encoder<'_>, parts: &EngineParts) -> Result<(), Cac
     encode_strings(w, &parts.sources)
 }
 
+#[expect(clippy::too_many_lines)]
 fn decode_parts(r: &mut Decoder<impl DecodeInput>) -> Result<EngineParts, CacheError> {
     let block = decode_domain_set(r)?;
     let allow = decode_domain_set(r)?;

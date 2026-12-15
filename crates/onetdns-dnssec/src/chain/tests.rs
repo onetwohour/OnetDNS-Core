@@ -510,6 +510,7 @@ fn chain_validates_root_to_leaf_and_tamper_is_bogus() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn chain_status_secure_insecure_bogus() {
     let (sk_root, k_root) = p256_key(21);
     let (sk_test, k_test) = p256_key(22);

@@ -77,6 +77,7 @@ fn cancelled_streams(conn: &mut Connection, decoder: u64) -> Vec<u64> {
 #[test]
 /// The result is the final status, the rest of the body is refused with STOP_SENDING, data
 /// arriving meanwhile is dropped, and a Stream Cancellation goes to the peer's encoder.
+#[expect(clippy::too_many_lines)]
 fn oversized_response_fails_only_that_request() {
     /// The server side goes through the QUIC layer only. Returns the stream IDs of Stream
     /// Cancellations the client sent meanwhile.

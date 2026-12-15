@@ -444,6 +444,7 @@ fn bench_split_local_outside_cache_vs_cached_wire_hit() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn split_local_fixed_wire_rejects_late_old_ttl_generation() {
     let ttl = Arc::new(AtomicU32::new(17));
     let addresses = Arc::new(
@@ -1030,6 +1031,7 @@ fn chain_only_names_skip_the_wire_lane_and_other_names_keep_it() {
 #[test]
 /// The fast path writes the block straight from the query bytes; the message, its EDNS, and the
 /// query log entry must be what the normal path produces for the same query.
+#[expect(clippy::too_many_lines)]
 fn wire_lane_block_answers_match_the_normal_path() {
     use onetdns_runtime::WireDisposition;
 

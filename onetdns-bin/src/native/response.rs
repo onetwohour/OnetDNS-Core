@@ -822,6 +822,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn axfr_tsig_signed_roundtrip_and_required_mode() {
         use onetdns_dnssec::tsig;
         let zone_text = "$ORIGIN example.com.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\n";
@@ -1218,6 +1219,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn wire_store_does_not_leak_client_specific_cname_block() {
         use onetdns_runtime::WireDisposition;
 

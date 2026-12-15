@@ -99,6 +99,7 @@ impl ScannedQuery<'_> {
 /// Never accepts a query the structured cache makes no key for; otherwise this path would serve a
 /// stored answer to a query the normal path resolves without the cache. Accepting less is fine,
 /// since those queries just take the normal path. None when this path cannot answer the query.
+#[expect(clippy::too_many_lines)]
 pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
     if packet.len() < 12 + 1 + 4 {
         return None;

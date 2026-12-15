@@ -473,6 +473,7 @@ pub enum DsAbsence {
 /// exists either. Below a cut or a DNAME the parent's records prove nothing (RFC 6840). An NSEC3
 /// opt-out interval may hide an unsigned delegation, so it counts as one. Deciding from the DS bit
 /// alone would let an answer stripped of its signatures pass as an unsigned delegation.
+#[expect(clippy::too_many_lines)]
 pub fn classify_ds_absence(
     parent_zone: &Name,
     parent_keys: &[Dnskey],

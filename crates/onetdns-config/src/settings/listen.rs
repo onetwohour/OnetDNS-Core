@@ -10,6 +10,7 @@ use super::upstream::valid_upstream_spec;
 use crate::keys::Config;
 
 impl Config {
+    #[expect(clippy::too_many_lines)]
     pub(super) fn check_listen(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         if !valid_doh_path(&self.doh_path) {
             return invalid(format!(

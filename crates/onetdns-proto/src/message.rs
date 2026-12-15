@@ -304,6 +304,7 @@ impl Message {
     ///
     /// An extended rcode without an OPT gets one synthesized here, or its high 8 bits would vanish
     /// on the wire and the client would see the wrong code.
+    #[expect(clippy::too_many_lines)]
     fn encode_checked_into(&self, w: &mut Writer) -> Result<(), ProtoError> {
         if self.header.opcode > 0x0f {
             return Err(ProtoError::Message(

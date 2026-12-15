@@ -85,6 +85,7 @@ where
     Ok(web)
 }
 
+#[expect(clippy::too_many_lines)]
 fn serve_h1<S, H, R>(
     stream: &mut S,
     expected_path: &str,

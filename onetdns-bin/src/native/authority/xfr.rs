@@ -110,6 +110,7 @@ impl NativeServer {
 
     /// The client must be in `xfr_allow` and pass TSIG: a full transfer hands out every name in
     /// the zone at once.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn handle_axfr(
         &self,
         request: &Message,

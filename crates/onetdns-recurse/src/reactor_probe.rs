@@ -726,6 +726,7 @@ fn pin_to_core(core: usize) {
 #[cfg(not(target_os = "linux"))]
 fn pin_to_core(_core: usize) {}
 
+#[expect(clippy::too_many_lines)]
 fn run_reactor_worker(
     recursor: &Recursor,
     listener: std::net::UdpSocket,

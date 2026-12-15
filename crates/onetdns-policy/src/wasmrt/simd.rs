@@ -387,6 +387,7 @@ fn is_unary(op: u16) -> bool {
     )
 }
 
+#[expect(clippy::too_many_lines)]
 fn unary(op: u16, v: u128) -> u128 {
     match op {
         0x4d => !v,
@@ -499,6 +500,7 @@ fn unary(op: u16, v: u128) -> u128 {
     }
 }
 
+#[expect(clippy::too_many_lines)]
 fn binary(op: u16, a: u128, b: u128) -> u128 {
     match op {
         0x0e | 0x100 => swizzle(a, b),

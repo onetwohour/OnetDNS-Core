@@ -161,6 +161,7 @@ fn a_ds_belongs_to_the_zone_above_its_owner() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn a_denial_keeps_only_the_records_it_validated() {
     let apex = name("example.test");
     let signer = ZoneSigner::generate(apex.clone(), [45u8; 32]);

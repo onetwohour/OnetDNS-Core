@@ -299,6 +299,7 @@ pub struct Controls {
 
 impl Controls {
     /// Does nothing; for tests and running the dashboard alone.
+    #[expect(clippy::too_many_lines)]
     pub fn noop() -> Self {
         let counts = || Ok(ListCounts { block: 0, allow: 0 });
         Self {

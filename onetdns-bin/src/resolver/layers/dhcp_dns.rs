@@ -195,6 +195,7 @@ mod tests {
     use crate::native::Resolver;
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn dhcp_dns_forward_reverse_and_delegate() {
         use onetdns_edge::dhcp::{ClientIdentity, DhcpConfig, LeasePool};
         let dc = DhcpConfig {

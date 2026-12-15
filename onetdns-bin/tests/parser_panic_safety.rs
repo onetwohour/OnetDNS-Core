@@ -327,6 +327,7 @@ fn run_wasm_exports(bytes: &[u8]) {
 const RPZ_SEED: &str = "$ORIGIN rpz.example.\n@ SOA ns1.rpz.example. a.rpz.example. 1 2 3 4 5\nbad.example CNAME .\nnodata.example CNAME *.\npassthru.example CNAME rpz-passthru.\n32.1.0.0.127.rpz-client-ip CNAME .\n24.0.0.0.10.rpz-ip CNAME .\nrewrite.example A 127.0.0.1\n";
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn parsers_never_panic_on_malformed_input() {
     panic::set_hook(Box::new(|info| {
         let loc = info

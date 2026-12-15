@@ -27,6 +27,7 @@ impl Config {
             || self.acl_deny_ids.iter().any(names_mac)
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn check_filtering(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         if let Some(record) = self
             .dynamic_records

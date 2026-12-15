@@ -747,6 +747,7 @@ fn reactor_shares_one_deadline_across_the_alias_chain() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn reactor_counts_dname_hops_against_the_dname_limit() {
     const HOPS: usize = 3;
 

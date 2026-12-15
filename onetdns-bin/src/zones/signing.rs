@@ -442,6 +442,7 @@ fn load_or_create_key_pem(
     Ok(pem)
 }
 
+#[expect(clippy::too_many_lines)]
 pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSigningCtx, String> {
     use onetdns_dnssec::sign::{DenialMode, Nsec3Params, ZoneSigner};
     let origin = onetdns_proto::Name::from_str(&zc.origin)

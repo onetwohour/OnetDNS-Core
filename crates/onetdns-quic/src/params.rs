@@ -216,6 +216,7 @@ impl TransportParams {
     /// the same reason.
     ///
     /// None on malformed input or an out-of-range value.
+    #[expect(clippy::too_many_lines)]
     pub fn decode(buf: &[u8]) -> Option<TransportParams> {
         const MAX_CID_LEN: usize = 20;
         /// Peer stream limits above this are clamped.

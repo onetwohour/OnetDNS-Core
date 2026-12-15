@@ -106,6 +106,7 @@ impl CompactDomainMap {
             .checked_add(self.sources.wire_len()?)
     }
 
+    #[expect(clippy::too_many_lines)]
     fn validate_decoded(&self, mut each_name: impl FnMut(&str)) -> Result<(), &'static str> {
         // The blocks must parse one after another up to the end, and an edge may point only where
         // one starts; any other position would read labels out of record bytes.

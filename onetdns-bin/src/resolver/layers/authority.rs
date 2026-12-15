@@ -415,6 +415,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn signed_authority_serves_validatable_dnssec() {
         use onetdns_dnssec::sign::{sign_zone, ZoneSigner};
 
@@ -608,6 +609,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn signed_authority_proves_wildcard_and_empty_nonterminal_answers() {
         use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};
 

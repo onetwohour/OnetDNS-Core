@@ -299,6 +299,7 @@ fn an_answer_zone_cut_fetches_its_ds_when_validating() {
 /// with the parent key, only to DS queries. `child_ds_seed` picks the key the DS is made from;
 /// a key other than the child's gives a forged DS. Returns the root address and the root trust
 /// anchor.
+#[expect(clippy::too_many_lines)]
 fn spawn_signed_cohosted_zones(
     root_ip: Ipv4Addr,
     zone_ip: Ipv4Addr,
@@ -511,6 +512,7 @@ type Counter = Arc<std::sync::atomic::AtomicUsize>;
 /// Root, `test`, and `sub.test`, each signed. With `wrong_sub_ds`, the DS for `sub.test` names
 /// another key. Also returns how many queries the root got and how many final
 /// `host.sub.test` queries the leaf got.
+#[expect(clippy::too_many_lines)]
 fn spawn_three_level_signed_hierarchy(
     port: u16,
     [root_ip, test_ip, sub_ip]: [&str; 3],

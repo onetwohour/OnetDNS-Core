@@ -12,6 +12,7 @@ use super::load::ConfigError;
 use super::upstream::valid_upstream_spec;
 use crate::toml::Value;
 
+#[expect(clippy::too_many_lines)]
 pub(super) fn validate_nested_config(root: &Value) -> Result<(), ConfigError> {
     const NESTED_FIELDS: &[(&str, &[&str])] = &[
         (

@@ -3181,6 +3181,7 @@ const RECURSE_LABELS: [&str; 4] = [
 const DISABLED_LABELS: [&str; 4] = ["사용 안 함", "Disabled", "使用しない", "不使用"];
 
 /// Order: ko, en, ja, zh.
+#[expect(clippy::too_many_lines)]
 pub(super) fn enum_label_i18n(key: &str, value: &str) -> Option<[&'static str; 4]> {
     Some(match (key, value) {
         ("mode", "personal") => [

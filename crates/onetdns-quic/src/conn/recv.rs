@@ -40,6 +40,7 @@ impl Connection {
     ///
     /// The bytes are unauthenticated: lengths and IDs are all checked, and a packet that fails to
     /// decrypt is dropped silently, since an error would be a probing signal.
+    #[expect(clippy::too_many_lines)]
     fn recv_packets(&mut self, dg: &[u8]) -> Result<(), QuicError> {
         if let Some(token) = self.peer_reset_token {
             if dg.len() >= 16 && ct_eq(&dg[dg.len() - 16..], &token) {
@@ -175,6 +176,7 @@ impl Connection {
         self.process_packet_kind(space, pn, payload, kind)
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn process_packet_kind(
         &mut self,
         space: usize,

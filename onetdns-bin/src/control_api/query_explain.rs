@@ -117,6 +117,7 @@ pub(crate) fn backend_label(kind: BackendKind) -> &'static str {
 /// explain the old path after a config change.
 ///
 /// `cfg` and `zones` are the ones in effect now.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn explain_query(
     policy: &onetdns_policy::PolicyEngine,
     filter: &onetdns_filter::SharedFilter,

@@ -48,6 +48,7 @@ pub(super) struct NativeDeps<'a> {
 /// Installs the default chain, wraps per-client upstream routes in the same common layers, and
 /// adds the fast paths and feature set. Returns the handler and the state hot apply swaps with
 /// it.
+#[expect(clippy::too_many_lines)]
 pub(super) fn build_native_server(
     deps: NativeDeps<'_>,
 ) -> BoxResult<(Arc<native::NativeServer>, NativeHotState)> {

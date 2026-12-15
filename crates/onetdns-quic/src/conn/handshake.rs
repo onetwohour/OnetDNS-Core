@@ -74,6 +74,7 @@ impl Connection {
         self.flush();
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn pump_tls(&mut self) {
         let (
             outs,

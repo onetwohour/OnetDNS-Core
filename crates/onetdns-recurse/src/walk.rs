@@ -398,6 +398,7 @@ impl Recursor {
     /// minimization is retried with the full name, as some servers answer empty non-terminals that
     /// way. An empty authoritative answer without a delegation means the name is inside the current
     /// zone, as for an empty non-terminal; referral hardening stops only when the path is suspect.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn advance(
         &self,
         state: &mut IterationState,

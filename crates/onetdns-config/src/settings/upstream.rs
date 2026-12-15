@@ -136,6 +136,7 @@ impl Config {
         Ok(())
     }
 
+    #[expect(clippy::too_many_lines)]
     pub(super) fn check_upstream(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
         if matches!(self.backend, BackendKind::Forward | BackendKind::Split)
             && self.upstreams.is_empty()

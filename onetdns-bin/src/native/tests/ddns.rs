@@ -367,6 +367,7 @@ fn ddns_count(
 ///
 /// The last NS of a delegation must be deletable; applying the apex rule would make a delegation
 /// impossible to remove.
+#[expect(clippy::too_many_lines)]
 fn ddns_skips_only_the_conflicting_record() {
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
@@ -1063,6 +1064,7 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn ixfr_returns_incremental_after_ddns() {
     let zone_text = "$ORIGIN ix.test.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nold IN A 10.0.0.5\nkeep1 IN A 10.0.0.11\nkeep2 IN A 10.0.0.12\nkeep3 IN A 10.0.0.13\nkeep4 IN A 10.0.0.14\nkeep5 IN A 10.0.0.15\nkeep6 IN A 10.0.0.16\nkeep7 IN A 10.0.0.17\nkeep8 IN A 10.0.0.18\n";
     let (file, zone) = UpdateZoneFile::new(zone_text, "ix.test");

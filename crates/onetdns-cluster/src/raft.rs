@@ -478,6 +478,7 @@ impl RaftNode {
     /// `from` is the sender the transport authenticated; a message naming another leader or
     /// candidate is refused, or any node could impersonate the leader. A higher term turns this
     /// node into a follower, which is also how a partitioned old leader steps down.
+    #[expect(clippy::too_many_lines)]
     pub fn step(&mut self, from: NodeId, msg: Msg) -> Vec<Output> {
         if self.fatal.is_some() || self.peer(from).is_none() {
             return Vec::new();

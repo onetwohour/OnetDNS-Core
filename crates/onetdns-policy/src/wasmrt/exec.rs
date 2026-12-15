@@ -256,6 +256,7 @@ impl Store {
         self.pop().reference()
     }
 
+    #[expect(clippy::too_many_lines)]
     fn run(&mut self, mut f: Frame, entry: usize) -> Result<(), Error> {
         'frames: loop {
             let inst = f.inst.clone();

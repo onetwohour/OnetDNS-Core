@@ -119,6 +119,7 @@ const ZONEMD_MIN_DIGEST: usize = 12;
 /// Known types are parsed into structure; unknown types are taken in generic form as uninterpreted
 /// bytes. Everything goes through validate at the end: a value that parses but violates the spec
 /// would otherwise surface only when encoding a response.
+#[expect(clippy::too_many_lines)]
 fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, String> {
     let need = |n: usize| -> Result<(), String> {
         if toks.len() < n {
@@ -904,6 +905,7 @@ mod tests {
 
     /// Pins each type's token layout in one place.
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn typed_rdata_zone_parse() {
         let origin = Name::from_str("example.com").unwrap();
         let pr = |line: &str| {

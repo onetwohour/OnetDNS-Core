@@ -372,6 +372,7 @@ impl Connection {
         }
     }
 
+    #[expect(clippy::too_many_lines)]
     pub fn new_client(
         cfg: ClientConfig,
         dcid: Vec<u8>,

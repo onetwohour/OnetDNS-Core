@@ -205,6 +205,7 @@ fn reference(files: &ListFiles, b_text: &str) -> EngineParts {
 }
 
 /// Every rule with its list, and the verdict, explanation, and counts for each probe.
+#[expect(clippy::too_many_lines)]
 fn describe(parts: EngineParts) -> Vec<String> {
     let source = |id: u32| parts.sources.get(id as usize).cloned();
     let set = |label: String, set: &DomainSet| {

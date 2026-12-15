@@ -383,6 +383,7 @@ impl RData {
     /// parsing cannot read past its own record.
     ///
     /// Obsolete name-bearing types are an error; other unknown types are kept as Unknown.
+    #[expect(clippy::too_many_lines)]
     pub fn parse(rtype: RecordType, r: &mut Reader, rdlen: usize) -> Result<RData, ProtoError> {
         Ok(match rtype {
             RecordType::A => {
@@ -522,6 +523,7 @@ impl RData {
     /// compress names in RDATA. RFC 3597 forbids it elsewhere because a pointer means something
     /// only inside its message, so a party copying the RDATA whole would produce names pointing at
     /// the wrong place. SRV, NAPTR, DNAME, SVCB, and HTTPS fall under this.
+    #[expect(clippy::too_many_lines)]
     pub fn encode(&self, w: &mut Writer) {
         match self {
             RData::A(ip) => w.push_bytes(&ip.octets()),

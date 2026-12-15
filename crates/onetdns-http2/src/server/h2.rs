@@ -171,6 +171,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines)]
 fn serve_h2<S, H, R>(
     stream: &mut S,
     expected_path: &str,

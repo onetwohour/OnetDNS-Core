@@ -87,6 +87,7 @@ impl Store {
 
     /// Instantiates a module with imports in the module's import order. A trap in a segment or
     /// the start function leaves the writes before it in place, as the specification requires.
+    #[expect(clippy::too_many_lines)]
     pub fn instantiate(&mut self, module: &Arc<Module>, imports: &[Extern]) -> Result<u32, Error> {
         if imports.len() != module.imports.len() {
             return Err(Error::link("unknown import"));

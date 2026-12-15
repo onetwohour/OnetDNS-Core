@@ -94,6 +94,7 @@ impl Connection {
     /// Mutable payload bytes the connection holds in separate buffers, for the server listener's
     /// global budget. Fixed and count-based costs, such as the struct and map buckets, are covered
     /// by the listener's per-connection base charge.
+    #[expect(clippy::too_many_lines)]
     pub fn retained_payload_bytes(&self) -> usize {
         let mut total = self
             .tls_server

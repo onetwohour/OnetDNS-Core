@@ -695,6 +695,7 @@ fn token_crud_endpoints() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn rewrites_services_access_tls_endpoints() {
     let st = test_state("adm", "ro");
 

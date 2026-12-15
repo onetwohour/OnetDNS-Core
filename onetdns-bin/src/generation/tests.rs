@@ -966,6 +966,7 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 /// view and `/v1/config/status` when applying the saved file, and labels follow the schema and
 /// status classification. Any of them answering hot applies without asking, so all must match
 /// what applying does.
+#[expect(clippy::too_many_lines)]
 fn client_routes_make_chain_changes_announce_a_restart() {
     let dns = tcp_udp_test_listeners().2;
     let control = tcp_udp_test_listeners().2;

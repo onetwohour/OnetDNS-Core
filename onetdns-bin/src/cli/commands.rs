@@ -52,6 +52,7 @@ pub(crate) fn gen_passwd(name: Option<String>) -> BoxResult<()> {
 
 /// Also lists settings that are valid but will not work under current conditions; otherwise
 /// they would show up only in the logs after startup.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn check_config(config: Option<PathBuf>) -> BoxResult<()> {
     let cfg = Config::load_or_default(config.as_deref())?;
     service_catalog::load_cache(

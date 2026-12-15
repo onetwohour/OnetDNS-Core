@@ -315,6 +315,7 @@ impl HotApplyDeps {
 
     /// Builds everything from `next` without touching running state. `None` asks for a restart
     /// because a restart hook is not set up yet.
+    #[expect(clippy::too_many_lines)]
     fn prepare(
         &self,
         previous: &Config,
@@ -527,6 +528,7 @@ impl HotApplyDeps {
 
     /// Restarts work under `next` and undoes what already restarted if any of it fails. The zone
     /// store is swapped here because zone watchers and secondaries start against the new store.
+    #[expect(clippy::too_many_lines)]
     fn run_effects(
         &self,
         previous: &Config,
@@ -702,6 +704,7 @@ impl HotApplyDeps {
     }
 
     /// Only puts prepared parts into their slots, so it cannot fail.
+    #[expect(clippy::too_many_lines)]
     fn commit(
         &self,
         next: &Config,

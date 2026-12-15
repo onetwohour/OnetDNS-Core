@@ -406,6 +406,7 @@ impl<S: Read + Write> H2Client<S> {
     ///
     /// `H2Error::BadStatus` means the final status was not 200. Only that stream is reset, without
     /// reading the body, so the connection stays usable.
+    #[expect(clippy::too_many_lines)]
     fn read_response(
         &mut self,
         sid: u32,

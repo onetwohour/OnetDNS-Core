@@ -352,6 +352,7 @@ fn engine_cache_rejects_over_limit_content_at_encode_time() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
     let mut parts = EngineParts::default();
     parts.rewrites.add_exact(
@@ -509,6 +510,7 @@ fn engine_cache_roundtrips_rewrites_clients_rpz_and_report() {
 /// The header hash would stop a plain mutation before the payload parser, so each mutation is
 /// resealed to reach the real parser. The acceptance rate is also checked to be nonzero, so
 /// mutations that are too strict cannot silently disarm the test.
+#[expect(clippy::too_many_lines)]
 fn cache_decoder_never_panics_on_resealed_mutations() {
     let mut parts = EngineParts::default();
     parts.block.add_suffix_src("blocked.example", 0);

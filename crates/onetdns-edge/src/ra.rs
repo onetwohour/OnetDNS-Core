@@ -507,6 +507,7 @@ mod linux {
 
     /// Advertises every interval and answers solicitations in between. When the options it needs
     /// cannot be set, it stops answering solicitations and only advertises periodically.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn run(cfg: RaConfig, shutdown: Arc<AtomicBool>) {
         let fd = unsafe { socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) };
         if fd < 0 {

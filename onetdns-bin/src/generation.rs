@@ -345,6 +345,7 @@ impl ServeShared {
 /// Starts one generation (listeners, filters, zones, policy, control plane) and waits. Returns
 /// true to reload, false to exit. On Linux with `run_as_user`, the first call must come before
 /// any other thread exists, or privileges cannot be dropped.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn serve(
     cfg: Config,
     start_file: Option<StartFile>,

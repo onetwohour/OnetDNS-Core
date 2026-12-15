@@ -161,6 +161,7 @@ fn soa_update_moves_forward(current: &[ApRecord], incoming: &ApRecord) -> bool {
 impl NativeServer {
     /// The client must pass the address range, the key and the rules. Prerequisites are checked
     /// first, and if any fails nothing changes.
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn handle_update(
         &self,
         request: &Message,

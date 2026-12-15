@@ -102,6 +102,7 @@ fn measure_list(list: &str, misses: &str, cl: &ClientInfo) {
 }
 
 /// Verdict cost by rule count and kind. With `LIST MISSES` arguments, measures that list instead.
+#[expect(clippy::too_many_lines)]
 fn main() {
     let cl = client();
     let args: Vec<String> = std::env::args()

@@ -141,6 +141,7 @@ impl<'a> Cursor<'a> {
 /// the bytes after it cannot be read.
 ///
 /// None on malformed input or past a limit.
+#[expect(clippy::too_many_lines)]
 pub fn parse(buf: &[u8]) -> Option<Vec<Frame>> {
     let mut c = Cursor { b: buf, pos: 0 };
     let mut out = Vec::new();
@@ -312,6 +313,7 @@ pub fn parse(buf: &[u8]) -> Option<Vec<Frame>> {
     Some(out)
 }
 
+#[expect(clippy::too_many_lines)]
 pub fn encode(out: &mut Vec<u8>, f: &Frame) {
     match f {
         Frame::Padding(n) => out.extend(std::iter::repeat_n(0u8, *n)),

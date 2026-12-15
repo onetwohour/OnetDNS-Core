@@ -98,6 +98,7 @@ impl Drop for ClientHandshake {
 }
 
 impl ClientHandshake {
+    #[expect(clippy::too_many_lines)]
     pub fn new(cfg: ClientConfig, local_transport_params: Vec<u8>) -> Result<Self, TlsError> {
         if !client_config_wire_is_valid(&cfg) || local_transport_params.len() > u16::MAX as usize {
             return Err(TlsError::Internal);
@@ -419,6 +420,7 @@ impl ClientHandshake {
         Ok(())
     }
 
+    #[expect(clippy::too_many_lines)]
     fn on_flight_msg(&mut self, msg: &HandshakeMsg) -> Result<(), TlsError> {
         let transcript = self.transcript.as_mut().ok_or(TlsError::Internal)?;
         match msg.msg_type {

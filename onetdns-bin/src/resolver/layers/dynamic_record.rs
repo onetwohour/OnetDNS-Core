@@ -38,6 +38,7 @@ impl DynRec {
     /// Failover probes on the bounded workers, so queries never wait for a probe; the answer uses
     /// what is known now. When no address is known to be up, the first one is answered: answering
     /// nothing would take the name down on a single failed probe.
+    #[expect(clippy::too_many_lines)]
     fn select(&self) -> Vec<IpAddr> {
         if self.values.is_empty() {
             return Vec::new();

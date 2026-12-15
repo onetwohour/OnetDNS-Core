@@ -90,6 +90,7 @@ pub fn server_handshake(
 }
 
 /// Everything sent goes through `w`.
+#[expect(clippy::too_many_lines)]
 fn run_server_handshake(
     s: &mut dyn ReadWrite,
     cfg: &ServerConfig,
@@ -383,6 +384,7 @@ fn run_server_handshake(
 
 /// Alerts go out in plaintext until this side's ChangeCipherSpec, which switches the write key
 /// in 1.2.
+#[expect(clippy::too_many_lines)]
 fn server_handshake_tls12(
     s: &mut dyn ReadWrite,
     cfg: &ServerConfig,

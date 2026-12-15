@@ -160,6 +160,7 @@ pub fn client_handshake(
 }
 
 /// Everything sent goes through `w`.
+#[expect(clippy::too_many_lines)]
 fn run_client_handshake(
     s: &mut dyn ReadWrite,
     cfg: &ClientConfig,
@@ -497,6 +498,7 @@ fn run_client_handshake(
 /// Alerts go out in plaintext until this side's ChangeCipherSpec, which switches the write key
 /// in 1.2. A certificate is sent only when one matches the requested type and scheme; otherwise
 /// an empty Certificate, as RFC 5246 says.
+#[expect(clippy::too_many_lines)]
 pub(super) fn client_handshake_tls12(
     s: &mut dyn ReadWrite,
     cfg: &ClientConfig,

@@ -47,6 +47,7 @@ impl IxfrSequence {
     }
 
     /// Whether the IXFR stream has ended.
+    #[expect(clippy::too_many_lines)]
     pub(super) fn accept(&mut self, message: &onetdns_proto::Message) -> Result<bool, String> {
         use onetdns_proto::{DnsClass, RecordType};
 

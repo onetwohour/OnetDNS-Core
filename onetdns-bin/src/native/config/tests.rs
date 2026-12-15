@@ -500,6 +500,7 @@ fn a_local_domain_keeps_the_wire_lane_and_hands_over_only_lease_names() {
 /// after the cache is turned off, or answer as if an enabled feature were absent.
 ///
 /// A failure here means the setting must leave the hot-reload list or join the lane conditions.
+#[expect(clippy::too_many_lines)]
 fn hot_settings_that_break_a_lane_close_that_lane() {
     let facts = LaneFacts {
         views_present: false,
