@@ -87,8 +87,21 @@ impl Store {
 
     /// Instantiates a module with imports in the module's import order. A trap in a segment or
     /// the start function leaves the writes before it in place, as the specification requires.
-    #[expect(clippy::too_many_lines)]
     pub fn instantiate(&mut self, module: &Arc<Module>, imports: &[Extern]) -> Result<u32, Error> {
+        let inst = Arc::new(self.link(module, imports)?);
+        self.allocate(&inst)?;
+        self.instances.push(inst.clone());
+        let id = (self.instances.len() - 1) as u32;
+        self.run_segments(&inst)?;
+        if let Some(start) = module.start {
+            self.invoke(inst.funcs[start as usize], &[])?;
+        }
+        Ok(id)
+    }
+
+    /// Maps each index space of the module to store addresses: the imports first, then the
+    /// definitions `allocate` adds.
+    fn link(&self, module: &Arc<Module>, imports: &[Extern]) -> Result<InstData, Error> {
         if imports.len() != module.imports.len() {
             return Err(Error::link("unknown import"));
         }
@@ -130,7 +143,7 @@ impl Store {
                 (e.name.clone(), ext)
             })
             .collect();
-        let inst = Arc::new(InstData {
+        Ok(InstData {
             module: module.clone(),
             funcs: funcs.into(),
             tables: tables.into(),
@@ -140,7 +153,12 @@ impl Store {
             elems,
             datas,
             exports,
-        });
+        })
+    }
+
+    /// Adds the module's own functions, globals, tables, memories, tags and segments to the store.
+    fn allocate(&mut self, inst: &Arc<InstData>) -> Result<(), Error> {
+        let module = &inst.module;
         let imported = module.imported;
         for i in 0..module.code.len() {
             let ty = module
@@ -155,13 +173,13 @@ impl Store {
             });
         }
         for (i, init) in module.global_inits.iter().enumerate() {
-            let value = self.eval_const(&inst, init)?;
+            let value = self.eval_const(inst, init)?;
             let ty = module.globals[imported.globals as usize + i];
             self.globals.push(GlobalInst { ty, value });
         }
         for (i, init) in module.table_inits.iter().enumerate() {
             let value = match init {
-                Some(code) => self.eval_const(&inst, code)?.reference(),
+                Some(code) => self.eval_const(inst, code)?.reference(),
                 None => Ref::Null,
             };
             self.new_table(module.tables[imported.tables as usize + i], value)?;
@@ -180,7 +198,7 @@ impl Store {
                     .collect(),
                 ElemItems::Exprs(es) => es
                     .iter()
-                    .map(|e| Ok(self.eval_const(&inst, e)?.reference()))
+                    .map(|e| Ok(self.eval_const(inst, e)?.reference()))
                     .collect::<Result<_, Error>>()?,
             };
             self.elems.push(refs);
@@ -188,13 +206,17 @@ impl Store {
         for data in &module.datas {
             self.datas.push(data.bytes.clone());
         }
-        self.instances.push(inst.clone());
-        let id = (self.instances.len() - 1) as u32;
+        Ok(())
+    }
 
+    /// Writes the active segments into their tables and memories, then drops the segments no
+    /// instruction can use again.
+    fn run_segments(&mut self, inst: &Arc<InstData>) -> Result<(), Error> {
+        let module = &inst.module;
         for (i, elem) in module.elems.iter().enumerate() {
             match &elem.mode {
                 Mode::Active { index, offset } => {
-                    let d = self.eval_const(&inst, offset)?.address();
+                    let d = self.eval_const(inst, offset)?.address();
                     let n = self.elems[inst.elems[i] as usize].len() as u64;
                     self.table_init(inst.tables[*index as usize], inst.elems[i], d, 0, n)?;
                     self.elems[inst.elems[i] as usize] = Vec::new();
@@ -205,16 +227,13 @@ impl Store {
         }
         for (i, data) in module.datas.iter().enumerate() {
             if let Mode::Active { index, offset } = &data.mode {
-                let d = self.eval_const(&inst, offset)?.address();
+                let d = self.eval_const(inst, offset)?.address();
                 let n = data.bytes.len() as u64;
                 self.memory_init(inst.mems[*index as usize], inst.datas[i], d, 0, n)?;
                 self.datas[inst.datas[i] as usize] = Arc::from([]);
             }
         }
-        if let Some(start) = module.start {
-            self.invoke(inst.funcs[start as usize], &[])?;
-        }
-        Ok(id)
+        Ok(())
     }
 
     /// Evaluates a constant expression on top of the stack.
