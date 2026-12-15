@@ -168,6 +168,7 @@ pub(super) fn handle_conn_inner(
     let mut auth = String::new();
     let mut cookie = String::new();
     let mut csrf = String::new();
+    let mut background = false;
     let mut ws_upgrade = String::new();
     let mut ws_connection = String::new();
     let mut ws_key = String::new();
@@ -348,6 +349,8 @@ pub(super) fn handle_conn_inner(
             }
             csrf_seen = true;
             csrf = val.to_string();
+        } else if name.eq_ignore_ascii_case("x-onetdns-background") {
+            background = val == "1";
         } else if name.eq_ignore_ascii_case("upgrade") {
             ws_upgrade = val.to_string();
         } else if name.eq_ignore_ascii_case("connection") {
@@ -467,6 +470,11 @@ pub(super) fn handle_conn_inner(
             "",
             "CSRF check failed",
         );
+    }
+    // The dashboard marks the requests it makes on its own and opens its stream on its own. Counted
+    // as activity, they would keep an unattended screen signed in until the absolute limit.
+    if bearer.is_empty() && !background && path != "/v1/dashboard/ws" {
+        st.auth.note_activity(&session);
     }
 
     if content_length > 0 && !content_type_allowed(&method, &path, content_type.as_deref()) {
@@ -917,5 +925,43 @@ mod tests {
         );
         let response = exchange(&st, &request);
         assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    }
+
+    #[test]
+    /// A screen left open keeps polling; were that activity, it would stay signed in for a day.
+    fn only_requests_a_person_makes_restart_the_idle_time() {
+        let mut st = test_state("adm", "ro");
+        st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
+            name: "alice".into(),
+            hash: hash_eventually("s3cret-passphrase").into(),
+            role: Role::Admin,
+        }]));
+        let LoginResult::Success(session, _, _) =
+            login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
+        else {
+            panic!("login ok");
+        };
+        let get = |path: &str, extra: &str| {
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Cookie: onetdns_session={session}\r\n\r\n"
+            )
+        };
+        let signed_in = st.auth.idle_expiry_ms(&session).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        let polled = exchange(&st, &get("/v1/stats", "X-OnetDNS-Background: 1\r\n"));
+        assert!(polled.starts_with("HTTP/1.1 200"), "{polled}");
+        let _ = exchange(&st, &get("/v1/dashboard/ws", ""));
+        assert_eq!(
+            st.auth.idle_expiry_ms(&session),
+            Some(signed_in),
+            "자동 요청과 스트림은 비활성 시간을 늘리지 않아야 합니다"
+        );
+
+        let _ = exchange(&st, &get("/v1/stats", ""));
+        assert!(
+            st.auth.idle_expiry_ms(&session).unwrap() > signed_in,
+            "사람이 보낸 요청은 비활성 시간을 다시 시작해야 합니다"
+        );
     }
 }

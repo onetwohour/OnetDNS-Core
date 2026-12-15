@@ -238,7 +238,7 @@ class Stream extends Part {
     return true;
   }
   async resyncRecent(){
-    const response=await this.apiGet('/v1/queries');
+    const response=await this.apiGet('/v1/queries',true);
     return !!(response.ok&&response.body&&this.applyRecentEvents(response.body.recent));
   }
   async loadDashboardFallback(){
@@ -247,7 +247,7 @@ class Stream extends Part {
     try{
       const range=Number(this.state.qpsRange)||60;
       const [stats,top,history]=await Promise.all([
-        this.apiGet('/v1/stats'),this.apiGet('/v1/top'),this.apiGet('/v1/stats/history/'+range)
+        this.apiGet('/v1/stats',true),this.apiGet('/v1/top',true),this.apiGet('/v1/stats/history/'+range,true)
       ]);
       if(stats.ok&&stats.body){this.applyMetrics(stats.body.metrics);this.applyRecentEvents(stats.body.recent);}
       if(top.ok&&top.body)this.applyTop(top.body);

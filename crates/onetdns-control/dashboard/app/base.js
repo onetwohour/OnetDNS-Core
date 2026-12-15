@@ -45,7 +45,7 @@ class Part {
   t(s){ return this.app.language.t(s); }
   tr(s,vars){ return this.app.language.tr(s,vars); }
   toastMsg(msg,bad,action){ this.app.toastMsg(msg,bad,action); }
-  apiGet(path){ return this.app.api.apiGet(path); }
+  apiGet(path,background){ return this.app.api.apiGet(path,background); }
   apiSend(path,method,body,options){ return this.app.api.apiSend(path,method,body,options); }
   errorText(r){ return this.app.api.errorText(r); }
   /** Its share of the state, before login and after logout. */

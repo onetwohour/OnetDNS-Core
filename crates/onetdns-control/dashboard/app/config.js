@@ -44,7 +44,7 @@ class Config extends Part {
   }
   async loadConfigStatus(){
     if(!this.state.loggedIn)return;
-    const response=await this.apiGet('/v1/config/status');
+    const response=await this.apiGet('/v1/config/status',true);
     if(!(response.ok&&response.body&&typeof response.body==='object')){
       // 폴링 실패도 조용히 넘기지 않는다. 마지막으로 확인된 상태를 그대로 두면
       // 이미 어긋난 설정을 계속 "일치"로 보여 준다.

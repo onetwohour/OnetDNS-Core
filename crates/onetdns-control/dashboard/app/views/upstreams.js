@@ -13,7 +13,7 @@ class UpstreamsView extends View {
   }
   load(){ return [this.loadUpstreams()]; }
   opened(){ this.loadUpstreams(); }
-  refresh(){ this.loadUpstreams(); }
+  refresh(){ this.loadUpstreams(true); }
   fromConfig(c,s){
     return {strategy:({parallel:'parallel',querystatistics:'fastest',userorder:'sequential',roundrobin:'roundrobin'}[String(c.upstream_strategy||'').replace(/_/g,'').toLowerCase()]||s.strategy),
       backend:({forward:'forwarding',recurse:'recursive',split:'split'}[c.backend]||s.backend),dnssec:settingBool(c.dnssec),authEnc:settingBool(c.recurse_opportunistic_encryption),
@@ -24,9 +24,9 @@ class UpstreamsView extends View {
     return {id:u.id,addr,proto:/^h3/.test(addr)?'DoH3':/^https/.test(addr)?'DoH':/^tls/.test(addr)?'DoT':/^quic/.test(addr)?'DoQ':'UDP',latency:null,status:'unknown',testError:'',
       queries:Number(u.queries)||0,okCount:Number(u.ok)||0,failCount:Number(u.fail)||0,ewma:u.ewma_ms!=null?Number(u.ewma_ms):null};
   };
-  async loadUpstreams(){
+  async loadUpstreams(background){
     const fresh=this.app.api.writeGuard('upstreams');
-    const [up,enc]=await Promise.all([this.apiGet('/v1/upstreams'),this.apiGet('/v1/upstreams/authority-encryption')]);
+    const [up,enc]=await Promise.all([this.apiGet('/v1/upstreams',background),this.apiGet('/v1/upstreams/authority-encryption',background)]);
     if(enc.ok&&Array.isArray(enc.body))this.setState({encryptedAuthorities:enc.body});
     if(!(up.ok&&Array.isArray(up.body))||!fresh()) return;
     // A reload brings live stats; a test result stays with its address until the next test.

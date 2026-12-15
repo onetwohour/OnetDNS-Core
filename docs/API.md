@@ -20,6 +20,8 @@ Tokens come from the config file (`control_token` and `control_admin_tokens` for
 
 The dashboard signs in with `POST /v1/login` and uses the session cookie it gets back. A request authenticated by that cookie must send `X-OnetDNS-CSRF: 1` with every method other than GET, or it fails with 403. Requests with a bearer token do not need the header. If a request sends a bearer token, only the token counts: a wrong token fails even when the cookie is valid.
 
+A session ends an hour after its last activity or a day after sign-in, whichever comes first. A request that sends `X-OnetDNS-Background: 1` does not count as activity; the dashboard sends it with the requests it makes on its own, so a screen left open signs out.
+
 After repeated failed sign-ins for one user or from one address, sign-in is blocked for 15 minutes and `POST /v1/login` returns 429.
 
 ## Access

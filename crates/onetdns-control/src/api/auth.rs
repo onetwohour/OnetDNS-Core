@@ -178,7 +178,8 @@ fn now_ms() -> u64 {
     onetdns_core::uptime().as_millis() as u64
 }
 
-const SESSION_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
+/// NIST SP 800-63B-4's AAL2 limits: an hour without activity, a day after sign-in.
+const SESSION_IDLE_TTL_MS: u64 = 60 * 60 * 1000;
 pub(super) const SESSION_ABSOLUTE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_SESSIONS: usize = 1024;
 const MAX_USER_SESSIONS: usize = 8;
@@ -461,21 +462,33 @@ impl Auth {
         }
     }
 
-    /// `None` once expired.
+    /// `None` once expired. Checking is not activity; `note_activity` is.
     pub(super) fn role_for_session(&self, token: &str) -> Option<Role> {
         if token.is_empty() {
             return None;
         }
         let now = now_ms();
         let mut map = self.sessions.0.lock_recover();
-
         map.retain(|_, s| s.idle_expires_ms > now && s.absolute_expires_ms > now);
-        let digest = credential_digest("session", &[token]);
-        let s = map.get_mut(&digest)?;
-        s.idle_expires_ms = now
-            .saturating_add(SESSION_IDLE_TTL_MS)
-            .min(s.absolute_expires_ms);
-        Some(s.role)
+        map.get(&credential_digest("session", &[token]))
+            .map(|s| s.role)
+    }
+
+    /// Restarts a live session's idle time, never past its absolute expiry.
+    pub(super) fn note_activity(&self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let mut map = self.sessions.0.lock_recover();
+        let Some(s) = map.get_mut(&credential_digest("session", &[token])) else {
+            return;
+        };
+        if s.idle_expires_ms > now && s.absolute_expires_ms > now {
+            s.idle_expires_ms = now
+                .saturating_add(SESSION_IDLE_TTL_MS)
+                .min(s.absolute_expires_ms);
+        }
     }
 
     /// Sessions are capped per user and in total; the oldest go first.
@@ -681,6 +694,15 @@ impl Auth {
             }
         }
         known.insert(key, now);
+    }
+
+    #[cfg(test)]
+    pub(super) fn idle_expiry_ms(&self, token: &str) -> Option<u64> {
+        self.sessions
+            .0
+            .lock_recover()
+            .get(&credential_digest("session", &[token]))
+            .map(|s| s.idle_expires_ms)
     }
 
     #[cfg(test)]

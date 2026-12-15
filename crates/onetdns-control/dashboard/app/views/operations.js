@@ -33,9 +33,9 @@ class OperationsView extends View {
       return this.t(labels[item.key]||item.key)+': '+value;
     }).join(' · ');
   }
-  async loadAudit(quiet){
-    const r=await this.apiGet('/v1/audit');
-    if(!(r.ok&&r.body&&Array.isArray(r.body.entries))){ if(!quiet&&!r.stale)this.toastMsg('관리 작업 기록 조회 실패: '+this.errorText(r),true); return; }
+  async loadAudit(background){
+    const r=await this.apiGet('/v1/audit',background);
+    if(!(r.ok&&r.body&&Array.isArray(r.body.entries))){ if(!background&&!r.stale)this.toastMsg('관리 작업 기록 조회 실패: '+this.errorText(r),true); return; }
     const entries=r.body.entries.slice().reverse().map((e,index)=>({
       id:String(e.ts_ms||0)+'-'+index,
       ts_ms:Number(e.ts_ms)||0,

@@ -7,9 +7,9 @@ const UPDATE_VISIT_CHECK_AGE = 60*60;
 
 class Updates extends Part {
   initial(){ return {update:null,updateBusy:null}; }
-  start(){ this.app.every(60000,()=>{if(this.state.loggedIn&&!this._updateWatch)this.loadUpdate();}); }
+  start(){ this.app.every(60000,()=>{if(this.state.loggedIn&&!this._updateWatch)this.loadUpdate(true);}); }
   reset(){ this._updateWatch=null; }
-  async loadUpdate(){const r=await this.apiGet('/v1/system/update');if(!(r.ok&&r.body&&typeof r.body==='object'))return null;this.setState({update:r.body});return r.body;}
+  async loadUpdate(background){const r=await this.apiGet('/v1/system/update',background);if(!(r.ok&&r.body&&typeof r.body==='object'))return null;this.setState({update:r.body});return r.body;}
   // 접속할 때 마지막 확인이 없거나 오래됐으면 새 릴리스를 확인한다. 확인은 관리자만 시작할 수 있다.
   // 주기 확인을 끈 노드는 운영자가 시키지 않은 바깥 연결을 원하지 않으므로 여기서도 확인하지 않는다.
   // 결과는 버튼으로 확인할 때와 달리 알림 없이 화면에만 반영한다.
@@ -59,7 +59,7 @@ class Updates extends Part {
     for(;;){
       await new Promise(resolve=>setTimeout(resolve,1500));
       if(this._updateWatch!==watch)return;
-      const r=await this.apiGet('/v1/jobs/'+encodeURIComponent(String(id)));
+      const r=await this.apiGet('/v1/jobs/'+encodeURIComponent(String(id)),true);
       if(this._updateWatch!==watch||r.stale)return;
       const job=r.ok&&r.body&&typeof r.body==='object'?r.body:null;
       if(job&&job.status==='running')continue;

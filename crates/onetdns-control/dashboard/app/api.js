@@ -82,7 +82,8 @@ class Api extends Part {
       return {ok:false,status:aborted?408:0,body:aborted?'요청 시간이 초과되었습니다':String(e&&e.message||e),aborted};
     }finally{clearTimeout(timeout);this._requestControllers.delete(controller);}
   }
-  apiGet(path){ return this.request(path,{headers:this.apiHdr()}); }
+  // 화면이 스스로 다시 읽는 요청은 background 로 보낸다. 서버는 이 요청으로 세션의 비활성 시간을 늘리지 않는다.
+  apiGet(path,background){ return this.request(path,{headers:this.apiHdr(background?{'X-OnetDNS-Background':'1'}:null)}); }
   noteLoadFailure(method,path,response){
     const failed=this._loadFailures;
     if(!failed||method!=='GET'||response.status===403||response.status===404)return;
@@ -150,7 +151,7 @@ class Api extends Part {
       let error=null,failures=0,sawPending=false;
       while(live()){
         this._filterWatchDirty=false;
-        const r=await this.apiGet('/v1/filter/apply');
+        const r=await this.apiGet('/v1/filter/apply',true);
         if(!live())return;
         if(r.ok&&r.body){
           failures=0;
@@ -176,7 +177,7 @@ class Api extends Part {
     while(id){
       await new Promise(resolve=>setTimeout(resolve,1500));
       if(!alive())return {abandoned:true};
-      const j=await this.apiGet('/v1/jobs/'+encodeURIComponent(String(id)));
+      const j=await this.apiGet('/v1/jobs/'+encodeURIComponent(String(id)),true);
       if(!alive()||j.stale)return {abandoned:true};
       const job=j.ok&&j.body&&typeof j.body==='object'?j.body:null;
       if(job&&job.status==='running')continue;

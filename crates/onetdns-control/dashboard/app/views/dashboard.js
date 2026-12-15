@@ -9,7 +9,7 @@ class DashboardView extends View {
   help(){ return this.t('처리량, 차단 현황, 응답 상태'); }
   initial(){ return {qpsRange:60,topRules:null}; }
   loadOpen(){ return this.loadTopRules(); }
-  refresh(){ this.loadTopRules(); }
+  refresh(){ this.loadTopRules(true); }
   updated(){ this._runFlip();this._scrollChart();this._flipReady=true; }
   tick(){
     // Nothing follows the chart while another view is open, so its scale starts over on return.
@@ -25,8 +25,8 @@ class DashboardView extends View {
     if(typeof document==='undefined'||document.visibilityState!=='hidden')this.app.forceUpdate();
   }
   // A part whose request fails keeps its last value.
-  async loadTopRules(){
-    const r=await this.apiGet('/v1/filter/top-rules');
+  async loadTopRules(background){
+    const r=await this.apiGet('/v1/filter/top-rules',background);
     if(r.ok&&r.body)this.setState({topRules:r.body});
   }
   // 눈금선은 축을 똑같은 간격으로 나눈다. 그래서 축의 최대값이 그 칸 수로 나누어떨어지지
