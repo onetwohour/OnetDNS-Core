@@ -8,6 +8,7 @@ mod auth;
 mod caller;
 mod controls;
 mod failures;
+mod guesses;
 mod http;
 mod login;
 mod openapi;
@@ -24,6 +25,7 @@ pub use auth::{
 };
 pub use caller::ProxyPolicy;
 pub use controls::{ChangeError, ClusterWrite, Controls, FilterApply, ListCounts};
+pub use guesses::PasswordGuesses;
 pub use route::{clear_acme_http01, control_mutation_lock, set_acme_http01};
 pub use serve::{
     serve_https_listener, serve_listener, CertificateSource, HandoffSignals, SharedWeb,

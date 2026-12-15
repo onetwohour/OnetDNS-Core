@@ -9,7 +9,7 @@ use onetdns_core::{json, HttpsOrigin, MutexExt, SnapshotCell};
 
 use crate::api::admission::SharedTcp;
 use crate::api::audit::AuditLog;
-use crate::api::auth::{Auth, LoginResult};
+use crate::api::auth::{Auth, Refusal, Role};
 use crate::api::caller::{Caller, ProxyPolicy};
 use crate::api::controls::{ChangeError, Controls, FilterApply, ListCounts};
 use crate::api::http::handle_conn_inner;
@@ -522,13 +522,24 @@ pub(super) fn exchange_bytes(st: &AppState, request: &str) -> Vec<u8> {
     })
 }
 
-pub(super) fn login_eventually(auth: &Auth, name: &str, password: &str) -> LoginResult {
+/// KDF slots are process-wide and shared with other tests that check passwords during the same
+/// run, so a single attempt would measure contention, not the code under test.
+pub(super) fn eventually<T>(mut attempt: impl FnMut() -> Result<T, Refusal>) -> Result<T, Refusal> {
     loop {
-        match auth.login(name, password) {
-            LoginResult::Busy => std::thread::yield_now(),
+        match attempt() {
+            Err(Refusal::Busy) => std::thread::yield_now(),
             result => return result,
         }
     }
+}
+
+/// From loopback, as the dashboard on this computer signs in.
+pub(super) fn login_eventually(
+    auth: &Auth,
+    name: &str,
+    password: &str,
+) -> Result<(String, Role, String), Refusal> {
+    eventually(|| auth.login("local", name, password))
 }
 
 pub(super) fn hash_eventually(password: &str) -> String {

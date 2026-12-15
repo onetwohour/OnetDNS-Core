@@ -33,7 +33,7 @@ class Api extends Part {
     else if(typeof r.body==='string'&&r.body.trim()) raw=r.body.trim();
     if(raw){
       const translated=this.t(raw);
-      if(this.state.lang==='en'||translated!==raw)return translated;
+      if(this.state.lang==='en'||translated!==raw)return this.withRetry(translated,r);
       // 2xx는 요청 자체가 성공한 것이다. 본문이 실패를 알릴 뿐이므로, 요청이 실패했다고
       // 말하는 상태 문구를 앞에 붙이면 거짓이 된다.
       if(r.status>=200&&r.status<300)return raw;
@@ -47,6 +47,14 @@ class Api extends Part {
     // 번역이 없는 서버 설명이라도 버리지 않는다. 일반 문구만 남기면 무엇이 잘못됐는지
     // 알 수 없다 -- 어느 항목이 어떤 형식이어야 하는지는 서버만 안다.
     return raw?generic+' — '+raw:generic;
+  }
+  // 다시 시도할 수 있는 때를 서버가 알려 주면 함께 보여 준다.
+  withRetry(message,r){
+    const secs=r.body&&typeof r.body==='object'?Number(r.body.retry_after):0;
+    if(!(secs>0))return message;
+    const minutes=Math.ceil(secs/60);
+    const wait=secs<60?this.tr('{n}초',{n:secs}):minutes<60?this.tr('{n}분',{n:minutes}):this.tr('{n}시간',{n:Math.ceil(minutes/60)});
+    return this.tr('{message}. {wait} 후에 다시 시도하세요',{message,wait});
   }
   abortRequests(){
     for(const controller of this._requestControllers){try{controller.abort();}catch(e){}}

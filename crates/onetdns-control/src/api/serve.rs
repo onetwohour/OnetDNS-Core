@@ -1130,7 +1130,6 @@ mod tests {
             "203.0.113.9",
             "X-Forwarded-For를 읽음"
         );
-        assert_eq!(caller.login_proxy(), None);
         assert_eq!(caller.session_cookie(), SECURE_SESSION_COOKIE);
         assert!(caller.public(), "HTTPS 요청을 공개 경로로 보지 않음");
 

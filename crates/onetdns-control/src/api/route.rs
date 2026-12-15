@@ -7,8 +7,8 @@ use onetdns_core::{json, MutexExt};
 
 use super::audit::{audit_actor, bearer_actor, AuditContext};
 use super::caller::Caller;
-use super::controls::{ChangeError, FilterApply, ListCounts};
-use super::login::auth_status_body;
+use super::controls::{ChangeError, ListCounts};
+use super::login::{auth_status_body, refusal_answer};
 use super::openapi::openapi_json;
 use super::stats::{
     metrics_only_json, metrics_text, recent_json, stats_history_json, stats_json, top_json,
@@ -298,8 +298,7 @@ pub(super) fn route(
             }
         }
     } else {
-        let mut dispatch =
-            || route_dispatch(method, path, query, session, body, caller.filter_apply, st);
+        let mut dispatch = || route_dispatch(method, path, query, session, body, caller, st);
         let (status, ctype, text) = if requires_control_mutation_lock(method, path) {
             (st.controls.cluster_write)(method, path, body, &mut dispatch)
         } else {
@@ -334,9 +333,10 @@ fn route_dispatch(
     query: &str,
     session: &str,
     body: &str,
-    filter_apply: FilterApply,
+    caller: &Caller,
     st: &AppState,
 ) -> ApiResponse {
+    let filter_apply = caller.filter_apply;
     if let Some(rest) = path.strip_prefix("/v1/zones/").filter(|o| !o.is_empty()) {
         if let Some(origin) = rest.strip_suffix("/dnssec").filter(|o| !o.is_empty()) {
             let out: (&'static str, &'static str, String) = match method {
@@ -520,22 +520,16 @@ fn route_dispatch(
                     format!("{{\"error\":{}}}", json::escape(&error.to_string())),
                 );
             }
-            match st.auth.verify_user(&name, &current) {
-                crate::password::VerifyResult::Match => {}
-                crate::password::VerifyResult::Mismatch => {
-                    return (
-                        "403 Forbidden",
-                        "application/json",
-                        "{\"error\":\"Current password is incorrect\"}".to_string(),
-                    );
-                }
-                crate::password::VerifyResult::Busy => {
-                    return (
-                        "503 Service Unavailable",
-                        "application/json",
-                        "{\"error\":\"Too many password checks. Try again shortly\"}".to_string(),
-                    );
-                }
+            if let Err(refusal) = st
+                .auth
+                .check_password(&caller.login_source(), &name, &current)
+            {
+                let (status, _, body) = refusal_answer(&refusal).unwrap_or((
+                    "403 Forbidden",
+                    None,
+                    "{\"error\":\"Current password is incorrect\"}".to_string(),
+                ));
+                return (status, "application/json", body);
             }
             let hash = match crate::password::hash_password(&next) {
                 Ok(hash) => hash,

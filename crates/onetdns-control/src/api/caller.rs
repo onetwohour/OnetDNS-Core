@@ -101,12 +101,11 @@ impl Caller {
         }
     }
 
-    /// Key for counting sign-in failures. From a public origin it is the client's network: through
-    /// a proxy, counting the proxy would let one attacker block every admin behind it, so the
-    /// proxy's address is used only when the client is unknown. An IPv6 client is counted by its
-    /// /64, or it could change addresses within it to escape the limit. Loopback requests all come
-    /// from this machine and share one key; on Linux any address in 127.0.0.0/8 can connect, so
-    /// per-address keys could be rotated.
+    /// The network a password attempt comes from. From a public origin it is the client's: through
+    /// a proxy, the proxy's address would make every admin behind it one network, so it is used only
+    /// when the client is unknown. An IPv6 client is its /64, which one host usually holds whole.
+    /// Loopback requests all come from this machine and are one network; on Linux any address in
+    /// 127.0.0.0/8 can connect.
     pub(super) fn login_source(&self) -> String {
         let client = match &self.route {
             Route::Local => return "local".to_string(),
@@ -121,14 +120,6 @@ impl Caller {
             || "unknown".to_string(),
             |ip| onetdns_core::admission::client_network(ip).to_string(),
         )
-    }
-
-    /// The proxy address when proxied; the key for per-proxy sign-in pacing.
-    pub(super) fn login_proxy(&self) -> Option<String> {
-        match self.route {
-            Route::Proxied { .. } => Some(self.peer?.ip().to_string()),
-            Route::Local | Route::Https => None,
-        }
     }
 
     /// The Secure cookie when the request came to an HTTPS public origin.
@@ -391,7 +382,6 @@ mod tests {
         .expect("프록시를 거친 공개 출처가 거절됨");
         assert!(matches!(caller.route, Route::Proxied { .. }));
         assert_eq!(caller.login_source(), "198.51.100.7");
-        assert_eq!(caller.login_proxy().as_deref(), Some("127.0.0.1"));
         assert_eq!(caller.session_cookie(), SECURE_SESSION_COOKIE);
 
         assert_eq!(
@@ -478,7 +468,6 @@ mod tests {
         .expect("IPv4 매핑 주소로 보인 신뢰 프록시를 거절했습니다");
         assert!(matches!(caller.route, Route::Proxied { .. }));
         assert_eq!(caller.login_source(), "198.51.100.7");
-        assert_eq!(caller.login_proxy().as_deref(), Some("127.0.0.1"));
     }
 
     #[test]

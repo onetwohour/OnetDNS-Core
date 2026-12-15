@@ -1,10 +1,12 @@
-//! Accounts, roles, sessions, sign-in pacing, and credential digests.
+//! Accounts, roles, sessions, password checks, and credential digests.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hmac::{Hmac, Mac};
 use onetdns_core::{from_lower_hex_array, json, push_hex, Clocks, MutexExt, SecretString};
 use sha2::Sha256;
+
+use super::guesses::{PasswordGuesses, Turn};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Role {
@@ -182,69 +184,18 @@ fn now_ms() -> u64 {
 const SESSION_IDLE_TTL_MS: u64 = 60 * 60 * 1000;
 pub(super) const SESSION_ABSOLUTE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_SESSIONS: usize = 1024;
-const MAX_USER_SESSIONS: usize = 8;
-/// Window in which sign-in failures are counted.
-const LOGIN_WINDOW_MS: u64 = 5 * 60 * 1000;
-/// How long sign-in stays blocked once failures reach the limit.
-const LOGIN_BLOCK_MS: u64 = 15 * 60 * 1000;
-/// Failures allowed per source and user.
-const MAX_LOGIN_FAILURES: u32 = 8;
+pub(super) const MAX_USER_SESSIONS: usize = 8;
 
-/// Failures allowed per source, across user names.
-const MAX_SOURCE_LOGIN_FAILURES: u32 = 40;
-
-/// Sign-in failures through one reverse proxy accepted without pacing. Behind a proxy the source
-/// comes from X-Forwarded-For, which other programs on the proxy host can forge, so failures are
-/// also limited per proxy. Blocking would let one attacker lock out every admin behind the proxy,
-/// so the proxy is only slowed down. Larger than the per-source limit, so one source using up its
-/// limit does not slow the others.
-const PROXY_LOGIN_FAILURE_BURST: u64 = 2 * MAX_SOURCE_LOGIN_FAILURES as u64;
-
-/// Pace of further failures through a proxy once the burst is used up.
-const PROXY_LOGIN_FAILURE_INTERVAL_MS: u64 = 1000;
-/// Entries kept per sign-in failure table.
-const MAX_LOGIN_ATTEMPT_KEYS: usize = 4096;
-/// Failures on one account from networks without a recent sign-in to it before that account is
-/// paced. Per-source limits do not stop guesses spread over many networks.
-const ACCOUNT_LOGIN_FAILURE_BURST: u32 = 20;
-/// Once an account is paced, networks without a recent sign-in to it get one attempt per interval.
-const ACCOUNT_LOGIN_INTERVAL_MS: u64 = 30 * 1000;
-/// An account's failure count starts over after this long without a failure.
-const ACCOUNT_LOGIN_QUIET_MS: u64 = 15 * 60 * 1000;
-/// How long a network that signed in to an account bypasses that account's pacing, so a guessing
-/// attacker does not slow down admins signing in from where they usually do.
-const KNOWN_LOGIN_NETWORK_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-/// Account and network pairs remembered; kept in memory only, so a restart forgets them.
-const MAX_KNOWN_LOGIN_NETWORKS: usize = 4096;
-
-struct LoginAttempt {
-    window_start_ms: u64,
-    failures: u32,
-    /// No attempt is accepted before this.
-    blocked_until_ms: u64,
-}
-
-struct AccountPace {
-    failures: u32,
-    last_failure_ms: u64,
-    /// Once paced, the next attempt from a network without a recent sign-in waits until this.
-    next_ms: u64,
-}
-
-impl AccountPace {
-    fn paced(&self, now: u64) -> bool {
-        self.failures >= ACCOUNT_LOGIN_FAILURE_BURST
-            && now.saturating_sub(self.last_failure_ms) <= ACCOUNT_LOGIN_QUIET_MS
-    }
-}
-
-/// Keeps a wrong credential apart from an overloaded KDF; merging them would tell a valid user
-/// their password is wrong because of someone else's load.
-pub(super) enum LoginResult {
-    /// Session token, role and user name.
-    Success(String, Role, String),
-    Invalid,
-    /// Too many password checks in progress.
+#[derive(Debug, PartialEq, Eq)]
+/// Why a password was not accepted. A busy KDF stays apart from a wrong password; merging them
+/// would tell a valid user their password is wrong because of someone else's load.
+pub(super) enum Refusal {
+    Wrong,
+    /// Seconds until this network may try again.
+    Wait(u64),
+    /// Too many wrong passwords in a row; only a new password signs in.
+    Locked,
+    /// No KDF slot free, or this network already has a check running.
     Busy,
 }
 
@@ -257,19 +208,7 @@ pub struct Auth {
     readonly: Mutex<Vec<[u8; 32]>>,
     users: Mutex<Vec<UserCred>>,
     sessions: SessionStore,
-    /// Sign-in failures per source, and per source and user. Keyed by digest, since the user name
-    /// comes from the request body and could be up to a megabyte long.
-    login_attempts: Mutex<std::collections::HashMap<[u8; 32], LoginAttempt>>,
-
-    /// Per reverse proxy: the time, in ms, from which failures are accepted without pacing again.
-    proxy_login_pace: Mutex<std::collections::HashMap<String, u64>>,
-
-    /// Per account: failures from networks without a recent sign-in to it.
-    account_login_pace: Mutex<std::collections::HashMap<[u8; 32], AccountPace>>,
-
-    /// Per account and network: when that network last signed in to the account.
-    known_login_networks: Mutex<std::collections::HashMap<[u8; 32], u64>>,
-
+    guesses: PasswordGuesses,
     /// One-time code required to create the first admin account; cleared once it exists.
     setup_code: Mutex<Option<SetupCode>>,
 }
@@ -333,6 +272,7 @@ impl Auth {
     pub fn replace_users(&self, users: Vec<UserCred>) {
         *self.users.lock_recover() = users;
         self.reconcile_sessions();
+        self.reconcile_guesses();
     }
 
     /// Keeps sign-ins across a config apply.
@@ -340,6 +280,23 @@ impl Auth {
         self.sessions = sessions;
         self.reconcile_sessions();
         self
+    }
+
+    /// Keeps the count of wrong passwords across a config apply.
+    pub fn with_password_guesses(mut self, guesses: PasswordGuesses) -> Self {
+        self.guesses = guesses;
+        self.reconcile_guesses();
+        self
+    }
+
+    fn reconcile_guesses(&self) {
+        let names: Vec<[u8; 32]> = self
+            .users
+            .lock_recover()
+            .iter()
+            .map(|user| name_digest(&user.name))
+            .collect();
+        self.guesses.retain_accounts(&names);
     }
 
     /// Drops sessions of users whose credential was removed or changed, which would otherwise keep
@@ -537,163 +494,66 @@ impl Auth {
         token
     }
 
-    /// Runs one hash verification even for an unknown user, so timing does not reveal which names
-    /// exist.
-    pub(super) fn login(&self, name: &str, password: &str) -> LoginResult {
-        let user = {
-            let users = self.users.lock_recover();
-            users.iter().find(|u| u.name == name).cloned()
-        };
-        let verified = match &user {
-            Some(u) => crate::password::verify_password_result(password, &u.hash),
-            None => crate::password::verify_password_result(
-                password,
-                "pbkdf2-sha256$600000$00000000000000000000000000000000$\
-                     0000000000000000000000000000000000000000000000000000000000000000",
-            ),
-        };
-        match verified {
-            crate::password::VerifyResult::Busy => return LoginResult::Busy,
-            crate::password::VerifyResult::Mismatch => return LoginResult::Invalid,
-            crate::password::VerifyResult::Match => {}
+    /// Checks a password for `name` from `network` within the guess limit. Runs the KDF for a name
+    /// that is not an account too, so timing does not reveal which names exist.
+    pub(super) fn check_password(
+        &self,
+        network: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<UserCred, Refusal> {
+        let network = credential_digest("network", &[network]);
+        let slot = crate::password::KdfSlot::acquire(Some(network)).ok_or(Refusal::Busy)?;
+        let user = self
+            .users
+            .lock_recover()
+            .iter()
+            .find(|user| user.name == name)
+            .cloned();
+        let name = name_digest(name);
+        let stored = user.as_ref().map(password_digest);
+        match self
+            .guesses
+            .claim(&name, stored.as_ref(), &network, now_ms())
+        {
+            Turn::Go => {}
+            Turn::Wait(secs) => return Err(Refusal::Wait(secs)),
+            Turn::Locked => return Err(Refusal::Locked),
         }
-        let Some(user) = user else {
-            return LoginResult::Invalid;
+        let hash = user.as_ref().map(|user| user.hash.as_str());
+        if !crate::password::verify_password(&slot, password, hash) {
+            return Err(Refusal::Wrong);
+        }
+        let (Some(user), Some(stored)) = (user, stored) else {
+            return Err(Refusal::Wrong);
         };
+        self.guesses.succeeded(&name, &stored, &network);
+        Ok(user)
+    }
+
+    /// Session token, role and user name.
+    pub(super) fn login(
+        &self,
+        network: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<(String, Role, String), Refusal> {
+        let user = self.check_password(network, name, password)?;
         let credential_id = user_credential_id(&user);
         let token = self.issue_session(user.role, user.name.clone(), credential_id);
-        LoginResult::Success(token, user.role, user.name)
+        Ok((token, user.role, user.name))
     }
 
-    fn login_source_bucket(source: &str) -> [u8; 32] {
-        credential_digest("login-source", &[source])
-    }
-
-    fn login_user_bucket(source: &str, user: &str) -> [u8; 32] {
-        credential_digest("login-user", &[source, user])
-    }
-
-    fn login_account_bucket(user: &str) -> [u8; 32] {
-        credential_digest("login-account", &[user])
-    }
-
-    fn known_login_network_key(source: &str, user: &str) -> [u8; 32] {
-        credential_digest("login-known", &[source, user])
-    }
-
-    fn login_network_known(&self, source: &str, user: &str, now: u64) -> bool {
-        self.known_login_networks
-            .lock_recover()
-            .get(&Self::known_login_network_key(source, user))
-            .is_some_and(|signed_in| now.saturating_sub(*signed_in) <= KNOWN_LOGIN_NETWORK_MS)
-    }
-
-    /// Seconds until this source and user may try again, or `None` if they may now. `proxy` is the
-    /// reverse proxy the request came through. An attempt allowed on a paced account takes that
-    /// account's next slot, so concurrent attempts cannot share one.
-    pub(super) fn login_retry_after(
-        &self,
-        source: &str,
-        proxy: Option<&str>,
-        user: &str,
-    ) -> Option<u64> {
-        let now = now_ms();
-        let mut attempts = self.login_attempts.lock_recover();
-        attempts.retain(|_, attempt| {
-            attempt.blocked_until_ms > now
-                || now.saturating_sub(attempt.window_start_ms) <= LOGIN_WINDOW_MS
-        });
-        let blocked_until = [
-            Self::login_source_bucket(source),
-            Self::login_user_bucket(source, user),
-        ]
-        .iter()
-        .filter_map(|key| attempts.get(key))
-        .map(|attempt| attempt.blocked_until_ms)
-        .max()
-        .unwrap_or(0);
-        drop(attempts);
-        let paced_until = proxy.map_or(0, |proxy| {
-            let next = self
-                .proxy_login_pace
-                .lock_recover()
-                .get(proxy)
-                .copied()
-                .unwrap_or(0);
-            next.saturating_sub((PROXY_LOGIN_FAILURE_BURST - 1) * PROXY_LOGIN_FAILURE_INTERVAL_MS)
-        });
-        let mut until = blocked_until.max(paced_until);
-        if until <= now && !self.login_network_known(source, user, now) {
-            until = Self::take_account_login_slot(
-                &mut self.account_login_pace.lock_recover(),
-                &Self::login_account_bucket(user),
-                now,
-            );
-        }
-        (until > now).then(|| (until - now).div_ceil(1000))
-    }
-
-    /// The time an attempt on a paced account must wait for; when it may go now, it moves the next
-    /// slot one interval on and returns 0.
-    fn take_account_login_slot(
-        pace: &mut std::collections::HashMap<[u8; 32], AccountPace>,
-        account: &[u8; 32],
-        now: u64,
-    ) -> u64 {
-        let Some(entry) = pace.get_mut(account).filter(|entry| entry.paced(now)) else {
-            return 0;
-        };
-        if entry.next_ms > now {
-            return entry.next_ms;
-        }
-        entry.next_ms = now + ACCOUNT_LOGIN_INTERVAL_MS;
-        0
-    }
-
-    /// Stale entries are dropped. When the table is full, the entry with the fewest failures goes,
-    /// so names invented to fill it cannot evict an account under attack.
-    fn record_account_login_failure(
-        pace: &mut std::collections::HashMap<[u8; 32], AccountPace>,
-        account: [u8; 32],
-        now: u64,
-    ) {
-        pace.retain(|_, entry| now.saturating_sub(entry.last_failure_ms) <= ACCOUNT_LOGIN_QUIET_MS);
-        if !pace.contains_key(&account) && pace.len() >= MAX_LOGIN_ATTEMPT_KEYS {
-            if let Some(weakest) = pace
-                .iter()
-                .min_by_key(|(_, entry)| (entry.failures, entry.last_failure_ms))
-                .map(|(key, _)| *key)
-            {
-                pace.remove(&weakest);
-            }
-        }
-        let entry = pace.entry(account).or_insert(AccountPace {
-            failures: 0,
-            last_failure_ms: now,
-            next_ms: 0,
-        });
-        entry.failures = entry.failures.saturating_add(1);
-        entry.last_failure_ms = now;
-        if entry.failures >= ACCOUNT_LOGIN_FAILURE_BURST {
-            entry.next_ms = entry.next_ms.max(now + ACCOUNT_LOGIN_INTERVAL_MS);
-        }
-    }
-
-    /// Only a successful sign-in adds an entry, so the table cannot be filled without a password.
-    fn remember_login_network(&self, source: &str, user: &str, now: u64) {
-        let mut known = self.known_login_networks.lock_recover();
-        known.retain(|_, signed_in| now.saturating_sub(*signed_in) <= KNOWN_LOGIN_NETWORK_MS);
-        let key = Self::known_login_network_key(source, user);
-        if !known.contains_key(&key) && known.len() >= MAX_KNOWN_LOGIN_NETWORKS {
-            if let Some(oldest) = known
-                .iter()
-                .min_by_key(|(_, signed_in)| **signed_in)
-                .map(|(key, _)| *key)
-            {
-                known.remove(&oldest);
-            }
-        }
-        known.insert(key, now);
+    /// Wrong passwords in a row against the account's current password.
+    #[cfg(test)]
+    pub(super) fn wrong_passwords(&self, name: &str) -> u8 {
+        let users = self.users.lock_recover();
+        let user = users
+            .iter()
+            .find(|user| user.name == name)
+            .expect("no such user");
+        self.guesses
+            .failures(&name_digest(name), &password_digest(user))
     }
 
     #[cfg(test)]
@@ -705,103 +565,6 @@ impl Auth {
             .map(|s| s.idle_expires_ms)
     }
 
-    #[cfg(test)]
-    fn login_allowed(&self, source: &str, proxy: Option<&str>, user: &str) -> bool {
-        self.login_retry_after(source, proxy, user).is_none()
-    }
-
-    /// Success clears only that user's failures. Source and proxy records stay; clearing them would
-    /// let each sign-in to one's own account refill the guesses against other accounts.
-    pub(super) fn record_login_result(
-        &self,
-        source: &str,
-        proxy: Option<&str>,
-        user: &str,
-        success: bool,
-    ) {
-        let now = now_ms();
-        if success {
-            self.login_attempts
-                .lock_recover()
-                .remove(&Self::login_user_bucket(source, user));
-            self.remember_login_network(source, user, now);
-            return;
-        }
-        if !self.login_network_known(source, user, now) {
-            Self::record_account_login_failure(
-                &mut self.account_login_pace.lock_recover(),
-                Self::login_account_bucket(user),
-                now,
-            );
-        }
-        let mut attempts = self.login_attempts.lock_recover();
-        for (key, limit) in [
-            (Self::login_user_bucket(source, user), MAX_LOGIN_FAILURES),
-            (Self::login_source_bucket(source), MAX_SOURCE_LOGIN_FAILURES),
-        ] {
-            Self::record_login_failure(&mut attempts, key, limit, now);
-        }
-        drop(attempts);
-        if let Some(proxy) = proxy {
-            Self::pace_proxy_failure(&mut self.proxy_login_pace.lock_recover(), proxy, now);
-        }
-    }
-
-    /// Pushes the proxy's next allowed time back one interval. Expired entries act like missing
-    /// ones and are dropped. A wide trusted proxy range such as 127.0.0.0/8 lets a local program
-    /// create entries endlessly, so the table is capped and the entry that frees up first is
-    /// evicted.
-    fn pace_proxy_failure(
-        pace: &mut std::collections::HashMap<String, u64>,
-        proxy: &str,
-        now: u64,
-    ) {
-        pace.retain(|_, next| *next > now);
-        if !pace.contains_key(proxy) && pace.len() >= MAX_LOGIN_ATTEMPT_KEYS {
-            if let Some(soonest) = pace
-                .iter()
-                .min_by_key(|(_, next)| **next)
-                .map(|(key, _)| key.clone())
-            {
-                pace.remove(&soonest);
-            }
-        }
-        let next = pace.entry(proxy.to_string()).or_insert(0);
-        *next = (*next).max(now) + PROXY_LOGIN_FAILURE_INTERVAL_MS;
-    }
-
-    /// Evicts the oldest entry when the table is full.
-    fn record_login_failure(
-        attempts: &mut std::collections::HashMap<[u8; 32], LoginAttempt>,
-        key: [u8; 32],
-        limit: u32,
-        now: u64,
-    ) {
-        if !attempts.contains_key(&key) && attempts.len() >= MAX_LOGIN_ATTEMPT_KEYS {
-            if let Some(oldest) = attempts
-                .iter()
-                .min_by_key(|(_, attempt)| attempt.window_start_ms)
-                .map(|(key, _)| *key)
-            {
-                attempts.remove(&oldest);
-            }
-        }
-        let attempt = attempts.entry(key).or_insert(LoginAttempt {
-            window_start_ms: now,
-            failures: 0,
-            blocked_until_ms: 0,
-        });
-        if now.saturating_sub(attempt.window_start_ms) > LOGIN_WINDOW_MS {
-            attempt.window_start_ms = now;
-            attempt.failures = 0;
-            attempt.blocked_until_ms = 0;
-        }
-        attempt.failures = attempt.failures.saturating_add(1);
-        if attempt.failures >= limit {
-            attempt.blocked_until_ms = now.saturating_add(LOGIN_BLOCK_MS);
-        }
-    }
-
     /// For the audit log.
     pub(super) fn session_name(&self, token: &str) -> Option<String> {
         let digest = credential_digest("session", &[token]);
@@ -810,20 +573,6 @@ impl Auth {
             .lock_recover()
             .get(&digest)
             .map(|s| s.name.clone())
-    }
-
-    /// Distinguishes a busy KDF from a mismatch.
-    pub(super) fn verify_user(&self, name: &str, password: &str) -> crate::password::VerifyResult {
-        let hash = {
-            let users = self.users.lock_recover();
-            users
-                .iter()
-                .find(|user| user.name == name)
-                .map(|user| user.hash.clone())
-        };
-        hash.as_deref()
-            .map(|stored| crate::password::verify_password_result(password, stored))
-            .unwrap_or(crate::password::VerifyResult::Mismatch)
     }
 
     /// Opens a session for an account just created, without verifying the password again: this
@@ -932,6 +681,16 @@ fn user_credential_id(user: &UserCred) -> String {
     )
 }
 
+/// The name comes from the request body and can be as long as it, so tables keep its digest.
+fn name_digest(name: &str) -> [u8; 32] {
+    credential_digest("login-name", &[name])
+}
+
+/// Changes with the password, so a new one starts the count of wrong passwords over.
+fn password_digest(user: &UserCred) -> [u8; 32] {
+    credential_digest("password", &[user.hash.as_str()])
+}
+
 /// Constant time; an early return would let token bytes be guessed one at a time from timing.
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -948,11 +707,11 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
     use std::net::SocketAddr;
-    use std::time::Duration;
 
     use crate::api::audit::bearer_actor;
     use crate::api::caller::{Caller, Route};
     use crate::api::controls::FilterApply;
+    use crate::api::testing::{hash_eventually, login_eventually};
 
     #[test]
     fn auth_and_session_stores_keep_only_keyed_digests() {
@@ -980,35 +739,6 @@ mod tests {
         assert!(
             (before + SESSION_ABSOLUTE_TTL_MS..=after + SESSION_ABSOLUTE_TTL_MS).contains(&expires),
             "세션 만료를 부팅 이후 시간으로 재지 않습니다"
-        );
-    }
-
-    #[test]
-    fn login_throttle_isolates_users_but_caps_rotation_per_source() {
-        let auth = Auth::default();
-        let source = "127.0.0.1";
-        for _ in 0..MAX_LOGIN_FAILURES {
-            auth.record_login_result(source, None, "alice", false);
-        }
-        assert!(
-            !auth.login_allowed(source, None, "alice"),
-            "실패가 누적된 사용자만 차단"
-        );
-        assert!(
-            auth.login_allowed(source, None, "bob"),
-            "다른 사용자의 로그인은 막지 않음"
-        );
-
-        for i in 0..MAX_SOURCE_LOGIN_FAILURES {
-            auth.record_login_result(source, None, &format!("ghost{i}"), false);
-        }
-        assert!(
-            !auth.login_allowed(source, None, "bob"),
-            "사용자명 회전은 소스 집계로 차단"
-        );
-        assert!(
-            auth.login_allowed("192.0.2.9", None, "bob"),
-            "다른 소스는 영향 없음"
         );
     }
 
@@ -1193,63 +923,8 @@ mod tests {
     }
 
     #[test]
-    fn proxy_login_pacing_keeps_a_bounded_table() {
-        let mut pace: std::collections::HashMap<String, u64> = (0..MAX_LOGIN_ATTEMPT_KEYS)
-            .map(|i| (format!("127.0.{}.{}", i / 256, i % 256), 2_000 + i as u64))
-            .collect();
-        Auth::pace_proxy_failure(&mut pace, "127.1.0.1", 1_000);
-        assert_eq!(pace.len(), MAX_LOGIN_ATTEMPT_KEYS);
-        assert!(
-            !pace.contains_key("127.0.0.0"),
-            "the soonest entry is evicted"
-        );
-        assert!(pace.contains_key("127.0.0.1"));
-
-        Auth::pace_proxy_failure(&mut pace, "127.1.0.1", 1_000_000);
-        assert_eq!(pace.len(), 1, "expired entries are dropped");
-        assert_eq!(
-            pace["127.1.0.1"],
-            1_000_000 + PROXY_LOGIN_FAILURE_INTERVAL_MS
-        );
-    }
-
-    #[test]
-    /// Blocking per proxy lets one attacker lock out every admin; counting only per client lets a
-    /// forged X-Forwarded-For try forever.
-    fn proxied_sign_in_failures_are_counted_per_client_and_paced_per_proxy() {
-        let auth = Auth::default();
-        let proxy = Some("127.0.0.1");
-        for i in 0..MAX_SOURCE_LOGIN_FAILURES {
-            auth.record_login_result("198.51.100.7", proxy, &format!("ghost{i}"), false);
-        }
-        assert!(!auth.login_allowed("198.51.100.7", proxy, "alice"));
-        assert!(
-            auth.login_allowed("203.0.113.9", proxy, "alice"),
-            "클라이언트 하나가 한도를 다 쓰자 다른 클라이언트까지 늦춰짐"
-        );
-
-        for i in u64::from(MAX_SOURCE_LOGIN_FAILURES)..PROXY_LOGIN_FAILURE_BURST {
-            auth.record_login_result(&format!("client{i}"), proxy, &format!("guess{i}"), false);
-        }
-        assert_eq!(
-            auth.login_retry_after("203.0.113.9", proxy, "alice"),
-            Some(1),
-            "출발지를 바꿔 가며 프록시 한도를 넘겼는데 늦추지 않거나, 1초보다 오래 막음"
-        );
-        assert!(
-            auth.login_allowed("local", None, "alice"),
-            "프록시를 거치지 않은 로그인까지 늦춰짐"
-        );
-        std::thread::sleep(Duration::from_millis(1100));
-        assert!(
-            auth.login_allowed("203.0.113.9", proxy, "alice"),
-            "간격이 지나도 프록시를 거친 로그인을 받지 않음"
-        );
-    }
-
-    #[test]
-    fn proxied_ipv6_sign_in_failures_are_counted_per_64() {
-        let auth = Auth::default();
+    /// A host usually holds a whole /64, so counting by address would let one act as many networks.
+    fn proxied_ipv6_clients_are_one_network_per_64() {
         let proxy: SocketAddr = "127.0.0.1:40000".parse().unwrap();
         let caller = |client: &str| Caller {
             peer: Some(proxy),
@@ -1258,114 +933,70 @@ mod tests {
             },
             filter_apply: FilterApply::Wait,
         };
-        for i in 0..MAX_SOURCE_LOGIN_FAILURES {
-            let source = caller(&format!("2001:db8:1:2::{:x}", i + 1)).login_source();
-            auth.record_login_result(&source, Some("127.0.0.1"), &format!("ghost{i}"), false);
-        }
-        assert!(
-            !auth.login_allowed(
-                &caller("2001:db8:1:2:ffff::1").login_source(),
-                Some("127.0.0.1"),
-                "alice"
-            ),
-            "/64 안에서 주소를 바꿔 출발지 한도를 피함"
-        );
-        assert!(
-            auth.login_allowed(
-                &caller("2001:db8:1:3::1").login_source(),
-                Some("127.0.0.1"),
-                "alice"
-            ),
-            "다른 /64 의 클라이언트까지 막힘"
-        );
-    }
-
-    #[test]
-    fn guesses_spread_over_networks_pace_the_account_but_not_known_networks() {
-        let auth = Auth::default();
-        auth.record_login_result("192.0.2.1", None, "admin", true);
-        auth.record_login_result("192.0.2.2", None, "ops", true);
-        for i in 0..ACCOUNT_LOGIN_FAILURE_BURST {
-            auth.record_login_result(&format!("198.51.100.{i}"), None, "admin", false);
-        }
-        assert!(
-            !auth.login_allowed("203.0.113.9", None, "admin"),
-            "guesses from many networks did not pace the account"
-        );
-        assert!(
-            auth.login_allowed("192.0.2.1", None, "admin"),
-            "a network that signed in to the account was paced"
-        );
-        assert!(
-            !auth.login_allowed("192.0.2.2", None, "admin"),
-            "a sign-in to another account exempted the network"
-        );
-        assert!(
-            auth.login_allowed("203.0.113.9", None, "ops"),
-            "pacing one account slowed another"
-        );
-        // Shortly after boot, uptime does not reach back that far, so the times are given.
-        auth.remember_login_network("192.0.2.3", "admin", 0);
-        assert!(auth.login_network_known("192.0.2.3", "admin", KNOWN_LOGIN_NETWORK_MS));
-        assert!(
-            !auth.login_network_known("192.0.2.3", "admin", KNOWN_LOGIN_NETWORK_MS + 1),
-            "a sign-in older than the exemption still exempted the network"
-        );
-    }
-
-    #[test]
-    fn a_paced_account_takes_one_attempt_per_interval() {
-        let mut pace = std::collections::HashMap::new();
-        let account = [7u8; 32];
-        let start = 1_000_000;
-        for _ in 1..ACCOUNT_LOGIN_FAILURE_BURST {
-            Auth::record_account_login_failure(&mut pace, account, start);
-        }
         assert_eq!(
-            Auth::take_account_login_slot(&mut pace, &account, start),
+            caller("2001:db8:1:2::1").login_source(),
+            caller("2001:db8:1:2:ffff::1").login_source(),
+            "/64 안의 주소는 한 네트워크로 세야 합니다"
+        );
+        assert_ne!(
+            caller("2001:db8:1:2::1").login_source(),
+            caller("2001:db8:1:3::1").login_source(),
+            "다른 /64 는 다른 네트워크로 세야 합니다"
+        );
+    }
+
+    fn alice() -> Vec<UserCred> {
+        vec![UserCred {
+            name: "alice".into(),
+            hash: hash_eventually("correct horse battery").into(),
+            role: Role::Admin,
+        }]
+    }
+
+    #[test]
+    fn wrong_passwords_stay_counted_across_a_config_apply() {
+        let users = alice();
+        let guesses = PasswordGuesses::default();
+        let first = Auth::default()
+            .with_users(users.clone())
+            .with_password_guesses(guesses.clone());
+        assert_eq!(
+            login_eventually(&first, "alice", "a wrong password").err(),
+            Some(Refusal::Wrong)
+        );
+        let next = Auth::default()
+            .with_users(users)
+            .with_password_guesses(guesses);
+        assert_eq!(
+            next.wrong_passwords("alice"),
+            1,
+            "설정을 적용하자 틀린 비밀번호 기록이 사라졌습니다"
+        );
+    }
+
+    #[test]
+    /// A new password is how a locked account signs in again.
+    fn a_new_password_starts_the_count_over() {
+        let auth = Auth::default().with_users(alice());
+        assert_eq!(
+            login_eventually(&auth, "alice", "a wrong password").err(),
+            Some(Refusal::Wrong)
+        );
+        assert_eq!(auth.wrong_passwords("alice"), 1);
+        assert!(auth.update_user_hash("alice", hash_eventually("a brand new passphrase")));
+        assert_eq!(
+            auth.wrong_passwords("alice"),
             0,
-            "paced before the burst was used up"
-        );
-        Auth::record_account_login_failure(&mut pace, account, start);
-        let next = start + ACCOUNT_LOGIN_INTERVAL_MS;
-        assert_eq!(
-            Auth::take_account_login_slot(&mut pace, &account, start),
-            next
-        );
-        assert_eq!(Auth::take_account_login_slot(&mut pace, &account, next), 0);
-        assert_eq!(
-            Auth::take_account_login_slot(&mut pace, &account, next),
-            next + ACCOUNT_LOGIN_INTERVAL_MS,
-            "two attempts shared one slot"
-        );
-        assert_eq!(
-            Auth::take_account_login_slot(&mut pace, &account, start + ACCOUNT_LOGIN_QUIET_MS + 1),
-            0,
-            "pacing outlived the quiet period"
+            "새 비밀번호가 이전 비밀번호의 실패를 물려받았습니다"
         );
     }
 
     #[test]
-    fn invented_names_cannot_evict_an_account_under_attack() {
-        let mut pace = std::collections::HashMap::new();
-        let target = [0xff; 32];
-        for _ in 0..ACCOUNT_LOGIN_FAILURE_BURST {
-            Auth::record_account_login_failure(&mut pace, target, 1_000);
-        }
-        for i in 0..MAX_LOGIN_ATTEMPT_KEYS as u64 {
-            let mut name = [0; 32];
-            name[..8].copy_from_slice(&i.to_le_bytes());
-            Auth::record_account_login_failure(&mut pace, name, 2_000);
-        }
-        assert_eq!(pace.len(), MAX_LOGIN_ATTEMPT_KEYS);
-        assert!(pace[&target].paced(2_000));
-    }
-
-    #[test]
-    fn direct_sign_in_failures_share_one_local_bucket() {
+    /// On Linux any address in 127.0.0.0/8 connects, so counting by address would let one program
+    /// act as many networks.
+    fn direct_loopback_callers_are_one_network() {
         let first = Caller::direct(Some("127.0.0.2:40000".parse().unwrap()));
         let second = Caller::direct(Some("127.0.0.3:40001".parse().unwrap()));
         assert_eq!(first.login_source(), second.login_source());
-        assert_eq!(first.login_proxy(), None);
     }
 }

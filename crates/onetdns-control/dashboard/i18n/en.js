@@ -681,6 +681,7 @@ I18N.en = {
   "{range} · {bucket}당 질의 수": "{range} · queries per {bucket}",
   "{n}초": "{n}s",
   "{n}분": "{n}min",
+  "{message}. {wait} 후에 다시 시도하세요": "{message}. Try again in {wait}",
   "{n}시간": "{n}h",
   "{h}시간 {m}분": "{h}h {m}min",
   "정상 응답": "Answered",

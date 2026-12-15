@@ -58,7 +58,7 @@ const DASHBOARD: &str = "crates/onetdns-control/dashboard";
 const REQUIRED_DASHBOARD: &[(&str, &str)] = &[
     (
         "app/api.js",
-        "if(this.state.lang==='en'||translated!==raw)return translated;",
+        "if(this.state.lang==='en'||translated!==raw)return this.withRetry(translated,r);",
     ),
     (
         "i18n/en.js",

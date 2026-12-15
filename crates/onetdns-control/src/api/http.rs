@@ -665,7 +665,7 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
 
-    use crate::api::auth::{LoginResult, Role, UserCred};
+    use crate::api::auth::{Role, UserCred};
     use crate::api::failures::control_error_count;
     use crate::api::route::status_code;
     use crate::api::testing::{
@@ -879,9 +879,7 @@ mod tests {
             hash: hash_eventually("s3cret-passphrase").into(),
             role: Role::Admin,
         }]);
-        let LoginResult::Success(active, _, _) =
-            login_eventually(&auth, "alice", "s3cret-passphrase")
-        else {
+        let Ok((active, _, _)) = login_eventually(&auth, "alice", "s3cret-passphrase") else {
             panic!("login");
         };
         let candidates = vec!["stale".to_string(), active.clone()];
@@ -897,8 +895,7 @@ mod tests {
             hash: hash_eventually("s3cret-passphrase").into(),
             role: Role::Admin,
         }]));
-        let LoginResult::Success(session, _, _) =
-            login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
+        let Ok((session, _, _)) = login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
         else {
             panic!("login ok");
         };
@@ -936,8 +933,7 @@ mod tests {
             hash: hash_eventually("s3cret-passphrase").into(),
             role: Role::Admin,
         }]));
-        let LoginResult::Success(session, _, _) =
-            login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
+        let Ok((session, _, _)) = login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
         else {
             panic!("login ok");
         };

@@ -4,10 +4,10 @@ use onetdns_core::{json, MutexExt};
 
 use super::admission::SharedTcp;
 use super::audit::{audit_identity, bearer_actor};
-use super::auth::{LoginResult, Role, SESSION_ABSOLUTE_TTL_MS};
+use super::auth::{Refusal, Role, SESSION_ABSOLUTE_TTL_MS};
 use super::caller::Caller;
 use super::http::{session_cookie_header, write_simple};
-use super::route::control_mutation_lock;
+use super::route::{control_mutation_lock, status_code};
 use super::AppState;
 
 /// Creates the first admin account; open only while there is none, and closed for good after.
@@ -248,67 +248,68 @@ pub(super) fn handle_login(
     };
     let user = field("user");
     let password = field("password");
-    let source_key = caller.login_source();
-    let proxy_key = caller.login_proxy();
-    let attempted_actor = audit_identity(&user, "anonymous");
-    if let Some(retry_after) = st
-        .auth
-        .login_retry_after(&source_key, proxy_key.as_deref(), &user)
-    {
-        st.audit
-            .record_actor("none", &attempted_actor, "POST", "/v1/login", &peer_s, 429);
-        return write_simple(
-            stream,
-            "429 Too Many Requests",
-            "application/json",
-            &format!("Retry-After: {retry_after}\r\n"),
-            "{\"ok\":false,\"error\":\"Too many sign-in attempts. Try again shortly\"}",
-        );
-    }
-    match st.auth.login(&user, &password) {
-        LoginResult::Success(token, role, name) => {
-            st.auth
-                .record_login_result(&source_key, proxy_key.as_deref(), &user, true);
+    let (token, role, name) = match st.auth.login(&caller.login_source(), &user, &password) {
+        Ok(signed_in) => signed_in,
+        Err(refusal) => {
+            let (status, retry_after, body) = refusal_answer(&refusal).unwrap_or((
+                "401 Unauthorized",
+                None,
+                "{\"ok\":false,\"error\":\"Incorrect username or password\"}".to_string(),
+            ));
+            let actor = audit_identity(&user, "anonymous");
             st.audit.record_actor(
-                role.as_str(),
-                &audit_identity(&name, "authenticated-user"),
+                "none",
+                &actor,
                 "POST",
                 "/v1/login",
                 &peer_s,
-                200,
+                status_code(status),
             );
-            let cookie = session_cookie_header(caller, &token, SESSION_ABSOLUTE_TTL_MS / 1000);
-            let resp = format!(
-                "{{\"ok\":true,\"user\":{},\"role\":{}}}",
-                json::escape(&name),
-                json::escape(role.as_str())
-            );
-            write_simple(stream, "200 OK", "application/json", &cookie, &resp)
+            let headers =
+                retry_after.map_or_else(String::new, |secs| format!("Retry-After: {secs}\r\n"));
+            return write_simple(stream, status, "application/json", &headers, &body);
         }
-        LoginResult::Invalid => {
-            st.auth
-                .record_login_result(&source_key, proxy_key.as_deref(), &user, false);
-            st.audit
-                .record_actor("none", &attempted_actor, "POST", "/v1/login", &peer_s, 401);
-            write_simple(
-                stream,
-                "401 Unauthorized",
-                "application/json",
-                "",
-                "{\"ok\":false,\"error\":\"Incorrect username or password\"}",
-            )
-        }
-        LoginResult::Busy => {
-            st.audit
-                .record_actor("none", &attempted_actor, "POST", "/v1/login", &peer_s, 503);
-            write_simple(
-                stream,
-                "503 Service Unavailable",
-                "application/json",
-                "Retry-After: 1\r\n",
-                "{\"ok\":false,\"error\":\"Too many password checks. Try again shortly\"}",
-            )
-        }
+    };
+    st.audit.record_actor(
+        role.as_str(),
+        &audit_identity(&name, "authenticated-user"),
+        "POST",
+        "/v1/login",
+        &peer_s,
+        200,
+    );
+    let cookie = session_cookie_header(caller, &token, SESSION_ABSOLUTE_TTL_MS / 1000);
+    let resp = format!(
+        "{{\"ok\":true,\"user\":{},\"role\":{}}}",
+        json::escape(&name),
+        json::escape(role.as_str())
+    );
+    write_simple(stream, "200 OK", "application/json", &cookie, &resp)
+}
+
+/// Status, seconds to wait and body for a password that was not checked, the same for sign-in and
+/// password change. `None` for a wrong password, which each answers its own way.
+pub(super) fn refusal_answer(refusal: &Refusal) -> Option<(&'static str, Option<u64>, String)> {
+    match refusal {
+        Refusal::Wrong => None,
+        Refusal::Wait(secs) => Some((
+            "429 Too Many Requests",
+            Some(*secs),
+            format!(
+                "{{\"ok\":false,\"error\":\"Too many wrong passwords\",\"retry_after\":{secs}}}"
+            ),
+        )),
+        Refusal::Locked => Some((
+            "423 Locked",
+            None,
+            "{\"ok\":false,\"error\":\"This password is locked after too many wrong attempts. Set a new one to sign in\"}"
+                .to_string(),
+        )),
+        Refusal::Busy => Some((
+            "503 Service Unavailable",
+            Some(1),
+            "{\"ok\":false,\"error\":\"Too many password checks. Try again shortly\"}".to_string(),
+        )),
     }
 }
 
@@ -344,7 +345,7 @@ mod tests {
     use crate::api::auth::{Auth, UserCred};
     use crate::api::caller::{ProxyPolicy, Route};
     use crate::api::controls::{Controls, FilterApply};
-    use crate::api::route::{route, status_code};
+    use crate::api::route::route;
     use crate::api::testing::{
         accept_before_deadline, call, exchange, handle_conn, hash_eventually, login_eventually,
         proxied_policy, test_state, TEST_MAX_BODY,
@@ -483,18 +484,7 @@ mod tests {
             role: Role::Admin,
         }]);
 
-        assert!(matches!(
-            login_eventually(&auth, "alice", "nope"),
-            LoginResult::Invalid
-        ));
-        assert!(matches!(
-            login_eventually(&auth, "bob", "s3cret-passphrase"),
-            LoginResult::Invalid
-        ));
-
-        let LoginResult::Success(token, role, name) =
-            login_eventually(&auth, "alice", "s3cret-passphrase")
-        else {
+        let Ok((token, role, name)) = login_eventually(&auth, "alice", "s3cret-passphrase") else {
             panic!("login ok");
         };
         assert_eq!(role, Role::Admin);
@@ -513,8 +503,7 @@ mod tests {
             proxy: Arc::new(SnapshotCell::from_pointee(ProxyPolicy::default())),
             max_body: TEST_MAX_BODY,
         };
-        let LoginResult::Success(session, _, _) =
-            login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
+        let Ok((session, _, _)) = login_eventually(st.auth.as_ref(), "alice", "s3cret-passphrase")
         else {
             panic!("login ok");
         };
@@ -522,6 +511,16 @@ mod tests {
 
         st.auth.logout(&session);
         assert_eq!(call_session(&st, "GET", "/v1/stats", &session, "").0, 401);
+
+        // Last, since a wrong password makes this network wait before the next attempt.
+        assert_eq!(
+            login_eventually(st.auth.as_ref(), "alice", "nope").err(),
+            Some(Refusal::Wrong)
+        );
+        assert_eq!(
+            login_eventually(st.auth.as_ref(), "bob", "s3cret-passphrase").err(),
+            Some(Refusal::Wrong)
+        );
     }
 
     #[test]

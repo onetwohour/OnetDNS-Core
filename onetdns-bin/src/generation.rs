@@ -228,6 +228,7 @@ fn fallback_text(
 /// State that survives generations: the control listener and sign-in state.
 pub(crate) struct ServeShared {
     sessions: onetdns_control::SessionStore,
+    password_guesses: onetdns_control::PasswordGuesses,
     /// Taken over by the next generation when the bind address is unchanged.
     control_listener: Arc<Mutex<Option<TcpListener>>>,
     /// The same for `control_listen_https`.

@@ -5,9 +5,9 @@
 //! otherwise login attempts alone could stall the server.
 
 use hmac::{Hmac, Mac};
-use onetdns_core::{from_hex, to_hex};
+use onetdns_core::{from_hex, to_hex, MutexExt};
 use sha2::Sha256;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -21,36 +21,30 @@ const SALT_LEN: usize = 16;
 const HLEN: usize = 32;
 /// So login attempts cannot take all CPUs.
 const MAX_CONCURRENT_KDF: usize = 4;
-static ACTIVE_KDF: AtomicUsize = AtomicUsize::new(0);
+/// Who holds each slot: a caller's key, or `None` for a caller without one. A key holds one slot
+/// at most, so one caller cannot keep everyone else's password checks waiting.
+static KDF_SLOTS: Mutex<[Option<Option<[u8; 32]>>; MAX_CONCURRENT_KDF]> =
+    Mutex::new([None; MAX_CONCURRENT_KDF]);
 
-/// Holds one KDF slot until dropped.
-struct KdfGuard;
+/// One KDF slot, held until dropped.
+pub(crate) struct KdfSlot(usize);
 
-impl KdfGuard {
-    /// `None` when every slot is taken.
-    fn acquire() -> Option<Self> {
-        ACTIVE_KDF
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |active| {
-                (active < MAX_CONCURRENT_KDF).then_some(active + 1)
-            })
-            .ok()
-            .map(|_| Self)
+impl KdfSlot {
+    /// `None` when every slot is taken or `caller` already holds one.
+    pub(crate) fn acquire(caller: Option<[u8; 32]>) -> Option<Self> {
+        let mut slots = KDF_SLOTS.lock_recover();
+        if caller.is_some() && slots.contains(&Some(caller)) {
+            return None;
+        }
+        let free = slots.iter().position(Option::is_none)?;
+        slots[free] = Some(caller);
+        Some(Self(free))
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Saturation and mismatch are kept apart; folding saturation into failure would tell a legitimate
-/// user their password is wrong because of someone else's load.
-pub(crate) enum VerifyResult {
-    Match,
-    Mismatch,
-    /// No KDF slot free; cannot check right now.
-    Busy,
-}
-
-impl Drop for KdfGuard {
+impl Drop for KdfSlot {
     fn drop(&mut self) {
-        ACTIVE_KDF.fetch_sub(1, Ordering::AcqRel);
+        KDF_SLOTS.lock_recover()[self.0] = None;
     }
 }
 
@@ -107,13 +101,13 @@ impl std::fmt::Display for PasswordError {
 /// caller, one forgotten check would store a hash nobody can sign in with. Shares the verification
 /// concurrency cap, since creating the first account is reachable before authentication.
 pub fn hash_password(pw: &str) -> Result<String, PasswordError> {
-    hash_password_with_acquire(pw, KdfGuard::acquire)
+    hash_password_with_acquire(pw, || KdfSlot::acquire(None))
 }
 
 /// `acquire` is replaced in tests to simulate saturation.
 fn hash_password_with_acquire(
     pw: &str,
-    acquire: impl FnOnce() -> Option<KdfGuard>,
+    acquire: impl FnOnce() -> Option<KdfSlot>,
 ) -> Result<String, PasswordError> {
     check_new_password(pw)?;
     let _guard = acquire().ok_or(PasswordError::Busy)?;
@@ -141,57 +135,41 @@ fn derive_password_hash(pw: &str) -> String {
     )
 }
 
-/// Checks that the stored iteration count is in range first; the comparison is constant-time.
-/// `acquire` is replaced in tests to simulate saturation.
-fn verify_password_with_acquire(
-    pw: &str,
-    stored: &str,
-    acquire: impl FnOnce() -> Option<KdfGuard>,
-) -> VerifyResult {
+/// Runs in the caller's `_slot`, so the check stays within the cap. Checks that the stored
+/// iteration count is in range first; the comparison is constant-time. With no stored hash, for a
+/// name that is not an account, it still derives one, so the answer takes as long.
+pub(crate) fn verify_password(_slot: &KdfSlot, pw: &str, stored: Option<&str>) -> bool {
+    let Some(stored) = stored else {
+        let mut dk = [0u8; HLEN];
+        pbkdf2(pw.as_bytes(), &[0; SALT_LEN], DEFAULT_ITERS, &mut dk);
+        std::hint::black_box(dk);
+        return false;
+    };
     let mut parts = stored.split('$');
     if parts.next() != Some("pbkdf2-sha256") {
-        return VerifyResult::Mismatch;
+        return false;
     }
     let iters: u32 = match parts.next().and_then(|s| s.parse().ok()) {
         Some(i) if (MIN_ITERS..=MAX_ITERS).contains(&i) => i,
-        _ => return VerifyResult::Mismatch,
+        _ => return false,
     };
     let salt_hex = match parts.next() {
         Some(value) if value.len() == SALT_LEN * 2 => value,
-        _ => return VerifyResult::Mismatch,
+        _ => return false,
     };
     let expect_hex = match parts.next() {
         Some(value) if value.len() == HLEN * 2 => value,
-        _ => return VerifyResult::Mismatch,
+        _ => return false,
     };
     if parts.next().is_some() {
-        return VerifyResult::Mismatch;
+        return false;
     }
-    let Some(salt) = from_hex(salt_hex) else {
-        return VerifyResult::Mismatch;
-    };
-    let Some(expect) = from_hex(expect_hex) else {
-        return VerifyResult::Mismatch;
-    };
-    let Some(_guard) = acquire() else {
-        return VerifyResult::Busy;
+    let (Some(salt), Some(expect)) = (from_hex(salt_hex), from_hex(expect_hex)) else {
+        return false;
     };
     let mut dk = [0u8; HLEN];
     pbkdf2(pw.as_bytes(), &salt, iters, &mut dk);
-    if ct_eq(&dk, &expect) {
-        VerifyResult::Match
-    } else {
-        VerifyResult::Mismatch
-    }
-}
-
-pub(crate) fn verify_password_result(pw: &str, stored: &str) -> VerifyResult {
-    verify_password_with_acquire(pw, stored, KdfGuard::acquire)
-}
-
-/// Saturation counts as false.
-pub fn verify_password(pw: &str, stored: &str) -> bool {
-    verify_password_result(pw, stored) == VerifyResult::Match
+    ct_eq(&dk, &expect)
 }
 
 /// From the RNG, so it cannot be predicted.
@@ -215,26 +193,19 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// Retries past saturation until a real verdict. KDF slots are process-wide and shared with
-    /// other tests that sign in during the same run; a single call would measure contention, not
-    /// the verdict.
-    fn verify_result_eventually(pw: &str, stored: &str) -> VerifyResult {
+    /// KDF slots are process-wide and shared with other tests that sign in during the same run, so
+    /// a single attempt would measure contention, not the code under test.
+    fn acquire_eventually(caller: Option<[u8; 32]>) -> KdfSlot {
         loop {
-            match verify_password_with_acquire(pw, stored, KdfGuard::acquire) {
-                VerifyResult::Busy => std::thread::yield_now(),
-                other => return other,
+            match KdfSlot::acquire(caller) {
+                Some(slot) => return slot,
+                None => std::thread::yield_now(),
             }
         }
     }
 
     fn verify_password_eventually(pw: &str, stored: &str) -> bool {
-        loop {
-            match verify_password_result(pw, stored) {
-                VerifyResult::Busy => std::thread::yield_now(),
-                VerifyResult::Match => return true,
-                VerifyResult::Mismatch => return false,
-            }
-        }
+        verify_password(&acquire_eventually(None), pw, Some(stored))
     }
 
     fn hash_password_eventually(pw: &str) -> Result<String, PasswordError> {
@@ -300,9 +271,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed() {
-        assert!(!verify_password("x", "not-a-hash"));
-        assert!(!verify_password("x", "pbkdf2-sha256$abc$00$00"));
-        assert!(!verify_password("x", "pbkdf2-sha256$1000$zz$00"));
+        assert!(!verify_password_eventually("x", "not-a-hash"));
+        assert!(!verify_password_eventually("x", "pbkdf2-sha256$abc$00$00"));
+        assert!(!verify_password_eventually("x", "pbkdf2-sha256$1000$zz$00"));
     }
 
     #[test]
@@ -319,22 +290,25 @@ mod tests {
     #[test]
     /// A tampered value must not burn CPU.
     fn rejects_unbounded_work_parameters() {
-        assert!(!verify_password("x", "pbkdf2-sha256$4294967295$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"));
-        assert!(!verify_password("x", "pbkdf2-sha256$100000$00$00"));
+        assert!(!verify_password_eventually("x", "pbkdf2-sha256$4294967295$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"));
+        assert!(!verify_password_eventually(
+            "x",
+            "pbkdf2-sha256$100000$00$00"
+        ));
         let huge = format!("pbkdf2-sha256$100000${}${}", "00".repeat(1024), "$00");
-        assert!(!verify_password("x", &huge));
+        assert!(!verify_password_eventually("x", &huge));
     }
 
     #[test]
-    fn reports_kdf_saturation_separately_from_a_wrong_password() {
-        let hash = derive_password_hash("correct");
-        assert_eq!(
-            verify_password_with_acquire("correct", &hash, || None),
-            VerifyResult::Busy
+    /// Otherwise one caller sending wrong passwords back to back keeps every other check waiting.
+    fn a_caller_holds_one_kdf_slot_at_a_time() {
+        let caller = Some([7; 32]);
+        let held = acquire_eventually(caller);
+        assert!(
+            KdfSlot::acquire(caller).is_none(),
+            "한 호출자가 KDF 슬롯을 둘 이상 잡으면 안 됩니다"
         );
-        assert_eq!(
-            verify_result_eventually("wrong", &hash),
-            VerifyResult::Mismatch
-        );
+        drop(held);
+        drop(acquire_eventually(caller));
     }
 }

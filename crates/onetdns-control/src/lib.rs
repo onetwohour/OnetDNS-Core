@@ -10,13 +10,13 @@ pub mod querylog;
 pub use api::{
     adopt_credential_key, clear_acme_http01, credential_key, serve_https_listener, serve_listener,
     set_acme_http01, ApiResponse, AppState, AuditLog, Auth, CertificateSource, ChangeError,
-    ClusterWrite, Controls, FilterApply, HandoffSignals, ListCounts, ProxyPolicy, Role,
-    SessionStore, SharedWeb, UserCred,
+    ClusterWrite, Controls, FilterApply, HandoffSignals, ListCounts, PasswordGuesses, ProxyPolicy,
+    Role, SessionStore, SharedWeb, UserCred,
 };
 pub use dnstap::{DnstapProtocol, DnstapWriter};
 pub use metrics::{
     channel, Action, AnonymizePrefixes, Metrics, MetricsSnapshot, PendingResponse, PersistOpts,
     QueryEvent, QueryName, Recorder, RecorderOpts, RequestTimer, Stats, StoreOpts, TopLists,
 };
-pub use password::{hash_password, verify_password, PasswordError, MIN_PASSWORD_CHARS};
+pub use password::{hash_password, PasswordError, MIN_PASSWORD_CHARS};
 pub use querylog::{flag, Answers, EventDiag, Rcode};

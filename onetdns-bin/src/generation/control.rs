@@ -50,7 +50,8 @@ impl ServeShared {
         }
         let auth = onetdns_control::Auth::new(admin, cfg.control_readonly_tokens.clone())
             .with_users(build_user_creds(cfg).map_err(|error| crate::anyhow!(error))?)
-            .with_sessions(self.sessions.clone());
+            .with_sessions(self.sessions.clone())
+            .with_password_guesses(self.password_guesses.clone());
         let audit = self
             .audit
             .lock_recover()

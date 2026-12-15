@@ -1,9 +1,11 @@
 use super::*;
 use std::sync::Arc;
 
+use crate::api::auth::{Auth, Role, UserCred};
 use crate::api::controls::Controls;
 use crate::api::testing::{
-    call, exchange, exchange_bytes, production_source, raw_control_request, test_state,
+    call, exchange, exchange_bytes, hash_eventually, login_eventually, production_source,
+    raw_control_request, test_state,
 };
 
 #[test]
@@ -465,6 +467,44 @@ fn rbac_readonly_can_get_but_not_mutate() {
     );
     let (code, _) = call(&st, "POST", "/v1/block", "ro", "{\"domain\":\"x.com\"}");
     assert_eq!(code, 403, "readonly POST 금지");
+}
+
+#[test]
+/// Otherwise someone holding a session could guess the password through a password change.
+fn a_wrong_current_password_counts_as_a_wrong_password() {
+    let mut st = test_state("adm", "ro");
+    st.auth = Arc::new(Auth::new(vec![], vec![]).with_users(vec![UserCred {
+        name: "alice".into(),
+        hash: hash_eventually("correct horse battery").into(),
+        role: Role::Admin,
+    }]));
+    let Ok((session, _, _)) = login_eventually(&st.auth, "alice", "correct horse battery") else {
+        panic!("login ok");
+    };
+    let body =
+        "{\"current_password\":\"a wrong password\",\"new_password\":\"a brand new passphrase\"}";
+    let status = loop {
+        let (status, _, _) = route(
+            "POST",
+            "/v1/password",
+            "",
+            &session,
+            body,
+            &Caller::direct(None),
+            &st,
+        );
+        // Another test checking a password from loopback holds this network's KDF slot.
+        if status_code(status) != 503 {
+            break status_code(status);
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(status, 403);
+    assert_eq!(
+        st.auth.wrong_passwords("alice"),
+        1,
+        "비밀번호 변경에서 틀린 현재 비밀번호를 세지 않았습니다"
+    );
 }
 
 #[test]
