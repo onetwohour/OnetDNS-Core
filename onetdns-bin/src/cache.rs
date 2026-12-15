@@ -8,7 +8,6 @@
 
 mod answer;
 mod entry;
-mod flight;
 mod handle;
 mod key;
 mod layer;

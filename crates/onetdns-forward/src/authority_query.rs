@@ -7,11 +7,12 @@ use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::flight::{FlightLeader, Follower, Joined};
 use onetdns_core::poll::{AsSocket, Bell, Interest};
-use onetdns_core::Hashed;
 use onetdns_proto::Message;
 
 use crate::authority::{
@@ -20,10 +21,7 @@ use crate::authority::{
 };
 use crate::connect::outgoing_bind;
 use crate::deadline::deadline_after;
-use crate::flight::{
-    acquire_authority_flight, close_authority_flight, settle_authority_flight, AuthorityFlight,
-    AuthorityQueryKey,
-};
+use crate::flight::{authority_flights, AuthorityQueryKey};
 use crate::opportunistic::{DoqExchange, Encryption};
 use crate::tcp_query::{tcp_exchange, TcpExchange};
 use crate::udp::{
@@ -60,11 +58,11 @@ enum Leg {
     /// Asked over TCP or DoQ, or over TCP again after a truncated answer; also on this thread.
     Conn(ConnLeg),
 
-    /// Filled by another thread. `following`: counted among the flight's waiters.
-    Shared {
-        flight: Arc<AuthorityFlight>,
-        following: bool,
-    },
+    /// The same query another thread already sent; its answer rings this thread's bell.
+    Following(Follower<Result<Message, ForwardError>>),
+
+    /// Asked on a thread of its own (DoT), which sends the answer here and rings this thread's bell.
+    Thread(Receiver<Result<Message, ForwardError>>),
 
     Ready(Result<Message, ForwardError>),
 
@@ -93,7 +91,7 @@ enum ConnExchange {
 }
 
 /// The single-flight entry an exchange leads.
-type Led = (Hashed<AuthorityQueryKey>, Arc<AuthorityFlight>);
+type Led = FlightLeader<'static, AuthorityQueryKey, Result<Message, ForwardError>>;
 
 enum Read {
     Answer(Message),
@@ -161,10 +159,15 @@ impl AuthorityQuery {
                 None if expired => Err(ForwardError::Timeout),
                 None => return None,
             },
-            Leg::Shared { flight, .. } => match flight.result() {
+            Leg::Following(follower) => match follower.result() {
                 Some(result) => result,
                 None if expired => Err(ForwardError::Timeout),
                 None => return None,
+            },
+            Leg::Thread(answer) => match answer.try_recv() {
+                Ok(result) => result,
+                Err(_) if expired => Err(ForwardError::Timeout),
+                Err(_) => return None,
             },
             Leg::Ready(_) => {
                 let Leg::Ready(result) = std::mem::replace(&mut self.leg, Leg::Done) else {
@@ -177,8 +180,7 @@ impl AuthorityQuery {
         match std::mem::replace(&mut self.leg, Leg::Done) {
             Leg::Udp(leg) => leg.close(&result),
             Leg::Conn(leg) => leg.close(&result),
-            Leg::Shared { flight, following } => leave(&flight, following),
-            Leg::Ready(_) | Leg::Done => {}
+            Leg::Following(_) | Leg::Thread(_) | Leg::Ready(_) | Leg::Done => {}
         }
         Some(conform_authority_answer(&self.request, self.policy, result))
     }
@@ -207,8 +209,7 @@ impl Drop for AuthorityQuery {
         match std::mem::replace(&mut self.leg, Leg::Done) {
             Leg::Udp(leg) => leg.abandon(self.request.clone(), self.server, self.deadline),
             Leg::Conn(leg) => leg.abandon(self.request.clone()),
-            Leg::Shared { flight, following } => leave(&flight, following),
-            Leg::Ready(_) | Leg::Done => {}
+            Leg::Following(_) | Leg::Thread(_) | Leg::Ready(_) | Leg::Done => {}
         }
     }
 }
@@ -228,20 +229,15 @@ fn start_here(
     let normalize = policy != CasePolicy::Exact;
     let key = AuthorityQueryKey::for_flight(server, transport, &wire, request, normalize);
     let mut flight = None;
-    if let Some(key) = key {
-        match acquire_authority_flight(&key) {
-            Some((existing, false)) => {
-                if wake_addr().is_some_and(|wake| existing.watch(wake)) {
-                    return Leg::Shared {
-                        flight: existing,
-                        following: true,
-                    };
-                }
-                existing.stop_waiting();
+    match key.map(|key| authority_flights().join(key)) {
+        Some(Joined::Follower(mut follower)) => {
+            if let Some(bell) = wake_addr() {
+                follower.watch(bell);
+                return Leg::Following(follower);
             }
-            Some((led, true)) => flight = Some((key, led)),
-            None => {}
         }
+        Some(Joined::Leader(led)) => flight = Some(led),
+        Some(Joined::Alone) | None => {}
     }
 
     let wire_id = next_id();
@@ -297,8 +293,8 @@ fn start_tcp(
 
 fn failed(flight: Option<Led>, error: ForwardError) -> Leg {
     let result = Err(error);
-    if let Some((key, flight)) = flight {
-        settle_authority_flight(&key, &flight, &result);
+    if let Some(led) = flight {
+        led.finish(&result);
     }
     Leg::Ready(result)
 }
@@ -343,17 +339,16 @@ fn start_on_thread(
     merge_case: bool,
     cap: (&'static AtomicUsize, usize),
 ) -> Leg {
-    let flight = Arc::new(AuthorityFlight::new());
-    if let Some(wake) = wake_addr() {
-        flight.watch(wake);
-    }
-    let exchange = {
-        let flight = flight.clone();
-        let request = request.clone();
-        move || {
-            flight.complete(query_server_over(
-                server, &request, timeout, transport, merge_case,
-            ))
+    let (answer, answered) = sync_channel(1);
+    let bell = wake_addr();
+    let request = request.clone();
+    let exchange = move || {
+        let result = query_server_over(server, &request, timeout, transport, merge_case);
+        // A query dropped meanwhile is not waiting for the bell.
+        if answer.send(result).is_ok() {
+            if let Some(bell) = bell {
+                onetdns_core::poll::ring(bell);
+            }
         }
     };
     if !spawn_exchange(cap.0, cap.1, exchange) {
@@ -361,10 +356,7 @@ fn start_on_thread(
             "Too many encrypted exchanges in flight".into(),
         )));
     }
-    Leg::Shared {
-        flight,
-        following: false,
-    }
+    Leg::Thread(answered)
 }
 
 impl UdpLeg {
@@ -417,8 +409,8 @@ impl UdpLeg {
         } else {
             discard_pooled_udp_socket(self.bind, self.socket);
         }
-        if let Some((key, flight)) = &self.flight {
-            settle_authority_flight(key, flight, result);
+        if let Some(led) = self.flight {
+            led.finish(result);
         }
     }
 
@@ -459,8 +451,8 @@ impl UdpLeg {
 impl ConnLeg {
     fn close(self, result: &Result<Message, ForwardError>) {
         self.exchange.close(result);
-        if let Some((key, flight)) = &self.flight {
-            settle_authority_flight(key, flight, result);
+        if let Some(led) = self.flight {
+            led.finish(result);
         }
     }
 
@@ -507,34 +499,19 @@ impl ConnExchange {
     }
 }
 
-/// Stops later queries from joining `led`, and finishes the exchange on a thread for those that
-/// already did.
+/// Closes `led` to later queries, which would otherwise join an exchange its caller gave up on, and
+/// finishes the exchange on a thread of its own for the queries that already follow it.
 fn hand_off(
     led: Option<Led>,
     finish: impl FnOnce() -> Result<Message, ForwardError> + Send + 'static,
 ) {
-    let Some((key, flight)) = led else {
+    let Some(led) = led.and_then(FlightLeader::close) else {
         return;
     };
-    close_authority_flight(&key);
-    if !flight.has_waiters() {
-        return;
-    }
-    let waiting = flight.clone();
-    if !spawn_exchange(&EXCHANGE_THREADS, MAX_EXCHANGE_THREADS, move || {
-        flight.complete(finish())
-    }) {
-        waiting.complete(Err(ForwardError::Timeout));
-    }
-}
-
-fn leave(flight: &AuthorityFlight, following: bool) {
-    if let Some(wake) = current_wake() {
-        flight.unwatch(wake);
-    }
-    if following {
-        flight.stop_waiting();
-    }
+    // Past the thread cap the leader drops unfinished, which fails its followers.
+    spawn_exchange(&EXCHANGE_THREADS, MAX_EXCHANGE_THREADS, move || {
+        led.finish(&finish());
+    });
 }
 
 /// Waits until one of `queries` may have moved on, or until `until`; `poll` each afterwards.
@@ -545,7 +522,7 @@ pub fn wait_any<'a>(queries: impl Iterator<Item = &'a AuthorityQuery> + Clone, u
         match &query.leg {
             Leg::Udp(_) => {}
             Leg::Conn(leg) => until = until.min(leg.exchange.wake_by()),
-            Leg::Shared { .. } => shared = true,
+            Leg::Following(_) | Leg::Thread(_) => shared = true,
             Leg::Ready(_) | Leg::Done => return,
         }
     }
@@ -587,12 +564,6 @@ fn wake_addr() -> Option<SocketAddr> {
         }
         wake.as_ref().map(Bell::addr)
     })
-}
-
-fn current_wake() -> Option<SocketAddr> {
-    WAKE.try_with(|wake| wake.borrow().as_ref().map(Bell::addr))
-        .ok()
-        .flatten()
 }
 
 #[cfg(test)]

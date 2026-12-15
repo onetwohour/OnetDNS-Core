@@ -1,15 +1,21 @@
 //! The resolver layer: answers from the cache, and one upstream query for identical misses.
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use onetdns_core::flight::{FlightTable, Joined};
 use onetdns_proto::Message;
 
 use super::answer::{retarget, servfail};
-use super::flight::{FlightTable, Joined, CLIENT_FLIGHT_TIMEOUT};
 use super::handle::CacheHandle;
 use super::key::{FlightKey, NormalizedRequestKey};
 use super::store::NativeCache;
 use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
+
+/// Followers still waiting after this answer SERVFAIL.
+const CLIENT_FLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Past it, queries go upstream without coalescing.
+const MAX_CLIENT_FLIGHTS: usize = 4_096;
 
 /// Caches answers and coalesces identical queries.
 pub struct CacheLayer {
@@ -17,7 +23,7 @@ pub struct CacheLayer {
     cache: Arc<NativeCache>,
     positive_enabled: bool,
     recorder: Option<onetdns_control::Recorder>,
-    flights: FlightTable,
+    flights: FlightTable<FlightKey, Result<Message, ResolveFailure>>,
 }
 
 impl CacheLayer {
@@ -38,7 +44,8 @@ impl CacheLayer {
             )),
             positive_enabled: true,
             recorder: None,
-            flights: FlightTable::new(),
+            // A leader that panics fails its followers as a failed resolution would.
+            flights: FlightTable::new(MAX_CLIENT_FLIGHTS, || Err(ResolveFailure::Permanent(None))),
         }
     }
 

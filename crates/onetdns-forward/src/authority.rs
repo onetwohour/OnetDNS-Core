@@ -4,9 +4,10 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use onetdns_core::flight::Joined;
 use onetdns_proto::Message;
 
-use crate::flight::{acquire_authority_flight, settle_authority_flight, AuthorityQueryKey};
+use crate::flight::{authority_flights, AuthorityQueryKey};
 use crate::opportunistic::{self, Encryption};
 use crate::source::note_response_addr;
 use crate::tcp_query::tcp_exchange;
@@ -116,36 +117,35 @@ fn query_server_with_case_policy(
     let wire = request
         .try_encode()
         .map_err(|_| ForwardError::BadResponse)?;
-    let key = AuthorityQueryKey::for_flight(server, transport, &wire, request, normalize_key_case);
-    let Some(key) = key else {
-        return query_server_uncollapsed(
-            server,
-            request,
-            timeout,
-            exact_wire_echo,
-            wire,
-            transport,
-        );
-    };
-
-    let Some((flight, leader)) = acquire_authority_flight(&key) else {
-        return query_server_uncollapsed(
-            server,
-            request,
-            timeout,
-            exact_wire_echo,
-            wire,
-            transport,
-        );
-    };
-
-    let result = if leader {
-        let result =
-            query_server_uncollapsed(server, request, timeout, exact_wire_echo, wire, transport);
-        settle_authority_flight(&key, &flight, &result);
-        result
-    } else {
-        flight.wait(timeout)
+    let joined =
+        AuthorityQueryKey::for_flight(server, transport, &wire, request, normalize_key_case)
+            .map(|key| authority_flights().join(key));
+    let result = match joined {
+        Some(Joined::Leader(leader)) => {
+            let result = query_server_uncollapsed(
+                server,
+                request,
+                timeout,
+                exact_wire_echo,
+                wire,
+                transport,
+            );
+            leader.finish(&result);
+            result
+        }
+        Some(Joined::Follower(follower)) => {
+            follower.wait(timeout).unwrap_or(Err(ForwardError::Timeout))
+        }
+        Some(Joined::Alone) | None => {
+            return query_server_uncollapsed(
+                server,
+                request,
+                timeout,
+                exact_wire_echo,
+                wire,
+                transport,
+            );
+        }
     };
 
     let result = conform_authority_answer(request, policy, result);

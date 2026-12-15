@@ -10,7 +10,7 @@ use onetdns_proto::{Message, Name, RData, RecordType};
 use crate::authority::{query_server_over, AuthorityTransport};
 use crate::authority_query::{wait_any, AuthorityQuery};
 use crate::connect::outgoing_bind;
-use crate::flight::flight_has_waiters;
+use crate::flight::flight_followed;
 use crate::opportunistic::Encryption;
 use crate::testing::{
     answer_for, mock_udp, query, spawn_tcp_answerer, spawn_udp_tcp_upstream, wait_until,
@@ -200,7 +200,7 @@ fn a_dropped_query_others_joined_is_finished_for_them() {
             )
         })
     };
-    assert!(wait_until(Duration::from_secs(5), || flight_has_waiters(
+    assert!(wait_until(Duration::from_secs(5), || flight_followed(
         server
     )));
     drop(leader);
@@ -403,7 +403,7 @@ fn a_dropped_tcp_query_others_joined_is_finished_for_them() {
             )
         })
     };
-    assert!(wait_until(Duration::from_secs(5), || flight_has_waiters(
+    assert!(wait_until(Duration::from_secs(5), || flight_followed(
         server
     )));
     drop(leader);

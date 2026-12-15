@@ -9,6 +9,7 @@ mod base32hex;
 /// Bounded caches.
 pub mod bounded_map;
 pub mod client;
+pub mod flight;
 pub mod fs;
 #[cfg(feature = "fuzz")]
 pub mod fuzz;
