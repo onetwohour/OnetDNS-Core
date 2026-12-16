@@ -300,9 +300,9 @@ fn write_char_string(w: &mut Writer, s: &[u8]) {
 }
 
 /// Obsolete types whose RDATA can carry compressed names that this server does not interpret (MD,
-/// MF, MB, MG, MR, MINFO, RP, AFSDB, RT, SIG, PX, NXT). Kept as raw bytes and written into another
-/// message, their compression pointers would aim at the wrong place and alter names, so parsing
-/// refuses them.
+/// MF, MB, MG, MR, MINFO, RP, AFSDB, RT, NSAP-PTR, PX, NXT, KX). Kept as raw bytes and written into
+/// another message, their compression pointers would aim at the wrong place and alter names, so
+/// parsing refuses them.
 fn is_unsupported_name_bearing(rtype: RecordType) -> bool {
     matches!(
         rtype.0,
@@ -480,8 +480,34 @@ impl RData {
     /// parsing cannot read past its own record.
     ///
     /// Obsolete name-bearing types are an error; other unknown types are kept as Unknown.
-    #[expect(clippy::too_many_lines)]
     pub fn parse(rtype: RecordType, r: &mut Reader, rdlen: usize) -> Result<RData, ProtoError> {
+        Self::parse_with(rtype, r, rdlen, Name::parse)
+    }
+
+    /// RDATA outside any message, such as the RFC 3597 generic form in a zone file. A compression
+    /// pointer has nothing to point into there, so names may not use one, and the bytes must end
+    /// where the RDATA does. The obsolete name-bearing types stay bytes: only a message compresses
+    /// their names.
+    pub fn from_uncompressed_wire(rtype: RecordType, bytes: &[u8]) -> Result<RData, ProtoError> {
+        if is_unsupported_name_bearing(rtype) {
+            return Ok(RData::Unknown(rtype.0, bytes.to_vec()));
+        }
+        let mut r = Reader::new(bytes);
+        let rdata = Self::parse_with(rtype, &mut r, bytes.len(), Name::parse_uncompressed)?;
+        if r.remaining() != 0 {
+            return Err(ProtoError::Message("RDATA length does not match".into()));
+        }
+        Ok(rdata)
+    }
+
+    /// `name` reads every domain name in the RDATA.
+    #[expect(clippy::too_many_lines)]
+    fn parse_with(
+        rtype: RecordType,
+        r: &mut Reader,
+        rdlen: usize,
+        name: impl Fn(&mut Reader) -> Result<Name, ProtoError>,
+    ) -> Result<RData, ProtoError> {
         Ok(match rtype {
             RecordType::A => {
                 let b = r.bytes(4)?;
@@ -493,13 +519,13 @@ impl RData {
                 a.copy_from_slice(b);
                 RData::Aaaa(Ipv6Addr::from(a))
             }
-            RecordType::NS => RData::Ns(Name::parse(r)?),
-            RecordType::CNAME => RData::Cname(Name::parse(r)?),
-            RecordType::DNAME => RData::Dname(Name::parse(r)?),
-            RecordType::PTR => RData::Ptr(Name::parse(r)?),
+            RecordType::NS => RData::Ns(name(r)?),
+            RecordType::CNAME => RData::Cname(name(r)?),
+            RecordType::DNAME => RData::Dname(name(r)?),
+            RecordType::PTR => RData::Ptr(name(r)?),
             RecordType::MX => RData::Mx {
                 preference: r.u16()?,
-                exchange: Name::parse(r)?,
+                exchange: name(r)?,
             },
             RecordType::TXT => {
                 let end = r.pos + rdlen;
@@ -511,8 +537,8 @@ impl RData {
                 RData::Txt(chunks)
             }
             RecordType::SOA => RData::Soa(Box::new(Soa {
-                mname: Name::parse(r)?,
-                rname: Name::parse(r)?,
+                mname: name(r)?,
+                rname: name(r)?,
                 serial: r.u32()?,
                 refresh: r.u32()?,
                 retry: r.u32()?,
@@ -523,7 +549,7 @@ impl RData {
                 priority: r.u16()?,
                 weight: r.u16()?,
                 port: r.u16()?,
-                target: Name::parse(r)?,
+                target: name(r)?,
             },
             RecordType::CAA => {
                 let flags = r.u8()?;
@@ -561,7 +587,7 @@ impl RData {
                 let flags = read_char_string(r)?;
                 let services = read_char_string(r)?;
                 let regexp = read_char_string(r)?;
-                let replacement = Name::parse(r)?;
+                let replacement = name(r)?;
                 RData::Naptr(Box::new(Naptr {
                     order,
                     preference,
@@ -1101,6 +1127,33 @@ mod typed_rdata_tests {
         reversed.extend_from_slice(&[0, 3, 0, 2, 1, 187]);
         reversed.extend_from_slice(&[0, 1, 0, 2, 1, b'h']);
         assert!(Record::parse(&mut Reader::new(&reversed)).is_err());
+    }
+
+    #[test]
+    /// Outside a message a pointer aims into nothing, so bytes a message would follow are refused.
+    /// Only a message compresses the names of the obsolete name-bearing types, so alone they stay.
+    fn rdata_outside_a_message_takes_no_compression_pointer() {
+        let pointer = [0, 10, 0xc0, 0x00];
+        let in_message = RData::parse(RecordType::MX, &mut Reader::new(&pointer), pointer.len());
+        assert!(in_message.is_ok(), "a message follows it: {in_message:?}");
+        let alone = RData::from_uncompressed_wire(RecordType::MX, &pointer);
+        assert!(alone.is_err(), "nothing to point into: {alone:?}");
+
+        assert_eq!(
+            RData::from_uncompressed_wire(RecordType::MX, &[0, 10, 1, b'm', 0]),
+            Ok(RData::Mx {
+                preference: 10,
+                exchange: Name::from_str("m.").unwrap(),
+            })
+        );
+        assert!(
+            RData::from_uncompressed_wire(RecordType::A, &[192, 0, 2, 1, 0]).is_err(),
+            "a byte past the RDATA must be refused"
+        );
+        assert_eq!(
+            RData::from_uncompressed_wire(RecordType(17), &[0xc0, 0x00]),
+            Ok(RData::Unknown(17, vec![0xc0, 0x00]))
+        );
     }
 
     #[test]

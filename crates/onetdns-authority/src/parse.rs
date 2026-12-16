@@ -7,7 +7,7 @@
 
 use onetdns_core::from_hex;
 use onetdns_proto::master_file::for_each_logical_line;
-use onetdns_proto::{Name, RData, Record, RecordType, Soa};
+use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
 
 use crate::budget::ZONE_RECORDS;
 use crate::Zone;
@@ -114,9 +114,12 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
 /// RFC 8976 allows nothing shorter; a shorter value proves nothing about zone integrity.
 const ZONEMD_MIN_DIGEST: usize = 12;
 
-/// Known types are parsed into structure; unknown types are taken in generic form as uninterpreted
-/// bytes. Everything goes through validate at the end: a value that parses but violates the spec
-/// would otherwise surface only when encoding a response.
+/// The token that starts RDATA written in the RFC 3597 generic form.
+const GENERIC: &str = r"\#";
+
+/// Known types are parsed into structure, whichever form they are written in; unknown types are
+/// taken in generic form as uninterpreted bytes. Everything goes through validate at the end: a
+/// value that parses but violates the spec would otherwise surface only when encoding a response.
 fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, String> {
     let f = Fields {
         rtype,
@@ -124,6 +127,7 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
         origin,
     };
     let rd = match rtype.to_ascii_uppercase().as_str() {
+        _ if toks.first().is_some_and(|tok| tok == GENERIC) => generic(&f)?,
         "A" => {
             let ([address], _) = f.split()?;
             RData::A(
@@ -178,7 +182,12 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
         "DS" => RData::Unknown(43, ds(&f)?),
         "CDS" => RData::Unknown(59, ds(&f)?),
         "ZONEMD" => RData::Unknown(63, zonemd(&f)?),
-        other => generic(&f, other)?,
+        other => {
+            return Err(match RecordType::from_name(other) {
+                Some(_) => format!("{rtype} records must use the RFC 3597 \\# format"),
+                None => format!("Unsupported record type: {other}"),
+            })
+        }
     };
     rd.validate()
         .map_err(|error| format!("Invalid {rtype} RDATA: {error}"))?;
@@ -438,17 +447,15 @@ fn zonemd(f: &Fields) -> Result<Vec<u8>, String> {
     Ok(wire)
 }
 
-/// RFC 3597 form, `\# <length> <hex>`, for a type whose own form this parser does not read.
-fn generic(f: &Fields, upper: &str) -> Result<RData, String> {
-    let Some(RecordType(code)) = RecordType::from_name(upper) else {
-        return Err(format!("Unsupported record type: {upper}"));
-    };
-    if f.toks.first().map(String::as_str) != Some("\\#") {
+/// RFC 3597 form, `\# <length> <hex>`. Any type may be written this way; one this server knows is
+/// read as that type, as RFC 3597 requires.
+fn generic(f: &Fields) -> Result<RData, String> {
+    let Some(rtype) = RecordType::from_name(f.rtype) else {
         return Err(format!(
-            "{} records must use the RFC 3597 \\# format",
-            f.rtype
+            "Unsupported record type: {}",
+            f.rtype.to_ascii_uppercase()
         ));
-    }
+    };
     let ([_, len], hex) = f.split()?;
     let len: usize = len.parse().map_err(|_| "Invalid \\# length".to_string())?;
     let bytes = from_hex(&hex.concat()).ok_or("Invalid RFC 3597 hex data")?;
@@ -458,7 +465,10 @@ fn generic(f: &Fields, upper: &str) -> Result<RData, String> {
             bytes.len()
         ));
     }
-    Ok(RData::Unknown(code, bytes))
+    RData::from_uncompressed_wire(rtype, &bytes).map_err(|error| match error {
+        ProtoError::Eof => f.incomplete(),
+        error => format!("Invalid {} RDATA: {error}", f.rtype),
+    })
 }
 
 /// @ is the origin, a trailing dot means absolute, and anything else gets the origin appended.
@@ -536,7 +546,7 @@ fn tokenize(s: &str) -> Vec<String> {
             _ if in_q => cur.push(c),
             _ if c.is_whitespace() => {
                 if !cur.is_empty() || quoted {
-                    toks.push(std::mem::take(&mut cur));
+                    toks.push(token(std::mem::take(&mut cur), quoted));
                     quoted = false;
                 }
             }
@@ -544,9 +554,17 @@ fn tokenize(s: &str) -> Vec<String> {
         }
     }
     if !cur.is_empty() || quoted {
-        toks.push(cur);
+        toks.push(token(cur, quoted));
     }
     toks
+}
+
+/// Only an unquoted `\#` starts the generic form; quoted, it is the character `#`.
+fn token(text: String, quoted: bool) -> String {
+    if quoted && text == GENERIC {
+        return "#".to_string();
+    }
+    text
 }
 
 /// RFC 4034 type bitmap for NSEC and NSEC3: windows by the type's high byte, each written only up
@@ -842,6 +860,7 @@ pub(crate) fn unescape_char_string(tok: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     /// An editor's BOM must not swallow the first record.
     #[test]
@@ -976,6 +995,62 @@ mod tests {
             let toks = tokenize(line);
             let _ = parse_rdata(line.split(' ').next().unwrap(), &toks[1..], &origin);
         }
+    }
+
+    /// Kept as bytes, an SOA would leave its zone without one and a CNAME would not be followed.
+    #[test]
+    fn known_types_in_the_generic_form_read_as_their_type() {
+        let records = parse_records(
+            concat!(
+                "a A \\# 4 C0000201\n",
+                "b TYPE1 \\# 4 C0000201\n",
+                "c MX \\# 5 000A 016D00\n",
+                "d TXT \\# 4 03616263\n",
+                "e TYPE17 \\# 2 C000\n",
+            ),
+            "example.test.",
+        )
+        .unwrap();
+        let rdata: Vec<_> = records.into_iter().map(|record| record.rdata).collect();
+        assert_eq!(
+            rdata,
+            [
+                RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+                RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+                RData::Mx {
+                    preference: 10,
+                    exchange: Name::from_str("m.").unwrap(),
+                },
+                RData::Txt(vec![b"abc".to_vec()]),
+                RData::Unknown(17, vec![0xc0, 0x00]),
+            ],
+            "이름을 해석하지 않는 RP 같은 옛 타입만 바이트로 남고, 나머지는 자기 타입으로 읽혀야 합니다"
+        );
+    }
+
+    #[test]
+    fn the_generic_form_refuses_what_its_type_cannot_hold() {
+        let origin = Name::from_str("example.test").unwrap();
+        for line in [
+            "A \\# 3 C00002",
+            "A \\# 5 C000020100",
+            "CNAME \\# 2 C000",
+            "MX \\# 4 000A C000",
+        ] {
+            let toks = tokenize(line);
+            let parsed = parse_rdata(line.split(' ').next().unwrap(), &toks[1..], &origin);
+            assert!(parsed.is_err(), "{line} 을 거절해야 합니다: {parsed:?}");
+        }
+    }
+
+    /// Unquoted, `\#` starts the generic form; quoted, it is a string like any other.
+    #[test]
+    fn a_quoted_generic_token_is_text() {
+        let records = parse_records("note TXT \"\\#\" 4\n", "example.test.").unwrap();
+        assert_eq!(
+            records[0].rdata,
+            RData::Txt(vec![b"#".to_vec(), b"4".to_vec()])
+        );
     }
 
     /// Pins each type's token layout in one place.
