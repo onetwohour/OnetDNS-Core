@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +55,23 @@ pub(super) struct Worker {
 }
 
 impl Worker {
+    /// A worker that has not introduced itself yet.
+    fn new(process: Process, channel: Stream) -> Self {
+        Worker {
+            process,
+            channel,
+            reader: FrameReader::default(),
+            open: true,
+            hello: None,
+            answered: false,
+            ready: false,
+            wants_successor: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            follow: false,
+            started: Instant::now(),
+        }
+    }
+
     /// Handles what the worker sent. Fails when it broke the protocol; the caller then ends it.
     fn poll(&mut self) -> Result<(), String> {
         while self.open {
@@ -152,19 +170,7 @@ fn spawn_worker(
     channel
         .set_nonblocking(true)
         .with_context(|| "Could not create the channel to the DNS service process")?;
-    Ok(Worker {
-        process,
-        channel,
-        reader: FrameReader::default(),
-        open: true,
-        hello: None,
-        answered: false,
-        ready: false,
-        wants_successor: false,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        follow: false,
-        started: Instant::now(),
-    })
+    Ok(Worker::new(process, channel))
 }
 
 /// A worker started from the install path to take over from the current one.
@@ -188,6 +194,21 @@ enum Failure {
 struct Ending {
     deadline: Instant,
     killed: bool,
+}
+
+impl Ending {
+    /// Kills the current worker once its time to end has run out.
+    fn kill_late(&mut self, current: &Worker) {
+        if !self.killed && Instant::now() >= self.deadline {
+            onetdns_core::warn!(
+                event = "supervisor.predecessor_killed",
+                pid = current.process.id(),
+                "The previous version did not end after the new one took over; killing it"
+            );
+            current.process.kill();
+            self.killed = true;
+        }
+    }
 }
 
 impl Successor {
@@ -422,29 +443,20 @@ pub fn run_service(
 /// ready or misses its deadline is reverted, a child's update exit starts the swapped executable,
 /// and a successor that took over is handed to the supervisor of its own version where the platform
 /// can exec one.
-#[expect(clippy::too_many_lines)]
 fn supervise(
     config_path: Option<PathBuf>,
     no_web: bool,
     stop: Arc<AtomicBool>,
     starting: &mut dyn FnMut(),
-    mut ready: Option<Box<dyn FnOnce()>>,
+    ready: Option<Box<dyn FnOnce()>>,
 ) -> BoxResult<()> {
     let mut next = sys::adopted()?.map(|(process, channel)| Worker {
-        process,
-        channel,
-        reader: FrameReader::default(),
-        open: true,
-        hello: None,
         answered: true,
         ready: true,
-        wants_successor: false,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        follow: false,
-        started: Instant::now(),
+        ..Worker::new(process, channel)
     });
     // A supervisor that hands a worker down has settled that worker's trial.
-    let mut trial = if next.is_some() {
+    let trial = if next.is_some() {
         None
     } else {
         match crate::update::trial::on_start(starting) {
@@ -473,53 +485,110 @@ fn supervise(
     } else {
         ChildConsole::capture()
     };
-    let console = console.as_ref();
-    let mut policy = RestartPolicy::default();
-    let mut restarts = 0u64;
-    #[cfg(target_os = "linux")]
-    let mut parent_privileges_dropped = run_as.is_none();
-    // Set when a worker exited to start the swapped-in version; its hello puts that version on
-    // trial.
-    let mut after_update = false;
-
-    'workers: loop {
-        if stop.load(Ordering::Acquire) {
+    let mut supervisor = Supervisor {
+        config_path,
+        no_web,
+        stop,
+        program,
+        console,
+        ready,
+        trial,
+        policy: RestartPolicy::default(),
+        restarts: 0,
+        after_update: false,
+        #[cfg(target_os = "linux")]
+        run_as,
+    };
+    loop {
+        if supervisor.stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut child = match next.take() {
+        let child = match next.take() {
             Some(child) => child,
-            None => {
-                let child = spawn_worker(
-                    &sys::worker_image()?,
-                    &program,
-                    config_path.as_deref(),
-                    no_web,
-                    restarts,
-                )?;
-                onetdns_core::info!(
-                    event = "supervisor.child_started",
-                    pid = child.process.id(),
-                    restarts,
-                    "Started the DNS service process"
-                );
-                child
-            }
+            None => supervisor.spawn()?,
         };
+        match supervisor.watch(child)? {
+            Watched::Stopped => return Ok(()),
+            Watched::Reverted => {}
+            Watched::Exited(exit) => {
+                if !supervisor.after_exit(exit)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// What the supervisor carries from one worker to the next.
+struct Supervisor {
+    config_path: Option<PathBuf>,
+    no_web: bool,
+    stop: Arc<AtomicBool>,
+    program: PathBuf,
+    console: Option<ChildConsole>,
+    /// Called once, when a worker is first ready.
+    ready: Option<Box<dyn FnOnce()>>,
+    trial: Option<Trial>,
+    policy: RestartPolicy,
+    restarts: u64,
+    /// Set when a worker exited to start the swapped-in version; its hello puts that version on
+    /// trial.
+    after_update: bool,
+    /// The user to drop to once a worker is ready; taken when the supervisor drops to it.
+    #[cfg(target_os = "linux")]
+    run_as: Option<(String, Option<String>)>,
+}
+
+/// How watching one worker ended.
+enum Watched {
+    /// `stop` was set and the workers are stopped.
+    Stopped,
+    /// The worker was stopped to put the previous version back; the next one starts at once.
+    Reverted,
+    Exited(Exit),
+}
+
+/// What the restart policy weighs of an exited worker.
+struct Exit {
+    status: ExitStatus,
+    ready: bool,
+    runtime: Duration,
+}
+
+impl Supervisor {
+    fn spawn(&self) -> BoxResult<Worker> {
+        let child = spawn_worker(
+            &sys::worker_image()?,
+            &self.program,
+            self.config_path.as_deref(),
+            self.no_web,
+            self.restarts,
+        )?;
+        onetdns_core::info!(
+            event = "supervisor.child_started",
+            pid = child.process.id(),
+            restarts = self.restarts,
+            "Started the DNS service process"
+        );
+        Ok(child)
+    }
+
+    /// Watches `child`, and the successor that takes over from it, until it ends.
+    fn watch(&mut self, mut child: Worker) -> BoxResult<Watched> {
         let mut successor: Option<Successor> = None;
         let mut ending: Option<Ending> = None;
-
-        let status = loop {
-            if stop.load(Ordering::Acquire) {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
                 if let Some(successor) = successor.take() {
-                    terminate_child(&successor.worker, console);
+                    terminate_child(&successor.worker, self.console.as_ref());
                 }
-                terminate_child(&child, console);
-                return Ok(());
+                terminate_child(&child, self.console.as_ref());
+                return Ok(Watched::Stopped);
             }
             match child.poll().and_then(|()| child.answer_run()) {
-                Ok(Some(version)) if after_update => {
-                    after_update = false;
-                    trial = trial_after_update(&version);
+                Ok(Some(version)) if self.after_update => {
+                    self.after_update = false;
+                    self.trial = trial_after_update(&version);
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -537,55 +606,18 @@ fn supervise(
                 }
             }
             if child.ready {
-                if let Some(ready) = ready.take() {
-                    ready();
-                }
-                if let Some(trial) = trial.take() {
-                    trial.commit();
-                }
+                self.settle_ready();
                 #[cfg(target_os = "linux")]
-                if !parent_privileges_dropped {
-                    let (user, group) = run_as.as_ref().expect("run_as is set");
-                    if let Err(error) = crate::os::privdrop::drop_privileges(user, group.as_deref())
-                    {
-                        terminate_child(&child, console);
-                        return Err(crate::anyhow!(format!(
-                            "Stopping the service because the supervisor could not drop privileges: {error}"
-                        )));
-                    }
-                    if let Err(error) =
-                        crate::os::privdrop::executable_still_runnable(Path::new(sys::SELF_IMAGE))
-                    {
-                        terminate_child(&child, console);
-                        return Err(crate::anyhow!(format!(
-                            "Stopping the service because {user} cannot run {} to restart the DNS service process: {error}",
-                            program.display()
-                        )));
-                    }
-                    parent_privileges_dropped = true;
-                    onetdns_core::info!(
-                        event = "supervisor.privdrop_applied",
-                        user,
-                        "Dropped the supervisor's privileges"
-                    );
-                }
+                self.drop_privileges(&child)?;
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if child.follow {
-                    onetdns_core::info!(
-                        event = "supervisor.update_exec",
-                        "Starting the supervisor of the new version"
-                    );
-                    let error = sys::exec_adopting(&child, console);
-                    onetdns_core::error!(event = "supervisor.update_exec_failed", %error, "Could not start the supervisor of the new version; this one goes on supervising the DNS service process");
-                    child.follow = false;
-                }
+                self.hand_down(&mut child);
             }
-            if trial.as_ref().is_some_and(Trial::expired)
-                && trial.take().is_some_and(Trial::revert_expired)
+            if self.trial.as_ref().is_some_and(Trial::expired)
+                && self.trial.take().is_some_and(Trial::revert_expired)
             {
-                terminate_child(&child, console);
+                terminate_child(&child, self.console.as_ref());
                 sys::follow_install().map_err(|reason| crate::anyhow!(reason))?;
-                continue 'workers;
+                return Ok(Watched::Reverted);
             }
             if child.wants_successor {
                 child.wants_successor = false;
@@ -594,73 +626,138 @@ fn supervise(
                         "A new version is already taking over",
                     ));
                 } else {
-                    match Successor::start(
-                        &program,
-                        config_path.as_deref(),
-                        no_web,
-                        restarts,
-                        &child,
-                    ) {
-                        Ok(started) => successor = Some(started),
-                        Err(reason) => {
-                            onetdns_core::warn!(event = "supervisor.successor_failed", %reason, "The new version cannot take over beside the running one; the running one restarts into it");
-                            child.tell(&channel::no_successor(&reason));
-                        }
-                    }
+                    successor = self.start_successor(&child);
                 }
             }
             if let Some(ending) = ending.as_mut() {
-                if !ending.killed && Instant::now() >= ending.deadline {
-                    onetdns_core::warn!(
-                        event = "supervisor.predecessor_killed",
-                        pid = child.process.id(),
-                        "The previous version did not end after the new one took over; killing it"
+                ending.kill_late(&child);
+            }
+            let Some(status) = child.process.try_wait()? else {
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            };
+            if let Some(taking) = successor.take() {
+                if taking.worker.answered {
+                    onetdns_core::info!(
+                        event = "supervisor.predecessor_ended",
+                        status = %sys::status_text(status),
+                        "The previous version ended; supervising the new one"
                     );
-                    child.process.kill();
-                    ending.killed = true;
+                    self.trial = taking.trial;
+                    child = taking.worker;
+                    ending = None;
+                    continue;
                 }
+                taking.give_up(
+                    None,
+                    Failure::Refused(
+                        "The running version ended before the new one started".to_string(),
+                    ),
+                );
             }
-            match child.process.try_wait()? {
-                Some(status) => {
-                    if let Some(taking) = successor.take() {
-                        if taking.worker.answered {
-                            onetdns_core::info!(
-                                event = "supervisor.predecessor_ended",
-                                status = %sys::status_text(status),
-                                "The previous version ended; supervising the new one"
-                            );
-                            trial = taking.trial;
-                            child = taking.worker;
-                            ending = None;
-                            continue;
-                        }
-                        taking.give_up(
-                            None,
-                            Failure::Refused(
-                                "The running version ended before the new one started".to_string(),
-                            ),
-                        );
-                    }
-                    break status;
-                }
-                None => std::thread::sleep(POLL_INTERVAL),
-            }
+            return Ok(Watched::Exited(Exit {
+                status,
+                ready: child.ready,
+                runtime: child.started.elapsed(),
+            }));
+        }
+    }
+
+    /// Reports readiness to the caller once, and confirms the update on trial.
+    fn settle_ready(&mut self) {
+        if let Some(ready) = self.ready.take() {
+            ready();
+        }
+        if let Some(trial) = self.trial.take() {
+            trial.commit();
+        }
+    }
+
+    /// Drops to `run_as` once a worker is ready. Failing that, or losing the right to start the
+    /// worker again, stops the service.
+    #[cfg(target_os = "linux")]
+    fn drop_privileges(&mut self, child: &Worker) -> BoxResult<()> {
+        let Some((user, group)) = self.run_as.take() else {
+            return Ok(());
         };
-        if let Some(console) = console {
+        if let Err(error) = crate::os::privdrop::drop_privileges(&user, group.as_deref()) {
+            terminate_child(child, self.console.as_ref());
+            return Err(crate::anyhow!(format!(
+                "Stopping the service because the supervisor could not drop privileges: {error}"
+            )));
+        }
+        if let Err(error) =
+            crate::os::privdrop::executable_still_runnable(Path::new(sys::SELF_IMAGE))
+        {
+            terminate_child(child, self.console.as_ref());
+            return Err(crate::anyhow!(format!(
+                "Stopping the service because {user} cannot run {} to restart the DNS service process: {error}",
+                self.program.display()
+            )));
+        }
+        onetdns_core::info!(
+            event = "supervisor.privdrop_applied",
+            user,
+            "Dropped the supervisor's privileges"
+        );
+        Ok(())
+    }
+
+    /// Hands a successor that took over to the supervisor of its own version.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn hand_down(&self, child: &mut Worker) {
+        if !child.follow {
+            return;
+        }
+        onetdns_core::info!(
+            event = "supervisor.update_exec",
+            "Starting the supervisor of the new version"
+        );
+        let error = sys::exec_adopting(child, self.console.as_ref());
+        onetdns_core::error!(event = "supervisor.update_exec_failed", %error, "Could not start the supervisor of the new version; this one goes on supervising the DNS service process");
+        child.follow = false;
+    }
+
+    /// Starts the installed version beside `child` to take over, or tells `child` why it cannot.
+    fn start_successor(&self, child: &Worker) -> Option<Successor> {
+        match Successor::start(
+            &self.program,
+            self.config_path.as_deref(),
+            self.no_web,
+            self.restarts,
+            child,
+        ) {
+            Ok(started) => Some(started),
+            Err(reason) => {
+                onetdns_core::warn!(event = "supervisor.successor_failed", %reason, "The new version cannot take over beside the running one; the running one restarts into it");
+                child.tell(&channel::no_successor(&reason));
+                None
+            }
+        }
+    }
+
+    /// Settles an update the exit decides, or applies the restart policy. False when a stop
+    /// arrived.
+    fn after_exit(&mut self, exit: Exit) -> BoxResult<bool> {
+        let Exit {
+            status,
+            ready,
+            runtime,
+        } = exit;
+        if let Some(console) = &self.console {
             console.child_exited(status);
         }
-
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
+        if self.stop.load(Ordering::Acquire) {
+            return Ok(false);
         }
-        if let Some(trial) = trial.take() {
+        if let Some(trial) = self.trial.take() {
             let reason = format!(
                 "The new version exited before it became ready ({})",
                 sys::status_text(status)
             );
             if trial.revert(&reason) {
                 sys::follow_install().map_err(|reason| crate::anyhow!(reason))?;
-                continue;
+                return Ok(true);
             }
         } else if status.code() == Some(UPDATE_EXIT_CODE) {
             onetdns_core::info!(
@@ -668,7 +765,7 @@ fn supervise(
                 "The DNS service process installed an update; starting the new version"
             );
             match sys::follow_install() {
-                Ok(()) => after_update = true,
+                Ok(()) => self.after_update = true,
                 Err(error) => {
                     onetdns_core::error!(event = "supervisor.update_exec_failed", %error, "Could not start the new version; putting the previous executable back");
                     if let Err(error) = crate::update::apply::undo_unstarted(&format!(
@@ -678,30 +775,24 @@ fn supervise(
                     }
                 }
             }
-            continue;
+            return Ok(true);
         }
-        let runtime = child.started.elapsed();
-        let ready = child.ready;
-        match policy.child_exited(ready, runtime) {
-            RestartDecision::GiveUp => {
-                return Err(crate::anyhow!(format!(
-                    "The DNS child exited {MAX_STARTUP_FAILURES} times in a row before becoming ready ({})",
-                    sys::status_text(status)
-                )));
-            }
+        match self.policy.child_exited(ready, runtime) {
+            RestartDecision::GiveUp => Err(crate::anyhow!(format!(
+                "The DNS child exited {MAX_STARTUP_FAILURES} times in a row before becoming ready ({})",
+                sys::status_text(status)
+            ))),
             RestartDecision::RestartAfter(delay) => {
-                restarts = restarts.saturating_add(1);
+                self.restarts = self.restarts.saturating_add(1);
                 onetdns_core::error!(event = "supervisor.child_restarted",
                     status = %sys::status_text(status),
                     ready,
                     runtime_ms = runtime.as_millis(),
                     delay_ms = delay.as_millis(),
-                    restarts,
+                    restarts = self.restarts,
                     "DNS service process exited abnormally; restarting it"
                 );
-                if !sleep_until(delay, &stop) {
-                    return Ok(());
-                }
+                Ok(sleep_until(delay, &self.stop))
             }
         }
     }
