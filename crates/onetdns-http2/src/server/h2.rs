@@ -16,7 +16,7 @@ use super::{
 };
 use crate::frame::{self, error_code, flags, frame_type, settings, FrameHeader, DEFAULT_MAX_FRAME};
 use crate::hpack::{self, Decoder};
-use crate::wire::{read_exact, read_frame, send_frame, strip_headers, strip_padding};
+use crate::wire::{read_exact, read_frame, send_frame, strip_headers, strip_padding, Outgoing};
 use crate::H2Error;
 
 struct StreamState {
@@ -201,72 +201,21 @@ where
     settings_payload.extend_from_slice(&(MAX_H2_HEADER_BLOCK as u32).to_be_bytes());
     settings_payload.extend_from_slice(&settings::ENABLE_PUSH.to_be_bytes());
     settings_payload.extend_from_slice(&0u32.to_be_bytes());
-    send_frame(stream, frame_type::SETTINGS, 0, 0, &settings_payload)?;
+    let mut out = Outgoing::new(stream);
+    send_frame(&mut out, frame_type::SETTINGS, 0, 0, &settings_payload)?;
 
-    let mut conn = Connection::new(
-        expected_path,
-        handler,
-        reset_deadline,
-        oblivious,
-        ohttp,
-        web,
-    );
-    let mut peer_settings_seen = false;
-    loop {
-        flush_pending(
-            stream,
-            &mut conn.pending,
-            &mut conn.send_stream_windows,
-            &mut conn.send_conn_window,
-            conn.peer_max_frame,
-        )?;
-
-        if !conn.shutdown_announced && draining.load(Ordering::Relaxed) {
-            send_goaway(stream, MAX_STREAM_ID, error_code::NO_ERROR)?;
-            send_frame(stream, frame_type::PING, 0, 0, &DRAIN_PING)?;
-            conn.shutdown_announced = true;
-        }
-        if conn.goaway_sent
-            && conn.streams.is_empty()
-            && conn.pending.is_empty()
-            && conn.cont_stream.is_none()
-        {
-            return Ok(());
-        }
-
-        let (h, payload) = match read_frame(stream) {
-            Ok(v) => v,
-            Err(H2Error::Closed) => return Ok(()),
-            Err(H2Error::Io) if draining.load(Ordering::Relaxed) => {
-                if !conn.goaway_sent {
-                    let _ = send_goaway(stream, conn.last_client_stream, error_code::NO_ERROR);
-                }
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        if !peer_settings_seen {
-            if h.frame_type != frame_type::SETTINGS || h.has_flag(flags::ACK) {
-                return Err(H2Error::Protocol);
-            }
-            peer_settings_seen = true;
-        }
-        if conn.cont_stream.is_some()
-            && !(h.frame_type == frame_type::CONTINUATION && conn.cont_stream == Some(h.stream_id))
-        {
-            return Err(H2Error::Protocol);
-        }
-        if conn.frame(stream, h, &payload)?.is_break() {
-            return Ok(());
-        }
-    }
+    let mut conn = Connection::new(expected_path, handler, oblivious, ohttp, web);
+    let served = conn.serve(&mut out, reset_deadline, draining);
+    // Frames queued when the connection ends, such as a GOAWAY naming its error, still go out.
+    served.and(out.send())
 }
 
 /// One HTTP/2 connection: the requests it serves and the state it keeps between frames.
-struct Connection<'a, H, R> {
+struct Connection<'a, H> {
     expected_path: &'a str,
     handler: H,
-    reset_deadline: R,
+    /// A stream opened or a request was answered since the deadline last moved.
+    progressed: bool,
     oblivious: Option<&'a dyn Oblivious>,
     ohttp: Option<&'a dyn ObliviousHttp>,
     web: Option<&'a dyn Web>,
@@ -287,14 +236,13 @@ struct Connection<'a, H, R> {
     goaway_sent: bool,
 }
 
-impl<'a, H, R> Connection<'a, H, R>
+impl<'a, H> Connection<'a, H>
 where
     H: Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>,
 {
     fn new(
         expected_path: &'a str,
         handler: H,
-        reset_deadline: R,
         oblivious: Option<&'a dyn Oblivious>,
         ohttp: Option<&'a dyn ObliviousHttp>,
         web: Option<&'a dyn Web>,
@@ -302,7 +250,7 @@ where
         Self {
             expected_path,
             handler,
-            reset_deadline,
+            progressed: false,
             oblivious,
             ohttp,
             web,
@@ -322,16 +270,83 @@ where
         }
     }
 
+    /// Exchanges frames until the connection ends. `reset_deadline` runs when a stream opens or a
+    /// request is answered.
+    fn serve<S, R>(
+        &mut self,
+        out: &mut Outgoing<&mut S>,
+        mut reset_deadline: R,
+        draining: &AtomicBool,
+    ) -> Result<(), H2Error>
+    where
+        S: Read + Write,
+        R: FnMut(&mut S),
+    {
+        let mut peer_settings_seen = false;
+        loop {
+            flush_pending(
+                out,
+                &mut self.pending,
+                &mut self.send_stream_windows,
+                &mut self.send_conn_window,
+                self.peer_max_frame,
+            )?;
+
+            if !self.shutdown_announced && draining.load(Ordering::Relaxed) {
+                send_goaway(out, MAX_STREAM_ID, error_code::NO_ERROR)?;
+                send_frame(out, frame_type::PING, 0, 0, &DRAIN_PING)?;
+                self.shutdown_announced = true;
+            }
+            if self.goaway_sent
+                && self.streams.is_empty()
+                && self.pending.is_empty()
+                && self.cont_stream.is_none()
+            {
+                return Ok(());
+            }
+
+            out.send()?;
+            let (h, payload) = match read_frame(out.stream()) {
+                Ok(v) => v,
+                Err(H2Error::Closed) => return Ok(()),
+                Err(H2Error::Io) if draining.load(Ordering::Relaxed) => {
+                    if !self.goaway_sent {
+                        let _ = send_goaway(out, self.last_client_stream, error_code::NO_ERROR);
+                        let _ = out.send();
+                    }
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            if !peer_settings_seen {
+                if h.frame_type != frame_type::SETTINGS || h.has_flag(flags::ACK) {
+                    return Err(H2Error::Protocol);
+                }
+                peer_settings_seen = true;
+            }
+            if self.cont_stream.is_some()
+                && !(h.frame_type == frame_type::CONTINUATION
+                    && self.cont_stream == Some(h.stream_id))
+            {
+                return Err(H2Error::Protocol);
+            }
+            let flow = self.frame(out, h, &payload);
+            if std::mem::take(&mut self.progressed) {
+                reset_deadline(out.stream());
+            }
+            if flow?.is_break() {
+                return Ok(());
+            }
+        }
+    }
+
     /// Handles one frame. Breaks when the connection ends without an error.
     fn frame<S: Write>(
         &mut self,
         stream: &mut S,
         h: FrameHeader,
         payload: &[u8],
-    ) -> Result<ControlFlow<()>, H2Error>
-    where
-        R: FnMut(&mut S),
-    {
+    ) -> Result<ControlFlow<()>, H2Error> {
         match h.frame_type {
             frame_type::SETTINGS if !h.has_flag(flags::ACK) => {
                 if h.stream_id != 0 || payload.len() % 6 != 0 {
@@ -448,10 +463,7 @@ where
         stream: &mut S,
         h: FrameHeader,
         payload: &[u8],
-    ) -> Result<ControlFlow<()>, H2Error>
-    where
-        R: FnMut(&mut S),
-    {
+    ) -> Result<ControlFlow<()>, H2Error> {
         if h.stream_id == 0 || h.stream_id & 1 == 0 || h.stream_id <= self.last_client_stream {
             return Err(H2Error::Protocol);
         }
@@ -473,7 +485,7 @@ where
             return undecoded_header_block(stream, self.last_client_stream);
         }
 
-        (self.reset_deadline)(stream);
+        self.progressed = true;
         self.send_stream_windows
             .insert(h.stream_id, self.peer_initial_window);
         self.streams.entry(h.stream_id).or_default().end_stream = h.has_flag(flags::END_STREAM);
@@ -491,10 +503,7 @@ where
         stream: &mut S,
         h: FrameHeader,
         payload: &[u8],
-    ) -> Result<ControlFlow<()>, H2Error>
-    where
-        R: FnMut(&mut S),
-    {
+    ) -> Result<ControlFlow<()>, H2Error> {
         if self.cont_stream != Some(h.stream_id) {
             return Err(H2Error::Protocol);
         }
@@ -517,10 +526,7 @@ where
         stream: &mut S,
         sid: u32,
         headers: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<ControlFlow<()>, H2Error>
-    where
-        R: FnMut(&mut S),
-    {
+    ) -> Result<ControlFlow<()>, H2Error> {
         let header_size = header_list_size(&headers);
         let buffered_headers = self
             .streams
@@ -555,10 +561,7 @@ where
         stream: &mut S,
         h: FrameHeader,
         payload: &[u8],
-    ) -> Result<ControlFlow<()>, H2Error>
-    where
-        R: FnMut(&mut S),
-    {
+    ) -> Result<ControlFlow<()>, H2Error> {
         if h.stream_id == 0 {
             return Err(H2Error::Protocol);
         }
@@ -610,10 +613,7 @@ where
 
     /// Answers the complete request on `sid`. Breaks when the handler chose not to answer: the
     /// connection then closes with nothing sent.
-    fn answer<S: Write>(&mut self, stream: &mut S, sid: u32) -> Result<ControlFlow<()>, H2Error>
-    where
-        R: FnMut(&mut S),
-    {
+    fn answer<S: Write>(&mut self, stream: &mut S, sid: u32) -> Result<ControlFlow<()>, H2Error> {
         let Some(st) = self.streams.remove(&sid) else {
             return Ok(ControlFlow::Continue(()));
         };
@@ -628,7 +628,7 @@ where
         else {
             return Ok(ControlFlow::Break(()));
         };
-        (self.reset_deadline)(stream);
+        self.progressed = true;
         queue_response(
             stream,
             sid,
@@ -689,29 +689,20 @@ fn flush_pending<S: Write>(
             if available <= 0 {
                 return None;
             }
-            let remaining = body.body.len().saturating_sub(body.offset);
-            if remaining == 0 {
-                return Some((*sid, Vec::new(), true));
-            }
-            let len = remaining
+            let rest = body.body.get(body.offset..).unwrap_or_default();
+            let len = rest
+                .len()
                 .min(peer_max_frame)
                 .min(usize::try_from(available).ok()?);
-            if len == 0 {
-                return None;
-            }
-            let end = body.offset + len;
-            Some((
-                *sid,
-                body.body[body.offset..end].to_vec(),
-                end == body.body.len(),
-            ))
+            Some((*sid, &rest[..len], len == rest.len()))
         });
         let Some((sid, chunk, last)) = action else {
             break;
         };
         let flags = if last { flags::END_STREAM } else { 0 };
-        send_frame(stream, frame_type::DATA, flags, sid, &chunk)?;
-        let used = i64::try_from(chunk.len()).map_err(|_| H2Error::Protocol)?;
+        send_frame(stream, frame_type::DATA, flags, sid, chunk)?;
+        let sent = chunk.len();
+        let used = i64::try_from(sent).map_err(|_| H2Error::Protocol)?;
         *conn_window -= used;
         if let Some(window) = stream_windows.get_mut(&sid) {
             *window -= used;
@@ -720,7 +711,7 @@ fn flush_pending<S: Write>(
             pending.remove(&sid);
             stream_windows.remove(&sid);
         } else if let Some(body) = pending.get_mut(&sid) {
-            body.offset += chunk.len();
+            body.offset += sent;
         }
     }
     Ok(())

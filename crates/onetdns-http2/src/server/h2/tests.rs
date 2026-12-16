@@ -499,6 +499,107 @@ where
     (addr, server)
 }
 
+/// Plays a client's bytes from a script and keeps each write the server makes apart.
+struct Scripted {
+    input: std::io::Cursor<Vec<u8>>,
+    writes: Vec<Vec<u8>>,
+}
+
+impl Scripted {
+    /// A client that sends its preface, an empty SETTINGS and a POST of `query` on stream 1.
+    fn post(query: &[u8]) -> Self {
+        let mut input = frame::PREFACE.to_vec();
+        frame::write_frame(&mut input, frame_type::SETTINGS, 0, 0, &[]);
+        let block = doh_post_header_block();
+        frame::write_frame(
+            &mut input,
+            frame_type::HEADERS,
+            flags::END_HEADERS,
+            1,
+            &block,
+        );
+        frame::write_frame(&mut input, frame_type::DATA, flags::END_STREAM, 1, query);
+        Self {
+            input: std::io::Cursor::new(input),
+            writes: Vec::new(),
+        }
+    }
+
+    /// The frame types in each write.
+    fn frame_types(&self) -> Vec<Vec<u8>> {
+        self.writes
+            .iter()
+            .map(|write| {
+                let mut types = Vec::new();
+                let mut rest = write.as_slice();
+                while let Some(h) = frame::FrameHeader::parse(rest) {
+                    types.push(h.frame_type);
+                    rest = &rest[frame::FRAME_HEADER_LEN + h.length as usize..];
+                }
+                types
+            })
+            .collect()
+    }
+}
+
+impl Read for Scripted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.input.read(buf)
+    }
+}
+
+impl Write for Scripted {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.writes.push(data.to_vec());
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+/// Each write is a TLS record and a system call, so what the server has to say goes out together
+/// before it next reads: an answer travels with the window updates for its request.
+fn frames_go_out_together_before_the_next_read() {
+    let mut stream = Scripted::post(b"query");
+    serve_doh(&mut stream, "/dns-query", |query, _| answer(query.to_vec())).unwrap();
+    assert_eq!(
+        stream.frame_types(),
+        [
+            vec![frame_type::SETTINGS],
+            vec![frame_type::SETTINGS],
+            vec![
+                frame_type::WINDOW_UPDATE,
+                frame_type::WINDOW_UPDATE,
+                frame_type::HEADERS,
+                frame_type::DATA,
+            ],
+        ]
+    );
+}
+
+#[test]
+fn opening_and_answering_a_request_move_the_deadline() {
+    let mut stream = Scripted::post(b"query");
+    let mut resets = 0;
+    serve_doh_with_deadline_reset(
+        &mut stream,
+        "/dns-query",
+        |query, _| answer(query.to_vec()),
+        |_| resets += 1,
+        &std::sync::atomic::AtomicBool::new(false),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        resets, 3,
+        "연결을 열 때, 스트림을 열 때, 답할 때마다 데드라인을 옮겨야 합니다"
+    );
+}
+
 /// A SETTINGS payload that sets the client's initial stream window.
 fn initial_window(value: u32) -> Vec<u8> {
     let mut payload = settings::INITIAL_WINDOW_SIZE.to_be_bytes().to_vec();
