@@ -4,9 +4,16 @@
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};
+use std::time::Duration;
 
 /// The accept queue std's `TcpListener::bind` asks for; listeners opened here ask for the same.
 pub const LISTEN_BACKLOG: i32 = 128;
+
+/// How long an accept loop pauses after an accept fails for want of descriptors or buffers. The
+/// failure lasts until something is freed while the listener stays readable, so the loop would
+/// spin. The pause is ten times the slowest failed round, a WSAPoll wait over the most connections
+/// a loop admits, so a lasting failure takes under a tenth of a core.
+pub const ACCEPT_RETRY: Duration = Duration::from_millis(2);
 
 /// Whether a listener on `addr` also takes IPv4.
 pub fn is_dual_stack(addr: SocketAddr) -> bool {

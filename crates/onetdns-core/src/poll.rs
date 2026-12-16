@@ -1,7 +1,7 @@
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 type Entry = libc::pollfd;
@@ -186,6 +186,54 @@ impl PollSet {
         self.entries
             .get(index)
             .is_some_and(|entry| entry.revents & (entry.events | FAILED) != 0)
+    }
+}
+
+/// Spacing between the waits of a `PacedPoll`, per socket the last one watched: ten times what a
+/// wait costs a socket on the slowest platform, WSAPoll, so waiting takes under a tenth of the
+/// loop's time.
+const PACE_PER_SOCKET: Duration = Duration::from_micros(4);
+
+/// A `PollSet` for a loop that watches every connection it serves. Each byte a peer sends can wake
+/// such a loop, and each wait costs time in proportion to the sockets it watches, so a wait starts
+/// no sooner than `PACE_PER_SOCKET` a socket after the previous one began; what arrives meanwhile
+/// is handled after the next. A wait the OS refuses sleeps its timeout instead, and every socket
+/// then counts as ready, so the loop tries each without blocking.
+#[derive(Default)]
+pub struct PacedPoll {
+    set: PollSet,
+    /// When the last wait began, and how many sockets it watched.
+    last: Option<(Instant, u32)>,
+    failed: bool,
+}
+
+impl PacedPoll {
+    /// Returns the error of a wait the OS refused, for the caller to record.
+    pub fn wait<'a>(
+        &mut self,
+        sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if let Some((began, watched)) = self.last {
+            let due = began + PACE_PER_SOCKET * watched;
+            let now = Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+        }
+        let began = Instant::now();
+        let result = self.set.wait(sockets, timeout);
+        let watched = u32::try_from(self.set.entries.len()).unwrap_or(u32::MAX);
+        self.last = Some((began, watched));
+        self.failed = result.is_err();
+        if self.failed {
+            std::thread::sleep(timeout);
+        }
+        result
+    }
+
+    pub fn ready(&self, index: usize) -> bool {
+        self.failed || self.set.ready(index)
     }
 }
 
@@ -376,6 +424,30 @@ mod tests {
         assert!(
             !set.ready(0) && !set.ready(1),
             "읽을 것이 없는 소켓을 깨어난 것으로 보았습니다"
+        );
+    }
+
+    #[test]
+    /// A peer that keeps a socket readable would otherwise wake every wait at once.
+    fn a_paced_wait_starts_no_sooner_than_its_pace_after_the_last() {
+        let sockets: Vec<_> = (0..256)
+            .map(|_| crate::udp::bind(([127, 0, 0, 1], 0)).unwrap())
+            .collect();
+        let sender = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        sender
+            .send_to(b"x", sockets[0].local_addr().unwrap())
+            .unwrap();
+        let mut poll = PacedPoll::default();
+        let started = Instant::now();
+        for _ in 0..2 {
+            poll.wait(sockets.iter().map(reading), Duration::from_secs(5))
+                .unwrap();
+            assert!(poll.ready(0) && !poll.ready(1));
+        }
+        assert!(
+            started.elapsed() >= PACE_PER_SOCKET * 256,
+            "앞 대기가 지켜본 소켓 수만큼 쉬지 않고 다시 기다렸습니다: {:?}",
+            started.elapsed()
         );
     }
 }

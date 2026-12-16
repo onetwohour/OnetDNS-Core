@@ -4,7 +4,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
+use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE};
 use onetdns_core::MutexExt;
 
@@ -31,11 +32,6 @@ const CONTROL_DRAIN_GRACE_SECS: u64 = 5;
 /// A stop rings the accept loop's bell, so this bounds its wait only for a ring that went missing:
 /// a stop then takes no longer to reach it than it takes the server's other jobs.
 const MAX_WAIT: Duration = Duration::from_millis(500);
-
-/// An accept that failed for want of descriptors or buffers fails again until something is freed,
-/// and the listener stays readable meanwhile. This pause keeps the loop under a hundred tries a
-/// second until then.
-const ACCEPT_RETRY: Duration = Duration::from_millis(10);
 
 /// Flags that end a connection early. `drain`: the listener stopped accepting, and a read with
 /// nothing received yet ends after DRAIN_IDLE. `stop`: reads end now. The dashboard WebSocket
@@ -225,35 +221,6 @@ fn promote_control_connections(
                 record_control_error("connection_admission", Some(failed.peer), error);
             }
         }
-    }
-}
-
-/// Which sockets the last wait found ready. When the OS cannot wait, the wait sleeps instead and
-/// every socket counts as ready, so each is tried without blocking.
-#[derive(Default)]
-struct Readiness {
-    set: PollSet,
-    failed: bool,
-}
-
-impl Readiness {
-    fn wait<'a>(
-        &mut self,
-        sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
-        timeout: Duration,
-    ) {
-        self.failed = match self.set.wait(sockets, timeout) {
-            Ok(()) => false,
-            Err(error) => {
-                record_control_error("wait", None, error);
-                std::thread::sleep(timeout);
-                true
-            }
-        };
-    }
-
-    fn ready(&self, index: usize) -> bool {
-        self.failed || self.set.ready(index)
     }
 }
 
@@ -526,7 +493,7 @@ fn serve_listener_with(
     };
     let mut connections = Vec::new();
     let mut pending: Vec<PendingControlConnection> = Vec::new();
-    let mut readiness = Readiness::default();
+    let mut poll = PacedPoll::default();
     let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
     while !shutdown.load(Ordering::Relaxed) {
         let now = Instant::now();
@@ -538,25 +505,25 @@ fn serve_listener_with(
             (&listener as &dyn AsSocket, Interest::Read),
             (bell.socket() as &dyn AsSocket, Interest::Read),
         ];
-        readiness.wait(
-            watched
-                .into_iter()
-                .chain(pending.iter().map(PendingControlConnection::watched)),
-            timeout,
-        );
-        if readiness.ready(1) {
+        let sockets = watched
+            .into_iter()
+            .chain(pending.iter().map(PendingControlConnection::watched));
+        if let Err(error) = poll.wait(sockets, timeout) {
+            record_control_error("wait", None, error);
+        }
+        if poll.ready(1) {
             bell.drain();
         }
         reap_control_connections(&mut connections);
         promote_control_connections(
             &mut pending,
-            |index| readiness.ready(index + watched.len()),
+            |index| poll.ready(index + watched.len()),
             &state,
             &shutdown,
             &mut connections,
             &mut scratch,
         );
-        if readiness.ready(0) && !intake.accept(&listener, &mut pending) {
+        if poll.ready(0) && !intake.accept(&listener, &mut pending) {
             std::thread::sleep(ACCEPT_RETRY);
         }
     }
@@ -577,7 +544,7 @@ fn drain_control_connections(
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let drain_deadline = Instant::now() + Duration::from_secs(CONTROL_DRAIN_GRACE_SECS);
-    let mut readiness = Readiness::default();
+    let mut poll = PacedPoll::default();
     let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
     loop {
         let now = Instant::now();
@@ -601,13 +568,13 @@ fn drain_control_connections(
             .iter()
             .flat_map(|waiting| silent_until(waiting).into_iter().chain([waiting.deadline]))
             .fold(drain_deadline, Instant::min);
-        readiness.wait(
-            pending.iter().map(PendingControlConnection::watched),
-            due.saturating_duration_since(now),
-        );
+        let sockets = pending.iter().map(PendingControlConnection::watched);
+        if let Err(error) = poll.wait(sockets, due.saturating_duration_since(now)) {
+            record_control_error("wait", None, error);
+        }
         promote_control_connections(
             &mut pending,
-            |index| readiness.ready(index),
+            |index| poll.ready(index),
             state,
             shutdown,
             &mut connections,
