@@ -8,6 +8,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ClientCounts;
+use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY};
 use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::tcp::DRAIN_IDLE;
 use onetdns_core::IpNet;
@@ -318,15 +319,20 @@ pub(crate) fn accept_worker(
             (&listener as &dyn AsSocket, Interest::Read),
             (bell.socket() as &dyn AsSocket, Interest::Read),
         ];
-        if waiting.wait(watched, poll).is_err() {
-            std::thread::sleep(poll.min(Duration::from_millis(10)));
-            continue;
-        }
-        if waiting.ready(1) {
-            bell.drain();
-        }
-        if !waiting.ready(0) {
-            continue;
+        match waiting.wait(watched, poll) {
+            Ok(()) => {
+                if waiting.ready(1) {
+                    bell.drain();
+                }
+                if !waiting.ready(0) {
+                    continue;
+                }
+            }
+            // The listener is tried anyway, so connections are still taken between the pauses.
+            Err(error) => {
+                record_accept_error("wait", &error);
+                std::thread::sleep(ACCEPT_RETRY);
+            }
         }
         match listener.accept() {
             Ok((stream, peer)) => {
@@ -343,9 +349,24 @@ pub(crate) fn accept_worker(
                 }
             }
             // Another reader of the socket took the connection.
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(_) => std::thread::sleep(poll.min(Duration::from_millis(10))),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) if accept_may_continue(&error) => {}
+            Err(error) => {
+                record_accept_error("accept", &error);
+                std::thread::sleep(ACCEPT_RETRY);
+            }
         }
+    }
+}
+
+/// Logs every power-of-two failure, so a listener that keeps failing is reported without the log
+/// becoming load.
+fn record_accept_error(stage: &'static str, error: &io::Error) {
+    use std::sync::atomic::AtomicU64;
+    static ERRORS: AtomicU64 = AtomicU64::new(0);
+    let count = ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        onetdns_core::warn!(event = "tcp.accept_failed", stage = stage, %error, count = count, "Could not accept a DNS/TCP connection");
     }
 }
 

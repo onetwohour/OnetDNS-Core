@@ -4,7 +4,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use onetdns_core::listen::ACCEPT_RETRY;
+use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY};
 use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE};
 use onetdns_core::MutexExt;
@@ -241,12 +241,7 @@ impl Intake {
             match listener.accept() {
                 Ok((stream, peer)) => pending.extend(self.admit(stream, peer)),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                // The connection was reset in the queue, or a signal came; the next may be taken.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
-                    ) => {}
+                Err(error) if accept_may_continue(&error) => {}
                 Err(error) => {
                     record_control_error("accept", None, error);
                     return false;

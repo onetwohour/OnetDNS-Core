@@ -15,6 +15,37 @@ pub const LISTEN_BACKLOG: i32 = 128;
 /// a loop admits, so a lasting failure takes under a tenth of a core.
 pub const ACCEPT_RETRY: Duration = Duration::from_millis(2);
 
+/// Whether an accept loop may take the next connection at once after `error`: a signal came, or
+/// the failure was the connection's own. The peer reset or abandoned it in the queue, or, on Linux,
+/// accept reported a network error the connection carried. Other failures, such as running out of
+/// descriptors, last until something is freed.
+pub fn accept_may_continue(error: &io::Error) -> bool {
+    use io::ErrorKind::{
+        ConnectionAborted, ConnectionReset, HostUnreachable, Interrupted, NetworkDown,
+        NetworkUnreachable,
+    };
+    if matches!(
+        error.kind(),
+        Interrupted
+            | ConnectionAborted
+            | ConnectionReset
+            | NetworkDown
+            | NetworkUnreachable
+            | HostUnreachable
+    ) {
+        return true;
+    }
+    // accept(2) on Linux names these, with the network errors above, as ones to retry.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Some(code) = error.raw_os_error() {
+        return matches!(
+            code,
+            libc::EPROTO | libc::ENOPROTOOPT | libc::EHOSTDOWN | libc::ENONET | libc::EOPNOTSUPP
+        );
+    }
+    false
+}
+
 /// Whether a listener on `addr` also takes IPv4.
 pub fn is_dual_stack(addr: SocketAddr) -> bool {
     matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified())
@@ -113,6 +144,48 @@ mod tests {
     /// Hosts without IPv6 cannot open the listener at all.
     fn ipv6_available() -> bool {
         TcpListener::bind("[::1]:0").is_ok()
+    }
+
+    #[test]
+    /// A loop that skipped a lasting failure would spin, and one that paused for a lost connection
+    /// would let any peer slow it down by resetting connections before they are taken.
+    fn only_a_failure_of_the_connection_itself_lets_accept_continue() {
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::Interrupted,
+        ] {
+            assert!(
+                accept_may_continue(&kind.into()),
+                "{kind:?} 뒤에 다음 연결을 바로 받지 않습니다"
+            );
+        }
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::OutOfMemory] {
+            assert!(
+                !accept_may_continue(&kind.into()),
+                "{kind:?} 뒤에 쉬지 않고 다시 받습니다"
+            );
+        }
+        #[cfg(unix)]
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS] {
+            assert!(
+                !accept_may_continue(&io::Error::from_raw_os_error(code)),
+                "디스크립터나 버퍼가 모자란데 쉬지 않고 다시 받습니다: {code}"
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(
+            accept_may_continue(&io::Error::from_raw_os_error(libc::EPROTO)),
+            "연결이 실어 온 네트워크 오류 뒤에 다음 연결을 바로 받지 않습니다"
+        );
+        #[cfg(windows)]
+        {
+            const WSAEMFILE: i32 = 10024;
+            assert!(
+                !accept_may_continue(&io::Error::from_raw_os_error(WSAEMFILE)),
+                "소켓이 모자란데 쉬지 않고 다시 받습니다"
+            );
+        }
     }
 
     #[test]

@@ -1386,7 +1386,7 @@ mod tests {
         let stopped = started.elapsed();
         assert!(
             stopped < poll / 2,
-            "멈추라는 신호를 받은 수락 스레드는 확인 주기를 기다리지 않고 끝나야 합니다: {stopped:?}"
+            "멈추라는 신호를 받은 accept 스레드는 확인 주기를 기다리지 않고 끝나야 합니다: {stopped:?}"
         );
     }
 

@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ClientCounts;
-use onetdns_core::listen::{ACCEPT_RETRY, LISTEN_BACKLOG};
+use onetdns_core::listen::{accept_may_continue, ACCEPT_RETRY, LISTEN_BACKLOG};
 use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::MutexExt;
@@ -795,15 +795,7 @@ impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
             let (stream, peer) = match listener.accept() {
                 Ok(accepted) => accepted,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                // The connection was reset in the queue, or a signal came; the next may be taken.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue
-                }
+                Err(error) if accept_may_continue(&error) => continue,
                 Err(error) => {
                     observe::record_error(self.transport, "accept", None, error);
                     return false;
@@ -903,7 +895,7 @@ mod tests {
         let stopped = started.elapsed();
         assert!(
             stopped < threads::SHUTDOWN_POLL / 2,
-            "멈추라는 신호를 받은 수락 반복은 다음 확인 시각을 기다리지 않고 끝나야 합니다: {stopped:?}"
+            "멈추라는 신호를 받은 accept 루프는 다음 확인 시각을 기다리지 않고 끝나야 합니다: {stopped:?}"
         );
     }
 
