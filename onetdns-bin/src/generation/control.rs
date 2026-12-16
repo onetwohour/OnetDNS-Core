@@ -94,8 +94,8 @@ impl ServeShared {
                         ControlListener::Http,
                         addr,
                         generation,
-                        move |listener, stop| {
-                            onetdns_control::serve_listener(listener, state, stop)
+                        move |listener, stop, bell| {
+                            onetdns_control::serve_listener(listener, state, stop, bell)
                         },
                     )?;
                 }
@@ -124,11 +124,12 @@ impl ServeShared {
                         ControlListener::Https,
                         addr,
                         generation,
-                        move |listener, stop| {
+                        move |listener, stop, bell| {
                             onetdns_control::serve_https_listener(
                                 listener,
                                 state,
                                 stop,
+                                bell,
                                 certificate,
                             )
                         },
@@ -207,7 +208,8 @@ fn share_control_listener(
     onetdns_core::info!(event = "control.started", %addr, "Serving the HTTPS dashboard and API on the DoH listener at the same address");
 }
 
-/// `serve` runs on a new thread and returns once `stop` is set and it no longer accepts.
+/// `serve` runs on a new thread and returns once `stop` is set and it no longer accepts. Raising
+/// `stop` rings the bell it gets.
 fn open_control_listener(
     jobs: &JobGroup,
     slot: &Arc<Mutex<Option<TcpListener>>>,
@@ -217,6 +219,7 @@ fn open_control_listener(
     serve: impl FnOnce(
             TcpListener,
             Arc<std::sync::atomic::AtomicBool>,
+            onetdns_core::poll::Bell,
         ) -> std::io::Result<std::thread::JoinHandle<()>>
         + Send
         + 'static,
@@ -244,12 +247,15 @@ fn open_control_listener(
     // Start the new listener before stopping the old one, which finishes responses in flight.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let listener_stop = stop.clone();
+    let bell = onetdns_core::poll::Bell::new()
+        .map_err(|error| format!("Could not start the dashboard thread: {error}"))?;
     let thread = std::thread::Builder::new()
         .name(format!("onetdns-{}", kind.name()))
         .spawn(move || {
+            let _sleeper = crate::threads::Sleeper::bell(bell.addr(), &[&listener_stop]);
             // Ends once it stops accepting; the connections it took finish on the thread it
             // returns.
-            if let Err(error) = serve(listener, listener_stop) {
+            if let Err(error) = serve(listener, listener_stop, bell) {
                 onetdns_core::error!(event = "control.stopped", %error, "Stopped the dashboard service");
             }
         })
@@ -335,7 +341,7 @@ mod tests {
             ControlListener::Https,
             any,
             1,
-            |listener, _| Ok(std::thread::spawn(move || drop(listener))),
+            |listener, _, _| Ok(std::thread::spawn(move || drop(listener))),
         )
         .unwrap();
         let open = slot.lock_recover().as_ref().unwrap().local_addr().unwrap();

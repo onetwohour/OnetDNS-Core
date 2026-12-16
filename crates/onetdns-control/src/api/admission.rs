@@ -5,6 +5,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::poll::{AsSocket, Interest};
 use onetdns_core::MutexExt;
 use onetdns_tls::record::{ClientHelloScan, MAX_CLIENT_HELLO_PREFIX};
 
@@ -170,12 +171,6 @@ impl SharedTcp {
     fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.socket()
             .map_or(Ok(()), |stream| stream.set_write_timeout(timeout))
-    }
-
-    /// Non-blocking only during admission.
-    pub(super) fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
-        self.socket()
-            .map_or(Ok(()), |stream| stream.set_nonblocking(nonblocking))
     }
 
     pub(super) fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
@@ -374,29 +369,30 @@ pub(super) fn acquire_stream_slot() -> Option<StreamSlotGuard> {
 }
 
 pub(super) const CONTROL_ADMISSION_READ_BYTES: usize = 16 * 1024;
-/// Interval for rechecking pending connections.
-pub(super) const CONTROL_ADMISSION_POLL_MS: u64 = 10;
-/// Longest recheck interval for a pending connection that makes no progress.
-pub(super) const CONTROL_ADMISSION_MAX_BACKOFF_MS: u64 = 250;
 /// Unauthenticated request bytes held across the whole process.
 const MAX_CONTROL_ADMISSION_BYTES: usize = 8 * 1024 * 1024;
 
 /// A control connection held without a thread until its request is complete.
 pub(super) struct PendingControlConnection {
-    pub(super) stream: SharedTcp,
+    /// Non-blocking until a thread takes it.
+    pub(super) stream: TcpStream,
     pub(super) peer: SocketAddr,
     pub(super) accepted: Instant,
     /// Counted from accept.
     pub(super) deadline: Instant,
     /// Request bytes admission read so far.
     pub(super) received: Vec<u8>,
-    /// Earliest recheck of a connection that made no progress.
-    pub(super) next_probe: Instant,
-    pub(super) probe_delay: Duration,
     pub(super) admission_bytes: AdmissionBytesGuard,
     /// Counts toward the connection limit while pending.
     pub(super) guard: ActiveConnectionGuard,
     pub(super) awaiting: Awaiting,
+}
+
+impl PendingControlConnection {
+    /// Its socket, watched for the rest of the request.
+    pub(super) fn watched(&self) -> (&dyn AsSocket, Interest) {
+        (&self.stream, Interest::Read)
+    }
 }
 
 /// What a pending control connection must receive before a thread takes it.
@@ -760,19 +756,16 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
-        let shared = SharedTcp::new(server);
-        shared.set_nonblocking(true).unwrap();
+        server.set_nonblocking(true).unwrap();
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let admission_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut pending = PendingControlConnection {
-            stream: shared,
+            stream: server,
             peer,
             accepted: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
             received: Vec::new(),
-            next_probe: Instant::now(),
-            probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
-            admission_bytes: AdmissionBytesGuard::new(admission_total.clone()),
+            admission_bytes: AdmissionBytesGuard::new(admission_total),
             guard: acquire_connection_slot(&active).unwrap(),
             awaiting: Awaiting::new(None),
         };
@@ -819,18 +812,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        pending.stream.set_nonblocking(false).unwrap();
-        let admission_bytes = std::mem::replace(
-            &mut pending.admission_bytes,
-            AdmissionBytesGuard::new(admission_total.clone()),
-        );
+        let PendingControlConnection {
+            stream,
+            received,
+            deadline,
+            admission_bytes,
+            ..
+        } = pending;
+        stream.set_nonblocking(false).unwrap();
         let mut reader = DeadlineTcp::new(
-            AdmittedTcp::new(
-                pending.stream.clone(),
-                std::mem::take(&mut pending.received),
-                Some(admission_bytes),
-            ),
-            pending.deadline,
+            AdmittedTcp::new(SharedTcp::new(stream), received, Some(admission_bytes)),
+            deadline,
         )
         .stop_on(Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let mut received = vec![0u8; request.len()];
@@ -846,13 +838,11 @@ mod tests {
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let admission_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut pending = PendingControlConnection {
-            stream: SharedTcp::new(server),
+            stream: server,
             peer,
             accepted: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
             received: Vec::new(),
-            next_probe: Instant::now(),
-            probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
             admission_bytes: AdmissionBytesGuard::new(admission_total),
             guard: acquire_connection_slot(&active).unwrap(),
             awaiting: Awaiting::new(None),
@@ -915,13 +905,11 @@ mod tests {
             MAX_CONTROL_ADMISSION_BYTES
         );
         let mut pending = PendingControlConnection {
-            stream: SharedTcp::new(server),
+            stream: server,
             peer,
             accepted: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
             received: Vec::new(),
-            next_probe: Instant::now(),
-            probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
             admission_bytes: AdmissionBytesGuard::new(admission_total),
             guard: acquire_connection_slot(&active).unwrap(),
             awaiting: Awaiting::new(None),

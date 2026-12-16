@@ -4,13 +4,13 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE};
 use onetdns_core::MutexExt;
 
 use super::admission::{
     acquire_connection_slot, control_admission_state, AdmissionBytesGuard, AdmittedTcp, Awaiting,
-    ControlAdmissionState, PendingControlConnection, SharedTcp, CONTROL_ADMISSION_MAX_BACKOFF_MS,
-    CONTROL_ADMISSION_POLL_MS, CONTROL_ADMISSION_READ_BYTES,
+    ControlAdmissionState, PendingControlConnection, SharedTcp, CONTROL_ADMISSION_READ_BYTES,
 };
 use super::failures::record_control_error;
 use super::http::{handle_conn_inner, handle_conn_until_shutdown, write_simple, MAX_REQUEST_HEAD};
@@ -22,11 +22,20 @@ use super::AppState;
 pub(super) const CONTROL_CONNECTION_STACK_BYTES: usize = 1024 * 1024;
 /// For the whole request, not each read.
 pub(super) const CONTROL_READ_TIMEOUT_SECS: u64 = 15;
-/// For the whole response, not each write; a WebSocket gets it per frame.
+/// For the whole response, not each write; a WebSocket gets it at each send.
 pub(super) const CONTROL_WRITE_TIMEOUT_SECS: u64 = 30;
 
 /// How long a stopped listener waits for requests still arriving.
 const CONTROL_DRAIN_GRACE_SECS: u64 = 5;
+
+/// A stop rings the accept loop's bell, so this bounds its wait only for a ring that went missing:
+/// a stop then takes no longer to reach it than it takes the server's other jobs.
+const MAX_WAIT: Duration = Duration::from_millis(500);
+
+/// An accept that failed for want of descriptors or buffers fails again until something is freed,
+/// and the listener stays readable meanwhile. This pause keeps the loop under a hundred tries a
+/// second until then.
+const ACCEPT_RETRY: Duration = Duration::from_millis(10);
 
 /// Flags that end a connection early. `drain`: the listener stopped accepting, and a read with
 /// nothing received yet ends after DRAIN_IDLE. `stop`: reads end now. The dashboard WebSocket
@@ -59,8 +68,6 @@ fn spawn_control_connection(
         accepted: _,
         deadline,
         received,
-        next_probe: _,
-        probe_delay: _,
         admission_bytes,
         guard,
         awaiting,
@@ -69,6 +76,7 @@ fn spawn_control_connection(
         record_control_error("socket_blocking", Some(peer), error);
         return;
     }
+    let stream = SharedTcp::new(stream);
     let st = state.clone();
     let connection_shutdown = shutdown.clone();
     match std::thread::Builder::new()
@@ -158,24 +166,26 @@ fn accept_tls(
     Ok(stream.with_tls(conn, handshake.get_ref().unread_prefix()))
 }
 
-/// Handles pending connections that completed, hit their deadline or closed.
+/// Reads the pending connections `readable` picks by index, hands over those whose request is
+/// complete, and cuts those past their deadline. It goes from the back, so a `swap_remove` moves
+/// only a connection already handled.
 fn promote_control_connections(
     pending: &mut Vec<PendingControlConnection>,
+    readable: impl Fn(usize) -> bool,
     state: &AppState,
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
     connections: &mut Vec<std::thread::JoinHandle<()>>,
     scratch: &mut [u8],
 ) {
-    let mut index = 0;
-    while index < pending.len() {
-        let now = Instant::now();
+    let now = Instant::now();
+    for index in (0..pending.len()).rev() {
         if now >= pending[index].deadline {
             let expired = pending.swap_remove(index);
             if matches!(expired.awaiting, Awaiting::Request(_))
                 && expired.stream.set_nonblocking(false).is_ok()
             {
                 let _ = write_simple(
-                    expired.stream,
+                    SharedTcp::new(expired.stream),
                     "408 Request Timeout",
                     "text/plain",
                     "",
@@ -184,41 +194,21 @@ fn promote_control_connections(
             }
             continue;
         }
-        if now < pending[index].next_probe {
-            index += 1;
+        if !readable(index) {
             continue;
         }
-        let received_before = pending[index].received.len();
-        let state_now = match control_admission_state(&mut pending[index], scratch, state.max_body)
-        {
-            Ok(state_now) => state_now,
-            Err(error) => {
-                let failed = pending.swap_remove(index);
-                record_control_error("connection_admission", Some(failed.peer), error);
-                continue;
-            }
-        };
-        match state_now {
-            ControlAdmissionState::Pending => {
-                if pending[index].received.len() > received_before {
-                    pending[index].probe_delay = Duration::from_millis(CONTROL_ADMISSION_POLL_MS);
-                } else {
-                    pending[index].probe_delay = (pending[index].probe_delay * 2)
-                        .min(Duration::from_millis(CONTROL_ADMISSION_MAX_BACKOFF_MS));
-                }
-                pending[index].next_probe = now + pending[index].probe_delay;
-                index += 1;
-            }
-            ControlAdmissionState::Closed => {
+        match control_admission_state(&mut pending[index], scratch, state.max_body) {
+            Ok(ControlAdmissionState::Pending) => {}
+            Ok(ControlAdmissionState::Closed) => {
                 pending.swap_remove(index);
             }
-            ControlAdmissionState::Overloaded => {
+            Ok(ControlAdmissionState::Overloaded) => {
                 let overloaded = pending.swap_remove(index);
                 if matches!(overloaded.awaiting, Awaiting::Request(_))
                     && overloaded.stream.set_nonblocking(false).is_ok()
                 {
                     let _ = write_simple(
-                        overloaded.stream,
+                        SharedTcp::new(overloaded.stream),
                         "503 Service Unavailable",
                         "text/plain",
                         "Retry-After: 1\r\n",
@@ -226,11 +216,135 @@ fn promote_control_connections(
                     );
                 }
             }
-            ControlAdmissionState::Ready => {
+            Ok(ControlAdmissionState::Ready) => {
                 let ready = pending.swap_remove(index);
                 spawn_control_connection(ready, state, shutdown, connections);
             }
+            Err(error) => {
+                let failed = pending.swap_remove(index);
+                record_control_error("connection_admission", Some(failed.peer), error);
+            }
         }
+    }
+}
+
+/// Which sockets the last wait found ready. When the OS cannot wait, the wait sleeps instead and
+/// every socket counts as ready, so each is tried without blocking.
+#[derive(Default)]
+struct Readiness {
+    set: PollSet,
+    failed: bool,
+}
+
+impl Readiness {
+    fn wait<'a>(
+        &mut self,
+        sockets: impl IntoIterator<Item = (&'a dyn AsSocket, Interest)>,
+        timeout: Duration,
+    ) {
+        self.failed = match self.set.wait(sockets, timeout) {
+            Ok(()) => false,
+            Err(error) => {
+                record_control_error("wait", None, error);
+                std::thread::sleep(timeout);
+                true
+            }
+        };
+    }
+
+    fn ready(&self, index: usize) -> bool {
+        self.failed || self.set.ready(index)
+    }
+}
+
+/// What a connection the listener takes needs to join admission.
+struct Intake {
+    certificate: Option<CertificateSource>,
+    /// Connections pending or served, against the connection limit.
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    /// Request bytes the pending connections hold, against the admission budget.
+    admission_bytes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Intake {
+    /// Takes at most a full accept queue, so a flood of connections holds off neither a stop nor
+    /// the connections already pending. False after an accept fails in a way that may last.
+    fn accept(&self, listener: &TcpListener, pending: &mut Vec<PendingControlConnection>) -> bool {
+        for _ in 0..onetdns_core::listen::LISTEN_BACKLOG {
+            match listener.accept() {
+                Ok((stream, peer)) => pending.extend(self.admit(stream, peer)),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                // The connection was reset in the queue, or a signal came; the next may be taken.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => {
+                    record_control_error("accept", None, error);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn admit(&self, stream: TcpStream, peer: SocketAddr) -> Option<PendingControlConnection> {
+        if let Err(error) = stream
+            .set_read_timeout(Some(Duration::from_secs(CONTROL_READ_TIMEOUT_SECS)))
+            .and_then(|()| {
+                stream.set_write_timeout(Some(Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS)))
+            })
+        {
+            record_control_error("socket_options", Some(peer), error);
+            return None;
+        }
+        let tls = match &self.certificate {
+            Some(certificate) => {
+                let Some(config) = certificate() else {
+                    record_control_error(
+                        "tls_certificate",
+                        Some(peer),
+                        "No TLS certificate is available for the HTTPS management listener",
+                    );
+                    return None;
+                };
+                Some(config)
+            }
+            None => None,
+        };
+        let Some(guard) = acquire_connection_slot(&self.active) else {
+            record_control_error(
+                "connection_limit",
+                Some(peer),
+                "Too many concurrent management connections",
+            );
+            if tls.is_none() {
+                let _ = write_simple(
+                    SharedTcp::new(stream),
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "Retry-After: 1\r\n",
+                    "Too many management requests. Try again shortly",
+                );
+            }
+            return None;
+        };
+        if let Err(error) = stream.set_nonblocking(true) {
+            record_control_error("socket_nonblocking", Some(peer), error);
+            return None;
+        }
+        let accepted = Instant::now();
+        Some(PendingControlConnection {
+            stream,
+            peer,
+            accepted,
+            deadline: accepted + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
+            received: Vec::new(),
+            admission_bytes: AdmissionBytesGuard::new(self.admission_bytes.clone()),
+            guard,
+            awaiting: Awaiting::new(tls),
+        })
     }
 }
 
@@ -240,13 +354,14 @@ fn promote_control_connections(
 ///
 /// Returns once `shutdown` is set and it no longer accepts, so another handle on the same socket
 /// takes the connections that arrive next. The connections it took are answered on the returned
-/// thread.
+/// thread. Whoever sets `shutdown` rings `bell`, which the loop waits on with its sockets.
 pub fn serve_listener(
     listener: TcpListener,
     state: AppState,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    bell: Bell,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    serve_listener_with(listener, state, shutdown, None)
+    serve_listener_with(listener, state, shutdown, bell, None)
 }
 
 /// The certificate the HTTPS listener presents; read at each accept, so a renewed certificate
@@ -260,9 +375,10 @@ pub fn serve_https_listener(
     listener: TcpListener,
     state: AppState,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    bell: Bell,
     certificate: CertificateSource,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    serve_listener_with(listener, state, shutdown, Some(certificate))
+    serve_listener_with(listener, state, shutdown, bell, Some(certificate))
 }
 
 /// The management server on a `listen_doh` address. DoH hands it whole HTTP/1.1 connections and
@@ -392,108 +508,57 @@ impl SharedWeb {
     }
 }
 
+/// Waits on the listener, the bell, and every pending connection at once, so the loop runs only
+/// when a connection arrives, a request makes progress, a deadline passes, or a stop rings.
 fn serve_listener_with(
     listener: TcpListener,
     state: AppState,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    bell: Bell,
     certificate: Option<CertificateSource>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     use std::sync::atomic::Ordering;
     listener.set_nonblocking(true)?;
-    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let admission_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let intake = Intake {
+        certificate,
+        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        admission_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
     let mut connections = Vec::new();
-    let mut pending = Vec::new();
-    let mut admission_scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
+    let mut pending: Vec<PendingControlConnection> = Vec::new();
+    let mut readiness = Readiness::default();
+    let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
     while !shutdown.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        let timeout = pending
+            .iter()
+            .map(|waiting| waiting.deadline.saturating_duration_since(now))
+            .fold(MAX_WAIT, Duration::min);
+        let watched = [
+            (&listener as &dyn AsSocket, Interest::Read),
+            (bell.socket() as &dyn AsSocket, Interest::Read),
+        ];
+        readiness.wait(
+            watched
+                .into_iter()
+                .chain(pending.iter().map(PendingControlConnection::watched)),
+            timeout,
+        );
+        if readiness.ready(1) {
+            bell.drain();
+        }
         reap_control_connections(&mut connections);
         promote_control_connections(
             &mut pending,
+            |index| readiness.ready(index + watched.len()),
             &state,
             &shutdown,
             &mut connections,
-            &mut admission_scratch,
+            &mut scratch,
         );
-        loop {
-            match listener.accept() {
-                Ok((s, peer)) => {
-                    if let Err(error) = s
-                        .set_read_timeout(Some(std::time::Duration::from_secs(
-                            CONTROL_READ_TIMEOUT_SECS,
-                        )))
-                        .and_then(|()| {
-                            s.set_write_timeout(Some(std::time::Duration::from_secs(
-                                CONTROL_WRITE_TIMEOUT_SECS,
-                            )))
-                        })
-                    {
-                        record_control_error("socket_options", Some(peer), error);
-                        continue;
-                    }
-                    let s = SharedTcp::new(s);
-                    let tls = match &certificate {
-                        Some(certificate) => match certificate() {
-                            Some(config) => Some(config),
-                            None => {
-                                record_control_error(
-                                    "tls_certificate",
-                                    Some(peer),
-                                    "No TLS certificate is available for the HTTPS management listener",
-                                );
-                                continue;
-                            }
-                        },
-                        None => None,
-                    };
-                    let Some(guard) = acquire_connection_slot(&active) else {
-                        record_control_error(
-                            "connection_limit",
-                            Some(peer),
-                            "Too many concurrent management connections",
-                        );
-                        if tls.is_none() {
-                            let _ = write_simple(
-                                s,
-                                "503 Service Unavailable",
-                                "text/plain",
-                                "Retry-After: 1\r\n",
-                                "Too many management requests. Try again shortly",
-                            );
-                        }
-                        continue;
-                    };
-                    if let Err(error) = s.set_nonblocking(true) {
-                        record_control_error("socket_nonblocking", Some(peer), error);
-                        continue;
-                    }
-                    pending.push(PendingControlConnection {
-                        stream: s,
-                        peer,
-                        accepted: Instant::now(),
-                        deadline: Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
-                        received: Vec::new(),
-                        next_probe: Instant::now(),
-                        probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
-                        admission_bytes: AdmissionBytesGuard::new(admission_bytes.clone()),
-                        guard,
-                        awaiting: Awaiting::new(tls),
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) => {
-                    record_control_error("accept", None, error);
-                    break;
-                }
-            }
+        if readiness.ready(0) && !intake.accept(&listener, &mut pending) {
+            std::thread::sleep(ACCEPT_RETRY);
         }
-        promote_control_connections(
-            &mut pending,
-            &state,
-            &shutdown,
-            &mut connections,
-            &mut admission_scratch,
-        );
-        std::thread::sleep(Duration::from_millis(CONTROL_ADMISSION_POLL_MS));
     }
 
     std::thread::Builder::new()
@@ -512,26 +577,42 @@ fn drain_control_connections(
     shutdown: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let drain_deadline = Instant::now() + Duration::from_secs(CONTROL_DRAIN_GRACE_SECS);
+    let mut readiness = Readiness::default();
     let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
     loop {
+        let now = Instant::now();
+        let silent_until = |waiting: &PendingControlConnection| {
+            waiting
+                .received
+                .is_empty()
+                .then(|| waiting.accepted + DRAIN_IDLE)
+        };
         pending.retain(|waiting| {
-            let idle = waiting.received.is_empty() && waiting.accepted.elapsed() >= DRAIN_IDLE;
+            let idle = silent_until(waiting).is_some_and(|until| now >= until);
             if idle {
                 let _ = waiting.stream.shutdown(std::net::Shutdown::Both);
             }
             !idle
         });
+        if pending.is_empty() || now >= drain_deadline {
+            break;
+        }
+        let due = pending
+            .iter()
+            .flat_map(|waiting| silent_until(waiting).into_iter().chain([waiting.deadline]))
+            .fold(drain_deadline, Instant::min);
+        readiness.wait(
+            pending.iter().map(PendingControlConnection::watched),
+            due.saturating_duration_since(now),
+        );
         promote_control_connections(
             &mut pending,
+            |index| readiness.ready(index),
             state,
             shutdown,
             &mut connections,
             &mut scratch,
         );
-        if pending.is_empty() || Instant::now() >= drain_deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(CONTROL_ADMISSION_POLL_MS));
     }
     for waiting in &pending {
         let _ = waiting.stream.shutdown(std::net::Shutdown::Both);
@@ -572,17 +653,25 @@ mod tests {
     };
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
+    /// Stops a listener the way the server's job group does: sets the flag, then rings the bell.
+    fn stop_serving(shutdown: &std::sync::atomic::AtomicBool, bell: SocketAddr) {
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+        onetdns_core::poll::ring(bell);
+    }
+
     #[test]
     fn serve_listener_promotes_a_request_only_after_its_header_is_complete() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
         let server_shutdown = shutdown.clone();
+        let bell = Bell::new().unwrap();
+        let ring = bell.addr();
         let server = std::thread::spawn(move || {
             let draining =
-                serve_listener(listener, test_state("adm", "ro"), server_shutdown).unwrap();
+                serve_listener(listener, test_state("adm", "ro"), server_shutdown, bell).unwrap();
             draining.join().unwrap();
         });
 
@@ -607,7 +696,7 @@ mod tests {
         client.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
 
-        shutdown.store(true, Ordering::Relaxed);
+        stop_serving(&shutdown, ring);
         server.join().unwrap();
     }
 
@@ -616,8 +705,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
-        let shared = SharedTcp::new(server);
-        shared.set_nonblocking(true).unwrap();
+        server.set_nonblocking(true).unwrap();
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let limit = onetdns_tls::record::MAX_CLIENT_HELLO_PREFIX;
         // A 60000-byte ClientHello sent one byte per record does not end within the limit.
@@ -627,13 +715,11 @@ mod tests {
         }
         received.truncate(limit);
         let mut pending = PendingControlConnection {
-            stream: shared,
+            stream: server,
             peer,
             accepted: Instant::now(),
             deadline: Instant::now() + Duration::from_secs(1),
             received,
-            next_probe: Instant::now(),
-            probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
             admission_bytes: AdmissionBytesGuard::new(Arc::new(
                 std::sync::atomic::AtomicUsize::new(0),
             )),
@@ -695,7 +781,7 @@ mod tests {
 
     #[test]
     fn the_https_listener_answers_over_tls_at_a_public_origin() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
 
         let config = test_certificate();
         let certificate: CertificateSource = Arc::new(move || Some(config.clone()));
@@ -709,9 +795,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
         let server_shutdown = shutdown.clone();
+        let bell = Bell::new().unwrap();
+        let ring = bell.addr();
         let server = std::thread::spawn(move || {
             let draining =
-                serve_https_listener(listener, state, server_shutdown, certificate).unwrap();
+                serve_https_listener(listener, state, server_shutdown, bell, certificate).unwrap();
             draining.join().unwrap();
         });
 
@@ -770,7 +858,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        shutdown.store(true, Ordering::Relaxed);
+        stop_serving(&shutdown, ring);
         server.join().unwrap();
     }
 
@@ -920,7 +1008,7 @@ mod tests {
     /// The listener stops accepting at once, while the request in flight is still answered.
     fn generation_shutdown_lets_inflight_request_finish() {
         use std::io::{Read as _, Write as _};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
 
         let (_rec, stats) = channel(8, 100, 0, RecorderOpts::default(), PersistOpts::default());
         let mut controls = Controls::noop();
@@ -942,9 +1030,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
         let sd = shutdown.clone();
+        let bell = Bell::new().unwrap();
+        let ring = bell.addr();
         let (returned, stopped_accepting) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            let draining = serve_listener(listener, state, sd).unwrap();
+            let draining = serve_listener(listener, state, sd, bell).unwrap();
             returned.send(()).unwrap();
             draining.join().unwrap();
         });
@@ -960,7 +1050,7 @@ mod tests {
         client.write_all(req.as_bytes()).unwrap();
 
         std::thread::sleep(Duration::from_millis(120));
-        shutdown.store(true, Ordering::Relaxed);
+        stop_serving(&shutdown, ring);
         stopped_accepting
             .recv_timeout(Duration::from_millis(500))
             .expect("the listener waited for the request in flight");
@@ -978,25 +1068,92 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Serves `listener` until the returned flag is set; the receiver hears when it stops
+    /// Serves `listener` until the returned function is called; the receiver hears when it stops
     /// accepting.
     fn serve_until_stopped(
         listener: TcpListener,
     ) -> (
-        Arc<std::sync::atomic::AtomicBool>,
+        impl Fn(),
         std::sync::mpsc::Receiver<()>,
         std::thread::JoinHandle<()>,
     ) {
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = shutdown.clone();
+        let flag = shutdown.clone();
+        let bell = Bell::new().unwrap();
+        let ring = bell.addr();
         let (returned, stopped_accepting) = std::sync::mpsc::channel();
         let state = test_state("adm", "ro");
         let server = std::thread::spawn(move || {
-            let draining = serve_listener(listener, state, stop).unwrap();
+            let draining = serve_listener(listener, state, flag, bell).unwrap();
             returned.send(()).unwrap();
             draining.join().unwrap();
         });
-        (shutdown, stopped_accepting, server)
+        (
+            move || stop_serving(&shutdown, ring),
+            stopped_accepting,
+            server,
+        )
+    }
+
+    #[test]
+    /// Without the ring the loop would see a stop only when its wait runs out, at a random point
+    /// of `MAX_WAIT`; three stops all seen within half of it would then happen one time in eight.
+    fn a_stop_ends_the_wait_at_once() {
+        for _ in 0..3 {
+            let (stop, stopped_accepting, server) =
+                serve_until_stopped(TcpListener::bind("127.0.0.1:0").unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+            let stopped = Instant::now();
+            stop();
+            stopped_accepting
+                .recv_timeout(Duration::from_secs(2))
+                .expect("멈춘 뒤 수락을 그만두지 않음");
+            assert!(
+                stopped.elapsed() < MAX_WAIT / 2,
+                "벨을 울려도 대기가 끝나지 않음: {:?}",
+                stopped.elapsed()
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    /// A wait reports pending connections by their place in the list, and handing one over moves
+    /// another into its place. Each must still be read, whichever completes first.
+    fn pending_requests_are_answered_whichever_completes_first() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, _stopped_accepting, server) = serve_until_stopped(listener);
+        let mut clients: Vec<TcpStream> = (0..3)
+            .map(|_| {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                client.write_all(b"G").unwrap();
+                client
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+
+        let rest = b"ET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        for order in [[0, 2].as_slice(), &[1]] {
+            for &i in order {
+                clients[i].write_all(rest).unwrap();
+            }
+            for &i in order {
+                let mut response = String::new();
+                clients[i].read_to_string(&mut response).unwrap();
+                assert!(
+                    response.starts_with("HTTP/1.1 200"),
+                    "연결 {i} 이 답을 받지 못함: {response}"
+                );
+            }
+        }
+        stop();
+        server.join().unwrap();
     }
 
     #[test]
@@ -1007,13 +1164,13 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (shutdown, stopped_accepting, server) = serve_until_stopped(listener);
+        let (stop, stopped_accepting, server) = serve_until_stopped(listener);
         let mut client = TcpStream::connect(addr).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         std::thread::sleep(Duration::from_millis(120));
-        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop();
         stopped_accepting
             .recv_timeout(Duration::from_secs(2))
             .expect("멈춘 뒤 수락을 그만두지 않음");
@@ -1040,14 +1197,14 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (shutdown, stopped_accepting, server) = serve_until_stopped(listener);
+        let (stop, stopped_accepting, server) = serve_until_stopped(listener);
         let mut client = TcpStream::connect(addr).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(CONTROL_DRAIN_GRACE_SECS + 5)))
             .unwrap();
         std::thread::sleep(Duration::from_millis(120));
         let stopped = Instant::now();
-        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop();
         stopped_accepting
             .recv_timeout(Duration::from_secs(2))
             .expect("멈춘 뒤 수락을 그만두지 않음");
@@ -1073,9 +1230,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_shutdown = shutdown.clone();
+        let bell = Bell::new().unwrap();
+        let ring = bell.addr();
         let server = std::thread::spawn(move || {
             let draining =
-                serve_listener(listener, test_state("adm", "ro"), server_shutdown).unwrap();
+                serve_listener(listener, test_state("adm", "ro"), server_shutdown, bell).unwrap();
             draining.join().unwrap();
         });
 
@@ -1083,7 +1242,7 @@ mod tests {
         client.write_all(b"G").unwrap();
         std::thread::sleep(Duration::from_millis(150));
         let started = Instant::now();
-        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop_serving(&shutdown, ring);
         server.join().unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(CONTROL_DRAIN_GRACE_SECS + 2),
@@ -1103,14 +1262,16 @@ mod tests {
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut state = test_state("adm", "ro");
         let stop = shutdown.clone();
+        let bell = Bell::new().unwrap();
+        let ring = bell.addr();
         Arc::get_mut(&mut state.controls).unwrap().config_reload = Box::new(move || {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            stop_serving(&stop, ring);
             std::thread::sleep(Duration::from_secs(CONTROL_DRAIN_GRACE_SECS + 1));
             Ok("{\"accepted\":true}".to_string())
         });
         let server_shutdown = shutdown.clone();
         let server = std::thread::spawn(move || {
-            let draining = serve_listener(listener, state, server_shutdown).unwrap();
+            let draining = serve_listener(listener, state, server_shutdown, bell).unwrap();
             draining.join().unwrap();
         });
 
