@@ -222,9 +222,16 @@ impl NativeServer {
             Ok(changes) => changes,
             Err(rcode) => return reply(rcode),
         };
+        let apex = zone.origin().clone();
+        let signer = authority
+            .zone_signers
+            .iter()
+            .find(|(origin, _)| origin.eq_ignore_case(&apex))
+            .map(|(_, ctx)| ctx);
         let identity = tsig_ctx.as_ref().map(|(key, _)| &key.name);
         if let Some(refused) =
             refused_by_policy(&authority.update_policy, identity, &request.authorities)
+                .or_else(|| signer.and_then(|_| made_by_signing(&request.authorities)))
         {
             self.rec(
                 client,
@@ -235,7 +242,6 @@ impl NativeServer {
             return reply(ResponseCode::Refused.0);
         }
 
-        let apex = zone.origin().clone();
         let old_recs = recs.clone();
         for change in changes {
             change.apply(&mut recs, &apex);
@@ -250,11 +256,6 @@ impl NativeServer {
             zone,
             records: &old_recs,
         });
-        let signer = authority
-            .zone_signers
-            .iter()
-            .find(|(origin, _)| origin.eq_ignore_case(&apex))
-            .map(|(_, ctx)| ctx);
         let new_zone = match rebuild_zone(recs, replaced, signer) {
             Ok(new_zone) => new_zone,
             Err(error) => {
@@ -520,6 +521,14 @@ fn refused_by_policy<'a>(
     updates
         .iter()
         .find(|u| !update_granted(policy, identity, &u.name, u.rtype.0))
+}
+
+/// The first update RR of a type that signing makes. In a zone this server signs, signing drops
+/// those and makes its own, so the update would be acknowledged and then lost.
+fn made_by_signing(updates: &[ApRecord]) -> Option<&ApRecord> {
+    updates
+        .iter()
+        .find(|u| onetdns_dnssec::sign::made_by_signing(u.rtype))
 }
 
 #[cfg(test)]

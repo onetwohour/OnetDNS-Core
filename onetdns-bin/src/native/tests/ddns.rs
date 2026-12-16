@@ -332,15 +332,57 @@ fn ddns_fixture() -> (
 }
 
 fn ddns_update(records: Vec<ApRecord>) -> Message {
+    ddns_update_to("skip.test", records)
+}
+
+fn ddns_update_to(zone: &str, records: Vec<ApRecord>) -> Message {
     let mut m = Message::default();
     m.header.opcode = 5;
     m.questions.push(onetdns_proto::Question {
-        name: ApName::from_str("skip.test").unwrap(),
+        name: ApName::from_str(zone).unwrap(),
         qtype: ApRt::SOA,
         qclass: DnsClass::IN,
     });
     m.authorities = records;
     m
+}
+
+/// `sig.test`, which the server signs with NSEC. It was signed a day ago and is far from expiry.
+fn signed_ddns_fixture() -> (
+    Arc<SnapshotCell<onetdns_authority::ZoneStore>>,
+    NativeServer,
+    UpdateZoneFile,
+) {
+    let text = "$ORIGIN sig.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\nkeep IN A 10.0.0.2\n";
+    let (file, unsigned) = UpdateZoneFile::new(text, "sig.test");
+    let origin = ApName::from_str("sig.test").unwrap();
+    let signer = crate::zones::signing::ZoneSigningCtx::nsec(
+        onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [21; 32]),
+    );
+    let signed = onetdns_dnssec::sign::sign_zone_reusing(
+        &crate::zones::zone_records_without_closing_soa(&unsigned),
+        &signer.signer,
+        onetdns_core::unix_now() - 86_400,
+        &onetdns_dnssec::sign::DenialMode::Nsec,
+        &[],
+    )
+    .records;
+    let zone = onetdns_authority::Zone::from_records(signed)
+        .unwrap()
+        .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
+    let zones = onetdns_authority::ZoneStore::from_iter([zone]);
+    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
+    let srv = server("")
+        .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
+        .with_ddns(
+            vec!["127.0.0.0/8".parse().unwrap()],
+            false,
+            vec![file.target.clone()],
+        );
+    let mut settings = (*srv.authority.load()).clone();
+    settings.zone_signers = vec![(origin, signer)];
+    srv.replace_authority(settings);
+    (store, srv, file)
 }
 
 fn ddns_count(
@@ -963,36 +1005,7 @@ fn ddns_keeps_an_explicit_soa_serial() {
 #[test]
 /// An update signs the RRsets it changed, not the whole zone.
 fn ddns_on_a_signed_zone_signs_only_what_changed() {
-    let text = "$ORIGIN sig.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\nkeep IN A 10.0.0.2\n";
-    let (file, unsigned) = UpdateZoneFile::new(text, "sig.test");
-    let origin = ApName::from_str("sig.test").unwrap();
-    let signer = crate::zones::signing::ZoneSigningCtx::nsec(
-        onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), [21; 32]),
-    );
-    // Signed a day before the update, still far from expiry.
-    let signed = onetdns_dnssec::sign::sign_zone_reusing(
-        &crate::zones::zone_records_without_closing_soa(&unsigned),
-        &signer.signer,
-        onetdns_core::unix_now() - 86_400,
-        &onetdns_dnssec::sign::DenialMode::Nsec,
-        &[],
-    )
-    .records;
-    let zone = onetdns_authority::Zone::from_records(signed)
-        .unwrap()
-        .with_source_digest(onetdns_authority::source::SourceDigest::of(text.as_bytes()));
-    let zones = onetdns_authority::ZoneStore::from_iter([zone]);
-    let store = Arc::new(SnapshotCell::new(Arc::new(zones)));
-    let srv = server("")
-        .with_xfr(store.clone(), vec!["127.0.0.0/8".parse().unwrap()])
-        .with_ddns(
-            vec!["127.0.0.0/8".parse().unwrap()],
-            false,
-            vec![file.target.clone()],
-        );
-    let mut settings = (*srv.authority.load()).clone();
-    settings.zone_signers = vec![(origin.clone(), signer)];
-    srv.replace_authority(settings);
+    let (store, srv, file) = signed_ddns_fixture();
     let signature = |owner: &str, covered: ApRt| {
         let owner = ApName::from_str(owner).unwrap();
         store
@@ -1011,18 +1024,14 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
     let kept =
         signature("keep.sig.test", ApRt::A).expect("서명된 영역의 RRset 은 RRSIG 가 있어야 합니다");
 
-    let mut update = Message::default();
-    update.header.opcode = 5;
-    update.questions.push(onetdns_proto::Question {
-        name: origin,
-        qtype: ApRt::SOA,
-        qclass: DnsClass::IN,
-    });
-    update.authorities.push(ApRecord::new(
-        ApName::from_str("new.sig.test").unwrap(),
-        300,
-        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
-    ));
+    let update = ddns_update_to(
+        "sig.test",
+        vec![ApRecord::new(
+            ApName::from_str("new.sig.test").unwrap(),
+            300,
+            ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+        )],
+    );
     let tcp = RequestCtx {
         src: "127.0.0.1:5555".parse().unwrap(),
         transport: RtTransport::Do53Tcp,
@@ -1060,6 +1069,58 @@ fn ddns_on_a_signed_zone_signs_only_what_changed() {
     assert!(
         onetdns_authority::source::SourceDigest::of_marked(&saved).1,
         "서명해 저장한 파일 끝에 표시가 없어 다음 시작이 영역 전체를 다시 서명합니다"
+    );
+}
+
+#[test]
+/// Signing drops these types and makes its own, so an update writing one would be acknowledged and
+/// then lost. A zone this server does not sign keeps them as data.
+fn ddns_refuses_types_signing_makes_in_a_zone_it_signs() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        auth_identity: None,
+    };
+    let nsec = |owner: &str| {
+        ApRecord::new(
+            ApName::from_str(owner).unwrap(),
+            300,
+            ApRData::Unknown(47, vec![0, 0, 1, 0x40]),
+        )
+    };
+    let delete_signatures = ApRecord {
+        name: ApName::from_str("keep.sig.test").unwrap(),
+        rtype: ApRt(46),
+        class: DnsClass(255),
+        ttl: 0,
+        rdata: ApRData::Unknown(46, vec![]),
+    };
+
+    let (store, srv, _file) = signed_ddns_fixture();
+    for record in [nsec("keep.sig.test"), delete_signatures] {
+        let update = ddns_update_to("sig.test", vec![record]);
+        assert_eq!(
+            srv.handle(&update, &tcp).unwrap().header.rcode,
+            ResponseCode::Refused.0,
+            "서명이 만드는 타입을 바꾸는 업데이트는 거절해야 합니다: {:?}",
+            update.authorities[0]
+        );
+    }
+    assert_eq!(
+        store.load().zones().next().unwrap().soa().serial,
+        10,
+        "거절한 업데이트가 serial 을 올렸습니다"
+    );
+
+    let (_store, srv, _file) = ddns_fixture();
+    assert_eq!(
+        srv.handle(&ddns_update(vec![nsec("multi.skip.test")]), &tcp)
+            .unwrap()
+            .header
+            .rcode,
+        ResponseCode::NoError.0,
+        "서명하지 않는 영역은 NSEC 도 데이터로 받아야 합니다"
     );
 }
 
