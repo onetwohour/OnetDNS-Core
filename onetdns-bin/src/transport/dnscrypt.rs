@@ -204,15 +204,18 @@ fn serve_conn(
     write_framed(&mut stream, &payload)
 }
 
-fn write_framed(stream: &mut DeadlineTcp<PrefixedTcp>, payload: &[u8]) -> io::Result<()> {
+/// One write, so the length prefix does not leave in a packet of its own.
+fn write_framed(stream: &mut impl Write, payload: &[u8]) -> io::Result<()> {
     let Ok(prefix) = u16::try_from(payload.len()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "DNSCrypt TCP response does not fit in the length prefix",
         ));
     };
-    stream.write_all(&prefix.to_be_bytes())?;
-    stream.write_all(payload)?;
+    let mut framed = Vec::with_capacity(2 + payload.len());
+    framed.extend_from_slice(&prefix.to_be_bytes());
+    framed.extend_from_slice(payload);
+    stream.write_all(&framed)?;
     stream.flush()
 }
 
@@ -220,6 +223,27 @@ fn write_framed(stream: &mut DeadlineTcp<PrefixedTcp>, payload: &[u8]) -> io::Re
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_tcp_response_goes_out_in_one_write() {
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0.push(data.to_vec());
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writes = Writes(Vec::new());
+        write_framed(&mut writes, b"answer").unwrap();
+        assert_eq!(
+            writes.0,
+            [b"\x00\x06answer".to_vec()],
+            "길이 접두사가 따로 나가지 않아야 합니다"
+        );
+    }
 
     /// Whether the relay built from `settings` passes a sealed-looking packet on to `target`.
     fn relays_to(settings: &str, target: &str) -> bool {
