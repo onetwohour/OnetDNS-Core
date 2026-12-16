@@ -1,7 +1,6 @@
 //! The dashboard's live WebSocket stream.
 
 use std::io::{Read, Write};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use onetdns_core::json;
@@ -285,12 +284,11 @@ fn websocket_accept(key: &str) -> String {
 }
 
 /// The thread reading browser frames on the dashboard WebSocket, and its cleanup. The thread
-/// shares the socket and does not end while it is open, so every drop path signals stop, shuts
-/// the socket down, drops the command receiver and joins, in that order; a handler leaving early
-/// on a write error leaves no thread or socket behind. The receiver must go before the join: a
-/// reader blocked sending Close into a full channel keeps the join waiting while it lives.
+/// shares the socket and does not end while it is open, so every drop path shuts the socket down,
+/// drops the command receiver and joins, in that order; a handler leaving early on a write error
+/// leaves no thread or socket behind. The receiver must go before the join: a reader blocked
+/// sending Close into a full channel keeps the join waiting while it lives.
 struct DashboardReader {
-    stop: Arc<std::sync::atomic::AtomicBool>,
     stream: SharedTcp,
     commands: Option<std::sync::mpsc::Receiver<DashboardCommand>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -300,55 +298,43 @@ impl DashboardReader {
     /// On failure, leaves no thread or socket clone behind.
     fn spawn(stream: &SharedTcp) -> std::io::Result<Self> {
         let mut read_stream = stream.clone();
+        // On Windows a shutdown does not wake a read already waiting on the socket. The wait ends
+        // within a second instead, and the next read fails on the shut-down socket.
         read_stream.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_t = stop.clone();
         let (command_tx, commands) = std::sync::mpsc::sync_channel::<DashboardCommand>(64);
         let thread = std::thread::Builder::new()
             .name("onetdns-dashboard-ws-read".to_string())
             .stack_size(CONTROL_CONNECTION_STACK_BYTES)
-            .spawn(move || loop {
-                if stop_t.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                match ws_read_frame(&mut read_stream) {
-                    Ok((0x1, payload)) => {
-                        let Ok(text) = String::from_utf8(payload) else {
-                            continue;
-                        };
-                        let Some(value) = json::parse(&text).ok() else {
-                            continue;
-                        };
-                        if value.get("type").and_then(|value| value.as_str()) == Some("history") {
-                            let range = value
-                                .get("range")
-                                .and_then(|value| value.as_u64())
-                                .unwrap_or(60)
-                                .clamp(60, crate::metrics::LONGEST_RANGE_SECS);
-                            let _ = command_tx.try_send(DashboardCommand::History(range));
+            .spawn(move || {
+                let mut frames = BrowserFrames::default();
+                loop {
+                    match frames.read(&mut read_stream) {
+                        Ok((0x1, payload)) => {
+                            if let Some(range) = history_range(payload) {
+                                let _ = command_tx.try_send(DashboardCommand::History(range));
+                            }
                         }
-                    }
-                    Ok((0x8, _)) => {
-                        let _ = command_tx.send(DashboardCommand::Close);
-                        break;
-                    }
-                    Ok((0x9, payload)) => {
-                        let _ = command_tx.try_send(DashboardCommand::Pong(payload));
-                    }
-                    Ok(_) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(_) => {
-                        let _ = command_tx.send(DashboardCommand::Close);
-                        break;
+                        Ok((0x8, _)) => {
+                            let _ = command_tx.send(DashboardCommand::Close);
+                            break;
+                        }
+                        Ok((0x9, payload)) => {
+                            let _ = command_tx.try_send(DashboardCommand::Pong(payload));
+                        }
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => {
+                            let _ = command_tx.send(DashboardCommand::Close);
+                            break;
+                        }
                     }
                 }
             })?;
         Ok(Self {
-            stop,
             stream: stream.clone(),
             commands: Some(commands),
             thread: Some(thread),
@@ -364,7 +350,6 @@ impl DashboardReader {
 
 impl Drop for DashboardReader {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         drop(self.commands.take());
         if let Some(thread) = self.thread.take() {
@@ -391,83 +376,134 @@ fn dashboard_jobs_json(st: &AppState) -> String {
     )
 }
 
-/// Client frames must be masked; unmasked ones can be used to poison intermediaries.
-fn ws_read_frame(stream: &mut SharedTcp) -> std::io::Result<(u8, Vec<u8>)> {
-    let invalid =
-        |message: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
-    let mut header = [0u8; 2];
-    stream.read_exact(&mut header)?;
-    let fin = header[0] & 0x80 != 0;
-    let rsv = header[0] & 0x70;
-    let opcode = header[0] & 0x0f;
-    let masked = header[1] & 0x80 != 0;
-    if !fin {
-        return Err(invalid("Fragmented WebSocket messages are not supported"));
+/// The range a `history` request asks for, kept within what the dashboard can draw.
+fn history_range(payload: Vec<u8>) -> Option<u64> {
+    let text = String::from_utf8(payload).ok()?;
+    let value = json::parse(&text).ok()?;
+    if value.get("type").and_then(|value| value.as_str()) != Some("history") {
+        return None;
     }
-    if rsv != 0 {
-        return Err(invalid("Invalid WebSocket RSV bits"));
-    }
-    if !matches!(opcode, 0x1 | 0x8 | 0x9 | 0xA) {
-        return Err(invalid("Unsupported WebSocket message type"));
-    }
-    if !masked {
-        return Err(invalid("Rejected unmasked WebSocket frame"));
+    let range = value.get("range").and_then(|value| value.as_u64());
+    Some(
+        range
+            .unwrap_or(60)
+            .clamp(60, crate::metrics::LONGEST_RANGE_SECS),
+    )
+}
+
+/// The frames the browser sends. The bytes of a frame read so far stay here, so a read that times
+/// out part way through one loses nothing and the next call carries on. Reads stop at the end of
+/// the frame, so this never holds more than one.
+#[derive(Default)]
+struct BrowserFrames {
+    /// The frame, as long as the part of it known so far.
+    frame: Vec<u8>,
+    /// How many bytes of `frame` have arrived.
+    filled: usize,
+}
+
+impl BrowserFrames {
+    /// Client frames must be masked; unmasked ones can be used to poison intermediaries.
+    fn read(&mut self, stream: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
+        let invalid =
+            |message: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        self.fill(stream, 2)?;
+        let header = [self.frame[0], self.frame[1]];
+        let fin = header[0] & 0x80 != 0;
+        let rsv = header[0] & 0x70;
+        let opcode = header[0] & 0x0f;
+        let masked = header[1] & 0x80 != 0;
+        if !fin {
+            return Err(invalid("Fragmented WebSocket messages are not supported"));
+        }
+        if rsv != 0 {
+            return Err(invalid("Invalid WebSocket RSV bits"));
+        }
+        if !matches!(opcode, 0x1 | 0x8 | 0x9 | 0xA) {
+            return Err(invalid("Unsupported WebSocket message type"));
+        }
+        if !masked {
+            return Err(invalid("Rejected unmasked WebSocket frame"));
+        }
+
+        let length_code = header[1] & 0x7f;
+        let mut length = length_code as u64;
+        let mut mask_at = 2;
+        if length_code == 126 {
+            mask_at = 4;
+            self.fill(stream, mask_at)?;
+            length = u16::from_be_bytes([self.frame[2], self.frame[3]]) as u64;
+            if length < 126 {
+                return Err(invalid("WebSocket frame length is not minimally encoded"));
+            }
+        } else if length_code == 127 {
+            mask_at = 10;
+            self.fill(stream, mask_at)?;
+            let mut extended = [0u8; 8];
+            extended.copy_from_slice(&self.frame[2..mask_at]);
+            if extended[0] & 0x80 != 0 {
+                return Err(invalid("Invalid WebSocket message length"));
+            }
+            length = u64::from_be_bytes(extended);
+            if length <= u16::MAX as u64 {
+                return Err(invalid("WebSocket frame length is not minimally encoded"));
+            }
+        }
+        let control = matches!(opcode, 0x8..=0xA);
+        if control && length > 125 {
+            return Err(invalid("WebSocket control frame is too large"));
+        }
+        if length > MAX_WEBSOCKET_PAYLOAD as u64 {
+            return Err(invalid("WebSocket frame is too large"));
+        }
+
+        let payload_at = mask_at + 4;
+        self.fill(stream, payload_at + length as usize)?;
+        let mut mask = [0u8; 4];
+        mask.copy_from_slice(&self.frame[mask_at..payload_at]);
+        let mut payload = std::mem::take(&mut self.frame);
+        self.filled = 0;
+        payload.drain(..payload_at);
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+        if opcode == 0x8 {
+            if payload.len() == 1 {
+                return Err(invalid("Invalid WebSocket close body"));
+            }
+            if payload.len() >= 2 {
+                let code = u16::from_be_bytes([payload[0], payload[1]]);
+                let valid_code = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
+                if !valid_code {
+                    return Err(invalid("Invalid WebSocket close code"));
+                }
+                if std::str::from_utf8(&payload[2..]).is_err() {
+                    return Err(invalid("WebSocket close reason is not valid UTF-8"));
+                }
+            }
+        }
+        if opcode == 0x1 && std::str::from_utf8(&payload).is_err() {
+            return Err(invalid("WebSocket text message is not valid UTF-8"));
+        }
+        Ok((opcode, payload))
     }
 
-    let length_code = header[1] & 0x7f;
-    let mut length = length_code as u64;
-    if length_code == 126 {
-        let mut extended = [0u8; 2];
-        stream.read_exact(&mut extended)?;
-        length = u16::from_be_bytes(extended) as u64;
-        if length < 126 {
-            return Err(invalid("WebSocket frame length is not minimally encoded"));
+    /// Reads until the first `len` bytes of the frame have arrived. A failed read keeps the bytes
+    /// that came before it.
+    fn fill(&mut self, stream: &mut impl Read, len: usize) -> std::io::Result<()> {
+        if self.frame.len() < len {
+            self.frame.resize(len, 0);
         }
-    } else if length_code == 127 {
-        let mut extended = [0u8; 8];
-        stream.read_exact(&mut extended)?;
-        if extended[0] & 0x80 != 0 {
-            return Err(invalid("Invalid WebSocket message length"));
-        }
-        length = u64::from_be_bytes(extended);
-        if length <= u16::MAX as u64 {
-            return Err(invalid("WebSocket frame length is not minimally encoded"));
-        }
-    }
-    let control = matches!(opcode, 0x8..=0xA);
-    if control && length > 125 {
-        return Err(invalid("WebSocket control frame is too large"));
-    }
-    if length > MAX_WEBSOCKET_PAYLOAD as u64 {
-        return Err(invalid("WebSocket frame is too large"));
-    }
-
-    let mut mask = [0u8; 4];
-    stream.read_exact(&mut mask)?;
-    let mut payload = vec![0u8; length as usize];
-    stream.read_exact(&mut payload)?;
-    for (index, byte) in payload.iter_mut().enumerate() {
-        *byte ^= mask[index % 4];
-    }
-    if opcode == 0x8 {
-        if payload.len() == 1 {
-            return Err(invalid("Invalid WebSocket close body"));
-        }
-        if payload.len() >= 2 {
-            let code = u16::from_be_bytes([payload[0], payload[1]]);
-            let valid_code = matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999);
-            if !valid_code {
-                return Err(invalid("Invalid WebSocket close code"));
-            }
-            if std::str::from_utf8(&payload[2..]).is_err() {
-                return Err(invalid("WebSocket close reason is not valid UTF-8"));
+        while self.filled < len {
+            match stream.read(&mut self.frame[self.filled..len]) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(read) => self.filled += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
         }
+        Ok(())
     }
-    if opcode == 0x1 && std::str::from_utf8(&payload).is_err() {
-        return Err(invalid("WebSocket text message is not valid UTF-8"));
-    }
-    Ok((opcode, payload))
 }
 
 fn ws_write_text(stream: &mut SharedTcp, text: &str) -> std::io::Result<()> {
@@ -547,6 +583,7 @@ mod tests {
     use super::*;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     use onetdns_core::SecretString;
 
@@ -899,6 +936,79 @@ mod tests {
             std::io::Read::read_to_end(&mut client, &mut rest).expect("socket is shut down"),
             0
         );
+    }
+
+    #[test]
+    /// The browser sends nothing for as long as it only watches. On Windows the shutdown in drop
+    /// leaves the read waiting, so without a read timeout the handler waits on the join until the
+    /// connection itself times out.
+    fn dropping_the_dashboard_reader_ends_a_waiting_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let _client =
+            TcpStream::connect(listener.local_addr().unwrap()).expect("connect test client");
+        let (server, _) = listener.accept().expect("accept test connection");
+        let reader = DashboardReader::spawn(&SharedTcp::new(server)).expect("spawn reader");
+        std::thread::sleep(Duration::from_millis(100));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(reader);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dropping the reader ends its read");
+    }
+
+    /// Hands out one byte per read, and times out before each.
+    struct Trickle {
+        bytes: std::vec::IntoIter<u8>,
+        timed_out: bool,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.timed_out = !self.timed_out;
+            if self.timed_out {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let Some(byte) = self.bytes.next() else {
+                return Ok(0);
+            };
+            out[0] = byte;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    /// The read gives up each second, so a frame can straddle a timeout anywhere: in its header,
+    /// its extended length, its mask or its payload. The frame after it starts clean.
+    fn frames_straddling_read_timeouts_are_read_whole() {
+        let text = format!(r#"{{"type":"history","pad":"{}"}}"#, "x".repeat(120));
+        let mask = [1, 2, 3, 4];
+        let mut wire = vec![0x81, 0x80 | 126];
+        wire.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
+        wire.extend_from_slice(&mask);
+        wire.extend(
+            text.bytes()
+                .zip(mask.iter().cycle())
+                .map(|(byte, key)| byte ^ key),
+        );
+        wire.extend_from_slice(&[0x89, 0x82, 5, 6, 7, 8, b'h' ^ 5, b'i' ^ 6]);
+        let mut trickle = Trickle {
+            bytes: wire.into_iter(),
+            timed_out: false,
+        };
+
+        let mut frames = BrowserFrames::default();
+        let mut next = || loop {
+            match frames.read(&mut trickle) {
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
+                read => break read.expect("a whole frame"),
+            }
+        };
+        assert_eq!(next(), (0x1, text.into_bytes()));
+        assert_eq!(next(), (0x9, b"hi".to_vec()));
     }
 
     #[test]
