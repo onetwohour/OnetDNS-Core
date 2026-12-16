@@ -9,7 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use onetdns_core::admission::ClientCounts;
-use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
+use onetdns_core::listen::{ACCEPT_RETRY, LISTEN_BACKLOG};
+use onetdns_core::poll::{AsSocket, Bell, Interest, PacedPoll};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::MutexExt;
 use onetdns_dnscrypt::server::MAX_TCP_QUERY;
@@ -24,12 +25,8 @@ pub(crate) const MAX_ENCRYPTED_TCP_CONNECTIONS_PER_IP: usize = 64;
 
 /// Set explicitly so a connection does not reserve the OS default stack.
 pub(crate) const CONNECTION_THREAD_STACK_BYTES: usize = 512 * 1024;
-/// Accepts per round before pending input and shutdown are checked again.
-pub(crate) const ENCRYPTED_ACCEPT_BATCH: usize = 64;
 
 const ENCRYPTED_PREFIX_TIMEOUT: Duration = Duration::from_secs(30);
-const MIN_PREFIX_POLL: Duration = Duration::from_millis(10);
-const MAX_PREFIX_POLL: Duration = Duration::from_millis(250);
 
 /// Framing that thread-less admission waits for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,8 +60,6 @@ pub(crate) struct PendingEncryptedConnection {
     frame: FirstFrame,
     accepted: Instant,
     deadline: Instant,
-    next_poll: Instant,
-    poll_interval: Duration,
 }
 
 impl PrefixedTcp {
@@ -105,20 +100,29 @@ impl onetdns_core::tcp::SocketTimeouts for PrefixedTcp {
     }
 }
 
-/// Checks each pending connection once and hands the complete ones to `ready`; `failed` sees
-/// rejections, deadlines and socket errors.
+/// Reads the pending connections `readable` picks by index and hands the complete ones to
+/// `ready`; `failed` sees rejections, deadlines and socket errors. It goes from the back, so a
+/// `swap_remove` moves only a connection already handled.
 pub(crate) fn poll_pending_encrypted_connections<F, E>(
     pending: &mut Vec<PendingEncryptedConnection>,
+    readable: impl Fn(usize) -> bool,
     mut ready: F,
     mut failed: E,
 ) where
     F: FnMut(PrefixedTcp, SocketAddr, ConnectionGuard),
     E: FnMut(SocketAddr, io::Error),
 {
-    let mut index = 0usize;
-    while index < pending.len() {
-        match pending[index].poll() {
-            Ok(AdmissionState::Pending) => index += 1,
+    let now = Instant::now();
+    for index in (0..pending.len()).rev() {
+        let state = if now >= pending[index].deadline {
+            Err(io::ErrorKind::TimedOut.into())
+        } else if readable(index) {
+            pending[index].read_available()
+        } else {
+            continue;
+        };
+        match state {
+            Ok(AdmissionState::Pending) => {}
             Ok(AdmissionState::Ready) => {
                 let connection = pending.swap_remove(index);
                 let peer = connection.peer();
@@ -176,17 +180,14 @@ impl PendingEncryptedConnection {
         // With Nagle on, each answer written in several TLS records waits for the client's
         // delayed ACK.
         let _ = stream.set_nodelay(true);
-        let now = Instant::now();
         Ok(Self {
             stream,
             peer,
             prefix: Vec::new(),
             guard,
             frame: FirstFrame::new(protocol),
-            accepted: now,
+            accepted: Instant::now(),
             deadline,
-            next_poll: now,
-            poll_interval: MIN_PREFIX_POLL,
         })
     }
 
@@ -194,22 +195,23 @@ impl PendingEncryptedConnection {
         self.peer
     }
 
-    /// Nothing arrived within DRAIN_IDLE of being accepted; a draining listener closes it.
-    fn drained(&self) -> bool {
-        self.prefix.is_empty() && self.accepted.elapsed() >= DRAIN_IDLE
+    /// Its socket, watched for the rest of the first frame.
+    fn watched(&self) -> (&dyn AsSocket, Interest) {
+        (&self.stream, Interest::Read)
     }
 
-    /// Reads what is available and reports whether the first frame is complete. Idle connections
-    /// back off from 10 ms to 250 ms.
-    pub(crate) fn poll(&mut self) -> io::Result<AdmissionState> {
-        let now = Instant::now();
-        if now >= self.deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+    /// When a draining listener must look at it again if nothing arrives: once DRAIN_IDLE has
+    /// passed since the accept with nothing received, it is closed.
+    fn drain_due(&self) -> Instant {
+        if self.prefix.is_empty() {
+            self.accepted + DRAIN_IDLE
+        } else {
+            self.deadline
         }
-        if now < self.next_poll {
-            return Ok(AdmissionState::Pending);
-        }
+    }
 
+    /// Reads what is available and reports whether the first frame is complete.
+    fn read_available(&mut self) -> io::Result<AdmissionState> {
         let limit = self.frame.limit();
         let mut scratch = [0u8; 2048];
         loop {
@@ -227,15 +229,12 @@ impl PendingEncryptedConnection {
                         .try_reserve_exact(read)
                         .map_err(|_| io::ErrorKind::OutOfMemory)?;
                     self.prefix.extend_from_slice(&scratch[..read]);
-                    self.poll_interval = MIN_PREFIX_POLL;
                     if self.frame.state(&self.prefix)? == AdmissionState::Ready {
                         return Ok(AdmissionState::Ready);
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.next_poll = Instant::now() + self.poll_interval;
-                    self.poll_interval = (self.poll_interval * 2).min(MAX_PREFIX_POLL);
                     return Ok(AdmissionState::Pending);
                 }
                 Err(error) => return Err(error),
@@ -654,50 +653,100 @@ struct AcceptLoop<D> {
 }
 
 impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
+    /// Waits on the listener, the bell, and every pending connection at once, so the loop runs
+    /// only when a connection arrives, a first frame makes progress, a deadline passes, or a stop
+    /// rings.
     fn run(
         self,
         listener: TcpListener,
         stopped_accepting: mpsc::Sender<()>,
         mut serve: impl FnMut(AdmittedConnection),
     ) {
+        // A server stop rings the bell too, so the drain hears it at once.
+        let _sleeper = self
+            .signals
+            .shutdown
+            .as_ref()
+            .map(|shutdown| threads::Sleeper::bell(self.bell.addr(), &[shutdown]));
         let tracker = ConnectionTracker::new();
-        let mut pending = Vec::new();
-        let mut waiting = PollSet::default();
+        let mut pending: Vec<PendingEncryptedConnection> = Vec::new();
+        let mut poll = PacedPoll::default();
         while !self.signals.stopping() {
-            // A stop rings the bell, so an idle wait only bounds a lost ring.
-            let wait = if pending.is_empty() {
-                threads::SHUTDOWN_POLL
-            } else {
-                MIN_PREFIX_POLL
-            };
+            let now = Instant::now();
+            // A stop rings the bell, so the wait is bounded only for a lost ring.
+            let timeout = pending
+                .iter()
+                .map(|connection| connection.deadline.saturating_duration_since(now))
+                .fold(threads::SHUTDOWN_POLL, Duration::min);
             let watched = [
                 (&listener as &dyn AsSocket, Interest::Read),
                 (self.bell.socket() as &dyn AsSocket, Interest::Read),
             ];
-            match waiting.wait(watched, wait) {
-                Ok(()) => {
-                    if waiting.ready(1) {
-                        self.bell.drain();
-                    }
-                    if waiting.ready(0) {
-                        self.accept_batch(&listener, &mut pending);
-                    }
-                }
-                Err(error) => {
-                    observe::record_error(self.transport, "accept", None, error);
-                    thread::sleep(MIN_PREFIX_POLL);
-                }
+            let sockets = watched
+                .into_iter()
+                .chain(pending.iter().map(PendingEncryptedConnection::watched));
+            if let Err(error) = poll.wait(sockets, timeout) {
+                observe::record_error(self.transport, "wait", None, error);
             }
-            self.admit_ready(&mut pending, &tracker, &mut serve);
+            if poll.ready(1) {
+                self.bell.drain();
+            }
+            self.admit_ready(
+                &mut pending,
+                |index| poll.ready(index + watched.len()),
+                &tracker,
+                &mut serve,
+            );
+            if poll.ready(0) && !self.accept_batch(&listener, &mut pending) {
+                thread::sleep(ACCEPT_RETRY);
+            }
         }
         drop(listener);
         let _ = stopped_accepting.send(());
+        self.drain(pending, &mut poll, &tracker, &mut serve);
+    }
 
+    /// Goes on admitting the connections the listener took: one that sent nothing within
+    /// DRAIN_IDLE of its accept is closed, and those left DRAIN_LIMIT after the stop are cut.
+    fn drain(
+        &self,
+        mut pending: Vec<PendingEncryptedConnection>,
+        poll: &mut PacedPoll,
+        tracker: &Arc<ConnectionTracker>,
+        serve: &mut impl FnMut(AdmittedConnection),
+    ) {
         let until = Instant::now() + DRAIN_LIMIT;
-        while !pending.is_empty() && !self.signals.aborted() && Instant::now() < until {
-            pending.retain(|connection| !connection.drained());
-            thread::sleep(MIN_PREFIX_POLL);
-            self.admit_ready(&mut pending, &tracker, &mut serve);
+        loop {
+            let now = Instant::now();
+            pending
+                .retain(|connection| !connection.prefix.is_empty() || now < connection.drain_due());
+            if pending.is_empty() || self.signals.aborted() || now >= until {
+                break;
+            }
+            let due = pending
+                .iter()
+                .map(PendingEncryptedConnection::drain_due)
+                .fold(until, Instant::min);
+            let watched = [(self.bell.socket() as &dyn AsSocket, Interest::Read)];
+            let sockets = watched
+                .into_iter()
+                .chain(pending.iter().map(PendingEncryptedConnection::watched));
+            // An abort rings the bell, so the wait is bounded only for a lost ring.
+            let timeout = due
+                .saturating_duration_since(now)
+                .min(threads::SHUTDOWN_POLL);
+            if let Err(error) = poll.wait(sockets, timeout) {
+                observe::record_error(self.transport, "wait", None, error);
+            }
+            if poll.ready(0) {
+                self.bell.drain();
+            }
+            self.admit_ready(
+                &mut pending,
+                |index| poll.ready(index + watched.len()),
+                tracker,
+                serve,
+            );
         }
         drop(pending);
         if !tracker.wait_until_idle_for(until.saturating_duration_since(Instant::now())) {
@@ -709,6 +758,7 @@ impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
     fn admit_ready(
         &self,
         pending: &mut Vec<PendingEncryptedConnection>,
+        readable: impl Fn(usize) -> bool,
         tracker: &Arc<ConnectionTracker>,
         serve: &mut impl FnMut(AdmittedConnection),
     ) {
@@ -718,6 +768,7 @@ impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
         };
         poll_pending_encrypted_connections(
             pending,
+            readable,
             |stream, peer, guard| {
                 serve(AdmittedConnection {
                     stream,
@@ -733,15 +784,29 @@ impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
         );
     }
 
-    fn accept_batch(&self, listener: &TcpListener, pending: &mut Vec<PendingEncryptedConnection>) {
-        for _ in 0..ENCRYPTED_ACCEPT_BATCH {
+    /// Takes at most one accept queue, so a flood of connections does not hold up a stop or the
+    /// pending connections. False after an accept fails in a way that may last.
+    fn accept_batch(
+        &self,
+        listener: &TcpListener,
+        pending: &mut Vec<PendingEncryptedConnection>,
+    ) -> bool {
+        for _ in 0..LISTEN_BACKLOG {
             let (stream, peer) = match listener.accept() {
                 Ok(accepted) => accepted,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                // The connection was reset in the queue, or a signal came; the next may be taken.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue
+                }
                 Err(error) => {
                     observe::record_error(self.transport, "accept", None, error);
-                    return;
+                    return false;
                 }
             };
             if (self.drops_source)(peer.ip()) {
@@ -760,6 +825,7 @@ impl<D: Fn(IpAddr) -> bool> AcceptLoop<D> {
                 }
             }
         }
+        true
     }
 }
 
@@ -1100,10 +1166,10 @@ mod tests {
                 .unwrap();
 
         client.write_all(&[0, 3, 1, 2]).unwrap();
-        assert_eq!(pending.poll().unwrap(), AdmissionState::Pending);
+        assert_eq!(pending.read_available().unwrap(), AdmissionState::Pending);
         client.write_all(&[3]).unwrap();
         let ready_by = Instant::now() + Duration::from_secs(1);
-        while pending.poll().unwrap() != AdmissionState::Ready {
+        while pending.read_available().unwrap() != AdmissionState::Ready {
             assert!(Instant::now() < ready_by);
             thread::sleep(Duration::from_millis(5));
         }
@@ -1116,22 +1182,34 @@ mod tests {
     }
 
     #[test]
+    /// A silent peer's socket never turns readable, so the deadline must cut it unread.
     fn pending_connection_observes_absolute_deadline() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, peer) = listener.accept().unwrap();
         let limiter = ConnectionLimiter::new(1, 1);
         let guard = limiter.try_acquire(peer.ip()).unwrap();
-        let mut pending = PendingEncryptedConnection::with_deadline(
+        let mut pending = vec![PendingEncryptedConnection::with_deadline(
             server,
             peer,
             guard,
             AdmissionProtocol::Tls,
             Instant::now(),
         )
-        .unwrap();
+        .unwrap()];
 
-        assert_eq!(pending.poll().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let mut failure = None;
+        poll_pending_encrypted_connections(
+            &mut pending,
+            |_| false,
+            |_, _, _| panic!("받아들이면 안 되는 연결을 받아들였습니다"),
+            |_, error| failure = Some(error),
+        );
+        assert_eq!(
+            failure.expect("기한이 지난 연결을 끊지 않았습니다").kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(pending.is_empty());
     }
 
     /// Holds one pending connection on a single-slot limiter while `misbehave` drives the client,
@@ -1172,9 +1250,10 @@ mod tests {
                 Instant::now() < give_up,
                 "기다리는 연결이 실패하지 않았습니다"
             );
-            thread::sleep(MIN_PREFIX_POLL);
+            thread::sleep(Duration::from_millis(10));
             poll_pending_encrypted_connections(
                 &mut pending,
+                |_| true,
                 |_, _, _| panic!("받아들이면 안 되는 연결을 받아들였습니다"),
                 |_, error| failure = Some(error),
             );
@@ -1238,7 +1317,7 @@ mod tests {
             let give_up = Instant::now() + Duration::from_secs(5);
             while ask(addr).is_none() {
                 assert!(Instant::now() < give_up, "상한에서 풀려나지 않았습니다");
-                thread::sleep(MIN_PREFIX_POLL);
+                thread::sleep(Duration::from_millis(10));
             }
         };
 
@@ -1252,5 +1331,108 @@ mod tests {
         ask_until_answered();
         ask_until_answered();
         drop(listener);
+    }
+
+    /// What `pending_client` leaves unsent of its frame.
+    const REST_OF_FRAME: [u8; 5] = [4, b'p', b'i', b'n', b'g'];
+
+    /// Connects and sends the first byte of a frame, which leaves the connection pending.
+    fn pending_client(addr: SocketAddr) -> TcpStream {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(&[0]).unwrap();
+        client
+    }
+
+    fn read_tag(client: &mut TcpStream) -> io::Result<u8> {
+        let mut tag = [0u8; 1];
+        client.read_exact(&mut tag)?;
+        Ok(tag[0])
+    }
+
+    #[test]
+    /// Without its socket in the wait, a pending connection would be read only when the wait runs
+    /// out, which is bounded only for a lost ring.
+    fn a_first_frame_is_read_when_it_arrives() {
+        let listener = tagging_listener(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            1,
+            Arc::new(ConnectionLimiter::default()),
+        );
+        for _ in 0..3 {
+            let mut client = pending_client(listener.addr());
+            // The accept loop takes it and goes back to waiting.
+            thread::sleep(Duration::from_millis(50));
+            let sent = Instant::now();
+            client.write_all(&REST_OF_FRAME).unwrap();
+            assert_eq!(read_tag(&mut client).unwrap(), 1);
+            assert!(
+                sent.elapsed() < threads::SHUTDOWN_POLL / 5,
+                "도착한 첫 프레임을 바로 읽지 않았습니다: {:?}",
+                sent.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    /// A wait reports pending connections by their place in the list, and admitting one moves
+    /// another into its place. Each must still be admitted, whichever completes first.
+    fn pending_connections_are_admitted_whichever_completes_first() {
+        let listener = tagging_listener(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            1,
+            Arc::new(ConnectionLimiter::default()),
+        );
+        let mut clients: Vec<TcpStream> = (0..3).map(|_| pending_client(listener.addr())).collect();
+        thread::sleep(Duration::from_millis(100));
+        for order in [[0, 2].as_slice(), &[1]] {
+            for &i in order {
+                clients[i].write_all(&REST_OF_FRAME).unwrap();
+            }
+            for &i in order {
+                read_tag(&mut clients[i])
+                    .unwrap_or_else(|error| panic!("연결 {i} 이 답을 받지 못했습니다: {error}"));
+            }
+        }
+    }
+
+    #[test]
+    /// A listener that stopped reading goes on admitting what it accepted. A server stop meanwhile
+    /// must end that at once, not when the wait runs out.
+    fn a_server_stop_ends_the_drain_at_once() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut listener = EncryptedTcpListener::spawn(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            "drain-test",
+            AdmissionProtocol::Dnscrypt,
+            Arc::new(ConnectionLimiter::default()),
+            |_| false,
+            Some(shutdown.clone()),
+            drop,
+        )
+        .unwrap();
+        // Its frame never completes, so it would stay in the drain until DRAIN_LIMIT.
+        let _client = pending_client(listener.addr());
+        thread::sleep(Duration::from_millis(50));
+        listener.stop_reading();
+        // The drain is waiting by now.
+        thread::sleep(Duration::from_millis(20));
+
+        let raised = Instant::now();
+        threads::raise(&shutdown);
+        while !listener.drained() {
+            assert!(
+                raised.elapsed() < DRAIN_LIMIT,
+                "서버가 멈췄는데 드레인이 끝나지 않았습니다"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            raised.elapsed() < threads::SHUTDOWN_POLL / 2,
+            "서버가 멈췄는데 드레인이 대기 시간이 다할 때까지 이어졌습니다: {:?}",
+            raised.elapsed()
+        );
     }
 }
