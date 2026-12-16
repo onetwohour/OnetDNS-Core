@@ -99,6 +99,7 @@ pub(crate) fn run(config_path: Option<PathBuf>, no_web: bool) -> BoxResult<()> {
         config_path.as_deref(),
         &shared.applied_config_text,
         &shared.start_failure,
+        &shared.control_jobs,
         |mut cfg, start_file| {
             apply_web_defaults(&mut cfg, no_web, config_path.as_deref());
             let session_checkpoint = shared.sessions.checkpoint();
@@ -138,15 +139,18 @@ pub(crate) struct StartFile {
 /// Runs generations until one exits. When the config file cannot start, the next generation runs
 /// the last text that started, and the file stays as it is: it holds what was asked for, including
 /// what the cluster agreed on, and a restarted process reads only the file. `failed` then says why.
+/// A generation that reloads leaves `dashboard` running for the next one, so the loop stops it once
+/// none follows.
 fn run_generations(
     path: Option<&std::path::Path>,
     applied: &ConfigTextSlot,
     failed: &StartFailureSlot,
+    dashboard: &JobGroup,
     mut serve: impl FnMut(Config, Option<StartFile>) -> BoxResult<bool>,
 ) -> BoxResult<()> {
     // The error the file failed with, and the text running in its place.
     let mut recovery: Option<(String, onetdns_core::SecretString)> = None;
-    loop {
+    let result = loop {
         let next = match &recovery {
             None => file_config(path),
             Some((_, last)) => last_config(path, last),
@@ -159,7 +163,7 @@ fn run_generations(
                 .map(|file| file.text.clone());
             serve(cfg, file)
         }) {
-            Ok(false) => return Ok(()),
+            Ok(false) => break Ok(()),
             Ok(true) => {
                 recovery = None;
                 onetdns_core::info!(
@@ -169,12 +173,12 @@ fn run_generations(
             }
             Err(error) => {
                 if let Some((first_error, _)) = recovery {
-                    return Err(crate::anyhow!(format!(
+                    break Err(crate::anyhow!(format!(
                         "Could not apply the new configuration, and could not recover the service with the last working configuration either: new configuration error={first_error}; recovery configuration error={error}"
                     )));
                 }
                 let Some(last) = fallback_text(path, applied) else {
-                    return Err(error);
+                    break Err(error);
                 };
                 onetdns_core::error!(
                     event = "config.start_failed_rollback",
@@ -188,7 +192,9 @@ fn run_generations(
                 recovery = Some((error.to_string(), last));
             }
         }
-    }
+    };
+    dashboard.retire_all();
+    result
 }
 
 fn file_config(

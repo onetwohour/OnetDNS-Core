@@ -12,6 +12,7 @@ fn run_generations_over(
     asked: &str,
     last: Option<&str>,
     failed: &StartFailureSlot,
+    dashboard: &JobGroup,
     mut serve: impl FnMut(u16, Option<StartFile>) -> BoxResult<bool>,
 ) -> BoxResult<()> {
     let path = std::env::temp_dir().join(format!(
@@ -21,7 +22,7 @@ fn run_generations_over(
     ));
     std::fs::write(&path, asked).unwrap();
     let applied: ConfigTextSlot = Arc::new(Mutex::new(last.map(Into::into)));
-    let result = run_generations(Some(&path), &applied, failed, |cfg, file| {
+    let result = run_generations(Some(&path), &applied, failed, dashboard, |cfg, file| {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             asked,
@@ -43,20 +44,26 @@ const LAST: &str = "listen = [\"127.0.0.1:2\"]\n";
 fn a_config_that_cannot_start_stays_in_the_file_while_the_last_one_runs() {
     let failed = StartFailureSlot::default();
     let mut started = Vec::new();
-    run_generations_over(ASKED, Some(LAST), &failed, |port, file| {
-        let file = file.expect("파일 텍스트를 넘겨야 합니다");
-        assert_eq!(
-            file.text.as_str(),
-            ASKED,
-            "바뀐 파일을 알아챌 기준이 틀렸습니다"
-        );
-        started.push((port, file.runs));
-        match started.len() {
-            1 | 3 => Err("could not bind".into()),
-            2 => Ok(true),
-            _ => Ok(false),
-        }
-    })
+    run_generations_over(
+        ASKED,
+        Some(LAST),
+        &failed,
+        &JobGroup::default(),
+        |port, file| {
+            let file = file.expect("파일 텍스트를 넘겨야 합니다");
+            assert_eq!(
+                file.text.as_str(),
+                ASKED,
+                "바뀐 파일을 알아챌 기준이 틀렸습니다"
+            );
+            started.push((port, file.runs));
+            match started.len() {
+                1 | 3 => Err("could not bind".into()),
+                2 => Ok(true),
+                _ => Ok(false),
+            }
+        },
+    )
     .unwrap();
     assert_eq!(started, [(1, true), (2, false), (1, true), (2, false)]);
     let failure = failed.lock_recover();
@@ -80,11 +87,17 @@ fn a_config_that_does_not_parse_also_falls_back() {
         error: "an earlier failure".to_string(),
     })));
     let mut started = Vec::new();
-    run_generations_over(broken, Some(LAST), &failed, |port, file| {
-        let file = file.expect("파일 텍스트를 넘겨야 합니다");
-        started.push((port, file.text.as_str().to_string(), file.runs));
-        Ok(false)
-    })
+    run_generations_over(
+        broken,
+        Some(LAST),
+        &failed,
+        &JobGroup::default(),
+        |port, file| {
+            let file = file.expect("파일 텍스트를 넘겨야 합니다");
+            started.push((port, file.text.as_str().to_string(), file.runs));
+            Ok(false)
+        },
+    )
     .unwrap();
     assert_eq!(started, [(2, broken.to_string(), false)]);
     assert!(failed.lock_recover().is_none());
@@ -104,14 +117,51 @@ fn the_loop_gives_up_when_nothing_else_can_start() {
         ),
     ] {
         let mut calls = 0;
-        let result = run_generations_over(ASKED, last, &StartFailureSlot::default(), |port, _| {
-            calls += 1;
-            Err(format!("could not bind {port}").into())
-        });
+        let result = run_generations_over(
+            ASKED,
+            last,
+            &StartFailureSlot::default(),
+            &JobGroup::default(),
+            |port, _| {
+                calls += 1;
+                Err(format!("could not bind {port}").into())
+            },
+        );
         let message = result.expect_err("멈춰야 합니다").to_string();
         assert_eq!(calls, attempts, "{last:?}");
         assert!(message.ends_with(error), "{message}");
     }
+}
+
+#[test]
+/// A generation that reloads leaves the dashboard running for the next one. When the next cannot
+/// start, the dashboard would otherwise run with no generation behind it until the process exits.
+fn the_loop_stops_the_dashboard_when_no_generation_follows_a_reload() {
+    let dashboard = JobGroup::default();
+    let stop = Arc::new(AtomicBool::new(false));
+    dashboard
+        .lock()
+        .register("dashboard|left".to_string(), stop.clone());
+    let mut calls = 0;
+    let result = run_generations_over(
+        ASKED,
+        None,
+        &StartFailureSlot::default(),
+        &dashboard,
+        |port, _| {
+            calls += 1;
+            if calls == 1 {
+                Ok(true)
+            } else {
+                Err(format!("could not bind {port}").into())
+            }
+        },
+    );
+    result.expect_err("다음 세대가 시작하지 못했는데 루프가 끝나지 않음");
+    assert!(
+        stop.load(Ordering::SeqCst),
+        "다음 세대 없이 끝났는데 남은 대시보드를 멈추지 않음"
+    );
 }
 
 #[test]
@@ -993,10 +1043,12 @@ fn client_routes_make_chain_changes_announce_a_restart() {
 
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shared = ServeShared::default();
     let server = {
         let ready = ready.clone();
         let stop = stop.clone();
         let path = path.clone();
+        let shared = shared.clone();
         std::thread::spawn(move || {
             serve(
                 cfg,
@@ -1005,7 +1057,7 @@ fn client_routes_make_chain_changes_announce_a_restart() {
                     runs: true,
                 }),
                 Some(path),
-                Default::default(),
+                shared,
                 Some(stop),
                 Some(Box::new(move || {
                     ready.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1096,6 +1148,8 @@ fn client_routes_make_chain_changes_announce_a_restart() {
 
     crate::threads::raise(&stop);
     server.join().unwrap().unwrap();
+    // If the reload came before the stop, the generation left the dashboard to a next one.
+    shared.control_jobs.retire_all();
     std::fs::remove_dir_all(root).unwrap();
 }
 
