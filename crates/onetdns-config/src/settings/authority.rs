@@ -1,8 +1,10 @@
 //! Authority keys: zones and their stores, transfers, NOTIFY, TSIG, and dynamic updates.
 
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use super::entries::SecondaryZone;
 use super::formats::{valid_base64_secret, valid_dns_name};
 use super::invalid;
 use super::load::ConfigError;
@@ -23,10 +25,29 @@ impl Config {
             || self.zones_lmdb.is_some()
     }
 
-    #[expect(clippy::too_many_lines)]
     pub(super) fn check_authority(&self, soft: &mut Vec<String>) -> Result<(), ConfigError> {
+        self.check_zone_stores()?;
+        if let Some(name) = &self.catalog_serve {
+            if !valid_dns_name(name) {
+                return invalid(format!("catalog_serve needs a valid DNS name: {name:?}"));
+            }
+        }
+        let tsig_keys = self.check_tsig_keys(soft)?;
+        self.check_update_policy(&tsig_keys)?;
+        if self.zonemd_reject_absence && !self.zonemd_check {
+            return invalid(
+                "zonemd_reject_absence can be turned on only while zonemd_check is on; turn on zonemd_check first"
+                    .into(),
+            );
+        }
+        self.check_notify_targets(&tsig_keys)?;
+        self.check_zones(&tsig_keys, soft)
+    }
+
+    /// Values the zone stores would refuse only when they load the zones.
+    fn check_zone_stores(&self) -> Result<(), ConfigError> {
         // Table names go into queries as written, so they take only the characters the store
-        // accepts; otherwise a value passing validation would fail on every zone load.
+        // accepts.
         for (key, table) in [
             ("zones_db_table", &self.zones_db_table),
             ("zones_sql_table", &self.zones_sql_table),
@@ -57,190 +78,37 @@ impl Config {
         if self.zones_etcd_user.is_some() != self.zones_etcd_password.is_some() {
             return invalid("Set both zones_etcd_user and zones_etcd_password, or neither".into());
         }
-        if let Some(name) = &self.catalog_serve {
-            if !valid_dns_name(name) {
-                return invalid(format!("catalog_serve needs a valid DNS name: {name:?}"));
+        if let Some(endpoint) = &self.zones_etcd {
+            if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+                return invalid("zones_etcd must be an http:// or https:// endpoint".into());
+            }
+            if endpoint.starts_with("https://") && self.zones_etcd_ca.is_none() {
+                return invalid(
+                    "An https zones_etcd needs a CA PEM file in zones_etcd_ca; etcd connections do not use the system trust store"
+                        .into(),
+                );
             }
         }
-        let mut key_names = std::collections::HashSet::new();
+        Ok(())
+    }
+
+    /// Checks the `[[tsig_keys]]` entries, and returns their names as other keys refer to them.
+    fn check_tsig_keys(&self, soft: &mut Vec<String>) -> Result<HashSet<String>, ConfigError> {
+        let mut names = HashSet::new();
         for key in &self.tsig_keys {
-            let name = key.name.trim().trim_end_matches('.').to_ascii_lowercase();
-            if !key_names.insert(name.clone()) {
-                return invalid(format!("The same TSIG key name is set twice: {name}"));
-            }
-        }
-        for (index, rule) in self.update_policy.iter().enumerate() {
-            let identity = rule.identity.trim_end_matches('.').to_ascii_lowercase();
-            if identity != "*" && !key_names.contains(&identity) {
-                return invalid(format!(
-                    "update_policy[{index}] identity '{}' is not in [[tsig_keys]]",
-                    rule.identity
-                ));
-            }
-        }
-        if self.zonemd_reject_absence && !self.zonemd_check {
-            return invalid(
-                "zonemd_reject_absence can be turned on only while zonemd_check is on; turn on zonemd_check first"
-                    .into(),
-            );
-        }
-        for (index, rule) in self.update_policy.iter().enumerate() {
-            validate_update_policy_values(
-                index,
-                &rule.action,
-                &rule.identity,
-                &rule.name,
-                rule.types.iter().map(String::as_str),
-            )?;
-        }
-        let configured_tsig_keys: std::collections::HashSet<String> = self
-            .tsig_keys
-            .iter()
-            .map(|key| key.name.trim().trim_end_matches('.').to_ascii_lowercase())
-            .collect();
-        let mut notify_addresses = std::collections::HashSet::new();
-        for target in &self.notify {
-            if target.address.port() == 0 {
+            if key.name.trim().is_empty() || !valid_base64_secret(&key.secret, 16) {
                 return Err(ConfigError::Invalid(
-                    "A notify target port cannot be 0".into(),
+                    "A [[tsig_keys]] entry needs a name and a valid Base64 secret of at least 16 bytes"
+                        .into(),
                 ));
             }
-            self.reject_loop("NOTIFY target", target.address)?;
-            if !notify_addresses.insert(target.address) {
+            let name = tsig_key_name(&key.name);
+            if !names.insert(name.clone()) {
                 return Err(ConfigError::Invalid(format!(
-                    "The same NOTIFY target is set twice: {}",
-                    target.address
-                )));
-            }
-            if let Some(key) = &target.tsig_key {
-                let key = key.trim().trim_end_matches('.').to_ascii_lowercase();
-                if !configured_tsig_keys.contains(&key) {
-                    return Err(ConfigError::Invalid(format!(
-                        "TSIG key '{key}' given for NOTIFY target '{}' is not in `[[tsig_keys]]`",
-                        target.address
-                    )));
-                }
-            }
-        }
-        let mut zone_origins = std::collections::HashMap::<String, &'static str>::new();
-        let normalize_origin = |origin: &str| {
-            let normalized = origin.trim().trim_end_matches('.').to_ascii_lowercase();
-            if normalized.is_empty() {
-                ".".to_string()
-            } else {
-                normalized
-            }
-        };
-        let mut zone_files = std::collections::HashMap::<PathBuf, String>::new();
-        for zone in &self.zones {
-            if zone.origin.trim().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "Enter the DNS zone name (`origin`) in the `zones` entry".into(),
-                ));
-            }
-            if !zone.dnssec_algorithm.is_empty()
-                && !matches!(zone.dnssec_algorithm.as_str(), "ecdsap256" | "ed25519")
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "`dnssec_algorithm` for DNS zone '{}' must be `ecdsap256` or `ed25519`; got: {}",
-                    zone.origin, zone.dnssec_algorithm
-                )));
-            }
-            if zone.dnssec_nsec3_iterations != 0 {
-                soft.push(format!(
-                    "Set `dnssec_nsec3_iterations` for DNS zone '{}' to 0 per RFC 9276",
-                    zone.origin
-                ));
-            }
-            let origin = normalize_origin(&zone.origin);
-            if let Some(path) = &zone.file {
-                if let Some(previous) = zone_files.insert(path.clone(), origin.clone()) {
-                    return Err(ConfigError::Invalid(format!(
-                        "Zones {previous} and {origin} use the same file: {}",
-                        path.display()
-                    )));
-                }
-            }
-            if zone_origins.insert(origin.clone(), "zones").is_some() {
-                return Err(ConfigError::Invalid(format!(
-                    "The same authoritative DNS zone is set twice: {origin}"
+                    "The same TSIG key name is set twice: {name}"
                 )));
             }
         }
-        for (kind, zones) in [("secondary", &self.secondary), ("catalog", &self.catalog)] {
-            for zone in zones {
-                if zone.origin.trim().is_empty() {
-                    return Err(ConfigError::Invalid(format!(
-                        "Enter the zone name (`origin`) in the {kind} zone entry"
-                    )));
-                }
-                let origin = normalize_origin(&zone.origin);
-                if kind == "catalog" && zone.file.is_some() {
-                    return Err(ConfigError::Invalid(
-                        "Catalog zones cannot use the secondary zone file cache".into(),
-                    ));
-                }
-                if let Some(path) = &zone.file {
-                    if let Some(previous) = zone_files.insert(path.clone(), origin.clone()) {
-                        return Err(ConfigError::Invalid(format!(
-                            "Zones {previous} and {origin} use the same file: {}",
-                            path.display()
-                        )));
-                    }
-                }
-                if let Some(previous) = zone_origins.insert(origin.clone(), kind) {
-                    return Err(ConfigError::Invalid(format!(
-                        "Zone {origin} is set both in {previous} and in {kind}"
-                    )));
-                }
-                let primary = zone.primary.ok_or_else(|| {
-                    ConfigError::Invalid(format!(
-                        "Set the primary DNS server (`primary`) for {kind} zone '{origin}'"
-                    ))
-                })?;
-                let port = zone.primary_port.unwrap_or(53);
-                if port == 0 {
-                    return Err(ConfigError::Invalid(format!(
-                        "The primary DNS server port (`primary_port`) of {kind} zone '{origin}' cannot be 0"
-                    )));
-                }
-                self.reject_loop(
-                    &format!("{kind} '{origin}' primary"),
-                    SocketAddr::new(primary, port),
-                )?;
-                if let Some(key) = &zone.tsig_key {
-                    let key = key.trim().trim_end_matches('.').to_ascii_lowercase();
-                    if !configured_tsig_keys.contains(&key) {
-                        return Err(ConfigError::Invalid(format!(
-                            "TSIG key '{key}' given for {kind} zone '{origin}' is not in `[[tsig_keys]]`"
-                        )));
-                    }
-                }
-            }
-        }
-        // The published catalog would replace the configured zone of the same name.
-        if let Some(served) = &self.catalog_serve {
-            let served = normalize_origin(served);
-            if let Some(kind) = zone_origins.get(&served) {
-                return invalid(format!(
-                    "Zone {served} is set both in {kind} and in catalog_serve"
-                ));
-            }
-        }
-
-        if let Some(ep) = &self.zones_etcd {
-            if !ep.starts_with("http://") && !ep.starts_with("https://") {
-                return Err(ConfigError::Invalid(
-                    "zones_etcd must be an http:// or https:// endpoint".into(),
-                ));
-            }
-            if ep.starts_with("https://") && self.zones_etcd_ca.is_none() {
-                return Err(ConfigError::Invalid(
-                    "An https zones_etcd needs a CA PEM file in zones_etcd_ca; etcd connections do not use the system trust store".into(),
-                ));
-            }
-        }
-
         if self.xfr_tsig_required && self.tsig_keys.is_empty() {
             soft.push(
                 "xfr_tsig_required is on but there are no [[tsig_keys]], so every zone transfer request is refused; set at least one [[tsig_keys]] entry to allow transfers"
@@ -253,17 +121,196 @@ impl Config {
                     .into(),
             );
         }
-        for k in &self.tsig_keys {
-            if k.name.trim().is_empty() || !valid_base64_secret(&k.secret, 16) {
-                return Err(ConfigError::Invalid(
-                    "A [[tsig_keys]] entry needs a name and a valid Base64 secret of at least 16 bytes"
-                        .into(),
+        Ok(names)
+    }
+
+    fn check_update_policy(&self, tsig_keys: &HashSet<String>) -> Result<(), ConfigError> {
+        for (index, rule) in self.update_policy.iter().enumerate() {
+            let identity = tsig_key_name(&rule.identity);
+            if identity != "*" && !tsig_keys.contains(&identity) {
+                return invalid(format!(
+                    "update_policy[{index}] identity '{}' is not in [[tsig_keys]]",
+                    rule.identity
+                ));
+            }
+            validate_update_policy_values(
+                index,
+                &rule.action,
+                &rule.identity,
+                &rule.name,
+                rule.types.iter().map(String::as_str),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_notify_targets(&self, tsig_keys: &HashSet<String>) -> Result<(), ConfigError> {
+        let mut addresses = HashSet::new();
+        for target in &self.notify {
+            if target.address.port() == 0 {
+                return invalid("A notify target port cannot be 0".into());
+            }
+            self.reject_loop("NOTIFY target", target.address)?;
+            if !addresses.insert(target.address) {
+                return invalid(format!(
+                    "The same NOTIFY target is set twice: {}",
+                    target.address
+                ));
+            }
+            if let Some(key) = &target.tsig_key {
+                let key = tsig_key_name(key);
+                if !tsig_keys.contains(&key) {
+                    return invalid(format!(
+                        "TSIG key '{key}' given for NOTIFY target '{}' is not in `[[tsig_keys]]`",
+                        target.address
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each zone name and zone file is used once across `zones`, `secondary`, and `catalog`.
+    fn check_zones(
+        &self,
+        tsig_keys: &HashSet<String>,
+        soft: &mut Vec<String>,
+    ) -> Result<(), ConfigError> {
+        let mut claims = ZoneClaims::default();
+        for zone in &self.zones {
+            if zone.origin.trim().is_empty() {
+                return invalid("Enter the DNS zone name (`origin`) in the `zones` entry".into());
+            }
+            if !zone.dnssec_algorithm.is_empty()
+                && !matches!(zone.dnssec_algorithm.as_str(), "ecdsap256" | "ed25519")
+            {
+                return invalid(format!(
+                    "`dnssec_algorithm` for DNS zone '{}' must be `ecdsap256` or `ed25519`; got: {}",
+                    zone.origin, zone.dnssec_algorithm
+                ));
+            }
+            if zone.dnssec_nsec3_iterations != 0 {
+                soft.push(format!(
+                    "Set `dnssec_nsec3_iterations` for DNS zone '{}' to 0 per RFC 9276",
+                    zone.origin
+                ));
+            }
+            claims.claim("zones", &zone.origin, zone.file.as_ref())?;
+        }
+        for (kind, zones) in [("secondary", &self.secondary), ("catalog", &self.catalog)] {
+            for zone in zones {
+                self.check_transferred_zone(kind, zone, tsig_keys, &mut claims)?;
+            }
+        }
+        // The published catalog would replace the configured zone of the same name.
+        if let Some(served) = &self.catalog_serve {
+            let served = zone_origin(served);
+            if let Some(kind) = claims.origins.get(&served) {
+                return invalid(format!(
+                    "Zone {served} is set both in {kind} and in catalog_serve"
                 ));
             }
         }
-
         Ok(())
     }
+
+    /// A `secondary` or `catalog` entry needs a primary that is not this server.
+    fn check_transferred_zone(
+        &self,
+        kind: &'static str,
+        zone: &SecondaryZone,
+        tsig_keys: &HashSet<String>,
+        claims: &mut ZoneClaims,
+    ) -> Result<(), ConfigError> {
+        if zone.origin.trim().is_empty() {
+            return invalid(format!(
+                "Enter the zone name (`origin`) in the {kind} zone entry"
+            ));
+        }
+        if kind == "catalog" && zone.file.is_some() {
+            return invalid("Catalog zones cannot use the secondary zone file cache".into());
+        }
+        let origin = claims.claim(kind, &zone.origin, zone.file.as_ref())?;
+        let Some(primary) = zone.primary else {
+            return invalid(format!(
+                "Set the primary DNS server (`primary`) for {kind} zone '{origin}'"
+            ));
+        };
+        let port = zone.primary_port.unwrap_or(53);
+        if port == 0 {
+            return invalid(format!(
+                "The primary DNS server port (`primary_port`) of {kind} zone '{origin}' cannot be 0"
+            ));
+        }
+        self.reject_loop(
+            &format!("{kind} '{origin}' primary"),
+            SocketAddr::new(primary, port),
+        )?;
+        if let Some(key) = &zone.tsig_key {
+            let key = tsig_key_name(key);
+            if !tsig_keys.contains(&key) {
+                return invalid(format!(
+                    "TSIG key '{key}' given for {kind} zone '{origin}' is not in `[[tsig_keys]]`"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The zone names and files the entries checked so far use.
+#[derive(Default)]
+struct ZoneClaims {
+    /// The key that sets each zone name.
+    origins: HashMap<String, &'static str>,
+    /// The zone that uses each file.
+    files: HashMap<PathBuf, String>,
+}
+
+impl ZoneClaims {
+    /// Claims the zone name and its file for `kind`, and returns the name as zones are matched.
+    fn claim(
+        &mut self,
+        kind: &'static str,
+        origin: &str,
+        file: Option<&PathBuf>,
+    ) -> Result<String, ConfigError> {
+        let origin = zone_origin(origin);
+        if let Some(path) = file {
+            if let Some(previous) = self.files.insert(path.clone(), origin.clone()) {
+                return Err(ConfigError::Invalid(format!(
+                    "Zones {previous} and {origin} use the same file: {}",
+                    path.display()
+                )));
+            }
+        }
+        let message = match self.origins.insert(origin.clone(), kind) {
+            None => return Ok(origin),
+            Some(previous) if previous != kind => {
+                format!("Zone {origin} is set both in {previous} and in {kind}")
+            }
+            Some(_) if kind == "zones" => {
+                format!("The same authoritative DNS zone is set twice: {origin}")
+            }
+            Some(_) => format!("The same {kind} zone is set twice: {origin}"),
+        };
+        Err(ConfigError::Invalid(message))
+    }
+}
+
+/// A zone name as zones are matched: lowercase, without the final dot, and `.` for the root.
+fn zone_origin(origin: &str) -> String {
+    let origin = origin.trim().trim_end_matches('.').to_ascii_lowercase();
+    if origin.is_empty() {
+        ".".to_string()
+    } else {
+        origin
+    }
+}
+
+/// A TSIG key name as other keys refer to it: lowercase and without the final dot.
+fn tsig_key_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
 pub(super) fn validate_update_policy_values<'a>(
