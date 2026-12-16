@@ -157,6 +157,9 @@ impl ClientHelloScan {
 #[derive(Default)]
 pub struct RecordReader {
     buf: Vec<u8>,
+    /// Bytes at the front of `buf` already returned as records. They are dropped when more bytes
+    /// come, so a read of many small records moves the buffer once rather than once per record.
+    consumed: usize,
 }
 
 impl RecordReader {
@@ -165,17 +168,17 @@ impl RecordReader {
     }
 
     pub fn feed(&mut self, data: &[u8]) {
+        self.buf.drain(..self.consumed);
+        self.consumed = 0;
         self.buf.extend_from_slice(data);
     }
 
     pub fn next_record(&mut self) -> Result<Option<TlsRecord>, TlsError> {
-        match TlsRecord::parse(&self.buf)? {
-            Some((rec, consumed)) => {
-                self.buf.drain(..consumed);
-                Ok(Some(rec))
-            }
-            None => Ok(None),
-        }
+        let Some((record, len)) = TlsRecord::parse(&self.buf[self.consumed..])? else {
+            return Ok(None);
+        };
+        self.consumed += len;
+        Ok(Some(record))
     }
 }
 
@@ -188,6 +191,24 @@ mod tests {
         record.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
         record.extend_from_slice(payload);
         record
+    }
+
+    #[test]
+    /// Records already read are dropped when more bytes come, so a long connection keeps only what
+    /// it has not read.
+    fn a_record_reader_keeps_only_unread_bytes() {
+        let record = TlsRecord::new(ContentType::ApplicationData, vec![0; 100]).encode();
+        let mut reader = RecordReader::new();
+        for _ in 0..1000 {
+            reader.feed(&record);
+            assert!(reader.next_record().unwrap().is_some());
+        }
+        reader.feed(&record[..3]);
+        assert_eq!(
+            reader.buf.len(),
+            3,
+            "읽은 레코드를 버리지 않고 쌓아 두었습니다"
+        );
     }
 
     #[test]

@@ -240,16 +240,22 @@ mod tests {
     fn record_reader_streams_multiple() {
         let r1 = TlsRecord::new(ContentType::Handshake, vec![1, 2, 3]);
         let r2 = TlsRecord::new(ContentType::ApplicationData, vec![4, 5]);
+        let r3 = TlsRecord::new(ContentType::ApplicationData, vec![6]);
         let mut stream = r1.encode();
         stream.extend_from_slice(&r2.encode());
+        let r3_start = stream.len();
+        stream.extend_from_slice(&r3.encode());
 
         let mut rr = RecordReader::new();
 
         rr.feed(&stream[..4]);
         assert!(rr.next_record().unwrap().is_none());
-        rr.feed(&stream[4..]);
+        rr.feed(&stream[4..r3_start + 2]);
         assert_eq!(rr.next_record().unwrap().unwrap(), r1);
         assert_eq!(rr.next_record().unwrap().unwrap(), r2);
+        assert!(rr.next_record().unwrap().is_none());
+        rr.feed(&stream[r3_start + 2..]);
+        assert_eq!(rr.next_record().unwrap().unwrap(), r3);
         assert!(rr.next_record().unwrap().is_none());
     }
 
