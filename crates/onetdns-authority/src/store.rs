@@ -447,7 +447,7 @@ mod tests {
                 .zip(next.shards.iter())
                 .filter(|(before, after)| !Arc::ptr_eq(before, after))
                 .count();
-            assert_eq!(rebuilt, 1, "바꾼 영역이 든 조각만 새로 지어야 합니다");
+            assert_eq!(rebuilt, 1, "바꾼 영역이 든 샤드만 새로 지어야 합니다");
         }
         assert_eq!(replaced.zone_exact(&n("z7.test")).unwrap().soa().serial, 2);
         assert_eq!(replaced.len(), 1000);
@@ -537,13 +537,13 @@ mod tests {
         }
         assert!(
             largest > 256 && store.len() < 256,
-            "저장소가 조각 수가 바뀌는 크기를 넘나들어야 합니다: {largest}, {}",
+            "저장소가 샤드 수가 바뀌는 크기를 넘나들어야 합니다: {largest}, {}",
             store.len()
         );
         assert_eq!(
             store.shards.len(),
             shard_count(largest),
-            "조각 수는 가장 컸던 크기를 따라 늘고 줄지 않아야 합니다"
+            "샤드 수는 가장 컸던 크기를 따라 늘고 줄지 않아야 합니다"
         );
         assert!(
             kept_rounds > 0,
@@ -605,7 +605,7 @@ mod tests {
             .count();
         assert!(
             moved > 128,
-            "조각 배치가 저장소마다 달라야 이름을 골라 한 조각에 몰 수 없습니다: {moved}"
+            "샤드 배치가 저장소마다 달라야 이름을 골라 한 샤드에 몰 수 없습니다: {moved}"
         );
     }
 }

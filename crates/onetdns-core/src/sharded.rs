@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(
             small.shards.len(),
             1,
-            "작은 용량은 한 조각에 모아야 축출이 키의 배치에 좌우되지 않습니다"
+            "작은 용량은 한 샤드에 모아야 축출이 키의 배치에 좌우되지 않습니다"
         );
         assert_eq!(*small.lock(b"any".as_slice()), MIN_PER_SHARD * 2 - 1);
 

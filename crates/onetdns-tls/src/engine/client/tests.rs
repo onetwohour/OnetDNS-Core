@@ -151,7 +151,7 @@ fn encrypted_extensions_rejections_name_the_matching_alert() {
     assert_eq!(
         reply(&|extensions| extensions.push(Extension::key_share_server(X25519, &[7; 32]))),
         Err(TlsError::IllegalParameter),
-        "인사말에 보낸 키 공유가 암호화된 확장에 오면 illegal_parameter 다"
+        "ClientHello 에 보낸 키 공유가 EncryptedExtensions 에 오면 illegal_parameter 다"
     );
     assert_eq!(
         reply(&|extensions| extensions.push(Extension::new(0x1234, Vec::new()))),
@@ -198,7 +198,7 @@ fn quic_client_rejects_redundant_hrr_and_suite_change() {
     assert_eq!(
         normal.provide(Level::Initial, &test_hrr(TLS_AES_128_GCM_SHA256).encode()),
         Err(TlsError::IllegalParameter),
-        "이미 키 조각을 보낸 곡선을 고른 요청은 illegal_parameter 다"
+        "이미 키 공유를 보낸 곡선을 고른 HelloRetryRequest 는 illegal_parameter 다"
     );
 
     let retried = || {
@@ -216,7 +216,7 @@ fn quic_client_rejects_redundant_hrr_and_suite_change() {
     assert_eq!(
         retried().provide(Level::Initial, &test_hrr(TLS_AES_128_GCM_SHA256).encode()),
         Err(TlsError::UnexpectedMessage),
-        "두 번째 다시 시도 요청은 unexpected_message 다"
+        "두 번째 HelloRetryRequest 는 unexpected_message 다"
     );
 
     let mut retry = retried();
@@ -234,7 +234,7 @@ fn quic_client_rejects_redundant_hrr_and_suite_change() {
     assert_eq!(
         retry.provide(Level::Initial, &changed.encode()),
         Err(TlsError::IllegalParameter),
-        "다시 시도 요청과 다른 스위트를 고른 서버 인사말은 illegal_parameter 다"
+        "HelloRetryRequest 와 다른 스위트를 고른 ServerHello 는 illegal_parameter 다"
     );
 }
 
@@ -368,7 +368,7 @@ fn quic_engine_client_handles_cookie_only_and_unoffered_group_retries() {
     assert_eq!(
         second.ext(EXT_KEY_SHARE),
         first.ext(EXT_KEY_SHARE),
-        "쿠키만 담은 요청에는 첫 키 조각을 그대로 보낸다"
+        "쿠키만 담은 요청에는 첫 키 공유를 그대로 보낸다"
     );
     assert_eq!(
         second.ext(EXT_COOKIE).and_then(Extension::as_cookie),

@@ -302,7 +302,8 @@ fn resumption_does_not_need_the_certificate_signature_scheme() {
     );
     withdraw_signature_scheme(&mut hello, cfg.sign_scheme);
     let wire = encode_client_hello(&hello, Some(&session), &[]).unwrap();
-    let reply = first_server_hello(&cfg, wire).expect("재개 인사말에는 답해야 한다");
+    let reply =
+        first_server_hello(&cfg, wire).expect("세션을 재개하는 ClientHello 에는 답해야 한다");
     assert!(
         reply.ext(EXT_PRE_SHARED_KEY).is_some(),
         "티켓을 받아들여 재개로 답해야 한다"

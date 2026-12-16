@@ -234,13 +234,13 @@ fn tls13_server_hello_rejections_name_their_alert() {
             TlsError::UnsupportedExtension,
         ),
         (
-            "서버 인사말에 쿠키",
+            "ServerHello 에 쿠키",
             with(&|sh| sh.extensions.push(Extension::cookie(b"cookie"))),
             false,
             TlsError::UnsupportedExtension,
         ),
         (
-            "다시 시도 요청에 재개 응답",
+            "HelloRetryRequest 에 재개 응답",
             with(&|sh| sh.extensions.push(Extension::pre_shared_key_server(0))),
             true,
             TlsError::UnsupportedExtension,
@@ -254,7 +254,7 @@ fn tls13_server_hello_rejections_name_their_alert() {
     assert_eq!(
         cookie.validate_tls13(&hello, true),
         Ok(()),
-        "다시 시도 요청의 쿠키는 제안하지 않았어도 받아야 한다"
+        "HelloRetryRequest 의 쿠키는 제안하지 않았어도 받아야 한다"
     );
 }
 
@@ -285,11 +285,11 @@ fn hello_retry_request_may_select_another_offered_group_or_carry_only_a_cookie()
     assert_eq!(
         retry(vec![Extension::cookie(b"cookie")]).validate_retry_request(&hello),
         Ok(None),
-        "쿠키만 담은 요청에는 첫 키 조각을 그대로 보낸다"
+        "쿠키만 담은 요청에는 첫 키 공유를 그대로 보낸다"
     );
     for (case, extensions) in [
         (
-            "이미 키 조각을 보낸 곡선",
+            "이미 키 공유를 보낸 곡선",
             vec![Extension::key_share_hrr(X25519)],
         ),
         (
@@ -316,7 +316,7 @@ fn hello_retry_request_may_select_another_offered_group_or_carry_only_a_cookie()
     assert_eq!(
         answer.key_share(&[X25519]),
         Err(TlsError::IllegalParameter),
-        "키 조각을 보내지 않은 곡선으로 답하면 안 된다"
+        "키 공유를 보내지 않은 곡선으로 답하면 안 된다"
     );
     assert_eq!(answer.key_share(&[]), Err(TlsError::IllegalParameter));
 }
@@ -487,7 +487,7 @@ fn client_hello_rejects_malformed_extensions_it_interprets() {
         );
         assert!(
             ClientHello::parse(&hello_with(vec![extension.clone()]).encode()).is_ok(),
-            "확장 {ext_type}: 정상 형식이 실린 인사말은 읽어야 한다"
+            "확장 {ext_type}: 정상 형식이 실린 ClientHello 는 읽어야 한다"
         );
         let mut trailing = extension;
         trailing.data.push(0);
@@ -499,7 +499,7 @@ fn client_hello_rejects_malformed_extensions_it_interprets() {
         assert_eq!(
             ClientHello::parse(&hello_with(vec![trailing]).encode()),
             Err(TlsError::Decode),
-            "확장 {ext_type}: 형식이 깨진 확장이 실린 인사말은 거부해야 한다"
+            "확장 {ext_type}: 형식이 깨진 확장이 실린 ClientHello 는 거부해야 한다"
         );
     }
 
@@ -592,7 +592,7 @@ fn tls13_hello_requires_the_extensions_rfc_8446_mandates() {
 
     for (case, extensions, valid) in [
         (
-            "완전한 인사말",
+            "완전한 ClientHello",
             vec![versions(), groups(), schemes(), shares()],
             true,
         ),

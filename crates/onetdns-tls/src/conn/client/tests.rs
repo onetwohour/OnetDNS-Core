@@ -58,7 +58,7 @@ fn tls12_server_hello_rejections_name_the_matching_alert() {
     assert_eq!(
         with(EXT_SIGNATURE_ALGORITHMS, Vec::new()),
         Err(TlsError::IllegalParameter),
-        "제안했어도 서버 인사말에 올 수 없는 확장은 IllegalParameter 여야 한다"
+        "제안했어도 ServerHello 에 올 수 없는 확장은 IllegalParameter 여야 한다"
     );
 
     let mut old_version = sh.clone();
@@ -472,7 +472,7 @@ fn handshake_messages_before_a_key_change_end_at_a_record_boundary() {
             server_hello([5; 32], Extension::key_share_server(X25519, &[9; 32])),
         ),
         (
-            "다시 시도 요청",
+            "HelloRetryRequest",
             server_hello(crate::msg::HRR_RANDOM, Extension::key_share_hrr(SECP256R1)),
         ),
     ] {
@@ -604,7 +604,7 @@ fn tcp_client_follows_retry_requests_for_another_group_or_a_cookie() {
         let mut c = TcpStream::connect(addr).unwrap();
         let result = client_handshake(&mut c, &insecure_test_client("localhost"));
         let (first, second) = server.join().unwrap();
-        assert!(result.is_err(), "서버가 두 번째 인사말 뒤에 닫았다");
+        assert!(result.is_err(), "서버가 두 번째 ClientHello 뒤에 닫았다");
         assert!(second.is_valid_retry_of(&first));
 
         let shares = |hello: &ClientHello| {
@@ -620,14 +620,14 @@ fn tcp_client_follows_retry_requests_for_another_group_or_a_cookie() {
             assert_eq!(
                 (public.len(), public[0]),
                 (65, 4),
-                "P-256 키 조각은 압축하지 않은 점이다"
+                "P-256 키 공유는 압축하지 않은 점이다"
             );
             assert_eq!(cookie, None);
         } else {
             assert_eq!(
                 shares(&second),
                 shares(&first),
-                "쿠키만 담은 요청에는 첫 키 조각을 그대로 보낸다"
+                "쿠키만 담은 요청에는 첫 키 공유를 그대로 보낸다"
             );
             assert_eq!(cookie, Some(b"retry-cookie".to_vec()));
         }

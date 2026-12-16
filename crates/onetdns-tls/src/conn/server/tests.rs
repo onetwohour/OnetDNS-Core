@@ -80,7 +80,7 @@ fn tls12_server_answers_point_formats_only_when_offered() {
         .push(Extension::supported_groups(&[X25519]));
     let answer = |hello: &ClientHello| first_server_hello(&cfg, hello.to_handshake().encode());
 
-    let reply = answer(&hello).expect("정상 1.2 인사말에는 답해야 한다");
+    let reply = answer(&hello).expect("정상 1.2 ClientHello 에는 답해야 한다");
     assert_eq!(
         reply.ext(tls12::EXT_EC_POINT_FORMATS),
         Some(&tls12::ext_ec_point_formats()),
@@ -135,7 +135,7 @@ fn tls12_server_marks_downgrade_and_accepts_rfc_variants() {
         server_handshake(&mut stream, &cfg).err()
     };
 
-    let reply = answer(&hello).expect("정상 1.2 인사말에는 답해야 한다");
+    let reply = answer(&hello).expect("정상 1.2 ClientHello 에는 답해야 한다");
     assert_eq!(
         reply.random[24..],
         DOWNGRADE_TLS12,
@@ -396,11 +396,11 @@ fn server_answers_only_acceptable_client_hellos() {
     };
     let hello = build_client_hello(&client_cfg, std::slice::from_ref(&kx), None, None);
     let answer = |hello: &ClientHello| first_server_hello(&cfg, hello.to_handshake().encode());
-    let reply = answer(&hello).expect("정상 인사말에는 답해야 한다");
+    let reply = answer(&hello).expect("정상 ClientHello 에는 답해야 한다");
     assert_ne!(
         reply.random,
         crate::msg::HRR_RANDOM,
-        "키 공유가 맞으므로 다시 시도 요청이 아니어야 한다"
+        "키 공유가 맞으므로 HelloRetryRequest 가 아니어야 한다"
     );
 
     let mut unknown = hello.clone();
@@ -426,7 +426,7 @@ fn server_answers_only_acceptable_client_hellos() {
             .push(0);
         assert!(
             answer(&broken).is_none(),
-            "확장 {}: 형식이 깨진 인사말에는 답하지 않아야 한다",
+            "확장 {}: 형식이 깨진 ClientHello 에는 답하지 않아야 한다",
             extension.ext_type
         );
     }
@@ -444,7 +444,7 @@ fn server_answers_only_acceptable_client_hellos() {
     );
     assert!(
         answer(&without(EXT_KEY_SHARE)).is_none(),
-        "지원 곡선만 있고 키 공유가 빠지면 다시 시도 요청도 보내지 않아야 한다"
+        "지원 곡선만 있고 키 공유가 빠지면 HelloRetryRequest 도 보내지 않아야 한다"
     );
     let mut psk_without_modes = without(EXT_PSK_KEY_EXCHANGE_MODES);
     psk_without_modes
@@ -510,21 +510,21 @@ fn tls13_server_negotiates_p256_key_exchange() {
         let (group, public) = reply
             .ext(EXT_KEY_SHARE)
             .and_then(Extension::as_key_share_server)
-            .expect("ServerHello 의 키 조각이 있어야 한다");
+            .expect("ServerHello 에 키 공유가 있어야 한다");
         reply.random != crate::msg::HRR_RANDOM
             && group == kx.group()
             && kx.shared_secret(&public).is_some()
     };
     assert!(
         agreed(&hello(vec![share(&p256)], &[SECP256R1]), &p256),
-        "P-256 조각만 보낸 인사말에는 P-256 으로 답해야 한다"
+        "P-256 키 공유만 보낸 ClientHello 에는 P-256 으로 답해야 한다"
     );
     assert!(
         agreed(
             &hello(vec![share(&p256), share(&x25519)], &[SECP256R1, X25519]),
             &x25519
         ),
-        "두 곡선의 조각이 모두 있으면 X25519 를 골라야 한다"
+        "두 곡선의 키 공유가 모두 있으면 X25519 를 골라야 한다"
     );
     let hybrid = KeyExchange::from_seed(X25519MLKEM768, &[0x33; crate::kx::SEED_LEN]).unwrap();
     assert!(
@@ -535,14 +535,14 @@ fn tls13_server_negotiates_p256_key_exchange() {
             ),
             &hybrid
         ),
-        "하이브리드 조각이 있으면 하이브리드를 골라야 한다"
+        "하이브리드 키 공유가 있으면 하이브리드를 골라야 한다"
     );
     assert!(
         agreed(
             &hello(vec![share(&x25519)], &[X25519MLKEM768, X25519]),
             &x25519
         ),
-        "X25519 조각만 있으면 다시 시도를 요청하지 않고 X25519 로 답해야 한다"
+        "X25519 키 공유만 있으면 HelloRetryRequest 없이 X25519 로 답해야 한다"
     );
 
     let retry = answer(&hello(Vec::new(), &[SECP256R1])).expect("다시 시도를 요청해야 한다");
@@ -565,13 +565,13 @@ fn tls13_server_negotiates_p256_key_exchange() {
     );
     for (case, shares) in [
         ("다른 곡선", vec![share(&x25519)]),
-        ("조각 둘", vec![share(&p256), share(&x25519)]),
-        ("조각 없음", Vec::new()),
+        ("키 공유 둘", vec![share(&p256), share(&x25519)]),
+        ("키 공유 없음", Vec::new()),
     ] {
         assert_eq!(
             retry_key_share(&retried(shares), SECP256R1),
             Err(TlsError::IllegalParameter),
-            "재시도 인사말의 {case}"
+            "다시 보낸 ClientHello 의 {case}"
         );
     }
 }

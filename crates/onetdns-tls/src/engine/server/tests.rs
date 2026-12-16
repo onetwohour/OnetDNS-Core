@@ -60,7 +60,11 @@ fn quic_server_answers_only_acceptable_client_hellos() {
             .is_ok();
         (accepted, !server.take_crypto().is_empty())
     };
-    assert_eq!(answer(&hello), (true, true), "정상 인사말에는 답해야 한다");
+    assert_eq!(
+        answer(&hello),
+        (true, true),
+        "정상 ClientHello 에는 답해야 한다"
+    );
 
     let mut broken_share = hello.clone();
     broken_share
@@ -73,7 +77,7 @@ fn quic_server_answers_only_acceptable_client_hellos() {
     assert_eq!(
         answer(&broken_share),
         (false, false),
-        "키 공유가 깨진 인사말에는 다시 시도 요청도 보내지 않아야 한다"
+        "키 공유가 깨진 ClientHello 에는 HelloRetryRequest 도 보내지 않아야 한다"
     );
 
     let other_schemes = |hello: &ClientHello| {
@@ -267,7 +271,7 @@ fn quic_engine_server_negotiates_p256_key_exchange() {
         .unwrap();
     assert!(
         agreed(&server_hello(&mut server), &p256),
-        "P-256 조각만 보낸 인사말에는 P-256 으로 답해야 한다"
+        "P-256 키 공유만 보낸 ClientHello 에는 P-256 으로 답해야 한다"
     );
 
     for (retry_share, expected) in [
@@ -291,7 +295,7 @@ fn quic_engine_server_negotiates_p256_key_exchange() {
         assert_eq!(
             server.provide(Level::Initial, &hello(vec![retry_share], cookie)),
             expected,
-            "재시도 인사말의 조각 곡선 {group:#06x}"
+            "다시 보낸 ClientHello 의 키 공유 곡선 {group:#06x}"
         );
         if expected.is_ok() {
             assert!(agreed(&server_hello(&mut server), &p256));
