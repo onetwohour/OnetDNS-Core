@@ -597,6 +597,7 @@ fn with_charset(ctype: &str) -> Cow<'_, str> {
     }
 }
 
+/// Head and body go out in one write, so over TLS a short response is one record.
 pub(super) fn write_simple(
     mut stream: SharedTcp,
     status: &str,
@@ -606,14 +607,15 @@ pub(super) fn write_simple(
 ) -> std::io::Result<()> {
     let body = body.as_ref();
     let ctype = with_charset(ctype);
-    let head = format!(
+    let mut response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\n{}{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
         control_security_headers(),
         body.len()
-    );
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
     stream.set_write_deadline(Instant::now() + Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS));
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
+    stream.write_all(&response)?;
     stream.flush()
 }
 

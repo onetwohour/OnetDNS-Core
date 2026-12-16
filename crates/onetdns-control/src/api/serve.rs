@@ -647,11 +647,8 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
-    /// A TLS client of the HTTPS listener at `addr`; returns the whole response.
-    fn https_exchange(addr: SocketAddr, request: &str) -> String {
-        let mut tcp = TcpStream::connect(addr).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let client = onetdns_tls::ClientConfig {
+    fn https_client() -> onetdns_tls::ClientConfig {
+        onetdns_tls::ClientConfig {
             server_name: "admin.example.com".to_string(),
             verify_name: true,
             roots: None,
@@ -659,14 +656,41 @@ mod tests {
                 onetdns_tls::InsecureVerifier::dangerously_disable_certificate_verification(),
             ),
             ..Default::default()
-        };
-        let conn = onetdns_tls::client_handshake(&mut tcp, &client).expect("TLS 핸드셰이크");
+        }
+    }
+
+    /// A TLS client of the HTTPS listener at `addr`; returns the whole response.
+    fn https_exchange(addr: SocketAddr, request: &str) -> String {
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let conn =
+            onetdns_tls::client_handshake(&mut tcp, &https_client()).expect("TLS 핸드셰이크");
         let mut tls = onetdns_tls::TlsStream::new(conn, tcp);
         tls.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         tls.read_to_string(&mut response)
             .expect("응답 끝에 close_notify가 와야 합니다");
         response
+    }
+
+    /// How many TLS records carry the response to `request`.
+    fn https_response_records(addr: SocketAddr, request: &str) -> usize {
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut conn =
+            onetdns_tls::client_handshake(&mut tcp, &https_client()).expect("TLS 핸드셰이크");
+        conn.write_app(&mut tcp, request.as_bytes()).unwrap();
+        let mut received = Vec::new();
+        let _ = tcp.read_to_end(&mut received);
+        let mut records = onetdns_tls::RecordReader::new();
+        records.feed(&received);
+        let mut carrying = 0;
+        while let Ok(Some(record)) = records.next_record() {
+            if let Ok(Some(_)) = conn.open_app_record(record, &mut std::io::sink()) {
+                carrying += 1;
+            }
+        }
+        carrying
     }
 
     #[test]
@@ -697,6 +721,14 @@ mod tests {
         );
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         assert!(response.contains("\"route\":\"https\""), "{response}");
+        assert_eq!(
+            https_response_records(
+                addr,
+                "GET /v1/auth HTTP/1.1\r\nHost: admin.example.com\r\n\r\n"
+            ),
+            1,
+            "짧은 응답의 헤더와 본문이 TLS 레코드 하나에 담기지 않음"
+        );
 
         let response = https_exchange(
             addr,

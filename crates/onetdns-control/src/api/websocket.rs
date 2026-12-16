@@ -1,6 +1,6 @@
 //! The dashboard's live WebSocket stream.
 
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::time::{Duration, Instant};
 
 use onetdns_core::json;
@@ -140,13 +140,17 @@ pub(super) fn handle_dashboard_websocket(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: onetdns.v1\r\n\r\n",
         websocket_accept(&handshake.key)
     );
+    // Covers the replay's writes too, until its first send.
+    stream.set_write_deadline(Instant::now() + Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS));
     stream.write_all(response.as_bytes())?;
     stream.flush()?;
     audit(role.as_str(), 101);
 
+    // A full buffer fills one TLS record.
+    let mut out = BufWriter::with_capacity(onetdns_tls::MAX_FRAGMENT, &mut stream);
     let mut subscription = st.stats.subscribe_after(resume);
-    send_replay(&mut stream, &mut subscription, st)?;
-    let reader = DashboardReader::spawn(&stream)?;
+    send_replay(&mut out, &mut subscription, st)?;
+    let reader = DashboardReader::spawn(out.get_ref())?;
     let interrupted = || {
         if st.auth.resolve(token, session).is_none() {
             Some(CLOSE_POLICY_VIOLATION)
@@ -156,14 +160,22 @@ pub(super) fn handle_dashboard_websocket(
             None
         }
     };
-    let code = follow(&mut stream, &reader, &mut subscription, st, &interrupted)?;
-    let _ = ws_write_frame(&mut stream, 0x8, &code.to_be_bytes());
+    let code = follow(&mut out, &reader, &mut subscription, st, &interrupted)?;
+    let _ = ws_write_frame(&mut out, 0x8, &code.to_be_bytes()).and_then(|()| send(&mut out));
     Ok(())
+}
+
+/// Sends the frames written so far. A dashboard stays open for hours, so this and every write
+/// until the next send get the write limit anew.
+fn send(out: &mut BufWriter<&mut SharedTcp>) -> std::io::Result<()> {
+    out.get_ref()
+        .set_write_deadline(Instant::now() + Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS));
+    out.flush()
 }
 
 /// The hello, the queries the dashboard missed, and the current snapshot, top lists, and jobs.
 fn send_replay(
-    stream: &mut SharedTcp,
+    out: &mut BufWriter<&mut SharedTcp>,
     subscription: &mut QuerySubscription,
     st: &AppState,
 ) -> std::io::Result<()> {
@@ -172,7 +184,7 @@ fn send_replay(
         subscription.replay_gap,
         env!("CARGO_PKG_VERSION")
     );
-    ws_write_text(stream, &hello)?;
+    ws_write_text(out, &hello)?;
     while subscription.replaying() {
         let Some(events) = subscription.read(Duration::ZERO) else {
             break;
@@ -182,18 +194,20 @@ fn send_replay(
                 "{{\"type\":\"query\",\"replay\":true,\"event\":{}}}",
                 event_json(&event)
             );
-            ws_write_text(stream, &event)?;
+            ws_write_text(out, &event)?;
         }
+        send(out)?;
     }
-    ws_write_text(stream, &dashboard_snapshot_json(st))?;
-    ws_write_text(stream, &dashboard_top_json(st))?;
-    ws_write_text(stream, &dashboard_jobs_json(st))
+    ws_write_text(out, &dashboard_snapshot_json(st))?;
+    ws_write_text(out, &dashboard_top_json(st))?;
+    ws_write_text(out, &dashboard_jobs_json(st))?;
+    send(out)
 }
 
 /// Sends what falls due and the queries as they come, until the browser closes or `interrupted`
 /// gives a close code. Returns the code to close with.
 fn follow(
-    stream: &mut SharedTcp,
+    out: &mut BufWriter<&mut SharedTcp>,
     reader: &DashboardReader,
     subscription: &mut QuerySubscription,
     st: &AppState,
@@ -205,7 +219,7 @@ fn follow(
         while let Ok(command) = reader.commands().try_recv() {
             match command {
                 DashboardCommand::History(range) => schedule.show_history(range),
-                DashboardCommand::Pong(payload) => ws_write_frame(stream, 0xA, &payload)?,
+                DashboardCommand::Pong(payload) => ws_write_frame(out, 0xA, &payload)?,
                 DashboardCommand::Close => closed = true,
             }
         }
@@ -215,13 +229,14 @@ fn follow(
         if let Some(code) = interrupted() {
             return Ok(code);
         }
-        schedule.send_due(stream, st)?;
+        schedule.write_due(out, st)?;
+        send(out)?;
         let Some(events) = subscription.read(Duration::from_millis(100)) else {
             return Ok(CLOSE_NORMAL);
         };
         for event in events {
             let event = format!("{{\"type\":\"query\",\"event\":{}}}", event_json(&event));
-            ws_write_text(stream, &event)?;
+            ws_write_text(out, &event)?;
         }
     }
 }
@@ -253,26 +268,23 @@ impl Schedule {
         self.history = Instant::now();
     }
 
-    fn send_due(&mut self, stream: &mut SharedTcp, st: &AppState) -> std::io::Result<()> {
+    fn write_due(&mut self, out: &mut impl Write, st: &AppState) -> std::io::Result<()> {
         let now = Instant::now();
         if now >= self.snapshot {
-            ws_write_text(stream, &dashboard_snapshot_json(st))?;
+            ws_write_text(out, &dashboard_snapshot_json(st))?;
             self.snapshot = now + Duration::from_secs(1);
         }
         if now >= self.top {
-            ws_write_text(stream, &dashboard_top_json(st))?;
+            ws_write_text(out, &dashboard_top_json(st))?;
             self.top = now + Duration::from_secs(5);
         }
         if now >= self.jobs {
-            ws_write_text(stream, &dashboard_jobs_json(st))?;
+            ws_write_text(out, &dashboard_jobs_json(st))?;
             self.jobs = now + Duration::from_secs(2);
         }
         if self.history_range > LIVE_RANGE_SECS && now >= self.history {
             let history = stats_history_json(st, self.history_range);
-            ws_write_text(
-                stream,
-                &format!("{{\"type\":\"history\",\"data\":{history}}}"),
-            )?;
+            ws_write_text(out, &format!("{{\"type\":\"history\",\"data\":{history}}}"))?;
             self.history = now + Duration::from_secs(5);
         }
         Ok(())
@@ -481,31 +493,31 @@ impl BrowserFrames {
     }
 }
 
-fn ws_write_text(stream: &mut SharedTcp, text: &str) -> std::io::Result<()> {
-    ws_write_frame(stream, 0x1, text.as_bytes())
+fn ws_write_text(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    ws_write_frame(out, 0x1, text.as_bytes())
 }
 
 /// Server frames are not masked.
-fn ws_write_frame(stream: &mut SharedTcp, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
-    let mut header = Vec::with_capacity(10);
-    header.push(0x80 | (opcode & 0x0f));
-    match payload.len() {
-        length @ 0..=125 => header.push(length as u8),
+fn ws_write_frame(out: &mut impl Write, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut header = [0x80 | (opcode & 0x0f), 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let header_len = match payload.len() {
+        length @ 0..=125 => {
+            header[1] = length as u8;
+            2
+        }
         length @ 126..=65_535 => {
-            header.push(126);
-            header.extend_from_slice(&(length as u16).to_be_bytes());
+            header[1] = 126;
+            header[2..4].copy_from_slice(&(length as u16).to_be_bytes());
+            4
         }
         length => {
-            header.push(127);
-            header.extend_from_slice(&(length as u64).to_be_bytes());
+            header[1] = 127;
+            header[2..].copy_from_slice(&(length as u64).to_be_bytes());
+            10
         }
-    }
-    stream.set_write_deadline(
-        std::time::Instant::now() + std::time::Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS),
-    );
-    stream.write_all(&header)?;
-    stream.write_all(payload)?;
-    stream.flush()
+    };
+    out.write_all(&header[..header_len])?;
+    out.write_all(payload)
 }
 
 /// Sec-WebSocket-Key must be 16 bytes in standard base64: 24 characters ending in `==`, with
@@ -566,21 +578,27 @@ mod tests {
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
     #[test]
-    /// A dashboard stays open for hours, so each frame gets the write limit from when it starts.
-    fn every_frame_has_until_the_write_limit_to_go_out() {
+    /// A dashboard stays open for hours, so each send gets the write limit from when it starts.
+    fn every_send_has_until_the_write_limit_to_go_out() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         let mut stream = SharedTcp::new(server);
+        let mut out = BufWriter::new(&mut stream);
         let limit = Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS);
-        ws_write_text(&mut stream, "first").unwrap();
+        ws_write_text(&mut out, "first").unwrap();
+        send(&mut out).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         let before = Instant::now();
-        ws_write_text(&mut stream, "second").unwrap();
-        let deadline = stream.write_deadline().expect("프레임에 쓰기 기한이 없음");
+        ws_write_text(&mut out, "second").unwrap();
+        send(&mut out).unwrap();
+        let deadline = out
+            .get_ref()
+            .write_deadline()
+            .expect("보낸 뒤에 쓰기 기한이 없음");
         assert!(
             deadline >= before + limit && deadline <= Instant::now() + limit,
-            "프레임마다 쓰기 기한을 새로 정하지 않음"
+            "보낼 때마다 쓰기 기한을 새로 정하지 않음"
         );
     }
 
@@ -743,6 +761,32 @@ mod tests {
         let mut payload = vec![0u8; len];
         stream.read_exact(&mut payload).expect("프레임 본문");
         (head[0] & 0x0f, payload)
+    }
+
+    #[test]
+    /// A write per frame costs a system call, and over TLS a record, for every query event.
+    fn frames_wait_for_the_send_and_leave_together() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut stream = SharedTcp::new(server);
+        let mut out = BufWriter::with_capacity(onetdns_tls::MAX_FRAGMENT, &mut stream);
+        ws_write_text(&mut out, "first").unwrap();
+        ws_write_text(&mut out, "second").unwrap();
+
+        client
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!(
+            client.read(&mut [0u8; 1]).is_err(),
+            "보내기 전에 프레임이 나감"
+        );
+        send(&mut out).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(next_text_frame(&mut client), "first");
+        assert_eq!(next_text_frame(&mut client), "second");
     }
 
     /// The payload of the next text frame the server sends.
