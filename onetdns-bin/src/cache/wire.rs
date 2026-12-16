@@ -89,6 +89,18 @@ impl ScannedQuery<'_> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// So tests can pin how often one packet is scanned.
+    static TEST_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the scans on this thread since the last call and resets the count.
+#[cfg(test)]
+pub fn take_test_scans() -> usize {
+    TEST_SCANS.with(|scans| scans.replace(0))
+}
+
 /// Builds the key from the query packet without parsing. The name goes into the key lowercased, and
 /// the original spelling is kept to echo back; every flag that can change the response goes into
 /// the key.
@@ -101,6 +113,8 @@ impl ScannedQuery<'_> {
 /// since those queries just take the normal path. None when this path cannot answer the query.
 #[expect(clippy::too_many_lines)]
 pub fn scan_query(packet: &[u8]) -> Option<ScannedQuery<'_>> {
+    #[cfg(test)]
+    TEST_SCANS.with(|scans| scans.set(scans.get() + 1));
     if packet.len() < 12 + 1 + 4 {
         return None;
     }

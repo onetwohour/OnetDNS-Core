@@ -1167,3 +1167,101 @@ fn an_engine_built_in_freed_memory_gets_its_own_wire_tag() {
         std::ptr::eq(Arc::as_ptr(&second), freed)
     );
 }
+
+/// Answers `ok.example` A from the wire cache once warmed, beside an unrelated authority zone when
+/// `beside_zone` is set.
+fn cached_wire_server(beside_zone: bool) -> NativeServer {
+    let (backend, cache) = fixed_answer_cache();
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(
+            onetdns_filter::BlockEngine::empty(BlockResponse::NxDomain),
+        )),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_wire_fast_path(Some((
+        crate::cache::wire::WireEntryFactory::new(0, 86_400),
+        cache,
+    )));
+    if !beside_zone {
+        return server;
+    }
+    let zone = onetdns_authority::parse_zone(
+        "$ORIGIN fast.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 3600 60\n@ IN NS ns\nns IN A 192.0.2.53\n",
+        "fast.test",
+    )
+    .unwrap();
+    server.with_authority_wire_path(Some(Arc::new(SnapshotCell::new(Arc::new(
+        onetdns_authority::ZoneStore::from_iter([zone]),
+    )))))
+}
+
+fn ok_example_wire() -> Vec<u8> {
+    Message::query(0x1234, ApName::from_str("ok.example").unwrap(), ApRt::A)
+        .try_encode()
+        .unwrap()
+}
+
+#[test]
+/// The authority path declines a name outside its zones and the cache path takes it. The cache path
+/// must reuse the scan and the feature set the authority path made, on a miss and on a hit.
+fn a_query_beside_an_authority_zone_is_scanned_once() {
+    let server = cached_wire_server(true);
+    let packet = ok_example_wire();
+    for round in ["미스", "적중"] {
+        crate::cache::wire::take_test_scans();
+        server.features.take_test_loads();
+        let mut out = onetdns_proto::Writer::with_limit(1232);
+        assert_eq!(
+            server.handle_udp_wire(&packet, &ctx(), &mut out, onetdns_runtime::Now::read()),
+            onetdns_runtime::WireDisposition::Respond,
+            "{round}"
+        );
+        assert_eq!(
+            crate::cache::wire::take_test_scans(),
+            1,
+            "{round}: 두 경로가 패킷을 한 번만 스캔해야 합니다"
+        );
+        assert_eq!(
+            server.features.take_test_loads(),
+            1,
+            "{round}: 두 경로가 기능 세트를 한 번만 읽어야 합니다"
+        );
+    }
+}
+
+#[test]
+#[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+fn bench_cached_wire_hit_beside_an_authority_zone() {
+    const ITERS: u32 = 2_000_000;
+    let packet = ok_example_wire();
+    for round in 0..3 {
+        for (label, beside_zone) in [("cached-wire", false), ("cached-wire-beside-zone", true)] {
+            let server = cached_wire_server(beside_zone);
+            let mut output = onetdns_proto::Writer::with_limit(1232);
+            assert_eq!(
+                server.handle_udp_wire(&packet, &ctx(), &mut output, onetdns_runtime::Now::read()),
+                onetdns_runtime::WireDisposition::Respond
+            );
+            let started = Instant::now();
+            for _ in 0..ITERS {
+                assert_eq!(
+                    server.handle_udp_wire(
+                        std::hint::black_box(&packet),
+                        &ctx(),
+                        &mut output,
+                        onetdns_runtime::Now::read(),
+                    ),
+                    onetdns_runtime::WireDisposition::Respond
+                );
+                std::hint::black_box(&output.buf);
+            }
+            println!(
+                "round {round} {label}: {:.2} ns/query",
+                started.elapsed().as_nanos() as f64 / f64::from(ITERS)
+            );
+        }
+    }
+}

@@ -1,6 +1,7 @@
 //! Entry points the transports call, and the wire fast path that sends cached UDP answers without
 //! parsing.
 
+use std::cell::OnceCell;
 use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 #[cfg(unix)]
@@ -8,9 +9,9 @@ use std::sync::Arc;
 
 use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
 
-use crate::cache::wire::{ScannedQuery, WireEntry};
+use crate::cache::wire::{scan_query, ScannedQuery, WireEntry};
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
-use onetdns_core::{AclDecision, FilterVerdict, RateDecision};
+use onetdns_core::{AclDecision, FilterVerdict, RateDecision, Snapshot};
 use onetdns_filter::BlockEngine;
 #[cfg(unix)]
 use onetdns_proto::Edns;
@@ -29,7 +30,7 @@ use crate::native::query::read_cookie;
 use crate::native::response::{
     block_rcode, edns_error_resp, error_resp, finalize, postprocess, with_ede, write_block_wire,
 };
-use crate::native::{NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
+use crate::native::{NativeFeatureSwap, NativeFeatures, NativeServer, MAX_LARGE_QUERY_BYTES};
 
 impl Handler for NativeServer {
     fn begin_round(&self) {
@@ -74,12 +75,12 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
-        let mut loaded = None;
-        let authority = self.authority_wire_dispatch(packet, ctx, out, now.instant, &mut loaded);
+        let packet = WirePacket::new(packet, &self.features);
+        let authority = self.authority_wire_dispatch(&packet, ctx, out, now.instant);
         if authority != Wire::Fallback {
             return authority;
         }
-        self.wire_dispatch(packet, ctx, out, now, false, &mut loaded)
+        self.wire_dispatch(&packet, ctx, out, now, false)
     }
 
     /// Tries the authority fast path before parsing.
@@ -90,7 +91,8 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
-        self.authority_wire_dispatch(packet, ctx, out, now.instant, &mut None)
+        let packet = WirePacket::new(packet, &self.features);
+        self.authority_wire_dispatch(&packet, ctx, out, now.instant)
     }
 
     fn handle_preencoded_stream(
@@ -111,7 +113,8 @@ impl Handler for NativeServer {
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
     ) -> Wire {
-        self.wire_dispatch(packet, ctx, out, now, true, &mut None)
+        let packet = WirePacket::new(packet, &self.features);
+        self.wire_dispatch(&packet, ctx, out, now, true)
     }
     #[cfg(unix)]
     /// True while exchanges handed to this thread remain, even after the lane conditions close; if
@@ -486,6 +489,35 @@ impl Handler for NativeServer {
     }
 }
 
+/// A datagram on its way through the fast paths, which share its scan and one feature set. Each is
+/// made by the first path that needs it.
+pub(crate) struct WirePacket<'a> {
+    pub(crate) bytes: &'a [u8],
+    swap: &'a NativeFeatureSwap,
+    scanned: OnceCell<Option<ScannedQuery<'a>>>,
+    features: OnceCell<Snapshot<NativeFeatures>>,
+}
+
+impl<'a> WirePacket<'a> {
+    fn new(bytes: &'a [u8], swap: &'a NativeFeatureSwap) -> Self {
+        Self {
+            bytes,
+            swap,
+            scanned: OnceCell::new(),
+            features: OnceCell::new(),
+        }
+    }
+
+    /// None when no fast path can answer the query.
+    pub(crate) fn scanned(&self) -> Option<&ScannedQuery<'a>> {
+        self.scanned.get_or_init(|| scan_query(self.bytes)).as_ref()
+    }
+
+    pub(crate) fn features(&self) -> &NativeFeatures {
+        self.features.get_or_init(|| self.swap.load())
+    }
+}
+
 impl NativeServer {
     /// Also tells whether the pipeline ran to its end. Only such a response may go to the wire
     /// cache: a hit checks the query name again but not the answer.
@@ -574,30 +606,21 @@ impl NativeServer {
             .any(|limiter| limiter.check(&client) == RateDecision::Throttle)
     }
 
-    /// The fast paths one packet tries share one snapshot, loaded by whichever needs it first.
-    pub(crate) fn features_once<'a>(
-        &self,
-        loaded: &'a mut Option<onetdns_core::Snapshot<NativeFeatures>>,
-    ) -> &'a onetdns_core::Snapshot<NativeFeatures> {
-        loaded.get_or_insert_with(|| self.features.load())
-    }
-
     /// Sends a cached UDP answer without parsing. Access control, rate limits, and blocking are
     /// still checked against the current generation even on a hit; failing that, the query takes
     /// the normal path.
     fn wire_dispatch(
         &self,
-        packet: &[u8],
+        packet: &WirePacket,
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
         hit_only: bool,
-        loaded: &mut Option<onetdns_core::Snapshot<NativeFeatures>>,
     ) -> Wire {
         if !self.features.lanes_hint().wire {
             return Wire::Fallback;
         }
-        let f = self.features_once(loaded);
+        let f = packet.features();
         if !f.lanes.wire {
             return Wire::Fallback;
         }
@@ -612,10 +635,10 @@ impl NativeServer {
         if self.safe_search.load(Ordering::Relaxed) {
             return Wire::Fallback;
         }
-        if f.harden_large_queries && packet.len() > MAX_LARGE_QUERY_BYTES {
+        if f.harden_large_queries && packet.bytes.len() > MAX_LARGE_QUERY_BYTES {
             return Wire::Fallback;
         }
-        let Some(scanned) = crate::cache::wire::scan_query(packet) else {
+        let Some(scanned) = packet.scanned() else {
             return Wire::Fallback;
         };
         if f.chain_only(scanned.qname, scanned.qtype) {
@@ -628,20 +651,20 @@ impl NativeServer {
             .cache
             .wire_get(scanned.key(), filter_tag, now.uptime)
         {
-            return self.answer_wire_hit(&filter, &scanned, hit, ctx, out, now.instant);
+            return self.answer_wire_hit(&filter, scanned, hit, ctx, out, now.instant);
         }
         if hit_only {
             return Wire::Fallback;
         }
         if !filter.is_trivially_allow() {
             if let ControlFlow::Break(sent) =
-                self.answer_wire_block(f, &filter, &scanned, ctx, out, now.instant)
+                self.answer_wire_block(f, &filter, scanned, ctx, out, now.instant)
             {
                 return sent;
             }
         }
 
-        let Ok(request) = Message::parse(packet) else {
+        let Ok(request) = Message::parse(packet.bytes) else {
             return Wire::Fallback;
         };
         let epoch = runtime.cache.epoch();

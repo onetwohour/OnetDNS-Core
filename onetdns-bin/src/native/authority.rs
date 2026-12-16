@@ -18,9 +18,8 @@ use onetdns_core::{AclDecision, ClientInfo, RateDecision};
 use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
-use crate::native::{
-    records_resp, NativeFeatures, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN,
-};
+use crate::native::handler::WirePacket;
+use crate::native::{records_resp, NativeServer, DDR_OWNER_WIRE, EMPTY_OPT_WIRE_LEN};
 use crate::resolver::layers::authority_message;
 
 impl NativeServer {
@@ -47,11 +46,10 @@ impl NativeServer {
     /// that must record the query.
     pub(crate) fn authority_wire_dispatch(
         &self,
-        packet: &[u8],
+        packet: &WirePacket,
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
-        loaded: &mut Option<onetdns_core::Snapshot<NativeFeatures>>,
     ) -> onetdns_runtime::WireDisposition {
         use onetdns_runtime::WireDisposition as Wire;
 
@@ -61,7 +59,7 @@ impl NativeServer {
         if !self.features.lanes_hint().authority {
             return Wire::Fallback;
         }
-        let Some(scanned) = crate::cache::wire::scan_query(packet) else {
+        let Some(scanned) = packet.scanned() else {
             return Wire::Fallback;
         };
         if !matches!(scanned.qtype, 1 | 28) {
@@ -74,7 +72,7 @@ impl NativeServer {
         let bare_len = 12 + scanned.qname.len() + 4;
         let has_opt = match &scanned.edns {
             None => {
-                if packet.len() != bare_len {
+                if packet.bytes.len() != bare_len {
                     return Wire::Fallback;
                 }
                 false
@@ -83,7 +81,7 @@ impl NativeServer {
                 if edns.dnssec_ok
                     || edns.has_options
                     || usize::from(edns.udp_payload) < onetdns_runtime::SERVER_UDP_MAX
-                    || packet.len() != bare_len + EMPTY_OPT_WIRE_LEN
+                    || packet.bytes.len() != bare_len + EMPTY_OPT_WIRE_LEN
                 {
                     return Wire::Fallback;
                 }
@@ -95,7 +93,7 @@ impl NativeServer {
         }
         // After every content-based filter, so declined queries pay no load. The path conditions,
         // DDR check and EDNS size all see this set, and the cache path reuses it.
-        let features = self.features_once(loaded);
+        let features = packet.features();
         if !features.lanes.authority
             || self.safe_search.load(Ordering::Acquire)
             || (features.ddr_enabled && scanned.canonical_qname() == DDR_OWNER_WIRE)
@@ -115,10 +113,9 @@ impl NativeServer {
             return Wire::Fallback;
         }
         let id = u16::from_be_bytes(scanned.id);
-        let recursion_desired = packet[2] & 0x01 != 0;
-        let request_flags = (u16::from(recursion_desired) << 8)
+        let request_flags = (u16::from(scanned.rd) << 8)
             | (u16::from(features.recursion_available(0)) << 7)
-            | u16::from(packet[3] & 0x10);
+            | (u16::from(scanned.cd) << 4);
         out.clear();
         let simple = onetdns_authority::SimpleRequest {
             original_qname: scanned.qname,
@@ -159,7 +156,7 @@ impl NativeServer {
                 return Wire::Fallback;
             }
         }
-        self.record_authority_wire(ctx, &scanned, client, out, now);
+        self.record_authority_wire(ctx, scanned, client, out, now);
         Wire::Respond
     }
 
