@@ -85,7 +85,6 @@ where
     Ok(web)
 }
 
-#[expect(clippy::too_many_lines)]
 fn serve_h1<S, H, R>(
     stream: &mut S,
     expected_path: &str,
@@ -102,121 +101,27 @@ where
 {
     reset_deadline(stream);
     let max_head = web.as_ref().map_or(MAX_H1_HEAD, |(_, web_head)| *web_head);
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 1024];
-    let header_end = loop {
-        if let Some(pos) = find_sub(&buf, b"\r\n\r\n") {
-            if pos + 4 > max_head {
-                return write_h1_status(stream, "431 Request Header Fields Too Large");
-            }
-            break pos;
-        }
-        if buf.len() > max_head {
-            return write_h1_status(stream, "431 Request Header Fields Too Large");
-        }
-        let n = stream.read(&mut tmp).map_err(|_| H2Error::Io)?;
-        if n == 0 {
-            return Err(H2Error::Closed);
-        }
-        buf.extend_from_slice(&tmp[..n]);
+    let Some((buf, head_end)) = read_h1_head(stream, max_head)? else {
+        return write_h1_status(stream, "431 Request Header Fields Too Large");
     };
-
-    let head = &buf[..header_end];
-    if head
-        .iter()
-        .enumerate()
-        .any(|(index, &byte)| byte == b'\n' && (index == 0 || head[index - 1] != b'\r'))
-    {
+    let Some(head) = H1Head::parse(&buf[..head_end]) else {
         return write_h1_status(stream, "400 Bad Request");
-    }
-    let mut lines = head.split(|&b| b == b'\n');
-    let req_line = trim_cr(lines.next().unwrap_or(&[]));
-    let mut rl = req_line.split(|&b| b == b' ');
-    let method = rl.next().unwrap_or(&[]);
-    let target = rl.next().unwrap_or(&[]);
-    let version = rl.next().unwrap_or(&[]);
-    if method.is_empty()
-        || !target.starts_with(b"/")
-        || version != b"HTTP/1.1"
-        || rl.next().is_some()
-    {
-        return write_h1_status(stream, "400 Bad Request");
-    }
-
-    let mut content_length: Option<usize> = None;
-    let mut content_type: Option<Media> = None;
-    let mut host_seen = false;
-    let mut transfer_encoding = false;
-    for line in lines {
-        let line = trim_cr(line);
-        if line.is_empty() {
-            continue;
-        }
-        let Some(colon) = line.iter().position(|&b| b == b':') else {
-            return write_h1_status(stream, "400 Bad Request");
-        };
-        let name = &line[..colon];
-        if name.is_empty() || !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-') {
-            return write_h1_status(stream, "400 Bad Request");
-        }
-        let mut value = &line[colon + 1..];
-        while value
-            .first()
-            .is_some_and(|&byte| matches!(byte, b' ' | b'\t'))
-        {
-            value = &value[1..];
-        }
-        while value
-            .last()
-            .is_some_and(|&byte| matches!(byte, b' ' | b'\t'))
-        {
-            value = &value[..value.len() - 1];
-        }
-        if !value
-            .iter()
-            .all(|&byte| byte == b'\t' || (byte >= b' ' && byte != 0x7f))
-        {
-            return write_h1_status(stream, "400 Bad Request");
-        }
-        if name.eq_ignore_ascii_case(b"host") {
-            if host_seen || value.is_empty() {
-                return write_h1_status(stream, "400 Bad Request");
-            }
-            host_seen = true;
-        } else if name.eq_ignore_ascii_case(b"content-length") {
-            if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                return write_h1_status(stream, "400 Bad Request");
-            }
-            let Some(parsed) = std::str::from_utf8(value)
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-            else {
-                return write_h1_status(stream, "400 Bad Request");
-            };
-            if content_length.replace(parsed).is_some() {
-                return write_h1_status(stream, "400 Bad Request");
-            }
-        } else if name.eq_ignore_ascii_case(b"content-type") {
-            if content_type.replace(Media::of(value)).is_some() {
-                return write_h1_status(stream, "400 Bad Request");
-            }
-        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            transfer_encoding = true;
-        }
-    }
-
-    if transfer_encoding || !host_seen {
-        return write_h1_status(stream, "400 Bad Request");
-    }
+    };
     if let Some((web, _)) = web {
-        if !serves_dns(method, target, content_type, expected_path, ohttp) {
+        if !serves_dns(
+            head.method,
+            head.target,
+            head.content_type,
+            expected_path,
+            ohttp,
+        ) {
             *web = Some(buf);
             return Ok(());
         }
     }
 
-    let path_only = target.split(|&b| b == b'?').next().unwrap_or(b"");
-    let is_configs = method == b"GET" && path_only == ODOH_CONFIGS_PATH.as_bytes();
+    let path_only = head.target.split(|&b| b == b'?').next().unwrap_or(b"");
+    let is_configs = head.method == b"GET" && path_only == ODOH_CONFIGS_PATH.as_bytes();
     let client_id = match_doh_path(path_only, expected_path);
     if client_id.is_none()
         && !is_configs
@@ -226,56 +131,45 @@ where
         return write_h1_status(stream, "404 Not Found");
     }
 
-    let query: Option<Vec<u8>> = if method == b"POST" {
-        if !matches!(
-            content_type,
-            Some(Media::Dns | Media::Oblivious | Media::OhttpRequest)
-        ) {
-            return write_h1_status(stream, "415 Unsupported Media Type");
+    let received = &buf[head_end + 4..];
+    let query = match head.method {
+        b"POST" => {
+            let length = match head.post_body_length() {
+                Ok(length) => length,
+                Err(status) => return write_h1_status(stream, status),
+            };
+            let Some(body) = read_h1_body(stream, received, length)? else {
+                return write_h1_status(stream, "400 Bad Request");
+            };
+            Some(body)
         }
-        let Some(content_length) = content_length else {
-            return write_h1_status(stream, "411 Length Required");
-        };
-        if content_length > MAX_H1_BODY {
-            return write_h1_status(stream, "413 Payload Too Large");
-        }
-        let body_start = header_end + 4;
-        let mut body = buf[body_start.min(buf.len())..].to_vec();
-        if body.len() > content_length {
-            return write_h1_status(stream, "400 Bad Request");
-        }
-        while body.len() < content_length {
-            let remaining = content_length - body.len();
-            let read_len = remaining.min(tmp.len());
-            let n = stream.read(&mut tmp[..read_len]).map_err(|_| H2Error::Io)?;
-            if n == 0 {
+        b"GET" => {
+            if head.content_length.is_some_and(|length| length != 0) || !received.is_empty() {
                 return write_h1_status(stream, "400 Bad Request");
             }
-            body.extend_from_slice(&tmp[..n]);
+            get_dns_param(head.target)
         }
-        Some(body)
-    } else if method == b"GET" {
-        if content_length.is_some_and(|length| length != 0) || buf.len() != header_end + 4 {
-            return write_h1_status(stream, "400 Bad Request");
-        }
-        get_dns_param(target)
-    } else {
-        return write_h1_status(stream, "405 Method Not Allowed");
+        _ => return write_h1_status(stream, "405 Method Not Allowed"),
     };
 
     let body_of = |kind| {
         query
             .as_deref()
-            .filter(|_| method == b"POST" && content_type == Some(kind))
+            .filter(|_| head.method == b"POST" && head.content_type == Some(kind))
     };
-    match route_ohttp(method, target, body_of(Media::OhttpRequest), ohttp) {
+    match route_ohttp(
+        head.method,
+        head.target,
+        body_of(Media::OhttpRequest),
+        ohttp,
+    ) {
         Route::Doh => {}
         Route::Respond(response) => return write_h1_app_response(stream, response),
         Route::Drop => return Ok(()),
     }
     match route_oblivious(
-        method,
-        target,
+        head.method,
+        head.target,
         body_of(Media::Oblivious),
         expected_path,
         oblivious,
@@ -299,6 +193,144 @@ where
         },
         _ => write_h1_status(stream, "400 Bad Request"),
     }
+}
+
+/// Reads up to the blank line that ends the head, whose index comes back with the bytes read. None
+/// when the head runs past `max_head`.
+fn read_h1_head<S: Read>(
+    stream: &mut S,
+    max_head: usize,
+) -> Result<Option<(Vec<u8>, usize)>, H2Error> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(end) = find_sub(&buf, b"\r\n\r\n") {
+            return Ok((end + 4 <= max_head).then_some((buf, end)));
+        }
+        if buf.len() > max_head {
+            return Ok(None);
+        }
+        let read = stream.read(&mut chunk).map_err(|_| H2Error::Io)?;
+        if read == 0 {
+            return Err(H2Error::Closed);
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// What serving needs from a request head that passed the checks every request must pass.
+struct H1Head<'a> {
+    method: &'a [u8],
+    target: &'a [u8],
+    content_length: Option<usize>,
+    content_type: Option<Media>,
+}
+
+impl<'a> H1Head<'a> {
+    /// `head` stops before its blank line. None for a head that is malformed or that a front end
+    /// could read another way, which is answered with 400.
+    fn parse(head: &'a [u8]) -> Option<Self> {
+        let bare_lf = head
+            .iter()
+            .enumerate()
+            .any(|(index, &byte)| byte == b'\n' && (index == 0 || head[index - 1] != b'\r'));
+        if bare_lf {
+            return None;
+        }
+        let mut lines = head.split(|&b| b == b'\n').map(trim_cr);
+        let mut request_line = lines.next()?.split(|&b| b == b' ');
+        let (method, target, version) = (
+            request_line.next()?,
+            request_line.next()?,
+            request_line.next()?,
+        );
+        if method.is_empty()
+            || !target.starts_with(b"/")
+            || version != b"HTTP/1.1"
+            || request_line.next().is_some()
+        {
+            return None;
+        }
+
+        let mut parsed = Self {
+            method,
+            target,
+            content_length: None,
+            content_type: None,
+        };
+        let mut host_seen = false;
+        for line in lines.filter(|line| !line.is_empty()) {
+            let colon = line.iter().position(|&b| b == b':')?;
+            let (name, value) = (&line[..colon], trim_ows(&line[colon + 1..]));
+            if name.is_empty()
+                || !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+                || !value
+                    .iter()
+                    .all(|&b| b == b'\t' || (b >= b' ' && b != 0x7f))
+            {
+                return None;
+            }
+            if name.eq_ignore_ascii_case(b"host") {
+                if host_seen || value.is_empty() {
+                    return None;
+                }
+                host_seen = true;
+            } else if name.eq_ignore_ascii_case(b"content-length") {
+                if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                    return None;
+                }
+                let length = std::str::from_utf8(value).ok()?.parse().ok()?;
+                if parsed.content_length.replace(length).is_some() {
+                    return None;
+                }
+            } else if name.eq_ignore_ascii_case(b"content-type") {
+                if parsed.content_type.replace(Media::of(value)).is_some() {
+                    return None;
+                }
+            } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                return None;
+            }
+        }
+        host_seen.then_some(parsed)
+    }
+
+    /// The length of the POST body to read, or the status that refuses it.
+    fn post_body_length(&self) -> Result<usize, &'static str> {
+        if !matches!(
+            self.content_type,
+            Some(Media::Dns | Media::Oblivious | Media::OhttpRequest)
+        ) {
+            return Err("415 Unsupported Media Type");
+        }
+        let length = self.content_length.ok_or("411 Length Required")?;
+        if length > MAX_H1_BODY {
+            return Err("413 Payload Too Large");
+        }
+        Ok(length)
+    }
+}
+
+/// The `length`-byte body, of which `received` came with the head. None when the peer sends more
+/// than `length` or closes first.
+fn read_h1_body<S: Read>(
+    stream: &mut S,
+    received: &[u8],
+    length: usize,
+) -> Result<Option<Vec<u8>>, H2Error> {
+    if received.len() > length {
+        return Ok(None);
+    }
+    let mut body = received.to_vec();
+    let mut chunk = [0u8; 1024];
+    while body.len() < length {
+        let wanted = (length - body.len()).min(chunk.len());
+        let read = stream.read(&mut chunk[..wanted]).map_err(|_| H2Error::Io)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    Ok(Some(body))
 }
 
 fn write_h1_response<S: Write>(stream: &mut S, body: &[u8], max_age: u32) -> Result<(), H2Error> {
@@ -367,6 +399,17 @@ fn write_h1_status<S: Write>(stream: &mut S, status: &str) -> Result<(), H2Error
 
 fn trim_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// A field value without the spaces and tabs around it.
+fn trim_ows(mut value: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = value {
+        value = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
+    }
+    value
 }
 
 #[cfg(test)]

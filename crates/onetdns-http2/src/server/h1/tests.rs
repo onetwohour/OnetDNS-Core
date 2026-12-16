@@ -230,3 +230,139 @@ fn doh_h1_caps_handler_response_to_dns_message_size() {
     server.join().unwrap();
     assert!(response.starts_with(b"HTTP/1.1 502"));
 }
+
+/// A peer whose whole request has arrived, handed out `per_read` bytes at a time. What the server
+/// writes is kept.
+struct Peer {
+    request: Vec<u8>,
+    read: usize,
+    per_read: usize,
+    response: Vec<u8>,
+}
+
+impl Read for Peer {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rest = &self.request[self.read..];
+        let n = rest.len().min(buf.len()).min(self.per_read);
+        buf[..n].copy_from_slice(&rest[..n]);
+        self.read += n;
+        Ok(n)
+    }
+}
+
+impl Write for Peer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.response.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The server's response to `request` arriving `per_read` bytes at a time.
+fn respond_to(request: &[u8], per_read: usize) -> String {
+    let mut peer = Peer {
+        request: request.to_vec(),
+        read: 0,
+        per_read,
+        response: Vec::new(),
+    };
+    serve_doh_h1(&mut peer, "/dns-query", |query, _| answer(query.to_vec())).ok();
+    String::from_utf8(peer.response).unwrap()
+}
+
+#[test]
+/// Each of these heads is malformed or could be read another way by a front end, so it is refused
+/// rather than guessed at.
+fn heads_that_could_be_read_two_ways_are_refused() {
+    let refused: [(&str, &[u8]); 14] = [
+        (
+            "Transfer-Encoding",
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked",
+        ),
+        ("Host 중복", b"GET / HTTP/1.1\r\nHost: a\r\nHost: b"),
+        ("Host 없음", b"GET / HTTP/1.1\r\nAccept: */*"),
+        ("빈 Host", b"GET / HTTP/1.1\r\nHost: \t"),
+        (
+            "Content-Length 중복",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 3",
+        ),
+        (
+            "Content-Type 중복",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Type: a\r\nContent-Type: a",
+        ),
+        (
+            "부호가 붙은 길이",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +3",
+        ),
+        (
+            "usize 를 넘는 길이",
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999999",
+        ),
+        ("CR 없는 LF", b"GET / HTTP/1.1\nHost: a"),
+        ("HTTP/1.0", b"GET / HTTP/1.0\r\nHost: a"),
+        ("절대 형식 대상", b"GET http://a/ HTTP/1.1\r\nHost: a"),
+        ("요청 줄의 남는 토큰", b"GET / HTTP/1.1 x\r\nHost: a"),
+        ("이름과 콜론 사이의 공백", b"GET / HTTP/1.1\r\nHost : a"),
+        ("값의 제어 문자", b"GET / HTTP/1.1\r\nHost: a\x7fb"),
+    ];
+    for (label, head) in refused {
+        assert!(
+            H1Head::parse(head).is_none(),
+            "{label}: 거절해야 할 헤더를 받았습니다"
+        );
+    }
+
+    let head = H1Head::parse(
+        b"POST /dns-query?x HTTP/1.1\r\nhost:\tdns.test \r\nCONTENT-LENGTH: 3\r\nContent-Type: application/dns-message",
+    )
+    .expect("정상 헤더를 거절했습니다");
+    assert_eq!(head.method, b"POST");
+    assert_eq!(head.target, b"/dns-query?x");
+    assert_eq!(head.content_length, Some(3));
+    assert!(
+        head.content_type == Some(Media::Dns),
+        "Content-Type 을 DNS 메시지로 읽어야 합니다"
+    );
+}
+
+#[test]
+/// The body is read by Content-Length alone. A POST without one, or longer than any DNS message,
+/// is refused before its body is read, and bytes past the declared length are refused rather than
+/// read as the start of another request.
+fn post_bodies_are_read_by_their_declared_length() {
+    let post = |length: &str, body: &str| {
+        format!(
+            "POST /dns-query HTTP/1.1\r\nHost: dns.test\r\nContent-Type: application/dns-message\r\n{length}\r\n{body}"
+        )
+        .into_bytes()
+    };
+    let too_long = format!("Content-Length: {}\r\n", MAX_H1_BODY + 1);
+    for (label, request, status) in [
+        ("길이 없음", post("", "dns"), "411"),
+        ("DNS 메시지보다 긴 본문", post(&too_long, ""), "413"),
+        (
+            "선언보다 긴 본문",
+            post("Content-Length: 2\r\n", "dns"),
+            "400",
+        ),
+        (
+            "선언보다 짧은 본문",
+            post("Content-Length: 4\r\n", "dns"),
+            "400",
+        ),
+        (
+            "선언과 같은 본문",
+            post("Content-Length: 3\r\n", "dns"),
+            "200",
+        ),
+    ] {
+        let response = respond_to(&request, usize::MAX);
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{label}: {status} 이어야 합니다: {response:?}"
+        );
+    }
+}
