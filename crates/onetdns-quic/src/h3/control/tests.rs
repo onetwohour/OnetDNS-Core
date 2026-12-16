@@ -299,18 +299,44 @@ fn uni_stream_errors_carry_their_rfc_codes() {
 /// RFC 9204 makes exceeding SETTINGS_QPACK_BLOCKED_STREAMS QPACK_DECOMPRESSION_FAILED;
 /// exceeding the buffer limit is this side's resource issue.
 fn blocked_messages_respect_the_advertised_limit() {
+    let message = |id| Blocked {
+        id,
+        waits_for: 1,
+        buf: vec![0],
+    };
     let mut blocked = Vec::new();
     for id in 0..QPACK_BLOCKED {
-        assert_eq!(hold_blocked(&mut blocked, 0, id * 4, vec![0]), Ok(()));
+        assert_eq!(hold_blocked(&mut blocked, 0, message(id * 4)), Ok(()));
     }
     assert_eq!(
-        hold_blocked(&mut blocked, 0, QPACK_BLOCKED * 4, vec![0]),
+        hold_blocked(&mut blocked, 0, message(QPACK_BLOCKED * 4)),
         Err(H3Error::DecompressionFailed.into())
     );
     assert_eq!(
-        hold_blocked(&mut Vec::new(), MAX_H3_CONNECTION_BUFFER, 0, vec![0]),
+        hold_blocked(&mut Vec::new(), MAX_H3_CONNECTION_BUFFER, message(0)),
         Err(H3Error::ExcessiveLoad.into())
     );
+}
+
+#[test]
+fn blocked_messages_come_back_in_order_once_the_table_has_their_entries() {
+    let mut blocked: Vec<Blocked> = [(0, 3), (4, 1), (8, 2)]
+        .into_iter()
+        .map(|(id, waits_for)| Blocked {
+            id,
+            waits_for,
+            buf: Vec::new(),
+        })
+        .collect();
+    let ids = |messages: &[Blocked]| {
+        messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<Vec<_>>()
+    };
+    assert!(take_unblocked(&mut blocked, 0).is_empty());
+    assert_eq!(ids(&take_unblocked(&mut blocked, 2)), [4, 8]);
+    assert_eq!(ids(&blocked), [0]);
 }
 
 #[test]

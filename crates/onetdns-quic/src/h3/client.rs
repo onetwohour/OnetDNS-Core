@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::control::{hold_blocked, QpackCtx};
+use super::control::{hold_blocked, take_unblocked, Blocked, QpackCtx};
 use super::frames::{encode_frame, FRAME_DATA, FRAME_HEADERS};
 use super::message::{extract_dns_response, oversized_response_status, Extracted, H3Response};
 use super::{
@@ -31,7 +31,7 @@ pub struct H3Client {
     ready: Vec<(u64, H3Response)>,
     qp: QpackCtx,
 
-    blocked: Vec<(u64, Vec<u8>)>,
+    blocked: Vec<Blocked>,
 
     /// Sent but unanswered. Requests at or above the server's GOAWAY ID are not processed; picking
     /// them from here lets the caller retry them on another connection.
@@ -111,7 +111,7 @@ impl H3Client {
         self.resp
             .values()
             .map(|response| response.buf.len())
-            .chain(self.blocked.iter().map(|(_, buf)| buf.len()))
+            .chain(self.blocked.iter().map(|message| message.buf.len()))
             .chain(self.ready.iter().map(|(_, response)| response.held_bytes()))
             .fold(0usize, usize::saturating_add)
     }
@@ -130,9 +130,9 @@ impl H3Client {
                 self.ready.push((id, response));
                 Ok(())
             }
-            Extracted::Blocked => {
+            Extracted::Blocked(waits_for) => {
                 let buffered = self.buffered_bytes();
-                hold_blocked(&mut self.blocked, buffered, id, buf)
+                hold_blocked(&mut self.blocked, buffered, Blocked { id, waits_for, buf })
             }
             Extracted::Fatal(error) => Err(error.into()),
             Extracted::Bad | Extracted::Refused(_) => Err(H3Error::Message.into()),
@@ -228,8 +228,8 @@ impl H3Client {
             }
         }
         self.resp.retain(|_, response| !response.done);
-        for (id, buf) in std::mem::take(&mut self.blocked) {
-            self.try_extract(id, buf)?;
+        for message in take_unblocked(&mut self.blocked, self.qp.dec.insert_count()) {
+            self.try_extract(message.id, message.buf)?;
         }
         for (id, buf) in completed {
             self.try_extract(id, buf)?;
@@ -256,7 +256,7 @@ impl H3Client {
         if !self.in_flight.remove(&id) {
             return;
         }
-        self.blocked.retain(|(stream_id, _)| *stream_id != id);
+        self.blocked.retain(|message| message.id != id);
         self.qp.dec.cancel_stream(id);
         self.ready.push((id, H3Response::Unanswered));
     }

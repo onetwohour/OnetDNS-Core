@@ -1,7 +1,7 @@
 use super::*;
 use crate::h3::control::QPACK_CAPACITY;
 use crate::h3::encode_frame;
-use crate::h3::testing::encoded_headers;
+use crate::h3::testing::{blocked_section, encoded_headers};
 
 #[test]
 fn extract_post_request() {
@@ -122,7 +122,7 @@ fn request_rejections_carry_the_matching_status() {
         Extracted::Refused(code) => String::from_utf8_lossy(code).into_owned(),
         Extracted::Done(_) => "200".into(),
         Extracted::Bad => "400".into(),
-        Extracted::Blocked => "blocked".into(),
+        Extracted::Blocked(_) => "blocked".into(),
         Extracted::Fatal(error) => format!("{error:?}"),
     };
 
@@ -509,7 +509,7 @@ fn message_stream_frame_errors_close_the_connection() {
 fn outcome<T>(extracted: Extracted<T>) -> String {
     match extracted {
         Extracted::Done(_) => "done".into(),
-        Extracted::Blocked => "blocked".into(),
+        Extracted::Blocked(_) => "blocked".into(),
         Extracted::Bad => "bad".into(),
         Extracted::Fatal(error) => format!("{error:?}"),
         Extracted::Refused(status) => String::from_utf8_lossy(status).into_owned(),
@@ -693,13 +693,7 @@ fn oversized_response_reports_its_final_status() {
         "헤더보다 앞선 본문"
     );
 
-    let mut encoder = qpack::Encoder::new();
-    encoder.set_peer_max_capacity(QPACK_CAPACITY as usize);
-    let page_head: [(&[u8], &[u8]); 2] = [(b":status", b"404"), (b"x-page", b"1")];
-    let _ = encoder.encode_field_section(&page_head);
-    // Fakes an acknowledgment so the encoder references an entry the decoder has not received.
-    encoder.on_decoder_stream(&[0x01]).unwrap();
-    let (blocked_head, _) = encoder.encode_field_section(&page_head);
+    let (blocked_head, _) = blocked_section(&[(b":status", b"404"), (b"x-page", b"1")]);
     assert_eq!(
         status(message(&blocked_head, &[(FRAME_DATA, b"page")])),
         Ok(None),

@@ -1,7 +1,48 @@
 use super::*;
 use crate::h3::client::H3_REQUEST_CANCELLED;
-use crate::h3::testing::{h3_pair, pump_h3, request_without_path, send_second_control_stream};
+use crate::h3::message::MESSAGES_READ;
+use crate::h3::testing::{
+    blocked_section, h3_pair, pump_h3, request_without_path, send_second_control_stream,
+};
 use crate::h3::{H3Response, MAX_H3_CONNECTION_BUFFER};
+
+#[test]
+/// A request whose header section waits for QPACK entries is read again once they arrive, not on
+/// every datagram: a peer holding a megabyte of such requests would make each datagram cost it.
+fn a_blocked_request_is_read_again_once_its_entries_arrive() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let dns = b"\x00\x00 blocked";
+    let (section, inserts) = blocked_section(&[
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"dns.example"),
+        (b":path", b"/dns-query"),
+        (b"content-type", b"application/dns-message"),
+    ]);
+    let mut request = Vec::new();
+    encode_frame(&mut request, FRAME_HEADERS, &section);
+    encode_frame(&mut request, FRAME_DATA, dns);
+    client.conn_mut().send_stream(0, &request, true).unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        server.recv_datagram(&datagram).unwrap();
+    }
+
+    let read = MESSAGES_READ.with(std::cell::Cell::get);
+    for _ in 0..3 {
+        server.process_streams().unwrap();
+    }
+    assert_eq!(
+        MESSAGES_READ.with(std::cell::Cell::get),
+        read,
+        "테이블이 따라잡기 전에는 막힌 요청을 다시 읽지 않아야 합니다"
+    );
+
+    server.qp.dec.on_encoder_stream(&inserts).unwrap();
+    server.process_streams().unwrap();
+    assert_eq!(MESSAGES_READ.with(std::cell::Cell::get), read + 1);
+    assert_eq!(server.take_requests(), [(0, dns.to_vec())]);
+}
 
 #[test]
 fn queued_requests_count_toward_in_progress_server_buffer_limit() {

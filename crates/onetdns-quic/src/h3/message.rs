@@ -35,10 +35,17 @@ fn check_message_frames(frames: &[(u64, Vec<u8>)], role: Role) -> Result<(), H3E
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// So tests can pin how often a message is read.
+    pub(super) static MESSAGES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Tells data still arriving from malformed data.
 pub(super) enum Extracted<T> {
     Done(T),
-    Blocked,
+    /// Waits for the QPACK table to reach this insert count.
+    Blocked(u64),
     /// Rejects that message only.
     Bad,
     /// Frame layout or header compression broke a rule that RFC 9114 or RFC 9204 makes a connection
@@ -81,9 +88,19 @@ fn valid_trailer_section(fields: &[(Vec<u8>, Vec<u8>)]) -> bool {
 fn decoded<T>(result: qpack::DecodeResult) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Extracted<T>> {
     match result {
         qpack::DecodeResult::Done(fields) => Ok(fields),
-        qpack::DecodeResult::Blocked => Err(Extracted::Blocked),
+        qpack::DecodeResult::Blocked(count) => Err(Extracted::Blocked(count)),
         qpack::DecodeResult::Error => Err(Extracted::Fatal(H3Error::DecompressionFailed)),
     }
+}
+
+/// The insert count the QPACK table must reach before every header section in `frames` can be
+/// decoded; None when all can be decoded now.
+fn waits_for(dec: &qpack::Decoder, frames: &[(u64, Vec<u8>)]) -> Option<u64> {
+    frames
+        .iter()
+        .filter(|(frame_type, _)| *frame_type == FRAME_HEADERS)
+        .filter_map(|(_, section)| dec.waits_for(section))
+        .max()
 }
 
 /// Strict about frame order and header rules: HEADERS before DATA, no duplicate pseudo-headers, and
@@ -102,6 +119,8 @@ pub(super) fn extract_dns_request(
     sid: u64,
     buf: &[u8],
 ) -> Extracted<H3DnsRequest> {
+    #[cfg(test)]
+    MESSAGES_READ.with(|reads| reads.set(reads.get() + 1));
     let Some(frames) = parse_frames(buf) else {
         return Extracted::Fatal(H3Error::FrameError);
     };
@@ -123,8 +142,8 @@ pub(super) fn extract_dns_request(
     let Some(head_section) = head_section else {
         return Extracted::Bad;
     };
-    if dec.is_blocked(head_section) || trailer_section.is_some_and(|s| dec.is_blocked(s)) {
-        return Extracted::Blocked;
+    if let Some(count) = waits_for(dec, &frames) {
+        return Extracted::Blocked(count);
     }
     let head = match decoded(dec.decode_field_section(sid, head_section)) {
         Ok(fields) => fields,
@@ -370,17 +389,16 @@ pub(super) fn extract_dns_response(
     sid: u64,
     buf: &[u8],
 ) -> Extracted<H3Response> {
+    #[cfg(test)]
+    MESSAGES_READ.with(|reads| reads.set(reads.get() + 1));
     let Some(frames) = parse_frames(buf) else {
         return Extracted::Fatal(H3Error::FrameError);
     };
     if let Err(error) = check_message_frames(&frames, Role::Client) {
         return Extracted::Fatal(error);
     }
-    if frames
-        .iter()
-        .any(|(t, section)| *t == FRAME_HEADERS && dec.is_blocked(section))
-    {
-        return Extracted::Blocked;
+    if let Some(count) = waits_for(dec, &frames) {
+        return Extracted::Blocked(count);
     }
     let mut frames = frames.into_iter();
     let head = match read_final_head(dec, sid, &mut frames) {
@@ -435,7 +453,7 @@ pub(super) fn oversized_response_status(
     check_message_frames(&frames, Role::Client)?;
     match read_final_head(dec, sid, &mut frames.into_iter()) {
         Ok(head) => Ok(head.map(|head| head.status)),
-        Err(Extracted::Blocked) => Ok(None),
+        Err(Extracted::Blocked(_)) => Ok(None),
         Err(Extracted::Fatal(error)) => Err(error),
         Err(_) => Err(H3Error::Message),
     }

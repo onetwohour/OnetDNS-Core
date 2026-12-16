@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::control::{hold_blocked, send_critical, QpackCtx};
+use super::control::{hold_blocked, send_critical, take_unblocked, Blocked, QpackCtx};
 use super::frames::{encode_frame, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS};
 use super::message::{extract_dns_request, Extracted, H3DnsRequest};
 use super::{
@@ -35,7 +35,7 @@ pub struct H3Connection {
     ready: Vec<H3DnsRequest>,
     pub(super) qp: QpackCtx,
 
-    blocked: Vec<(u64, Vec<u8>)>,
+    blocked: Vec<Blocked>,
 }
 
 impl H3Connection {
@@ -88,7 +88,7 @@ impl H3Connection {
         self.requests
             .values()
             .map(|request| request.buf.len())
-            .chain(self.blocked.iter().map(|(_, buf)| buf.len()))
+            .chain(self.blocked.iter().map(|message| message.buf.len()))
             .chain(self.ready.iter().map(|request| request.wire.len()))
             .fold(0usize, usize::saturating_add)
     }
@@ -104,9 +104,9 @@ impl H3Connection {
         let blocked = self
             .blocked
             .capacity()
-            .saturating_mul(std::mem::size_of::<(u64, Vec<u8>)>())
-            .saturating_add(self.blocked.iter().fold(0usize, |total, (_, buf)| {
-                total.saturating_add(buf.capacity())
+            .saturating_mul(std::mem::size_of::<Blocked>())
+            .saturating_add(self.blocked.iter().fold(0usize, |total, message| {
+                total.saturating_add(message.buf.capacity())
             }));
         let ready = self
             .ready
@@ -137,9 +137,9 @@ impl H3Connection {
                 self.ready.push(q);
                 return Ok(());
             }
-            Extracted::Blocked => {
+            Extracted::Blocked(waits_for) => {
                 let buffered = self.buffered_bytes();
-                return hold_blocked(&mut self.blocked, buffered, id, buf);
+                return hold_blocked(&mut self.blocked, buffered, Blocked { id, waits_for, buf });
             }
             Extracted::Fatal(error) => return Err(error.into()),
             Extracted::Bad => b"400".as_slice(),
@@ -177,7 +177,7 @@ impl H3Connection {
                 self.qp.on_reset(id)?;
             } else {
                 self.requests.remove(&id);
-                self.blocked.retain(|(stream_id, _)| *stream_id != id);
+                self.blocked.retain(|message| message.id != id);
                 self.ready.retain(|request| request.stream_id != id);
                 // A reset request's header sections will never be decoded, so tell the peer's
                 // encoder.
@@ -224,8 +224,8 @@ impl H3Connection {
             self.requests.remove(id);
         }
 
-        for (id, buf) in std::mem::take(&mut self.blocked) {
-            self.try_extract(id, buf)?;
+        for message in take_unblocked(&mut self.blocked, self.qp.dec.insert_count()) {
+            self.try_extract(message.id, message.buf)?;
         }
         for (id, buf) in completed {
             self.try_extract(id, buf)?;

@@ -73,21 +73,37 @@ impl PeerControl {
     }
 }
 
+/// A message whose header sections wait for the QPACK table.
+pub(super) struct Blocked {
+    pub(super) id: u64,
+    /// The insert count the table must reach.
+    pub(super) waits_for: u64,
+    pub(super) buf: Vec<u8>,
+}
+
 /// RFC 9204 makes exceeding the advertised blocked stream count QPACK_DECOMPRESSION_FAILED.
 pub(super) fn hold_blocked(
-    blocked: &mut Vec<(u64, Vec<u8>)>,
+    blocked: &mut Vec<Blocked>,
     buffered: usize,
-    id: u64,
-    buf: Vec<u8>,
+    message: Blocked,
 ) -> Result<(), QuicError> {
     if blocked.len() >= QPACK_BLOCKED as usize {
         return Err(H3Error::DecompressionFailed.into());
     }
-    if !fits_connection_buffer(buffered, buf.len()) {
+    if !fits_connection_buffer(buffered, message.buf.len()) {
         return Err(H3Error::ExcessiveLoad.into());
     }
-    blocked.push((id, buf));
+    blocked.push(message);
     Ok(())
+}
+
+/// The held messages the table has caught up with, in the order they were held. A message is read
+/// again only then: reading every one on each datagram would let a peer holding a megabyte of them
+/// make each datagram cost that megabyte.
+pub(super) fn take_unblocked(blocked: &mut Vec<Blocked>, insert_count: u64) -> Vec<Blocked> {
+    blocked
+        .extract_if(.., |message| message.waits_for <= insert_count)
+        .collect()
 }
 
 /// A repeated setting is rejected: which value applies is undefined, and implementations that pick

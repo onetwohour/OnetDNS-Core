@@ -468,7 +468,8 @@ fn static_find_name(name: &[u8]) -> Option<u64> {
 pub enum DecodeResult {
     Done(Vec<(Vec<u8>, Vec<u8>)>),
 
-    Blocked,
+    /// Waits for the table to reach this insert count.
+    Blocked(u64),
 
     Error,
 }
@@ -630,13 +631,14 @@ impl Decoder {
         (ric != 0).then_some(ric)
     }
 
-    /// Does not change state. When a stream carries several field sections, none is decoded while
-    /// any one is blocked: retrying after an earlier one was decoded would send its acknowledgment
-    /// twice, which the peer treats as QPACK_DECODER_STREAM_ERROR. A malformed prefix reports not
-    /// blocked and fails at decode.
-    pub fn is_blocked(&self, buf: &[u8]) -> bool {
+    /// The insert count the table must reach before this field section can be decoded; None when it
+    /// can be decoded now. Does not change state. When a stream carries several field sections,
+    /// none is decoded while any one waits: retrying after an earlier one was decoded would send its
+    /// acknowledgment twice, which the peer treats as QPACK_DECODER_STREAM_ERROR. A malformed prefix
+    /// reports None and fails at decode.
+    pub fn waits_for(&self, buf: &[u8]) -> Option<u64> {
         self.required_insert_count(buf, &mut 0)
-            .is_some_and(|ric| ric > self.table.insert_count)
+            .filter(|&ric| ric > self.table.insert_count)
     }
 
     /// Blocked when a referenced entry has not arrived yet; retry once the table catches up.
@@ -647,7 +649,7 @@ impl Decoder {
             return DecodeResult::Error;
         };
         if ric > self.table.insert_count {
-            return DecodeResult::Blocked;
+            return DecodeResult::Blocked(ric);
         }
 
         let Some(sb) = buf.get(pos).copied() else {

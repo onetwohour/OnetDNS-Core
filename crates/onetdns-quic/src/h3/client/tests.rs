@@ -1,13 +1,59 @@
 use super::*;
 use crate::h3::control::QPACK_CAPACITY;
 use crate::h3::frames::FRAME_GOAWAY;
+use crate::h3::message::MESSAGES_READ;
 use crate::h3::testing::{
-    encoded_headers, h3_pair, h3_pair_with, h3_pair_with_server_tp, pump_h3, request_without_path,
-    send_second_control_stream,
+    blocked_section, encoded_headers, h3_pair, h3_pair_with, h3_pair_with_server_tp, pump_h3,
+    request_without_path, send_second_control_stream,
 };
 use crate::h3::{H3Connection, MAX_H3_CONNECTION_BUFFER};
 use crate::params::TransportParams;
 use crate::varint;
+
+#[test]
+/// A response whose header section waits for QPACK entries is read again once they arrive, not on
+/// every datagram.
+fn a_blocked_response_is_read_again_once_its_entries_arrive() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let id = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.take_requests().len(), 1);
+
+    let answer = b"\x00\x00 blocked answer";
+    let (section, inserts) = blocked_section(&[
+        (b":status", b"200"),
+        (b"content-type", b"application/dns-message"),
+        (b"cache-control", b"max-age=60"),
+    ]);
+    let mut response = Vec::new();
+    encode_frame(&mut response, FRAME_HEADERS, &section);
+    encode_frame(&mut response, FRAME_DATA, answer);
+    server.conn_mut().send_stream(id, &response, true).unwrap();
+    while let Some(datagram) = server.next_datagram() {
+        client.recv_datagram(&datagram).unwrap();
+    }
+
+    let read = MESSAGES_READ.with(std::cell::Cell::get);
+    for _ in 0..3 {
+        client.process_streams().unwrap();
+    }
+    assert_eq!(
+        MESSAGES_READ.with(std::cell::Cell::get),
+        read,
+        "테이블이 따라잡기 전에는 막힌 응답을 다시 읽지 않아야 합니다"
+    );
+
+    client.qp.dec.on_encoder_stream(&inserts).unwrap();
+    client.process_streams().unwrap();
+    assert_eq!(MESSAGES_READ.with(std::cell::Cell::get), read + 1);
+    assert_eq!(
+        client.take_responses(),
+        [(id, H3Response::Dns(answer.to_vec()))]
+    );
+}
 
 #[test]
 /// A 404 only means that request failed; closing the connection would lose its other requests.

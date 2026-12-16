@@ -1,13 +1,25 @@
 //! Client and server pairs and header sections that the tests of several modules share.
 
 use crate::conn::Connection;
-use crate::h3::control::{our_settings, UNI_CONTROL};
+use crate::h3::control::{our_settings, QPACK_CAPACITY, UNI_CONTROL};
 use crate::h3::{encode_frame, H3Client, H3Connection, FRAME_DATA, FRAME_HEADERS, FRAME_SETTINGS};
 use crate::params::TransportParams;
 use crate::{qpack, varint};
 
 pub(super) fn encoded_headers(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     qpack::Encoder::new().encode_field_section(headers).0
+}
+
+/// A header section that references a table entry the decoder has not received, and the encoder
+/// instructions that bring the entry. One header must be outside the static table.
+pub(super) fn blocked_section(headers: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<u8>) {
+    let mut encoder = qpack::Encoder::new();
+    encoder.set_peer_max_capacity(QPACK_CAPACITY as usize);
+    let (_, inserts) = encoder.encode_field_section(headers);
+    // Fakes an acknowledgment so the encoder references an entry the decoder has not received.
+    encoder.on_decoder_stream(&[0x01]).unwrap();
+    let (section, _) = encoder.encode_field_section(headers);
+    (section, inserts)
 }
 
 pub(super) fn h3_pair_with(
