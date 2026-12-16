@@ -81,64 +81,77 @@ impl TlsRecord {
 /// Bound on a buffered first ClientHello, which may span records.
 pub const MAX_CLIENT_HELLO_PREFIX: usize = 64 * 1024;
 
-/// Whether `prefix` holds the whole first ClientHello, so a server can hold a new connection
-/// without a thread until the handshake can run without waiting. Checks lengths and types only;
-/// the handshake still parses the message. The error says what is wrong with the prefix.
-pub fn client_hello_complete(prefix: &[u8]) -> Result<bool, &'static str> {
-    if prefix.len() > MAX_CLIENT_HELLO_PREFIX {
-        return Err("TLS ClientHello prefix exceeds 64 KiB");
-    }
+#[cfg(test)]
+thread_local! {
+    /// So tests can pin how often a record is checked.
+    static RECORDS_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-    let mut record_offset = 0usize;
-    let mut handshake_header = [0u8; 4];
-    let mut handshake_bytes = 0usize;
-    let mut handshake_total = None;
+/// Follows the first ClientHello as it arrives, so a server can hold a new connection without a
+/// thread until the handshake can run without waiting. Checks lengths and types only; the handshake
+/// still parses the message. Each record is checked once however its bytes arrive, so a ClientHello
+/// cut into one-byte records costs time linear in its length.
+#[derive(Default)]
+pub struct ClientHelloScan {
+    /// Where the first record not yet checked starts.
+    next_record: usize,
+    /// The header of the handshake message, which may span records.
+    handshake_header: [u8; 4],
+    /// Handshake bytes in the records checked.
+    handshake_bytes: usize,
+    /// The whole message with its header, known once the header is in.
+    total: Option<usize>,
+}
 
-    while record_offset < prefix.len() {
-        if prefix.len() - record_offset < 5 {
-            return Ok(false);
+impl ClientHelloScan {
+    /// Whether `prefix` holds the whole ClientHello. Each call passes the prefix of the last one
+    /// with any new bytes after it. The error says what is wrong with the prefix.
+    pub fn complete(&mut self, prefix: &[u8]) -> Result<bool, &'static str> {
+        if prefix.len() > MAX_CLIENT_HELLO_PREFIX {
+            return Err("TLS ClientHello prefix exceeds 64 KiB");
         }
-        let header = &prefix[record_offset..record_offset + 5];
-        if header[0] != 22 || header[1] != 3 {
-            return Err("The first TLS message must be a handshake record");
-        }
-        let record_len = u16::from_be_bytes([header[3], header[4]]) as usize;
-        if record_len == 0 || record_len > MAX_FRAGMENT {
-            return Err("TLS record length is out of range");
-        }
-        let record_end = record_offset + 5 + record_len;
-        if record_end > prefix.len() {
-            return Ok(false);
-        }
-
-        let payload = &prefix[record_offset + 5..record_end];
-        if handshake_bytes < handshake_header.len() {
-            let copy = (handshake_header.len() - handshake_bytes).min(payload.len());
-            handshake_header[handshake_bytes..handshake_bytes + copy]
-                .copy_from_slice(&payload[..copy]);
-        }
-        handshake_bytes = handshake_bytes.saturating_add(payload.len());
-
-        if handshake_total.is_none() && handshake_bytes >= handshake_header.len() {
-            if handshake_header[0] != 1 {
-                return Err("The first TLS handshake message must be a ClientHello");
+        loop {
+            if self
+                .total
+                .is_some_and(|total| self.handshake_bytes >= total)
+            {
+                return Ok(true);
             }
-            let body_len = ((handshake_header[1] as usize) << 16)
-                | ((handshake_header[2] as usize) << 8)
-                | handshake_header[3] as usize;
-            let total = handshake_header.len() + body_len;
-            if total + 5 > MAX_CLIENT_HELLO_PREFIX {
-                return Err("TLS ClientHello length exceeds 64 KiB");
+            let start = self.next_record;
+            let Some(record_header) = prefix.get(start..start + 5) else {
+                return Ok(false);
+            };
+            if record_header[0] != 22 || record_header[1] != 3 {
+                return Err("The first TLS message must be a handshake record");
             }
-            handshake_total = Some(total);
-        }
-        if handshake_total.is_some_and(|total| handshake_bytes >= total) {
-            return Ok(true);
-        }
-        record_offset = record_end;
-    }
+            let record_len = usize::from(u16::from_be_bytes([record_header[3], record_header[4]]));
+            if record_len == 0 || record_len > MAX_FRAGMENT {
+                return Err("TLS record length is out of range");
+            }
+            let Some(payload) = prefix.get(start + 5..start + 5 + record_len) else {
+                return Ok(false);
+            };
+            #[cfg(test)]
+            RECORDS_CHECKED.with(|checked| checked.set(checked.get() + 1));
+            self.next_record = start + 5 + record_len;
 
-    Ok(false)
+            let have = self.handshake_bytes.min(self.handshake_header.len());
+            let copy = (self.handshake_header.len() - have).min(payload.len());
+            self.handshake_header[have..have + copy].copy_from_slice(&payload[..copy]);
+            self.handshake_bytes += payload.len();
+            if self.total.is_none() && self.handshake_bytes >= self.handshake_header.len() {
+                let [kind, high, middle, low] = self.handshake_header.map(usize::from);
+                if kind != 1 {
+                    return Err("The first TLS handshake message must be a ClientHello");
+                }
+                let total = self.handshake_header.len() + ((high << 16) | (middle << 8) | low);
+                if total + 5 > MAX_CLIENT_HELLO_PREFIX {
+                    return Err("TLS ClientHello length exceeds 64 KiB");
+                }
+                self.total = Some(total);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -163,5 +176,59 @@ impl RecordReader {
             }
             None => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handshake_record(payload: &[u8]) -> Vec<u8> {
+        let mut record = vec![22, 3, 1];
+        record.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_be_bytes());
+        record.extend_from_slice(payload);
+        record
+    }
+
+    #[test]
+    /// However its bytes arrive, the ClientHello is complete exactly when its last record is, and
+    /// what follows it is left to the handshake.
+    fn a_client_hello_is_complete_with_its_last_record_however_it_arrives() {
+        let hello = [1, 0, 0, 6, 3, 3, 0, 0, 0, 0];
+        let mut wire = handshake_record(&hello[..2]);
+        wire.extend(handshake_record(&hello[2..7]));
+        wire.extend(handshake_record(&hello[7..]));
+        let complete_at = wire.len();
+        wire.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+        let mut scan = ClientHelloScan::default();
+        for end in 0..=wire.len() {
+            assert_eq!(
+                scan.complete(&wire[..end]),
+                Ok(end >= complete_at),
+                "{end}바이트까지 받았을 때"
+            );
+        }
+    }
+
+    #[test]
+    /// A ClientHello cut into one-byte records and sent a byte at a time is checked once per
+    /// record, not once per record per arrival.
+    fn each_record_of_a_client_hello_is_checked_once() {
+        let mut wire = handshake_record(&[1, 0, 0xea, 0x60]);
+        let mut records = 1;
+        while wire.len() + 6 <= MAX_CLIENT_HELLO_PREFIX {
+            wire.extend(handshake_record(&[0]));
+            records += 1;
+        }
+        RECORDS_CHECKED.with(|checked| checked.set(0));
+        let mut scan = ClientHelloScan::default();
+        for end in 0..=wire.len() {
+            assert_eq!(scan.complete(&wire[..end]), Ok(false));
+        }
+        assert_eq!(
+            RECORDS_CHECKED.with(std::cell::Cell::get),
+            records,
+            "레코드마다 한 번만 검사해야 합니다"
+        );
     }
 }

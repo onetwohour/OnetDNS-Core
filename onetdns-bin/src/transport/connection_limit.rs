@@ -13,6 +13,7 @@ use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
 use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE, DRAIN_LIMIT};
 use onetdns_core::MutexExt;
 use onetdns_dnscrypt::server::MAX_TCP_QUERY;
+use onetdns_tls::record::{ClientHelloScan, MAX_CLIENT_HELLO_PREFIX};
 
 use super::observe;
 use crate::threads;
@@ -59,7 +60,7 @@ pub(crate) struct PendingEncryptedConnection {
     prefix: Vec<u8>,
     /// Held while pending, so waiting connections count against the limits too.
     guard: ConnectionGuard,
-    protocol: AdmissionProtocol,
+    frame: FirstFrame,
     accepted: Instant,
     deadline: Instant,
     next_poll: Instant,
@@ -181,7 +182,7 @@ impl PendingEncryptedConnection {
             peer,
             prefix: Vec::new(),
             guard,
-            protocol,
+            frame: FirstFrame::new(protocol),
             accepted: now,
             deadline,
             next_poll: now,
@@ -205,17 +206,11 @@ impl PendingEncryptedConnection {
         if now >= self.deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        if encrypted_prefix_state(&self.prefix, self.protocol)? == AdmissionState::Ready {
-            return Ok(AdmissionState::Ready);
-        }
         if now < self.next_poll {
             return Ok(AdmissionState::Pending);
         }
 
-        let limit = match self.protocol {
-            AdmissionProtocol::Tls => onetdns_tls::record::MAX_CLIENT_HELLO_PREFIX,
-            AdmissionProtocol::Dnscrypt => MAX_TCP_QUERY + 2,
-        };
+        let limit = self.frame.limit();
         let mut scratch = [0u8; 2048];
         loop {
             let remaining = limit.saturating_sub(self.prefix.len());
@@ -233,8 +228,7 @@ impl PendingEncryptedConnection {
                         .map_err(|_| io::ErrorKind::OutOfMemory)?;
                     self.prefix.extend_from_slice(&scratch[..read]);
                     self.poll_interval = MIN_PREFIX_POLL;
-                    if encrypted_prefix_state(&self.prefix, self.protocol)? == AdmissionState::Ready
-                    {
+                    if self.frame.state(&self.prefix)? == AdmissionState::Ready {
                         return Ok(AdmissionState::Ready);
                     }
                 }
@@ -282,18 +276,39 @@ impl Write for PrefixedTcp {
     }
 }
 
-/// Checks lengths only; the TLS or DNSCrypt parser still decides what the bytes mean.
-pub(crate) fn encrypted_prefix_state(
-    prefix: &[u8],
-    protocol: AdmissionProtocol,
-) -> io::Result<AdmissionState> {
-    match protocol {
-        AdmissionProtocol::Tls => match onetdns_tls::record::client_hello_complete(prefix) {
-            Ok(true) => Ok(AdmissionState::Ready),
-            Ok(false) => Ok(AdmissionState::Pending),
-            Err(message) => Err(invalid_admission(message)),
-        },
-        AdmissionProtocol::Dnscrypt => dnscrypt_prefix_state(prefix),
+/// What admission has checked of a connection's first frame.
+enum FirstFrame {
+    Tls(ClientHelloScan),
+    Dnscrypt,
+}
+
+impl FirstFrame {
+    fn new(protocol: AdmissionProtocol) -> Self {
+        match protocol {
+            AdmissionProtocol::Tls => Self::Tls(ClientHelloScan::default()),
+            AdmissionProtocol::Dnscrypt => Self::Dnscrypt,
+        }
+    }
+
+    /// Bytes read before the frame must have ended.
+    fn limit(&self) -> usize {
+        match self {
+            Self::Tls(_) => MAX_CLIENT_HELLO_PREFIX,
+            Self::Dnscrypt => MAX_TCP_QUERY + 2,
+        }
+    }
+
+    /// Whether `prefix`, which extends the one last checked, holds the whole frame. Checks lengths
+    /// only; the TLS or DNSCrypt parser still decides what the bytes mean.
+    fn state(&mut self, prefix: &[u8]) -> io::Result<AdmissionState> {
+        match self {
+            Self::Tls(hello) => match hello.complete(prefix) {
+                Ok(true) => Ok(AdmissionState::Ready),
+                Ok(false) => Ok(AdmissionState::Pending),
+                Err(message) => Err(invalid_admission(message)),
+            },
+            Self::Dnscrypt => dnscrypt_prefix_state(prefix),
+        }
     }
 }
 
@@ -1015,38 +1030,27 @@ mod tests {
     #[test]
     fn tls_admission_requires_a_complete_client_hello() {
         let hello = [1, 0, 0, 6, 3, 3, 0, 0, 0, 0];
-        let first = tls_record(&hello[..2]);
-        assert_eq!(
-            encrypted_prefix_state(&first, AdmissionProtocol::Tls).unwrap(),
-            AdmissionState::Pending
-        );
-        let mut complete = first;
-        complete.extend_from_slice(&tls_record(&hello[2..]));
-        assert_eq!(
-            encrypted_prefix_state(&complete, AdmissionProtocol::Tls).unwrap(),
-            AdmissionState::Ready
-        );
+        let mut frame = FirstFrame::new(AdmissionProtocol::Tls);
+        let mut prefix = tls_record(&hello[..2]);
+        assert_eq!(frame.state(&prefix).unwrap(), AdmissionState::Pending);
+        prefix.extend_from_slice(&tls_record(&hello[2..]));
+        assert_eq!(frame.state(&prefix).unwrap(), AdmissionState::Ready);
     }
 
     #[test]
     fn tls_admission_rejects_oversized_lengths() {
-        assert!(encrypted_prefix_state(&[22, 3, 1, 0x40, 0x01], AdmissionProtocol::Tls).is_err());
-        let oversized_hello = tls_record(&[1, 1, 0, 1]);
-        assert!(encrypted_prefix_state(&oversized_hello, AdmissionProtocol::Tls).is_err());
+        let tls = |prefix: &[u8]| FirstFrame::new(AdmissionProtocol::Tls).state(prefix);
+        assert!(tls(&[22, 3, 1, 0x40, 0x01]).is_err());
+        assert!(tls(&tls_record(&[1, 1, 0, 1])).is_err());
     }
 
     #[test]
     fn dnscrypt_admission_requires_the_complete_bounded_frame() {
-        assert_eq!(
-            encrypted_prefix_state(&[0, 3, 1, 2], AdmissionProtocol::Dnscrypt).unwrap(),
-            AdmissionState::Pending
-        );
-        assert_eq!(
-            encrypted_prefix_state(&[0, 3, 1, 2, 3], AdmissionProtocol::Dnscrypt).unwrap(),
-            AdmissionState::Ready
-        );
+        let dnscrypt = |prefix: &[u8]| FirstFrame::new(AdmissionProtocol::Dnscrypt).state(prefix);
+        assert_eq!(dnscrypt(&[0, 3, 1, 2]).unwrap(), AdmissionState::Pending);
+        assert_eq!(dnscrypt(&[0, 3, 1, 2, 3]).unwrap(), AdmissionState::Ready);
         assert!(
-            encrypted_prefix_state(&[0x20, 0x01], AdmissionProtocol::Dnscrypt).is_err(),
+            dnscrypt(&[0x20, 0x01]).is_err(),
             "8KiB를 넘는 선언은 본문을 기다리면 안 됩니다"
         );
     }

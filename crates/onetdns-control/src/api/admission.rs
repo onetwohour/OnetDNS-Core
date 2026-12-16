@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
+use onetdns_tls::record::{ClientHelloScan, MAX_CLIENT_HELLO_PREFIX};
 
 use super::http::MAX_REQUEST_HEAD;
 
@@ -395,8 +396,66 @@ pub(super) struct PendingControlConnection {
     pub(super) admission_bytes: AdmissionBytesGuard,
     /// Counts toward the connection limit while pending.
     pub(super) guard: ActiveConnectionGuard,
-    /// Set on the HTTPS listener: admission then waits for the ClientHello instead of the request.
-    pub(super) tls: Option<Arc<onetdns_tls::ServerConfig>>,
+    pub(super) awaiting: Awaiting,
+}
+
+/// What a pending control connection must receive before a thread takes it.
+pub(super) enum Awaiting {
+    /// On the HTTPS listener, the ClientHello; the thread then runs the handshake with `config`.
+    Hello {
+        config: Arc<onetdns_tls::ServerConfig>,
+        scan: ClientHelloScan,
+    },
+    /// A plain request.
+    Request(RequestScan),
+}
+
+impl Awaiting {
+    pub(super) fn new(tls: Option<Arc<onetdns_tls::ServerConfig>>) -> Self {
+        match tls {
+            Some(config) => Self::Hello {
+                config,
+                scan: ClientHelloScan::default(),
+            },
+            None => Self::Request(RequestScan::Head { searched: 0 }),
+        }
+    }
+}
+
+/// How far admission has read a plain request.
+pub(super) enum RequestScan {
+    /// The head has not ended within the first `searched` bytes.
+    Head { searched: usize },
+    /// The head has ended, and the parser will read `required` bytes in all.
+    Body { required: usize },
+}
+
+impl RequestScan {
+    /// Total bytes the parser will read, as far as `received` tells; `received` extends what the
+    /// last call saw. Only new bytes are searched for the end of the head.
+    fn required(&mut self, received: &[u8], max_body: usize) -> usize {
+        const END: &[u8] = b"\r\n\r\n";
+        match *self {
+            Self::Body { required } => required,
+            Self::Head { searched } => {
+                let Some(at) = received[searched..]
+                    .windows(END.len())
+                    .position(|window| window == END)
+                else {
+                    // The end may straddle the next read.
+                    *self = Self::Head {
+                        searched: received.len().saturating_sub(END.len() - 1),
+                    };
+                    // A head this long without its end is already too long; the parser answers it.
+                    return MAX_REQUEST_HEAD;
+                };
+                let required =
+                    control_request_required_bytes(received, searched + at + END.len(), max_body);
+                *self = Self::Body { required };
+                required
+            }
+        }
+    }
 }
 
 pub(super) enum ControlAdmissionState {
@@ -458,25 +517,17 @@ pub(super) fn control_admission_state(
     max_body: usize,
 ) -> std::io::Result<ControlAdmissionState> {
     loop {
-        let required = if pending.tls.is_some() {
-            let limit = onetdns_tls::record::MAX_CLIENT_HELLO_PREFIX;
-            match onetdns_tls::record::client_hello_complete(&pending.received) {
+        let required = match &mut pending.awaiting {
+            Awaiting::Hello { scan, .. } => match scan.complete(&pending.received) {
                 Ok(true) => return Ok(ControlAdmissionState::Ready),
-                Ok(false) if pending.received.len() < limit => Ok(limit),
+                Ok(false) if pending.received.len() < MAX_CLIENT_HELLO_PREFIX => {
+                    Ok(MAX_CLIENT_HELLO_PREFIX)
+                }
                 Ok(false) => Err("TLS ClientHello did not end within 64 KiB"),
                 Err(message) => Err(message),
             }
-            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?
-        } else if let Some(header_end) = pending
-            .received
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .map(|position| position + 4)
-        {
-            control_request_required_bytes(&pending.received, header_end, max_body)
-        } else {
-            // A head this long without its end is already too long; the parser answers it.
-            MAX_REQUEST_HEAD
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?,
+            Awaiting::Request(request) => request.required(&pending.received, max_body),
         };
         if pending.received.len() >= required {
             return Ok(ControlAdmissionState::Ready);
@@ -723,7 +774,7 @@ mod tests {
             probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
             admission_bytes: AdmissionBytesGuard::new(admission_total.clone()),
             guard: acquire_connection_slot(&active).unwrap(),
-            tls: None,
+            awaiting: Awaiting::new(None),
         };
         let request = b"POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\n\r\n{}{}";
         let body_tail = 2;
@@ -804,7 +855,7 @@ mod tests {
             probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
             admission_bytes: AdmissionBytesGuard::new(admission_total),
             guard: acquire_connection_slot(&active).unwrap(),
-            tls: None,
+            awaiting: Awaiting::new(None),
         };
         pending.stream.set_nonblocking(true).unwrap();
         client.write_all(b"G").unwrap();
@@ -873,7 +924,7 @@ mod tests {
             probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
             admission_bytes: AdmissionBytesGuard::new(admission_total),
             guard: acquire_connection_slot(&active).unwrap(),
-            tls: None,
+            awaiting: Awaiting::new(None),
         };
         pending.stream.set_nonblocking(true).unwrap();
         client.write_all(b"G").unwrap();
@@ -924,6 +975,27 @@ mod tests {
             assert_eq!(
                 control_request_required_bytes(request, header_end, TEST_MAX_BODY),
                 header_end
+            );
+        }
+    }
+
+    #[test]
+    /// Only new bytes are searched for the end of the head, so it must still be found when reads
+    /// split it; from then on the head gives the request's length.
+    fn a_request_head_split_across_reads_is_found() {
+        let request = b"POST /v1/config/validate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{}{}";
+        let head_end = request.len() - 4;
+        let mut scan = RequestScan::Head { searched: 0 };
+        for end in 0..=request.len() {
+            let expected = if end < head_end {
+                MAX_REQUEST_HEAD
+            } else {
+                request.len()
+            };
+            assert_eq!(
+                scan.required(&request[..end], TEST_MAX_BODY),
+                expected,
+                "{end}바이트까지 받았을 때"
             );
         }
     }

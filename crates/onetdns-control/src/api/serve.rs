@@ -8,7 +8,7 @@ use onetdns_core::tcp::{DeadlineTcp, DRAIN_IDLE};
 use onetdns_core::MutexExt;
 
 use super::admission::{
-    acquire_connection_slot, control_admission_state, AdmissionBytesGuard, AdmittedTcp,
+    acquire_connection_slot, control_admission_state, AdmissionBytesGuard, AdmittedTcp, Awaiting,
     ControlAdmissionState, PendingControlConnection, SharedTcp, CONTROL_ADMISSION_MAX_BACKOFF_MS,
     CONTROL_ADMISSION_POLL_MS, CONTROL_ADMISSION_READ_BYTES,
 };
@@ -63,7 +63,7 @@ fn spawn_control_connection(
         probe_delay: _,
         admission_bytes,
         guard,
-        tls,
+        awaiting,
     } = pending;
     if let Err(error) = stream.set_nonblocking(false) {
         record_control_error("socket_blocking", Some(peer), error);
@@ -76,8 +76,8 @@ fn spawn_control_connection(
         .stack_size(CONTROL_CONNECTION_STACK_BYTES)
         .spawn(move || {
             let _guard = guard;
-            let served = match tls {
-                None => handle_conn_until_shutdown(
+            let served = match awaiting {
+                Awaiting::Request(_) => handle_conn_until_shutdown(
                     stream,
                     &st,
                     connection_shutdown,
@@ -85,7 +85,7 @@ fn spawn_control_connection(
                     received,
                     Some(admission_bytes),
                 ),
-                Some(config) => {
+                Awaiting::Hello { config, .. } => {
                     match accept_tls(stream, received, admission_bytes, &config, deadline) {
                         Ok(mut stream) => {
                             let served = handle_conn_until_shutdown(
@@ -171,7 +171,9 @@ fn promote_control_connections(
         let now = Instant::now();
         if now >= pending[index].deadline {
             let expired = pending.swap_remove(index);
-            if expired.tls.is_none() && expired.stream.set_nonblocking(false).is_ok() {
+            if matches!(expired.awaiting, Awaiting::Request(_))
+                && expired.stream.set_nonblocking(false).is_ok()
+            {
                 let _ = write_simple(
                     expired.stream,
                     "408 Request Timeout",
@@ -212,7 +214,9 @@ fn promote_control_connections(
             }
             ControlAdmissionState::Overloaded => {
                 let overloaded = pending.swap_remove(index);
-                if overloaded.tls.is_none() && overloaded.stream.set_nonblocking(false).is_ok() {
+                if matches!(overloaded.awaiting, Awaiting::Request(_))
+                    && overloaded.stream.set_nonblocking(false).is_ok()
+                {
                     let _ = write_simple(
                         overloaded.stream,
                         "503 Service Unavailable",
@@ -472,7 +476,7 @@ fn serve_listener_with(
                         probe_delay: Duration::from_millis(CONTROL_ADMISSION_POLL_MS),
                         admission_bytes: AdmissionBytesGuard::new(admission_bytes.clone()),
                         guard,
-                        tls,
+                        awaiting: Awaiting::new(tls),
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -634,7 +638,7 @@ mod tests {
                 std::sync::atomic::AtomicUsize::new(0),
             )),
             guard: acquire_connection_slot(&active).unwrap(),
-            tls: Some(test_certificate()),
+            awaiting: Awaiting::new(Some(test_certificate())),
         };
         let mut scratch = [0u8; CONTROL_ADMISSION_READ_BYTES];
         let error = control_admission_state(&mut pending, &mut scratch, TEST_MAX_BODY)
