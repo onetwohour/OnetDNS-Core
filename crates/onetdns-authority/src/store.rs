@@ -24,6 +24,8 @@ pub struct ZoneStore {
     shards: Box<[Arc<Shard>]>,
     len: usize,
     origin_set_id: u64,
+    /// The shards' `depths` together.
+    depths: u128,
 }
 
 /// Process-wide, so stores built apart never share an ID by chance: a store rebuilt from the config
@@ -59,6 +61,8 @@ struct Shard {
     /// miss reads 2.5 slots on average at half load but 8.5 at three quarters.
     slots: Box<[Slot]>,
     entries: Box<[Entry]>,
+    /// Bit n is set when an origin here has n labels. A name has at most 127.
+    depths: u128,
 }
 
 impl Shard {
@@ -68,6 +72,7 @@ impl Shard {
         }
         let mask = (entries.len() * 2).next_power_of_two() - 1;
         let mut slots = vec![Slot::default(); mask + 1].into_boxed_slice();
+        let mut depths: u128 = 0;
         for (position, entry) in entries.iter().enumerate() {
             let mut index = entry.hash as usize & mask;
             while slots[index].tag != 0 {
@@ -77,10 +82,12 @@ impl Shard {
                 tag: tag_of(entry.hash),
                 entry: position as u32,
             };
+            depths |= 1 << depth(&entry.key);
         }
         Self {
             slots,
             entries: entries.into_boxed_slice(),
+            depths,
         }
     }
 
@@ -134,6 +141,20 @@ fn tag_of(hash: u64) -> u32 {
     ((hash >> 32) as u32) | 1
 }
 
+/// Labels in a canonical key; the root has none.
+fn depth(mut key: &[u8]) -> u32 {
+    let mut labels = 0;
+    while let Some(parent) = parent_canonical_key(key) {
+        labels += 1;
+        key = parent;
+    }
+    labels
+}
+
+fn depths_of(shards: &[Arc<Shard>]) -> u128 {
+    shards.iter().fold(0, |depths, shard| depths | shard.depths)
+}
+
 /// The high half picks the shard and the low half the slot, so the two never share bits.
 fn shard_index(hash: u64, count: usize) -> usize {
     (hash >> 32) as usize & (count - 1)
@@ -174,12 +195,14 @@ impl ZoneStore {
         for entry in entries {
             parts[shard_index(entry.hash, count)].push(entry);
         }
+        let shards: Box<[Arc<Shard>]> = parts
+            .into_iter()
+            .map(|part| Arc::new(Shard::new(part)))
+            .collect();
         Self {
             hasher,
-            shards: parts
-                .into_iter()
-                .map(|part| Arc::new(Shard::new(part)))
-                .collect(),
+            depths: depths_of(&shards),
+            shards,
             len,
             origin_set_id,
         }
@@ -241,6 +264,7 @@ impl ZoneStore {
         }
         if origins_changed {
             next.origin_set_id = new_origin_set_id();
+            next.depths = depths_of(&next.shards);
         }
         if shard_count(next.len) > count {
             let entries = next.entries().cloned().collect();
@@ -300,17 +324,26 @@ impl ZoneStore {
     }
 
     /// Longest suffix wins; picking a shorter one would let the parent answer names of a child
-    /// zone.
+    /// zone. Only suffixes as deep as some origin are looked up, so a name outside every zone costs
+    /// a hash per origin depth rather than one per label.
     pub(super) fn zone_for_key(&self, mut key: &[u8]) -> Option<&Zone> {
         if self.is_empty() {
             return None;
         }
-        loop {
+        let mut labels = depth(key);
+        let mut depths = self.depths & (u128::MAX >> (127 - labels.min(127)));
+        while depths != 0 {
+            let deepest = 127 - depths.leading_zeros();
+            for _ in deepest..labels {
+                key = parent_canonical_key(key)?;
+            }
+            labels = deepest;
             if let Some(zone) = self.find(key) {
                 return Some(zone);
             }
-            key = parent_canonical_key(key)?;
+            depths &= !(1 << deepest);
         }
+        None
     }
 
     pub fn query(&self, qname: &Name, qtype: RecordType) -> Option<Response> {
@@ -377,6 +410,47 @@ mod tests {
             .eq_ignore_case(&n("sub.example.com")));
         assert!(store.zone_exact(&n("host.sub.example.com")).is_none());
         assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    /// Lookups try only the depths some origin has. A depth that gains a zone must be tried again,
+    /// one that loses its last zone must stop answering, and the deepest zone must still win.
+    fn lookups_follow_origin_depths_as_zones_come_and_go() {
+        let root = parse_zone(
+            "$TTL 60\n. IN SOA ns.root. host.root. 1 60 60 3600 60\n. IN NS ns.root.\nns.root. IN A 192.0.2.1\n",
+            ".",
+        )
+        .unwrap();
+        let owner = |store: &ZoneStore, name: &str| {
+            store
+                .zone_for(&n(name))
+                .map(|zone| zone.origin().to_string())
+        };
+        let store = ZoneStore::from_iter([tiny("test", 1)]);
+        assert_eq!(owner(&store, "www.a.b.TEST").as_deref(), Some("test."));
+        assert_eq!(owner(&store, "example"), None);
+
+        let deeper = store.with_changes(&[], vec![tiny("a.b.test", 1)]);
+        assert_eq!(owner(&deeper, "www.A.b.test").as_deref(), Some("a.b.test."));
+        assert_eq!(owner(&deeper, "a.b.test").as_deref(), Some("a.b.test."));
+        assert_eq!(owner(&deeper, "b.test").as_deref(), Some("test."));
+
+        let without_parent = deeper.with_changes(&[n("test")], Vec::new());
+        assert_eq!(
+            owner(&without_parent, "www.a.b.test").as_deref(),
+            Some("a.b.test.")
+        );
+        assert_eq!(owner(&without_parent, "www.b.test"), None);
+
+        let with_root = without_parent.with_changes(&[], vec![root]);
+        assert_eq!(owner(&with_root, "www.b.test").as_deref(), Some("."));
+        assert_eq!(
+            owner(&with_root, "www.a.b.test").as_deref(),
+            Some("a.b.test.")
+        );
+
+        let emptied = with_root.with_changes(&[n("a.b.test"), n(".")], Vec::new());
+        assert_eq!(owner(&emptied, "www.a.b.test"), None);
     }
 
     #[test]
