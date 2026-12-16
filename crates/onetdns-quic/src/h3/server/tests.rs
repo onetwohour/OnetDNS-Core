@@ -288,10 +288,9 @@ fn doh3_answers_keep_out_of_shared_caches() {
         .expect("응답 스트림이 와야 합니다");
     let (_, section) = crate::h3::frames::parse_frames(&stream)
         .unwrap()
-        .into_iter()
         .find(|(frame_type, _)| *frame_type == FRAME_HEADERS)
         .expect("응답에 HEADERS 프레임이 있어야 합니다");
-    let fields = crate::qpack::decode_field_section(&section).expect("정적 디코더가 읽어야 합니다");
+    let fields = crate::qpack::decode_field_section(section).expect("정적 디코더가 읽어야 합니다");
     assert!(
         fields.contains(&(b"cache-control".to_vec(), b"private, max-age=137".to_vec())),
         "HTTP/3 응답이 공유 캐시를 막고 신선도를 알려야 합니다: {fields:?}"

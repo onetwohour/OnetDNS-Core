@@ -147,7 +147,7 @@ impl H3Client {
     ///
     /// ExcessiveLoad when the final response headers have not arrived or wait on the table; a
     /// response of unknown status cannot be buffered past the limit.
-    fn stop_oversized_response(&mut self, id: u64, received: Vec<u8>) -> Result<(), QuicError> {
+    fn stop_oversized_response(&mut self, id: u64, received: &[u8]) -> Result<(), QuicError> {
         let Some(status) = oversized_response_status(&mut self.qp.dec, id, received)? else {
             return Err(H3Error::ExcessiveLoad.into());
         };
@@ -214,7 +214,7 @@ impl H3Client {
                 received.extend_from_slice(&data);
                 rb.stopped = true;
                 rb.done |= fin;
-                self.stop_oversized_response(id, received)?;
+                self.stop_oversized_response(id, &received)?;
                 continue;
             }
             if !fits_connection_buffer(buffered, data.len()) {

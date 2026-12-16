@@ -647,7 +647,7 @@ fn trailer_and_interim_violations_are_rejected() {
 /// complete response.
 fn oversized_response_reports_its_final_status() {
     let status =
-        |received: Vec<u8>| oversized_response_status(&mut qpack::Decoder::new(4096), 0, received);
+        |received: Vec<u8>| oversized_response_status(&mut qpack::Decoder::new(4096), 0, &received);
     let unfinished = |mut received: Vec<u8>| {
         received.pop();
         received

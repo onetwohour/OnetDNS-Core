@@ -31,59 +31,43 @@ pub fn encode_frame(out: &mut Vec<u8>, ftype: u64, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-pub fn parse_frames(buf: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    while pos < buf.len() {
-        let (t, n) = varint::read(buf.get(pos..)?)?;
-        pos += n;
-        let (len, n) = varint::read(buf.get(pos..)?)?;
-        pos += n;
-        let len = usize::try_from(len).ok()?;
-        let end = pos.checked_add(len)?;
-        let payload = buf.get(pos..end)?.to_vec();
-        pos = end;
-        out.push((t, payload));
-    }
-    Some(out)
+/// The frames in a buffer as type and payload, read in place. Stops before a frame that is cut
+/// short, so stream data that arrives in pieces leaves its partial frame unread.
+#[derive(Clone)]
+pub struct Frames<'a> {
+    unread: &'a [u8],
 }
 
-/// Partial frames stay buffered; stream data arrives in pieces.
-pub(super) fn drain_complete_frames(buf: &mut Vec<u8>) -> Vec<(u64, Vec<u8>)> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some((t, n1)) = varint::read(&buf[pos..]) else {
-            break;
-        };
-        let Some((len, n2)) = varint::read(&buf[pos + n1..]) else {
-            break;
-        };
-        let Ok(len) = usize::try_from(len) else {
-            buf.clear();
-            break;
-        };
-        let Some(header_len) = n1.checked_add(n2) else {
-            buf.clear();
-            break;
-        };
-        let Some(total) = header_len.checked_add(len) else {
-            buf.clear();
-            break;
-        };
-        let Some(end) = pos.checked_add(total) else {
-            buf.clear();
-            break;
-        };
-        if buf.len() < end {
-            break;
-        }
-        let payload_start = pos + header_len;
-        out.push((t, buf[payload_start..end].to_vec()));
-        pos = end;
+impl<'a> Frames<'a> {
+    pub(super) fn new(buf: &'a [u8]) -> Self {
+        Self { unread: buf }
     }
-    buf.drain(..pos);
-    out
+
+    /// Bytes after the last frame read.
+    pub(super) fn unread(&self) -> usize {
+        self.unread.len()
+    }
+}
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = (u64, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (frame_type, type_len) = varint::read(self.unread)?;
+        let (len, len_len) = varint::read(self.unread.get(type_len..)?)?;
+        let start = type_len + len_len;
+        let end = start.checked_add(usize::try_from(len).ok()?)?;
+        let payload = self.unread.get(start..end)?;
+        self.unread = &self.unread[end..];
+        Some((frame_type, payload))
+    }
+}
+
+/// The frames of a whole message; None when the last one is cut short.
+pub fn parse_frames(buf: &[u8]) -> Option<Frames<'_>> {
+    let mut frames = Frames::new(buf);
+    frames.by_ref().for_each(drop);
+    (frames.unread() == 0).then_some(Frames::new(buf))
 }
 
 #[cfg(test)]
@@ -95,8 +79,32 @@ mod tests {
         let mut buf = Vec::new();
         encode_frame(&mut buf, FRAME_HEADERS, b"hdr");
         encode_frame(&mut buf, FRAME_DATA, b"body-bytes");
-        let frames = parse_frames(&buf).unwrap();
-        assert_eq!(frames[0], (FRAME_HEADERS, b"hdr".to_vec()));
-        assert_eq!(frames[1], (FRAME_DATA, b"body-bytes".to_vec()));
+        let frames: Vec<_> = parse_frames(&buf).unwrap().collect();
+        assert_eq!(
+            frames,
+            [
+                (FRAME_HEADERS, &b"hdr"[..]),
+                (FRAME_DATA, &b"body-bytes"[..])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cut_frame_stays_unread() {
+        let mut buf = Vec::new();
+        encode_frame(&mut buf, FRAME_HEADERS, b"hdr");
+        let whole = buf.len();
+        encode_frame(&mut buf, FRAME_DATA, b"body-bytes");
+        for cut in whole + 1..buf.len() {
+            let mut frames = Frames::new(&buf[..cut]);
+            assert_eq!(frames.next(), Some((FRAME_HEADERS, &b"hdr"[..])));
+            assert_eq!(frames.next(), None);
+            assert_eq!(
+                frames.unread(),
+                cut - whole,
+                "잘린 프레임은 읽지 않고 남겨야 합니다"
+            );
+            assert!(parse_frames(&buf[..cut]).is_none());
+        }
     }
 }

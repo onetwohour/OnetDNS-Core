@@ -4,8 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use super::frames::{
-    drain_complete_frames, encode_frame, is_reserved_http2_frame, single_varint, FRAME_CANCEL_PUSH,
-    FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_MAX_PUSH_ID, FRAME_PUSH_PROMISE, FRAME_SETTINGS,
+    encode_frame, is_reserved_http2_frame, single_varint, Frames, FRAME_CANCEL_PUSH, FRAME_DATA,
+    FRAME_GOAWAY, FRAME_HEADERS, FRAME_MAX_PUSH_ID, FRAME_PUSH_PROMISE, FRAME_SETTINGS,
 };
 use super::{close_with, fits_connection_buffer, hash_map_retained_bytes, H3Error};
 use crate::conn::{Connection, QuicError, Role};
@@ -270,16 +270,17 @@ impl QpackCtx {
             }
             match u.stype {
                 Some(UNI_CONTROL) => {
-                    for (t, payload) in drain_complete_frames(&mut u.buf) {
+                    let mut frames = Frames::new(&u.buf);
+                    for (t, payload) in frames.by_ref() {
                         if u.settings_seen {
-                            self.peer_control.on_frame(t, &payload, self.role)?;
+                            self.peer_control.on_frame(t, payload, self.role)?;
                             continue;
                         }
                         if t != FRAME_SETTINGS {
                             return Err(H3Error::MissingSettings);
                         }
                         u.settings_seen = true;
-                        for (id, v) in parse_settings(&payload)? {
+                        for (id, v) in parse_settings(payload)? {
                             if id == SETTINGS_QPACK_MAX_TABLE_CAPACITY {
                                 let cap = usize::try_from(v).unwrap_or(usize::MAX);
                                 self.enc
@@ -287,6 +288,8 @@ impl QpackCtx {
                             }
                         }
                     }
+                    let read = u.buf.len() - frames.unread();
+                    u.buf.drain(..read);
                 }
                 Some(UNI_QPACK_ENCODER) => {
                     let bytes = std::mem::take(&mut u.buf);

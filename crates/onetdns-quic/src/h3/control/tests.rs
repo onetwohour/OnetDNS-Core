@@ -81,6 +81,21 @@ fn control_stream_requires_exactly_one_initial_settings_frame() {
 }
 
 #[test]
+fn control_frames_that_arrive_a_byte_at_a_time_are_read_once() {
+    let mut stream = control_bytes(FRAME_SETTINGS, &our_settings());
+    for goaway in [8, 4] {
+        let mut id = Vec::new();
+        varint::write(&mut id, goaway);
+        encode_frame(&mut stream, FRAME_GOAWAY, &id);
+    }
+    let mut qp = QpackCtx::new(Role::Client);
+    for byte in stream {
+        assert_eq!(qp.on_uni(3, &[byte], false), Ok(()));
+    }
+    assert_eq!(qp.peer_control.goaway, Some(4));
+}
+
+#[test]
 fn settings_reject_duplicate_ids_and_truncated_values() {
     let mut duplicate = Vec::new();
     for value in [1, 2] {

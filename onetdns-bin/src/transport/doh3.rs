@@ -346,7 +346,7 @@ mod tests {
         {
             match kind {
                 h3::FRAME_HEADERS => {
-                    let fields = qpack::decode_field_section(&payload).expect("응답 헤더");
+                    let fields = qpack::decode_field_section(payload).expect("응답 헤더");
                     if let Some((_, value)) =
                         fields.into_iter().find(|(name, _)| name == b":status")
                     {
@@ -354,7 +354,7 @@ mod tests {
                     }
                 }
                 h3::FRAME_DATA if !payload.is_empty() => {
-                    answer = Some(Message::parse(&payload).unwrap())
+                    answer = Some(Message::parse(payload).unwrap())
                 }
                 _ => {}
             }

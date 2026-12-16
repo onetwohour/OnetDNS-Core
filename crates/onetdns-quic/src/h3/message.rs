@@ -5,8 +5,8 @@ use onetdns_http2::server::get_dns_param;
 use onetdns_http2::valid_header_field;
 
 use super::frames::{
-    drain_complete_frames, is_reserved_http2_frame, parse_frames, FRAME_CANCEL_PUSH, FRAME_DATA,
-    FRAME_GOAWAY, FRAME_HEADERS, FRAME_MAX_PUSH_ID, FRAME_PUSH_PROMISE, FRAME_SETTINGS,
+    is_reserved_http2_frame, parse_frames, Frames, FRAME_CANCEL_PUSH, FRAME_DATA, FRAME_GOAWAY,
+    FRAME_HEADERS, FRAME_MAX_PUSH_ID, FRAME_PUSH_PROMISE, FRAME_SETTINGS,
 };
 use super::H3Error;
 use crate::conn::Role;
@@ -17,9 +17,9 @@ const MAX_DNS_BODY: usize = 64 * 1024;
 /// Checked before the message content, since RFC 9114 makes control-only frames, reserved HTTP/2
 /// types, and DATA before HEADERS connection errors. Only a server may send PUSH_PROMISE, and this
 /// side's client never allows push.
-fn check_message_frames(frames: &[(u64, Vec<u8>)], role: Role) -> Result<(), H3Error> {
+fn check_message_frames(frames: Frames<'_>, role: Role) -> Result<(), H3Error> {
     let mut headers_seen = false;
-    for &(frame_type, _) in frames {
+    for (frame_type, _) in frames {
         match frame_type {
             FRAME_SETTINGS | FRAME_CANCEL_PUSH | FRAME_GOAWAY | FRAME_MAX_PUSH_ID => {
                 return Err(H3Error::FrameUnexpected)
@@ -95,10 +95,9 @@ fn decoded<T>(result: qpack::DecodeResult) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Ex
 
 /// The insert count the QPACK table must reach before every header section in `frames` can be
 /// decoded; None when all can be decoded now.
-fn waits_for(dec: &qpack::Decoder, frames: &[(u64, Vec<u8>)]) -> Option<u64> {
+fn waits_for(dec: &qpack::Decoder, frames: Frames<'_>) -> Option<u64> {
     frames
-        .iter()
-        .filter(|(frame_type, _)| *frame_type == FRAME_HEADERS)
+        .filter(|&(frame_type, _)| frame_type == FRAME_HEADERS)
         .filter_map(|(_, section)| dec.waits_for(section))
         .max()
 }
@@ -124,13 +123,13 @@ pub(super) fn extract_dns_request(
     let Some(frames) = parse_frames(buf) else {
         return Extracted::Fatal(H3Error::FrameError);
     };
-    if let Err(error) = check_message_frames(&frames, Role::Server) {
+    if let Err(error) = check_message_frames(frames.clone(), Role::Server) {
         return Extracted::Fatal(error);
     }
     let mut head_section: Option<&[u8]> = None;
     let mut trailer_section: Option<&[u8]> = None;
-    for (t, payload) in &frames {
-        match *t {
+    for (t, payload) in frames.clone() {
+        match t {
             FRAME_HEADERS | FRAME_DATA if trailer_section.is_some() => {
                 return Extracted::Fatal(H3Error::FrameUnexpected)
             }
@@ -142,7 +141,7 @@ pub(super) fn extract_dns_request(
     let Some(head_section) = head_section else {
         return Extracted::Bad;
     };
-    if let Some(count) = waits_for(dec, &frames) {
+    if let Some(count) = waits_for(dec, frames.clone()) {
         return Extracted::Blocked(count);
     }
     let head = match decoded(dec.decode_field_section(sid, head_section)) {
@@ -220,8 +219,8 @@ pub(super) fn extract_dns_request(
         }
     }
     let mut body = Vec::new();
-    for (t, payload) in &frames {
-        if *t == FRAME_DATA {
+    for (t, payload) in frames {
+        if t == FRAME_DATA {
             if body.len().saturating_add(payload.len()) > MAX_DNS_BODY {
                 return Extracted::Bad;
             }
@@ -360,12 +359,12 @@ fn response_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Option<ResponseHead> {
 fn read_final_head(
     dec: &mut qpack::Decoder,
     sid: u64,
-    frames: &mut impl Iterator<Item = (u64, Vec<u8>)>,
+    frames: &mut Frames<'_>,
 ) -> Result<Option<ResponseHead>, Extracted<H3Response>> {
     for (t, payload) in frames {
         match t {
             FRAME_HEADERS => {
-                let fields = decoded(dec.decode_field_section(sid, &payload))?;
+                let fields = decoded(dec.decode_field_section(sid, payload))?;
                 let head = response_head(fields).ok_or(Extracted::Bad)?;
                 if head.status >= 200 {
                     return Ok(Some(head));
@@ -391,16 +390,15 @@ pub(super) fn extract_dns_response(
 ) -> Extracted<H3Response> {
     #[cfg(test)]
     MESSAGES_READ.with(|reads| reads.set(reads.get() + 1));
-    let Some(frames) = parse_frames(buf) else {
+    let Some(mut frames) = parse_frames(buf) else {
         return Extracted::Fatal(H3Error::FrameError);
     };
-    if let Err(error) = check_message_frames(&frames, Role::Client) {
+    if let Err(error) = check_message_frames(frames.clone(), Role::Client) {
         return Extracted::Fatal(error);
     }
-    if let Some(count) = waits_for(dec, &frames) {
+    if let Some(count) = waits_for(dec, frames.clone()) {
         return Extracted::Blocked(count);
     }
-    let mut frames = frames.into_iter();
     let head = match read_final_head(dec, sid, &mut frames) {
         Ok(Some(head)) => head,
         Ok(None) => return Extracted::Bad,
@@ -414,7 +412,7 @@ pub(super) fn extract_dns_response(
                 return Extracted::Fatal(H3Error::FrameUnexpected)
             }
             FRAME_HEADERS => {
-                let fields = match decoded(dec.decode_field_section(sid, &payload)) {
+                let fields = match decoded(dec.decode_field_section(sid, payload)) {
                     Ok(fields) => fields,
                     Err(outcome) => return outcome,
                 };
@@ -423,7 +421,7 @@ pub(super) fn extract_dns_response(
                 }
                 trailer_seen = true;
             }
-            FRAME_DATA => body.extend_from_slice(&payload),
+            FRAME_DATA => body.extend_from_slice(payload),
             _ => {}
         }
     }
@@ -447,11 +445,11 @@ pub(super) fn extract_dns_response(
 pub(super) fn oversized_response_status(
     dec: &mut qpack::Decoder,
     sid: u64,
-    mut received: Vec<u8>,
+    received: &[u8],
 ) -> Result<Option<u16>, H3Error> {
-    let frames = drain_complete_frames(&mut received);
-    check_message_frames(&frames, Role::Client)?;
-    match read_final_head(dec, sid, &mut frames.into_iter()) {
+    let mut frames = Frames::new(received);
+    check_message_frames(frames.clone(), Role::Client)?;
+    match read_final_head(dec, sid, &mut frames) {
         Ok(head) => Ok(head.map(|head| head.status)),
         Err(Extracted::Blocked(_)) => Ok(None),
         Err(Extracted::Fatal(error)) => Err(error),
