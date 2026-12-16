@@ -12,14 +12,14 @@ use onetdns_control::{FilterApply, ListCounts};
 
 impl ControlDeps {
     pub(super) fn rebuild_filter(&self) -> Result<ListCounts, String> {
-        (self.filters.rebuild)().map(counts)
+        self.filters.rebuild().map(counts)
     }
 
     pub(super) fn block_add(&self, rule: &str) -> Result<ListCounts, String> {
         let result = mutate_user_rule(
             &self.filters.overlay,
             self.config_path.as_deref(),
-            &*self.filters.rebuild,
+            &|| self.filters.rebuild(),
             rule,
             false,
             true,
@@ -36,7 +36,7 @@ impl ControlDeps {
         let result = mutate_user_rule(
             &self.filters.overlay,
             self.config_path.as_deref(),
-            &*self.filters.rebuild,
+            &|| self.filters.rebuild(),
             rule,
             true,
             true,
@@ -194,7 +194,7 @@ impl ControlDeps {
         *service_set.lock_recover() = services;
         *refused_domains.lock_recover() = refused;
         safe_search_flag.store(safe_search, std::sync::atomic::Ordering::Relaxed);
-        match (self.filters.rebuild)() {
+        match self.filters.rebuild() {
             Ok(value) => {
                 let rules = overlay.lock_recover().clone();
                 let services = service_set.lock_recover().clone();

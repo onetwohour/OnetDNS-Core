@@ -141,7 +141,7 @@ impl ControlDeps {
     /// Puts changed filter inputs into effect. `Background` returns the current counts at once.
     fn apply_filter(&self, filter_apply: FilterApply) -> Result<(usize, usize), String> {
         match filter_apply {
-            FilterApply::Wait => (self.filters.rebuild)(),
+            FilterApply::Wait => self.filters.rebuild(),
             FilterApply::Background => {
                 self.filters.deferred_rebuild.request();
                 let engine = self.filters.filter.load();

@@ -280,7 +280,7 @@ impl ControlDeps {
             let error = with_rollback_result(
                 error,
                 "Could not restore the previous runtime state of subscription filters",
-                (self.filters.rebuild)().map(|_| ()),
+                self.filters.rebuild().map(|_| ()),
             );
             return Err(error);
         }
@@ -357,7 +357,7 @@ impl ControlDeps {
             let error = with_rollback_result(
                 error,
                 "Could not restore the previous runtime state of subscription filters",
-                (self.filters.rebuild)().map(|_| ()),
+                self.filters.rebuild().map(|_| ()),
             );
             return Err(error);
         }
@@ -457,7 +457,7 @@ impl ControlDeps {
             let error = with_rollback_result(
                 error,
                 "Could not restore the previous runtime state of subscription filters",
-                (self.filters.rebuild)().map(|_| ()),
+                self.filters.rebuild().map(|_| ()),
             );
             return Err(error);
         }
@@ -581,7 +581,7 @@ impl ControlDeps {
             let error = with_rollback_result(
                 error,
                 "Could not restore the previous runtime state of subscription filters",
-                (self.filters.rebuild)().map(|_| ()),
+                self.filters.rebuild().map(|_| ()),
             );
             return Err(error);
         }

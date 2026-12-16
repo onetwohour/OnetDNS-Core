@@ -174,11 +174,6 @@ pub(crate) fn install_restart(
     installed.insert(hook)(cfg)
 }
 
-/// Rebuilds the block engine from the current config and lists, and swaps it in. Returns the block
-/// and allow rule counts.
-pub(crate) type FilterRebuild =
-    Arc<dyn Fn() -> Result<(usize, usize), String> + Send + Sync + 'static>;
-
 pub(crate) type HotConfigApply =
     Arc<dyn Fn(&Config, &[String]) -> Result<(bool, Vec<String>), String> + Send + Sync + 'static>;
 

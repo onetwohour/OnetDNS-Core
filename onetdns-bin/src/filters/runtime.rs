@@ -12,7 +12,6 @@ use onetdns_filter::{BlockEngine, SharedFilter};
 
 use super::service_catalog;
 use crate::atomic_file::with_rollback_result;
-use crate::config::FilterRebuild;
 use crate::error::{BoxResult, Context};
 use crate::filters::{
     active_subscription_urls, build_filter_engine_for_config, fetch_blocklists_meta,
@@ -30,11 +29,6 @@ pub(crate) fn blocklist_cache_dir(config_path: Option<&Path>) -> Option<PathBuf>
         .and_then(Path::parent)
         .map(|dir| dir.join("blocklist-cache"))
 }
-
-/// Downloads the subscribed lists and rebuilds; returns the block and allow rule counts. Setting the
-/// flag ends the downloads.
-pub(crate) type ListRefresh =
-    Arc<dyn Fn(&Arc<AtomicBool>) -> Result<(usize, usize), String> + Send + Sync + 'static>;
 
 /// How long a requested rebuild waits for more changes, so a burst costs one build.
 const DEFERRED_REBUILD_SETTLE: Duration = Duration::from_millis(250);
@@ -227,9 +221,7 @@ pub(crate) struct FilterState {
     /// Lets one job at a time change the downloaded lists.
     pub(crate) list_refresh_lock: Arc<Mutex<()>>,
     pub(crate) builds: Arc<FilterBuilds>,
-    pub(crate) rebuild: FilterRebuild,
     pub(crate) deferred_rebuild: Arc<DeferredRebuild>,
-    pub(crate) refresh_url_lists: ListRefresh,
     blocklist_resolver: onetdns_http::HostResolver,
     runtime_cfg: Arc<SnapshotCell<Config>>,
     /// When the service catalog is next fetched.
@@ -243,7 +235,6 @@ pub(crate) struct FilterState {
 impl FilterState {
     /// Installs the first engine from the cached lists and starts the background jobs other than
     /// the list refresh, which `spawn_refresh` starts.
-    #[expect(clippy::too_many_lines)]
     pub(crate) fn start(
         cfg: &Config,
         runtime_cfg: &Arc<SnapshotCell<Config>>,
@@ -252,132 +243,18 @@ impl FilterState {
         shutdown: &Arc<AtomicBool>,
         service_cleanup: &ServiceCleanup,
     ) -> BoxResult<Self> {
-        let block_response = map_block(cfg);
-        let blocklist_cache_dir = blocklist_cache_dir(config_path);
-        service_catalog::load_cache(blocklist_cache_dir.as_deref());
-        let compiled_filter_cache = blocklist_cache_dir
-            .as_ref()
-            .map(|dir| dir.join("compiled-filter.bin"));
-
-        let cached_rpz_texts = load_rpz_cache(&cfg.rpz_urls, blocklist_cache_dir.as_deref());
-        let all_rpz_cached = !cfg.rpz_urls.is_empty()
-            && cached_rpz_texts.len() == cfg.rpz_urls.len()
-            && cached_rpz_texts.iter().all(|text| !text.is_empty());
-        let rpz_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(cached_rpz_texts));
-        let overlay: Arc<Mutex<(Vec<String>, Vec<String>)>> = Arc::new(Mutex::new((
-            cfg.block_rules.clone(),
-            cfg.allow_rules.clone(),
-        )));
-        let refused_domains_state: Arc<Mutex<Vec<String>>> =
-            Arc::new(Mutex::new(cfg.refused_domains.clone()));
-        let filter = Arc::new(SharedFilter::from_pointee(BlockEngine::empty(
-            block_response,
-        )));
-
-        let service_set: Arc<Mutex<Vec<String>>> =
-            Arc::new(Mutex::new(cfg.blocked_services.clone()));
-
-        let sub_meta: Arc<Mutex<Vec<SubMeta>>> = Arc::new(Mutex::new(vec![]));
-        let builds = Arc::new(FilterBuilds::default());
-        let rebuild: FilterRebuild = {
-            let builds = builds.clone();
-            let filter = filter.clone();
-            let runtime_cfg = runtime_cfg.clone();
-            let service_set = service_set.clone();
-            let sub_meta = sub_meta.clone();
-            let rpz_texts = rpz_texts.clone();
-            let overlay = overlay.clone();
-            let refused_domains = refused_domains_state.clone();
-            let compiled_filter_cache = compiled_filter_cache.clone();
-            let subscription_cache_dir = blocklist_cache_dir.clone();
-            Arc::new(move || -> Result<(usize, usize), String> {
-                let request = builds.request();
-                loop {
-                    let Some(turn) = builds.rebuild_turn(request) else {
-                        let engine = filter.load();
-                        return Ok((engine.block_count(), engine.allow_count()));
-                    };
-                    let current = runtime_cfg.load();
-                    let subscriptions = sub_meta.lock_recover().clone();
-                    let (overlay_block, overlay_allow) = {
-                        let overlay = overlay.lock_recover();
-                        (overlay.0.clone(), overlay.1.clone())
-                    };
-                    let blocked_services = service_set.lock_recover().clone();
-                    let refused_domains = refused_domains.lock_recover().clone();
-                    let rpz_texts_snapshot = rpz_texts.lock_recover().clone();
-                    let built = build_filter_engine_for_config(
-                        &current,
-                        &FilterBuildInputs {
-                            blocked_services: &blocked_services,
-                            subscriptions: &subscriptions,
-                            overlay_block: &overlay_block,
-                            overlay_allow: &overlay_allow,
-                            refused_domains: &refused_domains,
-                            rpz_texts: &rpz_texts_snapshot,
-                            compiled_filter_cache: compiled_filter_cache.as_deref(),
-                            subscription_cache_dir: subscription_cache_dir.as_deref(),
-                            stop: &|| turn.superseded(),
-                        },
-                    );
-                    let engine = match built {
-                        Ok(engine) => engine,
-                        // The newer build decides; if it installs nothing, this one runs again.
-                        Err(_) if turn.superseded() => continue,
-                        Err(error) => return Err(error),
-                    };
-                    if let Some(dir) = subscription_cache_dir.as_deref() {
-                        release_subscription_lines(&sub_meta, dir);
-                    }
-                    let counts = (engine.block_count(), engine.allow_count());
-                    filter.store(Arc::new(engine));
-                    turn.installed();
-                    return Ok(counts);
-                }
-            })
-        };
-
-        let sub_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(cfg.blocklist_urls.clone()));
-        let mut configured_titles = cfg.blocklist_titles.clone();
-        configured_titles.resize(cfg.blocklist_urls.len(), String::new());
-        configured_titles.truncate(cfg.blocklist_urls.len());
-        let sub_titles: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(configured_titles));
-        let sub_disabled: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
-            cfg.disabled_blocklist_urls
-                .iter()
-                .filter(|url| {
-                    cfg.blocklist_urls
-                        .iter()
-                        .any(|configured| configured == *url)
-                })
-                .cloned()
-                .collect(),
-        ));
-        let preset_urls = Arc::new(Mutex::new(preset_list_urls(cfg)));
-        let (subscriptions_settled, had_cached_blocklists) = {
-            let active = active_subscription_urls(
-                &sub_urls.lock_recover(),
-                &sub_disabled.lock_recover(),
-                &preset_urls.lock_recover(),
-            );
-            let cached = load_blocklist_cache(&active, blocklist_cache_dir.as_deref());
-            // With every active list cached, or none remote, there is nothing to fetch at start.
-            let all_loaded = cached.len() == active.len();
-            let had_cached = !cached.is_empty();
-            if had_cached {
-                *sub_meta.lock_recover() = cached;
-            }
-            (all_loaded, had_cached)
-        };
-        let (block, allow) = rebuild().map_err(|error| {
+        let state = Self::from_cache(cfg, runtime_cfg, config_path, blocklist_resolver, shutdown);
+        let cached = !state.sub_meta.lock_recover().is_empty();
+        let complete = state.lists_progress.lock_recover().fetched_at.is_some();
+        let (block, allow) = state.rebuild().map_err(|error| {
             crate::anyhow!(format!("Could not apply the filter policy: {error}"))
         })?;
-        if had_cached_blocklists {
+        if cached {
             onetdns_core::info!(
                 event = "filter.cache_applied",
                 block,
                 allow,
-                complete = subscriptions_settled,
+                complete,
                 "Applied blocklists"
             );
         } else {
@@ -389,123 +266,83 @@ impl FilterState {
                 "Loaded blocklists"
             );
         }
-        {
-            let runtime = runtime_cfg.clone();
-            let rebuild = rebuild.clone();
-            let sd = shutdown.clone();
-            let mut applied = service_blocking_paused(cfg, std::time::SystemTime::now());
-            let thread = std::thread::Builder::new()
-                .name("service-schedule".into())
-                .spawn(move || loop {
-                    if sleep_or_shutdown(SERVICE_SCHEDULE_TICK_SECS, &sd) {
-                        break;
-                    }
-                    let paused =
-                        service_blocking_paused(&runtime.load(), std::time::SystemTime::now());
-                    if paused == applied {
-                        continue;
-                    }
-                    match rebuild() {
-                        Ok(_) => {
-                            applied = paused;
-                            onetdns_core::info!(
-                                event = "filter.service_schedule_applied",
-                                paused,
-                                "Reapplied service blocking rules on schedule"
-                            );
-                        }
-                        Err(error) => onetdns_core::warn!(
-                            event = "filter.service_schedule_failed",
-                            %error,
-                            "Could not apply the service blocking schedule; retrying next check"
-                        ),
-                    }
-                })
-                .with_context(|| "Could not start the service blocking schedule thread")?;
-            service_cleanup.track(thread);
-        }
-        let list_refresh_lock = Arc::new(Mutex::new(()));
-        let refresh_url_lists: ListRefresh = {
-            let urls = sub_urls.clone();
-            let disabled_urls = sub_disabled.clone();
-            let presets = preset_urls.clone();
-            let sm = sub_meta.clone();
-            let rebuild = rebuild.clone();
-            let resolver = blocklist_resolver.clone();
-            let cache_dir = blocklist_cache_dir.clone();
-            let operation_lock = list_refresh_lock.clone();
-            Arc::new(move |sd: &Arc<AtomicBool>| {
-                let _guard = try_list_refresh_lock(&operation_lock)?;
-                let snapshot = urls.lock_recover().clone();
-                let disabled = disabled_urls.lock_recover().clone();
-                let presets_now = presets.lock_recover().clone();
-                let active = active_subscription_urls(&snapshot, &disabled, &presets_now);
-                let previous_meta = sm.lock_recover().clone();
-                let meta = fetch_blocklists_meta(
-                    &active,
-                    &resolver,
-                    &previous_meta,
-                    cache_dir.as_deref(),
-                    sd,
-                )
-                .ok_or(LIST_REFRESH_STOPPED)?;
-                *sm.lock_recover() = meta;
-                match rebuild() {
-                    Ok(counts) => Ok(counts),
-                    Err(error) => {
-                        *sm.lock_recover() = previous_meta;
-                        let error = with_rollback_result(
-                            error,
-                            "Could not restore the previous runtime state of URL blocklists",
-                            rebuild().map(|_| ()),
-                        );
-                        Err(error)
-                    }
-                }
-            })
-        };
-        let list_refresh_secs = Arc::new(AtomicU64::new(cfg.list_refresh_secs));
-        let list_generation = Arc::new(AtomicU64::new(0));
-
-        let rpz_url_state: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(cfg.rpz_urls.clone()));
-        let deferred_rebuild = Arc::new(DeferredRebuild::default());
-        {
-            let deferred = deferred_rebuild.clone();
-            let rebuild = rebuild.clone();
-            let sd = shutdown.clone();
-            let thread = std::thread::Builder::new()
+        service_cleanup.track(state.spawn_service_schedule(cfg, shutdown)?);
+        let rebuilder = {
+            let state = state.clone();
+            let shutdown = shutdown.clone();
+            std::thread::Builder::new()
                 .name("filter-rebuild".into())
-                .spawn(move || deferred.run(&*rebuild, &sd, DEFERRED_REBUILD_SETTLE))
-                .with_context(|| "Could not start the filter rebuild thread")?;
-            service_cleanup.track(thread);
-        }
-        Ok(Self {
-            filter,
-            overlay,
-            service_set,
-            refused_domains: refused_domains_state,
+                .spawn(move || {
+                    let rebuild = || state.rebuild();
+                    state
+                        .deferred_rebuild
+                        .run(&rebuild, &shutdown, DEFERRED_REBUILD_SETTLE);
+                })
+                .with_context(|| "Could not start the filter rebuild thread")?
+        };
+        service_cleanup.track(rebuilder);
+        Ok(state)
+    }
+
+    /// The state `cfg` and the cached lists and feeds give, with an empty engine.
+    fn from_cache(
+        cfg: &Config,
+        runtime_cfg: &Arc<SnapshotCell<Config>>,
+        config_path: Option<&Path>,
+        blocklist_resolver: &onetdns_http::HostResolver,
+        shutdown: &Arc<AtomicBool>,
+    ) -> Self {
+        let cache_dir = blocklist_cache_dir(config_path);
+        service_catalog::load_cache(cache_dir.as_deref());
+        let rpz_texts = load_rpz_cache(&cfg.rpz_urls, cache_dir.as_deref());
+        let all_rpz_cached = !cfg.rpz_urls.is_empty()
+            && rpz_texts.len() == cfg.rpz_urls.len()
+            && rpz_texts.iter().all(|text| !text.is_empty());
+        let mut titles = cfg.blocklist_titles.clone();
+        titles.resize(cfg.blocklist_urls.len(), String::new());
+        let disabled: Vec<String> = cfg
+            .disabled_blocklist_urls
+            .iter()
+            .filter(|url| cfg.blocklist_urls.contains(url))
+            .cloned()
+            .collect();
+        let presets = preset_list_urls(cfg);
+        let active = active_subscription_urls(&cfg.blocklist_urls, &disabled, &presets);
+        let cached = load_blocklist_cache(&active, cache_dir.as_deref());
+        // With every active list cached, or none remote, there is nothing to fetch at start.
+        let lists_settled = cached.len() == active.len();
+        Self {
+            filter: Arc::new(SharedFilter::from_pointee(BlockEngine::empty(map_block(
+                cfg,
+            )))),
+            overlay: Arc::new(Mutex::new((
+                cfg.block_rules.clone(),
+                cfg.allow_rules.clone(),
+            ))),
+            service_set: Arc::new(Mutex::new(cfg.blocked_services.clone())),
+            refused_domains: Arc::new(Mutex::new(cfg.refused_domains.clone())),
             safe_search: Arc::new(AtomicBool::new(cfg.safe_search)),
-            sub_urls,
-            sub_titles,
-            sub_disabled,
-            sub_meta,
-            preset_urls,
-            rpz_urls: rpz_url_state,
-            rpz_texts,
-            compiled_filter_cache,
-            subscription_cache_dir: blocklist_cache_dir,
-            list_refresh_secs,
-            list_generation,
-            list_refresh_lock,
-            builds,
-            rebuild,
-            deferred_rebuild,
-            refresh_url_lists,
+            sub_urls: Arc::new(Mutex::new(cfg.blocklist_urls.clone())),
+            sub_titles: Arc::new(Mutex::new(titles)),
+            sub_disabled: Arc::new(Mutex::new(disabled)),
+            sub_meta: Arc::new(Mutex::new(cached)),
+            preset_urls: Arc::new(Mutex::new(presets)),
+            rpz_urls: Arc::new(Mutex::new(cfg.rpz_urls.clone())),
+            rpz_texts: Arc::new(Mutex::new(rpz_texts)),
+            compiled_filter_cache: cache_dir
+                .as_ref()
+                .map(|dir| dir.join("compiled-filter.bin")),
+            subscription_cache_dir: cache_dir,
+            list_refresh_secs: Arc::new(AtomicU64::new(cfg.list_refresh_secs)),
+            list_generation: Arc::default(),
+            list_refresh_lock: Arc::default(),
+            builds: Arc::default(),
+            deferred_rebuild: Arc::default(),
             blocklist_resolver: blocklist_resolver.clone(),
             runtime_cfg: runtime_cfg.clone(),
             services_due: Arc::new(Mutex::new(Uptime::now())),
             lists_progress: Arc::new(Mutex::new(RefreshProgress {
-                fetched_at: subscriptions_settled.then(Uptime::now),
+                fetched_at: lists_settled.then(Uptime::now),
                 ..RefreshProgress::default()
             })),
             rpz_progress: Arc::new(Mutex::new(RefreshProgress {
@@ -514,179 +351,311 @@ impl FilterState {
                 ..RefreshProgress::default()
             })),
             refresh_stop: Arc::new(Mutex::new(shutdown.clone())),
+        }
+    }
+
+    /// Rebuilds when the service blocking schedule pauses or resumes blocking.
+    fn spawn_service_schedule(
+        &self,
+        cfg: &Config,
+        shutdown: &Arc<AtomicBool>,
+    ) -> BoxResult<std::thread::JoinHandle<()>> {
+        let state = self.clone();
+        let shutdown = shutdown.clone();
+        let mut applied = service_blocking_paused(cfg, std::time::SystemTime::now());
+        std::thread::Builder::new()
+            .name("service-schedule".into())
+            .spawn(move || loop {
+                if sleep_or_shutdown(SERVICE_SCHEDULE_TICK_SECS, &shutdown) {
+                    break;
+                }
+                let paused = service_blocking_paused(
+                    &state.runtime_cfg.load(),
+                    std::time::SystemTime::now(),
+                );
+                if paused == applied {
+                    continue;
+                }
+                match state.rebuild() {
+                    Ok(_) => {
+                        applied = paused;
+                        onetdns_core::info!(
+                            event = "filter.service_schedule_applied",
+                            paused,
+                            "Reapplied service blocking rules on schedule"
+                        );
+                    }
+                    Err(error) => onetdns_core::warn!(
+                        event = "filter.service_schedule_failed",
+                        %error,
+                        "Could not apply the service blocking schedule; retrying next check"
+                    ),
+                }
+            })
+            .with_context(|| "Could not start the service blocking schedule thread")
+    }
+
+    /// Rebuilds the block engine from the current config and lists, and swaps it in. Returns the
+    /// block and allow rule counts.
+    pub(crate) fn rebuild(&self) -> Result<(usize, usize), String> {
+        let request = self.builds.request();
+        loop {
+            let Some(turn) = self.builds.rebuild_turn(request) else {
+                let engine = self.filter.load();
+                return Ok((engine.block_count(), engine.allow_count()));
+            };
+            let current = self.runtime_cfg.load();
+            let subscriptions = self.sub_meta.lock_recover().clone();
+            let (overlay_block, overlay_allow) = self.overlay.lock_recover().clone();
+            let blocked_services = self.service_set.lock_recover().clone();
+            let refused_domains = self.refused_domains.lock_recover().clone();
+            let rpz_texts = self.rpz_texts.lock_recover().clone();
+            let built = build_filter_engine_for_config(
+                &current,
+                &FilterBuildInputs {
+                    blocked_services: &blocked_services,
+                    subscriptions: &subscriptions,
+                    overlay_block: &overlay_block,
+                    overlay_allow: &overlay_allow,
+                    refused_domains: &refused_domains,
+                    rpz_texts: &rpz_texts,
+                    compiled_filter_cache: self.compiled_filter_cache.as_deref(),
+                    subscription_cache_dir: self.subscription_cache_dir.as_deref(),
+                    stop: &|| turn.superseded(),
+                },
+            );
+            let engine = match built {
+                Ok(engine) => engine,
+                // The newer build decides; if it installs nothing, this one runs again.
+                Err(_) if turn.superseded() => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(dir) = self.subscription_cache_dir.as_deref() {
+                release_subscription_lines(&self.sub_meta, dir);
+            }
+            let counts = (engine.block_count(), engine.allow_count());
+            self.filter.store(Arc::new(engine));
+            turn.installed();
+            return Ok(counts);
+        }
+    }
+
+    /// Downloads the subscribed lists and rebuilds; returns the block and allow rule counts. Setting
+    /// `stop` ends the downloads. When the rebuild fails, the previous lists go back.
+    pub(crate) fn refresh_url_lists(
+        &self,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(usize, usize), String> {
+        let _guard = try_list_refresh_lock(&self.list_refresh_lock)?;
+        let urls = self.sub_urls.lock_recover().clone();
+        let disabled = self.sub_disabled.lock_recover().clone();
+        let presets = self.preset_urls.lock_recover().clone();
+        let active = active_subscription_urls(&urls, &disabled, &presets);
+        let previous = self.sub_meta.lock_recover().clone();
+        let meta = fetch_blocklists_meta(
+            &active,
+            &self.blocklist_resolver,
+            &previous,
+            self.subscription_cache_dir.as_deref(),
+            stop,
+        )
+        .ok_or(LIST_REFRESH_STOPPED)?;
+        *self.sub_meta.lock_recover() = meta;
+        self.rebuild().map_err(|error| {
+            *self.sub_meta.lock_recover() = previous;
+            with_rollback_result(
+                error,
+                "Could not restore the previous runtime state of URL blocklists",
+                self.rebuild().map(|_| ()),
+            )
         })
     }
 
-    /// Starts the jobs that fetch the URL blocklists and RPZ feeds on their schedule; they end when
-    /// `stop` is set, and downloads in progress end with them. Started again, they go on from where
-    /// the last ones left off. The caller joins the old jobs before starting new ones.
-    #[expect(clippy::too_many_lines)]
+    /// Starts the jobs that fetch the URL blocklists, the RPZ feeds, and the service catalog on
+    /// their schedule; they end when `stop` is set, and downloads in progress end with them.
+    /// Started again, they go on from where the last ones left off. The caller joins the old jobs
+    /// before starting new ones.
     pub(crate) fn spawn_refresh(
         &self,
         stop: &Arc<AtomicBool>,
     ) -> BoxResult<Vec<(&'static str, std::thread::JoinHandle<()>)>> {
         *self.refresh_stop.lock_recover() = stop.clone();
-        let mut threads = Vec::new();
-        {
-            let refresh_lists = self.refresh_url_lists.clone();
-            let interval = self.list_refresh_secs.clone();
-            let generation = self.list_generation.clone();
-            let sd = stop.clone();
-            let progress = self.lists_progress.clone();
-            let thread = std::thread::Builder::new()
-                .name("blocklist-refresh".into())
-                .spawn(move || loop {
-                    if sd.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let now_generation = generation.load(Ordering::Acquire);
-                    if progress
-                        .lock_recover()
-                        .due(now_generation, interval.load(Ordering::Acquire))
-                    {
-                        match refresh_lists(&sd) {
-                            Ok((block, _)) => {
-                                onetdns_core::info!(event = "filter.subscription_applied", block, "Applied downloaded blocklists")
-                            }
-                            Err(error) if error == LIST_REFRESH_STOPPED => break,
-                            Err(error) if error == LIST_REFRESH_BUSY => {
-                                onetdns_core::info!(event = "filter.subscription_refresh_inflight", "A blocklist update is already running")
-                            }
-                            Err(error) => {
-                                onetdns_core::warn!(event = "filter.subscription_refresh_failed", %error, "Could not update remote blocklists")
-                            }
-                        }
-                        progress.lock_recover().fetched(now_generation);
-                    }
-                    if sleep_or_shutdown(LIST_REFRESH_TICK_SECS, &sd) {
-                        break;
-                    }
-                })
-                .with_context(|| "Could not start the URL blocklist refresh thread")?;
-            threads.push(("blocklist-refresh", thread));
-        }
+        let state = self.clone();
+        let lists = self.spawn_list_refresh(stop, move |stop| state.refresh_url_lists(stop))?;
+        Ok(vec![
+            ("blocklist-refresh", lists),
+            ("rpz-refresh", self.spawn_rpz_refresh(stop)?),
+            ("service-catalog", self.spawn_service_catalog(stop)?),
+        ])
+    }
 
-        {
-            let urls = self.rpz_urls.clone();
-            let rpz_texts = self.rpz_texts.clone();
-            let rebuild3 = self.rebuild.clone();
-            let interval = self.list_refresh_secs.clone();
-            let generation = self.list_generation.clone();
-            let sd = stop.clone();
-            let resolver = self.blocklist_resolver.clone();
-            let cache_dir = self.subscription_cache_dir.clone();
-            let progress = self.rpz_progress.clone();
-            let thread = std::thread::Builder::new()
-                .name("rpz-refresh".into())
-                .spawn(move || loop {
-                    if sd.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let now_generation = generation.load(Ordering::Acquire);
-                    let urls_now = urls.lock_recover().clone();
-                    let (due, fetched_urls) = {
-                        let progress = progress.lock_recover();
-                        let due = progress.due(now_generation, interval.load(Ordering::Acquire));
-                        (due, progress.urls.clone())
-                    };
-                    if due && !(urls_now.is_empty() && fetched_urls.is_empty()) {
-                        let previous = rpz_texts.lock_recover().clone();
-                        let kept = rpz_texts_by_url(&fetched_urls, &previous, &urls_now);
-                        let Some(fetched) = fetch_rpz_texts(
-                            &urls_now,
-                            &resolver,
-                            &kept,
-                            cache_dir.as_deref(),
-                            &sd,
-                        ) else {
-                            break;
-                        };
-                        *rpz_texts.lock_recover() = fetched;
-                        let applied = match rebuild3() {
-                            Ok((b, _)) => {
-                                onetdns_core::info!(event = "filter.rpz_applied", block = b, "Applied downloaded RPZ rules");
-                                urls_now
-                            }
-                            Err(e) => {
-                                *rpz_texts.lock_recover() = previous;
-                                let error = with_rollback_result(
-                                    e,
-                                    "Could not restore the previous RPZ runtime state",
-                                    rebuild3().map(|_| ()),
-                                );
-                                onetdns_core::warn!(event = "filter.rpz_rebuild_failed", error = %error, "Could not rebuild RPZ rules; keeping the previous rules");
-                                fetched_urls
-                            }
-                        };
-                        let mut progress = progress.lock_recover();
-                        progress.fetched(now_generation);
-                        progress.urls = applied;
-                    } else {
-                        progress.lock_recover().generation = now_generation;
-                    }
-                    if sleep_or_shutdown(LIST_REFRESH_TICK_SECS, &sd) {
-                        break;
-                    }
-                })
-                .with_context(|| "Could not start the RPZ refresh thread")?;
-            threads.push(("rpz-refresh", thread));
-        }
-
-        {
-            let sd = stop.clone();
-            let resolver = self.blocklist_resolver.clone();
-            let cache_dir = self.subscription_cache_dir.clone();
-            let rebuild = self.rebuild.clone();
-            let runtime = self.runtime_cfg.clone();
-            let service_set = self.service_set.clone();
-            let due = self.services_due.clone();
-            let thread = std::thread::Builder::new()
-                .name("service-catalog".into())
-                .spawn(move || loop {
-                    if sleep_or_shutdown(service_catalog::TICK_SECS, &sd) {
-                        break;
-                    }
-                    // Nodes that block no service make no request.
-                    let in_use = !service_set.lock_recover().is_empty()
-                        || runtime
-                            .load()
-                            .clients
-                            .iter()
-                            .any(|client| !client.blocked_services.is_empty());
-                    if !in_use || Uptime::now() < *due.lock_recover() {
-                        continue;
-                    }
-                    let result = service_catalog::refresh(&resolver, cache_dir.as_deref(), &sd);
-                    if sd.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let wait = match &result {
-                        Ok(_) => service_catalog::CHECK_INTERVAL,
-                        Err(_) => service_catalog::RETRY_INTERVAL,
-                    };
-                    *due.lock_recover() = Uptime::now() + wait;
-                    match result {
-                        Ok(false) => {}
-                        Ok(true) => {
-                            if let Err(error) = rebuild() {
-                                onetdns_core::warn!(
-                                    event = "filter.services_rebuild_failed",
-                                    %error,
-                                    "Could not apply the updated service catalog; keeping the previous filter"
-                                );
-                            }
+    /// Starts the job that runs `refresh` whenever the URL blocklists are due.
+    fn spawn_list_refresh(
+        &self,
+        stop: &Arc<AtomicBool>,
+        refresh: impl Fn(&Arc<AtomicBool>) -> Result<(usize, usize), String> + Send + 'static,
+    ) -> BoxResult<std::thread::JoinHandle<()>> {
+        let interval = self.list_refresh_secs.clone();
+        let generation = self.list_generation.clone();
+        let progress = self.lists_progress.clone();
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("blocklist-refresh".into())
+            .spawn(move || loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now_generation = generation.load(Ordering::Acquire);
+                if progress
+                    .lock_recover()
+                    .due(now_generation, interval.load(Ordering::Acquire))
+                {
+                    match refresh(&stop) {
+                        Ok((block, _)) => {
+                            onetdns_core::info!(event = "filter.subscription_applied", block, "Applied downloaded blocklists")
                         }
-                        Err(error) => onetdns_core::warn!(
-                            event = "filter.services_fetch_failed",
-                            %error,
-                            "Could not update the service catalog; retrying in an hour"
-                        ),
+                        Err(error) if error == LIST_REFRESH_STOPPED => break,
+                        Err(error) if error == LIST_REFRESH_BUSY => {
+                            onetdns_core::info!(event = "filter.subscription_refresh_inflight", "A blocklist update is already running")
+                        }
+                        Err(error) => {
+                            onetdns_core::warn!(event = "filter.subscription_refresh_failed", %error, "Could not update remote blocklists")
+                        }
                     }
-                })
-                .with_context(|| "Could not start the service catalog thread")?;
-            threads.push(("service-catalog", thread));
+                    progress.lock_recover().fetched(now_generation);
+                }
+                if sleep_or_shutdown(LIST_REFRESH_TICK_SECS, &stop) {
+                    break;
+                }
+            })
+            .with_context(|| "Could not start the URL blocklist refresh thread")
+    }
+
+    /// Starts the job that fetches the RPZ feeds whenever they are due.
+    fn spawn_rpz_refresh(&self, stop: &Arc<AtomicBool>) -> BoxResult<std::thread::JoinHandle<()>> {
+        let state = self.clone();
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("rpz-refresh".into())
+            .spawn(move || loop {
+                if stop.load(Ordering::Relaxed)
+                    || !state.refresh_rpz(&stop)
+                    || sleep_or_shutdown(LIST_REFRESH_TICK_SECS, &stop)
+                {
+                    break;
+                }
+            })
+            .with_context(|| "Could not start the RPZ refresh thread")
+    }
+
+    /// Fetches the RPZ feeds if they are due and rebuilds, keeping the previous texts when the
+    /// rebuild fails. False when `stop` ended the download.
+    fn refresh_rpz(&self, stop: &Arc<AtomicBool>) -> bool {
+        let generation = self.list_generation.load(Ordering::Acquire);
+        let urls = self.rpz_urls.lock_recover().clone();
+        let (due, fetched_urls) = {
+            let progress = self.rpz_progress.lock_recover();
+            let period = self.list_refresh_secs.load(Ordering::Acquire);
+            (progress.due(generation, period), progress.urls.clone())
+        };
+        if !due || (urls.is_empty() && fetched_urls.is_empty()) {
+            self.rpz_progress.lock_recover().generation = generation;
+            return true;
         }
-        Ok(threads)
+        let previous = self.rpz_texts.lock_recover().clone();
+        let kept = rpz_texts_by_url(&fetched_urls, &previous, &urls);
+        let Some(fetched) = fetch_rpz_texts(
+            &urls,
+            &self.blocklist_resolver,
+            &kept,
+            self.subscription_cache_dir.as_deref(),
+            stop,
+        ) else {
+            return false;
+        };
+        *self.rpz_texts.lock_recover() = fetched;
+        let applied = match self.rebuild() {
+            Ok((block, _)) => {
+                onetdns_core::info!(
+                    event = "filter.rpz_applied",
+                    block,
+                    "Applied downloaded RPZ rules"
+                );
+                urls
+            }
+            Err(error) => {
+                *self.rpz_texts.lock_recover() = previous;
+                let error = with_rollback_result(
+                    error,
+                    "Could not restore the previous RPZ runtime state",
+                    self.rebuild().map(|_| ()),
+                );
+                onetdns_core::warn!(event = "filter.rpz_rebuild_failed", %error, "Could not rebuild RPZ rules; keeping the previous rules");
+                fetched_urls
+            }
+        };
+        let mut progress = self.rpz_progress.lock_recover();
+        progress.fetched(generation);
+        progress.urls = applied;
+        true
+    }
+
+    /// Starts the job that fetches the service catalog while a node blocks a service.
+    fn spawn_service_catalog(
+        &self,
+        stop: &Arc<AtomicBool>,
+    ) -> BoxResult<std::thread::JoinHandle<()>> {
+        let state = self.clone();
+        let stop = stop.clone();
+        std::thread::Builder::new()
+            .name("service-catalog".into())
+            .spawn(move || loop {
+                if sleep_or_shutdown(service_catalog::TICK_SECS, &stop) {
+                    break;
+                }
+                // Nodes that block no service make no request.
+                let in_use = !state.service_set.lock_recover().is_empty()
+                    || state
+                        .runtime_cfg
+                        .load()
+                        .clients
+                        .iter()
+                        .any(|client| !client.blocked_services.is_empty());
+                if !in_use || Uptime::now() < *state.services_due.lock_recover() {
+                    continue;
+                }
+                let result = service_catalog::refresh(
+                    &state.blocklist_resolver,
+                    state.subscription_cache_dir.as_deref(),
+                    &stop,
+                );
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let wait = match &result {
+                    Ok(_) => service_catalog::CHECK_INTERVAL,
+                    Err(_) => service_catalog::RETRY_INTERVAL,
+                };
+                *state.services_due.lock_recover() = Uptime::now() + wait;
+                match result {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        if let Err(error) = state.rebuild() {
+                            onetdns_core::warn!(
+                                event = "filter.services_rebuild_failed",
+                                %error,
+                                "Could not apply the updated service catalog; keeping the previous filter"
+                            );
+                        }
+                    }
+                    Err(error) => onetdns_core::warn!(
+                        event = "filter.services_fetch_failed",
+                        %error,
+                        "Could not update the service catalog; retrying in an hour"
+                    ),
+                }
+            })
+            .with_context(|| "Could not start the service catalog thread")
     }
 
     /// The stop signal of the running refresh jobs, for a refresh started outside them.
@@ -913,17 +882,21 @@ mod tests {
         assert!(!pending(&deferred));
     }
 
-    /// A started `FilterState` without lists whose list refresh runs `refresh` instead of
-    /// downloading, and has not run yet.
-    fn filters_with_refresh(refresh: ListRefresh) -> (FilterState, ServiceCleanup) {
+    /// A started `FilterState` without lists.
+    fn started_filters() -> (FilterState, ServiceCleanup) {
         let cfg = Config::from_toml_str("").unwrap();
         let runtime_cfg = Arc::new(SnapshotCell::from_pointee(cfg.clone()));
         let resolver: onetdns_http::HostResolver = Arc::new(|_, _| Ok(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let cleanup = ServiceCleanup::new(shutdown.clone());
-        let mut filters =
+        let filters =
             FilterState::start(&cfg, &runtime_cfg, None, &resolver, &shutdown, &cleanup).unwrap();
-        filters.refresh_url_lists = refresh;
+        (filters, cleanup)
+    }
+
+    /// Like `started_filters`, with the lists due as if never fetched.
+    fn filters_with_lists_due() -> (FilterState, ServiceCleanup) {
+        let (filters, cleanup) = started_filters();
         filters.lists_progress.lock_recover().fetched_at = None;
         (filters, cleanup)
     }
@@ -936,36 +909,37 @@ mod tests {
         }
     }
 
-    fn stop_and_join(stop: &AtomicBool, threads: Vec<(&'static str, std::thread::JoinHandle<()>)>) {
+    fn stop_and_join(stop: &AtomicBool, job: std::thread::JoinHandle<()>) {
         crate::threads::raise(stop);
-        for (_, thread) in threads {
-            thread.join().unwrap();
-        }
+        job.join().unwrap();
     }
 
     #[test]
     fn restarted_refresh_goes_on_without_fetching_again() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
-        let (filters, cleanup) = filters_with_refresh(Arc::new(move |_: &Arc<AtomicBool>| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            Ok((0, 0))
-        }));
+        let refresh = {
+            let calls = calls.clone();
+            move |_: &Arc<AtomicBool>| -> Result<(usize, usize), String> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok((0, 0))
+            }
+        };
+        let (filters, cleanup) = filters_with_lists_due();
         let stop = Arc::new(AtomicBool::new(false));
-        let threads = filters.spawn_refresh(&stop).unwrap();
-        wait_for("the first refresh did not run", || {
+        let job = filters.spawn_list_refresh(&stop, refresh.clone()).unwrap();
+        wait_for("첫 갱신이 돌지 않았습니다", || {
             calls.load(Ordering::SeqCst) == 1
         });
-        stop_and_join(&stop, threads);
+        stop_and_join(&stop, job);
 
         let stop = Arc::new(AtomicBool::new(false));
-        let threads = filters.spawn_refresh(&stop).unwrap();
+        let job = filters.spawn_list_refresh(&stop, refresh).unwrap();
         std::thread::sleep(Duration::from_millis(300));
-        stop_and_join(&stop, threads);
+        stop_and_join(&stop, job);
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
-            "the restarted job fetched again"
+            "다시 시작한 작업이 목록을 또 가져왔습니다"
         );
         cleanup.shutdown_and_join();
     }
@@ -974,32 +948,51 @@ mod tests {
     /// The refresh stands in for a download that ends when its stop flag is set.
     fn stopping_ends_the_refresh_in_progress_and_the_next_job_redoes_it() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
-        let (filters, cleanup) = filters_with_refresh(Arc::new(move |stop: &Arc<AtomicBool>| {
-            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                for _ in 0..1000 {
-                    if stop.load(Ordering::Acquire) {
-                        return Err(LIST_REFRESH_STOPPED.to_string());
+        let refresh = {
+            let calls = calls.clone();
+            move |stop: &Arc<AtomicBool>| -> Result<(usize, usize), String> {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    for _ in 0..1000 {
+                        if stop.load(Ordering::Acquire) {
+                            return Err(LIST_REFRESH_STOPPED.to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
                 }
+                Ok((0, 0))
             }
-            Ok((0, 0))
-        }));
+        };
+        let (filters, cleanup) = filters_with_lists_due();
         let stop = Arc::new(AtomicBool::new(false));
-        let threads = filters.spawn_refresh(&stop).unwrap();
-        wait_for("the first refresh did not start", || {
+        let job = filters.spawn_list_refresh(&stop, refresh.clone()).unwrap();
+        wait_for("첫 갱신이 시작되지 않았습니다", || {
             calls.load(Ordering::SeqCst) == 1
         });
-        assert!(Arc::ptr_eq(&filters.refresh_stop(), &stop));
-        stop_and_join(&stop, threads);
+        stop_and_join(&stop, job);
 
         let stop = Arc::new(AtomicBool::new(false));
-        let threads = filters.spawn_refresh(&stop).unwrap();
-        wait_for("the stopped refresh was not done again", || {
-            calls.load(Ordering::SeqCst) == 2
-        });
-        stop_and_join(&stop, threads);
+        let job = filters.spawn_list_refresh(&stop, refresh).unwrap();
+        wait_for(
+            "멈춘 갱신을 다음 작업이 다시 하지 않았습니다",
+            || calls.load(Ordering::SeqCst) == 2,
+        );
+        stop_and_join(&stop, job);
+        cleanup.shutdown_and_join();
+    }
+
+    #[test]
+    fn a_refresh_started_outside_the_jobs_stops_with_them() {
+        let (filters, cleanup) = started_filters();
+        let stop = Arc::new(AtomicBool::new(false));
+        let jobs = filters.spawn_refresh(&stop).unwrap();
+        assert!(
+            Arc::ptr_eq(&filters.refresh_stop(), &stop),
+            "관리 API 가 시작한 목록 갱신이 지금 도는 작업과 함께 멈추지 않습니다"
+        );
+        crate::threads::raise(&stop);
+        for (_, job) in jobs {
+            job.join().unwrap();
+        }
         cleanup.shutdown_and_join();
     }
 
