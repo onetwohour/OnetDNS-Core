@@ -17,7 +17,11 @@ use super::AppState;
 use crate::metrics::QuerySubscription;
 
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_WEBSOCKET_PAYLOAD: usize = 1024 * 1024;
+/// The longest payload a browser frame may carry. RFC 6455 holds control frames to 125 bytes, and
+/// the one message the dashboard sends, a history request, is shorter.
+const MAX_BROWSER_PAYLOAD: usize = 125;
+/// Two header bytes and the mask: a payload that short needs no extended length.
+const BROWSER_HEADER: usize = 2 + 4;
 const CLOSE_NORMAL: u16 = 1000;
 const CLOSE_GOING_AWAY: u16 = 1001;
 const CLOSE_POLICY_VIOLATION: u16 = 1008;
@@ -306,7 +310,7 @@ impl DashboardReader {
             .name("onetdns-dashboard-ws-read".to_string())
             .stack_size(CONTROL_CONNECTION_STACK_BYTES)
             .spawn(move || {
-                let mut frames = BrowserFrames::default();
+                let mut frames = BrowserFrames::new();
                 loop {
                     match frames.read(&mut read_stream) {
                         Ok((0x1, payload)) => {
@@ -319,7 +323,7 @@ impl DashboardReader {
                             break;
                         }
                         Ok((0x9, payload)) => {
-                            let _ = command_tx.try_send(DashboardCommand::Pong(payload));
+                            let _ = command_tx.try_send(DashboardCommand::Pong(payload.to_vec()));
                         }
                         Ok(_) => {}
                         Err(error)
@@ -377,9 +381,8 @@ fn dashboard_jobs_json(st: &AppState) -> String {
 }
 
 /// The range a `history` request asks for, kept within what the dashboard can draw.
-fn history_range(payload: Vec<u8>) -> Option<u64> {
-    let text = String::from_utf8(payload).ok()?;
-    let value = json::parse(&text).ok()?;
+fn history_range(payload: &[u8]) -> Option<u64> {
+    let value = json::parse(std::str::from_utf8(payload).ok()?).ok()?;
     if value.get("type").and_then(|value| value.as_str()) != Some("history") {
         return None;
     }
@@ -394,25 +397,29 @@ fn history_range(payload: Vec<u8>) -> Option<u64> {
 /// The frames the browser sends. The bytes of a frame read so far stay here, so a read that times
 /// out part way through one loses nothing and the next call carries on. Reads stop at the end of
 /// the frame, so this never holds more than one.
-#[derive(Default)]
 struct BrowserFrames {
-    /// The frame, as long as the part of it known so far.
-    frame: Vec<u8>,
+    frame: [u8; BROWSER_HEADER + MAX_BROWSER_PAYLOAD],
     /// How many bytes of `frame` have arrived.
     filled: usize,
 }
 
 impl BrowserFrames {
+    fn new() -> Self {
+        Self {
+            frame: [0; BROWSER_HEADER + MAX_BROWSER_PAYLOAD],
+            filled: 0,
+        }
+    }
+
     /// Client frames must be masked; unmasked ones can be used to poison intermediaries.
-    fn read(&mut self, stream: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
+    fn read(&mut self, stream: &mut impl Read) -> std::io::Result<(u8, &[u8])> {
         let invalid =
             |message: &'static str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
         self.fill(stream, 2)?;
-        let header = [self.frame[0], self.frame[1]];
-        let fin = header[0] & 0x80 != 0;
-        let rsv = header[0] & 0x70;
-        let opcode = header[0] & 0x0f;
-        let masked = header[1] & 0x80 != 0;
+        let fin = self.frame[0] & 0x80 != 0;
+        let rsv = self.frame[0] & 0x70;
+        let opcode = self.frame[0] & 0x0f;
+        let masked = self.frame[1] & 0x80 != 0;
         if !fin {
             return Err(invalid("Fragmented WebSocket messages are not supported"));
         }
@@ -425,48 +432,19 @@ impl BrowserFrames {
         if !masked {
             return Err(invalid("Rejected unmasked WebSocket frame"));
         }
-
-        let length_code = header[1] & 0x7f;
-        let mut length = length_code as u64;
-        let mut mask_at = 2;
-        if length_code == 126 {
-            mask_at = 4;
-            self.fill(stream, mask_at)?;
-            length = u16::from_be_bytes([self.frame[2], self.frame[3]]) as u64;
-            if length < 126 {
-                return Err(invalid("WebSocket frame length is not minimally encoded"));
-            }
-        } else if length_code == 127 {
-            mask_at = 10;
-            self.fill(stream, mask_at)?;
-            let mut extended = [0u8; 8];
-            extended.copy_from_slice(&self.frame[2..mask_at]);
-            if extended[0] & 0x80 != 0 {
-                return Err(invalid("Invalid WebSocket message length"));
-            }
-            length = u64::from_be_bytes(extended);
-            if length <= u16::MAX as u64 {
-                return Err(invalid("WebSocket frame length is not minimally encoded"));
-            }
-        }
-        let control = matches!(opcode, 0x8..=0xA);
-        if control && length > 125 {
-            return Err(invalid("WebSocket control frame is too large"));
-        }
-        if length > MAX_WEBSOCKET_PAYLOAD as u64 {
+        let length = usize::from(self.frame[1] & 0x7f);
+        if length > MAX_BROWSER_PAYLOAD {
             return Err(invalid("WebSocket frame is too large"));
         }
 
-        let payload_at = mask_at + 4;
-        self.fill(stream, payload_at + length as usize)?;
-        let mut mask = [0u8; 4];
-        mask.copy_from_slice(&self.frame[mask_at..payload_at]);
-        let mut payload = std::mem::take(&mut self.frame);
+        let end = BROWSER_HEADER + length;
+        self.fill(stream, end)?;
         self.filled = 0;
-        payload.drain(..payload_at);
+        let (mask, payload) = self.frame[2..end].split_at_mut(4);
         for (index, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[index % 4];
         }
+        let payload = &self.frame[BROWSER_HEADER..end];
         if opcode == 0x8 {
             if payload.len() == 1 {
                 return Err(invalid("Invalid WebSocket close body"));
@@ -482,7 +460,7 @@ impl BrowserFrames {
                 }
             }
         }
-        if opcode == 0x1 && std::str::from_utf8(&payload).is_err() {
+        if opcode == 0x1 && std::str::from_utf8(payload).is_err() {
             return Err(invalid("WebSocket text message is not valid UTF-8"));
         }
         Ok((opcode, payload))
@@ -491,9 +469,6 @@ impl BrowserFrames {
     /// Reads until the first `len` bytes of the frame have arrived. A failed read keeps the bytes
     /// that came before it.
     fn fill(&mut self, stream: &mut impl Read, len: usize) -> std::io::Result<()> {
-        if self.frame.len() < len {
-            self.frame.resize(len, 0);
-        }
         while self.filled < len {
             match stream.read(&mut self.frame[self.filled..len]) {
                 Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
@@ -982,15 +957,14 @@ mod tests {
 
     #[test]
     /// The read gives up each second, so a frame can straddle a timeout anywhere: in its header,
-    /// its extended length, its mask or its payload. The frame after it starts clean.
+    /// its mask or its payload. The frame after it starts clean.
     fn frames_straddling_read_timeouts_are_read_whole() {
-        let text = format!(r#"{{"type":"history","pad":"{}"}}"#, "x".repeat(120));
+        let text = br#"{"type":"history","range":3600}"#;
         let mask = [1, 2, 3, 4];
-        let mut wire = vec![0x81, 0x80 | 126];
-        wire.extend_from_slice(&u16::try_from(text.len()).unwrap().to_be_bytes());
+        let mut wire = vec![0x81, 0x80 | text.len() as u8];
         wire.extend_from_slice(&mask);
         wire.extend(
-            text.bytes()
+            text.iter()
                 .zip(mask.iter().cycle())
                 .map(|(byte, key)| byte ^ key),
         );
@@ -1000,15 +974,36 @@ mod tests {
             timed_out: false,
         };
 
-        let mut frames = BrowserFrames::default();
-        let mut next = || loop {
+        let mut frames = BrowserFrames::new();
+        let mut read = Vec::new();
+        while read.len() < 2 {
             match frames.read(&mut trickle) {
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {}
-                read => break read.expect("a whole frame"),
+                frame => {
+                    let (opcode, payload) = frame.expect("a whole frame");
+                    read.push((opcode, payload.to_vec()));
+                }
             }
-        };
-        assert_eq!(next(), (0x1, text.into_bytes()));
-        assert_eq!(next(), (0x9, b"hi".to_vec()));
+        }
+        assert_eq!(read, [(0x1, text.to_vec()), (0x9, b"hi".to_vec())]);
+    }
+
+    #[test]
+    /// Nothing the dashboard sends needs more than the 125 bytes of a control frame, so a frame
+    /// that declares more is refused before any of it is read.
+    fn browser_frames_end_at_the_control_frame_limit() {
+        let mut wire = vec![0x89, 0x80 | 125, 0, 0, 0, 0];
+        wire.extend_from_slice(&[b'p'; 125]);
+        wire.extend_from_slice(&[0x81, 0x80 | 126, 0, 126]);
+        let mut wire = wire.as_slice();
+
+        let mut frames = BrowserFrames::new();
+        let (opcode, payload) = frames.read(&mut wire).expect("a 125-byte ping");
+        assert_eq!((opcode, payload), (0x9, &[b'p'; 125][..]));
+        let refused = frames
+            .read(&mut wire)
+            .expect_err("a longer frame is refused");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
