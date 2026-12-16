@@ -1,18 +1,21 @@
 //! Entry points the transports call, and the wire fast path that sends cached UDP answers without
 //! parsing.
 
+use std::ops::ControlFlow;
 use std::sync::atomic::Ordering;
 #[cfg(unix)]
 use std::sync::Arc;
 
 use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
 
+use crate::cache::wire::{ScannedQuery, WireEntry};
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
 use onetdns_core::{AclDecision, FilterVerdict, RateDecision};
+use onetdns_filter::BlockEngine;
 #[cfg(unix)]
 use onetdns_proto::Edns;
 use onetdns_proto::{DnsClass, Message, Name as ApName, RecordType as ApRt, ResponseCode};
-use onetdns_runtime::{Handler, RequestCtx, Transmit};
+use onetdns_runtime::{Handler, RequestCtx, Transmit, WireDisposition as Wire};
 
 #[cfg(unix)]
 use crate::native::ddr_owner;
@@ -70,10 +73,10 @@ impl Handler for NativeServer {
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
-    ) -> onetdns_runtime::WireDisposition {
+    ) -> Wire {
         let mut loaded = None;
         let authority = self.authority_wire_dispatch(packet, ctx, out, now.instant, &mut loaded);
-        if authority != onetdns_runtime::WireDisposition::Fallback {
+        if authority != Wire::Fallback {
             return authority;
         }
         self.wire_dispatch(packet, ctx, out, now, false, &mut loaded)
@@ -86,7 +89,7 @@ impl Handler for NativeServer {
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
-    ) -> onetdns_runtime::WireDisposition {
+    ) -> Wire {
         self.authority_wire_dispatch(packet, ctx, out, now.instant, &mut None)
     }
 
@@ -107,7 +110,7 @@ impl Handler for NativeServer {
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: onetdns_runtime::Now,
-    ) -> onetdns_runtime::WireDisposition {
+    ) -> Wire {
         self.wire_dispatch(packet, ctx, out, now, true, &mut None)
     }
     #[cfg(unix)]
@@ -582,7 +585,6 @@ impl NativeServer {
     /// Sends a cached UDP answer without parsing. Access control, rate limits, and blocking are
     /// still checked against the current generation even on a hit; failing that, the query takes
     /// the normal path.
-    #[expect(clippy::too_many_lines)]
     fn wire_dispatch(
         &self,
         packet: &[u8],
@@ -591,8 +593,7 @@ impl NativeServer {
         now: onetdns_runtime::Now,
         hit_only: bool,
         loaded: &mut Option<onetdns_core::Snapshot<NativeFeatures>>,
-    ) -> onetdns_runtime::WireDisposition {
-        use onetdns_runtime::WireDisposition as Wire;
+    ) -> Wire {
         if !self.features.lanes_hint().wire {
             return Wire::Fallback;
         }
@@ -623,156 +624,23 @@ impl NativeServer {
 
         let filter = self.filter.load();
         let filter_tag = f.wire_tag(filter.as_arc());
-
-        let trivial = filter.is_trivially_allow();
-
-        if let Some((entry, elapsed_secs)) =
-            runtime
-                .cache
-                .wire_get(scanned.key(), filter_tag, now.uptime)
+        if let Some(hit) = runtime
+            .cache
+            .wire_get(scanned.key(), filter_tag, now.uptime)
         {
-            let events = self.events();
-            let timer = events
-                .is_some()
-                .then(|| onetdns_control::RequestTimer::start_at(now.instant));
-            let client = self.identify(ctx);
-            if self.acl.check(&client) != AclDecision::Allow {
-                return Wire::Fallback;
-            }
-            let client = filter.client(client);
-
-            let qname = if trivial {
-                None
-            } else {
-                match ApName::from_uncompressed_wire(scanned.qname) {
-                    Some(name) => Some(name),
-                    None => return Wire::Fallback,
-                }
-            };
-            if !trivial {
-                if client.safe_search().unwrap_or(false) {
-                    return Wire::Fallback;
-                }
-
-                if let Some(name) = &qname {
-                    match client.verdict_uncounted(name, ApRt(scanned.qtype)) {
-                        FilterVerdict::Allow => {}
-                        _ => return Wire::Fallback,
-                    }
-                }
-            }
-
-            for limiter in &self.rate_limiters {
-                if limiter.check(&client) == RateDecision::Throttle {
-                    return Wire::Fallback;
-                }
-            }
-            entry.emit_at_age(&scanned, elapsed_secs, out);
-            // Stored answers passed the CNAME check when they were stored.
-            if let Some(name) = &qname {
-                Self::count_fast_answer(&client, name, ApRt(scanned.qtype), &[]);
-            }
-            if let Some(recorder) = events {
-                recorder.record_cache(true);
-                self.rec_rc_diag_with(
-                    recorder,
-                    &client,
-                    Action::Resolved,
-                    QueryName::Wire(scanned.qname),
-                    Some(ApRt(scanned.qtype)),
-                    wire_rcode(&out.buf),
-                    "",
-                    None,
-                    EventDiag {
-                        answers: Answers::Encoded(entry.log_answers()),
-                        flags: scanned_query_flags(&scanned)
-                            | wire_response_flags(&out.buf)
-                            | onetdns_control::flag::CACHE_HIT,
-                        response_size: wire_size(&out.buf),
-                        ..Default::default()
-                    },
-                );
-                if let Some(timer) = timer {
-                    let (_, stat) = client.log_stat();
-                    recorder.record_latency_for(
-                        timer.elapsed_us(),
-                        stat,
-                        QueryName::Wire(scanned.qname),
-                    );
-                }
-            }
-            return Wire::Respond;
+            return self.answer_wire_hit(&filter, &scanned, hit, ctx, out, now.instant);
         }
-
         if hit_only {
             return Wire::Fallback;
         }
-
-        if !trivial {
-            if filter.has_client_specific_rules() {
-                return Wire::Fallback;
-            }
-            let client = filter.client(self.identify(ctx));
-            if client.safe_search().unwrap_or(false) {
-                return Wire::Fallback;
-            }
-            let Some(qname) = ApName::from_uncompressed_wire(scanned.qname) else {
-                return Wire::Fallback;
-            };
-            let qtype = ApRt(scanned.qtype);
-            let explained = client.verdict_with_rule_uncounted(&qname, qtype);
-            match explained.verdict {
-                FilterVerdict::Allow => {}
-                FilterVerdict::Block(block) => {
-                    // Before the filter, the normal path changes nothing for the queries this lane
-                    // scans except by access control and rate limits.
-                    let timer = self
-                        .events()
-                        .is_some()
-                        .then(|| onetdns_control::RequestTimer::start_at(now.instant));
-                    if self.acl.check(&client) != AclDecision::Allow
-                        || self
-                            .rate_limiters
-                            .iter()
-                            .any(|limiter| limiter.check(&client) == RateDecision::Throttle)
-                    {
-                        return Wire::Fallback;
-                    }
-                    let recursion_desired = packet[2] & 0x01 != 0;
-                    let block_ttl = self.block_ttl.load(Ordering::Acquire);
-                    write_block_wire(
-                        &scanned,
-                        recursion_desired,
-                        f.recursion_available(0),
-                        &block,
-                        block_ttl,
-                        f.edns_buffer,
-                        out,
-                    );
-                    Self::count_fast_answer(&client, &qname, qtype, &[]);
-                    if let Some(timer) = timer {
-                        let rule = FilterRuleLabel::new(
-                            explained.stage,
-                            explained.matched,
-                            explained.source,
-                        );
-                        let mut pending = PendingResponse::open(self.events());
-                        self.rec_rc_diag(
-                            &client,
-                            Action::Blocked,
-                            Some(&qname),
-                            Some(qtype),
-                            Rcode::Code(block_rcode(&block, qtype).0),
-                            rule.as_match(),
-                        );
-                        pending.sent(&out.buf);
-                        self.rec_latency(&client, Some(&qname), timer.elapsed_us());
-                    }
-                    return Wire::Respond;
-                }
-                _ => return Wire::Fallback,
+        if !filter.is_trivially_allow() {
+            if let ControlFlow::Break(sent) =
+                self.answer_wire_block(f, &filter, &scanned, ctx, out, now.instant)
+            {
+                return sent;
             }
         }
+
         let Ok(request) = Message::parse(packet) else {
             return Wire::Fallback;
         };
@@ -802,6 +670,141 @@ impl NativeServer {
             now.uptime,
         );
         Wire::Respond
+    }
+
+    /// Sends the cached answer once access control, the filter, and rate limits let the client
+    /// have it.
+    fn answer_wire_hit(
+        &self,
+        filter: &BlockEngine,
+        scanned: &ScannedQuery,
+        (entry, elapsed_secs): (WireEntry, u32),
+        ctx: &RequestCtx,
+        out: &mut onetdns_proto::Writer,
+        now: std::time::Instant,
+    ) -> Wire {
+        let client = self.identify(ctx);
+        if self.acl.check(&client) != AclDecision::Allow {
+            return Wire::Fallback;
+        }
+        let client = filter.client(client);
+        let qtype = ApRt(scanned.qtype);
+        let qname = if filter.is_trivially_allow() {
+            None
+        } else {
+            let Some(name) = ApName::from_uncompressed_wire(scanned.qname) else {
+                return Wire::Fallback;
+            };
+            if client.safe_search().unwrap_or(false)
+                || !matches!(client.verdict_uncounted(&name, qtype), FilterVerdict::Allow)
+            {
+                return Wire::Fallback;
+            }
+            Some(name)
+        };
+        if self
+            .rate_limiters
+            .iter()
+            .any(|limiter| limiter.check(&client) == RateDecision::Throttle)
+        {
+            return Wire::Fallback;
+        }
+        entry.emit_at_age(scanned, elapsed_secs, out);
+        // Stored answers passed the CNAME check when they were stored.
+        if let Some(name) = &qname {
+            Self::count_fast_answer(&client, name, qtype, &[]);
+        }
+        if let Some(recorder) = self.events() {
+            let timer = onetdns_control::RequestTimer::start_at(now);
+            recorder.record_cache(true);
+            self.rec_rc_diag_with(
+                recorder,
+                &client,
+                Action::Resolved,
+                QueryName::Wire(scanned.qname),
+                Some(qtype),
+                wire_rcode(&out.buf),
+                "",
+                None,
+                EventDiag {
+                    answers: Answers::Encoded(entry.log_answers()),
+                    flags: scanned_query_flags(scanned)
+                        | wire_response_flags(&out.buf)
+                        | onetdns_control::flag::CACHE_HIT,
+                    response_size: wire_size(&out.buf),
+                    ..Default::default()
+                },
+            );
+            let (_, stat) = client.log_stat();
+            recorder.record_latency_for(timer.elapsed_us(), stat, QueryName::Wire(scanned.qname));
+        }
+        Wire::Respond
+    }
+
+    /// Sends the block answer for a query the filter blocks on the name alone. Continues when the
+    /// filter allows the query.
+    fn answer_wire_block(
+        &self,
+        f: &NativeFeatures,
+        filter: &BlockEngine,
+        scanned: &ScannedQuery,
+        ctx: &RequestCtx,
+        out: &mut onetdns_proto::Writer,
+        now: std::time::Instant,
+    ) -> ControlFlow<Wire> {
+        if filter.has_client_specific_rules() {
+            return ControlFlow::Break(Wire::Fallback);
+        }
+        let client = filter.client(self.identify(ctx));
+        if client.safe_search().unwrap_or(false) {
+            return ControlFlow::Break(Wire::Fallback);
+        }
+        let Some(qname) = ApName::from_uncompressed_wire(scanned.qname) else {
+            return ControlFlow::Break(Wire::Fallback);
+        };
+        let qtype = ApRt(scanned.qtype);
+        let explained = client.verdict_with_rule_uncounted(&qname, qtype);
+        let block = match explained.verdict {
+            FilterVerdict::Allow => return ControlFlow::Continue(()),
+            FilterVerdict::Block(block) => block,
+            _ => return ControlFlow::Break(Wire::Fallback),
+        };
+        // Before the filter, the normal path changes nothing for the queries this lane scans except
+        // by access control and rate limits.
+        if self.acl.check(&client) != AclDecision::Allow
+            || self
+                .rate_limiters
+                .iter()
+                .any(|limiter| limiter.check(&client) == RateDecision::Throttle)
+        {
+            return ControlFlow::Break(Wire::Fallback);
+        }
+        write_block_wire(
+            scanned,
+            scanned.rd,
+            f.recursion_available(0),
+            &block,
+            self.block_ttl.load(Ordering::Acquire),
+            f.edns_buffer,
+            out,
+        );
+        Self::count_fast_answer(&client, &qname, qtype, &[]);
+        if let Some(recorder) = self.events() {
+            let timer = onetdns_control::RequestTimer::start_at(now);
+            let rule = FilterRuleLabel::new(explained.stage, explained.matched, explained.source);
+            let mut pending = PendingResponse::open(Some(recorder));
+            self.rec_rc_diag(
+                &client,
+                Action::Blocked,
+                Some(&qname),
+                Some(qtype),
+                Rcode::Code(block_rcode(&block, qtype).0),
+                rule.as_match(),
+            );
+            pending.sent(&out.buf);
+            self.rec_latency(&client, Some(&qname), timer.elapsed_us());
+        }
+        ControlFlow::Break(Wire::Respond)
     }
 
     fn emit_responses(
