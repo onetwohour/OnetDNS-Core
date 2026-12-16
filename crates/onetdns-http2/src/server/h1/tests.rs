@@ -366,3 +366,18 @@ fn post_bodies_are_read_by_their_declared_length() {
         );
     }
 }
+
+#[test]
+/// Only new bytes are searched for the blank line that ends the head, so it must still be found when
+/// reads split it.
+fn a_head_split_across_reads_is_found() {
+    let request =
+        b"GET /dns-query?dns=AAABAAABAAAAAAAAA2NvbQAAAQAB HTTP/1.1\r\nHost: dns.test\r\n\r\n";
+    for per_read in [1, 2, 3, 5, usize::MAX] {
+        let response = respond_to(request, per_read);
+        assert!(
+            response.starts_with("HTTP/1.1 200 "),
+            "{per_read}바이트씩 읽어도 헤더 끝을 찾아야 합니다: {response:?}"
+        );
+    }
+}

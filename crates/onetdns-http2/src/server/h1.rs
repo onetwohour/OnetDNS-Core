@@ -196,20 +196,26 @@ where
 }
 
 /// Reads up to the blank line that ends the head, whose index comes back with the bytes read. None
-/// when the head runs past `max_head`.
+/// when the head runs past `max_head`. Only new bytes are searched, so a peer sending one byte at a
+/// time costs time linear in the head.
 fn read_h1_head<S: Read>(
     stream: &mut S,
     max_head: usize,
 ) -> Result<Option<(Vec<u8>, usize)>, H2Error> {
+    const END: &[u8] = b"\r\n\r\n";
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
+    let mut searched = 0;
     loop {
-        if let Some(end) = find_sub(&buf, b"\r\n\r\n") {
-            return Ok((end + 4 <= max_head).then_some((buf, end)));
+        if let Some(at) = find_sub(&buf[searched..], END) {
+            let end = searched + at;
+            return Ok((end + END.len() <= max_head).then_some((buf, end)));
         }
         if buf.len() > max_head {
             return Ok(None);
         }
+        // The end may straddle the next read.
+        searched = buf.len().saturating_sub(END.len() - 1);
         let read = stream.read(&mut chunk).map_err(|_| H2Error::Io)?;
         if read == 0 {
             return Err(H2Error::Closed);
