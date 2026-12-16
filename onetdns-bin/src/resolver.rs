@@ -1060,35 +1060,40 @@ impl ChainLayers {
     /// adds the Split local address layer; `kind` says what `base` is, which the shared cache uses
     /// for its context and anchors; `shared_cache` is the client the generation's chains share,
     /// required when the plan has a shared cache. Returns the chain and its response cache.
-    #[expect(clippy::too_many_lines)]
     pub(crate) fn wrap_common_layers(
         &self,
         plan: &ChainPlan,
-        mut base: Arc<dyn native::Resolver>,
+        base: Arc<dyn native::Resolver>,
         report: bool,
         split_local_addresses: bool,
         kind: ChainBase,
         shared_cache: Option<&Arc<redis::RedisClient>>,
     ) -> Result<(Arc<dyn native::Resolver>, cache::CacheHandle), String> {
-        let Self {
-            block_ttl,
-            dhcp_slot,
-            local_ttl,
-            local_only_names,
-            recorder,
-            shutdown,
-            split_local_wire_cache,
-            zone_store,
-        } = self;
-        let mut anchors: Vec<_> = match &kind {
+        // layer-order:begin
+        let chain = self.wrap_below_cache(plan, base, report, &kind, shared_cache)?;
+        let (chain, response_cache) = self.wrap_cache(plan, chain);
+        let chain = self.wrap_above_cache(plan, chain, report, split_local_addresses)?;
+        // layer-order:end
+        Ok((chain, response_cache))
+    }
+
+    /// What an answer passes before the response cache stores it.
+    fn wrap_below_cache(
+        &self,
+        plan: &ChainPlan,
+        mut base: Arc<dyn native::Resolver>,
+        report: bool,
+        kind: &ChainBase,
+        shared_cache: Option<&Arc<redis::RedisClient>>,
+    ) -> Result<Arc<dyn native::Resolver>, String> {
+        let mut anchors: Vec<_> = match kind {
             ChainBase::Planned(recursor) => recursor.iter().cloned().collect(),
             ChainBase::Route { .. } => Vec::new(),
         };
-        // layer-order:begin
         base = Arc::new(layers::LocalOnlyLayer::new(
             base,
-            local_only_names.clone(),
-            block_ttl.clone(),
+            self.local_only_names.clone(),
+            self.block_ttl.clone(),
         ));
 
         if let Some(fallback) = &plan.fallback {
@@ -1103,25 +1108,8 @@ impl ChainLayers {
 
         // Added after the fallback upstreams are wrapped, so whichever upstream answered, only
         // answers this server validated go up, and the caches above hold only validated responses.
-        // With a recursive resolver in the same generation, its anchors are shared, so RFC 5011
-        // updates apply to forwarded answers at once.
         if let Some(validation) = plan.validation.as_ref().filter(|_| kind.forwards(plan)) {
-            let insecure_domains = validation
-                .domain_insecure
-                .iter()
-                .map(|name| {
-                    onetdns_proto::Name::from_str(name).map_err(|_| {
-                        format!("Invalid DNS name in the DNSSEC validation exceptions: {name}")
-                    })
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            let validation_anchors = match kind.recursor_anchors() {
-                Some(recursor) => recursor.clone(),
-                None => Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
-                    forward_trust_anchors(validation.dnssec_anchor_file.as_deref())
-                        .map_err(|error| error.to_string())?,
-                ))),
-            };
+            let (validation_anchors, policy) = forward_validation(validation, kind)?;
             if !anchors
                 .iter()
                 .any(|known| Arc::ptr_eq(known, &validation_anchors))
@@ -1131,15 +1119,7 @@ impl ChainLayers {
             base = Arc::new(dnssecfwd::ForwardValidateLayer::new(
                 base,
                 validation_anchors,
-                dnssecfwd::ForwardValidationPolicy {
-                    strict: validation.dnssec_strict,
-                    permissive: validation.val_permissive_mode,
-                    ignore_cd: validation.ignore_cd_flag,
-                    insecure_domains,
-                    root_key_sentinel: validation.root_key_sentinel,
-                    nsec3_max_iterations: validation.val_nsec3_max_iterations,
-                    time_limit: Duration::from_secs(validation.query_timeout_secs),
-                },
+                policy,
             ));
         }
 
@@ -1153,7 +1133,7 @@ impl ChainLayers {
                 redis,
                 layers::CacheDbScope {
                     secret: cachedb.secret.clone(),
-                    context: shared_cache_context(plan, cachedb, &kind),
+                    context: shared_cache_context(plan, cachedb, kind),
                     anchors,
                 },
                 cachedb.expire_secs,
@@ -1165,17 +1145,24 @@ impl ChainLayers {
             }
         }
 
-        let mut chain = base;
         match plan.ecs_mode {
             EcsMode::Send => {
                 if let Some(ip) = plan.ecs_custom_ip {
-                    chain = Arc::new(layers::EcsLayer::new(chain, ip));
+                    base = Arc::new(layers::EcsLayer::new(base, ip));
                 }
             }
-            EcsMode::Strip => chain = Arc::new(layers::EcsLayer::strip(chain)),
+            EcsMode::Strip => base = Arc::new(layers::EcsLayer::strip(base)),
             EcsMode::Off => {}
         }
+        Ok(base)
+    }
 
+    /// The response cache, and the layers that serve its answers stale or refresh them early.
+    fn wrap_cache(
+        &self,
+        plan: &ChainPlan,
+        mut chain: Arc<dyn native::Resolver>,
+    ) -> (Arc<dyn native::Resolver>, cache::CacheHandle) {
         let prefetch_backend = plan.prefetch.then(|| chain.clone());
         let response_cache;
         {
@@ -1195,7 +1182,7 @@ impl ChainLayers {
                 plan.neg_max_ttl,
             )
             .with_positive_cache(positive_cache_enabled)
-            .with_recorder(recorder.clone());
+            .with_recorder(self.recorder.clone());
             response_cache = cl.handle();
             chain = Arc::new(cl);
         }
@@ -1214,14 +1201,12 @@ impl ChainLayers {
                         .then(|| Duration::from_millis(plan.serve_expired_client_timeout_ms)),
                     plan.serve_stale_refresh,
                 )
-                .with_shutdown(shutdown.clone()),
+                .with_shutdown(self.shutdown.clone()),
             );
         }
 
-        if plan.prefetch {
-            let backend = prefetch_backend.expect("The handler must be ready when prefetch is on");
+        if let Some(backend) = prefetch_backend {
             let cache_handle = response_cache.clone();
-
             let refresher: layers::PrefetchRefresher = Arc::new(move |req| {
                 let epoch = cache_handle.epoch();
                 let resp = backend.resolve(req)?;
@@ -1239,17 +1224,30 @@ impl ChainLayers {
                 plan.cache_size,
                 plan.prefetch_min_hits,
                 plan.prefetch_ttl_pct,
-                shutdown.clone(),
+                self.shutdown.clone(),
             ));
         }
+        (chain, response_cache)
+    }
 
+    /// The layers above the response cache, which see its hits and answer ahead of it.
+    fn wrap_above_cache(
+        &self,
+        plan: &ChainPlan,
+        mut chain: Arc<dyn native::Resolver>,
+        report: bool,
+        split_local_addresses: bool,
+    ) -> Result<Arc<dyn native::Resolver>, String> {
         if split_local_addresses && (!plan.local_a.is_empty() || !plan.local_aaaa.is_empty()) {
-            let addresses =
-                layers::LocalAddressTable::new(&plan.local_a, &plan.local_aaaa, local_ttl.clone())?;
+            let addresses = layers::LocalAddressTable::new(
+                &plan.local_a,
+                &plan.local_aaaa,
+                self.local_ttl.clone(),
+            )?;
             chain = Arc::new(layers::LocalAddressLayer::new(
                 chain,
                 Arc::new(addresses),
-                Some(split_local_wire_cache.clone()),
+                Some(self.split_local_wire_cache.clone()),
             ));
         }
 
@@ -1262,31 +1260,16 @@ impl ChainLayers {
         }
 
         if !plan.stub_zones.is_empty() {
-            let mut stubs: Vec<(String, Arc<dyn native::Resolver>)> = Vec::new();
-            for (suffix, zone) in &plan.stub_zones {
-                let ups = zone.upstreams(&format!("stub zone '{suffix}'"))?;
-                if ups.is_empty() {
-                    return Err(format!(
-                        "Stub zone '{suffix}' has no usable upstream DNS servers"
-                    ));
-                }
-                let guarded: Arc<dyn native::Resolver> =
-                    Arc::new(cache::CacheLayer::failure_guard(
-                        Arc::new(native::NativeBackend::Forward(zone.forwarder(ups))),
-                        64,
-                    ));
-                stubs.push((suffix.clone(), guarded));
-            }
-            chain = Arc::new(layers::StubLayer::new(chain, stubs)?);
+            chain = Arc::new(layers::StubLayer::new(chain, stub_resolvers(plan)?)?);
         }
 
-        if let Some(pool) = dhcp_slot.lock_recover().as_ref() {
+        if let Some(pool) = self.dhcp_slot.lock_recover().as_ref() {
             if !plan.dhcp_local_domain.is_empty() {
                 chain = Arc::new(layers::DhcpDnsLayer::new(
                     chain,
                     pool.lock_recover().names(),
                     &plan.dhcp_local_domain,
-                    local_ttl.clone(),
+                    self.local_ttl.clone(),
                 ));
             }
         }
@@ -1301,7 +1284,7 @@ impl ChainLayers {
         }
 
         if plan.authority {
-            chain = Arc::new(layers::AuthorityLayer::new(chain, zone_store.clone()));
+            chain = Arc::new(layers::AuthorityLayer::new(chain, self.zone_store.clone()));
         }
 
         if plan.acme_challenge {
@@ -1335,10 +1318,70 @@ impl ChainLayers {
                 chain = Arc::new(dl);
             }
         }
-
-        Ok((chain, response_cache))
-        // layer-order:end
+        Ok(chain)
     }
+}
+
+/// The anchors and policy that validate forwarded answers. With a recursive resolver in the same
+/// generation its anchors are shared, so RFC 5011 updates apply to forwarded answers at once.
+fn forward_validation(
+    validation: &ValidationPlan,
+    kind: &ChainBase,
+) -> Result<
+    (
+        Arc<SnapshotCell<Vec<onetdns_dnssec::Ds>>>,
+        dnssecfwd::ForwardValidationPolicy,
+    ),
+    String,
+> {
+    let insecure_domains = validation
+        .domain_insecure
+        .iter()
+        .map(|name| {
+            onetdns_proto::Name::from_str(name).map_err(|_| {
+                format!("Invalid DNS name in the DNSSEC validation exceptions: {name}")
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let anchors = match kind.recursor_anchors() {
+        Some(recursor) => recursor.clone(),
+        None => Arc::new(SnapshotCell::new(Arc::new(
+            forward_trust_anchors(validation.dnssec_anchor_file.as_deref())
+                .map_err(|error| error.to_string())?,
+        ))),
+    };
+    Ok((
+        anchors,
+        dnssecfwd::ForwardValidationPolicy {
+            strict: validation.dnssec_strict,
+            permissive: validation.val_permissive_mode,
+            ignore_cd: validation.ignore_cd_flag,
+            insecure_domains,
+            root_key_sentinel: validation.root_key_sentinel,
+            nsec3_max_iterations: validation.val_nsec3_max_iterations,
+            time_limit: Duration::from_secs(validation.query_timeout_secs),
+        },
+    ))
+}
+
+/// A forwarder for each stub zone, behind a failure guard.
+fn stub_resolvers(plan: &ChainPlan) -> Result<Vec<(String, Arc<dyn native::Resolver>)>, String> {
+    plan.stub_zones
+        .iter()
+        .map(|(suffix, zone)| {
+            let ups = zone.upstreams(&format!("stub zone '{suffix}'"))?;
+            if ups.is_empty() {
+                return Err(format!(
+                    "Stub zone '{suffix}' has no usable upstream DNS servers"
+                ));
+            }
+            let guarded: Arc<dyn native::Resolver> = Arc::new(cache::CacheLayer::failure_guard(
+                Arc::new(native::NativeBackend::Forward(zone.forwarder(ups))),
+                64,
+            ));
+            Ok((suffix.clone(), guarded))
+        })
+        .collect()
 }
 
 #[cfg(test)]

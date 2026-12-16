@@ -1,6 +1,6 @@
-//! Keeps the layer order and the hot-apply step order from changing silently. The source between
-//! markers is sliced to compare the layer order, and the hot-apply path is checked for checks
-//! before changes.
+//! Keeps the layer order and the hot-apply step order from changing silently. The layer order is
+//! read from the source between markers and the methods it calls there, and the hot-apply path is
+//! checked for checks before changes.
 //!
 //! The layer list is pinned on purpose, not computed.
 
@@ -18,10 +18,30 @@ fn gate_body(begin: &str, end: &str) -> String {
     CHAIN_RS[start..stop].to_string()
 }
 
+/// `body` with each `self.` method call replaced by that method's source, so the layers read in
+/// the order they are stacked.
+fn inline_calls(body: &str) -> String {
+    let mut inlined = String::new();
+    let mut rest = body;
+    while let Some(at) = rest.find("self.") {
+        inlined.push_str(&rest[..at]);
+        let call = &rest[at + "self.".len()..];
+        let len = call
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(call.len());
+        if call[len..].starts_with('(') {
+            inlined.push_str(&inline_calls(method(CHAIN_RS, &call[..len])));
+        }
+        rest = &call[len..];
+    }
+    inlined.push_str(rest);
+    inlined
+}
+
 #[test]
 /// The order is the priority.
 fn layer_stack_order_is_pinned() {
-    let body = gate_body("// layer-order:begin", "// layer-order:end");
+    let body = inline_calls(&gate_body("// layer-order:begin", "// layer-order:end"));
     let mut seen = Vec::new();
     let mut rest = body.as_str();
     while let Some(at) = rest.find("Layer::") {
@@ -60,7 +80,11 @@ fn layer_stack_order_is_pinned() {
     ];
     assert_eq!(
         seen, expected,
-        "계층 조립 순서가 바뀌었습니다. 상대 순서가 동작을 결정합니다. 캐시가 ECS보다          안쪽으로 가면 클라이언트 서브넷이 키에서 빠지고, 권한 계층이 캐시 안쪽으로          가면 로컬 존이 가려지며, LocalOnlyLayer가 권한·DHCP 계층 바깥으로 가면          자기 home.arpa 영역을 자기가 NXDOMAIN으로 덮습니다. 의도한 변경이면          docs/architecture/layer-order.md의 계층 표와 이 목록을 함께 갱신하십시오."
+        "계층 조립 순서가 바뀌었습니다. 상대 순서가 동작을 결정합니다. 캐시가 ECS보다 \
+         안쪽으로 가면 클라이언트 서브넷이 키에서 빠지고, 권한 계층이 캐시 안쪽으로 가면 \
+         로컬 영역이 가려지며, LocalOnlyLayer가 권한·DHCP 계층 바깥으로 가면 이 서버의 \
+         home.arpa 영역을 NXDOMAIN으로 덮습니다. 의도한 변경이면 \
+         docs/architecture/layer-order.md의 계층 표와 이 목록을 함께 갱신하십시오."
     );
 }
 
@@ -157,7 +181,7 @@ fn hot_apply_logs_the_advisories_a_change_brings() {
 /// that `commit` calls. New response-changing state is changed before the publish and added to
 /// the list below.
 fn hot_apply_publishes_the_fast_path_snapshot_last() {
-    let commit = hot_apply_method("commit");
+    let commit = method(HOT_APPLY_RS, "commit");
     let publish_call = commit
         .find("self.publish_native(")
         .expect("commit이 기능 세트를 게시하지 않습니다");
@@ -173,7 +197,7 @@ fn hot_apply_publishes_the_fast_path_snapshot_last() {
         1,
         "기능 세트를 여러 곳에서 게시합니다. 빠른 경로가 중간 상태를 보게 됩니다."
     );
-    let publish = hot_apply_method("publish_native");
+    let publish = method(HOT_APPLY_RS, "publish_native");
     let store = publish.find("features.store(").unwrap();
     for write in [
         "chain.slot.replace(",
@@ -204,15 +228,15 @@ fn hot_apply_publishes_the_fast_path_snapshot_last() {
     );
 }
 
-/// The `hot_apply.rs` method `name`, from its `fn` to just before its closing brace.
-fn hot_apply_method(name: &str) -> &'static str {
-    let start = HOT_APPLY_RS
+/// The method `name` in `source`, from its `fn` to just before its closing brace.
+fn method(source: &'static str, name: &str) -> &'static str {
+    let start = source
         .find(&format!("    fn {name}("))
         .unwrap_or_else(|| panic!("{name} 함수를 찾지 못했습니다"));
-    let len = HOT_APPLY_RS[start..]
+    let len = source[start..]
         .find("\n    }\n")
         .unwrap_or_else(|| panic!("{name} 함수의 끝을 찾지 못했습니다"));
-    &HOT_APPLY_RS[start..start + len]
+    &source[start..start + len]
 }
 
 /// The name of the `hot_apply.rs` method that holds the first `needle`.
