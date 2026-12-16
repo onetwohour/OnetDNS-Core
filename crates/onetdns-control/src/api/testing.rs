@@ -19,10 +19,19 @@ use crate::api::AppState;
 use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
 pub(super) fn handle_conn(stream: TcpStream, st: &AppState) -> std::io::Result<()> {
+    handle_conn_until(stream, st, &ConnectionEnd::default())
+}
+
+/// Serves the connection as the server would until `end` says it is stopping.
+pub(super) fn handle_conn_until(
+    stream: TcpStream,
+    st: &AppState,
+    end: &ConnectionEnd,
+) -> std::io::Result<()> {
     handle_conn_inner(
         SharedTcp::new(stream),
         st,
-        &ConnectionEnd::default(),
+        end,
         Instant::now() + Duration::from_secs(CONTROL_READ_TIMEOUT_SECS),
         Vec::new(),
         None,

@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use onetdns_core::json;
 use sha1::{Digest, Sha1};
@@ -14,13 +15,19 @@ use super::http::write_simple;
 use super::serve::{ConnectionEnd, CONTROL_CONNECTION_STACK_BYTES, CONTROL_WRITE_TIMEOUT_SECS};
 use super::stats::{event_json, metrics_only_json, stats_history_json, top_json};
 use super::AppState;
+use crate::metrics::QuerySubscription;
 
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WEBSOCKET_PAYLOAD: usize = 1024 * 1024;
+const CLOSE_NORMAL: u16 = 1000;
+const CLOSE_GOING_AWAY: u16 = 1001;
+const CLOSE_POLICY_VIOLATION: u16 = 1008;
+/// The dashboard draws ranges up to this from the snapshots it keeps, so only longer ones are sent.
+const LIVE_RANGE_SECS: u64 = 300;
 
 /// Requests the dashboard sends over the WebSocket.
 enum DashboardCommand {
-    /// Records after this point.
+    /// Seconds of history to show.
     History(u64),
     Pong(Vec<u8>),
     Close,
@@ -37,9 +44,31 @@ pub(super) struct Handshake {
     pub(super) protocols: String,
 }
 
+impl Handshake {
+    /// The subprotocols offered, when the request is a WebSocket upgrade this side accepts.
+    fn accepted_protocols(&self) -> Option<Vec<&str>> {
+        let offered: Vec<&str> = self
+            .protocols
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect();
+        let connection_upgrade = self
+            .connection
+            .split(',')
+            .map(str::trim)
+            .any(|value| value.eq_ignore_ascii_case("upgrade"));
+        let accepted = self.upgrade.eq_ignore_ascii_case("websocket")
+            && connection_upgrade
+            && websocket_key_valid(&self.key)
+            && self.version == "13"
+            && offered.contains(&"onetdns.v1");
+        accepted.then_some(offered)
+    }
+}
+
 /// Pushes metrics and top lists periodically and query events as they come. These connections
 /// stay open, so their slots are capped to keep a few tabs from taking the whole control plane.
-#[expect(clippy::too_many_lines)]
 pub(super) fn handle_dashboard_websocket(
     mut stream: SharedTcp,
     auth: &str,
@@ -49,29 +78,7 @@ pub(super) fn handle_dashboard_websocket(
     st: &AppState,
     end: &ConnectionEnd,
 ) -> std::io::Result<()> {
-    let Handshake {
-        upgrade,
-        connection,
-        key,
-        version,
-        protocols,
-    } = handshake;
-    let offered = protocols
-        .split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
-    let protocol_ok = offered.contains(&"onetdns.v1");
-    let connection_upgrade = connection
-        .split(',')
-        .map(str::trim)
-        .any(|value| value.eq_ignore_ascii_case("upgrade"));
-    if !upgrade.eq_ignore_ascii_case("websocket")
-        || !connection_upgrade
-        || !websocket_key_valid(key)
-        || version != "13"
-        || !protocol_ok
-    {
+    let Some(offered) = handshake.accepted_protocols() else {
         return write_simple(
             stream,
             "400 Bad Request",
@@ -79,8 +86,7 @@ pub(super) fn handle_dashboard_websocket(
             "Sec-WebSocket-Version: 13\r\n",
             "WebSocket handshake failed",
         );
-    }
-
+    };
     if offered.iter().any(|value| value.starts_with("bearer64.")) {
         return write_simple(
             stream,
@@ -99,16 +105,14 @@ pub(super) fn handle_dashboard_websocket(
         .find_map(|value| value.strip_prefix("resume."))
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0);
-    let peer_s = caller.label();
+    let peer = caller.label();
+    let audit = |role: &'static str, status: u16| {
+        let actor = audit_actor(&st.auth, token, session);
+        st.audit
+            .record_actor(role, &actor, "GET", "/v1/dashboard/ws", &peer, status);
+    };
     let Some(role) = st.auth.resolve(token, session) else {
-        st.audit.record_actor(
-            "none",
-            &audit_actor(&st.auth, token, session),
-            "GET",
-            "/v1/dashboard/ws",
-            &peer_s,
-            401,
-        );
+        audit("none", 401);
         return write_simple(
             stream,
             "401 Unauthorized",
@@ -117,16 +121,8 @@ pub(super) fn handle_dashboard_websocket(
             "Authentication required",
         );
     };
-    let actor = audit_actor(&st.auth, token, session);
     let Some(_stream_slot) = acquire_stream_slot() else {
-        st.audit.record_actor(
-            role.as_str(),
-            &actor,
-            "GET",
-            "/v1/dashboard/ws",
-            &peer_s,
-            503,
-        );
+        audit(role.as_str(), 503);
         record_control_error("stream_limit", caller.peer, "Too many live log connections");
         return write_simple(
             stream,
@@ -137,129 +133,155 @@ pub(super) fn handle_dashboard_websocket(
         );
     };
 
-    let mut hasher = Sha1::new();
-    hasher.update(key.as_bytes());
-    hasher.update(WEBSOCKET_GUID);
-    let accept = base64_standard(&hasher.finalize());
     let response = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: onetdns.v1\r\n\r\n"
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: onetdns.v1\r\n\r\n",
+        websocket_accept(&handshake.key)
     );
     stream.write_all(response.as_bytes())?;
     stream.flush()?;
-    st.audit.record_actor(
-        role.as_str(),
-        &actor,
-        "GET",
-        "/v1/dashboard/ws",
-        &peer_s,
-        101,
-    );
+    audit(role.as_str(), 101);
 
     let mut subscription = st.stats.subscribe_after(resume);
+    send_replay(&mut stream, &mut subscription, st)?;
+    let reader = DashboardReader::spawn(&stream)?;
+    let interrupted = || {
+        if st.auth.resolve(token, session).is_none() {
+            Some(CLOSE_POLICY_VIOLATION)
+        } else if end.ending() {
+            Some(CLOSE_GOING_AWAY)
+        } else {
+            None
+        }
+    };
+    let code = follow(&mut stream, &reader, &mut subscription, st, &interrupted)?;
+    let _ = ws_write_frame(&mut stream, 0x8, &code.to_be_bytes());
+    Ok(())
+}
+
+/// The hello, the queries the dashboard missed, and the current snapshot, top lists, and jobs.
+fn send_replay(
+    stream: &mut SharedTcp,
+    subscription: &mut QuerySubscription,
+    st: &AppState,
+) -> std::io::Result<()> {
     let hello = format!(
         "{{\"type\":\"hello\",\"replay_gap\":{},\"version\":\"{}\"}}",
-        if subscription.replay_gap {
-            "true"
-        } else {
-            "false"
-        },
+        subscription.replay_gap,
         env!("CARGO_PKG_VERSION")
     );
-    ws_write_text(&mut stream, &hello)?;
+    ws_write_text(stream, &hello)?;
     while subscription.replaying() {
-        let Some(events) = subscription.read(std::time::Duration::ZERO) else {
+        let Some(events) = subscription.read(Duration::ZERO) else {
             break;
         };
         for event in events {
-            ws_write_text(
-                &mut stream,
-                &format!(
-                    "{{\"type\":\"query\",\"replay\":true,\"event\":{}}}",
-                    event_json(&event)
-                ),
-            )?;
+            let event = format!(
+                "{{\"type\":\"query\",\"replay\":true,\"event\":{}}}",
+                event_json(&event)
+            );
+            ws_write_text(stream, &event)?;
         }
     }
-    ws_write_text(&mut stream, &dashboard_snapshot_json(st))?;
-    ws_write_text(&mut stream, &dashboard_top_json(st))?;
-    ws_write_text(&mut stream, &dashboard_jobs_json(st))?;
+    ws_write_text(stream, &dashboard_snapshot_json(st))?;
+    ws_write_text(stream, &dashboard_top_json(st))?;
+    ws_write_text(stream, &dashboard_jobs_json(st))
+}
 
-    let reader = DashboardReader::spawn(&stream)?;
-
-    let mut history_range = 60u64;
-    let now = std::time::Instant::now();
-    let mut next_snapshot = now + std::time::Duration::from_secs(1);
-    let mut next_top = now + std::time::Duration::from_secs(5);
-    let mut next_jobs = now + std::time::Duration::from_secs(2);
-    let mut next_history = now;
-    let mut closed = false;
-    let mut auth_expired = false;
-    let mut going_away = false;
-    while !closed {
+/// Sends what falls due and the queries as they come, until the browser closes or `interrupted`
+/// gives a close code. Returns the code to close with.
+fn follow(
+    stream: &mut SharedTcp,
+    reader: &DashboardReader,
+    subscription: &mut QuerySubscription,
+    st: &AppState,
+    interrupted: &dyn Fn() -> Option<u16>,
+) -> std::io::Result<u16> {
+    let mut schedule = Schedule::after_replay(Instant::now());
+    loop {
+        let mut closed = false;
         while let Ok(command) = reader.commands().try_recv() {
             match command {
-                DashboardCommand::History(range) => {
-                    history_range = range;
-                    next_history = std::time::Instant::now();
-                }
-                DashboardCommand::Pong(payload) => ws_write_frame(&mut stream, 0xA, &payload)?,
+                DashboardCommand::History(range) => schedule.show_history(range),
+                DashboardCommand::Pong(payload) => ws_write_frame(stream, 0xA, &payload)?,
                 DashboardCommand::Close => closed = true,
             }
         }
         if closed {
-            break;
+            return Ok(CLOSE_NORMAL);
         }
-        if st.auth.resolve(token, session).is_none() {
-            auth_expired = true;
-            break;
+        if let Some(code) = interrupted() {
+            return Ok(code);
         }
-        if end.ending() {
-            going_away = true;
-            break;
-        }
-
-        let now = std::time::Instant::now();
-        if now >= next_snapshot {
-            ws_write_text(&mut stream, &dashboard_snapshot_json(st))?;
-            next_snapshot = now + std::time::Duration::from_secs(1);
-        }
-        if now >= next_top {
-            ws_write_text(&mut stream, &dashboard_top_json(st))?;
-            next_top = now + std::time::Duration::from_secs(5);
-        }
-        if now >= next_jobs {
-            ws_write_text(&mut stream, &dashboard_jobs_json(st))?;
-            next_jobs = now + std::time::Duration::from_secs(2);
-        }
-        if history_range > 300 && now >= next_history {
-            let history = stats_history_json(st, history_range);
-            ws_write_text(
-                &mut stream,
-                &format!("{{\"type\":\"history\",\"data\":{history}}}"),
-            )?;
-            next_history = now + std::time::Duration::from_secs(5);
-        }
-
-        let Some(events) = subscription.read(std::time::Duration::from_millis(100)) else {
-            break;
+        schedule.send_due(stream, st)?;
+        let Some(events) = subscription.read(Duration::from_millis(100)) else {
+            return Ok(CLOSE_NORMAL);
         };
         for event in events {
-            ws_write_text(
-                &mut stream,
-                &format!("{{\"type\":\"query\",\"event\":{}}}", event_json(&event)),
-            )?;
+            let event = format!("{{\"type\":\"query\",\"event\":{}}}", event_json(&event));
+            ws_write_text(stream, &event)?;
         }
     }
-    let close_code = if auth_expired {
-        1008u16
-    } else if going_away {
-        1001
-    } else {
-        1000
-    };
-    let close_payload = close_code.to_be_bytes();
-    let _ = ws_write_frame(&mut stream, 0x8, &close_payload);
-    Ok(())
+}
+
+/// When each periodic dashboard message is next due.
+struct Schedule {
+    snapshot: Instant,
+    top: Instant,
+    jobs: Instant,
+    history: Instant,
+    /// Seconds of history the dashboard shows.
+    history_range: u64,
+}
+
+impl Schedule {
+    /// The replay ends with a snapshot, the top lists, and the jobs.
+    fn after_replay(now: Instant) -> Self {
+        Self {
+            snapshot: now + Duration::from_secs(1),
+            top: now + Duration::from_secs(5),
+            jobs: now + Duration::from_secs(2),
+            history: now,
+            history_range: 60,
+        }
+    }
+
+    fn show_history(&mut self, range: u64) {
+        self.history_range = range;
+        self.history = Instant::now();
+    }
+
+    fn send_due(&mut self, stream: &mut SharedTcp, st: &AppState) -> std::io::Result<()> {
+        let now = Instant::now();
+        if now >= self.snapshot {
+            ws_write_text(stream, &dashboard_snapshot_json(st))?;
+            self.snapshot = now + Duration::from_secs(1);
+        }
+        if now >= self.top {
+            ws_write_text(stream, &dashboard_top_json(st))?;
+            self.top = now + Duration::from_secs(5);
+        }
+        if now >= self.jobs {
+            ws_write_text(stream, &dashboard_jobs_json(st))?;
+            self.jobs = now + Duration::from_secs(2);
+        }
+        if self.history_range > LIVE_RANGE_SECS && now >= self.history {
+            let history = stats_history_json(st, self.history_range);
+            ws_write_text(
+                stream,
+                &format!("{{\"type\":\"history\",\"data\":{history}}}"),
+            )?;
+            self.history = now + Duration::from_secs(5);
+        }
+        Ok(())
+    }
+}
+
+/// The Sec-WebSocket-Accept value answering `key`.
+fn websocket_accept(key: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(key.as_bytes());
+    hasher.update(WEBSOCKET_GUID);
+    base64_standard(&hasher.finalize())
 }
 
 /// The thread reading browser frames on the dashboard WebSocket, and its cleanup. The thread
@@ -521,49 +543,14 @@ fn base64_standard(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-/// Decodes the token carried in the WebSocket subprotocol.
-fn base64_url_decode(value: &str) -> Option<Vec<u8>> {
-    fn sextet(byte: u8) -> Option<u8> {
-        match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'-' => Some(62),
-            b'_' => Some(63),
-            _ => None,
-        }
-    }
-    let mut output = Vec::with_capacity(value.len() * 3 / 4);
-    let bytes = value.as_bytes();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        let remaining = bytes.len() - index;
-        if remaining == 1 {
-            return None;
-        }
-        let a = sextet(bytes[index])?;
-        let b = sextet(bytes[index + 1])?;
-        output.push((a << 2) | (b >> 4));
-        if remaining > 2 {
-            let c = sextet(bytes[index + 2])?;
-            output.push((b << 4) | (c >> 2));
-            if remaining > 3 {
-                let d = sextet(bytes[index + 3])?;
-                output.push((c << 6) | d);
-            }
-        }
-        index += remaining.min(4);
-    }
-    Some(output)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{TcpListener, TcpStream};
-    use std::time::{Duration, Instant};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use crate::api::testing::{accept_before_deadline, handle_conn, test_state};
+    use onetdns_core::SecretString;
+
+    use crate::api::testing::{accept_before_deadline, handle_conn, handle_conn_until, test_state};
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
     #[test]
@@ -691,29 +678,66 @@ mod tests {
         });
     }
 
+    /// Sends the upgrade request with the admin token and reads the 101 response.
+    fn open_dashboard(addr: SocketAddr) -> TcpStream {
+        let mut ws = TcpStream::connect(addr).expect("connect websocket client");
+        ws.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set websocket read timeout");
+        ws.write_all(
+            concat!(
+                "GET /v1/dashboard/ws HTTP/1.1\r\n",
+                "Host: localhost\r\n",
+                "Upgrade: websocket\r\n",
+                "Connection: Upgrade\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "Sec-WebSocket-Version: 13\r\n",
+                "Sec-WebSocket-Protocol: onetdns.v1\r\n",
+                "Authorization: Bearer adm\r\n",
+                "\r\n"
+            )
+            .as_bytes(),
+        )
+        .expect("write websocket request");
+        let mut header = Vec::new();
+        let mut byte = [0u8; 1];
+        while !header.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut byte)
+                .expect("read websocket response header");
+            header.push(byte[0]);
+        }
+        assert!(header.starts_with(b"HTTP/1.1 101 "));
+        ws
+    }
+
+    /// The opcode and payload of the next frame the server sends.
+    fn next_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 2];
+        stream
+            .read_exact(&mut head)
+            .expect("프레임 헤더를 읽지 못했다");
+        let len = match head[1] & 0x7f {
+            126 => {
+                let mut len = [0u8; 2];
+                stream.read_exact(&mut len).expect("프레임 길이");
+                u16::from_be_bytes(len) as usize
+            }
+            127 => {
+                let mut len = [0u8; 8];
+                stream.read_exact(&mut len).expect("프레임 길이");
+                u64::from_be_bytes(len) as usize
+            }
+            len => len as usize,
+        };
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).expect("프레임 본문");
+        (head[0] & 0x0f, payload)
+    }
+
     /// The payload of the next text frame the server sends.
     fn next_text_frame(stream: &mut TcpStream) -> String {
         loop {
-            let mut head = [0u8; 2];
-            stream
-                .read_exact(&mut head)
-                .expect("프레임 헤더를 읽지 못했다");
-            let len = match head[1] & 0x7f {
-                126 => {
-                    let mut len = [0u8; 2];
-                    stream.read_exact(&mut len).expect("프레임 길이");
-                    u16::from_be_bytes(len) as usize
-                }
-                127 => {
-                    let mut len = [0u8; 8];
-                    stream.read_exact(&mut len).expect("프레임 길이");
-                    u64::from_be_bytes(len) as usize
-                }
-                len => len as usize,
-            };
-            let mut payload = vec![0u8; len];
-            stream.read_exact(&mut payload).expect("프레임 본문");
-            if head[0] & 0x0f == 0x1 {
+            let (opcode, payload) = next_frame(stream);
+            if opcode == 0x1 {
                 return String::from_utf8(payload).expect("텍스트 프레임이 UTF-8이 아니다");
             }
         }
@@ -750,33 +774,7 @@ mod tests {
                 let (stream, _) = accept_before_deadline(&listener).expect("accept websocket");
                 let _ = handle_conn(stream, &st);
             });
-            let mut ws = TcpStream::connect(addr).expect("connect websocket client");
-            ws.set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("set websocket read timeout");
-            ws.write_all(
-                concat!(
-                    "GET /v1/dashboard/ws HTTP/1.1\r\n",
-                    "Host: localhost\r\n",
-                    "Upgrade: websocket\r\n",
-                    "Connection: Upgrade\r\n",
-                    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
-                    "Sec-WebSocket-Version: 13\r\n",
-                    "Sec-WebSocket-Protocol: onetdns.v1\r\n",
-                    "Authorization: Bearer adm\r\n",
-                    "\r\n"
-                )
-                .as_bytes(),
-            )
-            .expect("write websocket request");
-            let mut header = Vec::new();
-            let mut byte = [0u8; 1];
-            while !header.ends_with(b"\r\n\r\n") {
-                ws.read_exact(&mut byte)
-                    .expect("read websocket response header");
-                header.push(byte[0]);
-            }
-            assert!(header.starts_with(b"HTTP/1.1 101 "));
-
+            let mut ws = open_dashboard(addr);
             let hello = next_text_frame(&mut ws);
             assert!(
                 hello.contains("\"type\":\"hello\",\"replay_gap\":false"),
@@ -809,21 +807,60 @@ mod tests {
     }
 
     #[test]
-    fn websocket_accept_matches_rfc_example() {
-        let mut hasher = Sha1::new();
-        hasher.update(b"dGhlIHNhbXBsZSBub25jZQ==");
-        hasher.update(WEBSOCKET_GUID);
-        assert_eq!(
-            base64_standard(&hasher.finalize()),
-            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-        );
+    /// The dashboard asks for a new sign-in on 1008 and reconnects on any other code.
+    fn the_server_says_why_it_closes_the_dashboard() {
+        let cases: [(fn(&AppState, &AtomicBool), u16, &str); 2] = [
+            (
+                |st, _| {
+                    st.auth
+                        .replace_tokens(vec![SecretString::from("other")], Vec::new());
+                },
+                CLOSE_POLICY_VIOLATION,
+                "토큰이 바뀌면 1008 로 닫아야 한다",
+            ),
+            (
+                |_, drain| drain.store(true, Ordering::Relaxed),
+                CLOSE_GOING_AWAY,
+                "서버가 멈추면 1001 로 닫아야 한다",
+            ),
+        ];
+        for (interrupt, code, expectation) in cases {
+            let st = test_state("adm", "ro");
+            let drain = Arc::new(AtomicBool::new(false));
+            let end = ConnectionEnd {
+                drain: Some(Arc::clone(&drain)),
+                stop: Vec::new(),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+            let addr = listener.local_addr().expect("test listener address");
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (stream, _) = accept_before_deadline(&listener).expect("accept websocket");
+                    let _ = handle_conn_until(stream, &st, &end);
+                });
+                let mut ws = open_dashboard(addr);
+                next_text_frame(&mut ws);
+                interrupt(&st, &drain);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let close = loop {
+                    assert!(Instant::now() < deadline, "{expectation}");
+                    let (opcode, payload) = next_frame(&mut ws);
+                    if opcode == 0x8 {
+                        break payload;
+                    }
+                };
+                assert_eq!(close, code.to_be_bytes(), "{expectation}");
+                drop(ws);
+                server.join().expect("join test server");
+            });
+        }
     }
 
     #[test]
-    fn websocket_bearer_protocol_decodes_base64url() {
+    fn websocket_accept_matches_rfc_example() {
         assert_eq!(
-            String::from_utf8(base64_url_decode("dG9rZW4tMTIz").unwrap()).unwrap(),
-            "token-123"
+            websocket_accept("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
     }
 
