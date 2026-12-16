@@ -3,6 +3,7 @@ use crate::config::ClientConfig;
 use crate::engine::testing::{make_server_cfg, rewrite_messages, run_handshake, test_client};
 use crate::engine::ClientHandshake;
 use crate::kx::KeyExchange;
+use crate::msg::ServerHello;
 use crate::testing::insecure_test_client;
 
 #[test]
@@ -296,4 +297,74 @@ fn quic_engine_server_negotiates_p256_key_exchange() {
             assert!(agreed(&server_hello(&mut server), &p256));
         }
     }
+}
+
+#[test]
+fn quic_engine_server_checks_the_retried_client_hello() {
+    let p256 = KeyExchange::from_seed(SECP256R1, &[0x32; 32]).unwrap();
+    let share = [(SECP256R1, p256.public_bytes())];
+    let original = test_client(&[b"doq"]).take_crypto().remove(0).1;
+    let hello = |shares: &[(u16, Vec<u8>)], cookie: Option<&[u8]>, server_name: &str| {
+        rewrite_messages(&original, &|message| {
+            let mut ch = ClientHello::from_handshake(message).unwrap();
+            for extension in &mut ch.extensions {
+                match extension.ext_type {
+                    EXT_KEY_SHARE => *extension = Extension::key_share_client(shares),
+                    EXT_SUPPORTED_GROUPS => *extension = Extension::supported_groups(&[SECP256R1]),
+                    EXT_SERVER_NAME => *extension = Extension::server_name(server_name),
+                    _ => {}
+                }
+            }
+            if let Some(cookie) = cookie {
+                ch.extensions.push(Extension::cookie(cookie));
+            }
+            *message = ch.to_handshake();
+        })
+    };
+    let new_server = || {
+        ServerHandshake::new(
+            Arc::new(make_server_cfg(vec![b"doq".to_vec()])),
+            b"stp".to_vec(),
+        )
+    };
+    let retried = |second: &dyn Fn(&[u8]) -> Vec<u8>| {
+        let mut server = new_server();
+        server
+            .provide(Level::Initial, &hello(&[], None, "localhost"))
+            .unwrap();
+        let flight = server.take_crypto();
+        let message = HandshakeMsg::parse(&flight[0].1).unwrap().unwrap().0;
+        let cookie = ServerHello::from_handshake(&message)
+            .unwrap()
+            .ext(EXT_COOKIE)
+            .and_then(Extension::as_cookie)
+            .unwrap();
+        server.provide(Level::Initial, &second(&cookie))
+    };
+
+    assert_eq!(
+        retried(&|cookie| hello(&share, Some(cookie), "localhost")),
+        Ok(()),
+        "쿠키를 그대로 돌려준 ClientHello 는 받아야 한다"
+    );
+    assert_eq!(
+        retried(&|_| hello(&share, None, "localhost")),
+        Err(TlsError::MissingExtension),
+        "HelloRetryRequest 뒤의 ClientHello 에 쿠키가 없으면 거절해야 한다"
+    );
+    assert_eq!(
+        retried(&|_| hello(&share, Some(&[7; 32]), "localhost")),
+        Err(TlsError::IllegalParameter),
+        "다른 쿠키를 돌려준 ClientHello 는 거절해야 한다"
+    );
+    assert_eq!(
+        retried(&|cookie| hello(&share, Some(cookie), "other.test")),
+        Err(TlsError::IllegalParameter),
+        "SNI 를 바꾼 ClientHello 는 거절해야 한다"
+    );
+    assert_eq!(
+        new_server().provide(Level::Initial, &hello(&share, Some(&[7; 32]), "localhost")),
+        Err(TlsError::IllegalParameter),
+        "HelloRetryRequest 전에 쿠키를 보낸 ClientHello 는 거절해야 한다"
+    );
 }

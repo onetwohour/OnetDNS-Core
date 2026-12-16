@@ -12,6 +12,9 @@ mod testing;
 pub use client::ClientHandshake;
 pub use server::ServerHandshake;
 
+use crate::handshake::HandshakeMsg;
+use crate::keyschedule::Transcript;
+
 pub const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,6 +43,13 @@ pub struct SecretPair {
     pub level: Level,
     pub client: Secret,
     pub server: Secret,
+}
+
+/// Appends `msg` to `out`, the bytes waiting to go out at one level, and to `transcript`.
+fn send(out: &mut Vec<u8>, transcript: &mut Transcript, msg: &HandshakeMsg) {
+    let start = out.len();
+    msg.encode_into(out);
+    transcript.update(&out[start..]);
 }
 
 #[cfg(test)]

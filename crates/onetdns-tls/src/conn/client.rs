@@ -12,7 +12,10 @@ use super::{
     DOWNGRADE_TLS11, DOWNGRADE_TLS12,
 };
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
-use crate::cert::{certificate_verify_content, CertEntry, CertificateMsg, CertificateVerify};
+use crate::cert::{
+    certificate_message, certificate_verify_content, certificate_verify_message, CertificateMsg,
+    CertificateVerify,
+};
 use crate::config::{client_config_wire_is_valid, ClientConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::keyschedule::{
@@ -484,37 +487,18 @@ impl<'c> Tls13Client<'c> {
             .client_cert
             .as_ref()
             .filter(|cc| crate::cert::tls13_signature_scheme_allowed(cc.sign_scheme, requested));
-        let entries: Vec<CertEntry> = client_cert
-            .map(|cc| {
-                cc.chain
-                    .iter()
-                    .map(|c| CertEntry {
-                        cert_data: c.clone(),
-                        extensions: vec![],
-                    })
-                    .collect()
-            })
+        let chain = client_cert
+            .map(|cc| cc.chain.as_slice())
             .unwrap_or_default();
-        let certificate = CertificateMsg {
-            request_context: vec![],
-            entries,
-        };
-        self.send(
-            s,
-            w,
-            &HandshakeMsg::new(HandshakeType::Certificate, certificate.encode()),
-        )?;
+        self.send(s, w, &certificate_message(chain))?;
         if let Some(cc) = client_cert {
-            let content = certificate_verify_content(&self.transcript.hash(), false);
-            let cv = CertificateVerify {
-                algorithm: cc.sign_scheme,
-                signature: (cc.sign)(&content),
-            };
-            self.send(
-                s,
-                w,
-                &HandshakeMsg::new(HandshakeType::CertificateVerify, cv.encode()),
-            )?;
+            let verify = certificate_verify_message(
+                &self.transcript.hash(),
+                false,
+                cc.sign_scheme,
+                &*cc.sign,
+            );
+            self.send(s, w, &verify)?;
         }
         Ok(())
     }

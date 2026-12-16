@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
-use super::{Level, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
+use super::{send, Level, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
 use crate::cert::{
-    certificate_verify_content, CertEntry, CertificateMsg, CertificateVerify,
-    REQUESTED_SIGNATURE_SCHEMES,
+    certificate_message, certificate_request_message, certificate_verify_content,
+    certificate_verify_message, CertificateMsg, CertificateVerify, REQUESTED_SIGNATURE_SCHEMES,
 };
 use crate::config::{server_config_wire_is_valid, ServerConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
@@ -15,9 +15,10 @@ use crate::keyschedule::{
     finished_key, finished_verify_data, suite_params, Hash, KeySchedule, Transcript,
 };
 use crate::msg::consts::*;
-use crate::msg::{ClientHello, Extension, ServerHello};
+use crate::msg::{ClientHello, Extension};
 use crate::negotiate::{
-    choose_server_key_share, choose_suite, respond_key_exchange, retry_key_share, ServerKeyShare,
+    check_retried_hello, choose_server_key_share, choose_suite, hello_retry_request,
+    retry_key_share, server_hello, ServerKeyShare,
 };
 use crate::sys::{fill_random, now_epoch, random_32};
 use crate::wire::Writer;
@@ -52,6 +53,17 @@ enum SState {
     Done,
 }
 
+/// What a HelloRetryRequest asked for, kept to check the retried hello and go on from it.
+struct HelloRetry {
+    first: ClientHello,
+    cookie: [u8; 32],
+    suite: u16,
+    group: u16,
+    /// The transcript through HelloRetryRequest; the retried hello's binders and transcript
+    /// continue it.
+    prefix: Vec<u8>,
+}
+
 pub struct ServerHandshake {
     /// Shared, so certificates and trust stores are not copied per connection.
     cfg: Arc<ServerConfig>,
@@ -78,13 +90,8 @@ pub struct ServerHandshake {
 
     early_secret_out: Option<Secret>,
 
-    /// Sent with HelloRetryRequest, so the server need not keep state.
-    hrr_cookie: Option<Vec<u8>>,
-    /// Transcript prefix up to the retry.
-    hrr_prefix: Option<Vec<u8>>,
-    hrr_suite: Option<u16>,
-    hrr_group: Option<u16>,
-    hrr_client_hello: Option<ClientHello>,
+    /// Set by HelloRetryRequest until the retried hello arrives.
+    retry: Option<HelloRetry>,
 
     out_initial: Vec<u8>,
     out_handshake: Vec<u8>,
@@ -122,11 +129,7 @@ impl ServerHandshake {
             resumed: false,
             early_accepted: false,
             early_secret_out: None,
-            hrr_cookie: None,
-            hrr_prefix: None,
-            hrr_suite: None,
-            hrr_group: None,
-            hrr_client_hello: None,
+            retry: None,
             out_initial: Vec::new(),
             out_handshake: Vec::new(),
             out_application: Vec::new(),
@@ -162,13 +165,12 @@ impl ServerHandshake {
                     .as_ref()
                     .map_or(0, X509::retained_payload_bytes),
             )
-            .saturating_add(self.hrr_cookie.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(self.hrr_prefix.as_ref().map_or(0, Vec::capacity))
-            .saturating_add(
-                self.hrr_client_hello
-                    .as_ref()
-                    .map_or(0, ClientHello::retained_payload_bytes),
-            )
+            .saturating_add(self.retry.as_ref().map_or(0, |retry| {
+                retry
+                    .first
+                    .retained_payload_bytes()
+                    .saturating_add(retry.prefix.capacity())
+            }))
             .saturating_add(self.out_initial.capacity())
             .saturating_add(self.out_handshake.capacity())
             .saturating_add(self.out_application.capacity())
@@ -320,241 +322,177 @@ impl ServerHandshake {
     /// mismatched ALPN is refused at the first hello. When the client's signature algorithms omit
     /// this side's scheme, the handshake continues with the certificate at hand, as RFC 8446
     /// allows.
-    ///
-    /// NoApplicationProtocol when this side uses ALPN and nothing was agreed; RFC 9001 makes ALPN
-    /// mandatory for QUIC.
-    #[expect(clippy::too_many_lines)]
     fn on_client_hello(&mut self, ch_msg: &HandshakeMsg) -> Result<(), TlsError> {
-        let ch = ClientHello::from_handshake(ch_msg)?;
-        ch.validate_tls13()?;
-        if ch.ext(EXT_QUIC_TRANSPORT_PARAMETERS).is_none() {
-            return Err(TlsError::MissingExtension);
-        }
-        let server_name = ch.ext(EXT_SERVER_NAME).and_then(Extension::as_server_name);
-        if self
-            .server_name
-            .as_ref()
-            .is_some_and(|expected| Some(expected) != server_name.as_ref())
-        {
-            return Err(TlsError::IllegalParameter);
-        }
-        self.server_name = server_name;
-        if let Some(first) = self.hrr_client_hello.take() {
-            if !ch.is_valid_retry_of(&first) {
-                return Err(TlsError::IllegalParameter);
-            }
-        } else if ch.ext(EXT_COOKIE).is_some() {
-            return Err(TlsError::IllegalParameter);
-        }
-        self.peer_tp = ch
-            .ext(EXT_QUIC_TRANSPORT_PARAMETERS)
-            .map(|e| e.data.clone());
-        let negotiated_alpn = ch.select_alpn(&self.cfg.alpn)?;
-        if !self.cfg.alpn.is_empty() && negotiated_alpn.is_none() {
-            return Err(TlsError::NoApplicationProtocol);
-        }
-
-        let (group, client_pub) = match self.hrr_group.take() {
-            Some(group) => {
-                let echoed = ch
-                    .ext(EXT_COOKIE)
-                    .ok_or(TlsError::MissingExtension)?
-                    .as_cookie()
-                    .ok_or(TlsError::Decode)?;
-                if self.hrr_cookie.as_deref() != Some(&echoed[..]) {
-                    return Err(TlsError::IllegalParameter);
-                }
-                (group, retry_key_share(&ch, group)?)
-            }
+        let retry = self.retry.take();
+        let (ch, alpn) = self.read_client_hello(ch_msg, retry.as_ref())?;
+        let (group, client_share) = match &retry {
+            Some(retry) => (retry.group, retry_key_share(&ch, retry.group)?),
             None => match choose_server_key_share(&ch)? {
                 ServerKeyShare::Offered { group, public } => (group, public),
-                ServerKeyShare::Retry(group) => {
-                    let suite =
-                        choose_suite(&ch.cipher_suites).ok_or(TlsError::HandshakeFailure)?;
-                    let (hash, _) = suite_params(suite).ok_or(TlsError::Internal)?;
-                    let cookie = random_32().to_vec();
-                    let mut t = Transcript::new(hash);
-                    t.update(&ch_msg.encode());
-                    t.replace_with_message_hash();
-                    let hrr = ServerHello {
-                        legacy_version: TLS12,
-                        random: crate::msg::HRR_RANDOM,
-                        session_id_echo: ch.session_id.clone(),
-                        cipher_suite: suite,
-                        extensions: vec![
-                            Extension::supported_versions_server(TLS13),
-                            Extension::key_share_hrr(group),
-                            Extension::cookie(&cookie),
-                        ],
-                    };
-                    let hrr_msg = hrr.to_handshake();
-                    self.out_initial.extend_from_slice(&hrr_msg.encode());
-                    t.update(&hrr_msg.encode());
-                    self.hrr_prefix = Some(t.as_bytes().to_vec());
-                    self.hrr_suite = Some(suite);
-                    self.hrr_group = Some(group);
-                    self.hrr_cookie = Some(cookie);
-                    self.hrr_client_hello = Some(ch);
-                    return Ok(());
-                }
+                ServerKeyShare::Retry(group) => return self.send_hello_retry(ch_msg, ch, group),
             },
         };
-
-        self.alpn = negotiated_alpn.clone();
+        let (suite, prefix) = match retry {
+            Some(retry) => (retry.suite, retry.prefix),
+            None => {
+                let suite = choose_suite(&ch.cipher_suites).ok_or(TlsError::HandshakeFailure)?;
+                (suite, Vec::new())
+            }
+        };
+        let (hash, _) = suite_params(suite).ok_or(TlsError::Internal)?;
+        self.alpn = alpn;
         self.client_allows_resumption = ch
             .ext(EXT_PSK_KEY_EXCHANGE_MODES)
             .and_then(Extension::as_psk_modes)
             .is_some_and(|modes| modes.contains(&PSK_DHE_KE));
-
-        let suite = self
-            .hrr_suite
-            .or_else(|| choose_suite(&ch.cipher_suites))
-            .ok_or(TlsError::HandshakeFailure)?;
-        let (hash, _key_len) = suite_params(suite).ok_or(TlsError::Internal)?;
-        let psk = self.try_accept_psk(
-            &ch,
-            ch_msg,
-            suite,
-            &negotiated_alpn,
-            self.hrr_prefix.as_deref().unwrap_or_default(),
-        )?;
+        let psk = self.try_accept_psk(&ch, ch_msg, suite, &self.alpn, &prefix)?;
         let resumed = psk.is_some();
         if !resumed && ch.ext(EXT_SIGNATURE_ALGORITHMS).is_none() {
             return Err(TlsError::MissingExtension);
         }
 
         let mut transcript = Transcript::new(hash);
-        if let Some(prefix) = self.hrr_prefix.take() {
-            transcript.update(&prefix);
-        }
+        transcript.update(&prefix);
         transcript.update(&ch_msg.encode());
-
-        if let Some((state, early_ok)) = &psk {
-            if *early_ok {
-                let ks_early = KeySchedule::new_with_psk(hash, &state.psk);
-                let cets = ks_early.client_early_traffic_secret(&transcript.hash());
-                self.early_secret_out = Some(Secret {
-                    suite,
-                    secret: cets,
-                });
-                self.early_accepted = true;
-            }
-        }
-
-        let (server_share, shared) = respond_key_exchange(group, &client_pub)?;
-        let mut sh_extensions = vec![
-            Extension::supported_versions_server(TLS13),
-            Extension::key_share_server(group, &server_share),
-        ];
-        if resumed {
-            sh_extensions.push(Extension::pre_shared_key_server(0));
-        }
-        let sh = ServerHello {
-            legacy_version: TLS12,
-            random: random_32(),
-            session_id_echo: ch.session_id.clone(),
-            cipher_suite: suite,
-            extensions: sh_extensions,
-        };
-        let sh_msg = sh.to_handshake();
-        self.out_initial.extend_from_slice(&sh_msg.encode());
-        transcript.update(&sh_msg.encode());
-
         let mut ks = match &psk {
-            Some((state, _)) => KeySchedule::new_with_psk(hash, &state.psk),
+            Some((state, early_ok)) => {
+                let ks = KeySchedule::new_with_psk(hash, &state.psk);
+                if *early_ok {
+                    let secret = ks.client_early_traffic_secret(&transcript.hash());
+                    self.early_secret_out = Some(Secret { suite, secret });
+                    self.early_accepted = true;
+                }
+                ks
+            }
             None => KeySchedule::new(hash),
         };
+        let (reply, shared) = server_hello(&ch, suite, group, &client_share, resumed)?;
+        send(&mut self.out_initial, &mut transcript, &reply);
         ks.enter_handshake(&shared);
+        self.hash = hash;
+        self.suite = suite;
+        self.resumed = resumed;
+        self.send_flight(ks, transcript);
+        Ok(())
+    }
+
+    /// Checks the hello, against the first one when it answers HelloRetryRequest, and keeps the
+    /// client's name and transport parameters. Returns it with the agreed ALPN protocol, or
+    /// NoApplicationProtocol when this side uses ALPN and nothing was agreed; RFC 9001 makes ALPN
+    /// mandatory for QUIC.
+    fn read_client_hello(
+        &mut self,
+        ch_msg: &HandshakeMsg,
+        retry: Option<&HelloRetry>,
+    ) -> Result<(ClientHello, Option<Vec<u8>>), TlsError> {
+        let ch = ClientHello::from_handshake(ch_msg)?;
+        ch.validate_tls13()?;
+        if ch.ext(EXT_QUIC_TRANSPORT_PARAMETERS).is_none() {
+            return Err(TlsError::MissingExtension);
+        }
+        match retry {
+            Some(retry) => check_retried_hello(&ch, &retry.first, &retry.cookie)?,
+            None if ch.ext(EXT_COOKIE).is_some() => return Err(TlsError::IllegalParameter),
+            None => {}
+        }
+        self.server_name = ch.ext(EXT_SERVER_NAME).and_then(Extension::as_server_name);
+        self.peer_tp = ch
+            .ext(EXT_QUIC_TRANSPORT_PARAMETERS)
+            .map(|e| e.data.clone());
+        let alpn = ch.select_alpn(&self.cfg.alpn)?;
+        if !self.cfg.alpn.is_empty() && alpn.is_none() {
+            return Err(TlsError::NoApplicationProtocol);
+        }
+        Ok((ch, alpn))
+    }
+
+    /// Asks for a key share in `group` and keeps what the retried hello is checked against.
+    fn send_hello_retry(
+        &mut self,
+        ch_msg: &HandshakeMsg,
+        first: ClientHello,
+        group: u16,
+    ) -> Result<(), TlsError> {
+        let suite = choose_suite(&first.cipher_suites).ok_or(TlsError::HandshakeFailure)?;
+        let (hash, _) = suite_params(suite).ok_or(TlsError::Internal)?;
+        let cookie = random_32();
+        let mut transcript = Transcript::new(hash);
+        transcript.update(&ch_msg.encode());
+        transcript.replace_with_message_hash();
+        let request = hello_retry_request(&first, suite, group, &cookie);
+        send(&mut self.out_initial, &mut transcript, &request);
+        self.retry = Some(HelloRetry {
+            first,
+            cookie,
+            suite,
+            group,
+            prefix: transcript.as_bytes().to_vec(),
+        });
+        Ok(())
+    }
+
+    /// Queues EncryptedExtensions through Finished, and derives the keys that protect them and the
+    /// application keys after them. `ks` has entered the handshake and `transcript` ends at
+    /// ServerHello.
+    fn send_flight(&mut self, mut ks: KeySchedule, mut transcript: Transcript) {
+        let (hash, suite) = (self.hash, self.suite);
         let th = transcript.hash();
-        let chs = ks.client_handshake_traffic_secret(&th);
-        let shs = Zeroizing::new(ks.server_handshake_traffic_secret(&th));
+        let client_secret = ks.client_handshake_traffic_secret(&th);
+        let server_secret = Zeroizing::new(ks.server_handshake_traffic_secret(&th));
         self.pending_secrets.push(SecretPair {
             level: Level::Handshake,
             client: Secret {
                 suite,
-                secret: chs.clone(),
+                secret: client_secret.clone(),
             },
             server: Secret {
                 suite,
-                secret: shs.to_vec(),
+                secret: server_secret.to_vec(),
             },
         });
 
-        let ee = HandshakeMsg::new(
-            HandshakeType::EncryptedExtensions,
-            encrypted_extensions(
-                negotiated_alpn.as_deref(),
-                &self.local_tp,
-                self.early_accepted,
-            ),
-        );
-        self.out_handshake.extend_from_slice(&ee.encode());
-        transcript.update(&ee.encode());
-
-        if !resumed {
-            if self.cfg.client_ca.is_some() {
-                let cr = HandshakeMsg::new(
-                    HandshakeType::CertificateRequest,
-                    crate::cert::CertificateRequestMsg::standard().encode(),
-                );
-                self.out_handshake.extend_from_slice(&cr.encode());
-                transcript.update(&cr.encode());
-            }
-
-            let cert = CertificateMsg {
-                request_context: vec![],
-                entries: self
-                    .cfg
-                    .cert_chain
-                    .iter()
-                    .map(|der| CertEntry {
-                        cert_data: der.clone(),
-                        extensions: vec![],
-                    })
-                    .collect(),
-            };
-            let cert_msg = HandshakeMsg::new(HandshakeType::Certificate, cert.encode());
-            self.out_handshake.extend_from_slice(&cert_msg.encode());
-            transcript.update(&cert_msg.encode());
-
-            let cv_content = certificate_verify_content(&transcript.hash(), true);
-            let cv = CertificateVerify {
-                algorithm: self.cfg.sign_scheme,
-                signature: (self.cfg.sign)(&cv_content),
-            };
-            let cv_msg = HandshakeMsg::new(HandshakeType::CertificateVerify, cv.encode());
-            self.out_handshake.extend_from_slice(&cv_msg.encode());
-            transcript.update(&cv_msg.encode());
+        let request_certificate = !self.resumed && self.cfg.client_ca.is_some();
+        let out = &mut self.out_handshake;
+        let extensions =
+            encrypted_extensions(self.alpn.as_deref(), &self.local_tp, self.early_accepted);
+        let extensions = HandshakeMsg::new(HandshakeType::EncryptedExtensions, extensions);
+        send(out, &mut transcript, &extensions);
+        if request_certificate {
+            send(out, &mut transcript, &certificate_request_message());
         }
-
-        let sfk = Zeroizing::new(finished_key(hash, &shs));
-        let sfin = finished_verify_data(hash, &sfk, &transcript.hash());
-        let fin_msg = HandshakeMsg::new(HandshakeType::Finished, sfin);
-        self.out_handshake.extend_from_slice(&fin_msg.encode());
-        transcript.update(&fin_msg.encode());
+        if !self.resumed {
+            let cfg = &self.cfg;
+            send(out, &mut transcript, &certificate_message(&cfg.cert_chain));
+            let verify =
+                certificate_verify_message(&transcript.hash(), true, cfg.sign_scheme, &*cfg.sign);
+            send(out, &mut transcript, &verify);
+        }
+        let key = Zeroizing::new(finished_key(hash, &server_secret));
+        let finished = finished_verify_data(hash, &key, &transcript.hash());
+        let finished = HandshakeMsg::new(HandshakeType::Finished, finished);
+        send(out, &mut transcript, &finished);
 
         ks.enter_master();
-        let th_after = transcript.hash();
-        let cap = ks.client_application_traffic_secret(&th_after);
-        let sap = ks.server_application_traffic_secret(&th_after);
+        let th = transcript.hash();
         self.pending_secrets.push(SecretPair {
             level: Level::Application,
-            client: Secret { suite, secret: cap },
-            server: Secret { suite, secret: sap },
+            client: Secret {
+                suite,
+                secret: ks.client_application_traffic_secret(&th),
+            },
+            server: Secret {
+                suite,
+                secret: ks.server_application_traffic_secret(&th),
+            },
         });
-
-        self.hash = hash;
-        self.suite = suite;
-        self.resumed = resumed;
-        self.client_hs_secret = chs;
+        self.client_hs_secret = client_secret;
         self.transcript = Some(transcript);
         self.ks = Some(ks);
-        self.state = if !resumed && self.cfg.client_ca.is_some() {
+        self.state = if request_certificate {
             SState::ExpectClientCertificate
         } else {
             SState::ExpectClientFinished
         };
-        Ok(())
     }
 
     fn on_client_certificate(&mut self, msg: &HandshakeMsg) -> Result<(), TlsError> {

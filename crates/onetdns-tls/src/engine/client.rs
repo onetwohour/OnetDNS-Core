@@ -2,10 +2,10 @@
 
 use zeroize::Zeroizing;
 
-use super::{Level, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
+use super::{send, Level, Secret, SecretPair, EXT_QUIC_TRANSPORT_PARAMETERS};
 use crate::cert::{
-    certificate_verify_content, tls13_signature_scheme_allowed, CertEntry, CertificateMsg,
-    CertificateVerify,
+    certificate_message, certificate_verify_content, certificate_verify_message,
+    tls13_signature_scheme_allowed, CertificateMsg, CertificateVerify,
 };
 use crate::config::{client_config_wire_is_valid, ClientConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
@@ -550,42 +550,26 @@ impl ClientHandshake {
                         .client_cert
                         .as_ref()
                         .filter(|cc| tls13_signature_scheme_allowed(cc.sign_scheme, requested));
-                    let entries: Vec<CertEntry> = client_cert
-                        .map(|cc| {
-                            cc.chain
-                                .iter()
-                                .map(|c| CertEntry {
-                                    cert_data: c.clone(),
-                                    extensions: vec![],
-                                })
-                                .collect()
-                        })
+                    let chain = client_cert
+                        .map(|cc| cc.chain.as_slice())
                         .unwrap_or_default();
-                    let cmsg = CertificateMsg {
-                        request_context: vec![],
-                        entries,
-                    };
-                    let cert_hs = HandshakeMsg::new(HandshakeType::Certificate, cmsg.encode());
-                    self.out_handshake.extend_from_slice(&cert_hs.encode());
-                    transcript.update(&cert_hs.encode());
+                    let certificate = certificate_message(chain);
+                    send(&mut self.out_handshake, transcript, &certificate);
                     if let Some(cc) = client_cert {
-                        let content = certificate_verify_content(&transcript.hash(), false);
-                        let cv = CertificateVerify {
-                            algorithm: cc.sign_scheme,
-                            signature: (cc.sign)(&content),
-                        };
-                        let cv_hs =
-                            HandshakeMsg::new(HandshakeType::CertificateVerify, cv.encode());
-                        self.out_handshake.extend_from_slice(&cv_hs.encode());
-                        transcript.update(&cv_hs.encode());
+                        let verify = certificate_verify_message(
+                            &transcript.hash(),
+                            false,
+                            cc.sign_scheme,
+                            &*cc.sign,
+                        );
+                        send(&mut self.out_handshake, transcript, &verify);
                     }
                 }
 
                 let cfk = Zeroizing::new(finished_key(self.hash, &self.client_hs_secret));
                 let cfin = finished_verify_data(self.hash, &cfk, &transcript.hash());
                 let fin_msg = HandshakeMsg::new(HandshakeType::Finished, cfin);
-                self.out_handshake.extend_from_slice(&fin_msg.encode());
-                transcript.update(&fin_msg.encode());
+                send(&mut self.out_handshake, transcript, &fin_msg);
                 let th_client_fin = transcript.hash();
 
                 let ks = self.ks.as_mut().ok_or(TlsError::Internal)?;

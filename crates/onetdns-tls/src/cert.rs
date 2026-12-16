@@ -1,5 +1,6 @@
 //! Certificate and CertificateVerify messages, and signature checks.
 
+use crate::handshake::{HandshakeMsg, HandshakeType};
 use crate::msg::consts;
 use crate::wire::{Reader, Writer};
 use crate::TlsError;
@@ -216,6 +217,44 @@ pub fn certificate_verify_content(transcript_hash: &[u8], server: bool) -> Vec<u
     c.push(0x00);
     c.extend_from_slice(transcript_hash);
     c
+}
+
+/// The CertificateRequest a TLS 1.3 server sends during the handshake.
+pub(crate) fn certificate_request_message() -> HandshakeMsg {
+    let request = CertificateRequestMsg::standard();
+    HandshakeMsg::new(HandshakeType::CertificateRequest, request.encode())
+}
+
+/// A TLS 1.3 Certificate presenting `chain`, leaf first. An empty chain answers a
+/// CertificateRequest without a certificate.
+pub(crate) fn certificate_message(chain: &[Vec<u8>]) -> HandshakeMsg {
+    let entries = chain
+        .iter()
+        .map(|der| CertEntry {
+            cert_data: der.clone(),
+            extensions: Vec::new(),
+        })
+        .collect();
+    let certificate = CertificateMsg {
+        request_context: Vec::new(),
+        entries,
+    };
+    HandshakeMsg::new(HandshakeType::Certificate, certificate.encode())
+}
+
+/// A TLS 1.3 CertificateVerify that signs, with `sign` under `scheme`, the transcript through the
+/// Certificate message.
+pub(crate) fn certificate_verify_message(
+    transcript_hash: &[u8],
+    server: bool,
+    scheme: u16,
+    sign: &dyn Fn(&[u8]) -> Vec<u8>,
+) -> HandshakeMsg {
+    let verify = CertificateVerify {
+        algorithm: scheme,
+        signature: sign(&certificate_verify_content(transcript_hash, server)),
+    };
+    HandshakeMsg::new(HandshakeType::CertificateVerify, verify.encode())
 }
 
 /// Rejects an unknown scheme.

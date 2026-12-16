@@ -1,14 +1,15 @@
 //! TLS 1.3 choices conn and engine make alike: suites, groups, signature schemes, key shares, and
-//! resumption.
+//! resumption, and the server hellos that carry them.
 
 use zeroize::Zeroizing;
 
+use crate::handshake::HandshakeMsg;
 use crate::keyschedule::Hash;
 use crate::kx::KeyExchange;
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::session::TlsSession;
-use crate::sys::fill_random;
+use crate::sys::{fill_random, random_32};
 use crate::TlsError;
 
 /// TLS 1.3 suites in preference order, over TCP and QUIC alike.
@@ -43,17 +44,78 @@ pub(crate) fn new_key_exchange(group: u16) -> Result<KeyExchange, TlsError> {
     KeyExchange::from_seed(group, &*seed).ok_or(TlsError::Internal)
 }
 
-/// The server's TLS 1.3 key share and the shared secret. `IllegalParameter` for a malformed client
-/// share.
-pub(crate) fn respond_key_exchange(
+/// The ServerHello answering `hello` with `suite` and a key share agreed with `client_share`, the
+/// client's share in `group`, and the shared secret. With `resumed` it accepts the client's first
+/// PSK. `IllegalParameter` for a malformed client share.
+pub(crate) fn server_hello(
+    hello: &ClientHello,
+    suite: u16,
     group: u16,
     client_share: &[u8],
-) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), TlsError> {
+    resumed: bool,
+) -> Result<(HandshakeMsg, Zeroizing<Vec<u8>>), TlsError> {
     let mut seed = Zeroizing::new([0u8; crate::kx::SEED_LEN]);
     fill_random(&mut *seed);
     let (share, secret) =
         KeyExchange::respond(group, client_share, &*seed).ok_or(TlsError::IllegalParameter)?;
-    Ok((share, Zeroizing::new(secret)))
+    let mut extensions = vec![
+        Extension::supported_versions_server(TLS13),
+        Extension::key_share_server(group, &share),
+    ];
+    if resumed {
+        extensions.push(Extension::pre_shared_key_server(0));
+    }
+    let reply = ServerHello {
+        legacy_version: TLS12,
+        random: random_32(),
+        session_id_echo: hello.session_id.clone(),
+        cipher_suite: suite,
+        extensions,
+    };
+    Ok((reply.to_handshake(), Zeroizing::new(secret)))
+}
+
+/// Asks the client that sent `hello` for a key share in `group`; the retried hello must echo
+/// `cookie`.
+pub(crate) fn hello_retry_request(
+    hello: &ClientHello,
+    suite: u16,
+    group: u16,
+    cookie: &[u8],
+) -> HandshakeMsg {
+    let request = ServerHello {
+        legacy_version: TLS12,
+        random: crate::msg::HRR_RANDOM,
+        session_id_echo: hello.session_id.clone(),
+        cipher_suite: suite,
+        extensions: vec![
+            Extension::supported_versions_server(TLS13),
+            Extension::key_share_hrr(group),
+            Extension::cookie(cookie),
+        ],
+    };
+    request.to_handshake()
+}
+
+/// RFC 8446 lets the hello retried after HelloRetryRequest differ from `first` only as the retry
+/// asks, and it must echo `cookie`.
+pub(crate) fn check_retried_hello(
+    retried: &ClientHello,
+    first: &ClientHello,
+    cookie: &[u8],
+) -> Result<(), TlsError> {
+    if !retried.is_valid_retry_of(first) {
+        return Err(TlsError::IllegalParameter);
+    }
+    let echoed = retried
+        .ext(EXT_COOKIE)
+        .ok_or(TlsError::MissingExtension)?
+        .as_cookie()
+        .ok_or(TlsError::Decode)?;
+    if echoed != cookie {
+        return Err(TlsError::IllegalParameter);
+    }
+    Ok(())
 }
 
 /// The key shares a client's first hello carries: the hybrid, and X25519 for servers without it.

@@ -11,7 +11,10 @@ use super::{
     scheme_is_ecdsa, Consecutive, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS12,
 };
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
-use crate::cert::{certificate_verify_content, CertEntry, CertificateMsg, CertificateVerify};
+use crate::cert::{
+    certificate_message, certificate_request_message, certificate_verify_content,
+    certificate_verify_message, CertificateMsg, CertificateVerify,
+};
 use crate::config::{server_config_wire_is_valid, ServerConfig};
 use crate::handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 use crate::keyschedule::{
@@ -20,8 +23,8 @@ use crate::keyschedule::{
 use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::negotiate::{
-    choose_server_key_share, choose_suite, new_key_exchange, respond_key_exchange, retry_key_share,
-    ServerKeyShare,
+    check_retried_hello, choose_server_key_share, choose_suite, hello_retry_request,
+    new_key_exchange, retry_key_share, server_hello, ServerKeyShare,
 };
 use crate::sys::{fill_random, now_epoch, random_32};
 use crate::tls12::{self, Tls12RecordCrypto};
@@ -141,36 +144,15 @@ fn retry(
     suite: u16,
     group: u16,
 ) -> Result<(HandshakeMsg, ClientHello), TlsError> {
-    let cookie = random_32().to_vec();
-    let hrr = ServerHello {
-        legacy_version: TLS12,
-        random: crate::msg::HRR_RANDOM,
-        session_id_echo: first.session_id.clone(),
-        cipher_suite: suite,
-        extensions: vec![
-            Extension::supported_versions_server(TLS13),
-            Extension::key_share_hrr(group),
-            Extension::cookie(&cookie),
-        ],
-    };
-    let encoded = hrr.to_handshake().encode();
+    let cookie = random_32();
+    let encoded = hello_retry_request(first, suite, group, &cookie).encode();
     w.send(s, &encoded)?;
     transcript.update(&encoded);
 
     let message = PlainHsReader::new(true).next_at_boundary(s)?;
     let hello = ClientHello::from_handshake(&message)?;
     hello.validate_tls13()?;
-    if !hello.is_valid_retry_of(first) {
-        return Err(TlsError::IllegalParameter);
-    }
-    let echoed = hello
-        .ext(EXT_COOKIE)
-        .ok_or(TlsError::MissingExtension)?
-        .as_cookie()
-        .ok_or(TlsError::Decode)?;
-    if echoed != cookie {
-        return Err(TlsError::IllegalParameter);
-    }
+    check_retried_hello(&hello, first, &cookie)?;
     Ok((message, hello))
 }
 
@@ -228,22 +210,8 @@ impl<'c> Tls13Server<'c> {
         if !resumed && ch.ext(EXT_SIGNATURE_ALGORITHMS).is_none() {
             return Err(TlsError::MissingExtension);
         }
-        let (server_public, shared) = respond_key_exchange(group, &client_public)?;
-        let mut extensions = vec![
-            Extension::supported_versions_server(TLS13),
-            Extension::key_share_server(group, &server_public),
-        ];
-        if resumed {
-            extensions.push(Extension::pre_shared_key_server(0));
-        }
-        let sh = ServerHello {
-            legacy_version: TLS12,
-            random: random_32(),
-            session_id_echo: ch.session_id.clone(),
-            cipher_suite: suite,
-            extensions,
-        };
-        let encoded = sh.to_handshake().encode();
+        let (reply, shared) = server_hello(&ch, suite, group, &client_public, resumed)?;
+        let encoded = reply.encode();
         w.send(s, &encoded)?;
         transcript.update(&encoded);
 
@@ -311,12 +279,7 @@ impl<'c> Tls13Server<'c> {
             &HandshakeMsg::new(HandshakeType::EncryptedExtensions, extensions),
         )?;
         if self.wants_client_certificate() {
-            let request = crate::cert::CertificateRequestMsg::standard().encode();
-            self.send(
-                s,
-                w,
-                &HandshakeMsg::new(HandshakeType::CertificateRequest, request),
-            )?;
+            self.send(s, w, &certificate_request_message())?;
         }
         Ok(())
     }
@@ -328,32 +291,10 @@ impl<'c> Tls13Server<'c> {
         w: &mut HandshakeWrite,
     ) -> Result<(), TlsError> {
         let cfg = self.cfg;
-        let certificate = CertificateMsg {
-            request_context: vec![],
-            entries: cfg
-                .cert_chain
-                .iter()
-                .map(|der| CertEntry {
-                    cert_data: der.clone(),
-                    extensions: vec![],
-                })
-                .collect(),
-        };
-        self.send(
-            s,
-            w,
-            &HandshakeMsg::new(HandshakeType::Certificate, certificate.encode()),
-        )?;
-        let content = certificate_verify_content(&self.transcript.hash(), true);
-        let cv = CertificateVerify {
-            algorithm: cfg.sign_scheme,
-            signature: (cfg.sign)(&content),
-        };
-        self.send(
-            s,
-            w,
-            &HandshakeMsg::new(HandshakeType::CertificateVerify, cv.encode()),
-        )
+        self.send(s, w, &certificate_message(&cfg.cert_chain))?;
+        let verify =
+            certificate_verify_message(&self.transcript.hash(), true, cfg.sign_scheme, &*cfg.sign);
+        self.send(s, w, &verify)
     }
 
     /// After this side's Finished the server writes with application keys, and alerts rejecting
