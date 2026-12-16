@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 
 use crate::frame::{error_code, flags, frame_type, settings, DEFAULT_MAX_FRAME};
 use crate::hpack::{self, Decoder};
-use crate::wire::{read_frame, send_frame, strip_headers, strip_padding};
+use crate::wire::{read_frame, send_frame, strip_headers, strip_padding, Outgoing};
 use crate::{valid_header_field, H2Error};
 
 /// The largest DNS message.
@@ -172,7 +172,9 @@ fn complete_body(body: Vec<u8>, content_length: Option<usize>) -> Result<Vec<u8>
 /// HTTP/2 client for a DoH upstream. `S` provides the transport (TLS); this type handles only
 /// framing and headers.
 pub struct H2Client<S> {
-    stream: S,
+    /// Frames wait here until the client next reads. What an answer leaves queued, such as the
+    /// window update for its last DATA, goes out with the next request.
+    out: Outgoing<S>,
 
     dec: Decoder,
 
@@ -190,9 +192,9 @@ impl<S: Read + Write> H2Client<S> {
     /// Sends the preface and initial SETTINGS. Server push is disabled: this client does not handle
     /// it, and a push it did not disable is a protocol error that drops the connection. The header
     /// list cap is advertised too, so the peer does not send oversized headers.
-    pub fn connect(mut stream: S) -> Result<Self, H2Error> {
-        stream
-            .write_all(crate::frame::PREFACE)
+    pub fn connect(stream: S) -> Result<Self, H2Error> {
+        let mut out = Outgoing::new(stream);
+        out.write_all(crate::frame::PREFACE)
             .map_err(|_| H2Error::Io)?;
 
         let mut settings_payload = Vec::with_capacity(12);
@@ -200,9 +202,10 @@ impl<S: Read + Write> H2Client<S> {
         settings_payload.extend_from_slice(&0u32.to_be_bytes());
         settings_payload.extend_from_slice(&settings::MAX_HEADER_LIST_SIZE.to_be_bytes());
         settings_payload.extend_from_slice(&(MAX_RESPONSE_HEADERS as u32).to_be_bytes());
-        send_frame(&mut stream, frame_type::SETTINGS, 0, 0, &settings_payload)?;
+        send_frame(&mut out, frame_type::SETTINGS, 0, 0, &settings_payload)?;
+        out.send()?;
         Ok(H2Client {
-            stream,
+            out,
             dec: Decoder::new(4096),
             next_id: 1,
             peer_settings_seen: false,
@@ -211,7 +214,7 @@ impl<S: Read + Write> H2Client<S> {
     }
 
     pub fn stream_mut(&mut self) -> &mut S {
-        &mut self.stream
+        self.out.stream()
     }
 
     pub fn query(
@@ -291,7 +294,7 @@ impl<S: Read + Write> H2Client<S> {
         let block = hpack::encode_response(&headers);
         let end = if body.is_some() { 0 } else { flags::END_STREAM };
         send_frame(
-            &mut self.stream,
+            &mut self.out,
             frame_type::HEADERS,
             flags::END_HEADERS | end,
             sid,
@@ -300,13 +303,7 @@ impl<S: Read + Write> H2Client<S> {
 
         match body {
             None => {}
-            Some([]) => send_frame(
-                &mut self.stream,
-                frame_type::DATA,
-                flags::END_STREAM,
-                sid,
-                &[],
-            )?,
+            Some([]) => send_frame(&mut self.out, frame_type::DATA, flags::END_STREAM, sid, &[])?,
             Some(body) => {
                 const INITIAL_CONNECTION_WINDOW: usize = 65_535;
                 if body.len() > INITIAL_CONNECTION_WINDOW {
@@ -319,13 +316,13 @@ impl<S: Read + Write> H2Client<S> {
                     } else {
                         0
                     };
-                    send_frame(&mut self.stream, frame_type::DATA, fl, sid, chunk)?;
+                    send_frame(&mut self.out, frame_type::DATA, fl, sid, chunk)?;
                 }
             }
         }
         let ping_token = u64::from(sid).to_be_bytes();
         if probe {
-            send_frame(&mut self.stream, frame_type::PING, 0, 0, &ping_token)?;
+            send_frame(&mut self.out, frame_type::PING, 0, 0, &ping_token)?;
         }
 
         self.read_response(sid, ping_token, payload, on_alive)
@@ -361,36 +358,25 @@ impl<S: Read + Write> H2Client<S> {
             .filter(|increment| *increment <= 0x7fff_ffff)
             .ok_or(H2Error::Protocol)?
             .to_be_bytes();
-        send_frame(
-            &mut self.stream,
-            frame_type::WINDOW_UPDATE,
-            0,
-            0,
-            &increment,
-        )?;
+        send_frame(&mut self.out, frame_type::WINDOW_UPDATE, 0, 0, &increment)?;
         if stream_open {
-            send_frame(
-                &mut self.stream,
-                frame_type::WINDOW_UPDATE,
-                0,
-                sid,
-                &increment,
-            )?;
+            send_frame(&mut self.out, frame_type::WINDOW_UPDATE, 0, sid, &increment)?;
         }
         Ok(())
     }
 
-    /// Resets a stream whose body will not be read, and remembers it. Without the reset the server
-    /// keeps sending a body nobody reads, and once the stream window fills it holds the stream
-    /// open, taking a concurrent-stream slot.
+    /// Resets a stream whose body will not be read, and remembers it. The reset goes out at once,
+    /// not with the next request: until it arrives the server keeps sending a body nobody reads, and
+    /// once the stream window fills it holds the stream open, taking a concurrent-stream slot.
     fn cancel(&mut self, sid: u32) -> Result<(), H2Error> {
         send_frame(
-            &mut self.stream,
+            &mut self.out,
             frame_type::RST_STREAM,
             0,
             sid,
             &error_code::CANCEL.to_be_bytes(),
         )?;
+        self.out.send()?;
         if self.cancelled.len() == MAX_CANCELLED_STREAMS {
             self.cancelled.remove(0);
         }
@@ -419,7 +405,8 @@ impl<S: Read + Write> H2Client<S> {
         let mut content_length: Option<usize> = None;
         let mut on_alive = Some(on_alive);
         loop {
-            let (h, payload) = read_frame(&mut self.stream)?;
+            self.out.send()?;
+            let (h, payload) = read_frame(self.out.stream())?;
 
             let fresh = (h.stream_id == sid
                 && matches!(h.frame_type, frame_type::HEADERS | frame_type::DATA))
@@ -428,7 +415,7 @@ impl<S: Read + Write> H2Client<S> {
                     && payload == ping_token);
             if fresh {
                 if let Some(alive) = on_alive.take() {
-                    alive(&mut self.stream);
+                    alive(self.out.stream());
                 }
             }
             if !self.peer_settings_seen {
@@ -457,7 +444,7 @@ impl<S: Read + Write> H2Client<S> {
                             _ => {}
                         }
                     }
-                    send_frame(&mut self.stream, frame_type::SETTINGS, flags::ACK, 0, &[])?;
+                    send_frame(&mut self.out, frame_type::SETTINGS, flags::ACK, 0, &[])?;
                 }
                 frame_type::SETTINGS if h.stream_id != 0 || !payload.is_empty() => {
                     return Err(H2Error::Protocol)
@@ -467,7 +454,7 @@ impl<S: Read + Write> H2Client<S> {
                     if h.stream_id != 0 || payload.len() != 8 {
                         return Err(H2Error::Protocol);
                     }
-                    send_frame(&mut self.stream, frame_type::PING, flags::ACK, 0, &payload)?;
+                    send_frame(&mut self.out, frame_type::PING, flags::ACK, 0, &payload)?;
                 }
                 frame_type::PING if h.stream_id != 0 || payload.len() != 8 => {
                     return Err(H2Error::Protocol)
@@ -599,7 +586,7 @@ impl<S: Read + Write> H2Client<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::FrameHeader;
+    use crate::frame::{FrameHeader, FRAME_HEADER_LEN};
     use crate::serve_doh;
     use crate::testutil::{deadline_accept, deadline_connect};
     use std::net::{TcpListener, TcpStream};
@@ -1107,9 +1094,8 @@ mod tests {
             .map(|(_, payload)| u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize)
             .sum();
         assert_eq!(
-            returned,
-            page_len + b"answer".len(),
-            "받은 본문만큼 연결 윈도우를 돌려주지 않았습니다"
+            returned, page_len,
+            "버린 본문만큼 연결 윈도우를 돌려주지 않았습니다"
         );
     }
 
@@ -1179,10 +1165,10 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Reads what the server sends from a script and keeps what the client writes.
+    /// Reads what the server sends from a script and keeps each write the client makes apart.
     struct Scripted {
         from_server: std::io::Cursor<Vec<u8>>,
-        to_server: Vec<u8>,
+        to_server: Vec<Vec<u8>>,
     }
 
     impl Read for Scripted {
@@ -1193,7 +1179,8 @@ mod tests {
 
     impl Write for Scripted {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.to_server.write(buf)
+            self.to_server.push(buf.to_vec());
+            Ok(buf.len())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
@@ -1218,6 +1205,89 @@ mod tests {
         let mut payload = last_stream.to_be_bytes().to_vec();
         payload.extend_from_slice(&error_code::NO_ERROR.to_be_bytes());
         payload
+    }
+
+    /// The frames in one write, as header and payload.
+    fn frames_in(mut write: &[u8]) -> Vec<(FrameHeader, &[u8])> {
+        let mut frames = Vec::new();
+        while let Some(header) = FrameHeader::parse(write) {
+            let (frame, rest) = write.split_at(FRAME_HEADER_LEN + header.length as usize);
+            frames.push((header, &frame[FRAME_HEADER_LEN..]));
+            write = rest;
+        }
+        frames
+    }
+
+    fn frame_types(write: &[u8]) -> Vec<u8> {
+        frames_in(write)
+            .iter()
+            .map(|(header, _)| header.frame_type)
+            .collect()
+    }
+
+    #[test]
+    /// Each write is a TLS record and a system call. A request leaves in one write, and the window
+    /// update for the last DATA of an answer waits for the next request instead of taking a write
+    /// of its own before the answer comes back.
+    fn a_request_leaves_in_one_write_with_the_window_it_owes() {
+        let head = hpack::encode_response(&[
+            (":status", "200"),
+            ("content-type", "application/dns-message"),
+        ]);
+        let mut client = scripted_client(&[
+            (frame_type::HEADERS, flags::END_HEADERS, 1, &head),
+            (frame_type::DATA, flags::END_STREAM, 1, b"answer"),
+            (frame_type::HEADERS, flags::END_HEADERS, 3, &head),
+            (frame_type::DATA, flags::END_STREAM, 3, b"answer"),
+        ]);
+        for _ in 0..2 {
+            let answered = client.query_probed("dns.test", "/dns-query", b"query", |_| {});
+            assert!(
+                matches!(&answered, Ok(body) if body == b"answer"),
+                "{answered:?}"
+            );
+        }
+        let writes = &client.stream_mut().to_server;
+        let (preface, settings) = writes[0].split_at(crate::frame::PREFACE.len());
+        assert_eq!(preface, crate::frame::PREFACE);
+        assert_eq!(
+            frame_types(settings),
+            [frame_type::SETTINGS],
+            "연결 서문과 SETTINGS 는 한 번에 나가야 합니다"
+        );
+        assert_eq!(
+            writes[1..]
+                .iter()
+                .map(|w| frame_types(w))
+                .collect::<Vec<_>>(),
+            [
+                vec![frame_type::HEADERS, frame_type::DATA, frame_type::PING],
+                vec![frame_type::SETTINGS],
+                vec![
+                    frame_type::WINDOW_UPDATE,
+                    frame_type::HEADERS,
+                    frame_type::DATA,
+                    frame_type::PING,
+                ],
+            ]
+        );
+        let (window, increment) = frames_in(&writes[3])[0];
+        assert_eq!(
+            (window.stream_id, increment),
+            (0, &6u32.to_be_bytes()[..]),
+            "앞 답의 본문만큼 연결 윈도우를 다음 요청과 함께 돌려줘야 합니다"
+        );
+    }
+
+    #[test]
+    /// Until the reset arrives the server keeps sending a body nobody reads.
+    fn a_reset_does_not_wait_for_the_next_request() {
+        let head = hpack::encode_response(&[(":status", "404")]);
+        let mut client = scripted_client(&[(frame_type::HEADERS, flags::END_HEADERS, 1, &head)]);
+        let refused = client.query("dns.test", "/dns-query", b"query");
+        assert!(matches!(refused, Err(H2Error::BadStatus(_))), "{refused:?}");
+        let last = client.stream_mut().to_server.last().unwrap();
+        assert_eq!(frame_types(last), [frame_type::RST_STREAM]);
     }
 
     #[test]
@@ -1287,8 +1357,8 @@ mod tests {
     #[test]
     /// Left on, the peer fills resources this client never uses.
     fn client_preface_disables_unsupported_server_push() {
-        let client = H2Client::connect(std::io::Cursor::new(Vec::new())).unwrap();
-        let bytes = client.stream.into_inner();
+        let mut client = H2Client::connect(std::io::Cursor::new(Vec::new())).unwrap();
+        let bytes = client.stream_mut().get_ref().clone();
         assert_eq!(&bytes[..crate::frame::PREFACE.len()], crate::frame::PREFACE);
         let mut frame = std::io::Cursor::new(&bytes[crate::frame::PREFACE.len()..]);
         let (header, payload) = read_frame(&mut frame).unwrap();
