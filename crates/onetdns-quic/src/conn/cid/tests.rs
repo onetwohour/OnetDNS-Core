@@ -111,13 +111,13 @@ fn unacknowledged_path_challenges_queue_one_response() {
         while server.next_datagram().is_some() {}
     }
     assert_eq!(
-        server.out_frames_app.len(),
+        server.out_limits.len(),
         1,
         "보내지 못한 PATH_RESPONSE 가 쌓였습니다"
     );
     assert_eq!(
-        server.out_frames_app[0],
-        Frame::PathResponse(newest),
+        server.out_limits.iter().next(),
+        Some(&Frame::PathResponse(newest)),
         "가장 최근 도전에 답해야 합니다"
     );
 }

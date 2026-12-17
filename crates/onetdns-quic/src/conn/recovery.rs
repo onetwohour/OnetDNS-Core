@@ -2,25 +2,13 @@
 
 use super::error::QuicError;
 use super::limits::{MAX_DATAGRAM, MAX_PACKET_PAYLOAD};
+use super::queue::SentPacket;
 use super::{Connection, APP, HANDSHAKE, INITIAL};
 use crate::frame::Frame;
 
 /// Packets a PTO may send beyond the congestion window, the two RFC 9002 allows: one lost datagram
 /// need not wait for the next PTO, and the overshoot stays bounded.
 const PROBE_PACKETS: u8 = 2;
-
-/// Kept until acknowledged or declared lost.
-pub(super) struct SentPacket {
-    pn: u64,
-    time_ms: u64,
-    ack_eliciting: bool,
-
-    /// Counted as bytes in flight.
-    pub(super) size: u64,
-
-    /// Resent if the packet is lost.
-    pub(super) frames: Vec<Frame>,
-}
 
 impl Connection {
     pub(super) fn track_sent(
@@ -40,7 +28,6 @@ impl Connection {
         self.spaces[space].sent.push(SentPacket {
             pn,
             time_ms: self.now_ms,
-            ack_eliciting,
             size,
             frames,
         });
@@ -59,37 +46,27 @@ impl Connection {
         }
         let acked = ack_ranges(largest, first_range, ranges).ok_or(QuicError::FrameEncoding)?;
         let now = self.now_ms;
+        let recovery_start = self.recovery_start_ms;
+        let retiring = &mut self.retiring_peer_cids;
         let mut newly_largest_time: Option<u64> = None;
         let mut acked_bytes = 0u64;
         let mut congestion_acked_bytes = 0u64;
-        let sent = std::mem::take(&mut self.spaces[space].sent);
-        let mut remaining = Vec::with_capacity(sent.len());
-        for sp in sent {
-            let range = acked
-                .get(acked.partition_point(|&(lo, _)| lo > sp.pn))
-                .copied();
-            if range.is_some_and(|(lo, hi)| (lo..=hi).contains(&sp.pn)) {
-                for frame_value in &sp.frames {
+        for &(low, high) in &acked {
+            self.spaces[space].sent.remove_range(low, high, |packet| {
+                for frame_value in &packet.frames {
                     if let Frame::RetireConnectionId(sequence) = frame_value {
-                        self.retiring_peer_cids
-                            .retain(|retiring| retiring != sequence);
+                        retiring.retain(|retiring| retiring != sequence);
                     }
                 }
-                acked_bytes += sp.size;
-                if self
-                    .recovery_start_ms
-                    .is_none_or(|recovery_start| sp.time_ms > recovery_start)
-                {
-                    congestion_acked_bytes += sp.size;
+                acked_bytes += packet.size;
+                if recovery_start.is_none_or(|start| packet.time_ms > start) {
+                    congestion_acked_bytes += packet.size;
                 }
-                if sp.pn == largest && sp.ack_eliciting {
-                    newly_largest_time = Some(sp.time_ms);
+                if packet.pn == largest {
+                    newly_largest_time = Some(packet.time_ms);
                 }
-            } else {
-                remaining.push(sp);
-            }
+            });
         }
-        self.spaces[space].sent = remaining;
         let state = &mut self.spaces[space];
         let largest_advanced = state.largest_acked.is_none_or(|prev| largest > prev);
         state.largest_acked = Some(
@@ -138,39 +115,34 @@ impl Connection {
         };
         let now = self.now_ms;
         let loss_delay = (self.srtt_ms.max(self.latest_rtt_ms) * 9 / 8).max(1);
-        let sent = std::mem::take(&mut self.spaces[space].sent);
-        let mut remaining = Vec::with_capacity(sent.len());
-        let mut lost_frames = Vec::new();
+        let state = &mut self.spaces[space];
+        let rtx = &mut state.rtx;
         let mut lost_bytes = 0u64;
-        let mut newest_lost_time = None;
-        let mut loss_time: Option<u64> = None;
-        for sp in sent {
-            if sp.pn > largest_acked {
-                remaining.push(sp);
-                continue;
-            }
-            let lost_by_pn = sp.pn + PACKET_THRESHOLD <= largest_acked;
-            let lost_by_time = now.saturating_sub(sp.time_ms) >= loss_delay;
-            if lost_by_pn || lost_by_time {
-                lost_bytes += sp.size;
+        let mut newest_lost_time: Option<u64> = None;
+        state.sent.remove_lost(
+            largest_acked,
+            |packet| {
+                packet.pn + PACKET_THRESHOLD <= largest_acked
+                    || now.saturating_sub(packet.time_ms) >= loss_delay
+            },
+            |packet| {
+                lost_bytes += packet.size;
                 newest_lost_time =
-                    Some(newest_lost_time.map_or(sp.time_ms, |t: u64| t.max(sp.time_ms)));
-                lost_frames.extend(sp.frames);
-            } else {
-                let due = sp.time_ms.saturating_add(loss_delay);
-                loss_time = Some(loss_time.map_or(due, |t| t.min(due)));
-                remaining.push(sp);
-            }
-        }
-        self.spaces[space].sent = remaining;
-        self.spaces[space].loss_time_ms = loss_time;
+                    Some(newest_lost_time.map_or(packet.time_ms, |t| t.max(packet.time_ms)));
+                rtx.extend(packet.frames);
+            },
+        );
+        state.loss_time_ms = state
+            .sent
+            .up_to(largest_acked)
+            .map(|packet| packet.time_ms.saturating_add(loss_delay))
+            .min();
         // Packets without frames still count in flight: PING-only ones, or those whose frames a PTO
         // already moved. Filtering by frames would never subtract their size, and the congestion
         // window would stay shut.
         if lost_bytes == 0 {
             return;
         }
-        self.spaces[space].rtx.extend(lost_frames);
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(lost_bytes);
         if newest_lost_time.is_some_and(|lost_time| {
             self.recovery_start_ms
@@ -206,24 +178,26 @@ impl Connection {
     /// PTO with the interval doubling each time, and data whose copies keep getting lost would
     /// never arrive; moving everything would resend the whole window on one lost tail. Loss
     /// detection handles the rest once a probe is acknowledged. The original packets stay for
-    /// acknowledgment and RTT; only their frames move. With nothing to resend, a PING goes out.
+    /// acknowledgment and RTT; only their frames move, less those of streams the peer stopped. With
+    /// nothing to resend, a PING goes out.
     fn queue_probe(&mut self, space: usize) {
+        let stopped = &self.stopped_send_ranges;
         let state = &mut self.spaces[space];
         let mut budget = usize::from(PROBE_PACKETS) * MAX_PACKET_PAYLOAD;
         let mut requeued = false;
-        for packet in state
-            .sent
-            .iter_mut()
-            .filter(|packet| !packet.frames.is_empty())
-        {
-            let size = usize::try_from(packet.size).unwrap_or(usize::MAX);
-            if requeued && size > budget {
-                break;
-            }
-            budget = budget.saturating_sub(size);
-            state.rtx.extend(std::mem::take(&mut packet.frames));
-            requeued = true;
-        }
+        state.sent.requeue_oldest(
+            &mut state.rtx,
+            |size| {
+                let size = usize::try_from(size).unwrap_or(usize::MAX);
+                if requeued && size > budget {
+                    return false;
+                }
+                budget = budget.saturating_sub(size);
+                requeued = true;
+                true
+            },
+            |frame| !stopped.has_stream_of(frame),
+        );
         if state.rtx.is_empty() {
             state.rtx.push(Frame::Ping);
         }

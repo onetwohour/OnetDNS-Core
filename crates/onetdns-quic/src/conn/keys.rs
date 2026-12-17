@@ -230,11 +230,9 @@ impl Connection {
     /// ahead of the application PTO.
     pub(super) fn discard_space(&mut self, space: usize) {
         let dropped = std::mem::take(&mut self.spaces[space]);
-        let in_flight = dropped
-            .sent
-            .iter()
-            .fold(0u64, |sum, packet| sum.saturating_add(packet.size));
-        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(in_flight);
+        self.bytes_in_flight = self
+            .bytes_in_flight
+            .saturating_sub(dropped.sent.in_flight());
         self.spaces[space].discarded = true;
         self.pto_count = 0;
     }

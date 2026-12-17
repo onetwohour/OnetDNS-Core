@@ -373,7 +373,10 @@ fn zero_rtt_carries_connection_id_and_path_challenge_frames() {
         Ok(())
     );
     assert_eq!(peer_sequences(&server), [0, 1]);
-    assert!(server.out_frames_app.contains(&Frame::PathResponse([7; 8])));
+    assert!(server
+        .out_limits
+        .iter()
+        .any(|frame| *frame == Frame::PathResponse([7; 8])));
 
     let retire = encode_frames(&[Frame::RetireConnectionId(0)]);
     assert_eq!(

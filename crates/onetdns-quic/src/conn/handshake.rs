@@ -47,12 +47,7 @@ impl Connection {
         // control. Packet numbers are the exception: RFC 9000 forbids reusing them in any space,
         // and 0-RTT keys survive a Retry, so reusing a number would protect different content with
         // the same nonce.
-        let abandoned: u64 = self.spaces[INITIAL]
-            .sent
-            .iter()
-            .chain(&self.spaces[APP].sent)
-            .map(|sent| sent.size)
-            .sum();
+        let abandoned = self.spaces[INITIAL].sent.in_flight() + self.spaces[APP].sent.in_flight();
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(abandoned);
         self.pto_count = 0;
         self.spaces[INITIAL] = SpaceState {
@@ -219,8 +214,7 @@ impl Connection {
             self.client_auth_identity = client_identity.map(Arc::from);
             if self.local_max_data < MAX_CONNECTION_REASSEMBLY {
                 self.local_max_data = MAX_CONNECTION_REASSEMBLY;
-                self.out_frames_app
-                    .push(Frame::MaxData(self.local_max_data));
+                self.queue_superseding(Frame::MaxData(self.local_max_data));
             }
 
             if self.role == Role::Server {
@@ -236,17 +230,14 @@ impl Connection {
             }
             if self.role == Role::Client {
                 if self.early_sent && !early_accepted {
-                    let sent = std::mem::take(&mut self.spaces[APP].sent);
-                    for sp in &sent {
-                        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(sp.size);
-                    }
+                    let rejected = std::mem::take(&mut self.spaces[APP].sent);
+                    self.bytes_in_flight =
+                        self.bytes_in_flight.saturating_sub(rejected.in_flight());
                     self.spaces[APP].rtx.clear();
                     self.out_frames_early.clear();
-                    let backup = std::mem::take(&mut self.early_backup);
-                    self.out_frames_app.extend(backup);
+                    self.out_frames_app.append(&mut self.early_backup);
                 } else {
-                    let rest = std::mem::take(&mut self.out_frames_early);
-                    self.out_frames_app.extend(rest);
+                    self.out_frames_app.append(&mut self.out_frames_early);
                     self.early_backup.clear();
                 }
                 self.early_send_keys = None;

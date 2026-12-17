@@ -7,6 +7,7 @@ use super::limits::{
     MAX_CONNECTION_REASSEMBLY, MAX_CONNECTION_SEND_BUFFER, MAX_FLOW_CONTROL, MAX_PENDING_SEND_OPS,
     MAX_STREAMS_HARD, MAX_STREAM_REASSEMBLY, STREAM_FRAME_CHUNK,
 };
+use super::queue::PendingStreamSend;
 use super::reassembly::Reasm;
 use super::{Connection, Role};
 use crate::frame::Frame;
@@ -21,17 +22,6 @@ pub(super) struct StreamRecv {
     highest_offset: u64,
     /// Bytes the caller has taken.
     app_consumed: u64,
-}
-
-/// Waits for the window to open.
-pub(super) struct PendingStreamSend {
-    id: u64,
-    offset: u64,
-    pub(super) data: Vec<u8>,
-    cursor: usize,
-    fin: bool,
-    /// Times this piece went into a packet.
-    copies: usize,
 }
 
 impl Connection {
@@ -49,7 +39,7 @@ impl Connection {
 
         if initiated_by_peer {
             self.check_peer_stream_limit(id)?;
-        } else if unidirectional || !stream_range_contains(&self.opened_send_ranges, id) {
+        } else if unidirectional || !self.opened_send_ranges.contains(id) {
             return Err(QuicError::StreamState);
         }
 
@@ -83,11 +73,11 @@ impl Connection {
     }
 
     pub(super) fn recv_stream_closed(&self, id: u64) -> bool {
-        stream_range_contains(&self.closed_recv_ranges, id)
+        self.closed_recv_ranges.contains(id)
     }
 
     fn mark_recv_stream_closed(&mut self, id: u64) {
-        mark_stream_range(&mut self.closed_recv_ranges, id);
+        self.closed_recv_ranges.insert(id);
     }
 
     fn ensure_recv_stream_credit(&mut self, id: u64, initial_limit: u64) {
@@ -158,29 +148,17 @@ impl Connection {
         Ok(())
     }
 
-    /// Drops pending sends and answers with RESET_STREAM, even for a peer stream that has carried
-    /// no data yet.
+    /// Answers with RESET_STREAM, even for a peer stream that has carried no data yet. The
+    /// stream's data still pending, queued or in flight is dropped when it is next scheduled, sent
+    /// or resent, so a packet full of STOP_SENDING frames walks none of it.
     pub(super) fn on_stop_sending(&mut self, id: u64, error_code: u64) -> Result<(), QuicError> {
         self.check_send_stream_frame(id)?;
-        if stream_range_contains(&self.stopped_send_ranges, id)
-            || stream_range_contains(&self.closed_send_ranges, id)
-        {
+        if self.stopped_send_ranges.contains(id) || self.closed_send_ranges.contains(id) {
             return Ok(());
         }
         let final_size = self.send_offsets.remove(&id).unwrap_or(0);
-        let remove_stream = |frame: &Frame| !matches!(frame, Frame::Stream { id: stream_id, .. } if *stream_id == id);
-        self.pending_stream_sends.retain(|pending| pending.id != id);
-        self.out_frames_app.retain(remove_stream);
-        self.out_frames_early.retain(remove_stream);
-        self.early_backup.retain(remove_stream);
-        for space in &mut self.spaces {
-            space.rtx.retain(remove_stream);
-            for packet in &mut space.sent {
-                packet.frames.retain(remove_stream);
-            }
-        }
         self.peer_stream_max.remove(&id);
-        mark_stream_range(&mut self.stopped_send_ranges, id);
+        self.stopped_send_ranges.insert(id);
         self.out_frames_app.push(Frame::ResetStream {
             id,
             error_code,
@@ -201,7 +179,7 @@ impl Connection {
             Role::Server => 1u64,
         };
         if id & 0x01 == local_initiator {
-            if stream_range_contains(&self.opened_send_ranges, id) {
+            if self.opened_send_ranges.contains(id) {
                 return Ok(());
             }
             return Err(QuicError::StreamState);
@@ -215,9 +193,7 @@ impl Connection {
     /// Retries sends blocked on the window.
     pub(super) fn on_max_stream_data(&mut self, id: u64, max: u64) -> Result<(), QuicError> {
         self.check_send_stream_frame(id)?;
-        if stream_range_contains(&self.closed_send_ranges, id)
-            || stream_range_contains(&self.stopped_send_ranges, id)
-        {
+        if self.closed_send_ranges.contains(id) || self.stopped_send_ranges.contains(id) {
             return Ok(());
         }
         if !self.peer_stream_max.contains_key(&id) && self.peer_stream_max.len() >= MAX_STREAMS_HARD
@@ -382,39 +358,17 @@ impl Connection {
         });
     }
 
-    fn buffered_stream_send_bytes(&self) -> usize {
-        fn frame_bytes(frame: &Frame) -> usize {
-            match frame {
-                Frame::Stream { data, .. } => data.len(),
-                _ => 0,
-            }
-        }
-
-        let framed = self
-            .out_frames_app
-            .iter()
-            .chain(&self.out_frames_early)
-            .chain(&self.early_backup)
-            .chain(self.spaces.iter().flat_map(|space| space.rtx.iter()))
-            .chain(
-                self.spaces
-                    .iter()
-                    .flat_map(|space| space.sent.iter())
-                    .flat_map(|packet| packet.frames.iter()),
-            )
-            .map(frame_bytes)
-            .sum::<usize>();
-        self.pending_stream_sends
-            .iter()
-            .fold(framed, |total, pending| {
-                total.saturating_add(
-                    pending
-                        .data
-                        .len()
-                        .saturating_sub(pending.cursor)
-                        .saturating_mul(pending.copies),
-                )
-            })
+    /// What the send limit counts: everything the send side holds until acknowledged, and the
+    /// frames pending data will still become.
+    fn send_buffered_bytes(&self) -> usize {
+        self.spaces.iter().fold(
+            self.pending_stream_sends.charged_bytes()
+                + self.out_frames_app.charged_bytes()
+                + self.out_limits.charged_bytes()
+                + self.out_frames_early.charged_bytes()
+                + self.early_backup.charged_bytes(),
+            |total, space| total + space.rtx.charged_bytes() + space.sent.charged_bytes(),
+        )
     }
 
     pub fn take_readable(&mut self) -> Vec<(u64, Vec<u8>, bool)> {
@@ -564,6 +518,9 @@ impl Connection {
     }
 
     fn schedule_one_pending(&mut self, pending: &mut PendingStreamSend) -> (bool, bool) {
+        if self.stopped_send_ranges.contains(pending.id) {
+            return (false, true);
+        }
         let Ok((initiated_locally, unidirectional, initial_stream_limit)) =
             self.send_stream_properties(pending.id)
         else {
@@ -611,7 +568,7 @@ impl Connection {
         let end_cursor = pending.cursor + send_len;
         let done = end_cursor == pending.data.len();
         let fin = done && pending.fin;
-        mark_stream_range(&mut self.opened_send_ranges, pending.id);
+        self.opened_send_ranges.insert(pending.id);
         self.queue_app_frame(Frame::Stream {
             id: pending.id,
             offset,
@@ -623,7 +580,7 @@ impl Connection {
         if done && pending.fin {
             self.send_offsets.remove(&pending.id);
             self.peer_stream_max.remove(&pending.id);
-            mark_stream_range(&mut self.closed_send_ranges, pending.id);
+            self.closed_send_ranges.insert(pending.id);
         }
         (true, done)
     }
@@ -676,9 +633,9 @@ impl Connection {
         if data.len() > MAX_STREAM_REASSEMBLY as usize {
             return Err(QuicError::FlowControl);
         }
-        if stream_range_contains(&self.stopped_send_ranges, id)
-            || stream_range_contains(&self.closed_send_ranges, id)
-            || stream_range_contains(&self.sealed_send_ranges, id)
+        if self.stopped_send_ranges.contains(id)
+            || self.closed_send_ranges.contains(id)
+            || self.sealed_send_ranges.contains(id)
         {
             return Err(QuicError::StreamClosed);
         }
@@ -687,29 +644,28 @@ impl Connection {
         } else {
             1
         };
-        let additional = data.len().saturating_mul(copies);
-        if self.pending_stream_sends.len() >= MAX_PENDING_SEND_OPS
-            || self.buffered_stream_send_bytes().saturating_add(additional)
-                > MAX_CONNECTION_SEND_BUFFER
-        {
-            return Err(QuicError::FlowControl);
-        }
         let offset = *self.send_offsets.get(&id).unwrap_or(&0);
         let data_len = u64::try_from(data.len()).map_err(|_| QuicError::FlowControl)?;
         let end = offset.checked_add(data_len).ok_or(QuicError::FlowControl)?;
-        self.send_stream_properties(id)?;
-        self.send_offsets.insert(id, end);
-        if fin {
-            mark_stream_range(&mut self.sealed_send_ranges, id);
-        }
-        self.pending_stream_sends.push_back(PendingStreamSend {
+        let pending = PendingStreamSend {
             id,
             offset,
             data,
             cursor: 0,
             fin,
             copies,
-        });
+        };
+        if self.pending_stream_sends.len() >= MAX_PENDING_SEND_OPS
+            || self.send_buffered_bytes() + pending.charge() > MAX_CONNECTION_SEND_BUFFER
+        {
+            return Err(QuicError::FlowControl);
+        }
+        self.send_stream_properties(id)?;
+        self.send_offsets.insert(id, end);
+        if fin {
+            self.sealed_send_ranges.insert(id);
+        }
+        self.pending_stream_sends.push_back(pending);
         Ok(())
     }
 
@@ -729,37 +685,6 @@ impl Connection {
         self.next_uni += 1;
         Ok(id)
     }
-}
-
-fn stream_range_contains(ranges: &[Vec<(u64, u64)>; 4], id: u64) -> bool {
-    let number = id >> 2;
-    ranges[(id & 0x03) as usize]
-        .iter()
-        .any(|&(low, high)| (low..=high).contains(&number))
-}
-
-/// Contiguous IDs merge into one range; an entry per ID would let a peer that opens many streams
-/// drag memory along.
-fn mark_stream_range(ranges: &mut [Vec<(u64, u64)>; 4], id: u64) {
-    let number = id >> 2;
-    let ranges = &mut ranges[(id & 0x03) as usize];
-    let mut low = number;
-    let mut high = number;
-    let mut index = 0usize;
-    while index < ranges.len() {
-        let (range_low, range_high) = ranges[index];
-        if range_high.saturating_add(1) < low {
-            index += 1;
-            continue;
-        }
-        if high.saturating_add(1) < range_low {
-            break;
-        }
-        low = low.min(range_low);
-        high = high.max(range_high);
-        ranges.remove(index);
-    }
-    ranges.insert(index, (low, high));
 }
 
 #[cfg(test)]

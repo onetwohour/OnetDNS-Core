@@ -19,17 +19,14 @@ pub(super) struct Reasm {
     pub(super) recv_offset: u64,
     /// Data past a gap, as pieces sorted by offset with a gap before each.
     pending: Vec<(u64, VecDeque<u8>)>,
+    /// Capacity of the pieces.
+    held: usize,
 }
 
 impl Reasm {
     /// Includes the spare capacity of the list and of each piece.
     pub(super) fn retained_payload_bytes(&self) -> usize {
-        self.pending
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(u64, VecDeque<u8>)>())
-            .saturating_add(self.pending.iter().fold(0usize, |total, (_, piece)| {
-                total.saturating_add(piece.capacity())
-            }))
+        self.pending.capacity() * std::mem::size_of::<(u64, VecDeque<u8>)>() + self.held
     }
 
     pub(super) fn has_pending(&self) -> bool {
@@ -76,12 +73,17 @@ impl Reasm {
             return Err(QuicError::FlowControl);
         }
 
+        self.held -= touched
+            .iter()
+            .map(|(_, piece)| piece.capacity())
+            .sum::<usize>();
         let (piece_offset, piece) = if touched.is_empty() {
             (start, VecDeque::from(data))
         } else {
             join(start, &data, &mut self.pending[first..last])
         };
         if piece_offset > self.recv_offset {
+            self.held += piece.capacity();
             self.pending.splice(first..last, [(piece_offset, piece)]);
             return Ok(Vec::new());
         }
@@ -276,6 +278,12 @@ mod tests {
         for piece in pieces {
             let offset = u64::try_from(piece.start).unwrap();
             out.extend(reasm.push(offset, stream[piece].to_vec(), limit).unwrap());
+            let walked: usize = reasm
+                .pending
+                .iter()
+                .map(|(_, piece)| piece.capacity())
+                .sum();
+            assert_eq!(reasm.held, walked, "조각 용량 합계가 실제와 같아야 합니다");
         }
         assert_eq!(
             out, stream,

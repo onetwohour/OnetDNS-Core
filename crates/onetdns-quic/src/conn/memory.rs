@@ -7,43 +7,9 @@ use onetdns_tls::engine::ServerHandshake;
 use super::cid::PeerCid;
 use super::close::ClosePeriod;
 use super::keys::KeyUpdate;
-use super::recovery::SentPacket;
-use super::streams::PendingStreamSend;
 use super::Connection;
-use crate::frame::Frame;
 use crate::params::TransportParams;
 use crate::protect::PacketKeys;
-
-fn frame_retained_payload_bytes(frame: &Frame) -> usize {
-    match frame {
-        Frame::Ack { ranges, .. } => ranges
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(u64, u64)>()),
-        Frame::Crypto { data, .. } | Frame::Stream { data, .. } => data.capacity(),
-        Frame::ConnectionClose { reason, .. } => reason.capacity(),
-        Frame::NewConnectionId { cid, .. } => cid.capacity(),
-        _ => 0,
-    }
-}
-
-/// Includes the list's spare capacity and nested buffers.
-fn frames_retained_payload_bytes(frames: &[Frame], capacity: usize) -> usize {
-    capacity
-        .saturating_mul(std::mem::size_of::<Frame>())
-        .saturating_add(frames.iter().fold(0usize, |total, frame| {
-            total.saturating_add(frame_retained_payload_bytes(frame))
-        }))
-}
-
-fn stream_ranges_retained_bytes(ranges: &[Vec<(u64, u64)>; 4]) -> usize {
-    ranges.iter().fold(0usize, |total, range| {
-        total.saturating_add(
-            range
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(u64, u64)>()),
-        )
-    })
-}
 
 /// A conservative charge for HashMap's reserved buckets. `capacity` counts entries that fit without
 /// reallocating, which is fewer than the buckets, so this takes twice entry plus control byte, plus
@@ -137,17 +103,15 @@ impl Connection {
             .saturating_add(self.out_datagrams.iter().fold(0usize, |sum, datagram| {
                 sum.saturating_add(datagram.capacity())
             }))
-            .saturating_add(frames_retained_payload_bytes(
-                &self.out_frames_app,
-                self.out_frames_app.capacity(),
-            ))
+            .saturating_add(self.out_frames_app.retained_bytes())
+            .saturating_add(self.out_limits.retained_bytes())
             .saturating_add(hash_map_retained_bytes(&self.streams))
             .saturating_add(
                 self.reset_streams
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(u64, u64)>()),
             )
-            .saturating_add(stream_ranges_retained_bytes(&self.closed_recv_ranges))
+            .saturating_add(self.closed_recv_ranges.retained_bytes())
             .saturating_add(
                 self.completed_streams
                     .capacity()
@@ -168,22 +132,11 @@ impl Connection {
                 sum.saturating_add(data.capacity())
             }))
             .saturating_add(hash_map_retained_bytes(&self.send_offsets))
-            .saturating_add(
-                self.pending_stream_sends
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<PendingStreamSend>()),
-            )
-            .saturating_add(
-                self.pending_stream_sends
-                    .iter()
-                    .fold(0usize, |sum, pending| {
-                        sum.saturating_add(pending.data.capacity())
-                    }),
-            )
-            .saturating_add(stream_ranges_retained_bytes(&self.sealed_send_ranges))
-            .saturating_add(stream_ranges_retained_bytes(&self.opened_send_ranges))
-            .saturating_add(stream_ranges_retained_bytes(&self.closed_send_ranges))
-            .saturating_add(stream_ranges_retained_bytes(&self.stopped_send_ranges))
+            .saturating_add(self.pending_stream_sends.retained_bytes())
+            .saturating_add(self.sealed_send_ranges.retained_bytes())
+            .saturating_add(self.opened_send_ranges.retained_bytes())
+            .saturating_add(self.closed_send_ranges.retained_bytes())
+            .saturating_add(self.stopped_send_ranges.retained_bytes())
             .saturating_add(hash_map_retained_bytes(&self.peer_stream_max))
             .saturating_add(self.retry_token.capacity())
             .saturating_add(self.retry_scid.as_ref().map_or(0, Vec::capacity))
@@ -203,14 +156,8 @@ impl Connection {
                     .as_ref()
                     .map_or(0, PacketKeys::heap_bytes),
             )
-            .saturating_add(frames_retained_payload_bytes(
-                &self.out_frames_early,
-                self.out_frames_early.capacity(),
-            ))
-            .saturating_add(frames_retained_payload_bytes(
-                &self.early_backup,
-                self.early_backup.capacity(),
-            ))
+            .saturating_add(self.out_frames_early.retained_bytes())
+            .saturating_add(self.early_backup.retained_bytes())
             .saturating_add(
                 self.close_period
                     .as_ref()
@@ -230,22 +177,8 @@ impl Connection {
                 .saturating_add(space.crypto_ready.capacity())
                 .saturating_add(space.send_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
                 .saturating_add(space.recv_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
-                .saturating_add(
-                    space
-                        .sent
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<SentPacket>()),
-                )
-                .saturating_add(frames_retained_payload_bytes(
-                    &space.rtx,
-                    space.rtx.capacity(),
-                ));
-            for packet in &space.sent {
-                total = total.saturating_add(frames_retained_payload_bytes(
-                    &packet.frames,
-                    packet.frames.capacity(),
-                ));
-            }
+                .saturating_add(space.sent.retained_bytes())
+                .saturating_add(space.rtx.retained_bytes());
         }
         for stream in self.streams.values() {
             total = total

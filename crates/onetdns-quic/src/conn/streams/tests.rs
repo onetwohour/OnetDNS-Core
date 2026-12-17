@@ -14,11 +14,11 @@ fn max_stream_data_state_is_connection_bounded() {
     );
     for number in 0..MAX_STREAMS_HARD as u64 {
         let id = (number << 2) | 1;
-        mark_stream_range(&mut conn.opened_send_ranges, id);
+        conn.opened_send_ranges.insert(id);
         conn.on_max_stream_data(id, 1).unwrap();
     }
     let next = (MAX_STREAMS_HARD as u64) << 2 | 1;
-    mark_stream_range(&mut conn.opened_send_ranges, next);
+    conn.opened_send_ranges.insert(next);
 
     assert_eq!(
         conn.on_max_stream_data(next, 1),
@@ -28,28 +28,35 @@ fn max_stream_data_state_is_connection_bounded() {
 }
 
 #[test]
-fn queued_stream_data_is_connection_bounded() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
-    );
-    conn.peer_max_data = MAX_FLOW_CONTROL;
-    conn.peer_max_streams_bidi = 1;
-    conn.peer_stream_max.insert(1, MAX_FLOW_CONTROL);
-    conn.out_frames_app.push(Frame::Stream {
-        id: 1,
-        offset: 0,
-        fin: false,
-        data: vec![0; MAX_CONNECTION_SEND_BUFFER],
-    });
+/// The limit counts frames and packets too, so small answers a peer never acknowledges stay within
+/// it rather than a multiple of it.
+fn unacknowledged_small_answers_stay_within_the_send_limit() {
+    let (mut client, _server) = established_doq_pair();
+    client.cwnd = 1 << 40;
+    client.peer_max_streams_bidi = 1 << 40;
+    client.peer_max_data = MAX_FLOW_CONTROL;
+    let before = client.retained_payload_bytes();
+    let mut accepted = 0u64;
+    'fill: loop {
+        for _ in 0..64 {
+            match client.send_stream(accepted << 2, &[0x5a; 30], true) {
+                Ok(()) => accepted += 1,
+                Err(error) => {
+                    assert_eq!(error, QuicError::FlowControl);
+                    break 'fill;
+                }
+            }
+        }
+        while client.next_datagram().is_some() {}
+    }
 
-    assert_eq!(conn.send_stream(1, &[1], true), Err(QuicError::FlowControl));
-
-    assert!(!conn.is_closed());
-    assert_eq!(
-        conn.buffered_stream_send_bytes(),
-        MAX_CONNECTION_SEND_BUFFER
+    assert!(!client.is_closed());
+    assert!(accepted > 1000, "{accepted}개만 받았다");
+    assert!(client.send_buffered_bytes() <= MAX_CONNECTION_SEND_BUFFER);
+    let grown = client.retained_payload_bytes() - before;
+    assert!(
+        grown <= 2 * MAX_CONNECTION_SEND_BUFFER,
+        "확인받지 못한 답이 {grown} 바이트를 잡고 있다"
     );
 }
 
@@ -116,8 +123,8 @@ fn pending_sends_resume_partially_without_starving_other_streams() {
     conn.flush();
     assert_eq!(conn.send_total, 8);
     assert_eq!(conn.pending_stream_sends.len(), 1);
-    assert_eq!(conn.pending_stream_sends[0].id, 5);
-    assert_eq!(conn.pending_stream_sends[0].cursor, 2);
+    let pending = conn.pending_stream_sends.front().unwrap();
+    assert_eq!((pending.id, pending.cursor), (5, 2));
 
     conn.peer_max_data = 12;
     conn.flush();
@@ -153,11 +160,13 @@ fn stop_sending_discards_unscheduled_tail_and_uses_accepted_final_size() {
     assert_eq!(conn.send_offsets.get(&1), Some(&6));
 
     conn.on_stop_sending(1, 0x42).unwrap();
+    conn.peer_max_data = 16;
+    conn.flush();
     assert!(conn.pending_stream_sends.is_empty());
-    assert!(!conn
-        .out_frames_app
-        .iter()
-        .any(|frame| matches!(frame, Frame::Stream { id: 1, .. })));
+    assert_eq!(
+        conn.send_total, 3,
+        "멈춘 스트림의 남은 데이터는 보내지 않는다"
+    );
     assert!(conn.out_frames_app.iter().any(|frame| matches!(
         frame,
         Frame::ResetStream {
@@ -445,36 +454,55 @@ fn reset_stream_releases_credit_once_and_reports_cancellation() {
 }
 
 #[test]
-fn stop_sending_cancels_pending_stream_data_and_queues_reset() {
-    let mut conn = Connection::new_server(
-        server_cfg(vec![b"doq".to_vec()]),
-        b"SERVERID".to_vec(),
-        TransportParams::server_defaults(),
+/// A STREAM frame queued before STOP_SENDING is dropped when the packet is built.
+fn stop_sending_drops_queued_stream_frames_and_sends_reset() {
+    let (mut client, mut server) = established_doq_pair();
+    client.send_dns_message(0, b"query").unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        server.recv_datagram(&datagram).unwrap();
+    }
+    server.take_stream_requests();
+    server.bytes_in_flight = server.cwnd;
+    server.send_stream(0, b"queued", false).unwrap();
+    server.flush();
+    assert!(server
+        .out_frames_app
+        .iter()
+        .any(|frame| matches!(frame, Frame::Stream { id: 0, .. })));
+
+    let mut payload = Vec::new();
+    frame::encode(
+        &mut payload,
+        &Frame::StopSending {
+            id: 0,
+            error_code: 0x20,
+        },
     );
-    conn.peer_max_data = 1024;
-    conn.peer_max_streams_bidi = 1;
-    conn.peer_stream_max.insert(1, 1024);
-    conn.send_stream(1, b"pending", false).unwrap();
-    conn.flush();
-    assert!(conn
-        .out_frames_app
-        .iter()
-        .any(|frame| matches!(frame, Frame::Stream { id: 1, .. })));
+    server
+        .recv_datagram(&forge_packet(&mut client, APP, &payload))
+        .unwrap();
+    let first_after = server.spaces[APP].next_pn;
+    server.bytes_in_flight = 0;
+    while server.next_datagram().is_some() {}
 
-    conn.on_stop_sending(1, 0x20).unwrap();
-
-    assert!(!conn
-        .out_frames_app
+    let sent: Vec<&Frame> = server.spaces[APP]
+        .sent
         .iter()
-        .any(|frame| matches!(frame, Frame::Stream { id: 1, .. })));
-    assert!(conn.out_frames_app.iter().any(|frame| matches!(
+        .filter(|packet| packet.pn >= first_after)
+        .flat_map(|packet| &packet.frames)
+        .collect();
+    assert!(!sent
+        .iter()
+        .any(|frame| matches!(frame, Frame::Stream { id: 0, .. })));
+    assert!(sent.iter().any(|frame| matches!(
         frame,
         Frame::ResetStream {
-            id: 1,
+            id: 0,
             error_code: 0x20,
-            final_size: 7
+            final_size: 6
         }
     )));
+    assert!(server.out_frames_app.is_empty());
 }
 
 #[test]
@@ -658,7 +686,7 @@ fn reset_cycles_leave_no_per_stream_state() {
     assert!(server.local_stream_max.is_empty());
     assert_eq!(server.recv_buffered, 0);
     assert_eq!(
-        server.closed_recv_ranges[0],
+        server.closed_recv_ranges.ranges(0),
         vec![(0, cycles - 1)],
         "닫힌 스트림 기록이 범위 하나로 합쳐지지 않았습니다"
     );
@@ -694,7 +722,7 @@ fn peer_streams_are_held_to_the_limit_actually_sent() {
     };
     let max_streams_queued = |server: &Connection| {
         server
-            .out_frames_app
+            .out_limits
             .iter()
             .filter(|frame| matches!(frame, Frame::MaxStreams { .. }))
             .count()

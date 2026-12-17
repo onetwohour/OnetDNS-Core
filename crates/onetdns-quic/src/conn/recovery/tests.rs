@@ -185,7 +185,6 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
     conn.spaces[APP].sent.push(SentPacket {
         pn: 0,
         time_ms: 100,
-        ack_eliciting: true,
         size: 1000,
         frames: vec![Frame::Ping],
     });
@@ -201,7 +200,6 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
     conn.spaces[APP].sent.push(SentPacket {
         pn: 1,
         time_ms: 150,
-        ack_eliciting: true,
         size: 1000,
         frames: vec![Frame::Ping],
     });
@@ -223,7 +221,7 @@ fn ack_of_ack_only_packets_detects_earlier_loss() {
     server.set_now(1_000);
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
     while server.next_datagram().is_some() {}
-    let lost = server.spaces[APP].sent.last().expect("응답 패킷").pn;
+    let lost = server.spaces[APP].sent.iter().last().expect("응답 패킷").pn;
 
     for _ in 0..3 {
         client.out_frames_app.push(Frame::Ping);
@@ -326,6 +324,60 @@ fn pto_requeues_only_what_its_probes_carry() {
     assert!(
         (1..=usize::from(PROBE_PACKETS)).contains(&requeued),
         "PTO 가 원래 패킷 {requeued}개의 프레임을 옮겼습니다"
+    );
+}
+
+#[test]
+/// Frames of a stream the peer stopped are not sent, so they cannot stand in for the PING a probe
+/// needs to draw an acknowledgment.
+fn probe_without_live_frames_sends_a_ping() {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.stopped_send_ranges.insert(1);
+    conn.spaces[APP].sent.push(SentPacket {
+        pn: 0,
+        time_ms: 0,
+        size: 100,
+        frames: vec![
+            Frame::Stream {
+                id: 1,
+                offset: 0,
+                fin: false,
+                data: b"stopped".to_vec(),
+            },
+            Frame::Stream {
+                id: 5,
+                offset: 0,
+                fin: false,
+                data: b"live".to_vec(),
+            },
+        ],
+    });
+    conn.queue_probe(APP);
+    assert!(matches!(
+        conn.spaces[APP].rtx.iter().collect::<Vec<_>>()[..],
+        [Frame::Stream { id: 5, .. }]
+    ));
+
+    conn.spaces[APP].rtx.clear();
+    conn.spaces[APP].sent.push(SentPacket {
+        pn: 1,
+        time_ms: 0,
+        size: 100,
+        frames: vec![Frame::Stream {
+            id: 1,
+            offset: 7,
+            fin: true,
+            data: Vec::new(),
+        }],
+    });
+    conn.queue_probe(APP);
+    assert_eq!(
+        conn.spaces[APP].rtx.iter().collect::<Vec<_>>(),
+        [&Frame::Ping]
     );
 }
 

@@ -4,6 +4,8 @@ use super::limits::{
     CRYPTO_CHUNK, MAX_ACK_RANGES, MAX_DATAGRAM, MAX_LONG_HEADER_OVERHEAD, MAX_PACKET_PAYLOAD,
     MIN_INITIAL_DATAGRAM,
 };
+use super::queue::FrameQueue;
+use super::ranges::StreamRanges;
 use super::recovery::{is_ack_eliciting, is_retransmittable};
 use super::{Connection, Role, SpaceState, APP, HANDSHAKE, INITIAL};
 use crate::frame::{self, Frame};
@@ -77,6 +79,7 @@ impl Connection {
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 budget,
+                &self.stopped_send_ranges,
             );
 
             append_crypto_chunk(
@@ -136,6 +139,7 @@ impl Connection {
                 &mut rtx_frames,
                 &mut ack_eliciting,
                 MAX_PACKET_PAYLOAD,
+                &self.stopped_send_ranges,
             );
 
             append_crypto_chunk(
@@ -146,13 +150,16 @@ impl Connection {
                 MAX_PACKET_PAYLOAD,
             );
 
-            append_queued_frames(
-                &mut self.out_frames_app,
-                &mut payload,
-                &mut rtx_frames,
-                &mut ack_eliciting,
-                MAX_PACKET_PAYLOAD,
-            );
+            for queue in [&mut self.out_limits, &mut self.out_frames_app] {
+                append_queued_frames(
+                    queue,
+                    &mut payload,
+                    &mut rtx_frames,
+                    &mut ack_eliciting,
+                    MAX_PACKET_PAYLOAD,
+                    &self.stopped_send_ranges,
+                );
+            }
         }
         if payload.is_empty() {
             return None;
@@ -195,6 +202,7 @@ impl Connection {
             &mut rtx_frames,
             &mut ack_eliciting,
             MAX_PACKET_PAYLOAD,
+            &self.stopped_send_ranges,
         );
         if payload.is_empty() {
             return None;
@@ -227,6 +235,7 @@ impl Connection {
     /// listener's memory budget through the closing period.
     pub(super) fn discard_unsent_frames(&mut self) {
         self.out_frames_app.clear();
+        self.out_limits.clear();
         self.out_frames_early.clear();
         self.early_backup.clear();
         self.pending_stream_sends.clear();
@@ -336,24 +345,10 @@ impl Connection {
         self.out_datagrams.pop_front()
     }
 
-    /// Replaces a queued frame the new one supersedes: a newer limit of the same kind, or a newer
-    /// PATH_RESPONSE on this connection's single path. While a peer withholds acknowledgments the
-    /// queue does not drain, and appending would grow it with every frame the peer sends.
+    /// Replaces the queued frame the new one makes stale. While a peer withholds acknowledgments
+    /// the queue does not drain, and appending would grow it with every frame the peer sends.
     pub(super) fn queue_superseding(&mut self, frame: Frame) {
-        let index = self
-            .out_frames_app
-            .iter()
-            .position(|queued| match (queued, &frame) {
-                (Frame::MaxData(_), Frame::MaxData(_))
-                | (Frame::PathResponse(_), Frame::PathResponse(_)) => true,
-                (Frame::MaxStreams { uni: a, .. }, Frame::MaxStreams { uni: b, .. }) => a == b,
-                (Frame::MaxStreamData { id: a, .. }, Frame::MaxStreamData { id: b, .. }) => a == b,
-                _ => false,
-            });
-        match index {
-            Some(index) => self.out_frames_app[index] = frame,
-            None => self.out_frames_app.push(frame),
-        }
+        self.out_limits.supersede(frame);
     }
 
     pub(super) fn queue_app_frame(&mut self, f: Frame) {
@@ -398,28 +393,30 @@ pub(super) fn seal_padded(
     seal(payload)
 }
 
+/// Takes frames from the front while they fit. STREAM frames of a stream the peer stopped are
+/// dropped here rather than searched out when STOP_SENDING arrives.
 fn append_queued_frames(
-    queue: &mut Vec<Frame>,
+    queue: &mut FrameQueue,
     payload: &mut Vec<u8>,
     retransmittable: &mut Vec<Frame>,
     ack_eliciting: &mut bool,
     max_payload: usize,
+    stopped: &StreamRanges,
 ) {
-    if payload.len() >= max_payload || queue.is_empty() {
-        return;
-    }
-    let frames = std::mem::take(queue);
-    let mut iter = frames.into_iter();
-    while let Some(frame_value) = iter.next() {
-        let mut encoded = Vec::new();
-        frame::encode(&mut encoded, &frame_value);
-        if encoded.len() > max_payload || payload.len().saturating_add(encoded.len()) > max_payload
-        {
-            queue.push(frame_value);
-            queue.extend(iter);
+    while payload.len() < max_payload {
+        let Some(frame_value) = queue.pop_front() else {
+            break;
+        };
+        if stopped.has_stream_of(&frame_value) {
+            continue;
+        }
+        let start = payload.len();
+        frame::encode(payload, &frame_value);
+        if payload.len() > max_payload {
+            payload.truncate(start);
+            queue.push_front(frame_value);
             break;
         }
-        payload.extend_from_slice(&encoded);
         if is_ack_eliciting(&frame_value) {
             *ack_eliciting = true;
         }

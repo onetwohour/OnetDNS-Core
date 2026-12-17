@@ -5,6 +5,8 @@ mod handshake;
 mod keys;
 mod limits;
 mod memory;
+mod queue;
+mod ranges;
 mod reassembly;
 mod recovery;
 mod recv;
@@ -23,15 +25,15 @@ use std::sync::Arc;
 use onetdns_tls::engine::{ClientHandshake, ServerHandshake};
 use onetdns_tls::{ClientConfig, ServerConfig};
 
-use crate::frame::Frame;
 use crate::params::TransportParams;
 use crate::protect::{PacketKeys, Suite};
 use cid::PeerCid;
 use keys::KeyUpdate;
 use limits::{normalize_local_transport_params, MAX_DATAGRAM};
+use queue::{FrameQueue, PendingSends, SentPackets};
+use ranges::StreamRanges;
 use reassembly::Reasm;
-use recovery::SentPacket;
-use streams::{PendingStreamSend, StreamRecv};
+use streams::StreamRecv;
 
 const INITIAL: usize = 0;
 const HANDSHAKE: usize = 1;
@@ -61,9 +63,9 @@ struct SpaceState {
     /// buffered until TLS reaches it.
     crypto_ready: Vec<u8>,
 
-    sent: Vec<SentPacket>,
+    sent: SentPackets,
 
-    rtx: Vec<Frame>,
+    rtx: FrameQueue,
 
     /// The reference point for loss detection.
     largest_acked: Option<u64>,
@@ -157,10 +159,13 @@ pub struct Connection {
     client_auth_identity: Option<Arc<str>>,
     out_datagrams: VecDeque<Vec<u8>>,
 
-    out_frames_app: Vec<Frame>,
+    out_frames_app: FrameQueue,
+    /// Frames a newer value replaces: MAX_DATA, MAX_STREAMS, MAX_STREAM_DATA and PATH_RESPONSE.
+    /// Kept apart from out_frames_app so replacing one does not walk the data waiting to go out.
+    out_limits: FrameQueue,
     streams: HashMap<u64, StreamRecv>,
-    /// Finished stream ID ranges, so an ID cannot be reopened.
-    closed_recv_ranges: [Vec<(u64, u64)>; 4],
+    /// Finished streams, so an ID cannot be reopened.
+    closed_recv_ranges: StreamRanges,
     reset_streams: Vec<(u64, u64)>,
     completed_streams: Vec<(u64, Vec<u8>)>,
     /// Sum of the highest offsets across streams, for flow control.
@@ -178,12 +183,13 @@ pub struct Connection {
 
     readable: Vec<(u64, Vec<u8>, bool)>,
     send_offsets: HashMap<u64, u64>,
-    pending_stream_sends: VecDeque<PendingStreamSend>,
-    sealed_send_ranges: [Vec<(u64, u64)>; 4],
-    opened_send_ranges: [Vec<(u64, u64)>; 4],
-    closed_send_ranges: [Vec<(u64, u64)>; 4],
-    /// Streams the peer sent STOP_SENDING for.
-    stopped_send_ranges: [Vec<(u64, u64)>; 4],
+    pending_stream_sends: PendingSends,
+    sealed_send_ranges: StreamRanges,
+    opened_send_ranges: StreamRanges,
+    closed_send_ranges: StreamRanges,
+    /// Streams the peer sent STOP_SENDING for. Their frames already queued or in flight are
+    /// dropped when next sent or resent.
+    stopped_send_ranges: StreamRanges,
     send_total: u64,
     peer_max_data: u64,
     peer_stream_max: HashMap<u64, u64>,
@@ -263,10 +269,10 @@ pub struct Connection {
 
     early_recv_keys: Option<PacketKeys>,
 
-    out_frames_early: Vec<Frame>,
+    out_frames_early: FrameQueue,
 
     /// A copy, resent as 1-RTT if the peer rejects 0-RTT.
-    early_backup: Vec<Frame>,
+    early_backup: FrameQueue,
 
     early_sent: bool,
 }
@@ -305,7 +311,8 @@ impl Connection {
             alpn: None,
             client_auth_identity: None,
             out_datagrams: VecDeque::new(),
-            out_frames_app: Vec::new(),
+            out_frames_app: FrameQueue::default(),
+            out_limits: FrameQueue::default(),
             streams: HashMap::new(),
             closed_recv_ranges: Default::default(),
             reset_streams: Vec::new(),
@@ -320,7 +327,7 @@ impl Connection {
             sent_max_streams_uni: local_max_streams_uni,
             readable: Vec::new(),
             send_offsets: HashMap::new(),
-            pending_stream_sends: VecDeque::new(),
+            pending_stream_sends: PendingSends::default(),
             sealed_send_ranges: Default::default(),
             opened_send_ranges: Default::default(),
             closed_send_ranges: Default::default(),
@@ -360,8 +367,8 @@ impl Connection {
             path_validated: false,
             early_send_keys: None,
             early_recv_keys: None,
-            out_frames_early: Vec::new(),
-            early_backup: Vec::new(),
+            out_frames_early: FrameQueue::default(),
+            early_backup: FrameQueue::default(),
             early_sent: false,
         }
     }
@@ -415,7 +422,8 @@ impl Connection {
             alpn: None,
             client_auth_identity: None,
             out_datagrams: VecDeque::new(),
-            out_frames_app: Vec::new(),
+            out_frames_app: FrameQueue::default(),
+            out_limits: FrameQueue::default(),
             streams: HashMap::new(),
             closed_recv_ranges: Default::default(),
             reset_streams: Vec::new(),
@@ -430,7 +438,7 @@ impl Connection {
             sent_max_streams_uni: local_max_streams_uni,
             readable: Vec::new(),
             send_offsets: HashMap::new(),
-            pending_stream_sends: VecDeque::new(),
+            pending_stream_sends: PendingSends::default(),
             sealed_send_ranges: Default::default(),
             opened_send_ranges: Default::default(),
             closed_send_ranges: Default::default(),
@@ -474,8 +482,8 @@ impl Connection {
             path_validated: false,
             early_send_keys: None,
             early_recv_keys: None,
-            out_frames_early: Vec::new(),
-            early_backup: Vec::new(),
+            out_frames_early: FrameQueue::default(),
+            early_backup: FrameQueue::default(),
             early_sent: false,
         };
         c.install_initial_keys(&dcid);
