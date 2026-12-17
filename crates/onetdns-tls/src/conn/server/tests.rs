@@ -1,6 +1,6 @@
 use super::*;
 use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::thread;
 
 use crate::config::{ClientCert, ClientConfig};
@@ -10,7 +10,7 @@ use crate::conn::testing::{
 };
 use crate::kx::KeyExchange;
 use crate::record::{ContentType, TlsRecord, MAX_FRAGMENT};
-use crate::testing::insecure_test_client;
+use crate::testing::{deadline_accept, deadline_connect, insecure_test_client};
 use crate::tls12;
 
 #[test]
@@ -252,14 +252,14 @@ fn mtls_handshake_with_client_cert() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         let mut conn = server_handshake(&mut s, &server_cfg).expect("mTLS 서버 핸드셰이크");
         let req = conn.read_app(&mut s).expect("요청");
         assert_eq!(req, b"auth-ping");
         conn.write_app(&mut s, b"auth-pong").unwrap();
     });
 
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let mut client_cfg = insecure_test_client("localhost");
     client_cfg.client_cert = Some(ClientCert::from_pkcs8(vec![leaf_der], &leaf_key).unwrap());
     let mut conn = client_handshake(&mut c, &client_cfg).expect("mTLS 클라 핸드셰이크");
@@ -277,7 +277,7 @@ fn mtls_rejects_client_without_cert() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
 
         assert!(matches!(
             server_handshake(&mut s, &server_cfg),
@@ -286,11 +286,9 @@ fn mtls_rejects_client_without_cert() {
         let _ = s.read_to_end(&mut Vec::new());
     });
 
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     // Without an alert the client waits for a reply and the server for the close; the timeout
     // makes the test fail instead of hanging.
-    c.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-        .unwrap();
     let client_cfg = insecure_test_client("localhost");
 
     let mut conn = client_handshake(&mut c, &client_cfg)
@@ -318,14 +316,14 @@ fn mtls_rejects_untrusted_client_cert() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         assert_eq!(
             server_handshake(&mut s, &server_cfg).err(),
             Some(TlsError::UnknownCa)
         );
     });
 
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let mut client_cfg = insecure_test_client("localhost");
     client_cfg.client_cert = Some(ClientCert::from_pkcs8(vec![evil_leaf], &evil_key).unwrap());
     let _ = client_handshake(&mut c, &client_cfg);
@@ -342,14 +340,14 @@ fn hrr_round_trip_when_client_omits_key_share() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         let mut conn = server_handshake(&mut s, &server_cfg).expect("HRR 서버 핸드셰이크");
         let req = conn.read_app(&mut s).expect("요청");
         assert_eq!(req, b"hrr-ping");
         conn.write_app(&mut s, b"hrr-pong").unwrap();
     });
 
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let mut client_cfg = insecure_test_client("localhost");
     client_cfg.send_key_share = false;
     let mut conn = client_handshake(&mut c, &client_cfg).expect("HRR 클라 핸드셰이크");
@@ -367,12 +365,12 @@ fn normal_handshake_no_hrr_when_key_share_present() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         let mut conn = server_handshake(&mut s, &server_cfg).unwrap();
         let req = conn.read_app(&mut s).unwrap();
         conn.write_app(&mut s, &req).unwrap();
     });
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let cfg = insecure_test_client("localhost");
     let mut conn = client_handshake(&mut c, &cfg).unwrap();
     conn.write_app(&mut c, b"hello").unwrap();

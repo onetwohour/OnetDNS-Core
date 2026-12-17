@@ -1,7 +1,29 @@
-//! A test client, ML-DSA-44 certificates, and AEAD output the tests of several modules share.
+//! A test client, ML-DSA-44 certificates, AEAD output, and loopback sockets the tests of several
+//! modules share.
+
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::time::Duration;
 
 use crate::aead::Aead;
 use crate::config::{ClientConfig, InsecureVerifier};
+
+/// Past it, a stalled peer fails the test instead of hanging it: a broken record layer leaves both
+/// ends of a handshake waiting on each other.
+const TEST_DEADLINE: Duration = Duration::from_secs(10);
+
+pub(crate) fn deadline_connect(addr: SocketAddr) -> TcpStream {
+    with_deadline(TcpStream::connect(addr).unwrap())
+}
+
+pub(crate) fn deadline_accept(listener: &TcpListener) -> TcpStream {
+    with_deadline(listener.accept().unwrap().0)
+}
+
+fn with_deadline(stream: TcpStream) -> TcpStream {
+    stream.set_read_timeout(Some(TEST_DEADLINE)).unwrap();
+    stream.set_write_timeout(Some(TEST_DEADLINE)).unwrap();
+    stream
+}
 
 /// What the AEAD crates' own allocating interface makes, to check the in-place sealing against.
 pub(crate) fn library_seal(

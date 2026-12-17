@@ -1,6 +1,6 @@
 use super::*;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
@@ -15,7 +15,7 @@ use crate::conn::testing::{
 };
 use crate::keyschedule::Hash;
 use crate::record::{ContentType, TlsRecord};
-use crate::testing::insecure_test_client;
+use crate::testing::{deadline_accept, deadline_connect, insecure_test_client};
 use crate::tls12;
 
 #[test]
@@ -157,13 +157,11 @@ fn wrong_hostname_rejected() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
+        let mut s = deadline_accept(&listener);
         server_handshake(&mut s, &server_cfg).err()
     });
     let mut c = Recorded {
-        inner: TcpStream::connect(addr).unwrap(),
+        inner: deadline_connect(addr),
         written: Vec::new(),
     };
     let client_cfg = ClientConfig {
@@ -230,16 +228,15 @@ fn handshake_verifies_chain_to_trust_store() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                if let Ok(mut conn) = server_handshake(&mut s, &server_cfg) {
-                    if let Ok(req) = conn.read_app(&mut s) {
-                        assert_eq!(req, b"hi");
-                        let _ = conn.write_app(&mut s, b"ok");
-                    }
+            let mut s = deadline_accept(&listener);
+            if let Ok(mut conn) = server_handshake(&mut s, &server_cfg) {
+                if let Ok(req) = conn.read_app(&mut s) {
+                    assert_eq!(req, b"hi");
+                    let _ = conn.write_app(&mut s, b"ok");
                 }
             }
         });
-        let mut c = TcpStream::connect(addr).unwrap();
+        let mut c = deadline_connect(addr);
         let cfg = ClientConfig {
             server_name: "dns.example".into(),
             verify_name: true,
@@ -260,9 +257,8 @@ fn handshake_verifies_chain_to_trust_store() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                let _ = server_handshake(&mut s, &server_cfg);
-            }
+            let mut s = deadline_accept(&listener);
+            let _ = server_handshake(&mut s, &server_cfg);
         });
 
         let other_key = KeyPair::generate().unwrap();
@@ -273,7 +269,7 @@ fn handshake_verifies_chain_to_trust_store() {
             .push(rcgen::DnType::CommonName, "Other Test Root");
         let other_ca = other_params.self_signed(&other_key).unwrap();
 
-        let mut c = TcpStream::connect(addr).unwrap();
+        let mut c = deadline_connect(addr);
         let cfg = ClientConfig {
             server_name: "dns.example".into(),
             verify_name: true,
@@ -343,11 +339,10 @@ fn verified_chain_ends_at_the_stored_root_not_a_presented_impostor() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            if let Ok((mut s, _)) = listener.accept() {
-                let _ = server_handshake(&mut s, &server_cfg);
-            }
+            let mut s = deadline_accept(&listener);
+            let _ = server_handshake(&mut s, &server_cfg);
         });
-        let mut c = TcpStream::connect(addr).unwrap();
+        let mut c = deadline_connect(addr);
         let cfg = ClientConfig {
             server_name: "dns.example".into(),
             verify_name: true,
@@ -545,12 +540,10 @@ fn tcp_client_accepts_only_certificate_verify_schemes_rfc_8446_allows() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .unwrap();
+            let mut s = deadline_accept(&listener);
             server_handshake(&mut s, &server_cfg).err()
         });
-        let mut c = TcpStream::connect(addr).unwrap();
+        let mut c = deadline_connect(addr);
         assert_eq!(
             client_handshake(&mut c, &insecure_test_client("localhost")).err(),
             expected,
@@ -583,7 +576,7 @@ fn tcp_client_follows_retry_requests_for_another_group_or_a_cookie() {
         let addr = listener.local_addr().unwrap();
         let request = retry.clone();
         let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
+            let mut s = deadline_accept(&listener);
             let first = PlainHsReader::new(false).next_at_boundary(&mut s).unwrap();
             let first = ClientHello::from_handshake(&first).unwrap();
             let hrr = ServerHello {
@@ -601,7 +594,7 @@ fn tcp_client_follows_retry_requests_for_another_group_or_a_cookie() {
             let second = PlainHsReader::new(true).next_at_boundary(&mut s).unwrap();
             (first, ClientHello::from_handshake(&second).unwrap())
         });
-        let mut c = TcpStream::connect(addr).unwrap();
+        let mut c = deadline_connect(addr);
         let result = client_handshake(&mut c, &insecure_test_client("localhost"));
         let (first, second) = server.join().unwrap();
         assert!(result.is_err(), "서버가 두 번째 ClientHello 뒤에 닫았다");
@@ -645,12 +638,12 @@ fn handshake_by_address_completes_without_sni() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         let mut conn = server_handshake(&mut s, &server_cfg).unwrap();
         let req = conn.read_app(&mut s).unwrap();
         conn.write_app(&mut s, &req).unwrap();
     });
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let mut conn = client_handshake(&mut c, &insecure_test_client("127.0.0.1")).unwrap();
     conn.write_app(&mut c, b"by address").unwrap();
     assert_eq!(conn.read_app(&mut c).unwrap(), b"by address");
@@ -684,12 +677,12 @@ fn tls12_chain_verification_and_alpn() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         let mut conn = server_handshake(&mut s, &server_cfg).expect("서버 1.2");
         let req = conn.read_app(&mut s).unwrap();
         conn.write_app(&mut s, &req).unwrap();
     });
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let cfg = ClientConfig {
         server_name: "dns.example".into(),
         verify_name: true,
@@ -719,13 +712,11 @@ fn tls12_wrong_hostname_rejected() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
+        let mut s = deadline_accept(&listener);
         server_handshake(&mut s, &server_cfg).err()
     });
     let mut c = Recorded {
-        inner: TcpStream::connect(addr).unwrap(),
+        inner: deadline_connect(addr),
         written: Vec::new(),
     };
     let cfg = ClientConfig {
@@ -764,13 +755,13 @@ fn normal_client_still_prefers_tls13() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         let mut conn = server_handshake(&mut s, &server_cfg).unwrap();
         assert_eq!(conn.version(), TLS13);
         let req = conn.read_app(&mut s).unwrap();
         conn.write_app(&mut s, &req).unwrap();
     });
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let cfg = insecure_test_client("localhost");
     let mut conn = client_handshake(&mut c, &cfg).unwrap();
     assert_eq!(conn.version(), TLS13);

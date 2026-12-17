@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
@@ -11,7 +11,7 @@ use crate::conn::io::parse_exact_handshake;
 use crate::conn::server::server_handshake;
 use crate::conn::testing::{first_server_hello, withdraw_signature_scheme};
 use crate::kx::KeyExchange;
-use crate::testing::insecure_test_client;
+use crate::testing::{deadline_accept, deadline_connect, insecure_test_client};
 
 #[test]
 fn blocking_tls13_hrr_resumption_skips_certificate_flight() {
@@ -60,13 +60,13 @@ fn blocking_tls13_hrr_resumption_skips_certificate_flight() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
+        let mut socket = deadline_accept(&listener);
         let mut conn = server_handshake(&mut socket, &server_cfg).unwrap();
         assert_eq!(conn.read_app(&mut socket).unwrap(), b"resume");
         conn.write_app(&mut socket, b"ok").unwrap();
     });
 
-    let mut socket = TcpStream::connect(addr).unwrap();
+    let mut socket = deadline_connect(addr);
     let client_cfg = ClientConfig {
         server_name: "localhost".to_string(),
         verify_name: true,
@@ -115,7 +115,7 @@ fn blocking_tls13_ticket_issue_and_resume_roundtrip() {
             (false, &b"first"[..], &b"one"[..]),
             (true, &b"second"[..], &b"two"[..]),
         ] {
-            let (mut socket, _) = listener.accept().unwrap();
+            let mut socket = deadline_accept(&listener);
             let mut conn = server_handshake(&mut socket, &server_cfg).unwrap();
             assert_eq!(conn.is_resumed(), expected_resumed);
             assert_eq!(conn.read_app(&mut socket).unwrap(), request);
@@ -131,7 +131,7 @@ fn blocking_tls13_ticket_issue_and_resume_roundtrip() {
         ..Default::default()
     };
 
-    let mut first_socket = TcpStream::connect(addr).unwrap();
+    let mut first_socket = deadline_connect(addr);
     let mut first = client_handshake(&mut first_socket, &base_client()).unwrap();
     assert!(!first.is_resumed());
     first.write_app(&mut first_socket, b"first").unwrap();
@@ -141,7 +141,7 @@ fn blocking_tls13_ticket_issue_and_resume_roundtrip() {
 
     let mut second_cfg = base_client();
     second_cfg.session = sessions.pop();
-    let mut second_socket = TcpStream::connect(addr).unwrap();
+    let mut second_socket = deadline_connect(addr);
     let mut second = client_handshake(&mut second_socket, &second_cfg).unwrap();
     assert!(second.is_resumed());
     second.write_app(&mut second_socket, b"second").unwrap();
@@ -377,10 +377,10 @@ fn tcp_resumption_needs_only_the_same_hash() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
+            let mut s = deadline_accept(&listener);
             server_handshake(&mut s, &server_cfg).unwrap().is_resumed()
         });
-        let mut c = TcpStream::connect(addr).unwrap();
+        let mut c = deadline_connect(addr);
         let conn = client_handshake(&mut c, &client_cfg).unwrap();
         assert_eq!(
             conn.is_resumed(),

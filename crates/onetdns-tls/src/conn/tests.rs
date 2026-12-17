@@ -1,5 +1,5 @@
 use super::*;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
@@ -10,7 +10,7 @@ use crate::conn::io::{EncReader, PlainHsReader, ALERT_USER_CANCELED};
 use crate::conn::testing::{
     client_handshake_force_tls12, encrypted_records, test_peer_crypto, test_tls13_connection, NoIo,
 };
-use crate::testing::{insecure_test_client, ml_dsa_44_cert};
+use crate::testing::{deadline_accept, deadline_connect, insecure_test_client, ml_dsa_44_cert};
 
 #[test]
 fn user_canceled_does_not_end_the_read() {
@@ -335,14 +335,14 @@ fn full_tls13_handshake_over_tcp() {
     let addr = listener.local_addr().unwrap();
 
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         let mut conn = server_handshake(&mut s, &server_cfg).expect("서버 핸드셰이크");
         let req = conn.read_app(&mut s).expect("요청 수신");
         assert_eq!(req, b"ping");
         conn.write_app(&mut s, b"pong").expect("응답 송신");
     });
 
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let client_cfg = ClientConfig {
         server_name: "localhost".to_string(),
         verify_name: true,
@@ -371,7 +371,7 @@ fn tls13_key_update_rotates_both_directions() {
     let addr = listener.local_addr().unwrap();
 
     let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
+        let mut socket = deadline_accept(&listener);
         let mut conn = server_handshake(&mut socket, &server_cfg).unwrap();
         conn.send_key_update(&mut socket, true).unwrap();
         conn.write_app(&mut socket, b"generation-one").unwrap();
@@ -384,7 +384,7 @@ fn tls13_key_update_rotates_both_directions() {
         conn.write_app(&mut socket, b"generation-two").unwrap();
     });
 
-    let mut socket = TcpStream::connect(addr).unwrap();
+    let mut socket = deadline_connect(addr);
     let client_cfg = ClientConfig {
         server_name: "localhost".to_string(),
         verify_name: true,
@@ -423,11 +423,11 @@ fn large_certificate_handshake_spans_tls13_records() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().unwrap();
+        let mut socket = deadline_accept(&listener);
         server_handshake(&mut socket, &server_cfg).expect("큰 인증서 서버 핸드셰이크");
     });
 
-    let mut socket = TcpStream::connect(addr).unwrap();
+    let mut socket = deadline_connect(addr);
     let client_cfg = ClientConfig {
         server_name: "localhost".to_string(),
         verify_name: true,
@@ -462,12 +462,12 @@ fn tls13_handshake_with_ml_dsa_44_certificates() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
         let mut conn = server_handshake(&mut s, &server_cfg).unwrap();
         assert_eq!(conn.read_app(&mut s).unwrap(), b"hi");
         conn.write_app(&mut s, b"ok").unwrap();
     });
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let cfg = ClientConfig {
         server_name: "dns.test".into(),
         verify_name: true,
@@ -492,7 +492,7 @@ fn full_tls12_handshake_over_tcp() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let mut s = deadline_accept(&listener);
 
         let mut conn = server_handshake(&mut s, &server_cfg).expect("서버 1.2 핸드셰이크");
         assert_eq!(conn.version(), TLS12);
@@ -501,7 +501,7 @@ fn full_tls12_handshake_over_tcp() {
         conn.write_app(&mut s, b"tls12-pong").unwrap();
     });
 
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = deadline_connect(addr);
     let cfg = insecure_test_client("localhost");
     let mut conn = client_handshake_force_tls12(&mut c, &cfg).expect("클라 1.2 핸드셰이크");
     assert_eq!(conn.version(), TLS12);

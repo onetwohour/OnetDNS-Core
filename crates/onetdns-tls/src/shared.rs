@@ -141,6 +141,8 @@ mod tests {
     use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
     use crate::conn::{client_handshake, server_handshake};
     use std::net::{TcpListener, TcpStream};
+
+    use crate::testing::{deadline_accept, deadline_connect};
     use std::time::Duration;
 
     #[derive(Clone)]
@@ -173,14 +175,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
+            let mut socket = deadline_accept(&listener);
             let conn = server_handshake(&mut socket, &config).expect("서버 핸드셰이크");
             SharedTlsStream::new(conn, Socket(Arc::new(socket)), &[])
         });
-        let mut client = TcpStream::connect(addr).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let mut client = deadline_connect(addr);
         let config = ClientConfig {
             server_name: "localhost".to_string(),
             verify_name: true,
