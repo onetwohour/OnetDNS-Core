@@ -3,7 +3,9 @@ use std::io::{Read, Write};
 use crate::frame::{error_code, flags, frame_type, settings, DEFAULT_MAX_FRAME};
 use crate::hpack::{self, Decoder};
 use crate::wire::{read_frame_into, send_frame, strip_headers, strip_padding, Outgoing};
-use crate::{valid_header_field, Fields, H2Error};
+use crate::{
+    is_connection_specific_field, valid_header_field, valid_trailer_section, Fields, H2Error,
+};
 
 /// The largest DNS message.
 const MAX_DNS_RESPONSE: usize = u16::MAX as usize;
@@ -61,20 +63,6 @@ const MAX_RESPONSE_HEADERS: usize = 32 * 1024;
 /// unknown stream.
 const MAX_CANCELLED_STREAMS: usize = 8;
 
-/// Connection-specific fields, which may not appear in response headers or trailers. TE is allowed
-/// only in requests, with the value trailers, so responses reject it too.
-fn is_connection_specific(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"connection"
-            | b"proxy-connection"
-            | b"keep-alive"
-            | b"te"
-            | b"transfer-encoding"
-            | b"upgrade"
-    )
-}
-
 /// Extracts status and content length from response headers. Exactly one :status is allowed; with a
 /// duplicate pseudo-header, implementations disagree on which value counts. Interim 1xx and final
 /// responses follow the same rules, and HTTP/2 has no 101.
@@ -116,7 +104,7 @@ fn response_metadata(headers: &Fields, payload: Payload) -> Option<(u16, Option<
         }
 
         regular_seen = true;
-        if name.iter().any(u8::is_ascii_uppercase) || is_connection_specific(name) {
+        if is_connection_specific_field(name) || name == b"te" {
             return None;
         }
         if name == b"content-length" {
@@ -144,17 +132,6 @@ fn response_metadata(headers: &Fields, payload: Payload) -> Option<(u16, Option<
         return None;
     }
     Some((status, content_length))
-}
-
-/// Trailers may not carry pseudo-headers or connection-specific fields, and the advertised header
-/// list cap applies to them too. Their values are never used to interpret the DNS response.
-fn valid_trailer_section(fields: &Fields) -> bool {
-    fields.list_size() <= MAX_RESPONSE_HEADERS
-        && fields.iter().all(|(name, value)| {
-            valid_header_field(name, value)
-                && !name.starts_with(b":")
-                && !is_connection_specific(name)
-        })
 }
 
 /// A body that differs from the announced length is a protocol error.

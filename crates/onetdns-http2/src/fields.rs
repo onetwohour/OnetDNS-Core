@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::huffman;
+use crate::table::ENTRY_OVERHEAD;
 
 /// Field lines in order. Names and values sit back to back in one buffer, so decoding into a
 /// cleared list that kept its capacity allocates nothing, where a vector per name and value would
@@ -95,7 +96,15 @@ impl Fields {
     pub fn list_size(&self) -> usize {
         self.bytes
             .len()
-            .saturating_add(self.ends.len().saturating_mul(32))
+            .saturating_add(self.ends.len().saturating_mul(ENTRY_OVERHEAD))
+    }
+
+    /// The memory the list holds, spare capacity included.
+    pub fn retained_bytes(&self) -> usize {
+        self.ends
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(usize, usize)>())
+            .saturating_add(self.bytes.capacity())
     }
 }
 

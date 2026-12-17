@@ -308,11 +308,20 @@ mod tests {
                 sock.send_to(&dg, server).unwrap();
             }
             if client.is_handshake_complete() && !sent {
+                let length = query.len().to_string();
+                let headers: [(&[u8], &[u8]); 6] = [
+                    (b":method", b"POST"),
+                    (b":scheme", b"https"),
+                    (b":authority", b"dns.test"),
+                    (b":path", path.as_bytes()),
+                    (b"content-type", b"application/dns-message"),
+                    (b"content-length", length.as_bytes()),
+                ];
                 let mut payload = Vec::new();
                 h3::encode_frame(
                     &mut payload,
                     h3::FRAME_HEADERS,
-                    &qpack::doh_post_request_headers("dns.test", path, query.len()),
+                    &qpack::Encoder::new().encode_field_section(&headers).0,
                 );
                 h3::encode_frame(&mut payload, h3::FRAME_DATA, &query);
                 client.send_stream(0, &payload, true).unwrap();
@@ -346,11 +355,14 @@ mod tests {
         {
             match kind {
                 h3::FRAME_HEADERS => {
-                    let fields = qpack::decode_field_section(payload).expect("응답 헤더");
-                    if let Some((_, value)) =
-                        fields.into_iter().find(|(name, _)| name == b":status")
-                    {
-                        status = String::from_utf8_lossy(&value).into_owned();
+                    let mut decoder = qpack::Decoder::new(0);
+                    let qpack::DecodeResult::Done(fields) =
+                        decoder.decode_field_section(0, payload)
+                    else {
+                        panic!("응답 헤더를 읽지 못했습니다");
+                    };
+                    if let Some(value) = fields.get(b":status") {
+                        status = String::from_utf8_lossy(value).into_owned();
                     }
                 }
                 h3::FRAME_DATA if !payload.is_empty() => {

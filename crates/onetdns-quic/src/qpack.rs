@@ -4,6 +4,10 @@
 //! Compression amplifies: a small input can expand into a large header list, so the expanded size
 //! is capped. This implements what DoH3 needs, not general-purpose QPACK.
 
+use onetdns_http2::fields::Coded;
+use onetdns_http2::table::{entry_size, Table, ENTRY_OVERHEAD};
+use onetdns_http2::Fields;
+
 /// RFC 9204 static table.
 pub static STATIC: &[(&str, &str)] = &[
     (":authority", ""),
@@ -158,17 +162,19 @@ fn huffman_decoded(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(decoded)
 }
 
-fn read_string(buf: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
-    let huff = buf.get(*pos)? & 0x80 != 0;
-    let len = usize::try_from(read_int(buf, pos, 7)?).ok()?;
+/// A string whose length has `prefix_bits` bits in the first byte; the bit above them marks
+/// Huffman coding.
+fn read_coded<'a>(buf: &'a [u8], pos: &mut usize, prefix_bits: u32) -> Option<Coded<'a>> {
+    let huff = buf.get(*pos)? & (1 << prefix_bits) != 0;
+    let len = usize::try_from(read_int(buf, pos, prefix_bits)?).ok()?;
     let end = pos.checked_add(len)?;
     let bytes = buf.get(*pos..end)?;
     *pos = end;
-    if huff {
-        huffman_decoded(bytes)
+    Some(if huff {
+        Coded::Huffman(bytes)
     } else {
-        Some(bytes.to_vec())
-    }
+        Coded::Plain(bytes)
+    })
 }
 
 /// Tells missing bytes from malformed ones. Stream data arrives in pieces, so treating a short read
@@ -246,65 +252,6 @@ fn read_stream_string(buf: &[u8], pos: &mut usize) -> StreamParse<Vec<u8>> {
     }
 }
 
-/// Static table and literals only; a dynamic reference is rejected.
-pub fn decode_field_section(buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut pos = 0usize;
-
-    let ric = read_int(buf, &mut pos, 8)?;
-    if ric != 0 {
-        return None;
-    }
-    let _delta_base = read_int(buf, &mut pos, 7)?;
-
-    let mut out = Vec::new();
-    let mut decoded_size = 0usize;
-    let mut add = |name: Vec<u8>, value: Vec<u8>| -> Option<()> {
-        decoded_size = decoded_size.checked_add(name.len() + value.len() + ENTRY_OVERHEAD)?;
-        if decoded_size > MAX_FIELD_SECTION || out.len() >= MAX_FIELDS {
-            return None;
-        }
-        out.push((name, value));
-        Some(())
-    };
-    while pos < buf.len() {
-        let b = buf[pos];
-        if b & 0x80 != 0 {
-            let is_static = b & 0x40 != 0;
-            let idx = read_int(buf, &mut pos, 6)?;
-            if !is_static {
-                return None;
-            }
-            let (n, v) = static_entry(idx)?;
-            add(n.as_bytes().to_vec(), v.as_bytes().to_vec())?;
-        } else if b & 0x40 != 0 {
-            let is_static = b & 0x10 != 0;
-            let idx = read_int(buf, &mut pos, 4)?;
-            let value = read_string(buf, &mut pos)?;
-            if !is_static {
-                return None;
-            }
-            let (n, _) = static_entry(idx)?;
-            add(n.as_bytes().to_vec(), value)?;
-        } else if b & 0x20 != 0 {
-            let huff = b & 0x08 != 0;
-            let nlen = usize::try_from(read_int(buf, &mut pos, 3)?).ok()?;
-            let end = pos.checked_add(nlen)?;
-            let nbytes = buf.get(pos..end)?.to_vec();
-            pos = end;
-            let name = if huff {
-                huffman_decoded(&nbytes)?
-            } else {
-                nbytes
-            };
-            let value = read_string(buf, &mut pos)?;
-            add(name, value)?;
-        } else {
-            return None;
-        }
-    }
-    Some(out)
-}
-
 fn push_int(out: &mut Vec<u8>, mut val: u64, prefix_bits: u32, flags: u8) {
     let mask = (1u64 << prefix_bits) - 1;
     if val < mask {
@@ -325,129 +272,76 @@ fn push_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
-/// No dynamic references: Required Insert Count 0 and Base 0.
-fn prefix(out: &mut Vec<u8>) {
-    out.push(0x00);
-    out.push(0x00);
-}
-
-pub fn doh_post_request_headers(authority: &str, path: &str, content_len: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    prefix(&mut out);
-    out.push(0xC0 | 20);
-    out.push(0xC0 | 23);
-    out.push(0x50);
-    push_string(&mut out, authority.as_bytes());
-    out.push(0x51);
-    push_string(&mut out, path.as_bytes());
-    out.push(0xC0 | 44);
-    out.push(0x54);
-    push_string(&mut out, content_len.to_string().as_bytes());
-    out
-}
-
-/// Per-entry overhead from RFC 9204, added in table size accounting.
-const ENTRY_OVERHEAD: usize = 32;
-
 /// Largest decoded field section, counted as table entries are; advertised to the peer as
 /// SETTINGS_MAX_FIELD_SECTION_SIZE.
 pub(crate) const MAX_FIELD_SECTION: usize = 32 * 1024;
-const MAX_FIELDS: usize = 128;
 
-#[derive(Default)]
 /// Evicts the oldest entries when over capacity. Absolute indices keep growing, so a reference to
 /// an evicted entry is rejected.
 pub struct DynamicTable {
-    entries: std::collections::VecDeque<(Vec<u8>, Vec<u8>)>,
+    entries: Table,
     /// Entries ever inserted; absolute indices count from it.
     insert_count: u64,
     capacity: usize,
-    size: usize,
 }
 
 impl DynamicTable {
-    /// Includes the spare capacity of the deque and of the name and value buffers.
-    fn retained_payload_bytes(&self) -> usize {
-        self.entries
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(Vec<u8>, Vec<u8>)>())
-            .saturating_add(self.entries.iter().fold(0usize, |total, (name, value)| {
-                total
-                    .saturating_add(name.capacity())
-                    .saturating_add(value.capacity())
-            }))
-    }
-
-    fn entry_size(name: &[u8], value: &[u8]) -> usize {
-        name.len() + value.len() + ENTRY_OVERHEAD
+    /// `limit` is the largest capacity the table may be given.
+    fn new(limit: usize) -> Self {
+        DynamicTable {
+            entries: Table::new(limit),
+            insert_count: 0,
+            capacity: 0,
+        }
     }
 
     /// Shrinking evicts what no longer fits.
     fn set_capacity(&mut self, cap: usize) {
         self.capacity = cap;
-        while self.size > self.capacity {
-            self.evict_oldest();
-        }
-    }
-
-    fn evict_oldest(&mut self) {
-        if let Some((n, v)) = self.entries.pop_front() {
-            self.size -= Self::entry_size(&n, &v);
-        }
+        self.entries.evict_to(cap);
     }
 
     /// Evicts the oldest entries to make room.
-    fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) -> bool {
-        let es = Self::entry_size(&name, &value);
-        if es > self.capacity {
+    fn insert(&mut self, name: &[u8], value: &[u8]) -> bool {
+        let size = entry_size(name.len() + value.len());
+        let Some(room) = self.capacity.checked_sub(size) else {
             return false;
-        }
-        while self.size.checked_add(es).is_none_or(|n| n > self.capacity) {
-            self.evict_oldest();
-            if self.entries.is_empty()
-                && self.size.checked_add(es).is_none_or(|n| n > self.capacity)
-            {
-                return false;
-            }
-        }
-        self.size += es;
-        self.entries.push_back((name, value));
-        self.insert_count += 1;
+        };
+        self.entries.evict_to(room);
+        self.push(name, value);
         true
     }
 
     /// Fails rather than evict: the peer may still reference the oldest entry and could not decode
     /// it.
-    fn insert_no_evict(&mut self, name: Vec<u8>, value: Vec<u8>) -> bool {
-        let es = Self::entry_size(&name, &value);
-        if self.size.checked_add(es).is_none_or(|n| n > self.capacity) {
+    fn insert_no_evict(&mut self, name: &[u8], value: &[u8]) -> bool {
+        let size = entry_size(name.len() + value.len());
+        if self.entries.size() + size > self.capacity {
             return false;
         }
-        self.size += es;
-        self.entries.push_back((name, value));
-        self.insert_count += 1;
+        self.push(name, value);
         true
+    }
+
+    fn push(&mut self, name: &[u8], value: &[u8]) {
+        self.entries.push(name, value);
+        self.insert_count += 1;
+    }
+
+    fn oldest(&self) -> u64 {
+        self.insert_count - self.entries.len() as u64
     }
 
     /// None once evicted.
     fn get_abs(&self, abs: u64) -> Option<(&[u8], &[u8])> {
-        let oldest = self.insert_count - self.entries.len() as u64;
-        if abs < oldest || abs >= self.insert_count {
-            return None;
-        }
-        self.entries
-            .get((abs - oldest) as usize)
-            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+        let index = usize::try_from(abs.checked_sub(self.oldest())?).ok()?;
+        self.entries.get(index)
     }
 
     fn find(&self, name: &[u8], value: &[u8]) -> Option<u64> {
-        let oldest = self.insert_count - self.entries.len() as u64;
         self.entries
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, (n, v))| n == name && v == value)
-            .map(|(i, _)| oldest + i as u64)
+            .find(name, value)
+            .map(|index| self.oldest() + index as u64)
     }
 
     pub fn insert_count(&self) -> u64 {
@@ -471,8 +365,8 @@ fn static_find_name(name: &[u8]) -> Option<u64> {
 
 #[derive(Debug, PartialEq, Eq)]
 /// A section that references a dynamic entry not yet received is Blocked, not an error.
-pub enum DecodeResult {
-    Done(Vec<(Vec<u8>, Vec<u8>)>),
+pub enum DecodeResult<'a> {
+    Done(&'a Fields),
 
     /// Waits for the table to reach this insert count.
     Blocked(u64),
@@ -490,23 +384,29 @@ pub struct Decoder {
 
     /// Instructions for the decoder stream.
     out: Vec<u8>,
+
+    /// The last field section decoded, kept so the next one allocates nothing.
+    fields: Fields,
 }
 
 impl Decoder {
     pub fn new(max_capacity: usize) -> Self {
         Decoder {
-            table: DynamicTable::default(),
+            table: DynamicTable::new(max_capacity),
             max_capacity,
             enc_buf: Vec::new(),
             out: Vec::new(),
+            fields: Fields::default(),
         }
     }
 
     pub(crate) fn retained_payload_bytes(&self) -> usize {
         self.table
-            .retained_payload_bytes()
+            .entries
+            .retained_bytes()
             .saturating_add(self.enc_buf.capacity())
             .saturating_add(self.out.capacity())
+            .saturating_add(self.fields.retained_bytes())
     }
 
     /// A partial instruction stays buffered until more data arrives. A capacity request above this
@@ -541,13 +441,16 @@ impl Decoder {
                     let is_static = b & 0x40 != 0;
                     let idx = stream_value!(read_stream_int(&buf, &mut pos, 6));
                     let value = stream_value!(read_stream_string(&buf, &mut pos));
-                    let name = if is_static {
-                        static_entry(idx).ok_or(())?.0.as_bytes().to_vec()
+                    let inserted = if is_static {
+                        let name = static_entry(idx).ok_or(())?.0;
+                        self.table.insert(name.as_bytes(), &value)
                     } else {
+                        // Copied first: making room may evict the entry the name comes from.
                         let abs = self.table.insert_count.checked_sub(1 + idx).ok_or(())?;
-                        self.table.get_abs(abs).ok_or(())?.0.to_vec()
+                        let name = self.table.get_abs(abs).ok_or(())?.0.to_vec();
+                        self.table.insert(&name, &value)
                     };
-                    if !self.table.insert(name, value) {
+                    if !inserted {
                         return Err(());
                     }
                     Ok(Some(()))
@@ -566,7 +469,7 @@ impl Decoder {
                         nbytes.to_vec()
                     };
                     let value = stream_value!(read_stream_string(&buf, &mut pos));
-                    if !self.table.insert(name, value) {
+                    if !self.table.insert(&name, &value) {
                         return Err(());
                     }
                     Ok(Some(()))
@@ -585,7 +488,7 @@ impl Decoder {
                         let (n, v) = self.table.get_abs(abs).ok_or(())?;
                         (n.to_vec(), v.to_vec())
                     };
-                    if !self.table.insert(n, v) {
+                    if !self.table.insert(&n, &v) {
                         return Err(());
                     }
                     Ok(Some(()))
@@ -648,106 +551,76 @@ impl Decoder {
     }
 
     /// Blocked when a referenced entry has not arrived yet; retry once the table catches up.
-    pub fn decode_field_section(&mut self, stream_id: u64, buf: &[u8]) -> DecodeResult {
+    pub fn decode_field_section(&mut self, stream_id: u64, buf: &[u8]) -> DecodeResult<'_> {
         let mut pos = 0usize;
-
         let Some(ric) = self.required_insert_count(buf, &mut pos) else {
             return DecodeResult::Error;
         };
         if ric > self.table.insert_count {
             return DecodeResult::Blocked(ric);
         }
-
-        let Some(sb) = buf.get(pos).copied() else {
+        let Some(&sign) = buf.get(pos) else {
             return DecodeResult::Error;
         };
-        let sign = sb & 0x80 != 0;
-        let Some(delta) = read_int(buf, &mut pos, 7) else {
+        let base = match read_int(buf, &mut pos, 7) {
+            Some(delta) if sign & 0x80 != 0 => {
+                delta.checked_add(1).and_then(|d| ric.checked_sub(d))
+            }
+            Some(delta) => ric.checked_add(delta),
+            None => None,
+        };
+        let Some(base) = base else {
             return DecodeResult::Error;
         };
-        let base = if sign {
-            match ric.checked_sub(delta + 1) {
-                Some(b) => b,
-                None => return DecodeResult::Error,
-            }
-        } else {
-            match ric.checked_add(delta) {
-                Some(v) => v,
-                None => return DecodeResult::Error,
-            }
-        };
 
-        let mut out = Vec::new();
-        let mut decoded_size = 0usize;
+        self.fields.clear();
         while pos < buf.len() {
-            let b = buf[pos];
-            let field: Option<(Vec<u8>, Vec<u8>)> = (|| {
-                if b & 0x80 != 0 {
-                    let is_static = b & 0x40 != 0;
-                    let idx = read_int(buf, &mut pos, 6)?;
-                    if is_static {
-                        let (n, v) = static_entry(idx)?;
-                        Some((n.as_bytes().to_vec(), v.as_bytes().to_vec()))
-                    } else {
-                        let abs = base.checked_sub(1 + idx)?;
-                        let (n, v) = self.table.get_abs(abs)?;
-                        Some((n.to_vec(), v.to_vec()))
-                    }
-                } else if b & 0x40 != 0 {
-                    let is_static = b & 0x10 != 0;
-                    let idx = read_int(buf, &mut pos, 4)?;
-                    let value = read_string(buf, &mut pos)?;
-                    if is_static {
-                        let (n, _) = static_entry(idx)?;
-                        Some((n.as_bytes().to_vec(), value))
-                    } else {
-                        let abs = base.checked_sub(1 + idx)?;
-                        let (n, _) = self.table.get_abs(abs)?;
-                        Some((n.to_vec(), value))
-                    }
-                } else if b & 0x20 != 0 {
-                    let huff = b & 0x08 != 0;
-                    let nlen = usize::try_from(read_int(buf, &mut pos, 3)?).ok()?;
-                    let end = pos.checked_add(nlen)?;
-                    let nbytes = buf.get(pos..end)?.to_vec();
-                    pos = end;
-                    let name = if huff {
-                        huffman_decoded(&nbytes)?
-                    } else {
-                        nbytes
-                    };
-                    let value = read_string(buf, &mut pos)?;
-                    Some((name, value))
-                } else if b & 0x10 != 0 {
-                    let idx = read_int(buf, &mut pos, 4)?;
-                    let abs = base.checked_add(idx)?;
-                    let (n, v) = self.table.get_abs(abs)?;
-                    Some((n.to_vec(), v.to_vec()))
-                } else {
-                    let idx = read_int(buf, &mut pos, 3)?;
-                    let value = read_string(buf, &mut pos)?;
-                    let abs = base.checked_add(idx)?;
-                    let (n, _) = self.table.get_abs(abs)?;
-                    Some((n.to_vec(), value))
-                }
-            })();
-            match field {
-                Some(f) => {
-                    let size = f.0.len() + f.1.len() + ENTRY_OVERHEAD;
-                    decoded_size = match decoded_size.checked_add(size) {
-                        Some(n) if n <= MAX_FIELD_SECTION && out.len() < MAX_FIELDS => n,
-                        _ => return DecodeResult::Error,
-                    };
-                    out.push(f)
-                }
-                None => return DecodeResult::Error,
+            if self.read_line(buf, &mut pos, base).is_none()
+                || self.fields.list_size() > MAX_FIELD_SECTION
+            {
+                return DecodeResult::Error;
             }
         }
-
         if ric > 0 {
             push_int(&mut self.out, stream_id, 7, 0x80);
         }
-        DecodeResult::Done(out)
+        DecodeResult::Done(&self.fields)
+    }
+
+    /// Appends the field line at `pos` to `fields`. Dynamic references count from `base`.
+    fn read_line(&mut self, buf: &[u8], pos: &mut usize, base: u64) -> Option<()> {
+        let table = &self.table;
+        let fields = &mut self.fields;
+        let first = *buf.get(*pos)?;
+        if first & 0x80 != 0 {
+            let index = read_int(buf, pos, 6)?;
+            let (name, value) = if first & 0x40 != 0 {
+                static_entry(index).map(|(n, v)| (n.as_bytes(), v.as_bytes()))?
+            } else {
+                table.get_abs(base.checked_sub(index.checked_add(1)?)?)?
+            };
+            fields.push(name, value);
+        } else if first & 0x40 != 0 {
+            let index = read_int(buf, pos, 4)?;
+            let name = if first & 0x10 != 0 {
+                static_entry(index)?.0.as_bytes()
+            } else {
+                table.get_abs(base.checked_sub(index.checked_add(1)?)?)?.0
+            };
+            fields.push_coded(Coded::Plain(name), read_coded(buf, pos, 7)?)?;
+        } else if first & 0x20 != 0 {
+            let name = read_coded(buf, pos, 3)?;
+            fields.push_coded(name, read_coded(buf, pos, 7)?)?;
+        } else if first & 0x10 != 0 {
+            let index = read_int(buf, pos, 4)?;
+            let (name, value) = table.get_abs(base.checked_add(index)?)?;
+            fields.push(name, value);
+        } else {
+            let index = read_int(buf, pos, 3)?;
+            let name = table.get_abs(base.checked_add(index)?)?.0;
+            fields.push_coded(Coded::Plain(name), read_coded(buf, pos, 7)?)?;
+        }
+        Some(())
     }
 
     /// Sends Stream Cancellation from RFC 9204, for a reset or abandoned stream. The encoder cannot
@@ -794,7 +667,7 @@ const OUR_MAX_CAPACITY: usize = 4096;
 impl Encoder {
     pub fn new() -> Self {
         Encoder {
-            table: DynamicTable::default(),
+            table: DynamicTable::new(OUR_MAX_CAPACITY),
             peer_max_capacity: 0,
             capacity_sent: false,
             known_received: 0,
@@ -805,7 +678,8 @@ impl Encoder {
 
     pub(crate) fn retained_payload_bytes(&self) -> usize {
         self.table
-            .retained_payload_bytes()
+            .entries
+            .retained_bytes()
             .saturating_add(self.out.capacity())
             .saturating_add(self.dec_buf.capacity())
     }
@@ -874,7 +748,7 @@ impl Encoder {
     /// stream.
     pub fn encode_field_section(&mut self, headers: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<u8>) {
         let mut plan: Vec<FieldPlan> = Vec::with_capacity(headers.len());
-        for (name, value) in headers {
+        for &(name, value) in headers {
             if let Some(idx) = static_find(name, value) {
                 plan.push(FieldPlan::Static(idx));
                 continue;
@@ -884,14 +758,14 @@ impl Encoder {
                     if abs < self.known_received {
                         plan.push(FieldPlan::Dynamic(abs));
                     } else if let Some(nidx) = static_find_name(name) {
-                        plan.push(FieldPlan::LiteralNameRef(nidx, value.to_vec()));
+                        plan.push(FieldPlan::LiteralNameRef(nidx, value));
                     } else {
-                        plan.push(FieldPlan::Literal(name.to_vec(), value.to_vec()));
+                        plan.push(FieldPlan::Literal(name, value));
                     }
                     continue;
                 }
 
-                if self.table.insert_no_evict(name.to_vec(), value.to_vec()) {
+                if self.table.insert_no_evict(name, value) {
                     if let Some(nidx) = static_find_name(name) {
                         push_int(&mut self.out, nidx, 6, 0xC0);
                     } else {
@@ -903,8 +777,8 @@ impl Encoder {
             }
 
             match static_find_name(name) {
-                Some(nidx) => plan.push(FieldPlan::LiteralNameRef(nidx, value.to_vec())),
-                None => plan.push(FieldPlan::Literal(name.to_vec(), value.to_vec())),
+                Some(nidx) => plan.push(FieldPlan::LiteralNameRef(nidx, value)),
+                None => plan.push(FieldPlan::Literal(name, value)),
             }
         }
 
@@ -974,21 +848,23 @@ impl Default for Encoder {
     }
 }
 
-enum FieldPlan {
+enum FieldPlan<'a> {
     Static(u64),
     Dynamic(u64),
-    LiteralNameRef(u64, Vec<u8>),
-    Literal(Vec<u8>, Vec<u8>),
+    LiteralNameRef(u64, &'a [u8]),
+    Literal(&'a [u8], &'a [u8]),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn find<'a>(h: &'a [(Vec<u8>, Vec<u8>)], name: &str) -> Option<&'a [u8]> {
-        h.iter()
-            .find(|(n, _)| n == name.as_bytes())
-            .map(|(_, v)| v.as_slice())
+    /// The section in `buf`, decoded without a dynamic table.
+    fn decoded(buf: &[u8]) -> Option<Fields> {
+        match Decoder::new(0).decode_field_section(0, buf) {
+            DecodeResult::Done(fields) => Some(fields.clone()),
+            _ => None,
+        }
     }
 
     #[test]
@@ -1013,43 +889,67 @@ mod tests {
 
     #[test]
     fn request_headers_roundtrip() {
-        let enc = doh_post_request_headers("dns.example", "/dns-query", 33);
-        let h = decode_field_section(&enc).unwrap();
-        assert_eq!(find(&h, ":method"), Some(b"POST".as_slice()));
-        assert_eq!(find(&h, ":scheme"), Some(b"https".as_slice()));
-        assert_eq!(find(&h, ":authority"), Some(b"dns.example".as_slice()));
-        assert_eq!(find(&h, ":path"), Some(b"/dns-query".as_slice()));
+        let headers: [(&[u8], &[u8]); 6] = [
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"dns.example"),
+            (b":path", b"/dns-query"),
+            (b"content-type", b"application/dns-message"),
+            (b"content-length", b"33"),
+        ];
+        let (section, instructions) = Encoder::new().encode_field_section(&headers);
+        assert!(instructions.is_empty());
+        let fields = decoded(&section).unwrap();
+        assert_eq!(fields.iter().collect::<Vec<_>>(), headers);
+    }
+
+    #[test]
+    /// Huffman strings decode wherever a string may appear: a literal name, and a value after a
+    /// static or a literal name.
+    fn huffman_names_and_values_decode() {
+        let huffman = |text: &[u8]| {
+            let mut coded = Vec::new();
+            onetdns_http2::huffman::encode(&mut coded, text);
+            coded
+        };
+        let mut section = vec![0, 0, 0x51];
+        let path = huffman(b"/dns-query");
+        push_int(&mut section, path.len() as u64, 7, 0x80);
+        section.extend_from_slice(&path);
+        let name = huffman(b"x-name");
+        push_int(&mut section, name.len() as u64, 3, 0x28);
+        section.extend_from_slice(&name);
+        let value = huffman(b"value");
+        push_int(&mut section, value.len() as u64, 7, 0x80);
+        section.extend_from_slice(&value);
+
+        let fields = decoded(&section).unwrap();
+        let lines: [(&[u8], &[u8]); 2] = [(b":path", b"/dns-query"), (b"x-name", b"value")];
+        assert_eq!(fields.iter().collect::<Vec<_>>(), lines);
+        section.push(0x51);
+        section.extend_from_slice(&[0x81, 0x00]);
         assert_eq!(
-            find(&h, "content-type"),
-            Some(b"application/dns-message".as_slice())
+            decoded(&section),
+            None,
+            "잘못된 Huffman 값은 오류여야 합니다"
         );
-        assert_eq!(find(&h, "content-length"), Some(b"33".as_slice()));
     }
 
     #[test]
-    fn literal_name_huffman_value_decodes() {
-        let mut enc = Vec::new();
-        prefix(&mut enc);
-        enc.push(0x51);
-        let mut huff = Vec::new();
-        onetdns_http2::huffman::encode(&mut huff, b"/dns-query");
-        push_int(&mut enc, huff.len() as u64, 7, 0x80);
-        enc.extend_from_slice(&huff);
-        let h = decode_field_section(&enc).unwrap();
-        assert_eq!(find(&h, ":path"), Some(b"/dns-query".as_slice()));
+    fn dynamic_reference_without_a_table_is_rejected() {
+        assert_eq!(decoded(&[0x01, 0x00]), None);
     }
 
     #[test]
-    fn dynamic_table_reference_rejected() {
-        let buf = [0x01u8, 0x00];
-        assert!(decode_field_section(&buf).is_none());
-    }
-
-    #[test]
-    fn static_decoder_bounds_expanded_header_lists() {
+    /// A few bytes of static references expand to more than the advertised section size.
+    fn expanded_field_sections_are_bounded() {
+        let line = entry_size(":method".len() + "POST".len());
+        let fits = MAX_FIELD_SECTION / line;
         let mut buf = vec![0, 0];
-        buf.extend(std::iter::repeat_n(0xc0 | 20, 1024));
-        assert!(decode_field_section(&buf).is_none());
+        buf.extend(std::iter::repeat_n(0xc0 | 20, fits));
+        assert_eq!(decoded(&buf).map(|fields| fields.iter().len()), Some(fits));
+        buf.push(0xc0 | 20);
+        assert_eq!(decoded(&buf), None);
     }
 
     fn roundtrip_dyn(
@@ -1057,17 +957,16 @@ mod tests {
         dec: &mut Decoder,
         sid: u64,
         headers: &[(&[u8], &[u8])],
-    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+    ) -> Fields {
         let (sec, enc_stream) = enc.encode_field_section(headers);
         dec.on_encoder_stream(&enc_stream).unwrap();
         enc.on_decoder_stream(&dec.take_decoder_stream()).unwrap();
-        match dec.decode_field_section(sid, &sec) {
-            DecodeResult::Done(h) => {
-                enc.on_decoder_stream(&dec.take_decoder_stream()).unwrap();
-                h
-            }
+        let fields = match dec.decode_field_section(sid, &sec) {
+            DecodeResult::Done(fields) => fields.clone(),
             other => panic!("디코딩하지 못했습니다: {other:?}"),
-        }
+        };
+        enc.on_decoder_stream(&dec.take_decoder_stream()).unwrap();
+        fields
     }
 
     #[test]
@@ -1082,8 +981,7 @@ mod tests {
             (b"x-custom-key", b"abc123"),
         ];
         let h1 = roundtrip_dyn(&mut enc, &mut dec, 0, &headers);
-        assert_eq!(h1.len(), 3);
-        assert_eq!(h1[1].1, b"dns.upstream.example");
+        assert_eq!(h1.iter().collect::<Vec<_>>(), headers);
         assert_eq!(enc.insert_count(), 2, "두 헤더가 동적 테이블에 삽입");
         assert_eq!(dec.insert_count(), 2, "디코더 테이블 동기화");
         assert_eq!(enc.known_received(), 2, "Insert Count Increment로 확인");
@@ -1093,10 +991,7 @@ mod tests {
         assert!(enc_stream2.is_empty(), "재사용: 새 삽입 없음");
         assert!(sec2.len() < sec_static.len(), "동적 참조로 섹션이 짧아져야");
         dec.on_encoder_stream(&enc_stream2).unwrap();
-        let DecodeResult::Done(h2) = dec.decode_field_section(4, &sec2) else {
-            panic!("두 번째 섹션 디코드")
-        };
-        assert_eq!(h2, h1);
+        assert_eq!(dec.decode_field_section(4, &sec2), DecodeResult::Done(&h1));
     }
 
     #[test]
@@ -1110,7 +1005,10 @@ mod tests {
         let DecodeResult::Done(first_headers) = dec.decode_field_section(0, &first) else {
             panic!("신규 insert보다 field section이 먼저 도착해도 차단되면 안 됨")
         };
-        assert_eq!(first_headers[0].1, b"blocked.example");
+        assert_eq!(
+            first_headers.get(b":authority"),
+            Some(b"blocked.example".as_slice())
+        );
 
         dec.on_encoder_stream(&enc_stream).unwrap();
         enc.on_decoder_stream(&dec.take_decoder_stream()).unwrap();
@@ -1122,7 +1020,7 @@ mod tests {
         let DecodeResult::Done(h) = dec.decode_field_section(4, &second) else {
             panic!("확인된 동적 참조 디코드")
         };
-        assert_eq!(h[0].1, b"blocked.example");
+        assert_eq!(h.get(b":authority"), Some(b"blocked.example".as_slice()));
     }
 
     #[test]
@@ -1216,9 +1114,7 @@ mod tests {
         let DecodeResult::Done(h) = dec.decode_field_section(0, &sec) else {
             panic!("정적 폴백 디코드")
         };
-        assert_eq!(h[0].1, b"nodyn.example");
-
-        assert!(super::decode_field_section(&sec).is_some());
+        assert_eq!(h.get(b":authority"), Some(b"nodyn.example".as_slice()));
     }
 
     #[test]
@@ -1256,8 +1152,6 @@ mod tests {
         let DecodeResult::Done(h) = dec80.decode_field_section(0, &sec) else {
             panic!("디코드")
         };
-        assert_eq!(h.len(), 2);
-        assert_eq!(h[1].0, b"x-second");
-        assert_eq!(h[1].1, b"9876543210");
+        assert_eq!(h.iter().collect::<Vec<_>>(), headers);
     }
 }

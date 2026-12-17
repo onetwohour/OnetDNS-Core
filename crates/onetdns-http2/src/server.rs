@@ -12,6 +12,7 @@ mod web;
 
 pub use h1::{serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_shared_h1_with_deadline_reset};
 pub use h2::{serve_doh, serve_doh_with_deadline_reset, serve_shared_with_deadline_reset};
+pub use headers::valid_doh_request_headers;
 pub use oblivious::{
     GatewayReply, Oblivious, ObliviousHttp, ObliviousReply, MAX_ODOH_MESSAGE, MAX_OHTTP_RESPONSE,
     ODOH_CONFIGS_PATH, ODOH_MEDIA_TYPE, OHTTP_GATEWAY_PATH, OHTTP_KEYS_MEDIA_TYPE,
@@ -93,8 +94,9 @@ impl HttpReply {
     }
 }
 
+/// What a DoH request body carries, by its content-type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Media {
+pub enum Media {
     Dns,
     Oblivious,
     OhttpRequest,
@@ -180,15 +182,15 @@ impl<const N: usize> std::fmt::Write for StackStr<N> {
 /// The largest DNS message.
 pub(crate) const MAX_H2_RESPONSE: usize = u16::MAX as usize;
 
-pub(crate) const STATUS_BAD_REQUEST: &str = "400";
+pub const STATUS_BAD_REQUEST: &str = "400";
 
 /// An answer exists but cannot be sent as is: a server problem, not a bad request.
 pub(crate) const STATUS_BAD_GATEWAY: &str = "502";
-pub(crate) const STATUS_METHOD_NOT_ALLOWED: &str = "405";
+pub const STATUS_METHOD_NOT_ALLOWED: &str = "405";
 /// RFC 8484 names this code for a body type the server does not handle.
-pub(crate) const STATUS_UNSUPPORTED_MEDIA_TYPE: &str = "415";
+pub const STATUS_UNSUPPORTED_MEDIA_TYPE: &str = "415";
 /// Sent in the Allow header of a 405.
-pub(crate) const ALLOWED_METHODS: &str = "GET, POST";
+pub const ALLOWED_METHODS: &str = "GET, POST";
 
 fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || hay.len() < needle.len() {

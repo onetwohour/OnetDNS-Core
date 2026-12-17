@@ -11,6 +11,7 @@ pub mod frame;
 pub mod hpack;
 pub mod huffman;
 pub mod server;
+pub mod table;
 #[cfg(test)]
 mod testutil;
 pub(crate) mod wire;
@@ -64,6 +65,26 @@ pub(crate) fn token_byte(byte: u8) -> bool {
                 | b'|'
                 | b'~'
         )
+}
+
+/// Fields that apply to one connection, which HTTP/2 and HTTP/3 messages may not carry. TE is one
+/// too, except in request headers with the value trailers.
+pub fn is_connection_specific_field(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade"
+    )
+}
+
+/// Trailers may not carry pseudo-headers, connection-specific fields, or TE. Their values are never
+/// used to read a DNS message.
+pub fn valid_trailer_section(fields: &Fields) -> bool {
+    fields.iter().all(|(name, value)| {
+        valid_header_field(name, value)
+            && !name.starts_with(b":")
+            && !is_connection_specific_field(name)
+            && name != b"te"
+    })
 }
 
 /// Makes room for `len` bytes in a buffer kept from use to use. It doubles as `Vec` does, but not

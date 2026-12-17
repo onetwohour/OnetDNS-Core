@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use onetdns_http2::server::{ALLOWED_METHODS, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED};
+
 use super::control::{hold_blocked, send_critical, take_unblocked, Blocked, QpackCtx};
 use super::frames::{encode_frame, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS};
 use super::message::{extract_dns_request, Extracted, H3DnsRequest};
@@ -12,9 +14,6 @@ use super::{
 };
 use crate::conn::{ClosePeriod, Connection, QuicError, Role};
 use crate::varint;
-
-/// Sent in the Allow header of a 405.
-const ALLOWED_METHODS: &[u8] = b"GET, POST";
 
 #[derive(Default)]
 struct ReqBuf {
@@ -142,7 +141,7 @@ impl H3Connection {
                 return hold_blocked(&mut self.blocked, buffered, Blocked { id, waits_for, buf });
             }
             Extracted::Fatal(error) => return Err(error.into()),
-            Extracted::Bad => b"400".as_slice(),
+            Extracted::Bad => STATUS_BAD_REQUEST.as_bytes(),
             Extracted::Refused(status) => status,
         };
         // The peer already refused this stream's reply, so there is just nowhere to send it.
@@ -274,9 +273,10 @@ impl H3Connection {
     pub fn send_status(&mut self, id: u64, status: &[u8]) -> Result<(), QuicError> {
         self.maybe_send_control()?;
         // A 405 must list the accepted methods, or the client cannot tell what to retry with.
-        let allow: [(&[u8], &[u8]); 2] = [(b":status", status), (b"allow", ALLOWED_METHODS)];
+        let allow: [(&[u8], &[u8]); 2] =
+            [(b":status", status), (b"allow", ALLOWED_METHODS.as_bytes())];
         let plain: [(&[u8], &[u8]); 1] = [(b":status", status)];
-        let section = if status == b"405" {
+        let section = if status == STATUS_METHOD_NOT_ALLOWED.as_bytes() {
             self.qp.encode_headers(&mut self.conn, &allow)?
         } else {
             self.qp.encode_headers(&mut self.conn, &plain)?

@@ -3,15 +3,24 @@ use crate::h3::control::QPACK_CAPACITY;
 use crate::h3::encode_frame;
 use crate::h3::testing::{blocked_section, encoded_headers};
 
+/// The head of a DNS POST with a body of `len` bytes.
+fn post_head(len: usize) -> Vec<u8> {
+    let len = len.to_string();
+    encoded_headers(&[
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"h"),
+        (b":path", b"/dns-query"),
+        (b"content-type", b"application/dns-message"),
+        (b"content-length", len.as_bytes()),
+    ])
+}
+
 #[test]
 fn extract_post_request() {
     let dns = b"\x12\x34 fake dns query";
     let mut buf = Vec::new();
-    encode_frame(
-        &mut buf,
-        FRAME_HEADERS,
-        &qpack::doh_post_request_headers("h", "/dns-query", dns.len()),
-    );
+    encode_frame(&mut buf, FRAME_HEADERS, &post_head(dns.len()));
     encode_frame(&mut buf, FRAME_DATA, dns);
     let mut dec = qpack::Decoder::new(4096);
     match extract_dns_request(&mut dec, 0, &buf) {
@@ -28,11 +37,7 @@ fn grease_before_headers_is_ignored() {
 
     let mut request = Vec::new();
     encode_frame(&mut request, GREASE_FRAME, b"GREASE is the word");
-    encode_frame(
-        &mut request,
-        FRAME_HEADERS,
-        &qpack::doh_post_request_headers("h", "/dns-query", dns.len()),
-    );
+    encode_frame(&mut request, FRAME_HEADERS, &post_head(dns.len()));
     encode_frame(&mut request, FRAME_DATA, dns);
     let mut request_decoder = qpack::Decoder::new(4096);
     assert!(matches!(
@@ -533,7 +538,7 @@ fn trailers_and_interim_responses_are_accepted() {
     let trailer = encoded_headers(&[(b"x-checksum", b"abc")]);
 
     let request = message(
-        &qpack::doh_post_request_headers("h", "/dns-query", dns.len()),
+        &post_head(dns.len()),
         &[(FRAME_DATA, dns), (FRAME_HEADERS, &trailer)],
     );
     assert!(matches!(
@@ -567,7 +572,7 @@ fn trailers_and_interim_responses_are_accepted() {
 /// response, and a response with no final head are message errors only.
 fn trailer_and_interim_violations_are_rejected() {
     let dns: &[u8] = b"\x12\x34dns";
-    let request_head = qpack::doh_post_request_headers("h", "/dns-query", dns.len());
+    let request_head = post_head(dns.len());
     let final_head = encoded_headers(&[
         (b":status", b"200"),
         (b"content-type", b"application/dns-message"),

@@ -2,10 +2,9 @@
 //! whole connection: one wrong table update desyncs every later header, so errors are connection
 //! errors, not stream errors.
 
-use std::collections::VecDeque;
-
 use crate::fields::{Coded, Fields};
-use crate::{huffman, reserve_within};
+use crate::huffman;
+use crate::table::{entry_size, Table};
 
 /// HPACK allows compression bombs: a few bytes that keep referencing a dynamic table entry build a
 /// huge header list, so the decoded total itself is capped.
@@ -157,35 +156,19 @@ fn encode_string(out: &mut Vec<u8>, s: &[u8], use_huffman: bool) {
 /// Keeps the dynamic table for the whole connection. `max_size <= allowed_max_size`, so the peer
 /// cannot grow the table past what this side advertised.
 pub struct Decoder {
-    /// The dynamic table's entries back to back, oldest first, each a name then a value. They fit
-    /// the advertised size, so the buffer never grows past it.
-    bytes: Vec<u8>,
-    /// Where the oldest entry starts in `bytes`; eviction moves it forward.
-    head: usize,
-    /// Where each entry's name and value end in `bytes`, newest first as indexes count.
-    ends: VecDeque<(usize, usize)>,
-    /// The table size as the protocol counts it.
-    size: usize,
+    /// Never set larger than the size advertised to the peer, so its buffer stays within it.
+    table: Table,
     /// Current limit, set by table size updates.
     max_size: usize,
     /// Limit advertised to the peer; a larger table size update is refused.
     allowed_max_size: usize,
 }
 
-/// The size the table counts for an entry of `len` name and value bytes; 32 is the per-entry
-/// overhead the protocol defines.
-fn entry_size(len: usize) -> usize {
-    len + 32
-}
-
 impl Decoder {
     /// `max_size` is the table size advertised to the peer.
     pub fn new(max_size: usize) -> Self {
         Decoder {
-            bytes: Vec::new(),
-            head: 0,
-            ends: VecDeque::new(),
-            size: 0,
+            table: Table::new(max_size),
             max_size,
             allowed_max_size: max_size,
         }
@@ -198,53 +181,17 @@ impl Decoder {
             return Some((name.as_bytes(), value.as_bytes()));
         }
         let newer = i - STATIC.len();
-        let &(name_end, value_end) = self.ends.get(newer)?;
-        let start = self.ends.get(newer + 1).map_or(self.head, |&(_, end)| end);
-        Some((
-            &self.bytes[start..name_end],
-            &self.bytes[name_end..value_end],
-        ))
+        self.table.get(self.table.len().checked_sub(newer + 1)?)
     }
 
     /// Evicts the oldest entries until the new one fits, then adds it as the newest. An entry
     /// larger than the whole table empties it and is not added.
     fn insert(&mut self, name: &[u8], value: &[u8]) {
-        let len = name.len() + value.len();
-        self.evict(self.max_size.saturating_sub(entry_size(len)));
-        if entry_size(len) > self.max_size {
-            return;
+        let size = entry_size(name.len() + value.len());
+        self.table.evict_to(self.max_size.saturating_sub(size));
+        if size <= self.max_size {
+            self.table.push(name, value);
         }
-        if self.bytes.len() + len > self.allowed_max_size {
-            self.compact();
-        }
-        let end = self.bytes.len() + len;
-        reserve_within(&mut self.bytes, end, self.allowed_max_size);
-        self.bytes.extend_from_slice(name);
-        let name_end = self.bytes.len();
-        self.bytes.extend_from_slice(value);
-        self.ends.push_front((name_end, self.bytes.len()));
-        self.size += entry_size(len);
-    }
-
-    /// Evicts the oldest entries until the table size is at most `size`.
-    fn evict(&mut self, size: usize) {
-        while self.size > size {
-            let Some((_, end)) = self.ends.pop_back() else {
-                break;
-            };
-            self.size -= entry_size(end - self.head);
-            self.head = end;
-        }
-    }
-
-    /// Moves the entries to the start of the buffer, over the evicted bytes before them.
-    fn compact(&mut self) {
-        self.bytes.drain(..self.head);
-        for (name_end, value_end) in &mut self.ends {
-            *name_end -= self.head;
-            *value_end -= self.head;
-        }
-        self.head = 0;
     }
 
     /// Refuses a size above the advertised limit; accepting it would let the peer decide this
@@ -254,7 +201,7 @@ impl Decoder {
             return false;
         }
         self.max_size = m;
-        self.evict(m);
+        self.table.evict_to(m);
         true
     }
 
@@ -463,7 +410,7 @@ mod tests {
                 ("custom-key", "custom-value"),
             ])
         );
-        assert_eq!(d.size, 164);
+        assert_eq!(d.table.size(), 164);
     }
 
     #[test]
@@ -479,13 +426,13 @@ mod tests {
             ("location", "https://www.example.com"),
         ]);
         assert_eq!(decoded(&mut d, first).unwrap(), found);
-        assert_eq!(d.size, 222);
+        assert_eq!(d.table.size(), 222);
 
         let second = b"\x48\x03307\xc1\xc0\xbf";
         let mut moved = found.clone();
         moved[0].1 = "307".to_string();
         assert_eq!(decoded(&mut d, second).unwrap(), moved);
-        assert_eq!(d.size, 222);
+        assert_eq!(d.table.size(), 222);
 
         let third = b"\x88\xc1\x61\x1dMon, 21 Oct 2013 20:13:22 GMT\xc0\x5a\x04gzip\
             \x77\x38foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1";
@@ -503,14 +450,16 @@ mod tests {
                 ),
             ])
         );
-        assert_eq!(d.size, 215);
-        assert_eq!(d.ends.len(), 3);
+        assert_eq!(d.table.size(), 215);
+        assert_eq!(d.table.len(), 3);
     }
 
     #[test]
-    /// Entries of every size churn through the table, past its end and through size updates, and it
-    /// keeps matching a list of separate entries evicted the way RFC 7541 describes.
+    /// Entries of every size churn through the table and through size updates, and indexes keep
+    /// matching a list of separate entries evicted the way RFC 7541 describes.
     fn the_table_matches_a_list_of_separate_entries() {
+        use std::collections::VecDeque;
+
         let allowed = 256;
         let mut d = Decoder::new(allowed);
         let mut model: VecDeque<(Vec<u8>, Vec<u8>)> = VecDeque::new();
@@ -544,14 +493,13 @@ mod tests {
                 model.push_front((name, value));
             }
 
-            assert_eq!(d.size, model_size(&model));
-            assert_eq!(d.ends.len(), model.len());
+            assert_eq!(d.table.size(), model_size(&model));
+            assert_eq!(d.table.len(), model.len());
             for (newer, (name, value)) in model.iter().enumerate() {
                 let index = (STATIC.len() + 1 + newer) as u64;
                 assert_eq!(d.lookup(index), Some((name.as_slice(), value.as_slice())));
             }
             assert_eq!(d.lookup((STATIC.len() + 1 + model.len()) as u64), None);
-            assert!(d.bytes.capacity() <= allowed);
         }
     }
 

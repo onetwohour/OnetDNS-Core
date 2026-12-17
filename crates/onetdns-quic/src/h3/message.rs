@@ -1,8 +1,13 @@
 //! One request or response on a request stream, read under the message rules of RFC 9114: frame
 //! order, header fields, and the DNS body.
 
-use onetdns_http2::server::get_dns_param;
-use onetdns_http2::valid_header_field;
+use onetdns_http2::server::{
+    get_dns_param, valid_doh_request_headers, Media, STATUS_BAD_REQUEST,
+    STATUS_UNSUPPORTED_MEDIA_TYPE,
+};
+use onetdns_http2::{
+    is_connection_specific_field, valid_header_field, valid_trailer_section, Fields,
+};
 
 use super::frames::{
     is_reserved_http2_frame, parse_frames, Frames, FRAME_CANCEL_PUSH, FRAME_DATA, FRAME_GOAWAY,
@@ -66,26 +71,7 @@ pub struct H3DnsRequest {
     pub path: Vec<u8>,
 }
 
-/// TE is allowed only in request headers with the value trailers; the caller checks it.
-fn is_connection_specific_field(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"connection" | b"proxy-connection" | b"keep-alive" | b"transfer-encoding" | b"upgrade"
-    )
-}
-
-/// Pseudo-headers and connection-specific fields cannot appear in trailers, and TE is allowed only
-/// in request headers. Trailer values are not used to read the DNS message.
-fn valid_trailer_section(fields: &[(Vec<u8>, Vec<u8>)]) -> bool {
-    fields.iter().all(|(name, value)| {
-        valid_header_field(name, value)
-            && !name.starts_with(b":")
-            && !is_connection_specific_field(name)
-            && name != b"te"
-    })
-}
-
-fn decoded<T>(result: qpack::DecodeResult) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Extracted<T>> {
+fn decoded<T>(result: qpack::DecodeResult<'_>) -> Result<&Fields, Extracted<T>> {
     match result {
         qpack::DecodeResult::Done(fields) => Ok(fields),
         qpack::DecodeResult::Blocked(count) => Err(Extracted::Blocked(count)),
@@ -102,17 +88,16 @@ fn waits_for(dec: &qpack::Decoder, frames: Frames<'_>) -> Option<u64> {
         .max()
 }
 
-/// Strict about frame order and header rules: HEADERS before DATA, no duplicate pseudo-headers, and
-/// a declared length that matches the body. A request is a header section, a body, and at most one
-/// trailer section; HEADERS or DATA after the trailers is a connection error under RFC 9114.
+/// Strict about frame order and header rules: HEADERS before DATA, the request header rules HTTP/2
+/// follows too, and a declared length that matches the body. A request is a header section, a
+/// body, and at most one trailer section; HEADERS or DATA after the trailers is a connection error
+/// under RFC 9114.
 ///
 /// Reading loosely lets implementations disagree about one request, and that disagreement is a way
 /// past front-end devices.
 ///
-/// Both header sections are decoded before their content is checked. A bad request leaves the
-/// connection open, so a section dropped undecoded would never be acknowledged to the peer's
-/// encoder.
-#[expect(clippy::too_many_lines)]
+/// Both header sections are decoded whatever the head says. A bad request leaves the connection
+/// open, so a section dropped undecoded would never be acknowledged to the peer's encoder.
 pub(super) fn extract_dns_request(
     dec: &mut qpack::Decoder,
     sid: u64,
@@ -144,130 +129,52 @@ pub(super) fn extract_dns_request(
     if let Some(count) = waits_for(dec, frames.clone()) {
         return Extracted::Blocked(count);
     }
-    let head = match decoded(dec.decode_field_section(sid, head_section)) {
-        Ok(fields) => fields,
+    let request = match decoded(dec.decode_field_section(sid, head_section)) {
+        Ok(head) => dns_request(head, sid, frames),
         Err(outcome) => return outcome,
     };
     if let Some(section) = trailer_section {
         match decoded(dec.decode_field_section(sid, section)) {
-            Ok(fields) if valid_trailer_section(&fields) => {}
+            Ok(trailers) if valid_trailer_section(trailers) => {}
             Ok(_) => return Extracted::Bad,
             Err(outcome) => return outcome,
         }
     }
+    request
+}
 
-    let mut method: Option<Vec<u8>> = None;
-    let mut scheme: Option<Vec<u8>> = None;
-    let mut authority: Option<Vec<u8>> = None;
-    let mut host: Option<Vec<u8>> = None;
-    let mut path: Option<Vec<u8>> = None;
-    let mut content_length: Option<usize> = None;
-    let mut content_type: Option<bool> = None;
-    let mut regular_seen = false;
-    for (n, v) in head {
-        if !valid_header_field(&n, &v) {
-            return Extracted::Bad;
-        }
-        if n.starts_with(b":") {
-            if regular_seen {
-                return Extracted::Bad;
-            }
-            let target = match n.as_slice() {
-                b":method" => &mut method,
-                b":scheme" => &mut scheme,
-                b":authority" => &mut authority,
-                b":path" => &mut path,
-                _ => return Extracted::Bad,
-            };
-            if target.replace(v).is_some() {
-                return Extracted::Bad;
-            }
-            continue;
-        }
-        regular_seen = true;
-        if is_connection_specific_field(&n) {
-            return Extracted::Bad;
-        }
-        if n == b"content-length" {
-            if content_length.is_some() || v.is_empty() || !v.iter().all(u8::is_ascii_digit) {
-                return Extracted::Bad;
-            }
-            let Ok(s) = std::str::from_utf8(&v) else {
-                return Extracted::Bad;
-            };
-            let Ok(length) = s.parse::<usize>() else {
-                return Extracted::Bad;
-            };
-            if length > MAX_DNS_BODY {
-                return Extracted::Bad;
-            }
-            content_length = Some(length);
-        } else if n == b"content-type" {
-            // A different content type and a repeated header mean different things. A repeated
-            // header is a request smuggling path, so it stays 400; a different type gets 415 so the
-            // client can fix it.
-            let is_dns = v.eq_ignore_ascii_case(b"application/dns-message");
-            if content_type.replace(is_dns).is_some() {
-                return Extracted::Bad;
-            }
-        } else if n == b"host" {
-            if host.replace(v).is_some() {
-                return Extracted::Bad;
-            }
-        } else if n == b"te" && v != b"trailers" {
-            return Extracted::Bad;
-        }
-    }
-    let mut body = Vec::new();
-    for (t, payload) in frames {
-        if t == FRAME_DATA {
-            if body.len().saturating_add(payload.len()) > MAX_DNS_BODY {
-                return Extracted::Bad;
-            }
-            body.extend_from_slice(payload);
-        }
-    }
-    let Some(path) = path else {
+/// The DNS query in a request with this head and these frames, or the status to answer it with.
+fn dns_request(head: &Fields, stream_id: u64, frames: Frames<'_>) -> Extracted<H3DnsRequest> {
+    let body = frames
+        .filter(|&(frame_type, _)| frame_type == FRAME_DATA)
+        .map(|(_, payload)| payload);
+    let body_len = body.clone().map(<[u8]>::len).fold(0, usize::saturating_add);
+    if body_len > MAX_DNS_BODY {
         return Extracted::Bad;
+    }
+    let (method, path, media) = match valid_doh_request_headers(head, body_len) {
+        Ok(request) => request,
+        Err(STATUS_BAD_REQUEST) => return Extracted::Bad,
+        Err(status) => return Extracted::Refused(status.as_bytes()),
     };
-    let Some(authority) = authority.as_deref() else {
-        return Extracted::Bad;
-    };
-    if scheme.as_deref() != Some(b"https")
-        || authority.is_empty()
-        || host.as_deref().is_some_and(|host| host != authority)
-    {
-        return Extracted::Bad;
-    }
-    match method.as_deref() {
-        Some(b"POST") => {
-            if content_type != Some(true) {
-                return Extracted::Refused(b"415");
-            }
-            if content_length.is_some_and(|length| length != body.len()) {
-                return Extracted::Bad;
-            }
-            Extracted::Done(H3DnsRequest {
-                stream_id: sid,
-                wire: body,
-                path,
+    let wire = match method {
+        b"POST" if media == Some(Media::Dns) => {
+            body.fold(Vec::with_capacity(body_len), |mut wire, payload| {
+                wire.extend_from_slice(payload);
+                wire
             })
         }
-        Some(b"GET") => {
-            if !body.is_empty() || content_length.is_some_and(|length| length != 0) {
-                return Extracted::Bad;
-            }
-            match get_dns_param(&path) {
-                Some(wire) if wire.len() <= MAX_DNS_BODY => Extracted::Done(H3DnsRequest {
-                    stream_id: sid,
-                    wire,
-                    path,
-                }),
-                _ => Extracted::Bad,
-            }
-        }
-        _ => Extracted::Refused(b"405"),
-    }
+        b"POST" => return Extracted::Refused(STATUS_UNSUPPORTED_MEDIA_TYPE.as_bytes()),
+        _ => match get_dns_param(path) {
+            Some(wire) => wire,
+            None => return Extracted::Bad,
+        },
+    };
+    Extracted::Done(H3DnsRequest {
+        stream_id,
+        wire,
+        path: path.to_vec(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,14 +211,14 @@ struct ResponseHead {
 /// whether the body is a DNS message: a 404 text/html is still a well-formed HTTP message.
 ///
 /// None when malformed.
-fn response_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Option<ResponseHead> {
+fn response_head(fields: &Fields) -> Option<ResponseHead> {
     let mut status: Option<u16> = None;
     let mut content_length: Option<usize> = None;
     let mut content_types = 0usize;
     let mut dns_content_type = false;
     let mut regular_seen = false;
-    for (n, v) in fields {
-        if !valid_header_field(&n, &v) {
+    for (n, v) in fields.iter() {
+        if !valid_header_field(n, v) {
             return None;
         }
         if n.starts_with(b":") {
@@ -330,14 +237,14 @@ fn response_head(fields: Vec<(Vec<u8>, Vec<u8>)>) -> Option<ResponseHead> {
             continue;
         }
         regular_seen = true;
-        if is_connection_specific_field(&n) || n == b"te" {
+        if is_connection_specific_field(n) || n == b"te" {
             return None;
         }
         if n == b"content-length" {
             if content_length.is_some() || v.is_empty() || !v.iter().all(u8::is_ascii_digit) {
                 return None;
             }
-            content_length = Some(std::str::from_utf8(&v).ok()?.parse::<usize>().ok()?);
+            content_length = Some(std::str::from_utf8(v).ok()?.parse::<usize>().ok()?);
         } else if n == b"content-type" {
             content_types += 1;
             dns_content_type = v.eq_ignore_ascii_case(b"application/dns-message");
@@ -412,12 +319,10 @@ pub(super) fn extract_dns_response(
                 return Extracted::Fatal(H3Error::FrameUnexpected)
             }
             FRAME_HEADERS => {
-                let fields = match decoded(dec.decode_field_section(sid, payload)) {
-                    Ok(fields) => fields,
+                match decoded(dec.decode_field_section(sid, payload)) {
+                    Ok(trailers) if valid_trailer_section(trailers) => {}
+                    Ok(_) => return Extracted::Bad,
                     Err(outcome) => return outcome,
-                };
-                if !valid_trailer_section(&fields) {
-                    return Extracted::Bad;
                 }
                 trailer_seen = true;
             }

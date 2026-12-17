@@ -1,7 +1,7 @@
 //! HTTP/2 request headers: the rules every request follows, and the checks a DoH request adds.
 
 use super::{Media, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE};
-use crate::{valid_header_field, Fields};
+use crate::{is_connection_specific_field, valid_header_field, Fields};
 
 /// DoH queries are far smaller.
 pub(super) const MAX_H2_BODY: usize = 64 * 1024;
@@ -53,16 +53,7 @@ pub(super) fn request_head(
         }
 
         regular_seen = true;
-        if name.iter().any(u8::is_ascii_uppercase)
-            || matches!(
-                name,
-                b"connection"
-                    | b"proxy-connection"
-                    | b"keep-alive"
-                    | b"transfer-encoding"
-                    | b"upgrade"
-            )
-        {
+        if is_connection_specific_field(name) {
             return Err(STATUS_BAD_REQUEST);
         }
         if name == b"content-length" {
@@ -110,8 +101,10 @@ pub(super) fn request_head(
     })
 }
 
-/// A content-length must match the body. The media type is that of a POST body; a GET has none.
-pub(super) fn valid_doh_request_headers(
+/// The method, the request target, and the media type of a DoH request over HTTP/2 or HTTP/3, or
+/// the status to answer it with. A content-length must match the body. The media type is that of a
+/// POST body; a GET has none.
+pub fn valid_doh_request_headers(
     headers: &Fields,
     body_len: usize,
 ) -> Result<(&[u8], &[u8], Option<Media>), &'static str> {
