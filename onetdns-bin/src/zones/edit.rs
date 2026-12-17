@@ -92,20 +92,55 @@ pub(crate) struct Replaced<'a> {
 }
 
 /// `recs` as the zone that follows `replaced`. Only changed RRsets and new denial proofs are signed;
-/// the rest reuse the signatures this server made for `replaced`.
+/// the rest reuse the signatures this server made for `replaced`. A zone signed elsewhere is taken
+/// as given, so its serial must already be past the replaced one: moving it here would leave the
+/// SOA under a signature over the old serial.
 pub(crate) fn rebuild_zone(
     mut recs: Vec<onetdns_proto::Record>,
     replaced: Option<Replaced<'_>>,
     signer: Option<&ZoneSigningCtx>,
 ) -> Result<onetdns_authority::Zone, String> {
-    bump_soa_serial_if_needed(&mut recs, replaced.map(|old| old.zone.soa().serial));
+    let old_serial = replaced.map(|old| old.zone.soa().serial);
     if let Some(ctx) = signer {
+        bump_soa_serial_if_needed(&mut recs, old_serial);
         recs = ctx
             .sign_reusing(&recs, replaced.map(|old| old.records).unwrap_or_default())
             .records;
+    } else if has_apex_dnskey(&recs) {
+        if let (Some(new), Some(old)) = (soa_serial(&recs), old_serial) {
+            if !serial_gt(new, old) {
+                return Err(format!("This DNS zone is signed outside this server, which cannot sign a change to it. Sign the changed zone again with an SOA serial past {old} and replace the whole zone"));
+            }
+        }
+    } else {
+        bump_soa_serial_if_needed(&mut recs, old_serial);
     }
     onetdns_authority::Zone::from_records(recs)
         .map_err(|e| format!("Could not rebuild the DNS zone: {e}"))
+}
+
+/// Whether `recs` hold DNSKEY at their apex. Validators then check every RRset in the zone against
+/// a signature, so a zone this server does not sign can be changed only by whoever holds its keys.
+pub(crate) fn has_apex_dnskey(recs: &[onetdns_proto::Record]) -> bool {
+    let Some(apex) = recs
+        .iter()
+        .find(|record| record.rtype == onetdns_proto::RecordType::SOA)
+        .map(|soa| &soa.name)
+    else {
+        return false;
+    };
+    recs.iter().any(|record| {
+        record.rtype == onetdns_proto::RecordType::DNSKEY && record.name.eq_ignore_case(apex)
+    })
+}
+
+fn soa_serial(recs: &[onetdns_proto::Record]) -> Option<u32> {
+    recs.iter().find_map(|record| match &record.rdata {
+        onetdns_proto::RData::Soa(soa) if record.rtype == onetdns_proto::RecordType::SOA => {
+            Some(soa.serial)
+        }
+        _ => None,
+    })
 }
 
 /// Saves `zone` to `path` when given, then installs it as `swap_zone_journaled` does. Nothing
@@ -364,5 +399,65 @@ mod tests {
             assert_eq!(SourceDigest::of_marked(&saved).1, signed, "{origin}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    /// Moving the serial of a zone signed elsewhere would leave its SOA under a signature over the
+    /// old serial. So a record edit fails, and only the zone given whole, signed again under a later
+    /// serial, replaces it, exactly as given.
+    fn a_zone_signed_elsewhere_changes_only_whole_and_as_given() {
+        let signed = |serial: u32, extra: &str| {
+            let unsigned = onetdns_authority::parse_zone(
+                &format!("$ORIGIN ext.test.\n@ IN SOA ns admin {serial} 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n{extra}"),
+                "ext.test",
+            )
+            .unwrap();
+            let signer =
+                onetdns_dnssec::sign::ZoneSigner::generate(unsigned.origin().clone(), [4; 32]);
+            onetdns_authority::Zone::from_records(onetdns_dnssec::sign::sign_zone_with(
+                &zone_records_without_closing_soa(&unsigned),
+                &signer,
+                unix_now(),
+                &onetdns_dnssec::sign::DenialMode::Nsec,
+            ))
+            .unwrap()
+        };
+        let store =
+            onetdns_core::SnapshotCell::new(Arc::new(onetdns_authority::ZoneStore::from_iter([
+                signed(10, ""),
+            ])));
+        let journal: ZoneJournals = Arc::default();
+        let mutate = |zone| {
+            apply_zone_mutation(
+                &store,
+                zone,
+                &[],
+                &journal,
+                None,
+                &NotifySender::disabled(),
+                "test",
+            )
+        };
+
+        // As the management API adds a record: the zone's text and one more line.
+        let text = store.load().zones().next().unwrap().to_master_file();
+        let added =
+            onetdns_authority::parse_zone(&format!("{text}new IN A 192.0.2.2\n"), "ext.test")
+                .unwrap();
+        assert!(mutate(added).is_err_and(|error| error.contains("signed outside this server")));
+        assert!(
+            mutate(signed(10, "new IN A 192.0.2.2\n")).is_err(),
+            "다시 서명했어도 serial 이 앞서지 않으면 받지 않아야 합니다"
+        );
+        assert_eq!(store.load().zones().next().unwrap().soa().serial, 10);
+
+        let resigned = signed(11, "new IN A 192.0.2.2\n");
+        let given = resigned.axfr_records();
+        assert_eq!(mutate(resigned).unwrap().serial, 11);
+        let served = store.load().zones().next().unwrap().axfr_records();
+        assert!(
+            served.len() == given.len() && given.iter().all(|record| served.contains(record)),
+            "다시 서명해 통째로 준 영역은 준 그대로 답해야 합니다"
+        );
     }
 }

@@ -1,9 +1,10 @@
 //! Dynamic updates (RFC 2136): access rules, prerequisite checks and applying the change.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use onetdns_control::Action;
-use onetdns_core::{unix_now, MutexExt};
+use onetdns_core::{unix_now, MutexExt, SnapshotCell};
 use onetdns_filter::FilterClient;
 use onetdns_proto::{
     DnsClass, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
@@ -14,7 +15,11 @@ use onetdns_runtime::RequestCtx;
 use super::tsig::TsigContext;
 use crate::native::response::base_response;
 use crate::native::NativeServer;
-use crate::zones::{install_zone, rebuild_zone, zone_records_without_closing_soa, Replaced};
+use crate::zones::signing::ZoneSigningCtx;
+use crate::zones::{
+    has_apex_dnskey, install_zone, rebuild_zone, zone_records_without_closing_soa, Replaced,
+    ZoneJournalMap,
+};
 
 #[derive(Clone)]
 /// One rule on who may change what.
@@ -161,7 +166,6 @@ fn soa_update_moves_forward(current: &[ApRecord], incoming: &ApRecord) -> bool {
 impl NativeServer {
     /// The client must pass the address range, the key and the rules. Prerequisites are checked
     /// first, and if any fails nothing changes.
-    #[expect(clippy::too_many_lines)]
     pub(crate) fn handle_update(
         &self,
         request: &Message,
@@ -251,31 +255,21 @@ impl NativeServer {
             self.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
             return reply(ResponseCode::NoError.0);
         }
+        // Only the zone's signer can make the signatures and denial proofs the change needs.
+        if signer.is_none() && (has_apex_dnskey(&old_recs) || has_apex_dnskey(&recs)) {
+            onetdns_core::warn!(event = "authority.ddns_signed_elsewhere", zone = %apex.to_ascii_lower(), src = %ctx.src, "Refused a dynamic DNS update to a zone this server does not sign but which publishes, or would publish, DNSKEY at its apex");
+            self.rec(client, Action::Refused, Some(&zq.name), Some(ApRt::SOA));
+            return reply(ResponseCode::Refused.0);
+        }
 
-        let replaced = Some(Replaced {
+        let replaced = Replaced {
             zone,
             records: &old_recs,
-        });
-        let new_zone = match rebuild_zone(recs, replaced, signer) {
-            Ok(new_zone) => new_zone,
-            Err(error) => {
-                onetdns_core::error!(event = "authority.ddns_zone_invalid", zone = %apex.to_ascii_lower(), %error, "Discarded a dynamic DNS update that would leave the zone inconsistent");
-                return reply(ResponseCode::ServFail.0);
-            }
         };
-        let new_serial = new_zone.soa().serial;
-        if let Err(error) = install_zone(
-            store_swap,
-            &mut journals,
-            new_zone,
-            replaced,
-            Some(path),
-            signer.is_some(),
-        ) {
-            onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex.to_ascii_lower(), path = %path.display(), %error,
-                "Could not save a dynamic DNS update; reverted the change");
+        let Some(new_serial) = commit(store_swap, &mut journals, replaced, recs, signer, path)
+        else {
             return reply(ResponseCode::ServFail.0);
-        }
+        };
         drop(journals);
         if let Some(notify) = &self.update_notify {
             notify(&apex, new_serial);
@@ -285,6 +279,40 @@ impl NativeServer {
         self.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
         reply(ResponseCode::NoError.0)
     }
+}
+
+/// Signs and saves the changed zone, then serves it, returning its serial. `None` when it could not,
+/// with the reason logged; nothing changes then.
+fn commit(
+    store: &SnapshotCell<onetdns_authority::ZoneStore>,
+    journals: &mut ZoneJournalMap,
+    replaced: Replaced<'_>,
+    recs: Vec<ApRecord>,
+    signer: Option<&ZoneSigningCtx>,
+    path: &Path,
+) -> Option<u32> {
+    let apex = replaced.zone.origin().to_ascii_lower();
+    let new_zone = match rebuild_zone(recs, Some(replaced), signer) {
+        Ok(new_zone) => new_zone,
+        Err(error) => {
+            onetdns_core::error!(event = "authority.ddns_zone_invalid", zone = %apex, %error, "Discarded a dynamic DNS update that would leave the zone inconsistent");
+            return None;
+        }
+    };
+    let serial = new_zone.soa().serial;
+    if let Err(error) = install_zone(
+        store,
+        journals,
+        new_zone,
+        Some(replaced),
+        Some(path),
+        signer.is_some(),
+    ) {
+        onetdns_core::error!(event = "authority.ddns_save_failed", zone = %apex, path = %path.display(), %error,
+            "Could not save a dynamic DNS update; reverted the change");
+        return None;
+    }
+    Some(serial)
 }
 
 /// The UPDATE response with `rcode`, signed with the request's key when it had one.

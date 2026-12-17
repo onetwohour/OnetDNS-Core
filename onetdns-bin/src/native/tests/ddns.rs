@@ -1125,6 +1125,82 @@ fn ddns_refuses_types_signing_makes_in_a_zone_it_signs() {
 }
 
 #[test]
+/// Only a zone's signer can make the signatures and denial proofs a change needs, so a zone that
+/// publishes DNSKEY while this server does not sign it takes no update, as BIND refuses one without
+/// the zone's keys. Nor can an update turn a zone into one.
+fn ddns_refuses_to_change_a_zone_signed_elsewhere() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        auth_identity: None,
+    };
+    let unsigned = onetdns_authority::parse_zone(
+        "$ORIGIN ext.test.\n$TTL 300\n@ IN SOA ns admin 10 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\n",
+        "ext.test",
+    )
+    .unwrap();
+    let elsewhere = onetdns_dnssec::sign::ZoneSigner::generate(unsigned.origin().clone(), [22; 32]);
+    let signed = onetdns_dnssec::sign::sign_zone_with(
+        &crate::zones::zone_records_without_closing_soa(&unsigned),
+        &elsewhere,
+        onetdns_core::unix_now(),
+        &onetdns_dnssec::sign::DenialMode::Nsec,
+    );
+    let text = onetdns_authority::Zone::from_records(signed)
+        .unwrap()
+        .to_master_file();
+    let (store, srv, file) = ddns_server(&text, "ext.test");
+    let host = ApRecord::new(
+        ApName::from_str("new.ext.test").unwrap(),
+        300,
+        ApRData::A(Ipv4Addr::new(10, 0, 0, 9)),
+    );
+    let mut soa = store.load().zones().next().unwrap().soa_record();
+    if let ApRData::Soa(s) = &mut soa.rdata {
+        s.serial = 11;
+    }
+    let delete_keys = ApRecord {
+        name: ApName::from_str("ext.test").unwrap(),
+        rtype: ApRt::DNSKEY,
+        class: DnsClass(255),
+        ttl: 0,
+        rdata: ApRData::Unknown(48, vec![]),
+    };
+    for records in [vec![host.clone()], vec![soa, host], vec![delete_keys]] {
+        let update = ddns_update_to("ext.test", records);
+        assert_eq!(
+            srv.handle(&update, &tcp).unwrap().header.rcode,
+            ResponseCode::Refused.0,
+            "밖에서 서명한 영역은 업데이트를 거절해야 합니다: {:?}",
+            update.authorities
+        );
+    }
+    assert_eq!(store.load().zones().next().unwrap().soa().serial, 10);
+    assert_eq!(
+        std::fs::read_to_string(&file.target.1).unwrap(),
+        text,
+        "거절한 업데이트가 영역 파일을 고쳤습니다"
+    );
+
+    let (store, srv, _file) = ddns_fixture();
+    let key = ApRecord::new(
+        ApName::from_str("skip.test").unwrap(),
+        300,
+        ApRData::Unknown(48, vec![1, 1, 3, 13, 0xab]),
+    );
+    assert_eq!(
+        srv.handle(&ddns_update(vec![key]), &tcp)
+            .unwrap()
+            .header
+            .rcode,
+        ResponseCode::Refused.0,
+        "서명하지 않는 영역의 apex 에 DNSKEY 를 더하는 업데이트도 거절해야 합니다"
+    );
+    assert_eq!(ddns_count(&store, "skip.test", ApRt::DNSKEY), 0);
+}
+
+#[test]
 #[expect(clippy::too_many_lines)]
 fn ixfr_returns_incremental_after_ddns() {
     let zone_text = "$ORIGIN ix.test.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nold IN A 10.0.0.5\nkeep1 IN A 10.0.0.11\nkeep2 IN A 10.0.0.12\nkeep3 IN A 10.0.0.13\nkeep4 IN A 10.0.0.14\nkeep5 IN A 10.0.0.15\nkeep6 IN A 10.0.0.16\nkeep7 IN A 10.0.0.17\nkeep8 IN A 10.0.0.18\n";
