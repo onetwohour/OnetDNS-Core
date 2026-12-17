@@ -115,12 +115,13 @@ mod tests {
 
     use crate::cache::answer::age_records;
     use crate::cache::testing::rec;
-    use crate::cache::FlightKey;
 
     #[cfg(target_pointer_width = "64")]
     #[test]
     /// A larger fixed cost means fewer entries fit in the same memory.
     fn cache_entry_fixed_overhead_stays_small() {
+        use crate::cache::FlightKey;
+
         assert_eq!(
             std::mem::size_of::<Entry>(),
             16,
