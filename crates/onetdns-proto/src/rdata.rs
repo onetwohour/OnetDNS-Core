@@ -1,7 +1,9 @@
 //! Record types and RDATA: per-type parsing, validation, and encoding. Unknown types keep their raw
-//! bytes in RData::Unknown and are relayed as is, except obsolete types that can carry compressed
-//! names: rewriting their raw bytes would leave pointers into the old message aimed at the wrong
-//! place in the new one.
+//! bytes in RData::Unknown and are relayed as is. Obsolete types that hold names keep their bytes
+//! too, with any compressed name written out whole: a pointer copied into another message would
+//! aim at the wrong place there.
+
+pub mod obsolete;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -299,17 +301,6 @@ fn write_char_string(w: &mut Writer, s: &[u8]) {
     w.push_bytes(s);
 }
 
-/// Obsolete types whose RDATA can carry compressed names that this server does not interpret (MD,
-/// MF, MB, MG, MR, MINFO, RP, AFSDB, RT, NSAP-PTR, PX, NXT, KX). Kept as raw bytes and written into
-/// another message, their compression pointers would aim at the wrong place and alter names, so
-/// parsing refuses them.
-fn is_unsupported_name_bearing(rtype: RecordType) -> bool {
-    matches!(
-        rtype.0,
-        3 | 4 | 7 | 8 | 9 | 14 | 17 | 18 | 21 | 23 | 26 | 30 | 36
-    )
-}
-
 /// SVCB/HTTPS parameter syntax (RFC 9460). Keys must be strictly increasing and 65535 is reserved;
 /// the ordering also lets the mandatory self-reference check use binary search. Priority 0 is
 /// AliasMode, where parameters have no defined meaning, so only the order is checked.
@@ -479,19 +470,15 @@ impl RData {
     /// (Record::parse_inner) has already narrowed Reader::limit to the end of the RDATA, so name
     /// parsing cannot read past its own record.
     ///
-    /// Obsolete name-bearing types are an error; other unknown types are kept as Unknown.
+    /// Unknown types are kept as Unknown.
     pub fn parse(rtype: RecordType, r: &mut Reader, rdlen: usize) -> Result<RData, ProtoError> {
         Self::parse_with(rtype, r, rdlen, Name::parse)
     }
 
     /// RDATA outside any message, such as the RFC 3597 generic form in a zone file. A compression
     /// pointer has nothing to point into there, so names may not use one, and the bytes must end
-    /// where the RDATA does. The obsolete name-bearing types stay bytes: only a message compresses
-    /// their names.
+    /// where the RDATA does.
     pub fn from_uncompressed_wire(rtype: RecordType, bytes: &[u8]) -> Result<RData, ProtoError> {
-        if is_unsupported_name_bearing(rtype) {
-            return Ok(RData::Unknown(rtype.0, bytes.to_vec()));
-        }
         let mut r = Reader::new(bytes);
         let rdata = Self::parse_with(rtype, &mut r, bytes.len(), Name::parse_uncompressed)?;
         if r.remaining() != 0 {
@@ -632,13 +619,10 @@ impl RData {
                     }
                 }
             }
-            other if is_unsupported_name_bearing(other) => {
-                return Err(ProtoError::Message(format!(
-                    "Unsupported RDATA type {} that may contain compressed names",
-                    other.0
-                )))
-            }
-            other => RData::Unknown(other.0, r.bytes(rdlen)?.to_vec()),
+            other => match obsolete::expand(other, r, rdlen, name) {
+                Some(expanded) => RData::Unknown(other.0, expanded?),
+                None => RData::Unknown(other.0, r.bytes(rdlen)?.to_vec()),
+            },
         })
     }
 
@@ -1100,22 +1084,81 @@ mod typed_rdata_tests {
         assert_eq!(dname.record_type(), RecordType::DNAME);
     }
 
+    /// A record owned by `owner` whose RDATA is `rdata`, as a message holds it from offset 0.
+    fn record_wire(owner: &Name, rtype: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut wire = owner.as_uncompressed_wire().to_vec();
+        wire.extend_from_slice(&rtype.to_be_bytes());
+        wire.extend_from_slice(&[0, 1, 0, 0, 0, 0]);
+        wire.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+        wire.extend_from_slice(rdata);
+        wire
+    }
+
     #[test]
-    /// Rewritten as is, their compression pointers break.
-    fn rejects_unknown_name_bearing_rdata() {
-        const NAME_BEARING: [u16; 13] = [3, 4, 7, 8, 9, 14, 17, 18, 21, 23, 26, 30, 36];
-        for rtype in NAME_BEARING {
-            let [high, low] = rtype.to_be_bytes();
-            let wire = [0, high, low, 0, 1, 0, 0, 0, 0, 0, 2, 0xc0, 0x00];
-            let mut reader = Reader::new(&wire);
-            let Err(error) = Record::parse(&mut reader) else {
-                panic!("type {rtype} must be rejected. Rewriting RDATA that contains compressed names as raw bytes corrupts the response");
-            };
-            assert!(
-                error.to_string().contains("Unsupported RDATA type"),
-                "type {rtype}: {error}"
+    /// Copied whole into another message, a compression pointer would aim at the wrong place, so
+    /// the names of the obsolete types are read out in full. Each layout is the type's RFC: fixed
+    /// bytes before the names, the names, then the rest.
+    fn obsolete_types_carry_their_names_whole() {
+        const LAYOUTS: [(u16, usize, usize, bool); 14] = [
+            (3, 0, 1, false),
+            (4, 0, 1, false),
+            (7, 0, 1, false),
+            (8, 0, 1, false),
+            (9, 0, 1, false),
+            (14, 0, 2, false),
+            (17, 0, 2, false),
+            (18, 2, 1, false),
+            (21, 2, 1, false),
+            (23, 0, 1, false),
+            (24, 18, 1, true),
+            (26, 2, 2, false),
+            (30, 0, 1, true),
+            (36, 2, 1, false),
+        ];
+        let owner = Name::from_str("host.example").unwrap();
+        for (rtype, fixed, names, rest) in LAYOUTS {
+            let tail: &[u8] = if rest { &[1, 2, 3] } else { &[] };
+            let (mut compressed, mut whole) = (vec![0x5a; fixed], vec![0x5a; fixed]);
+            for _ in 0..names {
+                compressed.extend_from_slice(&[0xc0, 0x00]);
+                whole.extend_from_slice(owner.as_uncompressed_wire());
+            }
+            compressed.extend_from_slice(tail);
+            whole.extend_from_slice(tail);
+            let wire = record_wire(&owner, rtype, &compressed);
+            let record = Record::parse(&mut Reader::new(&wire))
+                .unwrap_or_else(|error| panic!("type {rtype}: {error}"));
+            assert_eq!(record.rdata, RData::Unknown(rtype, whole), "type {rtype}");
+            assert_eq!(
+                roundtrip(record.rdata.clone()),
+                record.rdata,
+                "type {rtype}"
             );
+            if !rest {
+                compressed.push(0);
+                let wire = record_wire(&owner, rtype, &compressed);
+                assert!(
+                    Record::parse(&mut Reader::new(&wire)).is_err(),
+                    "type {rtype}: a byte past the last name must be refused"
+                );
+            }
         }
+
+        let longest = Name::from_labels(vec![
+            vec![b'a'; 63],
+            vec![b'b'; 63],
+            vec![b'c'; 63],
+            vec![b'd'; 61],
+        ])
+        .unwrap();
+        let mut sig = vec![0; 18];
+        sig.extend_from_slice(&[0xc0, 0x00]);
+        sig.resize(usize::from(u16::MAX), 7);
+        let wire = record_wire(&longest, 24, &sig);
+        let Err(error) = Record::parse(&mut Reader::new(&wire)) else {
+            panic!("an RDATA that outgrows its length field once expanded must be refused");
+        };
+        assert!(error.to_string().contains("65535"), "{error}");
     }
 
     #[test]
@@ -1131,7 +1174,6 @@ mod typed_rdata_tests {
 
     #[test]
     /// Outside a message a pointer aims into nothing, so bytes a message would follow are refused.
-    /// Only a message compresses the names of the obsolete name-bearing types, so alone they stay.
     fn rdata_outside_a_message_takes_no_compression_pointer() {
         let pointer = [0, 10, 0xc0, 0x00];
         let in_message = RData::parse(RecordType::MX, &mut Reader::new(&pointer), pointer.len());
@@ -1150,9 +1192,14 @@ mod typed_rdata_tests {
             RData::from_uncompressed_wire(RecordType::A, &[192, 0, 2, 1, 0]).is_err(),
             "a byte past the RDATA must be refused"
         );
+        assert!(
+            RData::from_uncompressed_wire(RecordType(17), &[0xc0, 0x00, 0]).is_err(),
+            "an obsolete type's name may not point either"
+        );
+        let rp = [1, b'm', 0, 0];
         assert_eq!(
-            RData::from_uncompressed_wire(RecordType(17), &[0xc0, 0x00]),
-            Ok(RData::Unknown(17, vec![0xc0, 0x00]))
+            RData::from_uncompressed_wire(RecordType(17), &rp),
+            Ok(RData::Unknown(17, rp.to_vec()))
         );
     }
 

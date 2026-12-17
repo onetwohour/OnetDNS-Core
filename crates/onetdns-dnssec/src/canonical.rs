@@ -1,7 +1,7 @@
 //! Canonical form (RFC 4034): names and RDATA as a signature covers them. The canonical order
 //! is [`Name::canonical_cmp`].
 
-use onetdns_proto::{Name, RData};
+use onetdns_proto::{Name, RData, RecordType};
 
 /// Never compressed, since the signed data must not depend on message position.
 pub(crate) fn canonical_name_into(name: &Name, out: &mut Vec<u8>) {
@@ -14,8 +14,8 @@ pub(crate) fn canonical_name_into(name: &Name, out: &mut Vec<u8>) {
     out.push(0);
 }
 
-/// Lowercases names only in the types RFC 4034 lists; lowercasing others would diverge from the
-/// signer. Unparsed RDATA is used as received, so unknown types still validate.
+/// Lowercases names only in the types RFC 4034 and RFC 3597 list; lowercasing others would diverge
+/// from the signer. Other unparsed RDATA is used as received, so unknown types still validate.
 #[expect(clippy::too_many_lines)]
 pub fn canonical_rdata(rd: &RData) -> Vec<u8> {
     let mut out = Vec::new();
@@ -125,7 +125,41 @@ pub fn canonical_rdata(rd: &RData) -> Vec<u8> {
                 out.extend_from_slice(val);
             }
         }
-        RData::Unknown(_, raw) => out.extend_from_slice(raw),
+        RData::Unknown(rtype, raw) => {
+            match onetdns_proto::rdata::obsolete::canonical(RecordType(*rtype), raw) {
+                Some(lowered) => out = lowered,
+                None => out.extend_from_slice(raw),
+            }
+        }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    /// RFC 3597 lists the obsolete types whose names a signer lowercases. NSAP-PTR is not among
+    /// them, and bytes that do not follow the type's layout are taken as they are.
+    fn obsolete_types_lowercase_the_names_rfc_3597_lists() {
+        let rp = [1, b'M', 0, 2, b'T', b'x', 0];
+        assert_eq!(
+            canonical_rdata(&RData::Unknown(17, rp.to_vec())),
+            [1, b'm', 0, 2, b't', b'x', 0],
+            "RP 의 두 이름이 소문자가 되어야 합니다"
+        );
+        let nsap_ptr = [1, b'M', 0];
+        assert_eq!(
+            canonical_rdata(&RData::Unknown(23, nsap_ptr.to_vec())),
+            nsap_ptr,
+            "NSAP-PTR 의 이름은 받은 그대로여야 합니다"
+        );
+        let cut_short = [1, b'M'];
+        assert_eq!(
+            canonical_rdata(&RData::Unknown(17, cut_short.to_vec())),
+            cut_short,
+            "배치에 맞지 않는 바이트는 받은 그대로여야 합니다"
+        );
+    }
 }

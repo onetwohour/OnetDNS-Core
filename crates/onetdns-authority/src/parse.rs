@@ -1006,7 +1006,7 @@ mod tests {
                 "b TYPE1 \\# 4 C0000201\n",
                 "c MX \\# 5 000A 016D00\n",
                 "d TXT \\# 4 03616263\n",
-                "e TYPE17 \\# 2 C000\n",
+                "e TYPE17 \\# 4 016D0000\n",
             ),
             "example.test.",
         )
@@ -1022,9 +1022,9 @@ mod tests {
                     exchange: Name::from_str("m.").unwrap(),
                 },
                 RData::Txt(vec![b"abc".to_vec()]),
-                RData::Unknown(17, vec![0xc0, 0x00]),
+                RData::Unknown(17, vec![1, b'm', 0, 0]),
             ],
-            "이름을 해석하지 않는 RP 같은 옛 타입만 바이트로 남고, 나머지는 자기 타입으로 읽혀야 합니다"
+            "RP 같은 옛 타입만 바이트로 남고, 나머지는 자기 타입으로 읽혀야 합니다"
         );
     }
 
@@ -1036,6 +1036,7 @@ mod tests {
             "A \\# 5 C000020100",
             "CNAME \\# 2 C000",
             "MX \\# 4 000A C000",
+            "TYPE17 \\# 3 C00000",
         ] {
             let toks = tokenize(line);
             let parsed = parse_rdata(line.split(' ').next().unwrap(), &toks[1..], &origin);
