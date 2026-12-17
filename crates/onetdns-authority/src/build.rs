@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use onetdns_proto::name::parent_canonical_key;
 use onetdns_proto::{DnsClass, Name, RData, Record, RecordType, Soa};
 
-use super::budget::ZONE_RECORDS;
+use super::budget::{ZoneFootprint, ZONE_RECORDS};
 use super::layout::{
     build_owner_index, full_record_groups, full_records_for_key, owner_group_end, OwnerIndex,
     RecordLocation, StoredRecord, NAME_EXISTS, NAME_HAS_DNAME, NAME_HAS_WILDCARD,
@@ -146,6 +146,7 @@ impl Zone {
         // everything else true duplicates.
         normalize_owner_group_ttls(&mut full_records);
         let duplicates = drop_duplicate_records(&mut full_records);
+        let footprint = ZoneFootprint::of(&full_records)?;
         if duplicates > 0 {
             onetdns_core::info!(
                 event = "zone.duplicate_records_dropped",
@@ -239,8 +240,6 @@ impl Zone {
         let mut aaaa_arena = Vec::with_capacity(aaaa_count);
         let mut other_arena = Vec::new();
         let mut record_arena = Vec::with_capacity(full_records.len());
-        let footprint =
-            size_of::<Zone>() + full_records.iter().map(Record::footprint).sum::<usize>();
         for record in full_records {
             record_arena.push(StoredRecord::from_record(
                 record,

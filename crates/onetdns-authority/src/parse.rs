@@ -9,7 +9,7 @@ use onetdns_core::from_hex;
 use onetdns_proto::master_file::for_each_logical_line;
 use onetdns_proto::{Name, ProtoError, RData, Record, RecordType, Soa};
 
-use crate::budget::ZONE_RECORDS;
+use crate::budget::{ZoneFootprint, ZONE_RECORDS};
 use crate::Zone;
 
 /// Fails when there is no SOA or more than one, or as `parse_records` does. Exactly one SOA: with
@@ -49,6 +49,7 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
         .count()
         .min(ZONE_RECORDS);
     let mut records = Vec::with_capacity(estimated_records);
+    let mut footprint = ZoneFootprint::default();
 
     for_each_logical_line(text, |started_ws, content| {
         let toks = tokenize(content);
@@ -105,7 +106,9 @@ pub fn parse_records(text: &str, default_origin: &str) -> Result<Vec<Record>, St
                 "The zone has more records than allowed ({ZONE_RECORDS})"
             ));
         }
-        records.push(Record::new(owner.clone(), ttl, rdata));
+        let record = Record::new(owner.clone(), ttl, rdata);
+        footprint.add(&record)?;
+        records.push(record);
         Ok(())
     })?;
     Ok(records)

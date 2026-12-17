@@ -1,7 +1,7 @@
 //! Incremental zone transfer (RFC 1995): telling a change list from a full zone, and applying the
 //! changes.
 
-use onetdns_authority::budget::ZONE_RECORDS;
+use onetdns_authority::budget::{ZoneFootprint, ZONE_RECORDS};
 
 use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo};
 use crate::zones::serial_gt;
@@ -218,9 +218,13 @@ fn collect_ixfr(
     let origin = current.origin();
     let mut records = Vec::new();
     let mut sequence = IxfrSequence::new(current);
+    let mut footprint = ZoneFootprint::default();
     exchange(&mut |message| {
         let complete = sequence.accept(message)?;
-        records.extend(message.answers.iter().cloned());
+        for record in &message.answers {
+            footprint.add(record)?;
+            records.push(record.clone());
+        }
         Ok(complete)
     })?;
 

@@ -1,6 +1,6 @@
 //! Full zone transfer (RFC 5936): where the response ends, and the records it carries.
 
-use onetdns_authority::budget::ZONE_RECORDS;
+use onetdns_authority::budget::{ZoneFootprint, ZONE_RECORDS};
 
 use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo};
 
@@ -90,9 +90,13 @@ fn collect_axfr(
 ) -> Result<Vec<onetdns_proto::Record>, String> {
     let mut records = Vec::new();
     let mut sequence = AxfrSequence::new(origin);
+    let mut footprint = ZoneFootprint::default();
     exchange(&mut |msg| {
         let complete = sequence.accept(msg)?;
-        records.extend(msg.answers.iter().cloned());
+        for record in &msg.answers {
+            footprint.add(record)?;
+            records.push(record.clone());
+        }
         Ok(complete)
     })?;
     Ok(records)

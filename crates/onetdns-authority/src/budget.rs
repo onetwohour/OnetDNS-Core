@@ -19,6 +19,38 @@ pub const ZONE_RECORDS: usize = ZONE_BYTES / size_of::<Record>();
 /// least a `Zone` and two `Record`s.
 pub(crate) const SOURCE_ZONES: usize = SOURCE_BYTES / (size_of::<Zone>() + 2 * size_of::<Record>());
 
+/// One zone's `Zone::footprint` as its records are read, failing once it passes `SOURCE_BYTES`: no
+/// zone is larger than the source it comes from. Counted as records arrive, so input that expands
+/// in memory, such as TXT records of empty strings, stops at the budget instead of after it.
+pub struct ZoneFootprint(usize);
+
+impl Default for ZoneFootprint {
+    fn default() -> Self {
+        Self(size_of::<Zone>())
+    }
+}
+
+impl ZoneFootprint {
+    pub fn add(&mut self, record: &Record) -> Result<(), String> {
+        self.0 += record.footprint();
+        if self.0 > SOURCE_BYTES {
+            return Err(format!(
+                "The zone exceeds the size limit ({} MiB)",
+                SOURCE_BYTES >> 20
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn of(records: &[Record]) -> Result<usize, String> {
+        let mut footprint = Self::default();
+        for record in records {
+            footprint.add(record)?;
+        }
+        Ok(footprint.0)
+    }
+}
+
 /// A source's zones as they are built, failing once their `Zone::footprint` outgrows
 /// `SOURCE_BYTES`.
 pub(crate) struct SourceZones {
@@ -112,6 +144,26 @@ mod tests {
             "예산을 다 쓴 원본이 영역을 더 받았습니다"
         );
         assert_eq!(zones.into_store().len(), 2);
+    }
+
+    #[test]
+    fn a_zone_stops_at_the_size_of_a_whole_source() {
+        let strings = Record::new(
+            onetdns_proto::Name::root(),
+            60,
+            onetdns_proto::RData::Txt(vec![Vec::new(); 100]),
+        );
+        let mut footprint = ZoneFootprint(SOURCE_BYTES - strings.footprint());
+        assert!(
+            footprint.add(&strings).is_ok(),
+            "원본 하나의 예산까지는 받아야 합니다"
+        );
+        let over = footprint.add(&strings);
+        assert!(
+            over.as_ref()
+                .is_err_and(|error| error.contains("size limit")),
+            "원본 하나보다 큰 영역을 받았습니다: {over:?}"
+        );
     }
 
     #[test]
