@@ -25,7 +25,7 @@ use onetdns_tls::{ClientConfig, ServerConfig};
 
 use crate::frame::Frame;
 use crate::params::TransportParams;
-use crate::protect::PacketKeys;
+use crate::protect::{PacketKeys, Suite};
 use cid::PeerCid;
 use keys::KeyUpdate;
 use limits::{normalize_local_transport_params, MAX_DATAGRAM};
@@ -234,6 +234,13 @@ pub struct Connection {
     /// Packets sent before it do not shrink the window again.
     recovery_start_ms: Option<u64>,
 
+    /// The suite TLS negotiated, or Initial's until it does. Its AEAD caps how far the keys may be
+    /// used.
+    suite: Suite,
+
+    /// Received packets that failed authentication, under any key.
+    auth_failures: u64,
+
     /// None until 1-RTT keys are installed.
     key_update: Option<KeyUpdate>,
 
@@ -341,6 +348,8 @@ impl Connection {
             ssthresh: u64::MAX,
             bytes_in_flight: 0,
             recovery_start_ms: None,
+            suite: Suite::INITIAL,
+            auth_failures: 0,
             key_update: None,
             send_key_phase: false,
             recv_key_phase: false,
@@ -453,6 +462,8 @@ impl Connection {
             ssthresh: u64::MAX,
             bytes_in_flight: 0,
             recovery_start_ms: None,
+            suite: Suite::INITIAL,
+            auth_failures: 0,
             key_update: None,
             send_key_phase: false,
             recv_key_phase: false,

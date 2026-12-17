@@ -106,7 +106,7 @@ impl Connection {
             };
             rest = &rest[len..];
         }
-        let Some((packet, _)) = self.unprotect_one_rtt(rest) else {
+        let Ok(Some((packet, _))) = self.unprotect_one_rtt(rest) else {
             return;
         };
         let close = frame::parse(&packet.payload)

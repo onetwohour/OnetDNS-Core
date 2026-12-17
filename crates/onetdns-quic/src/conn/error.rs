@@ -14,6 +14,7 @@ pub(super) const TRANSPORT_PARAMETER_ERROR: u64 = 0x8;
 pub(super) const CONNECTION_ID_LIMIT_ERROR: u64 = 0x9;
 pub(super) const PROTOCOL_VIOLATION: u64 = 0xa;
 pub(super) const CRYPTO_BUFFER_EXCEEDED: u64 = 0xd;
+const AEAD_LIMIT_REACHED: u64 = 0xf;
 /// Replaces an application close carried in Initial or Handshake packets. Those can travel before
 /// the peer is authenticated, so RFC 9000 has the application code and reason replaced by this code
 /// and an empty reason.
@@ -35,6 +36,8 @@ pub enum QuicError {
     FlowControl,
     StreamLimit,
     ConnectionIdLimit,
+    /// More received packets failed authentication than the AEAD allows.
+    AeadLimit,
     /// A layer above QUIC found a violation of its own protocol and closed the connection; the
     /// close frame carried this code and reason as an application close.
     Application {
@@ -94,6 +97,7 @@ impl QuicError {
             QuicError::FlowControl => FLOW_CONTROL_ERROR,
             QuicError::StreamLimit => STREAM_LIMIT_ERROR,
             QuicError::ConnectionIdLimit => CONNECTION_ID_LIMIT_ERROR,
+            QuicError::AeadLimit => AEAD_LIMIT_REACHED,
             QuicError::Application { .. }
             | QuicError::Closed
             | QuicError::StreamClosed
@@ -118,6 +122,7 @@ impl std::fmt::Display for QuicError {
             QuicError::FlowControl => "Flow control violation",
             QuicError::StreamLimit => "QUIC stream limit exceeded",
             QuicError::ConnectionIdLimit => "QUIC connection ID limit exceeded",
+            QuicError::AeadLimit => "Too many QUIC packets failed authentication",
             QuicError::Closed => "Connection closed",
             QuicError::StreamClosed => "Stream no longer accepts data",
             QuicError::GoingAway => "Peer is shutting the connection down",

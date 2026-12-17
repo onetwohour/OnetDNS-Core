@@ -65,7 +65,7 @@ impl Connection {
                 if self.role == Role::Server && !self.handshake_complete {
                     break;
                 }
-                let Some((sp, phase_changed)) = self.unprotect_one_rtt(rest) else {
+                let Some((sp, phase_changed)) = self.unprotect_one_rtt(rest)? else {
                     break;
                 };
                 if phase_changed {
@@ -126,10 +126,14 @@ impl Connection {
                     continue;
                 };
                 let largest = self.spaces[space].largest_recv.unwrap_or(0);
-                let Some(lp) = packet::unprotect_long(keys, rest, largest) else {
-                    self.note_diagnostic(QuicDiagnostic::LongPacketProtection);
-                    pos += packet_len;
-                    continue;
+                let lp = match packet::unprotect_long(keys, rest, largest) {
+                    Ok(lp) => lp,
+                    Err(error) => {
+                        self.note_diagnostic(QuicDiagnostic::LongPacketProtection);
+                        self.note_unopened(error)?;
+                        pos += packet_len;
+                        continue;
+                    }
                 };
                 pos += lp.consumed;
 

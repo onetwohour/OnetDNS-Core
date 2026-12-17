@@ -68,6 +68,15 @@ impl Suite {
             Aead::ChaCha20Poly1305 => u64::MAX,
         }
     }
+
+    /// How many received packets may fail authentication over a connection, across all its keys
+    /// (RFC 9001).
+    pub fn integrity_limit(self) -> u64 {
+        match self.aead {
+            Aead::Aes128Gcm | Aead::Aes256Gcm => 1 << 52,
+            Aead::ChaCha20Poly1305 => 1 << 36,
+        }
+    }
 }
 
 /// One direction's protection at one encryption level.
@@ -242,6 +251,14 @@ mod tests {
         assert_eq!(limit(0x1301), 1 << 23);
         assert_eq!(limit(0x1302), 1 << 23);
         assert_eq!(limit(0x1303), u64::MAX);
+    }
+
+    #[test]
+    fn integrity_limit_follows_the_aead() {
+        let limit = |suite| Suite::from_tls(suite).unwrap().integrity_limit();
+        assert_eq!(limit(0x1301), 1 << 52);
+        assert_eq!(limit(0x1302), 1 << 52);
+        assert_eq!(limit(0x1303), 1 << 36);
     }
 
     #[test]

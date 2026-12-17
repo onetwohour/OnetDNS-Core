@@ -44,6 +44,15 @@ pub struct ShortPacket {
     pub reserved_bits: u8,
 }
 
+/// Why a packet did not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenError {
+    /// Too short or malformed for a key to be tried.
+    Malformed,
+    /// The key did not authenticate it. RFC 9001 caps how many of these a connection takes.
+    Unauthenticated,
+}
+
 /// The bits of the first byte RFC 9000 reserves under header protection. A sender clears them, and a
 /// packet that sets one is a connection error once it is authenticated.
 fn reserved_bits(first: u8) -> u8 {
@@ -180,16 +189,16 @@ pub fn unprotect_long<'a>(
     keys: &PacketKeys,
     pkt: &'a [u8],
     largest_pn: u64,
-) -> Option<LongPacket<'a>> {
-    let header = parse_long_header(pkt)?;
+) -> Result<LongPacket<'a>, OpenError> {
+    let header = parse_long_header(pkt).ok_or(OpenError::Malformed)?;
     let (first, pn, payload) = open(
         keys,
-        pkt.get(..header.end)?,
+        pkt.get(..header.end).ok_or(OpenError::Malformed)?,
         header.pn_offset,
         largest_pn,
         |_| &keys.packet,
     )?;
-    Some(LongPacket {
+    Ok(LongPacket {
         ptype: header.ptype,
         version: header.version,
         dcid: header.dcid,
@@ -287,9 +296,9 @@ pub fn unprotect_short(
     pkt: &[u8],
     dcid_len: usize,
     largest_pn: u64,
-) -> Option<(ShortPacket, bool)> {
-    if *pkt.first()? & 0x80 != 0 {
-        return None;
+) -> Result<(ShortPacket, bool), OpenError> {
+    if pkt.first().is_none_or(|first| first & 0x80 != 0) {
+        return Err(OpenError::Malformed);
     }
     let next_phase = |first: u8| (first & 0x04 != 0) != key_phase;
     let (first, pn, payload) = open(keys, pkt, 1 + dcid_len, largest_pn, |first| {
@@ -304,7 +313,7 @@ pub fn unprotect_short(
         payload,
         reserved_bits: reserved_bits(first),
     };
-    Some((packet, next_phase(first)))
+    Ok((packet, next_phase(first)))
 }
 
 /// Removes header protection from a copy of `pkt` and opens the copy in place with the key `key`
@@ -315,8 +324,10 @@ fn open<'k>(
     pn_offset: usize,
     largest_pn: u64,
     key: impl FnOnce(u8) -> &'k PacketKey,
-) -> Option<(u8, u64, Vec<u8>)> {
-    let mask = keys.header_mask(pkt, pn_offset)?;
+) -> Result<(u8, u64, Vec<u8>), OpenError> {
+    let mask = keys
+        .header_mask(pkt, pn_offset)
+        .ok_or(OpenError::Malformed)?;
     let mut packet = pkt.to_vec();
     let pn_len = mask.remove(&mut packet, pn_offset);
     let header_len = pn_offset + pn_len;
@@ -326,10 +337,12 @@ fn open<'k>(
     let pn = decode_pn(largest_pn, truncated, 8 * pn_len as u32);
     let first = packet[0];
     let (header, sealed) = packet.split_at_mut(header_len);
-    let len = key(first).open(pn, header, sealed)?;
+    let len = key(first)
+        .open(pn, header, sealed)
+        .ok_or(OpenError::Unauthenticated)?;
     packet.copy_within(header_len..header_len + len, 0);
     packet.truncate(len);
-    Some((first, pn, packet))
+    Ok((first, pn, packet))
 }
 
 /// What a peer that breaks RFC 9000 sends: `pkt`, which `keys` protect, sealed again with `bits`
@@ -448,7 +461,35 @@ mod tests {
         let mut pkt = protect_long(&client, ptype::INITIAL, &dcid, b"", b"", 5, 2, &[0u8; 30]);
         let last = pkt.len() - 1;
         pkt[last] ^= 0xFF;
-        assert!(unprotect_long(&client, &pkt, 0).is_none());
+        assert_eq!(
+            unprotect_long(&client, &pkt, 0),
+            Err(OpenError::Unauthenticated)
+        );
+    }
+
+    #[test]
+    /// No key is tried on a packet too short for the header protection sample, so RFC 9001 does
+    /// not count it as failing authentication.
+    fn packet_too_short_for_the_sample_is_malformed() {
+        let secret = [0x77u8; 32];
+        let keys = Suite::INITIAL.keys(&secret);
+        let next = next_key(&secret);
+        let pkt = protect_short(&keys, b"SRVCID01", 9, 4, b"", false);
+        assert_eq!(
+            pkt.len(),
+            1 + 8 + 4 + 16,
+            "표본만 겨우 담는 패킷이어야 합니다"
+        );
+        assert!(unprotect_short(&keys, &next, false, &pkt, 8, 0).is_ok());
+        assert_eq!(
+            unprotect_short(&keys, &next, false, &pkt[..pkt.len() - 1], 8, 0),
+            Err(OpenError::Malformed)
+        );
+        assert_eq!(
+            unprotect_short(&keys, &next, false, &[0xc0; 40], 8, 0),
+            Err(OpenError::Malformed),
+            "긴 헤더는 짧은 헤더로 열지 않습니다"
+        );
     }
 
     #[test]
@@ -513,8 +554,9 @@ mod tests {
             unprotect_short(&receiver, &next_key(&secret), false, &pkt, 8, 0).expect("해제");
         assert!(next_phase);
         assert_eq!(sp.payload, b"next phase");
-        assert!(
-            unprotect_short(&receiver, &next_key(&secret), true, &pkt, 8, 0).is_none(),
+        assert_eq!(
+            unprotect_short(&receiver, &next_key(&secret), true, &pkt, 8, 0),
+            Err(OpenError::Unauthenticated),
             "Key Phase 비트가 현재 단계와 같으면 현재 키로만 열어야 합니다"
         );
     }
