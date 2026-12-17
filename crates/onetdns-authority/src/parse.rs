@@ -129,7 +129,7 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
     let rd = match rtype.to_ascii_uppercase().as_str() {
         _ if toks.first().is_some_and(|tok| tok == GENERIC) => generic(&f)?,
         "A" => {
-            let ([address], _) = f.split()?;
+            let [address] = f.exact()?;
             RData::A(
                 address
                     .parse()
@@ -137,17 +137,17 @@ fn parse_rdata(rtype: &str, toks: &[String], origin: &Name) -> Result<RData, Str
             )
         }
         "AAAA" => {
-            let ([address], _) = f.split()?;
+            let [address] = f.exact()?;
             RData::Aaaa(
                 address
                     .parse()
                     .map_err(|_| "Invalid IPv6 address in AAAA record")?,
             )
         }
-        "NS" => RData::Ns(f.first_name()?),
-        "CNAME" => RData::Cname(f.first_name()?),
-        "DNAME" => RData::Dname(f.first_name()?),
-        "PTR" => RData::Ptr(f.first_name()?),
+        "NS" => RData::Ns(f.only_name()?),
+        "CNAME" => RData::Cname(f.only_name()?),
+        "DNAME" => RData::Dname(f.only_name()?),
+        "PTR" => RData::Ptr(f.only_name()?),
         "MX" => mx(&f)?,
         "TXT" => RData::Txt(toks.iter().map(|t| unescape_char_string(t)).collect()),
         "CAA" => caa(&f)?,
@@ -210,6 +210,15 @@ impl<'a> Fields<'a> {
             .ok_or_else(|| self.incomplete())
     }
 
+    /// Exactly `N` fields. A token left over is refused: dropped, `x A 192.0.2.1 192.0.2.2` would
+    /// serve one address and report nothing.
+    fn exact<const N: usize>(&self) -> Result<&'a [String; N], String> {
+        match self.split()? {
+            (fields, []) => Ok(fields),
+            (_, [extra, ..]) => Err(format!("{} RDATA has extra text: {extra}", self.rtype)),
+        }
+    }
+
     /// The first `N` fields and the tokens of a last field written across all that follow.
     fn spanning<const N: usize>(&self) -> Result<(&'a [String; N], &'a [String]), String> {
         match self.split()? {
@@ -226,14 +235,14 @@ impl<'a> Fields<'a> {
         parse_name(tok, self.origin)
     }
 
-    fn first_name(&self) -> Result<Name, String> {
-        let ([name], _) = self.split()?;
+    fn only_name(&self) -> Result<Name, String> {
+        let [name] = self.exact()?;
         self.name(name)
     }
 }
 
 fn mx(f: &Fields) -> Result<RData, String> {
-    let ([preference, exchange], _) = f.split()?;
+    let [preference, exchange] = f.exact()?;
     Ok(RData::Mx {
         preference: preference.parse().map_err(|_| "Invalid MX preference")?,
         exchange: f.name(exchange)?,
@@ -250,7 +259,7 @@ fn caa(f: &Fields) -> Result<RData, String> {
 }
 
 fn srv(f: &Fields) -> Result<RData, String> {
-    let ([priority, weight, port, target], _) = f.split()?;
+    let [priority, weight, port, target] = f.exact()?;
     Ok(RData::Srv {
         priority: priority.parse().map_err(|_| "Invalid SRV priority")?,
         weight: weight.parse().map_err(|_| "Invalid SRV weight")?,
@@ -260,7 +269,7 @@ fn srv(f: &Fields) -> Result<RData, String> {
 }
 
 fn soa(f: &Fields) -> Result<RData, String> {
-    let ([mname, rname, serial, refresh, retry, expire, minimum], _) = f.split()?;
+    let [mname, rname, serial, refresh, retry, expire, minimum] = f.exact()?;
     Ok(RData::soa(Soa {
         mname: f.name(mname)?,
         rname: f.name(rname)?,
@@ -294,7 +303,7 @@ fn sshfp(f: &Fields) -> Result<RData, String> {
 }
 
 fn naptr(f: &Fields) -> Result<RData, String> {
-    let ([order, preference, flags, services, regexp, replacement], _) = f.split()?;
+    let [order, preference, flags, services, regexp, replacement] = f.exact()?;
     Ok(RData::Naptr(Box::new(onetdns_proto::Naptr {
         order: order.parse().map_err(|_| "Invalid NAPTR order")?,
         preference: preference.parse().map_err(|_| "Invalid NAPTR preference")?,
@@ -407,7 +416,7 @@ fn nsec3(f: &Fields) -> Result<Vec<u8>, String> {
 }
 
 fn nsec3param(f: &Fields) -> Result<Vec<u8>, String> {
-    let ([hash, flags, iterations, salt], _) = f.split()?;
+    let [hash, flags, iterations, salt] = f.exact()?;
     nsec3_head(hash, flags, iterations, salt, "NSEC3PARAM")
 }
 
@@ -1041,6 +1050,36 @@ mod tests {
             let toks = tokenize(line);
             let parsed = parse_rdata(line.split(' ').next().unwrap(), &toks[1..], &origin);
             assert!(parsed.is_err(), "{line} 을 거절해야 합니다: {parsed:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_fields_take_nothing_after_them() {
+        for line in [
+            "x A 192.0.2.1 192.0.2.2",
+            "x AAAA 2001:db8::1 2001:db8::2",
+            "x NS a.example. b.example.",
+            "x CNAME a.example. b",
+            "x DNAME a.example. b",
+            "x PTR a.example. b",
+            "x MX 10 m.example. 20",
+            "x SRV 1 2 3 t.example. 4",
+            "@ SOA ns hostmaster 1 2 3 4 5 6",
+            "x NAPTR 1 2 \"u\" \"E2U+sip\" \"\" t.example. x",
+            "x NSEC3PARAM 1 0 0 - 1",
+        ] {
+            let parsed = parse_records(line, "example.test.");
+            assert!(
+                parsed
+                    .as_ref()
+                    .is_err_and(|error| error.contains("extra text")),
+                "{line} 의 남는 토큰을 거절해야 합니다: {parsed:?}"
+            );
+            let (fixed, _) = line.rsplit_once(' ').unwrap();
+            assert!(
+                parse_records(fixed, "example.test.").is_ok(),
+                "{fixed} 는 읽혀야 합니다"
+            );
         }
     }
 
