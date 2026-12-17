@@ -26,6 +26,32 @@ pub struct ZoneStore {
     origin_set_id: u64,
     /// The shards' `depths` together.
     depths: u128,
+    source_bytes: SourceBytes,
+}
+
+/// The `Zone::footprint` of each named source's zones together. A source with no zone left has no
+/// key.
+#[derive(Clone, Default)]
+struct SourceBytes(HashMap<Arc<str>, usize>);
+
+impl SourceBytes {
+    fn add(&mut self, zone: &Zone) {
+        if let Some(source) = &zone.source_name {
+            *self.0.entry(source.clone()).or_default() += zone.footprint;
+        }
+    }
+
+    fn remove(&mut self, zone: &Zone) {
+        let Some(source) = zone.source_name.as_deref() else {
+            return;
+        };
+        if let Some(bytes) = self.0.get_mut(source) {
+            *bytes -= zone.footprint;
+            if *bytes == 0 {
+                self.0.remove(source);
+            }
+        }
+    }
 }
 
 /// Process-wide, so stores built apart never share an ID by chance: a store rebuilt from the config
@@ -190,6 +216,10 @@ impl ZoneStore {
 
     fn placed(hasher: RandomState, entries: Vec<Entry>, origin_set_id: u64) -> Self {
         let len = entries.len();
+        let mut source_bytes = SourceBytes::default();
+        for entry in &entries {
+            source_bytes.add(&entry.zone);
+        }
         let count = shard_count(len);
         let mut parts: Vec<Vec<Entry>> = std::iter::repeat_with(Vec::new).take(count).collect();
         for entry in entries {
@@ -205,6 +235,7 @@ impl ZoneStore {
             shards,
             len,
             origin_set_id,
+            source_bytes,
         }
     }
 
@@ -249,9 +280,16 @@ impl ZoneStore {
         {
             let index = shard_index(group[0].hash, count);
             let shard = &self.shards[index];
-            origins_changed |= group.iter().any(|change| {
-                shard.get(change.hash, &change.key).is_some() != change.zone.is_some()
-            });
+            for change in group {
+                let held = shard.get(change.hash, &change.key);
+                origins_changed |= held.is_some() != change.zone.is_some();
+                if let Some(held) = held {
+                    next.source_bytes.remove(&held.zone);
+                }
+                if let Some(zone) = &change.zone {
+                    next.source_bytes.add(zone);
+                }
+            }
             let entries: Vec<Entry> = shard
                 .entries
                 .iter()
@@ -275,6 +313,12 @@ impl ZoneStore {
 
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// The `Zone::footprint` of the zones named with `source` together. A source that gives its
+    /// zones one at a time, as a catalog does its members, holds its budget against this.
+    pub fn source_bytes(&self, source: &str) -> usize {
+        self.source_bytes.0.get(source).copied().unwrap_or(0)
     }
 
     /// Stores with the same ID hold zones at the same origins. A change that only replaces zones
@@ -383,6 +427,25 @@ mod tests {
             .collect();
         listed.sort();
         listed
+    }
+
+    fn assert_source_bytes_match(store: &ZoneStore, round: u32) {
+        let mut tallied: HashMap<&str, usize> = HashMap::new();
+        for zone in store.zones() {
+            *tallied.entry(zone.source_name().unwrap()).or_default() += zone.footprint();
+        }
+        assert_eq!(
+            store.source_bytes.0.len(),
+            tallied.len(),
+            "{round}회차: 영역이 남지 않은 원본이 합계에 남았습니다"
+        );
+        for (source, bytes) in tallied {
+            assert_eq!(
+                store.source_bytes(source),
+                bytes,
+                "{round}회차: {source} 원본의 영역 크기"
+            );
+        }
     }
 
     #[test]
@@ -571,10 +634,13 @@ mod tests {
                     .map(|origin| n(&origin.to_ascii_uppercase()))
                     .collect::<Vec<_>>(),
                 add.iter()
-                    .map(|(origin, serial)| tiny(origin, *serial))
+                    .map(|(origin, serial)| {
+                        tiny(origin, *serial).with_source_name(format!("s{}", serial % 3).into())
+                    })
                     .collect(),
             );
             largest = largest.max(store.len());
+            assert_source_bytes_match(&store, round);
 
             let listed_expected: Vec<(String, u32)> = expected
                 .iter()

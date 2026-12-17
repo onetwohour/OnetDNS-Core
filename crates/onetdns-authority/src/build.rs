@@ -239,6 +239,8 @@ impl Zone {
         let mut aaaa_arena = Vec::with_capacity(aaaa_count);
         let mut other_arena = Vec::new();
         let mut record_arena = Vec::with_capacity(full_records.len());
+        let footprint =
+            size_of::<Zone>() + full_records.iter().map(Record::footprint).sum::<usize>();
         for record in full_records {
             record_arena.push(StoredRecord::from_record(
                 record,
@@ -261,6 +263,7 @@ impl Zone {
             axfr_wire: Arc::new(OnceLock::new()),
             digest: None,
             source_name: None,
+            footprint,
         })
     }
 

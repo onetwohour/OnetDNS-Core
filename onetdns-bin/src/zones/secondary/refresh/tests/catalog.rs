@@ -221,3 +221,47 @@ fn catalog_configures_and_removes_only_its_own_members() {
         "카탈로그의 새 serial은 마지막으로 받은 serial과 비교합니다"
     );
 }
+
+#[test]
+fn a_catalogs_members_share_one_budget() {
+    let catalog = catalog_entry("catalog.test", PRIMARY.parse().unwrap());
+    let zone = |origin: &str, hosts: usize| {
+        let mut text =
+            format!("$ORIGIN {origin}.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\n");
+        for host in 0..hosts {
+            text.push_str(&format!("h{host} IN A 192.0.2.1\n"));
+        }
+        onetdns_authority::parse_zone(&text, origin).unwrap()
+    };
+    let held = |origin: &str| zone(origin, 1).with_source_name(catalog.source.clone());
+    // c.test came from elsewhere, so it is not one of the members.
+    let store = ZoneStore::from_iter([held("a.test"), held("b.test"), zone("c.test", 1)]);
+    let members = held("a.test").footprint() + held("b.test").footprint();
+    let fits = |origin: &str, incoming: &Zone, budget: usize| {
+        fits_member_budget(&store, &catalog.member(zone_name(origin)), incoming, budget)
+    };
+
+    let new = zone("new.test", 1);
+    assert!(
+        fits("new.test", &new, members + new.footprint()),
+        "구성원 영역을 모두 더해 예산에 들면 받아야 합니다"
+    );
+    assert!(
+        !fits("new.test", &new, members + new.footprint() - 1),
+        "구성원 영역을 모두 더해 예산을 넘으면 받지 않아야 합니다"
+    );
+
+    let grown = zone("a.test", 50);
+    let replaced = members - held("a.test").footprint() + grown.footprint();
+    assert!(
+        fits("a.test", &grown, replaced),
+        "구성원을 바꿀 때는 지금 영역 대신 새 영역을 셈해야 합니다"
+    );
+    assert!(!fits("a.test", &grown, replaced - 1));
+
+    let configured = zone("c.test", 1);
+    assert!(
+        !fits("c.test", &configured, members + configured.footprint() - 1),
+        "같은 이름이라도 다른 원본의 영역은 구성원이 쥔 몫이 아닙니다"
+    );
+}

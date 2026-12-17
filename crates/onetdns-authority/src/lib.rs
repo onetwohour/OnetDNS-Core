@@ -78,6 +78,7 @@ pub struct Zone {
     /// What gave this zone, such as a configured source, whose watcher removes the zone once the
     /// source no longer has it.
     source_name: Option<Arc<str>>,
+    footprint: usize,
 }
 
 impl Zone {
@@ -99,6 +100,12 @@ impl Zone {
     pub fn with_source_name(mut self, name: Arc<str>) -> Self {
         self.source_name = Some(name);
         self
+    }
+
+    /// What a zone is charged against a budget: `Zone` and each record's `Record::footprint`, as
+    /// built. The indexes over the records grow with their count, so they are not counted apart.
+    pub fn footprint(&self) -> usize {
+        self.footprint
     }
 
     pub(crate) fn same_build(&self, other: &Zone) -> bool {

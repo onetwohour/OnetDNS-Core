@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_authority::budget::SOURCE_BYTES;
 use onetdns_authority::{Zone, ZoneStore};
 use onetdns_config::Config;
 use onetdns_core::poll::{AsSocket, Bell, Interest, PollSet};
@@ -91,6 +92,17 @@ fn held_expire(store: &ZoneStore, entry: &XferEntry) -> Option<u64> {
     store
         .zone_exact(&entry.name)
         .map(|zone| served_for(zone.soa()))
+}
+
+/// Whether `zone` may replace what the member `entry` holds: a catalog's members stay within
+/// `budget` together, so a primary cannot make this server hold more by listing more or larger
+/// zones. A zone of another source at that name is not the member's.
+fn fits_member_budget(store: &ZoneStore, entry: &XferEntry, zone: &Zone, budget: usize) -> bool {
+    let held = store
+        .zone_exact(&entry.name)
+        .filter(|held| held.source_name() == Some(&*entry.source))
+        .map_or(0, Zone::footprint);
+    store.source_bytes(&entry.source) - held + zone.footprint() <= budget
 }
 
 fn run_prepared_secondary_transfer(
@@ -662,6 +674,12 @@ impl Refresh {
     fn install(&self, job: &SecondaryRefreshJob, zone: Zone, kind: SecondaryXferKind) -> bool {
         let entry = &job.entry;
         let serial = zone.soa().serial;
+        if let XferRole::Member(catalog) = &entry.role {
+            if !fits_member_budget(&self.store.load(), entry, &zone, SOURCE_BYTES) {
+                onetdns_core::warn!(event = "authority.catalog_members_over_budget", catalog = %catalog.to_ascii_lower(), origin = %entry.name.to_ascii_lower(), serial, "The catalog's member zones would outgrow their memory budget; not applying the new data, retrying next refresh");
+                return false;
+            }
+        }
         if let Some(path) = &entry.file {
             if let Err(error) = atomic_write(path, zone.to_master_file().as_bytes()) {
                 onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
