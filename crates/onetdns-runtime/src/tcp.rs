@@ -3,7 +3,7 @@
 
 use std::io::{self, ErrorKind, IoSlice, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -338,14 +338,18 @@ pub(crate) fn accept_worker(
             Ok((stream, peer)) => {
                 let Some(guard) = limiter.try_acquire(peer.ip()) else {
                     note_tcp_drop(
-                        "connection_limit",
+                        TcpDrop::ConnectionLimit,
                         peer,
                         "maximum concurrent connections reached",
                     );
                     continue;
                 };
                 if tx.try_send((stream, peer, guard)).is_err() {
-                    note_tcp_drop("connection_queue", peer, "no connection thread can take it");
+                    note_tcp_drop(
+                        TcpDrop::ConnectionQueue,
+                        peer,
+                        "no connection thread can take it",
+                    );
                 }
             }
             // Another reader of the socket took the connection.
@@ -362,7 +366,6 @@ pub(crate) fn accept_worker(
 /// Logs every power-of-two failure, so a listener that keeps failing is reported without the log
 /// becoming load.
 fn record_accept_error(stage: &'static str, error: &io::Error) {
-    use std::sync::atomic::AtomicU64;
     static ERRORS: AtomicU64 = AtomicU64::new(0);
     let count = ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
@@ -392,7 +395,7 @@ fn handle_conn<H: Handler>(
         .and_then(|()| stream.set_read_timeout(Some(poll)))
         .and_then(|()| stream.set_write_timeout(Some(DNS_MESSAGE_DEADLINE)))
     {
-        note_tcp_drop("socket_options", peer, &error.to_string());
+        note_tcp_drop(TcpDrop::SocketOptions, peer, &error.to_string());
         return;
     }
     let _ = stream.set_nodelay(true);
@@ -400,7 +403,7 @@ fn handle_conn<H: Handler>(
     if proxy_protocol {
         if !trusted_peer(peer, trusted_proxies) {
             note_tcp_drop(
-                "untrusted_proxy",
+                TcpDrop::UntrustedProxy,
                 peer,
                 "Connection from an address not in trusted_proxies",
             );
@@ -410,7 +413,7 @@ fn handle_conn<H: Handler>(
             Some(Some(real)) if guard.reassign_ip(real.ip()) => peer = real,
             Some(Some(_)) => {
                 note_tcp_drop(
-                    "client_connection_limit",
+                    TcpDrop::ClientConnectionLimit,
                     peer,
                     "Client named in the PROXY header is already at its connection limit",
                 );
@@ -418,7 +421,11 @@ fn handle_conn<H: Handler>(
             }
             Some(None) => {}
             None => {
-                note_tcp_drop("proxy_header", peer, "PROXY header is missing or malformed");
+                note_tcp_drop(
+                    TcpDrop::ProxyHeader,
+                    peer,
+                    "PROXY header is missing or malformed",
+                );
                 return;
             }
         }
@@ -509,14 +516,55 @@ fn handle_conn<H: Handler>(
     }
 }
 
-/// The reason a connection was closed right after accept, logged sampled at powers of two: a
-/// misconfigured front proxy or a client over its limit loses every connection here.
-fn note_tcp_drop(reason: &'static str, peer: SocketAddr, detail: &str) {
-    use std::sync::atomic::AtomicU64;
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+/// Why a connection was closed right after accept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpDrop {
+    /// The client, or all clients together, already hold as many connections as allowed.
+    ConnectionLimit,
+    ConnectionQueue,
+    SocketOptions,
+    UntrustedProxy,
+    /// The client named in the PROXY header is at its limit.
+    ClientConnectionLimit,
+    ProxyHeader,
+}
+
+static TCP_DROPS: [AtomicU64; TcpDrop::ALL.len()] =
+    [const { AtomicU64::new(0) }; TcpDrop::ALL.len()];
+
+impl TcpDrop {
+    pub const ALL: [Self; 6] = [
+        Self::ConnectionLimit,
+        Self::ConnectionQueue,
+        Self::SocketOptions,
+        Self::UntrustedProxy,
+        Self::ClientConnectionLimit,
+        Self::ProxyHeader,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ConnectionLimit => "connection_limit",
+            Self::ConnectionQueue => "connection_queue",
+            Self::SocketOptions => "socket_options",
+            Self::UntrustedProxy => "untrusted_proxy",
+            Self::ClientConnectionLimit => "client_connection_limit",
+            Self::ProxyHeader => "proxy_header",
+        }
+    }
+
+    /// Connections this process has dropped for this reason, over all listeners.
+    pub fn count(self) -> u64 {
+        TCP_DROPS[self as usize].load(Ordering::Relaxed)
+    }
+}
+
+/// Logged sampled at powers of two of each reason's count, so a flood of one reason cannot hide
+/// the first drop of another: a misconfigured front proxy loses every connection here.
+fn note_tcp_drop(reason: TcpDrop, peer: SocketAddr, detail: &str) {
+    let count = TCP_DROPS[reason as usize].fetch_add(1, Ordering::Relaxed) + 1;
     if count.is_power_of_two() {
-        onetdns_core::warn!(event = "tcp.connection_dropped", reason = reason, peer = %peer, count = count, detail = detail, "Connection dropped right after accept");
+        onetdns_core::warn!(event = "tcp.connection_dropped", reason = reason.name(), peer = %peer, count = count, detail = detail, "Connection dropped right after accept");
     }
 }
 
@@ -983,6 +1031,7 @@ mod limit_tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let limiter = ConnectionLimiter::new(1, 1);
         let held = limiter.try_acquire(address.ip()).unwrap();
+        let refused = TcpDrop::ConnectionLimit.count();
         let (tx, rx) = mpsc::sync_channel(1);
         let worker_shutdown = shutdown.clone();
         let worker = std::thread::spawn(move || {
@@ -1013,6 +1062,10 @@ mod limit_tests {
         assert!(
             rx.try_recv().is_err(),
             "A connection over the limit must not be queued"
+        );
+        assert!(
+            TcpDrop::ConnectionLimit.count() > refused,
+            "A connection over the limit must be counted"
         );
     }
 

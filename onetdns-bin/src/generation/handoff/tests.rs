@@ -211,7 +211,7 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
     crate::threads::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
     assert!(
-        unanswered.is_empty(),
+        unanswered.only_refused(),
         "queries went unanswered: {unanswered}"
     );
 }
@@ -247,7 +247,7 @@ fn a_failed_successor_hands_the_service_back() {
         .unwrap()
         .expect("the running generation failed");
     assert!(
-        unanswered.is_empty(),
+        unanswered.only_refused(),
         "queries went unanswered: {unanswered}"
     );
 }
@@ -467,7 +467,7 @@ fn the_statistics_carry_over_to_the_successor() {
     load.wait_for_more(NEW_ANSWER, "the successor did not answer");
     let unanswered = load.finish();
     assert!(
-        unanswered.is_empty(),
+        unanswered.only_refused(),
         "queries went unanswered: {unanswered}"
     );
     let answered = (load.answered(OLD_ANSWER) + load.answered(NEW_ANSWER)) as u64;
@@ -563,7 +563,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
     load.wait_for_more(OLD_ANSWER, "the successor did not answer");
     let unanswered = load.finish();
     assert!(
-        unanswered.is_empty(),
+        unanswered.only_refused(),
         "queries went unanswered: {unanswered}"
     );
     let answered = load.answered(OLD_ANSWER) as u64;

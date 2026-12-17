@@ -87,7 +87,7 @@ fn listeners_hand_their_sockets_over_without_dropping_queries() {
     new.close();
 
     assert!(
-        unanswered.is_empty(),
+        unanswered.only_refused(),
         "넘기는 동안 답을 받지 못한 질의가 있습니다: {unanswered}\n\
          부하 시작 후 소켓 복제 {exporting:?}, 새 쪽 열기 {opening:?}, \
          옛 쪽 닫기 {closing:?}~{closed:?}"

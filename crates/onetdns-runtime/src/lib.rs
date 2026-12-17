@@ -18,6 +18,7 @@ pub use udp::NON_EDNS_UDP_MAX;
 pub use udp::SERVER_UDP_MAX;
 
 pub use sys::{bind_tcp, bind_udp, MAX_WORKERS};
+pub use tcp::TcpDrop;
 
 use std::io;
 use std::net::{SocketAddr, TcpListener, UdpSocket};

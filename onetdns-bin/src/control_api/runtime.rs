@@ -184,6 +184,22 @@ pub(super) fn metrics_extra() -> String {
         );
         s.push_str(&format!("onetdns_udp_recv_datagrams_total {datagrams}\n"));
     }
+
+    let mut drops = onetdns_runtime::TcpDrop::ALL
+        .iter()
+        .map(|reason| (reason.name(), reason.count()))
+        .filter(|(_, count)| *count > 0)
+        .peekable();
+    if drops.peek().is_some() {
+        s.push_str(
+            "# TYPE onetdns_tcp_dropped_total counter\n# HELP onetdns_tcp_dropped_total TCP connections closed right after accept, by reason\n",
+        );
+        for (reason, count) in drops {
+            s.push_str(&format!(
+                "onetdns_tcp_dropped_total{{reason=\"{reason}\"}} {count}\n"
+            ));
+        }
+    }
     s
 }
 

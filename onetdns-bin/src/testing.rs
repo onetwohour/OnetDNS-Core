@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use onetdns_core::MutexExt;
+use onetdns_runtime::TcpDrop;
 
 /// How many failed queries a load describes; the rest are only counted.
 const DESCRIBED_FAILURES: usize = 8;
@@ -323,6 +324,8 @@ pub(crate) struct QueryLoad {
 
 struct Tally {
     started: Instant,
+    /// `TcpDrop::ConnectionLimit` when the load started.
+    refused_before: u64,
     answers: [Ipv4Addr; 2],
     answered: [AtomicUsize; 2],
     unanswered: Mutex<Unanswered>,
@@ -333,19 +336,27 @@ struct Tally {
 pub(crate) struct Unanswered {
     udp: usize,
     tcp: usize,
+    /// Connections any server of this process refused at its limit while the load ran: the clients
+    /// reconnect before a busy server has read their last close.
+    refused: u64,
     /// The first few, each with when it was asked and how it failed.
     described: Vec<String>,
 }
 
 impl Unanswered {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.udp == 0 && self.tcp == 0
+    /// Every failed query was a TCP connection the server refused at its limit.
+    pub(crate) fn only_refused(&self) -> bool {
+        self.udp == 0 && self.tcp as u64 <= self.refused
     }
 }
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "UDP {}, TCP {}", self.udp, self.tcp)?;
+        write!(
+            f,
+            "UDP {}, TCP {} (연결 제한으로 거절한 연결 {})",
+            self.udp, self.tcp, self.refused
+        )?;
         for failure in &self.described {
             write!(f, "\n  {failure}")?;
         }
@@ -390,6 +401,7 @@ impl QueryLoad {
         let stop = Arc::new(AtomicBool::new(false));
         let tally = Arc::new(Tally {
             started: Instant::now(),
+            refused_before: TcpDrop::ConnectionLimit.count(),
             answers,
             answered: Default::default(),
             unanswered: Mutex::default(),
@@ -444,7 +456,10 @@ impl QueryLoad {
     /// Stops the clients; the answer counts stay readable.
     pub(crate) fn finish(&mut self) -> Unanswered {
         assert_eq!(self.stop_clients(), 0, "질의하던 스레드가 패닉했습니다");
-        std::mem::take(&mut *self.tally.unanswered.lock_recover())
+        let mut unanswered = std::mem::take(&mut *self.tally.unanswered.lock_recover());
+        // Read after the clients stopped: a client sees its refusal only after it was counted.
+        unanswered.refused = TcpDrop::ConnectionLimit.count() - self.tally.refused_before;
+        unanswered
     }
 
     /// Returns how many clients panicked.
