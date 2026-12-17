@@ -358,18 +358,25 @@ fn encode_released(carried: Carried) -> Frame {
     out.optional_bytes(carried.upstreams.as_deref().map(str::as_bytes));
     out.optional_bytes(carried.sessions.as_deref());
     out.optional_bytes(carried.jobs.as_deref().map(str::as_bytes));
+    out.optional_bytes(carried.guesses.as_deref());
     frame
 }
 
+/// One optional byte string per carried state, in a fixed order, and a release adds states at the
+/// end. A reader takes the states its sender did not write as absent and skips those it does not
+/// know, so an update between two releases carries what both know.
 fn decode_released(payload: &[u8]) -> Result<Carried, LinkError> {
     let mut input = Reader(payload);
     let carried = Carried {
-        stats: input.optional_bytes()?,
-        upstreams: input.optional_text()?,
-        sessions: input.optional_bytes()?,
-        jobs: input.optional_text()?,
+        stats: input.carried()?,
+        upstreams: input.carried_text()?,
+        sessions: input.carried()?,
+        jobs: input.carried_text()?,
+        guesses: input.carried()?,
     };
-    input.finish()?;
+    while !input.0.is_empty() {
+        input.optional_bytes()?;
+    }
     Ok(carried)
 }
 
@@ -518,8 +525,16 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn optional_text(&mut self) -> Result<Option<String>, LinkError> {
-        match self.optional_bytes()? {
+    /// A carried state, absent once the input has ended.
+    fn carried(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        self.optional_bytes()
+    }
+
+    fn carried_text(&mut self) -> Result<Option<String>, LinkError> {
+        match self.carried()? {
             None => Ok(None),
             Some(bytes) => String::from_utf8(bytes)
                 .map(Some)
@@ -577,7 +592,10 @@ mod tests {
         }
     }
 
-    const RELEASED_BYTES: &str = "01 00000002 0102  01 00000002 7b7d  00  01 00000001 5b";
+    /// What a release before `Carried::guesses` sent.
+    const OLDER_RELEASED_BYTES: &str = "01 00000002 0102  01 00000002 7b7d  00  01 00000001 5b";
+    const RELEASED_BYTES: &str =
+        "01 00000002 0102  01 00000002 7b7d  00  01 00000001 5b  01 00000002 7b7d";
 
     fn sockets_bytes() -> String {
         format!(
@@ -636,6 +654,7 @@ mod tests {
         assert_eq!(carried.upstreams.as_deref(), Some("{}"));
         assert_eq!(carried.sessions, None);
         assert_eq!(carried.jobs.as_deref(), Some("["));
+        assert_eq!(carried.guesses.as_deref(), Some(&b"{}"[..]));
 
         let Ok(FromPredecessor::Sockets(mut pool)) = FromPredecessor::decode(sockets_frame())
         else {
@@ -666,6 +685,34 @@ mod tests {
     }
 
     #[test]
+    /// The releases on both sides of an update differ, so each must read the other's states.
+    fn a_release_reads_the_states_an_older_or_a_later_one_carries() {
+        let read = |payload: &str| {
+            let Ok(FromPredecessor::Released(carried)) =
+                FromPredecessor::decode(frame(RELEASED, payload, Vec::new()))
+            else {
+                panic!("{payload} 를 읽지 못했습니다");
+            };
+            carried
+        };
+        let older = read(OLDER_RELEASED_BYTES);
+        assert_eq!(
+            older.guesses, None,
+            "넘기지 않은 상태는 없는 것으로 읽어야 합니다"
+        );
+        assert_eq!(
+            (older.stats, older.jobs.as_deref()),
+            (Some(vec![1, 2]), Some("["))
+        );
+        let later = read(&format!("{RELEASED_BYTES}  01 00000003 010203  00"));
+        assert_eq!(
+            later.guesses.as_deref(),
+            Some(&b"{}"[..]),
+            "모르는 상태는 건너뛰고 아는 상태는 읽어야 합니다"
+        );
+    }
+
+    #[test]
     fn messages_off_the_format_are_unreadable() {
         let udp = || -> Passed { onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into() };
         let entry = "00000001 00 00 04 7f000001 0035 00000000 00 00 00 00";
@@ -673,8 +720,15 @@ mod tests {
             ("payload on a step", frame(2, "00", Vec::new())),
             ("unknown kind", frame(9, "", Vec::new())),
             ("short", frame(6, "01 00000002 01", Vec::new())),
-            ("left over", frame(6, "00 00 00 00 00", Vec::new())),
+            (
+                "a later state cut short",
+                frame(6, "00 00 00 00 00 01 00000002 01", Vec::new()),
+            ),
             ("presence not 0 or 1", frame(6, "02 00 00 00", Vec::new())),
+            (
+                "a later state's presence not 0 or 1",
+                frame(6, "00 00 00 00 00 02", Vec::new()),
+            ),
             (
                 "text not UTF-8",
                 frame(6, "00 01 00000001 ff 00 00", Vec::new()),

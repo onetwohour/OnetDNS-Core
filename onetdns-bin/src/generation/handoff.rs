@@ -168,6 +168,8 @@ pub(crate) struct Carried {
     pub(crate) sessions: Option<Vec<u8>>,
     /// `JobRegistry::export`.
     pub(crate) jobs: Option<String>,
+    /// `Auth::export_password_guesses`.
+    pub(crate) guesses: Option<Vec<u8>>,
 }
 
 /// Sent by the successor to the running generation.
@@ -606,6 +608,7 @@ impl Handoff {
             upstreams,
             sessions: Some(self.auth.export_sessions()),
             jobs: Some(self.jobs.export()),
+            guesses: Some(self.auth.export_password_guesses()),
         }
     }
 
@@ -616,6 +619,7 @@ impl Handoff {
         self.carry_upstreams_in(carried.upstreams);
         self.carry_sessions_in(carried.sessions);
         self.carry_jobs_in(carried.jobs);
+        self.carry_guesses_in(carried.guesses);
     }
 
     fn carry_stats_in(&self, state: Option<Vec<u8>>, cfg: &Config) {
@@ -680,6 +684,17 @@ impl Handoff {
         };
         if let Err(error) = self.jobs.adopt(&state) {
             onetdns_core::warn!(event = "handoff.jobs_unreadable", %error, "Could not read the job list the previous process handed over; jobs it started no longer show");
+        }
+    }
+
+    /// Without the predecessor's tally, a locked password opens and wrong passwords count from
+    /// zero. A release that did not hand it over leaves it so.
+    fn carry_guesses_in(&self, handed: Option<Vec<u8>>) {
+        let Some(state) = handed else {
+            return;
+        };
+        if let Err(error) = self.auth.adopt_password_guesses(&state) {
+            onetdns_core::warn!(event = "handoff.password_guesses_unreadable", %error, "Could not read the wrong dashboard passwords the previous process counted; they count from zero");
         }
     }
 

@@ -1,9 +1,11 @@
 //! Wrong passwords per account, limited as NIST SP 800-63B-4 requires of a password.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 
-use onetdns_core::MutexExt;
+use onetdns_core::json::{self, Json};
+use onetdns_core::{from_lower_hex_array, push_hex, MutexExt};
 
 use super::auth::MAX_USER_SESSIONS;
 
@@ -81,6 +83,46 @@ impl PasswordGuesses {
             .retain(|name, _| names.contains(name));
     }
 
+    /// For a successor process: `{"accounts":[{"name","password",tally}],"strangers":[{"name",
+    /// tally}]}`, a tally being `"failures"`, `"wait_ms"` and `"networks":[{"network","wait_ms"}]`.
+    /// Waits are the time left, so the two processes need not share a clock. A reader ignores keys
+    /// it does not know, so a later release can add some.
+    pub(super) fn export(&self, now: u64) -> Vec<u8> {
+        let tables = self.0.lock_recover();
+        let mut out = String::from("{\"accounts\":[");
+        for (index, (name, (password, tally))) in tables.accounts.iter().enumerate() {
+            out.push_str(if index == 0 { "{" } else { ",{" });
+            push_digest(&mut out, "name", name);
+            push_digest(&mut out, "password", password);
+            tally.push_json(&mut out, now);
+        }
+        out.push_str("],\"strangers\":[");
+        for (index, (name, tally)) in tables.strangers.iter().enumerate() {
+            out.push_str(if index == 0 { "{" } else { ",{" });
+            push_digest(&mut out, "name", name);
+            tally.push_json(&mut out, now);
+        }
+        out.push_str("]}");
+        out.into_bytes()
+    }
+
+    /// Takes the tallies a predecessor exported for the names this process has not counted. The
+    /// whole state is rejected on any deviation.
+    pub(super) fn adopt(&self, state: &[u8], now: u64) -> Result<(), String> {
+        let handed = Tables::decode(state, now)?;
+        let mut tables = self.0.lock_recover();
+        for (name, account) in handed.accounts {
+            tables.accounts.entry(name).or_insert(account);
+        }
+        for (name, tally) in handed.strangers {
+            if tables.strangers.len() >= MAX_STRANGERS {
+                break;
+            }
+            tables.strangers.entry(name).or_insert(tally);
+        }
+        Ok(())
+    }
+
     /// Through the lookup a claim makes, so a replaced password reads as starting over.
     #[cfg(test)]
     pub(super) fn failures(&self, name: &[u8; 32], password: &[u8; 32]) -> u8 {
@@ -116,6 +158,66 @@ impl Tables {
         }
         self.strangers.entry(*name).or_default()
     }
+
+    fn decode(state: &[u8], now: u64) -> Result<Tables, String> {
+        let text = std::str::from_utf8(state).map_err(|_| "The state is not valid text")?;
+        let top = json::parse(text)?;
+        let list = |key: &str| {
+            top.get(key)
+                .and_then(Json::as_array)
+                .ok_or_else(|| format!("{key} must be an array"))
+        };
+        let mut tables = Tables::default();
+        for (index, entry) in list("accounts")?.iter().enumerate() {
+            let fail = |error: String| format!("accounts[{index}]: {error}");
+            let name = digest(entry, "name").map_err(fail)?;
+            let password = digest(entry, "password").map_err(fail)?;
+            let tally = Tally::from_json(entry, now).map_err(fail)?;
+            tables.accounts.insert(name, (password, tally));
+        }
+        let strangers = list("strangers")?;
+        if strangers.len() > MAX_STRANGERS {
+            return Err(format!("More than {MAX_STRANGERS} strangers"));
+        }
+        for (index, entry) in strangers.iter().enumerate() {
+            let fail = |error: String| format!("strangers[{index}]: {error}");
+            let name = digest(entry, "name").map_err(fail)?;
+            let tally = Tally::from_json(entry, now).map_err(fail)?;
+            tables.strangers.insert(name, tally);
+        }
+        Ok(tables)
+    }
+}
+
+/// `"key":"<64 lowercase hex digits>",`
+fn push_digest(out: &mut String, key: &str, digest: &[u8; 32]) {
+    let _ = write!(out, "\"{key}\":\"");
+    push_hex(out, digest);
+    out.push_str("\",");
+}
+
+fn digest(value: &Json, key: &str) -> Result<[u8; 32], String> {
+    value
+        .get(key)
+        .and_then(Json::as_str)
+        .and_then(from_lower_hex_array)
+        .ok_or_else(|| format!("{key} must be 64 lowercase hex digits"))
+}
+
+fn number(value: &Json, key: &str) -> Result<u64, String> {
+    value
+        .get(key)
+        .and_then(Json::as_u64)
+        .ok_or_else(|| format!("{key} must be a non-negative integer"))
+}
+
+/// The time a wait left at export ends, on this process's clock.
+fn wait_until(value: &Json, now: u64) -> Result<u64, String> {
+    let left = number(value, "wait_ms")?;
+    if left > LAST_WAIT_MS {
+        return Err("wait_ms is longer than the longest wait".to_string());
+    }
+    Ok(now + left)
 }
 
 impl Tally {
@@ -147,6 +249,46 @@ impl Tally {
             self.known.remove(0);
         }
         self.known.push((*network, 0));
+    }
+
+    /// The tally's keys, then the end of the object they are in.
+    fn push_json(&self, out: &mut String, now: u64) {
+        let left = |until: u64| until.saturating_sub(now);
+        let _ = write!(
+            out,
+            "\"failures\":{},\"wait_ms\":{},\"networks\":[",
+            self.failures,
+            left(self.others_until)
+        );
+        for (index, (network, until)) in self.known.iter().enumerate() {
+            out.push_str(if index == 0 { "{" } else { ",{" });
+            push_digest(out, "network", network);
+            let _ = write!(out, "\"wait_ms\":{}}}", left(*until));
+        }
+        out.push_str("]}");
+    }
+
+    fn from_json(value: &Json, now: u64) -> Result<Tally, String> {
+        let failures = u8::try_from(number(value, "failures")?)
+            .ok()
+            .filter(|failures| *failures <= MAX_FAILURES)
+            .ok_or_else(|| format!("failures past the limit of {MAX_FAILURES}"))?;
+        let networks = value
+            .get("networks")
+            .and_then(Json::as_array)
+            .ok_or("networks must be an array")?;
+        if networks.len() > MAX_USER_SESSIONS {
+            return Err(format!("More than {MAX_USER_SESSIONS} networks"));
+        }
+        let known = networks
+            .iter()
+            .map(|network| Ok((digest(network, "network")?, wait_until(network, now)?)))
+            .collect::<Result<_, String>>()?;
+        Ok(Tally {
+            failures,
+            others_until: wait_until(value, now)?,
+            known,
+        })
     }
 }
 
@@ -309,6 +451,101 @@ mod tests {
         assert_eq!(
             tables.strangers[&target].failures, 2,
             "실패가 많은 이름이 지어낸 이름에 밀려났습니다"
+        );
+    }
+
+    #[test]
+    fn handed_over_guesses_keep_the_lock_the_count_and_the_wait_left() {
+        const BOB: [u8; 32] = [0xb0; 32];
+        const STRANGER: [u8; 32] = [0xee; 32];
+        let before = PasswordGuesses::default();
+        sign_in(&before, &HOME, 0);
+        let now = fail(&before, &ELSEWHERE, MAX_FAILURES - 1, 0);
+        let waiting = before.claim(&ALICE, Some(&PASSWORD), &ELSEWHERE, now);
+        assert!(matches!(waiting, Turn::Wait(_)));
+        before.0.lock_recover().account(&BOB, &PASSWORD).failures = MAX_FAILURES;
+        assert_eq!(before.claim(&STRANGER, None, &ELSEWHERE, now), Turn::Go);
+
+        let after = PasswordGuesses::default();
+        let later = 7_000_000_000;
+        after.adopt(&before.export(now), later).unwrap();
+        assert_eq!(
+            after.claim(&ALICE, Some(&PASSWORD), &ELSEWHERE, later),
+            waiting,
+            "넘겨받은 대기는 남은 시간만큼 이어져야 합니다"
+        );
+        assert_eq!(
+            after.claim(&ALICE, Some(&PASSWORD), &HOME, later),
+            Turn::Go,
+            "로그인한 적 있는 네트워크도 넘겨받아야 합니다"
+        );
+        assert_eq!(
+            after.claim(&ALICE, Some(&PASSWORD), &HOME, later + LAST_WAIT_MS),
+            Turn::Locked,
+            "넘겨받은 실패 횟수에 이어서 세야 합니다"
+        );
+        assert_eq!(
+            after.claim(&BOB, Some(&PASSWORD), &HOME, later),
+            Turn::Locked,
+            "잠긴 비밀번호는 프로세스가 바뀌어도 잠겨 있어야 합니다"
+        );
+        assert_eq!(
+            after.claim(&STRANGER, None, &ELSEWHERE, later),
+            Turn::Wait(FIRST_WAIT_MS / 1000),
+            "계정이 없는 이름의 기록도 넘겨받아야 합니다"
+        );
+    }
+
+    #[test]
+    fn a_handed_over_state_that_deviates_is_rejected_whole() {
+        let account = |failures: u8, wait_ms: u64| {
+            let mut out = String::from("{");
+            push_digest(&mut out, "name", &ALICE);
+            push_digest(&mut out, "password", &PASSWORD);
+            let _ = write!(
+                out,
+                "\"failures\":{failures},\"wait_ms\":{wait_ms},\"networks\":[]}}"
+            );
+            out
+        };
+        let state = |accounts: &[String]| {
+            format!("{{\"accounts\":[{}],\"strangers\":[]}}", accounts.join(","))
+        };
+        let guesses = PasswordGuesses::default();
+        for (deviation, state) in [
+            (
+                "실패 횟수가 한도를 넘음",
+                state(&[account(MAX_FAILURES + 1, 0)]),
+            ),
+            (
+                "대기가 가장 긴 대기보다 김",
+                state(&[account(1, LAST_WAIT_MS + 1)]),
+            ),
+            (
+                "두 번째 항목만 어긋남",
+                state(&[account(1, 0), account(1, 0).replace("a1", "A1")]),
+            ),
+            (
+                "계정이 없는 이름이 너무 많음",
+                format!(
+                    "{{\"accounts\":[],\"strangers\":[{}]}}",
+                    vec![account(1, 0).replace(",\"password\"", ",\"p\""); MAX_STRANGERS + 1]
+                        .join(",")
+                ),
+            ),
+        ] {
+            assert!(guesses.adopt(state.as_bytes(), 0).is_err(), "{deviation}");
+        }
+        assert!(
+            guesses.0.lock_recover().accounts.is_empty(),
+            "거절한 상태의 일부를 들였습니다"
+        );
+        let extended = account(1, 0).replace("\"networks\"", "\"later\":true,\"networks\"");
+        guesses.adopt(state(&[extended]).as_bytes(), 0).unwrap();
+        assert_eq!(
+            guesses.failures(&ALICE, &PASSWORD),
+            1,
+            "나중 릴리스가 더한 키는 건너뛰고 나머지를 읽어야 합니다"
         );
     }
 

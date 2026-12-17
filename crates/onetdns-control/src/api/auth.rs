@@ -347,6 +347,19 @@ impl Auth {
         Ok(())
     }
 
+    /// The wrong passwords counted, for a successor process. Keyed by digests as the sessions are.
+    pub fn export_password_guesses(&self) -> Vec<u8> {
+        self.guesses.export(now_ms())
+    }
+
+    /// Takes the wrong passwords a predecessor counted, then drops the accounts this process's
+    /// config does not have.
+    pub fn adopt_password_guesses(&self, state: &[u8]) -> Result<(), String> {
+        self.guesses.adopt(state, now_ms())?;
+        self.reconcile_guesses();
+        Ok(())
+    }
+
     pub fn has_users(&self) -> bool {
         !self.users.lock_recover().is_empty()
     }
