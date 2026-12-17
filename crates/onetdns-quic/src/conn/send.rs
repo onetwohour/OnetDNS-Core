@@ -327,7 +327,12 @@ impl Connection {
         self.out_datagrams.push_back(dg);
     }
 
+    /// Packets are built here, from everything pending once the datagrams built before are taken.
+    /// Calls that produce frames only queue them, so the frames of one step share a packet.
     pub fn next_datagram(&mut self) -> Option<Vec<u8>> {
+        if self.out_datagrams.is_empty() {
+            self.flush();
+        }
         self.out_datagrams.pop_front()
     }
 

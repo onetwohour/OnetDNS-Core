@@ -108,6 +108,7 @@ fn pending_sends_resume_partially_without_starving_other_streams() {
 
     conn.send_stream(1, b"abcdef", true).unwrap();
     conn.send_stream(5, b"uvwxyz", true).unwrap();
+    conn.flush();
     assert_eq!(conn.pending_stream_sends.len(), 2);
     assert_eq!(conn.send_total, 4);
 
@@ -147,6 +148,7 @@ fn stop_sending_discards_unscheduled_tail_and_uses_accepted_final_size() {
     conn.peer_max_data = 3;
 
     conn.send_stream(1, b"abcdef", true).unwrap();
+    conn.flush();
     assert_eq!(conn.pending_stream_sends.len(), 1);
     assert_eq!(conn.send_offsets.get(&1), Some(&6));
 
@@ -227,7 +229,9 @@ fn loopback_doq_query_response() {
 }
 
 #[test]
-fn completed_doq_request_batches_flow_credit_with_response() {
+/// The credit a finished request frees goes in the packet that acknowledges the request, together
+/// with the response when that is ready in the same step.
+fn request_credit_is_never_sent_alone() {
     let mut server = Connection::new_server(
         server_cfg(vec![b"doq".to_vec()]),
         b"SERVERID".to_vec(),
@@ -241,25 +245,40 @@ fn completed_doq_request_batches_flow_credit_with_response() {
     )
     .unwrap();
     pump(&mut client, &mut server);
+    let credit_sent = |server: &Connection| {
+        server.spaces[APP]
+            .sent
+            .iter()
+            .flat_map(|packet| &packet.frames)
+            .any(|frame| matches!(frame, Frame::MaxStreams { uni: false, .. }))
+    };
 
     client.send_dns_message(0, b"query").unwrap();
     while let Some(datagram) = client.next_datagram() {
         server.recv_datagram(&datagram).unwrap();
     }
-    while server.next_datagram().is_some() {}
-
     assert_eq!(server.take_stream_requests(), vec![(0, b"query".to_vec())]);
-    assert!(
-        server.next_datagram().is_none(),
-        "흐름 제어 갱신만 든 별도 패킷을 보내지 않아야 한다"
-    );
-
-    server.send_dns_message(0, b"response").unwrap();
-    let datagrams: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let acknowledgment: Vec<_> = std::iter::from_fn(|| server.next_datagram()).collect();
     assert_eq!(
-        datagrams.len(),
+        acknowledgment.len(),
         1,
-        "작은 응답과 흐름 제어 갱신은 한 패킷이어야 한다"
+        "확인과 흐름 제어 갱신은 한 패킷이어야 한다"
+    );
+    assert!(credit_sent(&server), "흐름 제어 갱신을 보내지 않았다");
+    server.send_dns_message(0, b"response").unwrap();
+    assert_eq!(std::iter::from_fn(|| server.next_datagram()).count(), 1);
+    pump(&mut client, &mut server);
+
+    client.send_dns_message(4, b"query").unwrap();
+    while let Some(datagram) = client.next_datagram() {
+        server.recv_datagram(&datagram).unwrap();
+    }
+    assert_eq!(server.take_stream_requests(), vec![(4, b"query".to_vec())]);
+    server.send_dns_message(4, b"response").unwrap();
+    assert_eq!(
+        std::iter::from_fn(|| server.next_datagram()).count(),
+        1,
+        "확인, 흐름 제어 갱신, 작은 응답은 한 패킷이어야 한다"
     );
 }
 
@@ -436,6 +455,7 @@ fn stop_sending_cancels_pending_stream_data_and_queues_reset() {
     conn.peer_max_streams_bidi = 1;
     conn.peer_stream_max.insert(1, 1024);
     conn.send_stream(1, b"pending", false).unwrap();
+    conn.flush();
     assert!(conn
         .out_frames_app
         .iter()
@@ -579,6 +599,7 @@ fn max_stream_data_after_send_fin_does_not_recreate_state() {
     conn.peer_max_streams_bidi = 1;
     conn.peer_stream_max.insert(1, 1024);
     conn.send_stream(1, b"done", true).unwrap();
+    conn.flush();
     assert!(conn.peer_stream_max.is_empty());
 
     conn.on_max_stream_data(1, 2048).unwrap();

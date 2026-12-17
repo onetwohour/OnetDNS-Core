@@ -167,7 +167,6 @@ impl Connection {
             self.take_one_rtt_close(&dg[pos..]);
         }
         self.discard_finished_spaces();
-        self.flush();
         Ok(())
     }
 

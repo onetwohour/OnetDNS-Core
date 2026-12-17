@@ -151,6 +151,7 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
     assert_eq!(server.remote_cid, issued_cid(2));
     assert_eq!(server.peer_reset_token, Some(issued_token(2)));
     assert_eq!(server.retiring_peer_cids, [0, 1]);
+    let datagram = server.next_datagram().expect("버림 알림 데이터그램");
     let mut announced: Vec<u64> = server.spaces[APP]
         .sent
         .iter()
@@ -166,7 +167,6 @@ fn peer_connection_ids_are_retired_as_the_peer_asks() {
         [0, 1],
         "버린 식별자를 상대에게 알리지 않았습니다"
     );
-    let datagram = server.next_datagram().expect("버림 알림 데이터그램");
     assert_eq!(
         &datagram[1..9],
         issued_cid(2).as_slice(),

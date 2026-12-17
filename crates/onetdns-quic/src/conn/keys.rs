@@ -387,8 +387,8 @@ mod tests {
         client.key_update.as_mut().unwrap().sealed = client.suite.confidentiality_limit() - 1;
         client.spaces[APP].largest_acked = None;
         client.send_dns_message(0, &[0; 2000]).unwrap();
-        assert!(client.is_closed());
         assert_eq!(client.next_datagram(), None);
+        assert!(client.is_closed());
     }
 
     #[test]

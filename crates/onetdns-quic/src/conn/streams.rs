@@ -335,8 +335,6 @@ impl Connection {
             }
             out.push((id, raw[2..].to_vec()));
         }
-        // recv_datagram already sent the acknowledgments. The flow control update is not sent alone
-        // here; it rides with the next response or query, avoiding an extra ack-eliciting packet.
         out
     }
 
@@ -370,7 +368,6 @@ impl Connection {
             return;
         }
         self.queue_app_frame(Frame::StopSending { id, error_code });
-        self.flush();
     }
 
     #[cfg(test)]
@@ -383,7 +380,6 @@ impl Connection {
             error_code,
             final_size,
         });
-        self.flush();
     }
 
     fn buffered_stream_send_bytes(&self) -> usize {
@@ -455,7 +451,6 @@ impl Connection {
         if !finished.is_empty() {
             self.completed_streams
                 .retain(|(id, _)| !finished.contains(id));
-            self.flush();
         }
         events
     }
@@ -715,7 +710,6 @@ impl Connection {
             fin,
             copies,
         });
-        self.flush();
         Ok(())
     }
 

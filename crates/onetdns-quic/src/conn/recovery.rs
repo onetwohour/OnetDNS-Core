@@ -263,7 +263,6 @@ impl Connection {
             }
         }
         if lost_by_time {
-            self.flush();
             return true;
         }
 

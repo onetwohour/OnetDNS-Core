@@ -34,7 +34,6 @@ impl Connection {
         self.path_challenge_pending = Some(data);
         self.path_validated = false;
         self.out_frames_app.push(Frame::PathChallenge(data));
-        self.flush();
         true
     }
 

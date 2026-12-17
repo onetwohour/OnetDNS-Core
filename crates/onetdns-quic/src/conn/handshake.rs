@@ -71,7 +71,6 @@ impl Connection {
         self.install_initial_keys(&scid);
         self.spaces[INITIAL].out_crypto = self.initial_crypto.clone();
         self.retry_done = true;
-        self.flush();
     }
 
     #[expect(clippy::too_many_lines)]

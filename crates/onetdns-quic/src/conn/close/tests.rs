@@ -206,10 +206,6 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
     while let Some(dg) = server.next_datagram() {
         client.recv_datagram(&dg).unwrap();
     }
-    assert!(
-        client.spaces[INITIAL].discarded,
-        "클라이언트가 Initial 키를 버리지 않아 이 테스트가 재려던 것을 측정하지 못했습니다"
-    );
 
     let mut rejected = None;
     while let Some(dg) = client.next_datagram() {
@@ -221,6 +217,10 @@ fn closing_before_confirmation_uses_every_space_with_keys() {
     assert_eq!(
         rejected,
         Some(QuicError::Tls(TlsError::CertificateRequired))
+    );
+    assert!(
+        client.spaces[INITIAL].discarded,
+        "클라이언트가 Initial 키를 버리지 않아 이 테스트가 재려던 것을 측정하지 못했습니다"
     );
     // Whether the server still has Initial keys depends on how many datagrams the client's
     // reply took, so the expectation comes from the keys the server actually holds.

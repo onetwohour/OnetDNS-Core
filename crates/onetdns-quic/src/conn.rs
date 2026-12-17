@@ -481,7 +481,6 @@ impl Connection {
         c.install_initial_keys(&dcid);
         c.pump_tls();
         c.initial_crypto = c.spaces[INITIAL].out_crypto.clone();
-        c.flush();
         Ok(c)
     }
 
