@@ -173,6 +173,35 @@ fn ack_delay_is_removed_without_going_below_minimum_rtt() {
 }
 
 #[test]
+/// Otherwise a peer that acknowledges at once grows the window over small answers, then stops
+/// acknowledging.
+fn congestion_window_grows_only_while_full() {
+    let (mut client, mut server) = established_doq_pair();
+    let initial = server.cwnd;
+    for number in 0..100 {
+        let stream = number << 2;
+        deliver_query(&mut client, &mut server, stream);
+        server.send_dns_message(stream, &[0x5a; 200]).unwrap();
+        pump(&mut client, &mut server);
+    }
+    assert_eq!(
+        server.cwnd, initial,
+        "윈도우를 채우지 않는 답은 윈도우를 키우지 않는다"
+    );
+
+    let stream = 100 << 2;
+    deliver_query(&mut client, &mut server, stream);
+    server
+        .send_stream(stream, &vec![0x5a; 200_000], true)
+        .unwrap();
+    pump(&mut client, &mut server);
+    assert!(
+        server.cwnd > initial,
+        "윈도우를 채우는 송신은 윈도우를 키운다"
+    );
+}
+
+#[test]
 /// Reducing it more than once would be overly conservative.
 fn congestion_window_is_reduced_once_per_recovery_period() {
     let mut conn = Connection::new_server(

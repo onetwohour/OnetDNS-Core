@@ -81,6 +81,7 @@ impl Connection {
         if acked_bytes == 0 && !largest_advanced {
             return Ok(());
         }
+        let prior_in_flight = self.bytes_in_flight;
         self.bytes_in_flight = self.bytes_in_flight.saturating_sub(acked_bytes);
         if let Some(t) = newly_largest_time {
             let ack_delay_ms = if space == APP {
@@ -99,7 +100,7 @@ impl Connection {
         }
         self.pto_count = 0;
         if congestion_acked_bytes > 0 {
-            self.on_cc_ack(congestion_acked_bytes);
+            self.on_cc_ack(congestion_acked_bytes, prior_in_flight);
         }
         self.detect_lost(space);
         Ok(())
@@ -331,7 +332,12 @@ impl Connection {
         }
     }
 
-    fn on_cc_ack(&mut self, acked: u64) {
+    /// RFC 9002: an underused window does not grow. `can_send_new` sends until the bytes in flight
+    /// reach the window, so fewer before this acknowledgment means sending was not window-limited.
+    fn on_cc_ack(&mut self, acked: u64, prior_in_flight: u64) {
+        if prior_in_flight < self.cwnd {
+            return;
+        }
         let mss = MAX_DATAGRAM as u64;
         if self.cwnd < self.ssthresh {
             self.cwnd += acked;
