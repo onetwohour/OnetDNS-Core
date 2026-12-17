@@ -272,7 +272,8 @@ impl Connection {
         datagram
     }
 
-    /// None without send keys. `pad_to` pads the packet with PADDING frames to that size.
+    /// None without send keys, or with a 1-RTT key that may seal no more packets. `pad_to` pads the
+    /// packet with PADDING frames to that size.
     fn build_close_packet(
         &mut self,
         space: usize,
@@ -282,19 +283,12 @@ impl Connection {
         self.spaces[space].send_keys.as_ref()?;
         let mut payload = Vec::new();
         frame::encode(&mut payload, close);
+        if space == APP {
+            return self.protect_one_rtt(&payload).map(|(_, pkt)| pkt);
+        }
         let pn = self.spaces[space].next_pn;
         self.spaces[space].next_pn += 1;
         let keys = self.spaces[space].send_keys.as_ref()?;
-        if space == APP {
-            return Some(packet::protect_short(
-                keys,
-                &self.remote_cid,
-                pn,
-                4,
-                &payload,
-                self.send_key_phase,
-            ));
-        }
         let ptype_val = if space == INITIAL {
             ptype::INITIAL
         } else {

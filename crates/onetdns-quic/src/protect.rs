@@ -59,6 +59,15 @@ impl Suite {
     pub fn next_secret(self, secret: &[u8]) -> Zeroizing<Vec<u8>> {
         self.expand(secret, "quic ku", secret.len())
     }
+
+    /// How many packets one key may seal (RFC 9001). ChaCha20-Poly1305's limit is above the 2^62
+    /// packet numbers, so it never applies.
+    pub fn confidentiality_limit(self) -> u64 {
+        match self.aead {
+            Aead::Aes128Gcm | Aead::Aes256Gcm => 1 << 23,
+            Aead::ChaCha20Poly1305 => u64::MAX,
+        }
+    }
 }
 
 /// One direction's protection at one encryption level.
@@ -225,6 +234,14 @@ mod tests {
 
     fn sample(s: &str) -> [u8; 16] {
         hex(s).try_into().unwrap()
+    }
+
+    #[test]
+    fn aes_gcm_keys_seal_at_most_2_23_packets() {
+        let limit = |suite| Suite::from_tls(suite).unwrap().confidentiality_limit();
+        assert_eq!(limit(0x1301), 1 << 23);
+        assert_eq!(limit(0x1302), 1 << 23);
+        assert_eq!(limit(0x1303), u64::MAX);
     }
 
     #[test]

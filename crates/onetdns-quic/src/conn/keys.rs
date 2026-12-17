@@ -22,25 +22,35 @@ pub(super) fn level_space(level: Level) -> usize {
 pub(super) struct KeyUpdate {
     suite: Suite,
     send_secret: Zeroizing<Vec<u8>>,
+    /// The number of the send key's first packet. RFC 9001 lets the key change again once the peer
+    /// acknowledges a packet at or past it.
+    send_start: u64,
+    /// Packets the send key has sealed, which RFC 9001 caps.
+    sealed: u64,
     /// The secret `next_recv` comes from.
     next_recv_secret: Zeroizing<Vec<u8>>,
     next_recv: PacketKey,
 }
 
 impl KeyUpdate {
-    fn new(suite: Suite, send_secret: &[u8], recv_secret: &[u8]) -> Self {
+    fn new(suite: Suite, send_secret: &[u8], recv_secret: &[u8], next_pn: u64) -> Self {
         let next_recv_secret = suite.next_secret(recv_secret);
         Self {
             suite,
             send_secret: Zeroizing::new(send_secret.to_vec()),
+            send_start: next_pn,
+            sealed: 0,
             next_recv: suite.packet_key(&next_recv_secret),
             next_recv_secret,
         }
     }
 
-    /// Moves the send secret to the next phase and returns that phase's key.
-    fn next_send(&mut self) -> PacketKey {
+    /// Moves the send secret to the next phase, whose first packet is `next_pn`, and returns that
+    /// phase's key.
+    fn next_send(&mut self, next_pn: u64) -> PacketKey {
         self.send_secret = self.suite.next_secret(&self.send_secret);
+        self.send_start = next_pn;
+        self.sealed = 0;
         self.suite.packet_key(&self.send_secret)
     }
 
@@ -86,24 +96,55 @@ impl Connection {
         self.spaces[space].send_keys = Some(suite.keys(send));
         self.spaces[space].recv_keys = Some(suite.keys(recv));
         if space == APP {
-            self.key_update = Some(KeyUpdate::new(suite, send, recv));
+            let next_pn = self.spaces[APP].next_pn;
+            self.key_update = Some(KeyUpdate::new(suite, send, recv, next_pn));
         }
     }
 
-    /// Both generations are kept for a while, since packets under the old key can still arrive.
-    pub fn initiate_key_update(&mut self) -> bool {
-        if !self.key_update_allowed {
+    /// Moves the send key to the next phase where RFC 9001 allows it: once the handshake is
+    /// confirmed and the peer has acknowledged a packet the current key sealed, which shows the peer
+    /// holds that key.
+    pub(super) fn initiate_key_update(&mut self) -> bool {
+        let Some(update) = &self.key_update else {
+            return false;
+        };
+        let acknowledged = self.spaces[APP]
+            .largest_acked
+            .is_some_and(|pn| pn >= update.send_start);
+        if !self.handshake_confirmed || !acknowledged {
             return false;
         }
+        self.update_send_key();
+        true
+    }
+
+    fn update_send_key(&mut self) {
+        let next_pn = self.spaces[APP].next_pn;
         let (Some(update), Some(keys)) = (
             self.key_update.as_mut(),
             self.spaces[APP].send_keys.as_mut(),
         ) else {
-            return false;
+            return;
         };
-        keys.packet = update.next_send();
+        keys.packet = update.next_send(next_pn);
         self.send_key_phase = !self.send_key_phase;
-        true
+    }
+
+    /// Seals a 1-RTT packet with the next packet number. RFC 9001 caps the packets one key may
+    /// seal, so a key at the cap is updated first; None when it may not be updated yet, after which
+    /// no packet may go out.
+    pub(super) fn protect_one_rtt(&mut self, payload: &[u8]) -> Option<(u64, Vec<u8>)> {
+        let update = self.key_update.as_ref()?;
+        if update.sealed >= update.suite.confidentiality_limit() && !self.initiate_key_update() {
+            return None;
+        }
+        let pn = self.spaces[APP].next_pn;
+        self.spaces[APP].next_pn += 1;
+        let keys = self.spaces[APP].send_keys.as_ref()?;
+        let pkt =
+            packet::protect_short(keys, &self.remote_cid, pn, 4, payload, self.send_key_phase);
+        self.key_update.as_mut()?.sealed += 1;
+        Some((pn, pkt))
     }
 
     /// The peer moved to the next phase: its packets open with the next receive key from now on,
@@ -118,15 +159,13 @@ impl Connection {
         recv.packet = update.take_next_recv();
         self.recv_key_phase = !self.recv_key_phase;
         if self.send_key_phase != self.recv_key_phase {
-            if let Some(send) = self.spaces[APP].send_keys.as_mut() {
-                send.packet = update.next_send();
-                self.send_key_phase = !self.send_key_phase;
-            }
+            self.update_send_key();
         }
     }
 
     /// Returns the packet and whether the peer moved to the next key phase; None without 1-RTT
-    /// keys, on authentication failure, or for a next-phase packet before key updates are allowed.
+    /// keys, on authentication failure, or for a next-phase packet before the handshake completes,
+    /// since a peer may update keys only after that.
     pub(super) fn unprotect_one_rtt(&self, pkt: &[u8]) -> Option<(packet::ShortPacket, bool)> {
         let keys = self.spaces[APP].recv_keys.as_ref()?;
         let update = self.key_update.as_ref()?;
@@ -140,7 +179,7 @@ impl Connection {
             largest,
         )?;
         // Checked after opening, so the time taken does not tell whether the bit was flipped.
-        (self.key_update_allowed || !next_phase).then_some((packet, next_phase))
+        (self.handshake_complete || !next_phase).then_some((packet, next_phase))
     }
 
     /// At the points RFC 9001 sets: a server drops Initial when it processes its first Handshake
@@ -183,7 +222,7 @@ mod tests {
     use onetdns_tls::engine::Secret;
     use onetdns_tls::msg::consts::TLS_AES_256_GCM_SHA384;
 
-    use crate::conn::testing::{client_cfg, established_doq_pair, pump, server_cfg};
+    use crate::conn::testing::{client_cfg, deliver_query, established_doq_pair, pump, server_cfg};
     use crate::packet::ptype;
     use crate::params::TransportParams;
 
@@ -226,8 +265,7 @@ mod tests {
         assert_eq!(opened.payload, b"handshake");
 
         server.install_secrets(pair(Level::Application));
-        server.key_update_allowed = true;
-        assert!(server.initiate_key_update());
+        server.update_send_key();
         let send = server.spaces[APP].send_keys.as_ref().unwrap();
         let sealed = packet::protect_short(send, b"CLIENTID", 0, 4, b"updated", true);
         let mut expected = suite.keys(&secret);
@@ -238,21 +276,93 @@ mod tests {
     }
 
     #[test]
-    /// The next receive key opens the packet, but before key updates are allowed it is dropped and
+    /// The next receive key opens the packet, but before the handshake completes it is dropped and
     /// the phase stays.
-    fn next_phase_packet_before_key_updates_are_allowed_is_dropped() {
+    fn next_phase_packet_before_the_handshake_completes_is_dropped() {
         let (mut client, mut server) = established_doq_pair();
-        server.key_update_allowed = false;
-        assert!(client.initiate_key_update());
         client.send_dns_message(0, b"\xAB\xCD Q").unwrap();
         while let Some(dg) = client.next_datagram() {
             server.recv_datagram(&dg).unwrap();
         }
+        server.update_send_key();
+        server.send_dns_message(0, b"\xAB\xCD R").unwrap();
+        client.handshake_complete = false;
+        while let Some(dg) = server.next_datagram() {
+            client.recv_datagram(&dg).unwrap();
+        }
         assert!(
-            server.take_stream_requests().is_empty(),
-            "키 업데이트가 허용되기 전의 다음 단계 패킷은 버려야 합니다"
+            client.take_stream_requests().is_empty(),
+            "핸드셰이크가 끝나기 전의 다음 단계 패킷은 버려야 합니다"
         );
-        assert!(!server.recv_key_phase);
+        assert!(!client.recv_key_phase);
+    }
+
+    #[test]
+    /// RFC 9001 allows an update once the handshake is confirmed and the peer has acknowledged a
+    /// packet from the current phase.
+    fn key_update_waits_for_confirmation_and_an_acknowledgment() {
+        let (mut client, mut server) = established_doq_pair();
+        deliver_query(&mut client, &mut server, 0);
+        client.handshake_confirmed = false;
+        assert!(
+            !client.initiate_key_update(),
+            "확인 전에는 키를 바꾸면 안 됩니다"
+        );
+        client.handshake_confirmed = true;
+        assert!(client.initiate_key_update());
+        assert!(
+            !client.initiate_key_update(),
+            "새 단계의 패킷이 확인되기 전에는 다시 바꾸면 안 됩니다"
+        );
+        deliver_query(&mut client, &mut server, 4);
+        assert!(
+            client.initiate_key_update(),
+            "확인을 받으면 다시 바꿀 수 있습니다"
+        );
+    }
+
+    #[test]
+    /// RFC 9001 caps the packets one AES-GCM key may seal, so the key changes before the packet
+    /// that would pass the cap, and the peer follows.
+    fn send_key_is_updated_at_its_packet_limit() {
+        let (mut client, mut server) = established_doq_pair();
+        deliver_query(&mut client, &mut server, 0);
+        let update = client.key_update.as_mut().unwrap();
+        update.sealed = update.suite.confidentiality_limit() - 1;
+        let phase = client.send_key_phase;
+        client.protect_one_rtt(&[0x01]).expect("한도 안의 패킷");
+        assert_eq!(
+            client.send_key_phase, phase,
+            "한도 안에서는 키를 그대로 씁니다"
+        );
+        let (_, pkt) = client
+            .protect_one_rtt(&[0x01])
+            .expect("키를 바꾼 뒤의 패킷");
+        assert_ne!(
+            client.send_key_phase, phase,
+            "한도에 이른 키는 바꿔야 합니다"
+        );
+        server.recv_datagram(&pkt).unwrap();
+        assert_eq!(server.recv_key_phase, client.send_key_phase);
+
+        let phase = client.send_key_phase;
+        client
+            .protect_one_rtt(&[0x01])
+            .expect("새 키는 봉인한 패킷을 처음부터 셉니다");
+        assert_eq!(client.send_key_phase, phase);
+    }
+
+    #[test]
+    /// RFC 9001 has a connection stop being used once its key may seal no more packets and may not
+    /// be updated yet: nothing more goes out, not even a close or the packets built before.
+    fn spent_key_that_may_not_change_stops_the_connection() {
+        let (mut client, _server) = established_doq_pair();
+        let update = client.key_update.as_mut().unwrap();
+        update.sealed = update.suite.confidentiality_limit() - 1;
+        client.spaces[APP].largest_acked = None;
+        client.send_dns_message(0, &[0; 2000]).unwrap();
+        assert!(client.is_closed());
+        assert_eq!(client.next_datagram(), None);
     }
 
     #[test]
@@ -271,13 +381,7 @@ mod tests {
         .unwrap();
         pump(&mut client, &mut server);
         assert!(client.is_handshake_complete() && server.is_handshake_complete());
-        assert!(client.key_update_allowed && server.key_update_allowed);
-
-        client.send_dns_message(0, b"\xAB\xCD Q1").unwrap();
-        while let Some(dg) = client.next_datagram() {
-            server.recv_datagram(&dg).unwrap();
-        }
-        assert_eq!(server.take_stream_requests().len(), 1);
+        deliver_query(&mut client, &mut server, 0);
 
         let before = client.send_key_phase;
         assert!(client.initiate_key_update(), "확인 후 키 업데이트 허용");

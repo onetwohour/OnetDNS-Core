@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use onetdns_tls::engine::{Level, Secret, SecretPair};
+use onetdns_tls::msg::consts::TLS_AES_128_GCM_SHA256;
 use onetdns_tls::{ClientConfig, ServerConfig};
 use p256::pkcs8::DecodePrivateKey;
 
@@ -215,6 +217,19 @@ pub(super) fn client_after_longest_retry() -> (Connection, Vec<u8>) {
     let retry = crate::retry::build_retry(header.dcid, header.scid, b"RETRYCID", &token);
     client.recv_datagram(&retry).unwrap();
     (client, token)
+}
+
+/// Installs 1-RTT keys as TLS hands them over, for tests that skip the handshake.
+pub(super) fn install_application_keys(conn: &mut Connection, secret: &[u8]) {
+    let secret = || Secret {
+        suite: TLS_AES_128_GCM_SHA256,
+        secret: secret.to_vec(),
+    };
+    conn.install_secrets(SecretPair {
+        level: Level::Application,
+        client: secret(),
+        server: secret(),
+    });
 }
 
 pub(super) fn established_doq_pair() -> (Connection, Connection) {

@@ -240,9 +240,6 @@ pub struct Connection {
     send_key_phase: bool,
     recv_key_phase: bool,
 
-    /// Updating again right after an update would leave the peer behind.
-    key_update_allowed: bool,
-
     /// Bound to the peer connection ID in use. RFC 9000 forbids recognizing a reset by a retired
     /// ID's token, so it changes along with the destination.
     peer_reset_token: Option<[u8; 16]>,
@@ -347,7 +344,6 @@ impl Connection {
             key_update: None,
             send_key_phase: false,
             recv_key_phase: false,
-            key_update_allowed: false,
             peer_reset_token: None,
             reset_received: false,
             idle_timed_out: false,
@@ -460,7 +456,6 @@ impl Connection {
             key_update: None,
             send_key_phase: false,
             recv_key_phase: false,
-            key_update_allowed: false,
             peer_reset_token: None,
             reset_received: false,
             idle_timed_out: false,

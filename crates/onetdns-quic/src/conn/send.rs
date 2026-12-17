@@ -157,11 +157,11 @@ impl Connection {
         if payload.is_empty() {
             return None;
         }
-        let pn = self.spaces[APP].next_pn;
-        self.spaces[APP].next_pn += 1;
-        let keys = self.spaces[APP].send_keys.as_ref()?;
-        let pkt =
-            packet::protect_short(keys, &self.remote_cid, pn, 4, &payload, self.send_key_phase);
+        let Some((pn, pkt)) = self.protect_one_rtt(&payload) else {
+            // RFC 9001 has a connection stop once its key may seal no more packets.
+            self.enter_draining();
+            return None;
+        };
         if ack_eliciting && !window_open {
             *probe = probe.saturating_sub(1);
         }
@@ -287,7 +287,8 @@ impl Connection {
         while let Some(p) = self.build_short_packet(&mut probe) {
             packets.push((true, false, p));
         }
-        if packets.is_empty() {
+        // Building stops the connection when its key may seal no more packets.
+        if packets.is_empty() || self.closed {
             return;
         }
 

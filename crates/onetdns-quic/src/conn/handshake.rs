@@ -224,7 +224,6 @@ impl Connection {
                     .push(Frame::MaxData(self.local_max_data));
             }
 
-            self.key_update_allowed = true;
             if self.role == Role::Server {
                 // Under RFC 9001 a server's handshake is confirmed when it completes; the client's
                 // is confirmed when it receives this HANDSHAKE_DONE.
