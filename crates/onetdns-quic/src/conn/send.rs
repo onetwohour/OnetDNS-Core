@@ -303,7 +303,11 @@ impl Connection {
                 self.queue_datagram(std::mem::take(&mut dg), dg_has_initial);
                 dg_has_initial = false;
             }
-            dg.extend_from_slice(&p);
+            if dg.is_empty() {
+                dg = p;
+            } else {
+                dg.extend_from_slice(&p);
+            }
             dg_has_initial |= is_initial;
             if is_short {
                 self.queue_datagram(std::mem::take(&mut dg), false);
