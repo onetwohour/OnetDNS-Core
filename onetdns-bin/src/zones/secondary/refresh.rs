@@ -20,7 +20,7 @@ use super::admission::{
     SECONDARY_XFR_ADMISSION_MAX_IN_FLIGHT,
 };
 use super::axfr::axfr_fetch_prepared;
-use super::cache::{mark_secondary_refresh, secondary_last_refresh};
+use super::cache::{mark_secondary_refresh, save_secondary_cache, secondary_last_refresh};
 use super::ixfr::{ixfr_fetch_prepared, IxfrFetchResult};
 use super::probe::{SecondarySoaProbeResult, SecondarySoaProber};
 use super::xfr::{xfr_error_is_notimp, PreparedXfrIo};
@@ -28,7 +28,6 @@ use super::{
     is_transferred, refresh_delay, retry_delay, served_for, SecondaryRefreshJob, XferEntry,
     XferRole, SOA_TIMEOUT,
 };
-use crate::atomic_file::atomic_write;
 use crate::native;
 use crate::threads::SHUTDOWN_POLL;
 use crate::zones::notify::NotifySender;
@@ -681,7 +680,7 @@ impl Refresh {
             }
         }
         if let Some(path) = &entry.file {
-            if let Err(error) = atomic_write(path, zone.to_master_file().as_bytes()) {
+            if let Err(error) = save_secondary_cache(path, &zone) {
                 onetdns_core::warn!(event = "authority.secondary_cache_save_failed", origin = %entry.name.to_ascii_lower(), path = %path.display(), %error, "Could not save the secondary zone cache; not applying the new data");
                 return false;
             }
