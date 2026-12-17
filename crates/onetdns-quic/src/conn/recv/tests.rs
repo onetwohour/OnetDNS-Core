@@ -10,6 +10,7 @@ use crate::frame;
 use crate::packet;
 use crate::params::TransportParams;
 use crate::protect::Aead;
+use onetdns_tls::keyschedule::Hash;
 
 #[test]
 /// Acknowledging would let the client drop its Handshake keys; a lost client Finished would
@@ -243,7 +244,7 @@ fn packet_after_undecryptable_long_packet_is_processed() {
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
     let response = server.next_datagram().expect("응답 데이터그램");
 
-    let stale_keys = derive_packet_keys(&[9; 32], 16);
+    let stale_keys = derive_packet_keys(Hash::Sha256, &[9; 32], 16);
     let mut datagram = packet::protect_long(
         Aead::Aes128Gcm,
         &stale_keys,

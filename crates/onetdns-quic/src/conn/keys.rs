@@ -1,6 +1,10 @@
 //! Packet protection keys per space, 1-RTT key updates, and discarding finished spaces.
 
 use onetdns_tls::engine::{Level, SecretPair};
+use onetdns_tls::keyschedule::{suite_params, Hash};
+use onetdns_tls::msg::consts::{
+    TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256,
+};
 
 use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
 use crate::packet;
@@ -15,12 +19,17 @@ pub(super) fn level_space(level: Level) -> usize {
     }
 }
 
-pub(super) fn suite_aead(suite: u16) -> (Aead, usize) {
-    match suite {
-        0x1302 => (Aead::Aes256Gcm, 32),
-        0x1303 => (Aead::ChaCha20Poly1305, 32),
-        _ => (Aead::Aes128Gcm, 16),
-    }
+/// The AEAD, the hash every key is derived with, and the key length of a TLS 1.3 suite. None for a
+/// suite TLS does not negotiate: no keys are installed for it, so the handshake goes no further.
+pub(super) fn suite_keys(suite: u16) -> Option<(Aead, Hash, usize)> {
+    let aead = match suite {
+        TLS_AES_128_GCM_SHA256 => Aead::Aes128Gcm,
+        TLS_AES_256_GCM_SHA384 => Aead::Aes256Gcm,
+        TLS_CHACHA20_POLY1305_SHA256 => Aead::ChaCha20Poly1305,
+        _ => return None,
+    };
+    let (hash, key_len) = suite_params(suite)?;
+    Some((aead, hash, key_len))
 }
 
 impl Connection {
@@ -30,8 +39,9 @@ impl Connection {
             Role::Server => (server_secret, client_secret),
             Role::Client => (client_secret, server_secret),
         };
-        self.spaces[INITIAL].send_keys = Some((Aead::Aes128Gcm, derive_packet_keys(&send, 16)));
-        self.spaces[INITIAL].recv_keys = Some((Aead::Aes128Gcm, derive_packet_keys(&recv, 16)));
+        let initial = |secret: &[u8]| derive_packet_keys(Hash::Sha256, secret, 16);
+        self.spaces[INITIAL].send_keys = Some((Aead::Aes128Gcm, initial(&send)));
+        self.spaces[INITIAL].recv_keys = Some((Aead::Aes128Gcm, initial(&recv)));
     }
 
     pub(super) fn install_secrets(&mut self, sp: SecretPair) {
@@ -39,13 +49,15 @@ impl Connection {
         if self.spaces[space].discarded {
             return;
         }
-        let (aead, klen) = suite_aead(sp.client.suite);
+        let Some((aead, hash, klen)) = suite_keys(sp.client.suite) else {
+            return;
+        };
         let (send, recv) = match self.role {
             Role::Server => (&sp.server.secret, &sp.client.secret),
             Role::Client => (&sp.client.secret, &sp.server.secret),
         };
-        self.spaces[space].send_keys = Some((aead, derive_packet_keys(send, klen)));
-        self.spaces[space].recv_keys = Some((aead, derive_packet_keys(recv, klen)));
+        self.spaces[space].send_keys = Some((aead, derive_packet_keys(hash, send, klen)));
+        self.spaces[space].recv_keys = Some((aead, derive_packet_keys(hash, recv, klen)));
 
         if space == APP {
             use zeroize::Zeroize;
@@ -62,13 +74,15 @@ impl Connection {
         if !self.key_update_allowed || self.app_send_secret.is_empty() {
             return false;
         }
-        let (_, klen) = suite_aead(self.app_suite);
+        let Some((_, hash, klen)) = suite_keys(self.app_suite) else {
+            return false;
+        };
         let (aead, hp) = match &self.spaces[APP].send_keys {
             Some((aead, keys)) => (*aead, keys.hp.clone()),
             None => return false,
         };
-        let next = next_key_update_secret(&self.app_send_secret);
-        self.spaces[APP].send_keys = Some((aead, derive_updated_kv(&next, klen, hp)));
+        let next = next_key_update_secret(hash, &self.app_send_secret);
+        self.spaces[APP].send_keys = Some((aead, derive_updated_kv(hash, &next, klen, hp)));
         use zeroize::Zeroize;
         self.app_send_secret.zeroize();
         self.app_send_secret = next;
@@ -77,12 +91,14 @@ impl Connection {
     }
 
     pub(super) fn commit_key_update(&mut self) {
-        let (_, klen) = suite_aead(self.app_suite);
+        let Some((_, hash, klen)) = suite_keys(self.app_suite) else {
+            return;
+        };
 
         if let Some((aead, keys)) = self.spaces[APP].recv_keys.clone() {
-            let next = next_key_update_secret(&self.app_recv_secret);
+            let next = next_key_update_secret(hash, &self.app_recv_secret);
             self.spaces[APP].recv_keys =
-                Some((aead, derive_updated_kv(&next, klen, keys.hp.clone())));
+                Some((aead, derive_updated_kv(hash, &next, klen, keys.hp.clone())));
             use zeroize::Zeroize;
             self.app_recv_secret.zeroize();
             self.app_recv_secret = next;
@@ -91,9 +107,9 @@ impl Connection {
 
         if self.send_key_phase != self.recv_key_phase {
             if let Some((aead, keys)) = self.spaces[APP].send_keys.clone() {
-                let next = next_key_update_secret(&self.app_send_secret);
+                let next = next_key_update_secret(hash, &self.app_send_secret);
                 self.spaces[APP].send_keys =
-                    Some((aead, derive_updated_kv(&next, klen, keys.hp.clone())));
+                    Some((aead, derive_updated_kv(hash, &next, klen, keys.hp.clone())));
                 use zeroize::Zeroize;
                 self.app_send_secret.zeroize();
                 self.app_send_secret = next;
@@ -108,9 +124,9 @@ impl Connection {
         let (aead, keys) = self.spaces[APP].recv_keys.as_ref()?;
         let largest = self.spaces[APP].largest_recv.unwrap_or(0);
         let alt = if self.key_update_allowed && !self.app_recv_secret.is_empty() {
-            let (_, klen) = suite_aead(self.app_suite);
-            let next = next_key_update_secret(&self.app_recv_secret);
-            Some(derive_updated_kv(&next, klen, keys.hp.clone()))
+            let (_, hash, klen) = suite_keys(self.app_suite)?;
+            let next = next_key_update_secret(hash, &self.app_recv_secret);
+            Some(derive_updated_kv(hash, &next, klen, keys.hp.clone()))
         } else {
             None
         };
@@ -162,8 +178,58 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_tls::engine::Secret;
+
     use crate::conn::testing::{client_cfg, established_doq_pair, pump, server_cfg};
     use crate::params::TransportParams;
+    use crate::testing::hex;
+
+    #[test]
+    /// RFC 9001 derives packet keys with the hash of the negotiated suite. It has no vectors for
+    /// SHA-384; these come from an independent HKDF (Python's hashlib).
+    fn aes_256_suite_derives_packet_keys_with_sha384() {
+        let mut server = Connection::new_server(
+            server_cfg(vec![b"doq".to_vec()]),
+            b"SERVERID".to_vec(),
+            TransportParams::server_defaults(),
+        );
+        let secret = || Secret {
+            suite: TLS_AES_256_GCM_SHA384,
+            secret: (0..48).collect(),
+        };
+        let hp = hex("307135de335efef95873468a03d3dfa1e38050df7cc6ab7f22fd7aced73b66e5");
+        server.install_secrets(SecretPair {
+            level: Level::Handshake,
+            client: secret(),
+            server: secret(),
+        });
+        let (aead, keys) = server.spaces[HANDSHAKE].recv_keys.as_ref().unwrap();
+        assert_eq!(*aead, Aead::Aes256Gcm);
+        assert_eq!(
+            keys.key,
+            hex("95c517eea81b6469ff8f27a065fd04c1a27b3023591b93e273a9df5f921d1f68")
+        );
+        assert_eq!(keys.iv, hex("a8d8316bf5bb0bbfa74cbf17"));
+        assert_eq!(keys.hp, hp);
+
+        server.install_secrets(SecretPair {
+            level: Level::Application,
+            client: secret(),
+            server: secret(),
+        });
+        server.key_update_allowed = true;
+        assert!(server.initiate_key_update());
+        let (_, updated) = server.spaces[APP].send_keys.as_ref().unwrap();
+        assert_eq!(
+            updated.key,
+            hex("1a8ec1b9043b8a548f7780a26fd9f9cfb8f3eccf5fe64cd5879769c455e84e8c")
+        );
+        assert_eq!(updated.iv, hex("d710ad4869fa86124824cbb1"));
+        assert_eq!(
+            updated.hp, hp,
+            "키 업데이트는 헤더 보호 키를 바꾸지 않습니다"
+        );
+    }
 
     #[test]
     fn key_update_rotates_and_keeps_data_flowing() {

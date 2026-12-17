@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 onetdns-tls.workspace = true
 onetdns-http2.workspace = true
-hkdf.workspace = true
 sha2.workspace = true
 aes-gcm.workspace = true
 aes = "0.8"

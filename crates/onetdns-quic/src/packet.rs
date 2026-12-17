@@ -385,19 +385,14 @@ pub fn unprotect_initial(aead: Aead, keys: &PacketKeys, pkt: &[u8]) -> Option<(u
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use crate::testing::hex;
+    use onetdns_tls::keyschedule::Hash;
 
     #[test]
     fn initial_packet_roundtrip() {
         let dcid = hex("8394c8f03e515708");
         let (client_secret, _) = crate::initial_secrets(&dcid);
-        let keys = crate::derive_packet_keys(&client_secret, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &client_secret, 16);
 
         let payload = b"CRYPTO frame: ClientHello bytes would go here (>=padding)";
         let pkt = protect_initial(Aead::Aes128Gcm, &keys, &dcid, b"scid", b"", 2, 4, payload);
@@ -411,7 +406,7 @@ mod tests {
     fn server_keys_roundtrip_with_pn_len_1() {
         let dcid = hex("8394c8f03e515708");
         let (_, server_secret) = crate::initial_secrets(&dcid);
-        let keys = crate::derive_packet_keys(&server_secret, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &server_secret, 16);
         let payload = vec![0xABu8; 40];
         let pkt = protect_initial(Aead::Aes128Gcm, &keys, b"", b"", b"", 1, 1, &payload);
         let (pn, pt) = unprotect_initial(Aead::Aes128Gcm, &keys, &pkt).unwrap();
@@ -422,7 +417,7 @@ mod tests {
     #[test]
     fn protect_rejects_oversized_connection_ids_and_tokens() {
         let secret = [0x42u8; 32];
-        let keys = crate::derive_packet_keys(&secret, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &secret, 16);
         assert!(protect_initial(
             Aead::Aes128Gcm,
             &keys,
@@ -451,7 +446,7 @@ mod tests {
     fn tampered_packet_fails() {
         let dcid = hex("8394c8f03e515708");
         let (cs, _) = crate::initial_secrets(&dcid);
-        let keys = crate::derive_packet_keys(&cs, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &cs, 16);
         let mut pkt = protect_initial(Aead::Aes128Gcm, &keys, &dcid, b"", b"", 5, 2, &[0u8; 30]);
         let last = pkt.len() - 1;
         pkt[last] ^= 0xFF;
@@ -469,7 +464,7 @@ mod tests {
     #[test]
     fn handshake_packet_roundtrip() {
         let secret = [0x5au8; 32];
-        let keys = crate::derive_packet_keys(&secret, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &secret, 16);
         let payload = b"CRYPTO frame: EncryptedExtensions..Finished bytes";
         let pkt = protect_long(
             Aead::Aes128Gcm,
@@ -496,7 +491,7 @@ mod tests {
     #[test]
     fn short_packet_roundtrip() {
         let secret = [0x77u8; 32];
-        let keys = crate::derive_packet_keys(&secret, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &secret, 16);
         let dcid = b"SRVCID01";
         let payload = b"\x00\x20 DoQ STREAM frame with DNS message would be here";
         let pkt = protect_short(Aead::Aes128Gcm, &keys, dcid, 42, 2, payload, false);
@@ -516,7 +511,7 @@ mod tests {
     /// still be padded enough for the header protection sample.
     fn short_packet_with_zero_length_dcid_roundtrips() {
         let secret = [0x5au8; 32];
-        let keys = crate::derive_packet_keys(&secret, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &secret, 16);
         let pkt = protect_short(Aead::Aes128Gcm, &keys, &[], 7, 4, &[0x1e], false);
         assert!(!pkt.is_empty());
 
@@ -530,7 +525,7 @@ mod tests {
     #[test]
     fn short_packet_large_pn_decoded() {
         let secret = [0x11u8; 32];
-        let keys = crate::derive_packet_keys(&secret, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &secret, 16);
         let dcid = b"cid00001";
         let pn = 0x10001u64;
         let pkt = protect_short(Aead::Aes128Gcm, &keys, dcid, pn, 2, &[0xCD; 40], false);
@@ -551,7 +546,7 @@ mod tests {
     #[test]
     fn coalesced_consumed_points_to_next() {
         let secret = [0x33u8; 32];
-        let keys = crate::derive_packet_keys(&secret, 16);
+        let keys = crate::derive_packet_keys(Hash::Sha256, &secret, 16);
         let mut pkt = protect_long(
             Aead::Aes128Gcm,
             &keys,

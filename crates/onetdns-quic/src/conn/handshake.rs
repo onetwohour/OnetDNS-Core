@@ -7,7 +7,7 @@ use onetdns_tls::TlsError;
 
 use super::cid::PeerCid;
 use super::error::{QuicDiagnostic, QuicError, TRANSPORT_PARAMETER_ERROR};
-use super::keys::{level_space, suite_aead};
+use super::keys::{level_space, suite_keys};
 use super::limits::{MAX_CONNECTION_REASSEMBLY, MAX_CRYPTO_REASSEMBLY};
 use super::{Connection, Role, SpaceState, APP, INITIAL};
 use crate::derive_packet_keys;
@@ -125,11 +125,12 @@ impl Connection {
         }
 
         if let Some(sec) = early_secret {
-            let (aead, klen) = suite_aead(sec.suite);
-            let keys = derive_packet_keys(&sec.secret, klen);
-            match self.role {
-                Role::Client => self.early_send_keys = Some((aead, keys)),
-                Role::Server => self.early_recv_keys = Some((aead, keys)),
+            if let Some((aead, hash, klen)) = suite_keys(sec.suite) {
+                let keys = derive_packet_keys(hash, &sec.secret, klen);
+                match self.role {
+                    Role::Client => self.early_send_keys = Some((aead, keys)),
+                    Role::Server => self.early_recv_keys = Some((aead, keys)),
+                }
             }
         }
         for (level, data) in outs {
