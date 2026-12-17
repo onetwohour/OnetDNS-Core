@@ -72,6 +72,9 @@ impl Connection {
                     self.commit_key_update();
                 }
                 pos = dg.len();
+                if sp.reserved_bits != 0 {
+                    return Err(QuicError::Frame);
+                }
                 self.process_packet_kind(APP, sp.pn, &sp.payload, PacketKind::OneRtt)?;
             } else {
                 if first & 0x40 == 0 {
@@ -150,6 +153,9 @@ impl Connection {
                     ptype::ZERO_RTT => PacketKind::ZeroRtt,
                     _ => unreachable!(),
                 };
+                if lp.reserved_bits != 0 {
+                    return Err(QuicError::Frame);
+                }
                 self.process_packet_kind(space, lp.pn, &lp.payload, kind)?;
             }
         }

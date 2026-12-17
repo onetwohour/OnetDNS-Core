@@ -175,6 +175,21 @@ pub(super) fn forge_packet(sender: &mut Connection, space: usize, payload: &[u8]
     )
 }
 
+/// `forge_packet` with `bits` also set in the first byte.
+pub(super) fn forge_packet_with_bits(
+    sender: &mut Connection,
+    space: usize,
+    payload: &[u8],
+    bits: u8,
+) -> Vec<u8> {
+    let datagram = forge_packet(sender, space, payload);
+    let keys = sender.spaces[space]
+        .send_keys
+        .as_ref()
+        .expect("송신 키가 없습니다");
+    packet::set_first_byte_bits(keys, &datagram, sender.remote_cid.len(), bits)
+}
+
 pub(super) fn encode_frames(frames: &[Frame]) -> Vec<u8> {
     let mut payload = Vec::new();
     for frame in frames {

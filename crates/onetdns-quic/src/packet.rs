@@ -31,6 +31,7 @@ pub struct LongPacket<'a> {
     pub token: &'a [u8],
     pub pn: u64,
     pub payload: Vec<u8>,
+    pub reserved_bits: u8,
 
     /// Bytes this packet took from the datagram; coalesced packets may follow.
     pub consumed: usize,
@@ -40,6 +41,13 @@ pub struct LongPacket<'a> {
 pub struct ShortPacket {
     pub pn: u64,
     pub payload: Vec<u8>,
+    pub reserved_bits: u8,
+}
+
+/// The bits of the first byte RFC 9000 reserves under header protection. A sender clears them, and a
+/// packet that sets one is a connection error once it is authenticated.
+fn reserved_bits(first: u8) -> u8 {
+    first & if first & 0x80 != 0 { 0x0c } else { 0x18 }
 }
 
 /// Read before decryption to find the connection. Short headers carry no length, so `short_cid_len`
@@ -174,7 +182,7 @@ pub fn unprotect_long<'a>(
     largest_pn: u64,
 ) -> Option<LongPacket<'a>> {
     let header = parse_long_header(pkt)?;
-    let (_, pn, payload) = open(
+    let (first, pn, payload) = open(
         keys,
         pkt.get(..header.end)?,
         header.pn_offset,
@@ -189,6 +197,7 @@ pub fn unprotect_long<'a>(
         token: header.token,
         pn,
         payload,
+        reserved_bits: reserved_bits(first),
         consumed: header.end,
     })
 }
@@ -290,7 +299,12 @@ pub fn unprotect_short(
             &keys.packet
         }
     })?;
-    Some((ShortPacket { pn, payload }, next_phase(first)))
+    let packet = ShortPacket {
+        pn,
+        payload,
+        reserved_bits: reserved_bits(first),
+    };
+    Some((packet, next_phase(first)))
 }
 
 /// Removes header protection from a copy of `pkt` and opens the copy in place with the key `key`
@@ -316,6 +330,27 @@ fn open<'k>(
     packet.copy_within(header_len..header_len + len, 0);
     packet.truncate(len);
     Some((first, pn, packet))
+}
+
+/// What a peer that breaks RFC 9000 sends: `pkt`, which `keys` protect, sealed again with `bits`
+/// also set in its first byte.
+#[cfg(test)]
+pub(crate) fn set_first_byte_bits(
+    keys: &PacketKeys,
+    pkt: &[u8],
+    dcid_len: usize,
+    bits: u8,
+) -> Vec<u8> {
+    let pn_offset = match parse_long_header(pkt) {
+        Some(header) => header.pn_offset,
+        None => 1 + dcid_len,
+    };
+    let (first, pn, payload) =
+        open(keys, pkt, pn_offset, 0, |_| &keys.packet).expect("These keys protect the packet");
+    let pn_len = usize::from(first & 0x03) + 1;
+    let mut header = pkt[..pn_offset].to_vec();
+    header[0] = first | bits;
+    seal(keys, header, pn, pn_len, &payload)
 }
 
 #[cfg(test)]
@@ -482,6 +517,40 @@ mod tests {
             unprotect_short(&receiver, &next_key(&secret), true, &pkt, 8, 0).is_none(),
             "Key Phase 비트가 현재 단계와 같으면 현재 키로만 열어야 합니다"
         );
+    }
+
+    #[test]
+    /// Long and short headers reserve different bits next to the packet number length and the Key
+    /// Phase bit, and the builders leave them clear.
+    fn reserved_bits_are_reported_once_the_packet_opens() {
+        let (client, _) = initial_keys();
+        let long = protect_long(
+            &client,
+            ptype::INITIAL,
+            b"DCID",
+            b"SCID",
+            &[],
+            2,
+            4,
+            &[1; 30],
+        );
+        let short = protect_short(&client, b"DCID", 2, 4, &[1; 30], true);
+        let next = next_key(&[0; 32]);
+        let open_long = |pkt: &[u8]| {
+            let packet = unprotect_long(&client, pkt, 1).expect("해제");
+            (packet.reserved_bits, packet.payload)
+        };
+        let open_short = |pkt: &[u8]| {
+            let (packet, _) = unprotect_short(&client, &next, true, pkt, 4, 1).expect("해제");
+            (packet.reserved_bits, packet.payload)
+        };
+
+        assert_eq!(open_long(&long), (0, vec![1; 30]));
+        assert_eq!(open_short(&short), (0, vec![1; 30]));
+        let long = set_first_byte_bits(&client, &long, 4, 0x0c);
+        let short = set_first_byte_bits(&client, &short, 4, 0x18);
+        assert_eq!(open_long(&long), (0x0c, vec![1; 30]));
+        assert_eq!(open_short(&short), (0x18, vec![1; 30]));
     }
 
     #[test]

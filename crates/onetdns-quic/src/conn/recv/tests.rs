@@ -1,8 +1,8 @@
 use super::*;
 use crate::conn::limits::MIN_INITIAL_DATAGRAM;
 use crate::conn::testing::{
-    client_cfg, deliver_query, encode_frames, established_doq_pair, new_cid, peer_sequences, pump,
-    server_cfg,
+    client_cfg, deliver_query, encode_frames, established_doq_pair, forge_packet,
+    forge_packet_with_bits, new_cid, peer_sequences, pump, server_cfg,
 };
 use crate::conn::SpaceState;
 use crate::frame;
@@ -231,6 +231,43 @@ fn handshake_done_alone_is_acknowledged() {
         .expect("HANDSHAKE_DONE 을 받고도 확인을 보내지 않았습니다");
     server.recv_datagram(&ack).unwrap();
     assert!(server.spaces[APP].sent.is_empty());
+}
+
+#[test]
+/// RFC 9000 makes setting a reserved bit a connection error once the packet is authenticated, in
+/// long headers and short ones alike.
+fn authenticated_packet_with_reserved_bits_closes_the_connection() {
+    let (mut client, mut server) = established_doq_pair();
+    let ping = encode_frames(&[Frame::Ping]);
+    let datagram = forge_packet_with_bits(&mut client, APP, &ping, 0x08);
+    assert_eq!(server.recv_datagram(&datagram), Err(QuicError::Frame));
+
+    let mut server = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    let mut client = Connection::new_client(
+        client_cfg(vec![b"doq".to_vec()]),
+        b"INITDCID".to_vec(),
+        b"CLIENTID".to_vec(),
+        TransportParams::server_defaults(),
+    )
+    .unwrap();
+    let mut datagram = forge_packet_with_bits(&mut client, INITIAL, &ping, 0x04);
+    datagram.resize(MIN_INITIAL_DATAGRAM, 0);
+    assert_eq!(server.recv_datagram(&datagram), Err(QuicError::Frame));
+}
+
+#[test]
+/// RFC 9001 warns that acting on the reserved bits before the packet is authenticated exposes the
+/// connection to attacks: anyone could close it with one forged packet.
+fn reserved_bits_of_an_unauthenticated_packet_are_ignored() {
+    let (mut client, mut server) = established_doq_pair();
+    let mut datagram = forge_packet(&mut client, APP, &encode_frames(&[Frame::Ping]));
+    datagram[0] ^= 0x10;
+    assert_eq!(server.recv_datagram(&datagram), Ok(()));
+    assert!(!server.closed, "위조한 패킷으로 연결이 닫혔습니다");
 }
 
 #[test]
