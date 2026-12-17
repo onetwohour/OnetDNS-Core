@@ -51,7 +51,8 @@ fn flush<C: ServerConn>(
 
 impl<C: ServerConn> ConnEntry<C> {
     /// Sends the output of an open connection and resizes its memory lease, closing it with
-    /// excessive load if the budget refuses. False when closed; the caller then retires it.
+    /// excessive load if it holds more than its share of a full budget. False when closed; the
+    /// caller then retires it.
     pub(super) fn settle<S: QuicService<Conn = C>>(
         &mut self,
         socket: &UdpSocket,
@@ -66,7 +67,7 @@ impl<C: ServerConn> ConnEntry<C> {
                 S::NAME,
                 "memory_budget",
                 Some(self.peer),
-                "Total QUIC connection memory budget exceeded",
+                "QUIC connection holds more than its share of the full memory budget",
             );
             S::abandon(conn, Abandon::ExcessiveLoad);
             flush(conn, self.peer, socket, S::NAME, stage);

@@ -619,6 +619,36 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
     assert_eq!(budget.used_bytes(), 0, "버린 연결의 메모리 몫이 남았습니다");
 }
 
+#[test]
+/// Another listener's connection holds most of the budget.
+fn a_full_budget_spares_a_connection_within_its_share() {
+    let (_client, server) = handshaked_pair(b"doq");
+    let client_socket = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+    let peer = client_socket.local_addr().unwrap();
+    let base = crate::transport::quic_memory::QUIC_CONNECTION_BASE_CHARGE;
+    let budget = Arc::new(QuicMemoryBudget::new(base * 8));
+    let mut listener = listener_with(
+        Probe::default(),
+        conn_table(server, peer, budget.clone(), 0),
+    );
+    let mut other = QuicMemoryLease::try_new(budget.clone()).unwrap();
+    assert!(other.refresh(base * 6));
+
+    listener.table.drive_timeouts(&listener.socket, 0);
+    assert!(
+        matches!(listener.table.conns[&SERVER_KEY].state, ConnState::Open(_)),
+        "몫 안에서 자란 연결을 닫았습니다"
+    );
+    assert!(
+        budget.used_bytes() > budget.limit_bytes(),
+        "연결이 자라지 않아 예산을 넘기지 않았습니다"
+    );
+    assert!(
+        !other.refresh(base * 6),
+        "몫보다 많이 쥔 연결이 예산을 넘긴 채 남았습니다"
+    );
+}
+
 /// On loopback anything sent arrives at once.
 fn stays_silent(socket: &UdpSocket, sender: &UdpSocket) -> bool {
     datagram_from(socket, sender, Duration::from_millis(300)).is_none()
