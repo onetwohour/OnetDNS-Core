@@ -175,7 +175,7 @@ fn fatal_alert_ends_the_connection() {
     assert_eq!(conn.read_app(&mut wire), Err(TlsError::UnexpectedMessage));
     let alert = read_record(&mut &wire.get_ref()[received..]).unwrap();
     assert_eq!(
-        test_peer_crypto().decrypt(&alert),
+        test_peer_crypto().open(alert),
         Ok((ContentType::Alert, vec![2, 10]))
     );
     assert_eq!(
@@ -220,7 +220,7 @@ fn rejected_peer_certificate_sends_certificate_unknown() {
     conn.reject_peer_certificate(&mut wire);
     let alert = read_record(&mut wire.as_slice()).unwrap();
     assert_eq!(
-        test_peer_crypto().decrypt(&alert),
+        test_peer_crypto().open(alert),
         Ok((ContentType::Alert, vec![2, 46]))
     );
     assert_eq!(
@@ -299,7 +299,7 @@ fn application_writes_are_fragmented_to_tls_plaintext_limits() {
     let mut records = 0;
     while !wire.is_empty() {
         let (record, consumed) = TlsRecord::parse(&wire).unwrap().unwrap();
-        let (content_type, fragment) = receiver.decrypt(&record).unwrap();
+        let (content_type, fragment) = receiver.open(record).unwrap();
         assert_eq!(content_type, ContentType::ApplicationData);
         assert!(fragment.len() <= MAX_FRAGMENT);
         decoded.extend_from_slice(&fragment);

@@ -24,11 +24,28 @@ pub const MAX_CIPHERTEXT: usize = MAX_FRAGMENT + 256;
 /// TLS 1.3 uses it too, for compatibility.
 pub const LEGACY_VERSION: u16 = 0x0303;
 
+/// The header of a record whose fragment is `len` bytes long.
+pub(crate) fn header(content_type: ContentType, len: usize) -> [u8; 5] {
+    let [version_high, version_low] = LEGACY_VERSION.to_be_bytes();
+    let [len_high, len_low] = (len as u16).to_be_bytes();
+    [content_type.0, version_high, version_low, len_high, len_low]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsRecord {
     pub content_type: ContentType,
     pub version: u16,
     pub fragment: Vec<u8>,
+}
+
+#[cfg(test)]
+impl TlsRecord {
+    /// The one record `wire` holds.
+    pub(crate) fn from_wire(wire: &[u8]) -> Self {
+        let (record, used) = Self::parse(wire).unwrap().unwrap();
+        assert_eq!(used, wire.len());
+        record
+    }
 }
 
 impl TlsRecord {

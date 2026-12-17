@@ -24,8 +24,7 @@ use crate::record::{ContentType, TlsRecord, MAX_FRAGMENT};
 use crate::x509::X509;
 use crate::TlsError;
 use io::{
-    alert_error, iv12, read_record, tls13_alert_error, write_record, RecordLayer,
-    MAX_CONSECUTIVE_IGNORED_RECORDS,
+    alert_error, iv12, read_record, tls13_alert_error, RecordLayer, MAX_CONSECUTIVE_IGNORED_RECORDS,
 };
 
 /// What a handshake runs over, as a trait object so the binary holds one copy of each handshake.
@@ -180,8 +179,10 @@ impl TlsConnection {
 
     /// A failed send may have written part of the record; the peer would read the next record as
     /// its rest and fail authentication, so the connection is marked failed.
-    fn send_record<S: Write>(&mut self, s: &mut S, record: &TlsRecord) -> Result<(), TlsError> {
-        write_record(s, record).inspect_err(|error| self.failed = Some(error.clone()))
+    fn send_record<S: Write>(&mut self, s: &mut S, record: &[u8]) -> Result<(), TlsError> {
+        s.write_all(record)
+            .map_err(|_| TlsError::Io)
+            .inspect_err(|error| self.failed = Some(error.clone()))
     }
 
     fn send_key_update<S: Write>(
@@ -198,7 +199,7 @@ impl TlsConnection {
         )
         .encode();
         let record = match &mut self.write {
-            RecordLayer::Tls13(crypto) => crypto.encrypt(ContentType::Handshake, &encoded)?,
+            RecordLayer::Tls13(crypto) => crypto.seal(ContentType::Handshake, &encoded)?,
             RecordLayer::Tls12(_) => return Err(TlsError::Internal),
         };
         self.send_record(s, &record)?;
@@ -225,12 +226,12 @@ impl TlsConnection {
         }
         if data.is_empty() {
             self.ensure_write_key_capacity(s)?;
-            let rec = self.write.encrypt(ContentType::ApplicationData, data)?;
+            let rec = self.write.seal(ContentType::ApplicationData, data)?;
             return self.send_record(s, &rec);
         }
         for chunk in data.chunks(APP_CHUNK) {
             self.ensure_write_key_capacity(s)?;
-            let rec = self.write.encrypt(ContentType::ApplicationData, chunk)?;
+            let rec = self.write.seal(ContentType::ApplicationData, chunk)?;
             self.send_record(s, &rec)?;
         }
         Ok(())
@@ -243,7 +244,7 @@ impl TlsConnection {
         if let Some(error) = &self.failed {
             return Err(error.clone());
         }
-        let rec = self.write.encrypt(ContentType::Alert, &CLOSE_NOTIFY)?;
+        let rec = self.write.seal(ContentType::Alert, &CLOSE_NOTIFY)?;
         self.send_record(s, &rec)
     }
 
@@ -328,7 +329,7 @@ impl TlsConnection {
         if rec.content_type == ContentType::ChangeCipherSpec {
             return Err(TlsError::UnexpectedMessage);
         }
-        let (ct, pt) = self.read.decrypt(&rec)?;
+        let (ct, pt) = self.read.open(rec)?;
         match ct {
             ContentType::ApplicationData if pt.is_empty() => {
                 self.consecutive.ignored_records += 1;

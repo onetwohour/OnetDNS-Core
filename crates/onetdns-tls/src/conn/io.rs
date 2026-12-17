@@ -60,30 +60,34 @@ pub(super) enum RecordLayer {
 }
 
 impl RecordLayer {
-    pub(super) fn encrypt(&mut self, ct: ContentType, pt: &[u8]) -> Result<TlsRecord, TlsError> {
+    /// The protected record, header included.
+    pub(super) fn seal(&mut self, ct: ContentType, pt: &[u8]) -> Result<Vec<u8>, TlsError> {
         match self {
-            RecordLayer::Tls13(c) => c.encrypt(ct, pt),
-            RecordLayer::Tls12(c) => c.encrypt(ct, pt),
+            RecordLayer::Tls13(c) => c.seal(ct, pt),
+            RecordLayer::Tls12(c) => c.seal(ct, pt),
         }
     }
 
     /// Sending may fail; the connection has already failed and the caller returns the original
     /// error.
     pub(super) fn send_fatal_alert<S: Write + ?Sized>(&mut self, s: &mut S, description: u8) {
-        if let Ok(record) = self.encrypt(ContentType::Alert, &[ALERT_LEVEL_FATAL, description]) {
-            let _ = write_record(s, &record);
+        if let Ok(record) = self.seal(ContentType::Alert, &[ALERT_LEVEL_FATAL, description]) {
+            let _ = s.write_all(&record);
         }
     }
 
     /// The decrypting side checks the plaintext limit. A changed record version is `Decrypt`: the
     /// version is AEAD additional data, so it fails authentication.
-    pub(super) fn decrypt(&mut self, rec: &TlsRecord) -> Result<(ContentType, Vec<u8>), TlsError> {
+    pub(super) fn open(&mut self, rec: TlsRecord) -> Result<(ContentType, Vec<u8>), TlsError> {
         if rec.version != crate::record::LEGACY_VERSION {
             return Err(TlsError::Decrypt);
         }
         match self {
-            RecordLayer::Tls13(c) => c.decrypt(rec),
-            RecordLayer::Tls12(c) => Ok((rec.content_type, c.decrypt(rec)?)),
+            RecordLayer::Tls13(c) => c.open(rec),
+            RecordLayer::Tls12(c) => {
+                let content_type = rec.content_type;
+                Ok((content_type, c.open(rec)?))
+            }
         }
     }
 }
@@ -121,8 +125,8 @@ impl HandshakeWrite {
         match self {
             HandshakeWrite::Protected(layer) => {
                 for chunk in encoded.chunks(MAX_FRAGMENT) {
-                    let record = layer.encrypt(ContentType::Handshake, chunk)?;
-                    write_record(s, &record)?;
+                    let record = layer.seal(ContentType::Handshake, chunk)?;
+                    s.write_all(&record).map_err(|_| TlsError::Io)?;
                 }
                 Ok(())
             }
@@ -320,7 +324,7 @@ impl EncReader {
                 },
                 _ => {}
             }
-            let (ct, pt) = c.decrypt(&rec)?;
+            let (ct, pt) = c.open(rec)?;
             match ct {
                 ContentType::Handshake if pt.is_empty() => return Err(TlsError::UnexpectedMessage),
                 ContentType::Handshake => {
@@ -389,8 +393,8 @@ pub(super) fn read_tls12_finished<S: Read + ?Sized>(
             return Err(TlsError::Decrypt);
         }
         match record.content_type {
-            ContentType::Handshake => return parse_exact_handshake(&read_c.decrypt(&record)?),
-            ContentType::Alert => match alert_error(&read_c.decrypt(&record)?) {
+            ContentType::Handshake => return parse_exact_handshake(&read_c.open(record)?),
+            ContentType::Alert => match alert_error(&read_c.open(record)?) {
                 Some(error) => return Err(error),
                 None => skip_ignored_record(&mut ignored)?,
             },
@@ -563,7 +567,7 @@ mod tests {
             "키를 바꾼 뒤의 경고를 평문으로 보냈습니다"
         );
         assert_eq!(
-            test_peer_crypto().decrypt(&record),
+            test_peer_crypto().open(record),
             Ok((ContentType::Alert, vec![2, 42]))
         );
     }
@@ -607,7 +611,7 @@ mod tests {
         let mut records = 0;
         while !wire.is_empty() {
             let (record, consumed) = TlsRecord::parse(&wire).unwrap().unwrap();
-            let (content_type, fragment) = receiver.decrypt(&record).unwrap();
+            let (content_type, fragment) = receiver.open(record).unwrap();
             assert_eq!(content_type, ContentType::Handshake);
             assert!(fragment.len() <= MAX_FRAGMENT);
             decoded.extend_from_slice(&fragment);
@@ -623,11 +627,13 @@ mod tests {
         let key = vec![0x55; 16];
         let iv = [0x66; 12];
         let mut sender = RecordCrypto::new(crate::Aead::Aes128Gcm, key.clone(), iv);
-        let record = sender
-            .encrypt(ContentType::ApplicationData, &vec![0x7a; MAX_FRAGMENT])
-            .unwrap();
+        let record = TlsRecord::from_wire(
+            &sender
+                .seal(ContentType::ApplicationData, &vec![0x7a; MAX_FRAGMENT])
+                .unwrap(),
+        );
         let mut receiver = RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, key, iv));
-        let (content_type, plaintext) = receiver.decrypt(&record).unwrap();
+        let (content_type, plaintext) = receiver.open(record).unwrap();
         assert_eq!(content_type, ContentType::ApplicationData);
         assert_eq!(plaintext.len(), MAX_FRAGMENT);
     }
@@ -650,7 +656,7 @@ mod tests {
         let record = TlsRecord::new(ContentType::ApplicationData, fragment);
         let mut receiver = RecordLayer::Tls13(RecordCrypto::new(crate::Aead::Aes128Gcm, key, iv));
         assert!(matches!(
-            receiver.decrypt(&record),
+            receiver.open(record),
             Err(TlsError::RecordOverflow)
         ));
     }

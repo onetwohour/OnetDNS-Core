@@ -1,6 +1,31 @@
-//! A test client and ML-DSA-44 certificates the tests of several modules share.
+//! A test client, ML-DSA-44 certificates, and AEAD output the tests of several modules share.
 
+use crate::aead::Aead;
 use crate::config::{ClientConfig, InsecureVerifier};
+
+/// What the AEAD crates' own allocating interface makes, to check the in-place sealing against.
+pub(crate) fn library_seal(
+    aead: Aead,
+    key: &[u8],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    msg: &[u8],
+) -> Vec<u8> {
+    use aes_gcm::aead::{Aead as _, KeyInit, Payload};
+    let (nonce, payload) = (aes_gcm::Nonce::from_slice(nonce), Payload { msg, aad });
+    match aead {
+        Aead::Aes128Gcm => aes_gcm::Aes128Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt(nonce, payload),
+        Aead::Aes256Gcm => aes_gcm::Aes256Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt(nonce, payload),
+        Aead::ChaCha20Poly1305 => chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
+            .unwrap()
+            .encrypt(nonce, payload),
+    }
+    .unwrap()
+}
 
 pub(crate) fn insecure_test_client(server_name: &str) -> ClientConfig {
     ClientConfig {

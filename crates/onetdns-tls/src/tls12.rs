@@ -6,10 +6,10 @@
 use hmac::Mac;
 use zeroize::Zeroizing;
 
-use crate::aead::{aead_open, aead_seal, Aead};
+use crate::aead::{Aead, AeadKey, TAG_LEN};
 use crate::keyschedule::Hash;
 use crate::msg::consts::{SECP256R1, X25519};
-use crate::record::{ContentType, TlsRecord, LEGACY_VERSION};
+use crate::record::{self, ContentType, TlsRecord, LEGACY_VERSION, MAX_FRAGMENT};
 use crate::wire::{Reader, Writer};
 use crate::TlsError;
 
@@ -235,8 +235,7 @@ pub fn finished_verify_data(hash: Hash, master: &[u8], label: &str, transcript: 
 
 /// The nonce layout differs by cipher; see `explicit_nonce`.
 pub struct Tls12RecordCrypto {
-    aead: Aead,
-    key: Vec<u8>,
+    key: AeadKey,
     iv: Vec<u8>,
     seq: u64,
 }
@@ -244,20 +243,22 @@ pub struct Tls12RecordCrypto {
 impl Drop for Tls12RecordCrypto {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        self.key.zeroize();
         self.iv.zeroize();
     }
 }
 
 impl Tls12RecordCrypto {
-    /// Internal when the fixed part's length does not fit the cipher.
-    pub fn new(aead: Aead, key: Vec<u8>, iv: Vec<u8>) -> Result<Self, TlsError> {
+    /// Wipes `key` once it is expanded. Internal when the key or the fixed part of the nonce does
+    /// not fit the cipher.
+    pub fn new(aead: Aead, mut key: Vec<u8>, iv: Vec<u8>) -> Result<Self, TlsError> {
+        use zeroize::Zeroize;
+        let expanded = AeadKey::new(aead, &key);
+        key.zeroize();
         if iv.len() != fixed_iv_len(aead) {
             return Err(TlsError::Internal);
         }
         Ok(Self {
-            aead,
-            key,
+            key: expanded?,
             iv,
             seq: 0,
         })
@@ -287,7 +288,7 @@ impl Tls12RecordCrypto {
     /// ChaCha20-Poly1305.
     fn nonce(&self, explicit: &[u8; 8]) -> [u8; 12] {
         let mut n = [0u8; 12];
-        if explicit_nonce(self.aead) {
+        if explicit_nonce(self.key.aead()) {
             n[..4].copy_from_slice(&self.iv);
             n[4..].copy_from_slice(explicit);
         } else {
@@ -300,62 +301,65 @@ impl Tls12RecordCrypto {
     }
 
     fn explicit_len(&self) -> usize {
-        if explicit_nonce(self.aead) {
+        if explicit_nonce(self.key.aead()) {
             8
         } else {
             0
         }
     }
 
-    /// Fails when the sequence number would overflow; wrapping would repeat the nonce. Internal
-    /// when the plaintext exceeds the record limit: the caller failed to split it, so the peer must
-    /// not be told record_overflow.
-    pub fn encrypt(
+    /// The protected record carrying `plaintext`, header included. Fails when the sequence number
+    /// would overflow; wrapping would repeat the nonce. Internal when the plaintext exceeds the
+    /// record limit: the caller failed to split it, so the peer must not be told record_overflow.
+    pub fn seal(
         &mut self,
         content_type: ContentType,
         plaintext: &[u8],
-    ) -> Result<TlsRecord, TlsError> {
-        if plaintext.len() > crate::record::MAX_FRAGMENT {
+    ) -> Result<Vec<u8>, TlsError> {
+        if plaintext.len() > MAX_FRAGMENT {
             return Err(TlsError::Internal);
         }
-        if self.seq >= self.aead.encryption_limit() {
+        if self.seq >= self.key.aead().encryption_limit() {
             return Err(TlsError::SeqExhausted);
         }
-        let explicit = self.seq.to_be_bytes();
-        let nonce = self.nonce(&explicit);
+        let seq = self.seq.to_be_bytes();
+        let explicit = &seq[..self.explicit_len()];
+        let header = record::header(content_type, explicit.len() + plaintext.len() + TAG_LEN);
+        let body = header.len() + explicit.len();
+        let mut record = Vec::with_capacity(body + plaintext.len() + TAG_LEN);
+        record.extend_from_slice(&header);
+        record.extend_from_slice(explicit);
+        record.extend_from_slice(plaintext);
         let aad = Self::aad(self.seq, content_type, plaintext.len());
-        let sealed = aead_seal(self.aead, &self.key, &nonce, &aad, plaintext);
-        let mut fragment = Vec::with_capacity(self.explicit_len() + sealed.len());
-        fragment.extend_from_slice(&explicit[..self.explicit_len()]);
-        fragment.extend_from_slice(&sealed);
-
+        self.key
+            .seal_in_place(&self.nonce(&seq), &aad, &mut record, body)?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
-        Ok(TlsRecord::new(content_type, fragment))
+        Ok(record)
     }
 
     /// Fails on a sequence mismatch. RecordOverflow when the plaintext exceeds 2^14 bytes; without
     /// compression, the plaintext limit RFC 5246 sets applies directly.
-    pub fn decrypt(&mut self, record: &TlsRecord) -> Result<Vec<u8>, TlsError> {
+    pub fn open(&mut self, record: TlsRecord) -> Result<Vec<u8>, TlsError> {
         let explicit_len = self.explicit_len();
-        if record.fragment.len() < explicit_len + 16 {
+        let mut plain = record.fragment;
+        let Some(plaintext_len) = plain.len().checked_sub(explicit_len + TAG_LEN) else {
             return Err(TlsError::Decrypt);
+        };
+        if plaintext_len > MAX_FRAGMENT {
+            return Err(TlsError::RecordOverflow);
         }
         let explicit: [u8; 8] = if explicit_len == 0 {
             self.seq.to_be_bytes()
         } else {
-            record.fragment[..8]
-                .try_into()
-                .map_err(|_| TlsError::Decrypt)?
+            plain[..8].try_into().map_err(|_| TlsError::Decrypt)?
         };
-        let ct = &record.fragment[explicit_len..];
-        let plaintext_len = ct.len() - 16;
-        if plaintext_len > crate::record::MAX_FRAGMENT {
-            return Err(TlsError::RecordOverflow);
-        }
         let nonce = self.nonce(&explicit);
         let aad = Self::aad(self.seq, record.content_type, plaintext_len);
-        let plain = aead_open(self.aead, &self.key, &nonce, &aad, ct)?;
+        self.key
+            .open_in_place(&nonce, &aad, &mut plain[explicit_len..])?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
+        plain.copy_within(explicit_len..explicit_len + plaintext_len, 0);
+        plain.truncate(plaintext_len);
         Ok(plain)
     }
 }
@@ -531,6 +535,7 @@ pub fn ext_renegotiation_info() -> crate::msg::Extension {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::library_seal;
 
     #[test]
     fn prf_deterministic_and_length() {
@@ -587,8 +592,9 @@ mod tests {
         let mut dec =
             Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, key.clone(), iv.clone()).unwrap();
 
-        let first = enc.encrypt(ContentType::Handshake, b"finished").unwrap();
-        let second = enc.encrypt(ContentType::ApplicationData, b"query").unwrap();
+        let first = TlsRecord::from_wire(&enc.seal(ContentType::Handshake, b"finished").unwrap());
+        let second =
+            TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"query").unwrap());
         assert_eq!(
             first.fragment.len(),
             8 + 16,
@@ -598,20 +604,38 @@ mod tests {
         let mut nonce: [u8; 12] = iv.clone().try_into().unwrap();
         nonce[11] ^= 1;
         let aad = Tls12RecordCrypto::aad(1, ContentType::ApplicationData, 5);
-        let expected = aead_seal(Aead::ChaCha20Poly1305, &key, &nonce, &aad, b"query");
+        let expected = library_seal(Aead::ChaCha20Poly1305, &key, &nonce, &aad, b"query");
         assert_eq!(
             second.fragment, expected,
             "nonce 는 고정 부분과 일련번호의 XOR 입니다"
         );
 
-        assert_eq!(dec.decrypt(&first).unwrap(), b"finished");
-        assert_eq!(dec.decrypt(&second).unwrap(), b"query");
+        assert_eq!(dec.open(first).unwrap(), b"finished");
+        assert_eq!(dec.open(second).unwrap(), b"query");
     }
 
     #[test]
-    fn record_crypto_rejects_wrong_iv_length() {
+    /// The record carries the sequence number as the explicit nonce, then the AEAD output, and the
+    /// nonce is the fixed part followed by that number (RFC 5288).
+    fn aes_gcm_record_carries_its_explicit_nonce() {
+        let key = vec![0x33u8; 16];
+        let salt = vec![0xAB, 0xCD, 0xEF, 0x12];
+        let mut enc = Tls12RecordCrypto::new(Aead::Aes128Gcm, key.clone(), salt.clone()).unwrap();
+        for seq in 0..2u64 {
+            let record = TlsRecord::from_wire(&enc.seal(ContentType::Handshake, b"dns").unwrap());
+            assert_eq!(record.content_type, ContentType::Handshake);
+            let nonce: [u8; 12] = [&salt[..], &seq.to_be_bytes()].concat().try_into().unwrap();
+            let aad = Tls12RecordCrypto::aad(seq, ContentType::Handshake, 3);
+            let sealed = library_seal(Aead::Aes128Gcm, &key, &nonce, &aad, b"dns");
+            assert_eq!(record.fragment, [&seq.to_be_bytes()[..], &sealed].concat());
+        }
+    }
+
+    #[test]
+    fn record_crypto_rejects_wrong_key_or_iv_length() {
         assert!(Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, vec![0; 32], vec![0; 4]).is_err());
         assert!(Tls12RecordCrypto::new(Aead::Aes128Gcm, vec![0; 16], vec![0; 12]).is_err());
+        assert!(Tls12RecordCrypto::new(Aead::Aes128Gcm, vec![0; 32], vec![0; 4]).is_err());
     }
 
     #[test]
@@ -624,7 +648,7 @@ mod tests {
             let mut dec = Tls12RecordCrypto::new(aead, key, iv).unwrap();
             let fragment = vec![0; explicit + crate::record::MAX_FRAGMENT + 1 + 16];
             let record = TlsRecord::new(ContentType::ApplicationData, fragment);
-            assert_eq!(dec.decrypt(&record), Err(TlsError::RecordOverflow));
+            assert_eq!(dec.open(record), Err(TlsError::RecordOverflow));
         }
     }
 
@@ -635,19 +659,21 @@ mod tests {
         let mut enc = Tls12RecordCrypto::new(Aead::Aes128Gcm, key.clone(), salt.clone()).unwrap();
         let mut dec = Tls12RecordCrypto::new(Aead::Aes128Gcm, key, salt).unwrap();
 
-        let r1 = enc
-            .encrypt(ContentType::ApplicationData, b"hello dns over tls 1.2")
-            .unwrap();
+        let r1 = TlsRecord::from_wire(
+            &enc.seal(ContentType::ApplicationData, b"hello dns over tls 1.2")
+                .unwrap(),
+        );
         assert_eq!(r1.content_type, ContentType::ApplicationData);
 
         assert_eq!(r1.fragment.len(), 8 + 22 + 16);
-        assert_eq!(dec.decrypt(&r1).unwrap(), b"hello dns over tls 1.2");
+        assert_eq!(dec.open(r1.clone()).unwrap(), b"hello dns over tls 1.2");
 
-        let r2 = enc
-            .encrypt(ContentType::ApplicationData, b"hello dns over tls 1.2")
-            .unwrap();
+        let r2 = TlsRecord::from_wire(
+            &enc.seal(ContentType::ApplicationData, b"hello dns over tls 1.2")
+                .unwrap(),
+        );
         assert_ne!(r1.fragment, r2.fragment);
-        assert_eq!(dec.decrypt(&r2).unwrap(), b"hello dns over tls 1.2");
+        assert_eq!(dec.open(r2).unwrap(), b"hello dns over tls 1.2");
     }
 
     #[test]
@@ -656,16 +682,14 @@ mod tests {
         let salt = vec![0u8; 4];
         let mut enc = Tls12RecordCrypto::new(Aead::Aes256Gcm, key.clone(), salt.clone()).unwrap();
         let mut dec = Tls12RecordCrypto::new(Aead::Aes256Gcm, key, salt).unwrap();
-        let mut r = enc
-            .encrypt(ContentType::ApplicationData, b"secret")
-            .unwrap();
+        let mut r =
+            TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"secret").unwrap());
         r.fragment[10] ^= 0xFF;
-        assert!(dec.decrypt(&r).is_err());
+        assert!(dec.open(r).is_err());
 
-        let good = enc
-            .encrypt(ContentType::ApplicationData, b"secret")
-            .unwrap();
-        assert!(dec.decrypt(&good).is_err());
+        let good =
+            TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"secret").unwrap());
+        assert!(dec.open(good).is_err());
     }
 
     #[test]
@@ -674,7 +698,7 @@ mod tests {
         let mut enc = Tls12RecordCrypto::new(Aead::ChaCha20Poly1305, key, vec![0xAB; 12]).unwrap();
         enc.seq = u64::MAX;
         assert_eq!(
-            enc.encrypt(ContentType::ApplicationData, b"x"),
+            enc.seal(ContentType::ApplicationData, b"x"),
             Err(TlsError::SeqExhausted)
         );
     }
@@ -688,7 +712,7 @@ mod tests {
             let mut enc = Tls12RecordCrypto::new(aead, key, vec![0; 4]).unwrap();
             enc.seq = 1 << 24;
             assert_eq!(
-                enc.encrypt(ContentType::ApplicationData, b"x"),
+                enc.seal(ContentType::ApplicationData, b"x"),
                 Err(TlsError::SeqExhausted)
             );
         }
@@ -700,7 +724,7 @@ mod tests {
         let mut crypto =
             Tls12RecordCrypto::new(Aead::Aes128Gcm, vec![0x11; 16], vec![0; 4]).unwrap();
         assert_eq!(
-            crypto.encrypt(
+            crypto.seal(
                 ContentType::ApplicationData,
                 &vec![0; crate::record::MAX_FRAGMENT + 1]
             ),

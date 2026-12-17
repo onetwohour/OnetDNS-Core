@@ -73,10 +73,7 @@ pub(super) fn encrypted_records(records: &[(ContentType, &[u8])]) -> std::io::Cu
     let mut crypto = RecordCrypto::new(Aead::Aes128Gcm, key, iv12(iv));
     let mut wire = Vec::new();
     for &(content_type, plaintext) in records {
-        crypto
-            .encrypt(content_type, plaintext)
-            .unwrap()
-            .encode_into(&mut wire);
+        wire.extend_from_slice(&crypto.seal(content_type, plaintext).unwrap());
     }
     std::io::Cursor::new(wire)
 }

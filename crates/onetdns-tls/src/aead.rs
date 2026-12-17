@@ -4,8 +4,15 @@
 //! Reusing a nonce with the same key breaks AEAD completely, so when the sequence number would
 //! overflow this fails instead of continuing.
 
+use std::mem::{ManuallyDrop, MaybeUninit};
+
+use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce, Tag};
+use chacha20poly1305::ChaCha20Poly1305;
+use zeroize::Zeroize;
+
 use crate::msg::consts;
-use crate::record::{ContentType, TlsRecord, LEGACY_VERSION, MAX_FRAGMENT};
+use crate::record::{self, ContentType, TlsRecord, LEGACY_VERSION, MAX_FRAGMENT};
 use crate::TlsError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,28 +43,134 @@ pub fn aead_for_suite(suite: u16) -> Option<Aead> {
     }
 }
 
-const TAG_LEN: usize = 16;
+pub(crate) const TAG_LEN: usize = 16;
+
+/// A key expanded once for every message under it. The AES crates keep a large expanded key and
+/// leave it behind when dropped, so it lives in a `WipedBox`; ChaCha20-Poly1305 keeps only the key
+/// and wipes it itself.
+pub(crate) enum AeadKey {
+    Aes128Gcm(WipedBox<Aes128Gcm>),
+    Aes256Gcm(WipedBox<Aes256Gcm>),
+    ChaCha20Poly1305(ChaCha20Poly1305),
+}
+
+impl AeadKey {
+    /// Internal when the key length does not fit the algorithm, a local fault unrelated to the
+    /// peer.
+    pub(crate) fn new(aead: Aead, key: &[u8]) -> Result<Self, TlsError> {
+        let key = match aead {
+            Aead::Aes128Gcm => {
+                Aes128Gcm::new_from_slice(key).map(|c| Self::Aes128Gcm(WipedBox::new(c)))
+            }
+            Aead::Aes256Gcm => {
+                Aes256Gcm::new_from_slice(key).map(|c| Self::Aes256Gcm(WipedBox::new(c)))
+            }
+            Aead::ChaCha20Poly1305 => {
+                ChaCha20Poly1305::new_from_slice(key).map(Self::ChaCha20Poly1305)
+            }
+        };
+        key.map_err(|_| TlsError::Internal)
+    }
+
+    pub(crate) fn aead(&self) -> Aead {
+        match self {
+            Self::Aes128Gcm(_) => Aead::Aes128Gcm,
+            Self::Aes256Gcm(_) => Aead::Aes256Gcm,
+            Self::ChaCha20Poly1305(_) => Aead::ChaCha20Poly1305,
+        }
+    }
+
+    /// Encrypts `buf[from..]` in place and appends the tag.
+    pub(crate) fn seal_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buf: &mut Vec<u8>,
+        from: usize,
+    ) -> Result<(), TlsError> {
+        let nonce = Nonce::from_slice(nonce);
+        let msg = &mut buf[from..];
+        let tag = match self {
+            Self::Aes128Gcm(c) => c.encrypt_in_place_detached(nonce, aad, msg),
+            Self::Aes256Gcm(c) => c.encrypt_in_place_detached(nonce, aad, msg),
+            Self::ChaCha20Poly1305(c) => c.encrypt_in_place_detached(nonce, aad, msg),
+        }
+        .map_err(|_| TlsError::Internal)?;
+        buf.extend_from_slice(&tag);
+        Ok(())
+    }
+
+    /// Opens `sealed`, the ciphertext followed by its tag, in place and returns the plaintext
+    /// length. Decrypt when authentication fails.
+    pub(crate) fn open_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        sealed: &mut [u8],
+    ) -> Result<usize, TlsError> {
+        let len = sealed.len().checked_sub(TAG_LEN).ok_or(TlsError::Decrypt)?;
+        let (msg, tag) = sealed.split_at_mut(len);
+        let (nonce, tag) = (Nonce::from_slice(nonce), Tag::from_slice(tag));
+        match self {
+            Self::Aes128Gcm(c) => c.decrypt_in_place_detached(nonce, aad, msg, tag),
+            Self::Aes256Gcm(c) => c.decrypt_in_place_detached(nonce, aad, msg, tag),
+            Self::ChaCha20Poly1305(c) => c.decrypt_in_place_detached(nonce, aad, msg, tag),
+        }
+        .map_err(|_| TlsError::Decrypt)?;
+        Ok(len)
+    }
+}
+
+/// Owns a value on the heap and overwrites its bytes with zeros once it is dropped.
+pub(crate) struct WipedBox<T>(Box<ManuallyDrop<T>>);
+
+impl<T> WipedBox<T> {
+    fn new(value: T) -> Self {
+        Self(Box::new(ManuallyDrop::new(value)))
+    }
+}
+
+impl<T> std::ops::Deref for WipedBox<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> Drop for WipedBox<T> {
+    fn drop(&mut self) {
+        let value: *mut ManuallyDrop<T> = &mut *self.0;
+        // SAFETY: the value is dropped here and never used again. Its bytes are only written
+        // afterwards, through `MaybeUninit` since dropping may leave them uninitialized.
+        unsafe {
+            ManuallyDrop::drop(&mut *value);
+            std::slice::from_raw_parts_mut(value.cast::<MaybeUninit<u8>>(), size_of::<T>())
+                .zeroize();
+        }
+    }
+}
 
 pub struct RecordCrypto {
-    aead: Aead,
-    key: Vec<u8>,
+    key: AeadKey,
     iv: [u8; 12],
     seq: u64,
 }
 
 impl Drop for RecordCrypto {
     fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.key.zeroize();
         self.iv.zeroize();
     }
 }
 
 impl RecordCrypto {
-    pub fn new(aead: Aead, key: Vec<u8>, iv: [u8; 12]) -> Self {
+    /// Wipes `key` once it is expanded. Panics when its length does not fit `aead`; the key
+    /// schedule takes both from one cipher suite.
+    pub fn new(aead: Aead, mut key: Vec<u8>, iv: [u8; 12]) -> Self {
+        let expanded = AeadKey::new(aead, &key);
+        key.zeroize();
         Self {
-            aead,
-            key,
+            key: expanded.expect("Cipher key length must match the algorithm"),
             iv,
             seq: 0,
         }
@@ -74,49 +187,42 @@ impl RecordCrypto {
 
     /// The record header as is.
     fn aad(ct_len: usize) -> [u8; 5] {
-        [
-            ContentType::ApplicationData.0,
-            (LEGACY_VERSION >> 8) as u8,
-            LEGACY_VERSION as u8,
-            (ct_len >> 8) as u8,
-            ct_len as u8,
-        ]
+        record::header(ContentType::ApplicationData, ct_len)
     }
 
-    /// Fails when the sequence number would overflow; wrapping would repeat the nonce. Internal
-    /// when the plaintext exceeds the record limit: the caller failed to split it, so the peer must
-    /// not be told record_overflow.
-    pub fn encrypt(
+    /// The protected record carrying `plaintext`, header included. Fails when the sequence number
+    /// would overflow; wrapping would repeat the nonce. Internal when the plaintext exceeds the
+    /// record limit: the caller failed to split it, so the peer must not be told record_overflow.
+    pub fn seal(
         &mut self,
         content_type: ContentType,
         plaintext: &[u8],
-    ) -> Result<TlsRecord, TlsError> {
-        if plaintext.len() > crate::record::MAX_FRAGMENT {
+    ) -> Result<Vec<u8>, TlsError> {
+        if plaintext.len() > MAX_FRAGMENT {
             return Err(TlsError::Internal);
         }
-        if self.seq >= self.aead.encryption_limit() {
+        if self.seq >= self.key.aead().encryption_limit() {
             return Err(TlsError::SeqExhausted);
         }
-        let mut inner = Vec::with_capacity(plaintext.len() + 1);
-        inner.extend_from_slice(plaintext);
-        inner.push(content_type.0);
-        let nonce = self.nonce();
-        let ct_len = inner.len() + TAG_LEN;
-        let aad = Self::aad(ct_len);
-        let fragment = aead_seal(self.aead, &self.key, &nonce, &aad, &inner);
-
+        let header = Self::aad(plaintext.len() + 1 + TAG_LEN);
+        let mut record = Vec::with_capacity(header.len() + plaintext.len() + 1 + TAG_LEN);
+        record.extend_from_slice(&header);
+        record.extend_from_slice(plaintext);
+        record.push(content_type.0);
+        self.key
+            .seal_in_place(&self.nonce(), &header, &mut record, header.len())?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
-        Ok(TlsRecord::new(ContentType::ApplicationData, fragment))
+        Ok(record)
     }
 
     /// Leaves room for the update message itself.
     pub(crate) fn needs_key_update(&self) -> bool {
-        self.seq >= self.aead.encryption_limit().saturating_sub(1)
+        self.seq >= self.key.aead().encryption_limit().saturating_sub(1)
     }
 
     #[cfg(test)]
     pub(crate) fn move_to_last_encryption_for_test(&mut self) {
-        self.seq = self.aead.encryption_limit().saturating_sub(1);
+        self.seq = self.key.aead().encryption_limit().saturating_sub(1);
     }
 
     /// Fails when authentication fails. A different outer version changes the authenticated data so
@@ -124,20 +230,21 @@ impl RecordCrypto {
     /// reason. If no content type is left after stripping padding, it is unexpected_message, as RFC
     /// 8446 requires. RecordOverflow when the plaintext with content type and padding exceeds 2^14
     /// + 1 bytes; the outer record's extra 256 bytes are for the tag and expansion, not plaintext.
-    pub fn decrypt(&mut self, record: &TlsRecord) -> Result<(ContentType, Vec<u8>), TlsError> {
+    pub fn open(&mut self, record: TlsRecord) -> Result<(ContentType, Vec<u8>), TlsError> {
         if record.content_type != ContentType::ApplicationData {
             return Err(TlsError::UnexpectedMessage);
         }
         if record.version != LEGACY_VERSION {
             return Err(TlsError::Decrypt);
         }
-        let nonce = self.nonce();
-        let aad = Self::aad(record.fragment.len());
-        let mut plain = aead_open(self.aead, &self.key, &nonce, &aad, &record.fragment)?;
+        let mut plain = record.fragment;
+        let aad = Self::aad(plain.len());
+        let len = self.key.open_in_place(&self.nonce(), &aad, &mut plain)?;
         self.seq = self.seq.checked_add(1).ok_or(TlsError::SeqExhausted)?;
-        if plain.len() > MAX_FRAGMENT + 1 {
+        if len > MAX_FRAGMENT + 1 {
             return Err(TlsError::RecordOverflow);
         }
+        plain.truncate(len);
 
         while plain.last() == Some(&0) {
             plain.pop();
@@ -147,6 +254,7 @@ impl RecordCrypto {
     }
 }
 
+/// Seals one message under a key used for nothing else.
 pub(crate) fn aead_seal(
     aead: Aead,
     key: &[u8],
@@ -154,31 +262,12 @@ pub(crate) fn aead_seal(
     aad: &[u8],
     msg: &[u8],
 ) -> Vec<u8> {
-    use aes_gcm::aead::{Aead as _, KeyInit, Payload};
-    match aead {
-        Aead::Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new_from_slice(key)
-                .expect("Cipher key length must match the algorithm");
-            c.encrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg, aad })
-                .expect("seal")
-        }
-        Aead::Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new_from_slice(key)
-                .expect("Cipher key length must match the algorithm");
-            c.encrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg, aad })
-                .expect("seal")
-        }
-        Aead::ChaCha20Poly1305 => {
-            use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload as CPayload};
-            let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
-                .expect("Cipher key length must match the algorithm");
-            c.encrypt(
-                chacha20poly1305::Nonce::from_slice(nonce),
-                CPayload { msg, aad },
-            )
-            .expect("seal")
-        }
-    }
+    let mut sealed = Vec::with_capacity(msg.len() + TAG_LEN);
+    sealed.extend_from_slice(msg);
+    AeadKey::new(aead, key)
+        .and_then(|key| key.seal_in_place(nonce, aad, &mut sealed, 0))
+        .expect("Cipher key length must match the algorithm");
+    sealed
 }
 
 /// Internal when the key length does not fit the algorithm, a local fault unrelated to the peer;
@@ -190,51 +279,79 @@ pub(crate) fn aead_open(
     aad: &[u8],
     ct: &[u8],
 ) -> Result<Vec<u8>, TlsError> {
-    use aes_gcm::aead::{Aead as _, KeyInit, Payload};
-    let r = match aead {
-        Aead::Aes128Gcm => {
-            let c = aes_gcm::Aes128Gcm::new_from_slice(key).map_err(|_| TlsError::Internal)?;
-            c.decrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg: ct, aad })
-        }
-        Aead::Aes256Gcm => {
-            let c = aes_gcm::Aes256Gcm::new_from_slice(key).map_err(|_| TlsError::Internal)?;
-            c.decrypt(aes_gcm::Nonce::from_slice(nonce), Payload { msg: ct, aad })
-        }
-        Aead::ChaCha20Poly1305 => {
-            use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload as CPayload};
-            let c = chacha20poly1305::ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|_| TlsError::Internal)?;
-            c.decrypt(
-                chacha20poly1305::Nonce::from_slice(nonce),
-                CPayload { msg: ct, aad },
-            )
-        }
-    };
-    r.map_err(|_| TlsError::Decrypt)
+    let key = AeadKey::new(aead, key)?;
+    let mut plain = ct.to_vec();
+    let len = key.open_in_place(nonce, aad, &mut plain)?;
+    plain.truncate(len);
+    Ok(plain)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::library_seal;
+
+    const KEYS: [(Aead, &[u8]); 3] = [
+        (Aead::Aes128Gcm, &[0x11; 16]),
+        (Aead::Aes256Gcm, &[0x22; 32]),
+        (Aead::ChaCha20Poly1305, &[0x33; 32]),
+    ];
+
+    #[test]
+    /// RFC 8446 lays a record out as the header, then the AEAD output over the plaintext and its
+    /// content type, with the header as additional data and the nonce moving with the sequence.
+    fn a_sealed_record_is_the_header_and_the_aead_output() {
+        let iv = [0x24; 12];
+        for (aead, key) in KEYS {
+            let mut sender = RecordCrypto::new(aead, key.to_vec(), iv);
+            for (seq, content_type) in [(0, ContentType::Handshake), (1, ContentType::Alert)] {
+                let record = sender.seal(content_type, b"dns").unwrap();
+                let header = [23, 3, 3, 0, 3 + 1 + 16];
+                let mut nonce = iv;
+                nonce[11] ^= seq;
+                let inner = [b'd', b'n', b's', content_type.0];
+                let expected = library_seal(aead, key, &nonce, &header, &inner);
+                assert_eq!(record, [&header[..], &expected].concat(), "{aead:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_a_local_fault() {
+        for (aead, key) in KEYS {
+            let wrong = vec![0; key.len() + 1];
+            assert!(matches!(
+                AeadKey::new(aead, &wrong),
+                Err(TlsError::Internal)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_wiped_box_drops_its_value_once() {
+        let value = std::rc::Rc::new(());
+        drop(WipedBox::new(value.clone()));
+        assert_eq!(std::rc::Rc::strong_count(&value), 1);
+    }
 
     fn roundtrip(aead: Aead, key: Vec<u8>) {
         let iv = [0x24u8; 12];
         let mut enc = RecordCrypto::new(aead, key.clone(), iv);
         let mut dec = RecordCrypto::new(aead, key, iv);
 
-        let rec = enc
-            .encrypt(ContentType::Handshake, b"finished-data")
-            .unwrap();
+        let rec =
+            TlsRecord::from_wire(&enc.seal(ContentType::Handshake, b"finished-data").unwrap());
         assert_eq!(rec.content_type, ContentType::ApplicationData);
-        let (ct, pt) = dec.decrypt(&rec).unwrap();
+        let (ct, pt) = dec.open(rec.clone()).unwrap();
         assert_eq!(ct, ContentType::Handshake);
         assert_eq!(pt, b"finished-data");
 
-        let rec2 = enc
-            .encrypt(ContentType::ApplicationData, b"finished-data")
-            .unwrap();
+        let rec2 = TlsRecord::from_wire(
+            &enc.seal(ContentType::ApplicationData, b"finished-data")
+                .unwrap(),
+        );
         assert_ne!(rec.fragment, rec2.fragment);
-        let (ct2, pt2) = dec.decrypt(&rec2).unwrap();
+        let (ct2, pt2) = dec.open(rec2).unwrap();
         assert_eq!(ct2, ContentType::ApplicationData);
         assert_eq!(pt2, b"finished-data");
     }
@@ -258,11 +375,10 @@ mod tests {
         let iv = [0u8; 12];
         let mut enc = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
         let mut dec = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
-        let mut rec = enc
-            .encrypt(ContentType::ApplicationData, b"secret")
-            .unwrap();
+        let mut rec =
+            TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"secret").unwrap());
         rec.fragment[0] ^= 0xFF;
-        assert_eq!(dec.decrypt(&rec), Err(TlsError::Decrypt));
+        assert_eq!(dec.open(rec), Err(TlsError::Decrypt));
     }
 
     #[test]
@@ -270,10 +386,8 @@ mod tests {
         let iv = [0u8; 12];
         let mut enc = RecordCrypto::new(Aead::ChaCha20Poly1305, vec![0xAA; 32], iv);
         let mut dec = RecordCrypto::new(Aead::ChaCha20Poly1305, vec![0xBB; 32], iv);
-        let rec = enc
-            .encrypt(ContentType::ApplicationData, b"secret")
-            .unwrap();
-        assert!(dec.decrypt(&rec).is_err());
+        let rec = TlsRecord::from_wire(&enc.seal(ContentType::ApplicationData, b"secret").unwrap());
+        assert!(dec.open(rec).is_err());
     }
 
     #[test]
@@ -282,42 +396,35 @@ mod tests {
         let key = vec![0x11; 16];
         let iv = [0x22; 12];
         let mut sender = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
-        let record = sender
-            .encrypt(ContentType::ApplicationData, b"dns")
-            .unwrap();
+        let record =
+            TlsRecord::from_wire(&sender.seal(ContentType::ApplicationData, b"dns").unwrap());
 
         let mut wrong_type = record.clone();
         wrong_type.content_type = ContentType::Handshake;
         let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
+        assert_eq!(receiver.open(wrong_type), Err(TlsError::UnexpectedMessage));
         assert_eq!(
-            receiver.decrypt(&wrong_type),
-            Err(TlsError::UnexpectedMessage)
-        );
-        assert_eq!(
-            receiver.decrypt(&record),
+            receiver.open(record.clone()),
             Ok((ContentType::ApplicationData, b"dns".to_vec()))
         );
 
         let mut wrong_version = record;
         wrong_version.version = 0x0302;
         let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
-        assert_eq!(receiver.decrypt(&wrong_version), Err(TlsError::Decrypt));
+        assert_eq!(receiver.open(wrong_version), Err(TlsError::Decrypt));
     }
 
     #[test]
     fn all_zero_inner_plaintext_is_unexpected() {
         let key = vec![0x11; 16];
         let iv = [0x22; 12];
-        let nonce = {
-            let sender = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv);
-            sender.nonce()
-        };
+        let nonce = RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv).nonce();
         let inner = [0u8; 4];
         let aad = RecordCrypto::aad(inner.len() + TAG_LEN);
         let fragment = aead_seal(Aead::Aes128Gcm, &key, &nonce, &aad, &inner);
         let record = TlsRecord::new(ContentType::ApplicationData, fragment);
         let mut receiver = RecordCrypto::new(Aead::Aes128Gcm, key, iv);
-        assert_eq!(receiver.decrypt(&record), Err(TlsError::UnexpectedMessage));
+        assert_eq!(receiver.open(record), Err(TlsError::UnexpectedMessage));
     }
 
     #[test]
@@ -331,7 +438,7 @@ mod tests {
             let aad = RecordCrypto::aad(inner.len() + TAG_LEN);
             let fragment = aead_seal(Aead::Aes128Gcm, &key, &nonce, &aad, inner);
             RecordCrypto::new(Aead::Aes128Gcm, key.clone(), iv)
-                .decrypt(&TlsRecord::new(ContentType::ApplicationData, fragment))
+                .open(TlsRecord::new(ContentType::ApplicationData, fragment))
                 .map(|(_, plaintext)| plaintext.len())
         };
         let mut inner = vec![0x7a; MAX_FRAGMENT];
@@ -350,7 +457,7 @@ mod tests {
         enc.seq = u64::MAX;
 
         assert_eq!(
-            enc.encrypt(ContentType::ApplicationData, b"x"),
+            enc.seal(ContentType::ApplicationData, b"x"),
             Err(TlsError::SeqExhausted)
         );
     }
@@ -364,7 +471,7 @@ mod tests {
             let mut enc = RecordCrypto::new(aead, key, [0; 12]);
             enc.seq = 1 << 24;
             assert_eq!(
-                enc.encrypt(ContentType::ApplicationData, b"x"),
+                enc.seal(ContentType::ApplicationData, b"x"),
                 Err(TlsError::SeqExhausted)
             );
         }
@@ -375,7 +482,7 @@ mod tests {
     fn oversized_plaintext_is_rejected_before_encryption() {
         let mut crypto = RecordCrypto::new(Aead::Aes128Gcm, vec![0x11; 16], [0; 12]);
         assert_eq!(
-            crypto.encrypt(
+            crypto.seal(
                 ContentType::ApplicationData,
                 &vec![0; crate::record::MAX_FRAGMENT + 1]
             ),
