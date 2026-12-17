@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 
-use crate::frame::{self, flags, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
+use crate::frame::{flags, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
 use crate::H2Error;
 
 /// Checks the length cap before allocating the payload; trusting the declared length would let one
@@ -86,7 +86,7 @@ impl<S: Write> Write for Outgoing<S> {
     }
 }
 
-/// Header and payload go out in one write.
+/// Writes the header and the payload apart; `Outgoing` gathers them into one write.
 pub(crate) fn send_frame<S: Write>(
     stream: &mut S,
     frame_type: u8,
@@ -94,9 +94,11 @@ pub(crate) fn send_frame<S: Write>(
     stream_id: u32,
     payload: &[u8],
 ) -> Result<(), H2Error> {
-    let mut buf = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-    frame::write_frame(&mut buf, frame_type, flags, stream_id, payload);
-    stream.write_all(&buf).map_err(|_| H2Error::Io)
+    let header = FrameHeader::new(frame_type, flags, stream_id, payload.len() as u32).encode();
+    stream
+        .write_all(&header)
+        .and_then(|()| stream.write_all(payload))
+        .map_err(|_| H2Error::Io)
 }
 
 /// Distinguishes a closed connection from other errors.
