@@ -11,7 +11,7 @@ pub mod frame;
 pub mod hpack;
 pub mod huffman;
 pub mod server;
-pub mod table;
+pub(crate) mod table;
 #[cfg(test)]
 mod testutil;
 pub(crate) mod wire;

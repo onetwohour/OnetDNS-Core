@@ -5,15 +5,17 @@ use std::sync::Arc;
 
 use onetdns_http2::server::{ALLOWED_METHODS, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED};
 
-use super::control::{hold_blocked, send_critical, take_unblocked, Blocked, QpackCtx};
-use super::frames::{encode_frame, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS};
-use super::message::{extract_dns_request, Extracted, H3DnsRequest};
+use super::control::{send_critical, Control};
+use super::frames::{encode_frame, FRAME_GOAWAY};
+use super::message::{
+    encode_message, encode_message_owned, extract_dns_request, Extracted, H3DnsRequest,
+};
 use super::{
     close_on_stream_error, fits_connection_buffer, hash_map_retained_bytes, H3Error,
     MAX_H3_STREAMS, MAX_H3_STREAM_BUFFER,
 };
 use crate::conn::{ClosePeriod, Connection, QuicError, Role};
-use crate::varint;
+use crate::{qpack, varint};
 
 #[derive(Default)]
 struct ReqBuf {
@@ -25,41 +27,36 @@ struct ReqBuf {
 
 pub struct H3Connection {
     pub(super) conn: Connection,
-    control_sent: bool,
     /// The first request stream not seen yet.
     next_request: u64,
     /// The ID our GOAWAY announced; requests on it or later streams are not processed.
     goaway: Option<u64>,
     requests: HashMap<u64, ReqBuf>,
     ready: Vec<H3DnsRequest>,
-    pub(super) qp: QpackCtx,
-
-    blocked: Vec<Blocked>,
+    pub(super) control: Control,
+    decoder: qpack::Decoder,
 }
 
 impl H3Connection {
     pub fn new(conn: Connection) -> Self {
         H3Connection {
             conn,
-            control_sent: false,
             next_request: 0,
             goaway: None,
             requests: HashMap::new(),
             ready: Vec::new(),
-            qp: QpackCtx::new(Role::Server),
-            blocked: Vec::new(),
+            control: Control::new(Role::Server),
+            decoder: qpack::Decoder::default(),
         }
     }
 
-    /// Sent once 1-RTT keys exist, even before the handshake completes: QPACK updates that arrive
-    /// in 0-RTT need acknowledgments, and the stream that carries them opens here.
+    /// Sent once 1-RTT keys exist, even before the handshake completes, so the client has the
+    /// settings with the first answers.
     fn maybe_send_control(&mut self) -> Result<(), QuicError> {
-        if self.control_sent || !self.conn.can_send_app() {
+        if !self.conn.can_send_app() {
             return Ok(());
         }
-        self.qp.send_setup(&mut self.conn)?;
-        self.control_sent = true;
-        Ok(())
+        self.control.send_setup(&mut self.conn)
     }
 
     /// Sends GOAWAY naming the first request stream not seen yet. Requests on it or later streams
@@ -71,7 +68,7 @@ impl H3Connection {
             return Ok(());
         }
         self.maybe_send_control()?;
-        let (true, Some(control)) = (self.control_sent, self.qp.ctrl_sid) else {
+        let Some(control) = self.control.stream() else {
             return Err(QuicError::StreamLimit);
         };
         let mut payload = Vec::new();
@@ -87,7 +84,6 @@ impl H3Connection {
         self.requests
             .values()
             .map(|request| request.buf.len())
-            .chain(self.blocked.iter().map(|message| message.buf.len()))
             .chain(self.ready.iter().map(|request| request.wire.len()))
             .fold(0usize, usize::saturating_add)
     }
@@ -100,13 +96,6 @@ impl H3Connection {
                 total.saturating_add(request.buf.capacity())
             }),
         );
-        let blocked = self
-            .blocked
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Blocked>())
-            .saturating_add(self.blocked.iter().fold(0usize, |total, message| {
-                total.saturating_add(message.buf.capacity())
-            }));
         let ready = self
             .ready
             .capacity()
@@ -119,26 +108,21 @@ impl H3Connection {
         self.conn
             .retained_payload_bytes()
             .saturating_add(requests)
-            .saturating_add(blocked)
             .saturating_add(ready)
-            .saturating_add(self.qp.retained_payload_bytes())
+            .saturating_add(self.control.retained_payload_bytes())
+            .saturating_add(self.decoder.retained_payload_bytes())
     }
 
-    fn try_extract(&mut self, id: u64, buf: Vec<u8>) -> Result<(), QuicError> {
-        let status = match extract_dns_request(&mut self.qp.dec, id, &buf) {
-            Extracted::Done(mut q) => {
+    fn try_extract(&mut self, id: u64, buf: &[u8]) -> Result<(), QuicError> {
+        let status = match extract_dns_request(&mut self.decoder, id, buf) {
+            Extracted::Done(q) => {
                 if self.ready.len() >= MAX_H3_STREAMS
                     || !fits_connection_buffer(self.buffered_bytes(), q.wire.len())
                 {
                     return Err(H3Error::ExcessiveLoad.into());
                 }
-                q.stream_id = id;
                 self.ready.push(q);
                 return Ok(());
-            }
-            Extracted::Blocked(waits_for) => {
-                let buffered = self.buffered_bytes();
-                return hold_blocked(&mut self.blocked, buffered, Blocked { id, waits_for, buf });
             }
             Extracted::Fatal(error) => return Err(error.into()),
             Extracted::Bad => STATUS_BAD_REQUEST.as_bytes(),
@@ -167,20 +151,13 @@ impl H3Connection {
     }
 
     fn process_streams(&mut self) -> Result<(), QuicError> {
-        match self.maybe_send_control() {
-            Ok(()) | Err(QuicError::FlowControl | QuicError::StreamLimit) => {}
-            Err(error) => return Err(error),
-        }
+        self.maybe_send_control()?;
         for (id, _) in self.conn.take_resets() {
             if id & 0x03 == 0x02 {
-                self.qp.on_reset(id)?;
+                self.control.on_reset(id)?;
             } else {
                 self.requests.remove(&id);
-                self.blocked.retain(|message| message.id != id);
                 self.ready.retain(|request| request.stream_id != id);
-                // A reset request's header sections will never be decoded, so tell the peer's
-                // encoder.
-                self.qp.dec.cancel_stream(id);
             }
         }
         let events = self.conn.take_readable();
@@ -188,7 +165,7 @@ impl H3Connection {
         let mut buffered = self.buffered_bytes();
         for (id, data, fin) in events {
             if id & 0x03 == 0x02 {
-                self.qp.on_uni(id, &data, fin)?;
+                self.control.on_uni(id, &data, fin)?;
                 continue;
             }
             if id & 0x03 != 0x00 {
@@ -222,14 +199,9 @@ impl H3Connection {
         for (id, _) in &completed {
             self.requests.remove(id);
         }
-
-        for message in take_unblocked(&mut self.blocked, self.qp.dec.insert_count()) {
-            self.try_extract(message.id, message.buf)?;
-        }
         for (id, buf) in completed {
-            self.try_extract(id, buf)?;
+            self.try_extract(id, &buf)?;
         }
-        self.qp.flush_decoder_stream(&mut self.conn)?;
         Ok(())
     }
 
@@ -256,34 +228,27 @@ impl H3Connection {
         dns: Vec<u8>,
         max_age: u32,
     ) -> Result<(), QuicError> {
-        self.maybe_send_control()?;
         let cache_control = onetdns_http2::DohCacheControl(max_age).value();
         let headers: [(&[u8], &[u8]); 3] = [
             (b":status", b"200"),
             (b"content-type", b"application/dns-message"),
             (b"cache-control", cache_control.as_str().as_bytes()),
         ];
-        let section = self.qp.encode_headers(&mut self.conn, &headers)?;
-        let mut payload = Vec::new();
-        encode_frame(&mut payload, FRAME_HEADERS, &section);
-        encode_frame(&mut payload, FRAME_DATA, &dns);
-        self.conn.send_stream_owned(id, payload, true)
+        self.conn
+            .send_stream_owned(id, encode_message_owned(&headers, dns), true)
     }
 
     pub fn send_status(&mut self, id: u64, status: &[u8]) -> Result<(), QuicError> {
-        self.maybe_send_control()?;
         // A 405 must list the accepted methods, or the client cannot tell what to retry with.
-        let allow: [(&[u8], &[u8]); 2] =
+        let headers: [(&[u8], &[u8]); 2] =
             [(b":status", status), (b"allow", ALLOWED_METHODS.as_bytes())];
-        let plain: [(&[u8], &[u8]); 1] = [(b":status", status)];
-        let section = if status == STATUS_METHOD_NOT_ALLOWED.as_bytes() {
-            self.qp.encode_headers(&mut self.conn, &allow)?
+        let lines = if status == STATUS_METHOD_NOT_ALLOWED.as_bytes() {
+            &headers[..]
         } else {
-            self.qp.encode_headers(&mut self.conn, &plain)?
+            &headers[..1]
         };
-        let mut payload = Vec::new();
-        encode_frame(&mut payload, FRAME_HEADERS, &section);
-        self.conn.send_stream_owned(id, payload, true)
+        self.conn
+            .send_stream_owned(id, encode_message(lines, &[]), true)
     }
 
     pub fn next_datagram(&mut self) -> Option<Vec<u8>> {

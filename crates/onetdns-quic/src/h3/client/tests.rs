@@ -1,59 +1,12 @@
 use super::*;
-use crate::h3::control::QPACK_CAPACITY;
-use crate::h3::frames::FRAME_GOAWAY;
-use crate::h3::message::MESSAGES_READ;
+use crate::h3::frames::{encode_frame, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS};
 use crate::h3::testing::{
-    blocked_section, encoded_headers, h3_pair, h3_pair_with, h3_pair_with_server_tp, pump_h3,
-    request_without_path, send_second_control_stream,
+    encoded_headers, h3_pair, h3_pair_with, h3_pair_with_server_tp, pump_h3,
+    send_second_control_stream,
 };
 use crate::h3::{H3Connection, MAX_H3_CONNECTION_BUFFER};
 use crate::params::TransportParams;
 use crate::varint;
-
-#[test]
-/// A response whose header section waits for QPACK entries is read again once they arrive, not on
-/// every datagram.
-fn a_blocked_response_is_read_again_once_its_entries_arrive() {
-    let (mut client, mut server) = h3_pair();
-    pump_h3(&mut client, &mut server);
-    let id = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
-        .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 1);
-
-    let answer = b"\x00\x00 blocked answer";
-    let (section, inserts) = blocked_section(&[
-        (b":status", b"200"),
-        (b"content-type", b"application/dns-message"),
-        (b"cache-control", b"max-age=60"),
-    ]);
-    let mut response = Vec::new();
-    encode_frame(&mut response, FRAME_HEADERS, &section);
-    encode_frame(&mut response, FRAME_DATA, answer);
-    server.conn_mut().send_stream(id, &response, true).unwrap();
-    while let Some(datagram) = server.next_datagram() {
-        client.recv_datagram(&datagram).unwrap();
-    }
-
-    let read = MESSAGES_READ.with(std::cell::Cell::get);
-    for _ in 0..3 {
-        client.process_streams().unwrap();
-    }
-    assert_eq!(
-        MESSAGES_READ.with(std::cell::Cell::get),
-        read,
-        "테이블이 따라잡기 전에는 막힌 응답을 다시 읽지 않아야 합니다"
-    );
-
-    client.qp.dec.on_encoder_stream(&inserts).unwrap();
-    client.process_streams().unwrap();
-    assert_eq!(MESSAGES_READ.with(std::cell::Cell::get), read + 1);
-    assert_eq!(
-        client.take_responses(),
-        [(id, H3Response::Dns(answer.to_vec()))]
-    );
-}
 
 #[test]
 /// A 404 only means that request failed; closing the connection would lose its other requests.
@@ -76,12 +29,8 @@ fn answer_without_a_dns_message_keeps_the_connection() {
         (b"content-type", b"text/html"),
         (b"content-length", length.as_bytes()),
     ];
-    let section = server
-        .qp
-        .encode_headers(&mut server.conn, &headers)
-        .unwrap();
     let mut payload = Vec::new();
-    encode_frame(&mut payload, FRAME_HEADERS, &section);
+    encode_frame(&mut payload, FRAME_HEADERS, &encoded_headers(&headers));
     encode_frame(&mut payload, FRAME_DATA, page);
     server
         .conn_mut()
@@ -107,47 +56,10 @@ fn answer_without_a_dns_message_keeps_the_connection() {
     );
 }
 
-/// Stream IDs from Stream Cancellations on the peer's QPACK decoder stream. This encoder drops
-/// those instructions, so the test reads them from the QUIC layer. With these small IDs each
-/// one is a single byte.
-fn cancelled_streams(conn: &mut Connection, decoder: u64) -> Vec<u64> {
-    conn.take_readable()
-        .into_iter()
-        .filter(|(id, _, _)| *id == decoder)
-        .flat_map(|(_, data, _)| data)
-        .filter(|instruction| instruction & 0xc0 == 0x40)
-        .map(|instruction| u64::from(instruction & 0x3f))
-        .collect()
-}
-
 #[test]
-/// The result is the final status, the rest of the body is refused with STOP_SENDING, data
-/// arriving meanwhile is dropped, and a Stream Cancellation goes to the peer's encoder.
-#[expect(clippy::too_many_lines)]
+/// The result is the final status, the rest of the body is refused with STOP_SENDING, and data
+/// arriving meanwhile is dropped.
 fn oversized_response_fails_only_that_request() {
-    /// The server side goes through the QUIC layer only. Returns the stream IDs of Stream
-    /// Cancellations the client sent meanwhile.
-    fn relay(client: &mut H3Client, server: &mut H3Connection) -> Vec<u64> {
-        let decoder = client.qp.dec_sid.expect("클라이언트 디코더 스트림");
-        let mut cancelled = Vec::new();
-        for _ in 0..30 {
-            let mut moved = false;
-            while let Some(dg) = server.next_datagram() {
-                client.recv_datagram(&dg).unwrap();
-                moved = true;
-            }
-            while let Some(dg) = client.next_datagram() {
-                server.conn_mut().recv_datagram(&dg).unwrap();
-                moved = true;
-            }
-            cancelled.extend(cancelled_streams(server.conn_mut(), decoder));
-            if !moved {
-                break;
-            }
-        }
-        cancelled
-    }
-
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
     let stopped = client
@@ -185,12 +97,8 @@ fn oversized_response_fails_only_that_request() {
         (ended, b"404", html, &short_page, short_head, true),
     ] {
         let headers: [(&[u8], &[u8]); 2] = [(b":status", status), (b"content-type", content_type)];
-        let section = server
-            .qp
-            .encode_headers(&mut server.conn, &headers)
-            .unwrap();
         let mut payload = Vec::new();
-        encode_frame(&mut payload, FRAME_HEADERS, &section);
+        encode_frame(&mut payload, FRAME_HEADERS, &encoded_headers(&headers));
         encode_frame(&mut payload, FRAME_DATA, page);
         let tail = payload.split_off(head_len);
         server.conn_mut().send_stream(id, &payload, false).unwrap();
@@ -202,12 +110,12 @@ fn oversized_response_fails_only_that_request() {
     for (id, tail, fin) in tails {
         server.conn_mut().send_stream(id, &tail, fin).unwrap();
     }
-    let mut cancelled = relay(&mut client, &mut server);
+    pump_h3(&mut client, &mut server);
     server
         .conn_mut()
         .send_stream(ended, &short_tail, true)
         .unwrap();
-    cancelled.extend(relay(&mut client, &mut server));
+    pump_h3(&mut client, &mut server);
 
     let mut responses = client.take_responses();
     responses.sort_by_key(|(id, _)| *id);
@@ -223,12 +131,6 @@ fn oversized_response_fails_only_that_request() {
     assert!(
         !client.is_closed() && !server.is_closed(),
         "버퍼 상한을 넘은 응답에 연결이 닫혔습니다"
-    );
-    cancelled.sort_unstable();
-    assert_eq!(
-        cancelled,
-        vec![stopped, finished, oversized_dns, ended],
-        "읽기를 그만둔 스트림마다 Stream Cancellation 이 나가야 합니다"
     );
     assert_eq!(
         server.conn_mut().send_stream(stopped, b"more", false),
@@ -258,7 +160,7 @@ fn malformed_response_is_reported_without_waiting_for_timeout() {
     let mut data_first = Vec::new();
     encode_frame(&mut data_first, FRAME_DATA, b"not a response");
     assert_eq!(
-        client.try_extract(0, data_first),
+        client.try_extract(0, &data_first),
         Err(H3Error::FrameUnexpected.into())
     );
 
@@ -270,7 +172,7 @@ fn malformed_response_is_reported_without_waiting_for_timeout() {
     );
     encode_frame(&mut without_status, FRAME_DATA, b"dns");
     assert_eq!(
-        client.try_extract(4, without_status),
+        client.try_extract(4, &without_status),
         Err(H3Error::Message.into())
     );
 }
@@ -305,64 +207,30 @@ fn queued_responses_count_toward_in_progress_client_buffer_limit() {
 }
 
 #[test]
-/// A reset stream's header sections are never decoded, and without the notice the peer's
-/// encoder cannot release the entries they reference. Checks both response and request streams.
-fn reset_streams_cancel_their_field_sections() {
+/// A reset response stream fails only its own request.
+fn reset_response_stream_leaves_its_request_unanswered() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-
-    let reset_response = client
+    let reset = client
         .send_request("dns.example", "/dns-query", b"\x00\x00 reset")
         .unwrap();
     pump_h3(&mut client, &mut server);
     assert_eq!(server.take_requests().len(), 1);
+
     server
         .conn_mut()
-        .send_reset_stream_for_test(reset_response, H3_REQUEST_CANCELLED);
-    while let Some(dg) = server.next_datagram() {
-        client.recv_datagram(&dg).unwrap();
-    }
+        .send_reset_stream_for_test(reset, H3_REQUEST_CANCELLED);
+    pump_h3(&mut client, &mut server);
     assert_eq!(
         client.take_responses(),
-        vec![(reset_response, H3Response::Unanswered)]
-    );
-    let client_decoder = client.qp.dec_sid.expect("클라이언트 디코더 스트림");
-    while let Some(dg) = client.next_datagram() {
-        server.conn_mut().recv_datagram(&dg).unwrap();
-    }
-    assert_eq!(
-        cancelled_streams(server.conn_mut(), client_decoder),
-        vec![reset_response],
-        "끊긴 응답 스트림"
-    );
-
-    let reset_request = reset_response + 4;
-    client
-        .conn_mut()
-        .send_stream(reset_request, &request_without_path()[..1], false)
-        .unwrap();
-    pump_h3(&mut client, &mut server);
-    client
-        .conn_mut()
-        .send_reset_stream_for_test(reset_request, H3_REQUEST_CANCELLED);
-    while let Some(dg) = client.next_datagram() {
-        server.recv_datagram(&dg).unwrap();
-    }
-    let server_decoder = server.qp.dec_sid.expect("서버 디코더 스트림");
-    while let Some(dg) = server.next_datagram() {
-        client.conn_mut().recv_datagram(&dg).unwrap();
-    }
-    assert_eq!(
-        cancelled_streams(client.conn_mut(), server_decoder),
-        vec![reset_request],
-        "끊긴 요청 스트림"
+        vec![(reset, H3Response::Unanswered)]
     );
     assert!(!client.is_closed() && !server.is_closed());
 }
 
 /// Announces any ID; `go_away` always names the first request stream not seen.
 fn send_goaway(server: &mut H3Connection, first_unprocessed: u64) {
-    let control = server.qp.ctrl_sid.expect("서버 제어 스트림");
+    let control = server.control.stream().expect("서버 제어 스트림");
     let mut payload = Vec::new();
     varint::write(&mut payload, first_unprocessed);
     let mut frame = Vec::new();
@@ -414,12 +282,19 @@ fn goaway_refuses_new_and_unprocessed_requests() {
 }
 
 #[test]
-/// The code RFC 9204 sets.
+/// This side opens no QPACK stream, but a peer may, and RFC 9204 makes resetting one a connection
+/// error.
 fn reset_qpack_stream_closes_with_closed_critical_stream() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
 
-    let encoder = client.qp.enc_sid.expect("클라이언트 인코더 스트림");
+    let encoder = client.conn_mut().open_uni_stream().unwrap();
+    // The QPACK encoder stream type.
+    client
+        .conn_mut()
+        .send_stream(encoder, &[0x02], false)
+        .unwrap();
+    pump_h3(&mut client, &mut server);
     client.conn_mut().send_reset_stream_for_test(encoder, 0);
     let mut rejected = None;
     while let Some(dg) = client.next_datagram() {
@@ -475,32 +350,43 @@ fn http3_client_connection_error_reaches_the_server() {
 }
 
 #[test]
-fn h3_setup_stream_limit_queues_critical_stream_without_duplicate_reservations() {
+fn each_side_opens_only_its_control_stream() {
+    let (mut client, mut server) = h3_pair();
+    pump_h3(&mut client, &mut server);
+    let id = client
+        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
+        .unwrap();
+    pump_h3(&mut client, &mut server);
+    server.send_response(id, b"\x00\x00 answer", 0).unwrap();
+    pump_h3(&mut client, &mut server);
+    assert_eq!(client.take_responses().len(), 1);
+
+    assert_eq!(client.control.stream(), Some(2));
+    assert_eq!(server.control.stream(), Some(3));
+    assert_eq!(client.conn_mut().open_uni_stream(), Ok(6));
+    assert_eq!(server.conn_mut().open_uni_stream(), Ok(7));
+}
+
+#[test]
+/// A server that allows no unidirectional stream holds SETTINGS in the send queue. Requests still
+/// go out, and no second control stream is opened for them.
+fn stream_limit_queues_settings_behind_requests() {
     let mut server_tp = TransportParams::server_defaults();
-    server_tp.initial_max_streams_uni = 2;
+    server_tp.initial_max_streams_uni = 0;
     let (mut client, mut server) = h3_pair_with_server_tp(None, None, server_tp);
     pump_h3(&mut client, &mut server);
 
     assert!(client.is_handshake_complete());
-    assert_eq!(
-        client.send_request("dns.example", "/dns-query", b"\x00\x00 query"),
-        Ok(0)
-    );
-    assert!(!client.is_closed());
-    assert!(client.setup_sent);
-    assert_eq!(client.qp.ctrl_sid, Some(2));
-    assert_eq!(client.qp.enc_sid, Some(6));
-    assert_eq!(client.qp.dec_sid, Some(10));
-    assert_eq!(client.next_bidi, 1);
-
-    assert_eq!(
-        client.send_request("dns.example", "/dns-query", b"\x00\x00 query"),
-        Ok(4)
-    );
-    assert_eq!(client.qp.ctrl_sid, Some(2));
-    assert_eq!(client.qp.enc_sid, Some(6));
-    assert_eq!(client.qp.dec_sid, Some(10));
-    assert_eq!(client.next_bidi, 2);
+    for expected in [0, 4] {
+        assert_eq!(
+            client.send_request("dns.example", "/dns-query", b"\x00\x00 query"),
+            Ok(expected)
+        );
+    }
+    pump_h3(&mut client, &mut server);
+    assert_eq!(server.take_requests().len(), 2);
+    assert_eq!(client.control.stream(), Some(2));
+    assert_eq!(client.conn_mut().open_uni_stream(), Ok(6));
     assert!(!client.is_closed());
 }
 
@@ -523,135 +409,15 @@ fn one_byte_initial_stream_window_progresses_large_h3_request() {
 }
 
 #[test]
-fn h3_dynamic_qpack_roundtrip_and_ack() {
+/// The request waits for 1-RTT keys rather than failing.
+fn request_before_the_handshake_waits_for_its_keys() {
     let (mut client, mut server) = h3_pair();
-    pump_h3(&mut client, &mut server);
-    assert!(client.is_handshake_complete() && server.is_handshake_complete());
-
-    let dns1 = b"\x00\x00 first dns query bytes";
-    let sid1 = client
-        .send_request("dns.upstream.example", "/dns-query", dns1)
+    let dns = b"\x00\x00 early query";
+    let id = client
+        .send_request("dns.example", "/dns-query", dns)
         .unwrap();
     pump_h3(&mut client, &mut server);
-    let reqs = server.take_requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].1, dns1);
-    assert!(
-        client.qpack_insert_count() > 0,
-        "동적 테이블에 헤더가 삽입돼야(SETTINGS 교환 후)"
-    );
-
-    server
-        .send_response(reqs[0].0, b"\x00\x00 answer-1", 0)
-        .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(
-        client.take_responses(),
-        vec![(sid1, H3Response::Dns(b"\x00\x00 answer-1".to_vec()))]
-    );
-
-    assert_eq!(
-        client.qpack_known_received(),
-        client.qpack_insert_count(),
-        "Section Acknowledgment 수신"
-    );
-
-    let inserts_before = client.qpack_insert_count();
-    let dns2 = b"\x00\x00 secnd dns query bytes";
-    let sid2 = client
-        .send_request("dns.upstream.example", "/dns-query", dns2)
-        .unwrap();
-    pump_h3(&mut client, &mut server);
-    let reqs2 = server.take_requests();
-    assert_eq!(reqs2.len(), 1);
-    assert_eq!(reqs2[0].1, dns2);
-    assert_eq!(
-        client.qpack_insert_count(),
-        inserts_before,
-        "재사용: 새 삽입 없음"
-    );
-
-    server
-        .send_response(reqs2[0].0, b"\x00\x00 answer-2", 0)
-        .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(
-        client.take_responses(),
-        vec![(sid2, H3Response::Dns(b"\x00\x00 answer-2".to_vec()))]
-    );
-}
-
-#[test]
-/// Inserting before the peer announces a table capacity would send instructions it cannot hold.
-/// The server sends settings as soon as 1-RTT keys exist, so requests queued before the
-/// handshake set this up.
-fn h3_request_before_settings_is_static_only() {
-    let (mut client, mut server) = h3_pair();
-    let dns = b"\x00\x00 early static query";
-    client.send_request("h.example", "/dns-query", dns).unwrap();
-    assert_eq!(client.qpack_insert_count(), 0);
-
-    pump_h3(&mut client, &mut server);
-    let reqs = server.take_requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].1, dns);
-}
-
-#[test]
-/// A client that remembers the previous connection's settings inserts into the dynamic table in
-/// 0-RTT. If the server opened the acknowledgment stream only after the handshake, the
-/// acknowledgments would have nowhere to go and the connection would fail.
-fn zero_rtt_qpack_inserts_are_acknowledged_before_the_handshake_ends() {
-    let mut res = onetdns_tls::ServerResumption::secure_default();
-    res.max_early_data = 0xffff_ffff;
-    let (mut c1, mut s1) = h3_pair_with(Some(res.clone()), None);
-    pump_h3(&mut c1, &mut s1);
-    c1.send_request("dns.example", "/dns-query", b"\x00\x00 warmup")
-        .unwrap();
-    pump_h3(&mut c1, &mut s1);
-    let session = c1
-        .conn_mut()
-        .take_new_sessions()
-        .into_iter()
-        .next()
-        .expect("세션 티켓");
-
-    let (mut c2, mut s2) = h3_pair_with(Some(res), Some(session));
-    c2.qp.enc.set_peer_max_capacity(QPACK_CAPACITY as usize);
-    let dns = b"\x00\x00 zero-rtt dynamic query";
-    let sid = c2.send_request("dns.example", "/dns-query", dns).unwrap();
-    assert!(c2.can_send_early());
-    assert!(
-        c2.qpack_insert_count() > 0,
-        "기억한 설정으로 동적 테이블에 넣어야 합니다"
-    );
-
-    while let Some(dg) = c2.next_datagram() {
-        s2.recv_datagram(&dg).unwrap();
-    }
-    assert!(!s2.is_handshake_complete(), "클라이언트 Finished 전");
-    let reqs = s2.take_requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].1, dns);
-
-    while let Some(dg) = s2.next_datagram() {
-        c2.recv_datagram(&dg).unwrap();
-    }
-    assert!(!s2.is_handshake_complete());
-    assert!(c2.conn_mut().early_data_accepted());
-    assert_eq!(
-        c2.qpack_known_received(),
-        c2.qpack_insert_count(),
-        "서버의 첫 응답에 확인 지시가 실려야 합니다"
-    );
-
-    pump_h3(&mut c2, &mut s2);
-    s2.send_response(sid, b"\x00\x00 answer", 0).unwrap();
-    pump_h3(&mut c2, &mut s2);
-    assert_eq!(
-        c2.take_responses(),
-        vec![(sid, H3Response::Dns(b"\x00\x00 answer".to_vec()))]
-    );
+    assert_eq!(server.take_requests(), vec![(id, dns.to_vec())]);
 }
 
 #[test]

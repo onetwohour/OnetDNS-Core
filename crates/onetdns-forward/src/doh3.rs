@@ -386,7 +386,8 @@ mod tests {
     /// Answers with an HTML page instead of a DNS message.
     fn answer_with_html_page(h3c: &mut H3Connection, sid: u64, status: &[u8], page: &[u8]) {
         let headers: [(&[u8], &[u8]); 2] = [(b":status", status), (b"content-type", b"text/html")];
-        let (section, _) = onetdns_quic::qpack::Encoder::new().encode_field_section(&headers);
+        let mut section = Vec::new();
+        onetdns_quic::qpack::encode_field_section(&mut section, &headers);
         let mut payload = Vec::new();
         onetdns_quic::h3::encode_frame(&mut payload, HEADERS_FRAME, &section);
         onetdns_quic::h3::encode_frame(&mut payload, DATA_FRAME, page);

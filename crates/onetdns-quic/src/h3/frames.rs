@@ -31,6 +31,11 @@ pub fn encode_frame(out: &mut Vec<u8>, ftype: u64, payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
+/// The bytes a frame's type and length take before its payload.
+pub(super) fn frame_header_len(frame_type: u64, payload_len: usize) -> usize {
+    varint::len(frame_type) + varint::len(payload_len as u64)
+}
+
 /// The frames in a buffer as type and payload, read in place. Stops before a frame that is cut
 /// short, so stream data that arrives in pieces leaves its partial frame unread.
 #[derive(Clone)]

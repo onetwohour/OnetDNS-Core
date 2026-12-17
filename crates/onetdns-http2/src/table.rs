@@ -1,21 +1,21 @@
-//! The dynamic table HPACK (RFC 7541) and QPACK (RFC 9204) keep.
+//! The HPACK dynamic table (RFC 7541).
 
 use std::collections::VecDeque;
 
 use crate::reserve_within;
 
-/// What both protocols add to an entry's name and value when they count its size.
-pub const ENTRY_OVERHEAD: usize = 32;
+/// What HTTP/2 and HTTP/3 add to a field's name and value when they count its size.
+pub(crate) const ENTRY_OVERHEAD: usize = 32;
 
 /// The size an entry of `len` name and value bytes counts for.
-pub const fn entry_size(len: usize) -> usize {
+pub(crate) const fn entry_size(len: usize) -> usize {
     len + ENTRY_OVERHEAD
 }
 
 /// Entries back to back in one buffer, oldest first, each a name then a value. Adding an entry
 /// allocates nothing once the buffer has grown, and the buffer grows to at most `limit` bytes, the
 /// largest size the table may be given.
-pub struct Table {
+pub(crate) struct Table {
     bytes: Vec<u8>,
     /// Where the oldest entry starts in `bytes`; eviction moves it forward.
     head: usize,
@@ -27,7 +27,7 @@ pub struct Table {
 }
 
 impl Table {
-    pub fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         Table {
             bytes: Vec::new(),
             head: 0,
@@ -37,20 +37,17 @@ impl Table {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.ends.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
-    }
-
-    pub fn size(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn size(&self) -> usize {
         self.size
     }
 
     /// Entry `index`, counted from the oldest.
-    pub fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
+    pub(crate) fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
         let &(name_end, value_end) = self.ends.get(index)?;
         let start = index
             .checked_sub(1)
@@ -61,15 +58,8 @@ impl Table {
         ))
     }
 
-    /// The newest entry with this name and value, counted from the oldest.
-    pub fn find(&self, name: &[u8], value: &[u8]) -> Option<usize> {
-        (0..self.len())
-            .rev()
-            .find(|&index| self.get(index) == Some((name, value)))
-    }
-
     /// Evicts the oldest entries until the size is at most `size`.
-    pub fn evict_to(&mut self, size: usize) {
+    pub(crate) fn evict_to(&mut self, size: usize) {
         while self.size > size {
             let Some((_, end)) = self.ends.pop_front() else {
                 break;
@@ -80,7 +70,7 @@ impl Table {
     }
 
     /// Adds an entry as the newest. The caller evicts first, so the size stays within the limit.
-    pub fn push(&mut self, name: &[u8], value: &[u8]) {
+    pub(crate) fn push(&mut self, name: &[u8], value: &[u8]) {
         let len = name.len() + value.len();
         if self.bytes.len() + len > self.limit {
             self.compact();
@@ -102,14 +92,6 @@ impl Table {
             *value_end -= self.head;
         }
         self.head = 0;
-    }
-
-    /// The memory the table holds, spare capacity included.
-    pub fn retained_bytes(&self) -> usize {
-        self.ends
-            .capacity()
-            .saturating_mul(std::mem::size_of::<(usize, usize)>())
-            .saturating_add(self.bytes.capacity())
     }
 }
 
@@ -157,8 +139,6 @@ mod tests {
             assert_eq!(table.len(), model.len());
             for (index, (name, value)) in model.iter().enumerate() {
                 assert_eq!(table.get(index), Some((name.as_slice(), value.as_slice())));
-                let newest = model.iter().rposition(|entry| entry == &model[index]);
-                assert_eq!(table.find(name, value), newest);
             }
             assert_eq!(table.get(model.len()), None);
             assert!(

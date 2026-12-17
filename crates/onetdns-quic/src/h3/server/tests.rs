@@ -1,47 +1,28 @@
 use super::*;
 use crate::h3::client::H3_REQUEST_CANCELLED;
-use crate::h3::message::MESSAGES_READ;
-use crate::h3::testing::{
-    blocked_section, h3_pair, pump_h3, request_without_path, send_second_control_stream,
-};
+use crate::h3::frames::{FRAME_DATA, FRAME_HEADERS};
+use crate::h3::testing::{h3_pair, pump_h3, request_without_path, send_second_control_stream};
 use crate::h3::{H3Response, MAX_H3_CONNECTION_BUFFER};
 
 #[test]
-/// A request whose header section waits for QPACK entries is read again once they arrive, not on
-/// every datagram: a peer holding a megabyte of such requests would make each datagram cost it.
-fn a_blocked_request_is_read_again_once_its_entries_arrive() {
+/// This side allows no QPACK table, so a request that refers to one cannot be decoded, which RFC
+/// 9204 makes a connection error.
+fn a_request_that_refers_to_the_table_closes_the_connection() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-    let dns = b"\x00\x00 blocked";
-    let (section, inserts) = blocked_section(&[
-        (b":method", b"POST"),
-        (b":scheme", b"https"),
-        (b":authority", b"dns.example"),
-        (b":path", b"/dns-query"),
-        (b"content-type", b"application/dns-message"),
-    ]);
     let mut request = Vec::new();
-    encode_frame(&mut request, FRAME_HEADERS, &section);
-    encode_frame(&mut request, FRAME_DATA, dns);
+    // An indexed line from the dynamic table.
+    encode_frame(&mut request, FRAME_HEADERS, &[0x00, 0x00, 0x80]);
+    encode_frame(&mut request, FRAME_DATA, b"\x00\x00 query");
     client.conn_mut().send_stream(0, &request, true).unwrap();
-    while let Some(datagram) = client.next_datagram() {
-        server.recv_datagram(&datagram).unwrap();
+    let mut rejected = None;
+    while let Some(dg) = client.next_datagram() {
+        if let Err(error) = server.recv_datagram(&dg) {
+            rejected = Some(error);
+            break;
+        }
     }
-
-    let read = MESSAGES_READ.with(std::cell::Cell::get);
-    for _ in 0..3 {
-        server.process_streams().unwrap();
-    }
-    assert_eq!(
-        MESSAGES_READ.with(std::cell::Cell::get),
-        read,
-        "테이블이 따라잡기 전에는 막힌 요청을 다시 읽지 않아야 합니다"
-    );
-
-    server.qp.dec.on_encoder_stream(&inserts).unwrap();
-    server.process_streams().unwrap();
-    assert_eq!(MESSAGES_READ.with(std::cell::Cell::get), read + 1);
-    assert_eq!(server.take_requests(), [(0, dns.to_vec())]);
+    assert_eq!(rejected, Some(H3Error::DecompressionFailed.into()));
 }
 
 #[test]
@@ -229,28 +210,18 @@ fn immediate_status_to_a_stopped_stream_keeps_the_connection() {
 }
 
 #[test]
-fn stopped_critical_stream_is_a_connection_error() {
+fn stopped_control_stream_is_a_connection_error() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
-    let id = client
-        .send_request("dns.example", "/dns-query", b"\x00\x00 query")
-        .unwrap();
-    pump_h3(&mut client, &mut server);
-    assert_eq!(server.take_requests().len(), 1);
 
-    let encoder = server.qp.enc_sid.expect("서버 인코더 스트림");
-    client.conn_mut().stop_sending(encoder, 0);
+    let control = server.control.stream().expect("서버 제어 스트림");
+    client.conn_mut().stop_sending(control, 0);
     // The server's RESET_STREAM would end a critical stream for the client too, so only the
     // client's datagrams are relayed, to see the server's verdict alone.
     while let Some(dg) = client.next_datagram() {
         server.recv_datagram(&dg).unwrap();
     }
-    // A new cache-control value goes into the dynamic table, so there is something for the encoder
-    // stream.
-    assert_eq!(
-        server.send_response(id, b"\x00\x00 answer", 4242),
-        Err(H3Error::ClosedCriticalStream.into())
-    );
+    assert_eq!(server.go_away(), Err(H3Error::ClosedCriticalStream.into()));
     assert!(
         server.is_closed(),
         "필수 스트림이 닫혔는데 연결을 닫지 않았습니다"
@@ -265,8 +236,7 @@ fn stopped_critical_stream_is_a_connection_error() {
 }
 
 #[test]
-/// What this server answers depends on who asks, so a shared cache must not keep a DoH3 answer. A
-/// value the encoder has never sent is a literal, which the static-only decoder reads.
+/// What this server answers depends on who asks, so a shared cache must not keep a DoH3 answer.
 fn doh3_answers_keep_out_of_shared_caches() {
     let (mut client, mut server) = h3_pair();
     pump_h3(&mut client, &mut server);
@@ -290,10 +260,10 @@ fn doh3_answers_keep_out_of_shared_caches() {
         .unwrap()
         .find(|(frame_type, _)| *frame_type == FRAME_HEADERS)
         .expect("응답에 HEADERS 프레임이 있어야 합니다");
-    let mut decoder = crate::qpack::Decoder::new(0);
-    let crate::qpack::DecodeResult::Done(fields) = decoder.decode_field_section(id, section) else {
-        panic!("동적 테이블 없는 디코더가 읽어야 합니다");
-    };
+    let mut decoder = crate::qpack::Decoder::default();
+    let fields = decoder
+        .decode_field_section(section)
+        .expect("응답 헤더를 읽어야 합니다");
     assert_eq!(
         fields.get(b"cache-control"),
         Some(b"private, max-age=137".as_slice()),
@@ -333,19 +303,6 @@ fn http3_connection_error_reaches_the_peer() {
         .expect("종료 사유가 오지 않았습니다");
     assert_eq!(close.error_code, H3Error::StreamCreation.code());
     assert_eq!(close.frame_type, None, "응용 계층 종료여야 합니다");
-}
-
-#[test]
-/// A full send buffer can stall stream setup midway; an acknowledgment sent in that gap would
-/// be read as the stream type.
-fn decoder_instructions_wait_for_their_stream_type() {
-    let (mut client, mut server) = h3_pair();
-    pump_h3(&mut client, &mut server);
-    server.qp.dec_sent = false;
-    server.qp.dec.restore_decoder_stream(vec![0x01]);
-
-    assert_eq!(server.qp.flush_decoder_stream(&mut server.conn), Ok(()));
-    assert_eq!(server.qp.dec.take_decoder_stream(), vec![0x01]);
 }
 
 #[test]

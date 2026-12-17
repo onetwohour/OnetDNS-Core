@@ -10,12 +10,13 @@ use onetdns_http2::{
 };
 
 use super::frames::{
-    is_reserved_http2_frame, parse_frames, Frames, FRAME_CANCEL_PUSH, FRAME_DATA, FRAME_GOAWAY,
-    FRAME_HEADERS, FRAME_MAX_PUSH_ID, FRAME_PUSH_PROMISE, FRAME_SETTINGS,
+    encode_frame, frame_header_len, is_reserved_http2_frame, parse_frames, Frames,
+    FRAME_CANCEL_PUSH, FRAME_DATA, FRAME_GOAWAY, FRAME_HEADERS, FRAME_MAX_PUSH_ID,
+    FRAME_PUSH_PROMISE, FRAME_SETTINGS,
 };
 use super::H3Error;
 use crate::conn::Role;
-use crate::qpack;
+use crate::{qpack, varint};
 
 const MAX_DNS_BODY: usize = 64 * 1024;
 
@@ -40,17 +41,9 @@ fn check_message_frames(frames: Frames<'_>, role: Role) -> Result<(), H3Error> {
     Ok(())
 }
 
-#[cfg(test)]
-thread_local! {
-    /// So tests can pin how often a message is read.
-    pub(super) static MESSAGES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Tells data still arriving from malformed data.
+/// The outcome of reading one request or response.
 pub(super) enum Extracted<T> {
     Done(T),
-    /// Waits for the QPACK table to reach this insert count.
-    Blocked(u64),
     /// Rejects that message only.
     Bad,
     /// Frame layout or header compression broke a rule that RFC 9114 or RFC 9204 makes a connection
@@ -71,21 +64,11 @@ pub struct H3DnsRequest {
     pub path: Vec<u8>,
 }
 
-fn decoded<T>(result: qpack::DecodeResult<'_>) -> Result<&Fields, Extracted<T>> {
-    match result {
-        qpack::DecodeResult::Done(fields) => Ok(fields),
-        qpack::DecodeResult::Blocked(count) => Err(Extracted::Blocked(count)),
-        qpack::DecodeResult::Error => Err(Extracted::Fatal(H3Error::DecompressionFailed)),
-    }
-}
-
-/// The insert count the QPACK table must reach before every header section in `frames` can be
-/// decoded; None when all can be decoded now.
-fn waits_for(dec: &qpack::Decoder, frames: Frames<'_>) -> Option<u64> {
-    frames
-        .filter(|&(frame_type, _)| frame_type == FRAME_HEADERS)
-        .filter_map(|(_, section)| dec.waits_for(section))
-        .max()
+/// The header list in a field section. RFC 9204 makes a section that does not decode a connection
+/// error.
+fn decoded<'a, T>(dec: &'a mut qpack::Decoder, section: &[u8]) -> Result<&'a Fields, Extracted<T>> {
+    dec.decode_field_section(section)
+        .ok_or(Extracted::Fatal(H3Error::DecompressionFailed))
 }
 
 /// Strict about frame order and header rules: HEADERS before DATA, the request header rules HTTP/2
@@ -94,17 +77,13 @@ fn waits_for(dec: &qpack::Decoder, frames: Frames<'_>) -> Option<u64> {
 /// under RFC 9114.
 ///
 /// Reading loosely lets implementations disagree about one request, and that disagreement is a way
-/// past front-end devices.
-///
-/// Both header sections are decoded whatever the head says. A bad request leaves the connection
-/// open, so a section dropped undecoded would never be acknowledged to the peer's encoder.
+/// past front-end devices. For the same reason both header sections are decoded whatever the head
+/// says, so a section that does not decode closes the connection either way.
 pub(super) fn extract_dns_request(
     dec: &mut qpack::Decoder,
     sid: u64,
     buf: &[u8],
 ) -> Extracted<H3DnsRequest> {
-    #[cfg(test)]
-    MESSAGES_READ.with(|reads| reads.set(reads.get() + 1));
     let Some(frames) = parse_frames(buf) else {
         return Extracted::Fatal(H3Error::FrameError);
     };
@@ -126,15 +105,12 @@ pub(super) fn extract_dns_request(
     let Some(head_section) = head_section else {
         return Extracted::Bad;
     };
-    if let Some(count) = waits_for(dec, frames.clone()) {
-        return Extracted::Blocked(count);
-    }
-    let request = match decoded(dec.decode_field_section(sid, head_section)) {
+    let request = match decoded(dec, head_section) {
         Ok(head) => dns_request(head, sid, frames),
         Err(outcome) => return outcome,
     };
     if let Some(section) = trailer_section {
-        match decoded(dec.decode_field_section(sid, section)) {
+        match decoded(dec, section) {
             Ok(trailers) if valid_trailer_section(trailers) => {}
             Ok(_) => return Extracted::Bad,
             Err(outcome) => return outcome,
@@ -265,13 +241,12 @@ fn response_head(fields: &Fields) -> Option<ResponseHead> {
 /// None when there is no final response.
 fn read_final_head(
     dec: &mut qpack::Decoder,
-    sid: u64,
     frames: &mut Frames<'_>,
 ) -> Result<Option<ResponseHead>, Extracted<H3Response>> {
     for (t, payload) in frames {
         match t {
             FRAME_HEADERS => {
-                let fields = decoded(dec.decode_field_section(sid, payload))?;
+                let fields = decoded(dec, payload)?;
                 let head = response_head(fields).ok_or(Extracted::Bad)?;
                 if head.status >= 200 {
                     return Ok(Some(head));
@@ -287,26 +262,14 @@ fn read_final_head(
 /// Same strictness as requests: frame order, duplicate status, and length match. A response is
 /// interim responses, the final response, the body, and at most one trailer section. A well-formed
 /// final response is a result even without a DNS message.
-///
-/// If any section must wait for the table, none is decoded: decoding some and retrying after the
-/// wait would acknowledge them twice.
-pub(super) fn extract_dns_response(
-    dec: &mut qpack::Decoder,
-    sid: u64,
-    buf: &[u8],
-) -> Extracted<H3Response> {
-    #[cfg(test)]
-    MESSAGES_READ.with(|reads| reads.set(reads.get() + 1));
+pub(super) fn extract_dns_response(dec: &mut qpack::Decoder, buf: &[u8]) -> Extracted<H3Response> {
     let Some(mut frames) = parse_frames(buf) else {
         return Extracted::Fatal(H3Error::FrameError);
     };
     if let Err(error) = check_message_frames(frames.clone(), Role::Client) {
         return Extracted::Fatal(error);
     }
-    if let Some(count) = waits_for(dec, frames.clone()) {
-        return Extracted::Blocked(count);
-    }
-    let head = match read_final_head(dec, sid, &mut frames) {
+    let head = match read_final_head(dec, &mut frames) {
         Ok(Some(head)) => head,
         Ok(None) => return Extracted::Bad,
         Err(outcome) => return outcome,
@@ -319,7 +282,7 @@ pub(super) fn extract_dns_response(
                 return Extracted::Fatal(H3Error::FrameUnexpected)
             }
             FRAME_HEADERS => {
-                match decoded(dec.decode_field_section(sid, payload)) {
+                match decoded(dec, payload) {
                     Ok(trailers) if valid_trailer_section(trailers) => {}
                     Ok(_) => return Extracted::Bad,
                     Err(outcome) => return outcome,
@@ -346,20 +309,61 @@ pub(super) fn extract_dns_response(
 /// Looks only at the complete frames received and decodes up to the final response headers, not the
 /// body or trailers. Frame layout or header errors are reported as for a complete response.
 ///
-/// None when the final headers have not arrived or wait on the table.
+/// None when the final headers have not arrived.
 pub(super) fn oversized_response_status(
     dec: &mut qpack::Decoder,
-    sid: u64,
     received: &[u8],
 ) -> Result<Option<u16>, H3Error> {
     let mut frames = Frames::new(received);
     check_message_frames(frames.clone(), Role::Client)?;
-    match read_final_head(dec, sid, &mut frames) {
+    match read_final_head(dec, &mut frames) {
         Ok(head) => Ok(head.map(|head| head.status)),
-        Err(Extracted::Blocked(_)) => Ok(None),
         Err(Extracted::Fatal(error)) => Err(error),
         Err(_) => Err(H3Error::Message),
     }
+}
+
+/// Appends a HEADERS frame for `headers`. Its length goes before the field section but is known
+/// only once the section is written, so it is rotated in front.
+fn push_headers_frame(out: &mut Vec<u8>, headers: &[(&[u8], &[u8])]) {
+    varint::write(out, FRAME_HEADERS);
+    let start = out.len();
+    qpack::encode_field_section(out, headers);
+    let len = (out.len() - start) as u64;
+    varint::write(out, len);
+    out[start..].rotate_right(varint::len(len));
+}
+
+/// The most bytes the frames before a body of `body_len` bytes take.
+fn head_capacity(headers: &[(&[u8], &[u8])], body_len: usize) -> usize {
+    let section = qpack::max_field_section_len(headers);
+    frame_header_len(FRAME_HEADERS, section) + section + frame_header_len(FRAME_DATA, body_len)
+}
+
+/// A request or response: a HEADERS frame for `headers`, then `body` as one DATA frame unless it is
+/// empty.
+pub(super) fn encode_message(headers: &[(&[u8], &[u8])], body: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(head_capacity(headers, body.len()) + body.len());
+    push_headers_frame(&mut message, headers);
+    if !body.is_empty() {
+        encode_frame(&mut message, FRAME_DATA, body);
+    }
+    message
+}
+
+/// encode_message for a body in its own buffer, which then carries the whole message: the frames
+/// before the body are written after it and rotated in front.
+pub(super) fn encode_message_owned(headers: &[(&[u8], &[u8])], mut body: Vec<u8>) -> Vec<u8> {
+    let body_len = body.len();
+    body.reserve(head_capacity(headers, body_len));
+    push_headers_frame(&mut body, headers);
+    if body_len > 0 {
+        varint::write(&mut body, FRAME_DATA);
+        varint::write(&mut body, body_len as u64);
+    }
+    let head_len = body.len() - body_len;
+    body.rotate_right(head_len);
+    body
 }
 
 #[cfg(test)]

@@ -317,12 +317,10 @@ mod tests {
                     (b"content-type", b"application/dns-message"),
                     (b"content-length", length.as_bytes()),
                 ];
+                let mut section = Vec::new();
+                qpack::encode_field_section(&mut section, &headers);
                 let mut payload = Vec::new();
-                h3::encode_frame(
-                    &mut payload,
-                    h3::FRAME_HEADERS,
-                    &qpack::Encoder::new().encode_field_section(&headers).0,
-                );
+                h3::encode_frame(&mut payload, h3::FRAME_HEADERS, &section);
                 h3::encode_frame(&mut payload, h3::FRAME_DATA, &query);
                 client.send_stream(0, &payload, true).unwrap();
                 sent = true;
@@ -355,12 +353,10 @@ mod tests {
         {
             match kind {
                 h3::FRAME_HEADERS => {
-                    let mut decoder = qpack::Decoder::new(0);
-                    let qpack::DecodeResult::Done(fields) =
-                        decoder.decode_field_section(0, payload)
-                    else {
-                        panic!("응답 헤더를 읽지 못했습니다");
-                    };
+                    let mut decoder = qpack::Decoder::default();
+                    let fields = decoder
+                        .decode_field_section(payload)
+                        .expect("응답 헤더를 읽지 못했습니다");
                     if let Some(value) = fields.get(b":status") {
                         status = String::from_utf8_lossy(value).into_owned();
                     }

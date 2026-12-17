@@ -1,7 +1,6 @@
 use super::*;
-use crate::h3::control::QPACK_CAPACITY;
 use crate::h3::encode_frame;
-use crate::h3::testing::{blocked_section, encoded_headers};
+use crate::h3::testing::encoded_headers;
 
 /// The head of a DNS POST with a body of `len` bytes.
 fn post_head(len: usize) -> Vec<u8> {
@@ -22,7 +21,7 @@ fn extract_post_request() {
     let mut buf = Vec::new();
     encode_frame(&mut buf, FRAME_HEADERS, &post_head(dns.len()));
     encode_frame(&mut buf, FRAME_DATA, dns);
-    let mut dec = qpack::Decoder::new(4096);
+    let mut dec = qpack::Decoder::default();
     match extract_dns_request(&mut dec, 0, &buf) {
         Extracted::Done(q) => assert_eq!(q.wire, dns),
         _ => panic!("정적 요청 추출 실패"),
@@ -39,7 +38,7 @@ fn grease_before_headers_is_ignored() {
     encode_frame(&mut request, GREASE_FRAME, b"GREASE is the word");
     encode_frame(&mut request, FRAME_HEADERS, &post_head(dns.len()));
     encode_frame(&mut request, FRAME_DATA, dns);
-    let mut request_decoder = qpack::Decoder::new(4096);
+    let mut request_decoder = qpack::Decoder::default();
     assert!(matches!(
         extract_dns_request(&mut request_decoder, 0, &request),
         Extracted::Done(request) if request.wire == dns
@@ -56,9 +55,9 @@ fn grease_before_headers_is_ignored() {
         ]),
     );
     encode_frame(&mut response, FRAME_DATA, dns);
-    let mut response_decoder = qpack::Decoder::new(4096);
+    let mut response_decoder = qpack::Decoder::default();
     assert!(matches!(
-        extract_dns_response(&mut response_decoder, 0, &response),
+        extract_dns_response(&mut response_decoder, &response),
         Extracted::Done(H3Response::Dns(body)) if body == dns
     ));
 }
@@ -77,7 +76,7 @@ fn get_carries_the_query_in_the_dns_parameter() {
         if !body.is_empty() {
             encode_frame(&mut buf, FRAME_DATA, body);
         }
-        extract_dns_request(&mut qpack::Decoder::new(4096), 0, &buf)
+        extract_dns_request(&mut qpack::Decoder::default(), 0, &buf)
     };
     let path = b"/dns-query/kids?ct&dns=AAABAAAB";
     let Extracted::Done(request) = get(path, b"") else {
@@ -104,7 +103,7 @@ fn get_carries_the_query_in_the_dns_parameter() {
 }
 
 fn assert_bad_request(buf: &[u8]) {
-    let mut dec = qpack::Decoder::new(4096);
+    let mut dec = qpack::Decoder::default();
     assert!(matches!(
         extract_dns_request(&mut dec, 0, buf),
         Extracted::Bad
@@ -123,11 +122,10 @@ fn request_rejections_carry_the_matching_status() {
         encode_frame(&mut buf, FRAME_DATA, dns);
         buf
     };
-    let status = |buf: &[u8]| match extract_dns_request(&mut qpack::Decoder::new(4096), 0, buf) {
+    let status = |buf: &[u8]| match extract_dns_request(&mut qpack::Decoder::default(), 0, buf) {
         Extracted::Refused(code) => String::from_utf8_lossy(code).into_owned(),
         Extracted::Done(_) => "200".into(),
         Extracted::Bad => "400".into(),
-        Extracted::Blocked(_) => "blocked".into(),
         Extracted::Fatal(error) => format!("{error:?}"),
     };
 
@@ -182,7 +180,7 @@ fn request_rejects_bad_frame_order_duplicate_pseudo_and_length_mismatch() {
     encode_frame(&mut settings, FRAME_SETTINGS, b"");
     for buf in [data_first, settings] {
         assert!(matches!(
-            extract_dns_request(&mut qpack::Decoder::new(4096), 0, &buf),
+            extract_dns_request(&mut qpack::Decoder::default(), 0, &buf),
             Extracted::Fatal(H3Error::FrameUnexpected)
         ));
     }
@@ -263,7 +261,7 @@ fn request_rejects_invalid_field_syntax_and_authority_conflicts() {
     let mut buf = Vec::new();
     encode_frame(&mut buf, FRAME_HEADERS, &encoded_headers(&matching_host));
     encode_frame(&mut buf, FRAME_DATA, b"dns");
-    let mut dec = qpack::Decoder::new(4096);
+    let mut dec = qpack::Decoder::default();
     assert!(matches!(
         extract_dns_request(&mut dec, 0, &buf),
         Extracted::Done(request) if request.wire == b"dns"
@@ -278,7 +276,7 @@ fn response_rejects_bad_order_duplicate_status_and_invalid_metadata() {
     encode_frame(&mut settings, FRAME_SETTINGS, b"");
     for buf in [data_first, settings] {
         assert!(matches!(
-            extract_dns_response(&mut qpack::Decoder::new(4096), 0, &buf),
+            extract_dns_response(&mut qpack::Decoder::default(), &buf),
             Extracted::Fatal(H3Error::FrameUnexpected)
         ));
     }
@@ -302,9 +300,9 @@ fn response_rejects_bad_order_duplicate_status_and_invalid_metadata() {
         let mut buf = Vec::new();
         encode_frame(&mut buf, FRAME_HEADERS, &encoded_headers(&headers));
         encode_frame(&mut buf, FRAME_DATA, b"dns");
-        let mut dec = qpack::Decoder::new(4096);
+        let mut dec = qpack::Decoder::default();
         assert!(matches!(
-            extract_dns_response(&mut dec, 0, &buf),
+            extract_dns_response(&mut dec, &buf),
             Extracted::Bad
         ));
     }
@@ -329,9 +327,9 @@ fn response_rejects_invalid_field_syntax() {
         let mut buf = Vec::new();
         encode_frame(&mut buf, FRAME_HEADERS, &encoded_headers(&headers));
         encode_frame(&mut buf, FRAME_DATA, b"dns");
-        let mut dec = qpack::Decoder::new(4096);
+        let mut dec = qpack::Decoder::default();
         assert!(matches!(
-            extract_dns_response(&mut dec, 0, &buf),
+            extract_dns_response(&mut dec, &buf),
             Extracted::Bad
         ));
     }
@@ -341,9 +339,9 @@ fn response_rejects_invalid_field_syntax() {
     let mut buf = Vec::new();
     encode_frame(&mut buf, FRAME_HEADERS, &encoded_headers(&signed_length));
     encode_frame(&mut buf, FRAME_DATA, b"dns");
-    let mut dec = qpack::Decoder::new(4096);
+    let mut dec = qpack::Decoder::default();
     assert!(matches!(
-        extract_dns_response(&mut dec, 0, &buf),
+        extract_dns_response(&mut dec, &buf),
         Extracted::Bad
     ));
 }
@@ -354,8 +352,7 @@ fn response_rejects_invalid_field_syntax() {
 fn answers_without_a_dns_message_are_not_malformed() {
     fn answer(headers: &[(&[u8], &[u8])], body: &[u8]) -> H3Response {
         match extract_dns_response(
-            &mut qpack::Decoder::new(4096),
-            0,
+            &mut qpack::Decoder::default(),
             &message(&encoded_headers(headers), &[(FRAME_DATA, body)]),
         ) {
             Extracted::Done(response) => response,
@@ -454,11 +451,11 @@ fn message_stream_frame_errors_close_the_connection() {
         buf
     };
     let fatal = |buf: &[u8], role: Role| match role {
-        Role::Server => match extract_dns_request(&mut qpack::Decoder::new(4096), 0, buf) {
+        Role::Server => match extract_dns_request(&mut qpack::Decoder::default(), 0, buf) {
             Extracted::Fatal(error) => Some(error),
             _ => None,
         },
-        Role::Client => match extract_dns_response(&mut qpack::Decoder::new(4096), 0, buf) {
+        Role::Client => match extract_dns_response(&mut qpack::Decoder::default(), buf) {
             Extracted::Fatal(error) => Some(error),
             _ => None,
         },
@@ -514,7 +511,6 @@ fn message_stream_frame_errors_close_the_connection() {
 fn outcome<T>(extracted: Extracted<T>) -> String {
     match extracted {
         Extracted::Done(_) => "done".into(),
-        Extracted::Blocked(_) => "blocked".into(),
         Extracted::Bad => "bad".into(),
         Extracted::Fatal(error) => format!("{error:?}"),
         Extracted::Refused(status) => String::from_utf8_lossy(status).into_owned(),
@@ -542,7 +538,7 @@ fn trailers_and_interim_responses_are_accepted() {
         &[(FRAME_DATA, dns), (FRAME_HEADERS, &trailer)],
     );
     assert!(matches!(
-        extract_dns_request(&mut qpack::Decoder::new(4096), 0, &request),
+        extract_dns_request(&mut qpack::Decoder::default(), 0, &request),
         Extracted::Done(request) if request.wire == dns
     ));
 
@@ -561,7 +557,7 @@ fn trailers_and_interim_responses_are_accepted() {
         ],
     );
     assert!(matches!(
-        extract_dns_response(&mut qpack::Decoder::new(4096), 0, &response),
+        extract_dns_response(&mut qpack::Decoder::default(), &response),
         Extracted::Done(H3Response::Dns(body)) if body == dns
     ));
 }
@@ -584,15 +580,14 @@ fn trailer_and_interim_violations_are_rejected() {
     let connection_trailer = encoded_headers(&[(b"connection", b"close")]);
     let request = |rest: &[(u64, &[u8])]| {
         outcome(extract_dns_request(
-            &mut qpack::Decoder::new(4096),
+            &mut qpack::Decoder::default(),
             0,
             &message(&request_head, rest),
         ))
     };
     let response = |head: &[u8], rest: &[(u64, &[u8])]| {
         outcome(extract_dns_response(
-            &mut qpack::Decoder::new(4096),
-            0,
+            &mut qpack::Decoder::default(),
             &message(head, rest),
         ))
     };
@@ -648,11 +643,10 @@ fn trailer_and_interim_violations_are_rejected() {
 
 #[test]
 /// Interim responses are skipped and an incomplete last frame is ignored. The status is unknown
-/// when the final headers are missing or wait on the table; format errors match those of a
-/// complete response.
+/// when the final headers are missing; format errors match those of a complete response.
 fn oversized_response_reports_its_final_status() {
     let status =
-        |received: Vec<u8>| oversized_response_status(&mut qpack::Decoder::new(4096), 0, &received);
+        |received: Vec<u8>| oversized_response_status(&mut qpack::Decoder::default(), &received);
     let unfinished = |mut received: Vec<u8>| {
         received.pop();
         received
@@ -697,94 +691,30 @@ fn oversized_response_reports_its_final_status() {
         Err(H3Error::FrameUnexpected),
         "헤더보다 앞선 본문"
     );
-
-    let (blocked_head, _) = blocked_section(&[(b":status", b"404"), (b"x-page", b"1")]);
-    assert_eq!(
-        status(message(&blocked_head, &[(FRAME_DATA, b"page")])),
-        Ok(None),
-        "테이블을 기다리는 최종 응답 헤더"
-    );
-}
-
-/// The header section decodes at once; only the trailer section waits on the table. Returns the
-/// decoder, the message, and the table update the trailer waits for.
-fn message_with_blocked_trailer(head: &[(&[u8], &[u8])]) -> (qpack::Decoder, Vec<u8>, Vec<u8>) {
-    let mut encoder = qpack::Encoder::new();
-    encoder.set_peer_max_capacity(QPACK_CAPACITY as usize);
-    let mut decoder = qpack::Decoder::new(QPACK_CAPACITY as usize);
-
-    // The header section must reference a dynamic entry to produce its own acknowledgment.
-    let (_, inserts) = encoder.encode_field_section(&[(b"x-head", b"1")]);
-    decoder.on_encoder_stream(&inserts).unwrap();
-    encoder
-        .on_decoder_stream(&decoder.take_decoder_stream())
-        .unwrap();
-    let mut head = head.to_vec();
-    head.push((b"x-head", b"1"));
-    let (head_section, inserts) = encoder.encode_field_section(&head);
-    decoder.on_encoder_stream(&inserts).unwrap();
-    encoder
-        .on_decoder_stream(&decoder.take_decoder_stream())
-        .unwrap();
-
-    // Fakes an acknowledgment so the encoder references an entry the decoder has not received.
-    let trailer: [(&[u8], &[u8]); 1] = [(b"x-trailer", b"t")];
-    let (_, pending_inserts) = encoder.encode_field_section(&trailer);
-    encoder.on_decoder_stream(&[0x01]).unwrap();
-    let (trailer_section, _) = encoder.encode_field_section(&trailer);
-
-    let bytes = message(
-        &head_section,
-        &[
-            (FRAME_DATA, b"\x12\x34dns"),
-            (FRAME_HEADERS, &trailer_section),
-        ],
-    );
-    (decoder, bytes, pending_inserts)
 }
 
 #[test]
-/// Decoding the header section and retrying after the wait would acknowledge it twice; RFC 9204
-/// makes an acknowledgment for a stream with no unacknowledged sections
-/// QPACK_DECODER_STREAM_ERROR.
-fn blocked_trailer_holds_every_section_acknowledgment() {
-    let request_head: [(&[u8], &[u8]); 5] = [
-        (b":method", b"POST"),
-        (b":scheme", b"https"),
-        (b":authority", b"dns.test"),
-        (b":path", b"/dns-query"),
-        (b"content-type", b"application/dns-message"),
-    ];
-    let response_head: [(&[u8], &[u8]); 2] = [
+/// A response is written behind its DNS body and rotated into place, so it must come out byte for
+/// byte as the copying path writes it, and read back as the same answer.
+fn messages_encode_the_same_either_way() {
+    let headers: [(&[u8], &[u8]); 3] = [
         (b":status", b"200"),
         (b"content-type", b"application/dns-message"),
+        (b"cache-control", b"private, max-age=60"),
     ];
-    for (role, head) in [
-        (Role::Server, &request_head[..]),
-        (Role::Client, &response_head[..]),
-    ] {
-        let (mut decoder, bytes, pending_inserts) = message_with_blocked_trailer(head);
-        let extract = |decoder: &mut qpack::Decoder| match role {
-            Role::Server => outcome(extract_dns_request(decoder, 0, &bytes)),
-            Role::Client => outcome(extract_dns_response(decoder, 0, &bytes)),
+    for dns in [&b""[..], b"\x12\x34", &[0x5a; 300]] {
+        let owned = encode_message_owned(&headers, dns.to_vec());
+        assert_eq!(
+            owned,
+            encode_message(&headers, dns),
+            "본문 {} 바이트",
+            dns.len()
+        );
+        let Extracted::Done(H3Response::Dns(answer)) =
+            extract_dns_response(&mut qpack::Decoder::default(), &owned)
+        else {
+            panic!("본문 {} 바이트 응답을 읽지 못했습니다", dns.len());
         };
-        assert_eq!(extract(&mut decoder), "blocked", "{role:?}");
-        assert!(
-            decoder.take_decoder_stream().is_empty(),
-            "기다리는 동안 확인 지시를 내보냈습니다 ({role:?})"
-        );
-
-        decoder.on_encoder_stream(&pending_inserts).unwrap();
-        assert_eq!(
-            decoder.take_decoder_stream(),
-            vec![0x01],
-            "항목 수 증가 지시"
-        );
-        assert_eq!(extract(&mut decoder), "done", "{role:?}");
-        assert_eq!(
-            decoder.take_decoder_stream(),
-            vec![0x80, 0x80],
-            "두 구역에 확인 지시가 하나씩 나가야 합니다 ({role:?})"
-        );
+        assert_eq!(answer, dns);
     }
 }

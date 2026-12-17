@@ -652,11 +652,9 @@ mod tests {
             let v: Vec<u8> = (0..len).map(|_| (rng() & 0xff) as u8).collect();
             let _ = parse(&v);
             let _ = crate::varint::read(&v);
-            let _ = QpackDecoder::new(0).decode_field_section(0, &v);
+            let _ = QpackDecoder::default().decode_field_section(&v);
             let _ = crate::h3::parse_frames(&v);
             let _ = crate::params::TransportParams::decode(&v);
-            let mut dec = QpackDecoder::new(4096);
-            let _ = dec.decode_field_section((rng() % 8) as u64, &v);
         }
     }
 }
