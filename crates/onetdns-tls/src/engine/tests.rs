@@ -19,6 +19,24 @@ fn pump(from: &mut Vec<(Level, Vec<u8>)>, to_provide: &mut dyn FnMut(Level, &[u8
 }
 
 #[test]
+fn debug_output_leaves_out_the_secret() {
+    let secret = |byte| Secret {
+        suite: TLS_AES_128_GCM_SHA256,
+        secret: vec![byte; 32],
+    };
+    let pair = SecretPair {
+        level: Level::Application,
+        client: secret(0xab),
+        server: secret(0xcd),
+    };
+    assert_eq!(
+        format!("{pair:?}"),
+        "SecretPair { level: Application, client: Secret { suite: 4865, .. }, \
+         server: Secret { suite: 4865, .. } }"
+    );
+}
+
+#[test]
 fn quic_engine_full_handshake_matches_secrets() {
     let server_tp = b"\x01\x02SERVER-TRANSPORT-PARAMS".to_vec();
     let client_tp = b"\x03\x04client-transport-params".to_vec();

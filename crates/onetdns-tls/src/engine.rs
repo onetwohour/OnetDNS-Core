@@ -12,6 +12,8 @@ mod testing;
 pub use client::ClientHandshake;
 pub use server::ServerHandshake;
 
+use std::fmt;
+
 use crate::handshake::HandshakeMsg;
 use crate::keyschedule::Transcript;
 
@@ -25,10 +27,19 @@ pub enum Level {
     Application,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Secret {
     pub suite: u16,
     pub secret: Vec<u8>,
+}
+
+/// Leaves the secret out, so a log line or panic message cannot carry it.
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Secret")
+            .field("suite", &self.suite)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for Secret {
