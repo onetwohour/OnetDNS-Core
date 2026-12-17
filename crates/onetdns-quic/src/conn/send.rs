@@ -53,7 +53,7 @@ impl Connection {
         pad_to: usize,
         probe: &mut u8,
     ) -> Option<Vec<u8>> {
-        let (aead, keys) = self.spaces[space].send_keys.clone()?;
+        self.spaces[space].send_keys.as_ref()?;
         let mut payload = Vec::new();
         let mut rtx_frames: Vec<Frame> = Vec::new();
         let mut ack_eliciting = false;
@@ -96,16 +96,15 @@ impl Connection {
             ptype::HANDSHAKE
         };
         let pn = self.spaces[space].next_pn;
-        let dcid = self.remote_cid.clone();
-        let scid = self.local_cid.clone();
-
         let token: &[u8] = if space == INITIAL {
             &self.retry_token
         } else {
             &[]
         };
+        let keys = self.spaces[space].send_keys.as_ref()?;
+        let (dcid, scid) = (&self.remote_cid, &self.local_cid);
         let pkt = seal_padded(&mut payload, pad_to, |payload| {
-            packet::protect_long(aead, &keys, ptype_val, &dcid, &scid, token, pn, 4, payload)
+            packet::protect_long(keys, ptype_val, dcid, scid, token, pn, 4, payload)
         });
         self.spaces[space].next_pn += 1;
         if ack_eliciting && !window_open {
@@ -117,7 +116,7 @@ impl Connection {
 
     /// `probe` works as in build_long_packet.
     fn build_short_packet(&mut self, probe: &mut u8) -> Option<Vec<u8>> {
-        let (aead, keys) = self.spaces[APP].send_keys.clone()?;
+        self.spaces[APP].send_keys.as_ref()?;
         let mut payload = Vec::new();
         let mut rtx_frames: Vec<Frame> = Vec::new();
         let mut ack_eliciting = false;
@@ -160,15 +159,9 @@ impl Connection {
         }
         let pn = self.spaces[APP].next_pn;
         self.spaces[APP].next_pn += 1;
-        let pkt = packet::protect_short(
-            aead,
-            &keys,
-            &self.remote_cid,
-            pn,
-            4,
-            &payload,
-            self.send_key_phase,
-        );
+        let keys = self.spaces[APP].send_keys.as_ref()?;
+        let pkt =
+            packet::protect_short(keys, &self.remote_cid, pn, 4, &payload, self.send_key_phase);
         if ack_eliciting && !window_open {
             *probe = probe.saturating_sub(1);
         }
@@ -187,10 +180,12 @@ impl Connection {
     }
 
     fn build_zero_rtt_packet(&mut self) -> Option<Vec<u8>> {
-        if self.out_frames_early.is_empty() || !self.can_send_new() {
+        if self.out_frames_early.is_empty()
+            || self.early_send_keys.is_none()
+            || !self.can_send_new()
+        {
             return None;
         }
-        let (aead, keys) = self.early_send_keys.clone()?;
         let mut payload = Vec::new();
         let mut rtx_frames: Vec<Frame> = Vec::new();
         let mut ack_eliciting = false;
@@ -206,9 +201,9 @@ impl Connection {
         }
         let pn = self.spaces[APP].next_pn;
         self.spaces[APP].next_pn += 1;
+        let keys = self.early_send_keys.as_ref()?;
         let pkt = packet::protect_long(
-            aead,
-            &keys,
+            keys,
             ptype::ZERO_RTT,
             &self.remote_cid,
             &self.local_cid,

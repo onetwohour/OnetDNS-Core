@@ -1,11 +1,9 @@
 use super::*;
 use crate::conn::limits::STREAM_FRAME_CHUNK;
 use crate::conn::testing::{client_cfg, deliver_query, established_doq_pair, pump, server_cfg};
-use crate::derive_packet_keys;
 use crate::frame;
 use crate::params::TransportParams;
-use crate::protect::Aead;
-use onetdns_tls::keyschedule::Hash;
+use crate::protect::Suite;
 
 #[test]
 fn huge_ack_range_stays_compact_and_malformed_ranges_are_rejected() {
@@ -72,10 +70,7 @@ fn retransmissions_respect_congestion_window() {
         b"SERVERID".to_vec(),
         TransportParams::server_defaults(),
     );
-    conn.spaces[APP].send_keys = Some((
-        Aead::Aes128Gcm,
-        derive_packet_keys(Hash::Sha256, &[7; 32], 16),
-    ));
+    conn.spaces[APP].send_keys = Some(Suite::INITIAL.keys(&[7; 32]));
     conn.remote_cid = b"CLIENTID".to_vec();
     conn.cwnd = MAX_DATAGRAM as u64;
     conn.spaces[APP].rtx = (0..32)

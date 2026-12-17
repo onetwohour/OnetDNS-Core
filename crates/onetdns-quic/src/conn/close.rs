@@ -279,15 +279,15 @@ impl Connection {
         close: &Frame,
         pad_to: usize,
     ) -> Option<Vec<u8>> {
-        let (aead, keys) = self.spaces[space].send_keys.clone()?;
+        self.spaces[space].send_keys.as_ref()?;
         let mut payload = Vec::new();
         frame::encode(&mut payload, close);
         let pn = self.spaces[space].next_pn;
         self.spaces[space].next_pn += 1;
+        let keys = self.spaces[space].send_keys.as_ref()?;
         if space == APP {
             return Some(packet::protect_short(
-                aead,
-                &keys,
+                keys,
                 &self.remote_cid,
                 pn,
                 4,
@@ -308,7 +308,7 @@ impl Connection {
         let dcid = &self.remote_cid;
         let scid = &self.local_cid;
         Some(seal_padded(&mut payload, pad_to, |payload| {
-            packet::protect_long(aead, &keys, ptype_val, dcid, scid, token, pn, 4, payload)
+            packet::protect_long(keys, ptype_val, dcid, scid, token, pn, 4, payload)
         }))
     }
 

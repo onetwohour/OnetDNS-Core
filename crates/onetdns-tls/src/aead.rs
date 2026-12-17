@@ -43,12 +43,12 @@ pub fn aead_for_suite(suite: u16) -> Option<Aead> {
     }
 }
 
-pub(crate) const TAG_LEN: usize = 16;
+pub const TAG_LEN: usize = 16;
 
 /// A key expanded once for every message under it. The AES crates keep a large expanded key and
 /// leave it behind when dropped, so it lives in a `WipedBox`; ChaCha20-Poly1305 keeps only the key
 /// and wipes it itself.
-pub(crate) enum AeadKey {
+pub enum AeadKey {
     Aes128Gcm(WipedBox<Aes128Gcm>),
     Aes256Gcm(WipedBox<Aes256Gcm>),
     ChaCha20Poly1305(ChaCha20Poly1305),
@@ -57,7 +57,7 @@ pub(crate) enum AeadKey {
 impl AeadKey {
     /// Internal when the key length does not fit the algorithm, a local fault unrelated to the
     /// peer.
-    pub(crate) fn new(aead: Aead, key: &[u8]) -> Result<Self, TlsError> {
+    pub fn new(aead: Aead, key: &[u8]) -> Result<Self, TlsError> {
         let key = match aead {
             Aead::Aes128Gcm => {
                 Aes128Gcm::new_from_slice(key).map(|c| Self::Aes128Gcm(WipedBox::new(c)))
@@ -72,12 +72,29 @@ impl AeadKey {
         key.map_err(|_| TlsError::Internal)
     }
 
-    pub(crate) fn aead(&self) -> Aead {
+    pub fn aead(&self) -> Aead {
         match self {
             Self::Aes128Gcm(_) => Aead::Aes128Gcm,
             Self::Aes256Gcm(_) => Aead::Aes256Gcm,
             Self::ChaCha20Poly1305(_) => Aead::ChaCha20Poly1305,
         }
+    }
+
+    /// Encrypts `msg` in place and returns the tag.
+    pub fn seal_detached(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        msg: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], TlsError> {
+        let nonce = Nonce::from_slice(nonce);
+        let tag = match self {
+            Self::Aes128Gcm(c) => c.encrypt_in_place_detached(nonce, aad, msg),
+            Self::Aes256Gcm(c) => c.encrypt_in_place_detached(nonce, aad, msg),
+            Self::ChaCha20Poly1305(c) => c.encrypt_in_place_detached(nonce, aad, msg),
+        }
+        .map_err(|_| TlsError::Internal)?;
+        Ok(tag.into())
     }
 
     /// Encrypts `buf[from..]` in place and appends the tag.
@@ -88,21 +105,14 @@ impl AeadKey {
         buf: &mut Vec<u8>,
         from: usize,
     ) -> Result<(), TlsError> {
-        let nonce = Nonce::from_slice(nonce);
-        let msg = &mut buf[from..];
-        let tag = match self {
-            Self::Aes128Gcm(c) => c.encrypt_in_place_detached(nonce, aad, msg),
-            Self::Aes256Gcm(c) => c.encrypt_in_place_detached(nonce, aad, msg),
-            Self::ChaCha20Poly1305(c) => c.encrypt_in_place_detached(nonce, aad, msg),
-        }
-        .map_err(|_| TlsError::Internal)?;
+        let tag = self.seal_detached(nonce, aad, &mut buf[from..])?;
         buf.extend_from_slice(&tag);
         Ok(())
     }
 
     /// Opens `sealed`, the ciphertext followed by its tag, in place and returns the plaintext
     /// length. Decrypt when authentication fails.
-    pub(crate) fn open_in_place(
+    pub fn open_in_place(
         &self,
         nonce: &[u8; 12],
         aad: &[u8],
@@ -119,13 +129,22 @@ impl AeadKey {
         .map_err(|_| TlsError::Decrypt)?;
         Ok(len)
     }
+
+    /// The heap the expanded key occupies.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Aes128Gcm(_) => size_of::<Aes128Gcm>(),
+            Self::Aes256Gcm(_) => size_of::<Aes256Gcm>(),
+            Self::ChaCha20Poly1305(_) => 0,
+        }
+    }
 }
 
 /// Owns a value on the heap and overwrites its bytes with zeros once it is dropped.
-pub(crate) struct WipedBox<T>(Box<ManuallyDrop<T>>);
+pub struct WipedBox<T>(Box<ManuallyDrop<T>>);
 
 impl<T> WipedBox<T> {
-    fn new(value: T) -> Self {
+    pub fn new(value: T) -> Self {
         Self(Box::new(ManuallyDrop::new(value)))
     }
 }
@@ -255,13 +274,7 @@ impl RecordCrypto {
 }
 
 /// Seals one message under a key used for nothing else.
-pub(crate) fn aead_seal(
-    aead: Aead,
-    key: &[u8],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    msg: &[u8],
-) -> Vec<u8> {
+pub fn aead_seal(aead: Aead, key: &[u8], nonce: &[u8; 12], aad: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut sealed = Vec::with_capacity(msg.len() + TAG_LEN);
     sealed.extend_from_slice(msg);
     AeadKey::new(aead, key)

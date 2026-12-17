@@ -7,13 +7,13 @@ use onetdns_tls::TlsError;
 
 use super::cid::PeerCid;
 use super::error::{QuicDiagnostic, QuicError, TRANSPORT_PARAMETER_ERROR};
-use super::keys::{level_space, suite_keys};
+use super::keys::level_space;
 use super::limits::{MAX_CONNECTION_REASSEMBLY, MAX_CRYPTO_REASSEMBLY};
 use super::{Connection, Role, SpaceState, APP, INITIAL};
-use crate::derive_packet_keys;
 use crate::frame::Frame;
 use crate::packet::MAX_RETRY_TOKEN;
 use crate::params::TransportParams;
+use crate::protect::Suite;
 
 impl Connection {
     /// The integrity tag is checked, and only one Retry is accepted per connection.
@@ -125,11 +125,11 @@ impl Connection {
         }
 
         if let Some(sec) = early_secret {
-            if let Some((aead, hash, klen)) = suite_keys(sec.suite) {
-                let keys = derive_packet_keys(hash, &sec.secret, klen);
+            if let Some(suite) = Suite::from_tls(sec.suite) {
+                let keys = suite.keys(&sec.secret);
                 match self.role {
-                    Role::Client => self.early_send_keys = Some((aead, keys)),
-                    Role::Server => self.early_recv_keys = Some((aead, keys)),
+                    Role::Client => self.early_send_keys = Some(keys),
+                    Role::Server => self.early_recv_keys = Some(keys),
                 }
             }
         }

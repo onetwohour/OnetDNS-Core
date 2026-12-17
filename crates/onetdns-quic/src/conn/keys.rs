@@ -1,15 +1,12 @@
 //! Packet protection keys per space, 1-RTT key updates, and discarding finished spaces.
 
 use onetdns_tls::engine::{Level, SecretPair};
-use onetdns_tls::keyschedule::{suite_params, Hash};
-use onetdns_tls::msg::consts::{
-    TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256,
-};
+use zeroize::Zeroizing;
 
 use super::{Connection, Role, APP, HANDSHAKE, INITIAL};
+use crate::initial_secrets;
 use crate::packet;
-use crate::protect::Aead;
-use crate::{derive_packet_keys, derive_updated_kv, initial_secrets, next_key_update_secret};
+use crate::protect::{PacketKey, Suite};
 
 pub(super) fn level_space(level: Level) -> usize {
     match level {
@@ -19,17 +16,47 @@ pub(super) fn level_space(level: Level) -> usize {
     }
 }
 
-/// The AEAD, the hash every key is derived with, and the key length of a TLS 1.3 suite. None for a
-/// suite TLS does not negotiate: no keys are installed for it, so the handshake goes no further.
-pub(super) fn suite_keys(suite: u16) -> Option<(Aead, Hash, usize)> {
-    let aead = match suite {
-        TLS_AES_128_GCM_SHA256 => Aead::Aes128Gcm,
-        TLS_AES_256_GCM_SHA384 => Aead::Aes256Gcm,
-        TLS_CHACHA20_POLY1305_SHA256 => Aead::ChaCha20Poly1305,
-        _ => return None,
-    };
-    let (hash, key_len) = suite_params(suite)?;
-    Some((aead, hash, key_len))
+/// What 1-RTT key updates need: RFC 9001 derives each phase's secret from the one before. The next
+/// receive key is made ahead, since making it when a packet calls for it would let the time taken
+/// to open a packet tell whether its Key Phase bit was flipped.
+pub(super) struct KeyUpdate {
+    suite: Suite,
+    send_secret: Zeroizing<Vec<u8>>,
+    /// The secret `next_recv` comes from.
+    next_recv_secret: Zeroizing<Vec<u8>>,
+    next_recv: PacketKey,
+}
+
+impl KeyUpdate {
+    fn new(suite: Suite, send_secret: &[u8], recv_secret: &[u8]) -> Self {
+        let next_recv_secret = suite.next_secret(recv_secret);
+        Self {
+            suite,
+            send_secret: Zeroizing::new(send_secret.to_vec()),
+            next_recv: suite.packet_key(&next_recv_secret),
+            next_recv_secret,
+        }
+    }
+
+    /// Moves the send secret to the next phase and returns that phase's key.
+    fn next_send(&mut self) -> PacketKey {
+        self.send_secret = self.suite.next_secret(&self.send_secret);
+        self.suite.packet_key(&self.send_secret)
+    }
+
+    /// Returns the next receive key and makes the one after it.
+    fn take_next_recv(&mut self) -> PacketKey {
+        self.next_recv_secret = self.suite.next_secret(&self.next_recv_secret);
+        let after = self.suite.packet_key(&self.next_recv_secret);
+        std::mem::replace(&mut self.next_recv, after)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.send_secret
+            .capacity()
+            .saturating_add(self.next_recv_secret.capacity())
+            .saturating_add(self.next_recv.heap_bytes())
+    }
 }
 
 impl Connection {
@@ -39,106 +66,81 @@ impl Connection {
             Role::Server => (server_secret, client_secret),
             Role::Client => (client_secret, server_secret),
         };
-        let initial = |secret: &[u8]| derive_packet_keys(Hash::Sha256, secret, 16);
-        self.spaces[INITIAL].send_keys = Some((Aead::Aes128Gcm, initial(&send)));
-        self.spaces[INITIAL].recv_keys = Some((Aead::Aes128Gcm, initial(&recv)));
+        self.spaces[INITIAL].send_keys = Some(Suite::INITIAL.keys(&send));
+        self.spaces[INITIAL].recv_keys = Some(Suite::INITIAL.keys(&recv));
     }
 
+    /// A suite TLS does not negotiate gets no keys, so the handshake goes no further.
     pub(super) fn install_secrets(&mut self, sp: SecretPair) {
         let space = level_space(sp.level);
         if self.spaces[space].discarded {
             return;
         }
-        let Some((aead, hash, klen)) = suite_keys(sp.client.suite) else {
+        let Some(suite) = Suite::from_tls(sp.client.suite) else {
             return;
         };
         let (send, recv) = match self.role {
             Role::Server => (&sp.server.secret, &sp.client.secret),
             Role::Client => (&sp.client.secret, &sp.server.secret),
         };
-        self.spaces[space].send_keys = Some((aead, derive_packet_keys(hash, send, klen)));
-        self.spaces[space].recv_keys = Some((aead, derive_packet_keys(hash, recv, klen)));
-
+        self.spaces[space].send_keys = Some(suite.keys(send));
+        self.spaces[space].recv_keys = Some(suite.keys(recv));
         if space == APP {
-            use zeroize::Zeroize;
-            self.app_send_secret.zeroize();
-            self.app_recv_secret.zeroize();
-            self.app_send_secret = send.clone();
-            self.app_recv_secret = recv.clone();
-            self.app_suite = sp.client.suite;
+            self.key_update = Some(KeyUpdate::new(suite, send, recv));
         }
     }
 
     /// Both generations are kept for a while, since packets under the old key can still arrive.
     pub fn initiate_key_update(&mut self) -> bool {
-        if !self.key_update_allowed || self.app_send_secret.is_empty() {
+        if !self.key_update_allowed {
             return false;
         }
-        let Some((_, hash, klen)) = suite_keys(self.app_suite) else {
+        let (Some(update), Some(keys)) = (
+            self.key_update.as_mut(),
+            self.spaces[APP].send_keys.as_mut(),
+        ) else {
             return false;
         };
-        let (aead, hp) = match &self.spaces[APP].send_keys {
-            Some((aead, keys)) => (*aead, keys.hp.clone()),
-            None => return false,
-        };
-        let next = next_key_update_secret(hash, &self.app_send_secret);
-        self.spaces[APP].send_keys = Some((aead, derive_updated_kv(hash, &next, klen, hp)));
-        use zeroize::Zeroize;
-        self.app_send_secret.zeroize();
-        self.app_send_secret = next;
+        keys.packet = update.next_send();
         self.send_key_phase = !self.send_key_phase;
         true
     }
 
+    /// The peer moved to the next phase: its packets open with the next receive key from now on,
+    /// and this side's send key follows unless it moved first.
     pub(super) fn commit_key_update(&mut self) {
-        let Some((_, hash, klen)) = suite_keys(self.app_suite) else {
+        let (Some(update), Some(recv)) = (
+            self.key_update.as_mut(),
+            self.spaces[APP].recv_keys.as_mut(),
+        ) else {
             return;
         };
-
-        if let Some((aead, keys)) = self.spaces[APP].recv_keys.clone() {
-            let next = next_key_update_secret(hash, &self.app_recv_secret);
-            self.spaces[APP].recv_keys =
-                Some((aead, derive_updated_kv(hash, &next, klen, keys.hp.clone())));
-            use zeroize::Zeroize;
-            self.app_recv_secret.zeroize();
-            self.app_recv_secret = next;
-            self.recv_key_phase = !self.recv_key_phase;
-        }
-
+        recv.packet = update.take_next_recv();
+        self.recv_key_phase = !self.recv_key_phase;
         if self.send_key_phase != self.recv_key_phase {
-            if let Some((aead, keys)) = self.spaces[APP].send_keys.clone() {
-                let next = next_key_update_secret(hash, &self.app_send_secret);
-                self.spaces[APP].send_keys =
-                    Some((aead, derive_updated_kv(hash, &next, klen, keys.hp.clone())));
-                use zeroize::Zeroize;
-                self.app_send_secret.zeroize();
-                self.app_send_secret = next;
+            if let Some(send) = self.spaces[APP].send_keys.as_mut() {
+                send.packet = update.next_send();
                 self.send_key_phase = !self.send_key_phase;
             }
         }
     }
 
-    /// Returns the packet and whether the peer changed keys; None without 1-RTT keys or on
-    /// authentication failure.
+    /// Returns the packet and whether the peer moved to the next key phase; None without 1-RTT
+    /// keys, on authentication failure, or for a next-phase packet before key updates are allowed.
     pub(super) fn unprotect_one_rtt(&self, pkt: &[u8]) -> Option<(packet::ShortPacket, bool)> {
-        let (aead, keys) = self.spaces[APP].recv_keys.as_ref()?;
+        let keys = self.spaces[APP].recv_keys.as_ref()?;
+        let update = self.key_update.as_ref()?;
         let largest = self.spaces[APP].largest_recv.unwrap_or(0);
-        let alt = if self.key_update_allowed && !self.app_recv_secret.is_empty() {
-            let (_, hash, klen) = suite_keys(self.app_suite)?;
-            let next = next_key_update_secret(hash, &self.app_recv_secret);
-            Some(derive_updated_kv(hash, &next, klen, keys.hp.clone()))
-        } else {
-            None
-        };
-        packet::unprotect_short(
-            *aead,
+        let (packet, next_phase) = packet::unprotect_short(
             keys,
-            alt.as_ref(),
+            &update.next_recv,
             self.recv_key_phase,
             pkt,
             self.local_cid.len(),
             largest,
-        )
+        )?;
+        // Checked after opening, so the time taken does not tell whether the bit was flipped.
+        (self.key_update_allowed || !next_phase).then_some((packet, next_phase))
     }
 
     /// At the points RFC 9001 sets: a server drops Initial when it processes its first Handshake
@@ -179,56 +181,78 @@ impl Connection {
 mod tests {
     use super::*;
     use onetdns_tls::engine::Secret;
+    use onetdns_tls::msg::consts::TLS_AES_256_GCM_SHA384;
 
     use crate::conn::testing::{client_cfg, established_doq_pair, pump, server_cfg};
+    use crate::packet::ptype;
     use crate::params::TransportParams;
-    use crate::testing::hex;
 
     #[test]
-    /// RFC 9001 derives packet keys with the hash of the negotiated suite. It has no vectors for
-    /// SHA-384; these come from an independent HKDF (Python's hashlib).
-    fn aes_256_suite_derives_packet_keys_with_sha384() {
+    /// RFC 9001 derives packet keys with the hash of the negotiated suite; protect.rs checks the
+    /// SHA-384 derivation itself.
+    fn keys_follow_the_negotiated_suite() {
         let mut server = Connection::new_server(
             server_cfg(vec![b"doq".to_vec()]),
             b"SERVERID".to_vec(),
             TransportParams::server_defaults(),
         );
-        let secret = || Secret {
-            suite: TLS_AES_256_GCM_SHA384,
-            secret: (0..48).collect(),
+        let secret: Vec<u8> = (0..48).collect();
+        let pair = |level| SecretPair {
+            level,
+            client: Secret {
+                suite: TLS_AES_256_GCM_SHA384,
+                secret: secret.clone(),
+            },
+            server: Secret {
+                suite: TLS_AES_256_GCM_SHA384,
+                secret: secret.clone(),
+            },
         };
-        let hp = hex("307135de335efef95873468a03d3dfa1e38050df7cc6ab7f22fd7aced73b66e5");
-        server.install_secrets(SecretPair {
-            level: Level::Handshake,
-            client: secret(),
-            server: secret(),
-        });
-        let (aead, keys) = server.spaces[HANDSHAKE].recv_keys.as_ref().unwrap();
-        assert_eq!(*aead, Aead::Aes256Gcm);
-        assert_eq!(
-            keys.key,
-            hex("95c517eea81b6469ff8f27a065fd04c1a27b3023591b93e273a9df5f921d1f68")
+        let suite = Suite::from_tls(TLS_AES_256_GCM_SHA384).unwrap();
+        server.install_secrets(pair(Level::Handshake));
+        let sealed = packet::protect_long(
+            &suite.keys(&secret),
+            ptype::HANDSHAKE,
+            b"SERVERID",
+            b"CLIENTID",
+            &[],
+            0,
+            4,
+            b"handshake",
         );
-        assert_eq!(keys.iv, hex("a8d8316bf5bb0bbfa74cbf17"));
-        assert_eq!(keys.hp, hp);
+        let recv = server.spaces[HANDSHAKE].recv_keys.as_ref().unwrap();
+        let opened = packet::unprotect_long(recv, &sealed, 0)
+            .expect("Handshake 수신 키는 협상한 스위트로 유도해야 합니다");
+        assert_eq!(opened.payload, b"handshake");
 
-        server.install_secrets(SecretPair {
-            level: Level::Application,
-            client: secret(),
-            server: secret(),
-        });
+        server.install_secrets(pair(Level::Application));
         server.key_update_allowed = true;
         assert!(server.initiate_key_update());
-        let (_, updated) = server.spaces[APP].send_keys.as_ref().unwrap();
-        assert_eq!(
-            updated.key,
-            hex("1a8ec1b9043b8a548f7780a26fd9f9cfb8f3eccf5fe64cd5879769c455e84e8c")
+        let send = server.spaces[APP].send_keys.as_ref().unwrap();
+        let sealed = packet::protect_short(send, b"CLIENTID", 0, 4, b"updated", true);
+        let mut expected = suite.keys(&secret);
+        expected.packet = suite.packet_key(&suite.next_secret(&secret));
+        let (opened, _) = packet::unprotect_short(&expected, &expected.packet, true, &sealed, 8, 0)
+            .expect("키 업데이트는 다음 비밀값의 키로 바꾸고 헤더 보호 키는 그대로 둬야 합니다");
+        assert_eq!(opened.payload, b"updated");
+    }
+
+    #[test]
+    /// The next receive key opens the packet, but before key updates are allowed it is dropped and
+    /// the phase stays.
+    fn next_phase_packet_before_key_updates_are_allowed_is_dropped() {
+        let (mut client, mut server) = established_doq_pair();
+        server.key_update_allowed = false;
+        assert!(client.initiate_key_update());
+        client.send_dns_message(0, b"\xAB\xCD Q").unwrap();
+        while let Some(dg) = client.next_datagram() {
+            server.recv_datagram(&dg).unwrap();
+        }
+        assert!(
+            server.take_stream_requests().is_empty(),
+            "키 업데이트가 허용되기 전의 다음 단계 패킷은 버려야 합니다"
         );
-        assert_eq!(updated.iv, hex("d710ad4869fa86124824cbb1"));
-        assert_eq!(
-            updated.hp, hp,
-            "키 업데이트는 헤더 보호 키를 바꾸지 않습니다"
-        );
+        assert!(!server.recv_key_phase);
     }
 
     #[test]
@@ -278,6 +302,10 @@ mod tests {
         let resps = client.take_stream_requests();
         assert_eq!(resps.len(), 1);
         assert_eq!(resps[0].1, b"\xAB\xCD R2");
+        assert_eq!(
+            client.recv_key_phase, client.send_key_phase,
+            "서버도 다음 단계 키로 답해야 합니다"
+        );
     }
 
     #[test]

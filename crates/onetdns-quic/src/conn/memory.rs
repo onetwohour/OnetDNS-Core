@@ -6,12 +6,13 @@ use onetdns_tls::engine::ServerHandshake;
 
 use super::cid::PeerCid;
 use super::close::ClosePeriod;
+use super::keys::KeyUpdate;
 use super::recovery::SentPacket;
 use super::streams::PendingStreamSend;
 use super::Connection;
 use crate::frame::Frame;
 use crate::params::TransportParams;
-use crate::PacketKeys;
+use crate::protect::PacketKeys;
 
 fn frame_retained_payload_bytes(frame: &Frame) -> usize {
     match frame {
@@ -81,13 +82,6 @@ fn transport_params_retained_bytes(params: &TransportParams) -> usize {
                 .as_ref()
                 .map_or(0, |address| address.cid.capacity()),
         )
-}
-
-fn packet_keys_retained_bytes(keys: &PacketKeys) -> usize {
-    keys.key
-        .capacity()
-        .saturating_add(keys.iv.capacity())
-        .saturating_add(keys.hp.capacity())
 }
 
 impl Connection {
@@ -194,17 +188,20 @@ impl Connection {
             .saturating_add(self.retry_token.capacity())
             .saturating_add(self.retry_scid.as_ref().map_or(0, Vec::capacity))
             .saturating_add(self.initial_crypto.capacity())
-            .saturating_add(self.app_send_secret.capacity())
-            .saturating_add(self.app_recv_secret.capacity())
+            .saturating_add(
+                self.key_update
+                    .as_ref()
+                    .map_or(0, KeyUpdate::retained_bytes),
+            )
             .saturating_add(
                 self.early_send_keys
                     .as_ref()
-                    .map_or(0, |(_, keys)| packet_keys_retained_bytes(keys)),
+                    .map_or(0, PacketKeys::heap_bytes),
             )
             .saturating_add(
                 self.early_recv_keys
                     .as_ref()
-                    .map_or(0, |(_, keys)| packet_keys_retained_bytes(keys)),
+                    .map_or(0, PacketKeys::heap_bytes),
             )
             .saturating_add(frames_retained_payload_bytes(
                 &self.out_frames_early,
@@ -231,18 +228,8 @@ impl Connection {
                 .saturating_add(space.out_crypto.capacity())
                 .saturating_add(space.crypto_asm.retained_payload_bytes())
                 .saturating_add(space.crypto_ready.capacity())
-                .saturating_add(
-                    space
-                        .send_keys
-                        .as_ref()
-                        .map_or(0, |(_, keys)| packet_keys_retained_bytes(keys)),
-                )
-                .saturating_add(
-                    space
-                        .recv_keys
-                        .as_ref()
-                        .map_or(0, |(_, keys)| packet_keys_retained_bytes(keys)),
-                )
+                .saturating_add(space.send_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
+                .saturating_add(space.recv_keys.as_ref().map_or(0, PacketKeys::heap_bytes))
                 .saturating_add(
                     space
                         .sent

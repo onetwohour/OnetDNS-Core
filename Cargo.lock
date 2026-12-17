@@ -1119,9 +1119,7 @@ name = "onetdns-quic"
 version = "0.1.7"
 dependencies = [
  "aes",
- "aes-gcm",
  "chacha20 0.9.1",
- "chacha20poly1305",
  "onetdns-http2",
  "onetdns-tls",
  "p256",

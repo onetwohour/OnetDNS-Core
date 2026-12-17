@@ -5,12 +5,10 @@ use crate::conn::testing::{
     server_cfg,
 };
 use crate::conn::SpaceState;
-use crate::derive_packet_keys;
 use crate::frame;
 use crate::packet;
 use crate::params::TransportParams;
-use crate::protect::Aead;
-use onetdns_tls::keyschedule::Hash;
+use crate::protect::Suite;
 
 #[test]
 /// Acknowledging would let the client drop its Handshake keys; a lost client Finished would
@@ -244,9 +242,8 @@ fn packet_after_undecryptable_long_packet_is_processed() {
     server.send_dns_message(0, b"\x00\x00 RESPONSE").unwrap();
     let response = server.next_datagram().expect("응답 데이터그램");
 
-    let stale_keys = derive_packet_keys(Hash::Sha256, &[9; 32], 16);
+    let stale_keys = Suite::INITIAL.keys(&[9; 32]);
     let mut datagram = packet::protect_long(
-        Aead::Aes128Gcm,
         &stale_keys,
         ptype::INITIAL,
         b"CLIENTID",
@@ -266,22 +263,12 @@ fn packet_after_undecryptable_long_packet_is_processed() {
 /// An Initial datagram, padded to the minimum, carrying only PING under this connection's
 /// Initial send keys.
 fn ping_initial(sender: &Connection, dcid: &[u8], scid: &[u8], pn: u64) -> Vec<u8> {
-    let (aead, keys) = sender.spaces[INITIAL]
+    let keys = sender.spaces[INITIAL]
         .send_keys
-        .clone()
+        .as_ref()
         .expect("Initial 송신 키가 없습니다");
     let payload = encode_frames(&[Frame::Ping]);
-    let mut datagram = packet::protect_long(
-        aead,
-        &keys,
-        ptype::INITIAL,
-        dcid,
-        scid,
-        &[],
-        pn,
-        4,
-        &payload,
-    );
+    let mut datagram = packet::protect_long(keys, ptype::INITIAL, dcid, scid, &[], pn, 4, &payload);
     datagram.resize(MIN_INITIAL_DATAGRAM, 0);
     datagram
 }

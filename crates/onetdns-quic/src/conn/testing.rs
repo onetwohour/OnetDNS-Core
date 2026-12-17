@@ -95,14 +95,13 @@ pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Fr
             break;
         }
         let (space, payload) = if first & 0x80 == 0 {
-            let (aead, keys) = sender.spaces[APP]
+            let keys = sender.spaces[APP]
                 .send_keys
-                .clone()
+                .as_ref()
                 .expect("1-RTT 송신 키가 없습니다");
             let (pkt, _) = packet::unprotect_short(
-                aead,
-                &keys,
-                None,
+                keys,
+                &keys.packet,
                 sender.send_key_phase,
                 rest,
                 sender.remote_cid.len(),
@@ -118,11 +117,11 @@ pub(super) fn sent_packets(sender: &Connection, dg: &[u8]) -> Vec<(usize, Vec<Fr
                 HANDSHAKE
             };
             let len = packet::long_packet_len(rest).expect("긴 헤더 길이를 읽지 못했습니다");
-            let (aead, keys) = sender.spaces[space]
+            let keys = sender.spaces[space]
                 .send_keys
-                .clone()
+                .as_ref()
                 .expect("긴 헤더 송신 키가 없습니다");
-            let pkt = packet::unprotect_long(aead, &keys, &rest[..len], 0)
+            let pkt = packet::unprotect_long(keys, &rest[..len], 0)
                 .expect("긴 헤더 패킷을 풀지 못했습니다");
             rest = &rest[len..];
             (space, pkt.payload)
@@ -143,16 +142,15 @@ pub(super) fn sent_frames(sender: &Connection, dg: &[u8]) -> Vec<Frame> {
 /// The sender's state machine never builds frames that break the rules, so raw bytes go in
 /// directly.
 pub(super) fn forge_packet(sender: &mut Connection, space: usize, payload: &[u8]) -> Vec<u8> {
-    let (aead, keys) = sender.spaces[space]
-        .send_keys
-        .clone()
-        .expect("송신 키가 없습니다");
     let pn = sender.spaces[space].next_pn;
     sender.spaces[space].next_pn += 1;
+    let keys = sender.spaces[space]
+        .send_keys
+        .as_ref()
+        .expect("송신 키가 없습니다");
     if space == APP {
         return packet::protect_short(
-            aead,
-            &keys,
+            keys,
             &sender.remote_cid,
             pn,
             4,
@@ -166,8 +164,7 @@ pub(super) fn forge_packet(sender: &mut Connection, space: usize, payload: &[u8]
         ptype::HANDSHAKE
     };
     packet::protect_long(
-        aead,
-        &keys,
+        keys,
         ptype_val,
         &sender.remote_cid,
         &sender.local_cid,

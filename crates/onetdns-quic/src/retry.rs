@@ -6,10 +6,10 @@
 
 use std::net::IpAddr;
 
+use onetdns_tls::aead::{aead_seal, Aead};
 use sha2::{Digest, Sha256};
 
 use crate::packet::{ptype, MAX_RETRY_TOKEN, VERSION_1};
-use crate::protect::Aead;
 
 /// Bump when the token format changes.
 const TOKEN_VERSION: u8 = 1;
@@ -152,7 +152,13 @@ pub fn build_retry(odcid: &[u8], client_scid: &[u8], retry_scid: &[u8], token: &
     aad.push(odcid.len() as u8);
     aad.extend_from_slice(odcid);
     aad.extend_from_slice(&packet);
-    let tag = Aead::Aes128Gcm.seal(&RETRY_INTEGRITY_KEY, &RETRY_INTEGRITY_NONCE, 0, &aad, &[]);
+    let tag = aead_seal(
+        Aead::Aes128Gcm,
+        &RETRY_INTEGRITY_KEY,
+        &RETRY_INTEGRITY_NONCE,
+        &aad,
+        &[],
+    );
     packet.extend_from_slice(&tag);
     packet
 }
@@ -168,7 +174,13 @@ pub(crate) fn verify_integrity(odcid: &[u8], packet: &[u8]) -> bool {
     aad.push(odcid.len() as u8);
     aad.extend_from_slice(odcid);
     aad.extend_from_slice(body);
-    let expected = Aead::Aes128Gcm.seal(&RETRY_INTEGRITY_KEY, &RETRY_INTEGRITY_NONCE, 0, &aad, &[]);
+    let expected = aead_seal(
+        Aead::Aes128Gcm,
+        &RETRY_INTEGRITY_KEY,
+        &RETRY_INTEGRITY_NONCE,
+        &aad,
+        &[],
+    );
     ct_eq(tag, &expected)
 }
 

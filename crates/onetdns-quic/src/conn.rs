@@ -25,9 +25,9 @@ use onetdns_tls::{ClientConfig, ServerConfig};
 
 use crate::frame::Frame;
 use crate::params::TransportParams;
-use crate::protect::Aead;
-use crate::PacketKeys;
+use crate::protect::PacketKeys;
 use cid::PeerCid;
+use keys::KeyUpdate;
 use limits::{normalize_local_transport_params, MAX_DATAGRAM};
 use reassembly::Reasm;
 use recovery::SentPacket;
@@ -45,8 +45,8 @@ pub enum Role {
 
 #[derive(Default)]
 struct SpaceState {
-    send_keys: Option<(Aead, PacketKeys)>,
-    recv_keys: Option<(Aead, PacketKeys)>,
+    send_keys: Option<PacketKeys>,
+    recv_keys: Option<PacketKeys>,
     next_pn: u64,
     largest_recv: Option<u64>,
     /// Bits for packets received just below largest_recv.
@@ -234,9 +234,8 @@ pub struct Connection {
     /// Packets sent before it do not shrink the window again.
     recovery_start_ms: Option<u64>,
 
-    app_send_secret: Vec<u8>,
-    app_recv_secret: Vec<u8>,
-    app_suite: u16,
+    /// None until 1-RTT keys are installed.
+    key_update: Option<KeyUpdate>,
 
     send_key_phase: bool,
     recv_key_phase: bool,
@@ -256,9 +255,9 @@ pub struct Connection {
 
     path_validated: bool,
 
-    early_send_keys: Option<(Aead, PacketKeys)>,
+    early_send_keys: Option<PacketKeys>,
 
-    early_recv_keys: Option<(Aead, PacketKeys)>,
+    early_recv_keys: Option<PacketKeys>,
 
     out_frames_early: Vec<Frame>,
 
@@ -266,14 +265,6 @@ pub struct Connection {
     early_backup: Vec<Frame>,
 
     early_sent: bool,
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.app_send_secret.zeroize();
-        self.app_recv_secret.zeroize();
-    }
 }
 
 impl Connection {
@@ -353,9 +344,7 @@ impl Connection {
             ssthresh: u64::MAX,
             bytes_in_flight: 0,
             recovery_start_ms: None,
-            app_send_secret: Vec::new(),
-            app_recv_secret: Vec::new(),
-            app_suite: 0,
+            key_update: None,
             send_key_phase: false,
             recv_key_phase: false,
             key_update_allowed: false,
@@ -468,9 +457,7 @@ impl Connection {
             ssthresh: u64::MAX,
             bytes_in_flight: 0,
             recovery_start_ms: None,
-            app_send_secret: Vec::new(),
-            app_recv_secret: Vec::new(),
-            app_suite: 0,
+            key_update: None,
             send_key_phase: false,
             recv_key_phase: false,
             key_update_allowed: false,

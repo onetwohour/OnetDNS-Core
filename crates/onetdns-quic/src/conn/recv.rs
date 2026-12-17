@@ -114,16 +114,16 @@ impl Connection {
                     }
                 }
                 let keys = if ptype_val == ptype::ZERO_RTT {
-                    self.early_recv_keys.clone()
+                    self.early_recv_keys.as_ref()
                 } else {
-                    self.spaces[space].recv_keys.clone()
+                    self.spaces[space].recv_keys.as_ref()
                 };
                 let Some(keys) = keys else {
                     pos += packet_len;
                     continue;
                 };
                 let largest = self.spaces[space].largest_recv.unwrap_or(0);
-                let Some(lp) = packet::unprotect_long(keys.0, &keys.1, rest, largest) else {
+                let Some(lp) = packet::unprotect_long(keys, rest, largest) else {
                     self.note_diagnostic(QuicDiagnostic::LongPacketProtection);
                     pos += packet_len;
                     continue;
@@ -137,8 +137,8 @@ impl Connection {
                     // packet redirect this side's traffic.
                     match &self.peer_initial_scid {
                         None => {
-                            self.remote_cid = lp.scid.clone();
-                            self.peer_initial_scid = Some(lp.scid.clone());
+                            self.remote_cid = lp.scid.to_vec();
+                            self.peer_initial_scid = Some(lp.scid.to_vec());
                         }
                         Some(first) if *first != lp.scid => continue,
                         Some(_) => {}
