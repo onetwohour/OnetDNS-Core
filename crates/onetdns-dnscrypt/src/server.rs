@@ -298,13 +298,14 @@ mod tests {
         }
         query.extend_from_slice(&[0, 0, 16, 0, 1]);
 
-        let client = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-        client
-            .set_read_timeout(Some(std::time::Duration::from_millis(700)))
-            .unwrap();
-        client.send_to(&query, addr).unwrap();
+        // Connected, so a datagram another test's server sends to a port this socket took over is
+        // not taken for an answer.
+        let client = onetdns_core::udp::connect(addr).unwrap();
+        client.send(&query).unwrap();
+        let wait = onetdns_core::udp::RecvWait::new(std::time::Duration::from_millis(700));
+        wait.install(&client).unwrap();
         let mut buf = [0u8; 4096];
-        let answered = client.recv_from(&mut buf).is_ok();
+        let answered = wait.recv(&client, &mut buf).is_ok();
         stop.store(true, Ordering::Release);
         let _ = thread.join();
         answered

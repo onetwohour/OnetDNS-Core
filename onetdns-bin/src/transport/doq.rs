@@ -355,7 +355,7 @@ mod tests {
         }
     }
 
-    /// Whether anything at all comes back to a first packet within `wait`.
+    /// Whether the listener sends anything at all back to a first packet within `wait`.
     fn first_packet_answered(acl: IpAcl, wait: Duration) -> bool {
         let listener = serve_doq(
             onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap(),
@@ -383,14 +383,17 @@ mod tests {
             TransportParams::server_defaults(),
         )
         .unwrap();
-        let sock = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
-        sock.set_read_timeout(Some(wait)).unwrap();
+        // Connected, so a datagram another test's server sends to a port this socket took over is
+        // not taken for an answer.
+        let sock = onetdns_core::udp::connect(listener.addr()).unwrap();
         let initial = client
             .next_datagram()
             .expect("클라이언트가 첫 패킷을 만들지 않았습니다");
-        sock.send_to(&initial, listener.addr()).unwrap();
+        sock.send(&initial).unwrap();
+        let wait = RecvWait::new(wait);
+        wait.install(&sock).unwrap();
         let mut buf = [0u8; 2048];
-        sock.recv_from(&mut buf).is_ok()
+        wait.recv(&sock, &mut buf).is_ok()
     }
 
     #[test]

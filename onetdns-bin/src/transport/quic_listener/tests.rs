@@ -543,16 +543,30 @@ fn restarted_listener_resets_a_connection_it_does_not_have() {
     );
 }
 
-/// `None` after 5 s.
-fn next_datagram_on(socket: &UdpSocket) -> Option<Vec<u8>> {
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+/// The next datagram `sender` sends to `socket` within `wait`. Others are skipped: another test's
+/// server may still send to a port this socket took over.
+fn datagram_from(socket: &UdpSocket, sender: &UdpSocket, wait: Duration) -> Option<Vec<u8>> {
+    let sender = sender.local_addr().unwrap();
+    let until = Instant::now() + wait;
     let mut buf = [0u8; 2048];
-    socket
-        .recv_from(&mut buf)
-        .ok()
-        .map(|(n, _)| buf[..n].to_vec())
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let wait = RecvWait::new(left);
+        wait.install(socket).unwrap();
+        match wait.recv_from(socket, &mut buf) {
+            Ok((n, from)) if from == sender => return Some(buf[..n].to_vec()),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// `None` after 5 s.
+fn next_datagram_on(socket: &UdpSocket, sender: &UdpSocket) -> Option<Vec<u8>> {
+    datagram_from(socket, sender, Duration::from_secs(5))
 }
 
 #[test]
@@ -569,7 +583,8 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
     );
 
     listener.table.drive_timeouts(&listener.socket, 0);
-    let close = next_datagram_on(&client_socket).expect("과부하를 알리지 않았습니다");
+    let close =
+        next_datagram_on(&client_socket, &listener.socket).expect("과부하를 알리지 않았습니다");
     let _ = client.recv_datagram(&close);
     assert_eq!(
         close_of(&client),
@@ -591,7 +606,7 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
     late.resize(100, 0);
     listener.on_datagram(&late, peer, &mut None);
     assert_eq!(
-        next_datagram_on(&client_socket),
+        next_datagram_on(&client_socket, &listener.socket),
         Some(close),
         "늦게 온 패킷에 종료를 다시 알리지 않았습니다"
     );
@@ -605,12 +620,8 @@ fn memory_budget_overrun_keeps_only_the_closing_period() {
 }
 
 /// On loopback anything sent arrives at once.
-fn stays_silent(socket: &UdpSocket) -> bool {
-    socket
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    let mut buf = [0u8; 2048];
-    socket.recv_from(&mut buf).is_err()
+fn stays_silent(socket: &UdpSocket, sender: &UdpSocket) -> bool {
+    datagram_from(socket, sender, Duration::from_millis(300)).is_none()
 }
 
 #[test]
@@ -625,13 +636,13 @@ fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
     let mut listener = listener_with(Probe::default(), ConnTable::new());
     listener.on_datagram(&initial, peer, &mut None);
     assert!(
-        next_datagram_on(&client_socket).is_some(),
+        next_datagram_on(&client_socket, &listener.socket).is_some(),
         "대조군이 무효입니다. 버리지 않는 주소의 첫 패킷에 Retry 가 나가지 않았습니다"
     );
     listener.drops = Box::new(|source| source.is_loopback());
     listener.on_datagram(&initial, peer, &mut None);
     assert!(
-        stays_silent(&client_socket),
+        stays_silent(&client_socket, &listener.socket),
         "버리는 주소의 첫 패킷에 답했습니다"
     );
 
@@ -649,7 +660,7 @@ fn dropped_peer_gets_no_datagram_and_loses_its_connection() {
         listener.on_datagram(&datagram, peer, &mut None);
     }
     assert!(
-        stays_silent(&client_socket),
+        stays_silent(&client_socket, &listener.socket),
         "버리는 주소의 열린 연결에 답했습니다"
     );
     assert_eq!(
