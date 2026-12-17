@@ -6,6 +6,7 @@
 
 pub mod bhttp;
 pub mod client;
+pub mod fields;
 pub mod frame;
 pub mod hpack;
 pub mod huffman;
@@ -15,6 +16,7 @@ mod testutil;
 pub(crate) mod wire;
 
 pub use client::{H2Client, ObliviousMedia};
+pub use fields::Fields;
 pub use server::{
     serve_doh, serve_doh_h1, serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset,
     serve_shared_h1_with_deadline_reset, serve_shared_with_deadline_reset, DohAnswer,
@@ -62,6 +64,15 @@ pub(crate) fn token_byte(byte: u8) -> bool {
                 | b'|'
                 | b'~'
         )
+}
+
+/// Makes room for `len` bytes in a buffer kept from use to use. It doubles as `Vec` does, but not
+/// past `limit`, the most the buffer is ever asked to hold, so keeping it costs no more than that.
+pub(crate) fn reserve_within(buf: &mut Vec<u8>, len: usize, limit: usize) {
+    if len > buf.capacity() {
+        let grown = (2 * buf.capacity()).min(limit).max(len);
+        buf.reserve_exact(grown - buf.len());
+    }
 }
 
 pub(crate) fn valid_field_value(value: &[u8]) -> bool {

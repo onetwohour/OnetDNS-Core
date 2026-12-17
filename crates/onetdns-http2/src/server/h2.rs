@@ -1,6 +1,7 @@
 //! HTTP/2 connections (RFC 9113): the frame loop, flow control, stream and buffer limits, and
 //! graceful shutdown.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
@@ -14,13 +15,16 @@ use super::{
     AppResponse, DohAnswer, DohCacheControl, Media, StackStr, ALLOWED_METHODS, MAX_H2_RESPONSE,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
+use crate::fields::Fields;
 use crate::frame::{self, error_code, flags, frame_type, settings, FrameHeader, DEFAULT_MAX_FRAME};
 use crate::hpack::{self, Decoder};
-use crate::wire::{read_exact, read_frame, send_frame, strip_headers, strip_padding, Outgoing};
+use crate::wire::{
+    read_exact, read_frame_into, send_frame, strip_headers, strip_padding, Outgoing,
+};
 use crate::H2Error;
 
 struct StreamState {
-    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    headers: Fields,
     body: Vec<u8>,
     have_headers: bool,
     end_stream: bool,
@@ -33,12 +37,29 @@ struct StreamState {
 impl Default for StreamState {
     fn default() -> Self {
         Self {
-            headers: Vec::new(),
+            headers: Fields::default(),
             body: Vec::new(),
             have_headers: false,
             end_stream: false,
             recv_window: INITIAL_WINDOW,
             web: false,
+        }
+    }
+}
+
+impl StreamState {
+    /// A new stream's state in this one's buffers, so the new stream need not allocate them. A
+    /// body buffer larger than any DNS request held a web request, and is not kept.
+    fn reused(mut self) -> Self {
+        self.headers.clear();
+        self.body.clear();
+        if self.body.capacity() > MAX_H2_BODY {
+            self.body = Vec::new();
+        }
+        Self {
+            headers: self.headers,
+            body: self.body,
+            ..Self::default()
         }
     }
 }
@@ -221,6 +242,9 @@ struct Connection<'a, H> {
     web: Option<&'a dyn Web>,
     dec: Decoder,
     streams: HashMap<u32, StreamState>,
+    /// The next stream's state, in the buffers of the last finished stream. It also takes the
+    /// headers of a refused stream, which are decoded only to keep the HPACK table in step.
+    spare: StreamState,
     /// The header block CONTINUATION frames are extending, and its stream.
     cont_block: Vec<u8>,
     cont_stream: Option<u32>,
@@ -258,6 +282,7 @@ where
             web,
             dec: Decoder::new(4096),
             streams: HashMap::new(),
+            spare: StreamState::default(),
             cont_block: Vec::new(),
             cont_stream: None,
             last_client_stream: 0,
@@ -286,6 +311,7 @@ where
         R: FnMut(&mut S),
     {
         let mut peer_settings_seen = false;
+        let mut payload = Vec::new();
         loop {
             flush_pending(
                 out,
@@ -309,8 +335,8 @@ where
             }
 
             out.send()?;
-            let (h, payload) = match read_frame(out.stream()) {
-                Ok(v) => v,
+            let h = match read_frame_into(out.stream(), &mut payload) {
+                Ok(h) => h,
                 Err(H2Error::Closed) => return Ok(()),
                 Err(H2Error::Io) if draining.load(Ordering::Relaxed) => {
                     if !self.goaway_sent {
@@ -386,9 +412,8 @@ where
                 if h.stream_id == 0 || payload.len() != 4 {
                     return Err(H2Error::Protocol);
                 }
-                self.streams.remove(&h.stream_id);
+                self.close_stream(h.stream_id);
                 self.pending.remove(&h.stream_id);
-                self.send_stream_windows.remove(&h.stream_id);
                 if self.cont_stream == Some(h.stream_id) {
                     self.cont_stream = None;
                     self.cont_block.clear();
@@ -476,10 +501,9 @@ where
             // Decoded all the same: HPACK state belongs to the connection. A block that
             // continues is collected for a stream that is not kept, then dropped.
             if h.has_flag(flags::END_HEADERS) {
-                self.dec.decode(block).ok_or(H2Error::Protocol)?;
+                decode_unkept(&mut self.dec, block, &mut self.spare.headers)?;
             } else {
-                self.cont_block = block.to_vec();
-                self.cont_stream = Some(h.stream_id);
+                self.continue_block(h.stream_id, block);
             }
             send_rst_stream(stream, h.stream_id, error_code::REFUSED_STREAM)?;
             return Ok(ControlFlow::Continue(()));
@@ -491,14 +515,24 @@ where
         self.progressed = true;
         self.send_stream_windows
             .insert(h.stream_id, self.peer_initial_window);
-        self.streams.entry(h.stream_id).or_default().end_stream = h.has_flag(flags::END_STREAM);
+        let mut st = std::mem::take(&mut self.spare);
+        st.end_stream = h.has_flag(flags::END_STREAM);
         if !h.has_flag(flags::END_HEADERS) {
-            self.cont_block = block.to_vec();
-            self.cont_stream = Some(h.stream_id);
+            self.streams.insert(h.stream_id, st);
+            self.continue_block(h.stream_id, block);
             return Ok(ControlFlow::Continue(()));
         }
-        let headers = self.dec.decode(block).ok_or(H2Error::Protocol)?;
-        self.headers_complete(stream, h.stream_id, headers)
+        self.dec
+            .decode(block, &mut st.headers)
+            .ok_or(H2Error::Protocol)?;
+        self.streams.insert(h.stream_id, st);
+        self.headers_complete(stream, h.stream_id)
+    }
+
+    fn continue_block(&mut self, sid: u32, block: &[u8]) {
+        self.cont_block.clear();
+        self.cont_block.extend_from_slice(block);
+        self.cont_stream = Some(sid);
     }
 
     fn continuation<S: Write>(
@@ -517,45 +551,53 @@ where
         if !h.has_flag(flags::END_HEADERS) {
             return Ok(ControlFlow::Continue(()));
         }
-        let headers = self.dec.decode(&self.cont_block).ok_or(H2Error::Protocol)?;
         self.cont_stream = None;
+        let decoded = match self.streams.get_mut(&h.stream_id) {
+            Some(st) => self
+                .dec
+                .decode(&self.cont_block, &mut st.headers)
+                .ok_or(H2Error::Protocol),
+            None => decode_unkept(&mut self.dec, &self.cont_block, &mut self.spare.headers),
+        };
         self.cont_block.clear();
-        self.headers_complete(stream, h.stream_id, headers)
+        decoded?;
+        self.headers_complete(stream, h.stream_id)
     }
 
-    /// Takes a stream's decoded header block, and answers the request if its body is complete.
+    /// Checks a kept stream's decoded header list against the limits, and answers the request if
+    /// its body is complete.
     fn headers_complete<S: Write>(
         &mut self,
         stream: &mut S,
         sid: u32,
-        headers: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<ControlFlow<()>, H2Error> {
-        let header_size = header_list_size(&headers);
-        let buffered_headers = self
-            .streams
-            .iter()
-            .filter(|(stream_id, _)| **stream_id != sid)
-            .fold(0usize, |size, (_, stream)| {
-                size.saturating_add(header_list_size(&stream.headers))
-            });
-        if header_size > MAX_H2_HEADER_BLOCK
-            || buffered_headers.saturating_add(header_size) > MAX_H2_BUFFERED_HEADERS
-        {
-            self.streams.remove(&sid);
-            self.send_stream_windows.remove(&sid);
-            send_rst_stream(stream, sid, error_code::CANCEL)?;
-            return Ok(ControlFlow::Continue(()));
-        }
+        let buffered_headers = self.streams.values().fold(0usize, |size, stream| {
+            size.saturating_add(stream.headers.list_size())
+        });
         let Some(st) = self.streams.get_mut(&sid) else {
             return Ok(ControlFlow::Continue(()));
         };
-        st.web = self.web.is_some() && !h2_serves_dns(&headers, self.expected_path, self.ohttp);
-        st.headers = headers;
+        if st.headers.list_size() > MAX_H2_HEADER_BLOCK
+            || buffered_headers > MAX_H2_BUFFERED_HEADERS
+        {
+            self.close_stream(sid);
+            send_rst_stream(stream, sid, error_code::CANCEL)?;
+            return Ok(ControlFlow::Continue(()));
+        }
+        st.web = self.web.is_some() && !h2_serves_dns(&st.headers, self.expected_path, self.ohttp);
         st.have_headers = true;
         if !st.end_stream {
             return Ok(ControlFlow::Continue(()));
         }
         self.answer(stream, sid)
+    }
+
+    /// Forgets a stream that is still receiving, keeping its buffers for the next one.
+    fn close_stream(&mut self, sid: u32) {
+        if let Some(st) = self.streams.remove(&sid) {
+            self.spare = st.reused();
+        }
+        self.send_stream_windows.remove(&sid);
     }
 
     /// Buffers request body, gives the receive window back, and answers the request at its end.
@@ -602,9 +644,8 @@ where
         restore_receive_credit(stream, 0, flow, &mut self.recv_conn_window)?;
         restore_receive_credit(stream, h.stream_id, flow, &mut st.recv_window)?;
         if too_large {
-            self.streams.remove(&h.stream_id);
+            self.close_stream(h.stream_id);
             self.pending.remove(&h.stream_id);
-            self.send_stream_windows.remove(&h.stream_id);
             send_rst_stream(stream, h.stream_id, error_code::CANCEL)?;
             return Ok(ControlFlow::Continue(()));
         }
@@ -620,15 +661,16 @@ where
         let Some(st) = self.streams.remove(&sid) else {
             return Ok(ControlFlow::Continue(()));
         };
-        let Some(response) = process_request(
-            st,
+        let response = process_request(
+            &st,
             self.expected_path,
             &self.handler,
             self.oblivious,
             self.ohttp,
             self.web,
-        )?
-        else {
+        );
+        self.spare = st.reused();
+        let Some(response) = response? else {
             return Ok(ControlFlow::Break(()));
         };
         self.progressed = true;
@@ -822,18 +864,19 @@ fn flush_pending<S: Write>(
     Ok(())
 }
 
-/// Header list size as the protocol counts it, with 32 bytes of overhead per entry.
-fn header_list_size(headers: &[(Vec<u8>, Vec<u8>)]) -> usize {
-    headers
-        .iter()
-        .fold(0usize, |n, (k, v)| n.saturating_add(k.len() + v.len() + 32))
-}
-
 fn send_goaway<S: Write>(stream: &mut S, last_stream: u32, code: u32) -> Result<(), H2Error> {
     let mut payload = [0u8; 8];
     payload[..4].copy_from_slice(&(last_stream & 0x7fff_ffff).to_be_bytes());
     payload[4..].copy_from_slice(&code.to_be_bytes());
     send_frame(stream, frame_type::GOAWAY, 0, 0, &payload)
+}
+
+/// Decodes the block of a stream that is not kept into `scratch`, and leaves it empty. HPACK state
+/// belongs to the connection, so every block is decoded.
+fn decode_unkept(dec: &mut Decoder, block: &[u8], scratch: &mut Fields) -> Result<(), H2Error> {
+    let decoded = dec.decode(block, scratch);
+    scratch.clear();
+    decoded.ok_or(H2Error::Protocol)
 }
 
 /// A header block left undecoded leaves the HPACK table out of step with the client's, so RFC 9113
@@ -851,7 +894,7 @@ fn send_rst_stream<S: Write>(stream: &mut S, sid: u32, code: u32) -> Result<(), 
 /// GET decodes the base64url `dns` parameter; POST uses the body as is. `None` means the handler
 /// chose not to answer.
 fn process_request<H>(
-    st: StreamState,
+    st: &StreamState,
     expected_path: &str,
     handler: &H,
     oblivious: Option<&dyn Oblivious>,
@@ -902,8 +945,8 @@ where
         None => return Ok(Some(AppResponse::Status("404"))),
     };
     let query = match method {
-        b"POST" => Some(st.body),
-        b"GET" => get_dns_param(path),
+        b"POST" => Some(Cow::Borrowed(st.body.as_slice())),
+        b"GET" => get_dns_param(path).map(Cow::Owned),
         _ => None,
     };
     Ok(Some(match query {

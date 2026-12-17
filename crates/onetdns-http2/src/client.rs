@@ -2,8 +2,8 @@ use std::io::{Read, Write};
 
 use crate::frame::{error_code, flags, frame_type, settings, DEFAULT_MAX_FRAME};
 use crate::hpack::{self, Decoder};
-use crate::wire::{read_frame, send_frame, strip_headers, strip_padding, Outgoing};
-use crate::{valid_header_field, H2Error};
+use crate::wire::{read_frame_into, send_frame, strip_headers, strip_padding, Outgoing};
+use crate::{valid_header_field, Fields, H2Error};
 
 /// The largest DNS message.
 const MAX_DNS_RESPONSE: usize = u16::MAX as usize;
@@ -84,20 +84,18 @@ fn is_connection_specific(name: &[u8]) -> bool {
 /// protocol error.
 ///
 /// `None` means a rule was broken; the caller treats it as a protocol error.
-fn response_metadata(
-    headers: &[(Vec<u8>, Vec<u8>)],
-    payload: Payload,
-) -> Option<(u16, Option<usize>)> {
+fn response_metadata(headers: &Fields, payload: Payload) -> Option<(u16, Option<usize>)> {
     let mut status = None;
     let mut content_length = None;
     let mut content_types = 0usize;
     let mut expected_type = false;
     let mut regular_seen = false;
-    let mut header_size = 0usize;
 
-    for (name, value) in headers {
-        header_size = header_size.checked_add(name.len() + value.len() + 32)?;
-        if header_size > MAX_RESPONSE_HEADERS || !valid_header_field(name, value) {
+    if headers.list_size() > MAX_RESPONSE_HEADERS {
+        return None;
+    }
+    for (name, value) in headers.iter() {
+        if !valid_header_field(name, value) {
             return None;
         }
         if name.starts_with(b":") {
@@ -150,15 +148,13 @@ fn response_metadata(
 
 /// Trailers may not carry pseudo-headers or connection-specific fields, and the advertised header
 /// list cap applies to them too. Their values are never used to interpret the DNS response.
-fn valid_trailer_section(fields: &[(Vec<u8>, Vec<u8>)]) -> bool {
-    let mut size = 0usize;
-    fields.iter().all(|(name, value)| {
-        size = size.saturating_add(name.len() + value.len() + 32);
-        size <= MAX_RESPONSE_HEADERS
-            && valid_header_field(name, value)
-            && !name.starts_with(b":")
-            && !is_connection_specific(name)
-    })
+fn valid_trailer_section(fields: &Fields) -> bool {
+    fields.list_size() <= MAX_RESPONSE_HEADERS
+        && fields.iter().all(|(name, value)| {
+            valid_header_field(name, value)
+                && !name.starts_with(b":")
+                && !is_connection_specific(name)
+        })
 }
 
 /// A body that differs from the announced length is a protocol error.
@@ -186,6 +182,11 @@ pub struct H2Client<S> {
     /// Streams reset without reading the body. Frames the server sent before it saw the reset are
     /// dropped while the stream is listed.
     cancelled: Vec<u32>,
+
+    /// The last frame read and the last header block decoded, kept so reading a response allocates
+    /// neither.
+    frame: Vec<u8>,
+    fields: Fields,
 }
 
 impl<S: Read + Write> H2Client<S> {
@@ -210,6 +211,8 @@ impl<S: Read + Write> H2Client<S> {
             next_id: 1,
             peer_settings_seen: false,
             cancelled: Vec::new(),
+            frame: Vec::new(),
+            fields: Fields::default(),
         })
     }
 
@@ -406,7 +409,8 @@ impl<S: Read + Write> H2Client<S> {
         let mut on_alive = Some(on_alive);
         loop {
             self.out.send()?;
-            let (h, payload) = read_frame(self.out.stream())?;
+            let h = read_frame_into(self.out.stream(), &mut self.frame)?;
+            let payload = self.frame.as_slice();
 
             let fresh = (h.stream_id == sid
                 && matches!(h.frame_type, frame_type::HEADERS | frame_type::DATA))
@@ -454,7 +458,7 @@ impl<S: Read + Write> H2Client<S> {
                     if h.stream_id != 0 || payload.len() != 8 {
                         return Err(H2Error::Protocol);
                     }
-                    send_frame(&mut self.out, frame_type::PING, flags::ACK, 0, &payload)?;
+                    send_frame(&mut self.out, frame_type::PING, flags::ACK, 0, payload)?;
                 }
                 frame_type::PING if h.stream_id != 0 || payload.len() != 8 => {
                     return Err(H2Error::Protocol)
@@ -505,19 +509,21 @@ impl<S: Read + Write> H2Client<S> {
                     if !h.has_flag(flags::END_HEADERS) {
                         return Err(H2Error::Protocol);
                     }
-                    let blk = strip_headers(&payload, h.flags)?;
-                    let hs = self.dec.decode(blk).ok_or(H2Error::Protocol)?;
+                    let blk = strip_headers(payload, h.flags)?;
+                    self.dec
+                        .decode(blk, &mut self.fields)
+                        .ok_or(H2Error::Protocol)?;
                     let end_stream = h.has_flag(flags::END_STREAM);
                     if final_seen {
                         // HEADERS after the final response are trailers, and trailers end the
                         // stream.
-                        if !end_stream || !valid_trailer_section(&hs) {
+                        if !end_stream || !valid_trailer_section(&self.fields) {
                             return Err(H2Error::Protocol);
                         }
                         return complete_body(body, content_length);
                     }
                     let (status, length) =
-                        response_metadata(&hs, expected).ok_or(H2Error::Protocol)?;
+                        response_metadata(&self.fields, expected).ok_or(H2Error::Protocol)?;
                     match status {
                         // An interim response only delays the final one: it has no body and does
                         // not end the stream.
@@ -544,7 +550,7 @@ impl<S: Read + Write> H2Client<S> {
                     if !final_seen {
                         return Err(H2Error::Protocol);
                     }
-                    let data = strip_padding(&payload, h.flags)?;
+                    let data = strip_padding(payload, h.flags)?;
                     if body.len().saturating_add(data.len()) > expected.max_body {
                         return Err(H2Error::Protocol);
                     }
@@ -570,8 +576,10 @@ impl<S: Read + Write> H2Client<S> {
                     if !h.has_flag(flags::END_HEADERS) {
                         return Err(H2Error::Protocol);
                     }
-                    let blk = strip_headers(&payload, h.flags)?;
-                    self.dec.decode(blk).ok_or(H2Error::Protocol)?;
+                    let blk = strip_headers(payload, h.flags)?;
+                    self.dec
+                        .decode(blk, &mut self.fields)
+                        .ok_or(H2Error::Protocol)?;
                 }
                 frame_type::HEADERS
                 | frame_type::DATA
@@ -589,14 +597,12 @@ mod tests {
     use crate::frame::{FrameHeader, FRAME_HEADER_LEN};
     use crate::serve_doh;
     use crate::testutil::{deadline_accept, deadline_connect};
+    use crate::wire::read_frame;
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 
-    fn owned_headers(headers: &[(&[u8], &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
-        headers
-            .iter()
-            .map(|(name, value)| (name.to_vec(), value.to_vec()))
-            .collect()
+    fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
+        headers.iter().copied().collect()
     }
 
     #[test]
@@ -727,7 +733,7 @@ mod tests {
             (&b"te"[..], &b"trailers"[..]),
         ] {
             let mut headers = owned_headers(&valid);
-            headers.push((name.to_vec(), value.to_vec()));
+            headers.push(name, value);
             assert!(
                 response_metadata(&headers, DNS).is_none(),
                 "{name:?}: {value:?}"
@@ -735,7 +741,7 @@ mod tests {
         }
 
         let mut bad_length = owned_headers(&valid);
-        bad_length.push((b"content-length".to_vec(), b"+3".to_vec()));
+        bad_length.push(b"content-length", b"+3");
         assert!(response_metadata(&bad_length, DNS).is_none());
     }
 

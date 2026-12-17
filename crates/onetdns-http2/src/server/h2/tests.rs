@@ -10,7 +10,7 @@ use crate::server::testing::{
     spawn_shared,
 };
 use crate::testutil::{deadline_accept, deadline_connect};
-use crate::wire::header;
+use crate::wire::read_frame;
 
 fn h2_client_doh(addr: std::net::SocketAddr, dns_query: &[u8], use_get: bool) -> Vec<u8> {
     let mut c = deadline_connect(addr);
@@ -60,8 +60,8 @@ fn h2_client_doh(addr: std::net::SocketAddr, dns_query: &[u8], use_get: bool) ->
         match h.frame_type {
             frame_type::HEADERS => {
                 let blk = strip_headers(&payload, h.flags).unwrap();
-                let hs = dec.decode(blk).unwrap();
-                if header(&hs, b":status") == Some(b"200") {
+                let hs = dec.decoded(blk).unwrap();
+                if hs.get(b":status") == Some(b"200") {
                     got_status_ok = true;
                 }
                 if h.has_flag(flags::END_STREAM) {
@@ -660,6 +660,30 @@ fn stream_reset_for_late_data_drops_its_pending_answer() {
 }
 
 #[test]
+/// The next stream gets the buffers of the last one closed, and must get them empty.
+fn a_reset_streams_partial_body_does_not_reach_the_next_request() {
+    let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
+    let mut client = h2_connect(addr);
+    open_stream(&mut client, 1, &doh_post_header_block());
+    send_frame(&mut client, frame_type::DATA, 0, 1, b"stale").unwrap();
+    send_frame(
+        &mut client,
+        frame_type::RST_STREAM,
+        0,
+        1,
+        &error_code::CANCEL.to_be_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        h2_exchange_on(&mut client, 3, QUERY),
+        QUERY,
+        "끊긴 스트림의 본문이 다음 요청에 섞였습니다"
+    );
+    drop(client);
+    let _ = server.join().unwrap();
+}
+
+#[test]
 fn data_on_a_stream_never_opened_ends_the_connection() {
     for sid in [1, 2] {
         let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
@@ -855,10 +879,10 @@ fn bulky_header_block(insert: bool) -> Vec<u8> {
 fn buffered_header_lists_are_connection_bounded() {
     let (addr, server) = spawn_server(|query, _| answer(query.to_vec()));
     let mut client = h2_connect(addr);
-    let decoded = Decoder::new(4096)
-        .decode(&bulky_header_block(true))
-        .unwrap();
-    let per_stream = header_list_size(&decoded);
+    let per_stream = Decoder::new(4096)
+        .decoded(&bulky_header_block(true))
+        .unwrap()
+        .list_size();
     assert!(
         per_stream <= MAX_H2_HEADER_BLOCK,
         "대조군이 무효입니다. 스트림 하나의 헤더가 이미 상한을 넘습니다"
@@ -915,11 +939,10 @@ fn doh_body_rejections_are_client_errors_not_server_errors() {
     let mut wire = std::io::Cursor::new(output);
     let (frame_header, payload) = read_frame(&mut wire).unwrap();
     let block = strip_headers(&payload, frame_header.flags).unwrap();
-    let decoded = Decoder::new(4096).decode(block).unwrap();
-    assert!(
-        decoded
-            .iter()
-            .any(|(name, value)| name == b":status" && value == b"400"),
+    let decoded = Decoder::new(4096).decoded(block).unwrap();
+    assert_eq!(
+        decoded.get(b":status"),
+        Some(b"400".as_slice()),
         "HTTP/2 경로가 다른 상태를 냈습니다"
     );
 }
@@ -991,7 +1014,6 @@ fn doh_responses_declare_their_freshness() {
         let (frame_header, payload) = read_frame(&mut wire).unwrap();
         assert_eq!(frame_header.frame_type, frame_type::HEADERS);
         let block = strip_headers(&payload, frame_header.flags).unwrap();
-        let decoded = Decoder::new(4096).decode(block).unwrap();
         let expected: [(&[u8], &[u8]); 4] = [
             (b":status", b"200"),
             (b"content-type", b"application/dns-message"),
@@ -999,8 +1021,8 @@ fn doh_responses_declare_their_freshness() {
             (b"content-length", b"3"),
         ];
         assert_eq!(
-            decoded,
-            expected.map(|(name, value)| (name.to_vec(), value.to_vec())),
+            Decoder::new(4096).decoded(block).unwrap(),
+            expected.into_iter().collect(),
             "HTTP/2 응답이 공유 캐시를 막고 신선도와 길이를 알려야 합니다"
         );
     }

@@ -104,24 +104,21 @@ fn doh_headers_reject_duplicates_bad_order_and_body_length_mismatch() {
         (&b"te"[..], &b"gzip"[..]),
     ] {
         let mut headers = owned_headers(&valid);
-        headers.push((name.to_vec(), value.to_vec()));
+        headers.push(name, value);
         assert!(
             valid_doh_request_headers(&headers, 3).is_err(),
             "{name:?}: {value:?}"
         );
     }
 
-    let mut bad_length = owned_headers(&valid);
-    bad_length
-        .iter_mut()
-        .find(|(name, _)| name == b"content-length")
-        .unwrap()
-        .1 = b"+3".to_vec();
-    assert!(valid_doh_request_headers(&bad_length, 3).is_err());
+    let mut bad_length = valid;
+    bad_length[5].1 = &b"+3"[..];
+    assert!(valid_doh_request_headers(&owned_headers(&bad_length), 3).is_err());
 
     let mut matching_host = owned_headers(&valid);
-    matching_host.push((b"host".to_vec(), b"dns.test".to_vec()));
+    matching_host.push(b"host", b"dns.test");
     assert!(valid_doh_request_headers(&matching_host, 3).is_ok());
-    matching_host.last_mut().unwrap().1 = b"other.test".to_vec();
-    assert!(valid_doh_request_headers(&matching_host, 3).is_err());
+    let mut other_host = owned_headers(&valid);
+    other_host.push(b"host", b"other.test");
+    assert!(valid_doh_request_headers(&other_host, 3).is_err());
 }

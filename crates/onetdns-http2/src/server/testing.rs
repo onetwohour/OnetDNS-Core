@@ -9,8 +9,8 @@ use crate::frame::{self, flags, frame_type};
 use crate::hpack::{self, Decoder};
 use crate::server::{serve_shared_with_deadline_reset, DohAnswer, Web};
 use crate::testutil::{deadline_accept, deadline_connect};
-use crate::wire::{header, read_frame, send_frame, strip_headers, strip_padding};
-use crate::H2Error;
+use crate::wire::{read_frame, send_frame, strip_headers, strip_padding};
+use crate::{Fields, H2Error};
 
 pub(super) fn base64url_encode(data: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -36,11 +36,8 @@ pub(super) fn answer(body: Vec<u8>) -> Result<Option<DohAnswer>, &'static str> {
     Ok(Some(DohAnswer { body, max_age: 0 }))
 }
 
-pub(super) fn owned_headers(headers: &[(&[u8], &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
-    headers
-        .iter()
-        .map(|(name, value)| (name.to_vec(), value.to_vec()))
-        .collect()
+pub(super) fn owned_headers(headers: &[(&[u8], &[u8])]) -> Fields {
+    headers.iter().copied().collect()
 }
 
 pub(super) fn doh_post_header_block() -> Vec<u8> {
@@ -86,7 +83,7 @@ pub(super) fn h2_exchange_on(client: &mut TcpStream, sid: u32, query: &[u8]) -> 
         match h.frame_type {
             frame_type::HEADERS if h.stream_id == sid => {
                 let block = strip_headers(&payload, h.flags).unwrap();
-                if header(&dec.decode(block).unwrap(), b":status") == Some(b"200") {
+                if dec.decoded(block).unwrap().get(b":status") == Some(b"200") {
                     ok = true;
                 }
             }
@@ -215,16 +212,13 @@ pub(super) fn get_block(path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// The decoded response headers of `sid`.
-pub(super) fn response_headers(
-    frames: &[(frame::FrameHeader, Vec<u8>)],
-    sid: u32,
-) -> Vec<(Vec<u8>, Vec<u8>)> {
+pub(super) fn response_headers(frames: &[(frame::FrameHeader, Vec<u8>)], sid: u32) -> Fields {
     let mut dec = Decoder::new(4096);
-    let mut found = Vec::new();
+    let mut found = Fields::default();
     for (h, payload) in frames {
         if h.frame_type == frame_type::HEADERS {
             let block = dec
-                .decode(strip_headers(payload, h.flags).unwrap())
+                .decoded(strip_headers(payload, h.flags).unwrap())
                 .unwrap();
             if h.stream_id == sid {
                 found = block;

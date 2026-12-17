@@ -7,7 +7,7 @@ use super::headers::request_head;
 use super::oblivious::{ObliviousHttp, ODOH_CONFIGS_PATH, OHTTP_GATEWAY_PATH};
 use super::target::{get_dns_param, match_doh_path};
 use super::{find_sub, HttpReply, Media, STATUS_BAD_REQUEST};
-use crate::{token_byte, valid_header_field};
+use crate::{token_byte, valid_header_field, Fields};
 
 /// A web server sharing a DoH listener. It gets non-DNS requests as HTTP/1.1; its HTTP/1.1
 /// response is sent in the client's protocol.
@@ -45,23 +45,17 @@ pub(super) fn serves_dns(
 
 /// `serves_dns` for HTTP/2 headers. No `:path` means malformed; the DoH checks reject it.
 pub(super) fn h2_serves_dns(
-    headers: &[(Vec<u8>, Vec<u8>)],
+    headers: &Fields,
     expected_path: &str,
     ohttp: Option<&dyn ObliviousHttp>,
 ) -> bool {
-    let field = |wanted: &[u8]| {
-        headers
-            .iter()
-            .find(|(name, _)| name == wanted)
-            .map(|(_, value)| value.as_slice())
-    };
-    let Some(path) = field(b":path") else {
+    let Some(path) = headers.get(b":path") else {
         return true;
     };
     serves_dns(
-        field(b":method").unwrap_or_default(),
+        headers.get(b":method").unwrap_or_default(),
         path,
-        field(b"content-type").map(Media::of),
+        headers.get(b"content-type").map(Media::of),
         expected_path,
         ohttp,
     )
@@ -70,7 +64,7 @@ pub(super) fn h2_serves_dns(
 /// Converts an HTTP/2 request to HTTP/1.1. Cookies are joined with "; " (RFC 9113). Method and
 /// path go into the request line, so spaces and control bytes are rejected.
 pub(super) fn web_request(
-    headers: &[(Vec<u8>, Vec<u8>)],
+    headers: &Fields,
     body: &[u8],
     max_body: usize,
 ) -> Result<Vec<u8>, &'static str> {
@@ -97,7 +91,7 @@ pub(super) fn web_request(
     out.extend_from_slice(b"\r\n");
     let mut cookie = Vec::new();
     for (name, value) in headers.iter().filter(|(name, _)| !name.starts_with(b":")) {
-        match name.as_slice() {
+        match name {
             b"host" | b"content-length" | b"te" => {}
             b"cookie" => {
                 if !cookie.is_empty() {
@@ -106,7 +100,7 @@ pub(super) fn web_request(
                 cookie.extend_from_slice(value);
             }
             _ => {
-                for part in [name.as_slice(), b": ", value, b"\r\n"] {
+                for part in [name, b": ", value, b"\r\n"] {
                     out.extend_from_slice(part);
                 }
             }

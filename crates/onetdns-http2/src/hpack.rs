@@ -4,7 +4,8 @@
 
 use std::collections::VecDeque;
 
-use crate::huffman;
+use crate::fields::{Coded, Fields};
+use crate::{huffman, reserve_within};
 
 /// HPACK allows compression bombs: a few bytes that keep referencing a dynamic table entry build a
 /// huge header list, so the decoded total itself is capped.
@@ -125,18 +126,18 @@ pub fn encode_int(out: &mut Vec<u8>, value: u64, prefix_bits: u8, first_high: u8
     out.push(v as u8);
 }
 
-/// A set high bit means Huffman encoding.
-fn decode_string(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let huff = buf.first()? & 0x80 != 0;
+/// A string and the bytes it took. A set high bit means Huffman encoding.
+fn read_string(buf: &[u8]) -> Option<(Coded<'_>, usize)> {
+    let huffman = buf.first()? & 0x80 != 0;
     let (len, n) = decode_int(buf, 7)?;
     let end = n.checked_add(usize::try_from(len).ok()?)?;
     let raw = buf.get(n..end)?;
-    let s = if huff {
-        huffman::decode(raw)?
+    let string = if huffman {
+        Coded::Huffman(raw)
     } else {
-        raw.to_vec()
+        Coded::Plain(raw)
     };
-    Some((s, end))
+    Some((string, end))
 }
 
 /// Huffman is used only when it comes out shorter.
@@ -156,7 +157,14 @@ fn encode_string(out: &mut Vec<u8>, s: &[u8], use_huffman: bool) {
 /// Keeps the dynamic table for the whole connection. `max_size <= allowed_max_size`, so the peer
 /// cannot grow the table past what this side advertised.
 pub struct Decoder {
-    dynamic: VecDeque<(Vec<u8>, Vec<u8>)>,
+    /// The dynamic table's entries back to back, oldest first, each a name then a value. They fit
+    /// the advertised size, so the buffer never grows past it.
+    bytes: Vec<u8>,
+    /// Where the oldest entry starts in `bytes`; eviction moves it forward.
+    head: usize,
+    /// Where each entry's name and value end in `bytes`, newest first as indexes count.
+    ends: VecDeque<(usize, usize)>,
+    /// The table size as the protocol counts it.
     size: usize,
     /// Current limit, set by table size updates.
     max_size: usize,
@@ -164,16 +172,19 @@ pub struct Decoder {
     allowed_max_size: usize,
 }
 
-/// The 32 is the per-entry overhead the protocol defines.
-fn entry_size(n: &[u8], v: &[u8]) -> usize {
-    n.len() + v.len() + 32
+/// The size the table counts for an entry of `len` name and value bytes; 32 is the per-entry
+/// overhead the protocol defines.
+fn entry_size(len: usize) -> usize {
+    len + 32
 }
 
 impl Decoder {
     /// `max_size` is the table size advertised to the peer.
     pub fn new(max_size: usize) -> Self {
         Decoder {
-            dynamic: VecDeque::new(),
+            bytes: Vec::new(),
+            head: 0,
+            ends: VecDeque::new(),
             size: 0,
             max_size,
             allowed_max_size: max_size,
@@ -181,35 +192,59 @@ impl Decoder {
     }
 
     /// Static entries come first, then dynamic ones, newest first. Index 0 is invalid.
-    fn lookup(&self, index: u64) -> Option<(Vec<u8>, Vec<u8>)> {
-        if index == 0 {
-            return None;
+    fn lookup(&self, index: u64) -> Option<(&[u8], &[u8])> {
+        let i = usize::try_from(index).ok()?.checked_sub(1)?;
+        if let Some((name, value)) = STATIC.get(i) {
+            return Some((name.as_bytes(), value.as_bytes()));
         }
-        let i = usize::try_from(index).ok()?;
-        if i <= STATIC.len() {
-            let (n, v) = STATIC[i - 1];
-            Some((n.as_bytes().to_vec(), v.as_bytes().to_vec()))
-        } else {
-            self.dynamic.get(i - STATIC.len() - 1).cloned()
-        }
+        let newer = i - STATIC.len();
+        let &(name_end, value_end) = self.ends.get(newer)?;
+        let start = self.ends.get(newer + 1).map_or(self.head, |&(_, end)| end);
+        Some((
+            &self.bytes[start..name_end],
+            &self.bytes[name_end..value_end],
+        ))
     }
 
-    /// Inserts at the front of the dynamic table, evicting the oldest entries on overflow.
-    fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
-        let es = entry_size(&name, &value);
-        self.dynamic.push_front((name, value));
-        self.size += es;
-        self.evict();
+    /// Evicts the oldest entries until the new one fits, then adds it as the newest. An entry
+    /// larger than the whole table empties it and is not added.
+    fn insert(&mut self, name: &[u8], value: &[u8]) {
+        let len = name.len() + value.len();
+        self.evict(self.max_size.saturating_sub(entry_size(len)));
+        if entry_size(len) > self.max_size {
+            return;
+        }
+        if self.bytes.len() + len > self.allowed_max_size {
+            self.compact();
+        }
+        let end = self.bytes.len() + len;
+        reserve_within(&mut self.bytes, end, self.allowed_max_size);
+        self.bytes.extend_from_slice(name);
+        let name_end = self.bytes.len();
+        self.bytes.extend_from_slice(value);
+        self.ends.push_front((name_end, self.bytes.len()));
+        self.size += entry_size(len);
     }
 
-    fn evict(&mut self) {
-        while self.size > self.max_size {
-            if let Some((n, v)) = self.dynamic.pop_back() {
-                self.size -= entry_size(&n, &v);
-            } else {
+    /// Evicts the oldest entries until the table size is at most `size`.
+    fn evict(&mut self, size: usize) {
+        while self.size > size {
+            let Some((_, end)) = self.ends.pop_back() else {
                 break;
-            }
+            };
+            self.size -= entry_size(end - self.head);
+            self.head = end;
         }
+    }
+
+    /// Moves the entries to the start of the buffer, over the evicted bytes before them.
+    fn compact(&mut self) {
+        self.bytes.drain(..self.head);
+        for (name_end, value_end) in &mut self.ends {
+            *name_end -= self.head;
+            *value_end -= self.head;
+        }
+        self.head = 0;
     }
 
     /// Refuses a size above the advertised limit; accepting it would let the peer decide this
@@ -219,37 +254,31 @@ impl Decoder {
             return false;
         }
         self.max_size = m;
-        self.evict();
+        self.evict(m);
         true
     }
 
-    /// Stops at the cap on total decoded size, which defends against compression bombs. Table size
-    /// updates are allowed only at the start of a block; elsewhere, implementations would disagree
-    /// on the table state and later headers would desync.
+    /// Replaces `out` with the header list in `buf`. Stops at the cap on total decoded size, which
+    /// defends against compression bombs. Table size updates are allowed only at the start of a
+    /// block; elsewhere, implementations would disagree on the table state and later headers would
+    /// desync.
     ///
     /// `None` on any violation; the caller treats it as a connection error.
-    pub fn decode(&mut self, mut buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
-        let mut decoded_size = 0usize;
+    pub fn decode(&mut self, mut buf: &[u8], out: &mut Fields) -> Option<()> {
+        out.clear();
         let mut size_updates = 0u8;
         let mut first_size_update = None;
-        let mut account = |name: &[u8], value: &[u8]| -> Option<()> {
-            decoded_size = decoded_size.checked_add(name.len() + value.len() + 32)?;
-            (decoded_size <= MAX_DECODED_HEADER_LIST).then_some(())
-        };
         while let Some(&first) = buf.first() {
-            if first & 0x80 != 0 {
-                let (idx, n) = decode_int(buf, 7)?;
-                let (name, value) = self.lookup(idx)?;
-                account(&name, &value)?;
-                out.push((name, value));
-                buf = &buf[n..];
+            let consumed = if first & 0x80 != 0 {
+                let (index, n) = decode_int(buf, 7)?;
+                let (name, value) = self.lookup(index)?;
+                out.push(name, value);
+                n
             } else if first & 0x40 != 0 {
-                let (name, value, consumed) = self.read_literal(buf, 6)?;
-                account(&name, &value)?;
-                self.insert(name.clone(), value.clone());
-                out.push((name, value));
-                buf = &buf[consumed..];
+                let consumed = self.read_literal(buf, 6, out)?;
+                let (name, value) = out.last()?;
+                self.insert(name, value);
+                consumed
             } else if first & 0x20 != 0 {
                 let (new_size, n) = decode_int(buf, 5)?;
                 let new_size = usize::try_from(new_size).ok()?;
@@ -262,31 +291,42 @@ impl Decoder {
                 }
                 size_updates += 1;
                 first_size_update.get_or_insert(new_size);
-                buf = &buf[n..];
+                n
             } else {
-                let (name, value, consumed) = self.read_literal(buf, 4)?;
-                account(&name, &value)?;
-                out.push((name, value));
-                buf = &buf[consumed..];
+                self.read_literal(buf, 4, out)?
+            };
+            if out.list_size() > MAX_DECODED_HEADER_LIST {
+                return None;
             }
+            buf = &buf[consumed..];
         }
-        Some(out)
+        Some(())
     }
 
-    /// The name comes as an index or a string.
-    fn read_literal(&self, buf: &[u8], prefix_bits: u8) -> Option<(Vec<u8>, Vec<u8>, usize)> {
-        let (name_idx, mut pos) = decode_int(buf, prefix_bits)?;
-        let name = if name_idx == 0 {
-            let (n, used) = decode_string(&buf[pos..])?;
+    /// Appends a literal field to `out` and returns the bytes it took. The name comes as an index
+    /// or a string.
+    fn read_literal(&self, buf: &[u8], prefix_bits: u8, out: &mut Fields) -> Option<usize> {
+        let (name_index, mut pos) = decode_int(buf, prefix_bits)?;
+        let name = if name_index == 0 {
+            let (name, used) = read_string(&buf[pos..])?;
             pos += used;
-            n
+            name
         } else {
-            let (n, _) = self.lookup(name_idx)?;
-            n
+            Coded::Plain(self.lookup(name_index)?.0)
         };
-        let (value, used) = decode_string(&buf[pos..])?;
-        pos += used;
-        Some((name, value, pos))
+        let (value, used) = read_string(&buf[pos..])?;
+        out.push_coded(name, value)?;
+        Some(pos + used)
+    }
+}
+
+#[cfg(test)]
+impl Decoder {
+    /// `decode` into a new list.
+    pub(crate) fn decoded(&mut self, block: &[u8]) -> Option<Fields> {
+        let mut fields = Fields::default();
+        self.decode(block, &mut fields)?;
+        Some(fields)
     }
 }
 
@@ -322,6 +362,20 @@ mod tests {
         String::from_utf8(v.to_vec()).unwrap()
     }
 
+    /// The header list in `block`, as text.
+    fn decoded(d: &mut Decoder, block: &[u8]) -> Option<Vec<(String, String)>> {
+        let mut fields = Fields::default();
+        d.decode(block, &mut fields)?;
+        Some(fields.iter().map(|(n, v)| (s(n), s(v))).collect())
+    }
+
+    fn lines(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|&(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
     #[test]
     fn integer_rfc_examples() {
         let mut o = Vec::new();
@@ -338,10 +392,20 @@ mod tests {
     #[test]
     fn decode_indexed_static() {
         let mut d = Decoder::new(4096);
-        let hs = d.decode(&[0x82]).unwrap();
-        assert_eq!(hs.len(), 1);
-        assert_eq!(s(&hs[0].0), ":method");
-        assert_eq!(s(&hs[0].1), "GET");
+        assert_eq!(
+            decoded(&mut d, &[0x82]).unwrap(),
+            lines(&[(":method", "GET")])
+        );
+    }
+
+    #[test]
+    fn decoding_replaces_the_list_it_is_given() {
+        let mut fields: Fields = [(b"stale".as_slice(), b"line".as_slice())]
+            .into_iter()
+            .collect();
+        Decoder::new(4096).decode(&[0x82], &mut fields).unwrap();
+        let expected: [(&[u8], &[u8]); 1] = [(b":method", b"GET")];
+        assert_eq!(fields.iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]
@@ -351,37 +415,156 @@ mod tests {
             0x90, 0xf4, 0xff,
         ];
         let mut d = Decoder::new(4096);
-        let hs = d.decode(&block).unwrap();
-        assert_eq!(hs.len(), 4);
-        assert_eq!((s(&hs[0].0), s(&hs[0].1)), (":method".into(), "GET".into()));
         assert_eq!(
-            (s(&hs[1].0), s(&hs[1].1)),
-            (":scheme".into(), "http".into())
-        );
-        assert_eq!((s(&hs[2].0), s(&hs[2].1)), (":path".into(), "/".into()));
-        assert_eq!(
-            (s(&hs[3].0), s(&hs[3].1)),
-            (":authority".into(), "www.example.com".into())
+            decoded(&mut d, &block).unwrap(),
+            lines(&[
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":path", "/"),
+                (":authority", "www.example.com"),
+            ])
         );
     }
 
     #[test]
+    /// RFC 7541 C.4: three requests sharing one dynamic table, which later blocks index by name
+    /// and by whole entry.
+    fn rfc_c4_requests_share_the_dynamic_table() {
+        let mut d = Decoder::new(4096);
+        let first = [
+            0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab,
+            0x90, 0xf4, 0xff,
+        ];
+        decoded(&mut d, &first).unwrap();
+        let second = [
+            0x82, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf,
+        ];
+        assert_eq!(
+            decoded(&mut d, &second).unwrap(),
+            lines(&[
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":path", "/"),
+                (":authority", "www.example.com"),
+                ("cache-control", "no-cache"),
+            ])
+        );
+        let third = [
+            0x82, 0x87, 0x85, 0xbf, 0x40, 0x88, 0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xa9, 0x7d, 0x7f,
+            0x89, 0x25, 0xa8, 0x49, 0xe9, 0x5b, 0xb8, 0xe8, 0xb4, 0xbf,
+        ];
+        assert_eq!(
+            decoded(&mut d, &third).unwrap(),
+            lines(&[
+                (":method", "GET"),
+                (":scheme", "https"),
+                (":path", "/index.html"),
+                (":authority", "www.example.com"),
+                ("custom-key", "custom-value"),
+            ])
+        );
+        assert_eq!(d.size, 164);
+    }
+
+    #[test]
+    /// RFC 7541 C.5: responses in a 256-byte table, where inserts evict one entry or several.
+    fn rfc_c5_responses_evict_the_oldest_entries() {
+        let mut d = Decoder::new(256);
+        let first = b"\x48\x03302\x58\x07private\x61\x1dMon, 21 Oct 2013 20:13:21 GMT\
+            \x6e\x17https://www.example.com";
+        let found = lines(&[
+            (":status", "302"),
+            ("cache-control", "private"),
+            ("date", "Mon, 21 Oct 2013 20:13:21 GMT"),
+            ("location", "https://www.example.com"),
+        ]);
+        assert_eq!(decoded(&mut d, first).unwrap(), found);
+        assert_eq!(d.size, 222);
+
+        let second = b"\x48\x03307\xc1\xc0\xbf";
+        let mut moved = found.clone();
+        moved[0].1 = "307".to_string();
+        assert_eq!(decoded(&mut d, second).unwrap(), moved);
+        assert_eq!(d.size, 222);
+
+        let third = b"\x88\xc1\x61\x1dMon, 21 Oct 2013 20:13:22 GMT\xc0\x5a\x04gzip\
+            \x77\x38foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1";
+        assert_eq!(
+            decoded(&mut d, third).unwrap(),
+            lines(&[
+                (":status", "200"),
+                ("cache-control", "private"),
+                ("date", "Mon, 21 Oct 2013 20:13:22 GMT"),
+                ("location", "https://www.example.com"),
+                ("content-encoding", "gzip"),
+                (
+                    "set-cookie",
+                    "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"
+                ),
+            ])
+        );
+        assert_eq!(d.size, 215);
+        assert_eq!(d.ends.len(), 3);
+    }
+
+    #[test]
+    /// Entries of every size churn through the table, past its end and through size updates, and it
+    /// keeps matching a list of separate entries evicted the way RFC 7541 describes.
+    fn the_table_matches_a_list_of_separate_entries() {
+        let allowed = 256;
+        let mut d = Decoder::new(allowed);
+        let mut model: VecDeque<(Vec<u8>, Vec<u8>)> = VecDeque::new();
+        let mut max = allowed;
+        let model_size = |model: &VecDeque<(Vec<u8>, Vec<u8>)>| -> usize {
+            model
+                .iter()
+                .map(|(n, v)| entry_size(n.len() + v.len()))
+                .sum()
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for step in 0..20_000u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if step % 101 == 0 {
+                max = (seed % (allowed as u64 + 1)) as usize;
+                assert!(d.set_max(max));
+                while model_size(&model) > max {
+                    model.pop_back();
+                }
+            }
+            let name = vec![b'n' + (step % 7) as u8; (seed >> 8) as usize % 40];
+            let value = vec![step as u8; (seed >> 16) as usize % 260];
+            d.insert(&name, &value);
+            let size = entry_size(name.len() + value.len());
+            while !model.is_empty() && model_size(&model) + size > max {
+                model.pop_back();
+            }
+            if size <= max {
+                model.push_front((name, value));
+            }
+
+            assert_eq!(d.size, model_size(&model));
+            assert_eq!(d.ends.len(), model.len());
+            for (newer, (name, value)) in model.iter().enumerate() {
+                let index = (STATIC.len() + 1 + newer) as u64;
+                assert_eq!(d.lookup(index), Some((name.as_slice(), value.as_slice())));
+            }
+            assert_eq!(d.lookup((STATIC.len() + 1 + model.len()) as u64), None);
+            assert!(d.bytes.capacity() <= allowed);
+        }
+    }
+
+    #[test]
     fn encode_then_decode_response() {
-        let block = encode_response(&[
+        let fields = [
             (":status", "200"),
             ("content-type", "application/dns-message"),
             ("content-length", "42"),
-        ]);
+        ];
+        let block = encode_response(&fields);
         let mut d = Decoder::new(4096);
-        let hs = d.decode(&block).unwrap();
-        assert_eq!(hs.len(), 3);
-        assert_eq!(
-            (s(&hs[0].0).as_str(), s(&hs[0].1).as_str()),
-            (":status", "200")
-        );
-        assert_eq!(s(&hs[1].0), "content-type");
-        assert_eq!(s(&hs[1].1), "application/dns-message");
-        assert_eq!(s(&hs[2].1), "42");
+        assert_eq!(decoded(&mut d, &block).unwrap(), lines(&fields));
     }
 
     #[test]
@@ -391,13 +574,9 @@ mod tests {
         let mut block = vec![0x40];
         encode_string(&mut block, b"x-custom", false);
         encode_string(&mut block, b"hello", false);
-        let hs = d.decode(&block).unwrap();
-        assert_eq!(s(&hs[0].0), "x-custom");
-        assert_eq!(s(&hs[0].1), "hello");
-
-        let hs2 = d.decode(&[0xbe]).unwrap();
-        assert_eq!(s(&hs2[0].0), "x-custom");
-        assert_eq!(s(&hs2[0].1), "hello");
+        let custom = lines(&[("x-custom", "hello")]);
+        assert_eq!(decoded(&mut d, &block).unwrap(), custom);
+        assert_eq!(decoded(&mut d, &[0xbe]).unwrap(), custom);
     }
 
     #[test]
@@ -405,16 +584,16 @@ mod tests {
     fn table_size_updates_are_limited_to_the_start_of_a_header_block() {
         let mut after_header = vec![0x82];
         encode_int(&mut after_header, 0, 5, 0x20);
-        assert!(Decoder::new(4096).decode(&after_header).is_none());
+        assert!(decoded(&mut Decoder::new(4096), &after_header).is_none());
 
         let three_updates = [0x20, 0x20, 0x20, 0x82];
-        assert!(Decoder::new(4096).decode(&three_updates).is_none());
+        assert!(decoded(&mut Decoder::new(4096), &three_updates).is_none());
     }
 
     #[test]
     fn decoded_header_list_is_bounded_at_the_advertised_limit() {
         let block = vec![0x82; 1024];
-        assert!(Decoder::new(4096).decode(&block).is_none());
+        assert!(decoded(&mut Decoder::new(4096), &block).is_none());
     }
 
     #[cfg(target_pointer_width = "32")]
@@ -424,14 +603,14 @@ mod tests {
 
         let mut string = Vec::new();
         encode_int(&mut string, wider, 7, 0);
-        assert!(decode_string(&string).is_none());
+        assert!(read_string(&string).is_none());
 
         let mut indexed = Vec::new();
         encode_int(&mut indexed, wider + 2, 7, 0x80);
-        assert!(Decoder::new(4096).decode(&indexed).is_none());
+        assert!(decoded(&mut Decoder::new(4096), &indexed).is_none());
 
         let mut table_update = Vec::new();
         encode_int(&mut table_update, wider, 5, 0x20);
-        assert!(Decoder::new(4096).decode(&table_update).is_none());
+        assert!(decoded(&mut Decoder::new(4096), &table_update).is_none());
     }
 }

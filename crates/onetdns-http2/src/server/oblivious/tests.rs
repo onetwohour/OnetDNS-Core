@@ -10,8 +10,8 @@ use crate::server::testing::{
 };
 use crate::server::{serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset};
 use crate::testutil::{deadline_accept, deadline_connect};
-use crate::wire::{header, read_frame, send_frame, strip_headers, strip_padding};
-use crate::{H2Error, ObliviousMedia};
+use crate::wire::{read_frame, send_frame, strip_headers, strip_padding};
+use crate::{Fields, H2Error, ObliviousMedia};
 
 /// Reverses the message; "unknown" stands for another key, "drop" for a relay refused outright
 /// and "unanswered" for a query the resolver does not answer.
@@ -356,7 +356,7 @@ fn h2_request_on(
     sid: u32,
     fields: &[(&str, &str)],
     body: &[u8],
-) -> (Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>) {
+) -> (Fields, Vec<u8>) {
     let header_flags = if body.is_empty() {
         flags::END_HEADERS | flags::END_STREAM
     } else {
@@ -367,7 +367,7 @@ fn h2_request_on(
     if !body.is_empty() {
         send_frame(client, frame_type::DATA, flags::END_STREAM, sid, body).unwrap();
     }
-    let mut headers = Vec::new();
+    let mut headers = Fields::default();
     let mut response = Vec::new();
     let mut dec = Decoder::new(4096);
     loop {
@@ -375,7 +375,7 @@ fn h2_request_on(
         match h.frame_type {
             frame_type::HEADERS if h.stream_id == sid => {
                 headers = dec
-                    .decode(strip_headers(&payload, h.flags).unwrap())
+                    .decoded(strip_headers(&payload, h.flags).unwrap())
                     .unwrap();
                 if h.has_flag(flags::END_STREAM) {
                     break;
@@ -426,21 +426,21 @@ fn h2_serves_oblivious_messages_and_configs_beside_doh() {
     };
 
     let (headers, body) = h2_request_on(&mut client, 1, &post("/dns-query"), b"abc");
-    assert_eq!(header(&headers, b":status"), Some(&b"200"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"200"[..]));
     assert_eq!(
-        header(&headers, b"content-type"),
+        headers.get(b"content-type"),
         Some(ODOH_MEDIA_TYPE.as_bytes())
     );
     assert_eq!(
-        header(&headers, b"cache-control"),
+        headers.get(b"cache-control"),
         Some(&b"no-cache, no-store"[..])
     );
     assert_eq!(body, b"cba");
 
     let (headers, _) = h2_request_on(&mut client, 3, &post("/dns-query"), b"unknown");
-    assert_eq!(header(&headers, b":status"), Some(&b"401"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"401"[..]));
     let (headers, _) = h2_request_on(&mut client, 5, &post("/dns-query/laptop"), b"abc");
-    assert_eq!(header(&headers, b":status"), Some(&b"404"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"404"[..]));
 
     let block = hpack::encode_response(&post("/dns-query"));
     open_stream(&mut client, 7, &block);
@@ -465,7 +465,7 @@ fn h2_serves_oblivious_messages_and_configs_beside_doh() {
         (":path", ODOH_CONFIGS_PATH),
     ];
     let (headers, body) = h2_request_on(&mut client, 9, &get, b"");
-    assert_eq!(header(&headers, b":status"), Some(&b"200"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"200"[..]));
     assert_eq!(body, b"configs");
 
     assert_eq!(h2_exchange_on(&mut client, 11, b"dns"), b"dns");
@@ -502,23 +502,23 @@ fn h2_relays_encapsulated_requests_beside_doh() {
     };
     let relayed = post("/relay", OHTTP_REQUEST_MEDIA_TYPE);
     let (headers, body) = h2_request_on(&mut client, 1, &relayed, b"abc");
-    assert_eq!(header(&headers, b":status"), Some(&b"200"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"200"[..]));
     assert_eq!(
-        header(&headers, b"content-type"),
+        headers.get(b"content-type"),
         Some(OHTTP_RESPONSE_MEDIA_TYPE.as_bytes())
     );
     assert_eq!(body, b"cba");
 
     let (headers, body) = h2_request_on(&mut client, 3, &relayed, b"refused");
-    assert_eq!(header(&headers, b":status"), Some(&b"503"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"503"[..]));
     assert_eq!(
-        header(&headers, b"proxy-status"),
+        headers.get(b"proxy-status"),
         Some(&b"OnetDNS; received-status=503"[..])
     );
     assert!(body.is_empty());
     let elsewhere = post("/other", OHTTP_REQUEST_MEDIA_TYPE);
     let (headers, _) = h2_request_on(&mut client, 5, &elsewhere, b"abc");
-    assert_eq!(header(&headers, b":status"), Some(&b"404"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"404"[..]));
     let keys = [
         (":method", "GET"),
         (":scheme", "https"),
@@ -526,7 +526,7 @@ fn h2_relays_encapsulated_requests_beside_doh() {
         (":path", OHTTP_GATEWAY_PATH),
     ];
     let (headers, _) = h2_request_on(&mut client, 7, &keys, b"");
-    assert_eq!(header(&headers, b":status"), Some(&b"404"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"404"[..]));
 
     assert_eq!(h2_exchange_on(&mut client, 9, b"dns"), b"dns");
     drop(client);
@@ -563,25 +563,25 @@ fn h2_serves_the_gateway_beside_doh() {
     let encapsulated = post(OHTTP_GATEWAY_PATH, OHTTP_REQUEST_MEDIA_TYPE);
 
     let (headers, body) = h2_request_on(&mut client, 1, &encapsulated, b"abc");
-    assert_eq!(header(&headers, b":status"), Some(&b"200"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"200"[..]));
     assert_eq!(
-        header(&headers, b"content-type"),
+        headers.get(b"content-type"),
         Some(OHTTP_RESPONSE_MEDIA_TYPE.as_bytes())
     );
     assert_eq!(
-        header(&headers, b"cache-control"),
+        headers.get(b"cache-control"),
         Some(&b"private, no-store"[..])
     );
     assert_eq!(body, b"cba");
 
     let (headers, _) = h2_request_on(&mut client, 3, &encapsulated, b"unknown");
-    assert_eq!(header(&headers, b":status"), Some(&b"422"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"422"[..]));
     let at_doh_path = post("/dns-query", OHTTP_REQUEST_MEDIA_TYPE);
     let (headers, _) = h2_request_on(&mut client, 5, &at_doh_path, b"abc");
-    assert_eq!(header(&headers, b":status"), Some(&b"404"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"404"[..]));
     let wrong_type = post(OHTTP_GATEWAY_PATH, "text/plain");
     let (headers, _) = h2_request_on(&mut client, 7, &wrong_type, b"abc");
-    assert_eq!(header(&headers, b":status"), Some(&b"415"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"415"[..]));
 
     let block = hpack::encode_response(&encapsulated);
     open_stream(&mut client, 9, &block);
@@ -607,9 +607,9 @@ fn h2_serves_the_gateway_beside_doh() {
         ("accept", OHTTP_KEYS_MEDIA_TYPE),
     ];
     let (headers, body) = h2_request_on(&mut client, 11, &get, b"");
-    assert_eq!(header(&headers, b":status"), Some(&b"200"[..]));
+    assert_eq!(headers.get(b":status"), Some(&b"200"[..]));
     assert_eq!(
-        header(&headers, b"content-type"),
+        headers.get(b"content-type"),
         Some(OHTTP_KEYS_MEDIA_TYPE.as_bytes())
     );
     assert_eq!(body, b"keys");

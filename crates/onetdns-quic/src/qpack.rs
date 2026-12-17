@@ -152,16 +152,22 @@ fn read_int(buf: &[u8], pos: &mut usize, prefix_bits: u32) -> Option<u64> {
     Some(val)
 }
 
+fn huffman_decoded(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(onetdns_http2::huffman::max_decoded_len(bytes.len()));
+    onetdns_http2::huffman::decode(&mut decoded, bytes)?;
+    Some(decoded)
+}
+
 fn read_string(buf: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     let huff = buf.get(*pos)? & 0x80 != 0;
     let len = usize::try_from(read_int(buf, pos, 7)?).ok()?;
     let end = pos.checked_add(len)?;
-    let bytes = buf.get(*pos..end)?.to_vec();
+    let bytes = buf.get(*pos..end)?;
     *pos = end;
     if huff {
-        onetdns_http2::huffman::decode(&bytes)
+        huffman_decoded(bytes)
     } else {
-        Some(bytes)
+        Some(bytes.to_vec())
     }
 }
 
@@ -231,7 +237,7 @@ fn read_stream_string(buf: &[u8], pos: &mut usize) -> StreamParse<Vec<u8>> {
     };
     *pos = end;
     if huff {
-        match onetdns_http2::huffman::decode(bytes) {
+        match huffman_decoded(bytes) {
             Some(value) => StreamParse::Done(value),
             None => StreamParse::Invalid,
         }
@@ -286,7 +292,7 @@ pub fn decode_field_section(buf: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
             let nbytes = buf.get(pos..end)?.to_vec();
             pos = end;
             let name = if huff {
-                onetdns_http2::huffman::decode(&nbytes)?
+                huffman_decoded(&nbytes)?
             } else {
                 nbytes
             };
@@ -555,7 +561,7 @@ impl Decoder {
                     };
                     pos = end;
                     let name = if huff {
-                        onetdns_http2::huffman::decode(nbytes).ok_or(())?
+                        huffman_decoded(nbytes).ok_or(())?
                     } else {
                         nbytes.to_vec()
                     };
@@ -706,7 +712,7 @@ impl Decoder {
                     let nbytes = buf.get(pos..end)?.to_vec();
                     pos = end;
                     let name = if huff {
-                        onetdns_http2::huffman::decode(&nbytes)?
+                        huffman_decoded(&nbytes)?
                     } else {
                         nbytes
                     };

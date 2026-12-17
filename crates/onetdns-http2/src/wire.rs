@@ -1,11 +1,15 @@
 use std::io::{Read, Write};
 
 use crate::frame::{flags, FrameHeader, DEFAULT_MAX_FRAME, FRAME_HEADER_LEN};
-use crate::H2Error;
+use crate::{reserve_within, H2Error};
 
-/// Checks the length cap before allocating the payload; trusting the declared length would let one
-/// 9-byte header allocate 16 MiB.
-pub(crate) fn read_frame<S: Read>(stream: &mut S) -> Result<(FrameHeader, Vec<u8>), H2Error> {
+/// Reads a frame, its payload into `payload`, which keeps its capacity from frame to frame. Checks
+/// the length cap before growing it; trusting the declared length would let one 9-byte header
+/// allocate 16 MiB.
+pub(crate) fn read_frame_into<S: Read>(
+    stream: &mut S,
+    payload: &mut Vec<u8>,
+) -> Result<FrameHeader, H2Error> {
     let mut hdr = [0u8; FRAME_HEADER_LEN];
     match stream.read_exact(&mut hdr) {
         Ok(()) => {}
@@ -16,9 +20,16 @@ pub(crate) fn read_frame<S: Read>(stream: &mut S) -> Result<(FrameHeader, Vec<u8
     if h.length as usize > DEFAULT_MAX_FRAME {
         return Err(H2Error::Protocol);
     }
-    let mut payload = vec![0u8; h.length as usize];
-    read_exact(stream, &mut payload)?;
-    Ok((h, payload))
+    reserve_within(payload, h.length as usize, DEFAULT_MAX_FRAME);
+    payload.resize(h.length as usize, 0);
+    read_exact(stream, payload)?;
+    Ok(h)
+}
+
+#[cfg(test)]
+pub(crate) fn read_frame<S: Read>(stream: &mut S) -> Result<(FrameHeader, Vec<u8>), H2Error> {
+    let mut payload = Vec::new();
+    read_frame_into(stream, &mut payload).map(|h| (h, payload))
 }
 
 /// A TLS record carries at most this much plaintext.
@@ -145,14 +156,6 @@ pub(crate) fn strip_padding(payload: &[u8], fl: u8) -> Result<&[u8], H2Error> {
 }
 
 #[cfg(test)]
-pub(crate) fn header<'a>(headers: &'a [(Vec<u8>, Vec<u8>)], name: &[u8]) -> Option<&'a [u8]> {
-    headers
-        .iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, v)| v.as_slice())
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -168,6 +171,25 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn the_frame_buffer_holds_each_payload_and_never_outgrows_the_largest_frame() {
+        let mut wire = Vec::new();
+        for len in [10_000, DEFAULT_MAX_FRAME, 3] {
+            crate::frame::write_frame(&mut wire, 0, 0, 1, &vec![len as u8; len]);
+        }
+        let mut wire = std::io::Cursor::new(wire);
+        let mut payload = Vec::new();
+        for len in [10_000, DEFAULT_MAX_FRAME, 3] {
+            let header = read_frame_into(&mut wire, &mut payload).unwrap();
+            assert_eq!(header.length as usize, len);
+            assert_eq!(payload, vec![len as u8; len]);
+            assert!(
+                payload.capacity() <= DEFAULT_MAX_FRAME,
+                "프레임 버퍼가 가장 큰 프레임보다 커졌습니다"
+            );
         }
     }
 

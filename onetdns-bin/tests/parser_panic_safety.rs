@@ -453,9 +453,9 @@ fn parsers_never_panic_on_malformed_input() {
             rec.run("http2", hh, || {
                 let _ = onetdns_http2::frame::FrameHeader::parse(hh);
                 let _ = onetdns_http2::hpack::decode_int(hh, 5);
-                let _ = onetdns_http2::huffman::decode(hh);
+                let _ = onetdns_http2::huffman::decode(&mut Vec::new(), hh);
                 let mut d = onetdns_http2::hpack::Decoder::new(4096);
-                let _ = d.decode(hh);
+                let _ = d.decode(hh, &mut onetdns_http2::Fields::default());
             });
         }
 

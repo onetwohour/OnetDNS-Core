@@ -572,12 +572,13 @@ mod tests {
         let mut body = Vec::new();
         let mut status = String::new();
         let mut dec = hpack::Decoder::new(4096);
+        let mut hs = onetdns_http2::Fields::default();
         while let Some((h, payload)) = read_frame(&mut s) {
             match h.frame_type {
                 frame_type::HEADERS => {
-                    let hs = dec.decode(&payload).unwrap();
-                    if let Some((_, value)) = hs.into_iter().find(|(n, _)| n == b":status") {
-                        status = String::from_utf8_lossy(&value).into_owned();
+                    dec.decode(&payload, &mut hs).unwrap();
+                    if let Some(value) = hs.get(b":status") {
+                        status = String::from_utf8_lossy(value).into_owned();
                     }
                     if h.has_flag(flags::END_STREAM) {
                         break;

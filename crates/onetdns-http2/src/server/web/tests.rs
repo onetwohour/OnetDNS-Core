@@ -55,8 +55,8 @@ fn a_shared_listener_passes_other_requests_to_the_web_server() {
     let values = |name: &[u8]| {
         headers
             .iter()
-            .filter(|(have, _)| have == name)
-            .map(|(_, value)| value.as_slice())
+            .filter(|&(have, _)| have == name)
+            .map(|(_, value)| value)
             .collect::<Vec<_>>()
     };
     assert_eq!(values(b":status"), [b"200".as_slice()]);

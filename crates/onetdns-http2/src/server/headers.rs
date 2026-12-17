@@ -1,7 +1,7 @@
 //! HTTP/2 request headers: the rules every request follows, and the checks a DoH request adds.
 
 use super::{Media, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED, STATUS_UNSUPPORTED_MEDIA_TYPE};
-use crate::valid_header_field;
+use crate::{valid_header_field, Fields};
 
 /// DoH queries are far smaller.
 pub(super) const MAX_H2_BODY: usize = 64 * 1024;
@@ -19,7 +19,7 @@ pub(super) struct RequestHead<'a> {
 /// request smuggling path: a front end and this server would read the same bytes as different
 /// requests.
 pub(super) fn request_head(
-    headers: &[(Vec<u8>, Vec<u8>)],
+    headers: &Fields,
     max_body: usize,
 ) -> Result<RequestHead<'_>, &'static str> {
     let mut method = None;
@@ -31,7 +31,7 @@ pub(super) fn request_head(
     let mut content_type = None;
     let mut regular_seen = false;
 
-    for (name, value) in headers {
+    for (name, value) in headers.iter() {
         if !valid_header_field(name, value) {
             return Err(STATUS_BAD_REQUEST);
         }
@@ -39,14 +39,14 @@ pub(super) fn request_head(
             if regular_seen {
                 return Err(STATUS_BAD_REQUEST);
             }
-            let target = match name.as_slice() {
+            let target = match name {
                 b":method" => &mut method,
                 b":scheme" => &mut scheme,
                 b":authority" => &mut authority,
                 b":path" => &mut path,
                 _ => return Err(STATUS_BAD_REQUEST),
             };
-            if target.replace(value.as_slice()).is_some() {
+            if target.replace(value).is_some() {
                 return Err(STATUS_BAD_REQUEST);
             }
             continue;
@@ -55,7 +55,7 @@ pub(super) fn request_head(
         regular_seen = true;
         if name.iter().any(u8::is_ascii_uppercase)
             || matches!(
-                name.as_slice(),
+                name,
                 b"connection"
                     | b"proxy-connection"
                     | b"keep-alive"
@@ -80,11 +80,11 @@ pub(super) fn request_head(
             // A different type and a duplicated header mean different things. A duplicate is a
             // request smuggling path and stays 400; a different type is 415, so the client can fix
             // it.
-            if content_type.replace(value.as_slice()).is_some() {
+            if content_type.replace(value).is_some() {
                 return Err(STATUS_BAD_REQUEST);
             }
         } else if name == b"host" {
-            if host.replace(value.as_slice()).is_some() {
+            if host.replace(value).is_some() {
                 return Err(STATUS_BAD_REQUEST);
             }
         } else if name == b"te" && value != b"trailers" {
@@ -112,7 +112,7 @@ pub(super) fn request_head(
 
 /// A content-length must match the body. The media type is that of a POST body; a GET has none.
 pub(super) fn valid_doh_request_headers(
-    headers: &[(Vec<u8>, Vec<u8>)],
+    headers: &Fields,
     body_len: usize,
 ) -> Result<(&[u8], &[u8], Option<Media>), &'static str> {
     let RequestHead {

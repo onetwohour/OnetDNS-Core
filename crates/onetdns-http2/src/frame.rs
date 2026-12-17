@@ -175,9 +175,9 @@ mod tests {
             let v: Vec<u8> = (0..len).map(|_| (rng() & 0xff) as u8).collect();
             let _ = FrameHeader::parse(&v);
             let _ = decode_int(&v, ((rng() % 8) + 1) as u8);
-            let _ = huffman::decode(&v);
+            let _ = huffman::decode(&mut Vec::new(), &v);
             let mut dec = HpackDecoder::new(4096);
-            let _ = dec.decode(&v);
+            let _ = dec.decoded(&v);
         }
     }
 }

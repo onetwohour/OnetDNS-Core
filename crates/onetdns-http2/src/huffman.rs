@@ -302,14 +302,16 @@ impl Trie {
 
 static TRIE: std::sync::OnceLock<Trie> = std::sync::OnceLock::new();
 
-/// Rejects an EOS symbol in the data, padding that is not all ones or is longer than 7 bits, and
-/// output too large for the input. The output cap is the compression bomb defense: the shortest
-/// code is 5 bits, so expansion tops out near 1.6x, and anything past 2x plus slack is not a valid
-/// input.
-pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
+/// The most bytes `decode` appends for `input_len` bytes of input: the shortest code is 5 bits.
+pub fn max_decoded_len(input_len: usize) -> usize {
+    input_len.saturating_mul(8) / 5
+}
+
+/// Appends the decoded `input` to `out`, at most `max_decoded_len` bytes. Rejects an EOS symbol in
+/// the data, and padding that is not all ones or is longer than 7 bits; `out` may then hold part of
+/// the string.
+pub fn decode(out: &mut Vec<u8>, input: &[u8]) -> Option<()> {
     let trie = TRIE.get_or_init(Trie::build);
-    let max_output = input.len().saturating_mul(2).saturating_add(16);
-    let mut out = Vec::with_capacity(input.len().saturating_mul(2));
     let mut node = 0usize;
     let mut tail_bits = 0u8;
     let mut tail_value = 0u8;
@@ -324,9 +326,6 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
                     return None;
                 }
                 out.push(symbol as u8);
-                if out.len() > max_output {
-                    return None;
-                }
                 node = 0;
                 tail_bits = 0;
                 tail_value = 0;
@@ -342,7 +341,7 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// The bytes `encode` appends for `input`.
@@ -391,6 +390,13 @@ mod tests {
         out
     }
 
+    fn decoded(input: &[u8]) -> Option<Vec<u8>> {
+        let mut out = vec![0x5a];
+        decode(&mut out, input)?;
+        assert_eq!(out.remove(0), 0x5a, "앞에 있던 바이트는 그대로 둬야 합니다");
+        Some(out)
+    }
+
     #[test]
     fn rfc_c41_www_example_com() {
         let enc = encoded(b"www.example.com");
@@ -398,15 +404,18 @@ mod tests {
             enc,
             vec![0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]
         );
-        assert_eq!(decode(&enc).unwrap(), b"www.example.com");
+        assert_eq!(decoded(&enc).unwrap(), b"www.example.com");
     }
 
     #[test]
     fn rfc_c61_values() {
         assert_eq!(encoded(b"302"), vec![0x64, 0x02]);
-        assert_eq!(decode(&[0x64, 0x02]).unwrap(), b"302");
+        assert_eq!(decoded(&[0x64, 0x02]).unwrap(), b"302");
         assert_eq!(encoded(b"private"), vec![0xae, 0xc3, 0x77, 0x1a, 0x4b]);
-        assert_eq!(decode(&[0xae, 0xc3, 0x77, 0x1a, 0x4b]).unwrap(), b"private");
+        assert_eq!(
+            decoded(&[0xae, 0xc3, 0x77, 0x1a, 0x4b]).unwrap(),
+            b"private"
+        );
     }
 
     #[test]
@@ -419,21 +428,29 @@ mod tests {
             "1232",
         ] {
             let e = encoded(s.as_bytes());
-            assert_eq!(decode(&e).unwrap(), s.as_bytes(), "왕복 실패: {s}");
+            assert_eq!(decoded(&e).unwrap(), s.as_bytes(), "왕복 실패: {s}");
         }
+    }
+
+    #[test]
+    /// '0' has one of the 5-bit codes, the shortest.
+    fn the_decoded_length_bound_is_reached_by_the_shortest_codes() {
+        let zeros = encoded(&[b'0'; 80]);
+        assert_eq!(zeros.len(), 50);
+        assert_eq!(decoded(&zeros).unwrap().len(), max_decoded_len(zeros.len()));
     }
 
     #[test]
     fn roundtrip_all_octets_and_rejects_bad_padding() {
         let all: Vec<u8> = (0u16..=255).map(|v| v as u8).collect();
         let all_encoded = encoded(&all);
-        assert_eq!(decode(&all_encoded).unwrap(), all);
+        assert_eq!(decoded(&all_encoded).unwrap(), all);
         assert!(
-            decode(&[0x00]).is_none(),
+            decoded(&[0x00]).is_none(),
             "zero padding is not an EOS prefix"
         );
         assert!(
-            decode(&[0xff, 0xff, 0xff, 0xff]).is_none(),
+            decoded(&[0xff, 0xff, 0xff, 0xff]).is_none(),
             "literal EOS is forbidden"
         );
     }
