@@ -141,12 +141,11 @@ fn decode_string(buf: &[u8]) -> Option<(Vec<u8>, usize)> {
 
 /// Huffman is used only when it comes out shorter.
 fn encode_string(out: &mut Vec<u8>, s: &[u8], use_huffman: bool) {
-    let huff = use_huffman && s.iter().all(|&b| b < 128);
-    if huff {
-        let enc = huffman::encode(s);
-        if enc.len() < s.len() {
-            encode_int(out, enc.len() as u64, 7, 0x80);
-            out.extend_from_slice(&enc);
+    if use_huffman && s.is_ascii() {
+        let len = huffman::encoded_len(s);
+        if len < s.len() {
+            encode_int(out, len as u64, 7, 0x80);
+            huffman::encode(out, s);
             return;
         }
     }
@@ -291,24 +290,26 @@ impl Decoder {
     }
 }
 
-/// Emits only literals without indexing and never touches the dynamic table. DoH responses carry a
-/// few headers, so compression gains little, and having no encoder table state is simpler.
+/// Appends one field and never touches the dynamic table. DoH messages carry a few fields, so
+/// compression gains little, and having no encoder table state is simpler.
+pub fn encode_field(out: &mut Vec<u8>, name: &str, value: &str) {
+    if let Some(i) = STATIC.iter().position(|&(n, v)| n == name && v == value) {
+        encode_int(out, (i + 1) as u64, 7, 0x80);
+    } else if let Some(i) = STATIC.iter().position(|&(n, _)| n == name) {
+        encode_int(out, (i + 1) as u64, 4, 0x00);
+        encode_string(out, value.as_bytes(), true);
+    } else {
+        out.push(0x00);
+        encode_string(out, name.as_bytes(), true);
+        encode_string(out, value.as_bytes(), true);
+    }
+}
+
+/// A new header block holding `headers`.
 pub fn encode_response(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for &(name, value) in headers {
-        if let Some(i) = STATIC.iter().position(|&(n, v)| n == name && v == value) {
-            encode_int(&mut out, (i + 1) as u64, 7, 0x80);
-            continue;
-        }
-
-        if let Some(i) = STATIC.iter().position(|&(n, _)| n == name) {
-            encode_int(&mut out, (i + 1) as u64, 4, 0x00);
-            encode_string(&mut out, value.as_bytes(), true);
-        } else {
-            out.push(0x00);
-            encode_string(&mut out, name.as_bytes(), true);
-            encode_string(&mut out, value.as_bytes(), true);
-        }
+        encode_field(&mut out, name, value);
     }
     out
 }

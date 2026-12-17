@@ -258,11 +258,11 @@ impl H3Connection {
         max_age: u32,
     ) -> Result<(), QuicError> {
         self.maybe_send_control()?;
-        let cache_control = onetdns_http2::DohCacheControl(max_age).to_string();
+        let cache_control = onetdns_http2::DohCacheControl(max_age).value();
         let headers: [(&[u8], &[u8]); 3] = [
             (b":status", b"200"),
             (b"content-type", b"application/dns-message"),
-            (b"cache-control", cache_control.as_bytes()),
+            (b"cache-control", cache_control.as_str().as_bytes()),
         ];
         let section = self.qp.encode_headers(&mut self.conn, &headers)?;
         let mut payload = Vec::new();

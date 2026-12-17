@@ -1025,7 +1025,8 @@ mod tests {
         let mut enc = Vec::new();
         prefix(&mut enc);
         enc.push(0x51);
-        let huff = onetdns_http2::huffman::encode(b"/dns-query");
+        let mut huff = Vec::new();
+        onetdns_http2::huffman::encode(&mut huff, b"/dns-query");
         push_int(&mut enc, huff.len() as u64, 7, 0x80);
         enc.extend_from_slice(&huff);
         let h = decode_field_section(&enc).unwrap();

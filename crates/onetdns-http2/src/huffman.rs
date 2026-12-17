@@ -345,9 +345,17 @@ pub fn decode(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Pads the last byte with 1 bits.
-pub fn encode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+/// The bytes `encode` appends for `input`.
+pub fn encoded_len(input: &[u8]) -> usize {
+    let bits: usize = input
+        .iter()
+        .map(|&byte| usize::from(CODES[usize::from(byte)].1))
+        .sum();
+    bits.div_ceil(8)
+}
+
+/// Appends the code of `input` to `out`, padding the last byte with 1 bits.
+pub fn encode(out: &mut Vec<u8>, input: &[u8]) {
     let mut acc: u64 = 0;
     let mut nbits: u32 = 0;
     for &byte in input {
@@ -369,16 +377,23 @@ pub fn encode(input: &[u8]) -> Vec<u8> {
         acc = (acc << pad) | ((1u64 << pad) - 1);
         out.push(acc as u8);
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn encoded(input: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x5a];
+        encode(&mut out, input);
+        assert_eq!(out.remove(0), 0x5a, "앞에 있던 바이트는 그대로 둬야 합니다");
+        assert_eq!(out.len(), encoded_len(input));
+        out
+    }
+
     #[test]
     fn rfc_c41_www_example_com() {
-        let enc = encode(b"www.example.com");
+        let enc = encoded(b"www.example.com");
         assert_eq!(
             enc,
             vec![0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff]
@@ -388,9 +403,9 @@ mod tests {
 
     #[test]
     fn rfc_c61_values() {
-        assert_eq!(encode(b"302"), vec![0x64, 0x02]);
+        assert_eq!(encoded(b"302"), vec![0x64, 0x02]);
         assert_eq!(decode(&[0x64, 0x02]).unwrap(), b"302");
-        assert_eq!(encode(b"private"), vec![0xae, 0xc3, 0x77, 0x1a, 0x4b]);
+        assert_eq!(encoded(b"private"), vec![0xae, 0xc3, 0x77, 0x1a, 0x4b]);
         assert_eq!(decode(&[0xae, 0xc3, 0x77, 0x1a, 0x4b]).unwrap(), b"private");
     }
 
@@ -403,7 +418,7 @@ mod tests {
             "POST",
             "1232",
         ] {
-            let e = encode(s.as_bytes());
+            let e = encoded(s.as_bytes());
             assert_eq!(decode(&e).unwrap(), s.as_bytes(), "왕복 실패: {s}");
         }
     }
@@ -411,8 +426,8 @@ mod tests {
     #[test]
     fn roundtrip_all_octets_and_rejects_bad_padding() {
         let all: Vec<u8> = (0u16..=255).map(|v| v as u8).collect();
-        let encoded = encode(&all);
-        assert_eq!(decode(&encoded).unwrap(), all);
+        let all_encoded = encoded(&all);
+        assert_eq!(decode(&all_encoded).unwrap(), all);
         assert!(
             decode(&[0x00]).is_none(),
             "zero padding is not an EOS prefix"

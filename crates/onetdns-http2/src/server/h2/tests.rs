@@ -893,20 +893,25 @@ fn buffered_header_lists_are_connection_bounded() {
     let _ = server.join().unwrap();
 }
 
+/// A connection whose handler never answers, for driving its response queue directly.
+fn idle_connection(
+) -> Connection<'static, impl Fn(&[u8], Option<&str>) -> Result<Option<DohAnswer>, &'static str>> {
+    Connection::new(
+        "/dns-query",
+        |_: &[u8], _: Option<&str>| Ok(None),
+        None,
+        None,
+        None,
+    )
+}
+
 #[test]
 /// A request error keeps its 4xx on HTTP/2 as on HTTP/1.1; a 5xx would make the client resend.
 fn doh_body_rejections_are_client_errors_not_server_errors() {
     let mut output = Vec::new();
-    let mut pending = HashMap::new();
-    let mut windows = HashMap::from([(1, INITIAL_WINDOW)]);
-    queue_response(
-        &mut output,
-        1,
-        AppResponse::Status(STATUS_BAD_REQUEST),
-        &mut pending,
-        &mut windows,
-    )
-    .unwrap();
+    idle_connection()
+        .queue_response(&mut output, 1, AppResponse::Status(STATUS_BAD_REQUEST))
+        .unwrap();
     let mut wire = std::io::Cursor::new(output);
     let (frame_header, payload) = read_frame(&mut wire).unwrap();
     let block = strip_headers(&payload, frame_header.flags).unwrap();
@@ -967,30 +972,38 @@ fn withheld_answers_end_the_connection_without_a_response() {
 #[test]
 /// RFC 8484 requires explicit freshness no longer than the minimum TTL of the answer section.
 fn doh_responses_declare_their_freshness() {
-    let mut output = Vec::new();
-    let mut pending = HashMap::new();
-    let mut windows = HashMap::from([(1, INITIAL_WINDOW)]);
-    queue_response(
-        &mut output,
-        1,
-        AppResponse::Dns(DohAnswer {
-            body: vec![1, 2, 3],
-            max_age: 42,
-        }),
-        &mut pending,
-        &mut windows,
-    )
-    .unwrap();
-    let mut wire = std::io::Cursor::new(output);
-    let (frame_header, payload) = read_frame(&mut wire).unwrap();
-    assert_eq!(frame_header.frame_type, frame_type::HEADERS);
-    let block = strip_headers(&payload, frame_header.flags).unwrap();
-    let decoded = Decoder::new(4096).decode(block).unwrap();
-    assert_eq!(
-        header(&decoded, b"cache-control"),
-        Some(b"private, max-age=42".as_slice()),
-        "HTTP/2 응답이 공유 캐시를 막고 신선도를 알려야 합니다"
-    );
+    let mut conn = idle_connection();
+    for (max_age, cache_control) in [
+        (42, "private, max-age=42"),
+        (u32::MAX, "private, max-age=4294967295"),
+    ] {
+        let mut output = Vec::new();
+        conn.queue_response(
+            &mut output,
+            1,
+            AppResponse::Dns(DohAnswer {
+                body: vec![1, 2, 3],
+                max_age,
+            }),
+        )
+        .unwrap();
+        let mut wire = std::io::Cursor::new(output);
+        let (frame_header, payload) = read_frame(&mut wire).unwrap();
+        assert_eq!(frame_header.frame_type, frame_type::HEADERS);
+        let block = strip_headers(&payload, frame_header.flags).unwrap();
+        let decoded = Decoder::new(4096).decode(block).unwrap();
+        let expected: [(&[u8], &[u8]); 4] = [
+            (b":status", b"200"),
+            (b"content-type", b"application/dns-message"),
+            (b"cache-control", cache_control.as_bytes()),
+            (b"content-length", b"3"),
+        ];
+        assert_eq!(
+            decoded,
+            expected.map(|(name, value)| (name.to_vec(), value.to_vec())),
+            "HTTP/2 응답이 공유 캐시를 막고 신선도와 길이를 알려야 합니다"
+        );
+    }
 }
 
 #[test]
@@ -1013,28 +1026,27 @@ fn pending_responses_consume_concurrent_stream_budget() {
 
 #[test]
 fn pending_response_bytes_are_connection_bounded() {
-    let mut output = Vec::new();
-    let mut pending = HashMap::from([(
+    let mut conn = idle_connection();
+    conn.pending.insert(
         1,
         PendingBody {
             body: vec![0; MAX_H2_BUFFERED_RESPONSES],
             offset: 0,
         },
-    )]);
-    let mut windows = HashMap::from([(3, INITIAL_WINDOW)]);
-    queue_response(
+    );
+    conn.send_stream_windows.insert(3, INITIAL_WINDOW);
+    let mut output = Vec::new();
+    conn.queue_response(
         &mut output,
         3,
         AppResponse::Dns(DohAnswer {
             body: vec![1],
             max_age: 0,
         }),
-        &mut pending,
-        &mut windows,
     )
     .unwrap();
-    assert!(!pending.contains_key(&3));
-    assert!(!windows.contains_key(&3));
+    assert!(!conn.pending.contains_key(&3));
+    assert!(!conn.send_stream_windows.contains_key(&3));
 
     let mut wire = std::io::Cursor::new(output);
     let (header, payload) = read_frame(&mut wire).unwrap();

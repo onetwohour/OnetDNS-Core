@@ -128,9 +128,52 @@ pub struct DohAnswer {
 /// depends on who asks.
 pub struct DohCacheControl(pub u32);
 
+impl DohCacheControl {
+    /// The prefix and the ten digits of the largest u32.
+    const MAX_LEN: usize = "private, max-age=".len() + 10;
+
+    pub fn value(self) -> StackStr<{ Self::MAX_LEN }> {
+        StackStr::new(self)
+    }
+}
+
 impl std::fmt::Display for DohCacheControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "private, max-age={}", self.0)
+    }
+}
+
+/// A header value of at most `N` bytes, formatted on the stack: answers go out at query rate, and a
+/// string each would be an allocation per answer.
+pub struct StackStr<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    /// Panics when `value` is longer than `N` bytes; callers size `N` for what they format.
+    pub fn new(value: impl std::fmt::Display) -> Self {
+        let mut s = Self {
+            bytes: [0; N],
+            len: 0,
+        };
+        std::fmt::write(&mut s, format_args!("{value}")).expect("The value must fit in N bytes");
+        s
+    }
+
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("Only whole strings are written")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackStr<N> {
+    /// Refuses a string that does not fit whole, so the bytes stay UTF-8.
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len + s.len();
+        let slot = self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        slot.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 

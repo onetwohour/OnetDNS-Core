@@ -11,7 +11,7 @@ use super::oblivious::{route_oblivious, route_ohttp, Oblivious, ObliviousHttp, R
 use super::target::{get_dns_param, match_doh_path};
 use super::web::{h2_serves_dns, web_reply, web_request, Web};
 use super::{
-    AppResponse, DohAnswer, DohCacheControl, HttpReply, Media, ALLOWED_METHODS, MAX_H2_RESPONSE,
+    AppResponse, DohAnswer, DohCacheControl, Media, StackStr, ALLOWED_METHODS, MAX_H2_RESPONSE,
     STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_METHOD_NOT_ALLOWED,
 };
 use crate::frame::{self, error_code, flags, frame_type, settings, FrameHeader, DEFAULT_MAX_FRAME};
@@ -231,6 +231,8 @@ struct Connection<'a, H> {
     peer_max_frame: usize,
     send_stream_windows: HashMap<u32, i64>,
     pending: HashMap<u32, PendingBody>,
+    /// Where response header blocks are encoded, kept so a response does not allocate one.
+    block: Vec<u8>,
     shutdown_announced: bool,
     /// The GOAWAY naming the last stream taken.
     goaway_sent: bool,
@@ -265,6 +267,7 @@ where
             peer_max_frame: DEFAULT_MAX_FRAME,
             send_stream_windows: HashMap::new(),
             pending: HashMap::new(),
+            block: Vec::new(),
             shutdown_announced: false,
             goaway_sent: false,
         }
@@ -629,14 +632,116 @@ where
             return Ok(ControlFlow::Break(()));
         };
         self.progressed = true;
-        queue_response(
-            stream,
-            sid,
-            response,
-            &mut self.pending,
-            &mut self.send_stream_windows,
-        )?;
+        self.queue_response(stream, sid, response)?;
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Sends the response headers and as much body as the windows allow; the rest stays pending.
+    fn queue_response<S: Write>(
+        &mut self,
+        stream: &mut S,
+        sid: u32,
+        response: AppResponse,
+    ) -> Result<(), H2Error> {
+        let alone_any_size = matches!(response, AppResponse::Web(_));
+        match response {
+            AppResponse::Status(status) => {
+                self.block.clear();
+                hpack::encode_field(&mut self.block, ":status", status);
+                // A 405 must list the accepted methods, or the client cannot know what to retry
+                // with.
+                if status == STATUS_METHOD_NOT_ALLOWED {
+                    hpack::encode_field(&mut self.block, "allow", ALLOWED_METHODS);
+                }
+                send_frame(
+                    stream,
+                    frame_type::HEADERS,
+                    flags::END_HEADERS | flags::END_STREAM,
+                    sid,
+                    &self.block,
+                )?;
+                self.pending.remove(&sid);
+                self.send_stream_windows.remove(&sid);
+            }
+            AppResponse::Dns(answer) => {
+                let cache_control = DohCacheControl(answer.max_age).value();
+                let fields = [
+                    ("content-type", "application/dns-message"),
+                    ("cache-control", cache_control.as_str()),
+                ];
+                return self.queue_reply(
+                    stream,
+                    sid,
+                    "200",
+                    fields.into_iter(),
+                    answer.body,
+                    false,
+                );
+            }
+            AppResponse::Http(reply) | AppResponse::Web(reply) => {
+                let fields = reply
+                    .fields
+                    .iter()
+                    .map(|(name, value)| (name.as_ref(), value.as_str()));
+                return self.queue_reply(
+                    stream,
+                    sid,
+                    &reply.status,
+                    fields,
+                    reply.body,
+                    alone_any_size,
+                );
+            }
+            AppResponse::Reset => {
+                send_rst_stream(stream, sid, error_code::CANCEL)?;
+                self.pending.remove(&sid);
+                self.send_stream_windows.remove(&sid);
+            }
+        }
+        Ok(())
+    }
+
+    /// `alone_any_size`: a web response may exceed the buffer limit, so it is refused only when
+    /// other responses are queued.
+    fn queue_reply<'f, S: Write>(
+        &mut self,
+        stream: &mut S,
+        sid: u32,
+        status: &str,
+        fields: impl Iterator<Item = (&'f str, &'f str)>,
+        body: Vec<u8>,
+        alone_any_size: bool,
+    ) -> Result<(), H2Error> {
+        let buffered_responses = self.pending.values().fold(0usize, |size, response| {
+            size.saturating_add(response.body.len().saturating_sub(response.offset))
+        });
+        if buffered_responses.saturating_add(body.len()) > MAX_H2_BUFFERED_RESPONSES
+            && !(alone_any_size && buffered_responses == 0)
+        {
+            self.pending.remove(&sid);
+            self.send_stream_windows.remove(&sid);
+            return send_rst_stream(stream, sid, error_code::REFUSED_STREAM);
+        }
+        self.block.clear();
+        hpack::encode_field(&mut self.block, ":status", status);
+        for (name, value) in fields {
+            hpack::encode_field(&mut self.block, name, value);
+        }
+        // A usize has at most 20 digits.
+        let length = StackStr::<20>::new(body.len());
+        hpack::encode_field(&mut self.block, "content-length", length.as_str());
+        let flags = if body.is_empty() {
+            flags::END_HEADERS | flags::END_STREAM
+        } else {
+            flags::END_HEADERS
+        };
+        send_frame(stream, frame_type::HEADERS, flags, sid, &self.block)?;
+        if body.is_empty() {
+            self.send_stream_windows.remove(&sid);
+        } else {
+            self.pending.insert(sid, PendingBody { body, offset: 0 });
+        }
+        Ok(())
     }
 }
 
@@ -811,106 +916,6 @@ where
         },
         _ => AppResponse::Status(STATUS_BAD_REQUEST),
     }))
-}
-
-/// Sends the response headers and as much body as the windows allow; the rest stays pending.
-fn queue_response<S: Write>(
-    stream: &mut S,
-    sid: u32,
-    response: AppResponse,
-    pending: &mut HashMap<u32, PendingBody>,
-    stream_windows: &mut HashMap<u32, i64>,
-) -> Result<(), H2Error> {
-    match response {
-        AppResponse::Status(status) => {
-            // A 405 must list the accepted methods, or the client cannot know what to retry with.
-            let block = if status == STATUS_METHOD_NOT_ALLOWED {
-                hpack::encode_response(&[(":status", status), ("allow", ALLOWED_METHODS)])
-            } else {
-                hpack::encode_response(&[(":status", status)])
-            };
-            send_frame(
-                stream,
-                frame_type::HEADERS,
-                flags::END_HEADERS | flags::END_STREAM,
-                sid,
-                &block,
-            )?;
-            pending.remove(&sid);
-            stream_windows.remove(&sid);
-        }
-        AppResponse::Dns(answer) => {
-            let reply = HttpReply {
-                status: "200".to_string(),
-                fields: vec![
-                    ("content-type".into(), "application/dns-message".to_string()),
-                    (
-                        "cache-control".into(),
-                        DohCacheControl(answer.max_age).to_string(),
-                    ),
-                ],
-                body: answer.body,
-            };
-            return queue_reply(stream, sid, reply, false, pending, stream_windows);
-        }
-        AppResponse::Http(reply) => {
-            return queue_reply(stream, sid, reply, false, pending, stream_windows);
-        }
-        AppResponse::Web(reply) => {
-            return queue_reply(stream, sid, reply, true, pending, stream_windows);
-        }
-        AppResponse::Reset => {
-            send_rst_stream(stream, sid, error_code::CANCEL)?;
-            pending.remove(&sid);
-            stream_windows.remove(&sid);
-        }
-    }
-    Ok(())
-}
-
-/// `alone_any_size`: a web response may exceed the buffer limit, so it is refused only when other
-/// responses are queued.
-fn queue_reply<S: Write>(
-    stream: &mut S,
-    sid: u32,
-    reply: HttpReply,
-    alone_any_size: bool,
-    pending: &mut HashMap<u32, PendingBody>,
-    stream_windows: &mut HashMap<u32, i64>,
-) -> Result<(), H2Error> {
-    let body = reply.body;
-    let buffered_responses = pending.values().fold(0usize, |size, response| {
-        size.saturating_add(response.body.len().saturating_sub(response.offset))
-    });
-    if buffered_responses.saturating_add(body.len()) > MAX_H2_BUFFERED_RESPONSES
-        && !(alone_any_size && buffered_responses == 0)
-    {
-        pending.remove(&sid);
-        stream_windows.remove(&sid);
-        return send_rst_stream(stream, sid, error_code::REFUSED_STREAM);
-    }
-    let content_length = body.len().to_string();
-    let mut fields: Vec<(&str, &str)> = vec![(":status", &reply.status)];
-    fields.extend(
-        reply
-            .fields
-            .iter()
-            .map(|(name, value)| (name.as_ref(), value.as_str())),
-    );
-    fields.push(("content-length", &content_length));
-    let block = hpack::encode_response(&fields);
-    let flags = if body.is_empty() {
-        flags::END_HEADERS | flags::END_STREAM
-    } else {
-        flags::END_HEADERS
-    };
-    send_frame(stream, frame_type::HEADERS, flags, sid, &block)?;
-    if body.is_empty() {
-        stream_windows.remove(&sid);
-    } else {
-        pending.insert(sid, PendingBody { body, offset: 0 });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
