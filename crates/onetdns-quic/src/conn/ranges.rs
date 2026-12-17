@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::mem::size_of;
 
+use super::memory::btree_retained_bytes;
 use crate::frame::Frame;
 
 /// Contiguous numbers merge into one range; an entry per ID would let a peer that opens many
@@ -41,15 +42,10 @@ impl StreamRanges {
         ranges.insert(low, high);
     }
 
-    /// Above what the trees allocate: a std B-tree node takes at most 288 bytes here and holds at
-    /// least 5 entries below the root, which keeps nodes under 64 bytes an entry, plus the root.
     pub(super) fn retained_bytes(&self) -> usize {
-        const PER_ENTRY: usize = 4 * size_of::<(u64, u64)>();
-        const NODE: usize = 18 * size_of::<(u64, u64)>();
         self.0
             .iter()
-            .filter(|ranges| !ranges.is_empty())
-            .map(|ranges| ranges.len() * PER_ENTRY + NODE)
+            .map(|ranges| btree_retained_bytes(ranges.len(), size_of::<(u64, u64)>()))
             .sum()
     }
 

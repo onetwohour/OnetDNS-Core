@@ -1,5 +1,4 @@
 use super::*;
-use crate::conn::limits::STREAM_FRAME_CHUNK;
 use crate::conn::testing::{
     client_cfg, deliver_query, established_doq_pair, install_application_keys, pump, server_cfg,
 };
@@ -74,12 +73,13 @@ fn retransmissions_respect_congestion_window() {
     install_application_keys(&mut conn, &[7; 32]);
     conn.remote_cid = b"CLIENTID".to_vec();
     conn.cwnd = MAX_DATAGRAM as u64;
+    let chunk = 900;
     conn.spaces[APP].rtx = (0..32)
         .map(|i| Frame::Stream {
             id: 0,
-            offset: i * STREAM_FRAME_CHUNK as u64,
+            offset: i * chunk as u64,
             fin: false,
-            data: vec![0; STREAM_FRAME_CHUNK],
+            data: vec![0; chunk],
         })
         .collect();
 

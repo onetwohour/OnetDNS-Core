@@ -4,13 +4,17 @@ use std::collections::HashMap;
 
 use super::error::QuicError;
 use super::limits::{
-    MAX_CONNECTION_REASSEMBLY, MAX_CONNECTION_SEND_BUFFER, MAX_FLOW_CONTROL, MAX_PENDING_SEND_OPS,
-    MAX_STREAMS_HARD, MAX_STREAM_REASSEMBLY, STREAM_FRAME_CHUNK,
+    MAX_CONNECTION_REASSEMBLY, MAX_CONNECTION_SEND_BUFFER, MAX_FLOW_CONTROL, MAX_STREAMS_HARD,
+    MAX_STREAM_REASSEMBLY,
 };
-use super::queue::PendingStreamSend;
+use super::pending::{PendingSends, PendingStreamSend};
 use super::reassembly::Reasm;
 use super::{Connection, Role};
-use crate::frame::Frame;
+use crate::frame::{self, Frame};
+use crate::varint;
+
+/// A stream's entry in `send_offsets`, against the send limit.
+const OFFSET_ENTRY: usize = std::mem::size_of::<(u64, u64)>();
 
 #[derive(Default)]
 pub(super) struct StreamRecv {
@@ -30,11 +34,7 @@ impl Connection {
     /// StreamLimit when the peer opened more streams than allowed; StreamState for a send-only
     /// stream of this side or one of this side's streams not yet opened.
     pub(super) fn recv_stream_properties(&self, id: u64) -> Result<(bool, bool, u64), QuicError> {
-        let peer_initiator = match self.role {
-            Role::Server => 0u64,
-            Role::Client => 1u64,
-        };
-        let initiated_by_peer = id & 0x01 == peer_initiator;
+        let initiated_by_peer = !self.initiated_locally(id);
         let unidirectional = id & 0x02 != 0;
 
         if initiated_by_peer {
@@ -148,15 +148,21 @@ impl Connection {
         Ok(())
     }
 
-    /// Answers with RESET_STREAM, even for a peer stream that has carried no data yet. The
-    /// stream's data still pending, queued or in flight is dropped when it is next scheduled, sent
-    /// or resent, so a packet full of STOP_SENDING frames walks none of it.
+    /// Answers with RESET_STREAM, even for a peer stream that has carried no data yet. Data not yet
+    /// framed goes now; frames already cut go when next sent or resent, so a packet full of
+    /// STOP_SENDING frames walks none of them. RFC 9000 makes the final size the bytes framed,
+    /// which the peer counts against flow control, not the bytes queued.
     pub(super) fn on_stop_sending(&mut self, id: u64, error_code: u64) -> Result<(), QuicError> {
         self.check_send_stream_frame(id)?;
         if self.stopped_send_ranges.contains(id) || self.closed_send_ranges.contains(id) {
             return Ok(());
         }
-        let final_size = self.send_offsets.remove(&id).unwrap_or(0);
+        let queued = self.send_offsets.remove(&id).unwrap_or(0);
+        let final_size = self
+            .pending_stream_sends
+            .get(id)
+            .map_or(queued, PendingStreamSend::next_offset);
+        self.pending_stream_sends.stop(id);
         self.peer_stream_max.remove(&id);
         self.stopped_send_ranges.insert(id);
         self.out_frames_app.push(Frame::ResetStream {
@@ -174,11 +180,7 @@ impl Connection {
     /// StreamState for a stream this side only receives on, or one of this side's streams not yet
     /// opened; StreamLimit for a peer stream above the limit.
     fn check_send_stream_frame(&self, id: u64) -> Result<(), QuicError> {
-        let local_initiator = match self.role {
-            Role::Client => 0u64,
-            Role::Server => 1u64,
-        };
-        if id & 0x01 == local_initiator {
+        if self.initiated_locally(id) {
             if self.opened_send_ranges.contains(id) {
                 return Ok(());
             }
@@ -190,20 +192,21 @@ impl Connection {
         self.check_peer_stream_limit(id)
     }
 
-    /// Retries sends blocked on the window.
+    /// A raised limit gives a stream waiting on it its turn again.
     pub(super) fn on_max_stream_data(&mut self, id: u64, max: u64) -> Result<(), QuicError> {
         self.check_send_stream_frame(id)?;
-        if self.closed_send_ranges.contains(id) || self.stopped_send_ranges.contains(id) {
+        if self.closed_send_ranges.contains(id)
+            || self.stopped_send_ranges.contains(id)
+            || max <= self.stream_send_limit(id)
+        {
             return Ok(());
         }
         if !self.peer_stream_max.contains_key(&id) && self.peer_stream_max.len() >= MAX_STREAMS_HARD
         {
             return Err(QuicError::StreamLimit);
         }
-        self.peer_stream_max
-            .entry(id)
-            .and_modify(|current| *current = (*current).max(max))
-            .or_insert(max);
+        self.peer_stream_max.insert(id, max);
+        self.pending_stream_sends.credit_raised(id);
         Ok(())
     }
 
@@ -323,7 +326,7 @@ impl Connection {
             return Err(QuicError::Frame);
         }
         let length = dns.len();
-        dns.reserve(2);
+        dns.reserve_exact(2);
         dns.resize(length + 2, 0);
         dns.copy_within(..length, 2);
         dns[..2].copy_from_slice(&(length as u16).to_be_bytes());
@@ -362,7 +365,8 @@ impl Connection {
     /// frames pending data will still become.
     fn send_buffered_bytes(&self) -> usize {
         self.spaces.iter().fold(
-            self.pending_stream_sends.charged_bytes()
+            self.pending_stream_sends.charged_bytes(self.frame_copies())
+                + self.send_offsets.len() * OFFSET_ENTRY
                 + self.out_frames_app.charged_bytes()
                 + self.out_limits.charged_bytes()
                 + self.out_frames_early.charged_bytes()
@@ -485,134 +489,121 @@ impl Connection {
         }
     }
 
-    fn send_stream_properties(&self, id: u64) -> Result<(bool, bool, u64), QuicError> {
-        if id >= (1u64 << 62) {
+    fn initiated_locally(&self, id: u64) -> bool {
+        (id & 0x01 == 1) == (self.role == Role::Server)
+    }
+
+    /// Frame for an ID out of range or a peer's unidirectional stream; StreamLimit for a peer
+    /// stream that was never opened.
+    fn check_send_stream(&self, id: u64) -> Result<(), QuicError> {
+        if id >= 1 << 62 {
             return Err(QuicError::Frame);
         }
-        let local_initiator = match self.role {
-            Role::Client => 0u64,
-            Role::Server => 1u64,
-        };
-        let initiated_locally = id & 0x01 == local_initiator;
-        let unidirectional = id & 0x02 != 0;
-        if unidirectional && !initiated_locally {
+        if self.initiated_locally(id) {
+            return Ok(());
+        }
+        if id & 0x02 != 0 {
             return Err(QuicError::Frame);
         }
-        if !initiated_locally && !self.streams.contains_key(&id) && !self.recv_stream_closed(id) {
+        if !self.streams.contains_key(&id) && !self.recv_stream_closed(id) {
             return Err(QuicError::StreamLimit);
         }
-        let initial_stream_limit = self
+        Ok(())
+    }
+
+    /// The peer's flow control limit on this side's sending part of the stream.
+    fn stream_send_limit(&self, id: u64) -> u64 {
+        let initial = self
             .peer_tp
             .as_ref()
             .or(self.early_peer_tp.as_ref())
             .map_or(0, |tp| {
-                if unidirectional {
+                if id & 0x02 != 0 {
                     tp.initial_max_stream_data_uni
-                } else if initiated_locally {
+                } else if self.initiated_locally(id) {
                     tp.initial_max_stream_data_bidi_remote
                 } else {
                     tp.initial_max_stream_data_bidi_local
                 }
             });
-        Ok((initiated_locally, unidirectional, initial_stream_limit))
+        self.peer_stream_max
+            .get(&id)
+            .map_or(initial, |&max| max.max(initial))
     }
 
-    fn schedule_one_pending(&mut self, pending: &mut PendingStreamSend) -> (bool, bool) {
-        if self.stopped_send_ranges.contains(pending.id) {
-            return (false, true);
-        }
-        let Ok((initiated_locally, unidirectional, initial_stream_limit)) =
-            self.send_stream_properties(pending.id)
-        else {
-            return (false, true);
-        };
-        if initiated_locally {
-            let stream_number = pending.id >> 2;
-            let allowed = if unidirectional {
-                self.peer_max_streams_uni
-            } else {
-                self.peer_max_streams_bidi
-            };
-            if stream_number >= allowed {
-                return (false, false);
-            }
-        }
-        let stream_limit = self
-            .peer_stream_max
-            .get(&pending.id)
-            .copied()
-            .unwrap_or(initial_stream_limit)
-            .max(initial_stream_limit);
-        let cursor = pending.cursor as u64;
-        let Some(offset) = pending.offset.checked_add(cursor) else {
-            return (false, true);
-        };
-        let remaining = pending.data.len().saturating_sub(pending.cursor);
-        let send_len = if remaining == 0 {
-            if offset > stream_limit {
-                return (false, false);
-            }
-            0
+    /// Whether the peer's stream limit covers the stream.
+    fn peer_allows_stream(&self, id: u64) -> bool {
+        let allowed = if id & 0x02 != 0 {
+            self.peer_max_streams_uni
         } else {
-            let stream_credit = stream_limit.saturating_sub(offset);
-            let connection_credit = self.peer_max_data.saturating_sub(self.send_total);
-            let available = stream_credit
-                .min(connection_credit)
-                .min(STREAM_FRAME_CHUNK as u64);
-            if available == 0 {
-                return (false, false);
-            }
-            remaining.min(available as usize)
+            self.peer_max_streams_bidi
         };
-
-        let end_cursor = pending.cursor + send_len;
-        let done = end_cursor == pending.data.len();
-        let fin = done && pending.fin;
-        self.opened_send_ranges.insert(pending.id);
-        self.queue_app_frame(Frame::Stream {
-            id: pending.id,
-            offset,
-            fin,
-            data: pending.data[pending.cursor..end_cursor].to_vec(),
-        });
-        pending.cursor = end_cursor;
-        self.send_total = self.send_total.saturating_add(send_len as u64);
-        if done && pending.fin {
-            self.send_offsets.remove(&pending.id);
-            self.peer_stream_max.remove(&pending.id);
-            self.closed_send_ranges.insert(pending.id);
-        }
-        (true, done)
+        !self.initiated_locally(id) || id >> 2 < allowed
     }
 
-    pub(super) fn schedule_pending_stream_sends(&mut self) {
-        let mut blocked_streams = std::collections::HashSet::new();
-        loop {
-            let count = self.pending_stream_sends.len();
-            if count == 0 {
-                return;
+    /// Frames each pending byte becomes: a 0-RTT frame also keeps a copy to resend in 1-RTT.
+    fn frame_copies(&self) -> usize {
+        if self.can_send_early() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Cuts STREAM frames from pending data into the room left in the packet, streams taking
+    /// turns. A stream short of credit waits out of turn until the peer raises its limit; without
+    /// connection credit, nothing more is cut.
+    pub(super) fn append_stream_frames(
+        &mut self,
+        payload: &mut Vec<u8>,
+        retransmittable: &mut Vec<Frame>,
+        ack_eliciting: &mut bool,
+        max_payload: usize,
+    ) {
+        while let Some(id) = self.pending_stream_sends.first_turn() {
+            if !self.peer_allows_stream(id) {
+                self.pending_stream_sends.wait_for_streams(id);
+                continue;
             }
-            let mut progressed = false;
-            blocked_streams.clear();
-            for _ in 0..count {
-                let Some(mut pending) = self.pending_stream_sends.pop_front() else {
-                    break;
-                };
-                if blocked_streams.contains(&pending.id) {
-                    self.pending_stream_sends.push_back(pending);
+            let Some(pending) = self.pending_stream_sends.get(id) else {
+                return;
+            };
+            let offset = pending.next_offset();
+            let remaining = pending.remaining();
+            let header = 1 + varint::len(id) + if offset == 0 { 0 } else { varint::len(offset) };
+            let room = max_payload.saturating_sub(payload.len() + header);
+            let len = if remaining == 0 {
+                0
+            } else {
+                let stream_credit = self.stream_send_limit(id).saturating_sub(offset);
+                if stream_credit == 0 {
+                    self.pending_stream_sends.wait_for_credit(id);
                     continue;
                 }
-                let id = pending.id;
-                let (made_progress, done) = self.schedule_one_pending(&mut pending);
-                progressed |= made_progress;
-                if !done {
-                    blocked_streams.insert(id);
-                    self.pending_stream_sends.push_back(pending);
-                }
-            }
-            if !progressed {
+                let credit = stream_credit.min(self.peer_max_data.saturating_sub(self.send_total));
+                let fits = room.saturating_sub(varint::len(room as u64));
+                remaining
+                    .min(fits)
+                    .min(usize::try_from(credit).unwrap_or(usize::MAX))
+            };
+            if room == 0 || (remaining > 0 && len == 0) {
                 return;
             }
+            let Some(frame) = self.pending_stream_sends.take(id, len) else {
+                return;
+            };
+            self.send_total += len as u64;
+            if let Frame::Stream { fin: true, .. } = frame {
+                self.send_offsets.remove(&id);
+                self.peer_stream_max.remove(&id);
+                self.closed_send_ranges.insert(id);
+            }
+            frame::encode(payload, &frame);
+            *ack_eliciting = true;
+            if self.can_send_early() {
+                self.early_backup.push(frame.clone());
+            }
+            retransmittable.push(frame);
         }
     }
 
@@ -621,6 +612,7 @@ impl Connection {
         self.send_stream_owned(id, data.to_vec(), fin)
     }
 
+    /// Takes the buffer as is; a frame carrying all of it carries the buffer itself.
     pub fn send_stream_owned(
         &mut self,
         id: u64,
@@ -639,33 +631,27 @@ impl Connection {
         {
             return Err(QuicError::StreamClosed);
         }
-        let copies = if !self.handshake_complete && self.early_send_keys.is_some() {
-            2
-        } else {
-            1
-        };
-        let offset = *self.send_offsets.get(&id).unwrap_or(&0);
-        let data_len = u64::try_from(data.len()).map_err(|_| QuicError::FlowControl)?;
-        let end = offset.checked_add(data_len).ok_or(QuicError::FlowControl)?;
-        let pending = PendingStreamSend {
-            id,
-            offset,
-            data,
-            cursor: 0,
-            fin,
-            copies,
-        };
-        if self.pending_stream_sends.len() >= MAX_PENDING_SEND_OPS
-            || self.send_buffered_bytes() + pending.charge() > MAX_CONNECTION_SEND_BUFFER
-        {
+        self.check_send_stream(id)?;
+        if data.is_empty() && !fin {
+            return Ok(());
+        }
+        let offset = self.send_offsets.get(&id).copied().unwrap_or(0);
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(QuicError::FlowControl)?;
+        let charge =
+            PendingSends::charge(data.len(), data.capacity(), self.frame_copies()) + OFFSET_ENTRY;
+        if self.send_buffered_bytes() + charge > MAX_CONNECTION_SEND_BUFFER {
             return Err(QuicError::FlowControl);
         }
-        self.send_stream_properties(id)?;
         self.send_offsets.insert(id, end);
         if fin {
             self.sealed_send_ranges.insert(id);
         }
-        self.pending_stream_sends.push_back(pending);
+        if self.initiated_locally(id) {
+            self.opened_send_ranges.insert(id);
+        }
+        self.pending_stream_sends.add(id, offset, data, fin);
         Ok(())
     }
 

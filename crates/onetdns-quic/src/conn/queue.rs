@@ -1,7 +1,7 @@
-//! What the send side holds: stream data not yet framed, frames waiting to go out, and packets
-//! awaiting acknowledgment. Each container counts the memory it holds as entries come and go. A
-//! peer that withholds acknowledgments can leave tens of thousands of entries here, so nothing
-//! that runs per packet, per frame or per answer may walk them.
+//! What the send side holds once data is framed: frames waiting to go out, and packets awaiting
+//! acknowledgment. Each container counts the memory it holds as entries come and go. A peer that
+//! withholds acknowledgments can leave tens of thousands of entries here, so nothing that runs per
+//! packet, per frame or per answer may walk them.
 
 use std::collections::VecDeque;
 use std::mem::size_of;
@@ -314,84 +314,6 @@ impl SentPackets {
         while matches!(self.slots.back(), Some(Slot::Gone(_))) {
             self.slots.pop_back();
         }
-    }
-}
-
-/// Stream data accepted but not yet framed. Waits for flow control credit.
-pub(super) struct PendingStreamSend {
-    pub(super) id: u64,
-    pub(super) offset: u64,
-    pub(super) data: Vec<u8>,
-    /// Bytes already framed.
-    pub(super) cursor: usize,
-    pub(super) fin: bool,
-    /// Frames each byte becomes: two while a 0-RTT frame also keeps its 1-RTT copy.
-    pub(super) copies: usize,
-}
-
-impl PendingStreamSend {
-    /// Against the send limit while pending.
-    pub(super) fn charge(&self) -> usize {
-        size_of::<Self>() + self.data.capacity() + self.unframed()
-    }
-
-    /// Frame data the rest will become.
-    fn unframed(&self) -> usize {
-        (self.data.len() - self.cursor) * self.copies
-    }
-}
-
-/// Stream data accepted but not yet framed, oldest first.
-#[derive(Default)]
-pub(super) struct PendingSends {
-    queue: VecDeque<PendingStreamSend>,
-    /// Heap the pending data owns.
-    heap: usize,
-    /// Frame data the pending data will become.
-    unframed: usize,
-}
-
-impl PendingSends {
-    pub(super) fn push_back(&mut self, pending: PendingStreamSend) {
-        self.heap += pending.data.capacity();
-        self.unframed += pending.unframed();
-        self.queue.push_back(pending);
-    }
-
-    pub(super) fn pop_front(&mut self) -> Option<PendingStreamSend> {
-        let pending = self.queue.pop_front()?;
-        self.heap -= pending.data.capacity();
-        self.unframed -= pending.unframed();
-        Some(pending)
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.queue.clear();
-        self.heap = 0;
-        self.unframed = 0;
-    }
-
-    #[cfg(test)]
-    pub(super) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.queue.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn front(&self) -> Option<&PendingStreamSend> {
-        self.queue.front()
-    }
-
-    /// Against the send limit: the entries, the data, and the frames the data will become.
-    pub(super) fn charged_bytes(&self) -> usize {
-        self.queue.len() * size_of::<PendingStreamSend>() + self.heap + self.unframed
-    }
-
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.queue.capacity() * size_of::<PendingStreamSend>() + self.heap
     }
 }
 

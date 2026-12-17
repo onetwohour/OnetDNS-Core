@@ -160,6 +160,12 @@ impl Connection {
                     &self.stopped_send_ranges,
                 );
             }
+            self.append_stream_frames(
+                &mut payload,
+                &mut rtx_frames,
+                &mut ack_eliciting,
+                MAX_PACKET_PAYLOAD,
+            );
         }
         if payload.is_empty() {
             return None;
@@ -187,9 +193,9 @@ impl Connection {
     }
 
     fn build_zero_rtt_packet(&mut self) -> Option<Vec<u8>> {
-        if self.out_frames_early.is_empty()
-            || self.early_send_keys.is_none()
+        if !self.can_send_early()
             || !self.can_send_new()
+            || (self.out_frames_early.is_empty() && self.pending_stream_sends.is_empty())
         {
             return None;
         }
@@ -203,6 +209,12 @@ impl Connection {
             &mut ack_eliciting,
             MAX_PACKET_PAYLOAD,
             &self.stopped_send_ranges,
+        );
+        self.append_stream_frames(
+            &mut payload,
+            &mut rtx_frames,
+            &mut ack_eliciting,
+            MAX_PACKET_PAYLOAD,
         );
         if payload.is_empty() {
             return None;
@@ -260,7 +272,6 @@ impl Connection {
         if self.closed {
             return;
         }
-        self.schedule_pending_stream_sends();
         // Short header, Initial, packet bytes.
         let mut packets: Vec<(bool, bool, Vec<u8>)> = Vec::new();
 
@@ -352,7 +363,7 @@ impl Connection {
     }
 
     pub(super) fn queue_app_frame(&mut self, f: Frame) {
-        if !self.handshake_complete && self.early_send_keys.is_some() {
+        if self.can_send_early() {
             self.early_backup.push(f.clone());
             self.out_frames_early.push(f);
         } else {

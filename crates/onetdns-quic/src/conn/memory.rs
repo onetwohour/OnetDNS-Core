@@ -15,7 +15,7 @@ use crate::protect::PacketKeys;
 /// reallocating, which is fewer than the buckets, so this takes twice entry plus control byte, plus
 /// a small constant, to stay above the current SwissTable layout. An upper bound an attacker can
 /// drive, not an RSS estimate.
-fn hash_map_retained_bytes<K, V>(map: &HashMap<K, V>) -> usize {
+pub(super) fn hash_map_retained_bytes<K, V>(map: &HashMap<K, V>) -> usize {
     if map.capacity() == 0 {
         return 0;
     }
@@ -23,6 +23,16 @@ fn hash_map_retained_bytes<K, V>(map: &HashMap<K, V>) -> usize {
         .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
         .saturating_mul(2)
         .saturating_add(64)
+}
+
+/// Above what a std B-tree of `len` entries of `entry` bytes allocates. A node holds at most 11
+/// entries, 12 edges and its parent link, and every node below the root holds at least 5 entries.
+pub(super) fn btree_retained_bytes(len: usize, entry: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let node = 11 * entry + 12 * std::mem::size_of::<usize>() + 16;
+    len * node.div_ceil(5) + node
 }
 
 fn transport_params_retained_bytes(params: &TransportParams) -> usize {

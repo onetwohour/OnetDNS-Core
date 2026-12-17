@@ -20,17 +20,6 @@ fn packet(pn: u64, frames: Vec<Frame>) -> SentPacket {
     }
 }
 
-fn pending_send(id: u64, len: usize, copies: usize) -> PendingStreamSend {
-    PendingStreamSend {
-        id,
-        offset: 0,
-        data: vec![0; len],
-        cursor: 0,
-        fin: true,
-        copies,
-    }
-}
-
 #[test]
 fn frame_queue_counts_what_its_frames_own() {
     let mut queue = FrameQueue::default();
@@ -192,25 +181,4 @@ fn a_probe_moves_the_oldest_frames_and_keeps_the_packets() {
     sent.requeue_oldest(&mut rtx, |_| true, |frame| *frame == Frame::Ping);
     assert_eq!(rtx.iter().collect::<Vec<_>>(), [&Frame::Ping]);
     assert_eq!(sent.heap, 0);
-}
-
-#[test]
-fn pending_sends_count_the_frames_their_data_will_become() {
-    let entry = size_of::<PendingStreamSend>();
-    let mut pending = PendingSends::default();
-    pending.push_back(pending_send(0, 100, 1));
-    pending.push_back(pending_send(4, 50, 2));
-    assert_eq!(pending.charged_bytes(), 2 * entry + 150 + 100 + 100);
-
-    let mut first = pending.pop_front().unwrap();
-    first.cursor = 60;
-    assert_eq!(first.charge(), entry + 100 + 40);
-    pending.push_back(first);
-    assert_eq!(pending.charged_bytes(), 2 * entry + 150 + 40 + 100);
-
-    assert_eq!(pending.pop_front().map(|pending| pending.id), Some(4));
-    assert_eq!(pending.charged_bytes(), entry + 100 + 40);
-    assert_eq!(pending.front().map(|pending| pending.id), Some(0));
-    pending.clear();
-    assert_eq!(pending.charged_bytes(), 0);
 }

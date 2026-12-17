@@ -319,10 +319,14 @@ impl Connection {
                         return Err(QuicError::Frame);
                     }
                     ack_eliciting = true;
-                    if uni {
-                        self.peer_max_streams_uni = self.peer_max_streams_uni.max(max);
+                    let allowed = if uni {
+                        &mut self.peer_max_streams_uni
                     } else {
-                        self.peer_max_streams_bidi = self.peer_max_streams_bidi.max(max);
+                        &mut self.peer_max_streams_bidi
+                    };
+                    if max > *allowed {
+                        *allowed = max;
+                        self.pending_stream_sends.streams_raised(uni, max);
                     }
                 }
                 Frame::StreamDataBlocked { id, .. } => {

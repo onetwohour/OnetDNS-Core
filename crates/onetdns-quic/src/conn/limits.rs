@@ -27,7 +27,6 @@ const _: [(); 0] = [(); (MAX_RECV_UDP_PAYLOAD < MAX_DATAGRAM as u64) as usize];
 
 /// Frame bytes per packet, after header and tag.
 pub(super) const MAX_PACKET_PAYLOAD: usize = 1000;
-pub(super) const STREAM_FRAME_CHUNK: usize = 900;
 
 /// Most non-frame bytes in a long header packet, not counting an Initial token: first byte,
 /// version, two length-prefixed connection IDs of up to 20 bytes, a 2-byte length, a 4-byte packet
@@ -47,7 +46,6 @@ pub(super) const MAX_STREAM_REASSEMBLY: u64 = 1 << 18;
 /// Per-stream caps alone could be bypassed by opening many streams.
 pub(super) const MAX_CONNECTION_REASSEMBLY: u64 = 1 << 20;
 pub(super) const MAX_CONNECTION_SEND_BUFFER: usize = 1 << 20;
-pub(super) const MAX_PENDING_SEND_OPS: usize = 512;
 pub(super) const MAX_PENDING_FRAGMENTS: usize = 256;
 /// Applies whatever the configuration says.
 pub(super) const MAX_STREAMS_HARD: usize = 256;
