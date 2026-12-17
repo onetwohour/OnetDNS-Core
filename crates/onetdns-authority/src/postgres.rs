@@ -1,7 +1,7 @@
 //! Zone backend that speaks the PostgreSQL wire protocol. It authenticates with SCRAM-SHA-256
 //! only and checks the server's signature, so the password never goes out in cleartext and, with a
-//! password set, nothing else passes as the server. Server bytes are untrusted: every SCRAM
-//! parameter has a cap and the parsers never panic.
+//! password set, nothing else passes as the server. Server bytes are untrusted: until
+//! AuthenticationOk, messages are held to the lengths libpq accepts, and the parsers never panic.
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant, SystemTime};
@@ -28,6 +28,11 @@ const URL: UrlForm = UrlForm {
 const MIN_SCRAM_ITERATIONS: u32 = 4096;
 /// Keeps a server from burning this host's CPU.
 const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
+
+/// The longest authentication request libpq accepts before AuthenticationOk, length field included.
+const AUTH_REQUEST_LEN: usize = 2000;
+/// The longest error libpq accepts then (`MAX_ERRLEN`).
+const AUTH_ERROR_LEN: usize = 30_000;
 
 const UNVERIFIED_SERVER: &str = "The PostgreSQL server let this connection in without checking the password, so it may be another program on that port. Remove the password from zones_postgres, or have the server authenticate this user with scram-sha-256";
 
@@ -168,31 +173,63 @@ impl PgConn {
         self.stream.write_all(&msg).map_err(|e| e.to_string())
     }
 
-    /// Takes the whole message from the budget before its body is allocated. A length under 4
-    /// would make the body length negative.
-    fn recv(&mut self) -> Result<(u8, Vec<u8>), String> {
+    /// Reads a message header and takes the whole message from the budget before its body is
+    /// allocated. Returns the tag and body length; a length under 4 would make that negative.
+    fn recv_header(&mut self) -> Result<(u8, usize), String> {
         let mut head = [0u8; 5];
         self.stream
             .read_exact(&mut head)
             .map_err(|e| e.to_string())?;
-        let tag = head[0];
         let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
         let body_len = len.checked_sub(4).ok_or("Invalid message length")?;
         self.budget = self
             .budget
             .checked_sub(len.saturating_add(1))
             .ok_or("The Postgres server sent more than the size limit allows")?;
+        Ok((head[0], body_len))
+    }
+
+    fn recv_body(&mut self, body_len: usize) -> Result<Vec<u8>, String> {
         let mut body = vec![0u8; body_len];
         self.stream
             .read_exact(&mut body)
             .map_err(|e| e.to_string())?;
-        Ok((tag, body))
+        Ok(body)
     }
 
-    /// Refuses cleartext and MD5 authentication: the first hands the password to whatever
-    /// answers on the port, the second rests on a hash with practical collisions. With a password
-    /// set, the server must prove through SCRAM that it knows it; one that lets the connection in
-    /// without asking could be any program that took the port while the database was down.
+    fn recv(&mut self) -> Result<(u8, Vec<u8>), String> {
+        let (tag, body_len) = self.recv_header()?;
+        Ok((tag, self.recv_body(body_len)?))
+    }
+
+    /// One authentication request before AuthenticationOk: its code and the data after it. Only
+    /// requests and an error fit this phase, at the lengths libpq accepts, so a program that took
+    /// the port cannot make this side allocate more before the server proves the password.
+    fn recv_auth(&mut self) -> Result<(u32, Vec<u8>), String> {
+        let (tag, body_len) = self.recv_header()?;
+        let limit = match tag {
+            b'R' => AUTH_REQUEST_LEN,
+            b'E' => AUTH_ERROR_LEN,
+            other => {
+                return Err(format!(
+                    "Expected an authentication request from the PostgreSQL server, got message type {:?}",
+                    char::from(other)
+                ))
+            }
+        };
+        if body_len + 4 > limit {
+            return Err("A PostgreSQL authentication message is longer than libpq accepts".into());
+        }
+        let mut body = self.recv_body(body_len)?;
+        if tag == b'E' {
+            return Err(format!("Postgres error: {}", error_text(&body)));
+        }
+        let code = body.get(..4).ok_or("Authentication message is too short")?;
+        let code = u32::from_be_bytes([code[0], code[1], code[2], code[3]]);
+        body.drain(..4);
+        Ok((code, body))
+    }
+
     fn startup(&mut self, user: &str, database: &str, password: &str) -> Result<(), String> {
         let mut body = Vec::new();
         body.extend_from_slice(&196608u32.to_be_bytes());
@@ -208,48 +245,51 @@ impl PgConn {
         }
         body.push(0);
         self.send(0, &body)?;
-
-        let mut verified = password.is_empty();
+        self.authenticate(user, password)?;
         loop {
             let (tag, body) = self.recv()?;
             match tag {
-                b'R' => {
-                    let code = body.get(..4).ok_or("Authentication message is too short")?;
-                    let sub = u32::from_be_bytes([code[0], code[1], code[2], code[3]]);
-                    match sub {
-                        0 if !verified => return Err(UNVERIFIED_SERVER.into()),
-                        0 => {}
-                        3 => {
-                            return Err(
-                                "PostgreSQL cleartext password authentication is not supported; use SCRAM-SHA-256"
-                                    .into(),
-                            )
-                        }
-                        10 => {
-                            self.scram(user, password, &body[4..])?;
-                            verified = true;
-                        }
-                        5 => {
-                            return Err(
-                                "PostgreSQL MD5 authentication is not supported; use SCRAM-SHA-256"
-                                    .into(),
-                            )
-                        }
-                        other => return Err(format!("Unsupported authentication method {other}")),
-                    }
-                }
                 b'E' => return Err(format!("Postgres error: {}", error_text(&body))),
-                b'S' | b'K' | b'N' => {}
-                b'Z' if !verified => return Err(UNVERIFIED_SERVER.into()),
                 b'Z' => return Ok(()),
                 _ => {}
             }
         }
     }
 
+    /// Refuses cleartext and MD5 authentication: the first hands the password to whatever
+    /// answers on the port, the second rests on a hash with practical collisions. With a password
+    /// set, the server must prove through SCRAM that it knows it; one that lets the connection in
+    /// without asking could be any program that took the port while the database was down.
+    fn authenticate(&mut self, user: &str, password: &str) -> Result<(), String> {
+        let mut verified = password.is_empty();
+        loop {
+            let (code, data) = self.recv_auth()?;
+            match code {
+                0 if verified => return Ok(()),
+                0 => return Err(UNVERIFIED_SERVER.into()),
+                10 => {
+                    self.scram(user, password, &data)?;
+                    verified = true;
+                }
+                3 => {
+                    return Err(
+                        "PostgreSQL cleartext password authentication is not supported; use SCRAM-SHA-256"
+                            .into(),
+                    )
+                }
+                5 => {
+                    return Err(
+                        "PostgreSQL MD5 authentication is not supported; use SCRAM-SHA-256".into(),
+                    )
+                }
+                other => return Err(format!("Unsupported authentication method {other}")),
+            }
+        }
+    }
+
     /// Checks that the server's nonce extends ours, which stops replay, and verifies the server's
-    /// signature so nothing else can pass as the server. Salt, nonce and iteration count are all
-    /// capped.
+    /// signature so nothing else can pass as the server. The iteration count is capped; the
+    /// message length limit bounds the rest.
     fn scram(&mut self, user: &str, password: &str, mechs: &[u8]) -> Result<(), String> {
         let mech_list = String::from_utf8_lossy(mechs);
         if !mech_list.contains("SCRAM-SHA-256") {
@@ -268,32 +308,18 @@ impl PgConn {
         body.extend_from_slice(initial.as_bytes());
         self.send(b'p', &body)?;
 
-        let (tag, body) = self.recv()?;
-        if tag == b'E' {
-            return Err(format!("Postgres error: {}", error_text(&body)));
-        }
-        if tag != b'R' {
-            return Err("A SASLContinue message is required".into());
-        }
-        let code = body.get(..4).ok_or("SASLContinue message is too short")?;
-        let sub = u32::from_be_bytes([code[0], code[1], code[2], code[3]]);
-        if sub != 11 {
+        let (code, data) = self.recv_auth()?;
+        if code != 11 {
             return Err("A SASLContinue (11) message is required".into());
         }
-        let server_first = String::from_utf8_lossy(&body[4..]).to_string();
-        if server_first.len() > 8192 {
-            return Err("SCRAM server parameters exceed the size limit".into());
-        }
+        let server_first = String::from_utf8_lossy(&data).to_string();
         let (r, s, i) = parse_server_first(&server_first)?;
-        if s.len() > 2048 || r.len() > 4096 {
-            return Err("SCRAM server parameters exceed the size limit".into());
-        }
         if !r.starts_with(&client_nonce) {
             return Err("The server nonce does not contain the client nonce".into());
         }
         let salt = b64_decode(&s).ok_or("Invalid Base64 password salt")?;
-        if salt.is_empty() || salt.len() > 1024 {
-            return Err("SCRAM server parameters exceed the size limit".into());
+        if salt.is_empty() {
+            return Err("The SCRAM password salt is empty".into());
         }
 
         let salted = pbkdf2_sha256(password.as_bytes(), &salt, i);
@@ -310,20 +336,12 @@ impl PgConn {
         let client_final = format!("{client_final_bare},p={}", b64_encode(&proof));
         self.send(b'p', client_final.as_bytes())?;
 
-        let (tag, body) = self.recv()?;
-        if tag == b'E' {
-            return Err(format!("Postgres error: {}", error_text(&body)));
-        }
-        if tag != b'R' {
-            return Err("A SASLFinal message is required".into());
-        }
-        let code = body.get(..4).ok_or("SASLFinal message is too short")?;
-        let sub = u32::from_be_bytes([code[0], code[1], code[2], code[3]]);
-        if sub != 12 {
+        let (code, data) = self.recv_auth()?;
+        if code != 12 {
             return Err("A SASLFinal (12) message is required".into());
         }
         let server_final =
-            std::str::from_utf8(&body[4..]).map_err(|_| "SASLFinal is not valid UTF-8")?;
+            std::str::from_utf8(&data).map_err(|_| "SASLFinal is not valid UTF-8")?;
         let mut verifier: Option<&str> = None;
         for attr in server_final.split(',') {
             let (key, value) = attr
@@ -732,6 +750,42 @@ mod tests {
                 result.is_ok(),
                 accepted,
                 "비밀번호 {password:?}, 서버 답 {reply:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    /// Refused ones carry only their header: the length alone must refuse them.
+    fn authentication_messages_are_held_to_the_lengths_libpq_accepts() {
+        let header = |tag: u8, len: usize| {
+            let mut out = vec![tag];
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+            out
+        };
+        let whole = |tag: u8, len: usize, start: &[u8]| {
+            let mut out = header(tag, len);
+            out.extend_from_slice(start);
+            out.resize(1 + len, 0);
+            out
+        };
+        for (reply, expected) in [
+            (
+                whole(b'R', AUTH_REQUEST_LEN, &3u32.to_be_bytes()),
+                "cleartext",
+            ),
+            (header(b'R', AUTH_REQUEST_LEN + 1), "libpq"),
+            (whole(b'E', AUTH_ERROR_LEN, b"SERROR\0"), "Postgres error"),
+            (header(b'E', AUTH_ERROR_LEN + 1), "libpq"),
+            (header(b'S', 4), "Expected an authentication request"),
+        ] {
+            let (port, server) = startup_server(reply);
+            let mut conn = PgConn::connect("127.0.0.1", port, Duration::from_secs(2)).unwrap();
+            let error = conn.startup("dns", "zones", "s3cret-pw").unwrap_err();
+            drop(conn);
+            server.join().unwrap();
+            assert!(
+                error.contains(expected),
+                "{expected:?} 오류여야 합니다: {error}"
             );
         }
     }
