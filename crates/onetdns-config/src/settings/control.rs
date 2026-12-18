@@ -7,15 +7,13 @@ use onetdns_core::{HttpsOrigin, IpNet};
 use super::load::ConfigError;
 use crate::keys::Config;
 
-/// Larger values are read as this cap rather than refused, since a released version accepted them.
-const MAX_QUERYLOG_SIZE: usize = 1_000_000;
 /// Below this, segments would be deleted about as fast as they fill.
 const MIN_QUERYLOG_MAX_BYTES: u64 = 16 << 20;
 
 impl Config {
-    /// Entries the query log keeps in memory.
+    /// Entries the query log keeps in memory; at least one, as live views read new records there.
     pub fn querylog_capacity(&self) -> usize {
-        self.querylog_size.clamp(1, MAX_QUERYLOG_SIZE)
+        self.querylog_size.max(1)
     }
 
     /// The most the query log directory may hold.
@@ -42,11 +40,6 @@ impl Config {
                     "Set `{key}` to a value from 0 to {max}"
                 )));
             }
-        }
-        if self.querylog_size > MAX_QUERYLOG_SIZE {
-            soft.push(format!(
-                "`querylog_size` is above {MAX_QUERYLOG_SIZE}; the query log keeps the newest {MAX_QUERYLOG_SIZE} entries"
-            ));
         }
         if self.querylog_max_bytes < MIN_QUERYLOG_MAX_BYTES {
             soft.push(format!(

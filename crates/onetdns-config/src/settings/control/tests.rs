@@ -265,17 +265,7 @@ fn auxiliary_control_tokens_require_minimum_length_and_uniqueness() {
 }
 
 #[test]
-/// A released version accepted any size, so a larger one still loads, but the log stops at the
-/// cap instead of growing until memory runs out.
-fn querylog_size_above_the_cap_loads_capped_with_warning() {
-    let cfg =
-        Config::from_toml_str("querylog_size = 1000000000\n").expect("이전 릴리스가 받던 값입니다");
-    assert_eq!(cfg.querylog_capacity(), MAX_QUERYLOG_SIZE);
-    assert!(cfg
-        .advisories()
-        .iter()
-        .any(|line| line.contains("querylog_size")));
-
+fn the_query_log_keeps_at_least_one_entry_in_memory() {
     let cfg = Config::from_toml_str("querylog_size = 0\n").unwrap();
     assert_eq!(cfg.querylog_capacity(), 1);
     assert!(Config::default().advisories().is_empty());
