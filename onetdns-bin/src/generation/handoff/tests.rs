@@ -504,7 +504,11 @@ fn the_statistics_carry_over_to_the_successor() {
 
     crate::threads::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
-    let _ = std::fs::remove_dir_all(dir);
+    // Windows refuses to delete the store's lock file until the store closes.
+    stats
+        .reconfigure_persist(onetdns_control::PersistOpts::default())
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

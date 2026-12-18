@@ -512,6 +512,20 @@ fn a_segment_that_cannot_be_read_is_kept_and_its_ids_are_not_reused() {
 }
 
 #[test]
+fn one_store_holds_the_directory_until_it_closes() {
+    let dir = Dir::new("held");
+    let store = open(&dir, unlimited());
+    let second = Store::open(&dir.0, unlimited(), Catalog::cell()).map(drop);
+    assert_eq!(
+        second.map_err(|error| error.kind()),
+        Err(io::ErrorKind::ResourceBusy),
+        "열려 있는 디렉터리를 또 열었다"
+    );
+    drop(store);
+    open(&dir, unlimited());
+}
+
+#[test]
 fn leftovers_of_interrupted_work_are_removed() {
     let dir = Dir::new("leftovers");
     let mut store = open(&dir, unlimited());

@@ -191,8 +191,8 @@ impl Install {
         let path = self.lock_path();
         let deadline = Instant::now() + wait;
         loop {
-            match try_lock(&path) {
-                Ok(Some(file)) => return Ok(UpdateLock { _file: file }),
+            match onetdns_core::lock::FileLock::try_new(&path) {
+                Ok(Some(lock)) => return Ok(UpdateLock { _lock: lock }),
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(LOCK_RETRY),
                 Ok(None) => return Err(LockError::Busy),
                 Err(error) if is_denied(&error) => return Err(LockError::Denied(error)),
@@ -390,21 +390,7 @@ impl Install {
 
 /// Released on drop.
 pub(crate) struct UpdateLock {
-    _file: File,
-}
-
-#[cfg(unix)]
-impl Drop for UpdateLock {
-    /// Unlocks before closing. A flock lock is released only when every handle to the same open
-    /// file closes, and a child another thread spawns meanwhile inherits this handle until it
-    /// execs. Closing alone would leave the lock held then, and the next lock would think another
-    /// update is running. LOCK_UN releases it at once, inherited handles included; its result is
-    /// ignored, since closing every handle releases it anyway.
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-
-        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
-    }
+    _lock: onetdns_core::lock::FileLock,
 }
 
 #[derive(Debug)]
@@ -434,51 +420,6 @@ fn is_denied(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
     )
-}
-
-#[cfg(unix)]
-/// Tries flock once; None when another process holds it.
-fn try_lock(path: &Path) -> io::Result<Option<File>> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(file));
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::EWOULDBLOCK) => return Ok(None),
-            _ => return Err(error),
-        }
-    }
-}
-
-#[cfg(windows)]
-/// Opens without sharing; None when another process has it open.
-fn try_lock(path: &Path) -> io::Result<Option<File>> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .open(path)
-    {
-        Ok(file) => Ok(Some(file)),
-        Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
-        Err(error) => Err(error),
-    }
 }
 
 /// Windows refuses to rename a file another process holds open without delete sharing, as a virus
@@ -747,23 +688,6 @@ mod tests {
         ));
         drop(held);
         install.lock(Duration::ZERO).expect("놓은 뒤의 잠금");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    /// A child another thread spawns meanwhile inherits this handle until it execs; a duplicate
-    /// handle to the same open file reproduces that. Closing the file alone would leave the next
-    /// lock Busy while the duplicate lives.
-    fn released_lock_ignores_inherited_handles() {
-        let scratch = Scratch::new("lock-inherited");
-        let install = scratch.install();
-        let held = install.lock(Duration::ZERO).expect("첫 잠금");
-        let inherited = held._file.try_clone().expect("핸들 복제");
-        drop(held);
-        install
-            .lock(Duration::ZERO)
-            .expect("복제 핸들이 남은 채 놓은 잠금");
-        drop(inherited);
     }
 
     #[test]

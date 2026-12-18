@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use onetdns_core::fs::{open_private, PrivateOpen};
+use onetdns_core::lock::FileLock;
 use onetdns_core::SnapshotCell;
 use onetdns_security::siphash::SipHasher13;
 
@@ -47,6 +48,9 @@ const ITEM_CLIENT: u8 = 1;
 const ITEM_SUFFIX: u8 = 2;
 /// Mask marker: every readable record is masked to at most the prefix lengths in it.
 const MASKED_FILE: &str = "masked";
+/// Held while the store is open, so a second process cannot open it. Never deleted: a process that
+/// created it anew would hold a lock of its own.
+const LOCK_FILE: &str = "lock";
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
@@ -704,17 +708,26 @@ pub(crate) struct Store {
     catalog: Arc<SnapshotCell<Catalog>>,
     next_id: u64,
     masked: Option<AnonymizePrefixes>,
+    /// Last, so it is released after the files close.
+    _lock: FileLock,
 }
 
 impl Store {
     /// Opens the directory, creating it private when missing, and publishes into `catalog`. A
-    /// segment that cannot be read is left as it is and reported.
+    /// segment that cannot be read is left as it is and reported. Fails while another store has the
+    /// directory open, in this process or another.
     pub(crate) fn open(
         dir: &Path,
         limits: Limits,
         catalog: Arc<SnapshotCell<Catalog>>,
     ) -> io::Result<(Self, Vec<String>)> {
         crate::persist::create_dir_private(dir)?;
+        let lock = FileLock::try_new(&dir.join(LOCK_FILE))?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "another process is using the query log directory",
+            )
+        })?;
         let mut data_ids = Vec::new();
         let mut index_ids = Vec::new();
         for entry in fs::read_dir(dir)? {
@@ -793,6 +806,7 @@ impl Store {
             catalog,
             next_id,
             masked,
+            _lock: lock,
         };
         store.publish();
         Ok((store, problems))

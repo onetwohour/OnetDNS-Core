@@ -23,6 +23,10 @@ sudo ss -lntup | grep -E '(:53|:443|:853|:8553)'
 
 The normal service runs a supervisor and a worker (`--no-supervisor`). Two processes inside `onetdns.service` can therefore be intentional. Check the parent PID and which sockets are bound before calling it a duplicate launch.
 
+## Several instances on one host
+
+Files the server creates next to its configuration file belong to that instance: the setup code, upstream statistics, generated keys and certificates, and the query log directory. Give each instance its own directory. Instances that share one would overwrite each other's files; only the query log directory refuses a second process.
+
 ## DNS readiness versus dashboard readiness
 
 The embedded dashboard uses local HTTP at `127.0.0.1:8553` by default. It exposes health/readiness routes if enabled:

@@ -295,6 +295,8 @@ Directory that keeps every logged query on disk for search. When not set, `query
 
 When the directory is empty at start, it takes in the log saved in `querylog_file` and the file is deleted.
 
+One process uses a directory at a time; a directory another process is using counts as one that cannot be opened. Instances that keep their configuration files in one directory need a `querylog_dir` each.
+
 ### `querylog_max_bytes`
 
 **Type:** integer, or a size such as `"512MiB"` or `"1GiB"`  

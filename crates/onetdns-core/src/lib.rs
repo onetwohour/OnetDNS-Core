@@ -21,6 +21,7 @@ pub mod json;
 mod key_counts;
 /// Listening sockets; the unspecified IPv6 address takes IPv4 too.
 pub mod listen;
+pub mod lock;
 pub mod log;
 pub mod mac;
 /// The HTTPS origin the dashboard is published under.
