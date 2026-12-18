@@ -2,7 +2,6 @@ use super::*;
 use ed25519_dalek::Signer;
 use onetdns_proto::RData;
 
-use crate::canonical::canonical_name_into;
 use crate::records::DS_DIGEST_CALLS;
 use crate::testing::{a_record, dnskey_rec, nsec_record, p256_key, sign, test_key};
 use crate::{signed_data, verify_rrsig};
@@ -395,7 +394,7 @@ fn dnskey_set_validation_has_a_public_key_operation_budget() {
 fn ds_for(child_zone: &str, child_key: &Dnskey) -> (Record, Ds) {
     let owner = Name::from_str(child_zone).unwrap();
     let mut input = Vec::new();
-    canonical_name_into(&owner, &mut input);
+    owner.push_canonical_key(&mut input);
     input.extend_from_slice(&child_key.rdata_bytes());
     let ds = Ds {
         key_tag: child_key.key_tag(),

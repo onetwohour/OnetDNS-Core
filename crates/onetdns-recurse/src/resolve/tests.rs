@@ -434,7 +434,7 @@ fn canonical(section: &[Record]) -> Vec<(String, RecordType, Vec<u8>)> {
             (
                 record.name.to_ascii_lower(),
                 record.rtype,
-                onetdns_dnssec::canonical_rdata(&record.rdata),
+                record.rdata.canonical(),
             )
         })
         .collect()

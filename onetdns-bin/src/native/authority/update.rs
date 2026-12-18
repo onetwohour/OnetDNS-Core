@@ -118,7 +118,7 @@ fn update_rdata_is_empty(record: &ApRecord) -> bool {
 }
 
 fn update_rdata_key(record: &ApRecord) -> Vec<u8> {
-    onetdns_dnssec::canonical_rdata(&record.rdata)
+    record.rdata.canonical()
 }
 
 /// RFC 2136 refuses query and meta types; ANY stays for the prerequisites and deletes that use it.

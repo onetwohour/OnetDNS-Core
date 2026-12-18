@@ -2,7 +2,6 @@
 
 use onetdns_proto::{Name, RData, Record};
 
-use crate::canonical::{canonical_name_into, canonical_rdata};
 use crate::records::Rrsig;
 
 pub const ZONEMD_TYPE: u16 = 63;
@@ -123,15 +122,14 @@ pub fn compute_zonemd_simple(records: &[Record], apex: &Name, hash_alg: u8) -> O
         a.name
             .canonical_cmp(&b.name)
             .then(a.rtype.0.cmp(&b.rtype.0))
-            .then_with(|| canonical_rdata(&a.rdata).cmp(&canonical_rdata(&b.rdata)))
+            .then_with(|| a.rdata.canonical().cmp(&b.rdata.canonical()))
     });
 
     let mut buf = Vec::new();
     let mut last: Option<(Vec<u8>, u16, u16, Vec<u8>)> = None;
     for r in &incl {
-        let crd = canonical_rdata(&r.rdata);
-        let mut owner = Vec::new();
-        canonical_name_into(&r.name, &mut owner);
+        let crd = r.rdata.canonical();
+        let owner = r.name.canonical_key();
 
         let key = (owner.clone(), r.rtype.0, r.class.0, crd.clone());
         if last.as_ref() == Some(&key) {

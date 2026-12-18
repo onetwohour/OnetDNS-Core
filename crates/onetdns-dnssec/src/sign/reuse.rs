@@ -123,13 +123,7 @@ fn rrsets_identical(left: &[Record], right: &[&Record]) -> bool {
     let mut used = [false; 8];
     if left.len() > used.len() {
         // Large RRsets are rare; only then compare sorted keys.
-        let key = |record: &Record| {
-            (
-                record.ttl,
-                record.class.0,
-                crate::canonical_rdata(&record.rdata),
-            )
-        };
+        let key = |record: &Record| (record.ttl, record.class.0, record.rdata.canonical());
         let mut a: Vec<_> = left.iter().map(key).collect();
         let mut b: Vec<_> = right.iter().map(|record| key(record)).collect();
         a.sort();

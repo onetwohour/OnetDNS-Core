@@ -3,6 +3,7 @@
 //! too, with any compressed name written out whole: a pointer copied into another message would
 //! aim at the wrong place there.
 
+mod canonical;
 pub mod obsolete;
 
 use std::collections::HashMap;

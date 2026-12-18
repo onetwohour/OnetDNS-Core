@@ -2,7 +2,6 @@
 
 use onetdns_proto::{Name, RData, Reader, Record};
 
-use crate::canonical::canonical_name_into;
 use crate::DnssecError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,7 +202,7 @@ impl Rrsig {
         v.extend_from_slice(&self.expiration.to_be_bytes());
         v.extend_from_slice(&self.inception.to_be_bytes());
         v.extend_from_slice(&self.key_tag.to_be_bytes());
-        canonical_name_into(&self.signer, &mut v);
+        self.signer.push_canonical_key(&mut v);
         v.extend_from_slice(&self.signature);
         v
     }
@@ -212,7 +211,7 @@ impl Rrsig {
 /// Built once, without an intermediate DNSKEY RDATA allocation.
 pub(crate) fn ds_digest_input(key: &Dnskey, owner: &Name) -> Vec<u8> {
     let mut input = Vec::with_capacity(4 + key.public_key.len() + 32);
-    canonical_name_into(owner, &mut input);
+    owner.push_canonical_key(&mut input);
     input.extend_from_slice(&key.flags.to_be_bytes());
     input.push(key.protocol);
     input.push(key.algorithm);
@@ -258,7 +257,9 @@ mod tests {
         raw.extend_from_slice(&100u32.to_be_bytes());
         raw.extend_from_slice(&50u32.to_be_bytes());
         raw.extend_from_slice(&0xABCDu16.to_be_bytes());
-        canonical_name_into(&Name::from_str("example.com").unwrap(), &mut raw);
+        Name::from_str("example.com")
+            .unwrap()
+            .push_canonical_key(&mut raw);
         raw.extend_from_slice(&[0xDE, 0xAD]);
         let sig = Rrsig::parse(&raw).unwrap();
         assert_eq!(sig.type_covered, 1);

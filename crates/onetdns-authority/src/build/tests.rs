@@ -43,6 +43,10 @@ fn a_loaded_zone_keeps_only_one_of_two_identical_records() {
             "ttl 900 IN A 192.0.2.79\n",
             "txt IN TXT \"one\"\n",
             "txt IN TXT \"one\"\n",
+            "mx IN MX 10 Mail.dup.test.\n",
+            "mx IN MX 10 mail.DUP.test.\n",
+            "svc IN SVCB 1 Target.dup.test.\n",
+            "svc IN SVCB 1 target.dup.test.\n",
         ),
         "dup.test",
     )
@@ -65,6 +69,16 @@ fn a_loaded_zone_keeps_only_one_of_two_identical_records() {
         rdata("txt.dup.test", RecordType::TXT).len(),
         1,
         "완전히 같은 TXT를 둘 다 내보냈습니다"
+    );
+    assert_eq!(
+        rdata("mx.dup.test", RecordType::MX).len(),
+        1,
+        "정규 형식에서 같은 MX 를 둘 다 내보냈습니다"
+    );
+    assert_eq!(
+        rdata("svc.dup.test", RecordType::SVCB).len(),
+        2,
+        "정규 형식이 다른 SVCB 는 둘 다 남아야 합니다"
     );
     assert_eq!(
         rdata("ttl.dup.test", RecordType::A).len(),

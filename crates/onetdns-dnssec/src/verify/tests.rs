@@ -421,7 +421,7 @@ fn ds_digest_matches_and_tamper_fails() {
     let owner = Name::from_str("example.com").unwrap();
 
     let mut input = Vec::new();
-    canonical_name_into(&owner, &mut input);
+    owner.push_canonical_key(&mut input);
     input.extend_from_slice(&key.rdata_bytes());
     let good_digest = digest(2, &input).unwrap();
     let ds = Ds {

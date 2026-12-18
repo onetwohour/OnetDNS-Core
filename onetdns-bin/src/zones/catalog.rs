@@ -378,7 +378,7 @@ fn catalog_soa(origin: &Name, serial: u32) -> Record {
 fn catalog_digest(records: &[Record]) -> [u8; 32] {
     let mut digest = Sha256::new();
     for record in records {
-        let rdata = onetdns_dnssec::canonical_rdata(&record.rdata);
+        let rdata = record.rdata.canonical();
         digest.update(record.name.canonical_key());
         digest.update(record.rtype.0.to_be_bytes());
         digest.update(record.ttl.to_be_bytes());

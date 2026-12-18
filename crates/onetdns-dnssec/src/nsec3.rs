@@ -3,7 +3,6 @@
 
 use onetdns_proto::{Name, RData, Reader, Record, RecordType};
 
-use crate::canonical::canonical_name_into;
 use crate::nsec::{
     cuts_off_below, lacks_type, parse_type_bitmaps, type_bitmap_has, type_bitmaps_valid,
     unique_records, wildcard_name,
@@ -49,7 +48,7 @@ pub fn nsec3_hash(name: &Name, salt: &[u8], iterations: u16) -> Vec<u8> {
     NSEC3_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
     use sha1::{Digest, Sha1};
     let mut wire = Vec::new();
-    canonical_name_into(name, &mut wire);
+    name.push_canonical_key(&mut wire);
     let mut hash: [u8; 20] = Sha1::new()
         .chain_update(&wire)
         .chain_update(salt)

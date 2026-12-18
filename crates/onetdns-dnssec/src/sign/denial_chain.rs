@@ -30,7 +30,7 @@ pub(super) fn build_nsec_chain(ordered: &[(Name, Vec<u16>)], ttl: u32) -> Vec<Re
         all_types.push(46);
         all_types.push(47);
         let mut rdata = Vec::new();
-        crate::canonical::canonical_name_into(next, &mut rdata);
+        next.push_canonical_key(&mut rdata);
         rdata.extend_from_slice(&type_bitmap(&all_types));
         nsecs.push(Record {
             name: owner.clone(),

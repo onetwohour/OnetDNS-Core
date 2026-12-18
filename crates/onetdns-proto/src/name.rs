@@ -273,12 +273,17 @@ impl Name {
     /// make a.b+c and a+b.c the same key. Allocates; hot paths use canonical_key_into.
     pub fn canonical_key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.wire.len());
+        self.push_canonical_key(&mut out);
+        out
+    }
+
+    /// Appends the canonical key to `out`: the form RFC 4034 signs a name in, never compressed.
+    pub fn push_canonical_key(&self, out: &mut Vec<u8>) {
         for label in self.labels() {
             out.push(label.len() as u8);
             out.extend(label.iter().map(u8::to_ascii_lowercase));
         }
         out.push(0);
-        out
     }
 
     /// Writes the canonical key into `out` without allocating; usually a [u8; 255] stack array.

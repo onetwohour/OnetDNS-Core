@@ -14,12 +14,13 @@ use super::layout::{
 };
 use super::{is_subdomain_or_eq, Zone};
 
-/// Keeps one of each set of records with equal owner, type, class, and data. RFC 2181 says such
-/// duplicates are meaningless and servers should suppress them; kept, they inflate answers, and in
-/// signed zones the set the signature covers differs from the set sent, breaking validation.
+/// Keeps one of each set of records that are the same record (`Record::canonical_key`), so names
+/// in data compare without case where RFC 4034 says so. RFC 2181 says such duplicates are
+/// meaningless and servers should suppress them; kept, they inflate answers, and in signed zones
+/// the set the signature covers differs from the set validators check, breaking validation.
 /// `records` must be sorted by owner; returns the number removed.
 fn drop_duplicate_records(records: &mut Vec<Record>) -> usize {
-    let mut seen: HashSet<(u16, u16, Vec<u8>)> = HashSet::new();
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
     let mut keep = vec![true; records.len()];
     let mut dropped = 0usize;
     let mut start = 0usize;
@@ -28,12 +29,7 @@ fn drop_duplicate_records(records: &mut Vec<Record>) -> usize {
         if end - start > 1 {
             seen.clear();
             for (index, record) in records[start..end].iter().enumerate() {
-                let mut writer = onetdns_proto::Writer::new();
-                record.rdata.encode(&mut writer);
-                if writer.error().is_some() {
-                    continue;
-                }
-                if !seen.insert((record.rtype.0, record.class.0, writer.buf)) {
+                if !seen.insert(record.canonical_key()) {
                     keep[start + index] = false;
                     dropped += 1;
                 }

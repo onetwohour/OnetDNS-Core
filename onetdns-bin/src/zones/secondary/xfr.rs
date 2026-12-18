@@ -148,11 +148,7 @@ pub(super) fn xfr_error_is_notimp(error: &str) -> bool {
 }
 
 pub(super) fn xfr_rr_equal(left: &onetdns_proto::Record, right: &onetdns_proto::Record) -> bool {
-    left.name.eq_ignore_case(&right.name)
-        && left.rtype == right.rtype
-        && left.class == right.class
-        && onetdns_dnssec::canonical_rdata(&left.rdata)
-            == onetdns_dnssec::canonical_rdata(&right.rdata)
+    left.canonical_key() == right.canonical_key()
 }
 
 #[cfg(test)]

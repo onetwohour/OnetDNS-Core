@@ -3,7 +3,6 @@
 
 use onetdns_proto::{Name, Record};
 
-use crate::canonical::{canonical_name_into, canonical_rdata};
 use crate::p256fast;
 use crate::records::{digest, ds_digest_input, Dnskey, Ds, Rrsig};
 use crate::DnssecError;
@@ -236,17 +235,15 @@ pub fn signed_data(rrsig: &Rrsig, rrset: &[Record]) -> Vec<u8> {
     out.extend_from_slice(&rrsig.expiration.to_be_bytes());
     out.extend_from_slice(&rrsig.inception.to_be_bytes());
     out.extend_from_slice(&rrsig.key_tag.to_be_bytes());
-    canonical_name_into(&rrsig.signer, &mut out);
+    rrsig.signer.push_canonical_key(&mut out);
 
-    let mut items: Vec<(Vec<u8>, &Record)> = rrset
-        .iter()
-        .map(|r| (canonical_rdata(&r.rdata), r))
-        .collect();
+    let mut items: Vec<(Vec<u8>, &Record)> =
+        rrset.iter().map(|r| (r.rdata.canonical(), r)).collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (crdata, rec) in &items {
         let owner = owner_for_signing(&rec.name, rrsig.labels);
-        canonical_name_into(&owner, &mut out);
+        owner.push_canonical_key(&mut out);
         out.extend_from_slice(&rrsig.type_covered.to_be_bytes());
         out.extend_from_slice(&rec.class.0.to_be_bytes());
         out.extend_from_slice(&rrsig.original_ttl.to_be_bytes());
