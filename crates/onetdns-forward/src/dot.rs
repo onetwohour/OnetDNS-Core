@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::{BoundedMap, Uptime};
 use onetdns_proto::Message;
-use onetdns_tls::{client_handshake, ClientConfig, TlsConnection, TlsSession, TrustStore};
+use onetdns_tls::{
+    client_handshake, ClientConfig, KeyExchangePolicy, TlsConnection, TlsSession, TrustStore,
+};
 
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
@@ -83,7 +85,15 @@ pub(crate) fn exchange(
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
                 let session = SESSIONS.with(|sessions| sessions.borrow().peek(&key).cloned());
-                let c = connect(endpoint, server_name, deadline, trust, session)?;
+                let key_exchange = key.2.key_exchange();
+                let c = connect(
+                    endpoint,
+                    server_name,
+                    deadline,
+                    trust,
+                    key_exchange,
+                    session,
+                )?;
                 pool.borrow_mut().put(key.clone(), c);
             }
             let rt_deadline = if reused && attempt == 0 {
@@ -133,6 +143,7 @@ fn connect(
     server_name: &str,
     deadline: Instant,
     trust: &TrustStore,
+    key_exchange: KeyExchangePolicy,
     session: Option<TlsSession>,
 ) -> Result<DotConn, ForwardError> {
     let mut tcp = crate::connect::connect_stream(endpoint, deadline)?;
@@ -142,6 +153,7 @@ fn connect(
         roots: Some(trust.clone()),
         alpn: vec![b"dot".to_vec()],
         session,
+        key_exchange,
         ..Default::default()
     };
     let mut tls = client_handshake(&mut tcp, &cfg).map_err(|e| {
@@ -334,6 +346,49 @@ mod tests {
         let r2 = fwd.resolve(&q(0x1111, "again.test")).unwrap();
         assert_eq!(r2.header.id, 0x1111);
         assert_eq!(r2.answers.len(), 1);
+    }
+
+    #[test]
+    fn dot_offers_the_groups_the_key_exchange_policy_allows() {
+        use onetdns_tls::msg::consts::{SECP256R1, X25519, X25519MLKEM768};
+
+        let (addr, groups) = crate::testing::client_hello_groups_recorder();
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::dot(addr, "dns.test")],
+            Duration::from_secs(5),
+        );
+        let offered = |policy| {
+            crate::trust::set_key_exchange_policy(policy);
+            assert!(fwd.resolve(&q(1, "a.test")).is_err());
+            let offered: Vec<Vec<u16>> = groups.try_iter().collect();
+            assert!(!offered.is_empty(), "ClientHello 가 오지 않았습니다");
+            offered
+        };
+        for groups in offered(KeyExchangePolicy::PreferHybrid) {
+            assert_eq!(groups, [X25519MLKEM768, X25519, SECP256R1]);
+        }
+        for groups in offered(KeyExchangePolicy::RequireHybrid) {
+            assert_eq!(groups, [X25519MLKEM768]);
+        }
+    }
+
+    #[test]
+    fn dot_does_not_reuse_a_connection_made_under_another_key_exchange_policy() {
+        let (addr, trust, accepts, _) = dot_server_ex(Ipv4Addr::new(9, 9, 9, 9));
+        let fwd = Forwarder::with_upstreams(
+            vec![Upstream::dot(addr, "dns.test")],
+            Duration::from_secs(5),
+        )
+        .with_trust(trust);
+        fwd.resolve(&q(1, "a.test")).unwrap();
+        crate::trust::set_key_exchange_policy(KeyExchangePolicy::RequireHybrid);
+        fwd.resolve(&q(2, "b.test")).unwrap();
+        fwd.resolve(&q(3, "c.test")).unwrap();
+        assert_eq!(
+            accepts.load(Ordering::Relaxed),
+            2,
+            "정책이 바뀐 뒤에 이전 연결을 다시 썼거나, 바뀐 정책의 연결을 다시 쓰지 않았습니다"
+        );
     }
 
     #[test]

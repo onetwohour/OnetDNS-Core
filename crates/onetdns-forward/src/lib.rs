@@ -51,7 +51,7 @@ pub use source::{
     ResponseSource, SourceLabel,
 };
 pub use stats::{ForwardStats, UpstreamStatReport};
-pub use trust::{clear_revocation_hook, set_revocation_hook};
+pub use trust::{clear_revocation_hook, set_key_exchange_policy, set_revocation_hook};
 pub use udp::UPSTREAM_UDP_PAYLOAD;
 pub use upstream::{Endpoint, Transport, Upstream};
 

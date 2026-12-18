@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::BoundedMap;
 use onetdns_proto::Message;
 use onetdns_quic::{H3Client, H3Error, H3Response};
-use onetdns_tls::TrustStore;
+use onetdns_tls::{KeyExchangePolicy, TrustStore};
 
 use crate::quicdrive::{
     check_peer_revocation, flush_out, harvest_sessions, new_client_connection, pump_handshake,
@@ -77,7 +77,7 @@ pub(crate) fn exchange(
         for attempt in 0..2 {
             let reused = { pool.borrow().contains_key(&key) };
             if !reused {
-                let c = connect(addr, server_name, deadline, trust)?;
+                let c = connect(addr, server_name, deadline, trust, key.3.key_exchange())?;
                 pool.borrow_mut().put(key.clone(), c);
             }
             let res = {
@@ -118,13 +118,15 @@ fn connect(
     server_name: &str,
     deadline: Instant,
     trust: &TrustStore,
+    key_exchange: KeyExchangePolicy,
 ) -> Result<Doh3Conn, ForwardError> {
     let timeout = deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or(ForwardError::Timeout)?;
     let created = Instant::now();
-    let (sock, conn) = new_client_connection(addr, server_name, b"h3", timeout, trust)?;
+    let (sock, conn) =
+        new_client_connection(addr, server_name, b"h3", timeout, trust, key_exchange)?;
     let mut c = Doh3Conn {
         sock,
         h3: H3Client::new(conn),
@@ -612,8 +614,14 @@ mod tests {
     fn doh3_unsendable_request_closes_with_internal_error() {
         let (addr, trust, closes) = doh3_close_recorder(answer_in_kind);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut conn =
-            connect(addr, "dns.test", deadline, &trust).expect("업스트림에 연결하지 못했습니다");
+        let mut conn = connect(
+            addr,
+            "dns.test",
+            deadline,
+            &trust,
+            KeyExchangePolicy::PreferHybrid,
+        )
+        .expect("업스트림에 연결하지 못했습니다");
         crate::quicdrive::fill_send_buffer(conn.h3.conn_mut());
         let request = q(1, "stuck.test");
         let wire = request.try_encode().unwrap();

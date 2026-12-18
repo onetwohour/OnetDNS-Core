@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use onetdns_core::udp::RecvWait;
 use onetdns_quic::params::TransportParams;
 use onetdns_quic::{Connection, QuicError};
-use onetdns_tls::{ClientConfig, TlsSession, TrustStore};
+use onetdns_tls::{ClientConfig, KeyExchangePolicy, TlsSession, TrustStore};
 
 use crate::{io_err, ForwardError};
 
@@ -187,6 +187,7 @@ pub(crate) fn client_tls_config(
     server_name: &str,
     alpn: &[u8],
     trust: &TrustStore,
+    key_exchange: KeyExchangePolicy,
 ) -> ClientConfig {
     ClientConfig {
         server_name: server_name.to_string(),
@@ -195,6 +196,7 @@ pub(crate) fn client_tls_config(
         alpn: vec![alpn.to_vec()],
         session: cached_session(addr, server_name, alpn, trust),
         enable_early_data: false,
+        key_exchange,
         ..Default::default()
     }
 }
@@ -246,13 +248,14 @@ pub(crate) fn new_client_connection(
     alpn: &[u8],
     read_timeout: Duration,
     trust: &TrustStore,
+    key_exchange: KeyExchangePolicy,
 ) -> Result<(QuicSocket, Connection), ForwardError> {
     let bind: SocketAddr = if addr.is_ipv4() {
         ([0, 0, 0, 0], 0).into()
     } else {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let cfg = client_tls_config(addr, server_name, alpn, trust);
+    let cfg = client_tls_config(addr, server_name, alpn, trust, key_exchange);
     open_client_connection(addr, bind, cfg, Some(read_timeout))
 }
 
@@ -430,6 +433,7 @@ mod tests {
                 "dns.example",
                 alpn,
                 &trust,
+                KeyExchangePolicy::PreferHybrid,
             );
             assert!(
                 !cfg.enable_early_data,

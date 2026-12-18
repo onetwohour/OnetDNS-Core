@@ -367,7 +367,7 @@ const MAX_IDLE_RELAY_CONNECTIONS: usize = 16;
 /// answered.
 pub struct Relay {
     trust: Arc<TrustStore>,
-    idle: Mutex<Vec<((SocketAddr, String), DohConn)>>,
+    idle: Mutex<Vec<((SocketAddr, String, crate::trust::TlsCacheScope), DohConn)>>,
 }
 
 /// What the target answered.
@@ -439,7 +439,8 @@ impl Relay {
         timeout: Duration,
     ) -> Result<Relayed, RelayError> {
         let deadline = crate::deadline::deadline_after(timeout);
-        let key = (addr, server_name.to_string());
+        let scope = crate::trust::tls_cache_scope(&self.trust);
+        let key = (addr, server_name.to_string(), scope);
         let mut retried = false;
         loop {
             // The retry connects anew: the other idle connections sat as long and may be as dead.
@@ -458,6 +459,7 @@ impl Relay {
                     server_name,
                     deadline,
                     &self.trust,
+                    scope.key_exchange(),
                     None,
                 )
                 .map_err(relay_connect_error)?,
@@ -829,18 +831,24 @@ fn fetch_keys(
     trust: &TrustStore,
 ) -> Result<TargetKeys, ForwardError> {
     let target = source.name();
-    let mut conn =
-        doh::connect_h2(&Endpoint::Direct(addr), name, deadline, trust, None).map_err(|error| {
-            match error {
-                ConnectError::Tcp(error) => error,
-                ConnectError::Tls(error) => {
-                    crate::note_upstream_connect_failure(source.protocol(), addr, name, &error);
-                    ForwardError::Io(format!("{target} handshake: {error}"))
-                }
-                ConnectError::Revoked(error) => error,
-                ConnectError::Preface => ForwardError::Io(format!("{target} HTTP/2 preface")),
-            }
-        })?;
+    let key_exchange = crate::trust::key_exchange_policy();
+    let mut conn = doh::connect_h2(
+        &Endpoint::Direct(addr),
+        name,
+        deadline,
+        trust,
+        key_exchange,
+        None,
+    )
+    .map_err(|error| match error {
+        ConnectError::Tcp(error) => error,
+        ConnectError::Tls(error) => {
+            crate::note_upstream_connect_failure(source.protocol(), addr, name, &error);
+            ForwardError::Io(format!("{target} handshake: {error}"))
+        }
+        ConnectError::Revoked(error) => error,
+        ConnectError::Preface => ForwardError::Io(format!("{target} HTTP/2 preface")),
+    })?;
     conn.client.stream_mut().inner_mut().set_deadline(deadline);
     let body = conn
         .client
@@ -1171,17 +1179,23 @@ pub(crate) mod tests {
         fn the_retry_after_a_dead_pooled_connection_connects_anew() {
             let (addr, trust, requests) = serve_answering_once();
             let relay = Relay::with_trust(trust.clone());
+            let scope = crate::trust::tls_cache_scope(&trust);
             for _ in 0..2 {
                 let deadline = Instant::now() + Duration::from_secs(5);
-                let Ok(conn) =
-                    doh::connect_h2(&Endpoint::Direct(addr), "dns.test", deadline, &trust, None)
-                else {
+                let Ok(conn) = doh::connect_h2(
+                    &Endpoint::Direct(addr),
+                    "dns.test",
+                    deadline,
+                    &trust,
+                    scope.key_exchange(),
+                    None,
+                ) else {
                     panic!("테스트 서버에 연결하지 못했습니다");
                 };
                 relay
                     .idle
                     .lock_recover()
-                    .push(((addr, "dns.test".to_string()), conn));
+                    .push(((addr, "dns.test".to_string(), scope), conn));
             }
             let send = || {
                 relay.send(

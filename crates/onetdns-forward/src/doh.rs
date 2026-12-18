@@ -7,7 +7,9 @@ use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::BoundedMap;
 use onetdns_http2::{H2Client, H2Error};
 use onetdns_proto::Message;
-use onetdns_tls::{client_handshake, ClientConfig, TlsSession, TlsStream, TrustStore};
+use onetdns_tls::{
+    client_handshake, ClientConfig, KeyExchangePolicy, TlsSession, TlsStream, TrustStore,
+};
 
 use crate::upstream::Endpoint;
 use crate::{validate_response, ForwardError};
@@ -86,7 +88,15 @@ pub(crate) fn with_pooled<T>(
             if !reused {
                 let session =
                     SESSIONS.with(|sessions| sessions.borrow().peek(&session_key).cloned());
-                let c = connect(endpoint, server_name, deadline, trust, session)?;
+                let key_exchange = scope.key_exchange();
+                let c = connect(
+                    endpoint,
+                    server_name,
+                    deadline,
+                    trust,
+                    key_exchange,
+                    session,
+                )?;
                 pool.borrow_mut().put(key.clone(), c);
             }
             let (res, session) = {
@@ -127,9 +137,18 @@ fn connect(
     server_name: &str,
     deadline: Instant,
     trust: &TrustStore,
+    key_exchange: KeyExchangePolicy,
     session: Option<TlsSession>,
 ) -> Result<DohConn, ForwardError> {
-    connect_h2(endpoint, server_name, deadline, trust, session).map_err(|error| match error {
+    connect_h2(
+        endpoint,
+        server_name,
+        deadline,
+        trust,
+        key_exchange,
+        session,
+    )
+    .map_err(|error| match error {
         ConnectError::Tcp(e) => e,
         ConnectError::Tls(e) => {
             crate::note_upstream_connect_failure("doh", endpoint, server_name, &e);
@@ -147,6 +166,7 @@ pub(crate) fn connect_h2(
     server_name: &str,
     deadline: Instant,
     trust: &TrustStore,
+    key_exchange: KeyExchangePolicy,
     session: Option<TlsSession>,
 ) -> Result<DohConn, ConnectError> {
     let started = Instant::now();
@@ -160,6 +180,7 @@ pub(crate) fn connect_h2(
         roots: Some(trust.clone()),
         alpn: vec![b"h2".to_vec()],
         session,
+        key_exchange,
         ..Default::default()
     };
     let mut tls = client_handshake(&mut tcp, &cfg).map_err(ConnectError::Tls)?;

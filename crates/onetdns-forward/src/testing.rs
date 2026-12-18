@@ -52,6 +52,43 @@ pub(crate) fn tls_first_read_recorder(
     (addr, trust, received)
 }
 
+/// TCP upstream that reports the supported groups of each connection's ClientHello, then closes the
+/// connection.
+pub(crate) fn client_hello_groups_recorder() -> (SocketAddr, std::sync::mpsc::Receiver<Vec<u16>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (groups, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Some(hello) = stream.ok().and_then(read_client_hello) else {
+                continue;
+            };
+            let offered = hello
+                .ext(onetdns_tls::msg::consts::EXT_SUPPORTED_GROUPS)
+                .and_then(onetdns_tls::Extension::as_supported_groups)
+                .unwrap_or_default();
+            if groups.send(offered).is_err() {
+                return;
+            }
+        }
+    });
+    (addr, received)
+}
+
+fn read_client_hello(mut stream: std::net::TcpStream) -> Option<onetdns_tls::ClientHello> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut wire = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        if let Some((record, _)) = onetdns_tls::TlsRecord::parse(&wire).ok()? {
+            let (message, _) = onetdns_tls::HandshakeMsg::parse(&record.fragment).ok()??;
+            return onetdns_tls::ClientHello::from_handshake(&message).ok();
+        }
+        let read = stream.read(&mut buf).ok().filter(|read| *read > 0)?;
+        wire.extend_from_slice(&buf[..read]);
+    }
+}
+
 pub(crate) fn wait_until(timeout: Duration, condition: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
