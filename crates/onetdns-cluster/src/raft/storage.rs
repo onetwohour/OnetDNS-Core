@@ -33,7 +33,7 @@ pub(super) const STATE_OVERHEAD: usize =
 /// Past this the WAL folds into the state file.
 const MAX_WAL_BYTES: usize = 4 * 1024 * 1024;
 
-/// Keeps a damaged file from forcing a huge allocation. Released versions wrote files this large.
+/// The writer refuses more, so a damaged file cannot force a larger allocation.
 pub(super) const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// State that must survive a restart.
