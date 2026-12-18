@@ -161,3 +161,95 @@ fn ixfr_client_handles_unchanged_and_full_fallback() {
     server.join().unwrap();
     assert!(matches!(fetched, IxfrFetchResult::Full(zone) if zone.soa().serial == 21));
 }
+
+#[test]
+/// Each change finds its record by `Record::canonical_key`: a delete matches without regard to
+/// case, a record added in one section can be deleted in a later one, adding a record the zone
+/// holds changes only its TTL, and a record deleted once cannot be deleted again.
+fn ixfr_changes_find_their_records_by_key() {
+    use onetdns_proto::{Name, RData, Record, RecordType, Soa};
+    let current = onetdns_authority::parse_zone(
+        "$ORIGIN keyed.test.\n@ 300 IN SOA ns admin 1 300 60 86400 60\n@ 300 IN NS ns\nns 300 IN A 192.0.2.1\nmx 300 IN MX 10 Mail.keyed.test.\n",
+        "keyed.test",
+    )
+    .unwrap();
+    let name = |text: &str| Name::from_str(text).unwrap();
+    let soa = |serial| {
+        Record::new(
+            name("keyed.test"),
+            300,
+            RData::soa(Soa {
+                mname: name("ns.keyed.test"),
+                rname: name("admin.keyed.test"),
+                serial,
+                refresh: 300,
+                retry: 60,
+                expire: 86400,
+                minimum: 60,
+            }),
+        )
+    };
+    let mx = Record::new(
+        name("MX.keyed.test"),
+        300,
+        RData::Mx {
+            preference: 10,
+            exchange: name("mail.KEYED.test"),
+        },
+    );
+    let added = Record::new(
+        name("new.keyed.test"),
+        60,
+        RData::A("192.0.2.2".parse().unwrap()),
+    );
+    let ns = Record::new(
+        name("ns.keyed.test"),
+        900,
+        RData::A("192.0.2.1".parse().unwrap()),
+    );
+    let transfer = [
+        soa(3),
+        soa(1),
+        mx.clone(),
+        soa(2),
+        added.clone(),
+        ns,
+        soa(2),
+        added,
+        soa(3),
+        soa(3),
+    ];
+    let zone = apply_ixfr_records(&current, &transfer).unwrap();
+    let ttls = |owner: &str, rtype| -> Vec<u32> {
+        zone.query(&name(owner), rtype)
+            .answers
+            .iter()
+            .map(|record| record.ttl)
+            .collect()
+    };
+    assert_eq!(zone.soa().serial, 3);
+    assert!(
+        ttls("mx.keyed.test", RecordType::MX).is_empty(),
+        "대소문자만 다른 MX 를 지우지 못했습니다"
+    );
+    assert!(
+        ttls("new.keyed.test", RecordType::A).is_empty(),
+        "앞 구간에서 더한 레코드를 뒤 구간에서 지우지 못했습니다"
+    );
+    assert_eq!(
+        ttls("ns.keyed.test", RecordType::A),
+        [900],
+        "이미 있는 레코드를 더하면 수명만 바뀌어야 합니다"
+    );
+    assert_eq!(
+        zone.axfr_records().len(),
+        4,
+        "SOA 와 NS, A 만 남아야 합니다"
+    );
+
+    let deleted_twice = [soa(2), soa(1), mx.clone(), mx, soa(2), soa(2)];
+    assert!(
+        apply_ixfr_records(&current, &deleted_twice).is_err(),
+        "한 레코드를 두 번 지웠습니다"
+    );
+}

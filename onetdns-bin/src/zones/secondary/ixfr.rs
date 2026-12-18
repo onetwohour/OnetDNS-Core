@@ -1,7 +1,11 @@
 //! Incremental zone transfer (RFC 1995): telling a change list from a full zone, and applying the
 //! changes.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+
 use onetdns_authority::budget::{ZoneFootprint, ZONE_RECORDS};
+use onetdns_proto::name::MAX_NAME_LEN;
 
 use super::xfr::{xfr_exchange_prepared, xfr_rr_equal, PreparedXfrIo};
 use crate::zones::serial_gt;
@@ -268,6 +272,12 @@ fn apply_ixfr_records(
     }
     let mut records = current.axfr_records();
     records.pop();
+    let soa_slot = records
+        .iter()
+        .position(|record| record.rtype == RecordType::SOA)
+        .ok_or_else(|| "The client DNS zone has no SOA record".to_string())?;
+    let mut slots = changed_slots(&records, &transfer[1..transfer.len() - 1]);
+    let mut records: Vec<_> = records.into_iter().map(Some).collect();
     let mut working_serial = current.soa().serial;
     let mut index = 1usize;
     while index + 1 < transfer.len() {
@@ -280,14 +290,10 @@ fn apply_ixfr_records(
         }
         index += 1;
         while index + 1 < transfer.len() && transfer[index].rtype != RecordType::SOA {
-            let deleted = &transfer[index];
-            let Some(position) = records
-                .iter()
-                .position(|record| xfr_rr_equal(record, deleted))
-            else {
+            let Some(slot) = slots.remove(&transfer[index].canonical_key()) else {
                 return Err("IXFR asks to delete an RR that does not exist".to_string());
             };
-            records.remove(position);
+            records[slot] = None;
             index += 1;
         }
         if index + 1 >= transfer.len() {
@@ -299,25 +305,24 @@ fn apply_ixfr_records(
         if !serial_gt(new_serial, working_serial) {
             return Err("The serial of an IXFR change section did not increase".to_string());
         }
-        let soa_position = records
-            .iter()
-            .position(|record| record.rtype == RecordType::SOA)
-            .ok_or_else(|| "The client DNS zone has no SOA record".to_string())?;
-        records[soa_position] = new_soa;
+        records[soa_slot] = Some(new_soa);
         working_serial = new_serial;
         index += 1;
         while index + 1 < transfer.len() && transfer[index].rtype != RecordType::SOA {
-            let added = transfer[index].clone();
+            let added = &transfer[index];
             if matches!(added.rdata, RData::Soa(_)) {
                 return Err("The SOA of an IXFR addition section is misplaced".to_string());
             }
-            if let Some(existing) = records
-                .iter_mut()
-                .find(|record| xfr_rr_equal(record, &added))
-            {
-                existing.ttl = added.ttl;
-            } else {
-                records.push(added);
+            match slots.entry(added.canonical_key()) {
+                Entry::Occupied(slot) => {
+                    if let Some(existing) = &mut records[*slot.get()] {
+                        existing.ttl = added.ttl;
+                    }
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(records.len());
+                    records.push(Some(added.clone()));
+                }
             }
             index += 1;
         }
@@ -334,9 +339,10 @@ fn apply_ixfr_records(
                 .to_string(),
         );
     }
-    let zone = onetdns_authority::Zone::from_records(records).map_err(|error| {
-        format!("Zone data validation failed after applying IXFR changes: {error}")
-    })?;
+    let zone = onetdns_authority::Zone::from_records(records.into_iter().flatten().collect())
+        .map_err(|error| {
+            format!("Zone data validation failed after applying IXFR changes: {error}")
+        })?;
     if !zone.origin().eq_ignore_case(current.origin()) || zone.soa().serial != current_soa {
         return Err(
             "After applying IXFR, the zone name or serial does not match the expected values"
@@ -344,6 +350,30 @@ fn apply_ixfr_records(
         );
     }
     Ok(zone)
+}
+
+/// Where the zone holds each record the transfer deletes or adds, by `Record::canonical_key`. Only
+/// records at owners the transfer names are keyed, so a small change to a large zone keys little.
+fn changed_slots(
+    records: &[onetdns_proto::Record],
+    changes: &[onetdns_proto::Record],
+) -> HashMap<Vec<u8>, usize> {
+    let owners: HashSet<Vec<u8>> = changes
+        .iter()
+        .map(|record| record.name.canonical_key())
+        .collect();
+    let mut owner = [0; MAX_NAME_LEN];
+    let mut slots = HashMap::new();
+    for (slot, record) in records.iter().enumerate() {
+        if record
+            .name
+            .canonical_key_into(&mut owner)
+            .is_some_and(|key| owners.contains(key))
+        {
+            slots.insert(record.canonical_key(), slot);
+        }
+    }
+    slots
 }
 
 #[cfg(test)]
