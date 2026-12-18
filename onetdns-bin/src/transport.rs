@@ -338,7 +338,7 @@ impl TlsSlots {
     ) -> Result<Self, String> {
         let material = native_tls_material(cfg, self_signed_file)?;
         let (dot, doh, doq, doh3) = tls_configs_from(cfg, &material, tickets)?;
-        let control = control_tls_config(&material)?;
+        let control = control_tls_config(cfg, &material)?;
         Ok(TlsSlots {
             dot: Arc::new(onetdns_core::SnapshotCell::new(dot)),
             doh: Arc::new(onetdns_core::SnapshotCell::new(doh)),
@@ -391,7 +391,7 @@ impl TlsSlots {
             return Ok(changed);
         }
         let (dot, doh, doq, doh3) = tls_configs_from(cfg, &material, TicketKeys::default())?;
-        let control = control_tls_config(&material)?;
+        let control = control_tls_config(cfg, &material)?;
         self.dot.store(dot);
         self.doh.store(doh);
         self.doq.store(doq);
@@ -414,7 +414,7 @@ impl TlsSlots {
             doh,
             doq,
             doh3,
-            control: control_tls_config(&material)?,
+            control: control_tls_config(cfg, &material)?,
             files,
         })
     }

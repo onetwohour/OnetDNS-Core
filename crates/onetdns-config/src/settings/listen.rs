@@ -252,12 +252,18 @@ fn first_bind_conflict(addrs: &[(SocketAddr, &str)]) -> Option<String> {
     None
 }
 
-/// DoH and the dashboard split a shared address by path, so their paths must not overlap.
-/// Browsers send no client certificate, so `tls_client_ca` is refused there.
+/// DoH and the dashboard split a shared address by path, so their paths must not overlap. The
+/// handshake comes before the path: browsers send no client certificate, so `tls_client_ca` is
+/// refused there, and one key exchange policy serves both.
 fn check_shared_dashboard(cfg: &Config, addr: SocketAddr) -> Result<(), ConfigError> {
     if cfg.tls_client_ca.is_some() {
         return Err(ConfigError::Invalid(format!(
             "tls_client_ca cannot be used while control_listen_https shares {addr} with listen_doh: browsers send no client certificate. Give the dashboard its own address or remove tls_client_ca"
+        )));
+    }
+    if cfg.control_tls_key_exchange != cfg.tls_key_exchange {
+        return Err(ConfigError::Invalid(format!(
+            "control_tls_key_exchange and tls_key_exchange must match while control_listen_https shares {addr} with listen_doh: one handshake serves both. Set them to the same value or give the dashboard its own address"
         )));
     }
     let taken = onetdns_core::dashboard_path_overlap(&cfg.doh_path, true)

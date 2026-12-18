@@ -44,8 +44,22 @@ Address that serves the dashboard and REST API over HTTPS to other machines. It 
 It can also be one of the `listen_doh` addresses, so one port (such as 443) serves both. DoH gets `doh_path` and everything under it, the ODoH and OHTTP paths, and DNS queries at `/` (`GET /?dns=` or `POST` with `application/dns-message`). Everything else goes to the dashboard. On a shared address:
 
 - `tls_client_ca` cannot be set, because browsers send no client certificate.
+- `control_tls_key_exchange` must equal `tls_key_exchange`, because one handshake serves both.
 - `doh_path` and `ohttp_relays` paths must not overlap dashboard paths: `/`, `/v1/`, `/healthz`, `/readyz`, `/metrics`, `/openapi.json`, `/favicon.ico`, the `.js` files and `/.well-known/acme-challenge/`.
 - DoH rules apply first. Clients the DNS access control drops cannot reach the dashboard, and dashboard connections count against the DoH connection limit.
+
+### `control_tls_key_exchange`
+
+**Type:** enum (`prefer_hybrid` / `require_hybrid`)  
+**Default:** `prefer_hybrid`
+
+**TOML:**
+
+```toml
+control_tls_key_exchange = "require_hybrid"
+```
+
+Whether HTTPS dashboard connections must use a post-quantum hybrid key exchange. With `require_hybrid`, browsers without X25519MLKEM768 over TLS 1.3 cannot open the dashboard.
 
 ### `control_public_origins`
 

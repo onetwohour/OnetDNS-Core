@@ -102,6 +102,17 @@ pub enum EcsMode {
     Send,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Which key exchanges a TLS connection may settle on.
+pub enum KeyExchange {
+    /// A post-quantum hybrid when the peer has one, else a classical key exchange.
+    #[default]
+    PreferHybrid,
+
+    /// A post-quantum hybrid over TLS 1.3 or no connection.
+    RequireHybrid,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

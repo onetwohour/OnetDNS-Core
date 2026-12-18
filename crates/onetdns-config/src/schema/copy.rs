@@ -383,6 +383,17 @@ pub(super) static FIELD_COPY: &[FieldCopy] = &[
         description_zh: "并行模式下，一个请求同时查询的上游服务器数量。",
     },
     FieldCopy {
+        key: "upstream_tls_key_exchange",
+        label_ko: "업스트림 연결 키 교환",
+        label_en: "Upstream key exchange",
+        label_ja: "上位サーバー接続の鍵交換",
+        label_zh: "上游连接的密钥交换",
+        description_ko: "암호화된 업스트림 연결에 양자 내성 하이브리드 키 교환을 요구할지 정합니다.",
+        description_en: "Whether encrypted connections to upstream servers must use a post-quantum hybrid key exchange.",
+        description_ja: "上位サーバーとの暗号化接続に耐量子ハイブリッド鍵交換を必須にするか選びます。",
+        description_zh: "选择与上游服务器的加密连接是否必须使用抗量子混合密钥交换。",
+    },
+    FieldCopy {
         key: "query_source",
         label_ko: "업스트림 질의 송신 IPv4",
         label_en: "Source IPv4 address for upstream queries",
@@ -1824,6 +1835,17 @@ pub(super) static FIELD_COPY: &[FieldCopy] = &[
         description_zh: "用于验证 mTLS 客户端证书的 CA 证书文件。",
     },
     FieldCopy {
+        key: "tls_key_exchange",
+        label_ko: "암호화 DNS 키 교환",
+        label_en: "Encrypted DNS key exchange",
+        label_ja: "暗号化 DNS の鍵交換",
+        label_zh: "加密 DNS 的密钥交换",
+        description_ko: "DoT, DoH, DoQ, DoH3 클라이언트 연결에 양자 내성 하이브리드 키 교환을 요구할지 정합니다.",
+        description_en: "Whether DoT, DoH, DoQ and DoH3 client connections must use a post-quantum hybrid key exchange.",
+        description_ja: "DoT、DoH、DoQ、DoH3 のクライアント接続に耐量子ハイブリッド鍵交換を必須にするか選びます。",
+        description_zh: "选择 DoT、DoH、DoQ、DoH3 客户端连接是否必须使用抗量子混合密钥交换。",
+    },
+    FieldCopy {
         key: "tls_revocation",
         label_ko: "인증서 폐기 확인 방식",
         label_en: "Certificate revocation checking",
@@ -2869,6 +2891,17 @@ pub(super) static FIELD_COPY: &[FieldCopy] = &[
         description_zh: "通过 HTTPS 提供管理界面和 REST API 的监听地址。",
     },
     FieldCopy {
+        key: "control_tls_key_exchange",
+        label_ko: "관리 화면 HTTPS 키 교환",
+        label_en: "Dashboard HTTPS key exchange",
+        label_ja: "管理画面 HTTPS の鍵交換",
+        label_zh: "管理界面 HTTPS 的密钥交换",
+        description_ko: "HTTPS 관리 화면 연결에 양자 내성 하이브리드 키 교환을 요구할지 정합니다.",
+        description_en: "Whether HTTPS dashboard connections must use a post-quantum hybrid key exchange.",
+        description_ja: "HTTPS 管理画面への接続に耐量子ハイブリッド鍵交換を必須にするか選びます。",
+        description_zh: "选择 HTTPS 管理界面连接是否必须使用抗量子混合密钥交换。",
+    },
+    FieldCopy {
         key: "control_token",
         label_ko: "관리자 API 토큰",
         label_en: "Administrator API token",
@@ -3168,6 +3201,20 @@ const RECURSE_LABELS: [&str; 4] = [
 ];
 /// Shared by several fields.
 const DISABLED_LABELS: [&str; 4] = ["사용 안 함", "Disabled", "使用しない", "不使用"];
+/// Shared by several fields.
+const PREFER_HYBRID_LABELS: [&str; 4] = [
+    "하이브리드 우선",
+    "Prefer hybrid",
+    "ハイブリッドを優先",
+    "优先使用混合",
+];
+/// Shared by several fields.
+const REQUIRE_HYBRID_LABELS: [&str; 4] = [
+    "하이브리드만 허용",
+    "Require hybrid",
+    "ハイブリッドのみ許可",
+    "仅允许混合",
+];
 
 /// Order: ko, en, ja, zh.
 #[expect(clippy::too_many_lines)]
@@ -3253,6 +3300,12 @@ pub(super) fn enum_label_i18n(key: &str, value: &str) -> Option<[&'static str; 4
             "指定したアドレスを返す",
             "返回指定地址",
         ],
+        ("tls_key_exchange", "prefer_hybrid") => PREFER_HYBRID_LABELS,
+        ("tls_key_exchange", "require_hybrid") => REQUIRE_HYBRID_LABELS,
+        ("upstream_tls_key_exchange", "prefer_hybrid") => PREFER_HYBRID_LABELS,
+        ("upstream_tls_key_exchange", "require_hybrid") => REQUIRE_HYBRID_LABELS,
+        ("control_tls_key_exchange", "prefer_hybrid") => PREFER_HYBRID_LABELS,
+        ("control_tls_key_exchange", "require_hybrid") => REQUIRE_HYBRID_LABELS,
         ("tls_revocation", "off") => DISABLED_LABELS,
         ("tls_revocation", "crl") => ["CRL", "CRL", "CRL", "CRL"],
         ("tls_revocation", "ocsp") => ["OCSP", "OCSP", "OCSP", "OCSP"],

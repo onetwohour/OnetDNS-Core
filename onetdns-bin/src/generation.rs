@@ -37,7 +37,7 @@ use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
 use crate::resolver::upstream::stats::{load_upstream_stats, upstream_stats_path};
 use crate::resolver::upstream::{build_forward_backend, ensure_resolution_sources_not_self};
 use crate::threads::{JobGroup, ServiceCleanup};
-use crate::tls_material::revoke::install_revocation_policy;
+use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::{
     reconcile_dnscrypt, reconcile_listeners, spawn_tls_cert_watch, ListenerSet, TlsSlots,
 };
@@ -529,7 +529,7 @@ impl Generation {
             &self.service_cleanup,
         )?;
         let vendor_db = self.start_edge(shared, &blocklist_resolver)?;
-        install_revocation_policy(&self.cfg, slot_host_resolver(&revocation_resolver_slot));
+        install_upstream_tls_policy(&self.cfg, slot_host_resolver(&revocation_resolver_slot));
         let acl_state = Arc::new(DynamicAccessControl::new(runtime_access_control(&self.cfg)));
         let rate_state = Arc::new(DynamicRateLimiter::new(runtime_rate_limiters(&self.cfg)));
         log_generation_settings(&self.cfg, &rate_state);

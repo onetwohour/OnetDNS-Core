@@ -125,6 +125,18 @@ fn the_dashboard_shares_only_an_identical_doh_address() {
     let mtls = config(&format!("{SHARED}tls_client_ca = \"ca.pem\"\n"))
         .expect_err("공유 주소에서 클라이언트 인증서를 요구함");
     assert!(mtls.to_string().contains("tls_client_ca"), "{mtls}");
+    let split = config(&format!(
+        "{SHARED}control_tls_key_exchange = \"require_hybrid\"\n"
+    ))
+    .expect_err("한 핸드셰이크에 두 키 교환 정책을 받음");
+    assert!(
+        split.to_string().contains("control_tls_key_exchange"),
+        "{split}"
+    );
+    assert!(config(&format!(
+        "{SHARED}control_tls_key_exchange = \"require_hybrid\"\ntls_key_exchange = \"require_hybrid\"\n"
+    ))
+    .is_ok());
     for path in ["/", "/v1", "/v1/dns", "/healthz", "/.well-known"] {
         let error = config(&format!("{SHARED}doh_path = \"{path}\"\n"))
             .expect_err("대시보드 경로와 겹치는 doh_path를 받음");

@@ -47,12 +47,13 @@ pub(crate) enum ApplyGroup {
     RateLimit,
     /// Nothing to swap: the periodic check reads the running config each time.
     ReleaseCheck,
-    Revocation,
     SafeSearch,
     Subscriptions,
-    /// Swaps only the certificate slot: open connections keep the old certificate, new ones get
-    /// the new one.
+    /// Swaps only the server TLS config slots: open connections keep the old certificate and key
+    /// exchange policy, new ones get the new ones.
     Tls,
+    /// Revocation checks and key exchange policy for TLS to upstreams.
+    UpstreamTls,
     Views,
 }
 
@@ -393,6 +394,12 @@ static KEYS: &[KeySpec] = &[
         Shared,
         Lanes::OPEN,
     ),
+    key!(
+        upstream_tls_key_exchange,
+        Hot(UpstreamTls),
+        Shared,
+        Lanes::OPEN,
+    ),
     key!(query_source, Hot(QuerySource), Node, Lanes::OPEN),
     key!(query_source_v6, Hot(QuerySource), Node, Lanes::OPEN),
     key!(
@@ -663,8 +670,9 @@ static KEYS: &[KeySpec] = &[
     key!(tls_key, Hot(Tls), Node, Lanes::OPEN),
     key!(tls_self_signed_host, Hot(Tls), Node, Lanes::OPEN),
     key!(tls_client_ca, Hot(Tls), Node, Lanes::OPEN),
-    key!(tls_revocation, Hot(Revocation), Node, Lanes::OPEN),
-    key!(tls_revocation_softfail, Hot(Revocation), Node, Lanes::OPEN,),
+    key!(tls_key_exchange, Hot(Tls), Shared, Lanes::OPEN),
+    key!(tls_revocation, Hot(UpstreamTls), Node, Lanes::OPEN),
+    key!(tls_revocation_softfail, Hot(UpstreamTls), Node, Lanes::OPEN,),
     key!(ddr_name, Hot(Chain), Node, Lanes::OPEN),
     key!(
         acme_directory_url,
@@ -828,6 +836,7 @@ static KEYS: &[KeySpec] = &[
     key!(wasm_fail_mode, Hot(Policy), Shared, Lanes::OPEN),
     key!(control_listen, Hot(ControlTokens), Node, Lanes::OPEN),
     key!(control_listen_https, Hot(ControlTokens), Node, Lanes::OPEN),
+    key!(control_tls_key_exchange, Hot(Tls), Node, Lanes::OPEN),
     key!(
         control_public_origins,
         Hot(ControlTokens),
@@ -1000,12 +1009,16 @@ mod tests {
     }
 
     #[test]
-    /// The listen certificate group only rereads the certificate slot; there, the value would be
-    /// saved but upstream connections still verified under the old policy.
-    fn revocation_keys_reinstall_the_upstream_hook() {
-        for key in ["tls_revocation", "tls_revocation_softfail"] {
+    /// The listen certificate group only rebuilds the server configs; there, the value would be
+    /// saved but upstream connections still made under the old policy.
+    fn upstream_tls_keys_reinstall_the_upstream_policy() {
+        for key in [
+            "tls_revocation",
+            "tls_revocation_softfail",
+            "upstream_tls_key_exchange",
+        ] {
             assert!(is_hot(key), "{key}");
-            assert_eq!(hot_group(key), Some(ApplyGroup::Revocation), "{key}");
+            assert_eq!(hot_group(key), Some(ApplyGroup::UpstreamTls), "{key}");
         }
     }
 

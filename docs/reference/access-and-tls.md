@@ -379,6 +379,21 @@ tls_client_ca = "/etc/OnetDNS/client-ca.pem"
 
 CA certificate file used to verify mTLS client certificates.
 
+### `tls_key_exchange`
+
+**Type:** enum (`prefer_hybrid` / `require_hybrid`)  
+**Default:** `prefer_hybrid`
+
+**TOML:**
+
+```toml
+tls_key_exchange = "require_hybrid"
+```
+
+Whether DoT, DoH, DoQ and DoH3 client connections must use a post-quantum hybrid key exchange.
+
+`prefer_hybrid` uses X25519MLKEM768 when the client offers it and accepts a classical key exchange otherwise. `require_hybrid` accepts only TLS 1.3 with X25519MLKEM768 and refuses 0-RTT early data; clients without it cannot connect. Session resumption still works. DNSCrypt does not use TLS and is not affected.
+
 ### `tls_revocation`
 
 **Type:** string  

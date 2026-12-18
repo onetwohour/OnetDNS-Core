@@ -117,6 +117,21 @@ upstream_concurrency = 0
 
 Number of upstream servers queried concurrently for one request in parallel modes.
 
+### `upstream_tls_key_exchange`
+
+**Type:** enum (`prefer_hybrid` / `require_hybrid`)  
+**Default:** `prefer_hybrid`
+
+**TOML:**
+
+```toml
+upstream_tls_key_exchange = "require_hybrid"
+```
+
+Whether encrypted connections to upstream servers must use a post-quantum hybrid key exchange. It covers DoT, DoH, DoQ and DoH3 upstreams, and ODoH and OHTTP relays and targets.
+
+`prefer_hybrid` uses X25519MLKEM768 when the upstream supports it and falls back to a classical key exchange otherwise. `require_hybrid` connects only over TLS 1.3 with X25519MLKEM768 and sends no 0-RTT early data; an upstream without it fails like an unreachable one. Session resumption still works.
+
 ### `query_source`
 
 **Type:** string  

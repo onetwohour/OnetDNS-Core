@@ -10,10 +10,10 @@ use onetdns_core::{HttpsOrigin, IpNet, SecretString};
 use crate::key::{keys, Problem, Setting, Shown};
 use crate::settings::{
     parse_upstream_proxy, redact_url_credentials, valid_upstream_spec, AclUnlisted, BackendKind,
-    BlockResponseKind, ClientConfig, CookieMode, DynamicRecord, EcsMode, LocalZone, NotifyTarget,
-    OhttpRelay, PolicyRule, Rewrite, ScheduleWindow, SecondaryZone, SplitTarget, StubZone,
-    TsigKeyConfig, UpdateChannel, UpdatePolicyRule, UpstreamStrategy, UserConfig, ViewConfig,
-    WasmPluginConfig, ZoneConfig, DEFAULT_UPSTREAM_URLS, WASM_FAIL_MODE_VALUES,
+    BlockResponseKind, ClientConfig, CookieMode, DynamicRecord, EcsMode, KeyExchange, LocalZone,
+    NotifyTarget, OhttpRelay, PolicyRule, Rewrite, ScheduleWindow, SecondaryZone, SplitTarget,
+    StubZone, TsigKeyConfig, UpdateChannel, UpdatePolicyRule, UpstreamStrategy, UserConfig,
+    ViewConfig, WasmPluginConfig, ZoneConfig, DEFAULT_UPSTREAM_URLS, WASM_FAIL_MODE_VALUES,
 };
 use crate::toml::Value;
 use crate::Mode;
@@ -66,6 +66,8 @@ keys! {
         fallback_upstreams: Vec<String> = vec![], meta: "IP or URL", read: read_fallback_upstreams;
         upstream_strategy: UpstreamStrategy = UpstreamStrategy::QueryStatistics;
         upstream_concurrency: usize = 0;
+        /// Of DoT, DoH, DoQ and DoH3 upstreams, and of ODoH and OHTTP relays and targets.
+        upstream_tls_key_exchange: KeyExchange = KeyExchange::PreferHybrid;
         query_source: Option<Ipv4Addr> = None;
         query_source_v6: Option<Ipv6Addr> = None;
         /// SOCKS5 proxy that forwarding upstreams are reached through.
@@ -219,6 +221,8 @@ keys! {
         tls_key: Option<PathBuf> = None;
         tls_self_signed_host: Option<String> = None;
         tls_client_ca: Option<PathBuf> = None;
+        /// Of the DoT, DoH, DoQ and DoH3 listeners.
+        tls_key_exchange: KeyExchange = KeyExchange::PreferHybrid;
         tls_revocation: String = "off".to_string(), values: &["off", "crl", "ocsp", "both"];
         tls_revocation_softfail: bool = true;
     }
@@ -344,6 +348,7 @@ keys! {
         /// Serves the dashboard and API over HTTPS on any address, answering only at
         /// `control_public_origins`.
         control_listen_https: Option<SocketAddr> = None, meta: "0.0.0.0:8554";
+        control_tls_key_exchange: KeyExchange = KeyExchange::PreferHybrid;
         control_public_origins: Vec<HttpsOrigin> = vec![],
             meta: "https://admin.example.com";
         /// Only requests from these ranges may use a `control_public_origins` Host, and only then

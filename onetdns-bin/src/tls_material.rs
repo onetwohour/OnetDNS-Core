@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_config::Config;
+use onetdns_config::{Config, KeyExchange};
 use onetdns_core::fs::{read_bytes_limited, read_text_limited};
 use onetdns_core::MutexExt;
 use onetdns_tls::{MAX_CERT_PEM, MAX_KEY_PEM};
@@ -123,7 +123,9 @@ pub(crate) fn native_tls_config(
     material: &(Vec<Vec<u8>>, Vec<u8>),
     ticket_key: Option<Zeroizing<[u8; 32]>>,
 ) -> Result<Arc<onetdns_tls::ServerConfig>, String> {
-    let mut sc = server_config(material)?.with_alpn(alpn);
+    let mut sc = server_config(material)?
+        .with_alpn(alpn)
+        .with_key_exchange(key_exchange_policy(cfg.tls_key_exchange));
     if let Some(ca_path) = &cfg.tls_client_ca {
         sc = sc.with_client_ca(load_client_ca(ca_path)?);
     }
@@ -141,13 +143,28 @@ pub(crate) fn native_tls_config(
 /// For the HTTPS management listener. `tls_client_ca` does not apply: browsers present no client
 /// certificate, and sign-in authenticates the user.
 pub(crate) fn control_tls_config(
+    cfg: &Config,
     material: &(Vec<Vec<u8>>, Vec<u8>),
 ) -> Result<Arc<onetdns_tls::ServerConfig>, String> {
     Ok(Arc::new(
         server_config(material)?
             .with_alpn(vec![b"http/1.1".to_vec()])
-            .with_resumption(onetdns_tls::ServerResumption::secure_default()),
+            .with_resumption(onetdns_tls::ServerResumption::secure_default())
+            .with_key_exchange(key_exchange_policy(cfg.control_tls_key_exchange)),
     ))
+}
+
+/// Revocation checks and key exchange for TLS to upstreams.
+pub(crate) fn install_upstream_tls_policy(cfg: &Config, resolver: onetdns_http::HostResolver) {
+    revoke::install_revocation_policy(cfg, resolver);
+    onetdns_forward::set_key_exchange_policy(key_exchange_policy(cfg.upstream_tls_key_exchange));
+}
+
+fn key_exchange_policy(setting: KeyExchange) -> onetdns_tls::KeyExchangePolicy {
+    match setting {
+        KeyExchange::PreferHybrid => onetdns_tls::KeyExchangePolicy::PreferHybrid,
+        KeyExchange::RequireHybrid => onetdns_tls::KeyExchangePolicy::RequireHybrid,
+    }
 }
 
 fn server_config(

@@ -22,8 +22,8 @@ mod upstream;
 
 pub use authority::parse_update_rtype;
 pub use choices::{
-    AclUnlisted, BackendKind, BlockResponseKind, CookieMode, EcsMode, SplitTarget, UpdateChannel,
-    UpstreamStrategy,
+    AclUnlisted, BackendKind, BlockResponseKind, CookieMode, EcsMode, KeyExchange, SplitTarget,
+    UpdateChannel, UpstreamStrategy,
 };
 pub use cluster::RaftPeer;
 pub(crate) use entries::WASM_FAIL_MODE_VALUES;

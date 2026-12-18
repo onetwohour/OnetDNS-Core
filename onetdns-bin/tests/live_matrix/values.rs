@@ -124,6 +124,12 @@ pub static DOMAINS: &[Domain] = &[
         ]
     ),
     d!("upstream_concurrency", [UNSET, "2"]),
+    // Public resolvers need not offer the hybrid.
+    d!(
+        "upstream_tls_key_exchange",
+        [UNSET, r#""require_hybrid""#],
+        external[UNSET]
+    ),
     // Loopback cannot reach public upstreams, so the external run uses this host's own address.
     d!("query_source", [UNSET, r#""127.0.0.1""#], external [UNSET, r#""{src4}""#]),
     d!("query_source_v6", [UNSET, r#""::1""#], external [UNSET, r#""{src6}""#]),
@@ -336,6 +342,12 @@ pub static DOMAINS: &[Domain] = &[
     d!("tls_key", [r#""{dir}/server.key""#, UNSET]),
     d!("tls_self_signed_host", [UNSET, r#""live.test""#]),
     d!("tls_client_ca", [UNSET, r#""{dir}/client-ca.pem""#]),
+    // kdig need not offer the hybrid.
+    d!(
+        "tls_key_exchange",
+        [UNSET, r#""require_hybrid""#],
+        external[UNSET]
+    ),
     d!("tls_revocation", [UNSET, r#""ocsp""#]),
     d!("tls_revocation_softfail", [UNSET, "false"]),
     d!("ddr_name", [UNSET, r#""live.test""#]),
@@ -477,6 +489,7 @@ pub static DOMAINS: &[Domain] = &[
             r#""127.0.0.1:{p:doh}""#
         ]
     ),
+    d!("control_tls_key_exchange", [UNSET, r#""require_hybrid""#]),
     d!(
         "control_public_origins",
         [UNSET, r#"["https://live.test"]"#]

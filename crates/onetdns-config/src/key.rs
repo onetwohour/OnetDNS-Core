@@ -9,8 +9,8 @@ use onetdns_core::json::escape;
 use onetdns_core::{HttpsOrigin, IpNet, SecretString};
 
 use crate::settings::{
-    AclUnlisted, BackendKind, BlockResponseKind, ConfigError, CookieMode, EcsMode, SplitTarget,
-    UpdateChannel, UpstreamStrategy,
+    AclUnlisted, BackendKind, BlockResponseKind, ConfigError, CookieMode, EcsMode, KeyExchange,
+    SplitTarget, UpdateChannel, UpstreamStrategy,
 };
 use crate::toml::Value;
 use crate::{Config, Mode};
@@ -499,6 +499,7 @@ choices! {
     }
     EcsMode { Off = "off", Strip = "strip", Send = "send" }
     UpdateChannel { Stable = "stable", Alpha = "alpha" }
+    KeyExchange { PreferHybrid = "prefer_hybrid", RequireHybrid = "require_hybrid" }
 }
 
 /// Builds `Config`, its `Default` and `KEYS` from one row per key, grouped by dashboard group in

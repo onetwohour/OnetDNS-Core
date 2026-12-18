@@ -30,7 +30,7 @@ use crate::resolver::host::{blocklist_host_resolver, revocation_host_resolver};
 use crate::resolver::upstream::build_forward_backend;
 use crate::resolver::PreparedChain;
 use crate::threads::JobGroup;
-use crate::tls_material::revoke::install_revocation_policy;
+use crate::tls_material::install_upstream_tls_policy;
 use crate::transport::{PreparedTls, TlsSlots};
 use crate::zones::notify::NotifyTargets;
 use crate::zones::{
@@ -902,8 +902,8 @@ impl HotApplyDeps {
         if groups.contains(&ApplyGroup::DnssecClock) {
             onetdns_dnssec::set_accept_expired(next.dnssec_accept_expired);
         }
-        if groups.contains(&ApplyGroup::Revocation) {
-            install_revocation_policy(next, slot_host_resolver(&self.revocation_resolver_slot));
+        if groups.contains(&ApplyGroup::UpstreamTls) {
+            install_upstream_tls_policy(next, slot_host_resolver(&self.revocation_resolver_slot));
         }
     }
 
