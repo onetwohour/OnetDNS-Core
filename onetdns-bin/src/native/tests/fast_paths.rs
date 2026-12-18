@@ -882,6 +882,123 @@ fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
     );
 }
 
+/// What a client gets for `name` over UDP: from the wire path when it answers, else from the normal
+/// path the transport hands the query to.
+fn udp_answer(server: &NativeServer, name: &str, ctx: &RequestCtx) -> Message {
+    use onetdns_runtime::WireDisposition;
+
+    let query = Message::query(0x1, ApName::from_str(name).unwrap(), ApRt::A);
+    let mut out = onetdns_proto::Writer::with_limit(1232);
+    let wire = query.try_encode().unwrap();
+    match server.handle_udp_wire(&wire, ctx, &mut out, onetdns_runtime::Now::read()) {
+        WireDisposition::Respond => Message::parse(&out.buf).unwrap(),
+        _ => server.handle(&query, ctx).unwrap(),
+    }
+}
+
+#[test]
+fn a_wire_hit_applies_the_answer_address_rules_of_the_client_it_reaches() {
+    let mut parts = onetdns_filter::EngineParts::default();
+    onetdns_filter::parse_rpz_text(
+        "32.4.3.2.1.rpz-ip CNAME .\n32.9.2.0.192.rpz-client-ip CNAME rpz-passthru.\n",
+        &mut parts,
+    );
+    let engine = onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain);
+    let (backend, cache) = fixed_answer_cache();
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        backend,
+        60,
+    )
+    .with_wire_fast_path(Some((
+        crate::cache::wire::WireEntryFactory::new(0, 86_400),
+        cache,
+    )));
+    let exempt = RequestCtx {
+        src: "192.0.2.9:5555".parse().unwrap(),
+        ..ctx()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(
+            udp_answer(&server, "ok.example", &exempt).header.rcode,
+            ResponseCode::NoError.0,
+            "주소 트리거가 맞은 클라이언트는 답 주소 규칙에 막히지 않아야 합니다"
+        );
+    }
+    assert_eq!(
+        udp_answer(&server, "ok.example", &ctx()).header.rcode,
+        ResponseCode::NXDomain.0,
+        "다른 클라이언트에게 간 답을 wire 적중으로 받아도 답 주소 규칙이 막아야 합니다"
+    );
+}
+
+#[test]
+fn a_wire_hit_applies_the_alias_rules_of_the_client_it_reaches() {
+    struct Cloaked;
+    impl Resolver for Cloaked {
+        fn resolve(&self, request: &Message) -> Option<Message> {
+            let mut response = base_response(request);
+            let name = request.questions.first().unwrap().name.clone();
+            let tracker = ApName::from_str("tracker.example").unwrap();
+            response
+                .answers
+                .push(ApRecord::new(name, 300, ApRData::Cname(tracker.clone())));
+            response.answers.push(ApRecord::new(
+                tracker,
+                300,
+                ApRData::A(Ipv4Addr::new(1, 2, 3, 4)),
+            ));
+            Some(response)
+        }
+    }
+
+    let engine = onetdns_filter::build_from_str("||tracker.example^", "", BlockResponse::NxDomain)
+        .with_clients(vec![onetdns_filter::ClientPolicy::with_options(
+            vec!["192.0.2.9/32".parse().unwrap()],
+            vec![],
+            vec![],
+            &[],
+            &[],
+            true,
+            None,
+        )]);
+    let layer = crate::cache::CacheLayer::new(Arc::new(Cloaked), 64, 1, 0, 86_400, 0, 86_400);
+    let cache = layer.handle();
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(layer),
+        60,
+    )
+    .with_wire_fast_path(Some((
+        crate::cache::wire::WireEntryFactory::new(0, 86_400),
+        cache,
+    )));
+    let unfiltered = RequestCtx {
+        src: "192.0.2.9:5555".parse().unwrap(),
+        ..ctx()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(
+            udp_answer(&server, "cloak.example", &unfiltered)
+                .answers
+                .len(),
+            2,
+            "필터를 끈 클라이언트는 CNAME 대상 규칙에 막히지 않아야 합니다"
+        );
+    }
+    assert_eq!(
+        udp_answer(&server, "cloak.example", &ctx()).header.rcode,
+        ResponseCode::NXDomain.0,
+        "다른 클라이언트에게 간 답을 wire 적중으로 받아도 CNAME 대상 규칙이 막아야 합니다"
+    );
+}
+
 #[test]
 /// TCP has no such limit, so it must answer there. This path has no truncation ladder: without
 /// falling back, a datagram past the RFC 1035 size goes out, and the client sees no TC, so it never

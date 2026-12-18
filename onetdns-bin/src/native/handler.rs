@@ -775,6 +775,8 @@ impl NativeServer {
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
     ) -> ControlFlow<Wire> {
+        // Also keeps the miss below from storing an answer that differs per client: every client
+        // gets a wire hit.
         if filter.has_client_specific_rules() {
             return ControlFlow::Break(Wire::Fallback);
         }
