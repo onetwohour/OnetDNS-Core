@@ -1,6 +1,5 @@
-//! Client hardware addresses and vendors. The system neighbor table, read periodically, gives the
-//! MAC address of a source on the server's own network, which client profiles, views and
-//! `acl_deny_ids` can name.
+//! Client hardware addresses and vendors. The system neighbor table gives the MAC address of a
+//! source on the server's own network, which client profiles, views and `acl_deny_ids` can name.
 //!
 //! A failed read leaves devices unnamed, so rules that name them match nothing until a read works.
 
@@ -16,15 +15,17 @@ use onetdns_core::{MutexExt, SnapshotCell};
 mod neighbors;
 mod vendors;
 
+use neighbors::Neighbors;
 pub use vendors::VendorDb;
 
+/// Between reads where the system does not report changes to the table.
 const REFRESH_SECS: u64 = 30;
 
 /// The process keeps one (`ServeShared`), so a generation that restarts keeps the table and its
 /// thread.
 pub struct NeighborCache {
     /// Swapped as a whole on refresh.
-    map: Arc<SnapshotCell<HashMap<IpAddr, MacText>>>,
+    map: Arc<SnapshotCell<Neighbors>>,
     /// Lookups answer only while the config names a MAC address.
     wanted: AtomicBool,
     refresh: Mutex<Refresh>,
@@ -60,14 +61,15 @@ impl NeighborCache {
         if !self.wanted.load(Ordering::Relaxed) {
             return None;
         }
-        self.map.load().get(&ip).copied()
+        self.map.load().get(&ip).copied().flatten()
     }
 
     /// Names these neighbors and reads no table. Lookups answer once `follow` wants them.
     #[cfg(test)]
     pub(crate) fn fixed(neighbors: HashMap<IpAddr, MacText>) -> Arc<Self> {
         let cache = Self::default();
-        cache.map.store(Arc::new(neighbors));
+        let neighbors = neighbors.into_iter().map(|(ip, mac)| (ip, Some(mac)));
+        cache.map.store(Arc::new(neighbors.collect()));
         *cache.refresh.lock_recover() = Refresh::Fixed;
         Arc::new(cache)
     }
@@ -81,7 +83,6 @@ impl NeighborCache {
                 *refresh = Refresh::Running(self.spawn_refresh()?);
                 onetdns_core::info!(
                     event = "mac.neighbor_scan_started",
-                    interval_secs = REFRESH_SECS,
                     "Started identifying devices by MAC address from the neighbor table"
                 );
             }
@@ -93,25 +94,44 @@ impl NeighborCache {
     /// The thread does not hold the cache, so dropping the cache can stop and join it.
     fn spawn_refresh(&self) -> std::io::Result<JoinHandle<()>> {
         let (map, stop) = (Arc::clone(&self.map), Arc::clone(&self.stop));
-        let mut healthy = true;
         std::thread::Builder::new()
             .name("neighbor-cache-refresh".into())
-            .spawn(move || loop {
-                store(&map, &mut healthy, neighbors::read());
-                if crate::threads::sleep_or_shutdown(REFRESH_SECS, &stop) {
-                    break;
-                }
-            })
+            .spawn(move || refresh(&map, &stop))
+    }
+}
+
+/// Reads the table again on each reported change that may matter, or every `REFRESH_SECS` where
+/// the system reports none and after a read that failed.
+fn refresh(map: &SnapshotCell<Neighbors>, stop: &AtomicBool) {
+    // Subscribed before the first read, so no change falls between the two.
+    let mut changes = neighbors::Changes::subscribe().inspect_err(unfollowed).ok();
+    let mut healthy = true;
+    loop {
+        store(map, &mut healthy, neighbors::read());
+        let waited = match &changes {
+            Some(changes) if healthy => changes.wait(&map.load_full(), stop),
+            _ => Ok(crate::threads::sleep_or_shutdown(REFRESH_SECS, stop)),
+        };
+        match waited {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(error) => {
+                unfollowed(&error);
+                changes = None;
+            }
+        }
+    }
+}
+
+fn unfollowed(error: &std::io::Error) {
+    if error.kind() != std::io::ErrorKind::Unsupported {
+        onetdns_core::warn!(event = "mac.neighbor_changes_unfollowed", %error, interval_secs = REFRESH_SECS, "Could not follow changes to the neighbor table; reading it on a timer instead");
     }
 }
 
 /// A failed read empties the table: an address may have passed to another device since the last
 /// read that worked.
-fn store(
-    map: &SnapshotCell<HashMap<IpAddr, MacText>>,
-    healthy: &mut bool,
-    read: std::io::Result<HashMap<IpAddr, MacText>>,
-) {
+fn store(map: &SnapshotCell<Neighbors>, healthy: &mut bool, read: std::io::Result<Neighbors>) {
     match read {
         Ok(neighbors) => {
             if !*healthy {
@@ -220,17 +240,17 @@ mod tests {
         let mut healthy = true;
         let device: IpAddr = "192.168.1.5".parse().unwrap();
         let mac = MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
-        store(&map, &mut healthy, Ok(HashMap::from([(device, mac)])));
-        assert_eq!(map.load().get(&device), Some(&mac));
+        store(&map, &mut healthy, Ok(HashMap::from([(device, Some(mac))])));
+        assert_eq!(map.load().get(&device), Some(&Some(mac)));
         store(&map, &mut healthy, Err(std::io::Error::other("읽기 실패")));
         assert!(
             map.load().is_empty(),
             "읽기에 실패하면 지난 표로 기기를 식별하지 않아야 합니다"
         );
-        store(&map, &mut healthy, Ok(HashMap::from([(device, mac)])));
+        store(&map, &mut healthy, Ok(HashMap::from([(device, Some(mac))])));
         assert_eq!(
             map.load().get(&device),
-            Some(&mac),
+            Some(&Some(mac)),
             "다시 읽은 표를 써야 합니다"
         );
     }

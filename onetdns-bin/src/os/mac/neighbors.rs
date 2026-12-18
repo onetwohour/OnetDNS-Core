@@ -11,28 +11,24 @@ use onetdns_core::mac::MacText;
 /// Bounds memory on large networks.
 const MAX_NEIGHBORS: usize = 65_536;
 
-/// Only a unicast six-byte hardware address names a device. An address that two links give
-/// different hardware addresses names none: link-local addresses repeat across links.
-pub(super) fn read() -> io::Result<HashMap<IpAddr, MacText>> {
+/// The device behind each address. None marks an address two links give different hardware
+/// addresses, which names no device: link-local addresses repeat across links.
+pub(super) type Neighbors = HashMap<IpAddr, Option<MacText>>;
+
+pub(super) fn read() -> io::Result<Neighbors> {
     let mut table = Table::default();
     system::read(&mut table)?;
-    Ok(table.finish())
+    Ok(table.0)
 }
 
-/// None marks an address seen with two hardware addresses.
 #[derive(Default)]
-struct Table(HashMap<IpAddr, Option<MacText>>);
+struct Table(Neighbors);
 
 impl Table {
     fn add(&mut self, ip: IpAddr, hardware: &[u8]) {
-        let Ok(mac) = <[u8; 6]>::try_from(hardware) else {
+        let Some(mac) = device(hardware) else {
             return;
         };
-        // The low bit of the first octet marks a group address: broadcast or multicast.
-        if mac == [0; 6] || mac[0] & 1 != 0 {
-            return;
-        }
-        let mac = MacText::new(mac);
         let full = self.0.len() >= MAX_NEIGHBORS;
         match self.0.entry(ip) {
             Entry::Occupied(mut known) => {
@@ -46,12 +42,34 @@ impl Table {
             Entry::Vacant(_) => {}
         }
     }
+}
 
-    fn finish(self) -> HashMap<IpAddr, MacText> {
-        self.0
-            .into_iter()
-            .filter_map(|(ip, mac)| Some((ip, mac?)))
-            .collect()
+/// Only a unicast six-byte hardware address names a device.
+fn device(hardware: &[u8]) -> Option<MacText> {
+    let mac = <[u8; 6]>::try_from(hardware).ok()?;
+    // The low bit of the first octet marks a group address: broadcast or multicast.
+    (mac != [0; 6] && mac[0] & 1 == 0).then(|| MacText::new(mac))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) use system::Changes;
+
+/// Darwin and Windows do not report changes to the table, so it is read on a timer there.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(super) enum Changes {}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl Changes {
+    pub(super) fn subscribe() -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(super) fn wait(
+        &self,
+        _: &Neighbors,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<bool> {
+        match *self {}
     }
 }
 
@@ -59,8 +77,12 @@ impl Table {
 mod system {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
-    use super::{netlink, Table};
+    use onetdns_core::poll::{self, AsSocket, Bell, Interest};
+
+    use super::{netlink, Neighbors, Table};
 
     /// A netlink header and an ndmsg.
     const REQUEST_LEN: usize = 28;
@@ -69,8 +91,88 @@ mod system {
     const NLM_F_DUMP: u16 = 0x300;
     /// The kernel puts at most 32 KiB in one datagram of a dump.
     const REPLY_BYTES: usize = 32 * 1024;
+    /// The group the kernel reports neighbor changes to.
+    const RTMGRP_NEIGH: u32 = 1 << 2;
 
-    pub(super) fn read(table: &mut Table) -> io::Result<()> {
+    /// The kernel's reports of changes to the table.
+    pub(in super::super) struct Changes {
+        socket: OwnedFd,
+        /// Rung when the stop signal is raised.
+        bell: Bell,
+    }
+
+    impl Changes {
+        pub(in super::super) fn subscribe() -> io::Result<Self> {
+            let socket = open()?;
+            // SAFETY: all-zero bits are a valid sockaddr_nl; port 0 lets the kernel pick one.
+            let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            local.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            local.nl_groups = RTMGRP_NEIGH;
+            // SAFETY: local outlives the call and its size goes with it.
+            let bound = unsafe {
+                libc::bind(
+                    socket.as_raw_fd(),
+                    (&raw const local).cast(),
+                    std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+                )
+            };
+            if bound != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                socket,
+                bell: Bell::new()?,
+            })
+        }
+
+        /// Returns false once a report may change what a read of the table gives, against
+        /// `known`; true once `stop` is raised. Reports already queued are read first.
+        pub(in super::super) fn wait(
+            &self,
+            known: &Neighbors,
+            stop: &AtomicBool,
+        ) -> io::Result<bool> {
+            let _sleeper = crate::threads::Sleeper::bell(self.bell.addr(), &[stop]);
+            loop {
+                if self.changed(known)? {
+                    return Ok(false);
+                }
+                if stop.load(Ordering::Acquire) {
+                    return Ok(true);
+                }
+                let watched: [(&dyn AsSocket, Interest); 2] = [
+                    (self.bell.socket(), Interest::Read),
+                    (&self.socket, Interest::Read),
+                ];
+                poll::any_ready(watched, Duration::MAX)?;
+                self.bell.drain();
+            }
+        }
+
+        /// Reads the queued reports up to the first that may change what `known` names. Reports
+        /// the socket had no room for may have.
+        fn changed(&self, known: &Neighbors) -> io::Result<bool> {
+            let mut report = [0u8; REPLY_BYTES];
+            loop {
+                match receive(&self.socket, &mut report, libc::MSG_DONTWAIT) {
+                    Ok((len, 0)) => {
+                        if netlink::changes(&report[..len], known) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => match error.raw_os_error() {
+                        Some(libc::ENOBUFS) => return Ok(true),
+                        Some(libc::EAGAIN) => return Ok(false),
+                        Some(libc::EINTR) => {}
+                        _ => return Err(error),
+                    },
+                }
+            }
+        }
+    }
+
+    pub(super) fn open() -> io::Result<OwnedFd> {
         // SAFETY: socket takes no pointers; the result is checked before use.
         let fd = unsafe {
             libc::socket(
@@ -83,7 +185,56 @@ mod system {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: fd is a descriptor this function just opened and nothing else owns.
-        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn send(socket: &OwnedFd, request: &[u8]) -> io::Result<()> {
+        // SAFETY: all-zero bits are a valid sockaddr_nl; port 0 is the kernel.
+        let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        // SAFETY: request and kernel outlive the call and their lengths go with them.
+        let sent = unsafe {
+            libc::sendto(
+                socket.as_raw_fd(),
+                request.as_ptr().cast(),
+                request.len(),
+                0,
+                (&raw const kernel).cast(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// One datagram, and the port that sent it: the kernel's is 0.
+    pub(super) fn receive(
+        socket: &OwnedFd,
+        buf: &mut [u8],
+        flags: libc::c_int,
+    ) -> io::Result<(usize, u32)> {
+        // SAFETY: all-zero bits are a valid sockaddr_nl.
+        let mut from: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut from_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        // SAFETY: buf and from outlive the call and their lengths go with them.
+        let received = unsafe {
+            libc::recvfrom(
+                socket.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                flags,
+                (&raw mut from).cast(),
+                &mut from_len,
+            )
+        };
+        let len = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;
+        Ok((len, from.nl_pid))
+    }
+
+    pub(super) fn read(table: &mut Table) -> io::Result<()> {
+        let socket = open()?;
         // A dump that outlasts the time between reads is stuck; giving up lets the cache stop.
         let timeout = libc::timeval {
             tv_sec: super::super::REFRESH_SECS as libc::time_t,
@@ -107,50 +258,20 @@ mod system {
         request[..4].copy_from_slice(&(REQUEST_LEN as u32).to_ne_bytes());
         request[4..6].copy_from_slice(&RTM_GETNEIGH.to_ne_bytes());
         request[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
-        // SAFETY: all-zero bits are a valid sockaddr_nl; port 0 is the kernel.
-        let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        // SAFETY: request and kernel outlive the call and their lengths go with them.
-        let sent = unsafe {
-            libc::sendto(
-                socket.as_raw_fd(),
-                request.as_ptr().cast(),
-                request.len(),
-                0,
-                (&raw const kernel).cast(),
-                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        send(&socket, &request)?;
         let mut reply = [0u8; REPLY_BYTES];
         loop {
-            // SAFETY: all-zero bits are a valid sockaddr_nl.
-            let mut from: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-            let mut from_len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-            // SAFETY: reply and from outlive the call and their lengths go with them.
-            let received = unsafe {
-                libc::recvfrom(
-                    socket.as_raw_fd(),
-                    reply.as_mut_ptr().cast(),
-                    reply.len(),
-                    0,
-                    (&raw mut from).cast(),
-                    &mut from_len,
-                )
-            };
-            let Ok(received) = usize::try_from(received) else {
-                let error = io::Error::last_os_error();
-                // A signal interrupts a receive with a timeout even under SA_RESTART.
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
+            match receive(&socket, &mut reply, 0) {
+                // Only the kernel answers a dump.
+                Ok((len, 0)) => {
+                    if netlink::parse(&reply[..len], table)? {
+                        return Ok(());
+                    }
                 }
-                return Err(error);
-            };
-            // Only the kernel answers a dump.
-            if from.nl_pid == 0 && netlink::parse(&reply[..received], table)? {
-                return Ok(());
+                Ok(_) => {}
+                // A signal interrupts a receive with a timeout even under SA_RESTART.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
             }
         }
     }
@@ -162,13 +283,16 @@ mod netlink {
     use std::io;
     use std::net::IpAddr;
 
-    use super::Table;
+    use onetdns_core::mac::MacText;
+
+    use super::{device, Neighbors, Table, MAX_NEIGHBORS};
 
     const NLMSG_HDRLEN: usize = 16;
     const NDMSG_LEN: usize = 12;
     const NLMSG_ERROR: u16 = 2;
     const NLMSG_DONE: u16 = 3;
     const RTM_NEWNEIGH: u16 = 28;
+    const RTM_DELNEIGH: u16 = 29;
     const NDA_DST: u16 = 1;
     const NDA_LLADDR: u16 = 2;
     /// The top two bits of an attribute type are flags.
@@ -190,7 +314,11 @@ mod netlink {
                 ));
             };
             match u16_at(datagram, 4) {
-                RTM_NEWNEIGH => neighbor(body, table),
+                RTM_NEWNEIGH => {
+                    if let Some((ip, Some(hardware))) = neighbor(body) {
+                        table.add(ip, hardware);
+                    }
+                }
                 // Both carry a negative errno first; zero is success.
                 kind @ (NLMSG_ERROR | NLMSG_DONE) => {
                     let errno = body.get(..4).map_or(0, |_| u32_at(body, 0) as i32);
@@ -208,20 +336,47 @@ mod netlink {
         Ok(false)
     }
 
-    fn neighbor(body: &[u8], table: &mut Table) {
-        let Some(header) = body.get(..NDMSG_LEN) else {
-            return;
-        };
-        if u16_at(header, 8) & USABLE == 0 {
-            return;
+    /// Whether a datagram of reports may change what a read of the table gives, against `known`.
+    /// A report cut short may.
+    pub(super) fn changes(mut datagram: &[u8], known: &Neighbors) -> bool {
+        while datagram.len() >= NLMSG_HDRLEN {
+            let len = u32_at(datagram, 0) as usize;
+            let Some(body) = datagram.get(NLMSG_HDRLEN..len) else {
+                return true;
+            };
+            let kind = u16_at(datagram, 4);
+            if matches!(kind, RTM_NEWNEIGH | RTM_DELNEIGH) {
+                // Bridges report their forwarding entries here too, which name no address.
+                if let Some((ip, hardware)) = neighbor(body) {
+                    let now = hardware.filter(|_| kind == RTM_NEWNEIGH).and_then(device);
+                    if alters(known, ip, now) {
+                        return true;
+                    }
+                }
+            }
+            datagram = datagram.get(len.next_multiple_of(4)..).unwrap_or(&[]);
         }
+        false
+    }
+
+    /// Whether `ip` now naming `now`, or no device, may change what a read names.
+    fn alters(known: &Neighbors, ip: IpAddr, now: Option<MacText>) -> bool {
+        match known.get(&ip) {
+            // One of the links that disagreed may be gone.
+            Some(None) => true,
+            Some(Some(mac)) => now != Some(*mac),
+            None => now.is_some() && known.len() < MAX_NEIGHBORS,
+        }
+    }
+
+    /// A neighbor's address, and the hardware address the kernel sends to it, if any.
+    fn neighbor(body: &[u8]) -> Option<(IpAddr, Option<&[u8]>)> {
+        let header = body.get(..NDMSG_LEN)?;
         let (mut destination, mut hardware) = (None, None);
         let mut attributes = &body[NDMSG_LEN..];
         while attributes.len() >= 4 {
             let len = usize::from(u16_at(attributes, 0));
-            let Some(data) = attributes.get(4..len) else {
-                return;
-            };
+            let data = attributes.get(4..len)?;
             match u16_at(attributes, 2) & NLA_TYPE_MASK {
                 NDA_DST => destination = Some(data),
                 NDA_LLADDR => hardware = Some(data),
@@ -229,17 +384,13 @@ mod netlink {
             }
             attributes = attributes.get(len.next_multiple_of(4)..).unwrap_or(&[]);
         }
-        let ip = match (header[0], destination) {
-            (AF_INET, Some(&[a, b, c, d])) => IpAddr::from([a, b, c, d]),
-            (AF_INET6, Some(octets)) => match <[u8; 16]>::try_from(octets) {
-                Ok(octets) => IpAddr::from(octets),
-                Err(_) => return,
-            },
-            _ => return,
+        let ip = match (header[0], destination?) {
+            (AF_INET, &[a, b, c, d]) => IpAddr::from([a, b, c, d]),
+            (AF_INET6, octets) => IpAddr::from(<[u8; 16]>::try_from(octets).ok()?),
+            _ => return None,
         };
-        if let Some(hardware) = hardware {
-            table.add(ip, hardware);
-        }
+        let usable = u16_at(header, 8) & USABLE != 0;
+        Some((ip, hardware.filter(|_| usable)))
     }
 
     fn u16_at(bytes: &[u8], at: usize) -> u16 {
