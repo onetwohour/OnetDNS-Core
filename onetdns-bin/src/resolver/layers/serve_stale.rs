@@ -441,7 +441,7 @@ impl ServeStaleLayer {
     }
 
     /// Asks the inner layer with a deadline, so the cached answer can go out first once it passes.
-    /// None when no answer came in time.
+    /// None when the inner layers failed or did not answer in time.
     fn resolve_with_timeout(
         &self,
         request: &Message,
@@ -495,9 +495,20 @@ impl ServeStaleLayer {
             return None;
         }
         match rx.recv_timeout(timeout) {
-            Ok(ResolveOutcome::Failure(_)) | Err(_) => None,
-            Ok(outcome) => Some(outcome),
+            Ok(outcome) if !failed(&outcome) => Some(outcome),
+            Ok(_) | Err(_) => None,
         }
+    }
+}
+
+/// Whether the inner layers failed to answer. The response cache answers SERVFAIL while it
+/// remembers a recent failure. An answer with a name server rule never counts: a stale answer in
+/// its place would skip the rule.
+fn failed(outcome: &ResolveOutcome) -> bool {
+    match outcome {
+        ResolveOutcome::Response(answer) => answer.header.rcode == ResponseCode::ServFail.0,
+        ResolveOutcome::NsRule(..) => false,
+        ResolveOutcome::Failure(_) => true,
     }
 }
 
@@ -547,29 +558,17 @@ impl Resolver for ServeStaleLayer {
             }
         }
 
-        match self.inner.resolve_outcome(request) {
-            ResolveOutcome::Response(answer) if answer.header.rcode == ResponseCode::ServFail.0 => {
-                if let Some(entry) = cached.filter(|entry| entry.stale_until > Uptime::now()) {
-                    self.extend_stale_if_configured(key.as_slice());
-                    ResolveOutcome::Response(self.build_stale(request, &entry))
-                } else {
-                    ResolveOutcome::Response(answer)
-                }
+        let outcome = self.inner.resolve_outcome(request);
+        if !failed(&outcome) {
+            self.settle(request, key, &outcome);
+            return outcome;
+        }
+        match cached.filter(|entry| entry.stale_until > Uptime::now()) {
+            Some(entry) => {
+                self.extend_stale_if_configured(key.as_slice());
+                ResolveOutcome::Response(self.build_stale(request, &entry))
             }
-            outcome @ (ResolveOutcome::Response(_) | ResolveOutcome::NsRule(..)) => {
-                self.settle(request, key, &outcome);
-                outcome
-            }
-
-            failure @ ResolveOutcome::Failure(_) => {
-                match cached.filter(|entry| entry.stale_until > Uptime::now()) {
-                    Some(entry) => {
-                        self.extend_stale_if_configured(key.as_slice());
-                        ResolveOutcome::Response(self.build_stale(request, &entry))
-                    }
-                    None => failure,
-                }
-            }
+            None => outcome,
         }
     }
 }
@@ -1310,6 +1309,72 @@ mod tests {
         assert_eq!(stored(&layer), 0);
     }
 
+    /// Stores a stale answer of 192.0.2.1 for `request`.
+    fn put_stale(layer: &ServeStaleLayer, request: &Message) {
+        let name = request.questions[0].name.clone();
+        let now = Uptime::now();
+        let entry = StaleEntry {
+            response: Arc::new(answer_message(
+                1,
+                name.clone(),
+                RecordType::A,
+                vec![Record::new(
+                    name,
+                    300,
+                    RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+                )],
+            )),
+            inserted: now,
+            fresh_until: now,
+            stale_until: now + Duration::from_secs(60),
+            original_ttl: Duration::from_secs(300),
+        };
+        let bytes = key(request).as_slice().len() + entry.footprint();
+        layer
+            .store
+            .lock(key(request).as_slice())
+            .put_weighted(key(request), entry, bytes);
+    }
+
+    /// Answers SERVFAIL, as the response cache does while it remembers a failure.
+    struct RemembersFailure;
+
+    impl Resolver for RemembersFailure {
+        fn resolve(&self, req: &Message) -> Option<Message> {
+            let q = req.questions.first().unwrap();
+            let mut response = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+            response.header.rcode = ResponseCode::ServFail.0;
+            Some(response)
+        }
+    }
+
+    #[test]
+    fn a_remembered_failure_gets_the_stale_answer_with_or_without_a_deadline() {
+        for client_timeout in [None, Some(Duration::from_secs(5))] {
+            let layer = ServeStaleLayer::new(
+                Arc::new(RemembersFailure),
+                Duration::from_secs(3600),
+                16,
+                0,
+                86_400,
+                30,
+                false,
+                client_timeout,
+                false,
+            );
+            let request = query("failed.example", RecordType::A);
+            put_stale(&layer, &request);
+
+            let response = layer.resolve(&request).unwrap();
+            assert!(
+                matches!(&response.answers[..],
+                    [a] if a.rdata == RData::A(Ipv4Addr::new(192, 0, 2, 1))),
+                "client_timeout={client_timeout:?}: 기억한 실패의 SERVFAIL 대신 오래된 답을 내야 합니다: \
+                 {response:?}"
+            );
+        }
+    }
+
     /// Hands up its answer with the rule of a name server it met.
     struct Ruled;
 
@@ -1347,28 +1412,7 @@ mod tests {
                 stale_first,
             );
             let request = query("ruled.example", RecordType::A);
-            let now = Uptime::now();
-            let entry = StaleEntry {
-                response: Arc::new(answer_message(
-                    1,
-                    request.questions[0].name.clone(),
-                    RecordType::A,
-                    vec![Record::new(
-                        request.questions[0].name.clone(),
-                        300,
-                        RData::A(Ipv4Addr::new(192, 0, 2, 1)),
-                    )],
-                )),
-                inserted: now,
-                fresh_until: now,
-                stale_until: now + Duration::from_secs(60),
-                original_ttl: Duration::from_secs(300),
-            };
-            let bytes = key(&request).as_slice().len() + entry.footprint();
-            layer
-                .store
-                .lock(key(&request).as_slice())
-                .put_weighted(key(&request), entry, bytes);
+            put_stale(&layer, &request);
 
             let outcome = layer.resolve_outcome(&request);
             let case = format!("client_timeout={client_timeout:?}, stale_first={stale_first}");
