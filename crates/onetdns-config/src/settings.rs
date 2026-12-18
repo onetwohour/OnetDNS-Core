@@ -109,10 +109,9 @@ mod tests {
 
     #[test]
     fn a_change_reports_only_the_advisories_it_brings() {
-        let before =
-            Config::from_toml_str("[[clients]]\nname = \"tv\"\nmac = [\"tv-1\"]\n").unwrap();
+        let before = Config::from_toml_str("block_response = \"custom\"\n").unwrap();
         let after = Config::from_toml_str(
-            "[[clients]]\nname = \"tv\"\nmac = [\"tv-1\"]\nblock = [\"/ads/\"]\n",
+            "block_response = \"custom\"\nacl_allow = []\nacl_unlisted = \"drop\"\n",
         )
         .unwrap();
         let brought = after.advisories_since(&before);
@@ -122,7 +121,7 @@ mod tests {
             "바뀌기 전에도 있던 경고는 다시 알리지 않아야 합니다: {brought:?}"
         );
         assert!(
-            brought[0].contains("/ads/"),
+            brought[0].contains("acl_unlisted"),
             "바뀐 설정이 새로 만든 경고는 알려야 합니다: {brought:?}"
         );
         assert!(

@@ -252,7 +252,7 @@ fn mac_addresses_anywhere_turn_on_mac_lookup() {
     assert!(matches("acl_deny_ids = [\"AA-BB-CC-DD-EE-0F\"]\n"));
     assert!(
         !matches(
-            "acl_allow_ids = [\"aa:bb:cc:dd:ee:0f\"]\n[[clients]]\nname = \"tv\"\nids = [\"192.0.2.0/24\"]\nclient_ids = [\"mtls:04ab\"]\nmac = [\"not-a-mac\"]\n"
+            "acl_allow_ids = [\"aa:bb:cc:dd:ee:0f\"]\n[[clients]]\nname = \"tv\"\nids = [\"192.0.2.0/24\"]\nclient_ids = [\"mtls:04ab\"]\n"
         ),
         "대조군이 무효입니다: 맞출 MAC 주소가 없으면 이웃 표가 필요 없습니다"
     );

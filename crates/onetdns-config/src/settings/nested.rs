@@ -4,10 +4,11 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 
+use onetdns_core::mac::parse_mac;
 use onetdns_core::IpNet;
 
 use super::authority::validate_update_policy_values;
-use super::entries::{garr, WhenDown};
+use super::entries::{garr, listed_domain, WhenDown};
 use super::formats::{parse_hhmm_checked, valid_qtype, validate_optional_time_pair};
 use super::load::ConfigError;
 use super::upstream::valid_upstream_spec;
@@ -132,6 +133,21 @@ fn check_client(entry: &Entry) -> Result<(), ConfigError> {
         entry.strings(field, false)?;
     }
     entry.parsed::<IpNet>("ids", "CIDR (for example 192.168.0.0/24)", false)?;
+    entry.each(
+        "mac",
+        "an address like aa:bb:cc:dd:ee:ff or aa-bb-cc-dd-ee-ff",
+        false,
+        |raw| parse_mac(raw).is_some(),
+    )?;
+    entry.each("block", "a domain name or a ||name^ rule", false, |raw| {
+        listed_domain(raw, false).is_some()
+    })?;
+    entry.each(
+        "allow",
+        "a domain name, a ||name^ rule or an @@||name^ rule",
+        false,
+        |raw| listed_domain(raw, true).is_some(),
+    )?;
     for field in [
         "disable_filtering",
         "safe_search",
@@ -544,9 +560,20 @@ impl<'a> Entry<'a> {
         hint: &str,
         reject_empty: bool,
     ) -> Result<(), ConfigError> {
+        self.each(field, hint, reject_empty, |raw| raw.parse::<T>().is_ok())
+    }
+
+    /// Every item of `field` is a string `valid` accepts.
+    fn each(
+        &self,
+        field: &str,
+        hint: &str,
+        reject_empty: bool,
+        valid: impl Fn(&str) -> bool,
+    ) -> Result<(), ConfigError> {
         let values = self.array(field, reject_empty)?.unwrap_or_default();
         for (item, value) in values.iter().enumerate() {
-            if value.as_str().is_none_or(|raw| raw.parse::<T>().is_err()) {
+            if !value.as_str().is_some_and(&valid) {
                 return Err(ConfigError::Invalid(format!(
                     "{self}.{field}[{item}]: expected {hint}"
                 )));
