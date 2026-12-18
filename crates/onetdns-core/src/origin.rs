@@ -70,17 +70,17 @@ impl std::fmt::Display for HttpsOrigin {
     }
 }
 
-/// Names become lowercase DNS names; addresses are IPv4 or bracketed IPv6. Drops port 443 and
-/// rejects 0 or out-of-range ports.
+/// Names become lowercase DNS names; addresses are IPv4 or bracketed IPv6, an IPv6 address in one
+/// spelling whichever it was written in. Drops port 443 and rejects 0 or out-of-range ports.
 fn parse_authority(value: &str) -> Option<String> {
     let (host, port) = if let Some(rest) = value.strip_prefix('[') {
         let (inner, after) = rest.split_once(']')?;
-        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        let address = inner.parse::<std::net::Ipv6Addr>().ok()?;
         let port = match after {
             "" => None,
             _ => Some(after.strip_prefix(':')?),
         };
-        (format!("[{}]", inner.to_ascii_lowercase()), port)
+        (format!("[{address}]"), port)
     } else {
         let (host, port) = match value.rsplit_once(':') {
             Some((host, port)) => (host, Some(port)),
@@ -134,6 +134,14 @@ mod tests {
         let ported = HttpsOrigin::parse("https://[::1]:8443").unwrap();
         assert!(ported.matches_host("[::1]:8443"));
         assert!(!ported.matches_host("[::1]"));
+
+        let spelled = HttpsOrigin::parse("https://[0:0:0:0:0:0:0:1]:8443").unwrap();
+        assert_eq!(spelled, ported);
+        assert!(spelled.matches_host("[::1]:8443"));
+        assert!(ported.matches_origin("https://[0::1]:8443"));
+        assert!(HttpsOrigin::parse("https://[2001:DB8::A]")
+            .unwrap()
+            .matches_host("[2001:db8::a]"));
     }
 
     #[test]
