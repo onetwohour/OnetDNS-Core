@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hmac::{Hmac, Mac};
-use onetdns_core::{from_lower_hex_array, json, push_hex, Clocks, MutexExt, SecretString};
+use onetdns_core::{from_lower_hex_array, json, push_hex, MutexExt, SecretString};
 use sha2::Sha256;
 
 use super::guesses::{PasswordGuesses, Turn};
@@ -80,60 +80,34 @@ impl SessionStore {
     }
 }
 
-/// Bumped with the handoff protocol version when the format changes.
-const SESSIONS_VERSION: u64 = 1;
-
-/// `{"version":1,"sessions":[[key, role, name, credential, idle_expires_ms, absolute_expires_ms]]}`
-/// for the sessions still valid, with the expiries on the wall clock as earlier versions write them.
-fn encode_sessions(
-    sessions: &std::collections::HashMap<[u8; 32], Session>,
-    clocks: Clocks,
-) -> Vec<u8> {
+/// `{"sessions":[{"key","role","name","credential","idle_ms","absolute_ms"}]}` for the sessions
+/// still valid. Expiries are the time left, so the two processes need not share a clock. A reader
+/// ignores keys it does not know, so a later release can add some.
+fn encode_sessions(sessions: &std::collections::HashMap<[u8; 32], Session>, now: u64) -> Vec<u8> {
     let entries: Vec<String> = sessions
         .iter()
-        .filter(|(_, session)| {
-            session.idle_expires_ms > clocks.uptime && session.absolute_expires_ms > clocks.uptime
-        })
+        .filter(|(_, session)| session.idle_expires_ms > now && session.absolute_expires_ms > now)
         .map(|(digest, session)| {
             let mut key = String::with_capacity(64);
             push_hex(&mut key, digest);
             format!(
-                "[\"{key}\",\"{}\",{},{},\"{}\",\"{}\"]",
+                "{{\"key\":\"{key}\",\"role\":\"{}\",\"name\":{},\"credential\":{},\"idle_ms\":{},\"absolute_ms\":{}}}",
                 session.role.as_str(),
                 json::escape(&session.name),
                 json::escape(&session.credential_id),
-                clocks.wall_of(session.idle_expires_ms),
-                clocks.wall_of(session.absolute_expires_ms)
+                session.idle_expires_ms - now,
+                session.absolute_expires_ms - now
             )
         })
         .collect();
-    format!(
-        "{{\"version\":{SESSIONS_VERSION},\"sessions\":[{}]}}",
-        entries.join(",")
-    )
-    .into_bytes()
+    format!("{{\"sessions\":[{}]}}", entries.join(",")).into_bytes()
 }
 
-/// Reads `encode_sessions`, moving the expiries onto uptime; rejects the whole state on any
-/// deviation.
-fn decode_sessions(state: &[u8], clocks: Clocks) -> Result<Vec<([u8; 32], Session)>, String> {
+/// Reads `encode_sessions` onto this process's clock; rejects the whole state on any deviation,
+/// and on a time left past the session limits.
+fn decode_sessions(state: &[u8], now: u64) -> Result<Vec<([u8; 32], Session)>, String> {
     let text = std::str::from_utf8(state).map_err(|_| "The sessions are not valid text")?;
     let top = json::parse(text)?;
-    let json::Json::Obj(fields) = &top else {
-        return Err("The sessions must be an object".to_string());
-    };
-    if fields.len() != 2
-        || fields
-            .iter()
-            .any(|(key, _)| !matches!(key.as_str(), "version" | "sessions"))
-    {
-        return Err("The sessions do not match the current format".to_string());
-    }
-    if top.get("version").and_then(json::Json::as_u64) != Some(SESSIONS_VERSION) {
-        return Err(format!(
-            "The sessions format version must be {SESSIONS_VERSION}"
-        ));
-    }
     let entries = top
         .get("sessions")
         .and_then(json::Json::as_array)
@@ -146,28 +120,29 @@ fn decode_sessions(state: &[u8], clocks: Clocks) -> Result<Vec<([u8; 32], Sessio
         .enumerate()
         .map(|(index, entry)| {
             let fail = |what: &str| format!("sessions[{index}]: {what}");
-            let values = entry
-                .as_array()
-                .filter(|values| values.len() == 6)
-                .ok_or_else(|| fail("must be an array of six entries"))?;
-            let text = |at: usize, what: &str| values[at].as_str().ok_or_else(|| fail(what));
-            let digest = from_lower_hex_array(text(0, "the key must be a string")?)
-                .ok_or_else(|| fail("the key must be 64 lowercase hex digits"))?;
-            let role = Role::from_name(text(1, "the role must be a string")?)
-                .ok_or_else(|| fail("unknown role"))?;
-            let expiry = |at: usize| {
-                crate::persist::exact_u64(&values[at])
-                    .map(|wall| clocks.uptime_of(wall))
-                    .map_err(|reason| fail(&reason))
+            let text = |key: &str| {
+                entry
+                    .get(key)
+                    .and_then(json::Json::as_str)
+                    .ok_or_else(|| fail(&format!("{key} must be a string")))
+            };
+            let left = |key: &str, longest: u64| {
+                entry
+                    .get(key)
+                    .and_then(json::Json::as_u64)
+                    .filter(|left| *left <= longest)
+                    .map(|left| now + left)
+                    .ok_or_else(|| fail(&format!("{key} must be at most {longest}")))
             };
             Ok((
-                digest,
+                from_lower_hex_array(text("key")?)
+                    .ok_or_else(|| fail("key must be 64 lowercase hex digits"))?,
                 Session {
-                    role,
-                    name: text(2, "the name must be a string")?.to_string(),
-                    credential_id: text(3, "the credential must be a string")?.to_string(),
-                    idle_expires_ms: expiry(4)?,
-                    absolute_expires_ms: expiry(5)?,
+                    role: Role::from_name(text("role")?).ok_or_else(|| fail("unknown role"))?,
+                    name: text("name")?.to_string(),
+                    credential_id: text("credential")?.to_string(),
+                    idle_expires_ms: left("idle_ms", SESSION_IDLE_TTL_MS)?,
+                    absolute_expires_ms: left("absolute_ms", SESSION_ABSOLUTE_TTL_MS)?,
                 },
             ))
         })
@@ -330,13 +305,13 @@ impl Auth {
     /// The sessions still valid, for a successor process. They are keyed by digests under this
     /// process's credential key, so only a process sharing that key can use them.
     pub fn export_sessions(&self) -> Vec<u8> {
-        encode_sessions(&self.sessions.0.lock_recover(), Clocks::now_ms())
+        encode_sessions(&self.sessions.0.lock_recover(), now_ms())
     }
 
     /// Adds the sessions a predecessor exported, then drops those this process's tokens and
     /// accounts no longer allow.
     pub fn adopt_sessions(&self, state: &[u8]) -> Result<(), String> {
-        let adopted = decode_sessions(state, Clocks::now_ms())?;
+        let adopted = decode_sessions(state, now_ms())?;
         {
             let mut sessions = self.sessions.0.lock_recover();
             for (digest, session) in adopted {
@@ -830,8 +805,7 @@ mod tests {
     }
 
     #[test]
-    /// Earlier versions write and read the expiries on the wall clock; each side moves them from and
-    /// onto its own uptime.
+    /// The expiries go as the time left, which each side counts on its own uptime.
     fn handed_over_sessions_keep_their_time_left() {
         let session = |idle_expires_ms, absolute_expires_ms| Session {
             role: Role::Admin,
@@ -844,33 +818,14 @@ mod tests {
             ([1; 32], session(61_000, 91_000)),
             ([2; 32], session(1_000, 91_000)),
         ]);
-        let sent = encode_sessions(
-            &sessions,
-            Clocks {
-                wall: 1_800_000_000_000,
-                uptime: 1_000,
-            },
-        );
-        let text = String::from_utf8(sent.clone()).unwrap();
-        assert!(
-            text.contains(r#""1800000060000","1800000090000""#),
-            "넘기는 만료 시각이 벽시계 시각이 아닙니다: {text}"
-        );
-        let adopted = decode_sessions(
-            &sent,
-            Clocks {
-                wall: 1_800_000_002_000,
-                uptime: 3_000,
-            },
-        )
-        .unwrap();
+        let adopted = decode_sessions(&encode_sessions(&sessions, 1_000), 3_000).unwrap();
         assert_eq!(adopted.len(), 1, "끝난 세션까지 넘겼습니다");
         assert_eq!(
             (
                 adopted[0].1.idle_expires_ms,
                 adopted[0].1.absolute_expires_ms
             ),
-            (61_000, 91_000),
+            (63_000, 93_000),
             "넘겨받은 세션의 남은 시간이 달라졌습니다"
         );
     }
@@ -878,19 +833,36 @@ mod tests {
     #[test]
     fn exported_sessions_off_the_format_are_rejected_whole() {
         let key = "ab".repeat(32);
-        let good =
-            format!(r#"{{"version":1,"sessions":[["{key}","admin","alice","user-1","1","2"]]}}"#);
-        let decode = |state: &str| decode_sessions(state.as_bytes(), Clocks::now_ms());
+        let good = format!(
+            r#"{{"sessions":[{{"key":"{key}","role":"admin","name":"alice","credential":"user-1","idle_ms":1,"absolute_ms":2}}]}}"#
+        );
+        let decode = |state: &str| decode_sessions(state.as_bytes(), 0);
         assert_eq!(decode(&good).unwrap().len(), 1);
+        for later in [
+            good.replace(r#""sessions":"#, r#""later":0,"sessions":"#),
+            good.replace(r#""key":"#, r#""later":0,"key":"#),
+        ] {
+            assert_eq!(
+                decode(&later).map(|adopted| adopted.len()),
+                Ok(1),
+                "모르는 키 때문에 세션을 버렸습니다: {later}"
+            );
+        }
         for broken in [
-            good.replace(r#""version":1"#, r#""version":2"#),
-            good.replace(r#""sessions":"#, r#""extra":0,"sessions":"#),
             good.replace(&key, &"AB".repeat(32)),
             good.replace(&key, &"ab".repeat(31)),
             good.replace(r#""admin""#, r#""root""#),
-            good.replace(r#""1","2""#, r#"1,"2""#),
-            good.replace(r#""1","2""#, r#""1","2","3""#),
+            good.replace(r#""idle_ms":1"#, r#""idle_ms":"1""#),
+            good.replace(r#","absolute_ms":2"#, ""),
             good.replace(r#""alice""#, "7"),
+            good.replace(
+                r#""idle_ms":1"#,
+                &format!(r#""idle_ms":{}"#, SESSION_IDLE_TTL_MS + 1),
+            ),
+            good.replace(
+                r#""absolute_ms":2"#,
+                &format!(r#""absolute_ms":{}"#, SESSION_ABSOLUTE_TTL_MS + 1),
+            ),
         ] {
             assert!(decode(&broken).is_err(), "{broken}");
         }

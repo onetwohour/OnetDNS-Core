@@ -246,14 +246,6 @@ impl Clocks {
         }
     }
 
-    /// In milliseconds.
-    pub fn now_ms() -> Self {
-        Clocks {
-            wall: unix_now_ms(),
-            uptime: uptime().as_millis() as u64,
-        }
-    }
-
     /// The uptime second a wall-clock deadline falls on; one already past is now.
     pub fn uptime_of(self, wall: u64) -> u64 {
         if wall == u64::MAX {
@@ -330,18 +322,6 @@ mod tests {
         assert!(
             before.saturating_sub(Duration::from_millis(10)) <= kernel && kernel <= after,
             "부팅 이후 시계가 커널의 가동 시간과 다릅니다: {before:?}..{after:?}, 커널 {kernel:?}"
-        );
-    }
-
-    #[test]
-    fn milliseconds_read_the_same_clocks_as_seconds() {
-        let before = Clocks::now();
-        let ms = Clocks::now_ms();
-        let after = Clocks::now();
-        assert!(
-            (before.wall..=after.wall).contains(&(ms.wall / 1000))
-                && (before.uptime..=after.uptime).contains(&(ms.uptime / 1000)),
-            "밀리초로 읽은 시계가 초로 읽은 시계와 어긋납니다: {before:?}, {ms:?}, {after:?}"
         );
     }
 
