@@ -1,6 +1,8 @@
 //! Dynamic updates (RFC 2136): access rules, prerequisite checks and applying the change.
 
-use std::collections::{HashMap, HashSet};
+mod named;
+
+use std::collections::HashMap;
 use std::path::Path;
 
 use onetdns_control::Action;
@@ -20,6 +22,7 @@ use crate::zones::{
     has_apex_dnskey, install_zone, rebuild_zone, zone_records_without_closing_soa, Replaced,
     ZoneJournalMap,
 };
+use named::NamedRecords;
 
 #[derive(Clone)]
 /// One rule on who may change what.
@@ -117,10 +120,6 @@ fn update_rdata_is_empty(record: &ApRecord) -> bool {
     matches!(&record.rdata, ApRData::Unknown(rtype, bytes) if *rtype == record.rtype.0 && bytes.is_empty())
 }
 
-fn update_rdata_key(record: &ApRecord) -> Vec<u8> {
-    record.rdata.canonical()
-}
-
 /// RFC 2136 refuses query and meta types; ANY stays for the prerequisites and deletes that use it.
 fn prohibited_update_type(rtype: ApRt) -> bool {
     !rtype.is_data() && rtype != ApRt::ANY
@@ -134,27 +133,11 @@ fn wks_endpoint(record: &ApRecord) -> &[u8] {
     }
 }
 
-/// RFC 2136 allows one CNAME and one SOA per name, and treats WKS with the same address and
-/// protocol as the same record. Other types replace only an identical record; a different one
-/// joins the RRset.
-fn update_replaces(incoming: &ApRecord, existing: &ApRecord) -> bool {
-    if incoming.rtype == ApRt::CNAME || incoming.rtype == ApRt::SOA {
-        return true;
-    }
-    if incoming.rtype == ApRt(11) {
-        return wks_endpoint(incoming) == wks_endpoint(existing);
-    }
-    incoming.rdata == existing.rdata
-}
-
 /// RFC 2136 ignores an SOA replacement that moves the serial back, compared with RFC 1982
 /// arithmetic. An equal serial passes; nothing changed, so the server bumps it later. False
 /// without a current SOA or when `incoming` is not an SOA.
-fn soa_update_moves_forward(current: &[ApRecord], incoming: &ApRecord) -> bool {
-    let Some(now) = current.iter().find_map(|r| match &r.rdata {
-        ApRData::Soa(soa) if r.rtype == ApRt::SOA => Some(soa.serial),
-        _ => None,
-    }) else {
+fn soa_update_moves_forward(current: Option<u32>, incoming: &ApRecord) -> bool {
+    let Some(now) = current else {
         return false;
     };
     match &incoming.rdata {
@@ -218,8 +201,11 @@ impl NativeServer {
             return reply(9);
         };
 
-        let mut recs = zone_records_without_closing_soa(zone);
-        if let Err(rcode) = check_prerequisites(zone, &recs, &request.answers) {
+        let names = std::iter::once(zone.origin())
+            .chain(request.answers.iter().map(|record| &record.name))
+            .chain(request.authorities.iter().map(|record| &record.name));
+        let mut records = NamedRecords::split(zone_records_without_closing_soa(zone), names);
+        if let Err(rcode) = check_prerequisites(zone, &records, &request.answers) {
             return reply(rcode);
         }
         let changes = match read_changes(zone, &request.authorities) {
@@ -246,15 +232,17 @@ impl NativeServer {
             return reply(ResponseCode::Refused.0);
         }
 
-        let old_recs = recs.clone();
-        for change in changes {
-            change.apply(&mut recs, &apex);
-        }
-
-        if recs == old_recs {
+        let changed = records.changed_by(|records| {
+            for change in changes {
+                change.apply(records, &apex);
+            }
+        });
+        if !changed {
             self.rec(client, Action::Resolved, Some(&zq.name), Some(ApRt::SOA));
             return reply(ResponseCode::NoError.0);
         }
+        let old_recs = zone_records_without_closing_soa(zone);
+        let recs = records.into_records();
         // Only the zone's signer can make the signatures and denial proofs the change needs.
         if signer.is_none() && (has_apex_dnskey(&old_recs) || has_apex_dnskey(&recs)) {
             onetdns_core::warn!(event = "authority.ddns_signed_elsewhere", zone = %apex.to_ascii_lower(), src = %ctx.src, "Refused a dynamic DNS update to a zone this server does not sign but which publishes, or would publish, DNSKEY at its apex");
@@ -332,23 +320,9 @@ fn update_response(request: &Message, rcode: u16, tsig: Option<&TsigContext>) ->
 /// of the first prerequisite that fails.
 fn check_prerequisites(
     zone: &onetdns_authority::Zone,
-    records: &[ApRecord],
+    records: &NamedRecords,
     prerequisites: &[ApRecord],
 ) -> Result<(), u16> {
-    let mut present_names = HashSet::new();
-    let mut present_sets: HashMap<(Vec<u8>, u16), Vec<Vec<u8>>> = HashMap::new();
-    for record in records {
-        let name = record.name.canonical_key();
-        present_names.insert(name.clone());
-        present_sets
-            .entry((name, record.rtype.0))
-            .or_default()
-            .push(update_rdata_key(record));
-    }
-    for values in present_sets.values_mut() {
-        values.sort_unstable();
-        values.dedup();
-    }
     let mut prerequisite_classes = HashMap::new();
     let mut required_sets: HashMap<(Vec<u8>, u16), Vec<Vec<u8>>> = HashMap::new();
 
@@ -371,15 +345,16 @@ fn check_prerequisites(
             return Err(ResponseCode::FormErr.0);
         }
         let name = p.name.canonical_key();
-        let key = (name.clone(), p.rtype.0);
+        let owner = records.get(&name);
+        let key = (name, p.rtype.0);
         if prerequisite_classes
             .insert(key.clone(), p.class.0)
             .is_some_and(|class| class != p.class.0)
         {
             return Err(ResponseCode::FormErr.0);
         }
-        let exists_name = present_names.contains(&name);
-        let exists_type = present_sets.contains_key(&key);
+        let exists_name = owner.is_some_and(|owner| !owner.is_empty());
+        let exists_type = owner.is_some_and(|owner| owner.has(p.rtype));
         match p.class.0 {
             255 if p.rtype == ApRt(255) => {
                 if !exists_name {
@@ -405,15 +380,16 @@ fn check_prerequisites(
                 required_sets
                     .entry(key)
                     .or_default()
-                    .push(update_rdata_key(p));
+                    .push(p.rdata.canonical());
             }
             _ => return Err(ResponseCode::FormErr.0),
         }
     }
-    for (key, required) in &mut required_sets {
+    for ((name, rtype), required) in &mut required_sets {
         required.sort_unstable();
         required.dedup();
-        if present_sets.get(key) != Some(required) {
+        let present = records.get(name).map(|owner| owner.rdata(ApRt(*rtype)));
+        if !present.is_some_and(|present| present.eq(required.iter().map(Vec::as_slice))) {
             return Err(8);
         }
     }
@@ -474,64 +450,61 @@ fn read_changes<'a>(
 impl Change<'_> {
     /// RFC 2136 skips some changes instead of failing the message; those leave `records` as they
     /// were.
-    fn apply(self, records: &mut Vec<ApRecord>, apex: &ApName) {
+    fn apply(self, records: &mut NamedRecords, apex: &ApName) {
         match self {
             Change::Add(u) => {
+                if u.rtype == ApRt::SOA
+                    && !soa_update_moves_forward(records.owner(apex).soa_serial(), u)
+                {
+                    return;
+                }
+                let owner = records.owner(&u.name);
                 // CNAME cannot coexist with other data, either way round: skip only this RR.
                 // Failing the whole message would lose the valid updates with it; RFC 2136
                 // processes the rest and answers NOERROR.
                 let conflicting_cname = if u.rtype == ApRt::CNAME {
-                    records
-                        .iter()
-                        .any(|r| r.name.eq_ignore_case(&u.name) && r.rtype != ApRt::CNAME)
+                    owner.has_other_than(ApRt::CNAME)
                 } else {
-                    records
-                        .iter()
-                        .any(|r| r.name.eq_ignore_case(&u.name) && r.rtype == ApRt::CNAME)
+                    owner.has(ApRt::CNAME)
                 };
                 if conflicting_cname {
                     return;
                 }
-                if u.rtype == ApRt::SOA && !soa_update_moves_forward(records, u) {
-                    return;
+                // RFC 2136 allows one CNAME and one SOA per name, and treats WKS with the same
+                // address and protocol as the same record. Other types replace only the record
+                // they equal.
+                if u.rtype == ApRt::CNAME || u.rtype == ApRt::SOA {
+                    owner.remove_type(u.rtype);
+                } else if u.rtype == ApRt(11) {
+                    owner.remove_matching(u.rtype, |r| wks_endpoint(r) == wks_endpoint(u));
                 }
-                if let Some(ex) = records.iter_mut().find(|r| {
-                    r.name.eq_ignore_case(&u.name) && r.rtype == u.rtype && update_replaces(u, r)
-                }) {
-                    *ex = u.clone();
-                } else {
-                    records.push(u.clone());
-                }
+                owner.add(u);
             }
-            Change::DeleteName(name) => records.retain(|r| {
-                !r.name.eq_ignore_case(name)
-                    || (r.name.eq_ignore_case(apex)
-                        && (r.rtype == ApRt::SOA || r.rtype == ApRt::NS))
-            }),
+            Change::DeleteName(name) => {
+                let at_apex = name.eq_ignore_case(apex);
+                records
+                    .owner(name)
+                    .retain_types(|rtype| at_apex && (rtype == ApRt::SOA || rtype == ApRt::NS));
+            }
             Change::DeleteRrset(name, rtype) => {
                 if name.eq_ignore_case(apex) && (rtype == ApRt::SOA || rtype == ApRt::NS) {
                     return;
                 }
-                records.retain(|r| !(r.name.eq_ignore_case(name) && r.rtype == rtype));
+                records.owner(name).remove_type(rtype);
             }
             Change::DeleteRr(u) => {
                 if u.rtype == ApRt::SOA {
                     return;
                 }
+                let owner = records.owner(&u.name);
                 // Deleting the apex's last NS would leave the zone without an authoritative
                 // server, so RFC 2136 skips this RR. Below the apex an NS is a delegation, and
                 // removing the last one is normal.
-                if u.rtype == ApRt::NS
-                    && u.name.eq_ignore_case(apex)
-                    && !records.iter().any(|r| {
-                        r.name.eq_ignore_case(apex) && r.rtype == ApRt::NS && r.rdata != u.rdata
-                    })
+                if u.rtype == ApRt::NS && u.name.eq_ignore_case(apex) && !owner.has_other_record(u)
                 {
                     return;
                 }
-                records.retain(|r| {
-                    !(r.name.eq_ignore_case(&u.name) && r.rtype == u.rtype && r.rdata == u.rdata)
-                });
+                owner.remove(u);
             }
         }
     }

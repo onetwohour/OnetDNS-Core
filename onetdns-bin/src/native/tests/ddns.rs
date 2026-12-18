@@ -1201,6 +1201,58 @@ fn ddns_refuses_to_change_a_zone_signed_elsewhere() {
 }
 
 #[test]
+/// RFC 2136 compares names without case, those in RDATA too: an added MX that differs only in case
+/// replaces the one there instead of joining it, and a delete finds it in any case.
+fn ddns_compares_records_in_canonical_form() {
+    let tcp = RequestCtx {
+        src: "127.0.0.1:5555".parse().unwrap(),
+        transport: RtTransport::Do53Tcp,
+        raw: None,
+        auth_identity: None,
+    };
+    let (store, srv, _file) = ddns_server(
+        "$ORIGIN case.test.\n$TTL 300\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 10.0.0.1\nmx IN MX 10 Mail.case.test.\n",
+        "case.test",
+    );
+    let mx = |owner: &str, ttl: u32, exchange: &str| {
+        ApRecord::new(
+            ApName::from_str(owner).unwrap(),
+            ttl,
+            ApRData::Mx {
+                preference: 10,
+                exchange: ApName::from_str(exchange).unwrap(),
+            },
+        )
+    };
+    let ttls = || -> Vec<u32> {
+        store
+            .load()
+            .zones()
+            .next()
+            .unwrap()
+            .query(&ApName::from_str("mx.case.test").unwrap(), ApRt::MX)
+            .answers
+            .iter()
+            .map(|record| record.ttl)
+            .collect()
+    };
+
+    let add = ddns_update_to("case.test", vec![mx("MX.case.test", 600, "MAIL.case.test")]);
+    assert_eq!(srv.handle(&add, &tcp).unwrap().header.rcode, 0);
+    assert_eq!(
+        ttls(),
+        [600],
+        "대소문자만 다른 MX 는 있던 MX 를 바꿔야 합니다"
+    );
+
+    let mut delete = mx("mx.CASE.test", 0, "mail.case.TEST");
+    delete.class = DnsClass(254);
+    let delete = ddns_update_to("case.test", vec![delete]);
+    assert_eq!(srv.handle(&delete, &tcp).unwrap().header.rcode, 0);
+    assert!(ttls().is_empty(), "대소문자만 다른 MX 를 지우지 못했습니다");
+}
+
+#[test]
 #[expect(clippy::too_many_lines)]
 fn ixfr_returns_incremental_after_ddns() {
     let zone_text = "$ORIGIN ix.test.\n$TTL 300\n@ IN SOA ns1 admin 10 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nold IN A 10.0.0.5\nkeep1 IN A 10.0.0.11\nkeep2 IN A 10.0.0.12\nkeep3 IN A 10.0.0.13\nkeep4 IN A 10.0.0.14\nkeep5 IN A 10.0.0.15\nkeep6 IN A 10.0.0.16\nkeep7 IN A 10.0.0.17\nkeep8 IN A 10.0.0.18\n";
