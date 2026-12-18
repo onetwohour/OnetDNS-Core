@@ -49,9 +49,28 @@ pub(super) fn with_store(dir: &Path) -> PersistOpts {
             dir: dir.join("querylog"),
             max_bytes: 1 << 30,
             optional: false,
+            import: None,
         }),
         ..PersistOpts::default()
     }
+}
+
+/// What the store holds, oldest first.
+pub(super) fn stored(stats: &Stats) -> Vec<(u64, String)> {
+    let mut hits = crate::querylog::store::Hits::default();
+    crate::querylog::store::search(
+        &stats.catalog.load(),
+        &crate::querylog::LogQuery::default(),
+        usize::MAX,
+        u64::MAX,
+        &mut hits,
+    );
+    let mut found: Vec<(u64, String)> = hits
+        .iter()
+        .map(|(id, record)| (id, record.name().unwrap().to_string()))
+        .collect();
+    found.reverse();
+    found
 }
 
 /// Everything a new subscription replays.

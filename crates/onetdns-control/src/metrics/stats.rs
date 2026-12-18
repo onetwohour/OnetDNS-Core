@@ -4,10 +4,10 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use onetdns_core::{unix_now_ms, MutexExt, SnapshotCell};
+use onetdns_core::{MutexExt, SnapshotCell};
 
 use super::anonymize::AnonymizeState;
-use super::event::{events, QueryEvent};
+use super::event::QueryEvent;
 use super::recorder::RecorderOpts;
 use super::save::PersistOpts;
 use super::store::{initial_log, open_store, warn_store_unusable, StoreOpts};
@@ -45,7 +45,7 @@ pub struct Stats {
 }
 
 impl Stats {
-    /// Starts from what the stats and query log files saved, with the query log directory open.
+    /// Starts from what the stats file and the query log directory saved.
     pub(super) fn open(
         persist: PersistOpts,
         log_cap: usize,
@@ -55,34 +55,26 @@ impl Stats {
         let metrics = Arc::new(Metrics::default());
         metrics.set_history_retention(opts.stats_retention_secs);
         let retention_ms = Arc::new(AtomicU64::new(retention_secs.saturating_mul(1000)));
-        let mut saved = VecDeque::new();
-        if let Some(path) = &persist.querylog_file {
-            saved = crate::persist::load_querylog(
-                path,
-                log_cap,
-                retention_ms.load(Ordering::Relaxed),
-                unix_now_ms(),
-            );
-        }
         let mut top = TopCounters::default();
         if let Some(path) = &persist.stats_file {
             crate::persist::load_stats(path, &metrics, &mut top);
         }
-        crate::persist::number_events(&mut saved);
         let catalog = Catalog::cell();
-        let store = persist.querylog_store.as_ref().and_then(|opts| {
-            open_store(opts, &catalog, &retention_ms)
-                .map_err(|error| warn_store_unusable(opts, &error))
-                .ok()
-        });
-        let (recent, store) = initial_log(
-            store,
-            &catalog,
-            &saved,
-            log_cap.max(1),
-            retention_ms.load(Ordering::Relaxed),
-        );
-        drop(saved);
+        let (recent, store) = match &persist.querylog_store {
+            Some(opts) => match open_store(opts, &catalog, &retention_ms) {
+                Ok(store) => {
+                    let retention_ms = retention_ms.load(Ordering::Relaxed);
+                    let (recent, store) =
+                        initial_log(store, &catalog, opts, log_cap.max(1), retention_ms);
+                    (recent, Some(store))
+                }
+                Err(error) => {
+                    warn_store_unusable(opts, &error);
+                    (RecentLog::default(), None)
+                }
+            },
+            None => (RecentLog::default(), None),
+        };
         metrics.reset_history_baseline();
         let mut disk = None;
         if let (Some(store), Some(opts)) = (store, &persist.querylog_store) {
@@ -194,21 +186,11 @@ impl Stats {
     /// If deleting on disk fails, memory is kept too; clearing only one would bring back records
     /// thought deleted at restart.
     pub fn clear_recent(&self) -> std::io::Result<()> {
-        let querylog_file = self
-            .persist
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .querylog_file
-            .clone();
         let disk = self.disk.lock_recover().clone();
         if let Some(disk) = disk {
             disk.clear()?;
         }
-        let mut recent = self.recent.lock_recover();
-        if let Some(path) = querylog_file.as_deref() {
-            crate::persist::save_querylog(path, std::iter::empty())?;
-        }
-        recent.clear();
+        self.recent.lock_recover().clear();
         Ok(())
     }
 
@@ -224,10 +206,6 @@ impl Stats {
                 )));
             }
             (None, _) => {}
-        }
-        if let Some(path) = persist.querylog_file.as_deref() {
-            let recent = self.recent.lock_recover();
-            crate::persist::save_querylog(path, events(&recent))?;
         }
         if let Some(path) = persist.stats_file.as_deref() {
             let top = self.top.lock_recover();
@@ -247,28 +225,6 @@ impl Stats {
             return Ok(());
         }
         self.reconfigure_store(&current, &persist)?;
-
-        let querylog_path_changed = current.querylog_file != persist.querylog_file;
-        if querylog_path_changed {
-            if let Some(path) = current.querylog_file.as_deref() {
-                let recent = self.recent.lock_recover();
-                if let Err(error) = crate::persist::save_querylog(path, events(&recent)) {
-                    self.metrics
-                        .persist_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    onetdns_core::warn!(
-                        event = "querylog.previous_path_final_flush_failed",
-                        path = %path.display(),
-                        %error,
-                        "Could not save the final state to the old query log file; switching to the new configuration anyway"
-                    );
-                }
-            }
-            if let Some(path) = persist.querylog_file.as_deref() {
-                let recent = self.recent.lock_recover();
-                crate::persist::save_querylog(path, events(&recent))?;
-            }
-        }
 
         let stats_path_changed = current.stats_file != persist.stats_file;
         if stats_path_changed {

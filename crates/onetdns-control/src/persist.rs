@@ -1,4 +1,5 @@
-//! Saves statistics and the recent query log so they survive a restart.
+//! Saves statistics so they survive a restart, and reads the query log file a released version
+//! saved.
 //!
 //! Files read back are untrusted. Any deviation from the format discards the whole file,
 //! because half-applied statistics are worse than none.
@@ -13,7 +14,7 @@ use onetdns_core::Transport;
 use onetdns_proto::Name;
 
 use crate::metrics::{
-    intern_action, intern_transport, MetricBucket, Metrics, PersistOpts, QueryEvent, TopCounters,
+    intern_action, intern_transport, MetricBucket, Metrics, QueryEvent, TopCounters,
 };
 
 /// The counters of the statistics line besides `by_transport`.
@@ -80,26 +81,26 @@ pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-/// Reads the saved query log, dropping entries past retention or over the count limit. A
-/// missing file is an empty log.
-pub(crate) fn load_querylog(
+/// Reads the query log file a released version saved, dropping entries past retention or over the
+/// count limit. None when there is no file, or when it cannot be read whole, which is logged.
+pub(crate) fn read_querylog_file(
     path: &Path,
     cap: usize,
     retention_ms: u64,
     now_ms: u64,
-) -> VecDeque<QueryEvent> {
+) -> Option<VecDeque<QueryEvent>> {
     let mut out = VecDeque::new();
     let f = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
             onetdns_core::warn!(
-                event = "querylog.restore_open_failed",
+                event = "querylog.import_open_failed",
                 path = %path.display(),
                 %error,
-                "Could not open the existing query log file; starting with an empty log"
+                "Could not open the saved query log file; it is not imported and stays in place"
             );
-            return out;
+            return None;
         }
     };
     let cutoff = if retention_ms > 0 {
@@ -116,12 +117,12 @@ pub(crate) fn load_querylog(
             Ok(None) => break,
             Err(error) => {
                 onetdns_core::warn!(
-                    event = "querylog.restore_read_failed",
+                    event = "querylog.import_read_failed",
                     path = %path.display(),
                     %error,
-                    "Error reading the query log file; starting with an empty log"
+                    "Could not read the saved query log file; it is not imported and stays in place"
                 );
-                return VecDeque::new();
+                return None;
             }
         };
         let Ok(line) = std::str::from_utf8(&line) else {
@@ -147,15 +148,15 @@ pub(crate) fn load_querylog(
     }
     if oversized > 0 || malformed > 0 {
         onetdns_core::warn!(
-            event = "querylog.restore_invalid",
+            event = "querylog.import_invalid",
             path = %path.display(),
             oversized,
             malformed,
-            "Query log file is corrupted; starting with an empty log"
+            "The saved query log file is corrupted; it is not imported and stays in place"
         );
-        return VecDeque::new();
+        return None;
     }
-    out
+    Some(out)
 }
 
 /// Reads one line of at most `max` bytes. A longer line is consumed to its end and counted in
@@ -301,19 +302,6 @@ fn parse_event(line: &str) -> Option<QueryEvent> {
     })
 }
 
-/// Oldest first.
-pub(crate) fn save_querylog(
-    path: &Path,
-    events: impl Iterator<Item = QueryEvent>,
-) -> std::io::Result<()> {
-    let mut s = String::new();
-    for ev in events {
-        s.push_str(&ev.to_json());
-        s.push('\n');
-    }
-    atomic_write(path, s.as_bytes())
-}
-
 pub(crate) fn save_stats(path: &Path, m: &Metrics, top: &TopCounters) -> std::io::Result<()> {
     atomic_write(path, stats_json(m, top).as_bytes())
 }
@@ -403,7 +391,7 @@ pub(crate) fn load_stats(path: &Path, m: &Metrics, top: &mut TopCounters) {
 
 /// The saved statistics, if the whole file parses. Top lists come back whole; adding them to the
 /// live ones trims them to the cap.
-fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnapshot> {
+pub(crate) fn read_stats(path: &Path, transport_count: usize) -> Option<PersistedStatsSnapshot> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -666,35 +654,6 @@ fn parse_buckets(header: &Json, key: &str) -> Result<Vec<MetricBucket>, String> 
         out.push(bucket);
     }
     Ok(out)
-}
-
-/// The saved statistics and query log as a predecessor would have handed them over, for when it
-/// ended without doing so. The graph history is not saved, so it is empty.
-pub(crate) fn read_saved(
-    persist: &PersistOpts,
-    log_cap: usize,
-    retention_ms: u64,
-    now_ms: u64,
-    transport_count: usize,
-) -> CarriedStats {
-    let totals = persist
-        .stats_file
-        .as_deref()
-        .and_then(|path| read_stats(path, transport_count))
-        .unwrap_or_default();
-    let mut recent = persist
-        .querylog_file
-        .as_deref()
-        .map(|path| load_querylog(path, log_cap, retention_ms, now_ms))
-        .unwrap_or_default();
-    let next_event_id = number_events(&mut recent);
-    CarriedStats {
-        totals,
-        recent,
-        next_event_id,
-        seconds: Vec::new(),
-        minutes: Vec::new(),
-    }
 }
 
 /// Gives events saved without an ID the next free one; returns the ID after the last.
@@ -988,18 +947,17 @@ mod tests {
     }
 
     #[test]
-    fn querylog_roundtrip_and_retention() {
+    fn a_saved_querylog_file_reads_within_retention_and_cap() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("onetdns-qlog-test-{}.jsonl", std::process::id()));
-        let mut buf = VecDeque::new();
-        buf.push_back(ev(1_000, "10.0.0.1", "old.example", "resolved"));
         let mut blocked = ev(9_000, "10.0.0.2", "ads.example", "blocked");
         blocked.rule = "||ads.example^".to_string();
         blocked.list = "https://lists.example/ads.txt".to_string();
-        buf.push_back(blocked);
-        save_querylog(&path, buf.iter().cloned()).unwrap();
+        let saved = [ev(1_000, "10.0.0.1", "old.example", "resolved"), blocked];
+        let text: String = saved.iter().map(|event| event.to_json() + "\n").collect();
+        std::fs::write(&path, text).unwrap();
 
-        let all = load_querylog(&path, 100, 0, 10_000);
+        let all = read_querylog_file(&path, 100, 0, 10_000).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(
             all[1].name.as_ref().map(Name::to_string),
@@ -1011,14 +969,14 @@ mod tests {
         assert_eq!(all[1].list, "https://lists.example/ads.txt");
         assert_eq!(all[0].list, "");
 
-        let recent = load_querylog(&path, 100, 5_000, 10_000);
+        let recent = read_querylog_file(&path, 100, 5_000, 10_000).unwrap();
         assert_eq!(recent.len(), 1);
         assert_eq!(
             recent[0].name.as_ref().map(Name::to_string),
             Some("ads.example.".to_string())
         );
 
-        let capped = load_querylog(&path, 1, 0, 10_000);
+        let capped = read_querylog_file(&path, 1, 0, 10_000).unwrap();
         assert_eq!(capped.len(), 1);
         assert_eq!(
             capped[0].name.as_ref().map(Name::to_string),
@@ -1026,6 +984,7 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+        assert!(read_querylog_file(&path, 100, 0, 10_000).is_none());
     }
 
     #[test]
@@ -1041,8 +1000,7 @@ mod tests {
         data.push(b'\n');
         std::fs::write(&path, data).unwrap();
 
-        let loaded = load_querylog(&path, 10, 0, 10_000);
-        assert!(loaded.is_empty());
+        assert!(read_querylog_file(&path, 10, 0, 10_000).is_none());
         let _ = std::fs::remove_file(path);
     }
 
@@ -1053,7 +1011,7 @@ mod tests {
             std::process::id(),
             u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
         ));
-        let path = root.join("nested").join("querylog.jsonl");
+        let path = root.join("nested").join("stats.json");
         atomic_write(&path, b"ok").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"ok");
         let _ = std::fs::remove_dir_all(root);

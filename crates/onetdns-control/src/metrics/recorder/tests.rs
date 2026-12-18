@@ -1,7 +1,7 @@
 use super::*;
 use std::time::Duration;
 
-use onetdns_core::MutexExt;
+use onetdns_core::{unix_now_ms, MutexExt};
 
 use crate::metrics::testing::{push_event, wait_collected};
 use crate::metrics::{channel, QueryEvent};

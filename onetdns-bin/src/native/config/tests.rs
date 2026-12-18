@@ -378,7 +378,6 @@ fn telemetry_is_collected_only_where_something_reads_it() {
     let mut cfg = Config::default();
     cfg.control_listen = None;
     cfg.stats_file = None;
-    cfg.querylog_file = None;
     assert!(
         !telemetry_consumed(&cfg, None),
         "볼 곳이 하나도 없는데 모으기로 했습니다"
@@ -401,10 +400,10 @@ fn telemetry_is_collected_only_where_something_reads_it() {
     cfg.querylog_file = Some(PathBuf::from("/var/lib/onetdns/querylog.jsonl"));
     assert!(
         telemetry_consumed(&cfg, None),
-        "질의 기록 파일이 있으면 모아야 합니다"
+        "옛 질의 로그 파일 옆의 폴더를 세지 않았습니다"
     );
 
-    // An empty path means off; configs with the key left and the value cleared do occur.
+    // An empty path is unset; configs with the key left and the value cleared do occur.
     cfg.querylog_file = Some(PathBuf::new());
     assert!(
         !telemetry_consumed(&cfg, None),

@@ -1,24 +1,6 @@
 use super::*;
-use crate::metrics::testing::{ask, logged_names, store_dir, with_store};
-use crate::metrics::{channel, Action, PersistOpts, RecorderOpts, Stats};
-
-/// What is on disk, oldest first.
-fn stored(stats: &Stats) -> Vec<(u64, String)> {
-    let mut hits = crate::querylog::store::Hits::default();
-    crate::querylog::store::search(
-        &stats.catalog.load(),
-        &LogQuery::default(),
-        usize::MAX,
-        u64::MAX,
-        &mut hits,
-    );
-    let mut found: Vec<(u64, String)> = hits
-        .iter()
-        .map(|(id, record)| (id, record.name().unwrap().to_string()))
-        .collect();
-    found.reverse();
-    found
-}
+use crate::metrics::testing::{ask, logged_names, store_dir, stored, with_store};
+use crate::metrics::{channel, Action, PersistOpts, RecorderOpts};
 
 fn names_from(first_id: u64, list: &[&str]) -> Vec<(u64, String)> {
     list.iter()
@@ -59,42 +41,73 @@ fn logged_queries_are_kept_on_disk_across_restarts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The store under `dir`, taking in `dir/querylog.jsonl`.
+fn importing(dir: &Path) -> PersistOpts {
+    let mut persist = with_store(dir);
+    persist.querylog_store.as_mut().unwrap().import = Some(dir.join("querylog.jsonl"));
+    persist
+}
+
+/// Lines in the shape 0.1.7 saved, numbered from `first_id`.
+fn write_saved_file(path: &Path, first_id: u64, names: &[&str]) {
+    let text: String = names
+        .iter()
+        .zip(first_id..)
+        .map(|(name, id)| {
+            format!(
+                "{{\"id\":{id},\"ts_ms\":{},\"client\":\"192.0.2.1\",\"name\":\"{name}.\",\"qtype\":\"A\",\"transport\":\"do53-udp\",\"action\":\"resolved\",\"rcode\":\"\",\"reason\":\"\",\"stage\":\"\",\"detail\":\"\",\"answers\":\"\",\"upstream\":\"\",\"rule\":\"\",\"list\":\"\",\"latency_us\":0}}\n",
+                unix_now_ms()
+            )
+        })
+        .collect();
+    std::fs::write(path, text).unwrap();
+}
+
 #[test]
-/// A JSONL log from an earlier version is imported only into an empty store.
-fn a_saved_file_is_copied_into_an_empty_store_once() {
+/// The query log file 0.1.7 saved moves into an empty store; a store with records leaves it be.
+fn a_saved_file_moves_into_an_empty_store_once() {
     let dir = store_dir("import");
     std::fs::create_dir_all(&dir).unwrap();
-    let file_only = PersistOpts {
-        querylog_file: Some(dir.join("querylog.jsonl")),
-        flush_secs: 3_600,
-        ..PersistOpts::default()
-    };
-    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), file_only.clone());
-    ask(&recorder, "old1.example", Action::Resolved, true);
-    ask(&recorder, "old2.example", Action::Blocked, true);
-    recorder.save_now().unwrap();
-    drop((recorder, stats));
+    let file = dir.join("querylog.jsonl");
+    write_saved_file(&file, 1, &["old1.example", "old2.example"]);
 
-    let both = PersistOpts {
-        querylog_file: file_only.querylog_file.clone(),
-        ..with_store(&dir)
-    };
-    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), both.clone());
-    assert_eq!(
-        stored(&stats),
-        names_from(1, &["old1.example", "old2.example"])
-    );
+    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), importing(&dir));
+    let saved = names_from(1, &["old1.example", "old2.example"]);
+    assert_eq!(stored(&stats), saved);
+    assert_eq!(logged_names(&stats), saved);
+    assert!(!file.exists(), "옮긴 파일이 남아 있다");
     ask(&recorder, "new.example", Action::Resolved, true);
     recorder.save_now().unwrap();
     drop((recorder, stats));
 
-    let (_recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), both);
+    // Numbered past the store, so only the check on the store keeps it out.
+    write_saved_file(&file, 100, &["stale.example"]);
+    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), importing(&dir));
     assert_eq!(
         stored(&stats),
         names_from(1, &["old1.example", "old2.example", "new.example"]),
-        "저장소가 비어 있지 않은데 파일을 다시 가져왔다"
+        "저장소가 비어 있지 않은데 파일을 가져왔다"
     );
-    drop((_recorder, stats));
+    assert!(file.exists(), "가져오지 않은 파일을 지웠다");
+    drop((recorder, stats));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+/// A file that does not read whole is not imported and stays where it was.
+fn a_corrupted_saved_file_stays_in_place() {
+    let dir = store_dir("import-corrupted");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("querylog.jsonl");
+    write_saved_file(&file, 1, &["kept.example"]);
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("{\"id\":2}\n");
+    std::fs::write(&file, &text).unwrap();
+
+    let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), importing(&dir));
+    assert!(stored(&stats).is_empty());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    drop((recorder, stats));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

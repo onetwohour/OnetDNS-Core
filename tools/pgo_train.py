@@ -320,7 +320,7 @@ def write_root_zone(work: Path, keys: dict[str, bytes]) -> None:
 
 def write_config(path: Path, listen: list[str], extra: str) -> None:
     addresses = ", ".join(f'"{address}"' for address in listen)
-    # Without the dashboard, statistics and the query log are kept only for a file.
+    # Every instance's config is in one directory, and a query log directory takes one process.
     path.write_text(
         f"""mode = "personal"
 listen = [{addresses}]
@@ -328,7 +328,7 @@ workers = 1
 do_udp = true
 do_tcp = true
 prefetch = false
-querylog_file = "{path.with_suffix(".querylog").as_posix()}"
+querylog_dir = "{path.with_suffix(".querylog").as_posix()}"
 {extra}""",
         encoding="utf-8",
     )

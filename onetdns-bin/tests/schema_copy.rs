@@ -1,8 +1,6 @@
 //! Checks that each config key's ko/en/ja/zh copy describes it. A label that repeats the variable
 //! name, a description pasted across keys, or Korean in a translation slot fills the settings
 //! screen without telling the reader anything.
-//!
-//! The key count is pinned on purpose; adding or removing a key means updating it by hand.
 
 mod common;
 
@@ -205,7 +203,11 @@ fn is_one_sentence(text: &str) -> bool {
 #[test]
 fn every_field_has_exactly_one_copy_entry() {
     let source = copy_source();
-    let keys: Vec<&str> = onetdns_config::KEYS.iter().map(|key| key.name).collect();
+    let keys: Vec<&str> = onetdns_config::KEYS
+        .iter()
+        .filter(|key| key.offered())
+        .map(|key| key.name)
+        .collect();
     let entries = copies(&source);
     assert!(
         entries.len() > 200,

@@ -3045,17 +3045,6 @@ pub(super) static FIELD_COPY: &[FieldCopy] = &[
         description_zh: "这些域名及其子域名的查询不写入查询日志。",
     },
     FieldCopy {
-        key: "querylog_file",
-        label_ko: "질의 로그 저장 파일",
-        label_en: "Query-log file",
-        label_ja: "クエリログ保存ファイル",
-        label_zh: "查询日志文件",
-        description_ko: "최근 질의 로그를 저장하고 다음 실행에서 다시 읽을 파일입니다.",
-        description_en: "File used to save the recent query log and restore it on the next start.",
-        description_ja: "最近のクエリログを保存し、次回起動時に復元するファイルです。",
-        description_zh: "保存最近查询日志并在下次启动时恢复的文件。",
-    },
-    FieldCopy {
         key: "querylog_dir",
         label_ko: "질의 로그 저장 폴더",
         label_en: "Query-log directory",

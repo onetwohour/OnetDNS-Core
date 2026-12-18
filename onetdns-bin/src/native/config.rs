@@ -523,7 +523,6 @@ pub(crate) fn telemetry_consumed(cfg: &Config, config_path: Option<&Path>) -> bo
     let persist = crate::generation::hot_apply::persist_opts(cfg, config_path);
     cfg.control_listen.is_some()
         || persist.stats_file.is_some()
-        || persist.querylog_file.is_some()
         || (cfg.querylog && persist.querylog_store.is_some())
 }
 

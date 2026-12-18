@@ -53,7 +53,7 @@ const METRICS_REQUIRED: &[&str] = &[
     "disabling_persistence_flushes_the_previous_files",
     "persistence_paths_can_change_without_resetting_stats",
     "clear_recent_keeps_memory_when_persistent_clear_fails",
-    "crate::persist::save_querylog(path, std::iter::empty())?;",
+    "disk.clear()?;",
     "event = \"metrics.minute_summary\"",
     "event = \"stats.slot_full\"",
     "dropped_log_events",
@@ -88,7 +88,7 @@ const API_REQUIRED: &[&str] = &[
 ];
 
 const PERSIST_REQUIRED: &[&str] = &[
-    "event = \"querylog.restore_invalid\"",
+    "event = \"querylog.import_invalid\"",
     "event = \"stats.restore_invalid_value\"",
     "fn parse_stats_snapshot(",
     "invalid_stats_file_is_not_partially_applied",

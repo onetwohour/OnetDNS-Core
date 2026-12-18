@@ -44,8 +44,8 @@ impl Kind {
     }
 }
 
-/// One config key. Built by `keys!`; the fields a row may set are `meta` and `values`, and
-/// `read` and `show` for a key its type does not describe.
+/// One config key. Built by `keys!`; the fields a row may set are `meta`, `values` and
+/// `replaced_by`, and `read` and `show` for a key its type does not describe.
 pub struct Key {
     pub name: &'static str,
     /// The dashboard group.
@@ -54,6 +54,9 @@ pub struct Key {
     pub meta: &'static str,
     /// The only strings a string key takes; empty takes any.
     pub(crate) values: &'static [&'static str],
+    /// The key that replaced this released one. Files that still set this one load, but the
+    /// dashboard offers only the replacement.
+    pub replaced_by: &'static str,
     pub(crate) kind: Kind,
     pub(crate) secret: bool,
     pub(crate) holds_secrets: bool,
@@ -73,6 +76,7 @@ impl Key {
             group,
             meta: "",
             values: &[],
+            replaced_by: "",
             kind: T::KIND,
             secret: T::SECRET,
             holds_secrets: T::HOLDS_SECRETS,
@@ -87,6 +91,11 @@ impl Key {
         } else {
             Kind::Enum(self.values)
         }
+    }
+
+    /// Whether the dashboard offers it.
+    pub fn offered(&self) -> bool {
+        self.replaced_by.is_empty()
     }
 
     /// Never shown; it can only be replaced.
@@ -503,7 +512,7 @@ choices! {
 
 /// Builds `Config`, its `Default` and `KEYS` from one row per key, grouped by dashboard group in
 /// the order the dashboard shows them. A row is `field: Type = default`, then any of the `Key`
-/// fields `meta`, `values`, `read` and `show`.
+/// fields `meta`, `values`, `replaced_by`, `read` and `show`.
 macro_rules! keys {
     ($(
         $group:ident {

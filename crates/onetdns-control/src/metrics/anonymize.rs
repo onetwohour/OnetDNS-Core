@@ -50,9 +50,9 @@ impl AnonymizeState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onetdns_core::{unix_now_ms, MutexExt};
+    use onetdns_core::MutexExt;
 
-    use crate::metrics::testing::ask;
+    use crate::metrics::testing::{ask, store_dir, with_store};
     use crate::metrics::{channel, Action, PersistOpts, RecorderOpts};
 
     #[test]
@@ -106,20 +106,13 @@ mod tests {
     }
 
     #[test]
-    /// Started with anonymization on, the recorder masks what it loads from files and what a
-    /// predecessor hands over, and rewrites the files.
+    /// Started with anonymization on, the recorder masks what it loads from disk and what a
+    /// predecessor hands over, and rewrites what is on disk.
     fn an_anonymizing_recorder_masks_loaded_and_carried_clients() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-anonymize-{}-{}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = store_dir("anonymize");
         let persist = PersistOpts {
-            querylog_file: Some(dir.join("querylog.jsonl")),
             stats_file: Some(dir.join("stats.json")),
-            flush_secs: 3_600,
-            querylog_store: None,
+            ..with_store(&dir)
         };
         let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), persist.clone());
         ask(&old, "saved.example", Action::Resolved, true);
@@ -137,11 +130,20 @@ mod tests {
             assert_eq!(record.client().to_string(), "192.0.2.0");
         }
         assert_eq!(stats.top(10).clients, [("192.0.2.0".to_string(), 2)]);
-        for file in [&persist.querylog_file, &persist.stats_file] {
-            let text = std::fs::read_to_string(file.as_ref().unwrap()).unwrap();
-            assert!(!text.contains("192.0.2.1"), "{text}");
-            assert!(text.contains("192.0.2.0"), "{text}");
-        }
+        let text = std::fs::read_to_string(persist.stats_file.as_ref().unwrap()).unwrap();
+        assert!(!text.contains("192.0.2.1"), "{text}");
+        assert!(text.contains("192.0.2.0"), "{text}");
+        new.save_now().unwrap();
+        let mut hits = crate::querylog::store::Hits::default();
+        crate::querylog::store::search(
+            &stats.catalog.load(),
+            &crate::querylog::LogQuery::default(),
+            usize::MAX,
+            u64::MAX,
+            &mut hits,
+        );
+        let clients: Vec<String> = hits.iter().map(|(_, r)| r.client().to_string()).collect();
+        assert_eq!(clients, ["192.0.2.0"], "저장소에 전체 주소가 남았다");
         drop((new, stats));
         let _ = std::fs::remove_dir_all(&dir);
     }

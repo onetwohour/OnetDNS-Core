@@ -48,7 +48,6 @@ fn a_search_pages_through_the_store_and_the_recent_log() {
 #[test]
 fn persistence_paths_can_change_without_resetting_stats() {
     let suffix = format!("{}-{}", std::process::id(), unix_now_ms());
-    let querylog = std::env::temp_dir().join(format!("onetdns-metrics-reconfigure-{suffix}.jsonl"));
     let stats_file = std::env::temp_dir().join(format!("onetdns-stats-reconfigure-{suffix}.json"));
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
     let name = Name::from_str("persist-switch.example").unwrap();
@@ -68,7 +67,6 @@ fn persistence_paths_can_change_without_resetting_stats() {
 
     stats
         .reconfigure_persist(PersistOpts {
-            querylog_file: Some(querylog.clone()),
             stats_file: Some(stats_file.clone()),
             flush_secs: 30,
             querylog_store: None,
@@ -76,23 +74,17 @@ fn persistence_paths_can_change_without_resetting_stats() {
         .unwrap();
 
     assert_eq!(recorder.metrics().snapshot().total, 1);
-    assert!(std::fs::read_to_string(&querylog)
-        .unwrap()
-        .contains("persist-switch.example."));
-    assert!(std::fs::read_to_string(&stats_file)
-        .unwrap()
-        .contains("\"total\":\"1\""));
+    let saved = std::fs::read_to_string(&stats_file).unwrap();
+    assert!(saved.contains("\"total\":\"1\""));
+    assert!(saved.contains("persist-switch.example"));
     drop(stats);
     drop(recorder);
-    let _ = std::fs::remove_file(querylog);
     let _ = std::fs::remove_file(stats_file);
 }
 
 #[test]
 fn disabling_persistence_flushes_the_previous_files() {
     let suffix = format!("{}-{}", std::process::id(), unix_now_ms());
-    let querylog =
-        std::env::temp_dir().join(format!("onetdns-metrics-disable-persist-{suffix}.jsonl"));
     let stats_file =
         std::env::temp_dir().join(format!("onetdns-stats-disable-persist-{suffix}.json"));
     let (recorder, stats) = channel(
@@ -101,7 +93,6 @@ fn disabling_persistence_flushes_the_previous_files() {
         60,
         RecorderOpts::default(),
         PersistOpts {
-            querylog_file: Some(querylog.clone()),
             stats_file: Some(stats_file.clone()),
             flush_secs: 3_600,
             querylog_store: None,
@@ -124,62 +115,33 @@ fn disabling_persistence_flushes_the_previous_files() {
 
     stats.reconfigure_persist(PersistOpts::default()).unwrap();
 
-    assert!(std::fs::read_to_string(&querylog)
-        .unwrap()
-        .contains("persist-disable.example."));
-    assert!(std::fs::read_to_string(&stats_file)
-        .unwrap()
-        .contains("\"total\":\"1\""));
+    let saved = std::fs::read_to_string(&stats_file).unwrap();
+    assert!(saved.contains("\"total\":\"1\""));
+    assert!(saved.contains("persist-disable.example"));
     drop(stats);
     drop(recorder);
-    let _ = std::fs::remove_file(querylog);
     let _ = std::fs::remove_file(stats_file);
 }
 
 #[test]
 /// Clearing only one would bring them back at restart.
 fn clear_recent_keeps_memory_when_persistent_clear_fails() {
-    let suffix = format!("{}-{}", std::process::id(), unix_now_ms());
-    let querylog =
-        std::env::temp_dir().join(format!("onetdns-querylog-clear-failure-{suffix}.jsonl"));
-    let (recorder, stats) = channel(
-        8,
-        8,
-        60,
-        RecorderOpts::default(),
-        PersistOpts {
-            querylog_file: Some(querylog.clone()),
-            stats_file: None,
-            flush_secs: 3_600,
-            querylog_store: None,
-        },
-    );
-    let name = Name::from_str("clear-failure.example").unwrap();
-    recorder.record(
-        Transport::Do53Udp,
-        Action::Resolved,
-        "127.0.0.1".parse().unwrap(),
-        Some(&name),
-        Some(RecordType::A),
-        true,
-        true,
-    );
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while stats.recent(1).is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let dir = store_dir("clear-failure");
+    let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
+    ask(&recorder, "clear-failure.example", Action::Resolved, true);
+    recorder.save_now().unwrap();
     assert_eq!(stats.recent(8).len(), 1);
 
-    let _ = std::fs::remove_file(&querylog);
-    std::fs::create_dir(&querylog).unwrap();
+    // A writer that has stopped refuses to clear, as a disk that cannot delete does.
+    let disk = stats.disk.lock_recover().clone().unwrap();
+    disk.close().unwrap();
     assert!(stats.clear_recent().is_err());
     assert_eq!(
         stats.recent(8).len(),
         1,
-        "영속 파일을 비우지 못하면 메모리 기록도 유지해야 합니다"
+        "저장소를 비우지 못하면 메모리 기록도 유지해야 합니다"
     );
 
-    drop(stats);
-    drop(recorder);
-    let _ = std::fs::remove_dir(querylog);
+    drop((recorder, stats));
+    let _ = std::fs::remove_dir_all(&dir);
 }

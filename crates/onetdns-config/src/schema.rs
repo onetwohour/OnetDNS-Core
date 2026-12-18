@@ -57,7 +57,7 @@ pub fn schema_json() -> String {
     let defaults = json::parse(&crate::Config::default().effective_json())
         .expect("the default configuration serializes to valid JSON");
     let mut out = String::from("[");
-    for (i, key) in KEYS.iter().enumerate() {
+    for (i, key) in KEYS.iter().filter(|key| key.offered()).enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -194,8 +194,9 @@ mod tests {
 
     #[test]
     fn localized_copy_covers_every_field_without_generic_fallbacks() {
-        assert_eq!(FIELD_COPY.len(), KEYS.len());
-        for key in KEYS {
+        let offered: Vec<_> = KEYS.iter().filter(|key| key.offered()).collect();
+        assert_eq!(FIELD_COPY.len(), offered.len());
+        for key in offered {
             let copy = field_copy(key.name);
             for (language, label, description) in [
                 ("ko", copy.label_ko, copy.description_ko),
@@ -241,9 +242,29 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_key_reads_but_is_not_offered() {
+        let replaced: Vec<_> = KEYS.iter().filter(|key| !key.offered()).collect();
+        assert!(!replaced.is_empty());
+        let json = schema_json();
+        for key in replaced {
+            assert!(
+                KEYS.iter()
+                    .any(|other| other.offered() && other.name == key.replaced_by),
+                "{} 를 대신하는 키가 대시보드에 없습니다",
+                key.name
+            );
+            assert!(
+                !json.contains(&format!("\"key\":\"{}\"", key.name)),
+                "{} 가 대시보드에 보입니다",
+                key.name
+            );
+        }
+    }
+
+    #[test]
     fn every_field_has_multilingual_human_description() {
         let json = schema_json();
-        for key in KEYS {
+        for key in KEYS.iter().filter(|key| key.offered()) {
             let copy = field_copy(key.name);
             let ko = copy.description_ko;
             let en = copy.description_en;

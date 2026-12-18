@@ -433,9 +433,9 @@ fn the_statistics_carry_over_to_the_successor() {
     let stats_file = dir.join("stats.json");
     let path = |file: &std::path::Path| file.display().to_string().replace('\\', "/");
     let files = format!(
-        "stats_file = \"{}\"\nquerylog_file = \"{}\"\nquerylog_size = 100000\npersist_flush_secs = 1\n",
+        "stats_file = \"{}\"\nquerylog_dir = \"{}\"\nquerylog_size = 100000\npersist_flush_secs = 1\n",
         path(&stats_file),
-        path(&dir.join("querylog.jsonl"))
+        path(&dir.join("querylog"))
     );
     let _serial = one_at_a_time();
     let dns = dns_addr();

@@ -309,7 +309,6 @@ impl ServeShared {
             })?;
             onetdns_core::info!(
                 event = "stats.persistence_reconfigured",
-                querylog_file = ?persist_opts.querylog_file,
                 querylog_dir = ?persist_opts.querylog_store.as_ref().map(|store| &store.dir),
                 stats_file = ?persist_opts.stats_file,
                 flush_secs = persist_opts.flush_secs,

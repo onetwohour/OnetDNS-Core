@@ -278,17 +278,11 @@ Queries for these domains and descendants are omitted from the query log.
 **Type:** string  
 **Default:** not set
 
-**TOML:**
-
-```toml
-querylog_file = "/var/log/OnetDNS/querylog.jsonl"
-```
-
-File used to save the recent query log and restore it on the next start.
+Replaced by [`querylog_dir`](#querylog_dir). Configurations that still set it keep working: the file it names is where earlier versions saved the recent query log, and the query log directory takes that log in once.
 
 ### `querylog_dir`
 
-**Type:** string
+**Type:** string  
 **Default:** not set
 
 **TOML:**
@@ -297,9 +291,9 @@ File used to save the recent query log and restore it on the next start.
 querylog_dir = "/var/lib/OnetDNS/querylog"
 ```
 
-Directory that keeps every logged query on disk for search. When not set, `querylog` next to the configuration file is used; if it cannot be opened, the server logs a warning and runs without it. A directory set here that cannot be opened is a configuration error. An empty string turns it off.
+Directory that keeps every logged query on disk for search. When not set, `querylog` is used, next to the file in `querylog_file` if that is set and next to the configuration file otherwise; if it cannot be opened, the server logs a warning and runs without it. A directory set here that cannot be opened is a configuration error. An empty string turns it off.
 
-When the directory is empty, the log saved in `querylog_file` is imported into it once.
+When the directory is empty at start, it takes in the log saved in `querylog_file` and the file is deleted.
 
 ### `querylog_max_bytes`
 

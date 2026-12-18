@@ -366,8 +366,10 @@ keys! {
         anonymize_client_ip_v4_prefix: u8 = 24;
         anonymize_client_ip_v6_prefix: u8 = 48;
         querylog_ignored: Vec<String> = vec![];
-        querylog_file: Option<PathBuf> = None;
-        /// Not set: `querylog` next to the config file. Empty: off.
+        /// Where a released version saved the recent query log. Unless `querylog_dir` is set, the
+        /// log directory is `querylog` beside it, and an empty one takes the file in at start.
+        querylog_file: Option<PathBuf> = None, replaced_by: "querylog_dir";
+        /// Not set: `querylog` beside `querylog_file`, else beside the config file. Empty: off.
         querylog_dir: Option<PathBuf> = None;
         querylog_max_bytes: u64 = 1 << 30, meta: "size";
         stats_retention_secs: u64 = 0, meta: "seconds";

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
-use onetdns_core::{unix_now_ms, unix_now_us, MutexExt, SnapshotCell, Transport};
+use onetdns_core::{unix_now_us, MutexExt, SnapshotCell, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use super::anonymize::{AnonymizePrefixes, AnonymizeState};
@@ -14,6 +14,7 @@ use super::collector::CollectorEvent;
 use super::ignored::IgnoredNames;
 use super::save::PersistOpts;
 use super::stats::Stats;
+use super::store::saved_log;
 use super::totals::Metrics;
 use super::{retention_cutoff_us, Action, RecorderRuntime};
 use crate::querylog::recent::RecentLog;
@@ -321,17 +322,31 @@ impl Recorder {
         self.merge(carried)
     }
 
-    /// Adds the saved statistics and query log, for a predecessor that ended without handing over
-    /// its state. Same precondition as `merge_state`.
+    /// Adds the saved statistics and the newest records of the query log directory, for a
+    /// predecessor that ended without handing over its state. The records logged here are numbered
+    /// after the directory's, so the directory takes them once it opens. Same precondition as
+    /// `merge_state`.
     pub fn merge_saved(&self, persist: &PersistOpts) -> Result<(), String> {
-        let carried = crate::persist::read_saved(
-            persist,
-            self.log_cap.load(Ordering::Acquire).max(1),
-            self.retention_ms.load(Ordering::Acquire),
-            unix_now_ms(),
-            Transport::COUNT,
-        );
-        self.merge(carried)
+        let totals = persist
+            .stats_file
+            .as_deref()
+            .and_then(|path| crate::persist::read_stats(path, Transport::COUNT))
+            .unwrap_or_default();
+        let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
+        let retention_ms = self.retention_ms.load(Ordering::Acquire);
+        let (recent, next_event_id) = persist
+            .querylog_store
+            .as_ref()
+            .and_then(|opts| saved_log(opts, log_cap, retention_ms))
+            .unwrap_or_default();
+        self.merge(crate::persist::CarriedStats {
+            totals,
+            recent,
+            next_event_id,
+            // The graph history is not saved.
+            seconds: Vec::new(),
+            minutes: Vec::new(),
+        })
     }
 
     /// Counts what is still queued and writes the files, for a process about to exit: the periodic

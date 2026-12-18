@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU64;
 use onetdns_core::{unix_now_ms, Transport};
 use onetdns_proto::{Name, RecordType};
 
-use crate::metrics::testing::{ask, logged_names, replayed};
+use crate::metrics::testing::{ask, logged_names, replayed, store_dir, stored, with_store};
 use crate::metrics::{channel, Action, QueryName, Recorder, RecorderOpts};
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
@@ -90,19 +90,12 @@ fn a_successor_goes_on_counting_from_the_predecessor_state() {
 
 #[test]
 /// A predecessor that ended without handing over its state still saved it; the successor adds
-/// those files instead.
+/// what the stats file and the store hold instead, and numbers its own records after the store's.
 fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-carried-saved-{}-{}",
-        std::process::id(),
-        unix_now_ms()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = store_dir("carried-saved");
     let saved = PersistOpts {
-        querylog_file: Some(dir.join("querylog.jsonl")),
         stats_file: Some(dir.join("stats.json")),
-        flush_secs: 3_600,
-        querylog_store: None,
+        ..with_store(&dir)
     };
     let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), saved.clone());
     ask(&old, "a1.example", Action::Resolved, true);
@@ -114,18 +107,25 @@ fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
         .unwrap();
 
     let (new, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    stats.hold_for_store();
     ask(&new, "b1.example", Action::Resolved, true);
     new.merge_saved(&saved).unwrap();
 
     assert_eq!(new.metrics().snapshot().total, 3);
+    let all = [
+        (1, "a1.example.".to_string()),
+        (2, "a2.example.".to_string()),
+        (3, "b1.example.".to_string()),
+    ];
+    assert_eq!(logged_names(&stats), all);
+    stats.reconfigure_persist(saved).unwrap();
+    new.save_now().unwrap();
     assert_eq!(
-        logged_names(&stats),
-        [
-            (1, "a1.example.".to_string()),
-            (2, "a2.example.".to_string()),
-            (3, "b1.example.".to_string())
-        ]
+        stored(&stats),
+        all,
+        "저장소가 후속 프로세스의 기록을 받지 못했다"
     );
+    drop((new, stats));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -293,8 +293,8 @@ fn bench_record_path() {
 
 #[test]
 fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
-    let querylog = std::env::temp_dir().join(format!(
-        "onetdns-metrics-drain-{}-{}.jsonl",
+    let stats_file = std::env::temp_dir().join(format!(
+        "onetdns-metrics-drain-{}-{}.json",
         std::process::id(),
         unix_now_ms()
     ));
@@ -304,7 +304,7 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
         60,
         RecorderOpts::default(),
         PersistOpts {
-            querylog_file: Some(querylog.clone()),
+            stats_file: Some(stats_file.clone()),
             flush_secs: 3_600,
             ..PersistOpts::default()
         },
@@ -332,36 +332,28 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
         stats.recent(1)[0].name.as_ref().map(Name::to_string),
         Some("drain.example.".to_string())
     );
-    let persisted = std::fs::read_to_string(&querylog).unwrap();
+    let persisted = std::fs::read_to_string(&stats_file).unwrap();
     assert!(persisted.contains("drain.example."));
-    std::fs::remove_file(querylog).unwrap();
+    std::fs::remove_file(stats_file).unwrap();
 }
 
 #[test]
-/// What is still queued when the process stops reaches the files without waiting for the period.
+/// What is still queued when the process stops reaches the disk without waiting for the period.
 fn save_now_writes_what_is_still_queued() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-save-now-{}-{}",
-        std::process::id(),
-        unix_now_ms()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = store_dir("save-now");
     let persist = PersistOpts {
-        querylog_file: Some(dir.join("querylog.jsonl")),
         stats_file: Some(dir.join("stats.json")),
-        flush_secs: 3_600,
-        querylog_store: None,
+        ..with_store(&dir)
     };
     let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
     ask(&recorder, "logged.example", Action::Resolved, true);
     ask(&recorder, "counted.example", Action::Blocked, false);
     recorder.save_now().unwrap();
 
-    let log = std::fs::read_to_string(dir.join("querylog.jsonl")).unwrap();
     assert_eq!(
-        log.lines().count(),
-        1,
-        "큐에 있던 질의 로그가 파일에 없다: {log}"
+        stored(&stats),
+        [(1, "logged.example.".to_string())],
+        "큐에 있던 질의 로그가 저장소에 없다"
     );
     let saved = std::fs::read_to_string(dir.join("stats.json")).unwrap();
     assert!(

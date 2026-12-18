@@ -1,5 +1,5 @@
 //! The collector thread: taking the shards' records into the top lists, the recent log and the disk
-//! writer, answering the recorder's requests, and saving the files.
+//! writer, answering the recorder's requests, and saving the stats file.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -10,7 +10,7 @@ use onetdns_core::MutexExt;
 
 use super::anonymize::AnonymizePrefixes;
 use super::event::{events, recent_from_events};
-use super::save::{flush_persist, PersistOpts, PersistWarnings};
+use super::save::{flush_stats, PersistOpts, PersistWarnings};
 use super::stats::Stats;
 use super::top::count_record;
 use super::{records, retention_cutoff_us};
@@ -25,9 +25,9 @@ pub(super) enum CollectorEvent {
     Export(mpsc::SyncSender<Vec<u8>>),
     /// Counts everything still queued, then adds a predecessor's state.
     Merge(Box<crate::persist::CarriedStats>, mpsc::SyncSender<()>),
-    /// Counts everything still queued, then writes the files.
+    /// Counts everything still queued, then writes it to disk.
     Save(mpsc::SyncSender<()>),
-    /// Masks the clients already recorded and rewrites the files.
+    /// Masks the clients already recorded, in memory and on disk.
     Anonymize(AnonymizePrefixes),
 }
 
@@ -38,7 +38,7 @@ const BUSY_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 const IDLE_DRAIN_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Starts the collector thread. It runs until `stop` is set or every sender of `events` is gone,
-/// then counts what the shards still hold and saves the files.
+/// then counts what the shards still hold and saves the stats file.
 pub(super) fn spawn(
     stats: Stats,
     log_cap: Arc<AtomicUsize>,
@@ -59,7 +59,7 @@ pub(super) fn spawn(
     }
 }
 
-/// What the collector fills, and when it last saved the files.
+/// What the collector fills, and when it last saved the stats file.
 struct Collector {
     stats: Stats,
     log_cap: Arc<AtomicUsize>,
@@ -67,7 +67,7 @@ struct Collector {
     spare: (Vec<u8>, Vec<u8>),
     warnings: PersistWarnings,
     last_save: Instant,
-    /// Something changed since the files were last saved.
+    /// Something changed since the stats file was last saved.
     dirty: bool,
 }
 
@@ -298,7 +298,7 @@ impl Collector {
         self.stats.top.lock_recover().mask_clients(prefixes);
     }
 
-    /// Saves the files once the period has passed since the last save, if anything changed.
+    /// Saves the stats file once the period has passed since the last save, if anything changed.
     fn save_if_due(&mut self) {
         if !self.dirty {
             return;
@@ -309,16 +309,15 @@ impl Collector {
         }
     }
 
-    /// Writes the stats and query log files that `persist` names.
+    /// Writes the stats file, if `persist` names one.
     fn save(&mut self, persist: &PersistOpts) {
-        if !persist.enabled() {
+        let Some(path) = &persist.stats_file else {
             return;
-        }
-        flush_persist(
-            persist,
+        };
+        flush_stats(
+            path,
             &self.stats.metrics,
             &self.stats.top,
-            &self.stats.recent,
             &mut self.warnings,
         );
         self.last_save = Instant::now();
