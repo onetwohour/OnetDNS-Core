@@ -242,7 +242,6 @@ Top-level keys are indexed alphabetically below.
 [`query_timeout_secs`](core.md#query_timeout_secs)
 [`querylog`](administration.md#querylog)
 [`querylog_dir`](administration.md#querylog_dir)
-[`querylog_file`](administration.md#querylog_file)
 [`querylog_ignored`](administration.md#querylog_ignored)
 [`querylog_max_bytes`](administration.md#querylog_max_bytes)
 [`querylog_retention_secs`](administration.md#querylog_retention_secs)

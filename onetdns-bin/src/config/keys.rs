@@ -874,7 +874,6 @@ static KEYS: &[KeySpec] = &[
         Lanes::OPEN
     ),
     key!(querylog_ignored, Hot(QueryLog), Shared, Lanes::OPEN),
-    key!(querylog_file, Hot(Persistence), Node, Lanes::OPEN),
     key!(querylog_dir, Hot(Persistence), Node, Lanes::OPEN),
     key!(querylog_max_bytes, Hot(Persistence), Node, Lanes::OPEN),
     key!(stats_retention_secs, Hot(QueryLog), Shared, Lanes::OPEN),
@@ -1034,7 +1033,7 @@ mod tests {
             "zones",
             "zones_postgres",
             "blocklists",
-            "querylog_file",
+            "querylog_dir",
             "nsid",
         ] {
             assert!(node_local(key), "{key}");
@@ -1096,7 +1095,7 @@ mod tests {
             "dns64_prefix",
             "policy",
             "views",
-            "querylog_file",
+            "querylog_dir",
             "stats_file",
         ] {
             assert!(is_hot(key), "{key} must remain hot-reloadable");

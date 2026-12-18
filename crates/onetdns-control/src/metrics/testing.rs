@@ -49,7 +49,6 @@ pub(super) fn with_store(dir: &Path) -> PersistOpts {
             dir: dir.join("querylog"),
             max_bytes: 1 << 30,
             optional: false,
-            import: None,
         }),
         ..PersistOpts::default()
     }

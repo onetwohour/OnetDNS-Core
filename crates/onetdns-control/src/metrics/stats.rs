@@ -64,8 +64,7 @@ impl Stats {
             Some(opts) => match open_store(opts, &catalog, &retention_ms) {
                 Ok(store) => {
                     let retention_ms = retention_ms.load(Ordering::Relaxed);
-                    let (recent, store) =
-                        initial_log(store, &catalog, opts, log_cap.max(1), retention_ms);
+                    let recent = initial_log(&store, &catalog, log_cap.max(1), retention_ms);
                     (recent, Some(store))
                 }
                 Err(error) => {

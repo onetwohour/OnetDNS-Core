@@ -434,19 +434,6 @@ fn telemetry_is_collected_only_where_something_reads_it() {
     );
     cfg.stats_file = None;
 
-    cfg.querylog_file = Some(PathBuf::from("/var/lib/onetdns/querylog.jsonl"));
-    assert!(
-        telemetry_consumed(&cfg, None),
-        "옛 질의 로그 파일 옆의 폴더를 세지 않았습니다"
-    );
-
-    // An empty path is unset; configs with the key left and the value cleared do occur.
-    cfg.querylog_file = Some(PathBuf::new());
-    assert!(
-        !telemetry_consumed(&cfg, None),
-        "빈 경로를 저장 파일이 있는 것으로 셌습니다"
-    );
-
     let config = Path::new("/etc/onetdns/OnetDNS.toml");
     assert!(
         telemetry_consumed(&cfg, Some(config)),

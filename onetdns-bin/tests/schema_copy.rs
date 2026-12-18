@@ -203,11 +203,7 @@ fn is_one_sentence(text: &str) -> bool {
 #[test]
 fn every_field_has_exactly_one_copy_entry() {
     let source = copy_source();
-    let keys: Vec<&str> = onetdns_config::KEYS
-        .iter()
-        .filter(|key| key.offered())
-        .map(|key| key.name)
-        .collect();
+    let keys: Vec<&str> = onetdns_config::KEYS.iter().map(|key| key.name).collect();
     let entries = copies(&source);
     assert!(
         entries.len() > 200,

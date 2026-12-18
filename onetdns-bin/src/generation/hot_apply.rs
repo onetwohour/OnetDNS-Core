@@ -92,29 +92,20 @@ pub(crate) fn persist_opts(
     }
 }
 
-/// Unset: `querylog` beside the file `querylog_file` names, else beside the config file, skipped
-/// with a warning if it cannot be opened.
+/// Unset: `querylog` beside the config file, skipped with a warning if it cannot be opened.
 fn querylog_store(
     cfg: &Config,
     config_path: Option<&std::path::Path>,
 ) -> Option<onetdns_control::StoreOpts> {
-    let import = cfg
-        .querylog_file
-        .clone()
-        .filter(|path| !path.as_os_str().is_empty());
     let (dir, optional) = match &cfg.querylog_dir {
         Some(dir) if dir.as_os_str().is_empty() => return None,
         Some(dir) => (dir.clone(), false),
-        None => {
-            let beside = import.as_deref().or(config_path)?;
-            (beside.parent()?.join("querylog"), true)
-        }
+        None => (config_path?.parent()?.join("querylog"), true),
     };
     Some(onetdns_control::StoreOpts {
         dir,
         max_bytes: cfg.querylog_store_bytes(),
         optional,
-        import,
     })
 }
 
@@ -1140,43 +1131,26 @@ mod tests {
     }
 
     #[test]
-    /// A config 0.1.7 wrote with `querylog_file` keeps its log where it was: the directory goes
-    /// beside that file unless `querylog_dir` names one, and the file is imported either way.
-    fn the_query_log_directory_follows_the_released_file() {
+    /// Unset, the directory goes beside the config file and may fail to open; named, it must open;
+    /// empty turns it off.
+    fn the_query_log_directory_defaults_beside_the_config_file() {
         use std::path::{Path, PathBuf};
 
-        let store = |file: Option<&str>, dir: Option<&str>| {
+        let store = |dir: Option<&str>, config: Option<&str>| {
             let mut cfg = onetdns_config::Config::default();
-            cfg.querylog_file = file.map(PathBuf::from);
             cfg.querylog_dir = dir.map(PathBuf::from);
-            super::querylog_store(&cfg, Some(Path::new("/etc/onetdns/OnetDNS.toml")))
-                .map(|opts| (opts.dir, opts.optional, opts.import))
+            super::querylog_store(&cfg, config.map(Path::new)).map(|opts| (opts.dir, opts.optional))
         };
-        let file = Some(PathBuf::from("/var/lib/onetdns/querylog.jsonl"));
+        let config = Some("/etc/onetdns/OnetDNS.toml");
         assert_eq!(
-            store(None, None),
-            Some((PathBuf::from("/etc/onetdns/querylog"), true, None))
+            store(None, config),
+            Some((PathBuf::from("/etc/onetdns/querylog"), true))
         );
         assert_eq!(
-            store(Some("/var/lib/onetdns/querylog.jsonl"), None),
-            Some((
-                PathBuf::from("/var/lib/onetdns/querylog"),
-                true,
-                file.clone()
-            ))
+            store(Some("/srv/log"), config),
+            Some((PathBuf::from("/srv/log"), false))
         );
-        assert_eq!(
-            store(Some("/var/lib/onetdns/querylog.jsonl"), Some("/srv/log")),
-            Some((PathBuf::from("/srv/log"), false, file))
-        );
-        assert_eq!(
-            store(Some(""), None),
-            store(None, None),
-            "빈 경로를 옛 파일로 읽었다"
-        );
-        assert_eq!(
-            store(Some("/var/lib/onetdns/querylog.jsonl"), Some("")),
-            None
-        );
+        assert_eq!(store(Some(""), config), None);
+        assert_eq!(store(None, None), None, "설정 파일이 없는데 폴더를 정했다");
     }
 }

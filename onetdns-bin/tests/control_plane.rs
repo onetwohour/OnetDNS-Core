@@ -88,7 +88,6 @@ const API_REQUIRED: &[&str] = &[
 ];
 
 const PERSIST_REQUIRED: &[&str] = &[
-    "event = \"querylog.import_invalid\"",
     "event = \"stats.restore_invalid_value\"",
     "fn parse_stats_snapshot(",
     "invalid_stats_file_is_not_partially_applied",

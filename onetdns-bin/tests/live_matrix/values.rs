@@ -521,7 +521,6 @@ pub static DOMAINS: &[Domain] = &[
     d!("anonymize_client_ip_v4_prefix", [UNSET, "16", "0"]),
     d!("anonymize_client_ip_v6_prefix", [UNSET, "64", "0"]),
     d!("querylog_ignored", [UNSET, r#"["ignored.probe.test"]"#]),
-    d!("querylog_file", [UNSET, r#""{dir}/querylog.jsonl""#]),
     d!("querylog_dir", [UNSET, r#""""#, r#""{dir}/querylog""#]),
     d!("querylog_max_bytes", [UNSET, r#""16MiB""#]),
     d!("stats_retention_secs", [UNSET, "86400"]),

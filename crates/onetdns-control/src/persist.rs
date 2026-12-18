@@ -1,11 +1,10 @@
-//! Saves statistics so they survive a restart, and reads the query log file a released version
-//! saved.
+//! Saves statistics so they survive a restart, and encodes the statistics a process hands to its
+//! successor.
 //!
 //! Files read back are untrusted. Any deviation from the format discards the whole file,
 //! because half-applied statistics are worse than none.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use onetdns_core::json::{self, Json};
@@ -55,7 +54,6 @@ const MAX_STATS_LINE: usize = {
     }
     bytes
 };
-const MAX_QUERYLOG_LINE: usize = 64 * 1024;
 
 /// Only the owner can read the result, since the query log holds client addresses. Creates the
 /// directory first, also private.
@@ -81,158 +79,36 @@ pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
-/// Reads the query log file a released version saved, dropping entries past retention or over the
-/// count limit. None when there is no file, or when it cannot be read whole, which is logged.
-pub(crate) fn read_querylog_file(
-    path: &Path,
-    cap: usize,
-    retention_ms: u64,
-    now_ms: u64,
-) -> Option<VecDeque<QueryEvent>> {
-    let mut out = VecDeque::new();
-    let f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            onetdns_core::warn!(
-                event = "querylog.import_open_failed",
-                path = %path.display(),
-                %error,
-                "Could not open the saved query log file; it is not imported and stays in place"
-            );
-            return None;
-        }
-    };
-    let cutoff = if retention_ms > 0 {
-        now_ms.saturating_sub(retention_ms)
-    } else {
-        0
-    };
-    let mut reader = BufReader::new(f);
-    let mut oversized = 0u64;
-    let mut malformed = 0u64;
-    loop {
-        let line = match read_bounded_line(&mut reader, MAX_QUERYLOG_LINE, &mut oversized) {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) => {
-                onetdns_core::warn!(
-                    event = "querylog.import_read_failed",
-                    path = %path.display(),
-                    %error,
-                    "Could not read the saved query log file; it is not imported and stays in place"
-                );
-                return None;
-            }
-        };
-        let Ok(line) = std::str::from_utf8(&line) else {
-            malformed = malformed.saturating_add(1);
-            continue;
-        };
-        let line = line.trim();
-        if line.is_empty() {
-            malformed = malformed.saturating_add(1);
-            continue;
-        }
-        if let Some(ev) = parse_event(line) {
-            if cutoff > 0 && ev.ts_ms < cutoff {
-                continue;
-            }
-            out.push_back(ev);
-            if out.len() > cap {
-                out.pop_front();
-            }
-        } else {
-            malformed = malformed.saturating_add(1);
-        }
-    }
-    if oversized > 0 || malformed > 0 {
-        onetdns_core::warn!(
-            event = "querylog.import_invalid",
-            path = %path.display(),
-            oversized,
-            malformed,
-            "The saved query log file is corrupted; it is not imported and stays in place"
-        );
-        return None;
-    }
-    Some(out)
-}
-
-/// Reads one line of at most `max` bytes. A longer line is consumed to its end and counted in
-/// `oversized_lines`, so the next read starts on a line boundary.
-fn read_bounded_line<R: BufRead>(
-    reader: &mut R,
-    max: usize,
-    oversized_lines: &mut u64,
-) -> std::io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    let mut oversized = false;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            if oversized {
-                *oversized_lines = oversized_lines.saturating_add(1);
-            }
-            return Ok((!line.is_empty() && !oversized).then_some(line));
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let segment_len = newline.unwrap_or(available.len());
-        if !oversized {
-            if line.len().saturating_add(segment_len) <= max {
-                line.extend_from_slice(&available[..segment_len]);
-            } else {
-                line.clear();
-                oversized = true;
-            }
-        }
-        let consumed = newline.map_or(segment_len, |index| index + 1);
-        reader.consume(consumed);
-        if newline.is_some() {
-            if oversized {
-                *oversized_lines = oversized_lines.saturating_add(1);
-                line.clear();
-                oversized = false;
-                continue;
-            }
-            return Ok(Some(line));
-        }
-    }
-}
-
-/// Parses one log line. Unknown or missing fields mean this format did not write it.
+/// Parses one query log line of the carried statistics. Unknown or missing fields mean this format
+/// did not write it.
 fn parse_event(line: &str) -> Option<QueryEvent> {
     let j = json::parse(line).ok()?;
     let Json::Obj(fields) = &j else {
         return None;
     };
-    // Added after the first release, so a log saved without them still reads.
-    const ADDED: [&str; 3] = ["flags", "client_id", "response_size"];
-    let added = fields
-        .iter()
-        .filter(|(key, _)| ADDED.contains(&key.as_str()))
-        .count();
-    if fields.len() != 16 + added
+    if fields.len() != 19
         || fields.iter().any(|(key, _)| {
-            !ADDED.contains(&key.as_str())
-                && !matches!(
-                    key.as_str(),
-                    "id" | "ts_ms"
-                        | "client"
-                        | "name"
-                        | "qtype"
-                        | "transport"
-                        | "action"
-                        | "rcode"
-                        | "reason"
-                        | "stage"
-                        | "detail"
-                        | "answers"
-                        | "upstream"
-                        | "rule"
-                        | "list"
-                        | "latency_us"
-                )
+            !matches!(
+                key.as_str(),
+                "id" | "ts_ms"
+                    | "client"
+                    | "name"
+                    | "qtype"
+                    | "transport"
+                    | "action"
+                    | "rcode"
+                    | "reason"
+                    | "stage"
+                    | "detail"
+                    | "answers"
+                    | "upstream"
+                    | "rule"
+                    | "list"
+                    | "latency_us"
+                    | "flags"
+                    | "client_id"
+                    | "response_size"
+            )
         })
     {
         return None;
@@ -258,25 +134,20 @@ fn parse_event(line: &str) -> Option<QueryEvent> {
     let parse_u64 = |key: &str| j.get(key)?.as_u64();
     let s = |key: &str| Some(j.get(key)?.as_str()?.to_string());
     // A flag this version does not know is left out.
-    let flags = match j.get("flags") {
-        None => 0,
-        Some(names) => names.as_array()?.iter().try_fold(0u16, |bits, name| {
+    let flags = j
+        .get("flags")?
+        .as_array()?
+        .iter()
+        .try_fold(0u16, |bits, name| {
             let name = name.as_str()?;
             let bit = crate::querylog::record::FLAG_NAMES
                 .iter()
                 .find(|(_, known)| *known == name)
                 .map_or(0, |(bit, _)| *bit);
             Some(bits | bit)
-        })?,
-    };
-    let client_id = match j.get("client_id") {
-        None => String::new(),
-        Some(id) => id.as_str()?.to_string(),
-    };
-    let response_size = match j.get("response_size") {
-        None => 0,
-        Some(size) => u16::try_from(size.as_u64()?).ok()?,
-    };
+        })?;
+    let client_id = j.get("client_id")?.as_str()?.to_string();
+    let response_size = u16::try_from(j.get("response_size")?.as_u64()?).ok()?;
     Some(QueryEvent {
         id: parse_u64("id")?,
         ts_ms,
@@ -596,9 +467,6 @@ pub(crate) fn decode_carried(bytes: &[u8], transport_count: usize) -> Result<Car
             ended = true;
             continue;
         }
-        if line.len() > MAX_QUERYLOG_LINE {
-            return Err(format!("query log line {index}: too long"));
-        }
         let event =
             parse_event(line).ok_or_else(|| format!("query log line {index}: invalid event"))?;
         if event.id <= previous_id || event.id >= next_event_id {
@@ -654,18 +522,6 @@ fn parse_buckets(header: &Json, key: &str) -> Result<Vec<MetricBucket>, String> 
         out.push(bucket);
     }
     Ok(out)
-}
-
-/// Gives events saved without an ID the next free one; returns the ID after the last.
-pub(crate) fn number_events(events: &mut VecDeque<QueryEvent>) -> u64 {
-    let mut next = 1u64;
-    for event in events.iter_mut() {
-        if event.id == 0 {
-            event.id = next;
-        }
-        next = next.max(event.id.saturating_add(1));
-    }
-    next
 }
 
 fn parse_stats_snapshot(
@@ -833,9 +689,9 @@ mod tests {
         "\n",
         r#"{"version":1,"metrics":{"total":"3","resolved":"2","blocked":"1","rewritten":"0","denied":"0","refused":"0","throttled":"0","servfail":"0","latency_sum_us":"240","latency_count":"2","cache_hits":"1","cache_lookups":"2","dropped_log_events":"0","dropped_stat_events":"0","dropped_stream_events":"0","persist_failures":"0","by_transport":["0","0","0","3","0","0","0"]},"top":{"domains":[["a.example.","2"],["b.example.","1"]],"blocked":[["a.example.","1"]],"clients":[["192.0.2.1","3"]]}}"#,
         "\n",
-        r#"{"id":1,"ts_ms":1699999999000,"client":"192.0.2.1","name":"a.example.","qtype":"A","transport":"doh","action":"blocked","rcode":"NOERROR","reason":"","stage":"","detail":"","answers":"","upstream":"","rule":"","list":"","latency_us":120}"#,
+        r#"{"id":1,"ts_ms":1699999999000,"client":"192.0.2.1","name":"a.example.","qtype":"A","transport":"doh","action":"blocked","rcode":"NOERROR","reason":"","stage":"","detail":"","answers":"","upstream":"","rule":"","list":"","latency_us":120,"flags":[],"client_id":"","response_size":0}"#,
         "\n",
-        r#"{"id":2,"ts_ms":1700000000000,"client":"192.0.2.1","name":"b.example.","qtype":"A","transport":"doh","action":"resolved","rcode":"NOERROR","reason":"","stage":"","detail":"","answers":"","upstream":"","rule":"","list":"","latency_us":120}"#,
+        r#"{"id":2,"ts_ms":1700000000000,"client":"192.0.2.1","name":"b.example.","qtype":"A","transport":"doh","action":"resolved","rcode":"NOERROR","reason":"","stage":"","detail":"","answers":"","upstream":"","rule":"","list":"","latency_us":120,"flags":["cache_hit","rd"],"client_id":"laptop","response_size":61}"#,
         "\n",
     );
 
@@ -859,6 +715,13 @@ mod tests {
         let ids: Vec<u64> = carried.recent.iter().map(|event| event.id).collect();
         assert_eq!(ids, [1, 2]);
         assert_eq!(carried.recent[0].action, "blocked");
+        let flagged = &carried.recent[1];
+        assert_eq!(
+            flagged.flags,
+            crate::querylog::record::flag::CACHE_HIT | crate::querylog::record::flag::RD
+        );
+        assert_eq!(flagged.client_id, "laptop");
+        assert_eq!(flagged.response_size, 61);
         assert_eq!(carried.seconds.len(), 1);
         assert_eq!(carried.seconds[0].ts_sec, 1_700_000_000);
         assert_eq!(carried.seconds[0].queries, 3);
@@ -944,64 +807,6 @@ mod tests {
             log: true,
             stat: true,
         }
-    }
-
-    #[test]
-    fn a_saved_querylog_file_reads_within_retention_and_cap() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("onetdns-qlog-test-{}.jsonl", std::process::id()));
-        let mut blocked = ev(9_000, "10.0.0.2", "ads.example", "blocked");
-        blocked.rule = "||ads.example^".to_string();
-        blocked.list = "https://lists.example/ads.txt".to_string();
-        let saved = [ev(1_000, "10.0.0.1", "old.example", "resolved"), blocked];
-        let text: String = saved.iter().map(|event| event.to_json() + "\n").collect();
-        std::fs::write(&path, text).unwrap();
-
-        let all = read_querylog_file(&path, 100, 0, 10_000).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(
-            all[1].name.as_ref().map(Name::to_string),
-            Some("ads.example.".to_string())
-        );
-        assert_eq!(all[1].action, "blocked");
-        assert_eq!(all[1].transport, "doh");
-        assert_eq!(all[1].rule, "||ads.example^");
-        assert_eq!(all[1].list, "https://lists.example/ads.txt");
-        assert_eq!(all[0].list, "");
-
-        let recent = read_querylog_file(&path, 100, 5_000, 10_000).unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(
-            recent[0].name.as_ref().map(Name::to_string),
-            Some("ads.example.".to_string())
-        );
-
-        let capped = read_querylog_file(&path, 1, 0, 10_000).unwrap();
-        assert_eq!(capped.len(), 1);
-        assert_eq!(
-            capped[0].name.as_ref().map(Name::to_string),
-            Some("ads.example.".to_string())
-        );
-
-        let _ = std::fs::remove_file(&path);
-        assert!(read_querylog_file(&path, 100, 0, 10_000).is_none());
-    }
-
-    #[test]
-    fn querylog_rejects_the_entire_file_after_an_oversized_line() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-qlog-oversized-test-{}.jsonl",
-            std::process::id()
-        ));
-        let valid = ev(9_000, "10.0.0.2", "valid.example", "resolved").to_json();
-        let mut data = vec![b'x'; MAX_QUERYLOG_LINE + 1];
-        data.push(b'\n');
-        data.extend_from_slice(valid.as_bytes());
-        data.push(b'\n');
-        std::fs::write(&path, data).unwrap();
-
-        assert!(read_querylog_file(&path, 10, 0, 10_000).is_none());
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1285,6 +1090,7 @@ mod tests {
         .is_none());
         assert!(parse_event(&good.replacen("\"id\":1", "\"id\":1.5", 1)).is_none());
         assert!(parse_event(&good.replacen(",\"client\":\"127.0.0.1\"", "", 1)).is_none());
+        assert!(parse_event(&good.replacen(",\"response_size\":0", "", 1)).is_none());
         assert!(parse_event(&good.replacen("}", ",\"extra\":0}", 1)).is_none());
     }
 }
