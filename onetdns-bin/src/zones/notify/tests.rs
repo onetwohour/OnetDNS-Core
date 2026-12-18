@@ -1031,5 +1031,10 @@ fn a_resend_hands_its_place_on_in_the_same_round() {
             .is_some_and(|sent| sent >= resent),
         "다시 보낸 알림은 기다린 시간을 마지막으로 보낸 때부터 재야 합니다"
     );
+    assert_eq!(
+        outbox.lanes[&targets[0].address].window.limit(),
+        Some(1),
+        "다시 보내야 했던 알림은 창을 그때 나가 있던 수의 절반으로 줄여야 합니다"
+    );
     assert_eq!(received(&receiver, 2), ["lost.test", "next.test"]);
 }

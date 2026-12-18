@@ -448,12 +448,12 @@ impl Outbox {
                 lane.window
                     .expired(now.saturating_duration_since(sent), initial);
             }
-            let windowed = job.windowed();
+            let sent_once = job.sent.filter(|_| job.windowed());
             match send(&key, job, lane.window.timeout(initial)) {
                 Some(at) => {
                     job.next_send = at;
-                    if windowed && !job.windowed() {
-                        lane.window.landed(None);
+                    if let Some(sent) = sent_once.filter(|_| !job.windowed()) {
+                        lane.window.lost(sent, now);
                     }
                     later.push((at, key));
                 }

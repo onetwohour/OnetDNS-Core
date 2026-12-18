@@ -152,6 +152,11 @@ fn an_unanswered_query_is_resent_as_it_was_and_hands_its_place_on() {
         (INITIAL_TIMEOUT * 2, true),
         "재전송 시간을 답 없이 다 기다린 질의는 그 시간을 두 배로 늘리고, 다시 보낸 때부터 다시 기다려야 합니다"
     );
+    assert_eq!(
+        prober.queries.primaries[&quiet].window.limit(),
+        Some(1),
+        "다시 보내야 했던 질의는 창을 그때 나가 있던 수의 절반으로 줄여야 합니다"
+    );
     let (length, _) = silent.recv_from(&mut wire).unwrap();
     assert_eq!(
         wire[..length],

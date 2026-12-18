@@ -274,12 +274,12 @@ impl SecondarySoaProber {
                 }
                 continue;
             }
-            probe.sent = now;
             if !probe.resent {
                 probe.resent = true;
-                window.landed(None);
+                window.lost(probe.sent, now);
                 self.queries.touched.insert(key.source);
             }
+            probe.sent = now;
             probe.due = (now + window.timeout(INITIAL_TIMEOUT)).min(probe.deadline);
             later.push((probe.due, key));
         }
