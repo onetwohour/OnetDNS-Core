@@ -17,6 +17,8 @@ rsa-test-sign = []
 fs-test-faults = []
 # 결정적 RNG 와 입력 변형기(fuzz)를 외부 크레이트 테스트에 노출한다.
 fuzz = []
+# 기한을 건 시험용 연결과 수락(test_sockets)을 외부 크레이트 테스트에 노출한다.
+test-sockets = []
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -282,6 +282,8 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::thread;
 
+    use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+
     #[test]
     fn dropping_dot_listener_joins_idle_handshake() {
         let listener = serve_dot(
@@ -367,7 +369,7 @@ mod tests {
         qtype: RecordType,
         client_cert: Option<&ClientCert>,
     ) -> Message {
-        let mut stream = TcpStream::connect(addr).unwrap();
+        let mut stream = deadline_connect(addr);
         let cfg = ClientConfig {
             server_name: "dns.test".into(),
             verify_name: false,
@@ -413,7 +415,7 @@ mod tests {
 
         let before = observe::count("dot", "connection");
 
-        let mut stream = TcpStream::connect(listener.addr()).unwrap();
+        let mut stream = deadline_connect(listener.addr());
         let cfg = ClientConfig {
             server_name: "dns.test".into(),
             verify_name: false,
@@ -472,7 +474,7 @@ mod tests {
         .unwrap();
         let before = observe::count("dot", "connection");
 
-        let mut stream = TcpStream::connect(listener.addr()).unwrap();
+        let mut stream = deadline_connect(listener.addr());
         let cfg = ClientConfig {
             server_name: "dns.test".into(),
             verify_name: false,
@@ -714,12 +716,11 @@ mod tests {
     fn close_notify_does_not_wait_for_a_full_send_buffer() {
         let tls = self_signed_tls();
         let handshake = TcpListener::bind("127.0.0.1:0").unwrap();
-        // Connected here, so a failed connect fails the test instead of leaving accept waiting.
-        let mut client_stream = TcpStream::connect(handshake.local_addr().unwrap()).unwrap();
+        let mut client_stream = deadline_connect(handshake.local_addr().unwrap());
         let client = thread::spawn(move || {
             client_handshake(&mut client_stream, &client_config()).expect("클라 핸드셰이크");
         });
-        let (mut stream, _) = handshake.accept().unwrap();
+        let mut stream = deadline_accept(&handshake);
         let mut conn = server_handshake(&mut stream, &tls).expect("서버 핸드셰이크");
         client.join().unwrap();
 

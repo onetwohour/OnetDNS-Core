@@ -573,8 +573,8 @@ mod tests {
     use super::*;
     use crate::frame::{FrameHeader, FRAME_HEADER_LEN};
     use crate::serve_doh;
-    use crate::testutil::{deadline_accept, deadline_connect};
     use crate::wire::read_frame;
+    use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
 

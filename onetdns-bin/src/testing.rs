@@ -300,18 +300,6 @@ pub(crate) fn wait_until(failure: &str, done: impl Fn() -> bool) {
     }
 }
 
-/// Accepts the connection the code under test opens. A client whose connect failed never comes,
-/// so after `WAIT` this fails instead of leaving the test, or a thread the test joins, waiting.
-pub(crate) fn accept(listener: &std::net::TcpListener) -> std::io::Result<TcpStream> {
-    if !onetdns_core::poll::readable(listener, WAIT)? {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "nothing connected",
-        ));
-    }
-    listener.accept().map(|(stream, _)| stream)
-}
-
 /// Four clients asking a server over UDP and TCP in turn until finished, each asking again as soon
 /// as it has an answer, so queries are in flight whenever the server changes hands. An answer is
 /// counted by the address it carries; a query that gets another address or none is described, so a

@@ -4,6 +4,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use p256::pkcs8::DecodePrivateKey;
 
 use crate::aead::Aead;
@@ -15,7 +16,7 @@ use crate::conn::testing::{
 };
 use crate::keyschedule::Hash;
 use crate::record::{ContentType, TlsRecord};
-use crate::testing::{deadline_accept, deadline_connect, insecure_test_client};
+use crate::testing::insecure_test_client;
 use crate::tls12;
 
 #[test]

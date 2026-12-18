@@ -602,6 +602,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    use onetdns_core::test_sockets::deadline_accept;
     use onetdns_core::{HttpsOrigin, SnapshotCell};
 
     use crate::api::audit::AuditLog;
@@ -610,9 +611,7 @@ mod tests {
     use crate::api::controls::Controls;
     use crate::api::failures::control_error_count;
     use crate::api::http::SECURE_SESSION_COOKIE;
-    use crate::api::testing::{
-        accept_before_deadline, proxied_policy, test_certificate, test_state, TEST_MAX_BODY,
-    };
+    use crate::api::testing::{proxied_policy, test_certificate, test_state, TEST_MAX_BODY};
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
     /// Stops a listener the way the server's job group does: sets the flag, then rings the bell.
@@ -845,7 +844,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let config = test_certificate();
         let server = std::thread::spawn(move || {
-            let (mut tcp, _) = accept_before_deadline(&listener).expect("accept");
+            let mut tcp = deadline_accept(&listener);
             tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let conn = onetdns_tls::server_handshake(&mut tcp, &config).expect("TLS 핸드셰이크");
             let mut tls = onetdns_tls::TlsStream::new(conn, tcp);

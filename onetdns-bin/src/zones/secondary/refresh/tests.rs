@@ -3,6 +3,8 @@ mod restart;
 mod wake;
 
 use super::*;
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+
 use crate::testing::tcp_udp_test_listeners;
 use crate::zones::secondary::admission::{XfrBufferBudget, SECONDARY_XFR_FRAME_OVERHEAD_BYTES};
 use crate::zones::secondary::axfr::build_axfr_query;
@@ -22,7 +24,7 @@ fn xfr_throttled_record_server(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let mut stream = crate::testing::accept(&listener).unwrap();
+        let mut stream = deadline_accept(&listener);
         let mut length = [0u8; 2];
         stream.read_exact(&mut length).unwrap();
         let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];
@@ -159,7 +161,7 @@ fn xfr_rcode_server(rcode: u16) -> (std::net::SocketAddr, std::thread::JoinHandl
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let mut stream = crate::testing::accept(&listener).unwrap();
+        let mut stream = deadline_accept(&listener);
         let mut length = [0u8; 2];
         stream.read_exact(&mut length).unwrap();
         let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];
@@ -186,7 +188,7 @@ fn prepared_xfr_io(
 ) -> (PreparedXfrIo, XfrBufferReservation) {
     use std::io::{Read, Write};
     let encoded = encode_xfr_request(query, None).unwrap();
-    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let mut stream = deadline_connect(address);
     stream.write_all(&encoded.framed_wire).unwrap();
     let mut length = [0u8; 2];
     stream.read_exact(&mut length).unwrap();
@@ -373,7 +375,7 @@ fn ixfr_notimp_primary(
             .unwrap();
 
         for _ in 0..2 {
-            let mut stream = crate::testing::accept(&listener).unwrap();
+            let mut stream = deadline_accept(&listener);
             let mut length = [0u8; 2];
             stream.read_exact(&mut length).unwrap();
             let mut query_wire = vec![0; u16::from_be_bytes(length) as usize];
@@ -433,7 +435,7 @@ fn stalls_after_first_frame_primary(
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
 
-        let mut stream = crate::testing::accept(&listener).unwrap();
+        let mut stream = deadline_accept(&listener);
         let mut length = [0u8; 2];
         stream.read_exact(&mut length).unwrap();
         let mut query_wire = vec![0; u16::from_be_bytes(length) as usize];
@@ -495,7 +497,7 @@ fn signed_secondary_xfr_primary(
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
 
-        let mut stream = crate::testing::accept(&listener).unwrap();
+        let mut stream = deadline_accept(&listener);
         let mut request_length = [0u8; 2];
         stream.read_exact(&mut request_length).unwrap();
         let mut request_wire = vec![0; u16::from_be_bytes(request_length) as usize];
@@ -908,7 +910,7 @@ fn secondary_xfr_admission_test_server(
         udp.send_to(&soa_response.try_encode().unwrap(), peer)
             .unwrap();
 
-        let mut stream = crate::testing::accept(&listener).unwrap();
+        let mut stream = deadline_accept(&listener);
         let mut length = [0u8; 2];
         stream.read_exact(&mut length).unwrap();
         let mut query_wire = vec![0; u16::from_be_bytes(length) as usize];

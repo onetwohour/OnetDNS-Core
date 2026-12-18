@@ -14,7 +14,7 @@ onetdns-core.workspace = true
 onetdns-tls.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["fuzz"] }
+onetdns-core = { workspace = true, features = ["fuzz", "test-sockets"] }
 onetdns-forward.workspace = true
 
 [lints]

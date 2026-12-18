@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::test_sockets::deadline_accept;
 
 use crate::zones::secondary::testing::{admitted_xfr, axfr_fetch, axfr_test_server, zone_entry};
 
@@ -108,7 +109,7 @@ fn a_connection_is_watched_for_its_next_step_until_its_deadline() {
         "바이트가 오기 전에는 전체 시간 제한에 깨어납니다"
     );
 
-    let _peer = crate::testing::accept(&listener).unwrap();
+    let _peer = deadline_accept(&listener);
     let limit = Instant::now() + Duration::from_secs(5);
     while interests(&admission) != [Interest::Read] {
         assert!(Instant::now() < limit, "질의를 보내지 못했습니다");
@@ -155,8 +156,7 @@ fn each_frame_is_charged_its_slot_as_well_as_its_message() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let peer = std::thread::spawn(move || -> std::io::Result<()> {
-        let mut stream = crate::testing::accept(&listener)?;
-        stream.set_read_timeout(Some(crate::testing::WAIT))?;
+        let mut stream = deadline_accept(&listener);
         let mut length = [0u8; 2];
         stream.read_exact(&mut length)?;
         stream.read_exact(&mut vec![0u8; u16::from_be_bytes(length).into()])?;

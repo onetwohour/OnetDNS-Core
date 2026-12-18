@@ -4,6 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use onetdns_core::test_sockets::deadline_accept;
+
 use crate::zones::secondary::admission::SecondaryXfrAdmission;
 use crate::zones::secondary::axfr::axfr_fetch_prepared;
 use crate::zones::secondary::xfr::PreparedXfrIo;
@@ -95,7 +97,7 @@ pub(super) fn axfr_test_server(
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
         let _ = (|| -> std::io::Result<()> {
-            let mut stream = crate::testing::accept(&listener)?;
+            let mut stream = deadline_accept(&listener);
             let mut length = [0u8; 2];
             stream.read_exact(&mut length)?;
             let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];

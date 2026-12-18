@@ -1096,6 +1096,9 @@ dependencies = [
 [[package]]
 name = "onetdns-http2"
 version = "0.1.7"
+dependencies = [
+ "onetdns-core",
+]
 
 [[package]]
 name = "onetdns-policy"

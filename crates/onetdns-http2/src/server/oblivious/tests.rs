@@ -3,13 +3,14 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::thread;
 
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+
 use crate::frame::{error_code, flags, frame_type};
 use crate::hpack::{self, Decoder};
 use crate::server::testing::{
     answer, barrier, h1_request, h2_connect, h2_exchange_on, open_stream, resets,
 };
 use crate::server::{serve_doh_h1_with_deadline_reset, serve_doh_with_deadline_reset};
-use crate::testutil::{deadline_accept, deadline_connect};
 use crate::wire::{read_frame, send_frame, strip_headers, strip_padding};
 use crate::{Fields, H2Error, ObliviousMedia};
 

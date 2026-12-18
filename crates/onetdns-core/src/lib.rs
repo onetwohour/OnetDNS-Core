@@ -45,6 +45,8 @@ pub mod system_log;
 pub mod talloc;
 /// TCP streams that honor an absolute deadline and a shutdown flag, and connects that do not block.
 pub mod tcp;
+#[cfg(any(test, feature = "test-sockets"))]
+pub mod test_sockets;
 /// UDP sockets that ICMP errors cannot break.
 pub mod udp;
 #[cfg(windows)]

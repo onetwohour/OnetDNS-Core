@@ -634,6 +634,8 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
 
+    use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+
     use crate::api::auth::{Role, UserCred};
     use crate::api::failures::control_error_count;
     use crate::api::route::status_code;
@@ -751,11 +753,10 @@ mod tests {
 
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let (stream, _) = listener.accept().expect("accept test connection");
-                handle_conn(stream, &st).expect("handle test request");
+                handle_conn(deadline_accept(&listener), &st).expect("handle test request");
             });
 
-            let mut client = TcpStream::connect(addr).expect("connect test client");
+            let mut client = deadline_connect(addr);
             let request = concat!(
                 "GET /v1/auth HTTP/1.1\r\n",
                 "Host: localhost\r\n",
@@ -912,7 +913,13 @@ mod tests {
             )
         };
         let signed_in = st.auth.idle_expiry_ms(&session).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Sessions are timed by a clock that moves in coarse ticks on Windows; a request within the
+        // tick of the sign-in could not move the idle time.
+        let millis = || onetdns_core::uptime().as_millis();
+        let read_at = millis();
+        while millis() == read_at {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
 
         let polled = exchange(&st, &get("/v1/stats", "X-OnetDNS-Background: 1\r\n"));
         assert!(polled.starts_with("HTTP/1.1 200"), "{polled}");

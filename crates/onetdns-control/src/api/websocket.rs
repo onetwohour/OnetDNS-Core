@@ -572,9 +572,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
     use onetdns_core::SecretString;
 
-    use crate::api::testing::{accept_before_deadline, handle_conn, handle_conn_until, test_state};
+    use crate::api::testing::{handle_conn, handle_conn_until, test_state};
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
     #[test]
@@ -616,10 +617,7 @@ mod tests {
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
                 for _ in 0..2 {
-                    let Ok((stream, _)) = accept_before_deadline(&listener) else {
-                        return;
-                    };
-                    match handle_conn(stream, &st) {
+                    match handle_conn(deadline_accept(&listener), &st) {
                         Ok(()) => {}
 
                         Err(e)
@@ -634,7 +632,7 @@ mod tests {
                 }
             });
 
-            let mut auth_client = TcpStream::connect(addr).expect("connect auth client");
+            let mut auth_client = deadline_connect(addr);
             let auth_request = concat!(
                 "GET /v1/auth HTTP/1.1\r\n",
                 "Host: localhost\r\n",
@@ -827,8 +825,7 @@ mod tests {
 
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let (stream, _) = accept_before_deadline(&listener).expect("accept websocket");
-                let _ = handle_conn(stream, &st);
+                let _ = handle_conn(deadline_accept(&listener), &st);
             });
             let mut ws = open_dashboard(addr);
             let hello = next_text_frame(&mut ws);
@@ -891,8 +888,7 @@ mod tests {
             let addr = listener.local_addr().expect("test listener address");
             std::thread::scope(|scope| {
                 let server = scope.spawn(|| {
-                    let (stream, _) = accept_before_deadline(&listener).expect("accept websocket");
-                    let _ = handle_conn_until(stream, &st, &end);
+                    let _ = handle_conn_until(deadline_accept(&listener), &st, &end);
                 });
                 let mut ws = open_dashboard(addr);
                 next_text_frame(&mut ws);

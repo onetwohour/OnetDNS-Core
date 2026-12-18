@@ -3,6 +3,8 @@ use std::io::Read;
 use std::net::TcpListener;
 use std::thread;
 
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+
 use crate::config::{ClientCert, ClientConfig};
 use crate::conn::client::{build_client_hello, client_handshake, validate_tls12_server_hello};
 use crate::conn::testing::{
@@ -10,7 +12,7 @@ use crate::conn::testing::{
 };
 use crate::kx::KeyExchange;
 use crate::record::{ContentType, TlsRecord, MAX_FRAGMENT};
-use crate::testing::{deadline_accept, deadline_connect, insecure_test_client};
+use crate::testing::insecure_test_client;
 use crate::tls12;
 
 #[test]

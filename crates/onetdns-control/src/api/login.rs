@@ -337,9 +337,10 @@ pub(super) fn handle_logout(
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
     use std::sync::Arc;
 
+    use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
     use onetdns_core::SnapshotCell;
 
     use crate::api::audit::AuditLog;
@@ -348,8 +349,8 @@ mod tests {
     use crate::api::controls::{Controls, FilterApply};
     use crate::api::route::route;
     use crate::api::testing::{
-        accept_before_deadline, call, exchange, handle_conn, hash_eventually, login_eventually,
-        proxied_policy, test_state, TEST_MAX_BODY,
+        call, exchange, handle_conn, hash_eventually, login_eventually, proxied_policy, test_state,
+        TEST_MAX_BODY,
     };
     use crate::metrics::{channel, PersistOpts, RecorderOpts};
 
@@ -381,11 +382,8 @@ mod tests {
             body.len()
         );
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let (stream, _) = accept_before_deadline(&listener).expect("accept setup request");
-                handle_conn(stream, st).unwrap();
-            });
-            let mut client = TcpStream::connect(addr).unwrap();
+            scope.spawn(|| handle_conn(deadline_accept(&listener), st).unwrap());
+            let mut client = deadline_connect(addr);
             client.write_all(request.as_bytes()).unwrap();
             client.shutdown(std::net::Shutdown::Write).unwrap();
             let mut response = String::new();

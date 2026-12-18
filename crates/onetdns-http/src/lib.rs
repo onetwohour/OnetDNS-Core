@@ -489,6 +489,8 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    use onetdns_core::test_sockets::deadline_accept;
+
     fn mock_server(response: &'static [u8]) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -519,7 +521,7 @@ mod tests {
         let addrs = [unreachable, listener.local_addr().unwrap()];
         let deadline = Instant::now() + Duration::from_secs(3);
         assert!(connect_first(&addrs, deadline, Duration::from_millis(300)).is_ok());
-        listener.accept().unwrap();
+        deadline_accept(&listener);
     }
 
     #[test]
@@ -527,7 +529,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = deadline_accept(&listener);
             let mut request = [0u8; 1024];
             let _ = stream.read(&mut request);
             for byte in b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello" {
@@ -557,7 +559,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = deadline_accept(&listener);
             let mut request = [0u8; 1024];
             let _ = stream.read(&mut request);
             let _ = stream.write_all(
@@ -699,7 +701,7 @@ h",
             let addr = listener.local_addr().unwrap();
             let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
             let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = deadline_accept(&listener);
                 let mut request = [0u8; 1024];
                 let _ = stream.read(&mut request);
                 stream.write_all(response).unwrap();

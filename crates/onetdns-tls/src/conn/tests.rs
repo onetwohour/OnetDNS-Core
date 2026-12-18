@@ -3,6 +3,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use p256::pkcs8::DecodePrivateKey;
 
 use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
@@ -10,7 +11,7 @@ use crate::conn::io::{EncReader, PlainHsReader, ALERT_USER_CANCELED};
 use crate::conn::testing::{
     client_handshake_force_tls12, encrypted_records, test_peer_crypto, test_tls13_connection, NoIo,
 };
-use crate::testing::{deadline_accept, deadline_connect, insecure_test_client, ml_dsa_44_cert};
+use crate::testing::{insecure_test_client, ml_dsa_44_cert};
 
 #[test]
 fn user_canceled_does_not_end_the_read() {

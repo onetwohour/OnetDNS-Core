@@ -3,6 +3,7 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use p256::pkcs8::DecodePrivateKey;
 
 use crate::config::{InsecureVerifier, ServerResumption};
@@ -11,7 +12,7 @@ use crate::conn::io::parse_exact_handshake;
 use crate::conn::server::server_handshake;
 use crate::conn::testing::{first_server_hello, withdraw_signature_scheme};
 use crate::kx::KeyExchange;
-use crate::testing::{deadline_accept, deadline_connect, insecure_test_client};
+use crate::testing::insecure_test_client;
 
 #[test]
 fn blocking_tls13_hrr_resumption_skips_certificate_flight() {

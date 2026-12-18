@@ -445,6 +445,8 @@ mod tests {
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use onetdns_core::test_sockets::deadline_accept;
+
     /// The endpoint name is never looked up through the operating system, which may be this
     /// server.
     #[test]
@@ -465,7 +467,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = deadline_accept(&listener);
             let mut conn = onetdns_tls::server_handshake(&mut stream, &server_config).unwrap();
             let request = conn.read_app(&mut stream).unwrap();
             let body = "{\"kvs\":[],\"count\":\"0\"}";

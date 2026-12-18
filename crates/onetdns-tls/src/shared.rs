@@ -142,7 +142,7 @@ mod tests {
     use crate::conn::{client_handshake, server_handshake};
     use std::net::{TcpListener, TcpStream};
 
-    use crate::testing::{deadline_accept, deadline_connect};
+    use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
     use std::time::Duration;
 
     #[derive(Clone)]

@@ -1,6 +1,8 @@
 use super::*;
 use std::time::Duration;
 
+use onetdns_core::test_sockets::deadline_accept;
+
 use crate::zones::secondary::admission::SecondaryXfrAdmission;
 use crate::zones::secondary::testing::admitted_xfr;
 
@@ -26,7 +28,7 @@ fn xfr_record_server(
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let mut stream = crate::testing::accept(&listener).unwrap();
+        let mut stream = deadline_accept(&listener);
         let mut length = [0u8; 2];
         stream.read_exact(&mut length).unwrap();
         let mut request_wire = vec![0u8; u16::from_be_bytes(length) as usize];

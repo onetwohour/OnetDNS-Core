@@ -416,6 +416,8 @@ mod tests {
     use std::net::TcpListener;
     use std::time::Duration;
 
+    use onetdns_core::test_sockets::deadline_accept;
+
     #[test]
     fn connect_request_sends_addresses_as_addresses_and_names_as_names() {
         assert_eq!(
@@ -488,7 +490,7 @@ mod tests {
     fn a_silent_proxy_times_out_at_the_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy = Socks5Proxy::new(listener.local_addr().unwrap());
-        let held = std::thread::spawn(move || listener.accept().map(|(stream, _)| stream));
+        let held = std::thread::spawn(move || deadline_accept(&listener));
         let started = Instant::now();
         let result = connect(
             &proxy,

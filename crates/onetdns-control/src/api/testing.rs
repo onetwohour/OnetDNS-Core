@@ -1,10 +1,11 @@
 //! Shared test fixtures: a state with fake controls, and helpers that send requests to it.
 
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use onetdns_core::{json, HttpsOrigin, MutexExt, SnapshotCell};
 
 use crate::api::admission::SharedTcp;
@@ -436,10 +437,9 @@ pub(super) fn raw_control_request(request: &[u8]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        handle_conn(stream, &st).unwrap();
+        handle_conn(deadline_accept(&listener), &st).unwrap();
     });
-    let mut client = TcpStream::connect(addr).unwrap();
+    let mut client = deadline_connect(addr);
     client.write_all(request).unwrap();
     client.shutdown(std::net::Shutdown::Write).unwrap();
     let mut response = String::new();
@@ -469,38 +469,6 @@ pub(super) fn test_certificate() -> Arc<onetdns_tls::ServerConfig> {
     )
 }
 
-/// If the test client dies on a failed assertion, no connection comes; without a deadline the
-/// test would hang instead of failing.
-pub(super) fn accept_before_deadline(
-    listener: &TcpListener,
-) -> std::io::Result<(TcpStream, SocketAddr)> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    listener.set_nonblocking(true)?;
-    loop {
-        match listener.accept() {
-            Ok(pair) => {
-                listener.set_nonblocking(false)?;
-                pair.0.set_nonblocking(false)?;
-                return Ok(pair);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    listener.set_nonblocking(false)?;
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "테스트 연결을 기다리다 데드라인을 넘겼습니다",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => {
-                listener.set_nonblocking(false)?;
-                return Err(error);
-            }
-        }
-    }
-}
-
 /// Trusts 127.0.0.1 as the proxy and serves https://admin.example.com.
 pub(super) fn proxied_policy() -> ProxyPolicy {
     ProxyPolicy {
@@ -519,11 +487,8 @@ pub(super) fn exchange_bytes(st: &AppState, request: &str) -> Vec<u8> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let (stream, _) = accept_before_deadline(&listener).expect("accept request");
-            handle_conn(stream, st).unwrap();
-        });
-        let mut client = TcpStream::connect(addr).unwrap();
+        scope.spawn(|| handle_conn(deadline_accept(&listener), st).unwrap());
+        let mut client = deadline_connect(addr);
         client.write_all(request.as_bytes()).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut response = Vec::new();

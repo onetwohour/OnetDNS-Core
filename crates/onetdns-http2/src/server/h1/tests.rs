@@ -2,8 +2,9 @@ use super::*;
 use std::net::TcpListener;
 use std::thread;
 
+use onetdns_core::test_sockets::deadline_accept;
+
 use crate::server::testing::{answer, base64url_encode, h1_request};
-use crate::testutil::deadline_accept;
 
 fn run_h1(get: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

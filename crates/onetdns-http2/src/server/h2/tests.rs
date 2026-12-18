@@ -2,6 +2,8 @@ use super::*;
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
+use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
+
 use crate::frame;
 use crate::hpack;
 use crate::server::testing::{
@@ -9,7 +11,6 @@ use crate::server::testing::{
     h2_connect, h2_connect_with, h2_exchange_on, open_stream, resets, response_headers,
     spawn_shared,
 };
-use crate::testutil::{deadline_accept, deadline_connect};
 use crate::wire::read_frame;
 
 fn h2_client_doh(addr: std::net::SocketAddr, dns_query: &[u8], use_get: bool) -> Vec<u8> {

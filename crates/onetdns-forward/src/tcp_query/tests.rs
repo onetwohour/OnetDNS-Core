@@ -3,6 +3,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_sockets::deadline_accept;
 use onetdns_proto::{Message, Name, RecordType};
 
 use crate::tcp_query::tcp_exchange;
@@ -60,7 +61,7 @@ fn tcp_slow_drip_cannot_extend_query_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let mut stream = deadline_accept(&listener);
         let mut len = [0u8; 2];
         stream.read_exact(&mut len).unwrap();
         let mut wire = vec![0; u16::from_be_bytes(len) as usize];
