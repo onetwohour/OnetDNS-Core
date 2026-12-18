@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use onetdns_core::fs::read_text_limited;
-use onetdns_core::mac::{parse_mac, MacText};
+use onetdns_core::mac::MacText;
 use onetdns_core::{MutexExt, SnapshotCell};
+
+mod neighbors;
 
 const MAX_VENDOR_DB_FILE: u64 = 16 * 1024 * 1024;
 const MAX_VENDOR_ENTRIES: usize = 200_000;
-/// Bounds memory on large networks.
-const MAX_NEIGHBORS: usize = 65_536;
+const REFRESH_SECS: u64 = 30;
 
 /// The process keeps one (`ServeShared`), so a generation that restarts keeps the table and its
 /// thread.
@@ -78,10 +79,11 @@ impl NeighborCache {
         if wanted {
             let mut refresh = self.refresh.lock_recover();
             if matches!(*refresh, Refresh::Idle) {
-                *refresh = Refresh::Running(self.spawn_refresh(30)?);
+                *refresh = Refresh::Running(self.spawn_refresh()?);
                 onetdns_core::info!(
                     event = "mac.neighbor_scan_started",
-                    "Started identifying devices by MAC address from the neighbor table (every 30 seconds)"
+                    interval_secs = REFRESH_SECS,
+                    "Started identifying devices by MAC address from the neighbor table"
                 );
             }
         }
@@ -90,31 +92,46 @@ impl NeighborCache {
     }
 
     /// The thread does not hold the cache, so dropping the cache can stop and join it.
-    fn spawn_refresh(&self, interval_secs: u64) -> std::io::Result<JoinHandle<()>> {
+    fn spawn_refresh(&self) -> std::io::Result<JoinHandle<()>> {
         let (map, stop) = (Arc::clone(&self.map), Arc::clone(&self.stop));
         let mut healthy = true;
         std::thread::Builder::new()
             .name("neighbor-cache-refresh".into())
             .spawn(move || loop {
-                match read_neighbors() {
-                    Ok(m) => {
-                        if !healthy {
-                            healthy = true;
-                            onetdns_core::info!(event = "mac.neighbors_recovered", entries = m.len(), "Reading the neighbor table again; devices are named by MAC address again");
-                        }
-                        map.store(Arc::new(m));
-                    }
-                    Err(e) => {
-                        if healthy {
-                            healthy = false;
-                            onetdns_core::warn!(event = "mac.neighbors_read_failed", error = %e, "Could not read the neighbor table; rules that name devices by MAC address match nothing until it can be read");
-                        }
-                    }
-                }
-                if crate::threads::sleep_or_shutdown(interval_secs, &stop) {
+                store(&map, &mut healthy, neighbors::read());
+                if crate::threads::sleep_or_shutdown(REFRESH_SECS, &stop) {
                     break;
                 }
             })
+    }
+}
+
+/// A failed read empties the table: an address may have passed to another device since the last
+/// read that worked.
+fn store(
+    map: &SnapshotCell<HashMap<IpAddr, MacText>>,
+    healthy: &mut bool,
+    read: std::io::Result<HashMap<IpAddr, MacText>>,
+) {
+    match read {
+        Ok(neighbors) => {
+            if !*healthy {
+                *healthy = true;
+                onetdns_core::info!(
+                    event = "mac.neighbors_recovered",
+                    entries = neighbors.len(),
+                    "Reading the neighbor table again; devices are named by MAC address again"
+                );
+            }
+            map.store(Arc::new(neighbors));
+        }
+        Err(error) => {
+            if *healthy {
+                *healthy = false;
+                map.store(Arc::new(HashMap::new()));
+                onetdns_core::warn!(event = "mac.neighbors_read_failed", %error, "Could not read the neighbor table; rules that name devices by MAC address match nothing until it can be read");
+            }
+        }
     }
 }
 
@@ -243,82 +260,6 @@ fn parse_oui_line(line: &str) -> Option<(u32, String)> {
     Some((oui, name.to_string()))
 }
 
-fn read_neighbors() -> std::io::Result<HashMap<IpAddr, MacText>> {
-    #[cfg(windows)]
-    {
-        read_arp_a()
-    }
-    #[cfg(not(windows))]
-    {
-        read_proc_arp()
-    }
-}
-
-#[cfg(windows)]
-fn read_arp_a() -> std::io::Result<HashMap<IpAddr, MacText>> {
-    use std::os::windows::process::CommandExt;
-
-    /// No console window when running as a service.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Some(exe) = super::net::resolve_tool("arp") else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "Could not find the arp command",
-        ));
-    };
-    let mut command = std::process::Command::new(exe);
-    command.arg("-a").creation_flags(CREATE_NO_WINDOW);
-    super::net::harden_child_env(&mut command);
-    let output = command.output()?;
-    Ok(arp_a_neighbors(&String::from_utf8_lossy(&output.stdout)))
-}
-
-/// Interface headers and column titles do not parse as an address pair and are skipped.
-#[cfg(any(windows, test))]
-fn arp_a_neighbors(text: &str) -> HashMap<IpAddr, MacText> {
-    let mut out = HashMap::new();
-    for line in text.lines() {
-        let mut toks = line.split_whitespace();
-        let (Some(ip), Some(mac)) = (toks.next(), toks.next()) else {
-            continue;
-        };
-        if let (Ok(ip), Some(mac)) = (ip.parse::<IpAddr>(), parse_mac(mac)) {
-            out.insert(ip, MacText::new(mac));
-            if out.len() >= MAX_NEIGHBORS {
-                break;
-            }
-        }
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn read_proc_arp() -> std::io::Result<HashMap<IpAddr, MacText>> {
-    let text = read_text_limited(Path::new("/proc/net/arp"), 8 * 1024 * 1024)?;
-    Ok(proc_arp_neighbors(&text))
-}
-
-/// An incomplete entry shows an all-zero address.
-#[cfg(any(not(windows), test))]
-fn proc_arp_neighbors(text: &str) -> HashMap<IpAddr, MacText> {
-    let mut out = HashMap::new();
-    for line in text.lines().skip(1) {
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        if toks.len() < 4 {
-            continue;
-        }
-        if let (Ok(ip), Some(mac)) = (toks[0].parse::<IpAddr>(), parse_mac(toks[3])) {
-            if mac != [0; 6] {
-                out.insert(ip, MacText::new(mac));
-                if out.len() >= MAX_NEIGHBORS {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,40 +327,30 @@ mod tests {
         );
     }
 
-    fn texts(neighbors: HashMap<IpAddr, MacText>) -> Vec<String> {
-        let mut texts: Vec<_> = neighbors
-            .into_iter()
-            .map(|(ip, mac)| format!("{ip} {mac}"))
-            .collect();
-        texts.sort();
-        texts
+    #[test]
+    fn a_failed_read_names_no_device_until_a_read_works() {
+        let map = SnapshotCell::from_pointee(HashMap::new());
+        let mut healthy = true;
+        let device: IpAddr = "192.168.1.5".parse().unwrap();
+        let mac = MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        store(&map, &mut healthy, Ok(HashMap::from([(device, mac)])));
+        assert_eq!(map.load().get(&device), Some(&mac));
+        store(&map, &mut healthy, Err(std::io::Error::other("읽기 실패")));
+        assert!(
+            map.load().is_empty(),
+            "읽지 못했는데 지난 표로 기기를 가렸다"
+        );
+        store(&map, &mut healthy, Ok(HashMap::from([(device, mac)])));
+        assert_eq!(
+            map.load().get(&device),
+            Some(&mac),
+            "다시 읽은 표를 써야 한다"
+        );
     }
 
     #[test]
-    fn neighbor_tables_give_six_byte_addresses_in_one_spelling() {
-        let windows = "\r\n\
-                       Interface: 192.168.1.10 --- 0x5\r\n\
-                       Internet Address      Physical Address      Type\r\n\
-                       192.168.1.1           AA-BB-CC-DD-EE-0F     dynamic\r\n\
-                       192.168.1.255         ff-ff-ff-ff-ff-ff     static\r\n";
-        assert_eq!(
-            texts(arp_a_neighbors(windows)),
-            [
-                "192.168.1.1 aa:bb:cc:dd:ee:0f",
-                "192.168.1.255 ff:ff:ff:ff:ff:ff"
-            ],
-            "arp -a 의 주소는 소문자와 콜론으로 읽고, 헤더 줄은 건너뛰어야 합니다"
-        );
-
-        let linux = "IP address   HW type   Flags   HW address          Mask   Device\n\
-                     192.168.1.1  0x1       0x2     aa:bb:cc:dd:ee:0f   *      eth0\n\
-                     192.168.1.2  0x1       0x0     00:00:00:00:00:00   *      eth0\n\
-                     10.0.0.3     0x20      0x2     80:00:02:08:fe:80:00:00:00:00:00:00:00:02:c9:03:00:0e:7a:41   *   ib0\n";
-        assert_eq!(
-            texts(proc_arp_neighbors(linux)),
-            ["192.168.1.1 aa:bb:cc:dd:ee:0f"],
-            "불완전한 항목과 6바이트가 아닌 하드웨어 주소는 건너뛰어야 합니다"
-        );
+    fn the_system_table_reads() {
+        neighbors::read().expect("이 시스템의 이웃 표를 읽지 못했다");
     }
 
     #[test]
