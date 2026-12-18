@@ -13,14 +13,12 @@ use std::time::SystemTime;
 
 use onetdns_control::Recorder;
 use onetdns_core::{
-    AccessControl, BlockResponse, BoundedMap, ClientIndex, ClientInfo, FilterVerdict, IpNet,
-    RateLimiter, RewriteTarget, SnapshotCell,
+    AccessControl, BoundedMap, ClientIndex, ClientInfo, FilterVerdict, IpNet, RateLimiter,
+    SnapshotCell,
 };
 use onetdns_filter::{BlockEngine, SharedFilter};
 use onetdns_forward::Forwarder;
-use onetdns_proto::{
-    Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
-};
+use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
 use onetdns_recurse::{NsContext, Recursor};
 use onetdns_security::CookieKeeper;
 
@@ -37,7 +35,7 @@ mod views;
 
 pub(crate) use authority::{NotifyKick, NotifySources, UpdateRule, ZoneJournal};
 pub(crate) use query::RelayAdmission;
-use response::{answer_ips, block_resp, records_resp};
+use response::{answer_ips, records_resp};
 pub(crate) use response::{
     block_rcode, error_resp, local_only_negative_response, rcode_str, rdata_brief,
 };
@@ -475,9 +473,23 @@ pub enum ResolveFailure {
     Permanent(Option<u16>),
 }
 
+#[derive(Clone)]
 pub enum ResolveOutcome {
     Response(Message),
+    /// An answer whose resolution met a name server an RPZ rule names, with that rule. Only the
+    /// response policy, which knows the client, may hand the answer out without applying the rule.
+    NsRule(Message, FilterVerdict),
     Failure(ResolveFailure),
+}
+
+impl ResolveOutcome {
+    /// Changes the answer, keeping the rule that came with it.
+    pub fn map_answer(mut self, change: impl FnOnce(&mut Message)) -> Self {
+        if let Self::Response(answer) | Self::NsRule(answer, _) = &mut self {
+            change(answer);
+        }
+        self
+    }
 }
 
 /// One slot in the resolution chain.
@@ -670,10 +682,7 @@ pub enum NativeBackend {
 
 impl Resolver for NativeBackend {
     fn resolve(&self, request: &Message) -> Option<Message> {
-        match self.resolve_outcome(request) {
-            ResolveOutcome::Response(response) => Some(response),
-            ResolveOutcome::Failure(_) => None,
-        }
+        crate::resolver::layers::outcome_to_option(self.resolve_outcome(request))
     }
 
     /// When forwarding, clears AD: this server must not pass on as validated what it did not
@@ -716,50 +725,26 @@ impl Resolver for NativeBackend {
                         return ResolveOutcome::Failure(recurse_failure(error, &q.name));
                     }
                 };
-
-                if let Some(filter) = ns_rpz {
-                    if let Some(verdict) =
-                        ns_rpz_verdict(&filter.load(), &q.name, &ns, &message.answers)
-                    {
-                        match verdict {
-                            FilterVerdict::Allow => {}
-                            FilterVerdict::Block(block) => {
-                                return ResolveOutcome::Response(block_resp(
-                                    request,
-                                    &q.name,
-                                    q.qtype,
-                                    block,
-                                    block_ttl.load(Ordering::Acquire),
-                                ));
-                            }
-                            FilterVerdict::Drop => {
-                                // RPZ triggers never produce a drop: the chain cannot withhold a
-                                // response, so such a verdict answers NXDOMAIN like rpz-drop.
-                                return ResolveOutcome::Response(block_resp(
-                                    request,
-                                    &q.name,
-                                    q.qtype,
-                                    BlockResponse::NxDomain,
-                                    block_ttl.load(Ordering::Acquire),
-                                ));
-                            }
-                            FilterVerdict::Rewrite(target) => {
-                                return ResolveOutcome::Response(ns_rpz_rewrite(
-                                    request,
-                                    &q.name,
-                                    q.qtype,
-                                    &target,
-                                    local_ttl.load(Ordering::Acquire),
-                                ));
-                            }
-                        }
-                    }
-                }
                 message.header.id = request.header.id;
                 message.questions = request.questions.clone();
                 strip_dnssec_unless_requested(request, &mut message);
                 normalize_response_ttls(&mut message);
-                ResolveOutcome::Response(message)
+                let Some(rule) = ns_rpz.as_ref().and_then(|filter| {
+                    ns_rpz_verdict(&filter.load(), &q.name, &ns, &message.answers)
+                }) else {
+                    return ResolveOutcome::Response(message);
+                };
+                // The rule holds for the filter of this moment, so the answer lives no longer
+                // than the response the rule makes.
+                let ttl = match rule {
+                    FilterVerdict::Rewrite(_) => local_ttl,
+                    _ => block_ttl,
+                };
+                crate::resolver::layers::cap_message_ttls(
+                    &mut message,
+                    ttl.load(Ordering::Acquire),
+                );
+                ResolveOutcome::NsRule(message, rule)
             }
         }
     }
@@ -814,43 +799,18 @@ pub(crate) fn strip_dnssec_unless_requested(request: &Message, response: &mut Me
     response.additionals.retain(keep);
 }
 
-/// The nameserver rule that decides the answer. A rule on an answer address outranks it and is
-/// left to the response policy. Below the response cache the client is unknown, so neither a
-/// trigger on the client's address nor the client's disabled filtering can outrank it.
+/// The nameserver rule that changes the answer, unless a rule that outranks it for every client
+/// matches: one on the query name or on an answer address. Below the response cache the client is
+/// unknown, so the response policy decides whether the rule applies to it.
 fn ns_rpz_verdict(
     engine: &BlockEngine,
     qname: &ApName,
     ns: &NsContext,
     answers: &[ApRecord],
 ) -> Option<FilterVerdict> {
-    engine.rpz_ns_verdict(qname, &ns.names, &ns.ips, answer_ips(answers))
-}
-
-/// Rewrites the answer when a name server in it is blocked.
-fn ns_rpz_rewrite(
-    request: &Message,
-    qname: &ApName,
-    qtype: ApRt,
-    target: &RewriteTarget,
-    ttl: u32,
-) -> Message {
-    match target {
-        RewriteTarget::Records(rdatas) => {
-            let recs: Vec<ApRecord> = rdatas
-                .iter()
-                .filter(|rd| rd.record_type() == qtype)
-                .map(|rd| ApRecord::new(qname.clone(), ttl, rd.clone()))
-                .collect();
-            records_resp(request, recs)
-        }
-        RewriteTarget::Cname(target) => match target.for_query(qname) {
-            Some(alias) => {
-                let cname = ApRecord::new(qname.clone(), ttl, ApRData::Cname(alias));
-                records_resp(request, vec![cname])
-            }
-            None => error_resp(request, onetdns_proto::ResponseCode::YXDomain),
-        },
-    }
+    engine
+        .rpz_ns_verdict(qname, &ns.names, &ns.ips, answer_ips(answers))
+        .filter(|verdict| !matches!(verdict, FilterVerdict::Allow))
 }
 
 /// Whether the value does anything.
@@ -1286,10 +1246,7 @@ impl NativeServer {
     }
 
     fn resolve_message_for(&self, request: &Message, client: &ClientInfo) -> Option<Message> {
-        match self.resolve_for(request, client) {
-            ResolveOutcome::Response(response) => Some(response),
-            ResolveOutcome::Failure(_) => None,
-        }
+        crate::resolver::layers::outcome_to_option(self.resolve_for(request, client))
     }
 
     /// Recorded in the query log.

@@ -190,7 +190,8 @@ impl Resolver for PrefetchLayer {
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         let resp = match self.inner.resolve_outcome(req) {
             ResolveOutcome::Response(resp) => resp,
-            failure => return failure,
+            // The refresher stores answers without a name server rule only.
+            outcome @ (ResolveOutcome::NsRule(..) | ResolveOutcome::Failure(_)) => return outcome,
         };
         if resp.header.rcode == ResponseCode::NoError.0
             && !resp.answers.is_empty()

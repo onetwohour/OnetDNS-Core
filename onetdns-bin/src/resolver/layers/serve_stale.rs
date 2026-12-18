@@ -247,6 +247,29 @@ impl ServeStaleLayer {
         store.lock(key.as_slice()).put_weighted(key, entry, bytes);
     }
 
+    /// Keeps what a resolution brought. An answer with a name server rule removes the entry: a
+    /// stale answer served in its place would skip the rule.
+    fn settle_shared(
+        store: &StaleStore,
+        max_stale: Duration,
+        min_ttl: u32,
+        max_ttl: u32,
+        request: &Message,
+        key: StaleKey,
+        outcome: &ResolveOutcome,
+    ) {
+        match outcome {
+            ResolveOutcome::Response(answer) => {
+                Self::store_answer_shared(store, max_stale, min_ttl, max_ttl, request, key, answer);
+            }
+            ResolveOutcome::NsRule(..) => {
+                store.lock(key.as_slice()).pop(key.as_slice());
+            }
+            ResolveOutcome::Failure(_) => {}
+        }
+    }
+
+    #[cfg(test)]
     fn store_answer(&self, request: &Message, key: StaleKey, answer: &Message) {
         Self::store_answer_shared(
             &self.store,
@@ -256,6 +279,18 @@ impl ServeStaleLayer {
             request,
             key,
             answer,
+        );
+    }
+
+    fn settle(&self, request: &Message, key: StaleKey, outcome: &ResolveOutcome) {
+        Self::settle_shared(
+            &self.store,
+            self.max_stale,
+            self.min_ttl,
+            self.max_ttl,
+            request,
+            key,
+            outcome,
         );
     }
 
@@ -385,20 +420,19 @@ impl ServeStaleLayer {
             {
                 return;
             }
-            if let Some(answer) = inner.resolve(&request) {
-                if !stop.load(std::sync::atomic::Ordering::Relaxed)
-                    && !shutdown.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    Self::store_answer_shared(
-                        &store,
-                        max_stale,
-                        min_ttl,
-                        max_ttl,
-                        &request,
-                        key.clone(),
-                        &answer,
-                    );
-                }
+            let outcome = inner.resolve_outcome(&request);
+            if !stop.load(std::sync::atomic::Ordering::Relaxed)
+                && !shutdown.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Self::settle_shared(
+                    &store,
+                    max_stale,
+                    min_ttl,
+                    max_ttl,
+                    &request,
+                    key.clone(),
+                    &outcome,
+                );
             }
         });
         if !submitted {
@@ -407,12 +441,13 @@ impl ServeStaleLayer {
     }
 
     /// Asks the inner layer with a deadline, so the cached answer can go out first once it passes.
+    /// None when no answer came in time.
     fn resolve_with_timeout(
         &self,
         request: &Message,
         key: &StaleKey,
         timeout: Duration,
-    ) -> Option<Option<Message>> {
+    ) -> Option<ResolveOutcome> {
         if !self.begin_refresh(key) {
             return None;
         }
@@ -440,31 +475,28 @@ impl ServeStaleLayer {
             {
                 return;
             }
-            let result = inner.resolve(&request_owned);
+            let outcome = inner.resolve_outcome(&request_owned);
             if !stop.load(std::sync::atomic::Ordering::Relaxed)
                 && !shutdown.load(std::sync::atomic::Ordering::Relaxed)
             {
-                if let Some(answer) = &result {
-                    Self::store_answer_shared(
-                        &store,
-                        max_stale,
-                        min_ttl,
-                        max_ttl,
-                        &request_owned,
-                        key_owned.clone(),
-                        answer,
-                    );
-                }
+                Self::settle_shared(
+                    &store,
+                    max_stale,
+                    min_ttl,
+                    max_ttl,
+                    &request_owned,
+                    key_owned.clone(),
+                    &outcome,
+                );
             }
-            let _ = tx.send(result);
+            let _ = tx.send(outcome);
         }) {
             stale_refresh_not_submitted();
-            return Some(None);
+            return None;
         }
         match rx.recv_timeout(timeout) {
-            Ok(result) => Some(result),
-            Err(mpsc::RecvTimeoutError::Timeout) => Some(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(None),
+            Ok(ResolveOutcome::Failure(_)) | Err(_) => None,
+            Ok(outcome) => Some(outcome),
         }
     }
 }
@@ -507,13 +539,11 @@ impl Resolver for ServeStaleLayer {
 
         if let (Some(entry), Some(timeout)) = (&cached, self.client_timeout) {
             if entry.stale_until > now {
-                match self.resolve_with_timeout(request, &key, timeout) {
-                    Some(Some(answer)) => return ResolveOutcome::Response(answer),
-                    Some(None) | None => {
-                        self.extend_stale_if_configured(key.as_slice());
-                        return ResolveOutcome::Response(self.build_stale(request, entry));
-                    }
+                if let Some(outcome) = self.resolve_with_timeout(request, &key, timeout) {
+                    return outcome;
                 }
+                self.extend_stale_if_configured(key.as_slice());
+                return ResolveOutcome::Response(self.build_stale(request, entry));
             }
         }
 
@@ -526,18 +556,20 @@ impl Resolver for ServeStaleLayer {
                     ResolveOutcome::Response(answer)
                 }
             }
-            ResolveOutcome::Response(answer) => {
-                self.store_answer(request, key, &answer);
-                ResolveOutcome::Response(answer)
+            outcome @ (ResolveOutcome::Response(_) | ResolveOutcome::NsRule(..)) => {
+                self.settle(request, key, &outcome);
+                outcome
             }
 
-            failure => match cached.filter(|entry| entry.stale_until > Uptime::now()) {
-                Some(entry) => {
-                    self.extend_stale_if_configured(key.as_slice());
-                    ResolveOutcome::Response(self.build_stale(request, &entry))
+            failure @ ResolveOutcome::Failure(_) => {
+                match cached.filter(|entry| entry.stale_until > Uptime::now()) {
+                    Some(entry) => {
+                        self.extend_stale_if_configured(key.as_slice());
+                        ResolveOutcome::Response(self.build_stale(request, &entry))
+                    }
+                    None => failure,
                 }
-                None => failure,
-            },
+            }
         }
     }
 }
@@ -551,7 +583,7 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
-    use onetdns_core::MutexExt;
+    use onetdns_core::{FilterVerdict, MutexExt};
     use onetdns_proto::{ede_code, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
     use crate::cache::MAX_CACHED_REQUEST_WIRE;
@@ -1276,5 +1308,87 @@ mod tests {
         assert!(layer.resolve(&request).is_some());
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
         assert_eq!(stored(&layer), 0);
+    }
+
+    /// Hands up its answer with the rule of a name server it met.
+    struct Ruled;
+
+    impl Resolver for Ruled {
+        fn resolve(&self, _req: &Message) -> Option<Message> {
+            None
+        }
+
+        fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
+            let q = req.questions.first().unwrap();
+            let answer = Record::new(q.name.clone(), 300, RData::A(Ipv4Addr::new(192, 0, 2, 80)));
+            let response = answer_message(req.header.id, q.name.clone(), q.qtype, vec![answer]);
+            ResolveOutcome::NsRule(response, FilterVerdict::Drop)
+        }
+    }
+
+    #[test]
+    /// The stale answer came before the rule; served in place of the new answer, it would skip
+    /// the rule.
+    fn an_answer_with_a_nameserver_rule_removes_the_stale_answer_and_is_not_kept() {
+        for (client_timeout, stale_first) in [
+            (None, false),
+            (Some(Duration::from_secs(5)), false),
+            (None, true),
+        ] {
+            let layer = ServeStaleLayer::new(
+                Arc::new(Ruled),
+                Duration::from_secs(3600),
+                16,
+                0,
+                86_400,
+                30,
+                false,
+                client_timeout,
+                stale_first,
+            );
+            let request = query("ruled.example", RecordType::A);
+            let now = Uptime::now();
+            let entry = StaleEntry {
+                response: Arc::new(answer_message(
+                    1,
+                    request.questions[0].name.clone(),
+                    RecordType::A,
+                    vec![Record::new(
+                        request.questions[0].name.clone(),
+                        300,
+                        RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+                    )],
+                )),
+                inserted: now,
+                fresh_until: now,
+                stale_until: now + Duration::from_secs(60),
+                original_ttl: Duration::from_secs(300),
+            };
+            let bytes = key(&request).as_slice().len() + entry.footprint();
+            layer
+                .store
+                .lock(key(&request).as_slice())
+                .put_weighted(key(&request), entry, bytes);
+
+            let outcome = layer.resolve_outcome(&request);
+            let case = format!("client_timeout={client_timeout:?}, stale_first={stale_first}");
+            if stale_first {
+                assert!(matches!(outcome, ResolveOutcome::Response(_)), "{case}");
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while stored(&layer) != 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            } else {
+                assert!(
+                    matches!(outcome, ResolveOutcome::NsRule(..)),
+                    "{case}: 규칙이 붙은 답은 오래된 답 대신 그대로 올라가야 합니다"
+                );
+            }
+            assert_eq!(
+                stored(&layer),
+                0,
+                "{case}: 규칙을 만난 이름의 오래된 답은 지우고 새 답도 두지 않아야 합니다"
+            );
+        }
     }
 }

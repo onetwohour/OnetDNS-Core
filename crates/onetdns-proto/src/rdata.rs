@@ -389,7 +389,7 @@ impl RData {
 
     /// What its allocations take from the heap. Character strings cost their `Vec` header each,
     /// which a TXT record of empty strings has many of.
-    fn heap_bytes(&self) -> usize {
+    pub fn heap_bytes(&self) -> usize {
         use crate::heap_block as block;
         use std::mem::size_of;
         fn blocks(sizes: impl Iterator<Item = usize>) -> usize {

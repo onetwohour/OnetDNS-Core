@@ -47,10 +47,7 @@ struct StaticFirst {
 
 impl Resolver for StaticFirst {
     fn resolve(&self, request: &Message) -> Option<Message> {
-        match self.resolve_outcome(request) {
-            ResolveOutcome::Response(response) => Some(response),
-            ResolveOutcome::Failure(_) => None,
-        }
+        crate::resolver::layers::outcome_to_option(self.resolve_outcome(request))
     }
 
     fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
@@ -217,6 +214,203 @@ fn a_nameserver_rule_yields_to_rules_on_the_query_name_and_answer() {
     ));
 }
 
+/// Hands up answers as the recursive backend does when `rule` names a name server it met: 192.0.2.81
+/// for passthru.example, 192.0.2.80 for the rest. Names under garden.example come without the rule,
+/// and so do the empty answers to AAAA queries.
+struct NsRuled {
+    rule: FilterVerdict,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Resolver for NsRuled {
+    fn resolve(&self, _request: &Message) -> Option<Message> {
+        None
+    }
+
+    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut response = base_response(request);
+        let question = request.questions.first().unwrap();
+        if question.qtype == RecordType::AAAA {
+            return ResolveOutcome::Response(response);
+        }
+        let name = question.name.clone();
+        let last = if name.eq_ignore_case(&ApName::from_str("passthru.example").unwrap()) {
+            81
+        } else {
+            80
+        };
+        let garden = name.ends_with_ignore_case(&ApName::from_str("garden.example").unwrap());
+        response.answers.push(ApRecord::new(
+            name,
+            300,
+            ApRData::A(Ipv4Addr::new(192, 0, 2, last)),
+        ));
+        if garden {
+            return ResolveOutcome::Response(response);
+        }
+        ResolveOutcome::NsRule(response, self.rule.clone())
+    }
+}
+
+/// `NsRuled` behind the response cache. RPZ exempts 192.0.2.9 by its address and passes the answer
+/// address 192.0.2.81; filtering is off for 192.0.2.10.
+fn ns_ruled_server(rule: FilterVerdict) -> (NativeServer, Arc<NsRuled>) {
+    let mut parts = onetdns_filter::EngineParts::default();
+    onetdns_filter::parse_rpz_text(
+        "ns.evil.example.rpz-nsdname CNAME .\n\
+         32.9.2.0.192.rpz-client-ip CNAME rpz-passthru.\n\
+         32.81.2.0.192.rpz-ip CNAME rpz-passthru.\n",
+        &mut parts,
+    );
+    let engine =
+        onetdns_filter::BlockEngine::new(parts, BlockResponse::NxDomain).with_clients(vec![
+            onetdns_filter::ClientPolicy::with_options(
+                vec!["192.0.2.10/32".parse().unwrap()],
+                vec![],
+                vec![],
+                &[],
+                &[],
+                true,
+                None,
+            ),
+        ]);
+    let backend = Arc::new(NsRuled {
+        rule,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let layer = crate::cache::CacheLayer::new(backend.clone(), 64, 1, 0, 86_400, 0, 86_400);
+    let server = NativeServer::new(
+        shared_filter(SnapshotCell::from_pointee(engine)),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(layer),
+        60,
+    )
+    .with_features(recursive());
+    (server, backend)
+}
+
+fn ctx_from(ip: &str) -> RequestCtx<'static> {
+    RequestCtx {
+        src: SocketAddr::new(ip.parse().unwrap(), 5555),
+        ..ctx()
+    }
+}
+
+#[test]
+/// Whichever client's query filled the cache, the rule reaches only the clients it applies to, and
+/// the name is resolved once.
+fn a_nameserver_rule_applies_per_client_whoever_filled_the_cache() {
+    let (server, backend) = ns_ruled_server(FilterVerdict::Block(BlockResponse::NxDomain));
+    let exempt = ctx_from("192.0.2.9");
+    let unfiltered = ctx_from("192.0.2.10");
+    let other = ctx();
+    for (name, clients) in [
+        (
+            "exempt-first.example",
+            [(&exempt, true), (&other, false), (&unfiltered, true)],
+        ),
+        (
+            "other-first.example",
+            [(&other, false), (&exempt, true), (&unfiltered, true)],
+        ),
+        (
+            "passthru.example",
+            [(&other, true), (&exempt, true), (&unfiltered, true)],
+        ),
+    ] {
+        for (client, answered) in clients {
+            let response = server.handle(&q(name), client).unwrap();
+            if answered {
+                assert!(
+                    response.header.rcode == ResponseCode::NoError.0 && response.answers.len() == 1,
+                    "{name}: {} 는 규칙에서 빠져 답을 받아야 합니다: {response:?}",
+                    client.src
+                );
+            } else {
+                assert_eq!(
+                    response.header.rcode,
+                    ResponseCode::NXDomain.0,
+                    "{name}: {} 에게는 NS 규칙이 적용돼야 합니다",
+                    client.src
+                );
+            }
+        }
+    }
+    assert_eq!(
+        backend.calls.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "이름마다 한 번만 해석해야 합니다"
+    );
+}
+
+#[test]
+fn a_nameserver_rewrite_chases_the_garden_like_the_other_rpz_rewrites() {
+    let (server, _) = ns_ruled_server(FilterVerdict::Rewrite(RewriteTarget::Cname(
+        onetdns_core::CnameTarget::Wildcard(ApName::from_str("garden.example").unwrap()),
+    )));
+    let (recorder, stats) = querylog_recorder();
+    let server = server.with_recorder(Some(recorder));
+    let garden = ApName::from_str("www.bad.test.garden.example").unwrap();
+
+    let response = server.handle(&q("www.bad.test"), &ctx()).unwrap();
+    assert!(
+        matches!(&response.answers[..], [cname, a]
+            if matches!(&cname.rdata, ApRData::Cname(to) if to.eq_ignore_case(&garden))
+                && a.name.eq_ignore_case(&garden)),
+        "질의 이름을 앞에 붙인 가든 CNAME과 가든을 해석한 답이 와야 합니다: {:?}",
+        response.answers
+    );
+    let event = wait_for_event(&stats, "www.bad.test.");
+    assert_eq!((event.action, event.rule.as_str()), ("rewritten", "rpz-ns"));
+}
+
+#[test]
+fn a_nameserver_drop_answers_only_the_clients_it_does_not_apply_to() {
+    let (server, _) = ns_ruled_server(FilterVerdict::Drop);
+    let (recorder, stats) = querylog_recorder();
+    let server = server.with_recorder(Some(recorder));
+
+    assert!(server.handle(&q("dropped.example"), &ctx()).is_none());
+    let event = wait_for_event(&stats, "dropped.example.");
+    assert_eq!((event.action, event.rule.as_str()), ("blocked", "rpz-ns"));
+    assert_eq!(
+        server
+            .handle(&q("dropped.example"), &ctx_from("192.0.2.9"))
+            .unwrap()
+            .answers
+            .len(),
+        1,
+        "규칙에서 빠진 클라이언트는 같은 캐시 항목에서 답을 받아야 합니다"
+    );
+}
+
+#[test]
+/// The synthesized records come from the A answer, so the rule that came with it goes with them.
+fn dns64_keeps_the_nameserver_rule_of_the_a_answer() {
+    let (server, _) = ns_ruled_server(FilterVerdict::Block(BlockResponse::NxDomain));
+    let mut prefix = [0u8; 16];
+    prefix[..4].copy_from_slice(&[0x00, 0x64, 0xff, 0x9b]);
+    update_features(&server, |features| features.dns64_prefix = Some(prefix));
+    let mut query = q("v4only.example");
+    query.questions[0].qtype = RecordType::AAAA;
+
+    assert_eq!(
+        server.handle(&query, &ctx()).unwrap().header.rcode,
+        ResponseCode::NXDomain.0,
+        "규칙이 적용되는 클라이언트는 합성한 AAAA를 받으면 안 됩니다"
+    );
+    let exempt = server.handle(&query, &ctx_from("192.0.2.9")).unwrap();
+    assert!(
+        matches!(&exempt.answers[..], [aaaa]
+            if matches!(&aaaa.rdata, ApRData::Aaaa(ip) if ip.octets()[12..] == [192, 0, 2, 80])),
+        "규칙에서 빠진 클라이언트는 합성한 AAAA를 받아야 합니다: {:?}",
+        exempt.answers
+    );
+}
+
 #[test]
 /// A name that passes 255 octets under the garden is YXDOMAIN, as a DNAME substitution is; any
 /// other alias would send the client to a name the rule does not name.
@@ -256,20 +450,6 @@ fn an_rpz_wildcard_target_puts_the_query_name_before_the_garden() {
     let response = s.handle(&q(&long), &ctx()).unwrap();
     assert_eq!(response.header.rcode, ResponseCode::YXDomain.0);
     assert!(response.answers.is_empty());
-
-    let target = RewriteTarget::Cname(onetdns_core::CnameTarget::Wildcard(
-        ApName::from_str("garden.example").unwrap(),
-    ));
-    let qname = ApName::from_str("www.bad.test").unwrap();
-    let response = ns_rpz_rewrite(&q("www.bad.test"), &qname, RecordType::A, &target, 30);
-    assert!(
-        matches!(&response.answers[..], [cname] if cname.rdata == ApRData::Cname(garden.clone())),
-        "NS 규칙의 답도 질의 이름을 앞에 붙여야 합니다: {:?}",
-        response.answers
-    );
-    let long_name = ApName::from_str(&long).unwrap();
-    let response = ns_rpz_rewrite(&q(&long), &long_name, RecordType::A, &target, 30);
-    assert_eq!(response.header.rcode, ResponseCode::YXDomain.0);
 }
 
 #[test]

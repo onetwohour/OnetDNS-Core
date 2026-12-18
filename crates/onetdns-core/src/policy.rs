@@ -133,6 +133,22 @@ pub enum FilterVerdict {
     Drop,
 }
 
+impl FilterVerdict {
+    /// What its allocations take from the heap, for a cache that keeps a copy.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Rewrite(RewriteTarget::Records(rdatas)) => {
+                onetdns_proto::heap_block(rdatas.capacity() * std::mem::size_of::<RData>())
+                    + rdatas.iter().map(RData::heap_bytes).sum::<usize>()
+            }
+            Self::Rewrite(RewriteTarget::Cname(
+                CnameTarget::Name(name) | CnameTarget::Wildcard(name),
+            )) => name.heap_bytes(),
+            Self::Allow | Self::Block(_) | Self::Drop => 0,
+        }
+    }
+}
+
 /// Stage that decided the verdict. Declaration order is priority: the first stage to match wins.
 /// Per-client policy beats global rules, important beats ordinary, and allow beats block within a
 /// layer.

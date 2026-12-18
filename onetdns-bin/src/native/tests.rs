@@ -12,9 +12,9 @@ mod upstream;
 
 use super::*;
 use crate::native::response::base_response;
-use onetdns_core::{BlockResponse, MutexExt, RateDecision};
+use onetdns_core::{BlockResponse, MutexExt, RateDecision, RewriteTarget};
 use onetdns_filter::BlockEngine;
-use onetdns_proto::{DnsClass, Edns, RecordType, ResponseCode};
+use onetdns_proto::{DnsClass, Edns, RData as ApRData, RecordType, ResponseCode};
 use onetdns_runtime::{Handler, RequestCtx, Transport as RtTransport};
 use onetdns_security::IpAcl;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};

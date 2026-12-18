@@ -191,14 +191,13 @@ impl Resolver for BelowNxdomainLayer {
                 .collect();
             return ResolveOutcome::Response(retarget_message(m, req));
         }
-        let mut resp = match self.inner.resolve_outcome(&with_dnssec_records(req)) {
-            ResolveOutcome::Response(resp) => resp,
-
-            failure => return failure,
-        };
-        self.remember(req, q.qclass, &resp);
-        crate::native::strip_dnssec_unless_requested(req, &mut resp);
-        ResolveOutcome::Response(resp)
+        let outcome = self.inner.resolve_outcome(&with_dnssec_records(req));
+        // An NXDOMAIN that came with a name server rule would answer the names below it without
+        // the rule.
+        if let ResolveOutcome::Response(resp) = &outcome {
+            self.remember(req, q.qclass, resp);
+        }
+        outcome.map_answer(|resp| crate::native::strip_dnssec_unless_requested(req, resp))
     }
 }
 
@@ -254,6 +253,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use onetdns_core::FilterVerdict;
     use onetdns_proto::{DnsClass, Edns, Message, Name, RData, Record, RecordType, ResponseCode};
 
     use crate::native::Resolver;
@@ -361,6 +361,51 @@ mod tests {
             .unwrap();
         assert_eq!(r.header.rcode, ResponseCode::NoError.0);
         assert_eq!(inner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    /// An NXDOMAIN that came with a name server rule would answer the names below it without the
+    /// rule.
+    fn an_nxdomain_with_a_nameserver_rule_is_passed_up_stripped_and_not_remembered() {
+        struct RuledNx {
+            calls: AtomicU32,
+        }
+        impl Resolver for RuledNx {
+            fn resolve(&self, _req: &Message) -> Option<Message> {
+                None
+            }
+
+            fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let q = req.questions.first().unwrap();
+                let mut m = answer_message(req.header.id, q.name.clone(), q.qtype, vec![]);
+                m.header.rcode = ResponseCode::NXDomain.0;
+                m.header.authentic_data = true;
+                m.authorities = with_rrsigs(vec![
+                    soa_record("example"),
+                    nsec_record("example", "a.example", &[6, 46, 47]),
+                    nsec_record("a.example", "z.example", &[6, 46, 47]),
+                ]);
+                ResolveOutcome::NsRule(m, FilterVerdict::Drop)
+            }
+        }
+        let inner = Arc::new(RuledNx {
+            calls: AtomicU32::new(0),
+        });
+        let layer = BelowNxdomainLayer::new(inner.clone() as Arc<dyn Resolver>, 1024, 0, 86_400);
+
+        let outcome = layer.resolve_outcome(&query("gone.example", RecordType::A));
+        assert!(
+            matches!(&outcome, ResolveOutcome::NsRule(m, FilterVerdict::Drop)
+                if m.authorities.iter().all(|r| r.rtype == RecordType::SOA)),
+            "DO 없이 물은 클라이언트에게는 규칙이 붙은 답에서도 DNSSEC 레코드를 걷어 내야 합니다"
+        );
+        layer.resolve_outcome(&query("deep.gone.example", RecordType::A));
+        assert_eq!(
+            inner.calls.load(Ordering::SeqCst),
+            2,
+            "규칙과 함께 온 NXDOMAIN으로 아래 이름에 답하면 안 됩니다"
+        );
     }
 
     #[test]

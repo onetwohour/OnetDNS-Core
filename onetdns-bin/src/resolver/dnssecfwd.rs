@@ -877,33 +877,16 @@ impl ForwardValidateLayer {
             .iter()
             .any(|domain| name.ends_with_ignore_case(domain))
     }
-}
 
-impl Resolver for ForwardValidateLayer {
-    fn resolve(&self, request: &Message) -> Option<Message> {
-        super::layers::outcome_to_option(self.resolve_outcome(request))
-    }
-
-    /// Validates the upstream answer and sets AD. A client CD skips validation, as CD means. A
-    /// failed answer is not sent, and its reason is reported as a non-retryable failure, since
-    /// another upstream would send the same signatures.
-    ///
-    /// DNSSEC-only records are stripped per the original query before sending. Inner layers see the
-    /// query with DO set by this server and do not strip them, so a querier without DO or without
-    /// EDNS would otherwise get RRSIGs.
-    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
-        let honor_cd = request.header.checking_disabled && !self.policy.ignore_cd;
-        if honor_cd || request.questions.len() != 1 {
-            return self.inner.resolve_outcome(request);
-        }
-        let mut upstream = request.clone();
-        upstream.header.checking_disabled = true;
-        set_dnssec_ok(&mut upstream);
-
-        let mut response = match self.inner.resolve_outcome(&upstream) {
-            ResolveOutcome::Response(response) => response,
-            failure => return failure,
-        };
+    /// The upstream answer to `request` once validated, or why it may not be sent. DNSSEC-only
+    /// records are stripped per the original query: inner layers see the query with DO set by this
+    /// server and do not strip them, so a querier without DO or without EDNS would otherwise get
+    /// RRSIGs.
+    fn validated(
+        &self,
+        request: &Message,
+        mut response: Message,
+    ) -> Result<Message, ResolveFailure> {
         let rcode = response.header.rcode;
         let verdict = if rcode == ResponseCode::NoError.0 || rcode == ResponseCode::NXDomain.0 {
             self.verdict_for(&response, onetdns_core::unix_now() as u32)
@@ -923,7 +906,7 @@ impl Resolver for ForwardValidateLayer {
                     .retain(|record| record.rtype == RecordType::OPT);
                 response.header.rcode = ResponseCode::ServFail.0;
                 response.header.authentic_data = false;
-                return ResolveOutcome::Response(response);
+                return Ok(response);
             }
             Verdict::Secure {
                 answers,
@@ -948,11 +931,41 @@ impl Resolver for ForwardValidateLayer {
                     qname = %qname.to_ascii_lower(),
                     "Could not verify signatures on the forwarded answer; not answering"
                 );
-                return ResolveOutcome::Failure(ResolveFailure::Permanent(Some(code)));
+                return Err(ResolveFailure::Permanent(Some(code)));
             }
         }
         crate::native::strip_dnssec_unless_requested(request, &mut response);
-        ResolveOutcome::Response(response)
+        Ok(response)
+    }
+}
+
+impl Resolver for ForwardValidateLayer {
+    fn resolve(&self, request: &Message) -> Option<Message> {
+        super::layers::outcome_to_option(self.resolve_outcome(request))
+    }
+
+    /// Validates the upstream answer and sets AD. A client CD skips validation, as CD means. A
+    /// failed answer is not sent, and its reason is reported as a non-retryable failure, since
+    /// another upstream would send the same signatures.
+    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
+        let honor_cd = request.header.checking_disabled && !self.policy.ignore_cd;
+        if honor_cd || request.questions.len() != 1 {
+            return self.inner.resolve_outcome(request);
+        }
+        let mut upstream = request.clone();
+        upstream.header.checking_disabled = true;
+        set_dnssec_ok(&mut upstream);
+
+        match self.inner.resolve_outcome(&upstream) {
+            ResolveOutcome::Response(response) => self
+                .validated(request, response)
+                .map_or_else(ResolveOutcome::Failure, ResolveOutcome::Response),
+            ResolveOutcome::NsRule(response, rule) => match self.validated(request, response) {
+                Ok(response) => ResolveOutcome::NsRule(response, rule),
+                Err(failure) => ResolveOutcome::Failure(failure),
+            },
+            failure @ ResolveOutcome::Failure(_) => failure,
+        }
     }
 }
 

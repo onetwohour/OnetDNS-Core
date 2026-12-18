@@ -8,6 +8,7 @@ use onetdns_proto::Message;
 use super::entry::{Entry, LocalWireMarker};
 use super::key::{FlightKey, NormalizedRequestKey};
 use super::store::{slot_bytes, CacheEpoch, NativeCache};
+use crate::native::ResolveOutcome;
 
 #[derive(Clone)]
 pub struct CacheHandle {
@@ -75,7 +76,7 @@ impl CacheHandle {
                 false
             }
 
-            Entry::Structured(_) | Entry::LocalWireMarker(_) => false,
+            Entry::Structured(_) | Entry::NsRule(_) | Entry::LocalWireMarker(_) => false,
         };
         if expired {
             shard.pop(key);
@@ -83,10 +84,15 @@ impl CacheHandle {
         None
     }
 
+    /// An answer with a name server rule is not promoted: a wire hit skips the response policy
+    /// that applies the rule.
     pub(crate) fn wire_candidate(&self, key: &[u8], now: Uptime) -> Option<WirePromotionCandidate> {
         let (shard, hash) = self.cache.place(key);
         let mut shard = shard.lock_recover();
         let entry = shard.get_hashed(hash, key)?.clone();
+        if matches!(entry, Entry::NsRule(_)) {
+            return None;
+        }
         let Some(lifetime_secs) = entry.remaining_lifetime(now) else {
             shard.pop(key);
             return None;
@@ -155,7 +161,7 @@ impl CacheHandle {
         let mut shard = self.cache.place(key.as_slice()).0.lock_recover();
         match shard.get(key.as_slice())? {
             Entry::Wire(wire) | Entry::LocalWire(wire) => Some(wire.clone()),
-            Entry::Structured(_) | Entry::LocalWireMarker(_) => None,
+            Entry::Structured(_) | Entry::NsRule(_) | Entry::LocalWireMarker(_) => None,
         }
     }
 
@@ -179,10 +185,13 @@ impl CacheHandle {
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
-    /// For other lanes, which look up only the cache.
+    /// For other lanes, which look up only the cache and skip the response policy.
     pub(crate) fn lane_response(&self, request: &Message) -> Option<Message> {
         let key = NormalizedRequestKey::from_request(request)?;
-        self.cache.answer(key.as_slice(), request)
+        match self.cache.answer(key.as_slice(), request)? {
+            ResolveOutcome::Response(response) => Some(response),
+            ResolveOutcome::NsRule(..) | ResolveOutcome::Failure(_) => None,
+        }
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -202,7 +211,7 @@ impl CacheHandle {
     /// `epoch` is taken before the resolution that built `response` started.
     pub fn store(&self, epoch: CacheEpoch, request: &Message, response: &Message) {
         if let Some(key) = FlightKey::from_request(request) {
-            self.cache.store(epoch, &key, request, response);
+            self.cache.store(epoch, &key, request, response, None);
         }
     }
 }

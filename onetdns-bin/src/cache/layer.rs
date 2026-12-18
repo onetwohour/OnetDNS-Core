@@ -23,7 +23,7 @@ pub struct CacheLayer {
     cache: Arc<NativeCache>,
     positive_enabled: bool,
     recorder: Option<onetdns_control::Recorder>,
-    flights: FlightTable<FlightKey, Result<Message, ResolveFailure>>,
+    flights: FlightTable<FlightKey, ResolveOutcome>,
 }
 
 impl CacheLayer {
@@ -45,7 +45,9 @@ impl CacheLayer {
             positive_enabled: true,
             recorder: None,
             // A leader that panics fails its followers as a failed resolution would.
-            flights: FlightTable::new(MAX_CLIENT_FLIGHTS, || Err(ResolveFailure::Permanent(None))),
+            flights: FlightTable::new(MAX_CLIENT_FLIGHTS, || {
+                ResolveOutcome::Failure(ResolveFailure::Permanent(None))
+            }),
         }
     }
 
@@ -74,13 +76,13 @@ impl CacheLayer {
 
     /// The stored answer, or SERVFAIL while the last resolution failed recently.
     #[inline]
-    fn stored(&self, key: &[u8], req: &Message) -> Option<Message> {
+    fn stored(&self, key: &[u8], req: &Message) -> Option<ResolveOutcome> {
         let answer = if self.positive_enabled {
             self.cache.answer(key, req)
         } else {
             None
         };
-        let hit = answer.or_else(|| self.cache.failure(key, req));
+        let hit = answer.or_else(|| self.cache.failure(key, req).map(ResolveOutcome::Response));
         if hit.is_some() {
             self.count(true);
         }
@@ -89,25 +91,27 @@ impl CacheLayer {
 
     /// Looks once more, since a flight that ended meanwhile may have stored the answer, then
     /// resolves and stores what came back.
-    fn lead(&self, key: &FlightKey, req: &Message) -> Result<Message, ResolveFailure> {
+    fn lead(&self, key: &FlightKey, req: &Message) -> ResolveOutcome {
         if let Some(hit) = self.stored(key.as_slice(), req) {
-            return Ok(hit);
+            return hit;
         }
         self.count(false);
         let epoch = self.cache.epoch();
-        let mut response = match self.inner.resolve_outcome(req) {
-            ResolveOutcome::Response(response) => response,
-            ResolveOutcome::Failure(failure) => {
+        let mut outcome = self.inner.resolve_outcome(req);
+        let (response, rule) = match &mut outcome {
+            ResolveOutcome::Response(response) => (response, None),
+            ResolveOutcome::NsRule(response, rule) => (response, Some(&*rule)),
+            ResolveOutcome::Failure(_) => {
                 self.cache.remember_failure(epoch, key.clone());
-                return Err(failure);
+                return outcome;
             }
         };
         self.cache.forget_failure(key.as_slice());
         if self.positive_enabled {
-            self.cache.clamp_outgoing_ttls(req, &mut response);
-            self.cache.store(epoch, key, req, &response);
+            self.cache.clamp_outgoing_ttls(req, response);
+            self.cache.store(epoch, key, req, response, rule);
         }
-        Ok(response)
+        outcome
     }
 
     fn count(&self, hit: bool) {
@@ -122,10 +126,7 @@ impl CacheLayer {
 
 impl Resolver for CacheLayer {
     fn resolve(&self, req: &Message) -> Option<Message> {
-        match self.resolve_outcome(req) {
-            ResolveOutcome::Response(response) => Some(response),
-            ResolveOutcome::Failure(_) => None,
-        }
+        crate::resolver::layers::outcome_to_option(self.resolve_outcome(req))
     }
 
     /// Checks the cache, and on a miss sends one query upstream and shares the result: the leader
@@ -139,7 +140,7 @@ impl Resolver for CacheLayer {
             return self.inner.resolve_outcome(req);
         };
         if let Some(hit) = self.stored(key.as_slice(), req) {
-            return ResolveOutcome::Response(hit);
+            return hit;
         }
         let result = match self.flights.join(key.into_owned()) {
             Joined::Leader(leader) => {
@@ -156,13 +157,7 @@ impl Resolver for CacheLayer {
                 return self.inner.resolve_outcome(req);
             }
         };
-        match result {
-            Ok(mut response) => {
-                retarget(&mut response, req);
-                ResolveOutcome::Response(response)
-            }
-            Err(failure) => ResolveOutcome::Failure(failure),
-        }
+        result.map_answer(|response| retarget(response, req))
     }
 }
 

@@ -100,7 +100,9 @@ fn chain_resolve(
     _client: &ClientInfo,
 ) -> Result<Message, ResolveFailure> {
     match chain.resolve_outcome(request) {
-        ResolveOutcome::Response(response) => Ok(response),
+        // The lane takes only queries whose filter has no name server rules, so a rule here comes
+        // from a filter loaded after the query arrived.
+        ResolveOutcome::Response(response) | ResolveOutcome::NsRule(response, _) => Ok(response),
         ResolveOutcome::Failure(failure) => Err(failure),
     }
 }
@@ -285,7 +287,9 @@ impl NativeServer {
                         reactor_fallback_unavailable();
                         onetdns_forward::clear_response_source();
                         match self.resolve_for(req, &cl.client) {
-                            ResolveOutcome::Response(response) => response,
+                            // As in `chain_resolve`, a name server rule is the newer filter's.
+                            ResolveOutcome::Response(response)
+                            | ResolveOutcome::NsRule(response, _) => response,
                             ResolveOutcome::Failure(failure) => {
                                 self.lane_fail(cl, &failure, out);
                                 continue;

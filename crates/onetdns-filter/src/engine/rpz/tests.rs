@@ -338,6 +338,7 @@ fn a_query_name_trigger_outranks_answer_and_nameserver_rules() {
 
     let answer: [IpAddr; 1] = ["192.0.2.7".parse().unwrap()];
     let ns = [name("ns.evil.example.")];
+    let rule = FilterVerdict::Block(BlockResponse::NxDomain);
     for (asked, outranked) in [
         ("ok.example.", true),
         ("a.wild.example.", true),
@@ -356,18 +357,26 @@ fn a_query_name_trigger_outranks_answer_and_nameserver_rules() {
             outranked,
             "NS 규칙: {asked}"
         );
+        assert_eq!(
+            eng.client(client())
+                .rpz_nameserver_verdict(&q, &rule)
+                .is_none(),
+            outranked,
+            "클라이언트에게 적용할 NS 규칙: {asked}"
+        );
     }
 }
 
 #[test]
-/// A trigger on the client's address outranks one on an answer address, and a client whose
-/// filtering is off gets none.
-fn a_client_trigger_or_disabled_filtering_outranks_an_answer_rule() {
+/// A trigger on the client's address outranks one on an answer address or a name server, and a
+/// client whose filtering is off gets none.
+fn a_client_trigger_or_disabled_filtering_outranks_answer_and_nameserver_rules() {
     let mut parts = EngineParts::default();
     crate::parse_rpz_text(RANKED_ZONE, &mut parts);
     let off = ClientPolicy::new(vec!["198.51.100.1/32".parse().unwrap()], &[], &[], true);
     let eng = engine_with(parts).with_clients(vec![off]);
     let answer: [IpAddr; 1] = ["192.0.2.7".parse().unwrap()];
+    let rule = FilterVerdict::Block(BlockResponse::NxDomain);
     let q = name("other.example.");
     for (source, outranked) in [
         ("192.0.2.9", true),
@@ -381,7 +390,12 @@ fn a_client_trigger_or_disabled_filtering_outranks_an_answer_rule() {
         assert_eq!(
             eng.client(from).rpz_ip_verdict(&q, answer).is_none(),
             outranked,
-            "{source}"
+            "답 주소 규칙: {source}"
+        );
+        assert_eq!(
+            eng.client(from).rpz_nameserver_verdict(&q, &rule).is_none(),
+            outranked,
+            "NS 규칙: {source}"
         );
     }
 }

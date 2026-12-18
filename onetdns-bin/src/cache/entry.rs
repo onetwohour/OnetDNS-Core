@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use onetdns_core::Uptime;
+use onetdns_core::{FilterVerdict, Uptime};
 use onetdns_proto::Record;
 
 /// Sections are sized exactly; spare capacity would cost memory in every entry.
@@ -15,6 +15,14 @@ pub(super) struct StructuredEntry {
     pub(super) lifetime_secs: u32,
     pub(super) rcode: u16,
     pub(super) authentic: bool,
+}
+
+/// An answer whose resolution met a name server an RPZ rule names, kept with the rule so the
+/// response policy applies it to each client it applies to. The fast paths skip the response
+/// policy, so they never take it.
+pub(super) struct NsRuleEntry {
+    pub(super) answer: StructuredEntry,
+    pub(super) rule: FilterVerdict,
 }
 
 /// Marks a slot answered by a configured fixed address. Without it, promotion could not tell
@@ -48,6 +56,8 @@ impl StructuredEntry {
 pub(super) enum Entry {
     Structured(Arc<StructuredEntry>),
 
+    NsRule(Arc<NsRuleEntry>),
+
     Wire(super::wire::WireEntry),
 
     /// Bytes whose TTLs never age.
@@ -61,6 +71,7 @@ impl Entry {
     pub(super) fn elapsed_secs(&self, now: Uptime) -> u32 {
         match self {
             Self::Structured(entry) => entry.elapsed_secs(now),
+            Self::NsRule(entry) => entry.answer.elapsed_secs(now),
             Self::Wire(entry) => entry.elapsed_secs(now),
             Self::LocalWire(_) => 0,
             Self::LocalWireMarker(_) => 0,
@@ -70,6 +81,7 @@ impl Entry {
     pub(super) fn is_expired_at(&self, elapsed_secs: u32) -> bool {
         match self {
             Self::Structured(entry) => entry.is_expired_at(elapsed_secs),
+            Self::NsRule(entry) => entry.answer.is_expired_at(elapsed_secs),
             Self::Wire(entry) => entry.is_expired_at(elapsed_secs),
             Self::LocalWire(_) => false,
             Self::LocalWireMarker(_) => false,
@@ -79,6 +91,7 @@ impl Entry {
     pub(super) fn remaining_lifetime(&self, now: Uptime) -> Option<u32> {
         match self {
             Self::Structured(entry) => entry.remaining_lifetime(now),
+            Self::NsRule(entry) => entry.answer.remaining_lifetime(now),
             Self::Wire(entry) => entry.remaining_lifetime(now),
             Self::LocalWire(_) => Some(u32::MAX),
             Self::LocalWireMarker(_) => Some(u32::MAX),
@@ -89,6 +102,11 @@ impl Entry {
     pub(super) fn footprint(&self) -> usize {
         match self {
             Self::Structured(entry) => entry.footprint(),
+            Self::NsRule(entry) => {
+                std::mem::size_of::<FilterVerdict>()
+                    + entry.rule.heap_bytes()
+                    + entry.answer.footprint()
+            }
             Self::Wire(wire) | Self::LocalWire(wire) => wire.footprint(),
             Self::LocalWireMarker(_) => std::mem::size_of::<LocalWireMarker>(),
         }
@@ -98,6 +116,7 @@ impl Entry {
     pub(super) fn same_allocation(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Structured(left), Self::Structured(right)) => Arc::ptr_eq(left, right),
+            (Self::NsRule(left), Self::NsRule(right)) => Arc::ptr_eq(left, right),
             (Self::Wire(left), Self::Wire(right)) => super::wire::WireEntry::ptr_eq(left, right),
             (Self::LocalWire(left), Self::LocalWire(right)) => {
                 super::wire::WireEntry::ptr_eq(left, right)

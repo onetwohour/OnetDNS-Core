@@ -434,8 +434,9 @@ impl Resolver for IpsetLayer {
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         let resp = match self.inner.resolve_outcome(req) {
             ResolveOutcome::Response(resp) => resp,
-
-            failure => return failure,
+            // The sets serve every client, and the rule withholds these addresses from the clients
+            // it applies to.
+            outcome @ (ResolveOutcome::NsRule(..) | ResolveOutcome::Failure(_)) => return outcome,
         };
         if req
             .questions

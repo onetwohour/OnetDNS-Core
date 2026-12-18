@@ -276,14 +276,12 @@ impl Resolver for AggressiveNsecLayer {
         if let Some(synth) = self.try_synthesize(req) {
             return ResolveOutcome::Response(synth);
         }
-        let mut resp = match self.inner.resolve_outcome(&with_dnssec_records(req)) {
-            ResolveOutcome::Response(resp) => resp,
-
-            failure => return failure,
-        };
-        self.maybe_cache(&resp);
-        crate::native::strip_dnssec_unless_requested(req, &mut resp);
-        ResolveOutcome::Response(resp)
+        let outcome = self.inner.resolve_outcome(&with_dnssec_records(req));
+        // Proofs that came with a name server rule would answer other names without the rule.
+        if let ResolveOutcome::Response(resp) = &outcome {
+            self.maybe_cache(resp);
+        }
+        outcome.map_answer(|resp| crate::native::strip_dnssec_unless_requested(req, resp))
     }
 }
 

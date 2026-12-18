@@ -4,6 +4,7 @@ use crate::resolver::layers::test_support::*;
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
+use onetdns_core::FilterVerdict;
 use onetdns_proto::{DnsClass, Name};
 
 fn zone_key(zone: &str) -> Vec<u8> {
@@ -1020,5 +1021,41 @@ fn aggressive_nsec3_synthesizes_nxdomain_from_cache() {
         inner.calls.load(Ordering::SeqCst),
         1,
         "NSEC3 NXDOMAIN 합성 → 업스트림 미호출"
+    );
+}
+
+/// `NsecNx`'s denial, handed up with the rule of a name server met on the way.
+struct RuledNsecNx(NsecNx);
+
+impl Resolver for RuledNsecNx {
+    fn resolve(&self, _req: &Message) -> Option<Message> {
+        None
+    }
+
+    fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
+        ResolveOutcome::NsRule(self.0.resolve(req).unwrap(), FilterVerdict::Drop)
+    }
+}
+
+#[test]
+/// Proofs that came with a name server rule would answer other names without the rule.
+fn a_denial_with_a_nameserver_rule_is_passed_up_stripped_and_not_stored() {
+    let inner = Arc::new(RuledNsecNx(NsecNx {
+        ad: true,
+        calls: AtomicU32::new(0),
+    }));
+    let layer = AggressiveNsecLayer::new(inner.clone(), 16, 0, 86_400);
+
+    let first = layer.resolve_outcome(&query("b.example.com", RecordType::A));
+    assert!(
+        matches!(&first, ResolveOutcome::NsRule(m, FilterVerdict::Drop)
+            if m.authorities.iter().all(|r| r.rtype == RecordType::SOA)),
+        "DO 없이 물은 클라이언트에게는 규칙이 붙은 답에서도 DNSSEC 레코드를 걷어 내야 합니다"
+    );
+    layer.resolve_outcome(&query("b2.example.com", RecordType::A));
+    assert_eq!(
+        inner.0.calls.load(Ordering::SeqCst),
+        2,
+        "규칙과 함께 온 증명으로 다른 이름에 답하면 안 됩니다"
     );
 }

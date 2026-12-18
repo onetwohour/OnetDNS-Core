@@ -6,14 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use onetdns_core::{BoundedMap, MutexExt, Sharded, Uptime};
+use onetdns_core::{BoundedMap, FilterVerdict, MutexExt, Sharded, Uptime};
 use onetdns_proto::alias::answers_question;
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
 use super::answer::{age_records, negative_soa_minimum, reply, servfail};
-use super::entry::{Entry, StructuredEntry};
+use super::entry::{Entry, NsRuleEntry, StructuredEntry};
 use super::key::{CacheKey, FailureKey};
 use super::ttl::cache_dnssec_ttl_cap;
+use crate::native::ResolveOutcome;
 
 /// Doubles with each repeated failure, up to `FAILURE_CACHE_MAX_TTL`.
 const FAILURE_CACHE_BASE_TTL: Duration = Duration::from_secs(5);
@@ -130,9 +131,9 @@ impl NativeCache {
         (&self.shards[(hash >> 32) as usize & self.mask], hash)
     }
 
-    /// The stored answer, as a response to `request`. TTLs are aged by the time elapsed, and
-    /// records that ran out are dropped.
-    pub(super) fn answer(&self, key: &[u8], request: &Message) -> Option<Message> {
+    /// The stored answer, as a response to `request`, with the name server rule stored with it.
+    /// TTLs are aged by the time elapsed, and records that ran out are dropped.
+    pub(super) fn answer(&self, key: &[u8], request: &Message) -> Option<ResolveOutcome> {
         let (shard, hash) = self.place(key);
         let now = Uptime::now();
         let mut shard = shard.lock_recover();
@@ -143,20 +144,22 @@ impl NativeCache {
             return None;
         }
         drop(shard);
-        let (rcode, authentic, sections) = match entry {
-            Entry::Structured(entry) => {
-                let aged = |records: &[Record]| {
-                    let mut records = records.to_vec();
-                    age_records(&mut records, u64::from(elapsed_secs));
-                    records
-                };
-                let sections = [
-                    aged(&entry.answers),
-                    aged(&entry.authorities),
-                    aged(&entry.additionals),
-                ];
-                (entry.rcode, entry.authentic, sections)
-            }
+        let aged = |entry: &StructuredEntry| {
+            let aged = |records: &[Record]| {
+                let mut records = records.to_vec();
+                age_records(&mut records, u64::from(elapsed_secs));
+                records
+            };
+            let sections = [
+                aged(&entry.answers),
+                aged(&entry.authorities),
+                aged(&entry.additionals),
+            ];
+            reply(request, entry.rcode, entry.authentic, sections)
+        };
+        Some(match entry {
+            Entry::Structured(entry) => ResolveOutcome::Response(aged(&entry)),
+            Entry::NsRule(entry) => ResolveOutcome::NsRule(aged(&entry.answer), entry.rule.clone()),
             Entry::Wire(wire) | Entry::LocalWire(wire) => {
                 let Message {
                     header,
@@ -166,11 +169,15 @@ impl NativeCache {
                     ..
                 } = wire.parse_aged_at(elapsed_secs)?;
                 let sections = [answers, authorities, additionals];
-                (header.rcode, header.authentic_data, sections)
+                ResolveOutcome::Response(reply(
+                    request,
+                    header.rcode,
+                    header.authentic_data,
+                    sections,
+                ))
             }
             Entry::LocalWireMarker(_) => return None,
-        };
-        Some(reply(request, rcode, authentic, sections))
+        })
     }
 
     /// Must be taken before reading any state that decides the answer; taken after, an answer built
@@ -187,7 +194,7 @@ impl NativeCache {
     /// Stores only when what was asked is in the answer, and a negative answer only with an
     /// authority record covering it; otherwise an injected unrelated answer would stay in the
     /// cache. The lifetime is the response's shortest TTL clamped to the configured bounds, and
-    /// never past the signature expiry.
+    /// never past the signature expiry. `rule` is the name server rule the resolution met.
     ///
     /// `epoch` is taken before the resolution that built `response` started.
     pub(super) fn store(
@@ -196,6 +203,7 @@ impl NativeCache {
         key: &CacheKey,
         request: &Message,
         response: &Message,
+        rule: Option<&FilterVerdict>,
     ) {
         let rcode = response.header.rcode;
         let nxdomain = rcode == ResponseCode::NXDomain.0;
@@ -262,7 +270,7 @@ impl NativeCache {
         for record in authorities.iter_mut().chain(additionals.iter_mut()) {
             record.ttl = record.ttl.min(section_cap).min(dnssec_cap);
         }
-        let entry = Entry::Structured(Arc::new(StructuredEntry {
+        let answer = StructuredEntry {
             rcode,
             answers: answers.into_boxed_slice(),
             authorities: authorities.into_boxed_slice(),
@@ -270,10 +278,34 @@ impl NativeCache {
             authentic,
             inserted: Uptime::now(),
             lifetime_secs: ttl,
-        }));
+        };
+        self.insert(
+            epoch,
+            key,
+            match rule {
+                Some(rule) => Entry::NsRule(Arc::new(NsRuleEntry {
+                    answer,
+                    rule: rule.clone(),
+                })),
+                None => Entry::Structured(Arc::new(answer)),
+            },
+        );
+    }
+
+    /// An answer without a name server rule does not replace a live one with a rule: it comes
+    /// from a path or a filter that does not look for the rules, and in its place the answer would
+    /// reach every client. An answer with a rule stays no longer than the TTL of the rule's
+    /// response, clamped to the cache's TTL bounds.
+    fn insert(&self, epoch: CacheEpoch, key: &CacheKey, entry: Entry) {
         let bytes = slot_bytes(key.as_slice(), &entry);
         let mut shard = self.place(key.as_slice()).0.lock_recover();
-        if self.is_current(epoch) {
+        let ruled = |current: &Entry| {
+            matches!(current, Entry::NsRule(_))
+                && current.remaining_lifetime(Uptime::now()).is_some()
+        };
+        let keeps_rule =
+            !matches!(entry, Entry::NsRule(_)) && shard.peek(key.as_slice()).is_some_and(ruled);
+        if self.is_current(epoch) && !keeps_rule {
             shard.put_weighted(key.clone(), entry, bytes);
         }
     }

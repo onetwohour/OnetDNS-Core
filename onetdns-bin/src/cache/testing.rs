@@ -60,7 +60,7 @@ pub(super) fn soa(name: &str, ttl: u32, minimum: u32) -> Record {
 impl NativeCache {
     pub(super) fn get(&self, request: &Message) -> Option<Message> {
         let key = NormalizedRequestKey::from_request(request)?;
-        self.answer(key.as_slice(), request)
+        crate::resolver::layers::outcome_to_option(self.answer(key.as_slice(), request)?)
     }
 
     pub(super) fn put(
@@ -77,6 +77,6 @@ impl NativeCache {
         };
         let sections = [answers.to_vec(), authorities.to_vec(), additionals.to_vec()];
         let response = reply(request, rcode, authentic, sections);
-        self.store(self.epoch(), &key, request, &response);
+        self.store(self.epoch(), &key, request, &response, None);
     }
 }

@@ -140,20 +140,33 @@ impl NsdnameIndex {
 }
 
 impl<'e> FilterClient<'e, '_> {
-    /// The rule the answer addresses `ips` trigger for this client's query for `name`. RPZ ranks
-    /// a trigger on the client's address or on the query name above it, and none applies to a
-    /// client whose filtering is off.
+    /// The rule the answer addresses `ips` trigger for this client's query for `name`.
     pub fn rpz_ip_verdict(
         &self,
         name: &Name,
         ips: impl IntoIterator<Item = IpAddr>,
     ) -> Option<&'e FilterVerdict> {
+        let rule = self.engine.answer_rule(ips)?;
+        (!self.answer_rules_outranked(name)).then_some(rule)
+    }
+
+    /// `rule`, which the name servers met while resolving `name` triggered, if it applies to this
+    /// client.
+    pub fn rpz_nameserver_verdict<'v>(
+        &self,
+        name: &Name,
+        rule: &'v FilterVerdict,
+    ) -> Option<&'v FilterVerdict> {
+        (!self.answer_rules_outranked(name)).then_some(rule)
+    }
+
+    /// RPZ ranks a trigger on the client's address or on the query name above the rules on the
+    /// answer and its name servers, and none applies to a client whose filtering is off.
+    fn answer_rules_outranked(&self, name: &Name) -> bool {
         let engine = self.engine;
-        let rule = engine.answer_rule(ips)?;
-        let outranked = self.policy.is_some_and(|policy| policy.disable_filtering)
+        self.policy.is_some_and(|policy| policy.disable_filtering)
             || engine.rpz_client_ip_nets.longest(&self.source_ip).is_some()
-            || engine.has_qname_trigger(name);
-        (!outranked).then_some(rule)
+            || engine.has_qname_trigger(name)
     }
 }
 

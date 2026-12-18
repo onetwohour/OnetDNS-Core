@@ -672,8 +672,9 @@ impl NativeServer {
         } else {
             self.resolve_for(&resolve_req, &scope.client)
         };
-        let response = match outcome {
-            ResolveOutcome::Response(response) => response,
+        let (response, nameserver) = match outcome {
+            ResolveOutcome::Response(response) => (response, None),
+            ResolveOutcome::NsRule(response, rule) => (response, Some(rule)),
             ResolveOutcome::Failure(failure) => {
                 let (reason, class, ede) = failure_diagnosis(&failure);
                 let detail = format!(
@@ -699,6 +700,7 @@ impl NativeServer {
             response,
             request: resolve_req,
             safe_cname,
+            nameserver,
         })
     }
 
@@ -733,7 +735,12 @@ impl NativeServer {
                 if let Some(question) = a_request.questions.first_mut() {
                     question.qtype = ApRt::A;
                 }
-                if let Some(mut a_response) = self.resolve_message_for(&a_request, &scope.client) {
+                let (a_response, a_rule) = match self.resolve_for(&a_request, &scope.client) {
+                    ResolveOutcome::Response(answer) => (Some(answer), None),
+                    ResolveOutcome::NsRule(answer, rule) => (Some(answer), Some(rule)),
+                    ResolveOutcome::Failure(_) => (None, None),
+                };
+                if let Some(mut a_response) = a_response {
                     normalize_recursive_response(&mut a_response, &a_request);
                     if a_response.header.rcode == ResponseCode::NoError.0 {
                         let synthesized =
@@ -765,6 +772,10 @@ impl NativeServer {
                             resp.authorities.clear();
                             resp.header.rcode = ResponseCode::NoError.0;
                             clear_dnssec_assertion(resp);
+                            // The rule of the answer the records came from applies to them.
+                            if let Some(rule) = a_rule {
+                                resolved.nameserver.get_or_insert(rule);
+                            }
                         }
                     }
                 }
@@ -830,6 +841,7 @@ impl NativeServer {
             response: mut resp,
             request: resolve_req,
             safe_cname,
+            nameserver,
         } = resolved;
 
         if f.rebind_protection {
@@ -920,7 +932,16 @@ impl NativeServer {
             None => {}
         }
 
-        if let Some(v) = Self::rpz_ip_check(&scope.client, qname, &resp.answers) {
+        // RPZ ranks the rules on the answer's addresses above those on its name servers.
+        let answer_rule = Self::rpz_ip_check(&scope.client, qname, &resp.answers)
+            .map(|rule| (rule, "rpz-ip"))
+            .or_else(|| {
+                let rule = scope
+                    .client
+                    .rpz_nameserver_verdict(qname, nameserver.as_ref()?)?;
+                Some((rule.clone(), "rpz-ns"))
+            });
+        if let Some((v, trigger)) = answer_rule {
             match v {
                 FilterVerdict::Allow => {}
                 FilterVerdict::Block(br) => {
@@ -937,12 +958,12 @@ impl NativeServer {
                     ));
                 }
                 FilterVerdict::Drop => {
-                    self.rec_dropped(&scope.client, qname, qtype, "rpz-ip");
+                    self.rec_dropped(&scope.client, qname, qtype, trigger);
                     return ControlFlow::Break(None);
                 }
                 FilterVerdict::Rewrite(t) => {
                     let response = self.rewrite_resp(request, qname, qtype, &t, &scope.client);
-                    self.rec_rewrite_response(&scope.client, qname, qtype, &t, &response, "rpz-ip");
+                    self.rec_rewrite_response(&scope.client, qname, qtype, &t, &response, trigger);
                     return ControlFlow::Break(scope.reply(response, None));
                 }
             }
@@ -1072,6 +1093,8 @@ struct Resolved<'r> {
     request: Cow<'r, Message>,
     /// CNAME from the original name to the safe-search name, prepended to the answer.
     safe_cname: Option<ApRecord>,
+    /// The rule of a name server the resolution met, for the clients it applies to.
+    nameserver: Option<FilterVerdict>,
 }
 
 #[derive(Default, Clone, Copy)]

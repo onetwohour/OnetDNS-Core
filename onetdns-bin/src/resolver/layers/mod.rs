@@ -87,7 +87,7 @@ fn retarget_message(mut response: Message, request: &Message) -> Message {
     response
 }
 
-fn cap_message_ttls(message: &mut Message, cap: u32) {
+pub(crate) fn cap_message_ttls(message: &mut Message, cap: u32) {
     for record in message
         .answers
         .iter_mut()
@@ -137,10 +137,12 @@ fn with_dnssec_records(req: &Message) -> std::borrow::Cow<'_, Message> {
     std::borrow::Cow::Owned(asked)
 }
 
+/// An answer an RPZ name server rule names counts as none: a caller that wants a bare message
+/// cannot apply the rule.
 pub(crate) fn outcome_to_option(outcome: ResolveOutcome) -> Option<Message> {
     match outcome {
         ResolveOutcome::Response(response) => Some(response),
-        ResolveOutcome::Failure(_) => None,
+        ResolveOutcome::NsRule(..) | ResolveOutcome::Failure(_) => None,
     }
 }
 

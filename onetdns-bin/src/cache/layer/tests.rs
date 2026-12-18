@@ -5,16 +5,16 @@ use std::sync::{Barrier, Mutex};
 use std::time::Duration;
 
 use onetdns_core::flight::FlightLeader;
-use onetdns_core::MutexExt;
+use onetdns_core::{FilterVerdict, MutexExt};
 use onetdns_proto::{Name, RData, Record, RecordType, ResponseCode};
 
 use crate::cache::testing::{rec, soa};
 use crate::cache::{FlightKey, MAX_CACHED_REQUEST_WIRE};
 
-type Flights = FlightTable<FlightKey, Result<Message, ResolveFailure>>;
+type Flights = FlightTable<FlightKey, ResolveOutcome>;
 
 /// Leads distinct flights until every shard is full.
-fn fill(flights: &Flights) -> Vec<FlightLeader<'_, FlightKey, Result<Message, ResolveFailure>>> {
+fn fill(flights: &Flights) -> Vec<FlightLeader<'_, FlightKey, ResolveOutcome>> {
     let mut leaders = Vec::with_capacity(MAX_CLIENT_FLIGHTS);
     let mut index = 0usize;
     while leaders.len() < MAX_CLIENT_FLIGHTS {
@@ -268,6 +268,75 @@ fn concurrent_identical_client_queries_share_one_resolution() {
         );
         assert_eq!(response.answers.len(), 1);
     }
+}
+
+/// `SlowAnswer`'s answer, as the recursive backend hands it up when a rule names a name server it
+/// met.
+struct SlowRuled {
+    calls: Arc<AtomicUsize>,
+}
+
+impl Resolver for SlowRuled {
+    fn resolve(&self, _request: &Message) -> Option<Message> {
+        None
+    }
+
+    fn resolve_outcome(&self, request: &Message) -> ResolveOutcome {
+        let slow = SlowAnswer {
+            calls: self.calls.clone(),
+        };
+        ResolveOutcome::NsRule(slow.resolve(request).unwrap(), FilterVerdict::Drop)
+    }
+}
+
+#[test]
+/// Only the response policy knows which clients the rule applies to.
+fn followers_and_cache_hits_get_the_nameserver_rule_with_the_answer() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let layer = Arc::new(CacheLayer::new(
+        Arc::new(SlowRuled {
+            calls: calls.clone(),
+        }),
+        128,
+        1,
+        0,
+        86_400,
+        0,
+        60,
+    ));
+    let query = |id| Message::query(id, Name::from_str("ruled.example").unwrap(), RecordType::A);
+    let start = Arc::new(Barrier::new(3));
+    let workers: Vec<_> = [0x2001, 0x2002]
+        .into_iter()
+        .map(|id| {
+            let layer = layer.clone();
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let request = query(id);
+                start.wait();
+                (id, layer.resolve_outcome(&request))
+            })
+        })
+        .collect();
+    start.wait();
+    let mut outcomes: Vec<(u16, ResolveOutcome)> = workers
+        .into_iter()
+        .map(|worker| worker.join().expect("client worker"))
+        .collect();
+    outcomes.push((0x2003, layer.resolve_outcome(&query(0x2003))));
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    for (id, outcome) in &outcomes {
+        assert!(
+            matches!(outcome, ResolveOutcome::NsRule(answer, FilterVerdict::Drop)
+                if answer.header.id == *id && answer.answers.len() == 1),
+            "질의 {id:#x} 는 자기 ID의 답과 규칙을 함께 받아야 합니다"
+        );
+    }
+    assert!(
+        layer.resolve(&query(0x2004)).is_none(),
+        "규칙을 적용할 수 없는 호출자는 답을 받으면 안 됩니다"
+    );
 }
 
 #[test]

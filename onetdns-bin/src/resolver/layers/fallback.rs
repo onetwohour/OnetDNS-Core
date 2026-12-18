@@ -29,9 +29,9 @@ impl Resolver for FallbackLayer {
     /// request would otherwise reach the fallback as if this server had sent them.
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
         match self.primary.resolve_outcome(req) {
-            ResolveOutcome::Response(response) => ResolveOutcome::Response(response),
-
-            failure @ ResolveOutcome::Failure(ResolveFailure::Permanent(_)) => failure,
+            outcome @ (ResolveOutcome::Response(_)
+            | ResolveOutcome::NsRule(..)
+            | ResolveOutcome::Failure(ResolveFailure::Permanent(_))) => outcome,
             ResolveOutcome::Failure(ResolveFailure::TransportExhausted) => {
                 let mut fallback_req = req.clone();
                 fallback_req.header.response = false;
@@ -48,16 +48,14 @@ impl Resolver for FallbackLayer {
                     .additionals
                     .retain(|record| record.rtype == RecordType::OPT);
 
-                match self.fallback.resolve_outcome(&fallback_req) {
-                    ResolveOutcome::Response(mut response) => {
+                self.fallback
+                    .resolve_outcome(&fallback_req)
+                    .map_answer(|response| {
                         response.header.id = req.header.id;
                         response.header.opcode = req.header.opcode;
                         response.header.recursion_desired = req.header.recursion_desired;
                         response.questions = req.questions.clone();
-                        ResolveOutcome::Response(response)
-                    }
-                    failure @ ResolveOutcome::Failure(_) => failure,
-                }
+                    })
             }
         }
     }
@@ -71,6 +69,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
+    use onetdns_core::FilterVerdict;
     use onetdns_proto::{Message, RData, Record, RecordType, ResponseCode};
 
     use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
@@ -272,5 +271,47 @@ mod tests {
         assert!(response.answers.is_empty());
         assert_eq!(response.authorities.len(), 1);
         assert_eq!(fallback.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Hands up its answer with the rule of a name server it met.
+    struct RuledMock;
+
+    impl Resolver for RuledMock {
+        fn resolve(&self, _req: &Message) -> Option<Message> {
+            None
+        }
+
+        fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
+            let q = req.questions.first().unwrap();
+            let answer = Record::new(q.name.clone(), 60, RData::A(Ipv4Addr::new(192, 0, 2, 80)));
+            ResolveOutcome::NsRule(
+                answer_message(0, q.name.clone(), q.qtype, vec![answer]),
+                FilterVerdict::Drop,
+            )
+        }
+    }
+
+    #[test]
+    fn an_answer_with_a_nameserver_rule_keeps_the_rule_on_either_path() {
+        let fallback = Mock::new(2, ResponseCode::NoError.0);
+        let layer = FallbackLayer::new(Arc::new(RuledMock), fallback.clone());
+        assert!(matches!(
+            layer.resolve_outcome(&query("x.test", RecordType::A)),
+            ResolveOutcome::NsRule(..)
+        ));
+        assert_eq!(
+            fallback.calls.load(Ordering::SeqCst),
+            0,
+            "다른 경로에 다시 물으면 규칙 없는 답이 나갑니다"
+        );
+
+        let layer = FallbackLayer::new(TransportFailureMock::new(), Arc::new(RuledMock));
+        let mut request = query("x.test", RecordType::A);
+        request.header.id = 0x4242;
+        assert!(
+            matches!(layer.resolve_outcome(&request),
+                ResolveOutcome::NsRule(answer, FilterVerdict::Drop) if answer.header.id == 0x4242),
+            "대체 경로의 답도 규칙과 함께 원래 질의의 ID로 올라가야 합니다"
+        );
     }
 }

@@ -75,10 +75,7 @@ impl SplitResolver {
 
 impl Resolver for SplitResolver {
     fn resolve(&self, req: &Message) -> Option<Message> {
-        match self.resolve_outcome(req) {
-            ResolveOutcome::Response(response) => Some(response),
-            ResolveOutcome::Failure(_) => None,
-        }
+        super::outcome_to_option(self.resolve_outcome(req))
     }
 
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {

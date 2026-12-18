@@ -389,6 +389,8 @@ impl Resolver for CacheDbLayer {
             ResolveOutcome::Response(resp) if namespace.is_current(&self.anchors) => {
                 self.store(req, &key, resp)
             }
+            // An answer with a name server rule stays out too: whoever reads it would not apply
+            // the rule.
             _ => false,
         };
         if unusable && !replaced {
@@ -863,5 +865,37 @@ mod tests {
         assert!(layer.resolve(&request).is_some());
         layer.redis.wait_for_writes();
         assert!(fake.keys().is_empty());
+    }
+
+    #[test]
+    fn cachedb_does_not_share_an_answer_with_a_nameserver_rule() {
+        struct Ruled;
+        impl Resolver for Ruled {
+            fn resolve(&self, _req: &Message) -> Option<Message> {
+                None
+            }
+
+            fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
+                let q = req.questions.first().unwrap();
+                let answer =
+                    Record::new(q.name.clone(), 300, RData::A(Ipv4Addr::new(192, 0, 2, 80)));
+                ResolveOutcome::NsRule(
+                    answer_message(req.header.id, q.name.clone(), q.qtype, vec![answer]),
+                    onetdns_core::FilterVerdict::Drop,
+                )
+            }
+        }
+        let fake = FakeRedis::start(Behavior::default());
+        let request = query("ruled.cache.example", RecordType::A);
+        let layer = cachedb_layer(Arc::new(Ruled), fake.addr, SECRET, "ctx", Vec::new());
+        assert!(matches!(
+            layer.resolve_outcome(&request),
+            ResolveOutcome::NsRule(..)
+        ));
+        layer.redis.wait_for_writes();
+        assert!(
+            fake.keys().is_empty(),
+            "공유 캐시를 읽는 서버는 규칙을 적용하지 않으니 규칙이 붙은 답을 두면 안 됩니다"
+        );
     }
 }
