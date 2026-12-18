@@ -25,12 +25,12 @@ fn a_successor_goes_on_counting_from_the_predecessor_state() {
     ask(&old, "s1.example", Action::Resolved, false);
     ask(&old, "s2.example", Action::Resolved, false);
     // Exported at once: what is still queued is counted first.
-    let state = old.export_state().unwrap();
+    let state = old.export_state(usize::MAX).unwrap();
 
     let (new, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
     ask(&new, "b1.example", Action::Resolved, true);
     ask(&new, "a1.example", Action::Resolved, true);
-    new.merge_state(&state).unwrap();
+    new.merge_state(&state, &PersistOpts::default()).unwrap();
 
     let snapshot = new.metrics().snapshot();
     assert_eq!(snapshot.total, 7);
@@ -101,7 +101,7 @@ fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
     ask(&old, "a1.example", Action::Resolved, true);
     ask(&old, "a2.example", Action::Blocked, true);
     // Turning persistence off saves the last state, as a predecessor does when it lets go.
-    old.export_state().unwrap();
+    old.export_state(usize::MAX).unwrap();
     old_stats
         .reconfigure_persist(PersistOpts::default())
         .unwrap();
@@ -125,6 +125,45 @@ fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
         all,
         "저장소가 후속 프로세스의 기록을 받지 못했다"
     );
+    drop((new, stats));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+/// With a store open, the predecessor hands over no query log; the successor reads the newest
+/// records from the store it closed, so a large ring cannot outgrow the handoff.
+fn a_successor_reads_the_query_log_from_the_store_its_predecessor_closed() {
+    let dir = store_dir("carried-store");
+    let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
+    ask(&old, "a1.example", Action::Resolved, true);
+    ask(&old, "a2.example", Action::Blocked, true);
+    let state = old.export_state(usize::MAX).unwrap();
+    old_stats
+        .reconfigure_persist(PersistOpts::default())
+        .unwrap();
+    drop((old, old_stats));
+    let carried = crate::persist::decode_carried(&state, Transport::COUNT).unwrap();
+    assert_eq!(
+        (carried.recent.len(), carried.recent.next_id()),
+        (0, 3),
+        "저장소에 있는 레코드를 넘겼다"
+    );
+
+    let (new, stats) = channel(64, 100, 0, RecorderOpts::default(), PersistOpts::default());
+    stats.hold_for_store();
+    ask(&new, "b1.example", Action::Resolved, true);
+    new.merge_state(&state, &with_store(&dir)).unwrap();
+
+    assert_eq!(new.metrics().snapshot().total, 3);
+    let all = [
+        (1, "a1.example.".to_string()),
+        (2, "a2.example.".to_string()),
+        (3, "b1.example.".to_string()),
+    ];
+    assert_eq!(logged_names(&stats), all);
+    stats.reconfigure_persist(with_store(&dir)).unwrap();
+    new.save_now().unwrap();
+    assert_eq!(stored(&stats), all);
     drop((new, stats));
     let _ = std::fs::remove_dir_all(dir);
 }

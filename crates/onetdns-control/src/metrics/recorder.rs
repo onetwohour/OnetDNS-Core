@@ -305,48 +305,65 @@ impl Recorder {
     }
 
     /// Counts what is still queued, then returns what a successor process needs to go on counting
-    /// from here: the totals and top lists, the graph history and the query log. The successor
-    /// numbers query log records from here on, so the store takes no more from this process.
-    pub fn export_state(&self) -> Result<Vec<u8>, String> {
+    /// from here: the totals and top lists, the graph history, and the query log unless the store
+    /// holds it. The successor numbers query log records from here on, so the store takes no more
+    /// from this process. Past `max_bytes`, the oldest records are left out.
+    pub fn export_state(&self, max_bytes: usize) -> Result<Vec<u8>, String> {
         let (reply, state) = mpsc::sync_channel(1);
         self.log_tx
-            .send(CollectorEvent::Export(reply))
+            .send(CollectorEvent::Export(max_bytes, reply))
             .map_err(|_| COLLECTOR_GONE.to_string())?;
         state.recv().map_err(|_| COLLECTOR_GONE.to_string())
     }
 
-    /// Adds a predecessor's `export_state` to what this recorder counted. The recorder must have
-    /// started without saved statistics, or they would be counted twice.
-    pub fn merge_state(&self, state: &[u8]) -> Result<(), String> {
+    /// Adds a predecessor's `export_state` to what this recorder counted, its query log after the
+    /// newest records of the query log directory it closed. The recorder must have started without
+    /// saved statistics, or they would be counted twice.
+    pub fn merge_state(&self, state: &[u8], persist: &PersistOpts) -> Result<(), String> {
         let carried = crate::persist::decode_carried(state, Transport::COUNT)?;
-        self.merge(carried)
+        self.merge(crate::persist::CarriedStats {
+            recent: self.after_saved(persist, carried.recent),
+            ..carried
+        })
     }
 
     /// Adds the saved statistics and the newest records of the query log directory, for a
-    /// predecessor that ended without handing over its state. The records logged here are numbered
-    /// after the directory's, so the directory takes them once it opens. Same precondition as
-    /// `merge_state`.
+    /// predecessor that ended without handing over its state. Same precondition as `merge_state`.
     pub fn merge_saved(&self, persist: &PersistOpts) -> Result<(), String> {
         let totals = persist
             .stats_file
             .as_deref()
             .and_then(|path| crate::persist::read_stats(path, Transport::COUNT))
             .unwrap_or_default();
-        let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
-        let retention_ms = self.retention_ms.load(Ordering::Acquire);
-        let (recent, next_event_id) = persist
-            .querylog_store
-            .as_ref()
-            .and_then(|opts| saved_log(opts, log_cap, retention_ms))
-            .unwrap_or_default();
         self.merge(crate::persist::CarriedStats {
             totals,
-            recent,
-            next_event_id,
+            recent: self.after_saved(persist, RecentLog::default()),
             // The graph history is not saved.
             seconds: Vec::new(),
             minutes: Vec::new(),
         })
+    }
+
+    /// The newest records of the query log directory, then `carried` numbered after them. The
+    /// records logged here are numbered after both, so the directory takes them once it opens.
+    fn after_saved(&self, persist: &PersistOpts, mut carried: RecentLog) -> RecentLog {
+        let log_cap = self.log_cap.load(Ordering::Acquire).max(1);
+        let retention_ms = self.retention_ms.load(Ordering::Acquire);
+        let mut saved = persist
+            .querylog_store
+            .as_ref()
+            .and_then(|opts| saved_log(opts, log_cap, retention_ms))
+            .unwrap_or_default();
+        // A predecessor without the directory may have numbered its records below the directory's.
+        carried.shift_ids(
+            saved
+                .next_id()
+                .saturating_sub(carried.first_id().unwrap_or(u64::MAX)),
+        );
+        let next = carried.next_id();
+        saved.append(carried);
+        saved.advance_to(next);
+        saved
     }
 
     /// Counts what is still queued and writes the files, for a process about to exit: the periodic

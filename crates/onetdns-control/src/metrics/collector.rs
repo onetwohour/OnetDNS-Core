@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use onetdns_core::MutexExt;
 
 use super::anonymize::AnonymizePrefixes;
-use super::event::{events, recent_from_events};
 use super::save::{flush_stats, PersistOpts, PersistWarnings};
 use super::stats::Stats;
 use super::top::count_record;
@@ -21,8 +20,9 @@ use crate::querylog::record::flag;
 pub(super) enum CollectorEvent {
     /// A record entered an empty shard.
     Ready,
-    /// Counts everything still queued, then replies with the state for a successor.
-    Export(mpsc::SyncSender<Vec<u8>>),
+    /// Counts everything still queued, then replies with the state for a successor, at most this
+    /// many bytes.
+    Export(usize, mpsc::SyncSender<Vec<u8>>),
     /// Counts everything still queued, then adds a predecessor's state.
     Merge(Box<crate::persist::CarriedStats>, mpsc::SyncSender<()>),
     /// Counts everything still queued, then writes it to disk.
@@ -129,9 +129,9 @@ impl Collector {
     fn answer(&mut self, event: CollectorEvent) {
         match event {
             CollectorEvent::Ready => {}
-            CollectorEvent::Export(reply) => {
+            CollectorEvent::Export(max_bytes, reply) => {
                 self.drain();
-                let _ = reply.send(self.export());
+                let _ = reply.send(self.export(max_bytes));
             }
             CollectorEvent::Merge(carried, reply) => {
                 self.drain();
@@ -240,10 +240,12 @@ impl Collector {
         recent.trim(log_cap, retention_cutoff_us(retention_ms));
     }
 
-    /// What a successor goes on counting from. The store takes no more records from this process.
-    fn export(&self) -> Vec<u8> {
+    /// What a successor goes on counting from. The store takes no more records from this process,
+    /// and the successor reads them there, so the query log goes along only when no store is open.
+    fn export(&self, max_bytes: usize) -> Vec<u8> {
         let stats = &self.stats;
-        if let Some(disk) = stats.disk.lock_recover().as_ref() {
+        let disk = stats.disk.lock_recover().clone();
+        if let Some(disk) = &disk {
             disk.seal();
         }
         stats.metrics.sample_now();
@@ -252,22 +254,22 @@ impl Collector {
             let recent = stats.recent.lock_recover();
             crate::persist::encode_carried(
                 &stats_line,
-                events(&recent),
+                disk.is_none().then_some(&*recent),
                 recent.next_id(),
                 seconds,
                 minutes,
+                max_bytes,
             )
         })
     }
 
-    /// Adds a predecessor's state. Its events come first with their IDs; the ones counted here
+    /// Adds a predecessor's state. Its records come first with their IDs; the ones logged here
     /// follow, numbered after them. Nothing reads these IDs yet, as the successor's dashboard starts
     /// after the merge.
     fn merge(&self, carried: crate::persist::CarriedStats) {
         let crate::persist::CarriedStats {
             mut totals,
             recent: theirs,
-            next_event_id: their_next,
             seconds,
             minutes,
         } = carried;
@@ -279,9 +281,7 @@ impl Collector {
             std::mem::take(&mut totals.clients),
         );
 
-        let offset = their_next.saturating_sub(1);
-        let mut theirs = recent_from_events(&theirs);
-        theirs.advance_to(their_next);
+        let offset = theirs.next_id() - 1;
         let mut recent = stats.recent.lock_recover();
         let mut ours = std::mem::replace(&mut *recent, theirs);
         ours.shift_ids(offset);

@@ -1,13 +1,11 @@
 //! Opening the on-disk query log, and filling the recent log from it.
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use onetdns_core::SnapshotCell;
 
-use super::event::{events, QueryEvent};
 use super::retention_cutoff_us;
 use crate::querylog::recent::RecentLog;
 use crate::querylog::record::RecordView;
@@ -79,18 +77,12 @@ fn newest(catalog: &SnapshotCell<Catalog>, log_cap: usize, retention_ms: u64) ->
     recent
 }
 
-/// The newest `log_cap` records a predecessor left in the store, and the ID after its last, for a
-/// successor it handed nothing. None when the store cannot be opened; opening it again to write
-/// reports why.
-pub(super) fn saved_log(
-    opts: &StoreOpts,
-    log_cap: usize,
-    retention_ms: u64,
-) -> Option<(VecDeque<QueryEvent>, u64)> {
+/// The newest `log_cap` records a predecessor left in the store, numbered on after its last, for its
+/// successor. None when the store cannot be opened; opening it again to write reports why.
+pub(super) fn saved_log(opts: &StoreOpts, log_cap: usize, retention_ms: u64) -> Option<RecentLog> {
     let catalog = Catalog::cell();
     let store = open_store(opts, &catalog, &AtomicU64::new(retention_ms)).ok()?;
-    let recent = newest(&catalog, log_cap, retention_ms);
-    Some((events(&recent).collect(), store.next_id()))
+    Some(initial_log(&store, &catalog, log_cap, retention_ms))
 }
 
 #[cfg(test)]

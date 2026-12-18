@@ -30,9 +30,9 @@ pub(crate) use sys::stream_pair;
 pub(crate) use sys::{Passed, Stream};
 
 /// The handoff protocol: the frames on the supervisor channel and on the link between two workers,
-/// the messages in them, and the formats of the state they carry. Each process states its number
-/// in its first frame, and both must use the same; it is separate from the update contract so a
-/// change here does not cut off self-updates.
+/// and the messages in them. Each process states its number in its first frame, and both must use
+/// the same; it is separate from the update contract so a change here does not cut off
+/// self-updates. A carried state is not part of it: its reader drops a format it does not know.
 pub(crate) const PROTOCOL: u32 = 1;
 
 /// Kind, payload length, and socket count.
@@ -274,7 +274,7 @@ impl Message for FromPredecessor {
     fn encode(self) -> Frame {
         match self {
             FromPredecessor::Sockets(pool) => encode_sockets(pool),
-            FromPredecessor::Released(carried) => encode_released(carried),
+            FromPredecessor::Released(carried) => encode_released(&carried),
         }
     }
 
@@ -351,7 +351,12 @@ fn decode_sockets(frame: Frame) -> Result<SocketPool, LinkError> {
     Ok(pool)
 }
 
-fn encode_released(carried: Carried) -> Frame {
+/// Bytes a release frame holding `carried` has left.
+pub(super) fn room(carried: &Carried) -> usize {
+    MAX_PAYLOAD.saturating_sub(encode_released(carried).payload.len())
+}
+
+fn encode_released(carried: &Carried) -> Frame {
     let mut frame = Frame::new(RELEASED);
     let mut out = Writer(&mut frame.payload);
     out.optional_bytes(carried.stats.as_deref());

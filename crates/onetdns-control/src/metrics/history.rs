@@ -370,10 +370,11 @@ mod tests {
         let stats = crate::persist::stats_json(&metrics, &Default::default());
         let state = crate::persist::encode_carried(
             &stats,
-            std::iter::empty(),
+            None,
             1,
             &history.seconds,
             &history.minutes,
+            usize::MAX,
         );
         let carried = crate::persist::decode_carried(&state, metrics.by_transport.len())
             .expect("넘겨줄 기록을 다음 프로세스가 읽어야 합니다");

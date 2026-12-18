@@ -1,13 +1,11 @@
-//! Query events: a record decoded for the API, live delivery and the saved log file.
+//! Query events: a record decoded for the API and live delivery.
 
 use std::net::IpAddr;
 
-use onetdns_core::{json, Transport};
+use onetdns_core::json;
 use onetdns_proto::Name;
 
-use super::Action;
-use crate::querylog::recent::RecentLog;
-use crate::querylog::record::{self, flag, Entry, EventDiag, Rcode, RecordView, Tag};
+use crate::querylog::record::{self, flag, RecordView, Tag};
 
 #[derive(Debug, Clone)]
 pub struct QueryEvent {
@@ -41,7 +39,7 @@ pub struct QueryEvent {
 }
 
 impl QueryEvent {
-    /// One JSON line; persistence and live delivery share the format.
+    /// One JSON object; the API and live delivery share the format.
     pub fn to_json(&self) -> String {
         let mut flags = String::new();
         for (bit, name) in record::FLAG_NAMES {
@@ -78,8 +76,11 @@ impl QueryEvent {
         )
     }
 
-    /// Encodes an event loaded from a saved or handed-over log.
+    #[cfg(test)]
     pub(super) fn to_record(&self, out: &mut Vec<u8>) {
+        use super::Action;
+        use onetdns_core::Transport;
+        use record::{Entry, EventDiag, Rcode};
         record::encode(
             out,
             &Entry {
@@ -95,7 +96,11 @@ impl QueryEvent {
                     .unwrap_or(Action::Resolved),
                 client: self.client,
                 qname: self.name.as_ref().map(Name::as_uncompressed_wire),
-                qtype: record::saved_qtype(&self.qtype),
+                // A name without a type, such as `UNKNOWN`, reads as a reserved type.
+                qtype: (!self.qtype.is_empty()).then(|| {
+                    onetdns_proto::RecordType::from_name(&self.qtype)
+                        .unwrap_or(onetdns_proto::RecordType(u16::MAX))
+                }),
                 stat: self.stat,
                 diag: &EventDiag {
                     rcode: Rcode::from_name(&self.rcode),
@@ -148,62 +153,16 @@ impl QueryEvent {
     }
 }
 
-/// Maps to a static string, so events do not allocate one.
-pub(crate) fn intern_transport(s: &str) -> &'static str {
-    Transport::ALL
-        .into_iter()
-        .find(|t| t.name() == s)
-        .map(|t| t.name())
-        .unwrap_or("do53-udp")
-}
-
-pub(crate) fn intern_action(s: &str) -> &'static str {
-    const NAMES: [&str; 7] = [
-        "resolved",
-        "blocked",
-        "rewritten",
-        "denied",
-        "throttled",
-        "servfail",
-        "refused",
-    ];
-    NAMES.into_iter().find(|a| *a == s).unwrap_or("resolved")
-}
-
-/// The ring as events, oldest first.
-pub(super) fn events(recent: &RecentLog) -> impl Iterator<Item = QueryEvent> + '_ {
-    recent
-        .iter()
-        .map(|(id, record)| QueryEvent::from_record(id, &record))
-}
-
-/// Builds a ring from saved events; events whose ID does not increase are skipped.
-pub(super) fn recent_from_events<'a>(
-    events: impl IntoIterator<Item = &'a QueryEvent>,
-) -> RecentLog {
-    let mut recent = RecentLog::default();
-    let mut encoded = Vec::new();
-    let mut last_id = 0;
-    for event in events {
-        if event.id <= last_id {
-            continue;
-        }
-        last_id = event.id;
-        encoded.clear();
-        event.to_record(&mut encoded);
-        recent.push(event.id, &encoded, 1);
-    }
-    recent
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::metrics::testing::push_event;
+    use crate::metrics::Action;
+    use crate::querylog::recent::RecentLog;
+    use onetdns_core::Transport;
 
     #[test]
-    /// Saved events survive encoding to records and back.
-    fn saved_events_survive_the_record() {
+    fn an_event_survives_the_record() {
         let event = QueryEvent {
             id: 7,
             ts_ms: 1_700_000_000_123,
@@ -241,7 +200,10 @@ mod tests {
                 ..event.clone()
             },
         );
-        let back = events(&recent).collect::<Vec<_>>();
+        let back: Vec<QueryEvent> = recent
+            .iter()
+            .map(|(id, record)| QueryEvent::from_record(id, &record))
+            .collect();
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].to_json(), event.to_json());
         assert_eq!(back[1].qtype, "AAAA");

@@ -54,7 +54,7 @@ fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
         ask(&new, name, Action::Resolved, true);
     }
 
-    let carried = old.export_state().unwrap();
+    let carried = old.export_state(usize::MAX).unwrap();
     // Numbered like the successor's first record, so the store must not take it.
     ask(&old, "late.example", Action::Resolved, true);
     old.save_now().unwrap();
@@ -62,7 +62,7 @@ fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
         .reconfigure_persist(PersistOpts::default())
         .unwrap();
     drop((old, old_stats));
-    new.merge_state(&carried).unwrap();
+    new.merge_state(&carried, &with_store(&dir)).unwrap();
     new_stats.reconfigure_persist(with_store(&dir)).unwrap();
     ask(&new, "after.example", Action::Resolved, true);
     new.save_now().unwrap();

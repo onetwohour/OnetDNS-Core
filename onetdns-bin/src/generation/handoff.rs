@@ -590,9 +590,20 @@ impl Handoff {
     /// Exports the statistics, which counts everything still queued, then stops saving them, which
     /// writes that last state. Saving resumes with the exclusive part if the handoff fails.
     fn carry_out(&self) -> Carried {
-        let stats = self
+        let upstreams = self.forward_stats.lock_recover().as_ref().map(|forward| {
+            crate::resolver::upstream::stats::upstream_stats_json(&forward.snapshot())
+        });
+        let mut carried = Carried {
+            stats: Some(Vec::new()),
+            upstreams,
+            sessions: Some(self.auth.export_sessions()),
+            jobs: Some(self.jobs.export()),
+            guesses: Some(self.auth.export_password_guesses()),
+        };
+        // The statistics take what the other states leave of the frame.
+        carried.stats = self
             .recorder
-            .export_state()
+            .export_state(wire::room(&carried))
             .map_err(|error| {
                 onetdns_core::warn!(event = "handoff.stats_not_exported", %error, "Could not hand over the statistics; the new process reads the saved ones");
             })
@@ -600,16 +611,7 @@ impl Handoff {
         if let Err(error) = self.stats.reconfigure_persist(PersistOpts::default()) {
             onetdns_core::warn!(event = "handoff.stats_not_saved", %error, "Could not save the last statistics and query log before handing them over");
         }
-        let upstreams = self.forward_stats.lock_recover().as_ref().map(|forward| {
-            crate::resolver::upstream::stats::upstream_stats_json(&forward.snapshot())
-        });
-        Carried {
-            stats,
-            upstreams,
-            sessions: Some(self.auth.export_sessions()),
-            jobs: Some(self.jobs.export()),
-            guesses: Some(self.auth.export_password_guesses()),
-        }
+        carried
     }
 
     /// Adds the predecessor's statistics to what this process counted, or the saved ones when it
@@ -623,18 +625,13 @@ impl Handoff {
     }
 
     fn carry_stats_in(&self, state: Option<Vec<u8>>, cfg: &Config) {
-        let saved = || {
-            self.recorder.merge_saved(&super::hot_apply::persist_opts(
-                cfg,
-                self.config_path.as_deref(),
-            ))
-        };
+        let persist = super::hot_apply::persist_opts(cfg, self.config_path.as_deref());
         let merged = match state {
-            Some(state) => self.recorder.merge_state(&state).or_else(|error| {
+            Some(state) => self.recorder.merge_state(&state, &persist).or_else(|error| {
                 onetdns_core::warn!(event = "handoff.stats_unreadable", %error, "Could not read the statistics the previous process handed over; adding the saved ones instead");
-                saved()
+                self.recorder.merge_saved(&persist)
             }),
-            None => saved(),
+            None => self.recorder.merge_saved(&persist),
         };
         if let Err(error) = merged {
             onetdns_core::warn!(event = "handoff.stats_not_merged", %error, "Could not add the previous process's statistics; they start over from zero");

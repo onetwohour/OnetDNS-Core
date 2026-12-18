@@ -191,15 +191,6 @@ pub fn rcode_name(code: u16) -> Cow<'static, str> {
     }
 }
 
-/// The type a log saved as text named. Saved logs kept only the display name, which is
-/// `UNKNOWN` for every type it has none for; those read as 65535, a reserved type.
-pub(crate) fn saved_qtype(name: &str) -> Option<RecordType> {
-    if name.is_empty() {
-        return None;
-    }
-    Some(RecordType::from_name(name).unwrap_or(RecordType(u16::MAX)))
-}
-
 /// The answer section of the response.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Answers<'a> {

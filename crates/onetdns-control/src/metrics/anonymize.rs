@@ -94,7 +94,7 @@ mod tests {
         );
         ask(&recorder, "after.example", Action::Resolved, true);
         // Answered after the collector has handled everything sent before.
-        recorder.export_state().unwrap();
+        recorder.export_state(usize::MAX).unwrap();
         let clients: Vec<String> = stats
             .recent
             .lock_recover()
@@ -116,7 +116,7 @@ mod tests {
         };
         let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), persist.clone());
         ask(&old, "saved.example", Action::Resolved, true);
-        let carried = old.export_state().unwrap();
+        let carried = old.export_state(usize::MAX).unwrap();
         old_stats.flush_persisted().unwrap();
         drop((old, old_stats));
 
@@ -125,7 +125,7 @@ mod tests {
             ..RecorderOpts::default()
         };
         let (new, stats) = channel(64, 100, 0, opts, persist.clone());
-        new.merge_state(&carried).unwrap();
+        new.merge_state(&carried, &PersistOpts::default()).unwrap();
         for (_, record) in stats.recent.lock_recover().iter() {
             assert_eq!(record.client().to_string(), "192.0.2.0");
         }

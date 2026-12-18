@@ -12,9 +12,9 @@ use onetdns_core::Transport;
 
 use onetdns_proto::Name;
 
-use crate::metrics::{
-    intern_action, intern_transport, MetricBucket, Metrics, QueryEvent, TopCounters,
-};
+use crate::metrics::{MetricBucket, Metrics, TopCounters};
+use crate::querylog::recent::RecentLog;
+use crate::querylog::record::RecordView;
 
 /// The counters of the statistics line besides `by_transport`.
 const COUNTER_KEYS: [&str; 16] = [
@@ -77,100 +77,6 @@ pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
 /// Windows keeps the folder's ACL here; each file is created private instead.
 pub(crate) fn create_dir_private(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
-}
-
-/// Parses one query log line of the carried statistics. Unknown or missing fields mean this format
-/// did not write it.
-fn parse_event(line: &str) -> Option<QueryEvent> {
-    let j = json::parse(line).ok()?;
-    let Json::Obj(fields) = &j else {
-        return None;
-    };
-    if fields.len() != 19
-        || fields.iter().any(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "id" | "ts_ms"
-                    | "client"
-                    | "name"
-                    | "qtype"
-                    | "transport"
-                    | "action"
-                    | "rcode"
-                    | "reason"
-                    | "stage"
-                    | "detail"
-                    | "answers"
-                    | "upstream"
-                    | "rule"
-                    | "list"
-                    | "latency_us"
-                    | "flags"
-                    | "client_id"
-                    | "response_size"
-            )
-        })
-    {
-        return None;
-    }
-    let ts_ms = j.get("ts_ms")?.as_u64()?;
-    let name = j.get("name")?.as_str()?;
-    let name = (!name.is_empty())
-        .then(|| Name::from_str(name))
-        .transpose()
-        .ok()?;
-    let qtype = j.get("qtype")?.as_str()?.to_string();
-    let transport = j.get("transport")?.as_str()?;
-    if !Transport::ALL.iter().any(|known| known.name() == transport) {
-        return None;
-    }
-    let action = j.get("action")?.as_str()?;
-    if !matches!(
-        action,
-        "resolved" | "blocked" | "rewritten" | "denied" | "throttled" | "servfail" | "refused"
-    ) {
-        return None;
-    }
-    let parse_u64 = |key: &str| j.get(key)?.as_u64();
-    let s = |key: &str| Some(j.get(key)?.as_str()?.to_string());
-    // A flag this version does not know is left out.
-    let flags = j
-        .get("flags")?
-        .as_array()?
-        .iter()
-        .try_fold(0u16, |bits, name| {
-            let name = name.as_str()?;
-            let bit = crate::querylog::record::FLAG_NAMES
-                .iter()
-                .find(|(_, known)| *known == name)
-                .map_or(0, |(bit, _)| *bit);
-            Some(bits | bit)
-        })?;
-    let client_id = j.get("client_id")?.as_str()?.to_string();
-    let response_size = u16::try_from(j.get("response_size")?.as_u64()?).ok()?;
-    Some(QueryEvent {
-        id: parse_u64("id")?,
-        ts_ms,
-        client: s("client")?.parse().ok()?,
-        name,
-        qtype,
-        transport: intern_transport(transport),
-        action: intern_action(action),
-        rcode: s("rcode")?,
-        reason: s("reason")?,
-        stage: s("stage")?,
-        detail: s("detail")?,
-        answers: s("answers")?,
-        upstream: s("upstream")?,
-        rule: s("rule")?,
-        list: s("list")?,
-        latency_us: parse_u64("latency_us")?,
-        flags,
-        client_id,
-        response_size,
-        log: true,
-        stat: false,
-    })
 }
 
 pub(crate) fn save_stats(path: &Path, m: &Metrics, top: &TopCounters) -> std::io::Result<()> {
@@ -360,28 +266,29 @@ pub(crate) struct PersistedStatsSnapshot {
     pub(crate) clients: HashMap<std::net::IpAddr, u64>,
 }
 
-/// What a running process hands to the one replacing it: totals and top lists, the query log, the
-/// ID the next logged query gets, and the graph history.
+/// What a running process hands to the one replacing it: totals and top lists, the query log no
+/// store holds, and the graph history.
 pub(crate) struct CarriedStats {
     pub(crate) totals: PersistedStatsSnapshot,
-    /// Oldest first, IDs ascending and below `next_event_id`.
-    pub(crate) recent: VecDeque<QueryEvent>,
-    pub(crate) next_event_id: u64,
+    /// Its next ID is the one the next logged query gets.
+    pub(crate) recent: RecentLog,
     pub(crate) seconds: Vec<MetricBucket>,
     pub(crate) minutes: Vec<MetricBucket>,
 }
 
-/// Bumped with the handoff protocol version when the format changes.
-const CARRIED_VERSION: u64 = 1;
+/// A successor that reads another version adds the saved statistics instead.
+const CARRIED_VERSION: u64 = 2;
 
 /// A header line with the next query log ID and the graph history, a line in the statistics file
-/// format, then the query log in its file format.
+/// format, then each record of `recent` as its ID and its bytes. When the records do not fit in
+/// `max_bytes`, the oldest are left out.
 pub(crate) fn encode_carried(
     stats_line: &str,
-    recent: impl Iterator<Item = QueryEvent>,
+    recent: Option<&RecentLog>,
     next_event_id: u64,
     seconds: &VecDeque<MetricBucket>,
     minutes: &VecDeque<MetricBucket>,
+    max_bytes: usize,
 ) -> Vec<u8> {
     let mut s = format!(
         "{{\"version\":{CARRIED_VERSION},\"next_event_id\":\"{next_event_id}\",\"seconds\":"
@@ -392,11 +299,51 @@ pub(crate) fn encode_carried(
     s.push_str("}\n");
     s.push_str(stats_line);
     s.push('\n');
-    for event in recent {
-        s.push_str(&event.to_json());
-        s.push('\n');
+    let mut out = s.into_bytes();
+    if let Some(recent) = recent {
+        let room = max_bytes.saturating_sub(out.len());
+        write_records(&mut out, recent, room);
     }
-    s.into_bytes()
+    out
+}
+
+const ID_BYTES: usize = size_of::<u64>();
+
+/// The newest records that fit in `room` bytes, oldest first.
+fn write_records(out: &mut Vec<u8>, recent: &RecentLog, room: usize) {
+    let size = |record: RecordView<'_>| ID_BYTES + record.bytes().len();
+    let mut left: usize = recent.iter().map(|(_, record)| size(record)).sum();
+    let older = recent
+        .iter()
+        .take_while(|(_, record)| {
+            let over = left > room;
+            left -= size(*record);
+            over
+        })
+        .count();
+    for (id, record) in recent.iter_from(older) {
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(record.bytes());
+    }
+}
+
+/// Reads `write_records`: IDs ascend and stay below `next_id`, and every record is well formed.
+fn read_records(mut bytes: &[u8], next_id: u64) -> Result<RecentLog, String> {
+    let mut recent = RecentLog::default();
+    while !bytes.is_empty() {
+        let (id, rest) = bytes
+            .split_first_chunk::<ID_BYTES>()
+            .ok_or("query log: an ID is cut short")?;
+        let id = u64::from_le_bytes(*id);
+        let record = RecordView::parse(rest).ok_or("query log: a record is not well formed")?;
+        if id < recent.next_id() || id >= next_id {
+            return Err("query log: IDs must ascend and stay below next_event_id".to_string());
+        }
+        recent.push(id, record.bytes(), 1);
+        bytes = &rest[record.bytes().len()..];
+    }
+    recent.advance_to(next_id);
+    Ok(recent)
 }
 
 fn write_buckets(s: &mut String, buckets: &VecDeque<MetricBucket>) {
@@ -422,11 +369,16 @@ fn write_buckets(s: &mut String, buckets: &VecDeque<MetricBucket>) {
 
 /// Rejects the whole state on any deviation, as the saved files are.
 pub(crate) fn decode_carried(bytes: &[u8], transport_count: usize) -> Result<CarriedStats, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "The state is not valid text".to_string())?;
-    let mut lines = text.split('\n');
-    let header = lines.next().unwrap_or_default();
+    let mut parts = bytes.splitn(3, |byte| *byte == b'\n');
+    let (Some(header), Some(stats), Some(records)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(
+            "The state must hold a header line, a statistics line and the query log".into(),
+        );
+    };
+    let text = |line| std::str::from_utf8(line).map_err(|_| "The state is not valid text");
     // The graph history it holds is far shorter than the statistics line.
-    let header = json::parse_with_limit(header, MAX_STATS_LINE)
+    let header = json::parse_with_limit(text(header)?, MAX_STATS_LINE)
         .map_err(|error| format!("header: {error}"))?;
     let Json::Obj(fields) = &header else {
         return Err("header: must be an object".to_string());
@@ -449,41 +401,11 @@ pub(crate) fn decode_carried(bytes: &[u8], transport_count: usize) -> Result<Car
     let seconds = parse_buckets(&header, "seconds")?;
     let minutes = parse_buckets(&header, "minutes")?;
 
-    let stats = lines
-        .next()
-        .ok_or_else(|| "The statistics line is missing".to_string())?;
-    let stats = json::parse_with_limit(stats, MAX_STATS_LINE)
+    let stats = json::parse_with_limit(text(stats)?, MAX_STATS_LINE)
         .map_err(|error| format!("statistics: {error}"))?;
-    let totals = parse_stats_snapshot(&stats, transport_count)?;
-
-    let mut recent = VecDeque::new();
-    let mut previous_id = 0;
-    let mut ended = false;
-    for (index, line) in lines.enumerate() {
-        if ended {
-            return Err(format!("query log line {index}: follows an empty line"));
-        }
-        if line.is_empty() {
-            ended = true;
-            continue;
-        }
-        let event =
-            parse_event(line).ok_or_else(|| format!("query log line {index}: invalid event"))?;
-        if event.id <= previous_id || event.id >= next_event_id {
-            return Err(format!(
-                "query log line {index}: IDs must ascend and stay below next_event_id"
-            ));
-        }
-        previous_id = event.id;
-        recent.push_back(event);
-    }
-    if !ended {
-        return Err("The state does not end with a newline".to_string());
-    }
     Ok(CarriedStats {
-        totals,
-        recent,
-        next_event_id,
+        totals: parse_stats_snapshot(&stats, transport_count)?,
+        recent: read_records(records, next_event_id)?,
         seconds,
         minutes,
     })
@@ -683,22 +605,46 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
 
-    /// The state a running process hands to its successor, as version 1 writes it.
-    const CARRIED_EXAMPLE: &str = concat!(
-        r#"{"version":1,"next_event_id":"3","seconds":[["1700000000","1","3","1","240","2","1","2"]],"minutes":[["1699999980","1","3","1","240","2","1","2"]]}"#,
+    /// The lines of the state a running process hands to its successor, as version 2 writes them.
+    const CARRIED_LINES: &str = concat!(
+        r#"{"version":2,"next_event_id":"3","seconds":[["1700000000","1","3","1","240","2","1","2"]],"minutes":[["1699999980","1","3","1","240","2","1","2"]]}"#,
         "\n",
         r#"{"version":1,"metrics":{"total":"3","resolved":"2","blocked":"1","rewritten":"0","denied":"0","refused":"0","throttled":"0","servfail":"0","latency_sum_us":"240","latency_count":"2","cache_hits":"1","cache_lookups":"2","dropped_log_events":"0","dropped_stat_events":"0","dropped_stream_events":"0","persist_failures":"0","by_transport":["0","0","0","3","0","0","0"]},"top":{"domains":[["a.example.","2"],["b.example.","1"]],"blocked":[["a.example.","1"]],"clients":[["192.0.2.1","3"]]}}"#,
         "\n",
-        r#"{"id":1,"ts_ms":1699999999000,"client":"192.0.2.1","name":"a.example.","qtype":"A","transport":"doh","action":"blocked","rcode":"NOERROR","reason":"","stage":"","detail":"","answers":"","upstream":"","rule":"","list":"","latency_us":120,"flags":[],"client_id":"","response_size":0}"#,
-        "\n",
-        r#"{"id":2,"ts_ms":1700000000000,"client":"192.0.2.1","name":"b.example.","qtype":"A","transport":"doh","action":"resolved","rcode":"NOERROR","reason":"","stage":"","detail":"","answers":"","upstream":"","rule":"","list":"","latency_us":120,"flags":["cache_hit","rd"],"client_id":"laptop","response_size":61}"#,
-        "\n",
     );
+
+    /// `lines`, then a record of each name, each after its ID.
+    fn carried(lines: &str, records: &[(u64, &str)]) -> Vec<u8> {
+        let mut state = lines.as_bytes().to_vec();
+        for (id, name) in records {
+            state.extend_from_slice(&id.to_le_bytes());
+            let name = Name::from_str(name).unwrap();
+            crate::querylog::record::encode(
+                &mut state,
+                &crate::querylog::record::Entry {
+                    ts_us: 1_700_000_000_000_000,
+                    latency_us: 120,
+                    transport: Transport::DoH,
+                    action: crate::metrics::Action::Resolved,
+                    client: "192.0.2.1".parse().unwrap(),
+                    qname: Some(name.as_uncompressed_wire()),
+                    qtype: None,
+                    stat: false,
+                    diag: &crate::querylog::record::EventDiag::default(),
+                },
+            );
+        }
+        state
+    }
+
+    fn carried_example() -> Vec<u8> {
+        carried(CARRIED_LINES, &[(1, "a.example"), (2, "b.example")])
+    }
 
     #[test]
     fn the_carried_state_format_reads_its_example() {
-        let carried = decode_carried(CARRIED_EXAMPLE.as_bytes(), Transport::COUNT).unwrap();
-        assert_eq!(carried.next_event_id, 3);
+        let carried = decode_carried(&carried_example(), Transport::COUNT).unwrap();
+        assert_eq!(carried.recent.next_id(), 3);
         assert_eq!(carried.totals.total, 3);
         assert_eq!(carried.totals.blocked, 1);
         assert_eq!(carried.totals.by_transport, [0, 0, 0, 3, 0, 0, 0]);
@@ -712,16 +658,15 @@ mod tests {
             carried.totals.clients.get(&"192.0.2.1".parse().unwrap()),
             Some(&3)
         );
-        let ids: Vec<u64> = carried.recent.iter().map(|event| event.id).collect();
-        assert_eq!(ids, [1, 2]);
-        assert_eq!(carried.recent[0].action, "blocked");
-        let flagged = &carried.recent[1];
+        let records: Vec<(u64, Option<Name>)> = carried
+            .recent
+            .iter()
+            .map(|(id, record)| (id, record.name()))
+            .collect();
         assert_eq!(
-            flagged.flags,
-            crate::querylog::record::flag::CACHE_HIT | crate::querylog::record::flag::RD
+            records,
+            [(1, Some(name("a.example."))), (2, Some(name("b.example.")))]
         );
-        assert_eq!(flagged.client_id, "laptop");
-        assert_eq!(flagged.response_size, 61);
         assert_eq!(carried.seconds.len(), 1);
         assert_eq!(carried.seconds[0].ts_sec, 1_700_000_000);
         assert_eq!(carried.seconds[0].queries, 3);
@@ -731,28 +676,58 @@ mod tests {
 
     #[test]
     fn a_carried_state_off_the_format_is_rejected_whole() {
+        let records = [(1, "a.example"), (2, "b.example")];
+        let with_lines = |lines: String| carried(&lines, &records);
+        let example = carried_example();
         let broken = [
-            CARRIED_EXAMPLE.replace(r#""version":1,"next"#, r#""version":2,"next"#),
-            CARRIED_EXAMPLE.replace(r#""next_event_id":"3""#, r#""next_event_id":"2""#),
-            CARRIED_EXAMPLE.replace(r#"{"id":2,"#, r#"{"id":1,"#),
-            CARRIED_EXAMPLE.replace(r#"[["1699999980""#, r#"[["1800000000""#)
+            with_lines(CARRIED_LINES.replace(r#""version":2,"next"#, r#""version":1,"next"#)),
+            with_lines(CARRIED_LINES.replace(r#""next_event_id":"3""#, r#""next_event_id":"2""#)),
+            carried(CARRIED_LINES, &[(2, "a.example"), (2, "b.example")]),
+            with_lines(CARRIED_LINES.replace(r#"[["1699999980""#, r#"[["1800000000""#)
                 .replace(r#""minutes":[["1800000000","1","3","1","240","2","1","2"]]"#,
-                    r#""minutes":[["1800000000","1","3","1","240","2","1","2"],["1700000000","1","3","1","240","2","1","2"]]"#),
-            CARRIED_EXAMPLE.replace(r#""minutes":"#, r#""extra":[],"minutes":"#),
-            CARRIED_EXAMPLE.trim_end_matches('\n').to_string(),
-            format!("{CARRIED_EXAMPLE}\n"),
-            CARRIED_EXAMPLE.replace(r#""by_transport":["0","0","0","3","0","0","0"]"#, r#""by_transport":["3"]"#),
+                    r#""minutes":[["1800000000","1","3","1","240","2","1","2"],["1700000000","1","3","1","240","2","1","2"]]"#)),
+            with_lines(CARRIED_LINES.replace(r#""minutes":"#, r#""extra":[],"minutes":"#)),
+            with_lines(CARRIED_LINES.replace(r#""by_transport":["0","0","0","3","0","0","0"]"#, r#""by_transport":["3"]"#)),
+            CARRIED_LINES.trim_end_matches('\n').as_bytes().to_vec(),
+            example[..example.len() - 1].to_vec(),
+            [&example[..], b"\n"].concat(),
         ];
         for (index, state) in broken.iter().enumerate() {
-            assert_ne!(
-                state, CARRIED_EXAMPLE,
-                "case {index} did not change the example"
-            );
+            assert_ne!(*state, example, "case {index} did not change the example");
             assert!(
-                decode_carried(state.as_bytes(), Transport::COUNT).is_err(),
+                decode_carried(state, Transport::COUNT).is_err(),
                 "case {index} was accepted"
             );
         }
+    }
+
+    #[test]
+    /// A query log the frame cannot take whole keeps its newest records.
+    fn carried_records_past_the_room_leave_out_the_oldest() {
+        let state = carried_example();
+        let lines = CARRIED_LINES.len();
+        let carried = decode_carried(&state, Transport::COUNT).unwrap();
+        let second = state.len()
+            - lines
+            - (ID_BYTES + carried.recent.iter().next().unwrap().1.bytes().len());
+        let reencode = |max_bytes| {
+            let mut out = CARRIED_LINES.as_bytes().to_vec();
+            write_records(&mut out, &carried.recent, max_bytes - lines);
+            decode_carried(&out, Transport::COUNT)
+                .unwrap()
+                .recent
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reencode(state.len()), [1, 2]);
+        assert_eq!(
+            reencode(state.len() - 1),
+            [2],
+            "가장 오래된 레코드부터 빼야 합니다"
+        );
+        assert_eq!(reencode(lines + second), [2]);
+        assert_eq!(reencode(lines + second - 1), Vec::<u64>::new());
     }
 
     #[test]
@@ -781,32 +756,6 @@ mod tests {
             !loaded.domains.contains_key(&name(0)),
             "가장 적게 물은 이름은 잘려야 합니다"
         );
-    }
-
-    fn ev(ts: u64, client: &str, name: &str, action: &'static str) -> QueryEvent {
-        QueryEvent {
-            id: ts,
-            ts_ms: ts,
-            client: client.parse().expect("테스트용 주소"),
-            name: Some(Name::from_str(name).expect("테스트용 이름")),
-            qtype: "A".to_string(),
-            transport: "doh",
-            action,
-            rcode: String::new(),
-            reason: String::new(),
-            stage: String::new(),
-            detail: String::new(),
-            answers: String::new(),
-            upstream: String::new(),
-            rule: String::new(),
-            list: String::new(),
-            latency_us: 0,
-            flags: 0,
-            client_id: String::new(),
-            response_size: 0,
-            log: true,
-            stat: true,
-        }
     }
 
     #[test]
@@ -1078,19 +1027,5 @@ mod tests {
             .domains
             .contains_key(&Name::from_str("bad.example.").expect("테스트용 이름")));
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn querylog_accepts_only_the_complete_current_shape() {
-        let good = ev(1, "127.0.0.1", "ok.example", "resolved").to_json();
-        assert!(parse_event(&good).is_some());
-        assert!(parse_event(
-            r#"{"id":1,"ts_ms":1,"name":"bad.example","qtype":"A","transport":"smtp","action":"resolved","latency_us":0}"#
-        )
-        .is_none());
-        assert!(parse_event(&good.replacen("\"id\":1", "\"id\":1.5", 1)).is_none());
-        assert!(parse_event(&good.replacen(",\"client\":\"127.0.0.1\"", "", 1)).is_none());
-        assert!(parse_event(&good.replacen(",\"response_size\":0", "", 1)).is_none());
-        assert!(parse_event(&good.replacen("}", ",\"extra\":0}", 1)).is_none());
     }
 }
