@@ -150,6 +150,20 @@ pub(crate) fn negative_soa_ttl(message: &Message) -> u32 {
         .ttl
 }
 
+/// The tokens held: a check takes one and a refund gives it back.
+struct CountingLimiter(AtomicUsize);
+
+impl RateLimiter for CountingLimiter {
+    fn check(&self, _client: &ClientInfo) -> RateDecision {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        RateDecision::Permit
+    }
+
+    fn refund(&self, _client: &ClientInfo) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 struct FixedRcode(u16);
 
 impl Resolver for FixedRcode {

@@ -3,6 +3,7 @@
 //! implementation does not change the query path.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use onetdns_proto::{Name, RData, RecordType};
 
@@ -49,13 +50,39 @@ pub enum RateDecision {
 }
 
 pub trait RateLimiter: Send + Sync {
-    /// Also updates the counters.
+    /// A permit spends from the client's budget and a throttle spends nothing.
     fn check(&self, client: &ClientInfo) -> RateDecision;
+
+    /// Gives back what a permitting `check` spent, for a query the path that checked hands to a
+    /// path that checks it again.
+    fn refund(&self, client: &ClientInfo);
 
     /// Rate 0 is inactive. Config validation reads this too: Public mode requires an active
     /// limiter, since an open resolver without one is an amplification platform.
     fn is_active(&self) -> bool {
         true
+    }
+}
+
+/// Limiters that must all permit. A throttle spends from none of them, so a query every path
+/// checks costs one permit, spent by the path that answers it.
+impl RateLimiter for [Arc<dyn RateLimiter>] {
+    fn check(&self, client: &ClientInfo) -> RateDecision {
+        for (index, limiter) in self.iter().enumerate() {
+            if limiter.check(client) == RateDecision::Throttle {
+                self[..index].iter().for_each(|spent| spent.refund(client));
+                return RateDecision::Throttle;
+            }
+        }
+        RateDecision::Permit
+    }
+
+    fn refund(&self, client: &ClientInfo) {
+        self.iter().for_each(|limiter| limiter.refund(client));
+    }
+
+    fn is_active(&self) -> bool {
+        self.iter().any(|limiter| limiter.is_active())
     }
 }
 

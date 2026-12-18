@@ -60,6 +60,14 @@ impl<K: Hash + Eq + Clone> TokenBucket<K> {
             false
         }
     }
+
+    /// Puts back the token a permitting `check` took; the next `check` caps the tokens at the burst.
+    /// Not a use of the key, so it keeps no key from eviction.
+    pub fn refund(&self, key: &K) {
+        if let Some(bucket) = self.buckets.lock(key).peek_mut(key) {
+            bucket.tokens += 1.0;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -111,5 +119,28 @@ mod tests {
         let tb: TokenBucket<u32> = TokenBucket::new(1, 3).unwrap();
         assert!(tb.check(&7) && tb.check(&7) && tb.check(&7));
         assert!(!tb.check(&7), "burst 3 이면 네 번째는 막아야 합니다");
+    }
+
+    #[test]
+    fn a_refund_gives_back_one_token_up_to_the_burst() {
+        let tb: TokenBucket<u32> = TokenBucket::new(1, 2).unwrap();
+        assert!(tb.check(&7) && tb.check(&7));
+        assert!(!tb.check(&7));
+        tb.refund(&7);
+        assert!(tb.check(&7), "돌려받은 토큰으로 한 번 더 허용해야 합니다");
+        assert!(!tb.check(&7), "돌려받은 토큰은 하나뿐이어야 합니다");
+
+        tb.refund(&7);
+        tb.refund(&7);
+        tb.refund(&7);
+        assert!(tb.check(&7) && tb.check(&7));
+        assert!(!tb.check(&7), "돌려받아도 burst 를 넘지 않아야 합니다");
+
+        tb.refund(&8);
+        assert_eq!(
+            tb.buckets.each().map(|map| map.len()).sum::<usize>(),
+            1,
+            "검사한 적 없는 키는 돌려받을 토큰이 없어 버킷을 만들지 않아야 합니다"
+        );
     }
 }

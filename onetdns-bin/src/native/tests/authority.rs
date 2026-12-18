@@ -641,6 +641,8 @@ impl RateLimiter for ActivePermitLimiter {
     fn check(&self, _client: &ClientInfo) -> RateDecision {
         RateDecision::Permit
     }
+
+    fn refund(&self, _client: &ClientInfo) {}
 }
 
 /// Deterministically mimics `DynamicRateLimiter::replace` installing a limiter mid-dispatch, where
@@ -653,6 +655,8 @@ impl RateLimiter for LateActivatingLimiter {
     fn check(&self, _client: &ClientInfo) -> RateDecision {
         RateDecision::Permit
     }
+
+    fn refund(&self, _client: &ClientInfo) {}
 
     /// Off only on the first call.
     fn is_active(&self) -> bool {

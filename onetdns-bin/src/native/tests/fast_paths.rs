@@ -815,14 +815,6 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
 fn wire_lane_hit_charges_rate_limit_once_across_fallback() {
     use onetdns_runtime::WireDisposition;
 
-    struct CountingLimiter(AtomicUsize);
-    impl RateLimiter for CountingLimiter {
-        fn check(&self, _client: &ClientInfo) -> RateDecision {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            RateDecision::Permit
-        }
-    }
-
     let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
 
     let engine =

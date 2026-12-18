@@ -226,6 +226,8 @@ impl RateLimiter for AlwaysThrottle {
     fn check(&self, _client: &onetdns_core::ClientInfo) -> onetdns_core::RateDecision {
         onetdns_core::RateDecision::Throttle
     }
+
+    fn refund(&self, _client: &onetdns_core::ClientInfo) {}
 }
 
 #[test]
@@ -308,6 +310,41 @@ fn dynamic_rate_limiter_tracks_empty_hot_reload() {
     assert_eq!(limiter.layer_count(), 0);
     assert!(!limiter.is_active());
     assert_eq!(limiter.check(&client), onetdns_core::RateDecision::Permit);
+}
+
+#[test]
+/// The subnet limiter comes first, so a client over its own limit would otherwise spend the
+/// subnet's budget on every throttled query and throttle its neighbors.
+fn a_client_over_its_own_limit_leaves_its_subnet_budget() {
+    use onetdns_core::RateDecision::{Permit, Throttle};
+    let mut cfg = Config::default();
+    cfg.subnet_rrl_per_sec = 1;
+    cfg.subnet_rrl_burst = 3;
+    cfg.rate_limit_per_sec = 1;
+    cfg.rate_limit_burst = 1;
+    let limiter = DynamicRateLimiter::new(runtime_rate_limiters(&cfg));
+    let client = |host: u8| onetdns_core::ClientInfo {
+        source_ip: std::net::IpAddr::from([192, 0, 2, host]),
+        client_id: None,
+        transport: onetdns_core::Transport::Do53Udp,
+        authenticated: false,
+    };
+
+    assert_eq!(limiter.check(&client(1)), Permit);
+    for _ in 0..5 {
+        assert_eq!(limiter.check(&client(1)), Throttle);
+    }
+    assert_eq!(
+        limiter.check(&client(2)),
+        Permit,
+        "막힌 질의는 같은 /24 의 몫을 쓰지 않아야 합니다"
+    );
+    assert_eq!(limiter.check(&client(3)), Permit);
+    assert_eq!(
+        limiter.check(&client(4)),
+        Throttle,
+        "대조군이 무효입니다: /24 의 몫 3 을 다 쓰면 막아야 합니다"
+    );
 }
 
 #[test]

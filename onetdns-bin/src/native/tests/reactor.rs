@@ -50,6 +50,7 @@ fn reactor_lane_caps_pending_clients() {
         )
         .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
     );
+    let limiter = Arc::new(CountingLimiter(AtomicUsize::new(0)));
     let server = NativeServer::new(
         shared_filter(SnapshotCell::from_pointee(onetdns_filter::build_from_str(
             "",
@@ -57,7 +58,7 @@ fn reactor_lane_caps_pending_clients() {
             BlockResponse::NxDomain,
         ))),
         Arc::new(IpAcl::allow_all()),
-        vec![],
+        vec![limiter.clone()],
         backend,
         60,
     )
@@ -92,6 +93,11 @@ fn reactor_lane_caps_pending_clients() {
             "넘친 질의는 대기 맵을 늘리지 않는다"
         );
     });
+    assert_eq!(
+        limiter.0.load(Ordering::Relaxed),
+        crate::native::lane::MAX_LANE_PENDING,
+        "넘친 질의는 동기 경로가 과금하므로 레인에서 토큰을 쓰지 않아야 한다"
+    );
 
     // Leaving 1024 behind would block the lane in later tests.
     crate::native::lane::LANE.with(|slot| *slot.borrow_mut() = None);
@@ -300,14 +306,6 @@ fn lenient_cookie_keeps_plain_reactor_and_defers_cookie_requests() {
 fn reactor_submit_charges_rate_limit_once_across_fallback() {
     use onetdns_runtime::ReactorDisposition;
 
-    struct CountingLimiter(AtomicUsize);
-    impl RateLimiter for CountingLimiter {
-        fn check(&self, _client: &ClientInfo) -> RateDecision {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            RateDecision::Permit
-        }
-    }
-
     let packet = Message::query(0x31, ApName::from_str("ok.example").unwrap(), ApRt::A)
         .try_encode()
         .unwrap();
@@ -318,7 +316,8 @@ fn reactor_submit_charges_rate_limit_once_across_fallback() {
                 vec!["127.0.0.1:5399".parse().unwrap()],
                 std::time::Duration::from_millis(50),
             )
-            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()]),
+            .with_server_acl(vec![], vec!["127.0.0.0/8".parse().unwrap()])
+            .with_ignore_cd(false),
         );
         NativeServer::new(
             shared_filter(SnapshotCell::from_pointee(engine)),
@@ -370,6 +369,26 @@ fn reactor_submit_charges_rate_limit_once_across_fallback() {
         taking.0.load(Ordering::Relaxed),
         1,
         "떠맡을 때는 한 번 소비한다"
+    );
+
+    // A recursor that honors CD leaves CD queries to the synchronous path, so the reactor turns
+    // them away after the lane has charged.
+    let mut unchecked = Message::query(0x32, ApName::from_str("cd.example").unwrap(), ApRt::A);
+    unchecked.header.checking_disabled = true;
+    let mut out3 = onetdns_proto::Writer::with_limit(1232);
+    assert_eq!(
+        plain.reactor_submit(
+            &unchecked.try_encode().unwrap(),
+            &ctx(),
+            &mut out3,
+            std::time::Instant::now()
+        ),
+        ReactorDisposition::Fallback
+    );
+    assert_eq!(
+        taking.0.load(Ordering::Relaxed),
+        1,
+        "리액터가 거절한 질의의 토큰은 돌려줘야 한다"
     );
 }
 

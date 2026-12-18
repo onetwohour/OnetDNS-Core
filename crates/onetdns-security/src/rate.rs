@@ -39,6 +39,12 @@ impl RateLimiter for KeyedRateLimiter {
             RateDecision::Throttle
         }
     }
+
+    fn refund(&self, client: &ClientInfo) {
+        if !self.allow.contains(&client.source_ip) {
+            self.inner.refund(&client.source_ip);
+        }
+    }
 }
 
 #[cfg(test)]

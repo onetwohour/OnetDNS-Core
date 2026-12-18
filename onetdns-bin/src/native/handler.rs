@@ -11,7 +11,7 @@ use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rc
 
 use crate::cache::wire::{scan_query, ScannedQuery, WireEntry};
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
-use onetdns_core::{AclDecision, FilterVerdict, RateDecision, Snapshot};
+use onetdns_core::{AclDecision, FilterVerdict, RateDecision, RateLimiter, Snapshot};
 use onetdns_filter::BlockEngine;
 #[cfg(unix)]
 use onetdns_proto::Edns;
@@ -289,11 +289,9 @@ impl Handler for NativeServer {
                 return R::Fallback;
             }
 
-            for limiter in &self.rate_limiters {
-                if limiter.check(&client) == RateDecision::Throttle {
-                    out.clear();
-                    return R::Fallback;
-                }
+            if self.rate_limiters.check(&client) == RateDecision::Throttle {
+                out.clear();
+                return R::Fallback;
             }
 
             if let Some(recorder) = self.events() {
@@ -311,11 +309,6 @@ impl Handler for NativeServer {
             return R::Respond;
         }
 
-        for limiter in &self.rate_limiters {
-            if limiter.check(&client) == RateDecision::Throttle {
-                return R::Fallback;
-            }
-        }
         let qname = request.questions[0].name.clone();
         LANE.with(|slot| {
             let mut st = slot.borrow_mut();
@@ -330,13 +323,22 @@ impl Handler for NativeServer {
             {
                 *st = None;
             }
-            let st = st.get_or_insert_with(|| LaneState::new(lane.chain.clone(), runtime.clone()));
             // Past the waiting-client cap, queries go to the synchronous path. Checked before
             // submitting, so neither slots nor followers grow, and a flood on one name cannot grow
             // this map without bound.
-            if st.clients.len() >= MAX_LANE_PENDING {
+            if st
+                .as_ref()
+                .is_some_and(|state| state.clients.len() >= MAX_LANE_PENDING)
+            {
                 return R::Fallback;
             }
+            // Last before the lane takes the query: every path above hands it to the synchronous
+            // path, which checks the limits itself. Before the lane is built, so a throttled
+            // query starts no lane thread.
+            if self.rate_limiters.check(&client) == RateDecision::Throttle {
+                return R::Fallback;
+            }
+            let st = st.get_or_insert_with(|| LaneState::new(lane.chain.clone(), runtime.clone()));
             let token = st.next;
             match st.reactor.submit(
                 runtime
@@ -371,7 +373,10 @@ impl Handler for NativeServer {
                     );
                     R::Submitted
                 }
-                SubmitOutcome::Rejected | SubmitOutcome::Failed => R::Fallback,
+                SubmitOutcome::Rejected | SubmitOutcome::Failed => {
+                    self.rate_limiters.refund(&client);
+                    R::Fallback
+                }
             }
         })
     }
@@ -600,10 +605,7 @@ impl NativeServer {
                 return false;
             }
         }
-        !self
-            .rate_limiters
-            .iter()
-            .any(|limiter| limiter.check(&client) == RateDecision::Throttle)
+        self.rate_limiters.check(&client) == RateDecision::Permit
     }
 
     /// Sends a cached UDP answer without parsing. Access control, rate limits, and blocking are
@@ -725,11 +727,7 @@ impl NativeServer {
             }
             Some(name)
         };
-        if self
-            .rate_limiters
-            .iter()
-            .any(|limiter| limiter.check(&client) == RateDecision::Throttle)
-        {
+        if self.rate_limiters.check(&client) == RateDecision::Throttle {
             return Wire::Fallback;
         }
         entry.emit_at_age(scanned, elapsed_secs, out);
@@ -797,10 +795,7 @@ impl NativeServer {
         // Before the filter, the normal path changes nothing for the queries this lane scans except
         // by access control and rate limits.
         if self.acl.check(&client) != AclDecision::Allow
-            || self
-                .rate_limiters
-                .iter()
-                .any(|limiter| limiter.check(&client) == RateDecision::Throttle)
+            || self.rate_limiters.check(&client) == RateDecision::Throttle
         {
             return ControlFlow::Break(Wire::Fallback);
         }
@@ -882,24 +877,22 @@ impl NativeServer {
             );
             return reply(finalize(error_resp(request, ResponseCode::Refused), edns));
         }
-        for rl in &self.rate_limiters {
-            if rl.check(&client) == RateDecision::Throttle {
-                self.rec_rc(
-                    &client,
-                    Action::Throttled,
-                    request.questions.first().map(|question| &question.name),
-                    request.questions.first().map(|question| question.qtype),
-                    ResponseCode::ServFail,
-                );
-                let edns = with_ede(
-                    None,
-                    request,
-                    features.edns_buffer,
-                    onetdns_proto::ede_code::PROHIBITED,
-                    "query rate limit exceeded",
-                );
-                return reply(finalize(error_resp(request, ResponseCode::ServFail), edns));
-            }
+        if self.rate_limiters.check(&client) == RateDecision::Throttle {
+            self.rec_rc(
+                &client,
+                Action::Throttled,
+                request.questions.first().map(|question| &question.name),
+                request.questions.first().map(|question| question.qtype),
+                ResponseCode::ServFail,
+            );
+            let edns = with_ede(
+                None,
+                request,
+                features.edns_buffer,
+                onetdns_proto::ede_code::PROHIBITED,
+                "query rate limit exceeded",
+            );
+            return reply(finalize(error_resp(request, ResponseCode::ServFail), edns));
         }
         let qname = request.questions.first()?.name.clone();
         self.handle_axfr(request, ctx, &qname, &client, recursion_available, emit)

@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicU64;
 
 use onetdns_control::Action;
 use onetdns_core::log::sampled;
-use onetdns_core::{unix_now, AclDecision, MutexExt};
+use onetdns_core::{unix_now, AclDecision, MutexExt, RateLimiter};
 use onetdns_filter::FilterClient;
 use onetdns_proto::{
     DnsClass, Message, Name as ApName, RData as ApRData, Record as ApRecord, RecordType as ApRt,
@@ -32,7 +32,7 @@ impl NativeServer {
             || request.questions[0].qtype != ApRt(252)
             || request.questions[0].qclass != DnsClass::IN
             || !ctx.transport.supports_xfr()
-            || self.rate_limiters.iter().any(|limiter| limiter.is_active())
+            || self.rate_limiters.is_active()
         {
             return None;
         }

@@ -237,15 +237,12 @@ impl RateLimiter for DynamicRateLimiter {
         if self.active.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return onetdns_core::RateDecision::Permit;
         }
-        if self
-            .inner
-            .load()
-            .iter()
-            .any(|limiter| limiter.check(client) == onetdns_core::RateDecision::Throttle)
-        {
-            onetdns_core::RateDecision::Throttle
-        } else {
-            onetdns_core::RateDecision::Permit
+        self.inner.load().check(client)
+    }
+
+    fn refund(&self, client: &onetdns_core::ClientInfo) {
+        if self.active.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            self.inner.load().refund(client);
         }
     }
 

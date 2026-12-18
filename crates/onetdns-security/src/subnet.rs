@@ -52,6 +52,12 @@ impl RateLimiter for SubnetRateLimiter {
             RateDecision::Throttle
         }
     }
+
+    fn refund(&self, client: &ClientInfo) {
+        if !self.allow.contains(&client.source_ip) {
+            self.inner.refund(&self.key(client.source_ip));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -93,5 +99,22 @@ mod tests {
         assert_eq!(key(0, 0, "2001:db8::1"), "::");
         assert_eq!(key(32, 128, "203.0.113.77"), "203.0.113.77");
         assert_eq!(key(32, 128, "2001:db8::1"), "2001:db8::1");
+    }
+
+    #[test]
+    fn an_exempt_address_gives_its_subnet_nothing_back() {
+        let rl = SubnetRateLimiter::new(1, 1, 24, 56)
+            .unwrap()
+            .with_allow(vec!["203.0.113.5/32".parse().unwrap()]);
+        let neighbor = client("203.0.113.6");
+        let exempt = client("203.0.113.5");
+        assert_eq!(rl.check(&neighbor), RateDecision::Permit);
+        assert_eq!(rl.check(&exempt), RateDecision::Permit);
+        rl.refund(&exempt);
+        assert_eq!(
+            rl.check(&neighbor),
+            RateDecision::Throttle,
+            "예외 주소는 쓴 토큰이 없으니 /24 에 돌려줄 토큰도 없어야 합니다"
+        );
     }
 }

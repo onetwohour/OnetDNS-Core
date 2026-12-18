@@ -14,7 +14,7 @@ pub use update::UpdateRule;
 use std::sync::atomic::Ordering;
 
 use onetdns_control::Action;
-use onetdns_core::{AclDecision, ClientInfo, RateDecision};
+use onetdns_core::{AclDecision, ClientInfo, RateDecision, RateLimiter};
 use onetdns_proto::{Message, Name as ApName, Record as ApRecord, RecordType as ApRt};
 use onetdns_runtime::{RequestCtx, Transport as RtTransport};
 
@@ -102,7 +102,7 @@ impl NativeServer {
         }
         let edns = has_opt.then_some(features.edns_buffer.0);
         let acl_trivially_allows = self.acl.is_trivially_allow();
-        let rate_limiters_active = self.rate_limiters.iter().any(|limiter| limiter.is_active());
+        let rate_limiters_active = self.rate_limiters.is_active();
         let client = (!acl_trivially_allows || rate_limiters_active).then(|| self.identify(ctx));
         if !acl_trivially_allows
             && self
@@ -139,11 +139,7 @@ impl NativeServer {
             out.clear();
             return Wire::Fallback;
         }
-        for limiter in self
-            .rate_limiters
-            .iter()
-            .filter(|limiter| limiter.is_active())
-        {
+        if self.rate_limiters.is_active() {
             // The limiter came on after the check above, so no client was built. Go the normal way
             // rather than skip the limit; handing a fast-path query to the general path is always
             // correct.
@@ -151,7 +147,7 @@ impl NativeServer {
                 out.clear();
                 return Wire::Fallback;
             };
-            if limiter.check(client) == RateDecision::Throttle {
+            if self.rate_limiters.check(client) == RateDecision::Throttle {
                 out.clear();
                 return Wire::Fallback;
             }

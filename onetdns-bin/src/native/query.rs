@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use onetdns_control::Action;
 use onetdns_core::{
-    AclDecision, ClientId, ClientInfo, FilterExplanation, FilterVerdict, RateDecision,
+    AclDecision, ClientId, ClientInfo, FilterExplanation, FilterVerdict, RateDecision, RateLimiter,
     RewriteTarget, Transport,
 };
 use onetdns_filter::FilterClient;
@@ -156,11 +156,9 @@ impl NativeServer {
             }
             AclDecision::Allow => {}
         }
-        for limiter in &self.rate_limiters {
-            if limiter.check(&client) == RateDecision::Throttle {
-                note_rejection(Action::Throttled, &client);
-                return RelayAdmission::Throttle;
-            }
+        if self.rate_limiters.check(&client) == RateDecision::Throttle {
+            note_rejection(Action::Throttled, &client);
+            return RelayAdmission::Throttle;
         }
         RelayAdmission::Allow
     }
@@ -246,27 +244,25 @@ impl NativeServer {
                     edns,
                 )));
             }
-            for limiter in &self.rate_limiters {
-                if limiter.check(&client) == RateDecision::Throttle {
-                    self.rec_rc(
-                        &client,
-                        Action::Throttled,
-                        request.questions.first().map(|question| &question.name),
-                        request.questions.first().map(|question| question.qtype),
-                        ResponseCode::ServFail,
-                    );
-                    let edns = with_ede(
-                        None,
-                        request,
-                        f.edns_buffer,
-                        onetdns_proto::ede_code::PROHIBITED,
-                        "query rate limit exceeded",
-                    );
-                    return ControlFlow::Break(Some(finalize(
-                        error_resp(request, ResponseCode::ServFail),
-                        edns,
-                    )));
-                }
+            if self.rate_limiters.check(&client) == RateDecision::Throttle {
+                self.rec_rc(
+                    &client,
+                    Action::Throttled,
+                    request.questions.first().map(|question| &question.name),
+                    request.questions.first().map(|question| question.qtype),
+                    ResponseCode::ServFail,
+                );
+                let edns = with_ede(
+                    None,
+                    request,
+                    f.edns_buffer,
+                    onetdns_proto::ede_code::PROHIBITED,
+                    "query rate limit exceeded",
+                );
+                return ControlFlow::Break(Some(finalize(
+                    error_resp(request, ResponseCode::ServFail),
+                    edns,
+                )));
             }
         }
 
@@ -385,23 +381,21 @@ impl NativeServer {
             }
         }
 
-        for rl in &self.rate_limiters {
-            if rl.check(&scope.client) == RateDecision::Throttle {
-                self.rec_rc(
-                    &scope.client,
-                    Action::Throttled,
-                    Some(&scope.qname),
-                    Some(scope.qtype),
-                    ResponseCode::ServFail,
-                );
-                return ControlFlow::Break(scope.reply(
-                    error_resp(request, ResponseCode::ServFail),
-                    Some((
-                        onetdns_proto::ede_code::PROHIBITED,
-                        "query rate limit exceeded",
-                    )),
-                ));
-            }
+        if self.rate_limiters.check(&scope.client) == RateDecision::Throttle {
+            self.rec_rc(
+                &scope.client,
+                Action::Throttled,
+                Some(&scope.qname),
+                Some(scope.qtype),
+                ResponseCode::ServFail,
+            );
+            return ControlFlow::Break(scope.reply(
+                error_resp(request, ResponseCode::ServFail),
+                Some((
+                    onetdns_proto::ede_code::PROHIBITED,
+                    "query rate limit exceeded",
+                )),
+            ));
         }
 
         ControlFlow::Continue(scope)
