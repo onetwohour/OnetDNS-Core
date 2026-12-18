@@ -94,14 +94,21 @@ pub fn mark_signed(text: &mut String) -> SourceDigest {
 /// Every source parses through this, so a zone read twice from the same text is recognized as
 /// unchanged, and no source takes a zone text another would refuse.
 pub fn parse_source_zone(text: &str, default_origin: &str) -> Result<Zone, String> {
+    fits_zone_text(text)?;
+    parse_zone(text, default_origin)
+        .map(|zone| zone.with_source_digest(SourceDigest::of(text.as_bytes())))
+}
+
+/// Whether a source takes `text` as one zone. A zone this server writes to a file must pass too, or
+/// the file would not load again.
+pub fn fits_zone_text(text: &str) -> Result<(), String> {
     if text.len() > ZONE_BYTES {
         return Err(format!(
             "The zone text exceeds the size limit ({} MiB)",
             ZONE_BYTES >> 20
         ));
     }
-    parse_zone(text, default_origin)
-        .map(|zone| zone.with_source_digest(SourceDigest::of(text.as_bytes())))
+    Ok(())
 }
 
 pub fn load_zone_file(path: &Path, default_origin: &str) -> Result<Zone, String> {

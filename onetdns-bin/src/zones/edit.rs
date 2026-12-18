@@ -79,6 +79,8 @@ pub(super) fn persist_zone(
     } else {
         SourceDigest::of(text.as_bytes())
     };
+    onetdns_authority::source::fits_zone_text(&text)
+        .map_err(|e| format!("Could not save to the file ({}): {e}", path.display()))?;
     crate::atomic_file::atomic_write(path, text.as_bytes())
         .map_err(|e| format!("Could not save to the file ({}): {e}", path.display()))?;
     Ok(zone.with_source_digest(digest))
@@ -293,6 +295,35 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(store.load().zones().next().unwrap().soa().serial, 1);
         assert!(journal.lock_recover().is_empty());
+    }
+
+    #[test]
+    fn a_change_is_not_saved_to_a_file_its_source_could_not_read_back() {
+        use onetdns_proto::{Name, RData, Record};
+
+        let mut records = onetdns_authority::parse_records(
+            "$ORIGIN big.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
+            "big.test",
+        )
+        .unwrap();
+        // The text writes each of these bytes as a four-character escape.
+        let strings = vec![vec![0u8; 255]; 255];
+        let owners = onetdns_authority::budget::ZONE_BYTES / (4 * 255 * 255) + 1;
+        for owner in 0..owners {
+            let name = Name::from_str(&format!("t{owner}.big.test")).unwrap();
+            records.push(Record::new(name, 60, RData::Txt(strings.clone())));
+        }
+        let zone = onetdns_authority::Zone::from_records(records).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("onetdns-too-big-{}.zone", std::process::id()));
+        let error = persist_zone(&path, None, zone, false).err();
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains("size limit")),
+            "원본이 다시 읽지 못할 크기의 영역을 저장했습니다: {error:?}"
+        );
+        assert!(!path.exists(), "다시 읽지 못할 파일을 남겼습니다");
     }
 
     #[test]
