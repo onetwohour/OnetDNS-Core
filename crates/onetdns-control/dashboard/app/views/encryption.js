@@ -65,7 +65,7 @@ class EncryptionView extends View {
   copyStamp=async(stamp)=>{try{await navigator.clipboard.writeText(stamp);this.toastMsg('스탬프를 복사했습니다');}catch(e){this.toastMsg('클립보드 복사 권한이 없습니다',true);}};
   appleProfile=async(protocol)=>{
     const ssids=String(this.state.forms.setupSsids||'').split(',').map(name=>name.trim()).filter(Boolean);
-    const r=await this.apiSend('/v1/client-setup/apple-profile','POST',{...this.clientSetupBody(),protocol,ssids,sign:true},{binary:true});
+    const r=await this.apiSend('/v1/client-setup/apple-profile','POST',{...this.clientSetupBody(),protocol,ssids},{binary:true});
     if(!(r.ok&&r.body instanceof Uint8Array))return this.toastMsg(this.tr('프로필을 만들지 못했습니다: {error}',{error:this.errorText(r)}),true);
     this.rememberClientSetup();
     try{const blob=new Blob([r.body],{type:'application/x-apple-aspen-config'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='onetdns-'+protocol+'.mobileconfig';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}

@@ -76,7 +76,8 @@ impl ControlDeps {
         ))
     }
 
-    /// Plist XML, or with `sign` its CMS SignedData when a certificate this machine trusts can sign.
+    /// The CMS SignedData of the plist when a certificate this machine trusts can sign it, else the
+    /// plist itself.
     pub(super) fn client_apple_profile(&self, body: &str) -> Result<Vec<u8>, String> {
         let request = parse_body(body)?;
         let protocol = request
@@ -96,18 +97,9 @@ impl ControlDeps {
                 .collect::<Option<Vec<_>>>()
                 .ok_or("`ssids` must be an array of strings")?,
         };
-        let sign = match request.get("sign") {
-            None => false,
-            Some(value) => value.as_bool().ok_or("`sign` must be true or false")?,
-        };
         let endpoints = self.endpoints(&request)?;
         let profile = endpoints.apple_profile(transport, &ssids)?.into_bytes();
-        if sign {
-            if let Some(signed) = endpoints.sign_profile(&profile)? {
-                return Ok(signed);
-            }
-        }
-        Ok(profile)
+        Ok(endpoints.sign_profile(&profile)?.unwrap_or(profile))
     }
 }
 
