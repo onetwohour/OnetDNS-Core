@@ -31,6 +31,7 @@ pub(crate) fn tls_first_read_recorder(
         alpn: vec![alpn.to_vec()],
         client_ca: None,
         resumption: None,
+        key_exchange: Default::default(),
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

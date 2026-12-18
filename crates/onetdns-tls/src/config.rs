@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::cert::certificate_chain_is_valid;
 use crate::keyschedule::suite_params;
 use crate::msg::consts::*;
+use crate::negotiate::KeyExchangePolicy;
 use crate::x509::X509;
 
 #[derive(Clone)]
@@ -21,6 +22,8 @@ pub struct ServerConfig {
 
     /// Without it every connection does a full handshake.
     pub resumption: Option<ServerResumption>,
+
+    pub key_exchange: KeyExchangePolicy,
 }
 
 #[derive(Clone)]
@@ -68,6 +71,7 @@ impl ServerConfig {
             alpn: Vec::new(),
             client_ca: None,
             resumption: None,
+            key_exchange: KeyExchangePolicy::PreferHybrid,
         })
     }
 
@@ -83,6 +87,11 @@ impl ServerConfig {
 
     pub fn with_resumption(mut self, r: ServerResumption) -> Self {
         self.resumption = Some(r);
+        self
+    }
+
+    pub fn with_key_exchange(mut self, policy: KeyExchangePolicy) -> Self {
+        self.key_exchange = policy;
         self
     }
 }
@@ -209,6 +218,8 @@ pub struct ClientConfig {
     pub enable_early_data: bool,
 
     pub send_key_share: bool,
+
+    pub key_exchange: KeyExchangePolicy,
 }
 
 pub(crate) fn alpn_protocols_are_valid(protocols: &[Vec<u8>]) -> bool {
@@ -278,6 +289,7 @@ impl Default for ClientConfig {
             session: None,
             enable_early_data: false,
             send_key_share: true,
+            key_exchange: KeyExchangePolicy::PreferHybrid,
         }
     }
 }
@@ -351,6 +363,7 @@ mod tests {
                 lifetime_secs: crate::session::MAX_TICKET_LIFETIME_SECS,
                 max_early_data: 0,
             }),
+            key_exchange: Default::default(),
         };
         assert!(server_config_wire_is_valid(&server));
         server.resumption.as_mut().unwrap().lifetime_secs += 1;

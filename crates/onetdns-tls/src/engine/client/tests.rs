@@ -307,6 +307,7 @@ fn quic_engine_verified_chain_ends_at_the_stored_root() {
         alpn: vec![b"doq".to_vec()],
         client_ca: None,
         resumption: None,
+        key_exchange: Default::default(),
     };
     let mut server = ServerHandshake::new(Arc::new(scfg), b"stp".to_vec());
     let client_cfg = ClientConfig {
@@ -461,6 +462,7 @@ fn quic_engine_client_accepts_only_certificate_verify_schemes_rfc_8446_allows() 
             alpn: vec![b"doq".to_vec()],
             client_ca: None,
             resumption: None,
+            key_exchange: Default::default(),
         };
         let mut server = ServerHandshake::new(Arc::new(cfg), b"stp".to_vec());
         let mut client = test_client(&[b"doq"]);

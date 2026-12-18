@@ -577,6 +577,89 @@ fn tls13_server_negotiates_p256_key_exchange() {
 }
 
 #[test]
+fn a_server_requiring_a_hybrid_takes_no_classical_key_exchange_or_tls12() {
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let prefer = ServerConfig::from_pkcs8(
+        ck.cert.der().as_ref().to_vec(),
+        &ck.key_pair.serialize_der(),
+    )
+    .unwrap();
+    let require = prefer
+        .clone()
+        .with_key_exchange(crate::negotiate::KeyExchangePolicy::RequireHybrid);
+    let x25519 = KeyExchange::from_seed(X25519, &[0x31; 32]).unwrap();
+    let hybrid = KeyExchange::from_seed(X25519MLKEM768, &[0x33; crate::kx::SEED_LEN]).unwrap();
+    let hello = |shares: &[&KeyExchange], groups: &[u16]| {
+        let shares: Vec<_> = shares
+            .iter()
+            .map(|kx| (kx.group(), kx.public_bytes()))
+            .collect();
+        let mut hello = build_client_hello(&insecure_test_client("localhost"), &[], None, None);
+        for extension in &mut hello.extensions {
+            match extension.ext_type {
+                EXT_KEY_SHARE => *extension = Extension::key_share_client(&shares),
+                EXT_SUPPORTED_GROUPS => *extension = Extension::supported_groups(groups),
+                _ => {}
+            }
+        }
+        hello.to_handshake().encode()
+    };
+    // Whether the answer asks for a retry, and the group it names.
+    let answer = |cfg: &ServerConfig, hello: Vec<u8>| {
+        first_server_hello(cfg, hello).map(|reply| {
+            let share = reply.ext(EXT_KEY_SHARE);
+            if reply.random == crate::msg::HRR_RANDOM {
+                (true, share.and_then(Extension::as_key_share_hrr))
+            } else {
+                (
+                    false,
+                    share
+                        .and_then(Extension::as_key_share_server)
+                        .map(|(group, _)| group),
+                )
+            }
+        })
+    };
+
+    let classical_share = || hello(&[&x25519], &[X25519MLKEM768, X25519]);
+    assert_eq!(
+        answer(&prefer, classical_share()),
+        Some((false, Some(X25519)))
+    );
+    assert_eq!(
+        answer(&require, classical_share()),
+        Some((true, Some(X25519MLKEM768))),
+        "하이브리드를 지원하는 클라이언트에는 하이브리드 키 공유를 다시 요청해야 한다"
+    );
+    let classical_only = || hello(&[&x25519], &[X25519, SECP256R1]);
+    assert!(answer(&prefer, classical_only()).is_some());
+    assert_eq!(
+        answer(&require, classical_only()),
+        None,
+        "고전 그룹만 지원하는 클라이언트에는 답하지 않아야 한다"
+    );
+    assert_eq!(
+        answer(
+            &require,
+            hello(&[&hybrid, &x25519], &[X25519MLKEM768, X25519])
+        ),
+        Some((false, Some(X25519MLKEM768)))
+    );
+
+    let (_, mut tls12_hello, _) = valid_tls12_hellos();
+    tls12_hello
+        .extensions
+        .push(Extension::supported_groups(&[X25519]));
+    let tls12_hello = || tls12_hello.to_handshake().encode();
+    assert!(answer(&prefer, tls12_hello()).is_some());
+    assert_eq!(
+        answer(&require, tls12_hello()),
+        None,
+        "TLS 1.2 ClientHello 에는 답하지 않아야 한다"
+    );
+}
+
+#[test]
 /// Before the ServerHello neither side has handshake keys.
 fn rejected_client_hello_is_answered_with_a_plaintext_alert() {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();

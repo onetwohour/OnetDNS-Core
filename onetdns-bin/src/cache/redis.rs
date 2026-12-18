@@ -257,6 +257,7 @@ impl RedisClient {
             session: None,
             enable_early_data: false,
             send_key_share: true,
+            key_exchange: onetdns_tls::KeyExchangePolicy::PreferHybrid,
         });
         RedisClient {
             addr,

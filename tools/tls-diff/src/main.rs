@@ -125,6 +125,7 @@ fn probe_server() -> ServerConfig {
         alpn: Vec::new(),
         client_ca: None,
         resumption: None,
+        key_exchange: Default::default(),
     }
 }
 

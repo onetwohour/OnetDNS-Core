@@ -410,6 +410,7 @@ mod tests {
             client_ca: None,
 
             resumption: Some(onetdns_tls::ServerResumption::secure_default()),
+            key_exchange: Default::default(),
         });
         (scfg, trust)
     }

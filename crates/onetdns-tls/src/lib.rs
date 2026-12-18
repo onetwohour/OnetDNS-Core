@@ -44,6 +44,7 @@ pub use handshake::{HandshakeMsg, HandshakeReader, HandshakeType};
 pub use keyschedule::{Hash, KeySchedule, Transcript};
 pub use kx::KeyExchange;
 pub use msg::{ClientHello, Extension, ServerHello, HRR_RANDOM};
+pub use negotiate::KeyExchangePolicy;
 pub use record::{ContentType, RecordReader, TlsRecord, MAX_FRAGMENT};
 pub use revoke::{build_ocsp_request, check_ocsp_response, Crl, RevocationStatus};
 pub use session::{ResumptionState, Ticketer, TlsSession};

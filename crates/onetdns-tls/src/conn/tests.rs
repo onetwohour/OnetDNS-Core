@@ -330,6 +330,7 @@ fn full_tls13_handshake_over_tcp() {
         alpn: vec![],
         client_ca: None,
         resumption: None,
+        key_exchange: Default::default(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

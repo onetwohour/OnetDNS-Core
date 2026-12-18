@@ -26,6 +26,7 @@ pub(super) fn make_server_cfg(alpn: Vec<Vec<u8>>) -> ServerConfig {
         alpn,
         client_ca: None,
         resumption: None,
+        key_exchange: Default::default(),
     }
 }
 

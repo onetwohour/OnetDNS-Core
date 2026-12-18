@@ -313,7 +313,8 @@ impl ServerHandshake {
         let early_ok = ch.ext(EXT_EARLY_DATA).is_some()
             && res.max_early_data > 0
             && state.max_early_data > 0
-            && state.suite == suite;
+            && state.suite == suite
+            && self.cfg.key_exchange.allows_classical();
         Ok(Some((state, early_ok)))
     }
 
@@ -327,7 +328,7 @@ impl ServerHandshake {
         let (ch, alpn) = self.read_client_hello(ch_msg, retry.as_ref())?;
         let (group, client_share) = match &retry {
             Some(retry) => (retry.group, retry_key_share(&ch, retry.group)?),
-            None => match choose_server_key_share(&ch)? {
+            None => match choose_server_key_share(&ch, self.cfg.key_exchange.groups())? {
                 ServerKeyShare::Offered { group, public } => (group, public),
                 ServerKeyShare::Retry(group) => return self.send_hello_retry(ch_msg, ch, group),
             },

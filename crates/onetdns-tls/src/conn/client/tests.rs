@@ -154,6 +154,7 @@ fn wrong_hostname_rejected() {
         alpn: vec![],
         client_ca: None,
         resumption: None,
+        key_exchange: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -221,6 +222,7 @@ fn handshake_verifies_chain_to_trust_store() {
             alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             client_ca: None,
             resumption: None,
+            key_exchange: Default::default(),
         }
     };
 
@@ -336,6 +338,7 @@ fn verified_chain_ends_at_the_stored_root_not_a_presented_impostor() {
             alpn: vec![],
             client_ca: None,
             resumption: None,
+            key_exchange: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -537,6 +540,7 @@ fn tcp_client_accepts_only_certificate_verify_schemes_rfc_8446_allows() {
             alpn: Vec::new(),
             client_ca: None,
             resumption: None,
+            key_exchange: Default::default(),
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -674,6 +678,7 @@ fn tls12_chain_verification_and_alpn() {
         alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         client_ca: None,
         resumption: None,
+        key_exchange: Default::default(),
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -769,4 +774,82 @@ fn normal_client_still_prefers_tls13() {
     conn.write_app(&mut c, b"x").unwrap();
     assert_eq!(conn.read_app(&mut c).unwrap(), b"x");
     server.join().unwrap();
+}
+
+#[test]
+fn a_client_requiring_a_hybrid_offers_and_takes_nothing_else() {
+    let prefer = insecure_test_client("localhost");
+    let require = ClientConfig {
+        key_exchange: crate::negotiate::KeyExchangePolicy::RequireHybrid,
+        ..insecure_test_client("localhost")
+    };
+    let hello = |cfg: &ClientConfig| {
+        let shares = client_key_shares(true, cfg.key_exchange).unwrap();
+        build_client_hello(cfg, &shares, None, None)
+    };
+    let first = hello(&require);
+    assert_eq!(
+        first
+            .ext(EXT_SUPPORTED_VERSIONS)
+            .and_then(Extension::as_supported_versions_client),
+        Some(vec![TLS13])
+    );
+    assert_eq!(
+        first
+            .ext(EXT_SUPPORTED_GROUPS)
+            .and_then(Extension::as_supported_groups),
+        Some(vec![X25519MLKEM768])
+    );
+    let shared: Vec<u16> = first
+        .ext(EXT_KEY_SHARE)
+        .and_then(Extension::as_key_share_client)
+        .unwrap()
+        .into_iter()
+        .map(|(group, _)| group)
+        .collect();
+    assert_eq!(shared, [X25519MLKEM768]);
+    assert!(
+        first
+            .cipher_suites
+            .iter()
+            .all(|suite| TLS13_SUITES.contains(suite)),
+        "TLS 1.2 suite 는 보내지 않는다"
+    );
+    assert_eq!(first.ext(tls12::EXT_EXTENDED_MASTER_SECRET), None);
+
+    let retry = |hello: &ClientHello| {
+        ServerHello {
+            legacy_version: TLS12,
+            random: crate::msg::HRR_RANDOM,
+            session_id_echo: hello.session_id.clone(),
+            cipher_suite: TLS_AES_128_GCM_SHA256,
+            extensions: vec![
+                Extension::supported_versions_server(TLS13),
+                Extension::key_share_hrr(SECP256R1),
+            ],
+        }
+        .validate_retry_request(hello)
+    };
+    assert_eq!(retry(&hello(&prefer)), Ok(Some(SECP256R1)));
+    assert_eq!(
+        retry(&first),
+        Err(TlsError::IllegalParameter),
+        "고전 그룹을 요청하는 HelloRetryRequest 는 받지 않는다"
+    );
+
+    let (_, _, tls12_reply) = valid_tls12_hellos();
+    let answered = |cfg: &ClientConfig| {
+        let reply = TlsRecord::new(ContentType::Handshake, tls12_reply.to_handshake().encode());
+        let mut stream = Scripted {
+            input: std::io::Cursor::new(reply.encode()),
+            output: Vec::new(),
+        };
+        client_handshake(&mut stream, cfg).err()
+    };
+    assert_ne!(answered(&prefer), Some(TlsError::ProtocolVersion));
+    assert_eq!(
+        answered(&require),
+        Some(TlsError::ProtocolVersion),
+        "TLS 1.2 ServerHello 는 받지 않는다"
+    );
 }

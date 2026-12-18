@@ -611,6 +611,38 @@ fn quic_engine_resumes_across_suites_of_the_same_hash() {
     }
 }
 
+#[test]
+/// Resumption still runs a hybrid key exchange; early data, keyed by the ticket alone, does not.
+fn quic_engine_requiring_a_hybrid_resumes_without_early_data() {
+    use crate::negotiate::KeyExchangePolicy::{PreferHybrid, RequireHybrid};
+
+    for (server_policy, client_policy) in
+        [(RequireHybrid, PreferHybrid), (PreferHybrid, RequireHybrid)]
+    {
+        let (server_cfg, session) = resumable_pair(TLS_AES_128_GCM_SHA256, true);
+        let server_cfg = server_cfg.with_key_exchange(server_policy);
+        let mut server = ServerHandshake::new(Arc::new(server_cfg), b"stp".to_vec());
+        let client_cfg = ClientConfig {
+            alpn: vec![b"doq".to_vec()],
+            session: Some(session),
+            enable_early_data: true,
+            key_exchange: client_policy,
+            ..insecure_test_client("localhost")
+        };
+        let mut client = ClientHandshake::new(client_cfg, b"ctp".to_vec()).unwrap();
+        let offered = client.take_early_secret().is_some();
+        run_handshake(&mut server, &mut client);
+        let case = format!("서버 {server_policy:?}, 클라이언트 {client_policy:?}");
+        assert!(server.is_complete() && client.is_complete(), "{case}");
+        assert!(server.is_resumed() && client.is_resumed(), "{case}");
+        assert_eq!(offered, client_policy == PreferHybrid, "{case}");
+        assert!(
+            !server.early_data_accepted() && !client.early_data_accepted(),
+            "{case}: 0-RTT 는 받지 않아야 한다"
+        );
+    }
+}
+
 fn mtls_pair() -> (ServerConfig, crate::config::ClientCert) {
     use crate::trust::TrustStore;
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};

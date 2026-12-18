@@ -528,6 +528,7 @@ mod opportunistic_encryption {
             alpn: vec![b"dot".to_vec()],
             client_ca: None,
             resumption: None,
+            key_exchange: Default::default(),
         });
         let listener = TcpListener::bind((ip, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();

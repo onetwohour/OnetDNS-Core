@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use onetdns_core::{BoundedMap, Sharded};
 use onetdns_proto::Message;
-use onetdns_tls::{client_handshake, ClientConfig, InsecureVerifier, TlsSession};
+use onetdns_tls::{
+    client_handshake, ClientConfig, InsecureVerifier, KeyExchangePolicy, TlsSession,
+};
 
 use crate::authority::AuthorityTransport;
 use crate::doq::{self, DoqConn};
@@ -395,7 +397,8 @@ fn take_idle(key: &PoolKey) -> Option<EncryptedConn> {
 }
 
 /// Any certificate and no SNI: there is no name to check against. DoQ resumes with the query in
-/// early data; DoT does not resume, since without early data that saves no round trip.
+/// early data; DoT does not resume, since without early data that saves no round trip. A classical
+/// key exchange is still taken: refusing it would send the query in plaintext.
 fn unauthenticated_config(endpoint: SocketAddr, encryption: Encryption) -> ClientConfig {
     let resumes = encryption == Encryption::Doq;
     ClientConfig {
@@ -408,6 +411,7 @@ fn unauthenticated_config(endpoint: SocketAddr, encryption: Encryption) -> Clien
         session: if resumes { take_ticket(endpoint) } else { None },
         enable_early_data: resumes,
         send_key_share: true,
+        key_exchange: KeyExchangePolicy::PreferHybrid,
     }
 }
 
@@ -785,6 +789,7 @@ mod tests {
             alpn: vec![alpn.to_vec()],
             client_ca: None,
             resumption,
+            key_exchange: Default::default(),
         })
     }
 

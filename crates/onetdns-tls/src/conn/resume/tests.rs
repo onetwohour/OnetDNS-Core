@@ -12,6 +12,7 @@ use crate::conn::io::parse_exact_handshake;
 use crate::conn::server::server_handshake;
 use crate::conn::testing::{first_server_hello, withdraw_signature_scheme};
 use crate::kx::KeyExchange;
+use crate::negotiate::KeyExchangePolicy;
 use crate::testing::insecure_test_client;
 
 #[test]
@@ -56,6 +57,7 @@ fn blocking_tls13_hrr_resumption_skips_certificate_flight() {
             lifetime_secs,
             max_early_data: 0,
         }),
+        key_exchange: Default::default(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -97,12 +99,18 @@ fn blocking_tls13_hrr_resumption_skips_certificate_flight() {
 
 #[test]
 fn blocking_tls13_ticket_issue_and_resume_roundtrip() {
+    resume_roundtrip(KeyExchangePolicy::PreferHybrid);
+    resume_roundtrip(KeyExchangePolicy::RequireHybrid);
+}
+
+fn resume_roundtrip(policy: KeyExchangePolicy) {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let mut server_cfg = ServerConfig::from_pkcs8(
         ck.cert.der().as_ref().to_vec(),
         &ck.key_pair.serialize_der(),
     )
-    .unwrap();
+    .unwrap()
+    .with_key_exchange(policy);
     server_cfg.resumption = Some(ServerResumption {
         ticketer: Arc::new(crate::session::Ticketer::from_key([0x6b; 32])),
         lifetime_secs: 120,
@@ -129,6 +137,7 @@ fn blocking_tls13_ticket_issue_and_resume_roundtrip() {
         verify_name: true,
         roots: None,
         insecure_verifier: Some(InsecureVerifier::dangerously_disable_certificate_verification()),
+        key_exchange: policy,
         ..Default::default()
     };
 

@@ -41,6 +41,7 @@ pub(super) fn h3_pair_with_server_tp(
         alpn: vec![b"h3".to_vec()],
         client_ca: None,
         resumption,
+        key_exchange: Default::default(),
     };
     let ccfg = onetdns_tls::ClientConfig {
         server_name: "dns.example".to_string(),

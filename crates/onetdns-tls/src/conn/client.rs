@@ -26,7 +26,7 @@ use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::negotiate::{
     client_key_shares, client_shared_secret, new_key_exchange, server_resumes,
-    CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES,
+    CLIENT_SIGNATURE_SCHEMES, TLS13_SUITES,
 };
 use crate::session::TlsSession;
 use crate::sys::{now_epoch, random_32};
@@ -102,9 +102,12 @@ pub(super) fn build_client_hello(
         .iter()
         .map(|kx| (kx.group(), kx.public_bytes()))
         .collect();
+    // A server without TLS 1.3 has no hybrid group either.
+    let tls12 = cfg.key_exchange.allows_classical();
+    let versions: &[u16] = if tls12 { &[TLS13, TLS12] } else { &[TLS13] };
     let mut extensions = vec![
-        Extension::supported_versions_client(&[TLS13, TLS12]),
-        Extension::supported_groups(&TLS13_GROUPS),
+        Extension::supported_versions_client(versions),
+        Extension::supported_groups(cfg.key_exchange.groups()),
         Extension::signature_algorithms(&CLIENT_SIGNATURE_SCHEMES),
         Extension::key_share_client(&key_shares),
     ];
@@ -119,9 +122,11 @@ pub(super) fn build_client_hello(
         extensions.push(Extension::alpn(&protos));
     }
 
-    extensions.push(tls12::ext_extended_master_secret());
-    extensions.push(tls12::ext_ec_point_formats());
-    extensions.push(tls12::ext_renegotiation_info());
+    if tls12 {
+        extensions.push(tls12::ext_extended_master_secret());
+        extensions.push(tls12::ext_ec_point_formats());
+        extensions.push(tls12::ext_renegotiation_info());
+    }
     extensions.push(Extension::psk_key_exchange_modes(&[PSK_DHE_KE]));
 
     if let Some(session) = session {
@@ -138,7 +143,9 @@ pub(super) fn build_client_hello(
         cipher_suites.retain(|suite| *suite != session.suite);
         cipher_suites.insert(0, session.suite);
     }
-    cipher_suites.extend_from_slice(&tls12::client_suites());
+    if tls12 {
+        cipher_suites.extend_from_slice(&tls12::client_suites());
+    }
 
     ClientHello {
         legacy_version: TLS12,
@@ -169,7 +176,7 @@ fn run_client_handshake(
     cfg: &ClientConfig,
     w: &mut HandshakeWrite,
 ) -> Result<TlsConnection, TlsError> {
-    let shares = client_key_shares(cfg.send_key_share)?;
+    let shares = client_key_shares(cfg.send_key_share, cfg.key_exchange)?;
     let session = fresh_client_session(cfg);
     let ch = build_client_hello(cfg, &shares, None, session);
     let ch_bytes = encode_client_hello(&ch, session, &[])?;
@@ -184,6 +191,9 @@ fn run_client_handshake(
         .and_then(|e| e.as_supported_versions_server())
         == Some(TLS13);
     if sh.random != crate::msg::HRR_RANDOM && !server_chose_13 {
+        if !cfg.key_exchange.allows_classical() {
+            return Err(TlsError::ProtocolVersion);
+        }
         if sh.random[24..32] == DOWNGRADE_TLS12 || sh.random[24..32] == DOWNGRADE_TLS11 {
             return Err(TlsError::IllegalParameter);
         }

@@ -275,6 +275,7 @@ mod tests {
             alpn: vec![b"h3".to_vec()],
             client_ca: None,
             resumption: None,
+            key_exchange: Default::default(),
         });
         (scfg, trust)
     }

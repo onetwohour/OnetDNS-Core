@@ -943,6 +943,7 @@ pub(crate) mod tests {
                 alpn: vec![b"h2".to_vec()],
                 client_ca: None,
                 resumption: None,
+                key_exchange: Default::default(),
             });
             (tls, trust)
         }

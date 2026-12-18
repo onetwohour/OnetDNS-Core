@@ -283,6 +283,7 @@ mod tests {
             alpn: vec![b"h2".to_vec()],
             client_ca: None,
             resumption: Some(ServerResumption::secure_default()),
+            key_exchange: Default::default(),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

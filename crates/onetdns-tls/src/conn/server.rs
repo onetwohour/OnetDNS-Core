@@ -109,7 +109,10 @@ fn run_server_handshake(
         }
     }
     if !(offers_13 && choose_suite(&ch.cipher_suites).is_some()) {
-        if cfg.client_ca.is_some() || !ch.offers_version(TLS12)? {
+        if cfg.client_ca.is_some()
+            || !cfg.key_exchange.allows_classical()
+            || !ch.offers_version(TLS12)?
+        {
             return Err(if offers_13 {
                 TlsError::HandshakeFailure
             } else {
@@ -193,7 +196,8 @@ impl<'c> Tls13Server<'c> {
 
         let mut transcript = Transcript::new(hash);
         let mut binder_prefix = Vec::new();
-        let (group, client_public) = match choose_server_key_share(&ch)? {
+        let (group, client_public) = match choose_server_key_share(&ch, cfg.key_exchange.groups())?
+        {
             ServerKeyShare::Offered { group, public } => (group, public),
             ServerKeyShare::Retry(group) => {
                 transcript.update(&ch_msg.encode());

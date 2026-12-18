@@ -19,8 +19,36 @@ pub const TLS13_SUITES: [u16; 3] = [
     TLS_AES_256_GCM_SHA384,
 ];
 
-/// TLS 1.3 groups in preference order. RFC 8446 makes secp256r1 mandatory.
+/// TLS 1.3 groups in preference order, post-quantum hybrids first. RFC 8446 makes secp256r1
+/// mandatory.
 pub const TLS13_GROUPS: [u16; 3] = [X25519MLKEM768, X25519, SECP256R1];
+/// The hybrids that lead `TLS13_GROUPS`.
+const HYBRID_GROUPS: usize = 1;
+
+/// Which key exchanges a handshake may settle on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeyExchangePolicy {
+    /// A hybrid group first, then a classical one or, over TCP, TLS 1.2.
+    #[default]
+    PreferHybrid,
+    /// A hybrid group over TLS 1.3 or no handshake. Early data is refused too: it is keyed by an
+    /// earlier handshake, which may have been classical.
+    RequireHybrid,
+}
+
+impl KeyExchangePolicy {
+    /// The groups a handshake may agree on, in preference order.
+    pub fn groups(self) -> &'static [u16] {
+        match self {
+            Self::PreferHybrid => &TLS13_GROUPS,
+            Self::RequireHybrid => &TLS13_GROUPS[..HYBRID_GROUPS],
+        }
+    }
+
+    pub fn allows_classical(self) -> bool {
+        self == Self::PreferHybrid
+    }
+}
 
 /// Signature schemes a client accepts from servers. RSA PKCS#1 is listed for certificate
 /// signatures only: RFC 8446 forbids it in CertificateVerify.
@@ -118,14 +146,23 @@ pub(crate) fn check_retried_hello(
     Ok(())
 }
 
-/// The key shares a client's first hello carries: the hybrid, and X25519 for servers without it.
-pub(crate) fn client_key_shares(send: bool) -> Result<Vec<KeyExchange>, TlsError> {
+/// The key shares a client's first hello carries: the hybrid, and X25519 for servers without it
+/// when `policy` allows one.
+pub(crate) fn client_key_shares(
+    send: bool,
+    policy: KeyExchangePolicy,
+) -> Result<Vec<KeyExchange>, TlsError> {
     if !send {
         return Ok(Vec::new());
     }
-    [X25519MLKEM768, X25519]
-        .into_iter()
-        .map(new_key_exchange)
+    let groups: &[u16] = if policy.allows_classical() {
+        &[X25519MLKEM768, X25519]
+    } else {
+        &[X25519MLKEM768]
+    };
+    groups
+        .iter()
+        .map(|group| new_key_exchange(*group))
         .collect()
 }
 
@@ -169,15 +206,18 @@ pub(crate) enum ServerKeyShare {
     Retry(u16),
 }
 
-/// Shared by the TCP server and the QUIC engine. Picks the client's key share in this side's
-/// preference order, else asks for a retry with a supported group the client lists.
-/// `HandshakeFailure` when there is no common group.
-pub(crate) fn choose_server_key_share(ch: &ClientHello) -> Result<ServerKeyShare, TlsError> {
+/// Shared by the TCP server and the QUIC engine. Picks the client's key share in the order of
+/// `groups`, else asks for a retry with one of them the client lists. `HandshakeFailure` when
+/// there is no common group.
+pub(crate) fn choose_server_key_share(
+    ch: &ClientHello,
+    groups: &[u16],
+) -> Result<ServerKeyShare, TlsError> {
     let shares = ch
         .ext(EXT_KEY_SHARE)
         .and_then(Extension::as_key_share_client)
         .unwrap_or_default();
-    for group in TLS13_GROUPS {
+    for &group in groups {
         if let Some((_, public)) = shares.iter().find(|(offered, _)| *offered == group) {
             return Ok(ServerKeyShare::Offered {
                 group,
@@ -189,10 +229,10 @@ pub(crate) fn choose_server_key_share(ch: &ClientHello) -> Result<ServerKeyShare
         .ext(EXT_SUPPORTED_GROUPS)
         .and_then(Extension::as_supported_groups)
         .unwrap_or_default();
-    TLS13_GROUPS
-        .into_iter()
+    groups
+        .iter()
         .find(|group| supported.contains(group))
-        .map(ServerKeyShare::Retry)
+        .map(|&group| ServerKeyShare::Retry(group))
         .ok_or(TlsError::HandshakeFailure)
 }
 

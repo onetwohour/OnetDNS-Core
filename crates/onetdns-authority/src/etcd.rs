@@ -594,6 +594,7 @@ mod tests {
             alpn: vec![],
             client_ca: None,
             resumption: None,
+            key_exchange: Default::default(),
         };
         (config, cert_der)
     }

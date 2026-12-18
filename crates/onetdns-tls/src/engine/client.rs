@@ -17,7 +17,7 @@ use crate::msg::consts::*;
 use crate::msg::{ClientHello, Extension, ServerHello};
 use crate::negotiate::{
     client_key_shares, client_shared_secret, new_key_exchange, server_resumes,
-    CLIENT_SIGNATURE_SCHEMES, TLS13_GROUPS, TLS13_SUITES,
+    CLIENT_SIGNATURE_SCHEMES, TLS13_SUITES,
 };
 use crate::sys::{now_epoch, random_32};
 use crate::x509::X509;
@@ -103,7 +103,7 @@ impl ClientHandshake {
         if !client_config_wire_is_valid(&cfg) || local_transport_params.len() > u16::MAX as usize {
             return Err(TlsError::Internal);
         }
-        let shares = client_key_shares(cfg.send_key_share)?;
+        let shares = client_key_shares(cfg.send_key_share, cfg.key_exchange)?;
         let now = onetdns_core::unix_now_ms();
         let session = cfg
             .session
@@ -116,7 +116,7 @@ impl ClientHandshake {
             .collect();
         let mut extensions = vec![
             Extension::supported_versions_client(&[TLS13]),
-            Extension::supported_groups(&TLS13_GROUPS),
+            Extension::supported_groups(cfg.key_exchange.groups()),
             Extension::signature_algorithms(&CLIENT_SIGNATURE_SCHEMES),
             Extension::key_share_client(&key_shares),
         ];
@@ -136,7 +136,11 @@ impl ClientHandshake {
         let mut early_offered = false;
         if let Some(s) = &session {
             let alpn_same = s.alpn.is_none() || cfg.alpn.first() == s.alpn.as_ref();
-            if cfg.enable_early_data && s.max_early_data > 0 && alpn_same {
+            if cfg.enable_early_data
+                && cfg.key_exchange.allows_classical()
+                && s.max_early_data > 0
+                && alpn_same
+            {
                 extensions.push(Extension::early_data());
                 early_offered = true;
             }
