@@ -10,7 +10,7 @@ use super::formats::{normalized_dns_name, valid_dns_name};
 use super::load::ConfigError;
 use crate::keys::Config;
 
-pub(super) const MAX_DYNAMIC_RECORD_VALUES: usize = 64;
+pub const MAX_DYNAMIC_RECORD_VALUES: usize = 64;
 
 impl Config {
     /// Whether a client profile, a view or `acl_deny_ids` names a device by MAC address, which only

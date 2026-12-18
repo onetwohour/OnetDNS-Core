@@ -1,167 +1,253 @@
 //! Records that choose their answer by mode and health, and the executor for their health probes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use onetdns_core::{MutexExt, Uptime};
-use onetdns_proto::{Message, RData, Record, RecordType};
+use onetdns_config::{WhenDown, MAX_DYNAMIC_RECORD_VALUES};
+use onetdns_core::MutexExt;
+use onetdns_proto::{Message, Name, RData, Record, RecordType};
 
 use super::{answer_message, configured_name_key, outcome_to_option};
-use crate::native::{ResolveOutcome, Resolver};
+use crate::native::{ResolveFailure, ResolveOutcome, Resolver};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DynMode {
-    Random,
-    Weighted,
-    RoundRobin,
-    /// Answers only addresses known to be up.
-    Failover,
-}
+// A set of a record's values is a bit set in a `u64`.
+const _: () = assert!(MAX_DYNAMIC_RECORD_VALUES <= u64::BITS as usize);
+
+/// How old the last round of probes may get before the next query starts another.
+const PROBE_AFTER: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+/// Set in a probe result when the address was up.
+const UP: u64 = 1 << 63;
 
 struct DynRec {
     qtype: RecordType,
-    mode: DynMode,
-    values: Vec<(IpAddr, u32)>,
     ttl: u32,
-    /// 0 disables probing.
-    probe_port: u16,
-    rr: std::sync::atomic::AtomicUsize,
-    /// Last probe result and time, per address.
-    health: Arc<Mutex<HashMap<IpAddr, (bool, Uptime)>>>,
-    /// Keeps one address from being probed twice at once.
-    probing: Arc<Mutex<HashSet<IpAddr>>>,
+    values: Box<[(IpAddr, u32)]>,
+    pick: Pick,
+}
+
+enum Pick {
+    Random,
+    /// The sum of the weights.
+    Weighted(u64),
+    RoundRobin(AtomicUsize),
+    /// Failover without probing.
+    Every,
+    Failover(Arc<Probes>),
+}
+
+enum Selection {
+    /// Positions in the record's values.
+    Values(u64),
+    ServFail,
 }
 
 impl DynRec {
-    /// Failover probes on the bounded workers, so queries never wait for a probe; the answer uses
-    /// what is known now. When no address is known to be up, the first one is answered: answering
-    /// nothing would take the name down on a single failed probe.
-    #[expect(clippy::too_many_lines)]
-    fn select(&self) -> Vec<IpAddr> {
-        if self.values.is_empty() {
-            return Vec::new();
+    fn select(&self) -> Selection {
+        let count = self.values.len();
+        let one = |index: usize| Selection::Values(bit(index));
+        match &self.pick {
+            Pick::Random => one((random_u64() % count as u64) as usize),
+            Pick::Weighted(total) => one(self.weighted(*total)),
+            Pick::RoundRobin(next) => one(next.fetch_add(1, Ordering::Relaxed) % count),
+            Pick::Every => Selection::Values(u64::MAX >> (u64::BITS as usize - count)),
+            Pick::Failover(probes) => probes.select(&self.values),
         }
-        match self.mode {
-            DynMode::Random => {
-                let i = rand_usize() % self.values.len();
-                vec![self.values[i].0]
+    }
+
+    fn weighted(&self, total: u64) -> usize {
+        if total == 0 {
+            return 0;
+        }
+        let mut r = random_u64() % total;
+        for (index, (_, weight)) in self.values.iter().enumerate() {
+            let weight = u64::from(*weight);
+            if r < weight {
+                return index;
             }
-            DynMode::Weighted => {
-                let total: u64 = self.values.iter().map(|(_, w)| u64::from(*w)).sum();
-                if total == 0 {
-                    return vec![self.values[0].0];
-                }
-                let mut random = [0u8; 8];
-                onetdns_core::fill_random(&mut random);
-                let mut r = u64::from_le_bytes(random) % total;
-                for (ip, w) in &self.values {
-                    let weight = u64::from(*w);
-                    if r < weight {
-                        return vec![*ip];
-                    }
-                    r -= weight;
-                }
-                vec![self.values[0].0]
-            }
-            DynMode::RoundRobin => {
-                let i =
-                    self.rr.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.values.len();
-                vec![self.values[i].0]
-            }
-            DynMode::Failover => {
-                let port = self.probe_port;
-                if port == 0 {
-                    return self.values.iter().map(|(ip, _)| *ip).collect();
-                }
-                let now = Uptime::now();
-                let mut known_up = Vec::new();
-                let should_probe = {
-                    let health = self.health.lock_recover();
-                    let mut stale = Vec::new();
-                    for (ip, _) in &self.values {
-                        match health.get(ip) {
-                            Some((up, checked)) => {
-                                let age = now.saturating_duration_since(*checked);
-                                if *up && age <= Duration::from_secs(10) {
-                                    known_up.push(*ip);
-                                }
-                                if age > Duration::from_secs(5) {
-                                    stale.push(*ip);
-                                }
-                            }
-                            None => {
-                                stale.push(*ip);
-                            }
-                        }
-                    }
-                    stale
+            r -= weight;
+        }
+        0
+    }
+
+    fn records(&self, name: &Name, chosen: u64) -> Vec<Record> {
+        positions(chosen)
+            .map(|index| {
+                let data = match self.values[index].0 {
+                    IpAddr::V4(address) => RData::A(address),
+                    IpAddr::V6(address) => RData::Aaaa(address),
                 };
-                let should_probe = {
-                    let mut probing = self.probing.lock_recover();
-                    should_probe
-                        .into_iter()
-                        .filter(|ip| probing.insert(*ip))
-                        .collect::<Vec<_>>()
-                };
-                for ip in should_probe {
-                    let health = self.health.clone();
-                    let probing = self.probing.clone();
-                    if !submit_health_probe(move || {
-                        let up = tcp_reachable(ip, port);
-                        let previous = health
-                            .lock_recover()
-                            .insert(ip, (up, Uptime::now()))
-                            .map(|state| state.0);
-                        match (previous, up) {
-                            (Some(false), true) => onetdns_core::info!(
-                                event = "upstream.health_recovered",
-                                address = %ip,
-                                port,
-                                "Upstream DNS server is answering again"
-                            ),
-                            (None | Some(true), false) => onetdns_core::warn!(
-                                event = "upstream.health_failed",
-                                address = %ip,
-                                port,
-                                "Upstream DNS server health check failed"
-                            ),
-                            _ => {}
-                        }
-                        probing.lock_recover().remove(&ip);
-                    }) {
-                        self.probing.lock_recover().remove(&ip);
-                        onetdns_core::debug!(
-                            event = "upstream.health_probe_queue_full",
-                            address = %ip,
-                            port,
-                            "Upstream health check queue is full; skipping this check"
-                        );
-                    }
-                }
-                if known_up.is_empty() {
-                    vec![self.values[0].0]
-                } else {
-                    known_up
-                }
+                Record::new(name.clone(), self.ttl, data)
+            })
+            .collect()
+    }
+}
+
+/// What failover knows about its addresses, in atomics so that queries never wait on each other or
+/// on the probe workers.
+struct Probes {
+    name: String,
+    port: u16,
+    when_down: WhenDown,
+    /// When the last round of probes started; 0 before the first.
+    round: AtomicU64,
+    addresses: Box<[Probe]>,
+}
+
+/// Times are when the round started, in nanoseconds of uptime, so the addresses one round found up
+/// share one `up_at`.
+#[derive(Default)]
+struct Probe {
+    /// The last round's result, with `UP` set if the address was up; 0 before the first.
+    last: AtomicU64,
+    /// The last round that found the address up; 0 before one has.
+    up_at: AtomicU64,
+}
+
+impl Probes {
+    /// Answers from what the last rounds found, counting an address not probed yet as up, and
+    /// starts the next round once the last is old enough; queries never wait for a probe.
+    fn select(self: &Arc<Self>, values: &[(IpAddr, u32)]) -> Selection {
+        let up = self.up();
+        self.probe_if_due(values, uptime_ns());
+        if up != 0 {
+            return Selection::Values(up);
+        }
+        match self.when_down {
+            WhenDown::First => Selection::Values(bit(0)),
+            WhenDown::LastKnownHealthy => Selection::Values(match self.up_last() {
+                0 => bit(0),
+                last => last,
+            }),
+            WhenDown::NoData => Selection::Values(0),
+            WhenDown::ServFail => Selection::ServFail,
+        }
+    }
+
+    fn up(&self) -> u64 {
+        let mut up = 0;
+        for (index, probe) in self.addresses.iter().enumerate() {
+            let last = probe.last.load(Ordering::Relaxed);
+            if last == 0 || last & UP != 0 {
+                up |= bit(index);
             }
+        }
+        up
+    }
+
+    /// The addresses found up by the latest round that found any up.
+    fn up_last(&self) -> u64 {
+        let (mut latest, mut set) = (0, 0);
+        for (index, probe) in self.addresses.iter().enumerate() {
+            let at = probe.up_at.load(Ordering::Relaxed);
+            if at > latest {
+                (latest, set) = (at, 0);
+            }
+            if at != 0 && at == latest {
+                set |= bit(index);
+            }
+        }
+        set
+    }
+
+    fn probe_if_due(self: &Arc<Self>, values: &[(IpAddr, u32)], now: u64) {
+        let last = self.round.load(Ordering::Relaxed);
+        let due = last == 0 || Duration::from_nanos(now.saturating_sub(last)) > PROBE_AFTER;
+        if !due
+            || self
+                .round
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        let mut skipped = 0usize;
+        for (index, &(address, _)) in values.iter().enumerate() {
+            let probes = self.clone();
+            let queued = submit_health_probe(move || {
+                let up = tcp_reachable(address, probes.port);
+                if let Some(previous) = probes.record(index, up, now) {
+                    probes.report(address, previous, up);
+                }
+            });
+            skipped += usize::from(!queued);
+        }
+        if skipped > 0 {
+            onetdns_core::debug!(
+                event = "dynamic_records.probe_queue_full",
+                name = %self.name,
+                skipped,
+                "The health check queue is full; skipping some checks"
+            );
+        }
+    }
+
+    /// Stores what the round started at `round` found, unless a later round's result is in, and
+    /// returns the result it replaced.
+    fn record(&self, index: usize, up: bool, round: u64) -> Option<u64> {
+        let probe = &self.addresses[index];
+        if up {
+            probe.up_at.fetch_max(round, Ordering::Relaxed);
+        }
+        let result = if up { round | UP } else { round };
+        probe
+            .last
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                (last & !UP < round).then_some(result)
+            })
+            .ok()
+    }
+
+    fn report(&self, address: IpAddr, previous: u64, up: bool) {
+        let was_up = previous & UP != 0;
+        if up && previous != 0 && !was_up {
+            onetdns_core::info!(
+                event = "dynamic_records.address_up",
+                name = %self.name,
+                address = %address,
+                port = self.port,
+                "A dynamic record address accepts health check connections again"
+            );
+        } else if !up && (previous == 0 || was_up) {
+            onetdns_core::warn!(
+                event = "dynamic_records.address_down",
+                name = %self.name,
+                address = %address,
+                port = self.port,
+                "A dynamic record address did not accept the health check connection"
+            );
         }
     }
 }
 
-fn rand_usize() -> usize {
-    let mut b = [0u8; std::mem::size_of::<usize>()];
-    onetdns_core::fill_random(&mut b);
-    usize::from_le_bytes(b)
+fn bit(index: usize) -> u64 {
+    1 << index
+}
+
+fn positions(mut set: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (set != 0).then(|| {
+            let index = set.trailing_zeros() as usize;
+            set &= set - 1;
+            index
+        })
+    })
+}
+
+fn random_u64() -> u64 {
+    u64::from_le_bytes(onetdns_core::ephemeral_random_array())
+}
+
+fn uptime_ns() -> u64 {
+    u64::try_from(onetdns_core::uptime().as_nanos()).unwrap_or(u64::MAX) & !UP
 }
 
 fn tcp_reachable(ip: IpAddr, port: u16) -> bool {
-    std::net::TcpStream::connect_timeout(
-        &std::net::SocketAddr::new(ip, port),
-        Duration::from_millis(400),
-    )
-    .is_ok()
+    std::net::TcpStream::connect_timeout(&std::net::SocketAddr::new(ip, port), PROBE_TIMEOUT)
+        .is_ok()
 }
 
 type HealthProbeJob = Box<dyn FnOnce() + Send + 'static>;
@@ -216,7 +302,7 @@ fn health_probe_executor() -> &'static mpsc::SyncSender<HealthProbeJob> {
                     }
                 })
             {
-                onetdns_core::warn!(event = "upstream.health_worker_start_failed", %error, index, "Could not start the upstream health check thread; part of this feature is disabled");
+                onetdns_core::warn!(event = "dynamic_records.probe_worker_start_failed", %error, index, "Could not start a health check thread for dynamic records; fewer checks run at once");
                 break;
             }
         }
@@ -241,70 +327,13 @@ impl DynamicRecordLayer {
     ) -> Result<Self, String> {
         let mut records: HashMap<Vec<u8>, Vec<DynRec>> = HashMap::new();
         for (index, r) in cfg.iter().enumerate() {
-            let qtype = match r.qtype.as_str() {
-                "A" => RecordType::A,
-                "AAAA" => RecordType::AAAA,
-                other => {
-                    return Err(format!(
-                        "dynamic_records[{index}].qtype has a value that is not allowed: '{other}'"
-                    ));
-                }
-            };
-            let mode = match r.mode.as_str() {
-                "random" => DynMode::Random,
-                "weighted" => DynMode::Weighted,
-                "round_robin" => DynMode::RoundRobin,
-                "failover" => DynMode::Failover,
-                other => {
-                    return Err(format!(
-                        "dynamic_records[{index}].mode has a value that is not allowed: '{other}'"
-                    ));
-                }
-            };
-            let mut values = Vec::new();
-            for (item, v) in r.values.iter().enumerate() {
-                let (ip_s, weight) = match v.split_once('|') {
-                    Some((a, w)) => (
-                        a.trim(),
-                        w.trim().parse::<u32>().map_err(|_| {
-                            format!("dynamic_records[{index}].values[{item}] has an invalid weight")
-                        })?,
-                    ),
-                    None => (v.trim(), 1),
-                };
-                let ip = ip_s.parse::<IpAddr>().map_err(|_| {
-                    format!("dynamic_records[{index}].values[{item}] has an invalid IP address")
-                })?;
-                let family_ok = (qtype == RecordType::A && ip.is_ipv4())
-                    || (qtype == RecordType::AAAA && ip.is_ipv6());
-                if !family_ok {
-                    return Err(format!(
-                        "dynamic_records[{index}].values[{item}] has an IP address family that does not match qtype"
-                    ));
-                }
-                values.push((ip, weight));
-            }
-            if values.is_empty() {
-                return Err(format!(
-                    "dynamic_records[{index}].values needs at least one IP address"
-                ));
-            }
+            let record = dyn_rec(index, r)?;
             let name_key = configured_name_key(&r.name)
                 .ok_or_else(|| format!("dynamic_records[{index}].name is not a valid DNS name"))?;
-            let record = DynRec {
-                qtype,
-                mode,
-                values,
-                ttl: r.ttl,
-                probe_port: r.probe_port,
-                rr: std::sync::atomic::AtomicUsize::new(0),
-                health: Arc::new(Mutex::new(HashMap::new())),
-                probing: Arc::new(Mutex::new(HashSet::new())),
-            };
             let records_for_name = records.entry(name_key).or_default();
             if records_for_name
-                .iter_mut()
-                .any(|existing| existing.qtype == qtype)
+                .iter()
+                .any(|existing| existing.qtype == record.qtype)
             {
                 return Err(format!(
                     "dynamic_records[{index}] defines the same name and qtype twice"
@@ -320,187 +349,114 @@ impl DynamicRecordLayer {
     }
 }
 
+fn dyn_rec(index: usize, r: &onetdns_config::DynamicRecord) -> Result<DynRec, String> {
+    let qtype = match r.qtype.as_str() {
+        "A" => RecordType::A,
+        "AAAA" => RecordType::AAAA,
+        other => {
+            return Err(format!(
+                "dynamic_records[{index}].qtype has a value that is not allowed: '{other}'"
+            ));
+        }
+    };
+    let values = r
+        .values
+        .iter()
+        .enumerate()
+        .map(|(item, value)| dyn_value(index, item, value, qtype))
+        .collect::<Result<Box<[_]>, String>>()?;
+    if values.is_empty() {
+        return Err(format!(
+            "dynamic_records[{index}].values needs at least one IP address"
+        ));
+    }
+    if values.len() > MAX_DYNAMIC_RECORD_VALUES {
+        return Err(format!(
+            "dynamic_records[{index}].values has more than {MAX_DYNAMIC_RECORD_VALUES} addresses"
+        ));
+    }
+    let pick = match r.mode.as_str() {
+        "random" => Pick::Random,
+        "weighted" => Pick::Weighted(values.iter().map(|(_, w)| u64::from(*w)).sum()),
+        "round_robin" => Pick::RoundRobin(AtomicUsize::new(0)),
+        "failover" if r.probe_port == 0 => Pick::Every,
+        "failover" => Pick::Failover(Arc::new(Probes {
+            name: r.name.clone(),
+            port: r.probe_port,
+            when_down: r.when_down,
+            round: AtomicU64::new(0),
+            addresses: values.iter().map(|_| Probe::default()).collect(),
+        })),
+        other => {
+            return Err(format!(
+                "dynamic_records[{index}].mode has a value that is not allowed: '{other}'"
+            ));
+        }
+    };
+    Ok(DynRec {
+        qtype,
+        ttl: r.ttl,
+        values,
+        pick,
+    })
+}
+
+/// `address` or `address|weight`.
+fn dyn_value(
+    index: usize,
+    item: usize,
+    value: &str,
+    qtype: RecordType,
+) -> Result<(IpAddr, u32), String> {
+    let (address, weight) = match value.split_once('|') {
+        Some((address, weight)) => (
+            address.trim(),
+            weight.trim().parse::<u32>().map_err(|_| {
+                format!("dynamic_records[{index}].values[{item}] has an invalid weight")
+            })?,
+        ),
+        None => (value.trim(), 1),
+    };
+    let ip = address.parse::<IpAddr>().map_err(|_| {
+        format!("dynamic_records[{index}].values[{item}] has an invalid IP address")
+    })?;
+    if (qtype == RecordType::A) != ip.is_ipv4() {
+        return Err(format!(
+            "dynamic_records[{index}].values[{item}] has an IP address family that does not match qtype"
+        ));
+    }
+    Ok((ip, weight))
+}
+
 impl Resolver for DynamicRecordLayer {
     fn resolve(&self, req: &Message) -> Option<Message> {
         outcome_to_option(self.resolve_outcome(req))
     }
 
     fn resolve_outcome(&self, req: &Message) -> ResolveOutcome {
-        if let Some(q) = req.questions.first() {
-            let mut key = [0u8; 255];
-            let rec = q
-                .name
-                .canonical_key_into(&mut key)
-                .and_then(|key| self.records.get(key))
-                .and_then(|records| records.iter().find(|record| record.qtype == q.qtype));
-            if let Some(rec) = rec {
-                let ips = rec.select();
-                if !ips.is_empty() {
-                    let answers: Vec<Record> = ips
-                        .iter()
-                        .map(|ip| {
-                            let rd = match ip {
-                                IpAddr::V4(a) => RData::A(*a),
-                                IpAddr::V6(a) => RData::Aaaa(*a),
-                            };
-                            Record::new(q.name.clone(), rec.ttl, rd)
-                        })
-                        .collect();
-                    return ResolveOutcome::Response(answer_message(
-                        req.header.id,
-                        q.name.clone(),
-                        rec.qtype,
-                        answers,
-                    ));
-                }
-
-                if rec.mode == DynMode::Failover {
-                    return ResolveOutcome::Response(answer_message(
-                        req.header.id,
-                        q.name.clone(),
-                        rec.qtype,
-                        vec![],
-                    ));
-                }
-            }
+        let Some(q) = req.questions.first() else {
+            return self.inner.resolve_outcome(req);
+        };
+        let mut key = [0u8; 255];
+        let rec = q
+            .name
+            .canonical_key_into(&mut key)
+            .and_then(|key| self.records.get(key))
+            .and_then(|records| records.iter().find(|record| record.qtype == q.qtype));
+        let Some(rec) = rec else {
+            return self.inner.resolve_outcome(req);
+        };
+        match rec.select() {
+            Selection::Values(chosen) => ResolveOutcome::Response(answer_message(
+                req.header.id,
+                q.name.clone(),
+                rec.qtype,
+                rec.records(&q.name, chosen),
+            )),
+            Selection::ServFail => ResolveOutcome::Failure(ResolveFailure::Permanent(None)),
         }
-        self.inner.resolve_outcome(req)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::resolver::layers::test_support::*;
-    use std::net::Ipv4Addr;
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
-
-    use onetdns_proto::{Message, Name, RecordType};
-
-    fn dynrec(mode: &str, values: &[&str]) -> onetdns_config::DynamicRecord {
-        onetdns_config::DynamicRecord {
-            name: "dyn.test".into(),
-            qtype: "A".into(),
-            mode: mode.into(),
-            values: values.iter().map(|s| s.to_string()).collect(),
-            ttl: 30,
-            probe_port: 0,
-        }
-    }
-
-    #[test]
-    fn dynamic_random_picks_configured_value() {
-        let mock = Mock::new(9, 0);
-        let layer =
-            DynamicRecordLayer::new(mock.clone(), &[dynrec("random", &["10.0.0.1", "10.0.0.2"])])
-                .unwrap();
-        let resp = layer.resolve(&query("dyn.test", RecordType::A)).unwrap();
-        let ip = first_a(&resp);
-        assert!(
-            ip == Ipv4Addr::new(10, 0, 0, 1) || ip == Ipv4Addr::new(10, 0, 0, 2),
-            "구성된 값 중 하나"
-        );
-        assert_eq!(
-            mock.calls.load(Ordering::SeqCst),
-            0,
-            "동적 레코드가 가로채 inner 미호출"
-        );
-    }
-
-    #[test]
-    fn dynamic_weighted_respects_weight_zero() {
-        let mock = Mock::new(9, 0);
-
-        let layer =
-            DynamicRecordLayer::new(mock, &[dynrec("weighted", &["10.0.0.1|0", "10.0.0.2|10"])])
-                .unwrap();
-        for _ in 0..20 {
-            let resp = layer.resolve(&query("dyn.test", RecordType::A)).unwrap();
-            assert_eq!(first_a(&resp), Ipv4Addr::new(10, 0, 0, 2));
-        }
-    }
-
-    #[test]
-    fn dynamic_round_robin_rotates() {
-        let mock = Mock::new(9, 0);
-        let layer =
-            DynamicRecordLayer::new(mock, &[dynrec("round_robin", &["10.0.0.1", "10.0.0.2"])])
-                .unwrap();
-        let a = first_a(&layer.resolve(&query("dyn.test", RecordType::A)).unwrap());
-        let b = first_a(&layer.resolve(&query("dyn.test", RecordType::A)).unwrap());
-        let c = first_a(&layer.resolve(&query("dyn.test", RecordType::A)).unwrap());
-        assert_ne!(a, b, "연속 호출은 회전");
-        assert_eq!(a, c, "2개 값 → 한 바퀴 후 복귀");
-    }
-
-    #[test]
-    /// Otherwise probe threads would grow without bound.
-    fn dynamic_failover_health_checks_use_bounded_executor() {
-        let values = (1..=64)
-            .map(|last| format!("192.0.2.{last}"))
-            .collect::<Vec<_>>();
-        let record = onetdns_config::DynamicRecord {
-            name: "dyn.test".into(),
-            qtype: "A".into(),
-            mode: "failover".into(),
-            values,
-            ttl: 30,
-            probe_port: 9,
-        };
-        let layer = DynamicRecordLayer::new(Mock::new(9, 0), &[record]).unwrap();
-        let started = Instant::now();
-        let response = layer.resolve(&query("dyn.test", RecordType::A)).unwrap();
-        assert!(started.elapsed() < Duration::from_millis(500));
-        assert_eq!(first_a(&response), Ipv4Addr::new(192, 0, 2, 1));
-
-        std::thread::sleep(Duration::from_millis(20));
-        let peak = HEALTH_PROBE_PEAK.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(peak > 0 && peak <= HEALTH_PROBE_WORKERS, "peak={peak}");
-    }
-
-    #[test]
-    fn dynamic_passthrough_for_other_names() {
-        let mock = Mock::new(7, 0);
-        let layer =
-            DynamicRecordLayer::new(mock.clone(), &[dynrec("random", &["10.0.0.1"])]).unwrap();
-        let resp = layer.resolve(&query("other.test", RecordType::A)).unwrap();
-        assert_eq!(first_a(&resp), Ipv4Addr::new(7, 7, 7, 7), "inner로 통과");
-        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    /// Otherwise different names could share a key and get the same answer.
-    fn dynamic_record_key_preserves_raw_name_octets() {
-        let mock = Mock::new(7, 0);
-        let mut record = dynrec("random", &["10.0.0.1"]);
-        record.name = "�".into();
-        let layer = DynamicRecordLayer::new(mock.clone(), &[record]).unwrap();
-
-        let configured = Message::query(1, Name::from_str("�").unwrap(), RecordType::A);
-        assert_eq!(
-            first_a(&layer.resolve(&configured).unwrap()),
-            Ipv4Addr::new(10, 0, 0, 1)
-        );
-
-        let raw = Message::query(
-            2,
-            Name::from_labels(vec![vec![0xff]]).unwrap(),
-            RecordType::A,
-        );
-        assert_eq!(
-            first_a(&layer.resolve(&raw).unwrap()),
-            Ipv4Addr::new(7, 7, 7, 7),
-            "invalid UTF-8 wire label must not collide with configured U+FFFD"
-        );
-        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    /// Ignored, the operator would believe it applies.
-    fn invalid_dynamic_record_cannot_disappear_silently() {
-        let mut record = dynrec("random", &["10.0.0.1"]);
-        record.name = "bad..name".to_string();
-        assert!(DynamicRecordLayer::new(Mock::new(7, 0), &[record]).is_err());
-    }
-}
+mod tests;

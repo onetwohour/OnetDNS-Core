@@ -30,8 +30,9 @@ pub(crate) use entries::WASM_FAIL_MODE_VALUES;
 pub use entries::{
     ClientConfig, DynamicRecord, LocalAnswer, LocalZone, LocalZoneKind, NotifyTarget, OhttpRelay,
     PolicyRule, Rewrite, ScheduleWindow, SecondaryZone, StubZone, TsigKeyConfig, UpdatePolicyRule,
-    UserConfig, ViewConfig, WasmPluginConfig, ZoneConfig,
+    UserConfig, ViewConfig, WasmPluginConfig, WhenDown, ZoneConfig,
 };
+pub use filtering::MAX_DYNAMIC_RECORD_VALUES;
 pub(crate) use formats::valid_dns_name;
 pub use listen::dns_endpoint_conflicts;
 pub use load::{decode_config, ConfigError, MAX_CONFIG_BYTES};

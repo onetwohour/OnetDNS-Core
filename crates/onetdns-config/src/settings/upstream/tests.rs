@@ -191,6 +191,7 @@ fn rejects_upstream_sets_that_amplify_per_query_work() {
         values: vec!["192.0.2.1".into(); MAX_DYNAMIC_RECORD_VALUES + 1],
         ttl: 60,
         probe_port: 443,
+        ..Default::default()
     });
     assert!(dynamic.validate().is_err());
 }

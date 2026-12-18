@@ -7,7 +7,7 @@ use std::str::FromStr;
 use onetdns_core::IpNet;
 
 use super::authority::validate_update_policy_values;
-use super::entries::garr;
+use super::entries::{garr, WhenDown};
 use super::formats::{parse_hhmm_checked, valid_qtype, validate_optional_time_pair};
 use super::load::ConfigError;
 use super::upstream::valid_upstream_spec;
@@ -40,7 +40,15 @@ const TABLE_ARRAYS: &[(&str, &[&str], Check)] = &[
     ),
     (
         "dynamic_records",
-        &["name", "qtype", "mode", "values", "ttl", "probe_port"],
+        &[
+            "name",
+            "qtype",
+            "mode",
+            "values",
+            "ttl",
+            "probe_port",
+            "when_down",
+        ],
         check_dynamic_record,
     ),
     (
@@ -317,7 +325,8 @@ fn check_zone(entry: &Entry) -> Result<(), ConfigError> {
     for field in ["dnssec_sign", "dnssec_nsec3"] {
         entry.bool(field)?;
     }
-    entry.int::<u16>("dnssec_nsec3_iterations")
+    entry.int::<u16>("dnssec_nsec3_iterations")?;
+    Ok(())
 }
 
 /// A secondary zone or a catalog, both transferred from a primary.
@@ -331,7 +340,8 @@ fn check_secondary(entry: &Entry) -> Result<(), ConfigError> {
     for field in ["file", "tsig_key"] {
         entry.str(field)?;
     }
-    entry.int::<u16>("primary_port")
+    entry.int::<u16>("primary_port")?;
+    Ok(())
 }
 
 fn check_service_window(entry: &Entry) -> Result<(), ConfigError> {
@@ -410,7 +420,22 @@ fn check_dynamic_record(entry: &Entry) -> Result<(), ConfigError> {
         }
     }
     entry.int::<u32>("ttl")?;
-    entry.int::<u16>("probe_port")
+    let probed = entry
+        .int::<u16>("probe_port")?
+        .is_some_and(|port| port != 0);
+    if let Some(when_down) = entry.str("when_down")? {
+        if WhenDown::parse(when_down).is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "{entry}.when_down: unknown value '{when_down}'"
+            )));
+        }
+        if mode != "failover" || !probed {
+            return Err(ConfigError::Invalid(format!(
+                "{entry}.when_down applies only to failover mode with probe_port set"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn valid_day(raw: &str) -> bool {
@@ -474,17 +499,16 @@ impl<'a> Entry<'a> {
         }
     }
 
-    fn int<T: TryFrom<i64>>(&self, field: &str) -> Result<(), ConfigError> {
+    fn int<T: TryFrom<i64>>(&self, field: &str) -> Result<Option<T>, ConfigError> {
         let Some(value) = self.table.get(field) else {
-            return Ok(());
+            return Ok(None);
         };
         let i = value
             .as_int()
             .ok_or_else(|| ConfigError::Invalid(format!("{self}.{field}: must be an integer")))?;
-        T::try_from(i).map_err(|_| {
+        T::try_from(i).map(Some).map_err(|_| {
             ConfigError::Invalid(format!("{self}.{field}: integer out of range (={i})"))
-        })?;
-        Ok(())
+        })
     }
 
     fn array(&self, field: &str, reject_empty: bool) -> Result<Option<&'a [Value]>, ConfigError> {
@@ -557,7 +581,7 @@ impl<'a> Entry<'a> {
 #[cfg(test)]
 mod tests {
     use crate::keys::Config;
-    use crate::settings::entries::UpdatePolicyRule;
+    use crate::settings::entries::{UpdatePolicyRule, WhenDown};
 
     #[test]
     fn update_policy_rejects_fail_open_inputs() {
@@ -689,6 +713,48 @@ types = ["A", "AAAA", "CAA", "257"]
                 error.contains(&format!("{path}: integer out of range")),
                 "{path}가 범위를 벗어난 정수를 거부해야 함: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn when_down_is_read_only_where_failover_probes() {
+        let record = |fields: &str| {
+            format!("dynamic_records = [{{ name = \"pool.example\", values = [\"192.0.2.1\"], {fields} }}]\n")
+        };
+        let read = |fields: &str| {
+            Config::from_toml_str(&record(fields))
+                .map(|cfg| cfg.dynamic_records[0].when_down)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            read("mode = \"failover\", probe_port = 443, when_down = \"last_known_healthy\""),
+            Ok(WhenDown::LastKnownHealthy)
+        );
+        assert_eq!(
+            read("mode = \"failover\", probe_port = 443"),
+            Ok(WhenDown::First),
+            "적지 않으면 첫 주소여야 한다"
+        );
+        for (fields, expected) in [
+            (
+                "mode = \"failover\", probe_port = 443, when_down = \"none\"",
+                "unknown value 'none'",
+            ),
+            (
+                "mode = \"round_robin\", probe_port = 443, when_down = \"servfail\"",
+                "applies only to failover",
+            ),
+            (
+                "mode = \"failover\", when_down = \"nodata\"",
+                "applies only to failover",
+            ),
+            (
+                "mode = \"failover\", probe_port = 0, when_down = \"nodata\"",
+                "applies only to failover",
+            ),
+        ] {
+            let error = read(fields).unwrap_err();
+            assert!(error.contains(expected), "{fields}: {error}");
         }
     }
 }

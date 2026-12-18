@@ -250,6 +250,32 @@ pub struct DynamicRecord {
     pub ttl: u32,
     /// 0 disables probing.
     pub probe_port: u16,
+    /// Only for failover with probing.
+    pub when_down: WhenDown,
+}
+
+/// What failover answers while every address failed its last probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhenDown {
+    /// Answering nothing would take the name down on one failed probe.
+    #[default]
+    First,
+    /// The addresses up at the latest round of probes that found any up; the first until one has.
+    LastKnownHealthy,
+    NoData,
+    ServFail,
+}
+
+impl WhenDown {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "first" => Self::First,
+            "last_known_healthy" => Self::LastKnownHealthy,
+            "nodata" => Self::NoData,
+            "servfail" => Self::ServFail,
+            _ => return None,
+        })
+    }
 }
 
 /// An Oblivious HTTP relay resource (RFC 9458): requests POSTed to `path` on the DoH listeners go
@@ -535,6 +561,9 @@ impl Item for DynamicRecord {
             probe_port: gi64(t, "probe_port")
                 .map(|v| v.clamp(0, u16::MAX as i64) as u16)
                 .unwrap_or(0),
+            when_down: gstr(t, "when_down")
+                .and_then(|value| WhenDown::parse(&value))
+                .unwrap_or_default(),
         })
     }
 }

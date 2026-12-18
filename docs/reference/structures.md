@@ -46,6 +46,9 @@ probe_port = 0
 | `values` | `["192.0.2.10", "192.0.2.11"]` | matching-IP-family addresses; weighted mode supports weight suffix |
 | `ttl` | `60` | seconds |
 | `probe_port` | `0` | 0 disables probing |
+| `when_down` | `"first"` | first, last_known_healthy, nodata or servfail; failover with `probe_port` only |
+
+Failover with `probe_port` answers the addresses that accepted a TCP connection on that port at their last check, and addresses not checked yet. When every address failed its last check, `when_down` decides the answer: the first address, the addresses up at the latest check that found any up, no address, or SERVFAIL. Failover without `probe_port` answers every address.
 
 ## `local_zones`
 
