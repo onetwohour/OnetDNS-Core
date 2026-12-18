@@ -275,6 +275,8 @@ mac_vendor_db = "/etc/OnetDNS/oui.txt"
 
 OUI data file used to identify vendors from MAC addresses.
 
+The file may be IEEE's registry text (`oui.txt`, `mam.txt` or `oui36.txt`), Wireshark's `manuf`, or lines of an address prefix followed by a vendor name. A device in a 28-bit (MA-M) or 36-bit (MA-S) block shows the vendor of that block, not of the 24-bit block around it.
+
 ### `tftp_enable`
 
 **Type:** boolean  

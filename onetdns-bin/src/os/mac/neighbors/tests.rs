@@ -41,7 +41,7 @@ fn an_address_two_links_disagree_on_names_no_device() {
     assert_eq!(
         texts(table.finish()),
         ["fe80::2 aa:bb:cc:00:00:01"],
-        "두 링크가 다르게 말하는 주소로 기기를 가렸다"
+        "두 링크가 다른 MAC 주소를 주는 주소로는 기기를 식별하지 않아야 합니다"
     );
 }
 
@@ -100,14 +100,14 @@ fn a_netlink_dump_gives_the_usable_neighbors_of_both_families() {
     let mut table = Table::default();
     assert!(
         !netlink::parse(&first, &mut table).unwrap(),
-        "끝나지 않은 덤프를 끝냈다"
+        "DONE 이 오기 전에는 덤프를 끝내지 않아야 합니다"
     );
 
     let mut last = neighbor(2, 0x80, &[192, 0, 2, 5], &B);
     last.extend(status(3, 0));
     assert!(
         netlink::parse(&last, &mut table).unwrap(),
-        "덤프가 끝나야 한다"
+        "DONE 에서 덤프를 끝내야 합니다"
     );
     assert_eq!(
         texts(table.finish()),
@@ -116,7 +116,7 @@ fn a_netlink_dump_gives_the_usable_neighbors_of_both_families() {
             "192.0.2.5 aa:bb:cc:00:00:02",
             "2001:db8::1 aa:bb:cc:00:00:02",
         ],
-        "실패했거나 ARP 가 없는 이웃은 빼야 한다"
+        "FAILED 나 NOARP 상태의 이웃은 빼야 합니다"
     );
 }
 
@@ -195,7 +195,7 @@ fn routing_messages_give_neighbors_without_the_embedded_link_scope() {
             "192.0.2.4 aa:bb:cc:00:00:02",
             "fe80::1 aa:bb:cc:00:00:02",
         ],
-        "링크 로컬 주소에 섞인 인터페이스 번호를 지우고, 불완전한 항목은 빼야 한다"
+        "링크 로컬 주소에 섞인 인터페이스 번호는 지우고, 하드웨어 주소가 없는 항목은 빼야 합니다"
     );
 }
 
