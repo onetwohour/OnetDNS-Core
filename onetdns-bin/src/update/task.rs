@@ -8,7 +8,6 @@ use std::path::Path;
 use std::sync::{Mutex, Once};
 use std::time::Duration;
 
-use ed25519_dalek::VerifyingKey;
 use onetdns_config::UpdateChannel;
 use onetdns_core::{MutexExt, Uptime};
 use onetdns_http::HostResolver;
@@ -16,7 +15,7 @@ use onetdns_http::HostResolver;
 use super::apply::{self, Swapped};
 use super::install;
 use super::launch;
-use super::manifest;
+use super::manifest::{self, TrustedKeys};
 use super::record::Record;
 use super::release::{self, Finding, Release};
 use super::version::Version;
@@ -88,17 +87,12 @@ struct Checked {
 static LAST: Mutex<Option<Checked>> = Mutex::new(None);
 
 /// The asset key and trusted signing keys, or why this binary takes no part in updates.
-pub(crate) fn participation() -> Result<(&'static str, Vec<VerifyingKey>), String> {
+pub(crate) fn participation() -> Result<(&'static str, TrustedKeys), String> {
     let target = RELEASE_TARGET.ok_or_else(|| {
         "This is not an official release build, so it does not check for or install updates"
             .to_string()
     })?;
     let keys = manifest::trusted_keys()?;
-    if keys.is_empty() {
-        return Err(
-            "This executable has no release signing key, so it cannot verify releases".to_string(),
-        );
-    }
     install::current()?;
     Ok((target, keys))
 }

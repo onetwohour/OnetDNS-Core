@@ -8,8 +8,8 @@ name: Release
 #
 # Running installations update themselves from the bare executables, which the signed
 # OnetDNS-release.toml lists with their sizes and hashes. The publish job signs it in the
-# release environment and creates no release unless a key in onetdns-bin/release-keys.txt
-# verifies the signature.
+# release environment with every scheme onetdns-bin/release-keys.txt names, and creates no
+# release unless a listed key of each scheme verifies that scheme's signature.
 #
 # Running it by hand builds every target the same way and publishes nothing, so a change to
 # the build can be checked without a release.
@@ -238,8 +238,9 @@ jobs:
     name: publish release
     needs: [version, build]
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    # The manifest signing key is a secret of this environment. The environment requires the
+    # ML-DSA-87 signing needs OpenSSL 3.5 or later.
+    runs-on: ubuntu-26.04
+    # The manifest signing keys are secrets of this environment. The environment requires the
     # owner's approval, so pushing a tag alone cannot produce a signed release.
     environment: release
     permissions:
@@ -308,49 +309,81 @@ jobs:
         working-directory: dist
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_ML_DSA_SIGNING_KEY: ${{ secrets.RELEASE_ML_DSA_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "$RELEASE_SIGNING_KEY" ]; then
-            echo "::error::The release environment has no RELEASE_SIGNING_KEY secret."
-            exit 1
-          fi
-          key="$RUNNER_TEMP/release-signing-key.pem"
-          trap 'rm -f "$key"' EXIT
-          (umask 077 && printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key")
-          openssl pkeyutl -sign -rawin -inkey "$key" -in OnetDNS-release.toml -out OnetDNS-release.toml.sig
-
-      - name: Verify the signature with the trusted keys
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          # Installations trust only these keys, so a release no listed key verifies could
-          # never be installed by them.
-          der="$RUNNER_TEMP/release-key.der"
-          listed=0
+          # Installations built from this commit trust only the listed keys, and for every scheme
+          # the list names they require a signature that one of its keys verifies. So sign with
+          # exactly those schemes and verify each signature before anything is published.
+          # Sets the secret holding the scheme's private key, the asset its signature goes to,
+          # the raw public key size, and the prefix that makes a raw key DER SubjectPublicKeyInfo.
+          scheme() {
+            case "$1" in
+              Ed25519)
+                secret=RELEASE_SIGNING_KEY file=OnetDNS-release.toml.sig bytes=32
+                prefix=302a300506032b6570032100
+                ;;
+              ML-DSA-87)
+                secret=RELEASE_ML_DSA_SIGNING_KEY file=OnetDNS-release.toml.ml-dsa-87.sig bytes=2592
+                prefix=30820a32300b060960864801650304031303820a2100
+                ;;
+              *) return 1 ;;
+            esac
+          }
+          declare -A listed=()
           while read -r line || [ -n "$line" ]; do
             line=${line%$'\r'}
             case "$line" in
               '' | '#'*) continue ;;
             esac
-            if ! [[ "$line" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "::error::onetdns-bin/release-keys.txt has a line that is not 64 lowercase hexadecimal characters."
+            name=${line%% *}
+            hex=${line#* }
+            if ! scheme "$name"; then
+              echo "::error::onetdns-bin/release-keys.txt has a line that does not start with Ed25519 or ML-DSA-87 and a space."
               exit 1
             fi
-            listed=$((listed + 1))
-            # DER SubjectPublicKeyInfo of a raw Ed25519 public key is this fixed prefix and the key.
-            printf '%b' "$(printf '302a300506032b6570032100%s' "$line" | sed 's/../\\x&/g')" > "$der"
-            if openssl pkeyutl -verify -pubin -keyform DER -inkey "$der" -rawin \
-              -in OnetDNS-release.toml -sigfile OnetDNS-release.toml.sig > /dev/null; then
-              echo "The manifest signature verifies with release key $line."
-              exit 0
+            if [ "${#hex}" -ne $((bytes * 2)) ] || [[ "$hex" == *[^0-9a-f]* ]]; then
+              echo "::error::One of the $name keys in onetdns-bin/release-keys.txt is not $bytes bytes in lowercase hexadecimal."
+              exit 1
             fi
+            listed[$name]+="$hex "
           done < ../source/onetdns-bin/release-keys.txt
-          if [ "$listed" -eq 0 ]; then
+          if [ "${#listed[@]}" -eq 0 ]; then
             echo "::error::onetdns-bin/release-keys.txt lists no release key, so installations could not verify this release."
-          else
-            echo "::error::None of the $listed keys in onetdns-bin/release-keys.txt verifies the manifest signature, so installations would reject this release."
+            exit 1
           fi
-          exit 1
+          key="$RUNNER_TEMP/release-signing-key.pem"
+          der="$RUNNER_TEMP/release-key.der"
+          trap 'rm -f "$key" "$der"' EXIT
+          algorithms=$(openssl list -signature-algorithms)
+          for name in "${!listed[@]}"; do
+            scheme "$name"
+            if [[ "${algorithms,,}" != *"${name,,}"* ]]; then
+              echo "::error::$(openssl version) on this runner cannot sign with $name."
+              exit 1
+            fi
+            if [ -z "${!secret}" ]; then
+              echo "::error::The release environment has no $secret secret for the $name keys in onetdns-bin/release-keys.txt."
+              exit 1
+            fi
+            (umask 077 && printf '%s\n' "${!secret}" > "$key")
+            openssl pkeyutl -sign -rawin -inkey "$key" -in OnetDNS-release.toml -out "$file"
+            rm -f "$key"
+            verified=
+            for hex in ${listed[$name]}; do
+              printf '%b' "$(printf '%s%s' "$prefix" "$hex" | sed 's/../\\x&/g')" > "$der"
+              if openssl pkeyutl -verify -pubin -keyform DER -inkey "$der" -rawin \
+                -in OnetDNS-release.toml -sigfile "$file" > /dev/null; then
+                verified=$hex
+                break
+              fi
+            done
+            if [ -z "$verified" ]; then
+              echo "::error::No $name key in onetdns-bin/release-keys.txt verifies the $name signature, so installations would reject this release."
+              exit 1
+            fi
+            echo "The $name signature verifies with the release key that starts ${verified:0:16}."
+          done
 
       - name: Create release
         env:

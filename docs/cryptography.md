@@ -67,4 +67,4 @@ Raft traffic between nodes is encrypted and authenticated with XChaCha20-Poly130
 | --- | --- |
 | Dashboard passwords | PBKDF2-HMAC-SHA256, 600,000 iterations for new hashes |
 | Redis cache entries ([`cachedb_redis_secret`](reference/network.md#cachedb_redis_secret)) | HMAC-SHA256 |
-| Update manifest (`OnetDNS-release.toml`) | Ed25519 signature; each executable must match the SHA-256 the manifest lists |
+| Update manifest (`OnetDNS-release.toml`) | Ed25519 and ML-DSA-87 signatures, one for each scheme the build's release key list holds; each executable must match the SHA-256 the manifest lists |

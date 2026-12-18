@@ -934,6 +934,7 @@ dependencies = [
  "ed25519-dalek",
  "hmac 0.12.1",
  "libc",
+ "ml-dsa",
  "onetdns-authority",
  "onetdns-cluster",
  "onetdns-config",

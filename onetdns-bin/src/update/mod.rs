@@ -16,10 +16,11 @@ pub(crate) mod version;
 
 /// The format of manifests and update records.
 ///
-/// Bump it when any of these change: the manifest format, the signature scheme, asset naming, the
-/// record format, replacement file names, the --version output and check exit codes, or the server
-/// start command line. Older versions do not install a release with another number automatically,
-/// so that release takes one manual step.
+/// Bump it when any of these change: the manifest format, a published signature scheme or its
+/// asset, asset naming, the record format, replacement file names, the --version output and check
+/// exit codes, or the server start command line. Older versions do not install a release with
+/// another number automatically, so that release takes one manual step. A new signature scheme in
+/// an asset of its own needs no bump: older versions never fetch it.
 pub(crate) const CONTRACT: u32 = 1;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -41,7 +42,7 @@ pub(crate) fn decode_sha256(text: &str) -> Option<[u8; 32]> {
 /// If this breaks, the contract changed: update the fixtures and bump CONTRACT with them, or older
 /// versions will fail installing the new format automatically.
 mod tests {
-    use super::manifest;
+    use super::manifest::{self, Scheme};
     use super::record::{Record, State};
     use super::*;
     use crate::cli::{parse_argv, version_line, Command, ServiceAction};
@@ -78,18 +79,34 @@ reason=The new version did not become ready before the trial deadline
     }
 
     #[test]
-    /// A 64-byte Ed25519 signature over the raw bytes.
+    /// Signatures over the raw bytes. The ML-DSA-87 key and signature come from OpenSSL, as the
+    /// release workflow makes them; testdata/README.md says how.
     fn manifest_fixture_opens() {
         let key = SigningKey::from_bytes(&[42; 32]);
-        let signature = key.sign(MANIFEST.as_bytes()).to_bytes();
-        assert_eq!(signature.len(), 64);
-        let opened = manifest::open(
-            MANIFEST.as_bytes(),
-            &signature,
-            &[key.verifying_key()],
-            "0.1.0-alpha.6",
-        )
-        .expect("계약 1 의 매니페스트");
+        let (ml_dsa_key, ml_dsa_signature) =
+            include_str!("../../../testdata/mldsa87_release_manifest.hex")
+                .split_once('\n')
+                .expect("키 줄과 서명 줄");
+        let keys = manifest::parse_keys(&format!(
+            "Ed25519 {}\n{ml_dsa_key}\n",
+            onetdns_core::to_hex(key.verifying_key().as_bytes())
+        ))
+        .expect("키 목록");
+        let signatures = [
+            (
+                Scheme::Ed25519,
+                key.sign(MANIFEST.as_bytes()).to_bytes().to_vec(),
+            ),
+            (
+                Scheme::MlDsa87,
+                onetdns_core::from_hex(ml_dsa_signature.trim_end()).expect("16진수 서명"),
+            ),
+        ];
+        for (scheme, signature) in &signatures {
+            assert_eq!(signature.len(), scheme.signature_len(), "{}", scheme.name());
+        }
+        let opened = manifest::open(MANIFEST.as_bytes(), &signatures, &keys, "0.1.0-alpha.6")
+            .expect("계약 1 의 매니페스트");
         assert_eq!(opened.assets.len(), 2);
         assert_eq!(
             onetdns_core::to_hex(
@@ -101,7 +118,8 @@ reason=The new version did not become ready before the trial deadline
             "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0"
         );
         assert_eq!(manifest::MANIFEST_FILE, "OnetDNS-release.toml");
-        assert_eq!(manifest::SIGNATURE_FILE, "OnetDNS-release.toml.sig");
+        assert_eq!(Scheme::Ed25519.file(), "OnetDNS-release.toml.sig");
+        assert_eq!(Scheme::MlDsa87.file(), "OnetDNS-release.toml.ml-dsa-87.sig");
         assert_eq!(
             manifest::asset_file_name("1.2.3", "aarch64-unknown-linux-musl"),
             "OnetDNS-1.2.3-aarch64-unknown-linux-musl"
@@ -205,5 +223,15 @@ reason=The new version did not become ready before the trial deadline
             .map(str::trim)
             .collect();
         assert_eq!(declared, [CONTRACT.to_string()]);
+    }
+
+    #[test]
+    /// The workflow reads the key list and writes each signature asset under the same names.
+    fn release_workflow_signs_with_every_scheme() {
+        let workflow = include_str!("../../../.github/workflows/release.yml");
+        for scheme in Scheme::ALL {
+            assert!(workflow.contains(scheme.name()), "{}", scheme.name());
+            assert!(workflow.contains(scheme.file()), "{}", scheme.file());
+        }
     }
 }

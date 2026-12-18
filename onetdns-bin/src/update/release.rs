@@ -4,11 +4,10 @@
 
 use std::time::Duration;
 
-use ed25519_dalek::VerifyingKey;
 use onetdns_config::UpdateChannel;
 use onetdns_http::HostResolver;
 
-use super::manifest::{self, Asset, ManifestError};
+use super::manifest::{self, Asset, ManifestError, Scheme, TrustedKeys};
 use super::version::Version;
 
 /// The first page holds the 30 most recent releases.
@@ -17,7 +16,6 @@ const DOWNLOAD_BASE: &str = "https://github.com/onetwohour/OnetDNS-Core/releases
 const RELEASE_PAGE_BASE: &str = "https://github.com/onetwohour/OnetDNS-Core/releases/tag";
 /// Room for long release notes.
 const MAX_LISTING_BYTES: u64 = 4 * 1024 * 1024;
-const SIGNATURE_BYTES: u64 = 64;
 const SMALL_TIMEOUT: Duration = Duration::from_secs(30);
 const EXECUTABLE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -50,7 +48,7 @@ pub(crate) fn check(
     current: &Version,
     channel: UpdateChannel,
     target: &str,
-    keys: &[VerifyingKey],
+    keys: &TrustedKeys,
     resolver: &HostResolver,
 ) -> Result<Finding, String> {
     let listing = fetch(RELEASES_API, MAX_LISTING_BYTES, SMALL_TIMEOUT, resolver)?
@@ -67,22 +65,17 @@ pub(crate) fn check(
         SMALL_TIMEOUT,
         resolver,
     )?;
-    let signature = match manifest {
-        Some(_) => fetch(
-            &asset_url(&version, manifest::SIGNATURE_FILE),
-            SIGNATURE_BYTES,
-            SMALL_TIMEOUT,
-            resolver,
-        )?,
-        None => None,
-    };
-    open_release(
-        manifest.as_deref(),
-        signature.as_deref(),
-        &version,
-        target,
-        keys,
-    )
+    let mut signatures = Vec::new();
+    if manifest.is_some() {
+        for scheme in keys.schemes() {
+            let url = asset_url(&version, scheme.file());
+            let limit = scheme.signature_len() as u64;
+            if let Some(signature) = fetch(&url, limit, SMALL_TIMEOUT, resolver)? {
+                signatures.push((scheme, signature));
+            }
+        }
+    }
+    open_release(manifest.as_deref(), &signatures, &version, target, keys)
 }
 
 /// Checks size and SHA-256 against the manifest.
@@ -149,15 +142,15 @@ fn newest_candidate(
         .max())
 }
 
-/// `manifest` and `signature` are None when the release lacks them. A bad signature is an error
-/// rather than a manual-install notice: it may be a key change, but it may also be a replaced
-/// asset.
+/// `manifest` is None when the release lacks it, and `signatures` holds the signatures it has. A
+/// bad signature is an error rather than a manual-install notice: it may be a key change, but it
+/// may also be a replaced asset.
 fn open_release(
     manifest: Option<&[u8]>,
-    signature: Option<&[u8]>,
+    signatures: &[(Scheme, Vec<u8>)],
     version: &str,
     target: &str,
-    keys: &[VerifyingKey],
+    keys: &TrustedKeys,
 ) -> Result<Finding, String> {
     let manual = |reason: String| {
         Ok(Finding::Manual {
@@ -165,16 +158,17 @@ fn open_release(
             reason,
         })
     };
-    let (Some(manifest), Some(signature)) = (manifest, signature) else {
+    let Some(manifest) = manifest else {
         return manual(format!(
-            "Version {version} has no signed update manifest, so this installation cannot update itself to it"
+            "Version {version} has no update manifest, so this installation cannot update itself to it"
         ));
     };
-    let opened = match manifest::open(manifest, signature, keys, version) {
+    let opened = match manifest::open(manifest, signatures, keys, version) {
         Ok(opened) => opened,
-        Err(ManifestError::Signature) => {
+        Err(ManifestError::Signature(scheme)) => {
             return Err(format!(
-                "The update manifest of version {version} is not signed by a trusted release key, so it was not used"
+                "The {} signature of the version {version} update manifest is not from a trusted release key, so it was not used",
+                scheme.name()
             ))
         }
         Err(error) => return manual(error.to_string()),
@@ -239,6 +233,18 @@ mod tests {
     /// Unrelated to the release key.
     fn signing_key() -> SigningKey {
         SigningKey::from_bytes(&[9; 32])
+    }
+
+    fn keys() -> TrustedKeys {
+        let key = onetdns_core::to_hex(signing_key().verifying_key().as_bytes());
+        manifest::parse_keys(&format!("Ed25519 {key}\n")).expect("키 목록")
+    }
+
+    fn signed(key: &SigningKey, text: &str) -> Vec<(Scheme, Vec<u8>)> {
+        vec![(
+            Scheme::Ed25519,
+            key.sign(text.as_bytes()).to_bytes().to_vec(),
+        )]
     }
 
     fn manifest_for(version: &str, target: &str, executable: &[u8]) -> String {
@@ -313,14 +319,12 @@ mod tests {
     fn signed_release_with_this_target_is_available() {
         let executable = b"new executable".as_slice();
         let text = manifest_for("0.1.0", TARGET, executable);
-        let key = signing_key();
-        let signature = key.sign(text.as_bytes()).to_bytes();
         let finding = open_release(
             Some(text.as_bytes()),
-            Some(&signature),
+            &signed(&signing_key(), &text),
             "0.1.0",
             TARGET,
-            &[key.verifying_key()],
+            &keys(),
         );
         let Ok(Finding::Available(release)) = finding else {
             panic!("설치할 수 있는 릴리스여야 합니다: {finding:?}");
@@ -334,47 +338,33 @@ mod tests {
     /// Releases without a manifest or signature, with another contract number, or without an
     /// executable for this target.
     fn releases_this_build_cannot_install_need_a_manual_install() {
-        let key = signing_key();
-        let keys = [key.verifying_key()];
-        let sign = |text: &str| key.sign(text.as_bytes()).to_bytes();
+        let keys = keys();
+        let sign = |text: &str| signed(&signing_key(), text);
 
         let text = manifest_for("0.1.0", TARGET, b"x");
-        let signature = sign(&text);
         let other_target = manifest_for("0.1.0", "aarch64-apple-darwin", b"x");
-        let other_target_signature = sign(&other_target);
         let other_contract = "format = 2\nproduct = \"OnetDNS\"\n";
-        let other_contract_signature = sign(other_contract);
-        let cases: [(&str, Option<&[u8]>, Option<&[u8]>); 4] = [
-            ("매니페스트 없음", None, None),
-            ("서명 없음", Some(text.as_bytes()), None),
-            (
-                "다른 계약 번호",
-                Some(other_contract.as_bytes()),
-                Some(&other_contract_signature),
-            ),
+        let cases: [(&str, Option<&str>, Vec<(Scheme, Vec<u8>)>); 4] = [
+            ("매니페스트 없음", None, Vec::new()),
+            ("서명 없음", Some(&text), Vec::new()),
+            ("다른 계약 번호", Some(other_contract), sign(other_contract)),
             (
                 "이 대상의 실행 파일 없음",
-                Some(other_target.as_bytes()),
-                Some(&other_target_signature),
+                Some(&other_target),
+                sign(&other_target),
             ),
         ];
-        for (name, manifest, signature) in cases {
+        for (name, manifest, signatures) in cases {
             assert!(
                 matches!(
-                    open_release(manifest, signature, "0.1.0", TARGET, &keys),
+                    open_release(manifest.map(str::as_bytes), &signatures, "0.1.0", TARGET, &keys),
                     Ok(Finding::Manual { ref version, .. }) if version == "0.1.0"
                 ),
                 "{name}"
             );
         }
         assert!(matches!(
-            open_release(
-                Some(text.as_bytes()),
-                Some(&signature),
-                "0.1.0",
-                TARGET,
-                &keys
-            ),
+            open_release(Some(text.as_bytes()), &sign(&text), "0.1.0", TARGET, &keys),
             Ok(Finding::Available(_))
         ));
     }
@@ -382,17 +372,8 @@ mod tests {
     #[test]
     fn foreign_signatures_fail_the_check() {
         let text = manifest_for("0.1.0", TARGET, b"x");
-        let foreign = SigningKey::from_bytes(&[10; 32])
-            .sign(text.as_bytes())
-            .to_bytes();
-        assert!(open_release(
-            Some(text.as_bytes()),
-            Some(&foreign),
-            "0.1.0",
-            TARGET,
-            &[signing_key().verifying_key()],
-        )
-        .is_err());
+        let foreign = signed(&SigningKey::from_bytes(&[10; 32]), &text);
+        assert!(open_release(Some(text.as_bytes()), &foreign, "0.1.0", TARGET, &keys()).is_err());
     }
 
     #[test]
