@@ -929,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "hmac 0.12.1",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-authority"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "hmac 0.12.1",
  "onetdns-core",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-cluster"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-config"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "onetdns-core",
  "onetdns-dnssec",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-control"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "hmac 0.12.1",
  "onetdns-core",
@@ -1013,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-core"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "libc",
  "ml-dsa",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-dnscrypt"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "chacha20 0.9.1",
  "ed25519-dalek",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-dnssec"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "hmac 0.12.1",
@@ -1053,7 +1053,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-edge"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "libc",
  "onetdns-core",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-filter"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "onetdns-core",
  "onetdns-proto",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-forward"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "libc",
  "onetdns-core",
@@ -1086,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-http"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "onetdns-core",
  "onetdns-forward",
@@ -1095,14 +1095,14 @@ dependencies = [
 
 [[package]]
 name = "onetdns-http2"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "onetdns-core",
 ]
 
 [[package]]
 name = "onetdns-policy"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "onetdns-core",
  "onetdns-proto",
@@ -1112,14 +1112,14 @@ dependencies = [
 
 [[package]]
 name = "onetdns-proto"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "hickory-proto",
 ]
 
 [[package]]
 name = "onetdns-quic"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "aes",
  "chacha20 0.9.1",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-recurse"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "libc",
  "onetdns-core",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-runtime"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "libc",
  "onetdns-core",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-security"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "onetdns-core",
  "zeroize",
@@ -1164,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-tls"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "onetdns-transport"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "onetdns-core",
  "onetdns-tls",
