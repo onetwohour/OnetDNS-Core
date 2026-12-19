@@ -86,7 +86,8 @@ fn poll(entries: &mut [Entry], timeout: Duration) -> io::Result<usize> {
         std::thread::sleep(timeout);
         return Ok(0);
     }
-    let millis = poll_millis(timeout);
+    let started = Instant::now();
+    let mut millis = poll_millis(timeout);
     loop {
         // SAFETY: the entries are borrowed for the whole call and hold plain descriptor numbers.
         #[cfg(unix)]
@@ -102,6 +103,7 @@ fn poll(entries: &mut [Entry], timeout: Duration) -> io::Result<usize> {
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
+        millis = poll_millis(timeout.saturating_sub(started.elapsed()));
     }
 }
 
@@ -448,6 +450,41 @@ mod tests {
             started.elapsed() >= PACE_PER_SOCKET * 256,
             "앞 대기가 지켜본 소켓 수만큼 쉬지 않고 다시 기다렸습니다: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_during_a_wait_do_not_start_its_timeout_over() {
+        use std::os::unix::thread::JoinHandleExt;
+
+        extern "C" fn ignore(_: libc::c_int) {}
+        // SAFETY: a handler that does nothing, for a signal no other test sends. Whenever a handler
+        // runs, poll fails with EINTR, SA_RESTART or not.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as *const () as libc::sighandler_t;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut());
+        }
+        let timeout = Duration::from_millis(200);
+        let socket = crate::udp::bind(([127, 0, 0, 1], 0)).unwrap();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            assert!(!readable(&socket, timeout).unwrap());
+            started.elapsed()
+        });
+        // A wait that starts over at each signal is still waiting when these stop.
+        let until = Instant::now() + timeout * 20;
+        while !waiter.is_finished() && Instant::now() < until {
+            // SAFETY: the thread is not joined yet, so its ID is still valid.
+            unsafe { libc::pthread_kill(waiter.as_pthread_t(), libc::SIGUSR1) };
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let waited = waiter.join().unwrap();
+        assert!(
+            waited < timeout * 10,
+            "신호가 올 때마다 대기를 처음부터 다시 시작했습니다: {waited:?}"
         );
     }
 }
