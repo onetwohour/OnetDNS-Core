@@ -191,18 +191,22 @@ fn backup_blob(adapter: &str, data: &[u8]) -> Vec<u8> {
 
 #[cfg(any(test, windows, target_os = "linux"))]
 /// The adapter recorded inside must match the requested one; restoring another adapter's settings
-/// would cut the network.
+/// would cut the network. Options after the adapter, which a later release may add, are skipped.
 fn read_backup(path: &Path, adapter: &str) -> Result<String, String> {
     let text = onetdns_core::fs::read_text_limited(path, MAX_OS_NETWORK_FILE)
         .map_err(|error| format!("Could not read the DNS backup file to restore: {error}"))?;
     let Some(rest) = text.strip_prefix("ONETDNS-DNS-BACKUP\n") else {
         return Err("DNS backup file is malformed".to_string());
     };
-    let Some((stored_adapter, data)) = rest.split_once('\n') else {
+    let Some((line, data)) = rest.split_once('\n') else {
         return Err("DNS backup file has no adapter identifier".to_string());
     };
-    if stored_adapter != backup_adapter_id(adapter) {
+    let mut values = line.split_whitespace();
+    if values.next() != Some(backup_adapter_id(adapter).as_str()) {
         return Err("DNS backup file is not for the requested network adapter".to_string());
+    }
+    if onetdns_core::state_line::options(values, []).is_none() {
+        return Err("DNS backup file is malformed".to_string());
     }
     Ok(data.to_string())
 }
@@ -674,6 +678,14 @@ mod tests {
 
         assert_eq!(read_backup(&path, "Ethernet-2").unwrap(), "1.1.1.1");
         assert!(read_backup(&path, "Ethernet_2").is_err());
+
+        let id = backup_adapter_id("Ethernet-2");
+        let later = format!("ONETDNS-DNS-BACKUP\n{id} later=1\n1.1.1.1");
+        crate::atomic_file::atomic_write(&path, later.as_bytes()).unwrap();
+        assert_eq!(read_backup(&path, "Ethernet-2").unwrap(), "1.1.1.1");
+        let broken = format!("ONETDNS-DNS-BACKUP\n{id} later\n1.1.1.1");
+        crate::atomic_file::atomic_write(&path, broken.as_bytes()).unwrap();
+        assert!(read_backup(&path, "Ethernet-2").is_err());
 
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
