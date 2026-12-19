@@ -1,9 +1,9 @@
-//! Lines of the lease and static assignment files: fixed values, then `name=value` options. A
-//! reader skips options it does not know, so a release adds options without changing the header.
+//! Lines of text state files: fixed values, then `name=value` options. A reader skips options it
+//! does not know, so a release adds options without changing the file's header.
 
 /// Reads the options after a line's fixed values into the slots of `names`, skipping names not in
 /// it. None for a token that is not an option and for a name in `names` given twice.
-pub(crate) fn options<'a, const N: usize>(
+pub fn options<'a, const N: usize>(
     tokens: impl Iterator<Item = &'a str>,
     names: [&str; N],
 ) -> Option<[Option<&'a str>; N]> {
@@ -36,8 +36,8 @@ mod tests {
         );
         assert_eq!(read("hostname="), Some([Some(""), None]));
         assert_eq!(read("later=1 later=2"), Some([None, None]));
-        assert_eq!(read("tv"), None, "이름 없는 값");
-        assert_eq!(read("hostname=a hostname=b"), None, "겹친 이름");
+        assert_eq!(read("tv"), None, "a value without a name");
+        assert_eq!(read("hostname=a hostname=b"), None, "a name given twice");
         assert_eq!(options("x=1".split_whitespace(), []), Some([]));
         assert_eq!(options("x".split_whitespace(), []), None);
     }

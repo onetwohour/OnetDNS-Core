@@ -3,11 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv6Addr;
 
-use onetdns_core::{from_hex, from_hex_array, push_hex, Clocks};
+use onetdns_core::{from_hex, from_hex_array, push_hex, state_line, Clocks};
 
 use super::message::MAX_DUID_LEN;
 use super::pool::{split_key, Binding, Ia, MAX_LEASES};
-use crate::state_line;
 
 /// A file with another first line is not read. It changes only for a change a reader must not
 /// skip; options come and go under the same header.

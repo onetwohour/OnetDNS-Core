@@ -3,13 +3,12 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
-use onetdns_core::{from_hex_array, push_hex, Clocks};
+use onetdns_core::{from_hex_array, push_hex, state_line, Clocks};
 
 use super::message::{valid_hostname, ClientIdentity, MAX_IDENTITY_TEXT};
 use super::names::MAX_HOSTNAME;
 use super::{Lease, MAX_STATE_ENTRIES};
 use crate::ordered_file::{OrderedFile, StagedWrite};
-use crate::state_line;
 
 /// A file that does not start with its header is not read. A header changes only for a change a
 /// reader must not skip; options come and go under the same header.

@@ -70,23 +70,33 @@ impl RollState {
         }
     }
 
+    /// A `name value` line each. A reader skips names it does not know, so a release adds values
+    /// without changing what earlier ones read.
     pub fn serialize(&self) -> String {
         format!("phase {}\nsince {}\n", self.phase.as_str(), self.since)
     }
 
-    /// None when malformed.
+    /// None when a known value is missing, repeated, or does not read.
     pub fn parse(s: &str) -> Option<RollState> {
-        let mut lines = s.lines();
-        let phase = Phase::from_str(lines.next()?.strip_prefix("phase ")?)?;
-        let since_text = lines.next()?.strip_prefix("since ")?;
-        if since_text.is_empty() || !since_text.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
+        let (mut phase, mut since) = (None, None);
+        for line in s.lines() {
+            let (name, value) = line.split_once(' ')?;
+            let repeated = match name {
+                "phase" => phase.replace(Phase::from_str(value)?).is_some(),
+                "since" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    since.replace(value.parse::<u64>().ok()?).is_some()
+                }
+                "since" => return None,
+                _ => false,
+            };
+            if repeated {
+                return None;
+            }
         }
-        let since = since_text.parse::<u64>().ok()?;
-        if lines.next().is_some() {
-            return None;
-        }
-        Some(RollState { phase, since })
+        Some(RollState {
+            phase: phase?,
+            since: since?,
+        })
     }
 }
 
@@ -145,9 +155,22 @@ mod tests {
         };
         let parsed = RollState::parse(&s.serialize()).unwrap();
         assert_eq!(parsed, s);
-        assert!(RollState::parse("garbage").is_none());
-        assert!(RollState::parse("phase stable\nsince 1\nextra value\n").is_none());
-        assert!(RollState::parse("phase stable\n").is_none());
+        assert_eq!(
+            RollState::parse("later 1\nphase stable\nsince 1\n"),
+            Some(RollState {
+                phase: Phase::Stable,
+                since: 1
+            })
+        );
+        for broken in [
+            "garbage",
+            "phase stable\n",
+            "phase stable\nsince 1\nsince 2\n",
+            "phase retire\nsince 1\n",
+            "phase stable\nsince +1\n",
+        ] {
+            assert!(RollState::parse(broken).is_none(), "{broken}");
+        }
     }
 
     #[test]

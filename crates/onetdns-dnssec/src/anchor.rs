@@ -219,8 +219,8 @@ impl AnchorManager {
     }
 
     /// Hold-down progress must survive restarts; losing it restarts the wait and misses the
-    /// rollover. The root zone is written as a single dot rather than an empty string, because
-    /// deserialization checks the field count.
+    /// rollover. The root zone is written as a single dot rather than an empty string, which would
+    /// leave its line without a value.
     pub fn serialize(&self) -> String {
         let zone = if self.zone.is_root() {
             ".".to_string()
@@ -254,72 +254,82 @@ impl AnchorManager {
         text.lines().next() == Some(STATE_HEADER)
     }
 
-    /// Strict: any mismatch in header, line order, field count, state name or `since` rejects the
-    /// whole file, as does a duplicate key, since there would be no telling which state is real.
-    /// The file sits on disk and is not trusted input: reading half and defaulting the rest would
-    /// let a tampered file make any key `Valid`. On `None` the caller falls back to the configured
+    /// Lines this version does not know, and the options after a line's values, are skipped, so a
+    /// release adds values without changing the header. Strict about the rest: a known value that
+    /// does not read, a state name or `since` that does not fit, or a repeated `zone`, `hold_down`
+    /// or key rejects the whole file, since there would be no telling which state is real. The
+    /// file sits on disk and is not trusted input: reading half and defaulting the rest would let
+    /// a tampered file make any key `Valid`. On `None` the caller falls back to the configured
     /// initial anchors.
     pub fn deserialize(text: &str) -> Option<AnchorManager> {
         let mut lines = text.lines();
         if lines.next()? != STATE_HEADER {
             return None;
         }
-        let zone_line: Vec<_> = lines.next()?.split_whitespace().collect();
-        if zone_line.len() != 2 || zone_line[0] != "zone" {
-            return None;
-        }
-        let zone = Name::from_str(zone_line[1]).ok()?;
-        let hold_line: Vec<_> = lines.next()?.split_whitespace().collect();
-        if hold_line.len() != 2 || hold_line[0] != "hold_down" {
-            return None;
-        }
-        let hold_down_secs = hold_line[1].parse::<u64>().ok()?;
-        let mut keys = Vec::new();
+        let mut zone = None;
+        let mut hold_down_secs = None;
+        let mut keys: Vec<ManagedKey> = Vec::new();
         for line in lines {
-            let t: Vec<&str> = line.split_whitespace().collect();
-            if t.len() != 7 || t[0] != "key" {
-                return None;
-            }
-            let since = t[2].parse::<u64>().ok()?;
-            let state = match t[1] {
-                "valid" if since == 0 => KeyState::Valid,
-                "revoked" if since == 0 => KeyState::Revoked,
-                "addpend" => KeyState::AddPend { since },
-                _ => return None,
+            let mut values = line.split_whitespace();
+            let repeated = match values.next()? {
+                "zone" => zone.replace(Name::from_str(values.next()?).ok()?).is_some(),
+                "hold_down" => hold_down_secs
+                    .replace(values.next()?.parse::<u64>().ok()?)
+                    .is_some(),
+                "key" => {
+                    let key = read_key(&mut values)?;
+                    let repeated = keys.iter().any(|existing| {
+                        existing.key.key_tag() == key.key.key_tag()
+                            && existing.key.public_key == key.key.public_key
+                    });
+                    keys.push(key);
+                    repeated
+                }
+                _ => continue,
             };
-            let flags: u16 = t[3].parse().ok()?;
-            let algorithm: u8 = t[4].parse().ok()?;
-            let last_seen: u64 = t[5].parse().ok()?;
-            let public_key = crate::tsig::b64_decode(t[6])?;
-            if public_key.is_empty() {
+            if repeated || onetdns_core::state_line::options(values, []).is_none() {
                 return None;
             }
-            let key = Dnskey {
-                flags,
-                protocol: 3,
-                algorithm,
-                public_key,
-            };
-            if keys.iter().any(|existing: &ManagedKey| {
-                existing.key.key_tag() == key.key_tag() && existing.key.public_key == key.public_key
-            }) {
-                return None;
-            }
-            keys.push(ManagedKey {
-                key,
-                state,
-                last_seen,
-            });
         }
         if keys.is_empty() {
             return None;
         }
         Some(AnchorManager {
-            zone,
+            zone: zone?,
             keys,
-            hold_down_secs,
+            hold_down_secs: hold_down_secs?,
         })
     }
+}
+
+/// The values of a `key` line: state, `since`, flags, algorithm, last seen, and the public key in
+/// base64.
+fn read_key<'a>(values: &mut impl Iterator<Item = &'a str>) -> Option<ManagedKey> {
+    let state = values.next()?;
+    let since = values.next()?.parse::<u64>().ok()?;
+    let state = match state {
+        "valid" if since == 0 => KeyState::Valid,
+        "revoked" if since == 0 => KeyState::Revoked,
+        "addpend" => KeyState::AddPend { since },
+        _ => return None,
+    };
+    let flags: u16 = values.next()?.parse().ok()?;
+    let algorithm: u8 = values.next()?.parse().ok()?;
+    let last_seen: u64 = values.next()?.parse().ok()?;
+    let public_key = crate::tsig::b64_decode(values.next()?)?;
+    if public_key.is_empty() {
+        return None;
+    }
+    Some(ManagedKey {
+        key: Dnskey {
+            flags,
+            protocol: 3,
+            algorithm,
+            public_key,
+        },
+        state,
+        last_seen,
+    })
 }
 
 /// Checks both the owner name and `type_covered`: signatures over another name or type would make
@@ -501,7 +511,30 @@ mod tests {
         assert_eq!(restored.hold_down_secs, mgr.hold_down_secs);
         assert!(AnchorManager::deserialize(text.trim_start_matches("ONETDNS-ANCHOR\n")).is_none());
         assert!(AnchorManager::deserialize(&text.replacen("hold_down", "removed", 1)).is_none());
-        assert!(AnchorManager::deserialize(&(text.clone() + "extra value\n")).is_none());
+
+        let later: String = text
+            .lines()
+            .map(|line| {
+                if line.starts_with("key ") {
+                    format!("{line} removed=0\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .chain(["refreshed 1700000000\n".to_string()])
+            .collect();
+        assert_eq!(
+            AnchorManager::deserialize(&later).map(|state| state.serialize()),
+            Some(text.clone()),
+            "모르는 줄과 옵션"
+        );
+        for broken in [
+            text.clone() + "zone example.org\n",
+            text.replacen("key valid", "key missing", 1),
+            text.replacen("\nkey", " extra\nkey", 1),
+        ] {
+            assert!(AnchorManager::deserialize(&broken).is_none(), "{broken}");
+        }
     }
 
     #[test]
