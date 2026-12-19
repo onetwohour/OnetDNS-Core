@@ -7,8 +7,10 @@ use onetdns_core::{from_hex, from_hex_array, push_hex, Clocks};
 
 use super::message::MAX_DUID_LEN;
 use super::pool::{split_key, Binding, Ia, MAX_LEASES};
+use crate::state_line;
 
-/// A file with another first line is not read.
+/// A file with another first line is not read. It changes only for a change a reader must not
+/// skip; options come and go under the same header.
 const LEASE_HEADER: &str = "ONETDNS-DHCP6-LEASES-V1\n";
 /// DUID, IAID, IP address and expiry, each with the byte after it.
 const MAX_LINE: usize = (2 * MAX_DUID_LEN + 1) + 9 + 40 + 21;
@@ -83,14 +85,10 @@ pub(super) fn load_leases6(path: &std::path::Path) -> HashMap<Box<[u8]>, Binding
             malformed = malformed.saturating_add(1);
             continue;
         };
-        let Some(ia) = Ia::new(&duid, iaid) else {
+        let (Some(ia), Some([])) = (Ia::new(&duid, iaid), state_line::options(toks, [])) else {
             malformed = malformed.saturating_add(1);
             continue;
         };
-        if toks.next().is_some() {
-            malformed = malformed.saturating_add(1);
-            continue;
-        }
         let expiry = clocks.uptime_of(expiry);
         if expiry <= clocks.uptime {
             continue;

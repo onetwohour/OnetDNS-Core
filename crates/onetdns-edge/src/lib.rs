@@ -7,4 +7,5 @@ pub mod dhcp6;
 pub mod dnr;
 mod ordered_file;
 pub mod ra;
+mod state_line;
 pub mod tftp;

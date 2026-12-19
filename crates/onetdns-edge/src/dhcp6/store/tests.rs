@@ -28,6 +28,22 @@ fn persisted_duplicate_ip_rejects_the_whole_dhcp6_file() {
 }
 
 #[test]
+/// Options a later release adds, and tokens no release writes.
+fn lease_lines_skip_options_they_do_not_know() {
+    let path =
+        std::env::temp_dir().join(format!("onetdns-lease6-options-{}.txt", std::process::id()));
+    let expiry = unix_now() + 3_600;
+    let leases = |options: &str| {
+        let line = format!("010101 00000001 2001:db8::100 {expiry}{options}");
+        std::fs::write(&path, format!("{LEASE_HEADER}{line}\n")).unwrap();
+        load_leases6(&path).len()
+    };
+    assert_eq!(leases(" later=1 prefix=56"), 1);
+    assert_eq!(leases(" later"), 0);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn a_lease_file_with_every_entry_is_read_back() {
     let longest = ia(&[0xff; MAX_DUID_LEN], [0xff; 4]);
     let binding = Binding {

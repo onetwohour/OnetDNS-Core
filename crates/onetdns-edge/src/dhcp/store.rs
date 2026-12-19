@@ -9,13 +9,18 @@ use super::message::{valid_hostname, ClientIdentity, MAX_IDENTITY_TEXT};
 use super::names::MAX_HOSTNAME;
 use super::{Lease, MAX_STATE_ENTRIES};
 use crate::ordered_file::{OrderedFile, StagedWrite};
+use crate::state_line;
 
-/// A lease file that does not start with this line is not read.
-const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V1\n";
-pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V1\n";
+/// A file that does not start with its header is not read. A header changes only for a change a
+/// reader must not skip; options come and go under the same header.
+const LEASE_HEADER: &str = "ONETDNS-DHCP4-LEASES-V2\n";
+pub(super) const RESERVATION_HEADER: &str = "ONETDNS-DHCP4-RESERVATIONS-V2\n";
+const HOSTNAME: &str = "hostname";
 
-/// Identity, hardware address, IP address, expiry and hostname, each with the byte after it.
-const MAX_LINE: usize = (MAX_IDENTITY_TEXT + 1) + 13 + 16 + 21 + (MAX_HOSTNAME + 1);
+/// Identity, hardware address, IP address, expiry and the hostname option, each with the byte
+/// after it.
+const MAX_LINE: usize =
+    (MAX_IDENTITY_TEXT + 1) + 13 + 16 + 21 + (HOSTNAME.len() + 1 + MAX_HOSTNAME + 1);
 /// A full state file can be read back.
 const MAX_PERSIST_FILE: u64 = (RESERVATION_HEADER.len() + MAX_STATE_ENTRIES * MAX_LINE) as u64;
 
@@ -48,13 +53,29 @@ pub(super) fn lease_file_text(clocks: Clocks, leases: &HashMap<ClientIdentity, L
         push_hex(&mut text, &l.mac);
         let expiry = clocks.wall_of(l.expiry);
         let _ = write!(text, " {} {expiry}", Ipv4Addr::from(l.ip));
-        if let Some(h) = &l.hostname {
-            text.push(' ');
-            text.push_str(h);
-        }
-        text.push('\n');
+        push_hostname(&mut text, l.hostname.as_deref());
     }
     text
+}
+
+// Ends a line with its hostname option, if it has one.
+fn push_hostname(text: &mut String, hostname: Option<&str>) {
+    if let Some(hostname) = hostname {
+        text.push(' ');
+        text.push_str(HOSTNAME);
+        text.push('=');
+        text.push_str(hostname);
+    }
+    text.push('\n');
+}
+
+/// The hostname among the options after a line's fixed values; None when an option is malformed.
+fn read_hostname<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<Option<String>> {
+    let [hostname] = state_line::options(tokens, [HOSTNAME])?;
+    match hostname {
+        Some(hostname) if !valid_hostname(hostname) => None,
+        hostname => Some(hostname.map(str::to_string)),
+    }
 }
 
 /// One line per assignment, by address, so saving does not reorder the file an operator edits.
@@ -66,11 +87,7 @@ pub(super) fn reservation_file_text<'a>(
     let mut text = String::from(RESERVATION_HEADER);
     for (identity, (ip, h)) in lines {
         text.push_str(&format!("{} {}", identity.to_text(), Ipv4Addr::from(*ip)));
-        if let Some(h) = h {
-            text.push(' ');
-            text.push_str(h);
-        }
-        text.push('\n');
+        push_hostname(&mut text, h.as_deref());
     }
     text
 }
@@ -173,20 +190,13 @@ fn parse_reservations(
         let (Some(identity_s), Some(ip_s)) = (toks.next(), toks.next()) else {
             return Err(bad());
         };
-        let (Some(identity), Ok(ip)) = (
+        let (Some(identity), Ok(ip), Some(hostname)) = (
             ClientIdentity::from_text(identity_s),
             ip_s.parse::<Ipv4Addr>(),
+            read_hostname(toks),
         ) else {
             return Err(bad());
         };
-        let hostname = toks.next().map(|s| s.to_string());
-        if hostname
-            .as_deref()
-            .is_some_and(|value| !valid_hostname(value))
-            || toks.next().is_some()
-        {
-            return Err(bad());
-        }
         if out.insert(identity, (u32::from(ip), hostname)).is_some() {
             return Err(format!(
                 "Line {line_no} of the DHCP static assignment file ({shown}) repeats a client listed earlier"
@@ -222,24 +232,16 @@ pub(super) fn load_leases(path: &std::path::Path) -> HashMap<ClientIdentity, Lea
             malformed = malformed.saturating_add(1);
             continue;
         };
-        let (Some(identity), Some(mac), Ok(ip), Ok(expiry)) = (
+        let (Some(identity), Some(mac), Ok(ip), Ok(expiry), Some(hostname)) = (
             ClientIdentity::from_text(identity_s),
             from_hex_array(mac_s),
             ip_s.parse::<Ipv4Addr>(),
             exp_s.parse::<u64>(),
+            read_hostname(toks),
         ) else {
             malformed = malformed.saturating_add(1);
             continue;
         };
-        let hostname = toks.next().map(|s| s.to_string());
-        if hostname
-            .as_deref()
-            .is_some_and(|value| !valid_hostname(value))
-            || toks.next().is_some()
-        {
-            malformed = malformed.saturating_add(1);
-            continue;
-        }
         let expiry = clocks.uptime_of(expiry);
         if expiry <= clocks.uptime {
             continue;

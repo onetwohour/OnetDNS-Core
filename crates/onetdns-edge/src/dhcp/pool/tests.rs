@@ -896,7 +896,7 @@ fn reconfigure_reads_the_new_reservation_file() {
     std::fs::write(
         &path,
         format!(
-            "{RESERVATION_HEADER}{} 192.168.1.50 printer\n",
+            "{RESERVATION_HEADER}{} 192.168.1.50 hostname=printer\n",
             identity.to_text()
         ),
     )
@@ -944,7 +944,7 @@ fn static_assignments_that_do_not_fit_stay_in_the_file() {
     let printer = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
     let camera = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 2]);
     let listed = format!(
-        "{RESERVATION_HEADER}{} 192.168.1.50 printer\n{} 192.168.1.60\n",
+        "{RESERVATION_HEADER}{} 192.168.1.50 hostname=printer\n{} 192.168.1.60\n",
         printer.to_text(),
         camera.to_text()
     );
@@ -1081,7 +1081,7 @@ fn changes_go_on_top_of_edits_to_the_static_file() {
         assignment(4, 80),
         assignment(2, 100),
     );
-    camera.2 = camera.2.replace('\n', " cam\n");
+    camera.2 = camera.2.replace('\n', " hostname=cam\n");
     // Outside the subnet, so set aside.
     let away = format!("{} 10.0.0.5\n", identity_for(5).to_text());
     let mut c = cfg();

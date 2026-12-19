@@ -180,6 +180,48 @@ fn lease_times_are_wall_clock_on_disk_and_uptime_in_memory() {
 }
 
 #[test]
+/// Options a later release adds, and tokens no release writes.
+fn lease_and_static_lines_skip_options_they_do_not_know() {
+    let path =
+        std::env::temp_dir().join(format!("onetdns-line-options-{}.txt", std::process::id()));
+    let expiry = unix_now() + 3_600;
+    let leases = |options: &str| {
+        let line = format!("mac:aabbccddee01 aabbccddee01 192.168.1.100 {expiry}{options}");
+        std::fs::write(&path, format!("{LEASE_HEADER}{line}\n")).unwrap();
+        let leases = load_leases(&path);
+        leases
+            .into_values()
+            .map(|lease| lease.hostname)
+            .collect::<Vec<_>>()
+    };
+    let assignments = |options: &str| {
+        let line = format!("mac:aabbccddee01 192.168.1.50{options}");
+        std::fs::write(&path, format!("{RESERVATION_HEADER}{line}\n")).unwrap();
+        let read = read_reservations(&path);
+        read.map(|read| {
+            read.into_values()
+                .map(|(_, hostname)| hostname)
+                .collect::<Vec<_>>()
+        })
+    };
+    let tv = Some("tv".to_string());
+    assert_eq!(leases(" later=1 hostname=tv later=2"), [tv.clone()]);
+    assert_eq!(leases(" later=1"), [None]);
+    assert_eq!(assignments(" later=1 hostname=tv"), Ok(vec![tv]));
+    assert_eq!(assignments(" later=1"), Ok(vec![None]));
+    for malformed in [
+        " tv",
+        " hostname=tv hostname=tv",
+        " hostname=",
+        " hostname=a\u{1}",
+    ] {
+        assert!(leases(malformed).is_empty(), "{malformed}");
+        assert!(assignments(malformed).is_err(), "{malformed}");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn a_lease_file_with_every_entry_is_read_back() {
     let longest = Lease {
         mac: [0xff; 6],
