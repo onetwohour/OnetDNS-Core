@@ -153,6 +153,10 @@ const SPEC: &str = r##"{
   }
 }"##;
 
+/// The longest path in the document. Before authentication a path only tells which route was
+/// tried, so the audit log keeps no more of it.
+pub(super) const LONGEST_PATH: usize = 34;
+
 /// Served without authentication.
 pub(super) fn openapi_json() -> String {
     SPEC.to_string()
@@ -238,6 +242,14 @@ mod tests {
     use onetdns_core::json;
 
     use crate::api::testing::{call, production_source, test_state};
+
+    #[test]
+    fn longest_path_is_the_longest_in_the_document() {
+        let spec = json::parse(SPEC).unwrap();
+        let paths = fields(spec.get("paths"));
+        let longest = paths.iter().map(|(path, _)| path.len()).max();
+        assert_eq!(longest, Some(LONGEST_PATH));
+    }
 
     #[test]
     fn openapi_is_public() {

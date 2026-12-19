@@ -26,6 +26,8 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// with its CRLF.
 pub(super) const MAX_REQUEST_HEAD: usize = MAX_REQUEST_LINE + MAX_HEADER_BYTES;
 const MAX_HEADERS: usize = 100;
+/// The methods the API knows. Any other gets 501 before it reaches a handler, as RFC 9110 asks.
+const METHODS: [&str; 7] = ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"];
 
 /// For direct loopback connections.
 pub(super) const SESSION_COOKIE: &str = "onetdns_session";
@@ -305,6 +307,12 @@ fn read_head<R: BufRead>(reader: &mut R) -> Result<Head, Halt> {
         || parts.next().is_some()
     {
         return bad_request("Malformed HTTP request line");
+    }
+    if !METHODS.contains(&method) {
+        return Err(Halt::Refused(
+            "501 Not Implemented",
+            "Unsupported HTTP method",
+        ));
     }
     let mut head = Head {
         method: method.to_string(),
@@ -683,6 +691,16 @@ mod tests {
                 "ambiguous request was accepted: {response}"
             );
         }
+    }
+
+    #[test]
+    /// The audit log keeps the method, so one the API does not know would let anyone fill it.
+    fn an_unknown_method_is_not_implemented() {
+        let response = raw_control_request(b"TRACE /v1/auth HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            response.starts_with("HTTP/1.1 501 Not Implemented"),
+            "{response}"
+        );
     }
 
     #[test]

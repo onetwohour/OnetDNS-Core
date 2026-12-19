@@ -10,6 +10,7 @@ use onetdns_core::{json, unix_now_ms, MutexExt};
 
 use super::auth::{credential_fingerprint, Auth, Role};
 use super::failures::{repeated_failure_count, should_log_repeated_failure};
+use super::openapi::LONGEST_PATH;
 use super::route::is_state_changing_request;
 
 fn audit_action(method: &str) -> &'static str {
@@ -258,7 +259,10 @@ impl AuditLog {
             role,
             method: method.to_string(),
             action: audit_action(method),
-            path: path.to_string(),
+            path: match role {
+                Some(_) => path.to_string(),
+                None => path.chars().take(LONGEST_PATH).collect(),
+            },
             peer: peer.to_string(),
             detail: detail.clone(),
             status,
@@ -418,5 +422,22 @@ mod tests {
         }
         assert_eq!(shown(&log, "entries"), [("/v1/block".into(), 200)]);
         assert_eq!(shown(&log, "unauthenticated").len(), 2);
+    }
+
+    #[test]
+    fn a_path_tried_without_credentials_is_kept_only_as_long_as_a_route() {
+        let log = AuditLog::new(2);
+        let long = format!("/v1/{}", "a".repeat(8000));
+        log.record_actor(None, "anonymous", "GET", &long, "192.0.2.1", 401);
+        log.record_actor(
+            Some(Role::Admin),
+            "operator",
+            "GET",
+            &long,
+            "192.0.2.1",
+            404,
+        );
+        assert_eq!(shown(&log, "unauthenticated")[0].0, long[..LONGEST_PATH]);
+        assert_eq!(shown(&log, "entries")[0].0, long);
     }
 }
