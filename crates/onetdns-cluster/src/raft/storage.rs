@@ -9,15 +9,11 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::bytes::{put_bytes, put_entries, put_u64, Reader};
+use super::bytes::{put_bytes, put_entries, put_u64, skip_later_values, Reader};
 use super::{follows, LogEntry, NodeId, RaftNode, Snapshot, MAX_SNAPSHOT_BYTES};
 
 /// The last byte versions the fixed fields.
 const STATE_MAGIC: &[u8; 12] = b"ONETRAFT\0\0\0\x01";
-
-/// Set in the kind of a value a reader must understand to go on; a reader skips other kinds it
-/// does not know.
-const MUST_UNDERSTAND: u64 = 1 << 63;
 
 const WAL_MAGIC: &[u8; 12] = b"ONETRAFTWAL1";
 
@@ -296,7 +292,7 @@ fn decode_state(
             .ok_or("Raft state file identifier or version does not match the current format")?,
     );
     let state = StableState::read(&mut body).ok_or("Malformed Raft state file")?;
-    skip_later_values(&mut body, "Raft state file")?;
+    skip_later_values(body.rest(), "Raft state file")?;
     if !consistent(
         state.commit_index,
         state.last_applied,
@@ -307,19 +303,6 @@ fn decode_state(
         return Err("Malformed Raft state file".into());
     }
     Ok((state, *digest))
-}
-
-/// Reads past the values a later release adds after the fixed fields, each a kind and its bytes.
-/// This release writes none.
-fn skip_later_values(body: &mut Reader, file: &str) -> Result<(), String> {
-    while !body.is_empty() {
-        let kind = body.u64().ok_or_else(|| format!("Malformed {file}"))?;
-        body.bytes().ok_or_else(|| format!("Malformed {file}"))?;
-        if kind & MUST_UNDERSTAND != 0 {
-            return Err(format!("{file} needs a later release"));
-        }
-    }
-    Ok(())
 }
 
 fn wal_path(path: &Path) -> PathBuf {
@@ -340,7 +323,7 @@ fn apply_wal_frame(
     let (next, kept, entries) = StableState::read_progress(&mut body)
         .and_then(|next| Some((next, body.u64()?, body.entries()?)))
         .ok_or("Malformed Raft WAL frame")?;
-    skip_later_values(&mut body, "Raft WAL frame")?;
+    skip_later_values(body.rest(), "Raft WAL frame")?;
     if next.current_term < state.current_term
         || next.commit_index < state.commit_index
         || next.last_applied < state.last_applied

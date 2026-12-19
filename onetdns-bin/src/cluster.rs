@@ -636,6 +636,8 @@ pub(crate) fn cluster_routed_write(
 
 const RAFT_CONFIG_SNAPSHOT_MAGIC: &[u8; 12] = b"ONETCFGSNAP1";
 
+/// The agreed config keys. A later release adds values after them instead of changing their
+/// format (`onetdns_cluster::raft::skip_later_values`).
 #[derive(Default)]
 struct RaftConfigSnapshot {
     values: std::collections::BTreeMap<String, onetdns_core::json::Json>,
@@ -701,9 +703,7 @@ impl RaftConfigSnapshot {
                 return Err("Raft configuration snapshot has a duplicate key".into());
             }
         }
-        if pos != bytes.len() {
-            return Err("Raft configuration snapshot has trailing data".into());
-        }
+        onetdns_cluster::raft::skip_later_values(&bytes[pos..], "Raft configuration snapshot")?;
         let patch = onetdns_core::json::Json::Obj(
             values
                 .iter()
@@ -909,6 +909,8 @@ fn raft_command(patch: onetdns_core::json::Json) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Fields next to `patch` that this version does not know are skipped. A command older versions
+/// must not skip goes without `patch`, so they refuse it.
 fn decode_raft_command_patch(
     data: &[u8],
 ) -> Result<Vec<(String, onetdns_core::json::Json)>, String> {
@@ -916,12 +918,6 @@ fn decode_raft_command_patch(
         .map_err(|error| format!("Raft command is not valid UTF-8: {error}"))?;
     let json = onetdns_core::json::parse_with_limit(text, MAX_RAFT_COMMAND_BYTES)
         .map_err(|error| format!("Raft command JSON is invalid: {error}"))?;
-    let onetdns_core::json::Json::Obj(fields) = &json else {
-        return Err("A Raft command must contain exactly one patch object".into());
-    };
-    if fields.len() != 1 || fields[0].0 != "patch" {
-        return Err("A Raft command must contain exactly one patch object".into());
-    }
     let patch_value = json
         .get("patch")
         .ok_or_else(|| "The Raft configuration change has no patch object".to_string())?;

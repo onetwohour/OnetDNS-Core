@@ -82,6 +82,35 @@ fn raft_config_snapshot_is_compact_typed_and_last_write_wins() {
     assert!(RaftConfigSnapshot::decode(&trailing).is_err());
 }
 
+#[test]
+fn raft_entries_and_snapshots_skip_what_a_later_release_adds() {
+    let command = br#"{"patch":{"cache_size":1024}}"#;
+    assert_eq!(
+        decode_raft_command_patch(br#"{"origin":2,"patch":{"cache_size":1024}}"#).unwrap(),
+        decode_raft_command_patch(command).unwrap()
+    );
+    assert!(
+        decode_raft_command_patch(br#"{"zone":{"origin":"a.test"}}"#).is_err(),
+        "patch 가 없는 명령은 거부해야 합니다"
+    );
+
+    let mut state = RaftConfigSnapshot::default();
+    state.merge(decode_raft_command_patch(command).unwrap());
+    let encoded = state.encode().unwrap();
+    let later = |kind: u64| {
+        let mut bytes = encoded.clone();
+        bytes.extend_from_slice(&kind.to_be_bytes());
+        bytes.extend_from_slice(&5u32.to_be_bytes());
+        bytes.extend_from_slice(b"later");
+        RaftConfigSnapshot::decode(&bytes).map(|state| state.values)
+    };
+    assert_eq!(later(7).unwrap(), state.values);
+    let refused = later(onetdns_cluster::raft::MUST_UNDERSTAND | 7)
+        .err()
+        .unwrap_or_default();
+    assert!(refused.contains("later release"), "{refused}");
+}
+
 /// Applies nothing: a check or an empty state must not reach the config file.
 fn context_holding(state: RaftConfigSnapshot) -> RaftApplyContext {
     RaftApplyContext::new(

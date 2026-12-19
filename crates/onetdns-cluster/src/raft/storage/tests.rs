@@ -4,7 +4,7 @@ use std::io::Write;
 
 use sha2::Digest;
 
-use crate::raft::bytes::encoded_len;
+use crate::raft::bytes::{encoded_len, MUST_UNDERSTAND};
 use crate::raft::log::Log;
 use crate::raft::{Config, Msg, Output, TEST_MAX_ENTRY_BYTES};
 

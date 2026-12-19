@@ -38,6 +38,24 @@ fn put_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&(len as u32).to_be_bytes());
 }
 
+/// Set in the kind of a value a reader must understand to go on; a reader skips other kinds it
+/// does not know.
+pub const MUST_UNDERSTAND: u64 = 1 << 63;
+
+/// Reads past the values a later release adds after the fixed fields of a format, each a kind and
+/// its bytes. This release writes none. `what` names the format in errors.
+pub fn skip_later_values(bytes: &[u8], what: &str) -> Result<(), String> {
+    let mut values = Reader::new(bytes);
+    while !values.is_empty() {
+        let kind = values.u64().ok_or_else(|| format!("Malformed {what}"))?;
+        values.bytes().ok_or_else(|| format!("Malformed {what}"))?;
+        if kind & MUST_UNDERSTAND != 0 {
+            return Err(format!("{what} needs a later release"));
+        }
+    }
+    Ok(())
+}
+
 /// What is left to read. The bytes are untrusted: nothing here allocates more than their length
 /// calls for.
 pub(crate) struct Reader<'a>(&'a [u8]);
@@ -86,6 +104,10 @@ impl<'a> Reader<'a> {
             });
         }
         Some(entries)
+    }
+
+    pub(crate) fn rest(self) -> &'a [u8] {
+        self.0
     }
 
     fn len(&mut self) -> Option<usize> {

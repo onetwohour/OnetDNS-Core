@@ -19,6 +19,8 @@ use log::Log;
 use snapshot::IncomingSnapshot;
 use storage::{load_state, StableState};
 
+pub use bytes::{skip_later_values, MUST_UNDERSTAND};
+
 pub type NodeId = u64;
 
 /// Applied entries that make a snapshot due: what the largest snapshot takes, so writing it never
