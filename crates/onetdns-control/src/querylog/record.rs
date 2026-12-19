@@ -1,6 +1,7 @@
 //! One query of the log as bytes: a fixed header that searches and totals read in place, the name
 //! in uncompressed wire form, then tagged fields. Readers skip tags they do not know, so a field can
-//! be added without a new format or rewriting saved logs.
+//! be added without a new format or rewriting saved logs. A record holding a value only a later
+//! version knows, such as a new action, is kept and masked like any other but not shown.
 
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
@@ -745,18 +746,31 @@ pub(crate) fn valid_wire_name(wire: &[u8]) -> bool {
     false
 }
 
-/// A record checked when it was read, so its accessors cannot fail.
+/// A record cut out by its length, whatever it holds.
 #[derive(Clone, Copy)]
-pub(crate) struct RecordView<'a>(&'a [u8]);
+pub(crate) struct Frame<'a>(&'a [u8]);
 
-impl<'a> RecordView<'a> {
-    /// The record at the start of `bytes`, if all of it is well formed.
+impl<'a> Frame<'a> {
+    /// The record at the start of `bytes`, if its length fits.
     pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
         let len = u16::from_le_bytes(bytes.get(LEN..LEN + 2)?.try_into().ok()?) as usize;
         if !(HEADER_LEN..=MAX_RECORD).contains(&len) {
             return None;
         }
-        let record = bytes.get(..len)?;
+        bytes.get(..len).map(Self)
+    }
+
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.0
+    }
+
+    pub(crate) fn ts_us(&self) -> u64 {
+        u64::from_le_bytes(self.0[TS..TS + 8].try_into().unwrap_or_default())
+    }
+
+    /// The record, if all of it is well formed and this version knows its values.
+    pub(crate) fn view(self) -> Option<RecordView<'a>> {
+        let (record, len) = (self.0, self.0.len());
         if record[ACTION] as usize >= Action::ALL.len()
             || record[TRANSPORT] as usize >= Transport::COUNT
             || !matches!(record[FAMILY], 4 | 6)
@@ -788,7 +802,19 @@ impl<'a> RecordView<'a> {
             }
             at += 3 + value.len();
         }
-        Some(Self(record))
+        Some(RecordView(record))
+    }
+}
+
+/// A record checked when it was read, so its accessors cannot fail.
+#[derive(Clone, Copy)]
+pub(crate) struct RecordView<'a>(&'a [u8]);
+
+impl<'a> RecordView<'a> {
+    /// The record at the start of `bytes`, if all of it is well formed and this version knows its
+    /// values.
+    pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
+        Frame::parse(bytes)?.view()
     }
 
     pub(crate) fn bytes(&self) -> &'a [u8] {
@@ -804,7 +830,7 @@ impl<'a> RecordView<'a> {
     }
 
     pub(crate) fn ts_us(&self) -> u64 {
-        u64::from_le_bytes(self.0[TS..TS + 8].try_into().unwrap_or_default())
+        Frame(self.0).ts_us()
     }
 
     pub(crate) fn latency_us(&self) -> u32 {
@@ -920,16 +946,31 @@ impl<'a> RecordView<'a> {
     }
 }
 
-/// Masks the client of the record at the start of `bytes` in place.
+/// Masks the client of the record at the start of `bytes` in place, whatever else the record
+/// holds. An address of a family this version does not know is cleared.
 pub(crate) fn mask_client(bytes: &mut [u8], prefixes: AnonymizePrefixes) {
-    let Some(record) = RecordView::parse(bytes) else {
+    let Some(family) = Frame::parse(bytes).map(|frame| frame.0[FAMILY]) else {
         return;
     };
-    let masked = prefixes.mask(record.client());
-    match masked {
-        IpAddr::V4(ip) => bytes[CLIENT..CLIENT + 4].copy_from_slice(&ip.octets()),
-        IpAddr::V6(ip) => bytes[CLIENT..CLIENT + 16].copy_from_slice(&ip.octets()),
+    let client = &mut bytes[CLIENT..CLIENT + 16];
+    let address = match family {
+        4 => IpAddr::from(<[u8; 4]>::try_from(&client[..4]).unwrap_or_default()),
+        6 => IpAddr::from(<[u8; 16]>::try_from(&*client).unwrap_or_default()),
+        _ => {
+            client.fill(0);
+            return;
+        }
+    };
+    match prefixes.mask(address) {
+        IpAddr::V4(ip) => client[..4].copy_from_slice(&ip.octets()),
+        IpAddr::V6(ip) => client.copy_from_slice(&ip.octets()),
     }
+}
+
+/// Gives the record at the start of `bytes` an action only a later version knows.
+#[cfg(test)]
+pub(crate) fn give_later_action(bytes: &mut [u8]) {
+    bytes[ACTION] = Action::ALL.len() as u8;
 }
 
 /// Lower-case presentation form without the final dot, for matching search text. Labels go in as
@@ -1117,6 +1158,41 @@ mod tests {
         let record = RecordView::parse(&bytes).expect("모르는 태그 때문에 레코드를 버렸다");
         assert_eq!(record.text(Tag::Reason), "FILTER_BLOCKED");
         assert_eq!(record.text(Tag::ClientId), "laptop");
+    }
+
+    #[test]
+    fn a_record_holding_a_value_only_a_later_version_knows_is_carried_not_shown() {
+        let encoded = encode_one("a.example", &diag());
+        let prefixes = AnonymizePrefixes { v4: 24, v6: 48 };
+        for (field, value) in [(ACTION, Action::ALL.len()), (TRANSPORT, Transport::COUNT)] {
+            let mut bytes = encoded.clone();
+            bytes[field] = value as u8;
+            let frame = Frame::parse(&bytes).expect("모르는 값 때문에 레코드를 버렸다");
+            assert_eq!(frame.bytes().len(), bytes.len());
+            assert_eq!(frame.ts_us(), RecordView::parse(&encoded).unwrap().ts_us());
+            assert!(
+                frame.view().is_none(),
+                "모르는 값을 가진 레코드를 보여 주었다"
+            );
+            mask_client(&mut bytes, prefixes);
+            assert_ne!(
+                bytes[CLIENT..HEADER_LEN],
+                encoded[CLIENT..HEADER_LEN],
+                "모르는 값을 가진 레코드의 주소를 가리지 않았다"
+            );
+        }
+
+        let mut later_family = encoded.clone();
+        later_family[FAMILY] = 0;
+        let before = later_family.clone();
+        mask_client(&mut later_family, prefixes);
+        assert_eq!(
+            later_family[CLIENT..HEADER_LEN],
+            [0; 16],
+            "모르는 주소 체계의 주소를 남겼다"
+        );
+        assert_eq!(later_family[..CLIENT], before[..CLIENT]);
+        assert_eq!(later_family[HEADER_LEN..], before[HEADER_LEN..]);
     }
 
     #[test]

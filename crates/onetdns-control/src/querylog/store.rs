@@ -18,7 +18,7 @@ use onetdns_core::lock::FileLock;
 use onetdns_core::SnapshotCell;
 use onetdns_security::siphash::SipHasher13;
 
-use super::record::{self, RecordView};
+use super::record::{self, Frame, RecordView};
 use super::LogQuery;
 use crate::metrics::AnonymizePrefixes;
 
@@ -83,20 +83,23 @@ pub(crate) struct Summary {
 }
 
 impl Summary {
-    fn add(&mut self, id: u64, record: &RecordView<'_>) {
+    /// A record this version cannot show counts only for its id and time.
+    fn add(&mut self, id: u64, ts_us: u64, record: Option<&RecordView<'_>>) {
         if self.count == 0 {
             self.first_id = id;
-            self.ts_min = record.ts_us();
-            self.ts_max = record.ts_us();
+            self.ts_min = ts_us;
+            self.ts_max = ts_us;
         }
         self.count += 1;
         self.end_id = self.end_id.max(id + 1);
-        self.ts_min = self.ts_min.min(record.ts_us());
-        self.ts_max = self.ts_max.max(record.ts_us());
-        self.actions |= 1 << record.action().index();
-        self.transports |= 1 << record.transport().index();
-        self.flags |= record.flags();
-        self.tags |= record.tag_mask();
+        self.ts_min = self.ts_min.min(ts_us);
+        self.ts_max = self.ts_max.max(ts_us);
+        if let Some(record) = record {
+            self.actions |= 1 << record.action().index();
+            self.transports |= 1 << record.transport().index();
+            self.flags |= record.flags();
+            self.tags |= record.tag_mask();
+        }
     }
 }
 
@@ -301,7 +304,7 @@ fn random_u64() -> io::Result<u64> {
 
 /// The chunk at the start of `bytes` if it checks out: its length with the header, the id of its
 /// first record, and its records.
-fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<(usize, u64, Vec<RecordView<'_>>)> {
+fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<(usize, u64, Vec<Frame<'_>>)> {
     let header = bytes.get(..CHUNK_HEADER)?;
     let len = u32_at(header, 0) as usize;
     if len > MAX_CHUNK {
@@ -315,8 +318,8 @@ fn chunk_at(key: [u64; 2], bytes: &[u8]) -> Option<(usize, u64, Vec<RecordView<'
     Some((CHUNK_HEADER + len, u64_at(header, 8), parsed))
 }
 
-/// Calls `each` with every record of the chunks in `bytes` and its id. Stops at the first chunk
-/// that does not check out and returns how many bytes were good.
+/// Calls `each` with every record of the chunks in `bytes` that this version can show, and its id.
+/// Stops at the first chunk that does not check out and returns how many bytes were good.
 fn walk_chunks<'a>(
     key: [u64; 2],
     bytes: &'a [u8],
@@ -324,8 +327,10 @@ fn walk_chunks<'a>(
 ) -> usize {
     let mut at = 0;
     while let Some((len, first_id, records)) = chunk_at(key, &bytes[at..]) {
-        for (index, record) in records.into_iter().enumerate() {
-            each(first_id + index as u64, record);
+        for (index, frame) in records.into_iter().enumerate() {
+            if let Some(record) = frame.view() {
+                each(first_id + index as u64, record);
+            }
         }
         at += len;
     }
@@ -333,13 +338,13 @@ fn walk_chunks<'a>(
 }
 
 /// All `count` records, filling `records` exactly, or None.
-fn parse_records(records: &[u8], count: u32) -> Option<Vec<RecordView<'_>>> {
+fn parse_records(records: &[u8], count: u32) -> Option<Vec<Frame<'_>>> {
     let mut out = Vec::with_capacity((count as usize).min(records.len() / record::HEADER_LEN));
     let mut at = 0;
     while at < records.len() {
-        let record = RecordView::parse(&records[at..])?;
-        at += record.bytes().len();
-        out.push(record);
+        let frame = Frame::parse(&records[at..])?;
+        at += frame.bytes().len();
+        out.push(frame);
     }
     (out.len() == count as usize).then_some(out)
 }
@@ -519,7 +524,7 @@ impl SegmentFiles {
     fn index_chunk(
         &mut self,
         first_id: u64,
-        records: &[RecordView<'_>],
+        records: &[Frame<'_>],
         chunk_len: u64,
     ) -> io::Result<()> {
         let ended = if self
@@ -539,9 +544,13 @@ impl SegmentFiles {
             summary: Summary::default(),
             items: Vec::new(),
         });
-        for (index, record) in records.iter().enumerate() {
-            open.summary.add(first_id + index as u64, record);
-            record_items(key, record, &mut open.items);
+        for (index, frame) in records.iter().enumerate() {
+            let record = frame.view();
+            open.summary
+                .add(first_id + index as u64, frame.ts_us(), record.as_ref());
+            if let Some(record) = &record {
+                record_items(key, record, &mut open.items);
+            }
         }
         open.len += chunk_len;
         self.data_len += chunk_len;
@@ -557,7 +566,7 @@ impl SegmentFiles {
     fn write_chunk(
         &mut self,
         first_id: u64,
-        records: &[RecordView<'_>],
+        records: &[Frame<'_>],
         bytes: &[u8],
     ) -> io::Result<()> {
         let mut header = [0u8; CHUNK_HEADER];
@@ -872,21 +881,21 @@ impl Store {
                 "query log ids must grow",
             ));
         }
-        let views = parse_records(records, count)
+        let frames = parse_records(records, count)
             .ok_or_else(|| invalid("not a list of query log records"))?;
         self.next_id = first_id + u64::from(count);
         let mut result = Ok(());
         let (mut start, mut byte_at) = (0, 0);
-        while start < views.len() {
+        while start < frames.len() {
             let (mut end, mut bytes) = (start, 0);
-            while end < views.len()
-                && (end == start || bytes + views[end].bytes().len() <= CHUNK_TARGET)
+            while end < frames.len()
+                && (end == start || bytes + frames[end].bytes().len() <= CHUNK_TARGET)
             {
-                bytes += views[end].bytes().len();
+                bytes += frames[end].bytes().len();
                 end += 1;
             }
             let chunk = &records[byte_at..byte_at + bytes];
-            result = self.write_chunk(first_id + start as u64, &views[start..end], chunk, now_us);
+            result = self.write_chunk(first_id + start as u64, &frames[start..end], chunk, now_us);
             if result.is_err() {
                 break;
             }
@@ -900,7 +909,7 @@ impl Store {
     fn write_chunk(
         &mut self,
         first_id: u64,
-        records: &[RecordView<'_>],
+        records: &[Frame<'_>],
         bytes: &[u8],
         now_us: u64,
     ) -> io::Result<()> {
@@ -1109,9 +1118,9 @@ fn rewrite_masked(
             at += len;
         }
         let records = &chunk[CHUNK_HEADER..];
-        let views =
+        let frames =
             parse_records(records, count).ok_or_else(|| invalid("masking broke a record"))?;
-        files.write_chunk(first_id, &views, records)?;
+        files.write_chunk(first_id, &frames, records)?;
     }
     files.seal()?;
     files.sync()?;

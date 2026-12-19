@@ -17,7 +17,7 @@ use onetdns_proto::Name;
 
 use crate::metrics::{MetricBucket, Metrics, MetricsSnapshot, TopCounters};
 use crate::querylog::recent::RecentLog;
-use crate::querylog::record::RecordView;
+use crate::querylog::record::{Frame, RecordView};
 
 /// A counter of the statistics line: its name, where the writer reads it and where the reader
 /// puts it.
@@ -361,20 +361,25 @@ fn write_records(out: &mut Vec<u8>, recent: &RecentLog, room: usize) {
     }
 }
 
-/// Reads `write_records`: IDs ascend and stay below `next_id`, and every record is well formed.
+/// Reads `write_records`: IDs ascend and stay below `next_id`, and every record has its length. A
+/// record this version cannot show is left out.
 fn read_records(mut bytes: &[u8], next_id: u64) -> Result<RecentLog, String> {
     let mut recent = RecentLog::default();
+    let mut lowest = 0;
     while !bytes.is_empty() {
         let (id, rest) = bytes
             .split_first_chunk::<ID_BYTES>()
             .ok_or("query log: an ID is cut short")?;
         let id = u64::from_le_bytes(*id);
-        let record = RecordView::parse(rest).ok_or("query log: a record is not well formed")?;
-        if id < recent.next_id() || id >= next_id {
+        let frame = Frame::parse(rest).ok_or("query log: a record is cut short")?;
+        if id < lowest || id >= next_id {
             return Err("query log: IDs must ascend and stay below next_event_id".to_string());
         }
-        recent.push(id, record.bytes(), 1);
-        bytes = &rest[record.bytes().len()..];
+        if let Some(record) = frame.view() {
+            recent.push(id, record.bytes(), 1);
+        }
+        lowest = id + 1;
+        bytes = &rest[frame.bytes().len()..];
     }
     recent.advance_to(next_id);
     Ok(recent)
@@ -698,6 +703,22 @@ mod tests {
         assert_eq!(later.seconds, example.seconds);
         assert_eq!(later.minutes, example.minutes);
         assert_eq!(later.recent.next_id(), example.recent.next_id());
+
+        let mut later_record = carried_example();
+        crate::querylog::record::give_later_action(
+            &mut later_record[CARRIED_LINES.len() + ID_BYTES..],
+        );
+        let later_record = decode_carried(&later_record).unwrap();
+        assert_eq!(
+            later_record
+                .recent
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            [2],
+            "이 버전이 모르는 값을 가진 레코드는 빼야 합니다"
+        );
+        assert_eq!(later_record.recent.next_id(), example.recent.next_id());
 
         let earlier = read(
             CARRIED_LINES

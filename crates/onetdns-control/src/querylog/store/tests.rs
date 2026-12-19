@@ -181,6 +181,60 @@ fn a_damaged_chunk_ends_the_segment_there() {
     );
 }
 
+/// Every record the catalog counts, shown or not.
+fn kept(store: &Store) -> u32 {
+    let catalog = store.catalog.load();
+    let blocks = catalog
+        .segments
+        .iter()
+        .flat_map(|segment| segment.sealed.iter().chain(&segment.open));
+    blocks.map(|block| block.summary.count).sum()
+}
+
+#[test]
+fn records_holding_values_only_a_later_version_knows_are_kept_and_masked_not_shown() {
+    let dir = Dir::new("later");
+    let mut store = open(&dir, unlimited());
+    let mut records = batch(0, 4, T0);
+    let mut at = 0;
+    for id in 0..4 {
+        let len = u16::from_le_bytes([records[at], records[at + 1]]) as usize;
+        if id % 2 == 1 {
+            record::give_later_action(&mut records[at..at + len]);
+        }
+        at += len;
+    }
+    store.append(0, &records, 4, T0).expect("쓰기가 실패했다");
+    assert_eq!(find(&store, &LogQuery::default()), [2, 0]);
+    drop(store);
+
+    let mut store = open(&dir, unlimited());
+    assert_eq!(
+        (store.next_id(), kept(&store)),
+        (4, 4),
+        "다시 열면서 모르는 레코드를 잘랐다"
+    );
+    append(&mut store, 1);
+    store
+        .mask_clients(AnonymizePrefixes { v4: 16, v6: 48 })
+        .unwrap();
+    assert_eq!(kept(&store), 5, "마스킹하면서 모르는 레코드를 버렸다");
+    for path in dir.files(".qlog") {
+        let bytes = fs::read(path).unwrap();
+        for unmasked in [[10, 0, 0, 1], [10, 0, 0, 3]] {
+            assert!(
+                !bytes.windows(4).any(|window| window == unmasked),
+                "모르는 레코드의 주소를 가리지 않았다"
+            );
+        }
+    }
+    drop(store);
+
+    let store = open(&dir, unlimited());
+    assert_eq!((store.next_id(), kept(&store)), (5, 5));
+    assert_eq!(find(&store, &LogQuery::default()), [4, 2, 0]);
+}
+
 #[test]
 fn an_index_that_does_not_fit_is_rebuilt_from_the_data() {
     let dir = Dir::new("index");
