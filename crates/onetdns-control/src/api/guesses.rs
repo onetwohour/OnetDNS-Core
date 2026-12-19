@@ -106,8 +106,8 @@ impl PasswordGuesses {
         out.into_bytes()
     }
 
-    /// Takes the tallies a predecessor exported for the names this process has not counted. The
-    /// whole state is rejected on any deviation.
+    /// Takes the tallies a predecessor exported for the names this process has not counted. A
+    /// malformed value rejects the whole state.
     pub(super) fn adopt(&self, state: &[u8], now: u64) -> Result<(), String> {
         let handed = Tables::decode(state, now)?;
         let mut tables = self.0.lock_recover();

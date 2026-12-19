@@ -1,7 +1,7 @@
 //! Update records and the startup decision. The record is the only state saying how far this node's
-//! update has come: one key=value per line. A record that differs from the contract format in any
-//! way is stale and removed. A new version reads records an older one wrote, so the format is part
-//! of the update contract.
+//! update has come: one key=value per line. Versions on both sides of an update read each other's
+//! records, so the format is part of the update contract. Keys this version does not know are
+//! skipped; a record that breaks the format otherwise is stale and removed.
 
 use onetdns_core::to_hex;
 
@@ -73,8 +73,9 @@ fn version_field(value: &str) -> Option<String> {
 }
 
 impl Record {
-    /// None outside the contract format: an unknown, repeated, or missing key, another contract
-    /// number, or a reason on a record that is not reverted. The caller removes such records.
+    /// None outside the contract format: a repeated or missing key, a malformed value, another
+    /// contract number, or a reason on a record that is not reverted. The caller removes such
+    /// records.
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let mut format = None;
         let mut state = None;
@@ -93,7 +94,8 @@ impl Record {
                 "from_sha256" => from_sha256.replace(decode_sha256(value)?).is_some(),
                 "to_sha256" => to_sha256.replace(decode_sha256(value)?).is_some(),
                 "reason" if !value.is_empty() => reason.replace(value.to_string()).is_some(),
-                _ => return None,
+                "reason" => return None,
+                _ => false,
             };
             if slot_filled {
                 return None;
@@ -198,7 +200,6 @@ mod tests {
             ("다른 계약 번호", good.replace("format=1", "format=2")),
             ("계약 번호 없음", good.replace("format=1\n", "")),
             ("모르는 상태", good.replace("state=pending", "state=done")),
-            ("모르는 키", format!("{good}extra=1\n")),
             ("겹친 키", format!("{good}state=trial\n")),
             (
                 "해시 없음",

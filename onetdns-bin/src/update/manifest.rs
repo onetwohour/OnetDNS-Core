@@ -257,7 +257,8 @@ fn verify(
     Ok(())
 }
 
-/// Unknown keys are rejected.
+/// Keys this version does not know are skipped, so a release adds keys older versions may ignore
+/// without a new contract number.
 fn parse(bytes: &[u8]) -> Result<Manifest, ManifestError> {
     use onetdns_config::toml::Value;
 
@@ -274,12 +275,6 @@ fn parse(bytes: &[u8]) -> Result<Manifest, ManifestError> {
         .ok_or_else(|| invalid("format is missing"))?;
     if format != i64::from(CONTRACT) {
         return Err(ManifestError::Contract(format));
-    }
-    if let Some(key) = table
-        .keys()
-        .find(|key| !matches!(key.as_str(), "format" | "product" | "version" | "asset"))
-    {
-        return Err(ManifestError::Invalid(format!("unknown key {key}")));
     }
     if table.get("product").and_then(Value::as_str) != Some(PRODUCT_NAME) {
         return Err(invalid("it is not an OnetDNS release"));
@@ -317,12 +312,6 @@ fn parse_asset(entry: &onetdns_config::toml::Value, version: &str) -> Result<Ass
     let table = entry
         .as_table()
         .ok_or_else(|| invalid("an asset entry is not a table"))?;
-    if let Some(key) = table
-        .keys()
-        .find(|key| !matches!(key.as_str(), "target" | "file" | "size" | "sha256"))
-    {
-        return Err(ManifestError::Invalid(format!("unknown asset key {key}")));
-    }
     let target = table
         .get("target")
         .and_then(Value::as_str)
@@ -556,11 +545,6 @@ mod tests {
             (
                 "다른 제품",
                 good.replace("product = \"OnetDNS\"", "product = \"Other\""),
-                "0.1.0-alpha.6",
-            ),
-            (
-                "모르는 키",
-                good.replace("format = 1\n", "format = 1\nchannel = \"beta\"\n"),
                 "0.1.0-alpha.6",
             ),
             (

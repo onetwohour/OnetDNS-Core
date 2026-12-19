@@ -16,11 +16,13 @@ pub(crate) mod version;
 
 /// The format of manifests and update records.
 ///
-/// Bump it when any of these change: the manifest format, a published signature scheme or its
-/// asset, asset naming, the record format, replacement file names, the --version output and check
-/// exit codes, or the server start command line. Older versions do not install a release with
-/// another number automatically, so that release takes one manual step. A new signature scheme in
-/// an asset of its own needs no bump: older versions never fetch it.
+/// Bump it when an older version would misread a release or a record: a manifest or record key it
+/// must not skip, a key whose meaning changes, a published signature scheme or its asset, asset
+/// naming, replacement file names, the --version output and check exit codes, or the server start
+/// command line. Older versions do not install a release with another number automatically, so
+/// that release takes one manual step. Keys older versions may skip need no bump, since they skip
+/// keys they do not know, and neither does a new signature scheme in an asset of its own: older
+/// versions never fetch it.
 pub(crate) const CONTRACT: u32 = 1;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -37,10 +39,10 @@ pub(crate) fn decode_sha256(text: &str) -> Option<[u8; 32]> {
 
 #[cfg(test)]
 /// Pins the update contract. An older version downloads, checks, and launches the newer one, and
-/// the newer one reads the older one's records, so these shapes bind two versions.
+/// each reads the records the other writes, so these shapes bind two versions.
 ///
-/// If this breaks, the contract changed: update the fixtures and bump CONTRACT with them, or older
-/// versions will fail installing the new format automatically.
+/// If this breaks, the contract changed. Adding a key older versions may skip only updates the
+/// fixtures; any other change bumps CONTRACT with them, or older versions misread the new format.
 mod tests {
     use super::manifest::{self, Scheme};
     use super::record::{Record, State};
@@ -138,6 +140,37 @@ reason=The new version did not become ready before the trial deadline
         assert_eq!(record.from, "0.1.0-alpha.5");
         assert_eq!(record.to, "0.1.0-alpha.6");
         assert_eq!(record.encode(), RECORD);
+    }
+
+    #[test]
+    /// What a later version adds, at the top of the manifest, in an asset, and in a record.
+    fn keys_a_later_version_adds_are_skipped() {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let keys = manifest::parse_keys(&format!(
+            "Ed25519 {}\n",
+            onetdns_core::to_hex(key.verifying_key().as_bytes())
+        ))
+        .expect("키 목록");
+        let open = |text: &str| {
+            let signature = key.sign(text.as_bytes()).to_bytes().to_vec();
+            manifest::open(
+                text.as_bytes(),
+                &[(Scheme::Ed25519, signature)],
+                &keys,
+                "0.1.0-alpha.6",
+            )
+        };
+        let later = MANIFEST
+            .replacen("\n\n", "\nnotes = \"later\"\n\n", 1)
+            .replace("sha256 = ", "compression = \"none\"\nsha256 = ");
+        assert_ne!(later, MANIFEST);
+        assert_eq!(open(&later), open(MANIFEST));
+        assert!(open(MANIFEST).is_ok());
+
+        assert_eq!(
+            Record::parse(&format!("{RECORD}started=1700000000\n")),
+            Record::parse(RECORD)
+        );
     }
 
     #[test]

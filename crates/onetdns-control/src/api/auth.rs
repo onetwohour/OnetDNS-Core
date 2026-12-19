@@ -103,8 +103,9 @@ fn encode_sessions(sessions: &std::collections::HashMap<[u8; 32], Session>, now:
     format!("{{\"sessions\":[{}]}}", entries.join(",")).into_bytes()
 }
 
-/// Reads `encode_sessions` onto this process's clock; rejects the whole state on any deviation,
-/// and on a time left past the session limits.
+/// Reads `encode_sessions` onto this process's clock. A session in a role this version does not
+/// know is skipped, so its user signs in again. A malformed value, or a time left past the session
+/// limits, rejects the whole state.
 fn decode_sessions(state: &[u8], now: u64) -> Result<Vec<([u8; 32], Session)>, String> {
     let text = std::str::from_utf8(state).map_err(|_| "The sessions are not valid text")?;
     let top = json::parse(text)?;
@@ -115,38 +116,39 @@ fn decode_sessions(state: &[u8], now: u64) -> Result<Vec<([u8; 32], Session)>, S
     if entries.len() > MAX_SESSIONS {
         return Err(format!("More than {MAX_SESSIONS} sessions"));
     }
-    entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let fail = |what: &str| format!("sessions[{index}]: {what}");
-            let text = |key: &str| {
-                entry
-                    .get(key)
-                    .and_then(json::Json::as_str)
-                    .ok_or_else(|| fail(&format!("{key} must be a string")))
-            };
-            let left = |key: &str, longest: u64| {
-                entry
-                    .get(key)
-                    .and_then(json::Json::as_u64)
-                    .filter(|left| *left <= longest)
-                    .map(|left| now + left)
-                    .ok_or_else(|| fail(&format!("{key} must be at most {longest}")))
-            };
-            Ok((
-                from_lower_hex_array(text("key")?)
-                    .ok_or_else(|| fail("key must be 64 lowercase hex digits"))?,
-                Session {
-                    role: Role::from_name(text("role")?).ok_or_else(|| fail("unknown role"))?,
-                    name: text("name")?.to_string(),
-                    credential_id: text("credential")?.to_string(),
-                    idle_expires_ms: left("idle_ms", SESSION_IDLE_TTL_MS)?,
-                    absolute_expires_ms: left("absolute_ms", SESSION_ABSOLUTE_TTL_MS)?,
-                },
-            ))
-        })
-        .collect()
+    let mut sessions = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let fail = |what: &str| format!("sessions[{index}]: {what}");
+        let text = |key: &str| {
+            entry
+                .get(key)
+                .and_then(json::Json::as_str)
+                .ok_or_else(|| fail(&format!("{key} must be a string")))
+        };
+        let left = |key: &str, longest: u64| {
+            entry
+                .get(key)
+                .and_then(json::Json::as_u64)
+                .filter(|left| *left <= longest)
+                .map(|left| now + left)
+                .ok_or_else(|| fail(&format!("{key} must be at most {longest}")))
+        };
+        let Some(role) = Role::from_name(text("role")?) else {
+            continue;
+        };
+        sessions.push((
+            from_lower_hex_array(text("key")?)
+                .ok_or_else(|| fail("key must be 64 lowercase hex digits"))?,
+            Session {
+                role,
+                name: text("name")?.to_string(),
+                credential_id: text("credential")?.to_string(),
+                idle_expires_ms: left("idle_ms", SESSION_IDLE_TTL_MS)?,
+                absolute_expires_ms: left("absolute_ms", SESSION_ABSOLUTE_TTL_MS)?,
+            },
+        ));
+    }
+    Ok(sessions)
 }
 
 /// Milliseconds since boot, which sessions and sign-in limits are timed by: setting the wall clock
@@ -848,10 +850,16 @@ mod tests {
                 "모르는 키 때문에 세션을 버렸습니다: {later}"
             );
         }
+        let later_role = good.replace(r#""sessions":["#, r#""sessions":[{"role":"root"},"#);
+        assert_eq!(
+            decode(&later_role).map(|adopted| adopted.len()),
+            Ok(1),
+            "모르는 역할의 세션만 빼야 합니다"
+        );
         for broken in [
             good.replace(&key, &"AB".repeat(32)),
             good.replace(&key, &"ab".repeat(31)),
-            good.replace(r#""admin""#, r#""root""#),
+            good.replace(r#""admin""#, "1"),
             good.replace(r#""idle_ms":1"#, r#""idle_ms":"1""#),
             good.replace(r#","absolute_ms":2"#, ""),
             good.replace(r#""alice""#, "7"),

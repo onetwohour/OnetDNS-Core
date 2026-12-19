@@ -14,6 +14,7 @@ pub(crate) struct JobRegistry {
 struct Job {
     id: u64,
     kind: String,
+    /// One of `STATUSES`.
     status: &'static str,
     created: u64,
     /// `None` while running.
@@ -24,8 +25,7 @@ struct Job {
 /// Jobs kept; the oldest finished one goes first when full.
 const JOB_HISTORY: usize = 64;
 
-/// Bumped with the handoff protocol version when the format changes.
-const JOBS_VERSION: u64 = 1;
+const STATUSES: [&str; 3] = ["running", "done", "failed"];
 
 /// Result of a job that was running when its process handed over to a successor.
 const JOB_INTERRUPTED: &str = "Stopped when the service moved to a new process";
@@ -121,7 +121,7 @@ impl JobRegistry {
         let mut items: Vec<&Job> = g.values().collect();
         items.sort_by_key(|j| j.id);
         format!(
-            "{{\"version\":{JOBS_VERSION},\"next\":{},\"jobs\":[{}]}}",
+            "{{\"next\":{},\"jobs\":[{}]}}",
             self.next.load(Ordering::Relaxed),
             items
                 .iter()
@@ -156,22 +156,13 @@ impl JobRegistry {
     }
 }
 
-/// `JobRegistry::export`'s format; rejects the whole state on any deviation.
+/// `JobRegistry::export`'s format. Keys this version does not know are skipped, and so is a job in
+/// a status it does not know; a malformed value it knows rejects the whole state.
 fn decode_jobs(state: &str) -> Result<(u64, Vec<Job>), String> {
     use onetdns_core::json::{self, Json};
     let top = json::parse(state)?;
-    let Json::Obj(fields) = &top else {
+    if !matches!(top, Json::Obj(_)) {
         return Err("The jobs must be an object".to_string());
-    };
-    if fields.len() != 3
-        || fields
-            .iter()
-            .any(|(key, _)| !matches!(key.as_str(), "version" | "next" | "jobs"))
-    {
-        return Err("The jobs do not match the current format".to_string());
-    }
-    if top.get("version").and_then(Json::as_u64) != Some(JOBS_VERSION) {
-        return Err(format!("The jobs format version must be {JOBS_VERSION}"));
     }
     let next = top
         .get("next")
@@ -181,60 +172,45 @@ fn decode_jobs(state: &str) -> Result<(u64, Vec<Job>), String> {
         .get("jobs")
         .and_then(Json::as_array)
         .ok_or("The jobs must be an array")?;
-    let jobs = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let fail = |what: &str| format!("jobs[{index}]: {what}");
-            let Json::Obj(fields) = entry else {
-                return Err(fail("must be an object"));
-            };
-            if fields.len() != 6
-                || fields.iter().any(|(key, _)| {
-                    !matches!(
-                        key.as_str(),
-                        "id" | "kind" | "status" | "created" | "finished" | "result"
-                    )
-                })
-            {
-                return Err(fail("entries do not match the current format"));
-            }
-            let number = |key: &str| {
-                entry
-                    .get(key)
-                    .and_then(Json::as_u64)
-                    .ok_or_else(|| fail(&format!("{key} must be an integer")))
-            };
-            let text = |key: &str| {
-                entry
-                    .get(key)
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| fail(&format!("{key} must be a string")))
-            };
-            let status = match text("status")? {
-                "running" => "running",
-                "done" => "done",
-                "failed" => "failed",
-                _ => return Err(fail("unknown status")),
-            };
-            let finished = match entry.get("finished") {
-                Some(Json::Null) => None,
-                _ => Some(number("finished")?),
-            };
-            let id = number("id")?;
-            if id >= next {
-                return Err(fail("the ID must be below the next job ID"));
-            }
-            Ok(Job {
-                id,
-                kind: text("kind")?.to_string(),
-                status,
-                created: number("created")?,
-                finished,
-                result: text("result")?.to_string(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut jobs = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let fail = |what: &str| format!("jobs[{index}]: {what}");
+        if !matches!(entry, Json::Obj(_)) {
+            return Err(fail("must be an object"));
+        }
+        let number = |key: &str| {
+            entry
+                .get(key)
+                .and_then(Json::as_u64)
+                .ok_or_else(|| fail(&format!("{key} must be an integer")))
+        };
+        let text = |key: &str| {
+            entry
+                .get(key)
+                .and_then(Json::as_str)
+                .ok_or_else(|| fail(&format!("{key} must be a string")))
+        };
+        let status = text("status")?;
+        let Some(status) = STATUSES.into_iter().find(|known| *known == status) else {
+            continue;
+        };
+        let finished = match entry.get("finished") {
+            Some(Json::Null) => None,
+            _ => Some(number("finished")?),
+        };
+        let id = number("id")?;
+        if id >= next {
+            return Err(fail("the ID must be below the next job ID"));
+        }
+        jobs.push(Job {
+            id,
+            kind: text("kind")?.to_string(),
+            status,
+            created: number("created")?,
+            finished,
+            result: text("result")?.to_string(),
+        });
+    }
     Ok((next, jobs))
 }
 
@@ -285,19 +261,46 @@ mod tests {
         assert!(successor.create("x").unwrap() > unfinished);
     }
 
+    const HANDED: &str = r#"{"next":3,"jobs":[{"id":2,"kind":"x","status":"done","created":1,"finished":2,"result":""}]}"#;
+
     #[test]
-    fn handed_over_jobs_off_the_format_are_rejected_whole() {
-        let good = r#"{"version":1,"next":3,"jobs":[{"id":2,"kind":"x","status":"done","created":1,"finished":2,"result":""}]}"#;
-        assert_eq!(decode_jobs(good).unwrap().1.len(), 1);
+    fn handed_over_jobs_with_a_malformed_value_are_rejected_whole() {
+        assert_eq!(decode_jobs(HANDED).unwrap().1.len(), 1);
         for broken in [
-            good.replace(r#""version":1"#, r#""version":2"#),
-            good.replace(r#""next":3"#, r#""next":2"#),
-            good.replace(r#""done""#, r#""paused""#),
-            good.replace(r#""kind":"x""#, r#""kind":"x","extra":0"#),
-            good.replace(r#""finished":2"#, r#""finished":"2""#),
-            good.replace(r#""id":2"#, r#""id":-2"#),
+            "[]".to_string(),
+            HANDED.replace(r#""next":3"#, r#""next":2"#),
+            HANDED.replace(r#""next":3,"#, ""),
+            HANDED
+                .replace(r#""jobs":["#, r#""jobs":{"a":["#)
+                .replace("]}", "]}}"),
+            HANDED.replace(r#""status":"done""#, r#""status":1"#),
+            HANDED.replace(r#""finished":2"#, r#""finished":"2""#),
+            HANDED.replace(r#""id":2"#, r#""id":-2"#),
         ] {
             assert!(decode_jobs(&broken).is_err(), "{broken}");
         }
+    }
+
+    #[test]
+    /// What a later version adds: keys, and statuses this version cannot show.
+    fn handed_over_jobs_skip_what_this_version_does_not_know() {
+        let read = |state: &str| {
+            let (next, jobs) = decode_jobs(state).unwrap();
+            (next, jobs.iter().map(|job| job.id).collect::<Vec<_>>())
+        };
+        assert_eq!(read(HANDED), (3, vec![2]));
+        assert_eq!(
+            read(&HANDED.replace(r#"{"next""#, r#"{"new":[],"next""#)),
+            (3, vec![2])
+        );
+        assert_eq!(
+            read(&HANDED.replace(r#""kind""#, r#""new":{},"kind""#)),
+            (3, vec![2])
+        );
+        let paused = HANDED.replace(
+            r#""jobs":["#,
+            r#""jobs":[{"id":1,"kind":"y","status":"paused","created":1,"finished":null,"result":""},"#,
+        );
+        assert_eq!(read(&paused), (3, vec![2]));
     }
 }
