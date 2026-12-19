@@ -8,6 +8,7 @@ use std::sync::Arc;
 use onetdns_config::Config;
 use onetdns_core::fs::read_text_limited;
 use onetdns_core::MutexExt;
+use onetdns_dnssec::sign::SignAlgorithm;
 use onetdns_tls::MAX_KEY_PEM;
 use zeroize::Zeroizing;
 
@@ -33,8 +34,21 @@ pub(crate) fn zone_is_split_key(zc: &onetdns_config::ZoneConfig) -> bool {
     std::path::PathBuf::from(format!("{}.ksk", base.display())).exists()
 }
 
+/// The algorithm of the zone's new keys; an existing key file carries its own.
+fn key_algorithm(zc: &onetdns_config::ZoneConfig) -> Result<SignAlgorithm, String> {
+    if zc.dnssec_algorithm.is_empty() {
+        return Ok(SignAlgorithm::default());
+    }
+    SignAlgorithm::from_str(&zc.dnssec_algorithm).ok_or_else(|| {
+        format!(
+            "DNS zone '{}' has an unknown `dnssec_algorithm`: {}",
+            zc.origin, zc.dnssec_algorithm
+        )
+    })
+}
+
 pub(crate) fn spawn_zsk_rollover(
-    zones: Vec<(onetdns_proto::Name, std::path::PathBuf)>,
+    zones: Vec<(onetdns_proto::Name, std::path::PathBuf, SignAlgorithm)>,
     interval: u64,
     store: ZoneStoreHandle,
     reload: StoreReload,
@@ -54,7 +68,7 @@ pub(crate) fn spawn_zsk_rollover(
             // A step the zones do not serve must not start the wait for the next one, so a reload
             // that fails undoes the steps saved here and the next check takes them again.
             let mut stepped = Vec::new();
-            for (origin, zsk) in &zones {
+            for (origin, zsk, algorithm) in &zones {
                 let sp = rollover::state_path(zsk);
                 let stored = match read_text_limited(&sp, LOCAL_STATE_MAX_BYTES) {
                     Ok(text) => match rollover::RollState::parse(&text) {
@@ -106,7 +120,7 @@ pub(crate) fn spawn_zsk_rollover(
                         continue;
                     }
                 };
-                if !apply_roll_transition(origin, zsk, state.phase, next_state.phase) {
+                if !apply_roll_transition(origin, zsk, *algorithm, state.phase, next_state.phase) {
                     if let Err(rollback_err) = key_backup.restore(zsk) {
                         onetdns_core::error!(event = "dnssec.zsk_restore_failed", zone = %origin.to_ascii_lower(), error = %rollback_err, "Could not restore the key files after a failed ZSK rollover");
                     }
@@ -158,9 +172,9 @@ pub(crate) fn rollover_restart(
             .iter()
             .filter(|zone| zone.dnssec_sign && zone_is_split_key(zone))
             .map(|zone| {
-                onetdns_proto::Name::from_str(&zone.origin)
-                    .map(|origin| (origin, zsk_path_for(zone)))
-                    .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))
+                let origin = onetdns_proto::Name::from_str(&zone.origin)
+                    .map_err(|_| format!("Invalid DNS zone name: {}", zone.origin))?;
+                Ok((origin, zsk_path_for(zone), key_algorithm(zone)?))
             })
             .collect::<Result<Vec<_>, String>>()?;
         let thread = spawn_zsk_rollover(
@@ -276,10 +290,12 @@ impl RollKeyBackup {
 }
 
 /// Advances a key roll one step. The new key must be published and waited on long enough before the
-/// switch, or validation breaks.
+/// switch, or validation breaks. The new key keeps the zone's algorithm: a key of another algorithm
+/// fails the load that would activate it.
 fn apply_roll_transition(
     origin: &onetdns_proto::Name,
     zsk: &std::path::Path,
+    algorithm: SignAlgorithm,
     from: rollover::Phase,
     to: rollover::Phase,
 ) -> bool {
@@ -288,8 +304,12 @@ fn apply_roll_transition(
     let prev = rollover::prev_path(zsk);
     match (from, to) {
         (Phase::Stable, Phase::Publish) => {
-            match onetdns_dnssec::sign::ZoneSigner::generate(origin.clone(), random_seed())
-                .to_pkcs8_pem()
+            match onetdns_dnssec::sign::ZoneSigner::generate_with(
+                origin.clone(),
+                random_seed(),
+                algorithm,
+            )
+            .to_pkcs8_pem()
             {
                 Some(pem) => match atomic_write_private(&next, pem.as_bytes()) {
                     Ok(()) => {
@@ -412,7 +432,7 @@ fn random_seed() -> [u8; 32] {
 fn load_or_create_key_pem(
     path: &std::path::Path,
     label: &str,
-    algorithm: onetdns_dnssec::sign::SignAlgorithm,
+    algorithm: SignAlgorithm,
 ) -> Result<Zeroizing<String>, String> {
     match read_text_limited(path, MAX_KEY_PEM) {
         Ok(pem) => return Ok(Zeroizing::new(pem)),
@@ -442,7 +462,6 @@ fn load_or_create_key_pem(
     Ok(pem)
 }
 
-#[expect(clippy::too_many_lines)]
 pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSigningCtx, String> {
     use onetdns_dnssec::sign::{DenialMode, Nsec3Params, ZoneSigner};
     let origin = onetdns_proto::Name::from_str(&zc.origin)
@@ -452,16 +471,7 @@ pub(crate) fn load_zone_signer(zc: &onetdns_config::ZoneConfig) -> Result<ZoneSi
         .dnssec_key
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from(format!("{}.key", base.display())));
-    let algorithm = if zc.dnssec_algorithm.is_empty() {
-        onetdns_dnssec::sign::SignAlgorithm::default()
-    } else {
-        onetdns_dnssec::sign::SignAlgorithm::from_str(&zc.dnssec_algorithm).ok_or_else(|| {
-            format!(
-                "DNS zone '{}' has an unknown `dnssec_algorithm`: {}",
-                zc.origin, zc.dnssec_algorithm
-            )
-        })?
-    };
+    let algorithm = key_algorithm(zc)?;
     let zsk_pem = load_or_create_key_pem(&zsk_path, "ZSK", algorithm)?;
 
     let ksk_path = zc
@@ -615,7 +625,7 @@ mod tests {
         };
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread = spawn_zsk_rollover(
-            vec![(origin, zsk.clone())],
+            vec![(origin, zsk.clone(), SignAlgorithm::default())],
             100,
             Arc::new(onetdns_core::SnapshotCell::new(Arc::new(
                 onetdns_authority::ZoneStore::default(),
@@ -644,6 +654,33 @@ mod tests {
             "실패한 단계를 되돌리지 않고 이어 갔습니다"
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// A next key of another algorithm would fail the load that activates it.
+    fn the_next_zsk_keeps_the_zone_algorithm() {
+        let dir = std::env::temp_dir().join(format!("onetdns-roll-alg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let origin = onetdns_proto::Name::from_str("alg.test").unwrap();
+        let zsk = dir.join("alg.test.zone.key");
+        for algorithm in [SignAlgorithm::EcdsaP256, SignAlgorithm::Ed25519] {
+            assert!(apply_roll_transition(
+                &origin,
+                &zsk,
+                algorithm,
+                rollover::Phase::Stable,
+                rollover::Phase::Publish,
+            ));
+            let pem = std::fs::read_to_string(rollover::next_path(&zsk)).unwrap();
+            let next =
+                onetdns_dnssec::sign::ZoneSigner::from_pkcs8_pem(&pem, origin.clone()).unwrap();
+            assert_eq!(
+                next.algorithm(),
+                algorithm,
+                "다음 ZSK 의 알고리즘이 영역과 달라졌습니다"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
