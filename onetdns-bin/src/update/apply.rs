@@ -421,8 +421,8 @@ mod tests {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
 
-        let scratch = crate::update::scratch::Scratch::new("text-busy");
-        let path = scratch.0.join("script");
+        let scratch = onetdns_core::test_scratch::ScratchDir::new();
+        let path = scratch.join("script");
         let mut file = std::fs::File::create(&path).expect("스크립트");
         file.write_all(b"#!/bin/sh\nexit 0\n")
             .expect("스크립트 쓰기");

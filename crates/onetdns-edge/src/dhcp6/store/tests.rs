@@ -1,18 +1,13 @@
 use super::*;
 use crate::dhcp6::testing::ia;
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::unix_now;
 
 #[test]
 /// No partial restore.
 fn persisted_duplicate_ip_rejects_the_whole_dhcp6_file() {
-    let path = std::env::temp_dir().join(format!(
-        "onetdns-duplicate-lease6-{}-{}.txt",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = ScratchDir::new();
+    let path = dir.join("duplicate-lease6.txt");
     let expiry = unix_now() + 3_600;
     let first = format!("{LEASE_HEADER}010101 00000001 2001:db8::100 {expiry}\n");
     std::fs::write(&path, &first).unwrap();
@@ -24,14 +19,13 @@ fn persisted_duplicate_ip_rejects_the_whole_dhcp6_file() {
     )
     .unwrap();
     assert!(load_leases6(&path).is_empty());
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 /// Options a later release adds, and tokens no release writes.
 fn lease_lines_skip_options_they_do_not_know() {
-    let path =
-        std::env::temp_dir().join(format!("onetdns-lease6-options-{}.txt", std::process::id()));
+    let dir = ScratchDir::new();
+    let path = dir.join("lease6-options.txt");
     let expiry = unix_now() + 3_600;
     let leases = |options: &str| {
         let line = format!("010101 00000001 2001:db8::100 {expiry}{options}");
@@ -40,7 +34,6 @@ fn lease_lines_skip_options_they_do_not_know() {
     };
     assert_eq!(leases(" later=1 prefix=56"), 1);
     assert_eq!(leases(" later"), 0);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

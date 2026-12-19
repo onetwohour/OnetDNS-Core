@@ -267,6 +267,7 @@ fn file_mtime(p: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::io::Write;
 
     /// Minimal zone with SOA, NS, and glue.
@@ -311,7 +312,8 @@ mod tests {
 
     #[test]
     fn dir_source_loads_all_zones() {
-        let dir = std::env::temp_dir().join(format!("onetdns-zones-{}", std::process::id()));
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("zones");
         let _ = std::fs::create_dir_all(&dir);
         write_zone(&dir, "a", "alpha.test");
         write_zone(&dir, "b", "beta.test");
@@ -335,31 +337,29 @@ mod tests {
 
         let future = SystemTime::now() + std::time::Duration::from_secs(3600);
         assert!(!src.changed_since(future));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn dir_source_rejects_unreadable_or_truncated_zone_sets() {
-        let missing =
-            std::env::temp_dir().join(format!("onetdns-missing-zones-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&missing);
+        let scratch = ScratchDir::new();
+        let missing = scratch.join("missing-zones");
         let missing_source = DirZoneSource::new(&missing);
         assert!(missing_source.load().is_err());
         assert!(missing_source.changed_since(SystemTime::now()));
 
-        let dir = std::env::temp_dir().join(format!("onetdns-zone-limit-{}", std::process::id()));
+        let dir = scratch.join("zone-limit");
         let _ = std::fs::create_dir_all(&dir);
         write_zone(&dir, "a", "alpha.test");
         write_zone(&dir, "b", "beta.test");
         write_zone(&dir, "c", "gamma.test");
         let source = DirZoneSource::new(&dir);
         assert!(source.zone_files_with_limit(2).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn file_source_with_explicit_origin() {
-        let dir = std::env::temp_dir().join(format!("onetdns-fz-{}", std::process::id()));
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("fz");
         let _ = std::fs::create_dir_all(&dir);
         let p = write_zone(&dir, "z", "explicit.test");
         let src = FileZoneSource::new(vec![("explicit.test".to_string(), p)]);
@@ -368,24 +368,15 @@ mod tests {
         assert!(store
             .zones()
             .any(|z| z.origin().to_ascii_lower() == "explicit.test"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn limited_reader_rechecks_actual_bytes() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-limited-read-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("limited-read");
         std::fs::write(&path, b"12345").unwrap();
 
         assert_eq!(read_file_limited(&path, 5, "test").unwrap(), b"12345");
         assert!(read_file_limited(&path, 4, "test").is_err());
-
-        let _ = std::fs::remove_file(path);
     }
 }

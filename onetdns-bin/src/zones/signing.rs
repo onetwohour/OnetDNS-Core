@@ -575,6 +575,7 @@ pub(super) fn ds_record_text(zone: &str, ds: &onetdns_dnssec::Ds) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     /// A step the zones never served would still start the wait for the next one, so the old key
@@ -582,8 +583,7 @@ mod tests {
     fn a_rollover_step_the_zones_could_not_serve_is_undone_and_taken_again() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        let dir = std::env::temp_dir().join(format!("onetdns-roll-undo-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let origin = onetdns_proto::Name::from_str("undo.test").unwrap();
         let zsk = dir.join("undo.test.zone.key");
         let key = |seed| {
@@ -654,14 +654,12 @@ mod tests {
             "실패한 단계를 되돌리지 않고 이어 갔습니다"
         );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// A next key of another algorithm would fail the load that activates it.
     fn the_next_zsk_keeps_the_zone_algorithm() {
-        let dir = std::env::temp_dir().join(format!("onetdns-roll-alg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let origin = onetdns_proto::Name::from_str("alg.test").unwrap();
         let zsk = dir.join("alg.test.zone.key");
         for algorithm in [
@@ -685,7 +683,6 @@ mod tests {
                 "다음 ZSK 의 알고리즘이 영역과 달라졌습니다"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -722,8 +719,7 @@ mod tests {
     /// A hot apply does not restart re-signing, so it must save a zone to the file the config names
     /// now: a zone added later would otherwise be signed again in memory only.
     fn resigning_saves_each_zone_to_the_file_the_config_names_now() {
-        let dir = std::env::temp_dir().join(format!("onetdns-resign-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let file = dir.join("late.test.zone");
         let text = crate::zones::testing::tiny_zone_text("late.test", 1);
         std::fs::write(&file, &text).unwrap();
@@ -767,7 +763,6 @@ mod tests {
             zones.store.load().zone_exact(&origin).unwrap().soa().serial,
             2
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -808,11 +803,8 @@ mod tests {
     #[test]
     /// A new key would change every signature.
     fn unreadable_dnssec_key_is_not_silently_replaced() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-oversized-key-{}-{}",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("oversized-key");
         let original = vec![b'x'; MAX_KEY_PEM as usize + 1];
         std::fs::write(&path, &original).unwrap();
 
@@ -821,7 +813,5 @@ mod tests {
             std::fs::metadata(&path).unwrap().len(),
             original.len() as u64
         );
-
-        let _ = std::fs::remove_file(path);
     }
 }

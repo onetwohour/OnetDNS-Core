@@ -844,15 +844,7 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-
-    fn scratch(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "onetdns-fs-{name}-{}-{:016x}",
-            std::process::id(),
-            u64::from_le_bytes(crate::rng::random_array::<8>())
-        ))
-    }
+    use crate::test_scratch::ScratchDir;
 
     fn temporaries_of(path: &Path) -> usize {
         let prefix = format!(
@@ -868,7 +860,8 @@ mod tests {
 
     #[test]
     fn a_failed_streaming_write_keeps_the_previous_file_and_no_temporary() {
-        let path = scratch("stream");
+        let dir = ScratchDir::new();
+        let path = dir.join("stream");
         atomic_write(&path, b"previous").unwrap();
         let result = atomic_write_with(&path, false, |file| {
             file.write_all(b"partial")?;
@@ -881,32 +874,29 @@ mod tests {
             0,
             "실패한 스트리밍 임시 파일이 남으면 안 됩니다"
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn a_failed_replace_reports_failure_and_leaves_no_temporary() {
-        let target = scratch("replace");
-        std::fs::create_dir(&target).unwrap();
+        let target = ScratchDir::new();
 
         let error = atomic_write(&target, b"data").unwrap_err();
         assert!(!replaced_before_error(&error));
         assert!(target.is_dir());
         let leftovers = temporaries_of(&target);
-        std::fs::remove_dir(&target).unwrap();
         assert_eq!(leftovers, 0, "교체에 실패한 임시 파일이 남으면 안 됩니다");
     }
 
     #[cfg(unix)]
     #[test]
     fn a_failed_directory_flush_says_the_file_was_already_replaced() {
-        let path = scratch("directory-sync");
+        let dir = ScratchDir::new();
+        let path = dir.join("directory-sync");
         atomic_write(&path, b"previous").unwrap();
         FAIL_DIRECTORY_SYNC.with(|fail| fail.set(true));
         let result = atomic_write(&path, b"next");
         FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
         let on_disk = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert!(
             replaced_before_error(&result.unwrap_err()),
             "새 파일이 이미 보인다는 것을 호출자가 알 수 있어야 합니다"
@@ -917,10 +907,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_private_write_tightens_an_open_file_and_a_plain_one_keeps_its_mode() {
+        let dir = ScratchDir::new();
         use std::os::unix::fs::PermissionsExt;
 
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let path = scratch("mode");
+        let path = dir.join("mode");
         std::fs::write(&path, b"old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
 
@@ -932,13 +923,13 @@ mod tests {
             0o600,
             "비공개 교체는 소유자만 읽게 해야 합니다"
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn rewriting_a_private_file_keeps_its_acl() {
-        let path = scratch("acl");
+        let dir = ScratchDir::new();
+        let path = dir.join("acl");
         atomic_write_private(&path, b"control_token = \"a\"\n").unwrap();
         let private = access_rules(&path).unwrap();
         assert_eq!(private, private_rules(&path).unwrap());
@@ -946,7 +937,6 @@ mod tests {
         atomic_write(&path, b"control_token = \"b\"\n").unwrap();
 
         let rules = access_rules(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(rules, private);
     }
 
@@ -989,19 +979,20 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_new_private_file_is_created_with_the_private_acl() {
+        let dir = ScratchDir::new();
         for how in [PrivateOpen::CreateNew, PrivateOpen::Append] {
-            let path = scratch("new");
+            let path = dir.join(format!("{how:?}"));
             let expected = private_rules(&path).unwrap();
             open_private(&path, how).unwrap().write_all(b"x").unwrap();
             assert_eq!(access_rules(&path).unwrap(), expected, "{how:?}");
-            std::fs::remove_file(path).unwrap();
         }
     }
 
     #[cfg(windows)]
     #[test]
     fn appending_keeps_the_acl_of_an_existing_file() {
-        let path = scratch("append");
+        let dir = ScratchDir::new();
+        let path = dir.join("append");
         std::fs::write(&path, b"a").unwrap();
         let inherited = access_rules(&path).unwrap();
         assert_ne!(inherited, private_rules(&path).unwrap());
@@ -1011,13 +1002,13 @@ mod tests {
             .unwrap();
         assert_eq!(access_rules(&path).unwrap(), inherited);
         assert_eq!(std::fs::read(&path).unwrap(), b"ab");
-        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn a_replacement_starts_with_the_acl_of_the_file_it_replaces() {
-        let private = scratch("private");
+        let dir = ScratchDir::new();
+        let private = dir.join("private");
         std::fs::write(&private, b"secret").unwrap();
         restrict_to_owner(&private).unwrap();
         assert_eq!(
@@ -1025,47 +1016,41 @@ mod tests {
             private_rules(&private).unwrap()
         );
 
-        let plain = scratch("plain");
+        let plain = dir.join("plain");
         std::fs::write(&plain, b"public").unwrap();
 
         for template in [&private, &plain] {
-            let replacement = scratch("replacement");
+            let replacement = template.with_extension("replacement");
             drop(create_new_like(&replacement, template).unwrap());
             assert_eq!(
                 access_rules(&replacement).unwrap(),
                 access_rules(template).unwrap()
             );
-            std::fs::remove_file(replacement).unwrap();
         }
 
-        let missing = scratch("missing");
-        let replacement = scratch("replacement");
+        let missing = dir.join("missing");
+        let replacement = dir.join("replacement");
         drop(create_new_like(&replacement, &missing).unwrap());
         assert_eq!(
             access_rules(&replacement).unwrap(),
             access_rules(&plain).unwrap()
         );
-        for path in [private, plain, replacement] {
-            std::fs::remove_file(path).unwrap();
-        }
     }
 
     #[cfg(windows)]
     #[test]
     fn a_private_acl_from_before_accounts_were_named_gains_the_running_account() {
-        let old = scratch("old");
+        let dir = ScratchDir::new();
+        let old = dir.join("old");
         std::fs::write(&old, b"secret").unwrap();
         windows::Descriptor::from_sddl("D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)")
             .unwrap()
             .apply(&old)
             .unwrap();
-        let replacement = scratch("replacement");
+        let replacement = dir.join("replacement");
         drop(create_new_like(&replacement, &old).unwrap());
         let rules = access_rules(&replacement).unwrap();
         let expected = private_rules(&replacement).unwrap();
-        for path in [old, replacement] {
-            std::fs::remove_file(path).unwrap();
-        }
         let sorted = |sddl: &str| {
             let mut rules: Vec<String> = sddl.split('(').map(str::to_string).collect();
             rules.sort();
@@ -1078,8 +1063,7 @@ mod tests {
     #[test]
     fn a_replacement_copies_an_acl_that_does_not_inherit_automatically() {
         // SetFileSecurityW leaves out the auto-inherited flag, as on some CI runners' temp folders.
-        let folder = scratch("legacy");
-        std::fs::create_dir(&folder).unwrap();
+        let folder = ScratchDir::new();
         windows::Descriptor::from_sddl("D:(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")
             .unwrap()
             .apply(&folder)
@@ -1092,17 +1076,17 @@ mod tests {
             access_rules(&template).unwrap(),
             access_rules(&replacement).unwrap(),
         );
-        std::fs::remove_dir_all(folder).unwrap();
         assert_eq!(rules.1, rules.0);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_new_private_file_is_mode_0600_and_appending_keeps_an_existing_mode() {
+        let dir = ScratchDir::new();
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
 
-        let path = scratch("new");
+        let path = dir.join("new");
         drop(open_private(&path, PrivateOpen::CreateNew).unwrap());
         assert_eq!(mode(&path), 0o600);
         std::fs::remove_file(&path).unwrap();
@@ -1115,22 +1099,22 @@ mod tests {
             .write_all(b"x")
             .unwrap();
         assert_eq!(mode(&path), 0o640);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn creating_a_private_file_refuses_an_existing_path() {
-        let path = scratch("exists");
+        let dir = ScratchDir::new();
+        let path = dir.join("exists");
         std::fs::write(&path, b"keep").unwrap();
         let error = open_private(&path, PrivateOpen::CreateNew).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&path).unwrap(), b"keep");
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn bounded_text_reader_rejects_oversized_and_invalid_utf8_files() {
-        let path = scratch("bounded-text");
+        let dir = ScratchDir::new();
+        let path = dir.join("bounded-text");
         std::fs::write(&path, b"12345").unwrap();
         let error = read_text_limited(&path, 4).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
@@ -1138,6 +1122,5 @@ mod tests {
         assert_eq!(read_bytes_limited(&path, u64::MAX).unwrap(), b"12345");
         std::fs::write(&path, [0xff]).unwrap();
         assert!(read_text_limited(&path, 5).is_err());
-        let _ = std::fs::remove_file(path);
     }
 }

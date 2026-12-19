@@ -444,6 +444,7 @@ pub(crate) fn config_changed_keys(runtime: &Config, desired: &Config) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
@@ -456,11 +457,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_save_that_fails_after_the_rename_puts_the_previous_file_back() {
-        let file_path = std::env::temp_dir().join(format!(
-            "onetdns-edit-directory-sync-{}-{}.toml",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
+        let dir = ScratchDir::new();
+        let file_path = dir.join("edit-directory-sync.toml");
         std::fs::write(&file_path, "cache_size = 4096\n").unwrap();
         let path = Some(file_path.clone());
         let prev: ConfigTextSlot = Arc::new(Mutex::new(None));
@@ -473,7 +471,6 @@ mod tests {
         onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
 
         let on_disk = std::fs::read_to_string(&file_path).unwrap();
-        std::fs::remove_file(file_path).unwrap();
         assert!(result.is_err());
         assert!(prev.lock_recover().is_none());
         assert!(!reload.load(std::sync::atomic::Ordering::Acquire));
@@ -485,11 +482,8 @@ mod tests {
 
     #[test]
     fn failed_config_edit_leaves_file_snapshot_and_reload_untouched() {
-        let file_path = std::env::temp_dir().join(format!(
-            "onetdns-edit-noop-{}-{}.toml",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
+        let dir = ScratchDir::new();
+        let file_path = dir.join("edit-noop.toml");
         std::fs::write(&file_path, "cache_size = 4096\n").unwrap();
         let path = Some(file_path.clone());
         let prev: ConfigTextSlot = Arc::new(Mutex::new(None));
@@ -506,7 +500,6 @@ mod tests {
             std::fs::read_to_string(&file_path).unwrap(),
             "cache_size = 4096\n"
         );
-        std::fs::remove_file(file_path).unwrap();
     }
 
     #[test]
@@ -607,11 +600,8 @@ mod tests {
     /// Skipping it would save a value the validate API rejects, and the server would not start at
     /// the next restart.
     fn config_edit_runs_runtime_preflight_before_writing() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-preflight-edit-{}-{}.toml",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("preflight-edit.toml");
         let original = "listen = [\"127.0.0.1:15399\"]\n";
         std::fs::write(&path, original).unwrap();
         let hot_apply: HotConfigApply = Arc::new(|_, _| panic!("검사에 걸린 설정을 적용했습니다"));
@@ -628,7 +618,6 @@ mod tests {
             },
         );
         let written = std::fs::read_to_string(&path).unwrap();
-        let _ = std::fs::remove_file(&path);
         let error = result.expect_err("원격 PostgreSQL 주소는 거절해야 합니다");
         assert!(error.contains("zones_postgres"), "{error}");
         assert_eq!(written, original);
@@ -638,11 +627,8 @@ mod tests {
     /// Unlike a change the cluster agreed on, a request is refused whole: before it is written
     /// when it is invalid here, and undone when this node cannot run it.
     fn a_request_this_node_cannot_take_is_refused() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-untakable-edit-{}-{}.toml",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("untakable-edit.toml");
         let original = "listen = [\"127.0.0.1:53\"]\n";
         let never: HotConfigApply = Arc::new(|_, _| panic!("검증에 걸린 요청을 실행했습니다"));
         let fails: HotConfigApply = Arc::new(|_, _| Err("could not bind".to_string()));
@@ -669,7 +655,6 @@ mod tests {
             assert!(refused.starts_with(error), "{refused}");
             assert_eq!(written, original, "거절한 요청을 파일에 남겼습니다");
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

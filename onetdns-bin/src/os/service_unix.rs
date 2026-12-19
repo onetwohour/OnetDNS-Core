@@ -259,6 +259,7 @@ fn launchd_plist(executable: &str, config: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn the_unit_starts_the_server_with_the_pinned_config() {
@@ -304,12 +305,7 @@ mod tests {
 
     #[test]
     fn an_existing_definition_is_left_alone() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-service-{}-{:x}",
-            std::process::id(),
-            u64::from_ne_bytes(onetdns_core::random_array())
-        ));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = ScratchDir::new();
         let path = dir.join("onetdns.service");
 
         write_new(&path, "first").unwrap();
@@ -317,6 +313,5 @@ mod tests {
 
         assert!(error.contains("already installed"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -11,6 +11,7 @@
 //! process. Only the handoff tests also run on Windows.
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_forward::{Forwarder, Message, TrustStore, Upstream};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -22,7 +23,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -68,39 +69,6 @@ fn output_of(command: &mut Command) -> std::io::Result<std::process::Output> {
 struct Event {
     name: String,
     pid: i32,
-}
-
-/// Removed however the test ends.
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    /// The path is canonical, with symlinks resolved.
-    fn create() -> Self {
-        // macOS clocks tick in microseconds, so tests starting together can read the same time.
-        static CREATED: AtomicU32 = AtomicU32::new(0);
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("시계")
-            .as_nanos();
-        let unique = format!("{unique}-{}", CREATED.fetch_add(1, Ordering::Relaxed));
-        let base = std::fs::canonicalize(std::env::temp_dir()).expect("임시 디렉터리의 실제 경로");
-        // Windows canonical paths are verbatim (\\?\C:\...), which a running image does not report.
-        #[cfg(windows)]
-        let base = PathBuf::from(
-            base.to_str()
-                .and_then(|path| path.strip_prefix(r"\\?\"))
-                .expect("드라이브 문자로 시작하는 임시 디렉터리"),
-        );
-        let dir = base.join(format!("onetdns-respawn-{}-{unique}", std::process::id()));
-        std::fs::create_dir(&dir).expect("임시 디렉터리를 만들지 못했습니다");
-        Self(dir)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// Cleaned up on drop, so a failed assertion leaves no process or port behind.
@@ -518,8 +486,7 @@ impl Swapped {
 /// and exit, and the next ready notice would never come. The restarted child must also keep its
 /// process name and argv[0], so pgrep and service managers still find it.
 fn child_restarts_from_the_running_image_after_the_binary_is_replaced() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let program = install_copy(dir);
     let config = write_config(dir, free_port());
 
@@ -552,8 +519,7 @@ fn child_restarts_from_the_running_image_after_the_binary_is_replaced() {
 #[test]
 /// Left running, the worker would keep the ports the restarted service needs.
 fn the_worker_ends_when_its_supervisor_is_killed() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let program = install_copy(dir);
     let config = write_config(dir, free_port());
 
@@ -577,8 +543,7 @@ fn the_worker_ends_when_its_supervisor_is_killed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn supervised_trial_that_becomes_ready_is_committed() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
     let config = write_config(dir, free_port());
 
@@ -598,8 +563,7 @@ fn supervised_trial_that_becomes_ready_is_committed() {
 /// the restored executable's child gets ready; if it tries to bind before the release and fails,
 /// the supervisor starts it again.
 fn supervised_trial_that_fails_before_ready_starts_the_previous_executable() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
     let (port, held) = hold_free_port();
     let config = write_config(dir, port);
@@ -618,8 +582,7 @@ fn supervised_trial_that_fails_before_ready_starts_the_previous_executable() {
 #[cfg(target_os = "linux")]
 #[test]
 fn single_process_trial_that_becomes_ready_is_committed() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
     let config = write_config(dir, free_port());
 
@@ -637,8 +600,7 @@ fn single_process_trial_that_becomes_ready_is_committed() {
 /// fails while the port is held; this test only checks that the exec'd process reports the reverted
 /// update.
 fn single_process_trial_that_fails_before_ready_execs_the_previous_executable() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
     let (port, _held) = hold_free_port();
     let config = write_config(dir, port);
@@ -657,8 +619,7 @@ fn single_process_trial_that_fails_before_ready_execs_the_previous_executable() 
 /// binary checks its own copy with --version and --cli check. The next start trial-runs the
 /// restored executable and commits it.
 fn cli_rollback_installs_the_previous_executable_for_a_trial() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let swapped = Swapped::prepare(dir);
     swapped.commit();
     let config = write_config(dir, free_port());
@@ -706,8 +667,7 @@ fn cli_rollback_installs_the_previous_executable_for_a_trial() {
 #[test]
 /// Not even a lock file may appear in the install directory when there is nothing to roll back.
 fn cli_rollback_without_an_update_leaves_the_directory_alone() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let program = install_copy(dir);
     let config = write_config(dir, free_port());
     let config_arg = config.to_str().expect("설정 경로가 UTF-8 이 아닙니다");
@@ -1374,8 +1334,7 @@ const SUPERVISING_THE_SUCCESSOR: &str = "supervisor.predecessor_ended";
 /// QUIC, whose clients connect again; the counts, the dashboard session, and the DNSCrypt key
 /// carry over; and the successor is then the supervisor's only child.
 fn an_update_hands_over_without_failing_a_query() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let handoff = Handoff::prepare(dir);
 
     let mut server = Server::supervised(dir, handoff.swapped.program.clone(), &handoff.config);
@@ -1433,8 +1392,7 @@ fn an_update_hands_over_without_failing_a_query() {
 /// link on its next wake and gives it sockets, and killed once the handoff starts. The running
 /// worker takes its sockets back and serves on, and the rollback is put back.
 fn a_successor_that_dies_during_the_handoff_fails_no_query() {
-    let scratch = ScratchDir::create();
-    let dir = &scratch.0;
+    let dir = &ScratchDir::new();
     let handoff = Handoff::prepare(dir);
 
     let mut server = Server::supervised(dir, handoff.swapped.program.clone(), &handoff.config);

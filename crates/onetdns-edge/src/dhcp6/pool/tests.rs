@@ -1,5 +1,6 @@
 use super::*;
 use crate::dhcp6::testing::{cfg, ia};
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::unix_now;
 
 fn duid_for(index: usize) -> Vec<u8> {
@@ -278,8 +279,8 @@ fn allocate_prunes_expired_leases() {
 
 #[test]
 fn a_wall_clock_moved_against_uptime_writes_the_lease_file_again() {
-    let path =
-        std::env::temp_dir().join(format!("onetdns-lease6-moved-{}.txt", std::process::id()));
+    let dir = ScratchDir::new();
+    let path = dir.join("lease6-moved.txt");
     let mut c = cfg();
     c.lease_file = Some(path.clone());
     let mut pool = Lease6Pool::new(&c);
@@ -303,14 +304,12 @@ fn a_wall_clock_moved_against_uptime_writes_the_lease_file_again() {
         .write()
         .unwrap();
     assert!(pool.take_save().is_none());
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn persistence_roundtrip_and_snapshot() {
-    let path =
-        std::env::temp_dir().join(format!("onetdns-lease6-persist-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = ScratchDir::new();
+    let path = dir.join("lease6-persist.txt");
     let mut c = cfg();
     c.lease_file = Some(path.clone());
     {
@@ -357,5 +356,4 @@ fn persistence_roundtrip_and_snapshot() {
     )
     .unwrap();
     assert!(Lease6Pool::new(&c).snapshot().is_empty());
-    let _ = std::fs::remove_file(&path);
 }

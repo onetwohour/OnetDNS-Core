@@ -3,6 +3,7 @@ mod restart;
 mod wake;
 
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 
 use crate::testing::tcp_udp_test_listeners;
@@ -1309,7 +1310,8 @@ fn a_held_zone_expires_on_time_even_while_its_check_is_out() {
 
 #[test]
 fn a_restored_zone_counts_its_saved_age_toward_expiry() {
-    let path = std::env::temp_dir().join(format!("onetdns-restored-{}.zone", std::process::id()));
+    let dir = ScratchDir::new();
+    let path = dir.join("restored.zone");
     let mut state = path.clone().into_os_string();
     state.push(".state");
     mark_secondary_refresh(&path, unix_now() - 100).unwrap();
@@ -1334,7 +1336,6 @@ fn a_restored_zone_counts_its_saved_age_toward_expiry() {
         Ok(SecondaryXferOutcome::UpToDate),
     );
     let saved = secondary_last_refresh(&path);
-    let _ = std::fs::remove_file(&state);
     assert!(
         saved.is_some_and(|at| (wall..=unix_now()).contains(&at))
             && expires(&refresh) > Some(restored),
@@ -1344,7 +1345,8 @@ fn a_restored_zone_counts_its_saved_age_toward_expiry() {
 
 #[test]
 fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
-    let path = std::env::temp_dir().join(format!("onetdns-moved-{}.zone", std::process::id()));
+    let dir = ScratchDir::new();
+    let path = dir.join("moved.zone");
     let mut state = path.clone().into_os_string();
     state.push(".state");
     mark_secondary_refresh(&path, unix_now() - 100).unwrap();
@@ -1367,7 +1369,6 @@ fn a_moved_wall_clock_writes_the_saved_refresh_times_again_once() {
     let still = written(clocks);
     let moved = written(ahead);
     let again = written(ahead);
-    let _ = std::fs::remove_file(&state);
     let seconds = |text: std::io::Result<String>| text.unwrap().trim().parse::<i64>().unwrap();
 
     assert_eq!(

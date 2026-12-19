@@ -211,6 +211,7 @@ pub(crate) fn fetch_rpz_texts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn rpz_texts_follow_their_url_after_removal() {
@@ -229,8 +230,8 @@ mod tests {
 
     #[test]
     fn rpz_cache_requires_the_complete_current_header() {
-        let dir = std::env::temp_dir().join(format!("onetdns-rpzcache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("rpzcache");
         let url = "https://example.test/policy.rpz".to_string();
         let validators = Validators {
             etag: Some("\"v1\"".to_string()),
@@ -251,6 +252,5 @@ mod tests {
         )
         .unwrap();
         assert!(load_rpz_cache(std::slice::from_ref(&url), Some(&dir))[0].is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

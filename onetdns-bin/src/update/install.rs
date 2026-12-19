@@ -582,7 +582,8 @@ fn has_file_capabilities(path: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::scratch::Scratch;
+    use crate::update::scratch::install_in;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     /// On Windows, only the executable siblings end in .exe.
@@ -649,10 +650,10 @@ mod tests {
     fn rename_waits_while_another_handle_refuses_sharing() {
         use std::os::windows::fs::OpenOptionsExt;
 
-        let scratch = Scratch::new("rename-busy");
+        let scratch = ScratchDir::new();
         let (from, to) = (
-            scratch.0.join("OnetDNS.exe"),
-            scratch.0.join("OnetDNS.failed.exe"),
+            scratch.join("OnetDNS.exe"),
+            scratch.join("OnetDNS.failed.exe"),
         );
         std::fs::write(&from, b"image").expect("파일 쓰기");
         let held = OpenOptions::new()
@@ -679,8 +680,8 @@ mod tests {
 
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
-        let scratch = Scratch::new("lock");
-        let install = scratch.install();
+        let scratch = ScratchDir::new();
+        let install = install_in(&scratch);
         let held = install.lock(Duration::ZERO).expect("첫 잠금");
         assert!(matches!(
             install.lock(Duration::from_millis(120)),
@@ -693,8 +694,8 @@ mod tests {
     #[test]
     /// Both read as empty, handled as a stale record.
     fn oversized_or_binary_records_read_as_empty() {
-        let scratch = Scratch::new("record");
-        let install = scratch.install();
+        let scratch = ScratchDir::new();
+        let install = install_in(&scratch);
         assert_eq!(install.read_record().expect("없는 기록"), None);
         std::fs::write(install.record_path(), vec![b'a'; 5000]).expect("큰 기록");
         assert_eq!(install.read_record().expect("큰 기록"), Some(String::new()));
@@ -708,8 +709,8 @@ mod tests {
     #[test]
     /// No tail of the old record is left.
     fn overwrite_replaces_the_whole_record() {
-        let scratch = Scratch::new("overwrite");
-        let path = scratch.0.join("record");
+        let scratch = ScratchDir::new();
+        let path = scratch.join("record");
         std::fs::write(&path, "state=trial\nlonger tail that must vanish\n").expect("기록");
         let mut file = OpenOptions::new()
             .read(true)
@@ -783,8 +784,8 @@ mod tests {
     /// After the swap, the install path holds the new file and .previous the old one; after the
     /// revert, the install path holds the old file again. A changed .previous is not restored.
     fn running_executable_swaps_and_reverts() {
-        let scratch = Scratch::new("swap");
-        let install = scratch.install();
+        let scratch = ScratchDir::new();
+        let install = install_in(&scratch);
         let mut running = run_copy_of_this_binary(&install);
         running.assert_alive();
         let old = sha256_file(install.path()).expect("이전 해시");
@@ -815,8 +816,8 @@ mod tests {
     /// update and still running at the next. That swap moves it aside, and a start after it ended
     /// removes it. Unix deletes a running file, so it moves nothing.
     fn a_running_previous_does_not_stop_the_next_swap() {
-        let scratch = Scratch::new("retire");
-        let install = scratch.install();
+        let scratch = ScratchDir::new();
+        let install = install_in(&scratch);
         let mut running = run_copy_of_this_binary(&install);
         let image = sha256_file(install.path()).expect("실행 중인 이미지");
         let lock = install.lock(Duration::ZERO).expect("잠금");
@@ -852,8 +853,8 @@ mod tests {
     fn staged_file_keeps_mode_and_refuses_setuid() {
         use std::os::unix::fs::PermissionsExt;
 
-        let scratch = Scratch::new("mode");
-        let install = scratch.install();
+        let scratch = ScratchDir::new();
+        let install = install_in(&scratch);
         std::fs::write(install.path(), b"old").expect("이전 파일");
         std::fs::set_permissions(install.path(), std::fs::Permissions::from_mode(0o750))
             .expect("권한");

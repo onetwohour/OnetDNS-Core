@@ -19,7 +19,7 @@ sha1.workspace = true
 hmac.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["test-sockets"] }
+onetdns-core = { workspace = true, features = ["test-scratch", "test-sockets"] }
 rcgen = "0.13"
 
 [lints]

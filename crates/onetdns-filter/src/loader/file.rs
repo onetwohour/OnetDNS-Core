@@ -112,14 +112,13 @@ mod tests {
     use crate::loader::{
         load_parts, load_parts_with_subscriptions, SubscriptionRules, SubscriptionSource,
     };
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     /// A half-applied file must not happen.
     fn invalid_utf8_file_is_rejected_before_any_rule_is_applied() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-filter-invalid-utf8-{}.list",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("filter-invalid-utf8.list");
         std::fs::write(&path, b"||partial.example^\n\xff\n").unwrap();
         let result = load_parts(
             std::slice::from_ref(&path),
@@ -127,17 +126,14 @@ mod tests {
             &[],
             &[],
         );
-        let _ = std::fs::remove_file(&path);
 
         assert!(result.is_err());
     }
 
     #[test]
     fn oversized_rule_line_is_rejected_before_any_rule_is_applied() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-filter-oversized-line-{}.list",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("filter-oversized-line.list");
         let mut contents = b"||partial.example^\n".to_vec();
         contents.resize(contents.len() + MAX_LOCAL_LIST_LINE as usize + 1, b'a');
         std::fs::write(&path, contents).unwrap();
@@ -147,7 +143,6 @@ mod tests {
             &[],
             &[],
         );
-        let _ = std::fs::remove_file(&path);
 
         assert!(result.is_err());
     }
@@ -155,11 +150,8 @@ mod tests {
     #[test]
     /// Otherwise the filter would silently disappear.
     fn configured_filter_files_cannot_fail_open() {
-        let missing = std::env::temp_dir().join(format!(
-            "onetdns-filter-missing-{}-{}.list",
-            std::process::id(),
-            line!()
-        ));
+        let dir = ScratchDir::new();
+        let missing = dir.join("filter-missing.list");
         let empty = &[] as &[std::path::PathBuf];
 
         assert!(load_parts(std::slice::from_ref(&missing), empty, &[], &[]).is_err());

@@ -79,18 +79,12 @@ fn try_lock(path: &Path) -> io::Result<Option<File>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "onetdns-lock-{name}-{}-{}",
-            std::process::id(),
-            crate::unix_now_ms()
-        ))
-    }
+    use crate::test_scratch::ScratchDir;
 
     #[test]
     fn one_holder_at_a_time() {
-        let path = scratch("held");
+        let dir = ScratchDir::new();
+        let path = dir.join("held");
         let held = FileLock::try_new(&path)
             .unwrap()
             .expect("아무도 쥐지 않은 잠금을 쥐지 못했다");
@@ -103,14 +97,14 @@ mod tests {
             FileLock::try_new(&path).unwrap().is_some(),
             "놓은 잠금을 쥐지 못했다"
         );
-        let _ = std::fs::remove_file(&path);
     }
 
     #[cfg(unix)]
     #[test]
     /// A duplicate handle to the same open file stands in for a child that inherited it.
     fn a_released_lock_ignores_inherited_handles() {
-        let path = scratch("inherited");
+        let dir = ScratchDir::new();
+        let path = dir.join("inherited");
         let held = FileLock::try_new(&path).unwrap().unwrap();
         let inherited = held._file.try_clone().unwrap();
         drop(held);
@@ -119,6 +113,5 @@ mod tests {
             "물려받은 핸들이 남아 놓은 잠금을 쥐지 못했다"
         );
         drop(inherited);
-        let _ = std::fs::remove_file(&path);
     }
 }

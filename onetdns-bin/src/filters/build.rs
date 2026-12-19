@@ -236,6 +236,7 @@ mod tests {
     use super::*;
     use onetdns_config::Rewrite;
     use onetdns_core::mac::MacText;
+    use onetdns_core::test_scratch::ScratchDir;
     use onetdns_core::{ClientId, ClientInfo, FilterEngine, FilterVerdict, Transport};
 
     #[test]
@@ -273,6 +274,7 @@ mod tests {
 
     #[test]
     fn invalid_filter_sources_and_services_cannot_fail_open() {
+        let dir = ScratchDir::new();
         assert!(named_services(
             &onetdns_filter::services::current(),
             &["unknown-service".to_string()]
@@ -280,11 +282,7 @@ mod tests {
         .is_err());
 
         let mut config = Config::default();
-        config.blocklists.push(std::env::temp_dir().join(format!(
-            "onetdns-missing-filter-{}-{}.list",
-            std::process::id(),
-            line!()
-        )));
+        config.blocklists.push(dir.join("missing-filter.list"));
         let input = FilterBuildInputs {
             blocked_services: &[],
             subscriptions: &[],
@@ -492,11 +490,8 @@ mod tests {
     #[test]
     /// The operator's zone files rank before the zones downloaded from `rpz_urls`.
     fn an_rpz_file_ranks_before_a_downloaded_zone() {
-        let file = std::env::temp_dir().join(format!(
-            "onetdns-rpz-order-{}-{}.rpz",
-            std::process::id(),
-            line!()
-        ));
+        let dir = ScratchDir::new();
+        let file = dir.join("rpz-order.rpz");
         std::fs::write(&file, "kept.test CNAME rpz-passthru.\n").unwrap();
         let mut config = Config::default();
         config.rpz_files.push(file.clone());
@@ -513,7 +508,6 @@ mod tests {
             stop: &|| false,
         };
         let engine = build_filter_engine_for_config(&config, &input);
-        std::fs::remove_file(&file).unwrap();
         let engine = engine.unwrap();
         let client = from_address("192.0.2.1");
         assert!(

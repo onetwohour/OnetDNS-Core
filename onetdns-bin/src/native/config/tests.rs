@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -360,14 +361,8 @@ fn stable_resource_ids_do_not_depend_on_array_position() {
 #[test]
 /// A policy plugin that failed to load does not let queries through.
 fn closed_wasm_policy_rejects_load_failures() {
-    let missing = std::env::temp_dir().join(format!(
-        "onetdns-missing-policy-{}-{}.wasm",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = ScratchDir::new();
+    let missing = dir.join("missing-policy.wasm");
     let mut config = Config {
         wasm_policy: Some(missing),
         wasm_fail_mode: "closed-refuse".to_string(),
@@ -382,14 +377,8 @@ fn closed_wasm_policy_rejects_load_failures() {
 
 #[test]
 fn per_plugin_fail_mode_overrides_global() {
-    let missing = std::env::temp_dir().join(format!(
-        "onetdns-missing-plugin-{}-{}.wasm",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = ScratchDir::new();
+    let missing = dir.join("missing-plugin.wasm");
     let mut config = Config {
         wasm_fail_mode: "closed-refuse".to_string(),
         ..Config::default()
@@ -916,8 +905,9 @@ fn hot_settings_that_break_the_authority_lane_close_it() {
 
 #[test]
 fn configured_dnstap_open_failure_is_not_silently_disabled() {
+    let dir = ScratchDir::new();
     let mut config = Config::default();
-    config.dnstap_file = Some(std::env::temp_dir());
+    config.dnstap_file = Some(dir.to_path_buf());
     assert!(build_dnstap(&config).is_err());
 }
 
@@ -925,14 +915,8 @@ fn configured_dnstap_open_failure_is_not_silently_disabled() {
 /// A new stream would add another start frame and interleave the old writer's remaining frames
 /// with the new writer's, so readers could not parse the stream.
 fn dnstap_reload_on_the_same_file_keeps_one_stream() {
-    let path = std::env::temp_dir().join(format!(
-        "onetdns-dnstap-reload-{}-{}.fstrm",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = ScratchDir::new();
+    let path = dir.join("dnstap-reload.fstrm");
     let running_cfg = Config {
         dnstap_file: Some(path.clone()),
         ..Config::default()
@@ -950,7 +934,6 @@ fn dnstap_reload_on_the_same_file_keeps_one_stream() {
 
     let content = std::fs::read(&path).unwrap();
     drop((running, reloaded));
-    let _ = std::fs::remove_file(&path);
     let starts = content
         .windows(b"protobuf:dnstap.Dnstap".len())
         .filter(|window| *window == b"protobuf:dnstap.Dnstap")

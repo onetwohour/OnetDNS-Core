@@ -24,11 +24,13 @@ mod server;
 mod values;
 
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use onetdns_core::test_scratch::ScratchDir;
 
 use client::http;
 use fixtures::{external_trust_file, Fixtures, Secrets};
@@ -62,27 +64,10 @@ enum Mode {
     },
 }
 
-fn scratch_root(label: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "onetdns-live-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
-
 #[expect(clippy::too_many_lines)]
 fn run_matrix(mode: Mode) {
     let external = matches!(mode, Mode::External);
-    let root = scratch_root(match mode {
-        Mode::Local => "local",
-        Mode::External => "external",
-        Mode::Random { .. } => "random",
-    });
+    let root = ScratchDir::new();
     let fixtures = Fixtures::create(&root);
     let secrets = Secrets::new();
     let listed: Vec<usize> = params(external).iter().map(|p| p.values.len()).collect();

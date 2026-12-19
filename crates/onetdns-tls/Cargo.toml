@@ -22,7 +22,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 rcgen = "0.13"
-onetdns-core = { workspace = true, features = ["rsa-test-sign", "test-sockets"] }
+onetdns-core = { workspace = true, features = ["rsa-test-sign", "test-scratch", "test-sockets"] }
 
 [lints]
 workspace = true

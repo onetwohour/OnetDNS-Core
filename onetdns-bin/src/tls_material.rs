@@ -703,18 +703,11 @@ impl AcmeRenewal {
 mod tests {
     use super::*;
     use crate::transport::tls_configs_from;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn the_self_signed_certificate_is_kept_while_its_host_stays() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-self-signed-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("시험용 디렉터리");
+        let dir = ScratchDir::new();
         let file = self_signed_file(Some(&dir.join("OnetDNS.toml"))).unwrap();
 
         let (first, _) = self_signed_material("dns.example", Some(&file)).unwrap();
@@ -729,7 +722,6 @@ mod tests {
 
         let (unkept, _) = self_signed_material("dns.example", None).unwrap();
         assert!(!self_signed_is_kept(None, &unkept[0]));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn config(text: &str) -> Config {
@@ -815,15 +807,7 @@ mod tests {
 
     #[test]
     fn an_uploaded_certificate_without_tls_cert_goes_next_to_the_config() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-upload-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("시험용 디렉터리");
+        let dir = ScratchDir::new();
         let config_path = dir.join("OnetDNS.toml");
         std::fs::write(&config_path, "tls_self_signed_host = \"dns.example\"\n").unwrap();
         let (cert, key) = onetdns_transport::generate_self_signed_pem("dns.example").unwrap();
@@ -853,7 +837,6 @@ mod tests {
         );
         let saved = std::fs::read_to_string(dir.join("tls-cert.pem")).unwrap();
         assert_eq!(saved.trim(), cert.trim());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use onetdns_core::test_scratch::ScratchDir;
 use std::net::Ipv6Addr;
 
 use super::*;
@@ -264,8 +265,8 @@ fn solicit_advertises_request_replies() {
 
 #[test]
 fn only_a_reply_that_binds_leaves_a_lease_file_write() {
-    let path = std::env::temp_dir().join(format!("onetdns-lease6-take-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = ScratchDir::new();
+    let path = dir.join("lease6-take.txt");
     let mut c = cfg();
     c.lease_file = Some(path.clone());
     let mut pool = Lease6Pool::new(&c);
@@ -284,7 +285,6 @@ fn only_a_reply_that_binds_leaves_a_lease_file_write() {
         .unwrap();
     assert!(pool.take_save().is_none());
     assert_eq!(Lease6Pool::new(&c).active(), 1);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

@@ -236,7 +236,10 @@ fn valid_ip(s: &str) -> bool {
     s.parse::<std::net::IpAddr>().is_ok()
 }
 
+/// PowerShell writes the list to a UTF-8 temporary file: its console output uses the system code page,
+/// which garbles adapter names outside ASCII.
 #[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
 pub fn list_adapters() -> Result<Vec<Adapter>, String> {
     let nonce = u64::from_le_bytes(onetdns_core::try_random_array::<8>().map_err(|error| {
         format!("Could not get random bytes for the adapter temporary file: {error}")
@@ -654,6 +657,7 @@ pub fn firewall_remove(_port: u16) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     /// A collision would restore another adapter's settings.
@@ -667,12 +671,7 @@ mod tests {
 
     #[test]
     fn backup_payload_is_bound_to_the_original_adapter() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-osnet-backup-{}-{:016x}",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::random_array::<8>())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let path = backup_file(&dir, "Ethernet-2");
         crate::atomic_file::atomic_write(&path, &backup_blob("Ethernet-2", b"1.1.1.1")).unwrap();
 
@@ -686,8 +685,5 @@ mod tests {
         let broken = format!("ONETDNS-DNS-BACKUP\n{id} later\n1.1.1.1");
         crate::atomic_file::atomic_write(&path, broken.as_bytes()).unwrap();
         assert!(read_backup(&path, "Ethernet-2").is_err());
-
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
     }
 }

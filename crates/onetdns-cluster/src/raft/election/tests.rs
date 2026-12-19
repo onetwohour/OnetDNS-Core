@@ -1,5 +1,5 @@
 use super::*;
-use std::fs;
+use onetdns_core::test_scratch::ScratchDir;
 
 use crate::raft::log::Log;
 use crate::raft::testing::{tick_until_vote_request, Cluster};
@@ -274,12 +274,7 @@ fn compacted_nodes_compare_logs_by_snapshot_term() {
 
 #[test]
 fn restarted_compacted_node_requests_votes_with_snapshot_term() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-raft-compacted-restart-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("raft.state");
 
     let mut node =
@@ -314,5 +309,4 @@ fn restarted_compacted_node_requests_votes_with_snapshot_term() {
         ),
         "투표 요청에 스냅숏의 위치와 임기가 실려야 한다: {request:?}"
     );
-    let _ = fs::remove_dir_all(dir);
 }

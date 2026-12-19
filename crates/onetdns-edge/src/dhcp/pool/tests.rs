@@ -5,6 +5,7 @@ use crate::dhcp::message::{
 use crate::dhcp::reply::handle;
 use crate::dhcp::store::RESERVATION_HEADER;
 use crate::dhcp::testing::{cfg, discover, identity_for, mac_for, request};
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::unix_now;
 
 #[test]
@@ -663,7 +664,8 @@ fn pool_distinct_ips_and_exhaustion() {
 
 #[test]
 fn a_wall_clock_moved_against_uptime_writes_the_lease_file_again() {
-    let path = std::env::temp_dir().join(format!("onetdns-lease-moved-{}.txt", std::process::id()));
+    let dir = ScratchDir::new();
+    let path = dir.join("lease-moved.txt");
     let mut c = cfg();
     c.lease_file = Some(path.clone());
     let mut pool = LeasePool::new(&c);
@@ -685,7 +687,6 @@ fn a_wall_clock_moved_against_uptime_writes_the_lease_file_again() {
         .write()
         .unwrap();
     assert!(pool.take_save().is_none());
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -890,8 +891,8 @@ fn reconfigure_keeps_issued_leases_without_a_lease_file() {
 
 #[test]
 fn reconfigure_reads_the_new_reservation_file() {
-    let path =
-        std::env::temp_dir().join(format!("onetdns-static-switch-{}.txt", std::process::id()));
+    let dir = ScratchDir::new();
+    let path = dir.join("static-switch.txt");
     let identity = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 7]);
     std::fs::write(
         &path,
@@ -910,15 +911,12 @@ fn reconfigure_reads_the_new_reservation_file() {
         Some(u32::from(Ipv4Addr::new(192, 168, 1, 50)))
     );
 
-    let broken =
-        std::env::temp_dir().join(format!("onetdns-static-broken-{}.txt", std::process::id()));
+    let broken = dir.join("static-broken.txt");
     std::fs::write(&broken, format!("{RESERVATION_HEADER}not-an-entry\n")).unwrap();
     let mut bad = cfg();
     bad.static_file = Some(broken.clone());
     assert!(pool.reconfigure(&bad).is_err());
     assert!(pool.reservation_ip(&identity).is_some());
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&broken);
 }
 
 /// The test settings moved to 10.0.0.0/24, where no 192.168.1.0/24 assignment fits.
@@ -930,9 +928,8 @@ fn moved(mut c: DhcpConfig) -> DhcpConfig {
     c
 }
 
-fn static_file(name: &str, text: &str) -> std::path::PathBuf {
-    let path =
-        std::env::temp_dir().join(format!("onetdns-static-{name}-{}.txt", std::process::id()));
+fn static_file(dir: &std::path::Path, name: &str, text: &str) -> std::path::PathBuf {
+    let path = dir.join(format!("static-{name}.txt"));
     std::fs::write(&path, text).unwrap();
     path
 }
@@ -941,6 +938,7 @@ fn static_file(name: &str, text: &str) -> std::path::PathBuf {
 /// The operator edits the file, so settings an assignment no longer fits leave it in the file, and
 /// settings that fit again bring it back.
 fn static_assignments_that_do_not_fit_stay_in_the_file() {
+    let dir = ScratchDir::new();
     let printer = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
     let camera = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 2]);
     let listed = format!(
@@ -949,7 +947,7 @@ fn static_assignments_that_do_not_fit_stay_in_the_file() {
         camera.to_text()
     );
     let mut home = cfg();
-    home.static_file = Some(static_file("aside", &listed));
+    home.static_file = Some(static_file(&dir, "aside", &listed));
     let away = moved(home.clone());
     let file = || std::fs::read_to_string(home.static_file.as_ref().unwrap()).unwrap();
 
@@ -980,18 +978,19 @@ fn static_assignments_that_do_not_fit_stay_in_the_file() {
         "설정을 되돌리면 예약을 다시 적용해야 합니다"
     );
     assert_eq!(pool.reservations().len(), 2);
-    let _ = std::fs::remove_file(home.static_file.as_ref().unwrap());
 }
 
 #[test]
 /// The file does not say which of two assignments to one address it meant, so neither is applied
 /// and no third client gets the address; each can still be changed or removed.
 fn two_static_assignments_to_one_address_are_both_set_aside() {
+    let dir = ScratchDir::new();
     let first = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
     let second = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 2]);
     let other = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 3]);
     let mut c = cfg();
     let path = static_file(
+        &dir,
         "twice",
         &format!(
             "{RESERVATION_HEADER}{} 192.168.1.50\n{} 192.168.1.50\n{} 192.168.1.60\n",
@@ -1032,21 +1031,21 @@ fn two_static_assignments_to_one_address_are_both_set_aside() {
         (2, Some(elsewhere)),
         "따로 둔 예약을 지우거나 바꾼 결과가 파일에 그대로 남아야 합니다"
     );
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_new_static_file_does_not_take_the_old_files_set_aside_assignments() {
+    let dir = ScratchDir::new();
     let printer = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 1]);
     let camera = ClientIdentity::Hardware([0xaa, 0, 0, 0, 0, 2]);
     let old_text = format!("{RESERVATION_HEADER}{} 192.168.1.50\n", printer.to_text());
     let new_text = format!("{RESERVATION_HEADER}{} 10.0.0.50\n", camera.to_text());
     let mut c = moved(cfg());
-    c.static_file = Some(static_file("old", &old_text));
+    c.static_file = Some(static_file(&dir, "old", &old_text));
     let mut pool = LeasePool::new(&c);
     let old = c
         .static_file
-        .replace(static_file("new", &new_text))
+        .replace(static_file(&dir, "new", &new_text))
         .unwrap();
     pool.reconfigure(&c).unwrap().write().unwrap();
 
@@ -1061,8 +1060,6 @@ fn a_new_static_file_does_not_take_the_old_files_set_aside_assignments() {
         pool.reservation_ip(&camera),
         Some(u32::from(Ipv4Addr::new(10, 0, 0, 50)))
     );
-    let _ = std::fs::remove_file(&old);
-    let _ = std::fs::remove_file(&new);
 }
 
 fn assignment(identity: usize, last: u8) -> (ClientIdentity, u32, String) {
@@ -1075,6 +1072,7 @@ fn assignment(identity: usize, last: u8) -> (ClientIdentity, u32, String) {
 /// The operator edits the file while the server runs; changes through the API and settings
 /// reloads go on top of the edit instead of writing the old assignments over it.
 fn changes_go_on_top_of_edits_to_the_static_file() {
+    let dir = ScratchDir::new();
     let (printer, phone, tablet, mut camera) = (
         assignment(1, 50),
         assignment(3, 70),
@@ -1086,6 +1084,7 @@ fn changes_go_on_top_of_edits_to_the_static_file() {
     let away = format!("{} 10.0.0.5\n", identity_for(5).to_text());
     let mut c = cfg();
     let path = static_file(
+        &dir,
         "edited",
         &format!("{RESERVATION_HEADER}{away}{}", printer.2),
     );
@@ -1132,15 +1131,19 @@ fn changes_go_on_top_of_edits_to_the_static_file() {
         "설정을 다시 적용할 때도 고친 파일을 읽어야 합니다"
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), reloaded);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 /// An edit that does not read is the operator's to finish: changes wait instead of erasing it.
 fn an_unreadable_edit_to_the_static_file_refuses_changes_and_stays() {
+    let dir = ScratchDir::new();
     let (printer, phone) = (assignment(1, 50), assignment(3, 70));
     let mut c = cfg();
-    let path = static_file("unreadable", &format!("{RESERVATION_HEADER}{}", printer.2));
+    let path = static_file(
+        &dir,
+        "unreadable",
+        &format!("{RESERVATION_HEADER}{}", printer.2),
+    );
     c.static_file = Some(path.clone());
     let mut pool = LeasePool::new(&c);
 
@@ -1172,15 +1175,15 @@ fn an_unreadable_edit_to_the_static_file_refuses_changes_and_stays() {
         .write()
         .unwrap();
     assert_eq!(pool.reservations().len(), 2);
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 /// A save decided under the pool lock may reach the disk after the next change reads the file; the
 /// older contents it finds are this server's own, not an edit to take in.
 fn a_save_still_on_its_way_is_not_taken_for_an_edit() {
+    let dir = ScratchDir::new();
     let mut c = cfg();
-    let path = static_file("in-flight", RESERVATION_HEADER);
+    let path = static_file(&dir, "in-flight", RESERVATION_HEADER);
     c.static_file = Some(path.clone());
     let mut pool = LeasePool::new(&c);
     let [first, second, third] = [1, 2, 3].map(|n| assignment(n, 50 + n as u8));
@@ -1201,15 +1204,19 @@ fn a_save_still_on_its_way_is_not_taken_for_an_edit() {
         (3, 3),
         "아직 쓰지 않은 저장을 운영자의 수정으로 보고 되돌렸습니다"
     );
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 /// Deleting the file is no edit to take in: the next save writes back the assignments in use.
 fn a_deleted_static_file_gets_the_assignments_in_use_back() {
+    let dir = ScratchDir::new();
     let (printer, phone) = (assignment(1, 50), assignment(3, 70));
     let mut c = cfg();
-    let path = static_file("deleted", &format!("{RESERVATION_HEADER}{}", printer.2));
+    let path = static_file(
+        &dir,
+        "deleted",
+        &format!("{RESERVATION_HEADER}{}", printer.2),
+    );
     c.static_file = Some(path.clone());
     let mut pool = LeasePool::new(&c);
 
@@ -1223,7 +1230,6 @@ fn a_deleted_static_file_gets_the_assignments_in_use_back() {
         format!("{RESERVATION_HEADER}{}{}", printer.2, phone.2),
         "지운 파일을 빈 예약으로 읽어 쓰던 예약을 지웠습니다"
     );
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

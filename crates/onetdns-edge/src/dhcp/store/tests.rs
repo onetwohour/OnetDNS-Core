@@ -4,13 +4,13 @@ use crate::dhcp::names::MAX_HOSTNAME;
 use crate::dhcp::reply::handle;
 use crate::dhcp::testing::{cfg, discover, identity_for, mac_for};
 use crate::dhcp::LeasePool;
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{unix_now, uptime};
 
 #[test]
 fn persistence_roundtrip_and_snapshot() {
-    let path =
-        std::env::temp_dir().join(format!("onetdns-lease-persist-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = ScratchDir::new();
+    let path = dir.join("lease-persist.txt");
     let mut c = cfg();
     c.lease_file = Some(path.clone());
     let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
@@ -40,13 +40,12 @@ fn persistence_roundtrip_and_snapshot() {
     )
     .unwrap();
     assert!(LeasePool::new(&c).snapshot().is_empty());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn a_lease_write_that_lost_the_race_does_not_bring_back_older_leases() {
-    let path = std::env::temp_dir().join(format!("onetdns-lease-order-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = ScratchDir::new();
+    let path = dir.join("lease-order.txt");
     let mut c = cfg();
     c.lease_file = Some(path.clone());
     let mut pool = LeasePool::new(&c);
@@ -81,17 +80,12 @@ fn a_lease_write_that_lost_the_race_does_not_bring_back_older_leases() {
         2,
         "늦게 끝난 옛 쓰기가 새 내용을 덮으면 안 됩니다"
     );
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn opaque_client_identity_persistence_roundtrip() {
-    let path = std::env::temp_dir().join(format!(
-        "onetdns-client-id-persist-{}-{}.txt",
-        std::process::id(),
-        unix_now()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let dir = ScratchDir::new();
+    let path = dir.join("client-id-persist.txt");
     let mut c = cfg();
     c.lease_file = Some(path.clone());
     let identity = ClientIdentity::from_text("id:0102030405").unwrap();
@@ -114,19 +108,12 @@ fn opaque_client_identity_persistence_roundtrip() {
     assert_eq!(snapshot[0].identity, identity);
     assert_eq!(snapshot[0].mac, mac);
     assert_eq!(snapshot[0].hostname.as_deref(), Some("opaque"));
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn persisted_duplicate_ip_rejects_the_whole_lease_file() {
-    let path = std::env::temp_dir().join(format!(
-        "onetdns-duplicate-lease-{}-{}.txt",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = ScratchDir::new();
+    let path = dir.join("duplicate-lease.txt");
     let expiry = unix_now() + 3_600;
     let first = format!("{LEASE_HEADER}mac:aabbccddee01 aabbccddee01 192.168.1.100 {expiry}\n");
     std::fs::write(&path, &first).unwrap();
@@ -135,14 +122,14 @@ fn persisted_duplicate_ip_rejects_the_whole_lease_file() {
     let duplicate = format!("{first}mac:aabbccddee02 aabbccddee02 192.168.1.100 {expiry}\n");
     std::fs::write(&path, duplicate).unwrap();
     assert!(load_leases(&path).is_empty());
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 /// The file keeps wall-clock time, which outlives a restart; the pool counts uptime, which setting
 /// the wall clock does not move.
 fn lease_times_are_wall_clock_on_disk_and_uptime_in_memory() {
-    let path = std::env::temp_dir().join(format!("onetdns-lease-clock-{}.txt", std::process::id()));
+    let dir = ScratchDir::new();
+    let path = dir.join("lease-clock.txt");
     let mut c = cfg();
     c.lease_file = Some(path.clone());
     let near = |at: u64, of: u64| (of - 5..=of + 5).contains(&at);
@@ -176,14 +163,13 @@ fn lease_times_are_wall_clock_on_disk_and_uptime_in_memory() {
         near(held, uptime().as_secs() + 600),
         "읽은 만료는 부팅 이후 시간으로 바꿔야 합니다: {held}"
     );
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
 /// Options a later release adds, and tokens no release writes.
 fn lease_and_static_lines_skip_options_they_do_not_know() {
-    let path =
-        std::env::temp_dir().join(format!("onetdns-line-options-{}.txt", std::process::id()));
+    let dir = ScratchDir::new();
+    let path = dir.join("line-options.txt");
     let expiry = unix_now() + 3_600;
     let leases = |options: &str| {
         let line = format!("mac:aabbccddee01 aabbccddee01 192.168.1.100 {expiry}{options}");
@@ -218,7 +204,6 @@ fn lease_and_static_lines_skip_options_they_do_not_know() {
         assert!(leases(malformed).is_empty(), "{malformed}");
         assert!(assignments(malformed).is_err(), "{malformed}");
     }
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -237,8 +222,8 @@ fn a_lease_file_with_every_entry_is_read_back() {
 
 #[test]
 fn reservation_persistence_roundtrip() {
-    let path = std::env::temp_dir().join(format!("onetdns-static-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = ScratchDir::new();
+    let path = dir.join("static.txt");
     let mut c = cfg();
     c.static_file = Some(path.clone());
     let identity = ClientIdentity::from_text("id:deadbeef0001").unwrap();
@@ -270,7 +255,6 @@ fn reservation_persistence_roundtrip() {
     assert!(read_reservations(&path).is_err());
     assert!(LeasePool::new(&c).reservations().is_empty());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), operator_text);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -296,9 +280,8 @@ fn the_static_file_lists_assignments_by_address() {
 #[test]
 /// Saves are written after the pool lock is released, so an older one can reach the file last.
 fn an_older_reservation_save_does_not_undo_a_newer_one() {
-    let path =
-        std::env::temp_dir().join(format!("onetdns-static-order-{}.txt", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = ScratchDir::new();
+    let path = dir.join("static-order.txt");
     let mut c = cfg();
     c.static_file = Some(path.clone());
     let identity = ClientIdentity::from_text("id:deadbeef0002").unwrap();
@@ -313,5 +296,4 @@ fn an_older_reservation_save_does_not_undo_a_newer_one() {
         LeasePool::new(&c).reservations().is_empty(),
         "늦게 도착한 이전 저장이 삭제를 되돌렸습니다"
     );
-    let _ = std::fs::remove_file(&path);
 }

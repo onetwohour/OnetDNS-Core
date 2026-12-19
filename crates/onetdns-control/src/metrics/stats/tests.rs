@@ -1,17 +1,18 @@
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 use std::time::{Duration, Instant};
 
-use onetdns_core::{json, unix_now_ms, Transport};
+use onetdns_core::{json, Transport};
 use onetdns_proto::{Name, RecordType};
 
-use crate::metrics::testing::{ask, store_dir, with_store};
+use crate::metrics::testing::{ask, with_store};
 use crate::metrics::{channel, Action, RecorderOpts};
 
 #[test]
 /// The store and the recent log give the same page, newest first, and the cursor goes on
 /// where the page ended.
 fn a_search_pages_through_the_store_and_the_recent_log() {
-    let dir = store_dir("search");
+    let dir = ScratchDir::new();
     for persist in [with_store(&dir), PersistOpts::default()] {
         let (recorder, stats) = channel(64, 100, 0, RecorderOpts::default(), persist);
         for name in ["a.example", "x.other", "b.example", "c.example"] {
@@ -42,13 +43,12 @@ fn a_search_pages_through_the_store_and_the_recent_log() {
         assert_eq!(by_client.len(), 2, "q 가 클라이언트 주소를 찾지 못했다");
         drop((recorder, stats));
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn persistence_paths_can_change_without_resetting_stats() {
-    let suffix = format!("{}-{}", std::process::id(), unix_now_ms());
-    let stats_file = std::env::temp_dir().join(format!("onetdns-stats-reconfigure-{suffix}.json"));
+    let dir = ScratchDir::new();
+    let stats_file = dir.join("stats-reconfigure.json");
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), PersistOpts::default());
     let name = Name::from_str("persist-switch.example").unwrap();
     recorder.record(
@@ -79,14 +79,12 @@ fn persistence_paths_can_change_without_resetting_stats() {
     assert!(saved.contains("persist-switch.example"));
     drop(stats);
     drop(recorder);
-    let _ = std::fs::remove_file(stats_file);
 }
 
 #[test]
 fn disabling_persistence_flushes_the_previous_files() {
-    let suffix = format!("{}-{}", std::process::id(), unix_now_ms());
-    let stats_file =
-        std::env::temp_dir().join(format!("onetdns-stats-disable-persist-{suffix}.json"));
+    let dir = ScratchDir::new();
+    let stats_file = dir.join("stats-disable-persist.json");
     let (recorder, stats) = channel(
         8,
         8,
@@ -120,13 +118,12 @@ fn disabling_persistence_flushes_the_previous_files() {
     assert!(saved.contains("persist-disable.example"));
     drop(stats);
     drop(recorder);
-    let _ = std::fs::remove_file(stats_file);
 }
 
 #[test]
 /// Clearing only one would bring them back at restart.
 fn clear_recent_keeps_memory_when_persistent_clear_fails() {
-    let dir = store_dir("clear-failure");
+    let dir = ScratchDir::new();
     let (recorder, stats) = channel(8, 8, 60, RecorderOpts::default(), with_store(&dir));
     ask(&recorder, "clear-failure.example", Action::Resolved, true);
     recorder.save_now().unwrap();
@@ -143,5 +140,4 @@ fn clear_recent_keeps_memory_when_persistent_clear_fails() {
     );
 
     drop((recorder, stats));
-    let _ = std::fs::remove_dir_all(&dir);
 }

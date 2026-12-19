@@ -362,6 +362,7 @@ fn saved_secondary_zone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -369,6 +370,7 @@ mod tests {
 
     #[test]
     fn configured_authority_zone_cannot_disappear_silently() {
+        let dir = ScratchDir::new();
         let mut config = Config::default();
         config.zones.push(onetdns_config::ZoneConfig {
             origin: "example.test".to_string(),
@@ -377,11 +379,7 @@ mod tests {
         let serials = CatalogSerials::beside(None);
         assert!(build_zone_store(&config, &Default::default(), &[], None, &serials).is_err());
 
-        config.zones[0].file = Some(std::env::temp_dir().join(format!(
-            "onetdns-missing-zone-{}-{}.zone",
-            std::process::id(),
-            line!()
-        )));
+        config.zones[0].file = Some(dir.join("missing-zone.zone"));
         assert!(build_zone_store(&config, &Default::default(), &[], None, &serials).is_err());
     }
 
@@ -425,11 +423,9 @@ mod tests {
     /// A rebuild that cannot read a source keeps what that source gave the running store, and its
     /// watcher reads again at the first check.
     fn a_store_build_keeps_the_zones_of_a_source_it_cannot_read() {
+        let scratch = ScratchDir::new();
         let config = Config {
-            zones_db: Some(
-                std::env::temp_dir()
-                    .join(format!("onetdns-missing-zones-{}.db", std::process::id())),
-            ),
+            zones_db: Some(scratch.join("missing-zones.db")),
             ..Config::default()
         };
         let source_name = zone_source_specs(&config).remove(0).name;
@@ -464,9 +460,7 @@ mod tests {
     /// What transfers gave is the refresh task's, so a rebuild keeps it: a secondary's copy in the
     /// place of the one its file saved, the rest where the config serves nothing.
     fn a_store_build_keeps_what_transfers_gave() {
-        let dir =
-            std::env::temp_dir().join(format!("onetdns-transferred-build-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         for origin in ["kept.test", "taken.test", "reread.test"] {
             std::fs::write(
                 dir.join(format!("{origin}.zone")),
@@ -482,7 +476,7 @@ mod tests {
             tsig_key: None,
         };
         let config = Config {
-            zones_dir: Some(dir.clone()),
+            zones_dir: Some(dir.to_path_buf()),
             secondary: vec![secondary("kept.test"), secondary("reread.test")],
             ..Config::default()
         };
@@ -508,7 +502,6 @@ mod tests {
             &CatalogSerials::beside(None),
         )
         .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         let serial = |origin: &str| {
             build
                 .store
@@ -554,17 +547,11 @@ mod tests {
         vec![(origin, ZoneSigningCtx::nsec(signer))]
     }
 
-    fn scratch_dir(label: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("onetdns-{label}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     /// Signing a zone again for every rebuild costs time with its size, and gives secondaries new
     /// signatures under a serial they already hold.
     fn a_store_build_serves_a_zone_whose_file_and_keys_did_not_change_as_it_is() {
-        let dir = scratch_dir("kept-build");
+        let dir = ScratchDir::new();
         let file = dir.join("kept.test.zone");
         let text = tiny_zone_text("kept.test", 1);
         std::fs::write(&file, &text).unwrap();
@@ -638,14 +625,13 @@ mod tests {
             !marked(&signed, &before, &before),
             "고친 파일을 다시 읽지 않았습니다"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// A ZSK rollover step changes the DNSKEY set and the signatures. Secondaries fetch the zone
     /// only for a new serial, and a restart must not go back to the serial the file had.
     fn a_store_build_signs_a_zone_whose_keys_changed_under_a_new_serial_it_saves() {
-        let dir = scratch_dir("rolled-build");
+        let dir = ScratchDir::new();
         let file = dir.join("rolled.test.zone");
         std::fs::write(&file, tiny_zone_text("rolled.test", 1)).unwrap();
         let config = Config {
@@ -712,14 +698,13 @@ mod tests {
             "저장한 영역을 다시 서명했습니다"
         );
         assert!(again.resigned.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// The serial of a signed zone is what secondaries compare, so an edit moves it past the one
     /// served unless the file already did.
     fn an_edit_to_a_signed_zone_file_moves_the_serial_only_when_the_file_did_not() {
-        let dir = scratch_dir("edited-build");
+        let dir = ScratchDir::new();
         let file = dir.join("edited.test.zone");
         std::fs::write(&file, tiny_zone_text("edited.test", 4)).unwrap();
         let config = Config {
@@ -761,14 +746,13 @@ mod tests {
             "serial 을 그대로 둔 수정에 serial 을 올리지 않았습니다"
         );
         assert_eq!(edit(9), (9, 0), "파일이 올린 serial 을 바꿨습니다");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// Signing the whole zone again for one changed name costs time with its size, and makes the
     /// IXFR difference as large as the zone.
     fn an_edit_to_a_signed_zone_file_keeps_the_signatures_of_what_it_did_not_change() {
-        let dir = scratch_dir("reused-build");
+        let dir = ScratchDir::new();
         let file = dir.join("reused.test.zone");
         let text = tiny_zone_text("reused.test", 1);
         let config = Config {
@@ -832,13 +816,12 @@ mod tests {
             "바꾸지 않은 RRset 을 다시 서명했습니다"
         );
         assert_ne!(signature(&rebuilt, soa), signature(&served, soa));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// Saving over an edit this server has not read would lose that edit.
     fn a_zone_signed_again_is_not_saved_over_a_file_changed_after_the_build() {
-        let dir = scratch_dir("raced-build");
+        let dir = ScratchDir::new();
         let file = dir.join("raced.test.zone");
         std::fs::write(&file, tiny_zone_text("raced.test", 1)).unwrap();
         let config = Config {
@@ -868,7 +851,6 @@ mod tests {
         std::fs::write(&file, &edited).unwrap();
         assert!(rolled.into_served().is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The records of `text`, signed `seconds_ago` with the key in `signers`.
@@ -937,7 +919,7 @@ mod tests {
     /// Signing the whole zone at each start costs time with its size, and gives secondaries other
     /// signatures under a serial they already hold.
     fn a_start_serves_a_signed_zone_this_server_saved_as_it_is() {
-        let dir = scratch_dir("saved-start");
+        let dir = ScratchDir::new();
         let file = dir.join("saved.test.zone");
         let signers = keys("saved.test", 1);
         // Signed a minute ago, so a signature made again differs from the saved one.
@@ -966,14 +948,13 @@ mod tests {
             text,
             "그대로 답한 영역의 파일을 다시 썼습니다"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// Keys replaced while the server was down change the DNSKEY set and every signature, and
     /// secondaries fetch those only under a new serial.
     fn a_start_with_other_keys_signs_a_saved_zone_again_under_a_new_serial() {
-        let dir = scratch_dir("rekeyed-start");
+        let dir = ScratchDir::new();
         let file = dir.join("rekeyed.test.zone");
         let (before, after) = (keys("rekeyed.test", 1), keys("rekeyed.test", 2));
         let saved = save_signed(
@@ -994,14 +975,13 @@ mod tests {
         );
         assert!(signed_only_with(zone, &after), "옛 키의 서명이 남았습니다");
         assert_eq!(build.resigned, [(saved.origin().clone(), file.clone())]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// A server restarted more often than it re-signs would serve the saved signatures until they
     /// expire, and so would its secondaries. The others are kept, as a re-signing keeps them.
     fn a_start_renews_saved_signatures_near_expiry_under_a_new_serial() {
-        let dir = scratch_dir("aged-start");
+        let dir = ScratchDir::new();
         let file = dir.join("aged.test.zone");
         let signers = keys("aged.test", 1);
         let text = tiny_zone_text("aged.test", 7);
@@ -1052,14 +1032,13 @@ mod tests {
             "NS 와 serial 을 올린 SOA 말고도 다시 서명했습니다"
         );
         assert_eq!(build.resigned, [(origin.clone(), file.clone())]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// An operator who changes a record and leaves its RRSIG would get that RRSIG served
     /// unverified, so a file changed since this server saved it is signed again whole.
     fn a_start_signs_a_saved_zone_changed_since_again_whole() {
-        let dir = scratch_dir("touched-start");
+        let dir = ScratchDir::new();
         let file = dir.join("touched.test.zone");
         let signers = keys("touched.test", 1);
         let saved = save_signed(
@@ -1083,14 +1062,13 @@ mod tests {
             signatures(zone).iter().all(|raw| !old.contains(raw)),
             "바뀐 파일의 서명을 다시 썼습니다"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// Nothing tells what secondaries hold under the serial of a file this server never saved, so
     /// what it signs goes out under a new serial, which the next start keeps.
     fn a_start_signs_a_zone_file_this_server_never_saved_under_a_new_serial_it_saves() {
-        let dir = scratch_dir("fresh-start");
+        let dir = ScratchDir::new();
         let file = dir.join("fresh.test.zone");
         std::fs::write(&file, tiny_zone_text("fresh.test", 7)).unwrap();
         let signers = keys("fresh.test", 1);
@@ -1110,14 +1088,13 @@ mod tests {
             again.resigned.is_empty(),
             "저장한 영역을 다음 시작에 다시 서명했습니다"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// The file is served as it is only when signing it again gives the file. Otherwise what
     /// signing drops stays served under the serial secondaries hold.
     fn a_start_saves_a_signed_zone_without_what_signing_drops() {
-        let dir = scratch_dir("dropped-start");
+        let dir = ScratchDir::new();
         let file = dir.join("dropped.test.zone");
         let signers = keys("dropped.test", 1);
         let mut records = signed_records(&tiny_zone_text("dropped.test", 7), &signers, 60);
@@ -1147,7 +1124,6 @@ mod tests {
             .records_of_type(onetdns_proto::RecordType(46))
             .iter()
             .any(|record| record.name.eq_ignore_case(&gone)));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `origin` served unsigned from `file`.
@@ -1165,7 +1141,7 @@ mod tests {
     /// Left in the file, what signing added would go out as plain records, under the serial
     /// secondaries hold with the signed zone.
     fn turning_signing_off_removes_what_signing_added_under_a_new_serial() {
-        let dir = scratch_dir("unsigned-start");
+        let dir = ScratchDir::new();
         let file = dir.join("unsigned.test.zone");
         let signers = keys("unsigned.test", 1);
         let saved = save_signed(
@@ -1211,13 +1187,12 @@ mod tests {
             again.unsigned.is_empty(),
             "서명을 지워 저장한 파일을 다시 고쳤습니다"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// Secondaries hold the serial served now, which may be past the file's.
     fn turning_signing_off_moves_past_the_served_serial() {
-        let dir = scratch_dir("unsigned-served");
+        let dir = ScratchDir::new();
         let file = dir.join("served.test.zone");
         let signers = keys("served.test", 1);
         let saved = save_signed(
@@ -1246,14 +1221,13 @@ mod tests {
             21,
             "답하던 serial 을 넘지 않았습니다"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// The DNSSEC records of a file other than as this server saved it may be the operator's: a
     /// zone signed elsewhere, or one edited since. Those go out as written.
     fn a_zone_file_not_as_this_server_signed_it_keeps_its_dnssec_records() {
-        let dir = scratch_dir("presigned-start");
+        let dir = ScratchDir::new();
         let signers = keys("presigned.test", 1);
         let records = signed_records(&tiny_zone_text("presigned.test", 7), &signers, 60);
         let signed = onetdns_authority::Zone::from_records(records.clone()).unwrap();
@@ -1279,14 +1253,11 @@ mod tests {
             build.into_served().unwrap();
             assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_store_build_publishes_a_catalog_of_the_zones_it_holds() {
-        let dir =
-            std::env::temp_dir().join(format!("onetdns-catalog-build-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         for origin in ["a.test", "b.test"] {
             std::fs::write(
                 dir.join(format!("{origin}.zone")),
@@ -1295,7 +1266,7 @@ mod tests {
             .unwrap();
         }
         let config = Config {
-            zones_dir: Some(dir.clone()),
+            zones_dir: Some(dir.to_path_buf()),
             catalog_serve: Some("catalog.test".to_string()),
             ..Config::default()
         };
@@ -1307,7 +1278,6 @@ mod tests {
             &CatalogSerials::beside(None),
         )
         .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         let catalog = build
             .store
             .zone_exact(&onetdns_proto::Name::from_str("catalog.test").unwrap())

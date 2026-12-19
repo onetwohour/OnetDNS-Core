@@ -128,6 +128,7 @@ pub(crate) fn resolve_zone_name(s: &str, origin: &str) -> Option<onetdns_proto::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     /// Escaping would let a zone name overwrite any file.
@@ -163,8 +164,7 @@ mod tests {
     /// Later-added secondary zones and zones from external stores are refused, and edits go to the
     /// changed zone directory.
     fn zone_api_follows_live_config() {
-        let dir = std::env::temp_dir().join(format!("onetdns-zone-api-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let dir_text = dir.to_string_lossy().replace('\\', "/");
         let store = onetdns_authority::ZoneStore::from_iter([onetdns_authority::parse_zone(
             "$ORIGIN db.test.\n@ 300 IN SOA ns1 h 1 3600 600 86400 300\n@ 300 IN NS ns1\n",
@@ -189,7 +189,6 @@ mod tests {
             zone_api_target(&cfg, &store, "db.test", "수정").is_ok(),
             "파일로 관리되는 영역은 고칠 수 있다"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

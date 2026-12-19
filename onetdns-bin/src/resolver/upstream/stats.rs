@@ -223,18 +223,11 @@ pub(crate) fn spawn_flush(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn upstream_stats_persist_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-upstat-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let path = dir.join(UPSTREAM_STATS_FILE);
         let reports = vec![onetdns_forward::UpstreamStatReport {
             label: "tls://dns.example".to_string(),
@@ -253,7 +246,6 @@ mod tests {
         assert!((loaded[0].ewma_ms - 12.3).abs() < 0.05);
 
         assert!(load_upstream_stats(&dir.join("없는파일.json")).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

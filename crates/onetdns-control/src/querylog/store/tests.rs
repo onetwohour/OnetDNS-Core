@@ -2,6 +2,7 @@ use super::*;
 use crate::metrics::Action;
 use crate::querylog::record::{encode, Entry, EventDiag, Rcode};
 use onetdns_core::ipnet::IpNet;
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::Transport;
 use onetdns_proto::{Name, RecordType};
 use std::str::FromStr;
@@ -9,29 +10,21 @@ use std::str::FromStr;
 const T0: u64 = 1_700_000_000_000_000;
 const DAY_US: u64 = 86_400_000_000;
 
-struct Dir(PathBuf);
+struct Dir(ScratchDir);
 
 impl Dir {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("onetdns-qlog-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        Self(path)
+    fn new() -> Self {
+        Self(ScratchDir::new())
     }
 
     fn files(&self, suffix: &str) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = fs::read_dir(&self.0)
+        let mut out: Vec<PathBuf> = fs::read_dir(&*self.0)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.to_string_lossy().ends_with(suffix))
             .collect();
         out.sort();
         out
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -116,7 +109,7 @@ fn open(dir: &Dir, limits: Limits) -> Store {
 
 #[test]
 fn records_read_back_newest_first_after_reopening() {
-    let dir = Dir::new("reopen");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 3000);
     assert!(
@@ -135,7 +128,7 @@ fn records_read_back_newest_first_after_reopening() {
 
 #[test]
 fn a_torn_tail_is_cut_off_and_writing_goes_on() {
-    let dir = Dir::new("torn");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 100);
     drop(store);
@@ -162,7 +155,7 @@ fn a_torn_tail_is_cut_off_and_writing_goes_on() {
 
 #[test]
 fn a_damaged_chunk_ends_the_segment_there() {
-    let dir = Dir::new("damaged");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 100);
     append(&mut store, 100);
@@ -193,7 +186,7 @@ fn kept(store: &Store) -> u32 {
 
 #[test]
 fn records_holding_values_only_a_later_version_knows_are_kept_and_masked_not_shown() {
-    let dir = Dir::new("later");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     let mut records = batch(0, 4, T0);
     let mut at = 0;
@@ -237,7 +230,7 @@ fn records_holding_values_only_a_later_version_knows_are_kept_and_masked_not_sho
 
 #[test]
 fn an_index_that_does_not_fit_is_rebuilt_from_the_data() {
-    let dir = Dir::new("index");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 3000);
     drop(store);
@@ -276,7 +269,7 @@ fn an_index_that_does_not_fit_is_rebuilt_from_the_data() {
 
 #[test]
 fn blocks_stay_within_the_target_however_records_arrive() {
-    let dir = Dir::new("blocks");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 5000);
     for _ in 0..300 {
@@ -302,7 +295,7 @@ fn blocks_stay_within_the_target_however_records_arrive() {
 fn filters_match_and_unmatched_blocks_are_not_read() {
     // Many blocks, so the few a filter lets through by chance stay far from half the data.
     const RECORDS: u64 = 20_000;
-    let dir = Dir::new("filters");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, RECORDS);
     let total = store.catalog.load().segments[0].data_len;
@@ -364,7 +357,7 @@ fn filters_match_and_unmatched_blocks_are_not_read() {
 
 #[test]
 fn pages_follow_the_cursor_without_gaps_or_repeats() {
-    let dir = Dir::new("pages");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 4000);
     let catalog = store.catalog.load();
@@ -397,7 +390,7 @@ fn pages_follow_the_cursor_without_gaps_or_repeats() {
 
 #[test]
 fn segments_rotate_and_the_oldest_go_past_the_size_limit() {
-    let dir = Dir::new("size");
+    let dir = Dir::new();
     let limits = Limits {
         max_bytes: 4 << 20,
         retention_us: 0,
@@ -436,7 +429,7 @@ fn segments_rotate_and_the_oldest_go_past_the_size_limit() {
 
 #[test]
 fn records_past_retention_are_deleted() {
-    let dir = Dir::new("age");
+    let dir = Dir::new();
     let limits = Limits {
         max_bytes: 1 << 30,
         retention_us: DAY_US,
@@ -465,7 +458,7 @@ fn records_past_retention_are_deleted() {
 
 #[test]
 fn clearing_deletes_every_segment_and_ids_go_on() {
-    let dir = Dir::new("clear");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 100);
     append_at(&mut store, 100, T0 + 2 * DAY_US);
@@ -478,7 +471,7 @@ fn clearing_deletes_every_segment_and_ids_go_on() {
 
 #[test]
 fn masking_rewrites_every_client_on_disk() {
-    let dir = Dir::new("mask");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 300);
     append_at(&mut store, 300, T0 + 2 * DAY_US);
@@ -507,7 +500,7 @@ fn masking_rewrites_every_client_on_disk() {
 #[test]
 /// The marker skips redundant rewrites and is removed by less-masked records.
 fn the_mask_marker_tracks_appended_records() {
-    let dir = Dir::new("mask-marker");
+    let dir = Dir::new();
     let wide = AnonymizePrefixes { v4: 16, v6: 48 };
     let narrow = AnonymizePrefixes { v4: 24, v6: 56 };
     let host = LogQuery {
@@ -549,7 +542,7 @@ fn the_mask_marker_tracks_appended_records() {
 
 #[test]
 fn a_segment_that_cannot_be_read_is_kept_and_its_ids_are_not_reused() {
-    let dir = Dir::new("unreadable");
+    let dir = Dir::new();
     fs::create_dir_all(&dir.0).unwrap();
     let foreign = dir.0.join("0000000000000064.qlog");
     fs::write(&foreign, [0x5Au8; 200]).unwrap();
@@ -567,7 +560,7 @@ fn a_segment_that_cannot_be_read_is_kept_and_its_ids_are_not_reused() {
 
 #[test]
 fn one_store_holds_the_directory_until_it_closes() {
-    let dir = Dir::new("held");
+    let dir = Dir::new();
     let store = open(&dir, unlimited());
     let second = Store::open(&dir.0, unlimited(), Catalog::cell()).map(drop);
     assert_eq!(
@@ -581,7 +574,7 @@ fn one_store_holds_the_directory_until_it_closes() {
 
 #[test]
 fn leftovers_of_interrupted_work_are_removed() {
-    let dir = Dir::new("leftovers");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 10);
     drop(store);
@@ -601,7 +594,7 @@ fn leftovers_of_interrupted_work_are_removed() {
 
 #[test]
 fn a_segment_that_cannot_be_created_leaves_no_file_behind() {
-    let dir = Dir::new("create-fails");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     let (data, index) = segment_paths(&dir.0, 0, "");
     fs::write(&index, b"x").unwrap();
@@ -614,7 +607,7 @@ fn a_segment_that_cannot_be_created_leaves_no_file_behind() {
 
 #[test]
 fn ids_that_go_back_are_refused() {
-    let dir = Dir::new("backwards");
+    let dir = Dir::new();
     let mut store = open(&dir, unlimited());
     append(&mut store, 10);
     let records = batch(5, 1, T0);

@@ -1,11 +1,12 @@
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::AtomicU64;
 
-use onetdns_core::{unix_now_ms, Transport};
+use onetdns_core::Transport;
 use onetdns_proto::{Name, RecordType};
 
-use crate::metrics::testing::{ask, logged_names, replayed, store_dir, stored, with_store};
+use crate::metrics::testing::{ask, logged_names, replayed, stored, with_store};
 use crate::metrics::{channel, Action, QueryName, Recorder, RecorderOpts};
 use crate::querylog::record::{self, Entry, EventDiag, Rcode};
 
@@ -92,7 +93,7 @@ fn a_successor_goes_on_counting_from_the_predecessor_state() {
 /// A predecessor that ended without handing over its state still saved it; the successor adds
 /// what the stats file and the store hold instead, and numbers its own records after the store's.
 fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
-    let dir = store_dir("carried-saved");
+    let dir = ScratchDir::new();
     let saved = PersistOpts {
         stats_file: Some(dir.join("stats.json")),
         ..with_store(&dir)
@@ -126,14 +127,13 @@ fn a_successor_adds_the_saved_state_when_none_was_handed_over() {
         "저장소가 후속 프로세스의 기록을 받지 못했다"
     );
     drop((new, stats));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 /// With a store open, the predecessor hands over no query log; the successor reads the newest
 /// records from the store it closed, so a large ring cannot outgrow the handoff.
 fn a_successor_reads_the_query_log_from_the_store_its_predecessor_closed() {
-    let dir = store_dir("carried-store");
+    let dir = ScratchDir::new();
     let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
     ask(&old, "a1.example", Action::Resolved, true);
     ask(&old, "a2.example", Action::Blocked, true);
@@ -165,7 +165,6 @@ fn a_successor_reads_the_query_log_from_the_store_its_predecessor_closed() {
     new.save_now().unwrap();
     assert_eq!(stored(&stats), all);
     drop((new, stats));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -332,11 +331,8 @@ fn bench_record_path() {
 
 #[test]
 fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
-    let stats_file = std::env::temp_dir().join(format!(
-        "onetdns-metrics-drain-{}-{}.json",
-        std::process::id(),
-        unix_now_ms()
-    ));
+    let dir = ScratchDir::new();
+    let stats_file = dir.join("metrics-drain.json");
     let (recorder, stats) = channel(
         8,
         8,
@@ -373,13 +369,12 @@ fn last_recorder_drop_drains_events_and_joins_metrics_threads() {
     );
     let persisted = std::fs::read_to_string(&stats_file).unwrap();
     assert!(persisted.contains("drain.example."));
-    std::fs::remove_file(stats_file).unwrap();
 }
 
 #[test]
 /// What is still queued when the process stops reaches the disk without waiting for the period.
 fn save_now_writes_what_is_still_queued() {
-    let dir = store_dir("save-now");
+    let dir = ScratchDir::new();
     let persist = PersistOpts {
         stats_file: Some(dir.join("stats.json")),
         ..with_store(&dir)
@@ -405,7 +400,6 @@ fn save_now_writes_what_is_still_queued() {
     );
     // The last recorder saves once more as it stops, recreating the directory.
     drop((recorder, stats));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

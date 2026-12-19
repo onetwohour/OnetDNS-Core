@@ -2,6 +2,7 @@
 //! task that stopped before it kept for them.
 
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 
 const TIMERS: [u32; 3] = [3_600, 600, 86_400];
 
@@ -181,8 +182,9 @@ fn a_new_task_keeps_the_times_of_the_zones_it_tracks_in_the_same_role() {
 
 #[test]
 fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_last_wrote_them() {
+    let dir = ScratchDir::new();
     let primary = PRIMARY.parse().unwrap();
-    let path = std::env::temp_dir().join(format!("onetdns-handed-{}.zone", std::process::id()));
+    let path = dir.join("handed.zone");
     let mut state = path.clone().into_os_string();
     state.push(".state");
     let kept = || XferEntry {
@@ -215,7 +217,6 @@ fn a_new_task_writes_the_state_files_again_if_the_wall_clock_moved_since_the_las
     let mut next = start(vec![kept()], &zones, policy);
     next.round(&native::NotifyKick::default());
     let written = std::fs::read_to_string(&state);
-    let _ = std::fs::remove_file(&state);
     let age = unix_now() as i64 - written.unwrap().trim().parse::<i64>().unwrap();
     assert!(
         (100..=110).contains(&age),

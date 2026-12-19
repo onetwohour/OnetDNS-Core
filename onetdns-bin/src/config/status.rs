@@ -123,27 +123,20 @@ mod tests {
 
     use crate::generation::StartFailure;
     use crate::CONFIG_FILE_NAME;
+    use onetdns_core::test_scratch::ScratchDir;
 
     /// A file in its own directory, removed with it.
     struct ConfigFile {
-        dir: std::path::PathBuf,
+        _dir: ScratchDir,
         path: std::path::PathBuf,
     }
 
     impl ConfigFile {
-        fn new(name: &str, text: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "onetdns-{name}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
+        fn new(text: &str) -> Self {
+            let dir = ScratchDir::new();
             let path = dir.join(CONFIG_FILE_NAME);
             std::fs::write(&path, text).unwrap();
-            Self { dir, path }
+            Self { _dir: dir, path }
         }
 
         fn write(&self, text: &str) {
@@ -151,15 +144,9 @@ mod tests {
         }
     }
 
-    impl Drop for ConfigFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
     #[test]
     fn desired_config_reports_invalid_disk_file_instead_of_runtime_fallback() {
-        let file = ConfigFile::new("invalid-config", "backend = [broken");
+        let file = ConfigFile::new("backend = [broken");
         let runtime =
             Config::from_toml_str("backend = \"forward\"\nupstreams = [\"1.1.1.1\"]\n").unwrap();
 
@@ -202,7 +189,7 @@ mod tests {
     #[test]
     fn config_status_detects_disk_runtime_divergence() {
         let base = "upstreams = [\"1.1.1.1\"]\ncache_size = 4096\n";
-        let file = ConfigFile::new("cfg-status", base);
+        let file = ConfigFile::new(base);
         let runtime = Config::from_toml_str(base).unwrap();
         let failed = StartFailureSlot::default();
 
@@ -232,7 +219,7 @@ mod tests {
     /// The error belongs to the text that failed; once the file changes, it no longer says why.
     fn config_status_gives_the_start_error_of_the_file_as_it_is() {
         let failed = "cache_size = 8192\n";
-        let file = ConfigFile::new("cfg-start-error", failed);
+        let file = ConfigFile::new(failed);
         let runtime = Config::from_toml_str("cache_size = 4096\n").unwrap();
         let slot = StartFailureSlot::default();
         *slot.lock_recover() = Some(StartFailure {
@@ -253,7 +240,7 @@ mod tests {
 
     #[test]
     fn only_a_file_holding_the_running_settings_may_be_restarted_into() {
-        let file = ConfigFile::new("cfg-file-runs", "cache_size = 4096\n");
+        let file = ConfigFile::new("cache_size = 4096\n");
         let runtime = Config::from_toml_str("cache_size = 4096\n").unwrap();
         assert_eq!(file_runs(None, &runtime), Ok(()));
         assert_eq!(file_runs(Some(&file.path), &runtime), Ok(()));

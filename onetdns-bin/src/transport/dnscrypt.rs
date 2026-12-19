@@ -222,6 +222,7 @@ fn write_framed(stream: &mut impl Write, payload: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -528,10 +529,8 @@ mod tests {
     /// The answer does not fit the UDP query, so the client asks again over TCP, and dnstap tells
     /// the two responses apart.
     fn dnstap_tells_dnscrypt_over_tcp_from_udp() {
-        let dir = std::env::temp_dir().join(format!("onetdns-dnscrypt-tap-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let path = dir.join("tap.fstrm");
-        let _ = std::fs::remove_file(&path);
         let handler = native_handler(
             onetdns_security::IpAcl::allow_all(),
             many_answers_upstream(40),
@@ -597,7 +596,6 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(
             holds(&logged, 5),
             "UDP 로 잘라 보낸 응답이 DNSCryptUDP 로 남지 않았습니다"

@@ -874,6 +874,7 @@ pub(crate) fn reconcile_edge_services(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::sync::{Arc, Mutex};
 
     use onetdns_config::Config;
@@ -920,14 +921,8 @@ mod tests {
 
     #[test]
     fn persisted_server_duid_uses_the_exact_wire_length_range() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let lease_path = std::env::temp_dir().join(format!(
-            "onetdns-dhcp6-duid-{}-{unique}",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let lease_path = dir.join("dhcp6-duid");
         let duid_path = std::path::PathBuf::from(format!("{}.duid", lease_path.display()));
 
         std::fs::write(&duid_path, "123456").unwrap();
@@ -940,8 +935,6 @@ mod tests {
         let regenerated = load_or_create_server_duid6(lease_path.to_str()).unwrap();
         assert!((3..=130).contains(&regenerated.len()));
         assert_ne!(regenerated.len(), 131);
-
-        std::fs::remove_file(duid_path).unwrap();
     }
 
     fn lease_sync_pool() -> Arc<Mutex<dhcp::LeasePool>> {
@@ -972,8 +965,8 @@ mod tests {
     #[test]
     /// Answering success would leave the operator to find the change undone after a restart.
     fn a_reservation_change_that_was_not_saved_is_reported() {
-        let missing_dir =
-            std::env::temp_dir().join(format!("onetdns-missing-{}", std::process::id()));
+        let dir = ScratchDir::new();
+        let missing_dir = dir.join("missing");
         assert!(!missing_dir.exists());
         let pool = pool_saving_reservations_to(Some(missing_dir.join("static.txt")));
 

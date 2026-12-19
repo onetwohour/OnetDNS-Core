@@ -1,6 +1,7 @@
 //! Dynamic updates: prerequisites, update records, serials, zone files, and the IXFR after them.
 
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
 fn ddns_update_applies_and_bumps_serial() {
@@ -199,12 +200,7 @@ fn ddns_enforces_prerequisite_sets_and_update_record_shape() {
 /// An update arriving before the watcher noticed a file change would write the old in-memory zone
 /// plus the update, losing the outside edit, and the watcher would later read the overwritten file.
 fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-ddns-digest-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("example.com.zone");
     std::fs::write(
         &path,
@@ -265,37 +261,23 @@ fn ddns_refuses_to_overwrite_an_externally_edited_zone_file() {
     assert_eq!(refused.header.rcode, ResponseCode::ServFail.0);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
     assert_eq!(store.load().zones().next().unwrap().soa().serial, 3);
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Deletes the file on drop.
 struct UpdateZoneFile {
-    dir: std::path::PathBuf,
+    dir: ScratchDir,
     target: (ApName, std::path::PathBuf),
 }
 
 impl UpdateZoneFile {
     /// Writes the zone text to a temporary file and returns the zone read back from it.
     fn new(text: &str, origin: &str) -> (Self, onetdns_authority::Zone) {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-ddns-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let file = dir.join(format!("{origin}.zone"));
         std::fs::write(&file, text).unwrap();
         let zone = onetdns_authority::source::load_zone_file(&file, origin).unwrap();
         let target = (ApName::from_str(origin).unwrap(), file);
         (Self { dir, target }, zone)
-    }
-}
-
-impl Drop for UpdateZoneFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 

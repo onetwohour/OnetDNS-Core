@@ -1,17 +1,12 @@
 use super::*;
-use std::fs;
+use onetdns_core::test_scratch::ScratchDir;
 
 use crate::raft::log::Log;
 use crate::raft::{Config, TEST_MAX_ENTRY_BYTES};
 
 #[test]
 fn state_machine_snapshot_compacts_prefix_and_survives_restart() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-raft-state-snapshot-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("raft.state");
 
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
@@ -54,8 +49,6 @@ fn state_machine_snapshot_compacts_prefix_and_survives_restart() {
         restored.applied_entries_after_snapshot()[0].data,
         b"after-snapshot"
     );
-
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

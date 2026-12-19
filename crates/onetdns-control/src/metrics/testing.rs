@@ -1,9 +1,9 @@
 //! Recorders, stores and queries that the tests of several modules share.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-use onetdns_core::{unix_now_ms, MutexExt, Transport};
+use onetdns_core::{MutexExt, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::{
@@ -30,16 +30,6 @@ pub(super) fn logged_names(stats: &Stats) -> Vec<(u64, String)> {
         .iter()
         .map(|(id, record)| (id, record.name().unwrap().to_string()))
         .collect()
-}
-
-pub(super) fn store_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-store-{name}-{}-{}",
-        std::process::id(),
-        unix_now_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
 }
 
 pub(super) fn with_store(dir: &Path) -> PersistOpts {

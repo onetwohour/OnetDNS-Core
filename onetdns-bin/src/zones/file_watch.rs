@@ -117,20 +117,13 @@ fn zone_file_mtimes(cfg: &Config) -> std::collections::HashMap<PathBuf, std::tim
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     /// If this server answers the old zone after a serial bump, secondaries never get the change;
     /// announcing untouched zones wakes secondaries that need no transfer.
     fn only_the_edited_zone_file_is_reloaded() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-zone-watch-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("시험용 디렉터리");
+        let dir = ScratchDir::new();
         let first = dir.join("one.test.zone");
         let second = dir.join("two.test.zone");
         std::fs::write(
@@ -192,7 +185,5 @@ mod tests {
             edited[0].eq_ignore_case(&onetdns_proto::Name::from_str("two.test").unwrap()),
             "편집하지 않은 영역을 다시 읽었습니다"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

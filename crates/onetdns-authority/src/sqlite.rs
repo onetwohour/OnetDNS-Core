@@ -717,6 +717,7 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     const PAGE: usize = 512;
 
@@ -910,6 +911,7 @@ mod tests {
 
     #[test]
     fn reads_simple_zones_table() {
+        let dir = ScratchDir::new();
         let sql = "CREATE TABLE zones (origin TEXT, zone TEXT)";
         let mut ovf = 3u32;
         let mut ovf_pages = Vec::new();
@@ -940,7 +942,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, "alpha.db");
 
-        let tmp = std::env::temp_dir().join(format!("onetdns-sql-{}.db", std::process::id()));
+        let tmp = dir.join("sql.db");
         std::fs::write(&tmp, &data).unwrap();
         let src = SqliteZoneSource::new(&tmp);
         let store = src.load().expect("로드");
@@ -955,7 +957,6 @@ mod tests {
                 .is_some_and(|reread| zone.same_content(reread))),
             "같은 행을 다시 읽은 영역을 바뀐 것으로 봤다"
         );
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

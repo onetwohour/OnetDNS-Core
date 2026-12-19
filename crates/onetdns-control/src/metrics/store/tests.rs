@@ -1,5 +1,6 @@
-use crate::metrics::testing::{ask, logged_names, store_dir, stored, with_store};
+use crate::metrics::testing::{ask, logged_names, stored, with_store};
 use crate::metrics::{channel, Action, PersistOpts, RecorderOpts};
+use onetdns_core::test_scratch::ScratchDir;
 
 fn names_from(first_id: u64, list: &[&str]) -> Vec<(u64, String)> {
     list.iter()
@@ -11,7 +12,7 @@ fn names_from(first_id: u64, list: &[&str]) -> Vec<(u64, String)> {
 #[test]
 /// Logged queries go to disk; a restart reloads the newest and continues the IDs.
 fn logged_queries_are_kept_on_disk_across_restarts() {
-    let dir = store_dir("restart");
+    let dir = ScratchDir::new();
     let (recorder, stats) = channel(64, 2, 0, RecorderOpts::default(), with_store(&dir));
     for name in ["a.example", "b.example", "c.example"] {
         ask(&recorder, name, Action::Resolved, true);
@@ -37,14 +38,13 @@ fn logged_queries_are_kept_on_disk_across_restarts() {
         names_from(1, &["a.example", "b.example", "c.example", "d.example"])
     );
     drop((recorder, stats));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 /// A handoff writes the store without ID gaps or duplicates, also when the successor logs more
 /// before it opens the store than its ring keeps, or the predecessor logs after exporting.
 fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
-    let dir = store_dir("handoff");
+    let dir = ScratchDir::new();
     let (old, old_stats) = channel(64, 100, 0, RecorderOpts::default(), with_store(&dir));
     ask(&old, "before1.example", Action::Resolved, true);
     ask(&old, "before2.example", Action::Resolved, true);
@@ -81,14 +81,12 @@ fn the_store_passes_to_the_successor_without_gaps_or_repeats() {
         )
     );
     drop((new, new_stats));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 /// An unusable store is an error only when its directory was set explicitly.
 fn an_unusable_store_fails_only_when_required() {
-    let dir = store_dir("unusable");
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     std::fs::write(dir.join("querylog"), b"not a directory").unwrap();
     let mut opts = with_store(&dir);
 
@@ -103,5 +101,4 @@ fn an_unusable_store_fails_only_when_required() {
     opts.querylog_store.as_mut().unwrap().optional = true;
     stats.reconfigure_persist(opts).unwrap();
     stats.flush_persisted().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }

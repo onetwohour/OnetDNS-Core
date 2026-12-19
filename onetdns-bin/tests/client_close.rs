@@ -3,25 +3,24 @@
 //! it.
 #![cfg(unix)]
 
+use onetdns_core::test_scratch::ScratchDir;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Killed on drop, so a failed assertion leaves no process behind.
+/// Killed on drop, so a failed assertion leaves no process behind. The directory goes after it.
 struct Server {
     process: Child,
-    dir: PathBuf,
+    _dir: ScratchDir,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -62,8 +61,7 @@ fn answers(addr: SocketAddr) -> bool {
 
 #[test]
 fn a_client_that_closes_before_reading_does_not_end_the_server() {
-    let dir = std::env::temp_dir().join(format!("onetdns-client-close-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let config = dir.join("OnetDNS.toml");
     std::fs::write(
@@ -85,7 +83,7 @@ fn a_client_that_closes_before_reading_does_not_end_the_server() {
         .stderr(log)
         .spawn()
         .expect("서버를 띄우지 못했습니다");
-    let mut server = Server { process, dir };
+    let mut server = Server { process, _dir: dir };
 
     let deadline = Instant::now() + START_TIMEOUT;
     while !answers(addr) {

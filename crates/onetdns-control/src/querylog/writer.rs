@@ -316,11 +316,12 @@ fn run(shared: &Shared, mut store: Store, retention_ms: &AtomicU64) {
 mod tests {
     use super::*;
     use crate::querylog::store::Catalog;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn records_the_disk_cannot_take_are_counted_in_the_metrics() {
-        let dir = std::env::temp_dir().join(format!("onetdns-qlog-{}-behind", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("qlog-behind");
         let limits = Limits {
             max_bytes: 1 << 30,
             retention_us: 0,
@@ -337,6 +338,5 @@ mod tests {
             "디스크가 받지 못한 레코드를 세지 않았다"
         );
         disk.close().unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

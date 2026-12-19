@@ -293,6 +293,7 @@ impl onetdns_filter::ParsedListStore for ParsedListDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::sync::Mutex;
 
     use onetdns_config::Config;
@@ -307,14 +308,8 @@ mod tests {
 
     #[test]
     fn compiled_filter_cache_streams_atomically_and_loads() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-compiled-filter-cache-{}-{unique}",
-            std::process::id()
-        ));
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("compiled-filter-cache");
         let path = dir.join("filters.bin");
         let fingerprint = [0x5a; 32];
         let mut parts = EngineParts::default();
@@ -325,24 +320,13 @@ mod tests {
         assert!(restored.block.matches("child.blocked.example"));
         assert!(!restored.block.matches("allowed.example"));
         assert!(load_compiled_filter_cache(&path, [0xa5; 32]).is_none());
-
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
     /// A damaged entry is parsed again and replaced, a changed list gets a new entry, and an entry
     /// no build uses any more is removed.
     fn parsed_lists_are_repaired_and_pruned() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-parsed-lists-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let first = dir.join("first.txt");
         let second = dir.join("second.txt");
         std::fs::write(&first, "||first.example^\n||shared.example^\n").unwrap();
@@ -420,18 +404,13 @@ mod tests {
             source_of(&engine, "shared.example"),
             Some(first.display().to_string())
         );
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     /// A changed fingerprint would recompile the engine on every start.
     fn compiled_fingerprint_survives_releasing_subscription_lines() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-compiled-fingerprint-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("compiled-fingerprint");
         let item = SubMeta {
             url: "https://example.test/large.txt".into(),
             title: "large".into(),
@@ -488,6 +467,5 @@ mod tests {
         );
         save_blocklist_cache_text(&url, 99, &validators, "||ads.example^", Some(&dir)).unwrap();
         assert_ne!(calculate(&meta.lock_recover()), before);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

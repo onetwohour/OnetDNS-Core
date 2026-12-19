@@ -348,6 +348,7 @@ impl ZoneState {
 mod tests {
     use super::*;
     use crate::zones::testing::{serving, tiny_zone, tiny_zone_text};
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn serial_gt_rfc1982() {
@@ -442,8 +443,7 @@ mod tests {
     /// A zone file edit or a key roll rebuilds the whole store, and only the zones whose serial
     /// changed are worth a transfer.
     fn a_store_reload_notifies_the_zones_whose_serial_changed() {
-        let dir = std::env::temp_dir().join(format!("onetdns-store-reload-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let file = |origin: &str| dir.join(format!("{origin}.zone"));
         for origin in ["edited.test", "kept.test"] {
             std::fs::write(file(origin), tiny_zone_text(origin, 1)).unwrap();
@@ -487,15 +487,13 @@ mod tests {
                 .is_some(),
             "재적재가 전송받은 영역을 버렸습니다"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// A ZSK rollover step reaches the zones through this reload, which must sign them under a new
     /// serial that the file keeps; a reload with nothing changed leaves them alone.
     fn a_store_reload_signs_a_zone_again_under_a_new_serial_only_when_its_keys_changed() {
-        let dir = std::env::temp_dir().join(format!("onetdns-key-reload-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let file = dir.join("signed.test.zone");
         std::fs::write(&file, tiny_zone_text("signed.test", 1)).unwrap();
         let cfg = Config {
@@ -555,7 +553,6 @@ mod tests {
         assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 3)]);
         reload().unwrap();
         assert_eq!(served(), Some(3), "저장한 영역을 다시 서명했습니다");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -563,8 +560,7 @@ mod tests {
     /// secondary may have taken it. Going back to the serial before would leave that secondary
     /// ahead, and the old keys under the served serial would give it signatures this server lacks.
     fn reverting_signs_a_zone_again_past_the_serial_just_served() {
-        let dir = std::env::temp_dir().join(format!("onetdns-revert-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let file = dir.join("signed.test.zone");
         std::fs::write(&file, tiny_zone_text("signed.test", 1)).unwrap();
         let cfg = Config {
@@ -627,12 +623,12 @@ mod tests {
         assert!(Arc::ptr_eq(zones.signers.load().as_arc(), &old_keys));
         assert_eq!(zones.notify.queued(), [("signed.test".to_string(), 4)]);
         drop(journals);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// Going back must leave a store to serve even when the previous config no longer builds.
     fn reverting_serves_the_store_from_before_when_the_config_cannot_be_built() {
+        let dir = ScratchDir::new();
         let zones = serving(
             onetdns_authority::ZoneStore::from_iter([tiny_zone("kept.test", 2)]),
             CatalogSerials::beside(None),
@@ -644,7 +640,7 @@ mod tests {
         let cfg = Config {
             zones: vec![onetdns_config::ZoneConfig {
                 origin: "kept.test".to_string(),
-                file: Some(std::env::temp_dir().join("onetdns-revert-missing.zone")),
+                file: Some(dir.join("onetdns-revert-missing.zone")),
                 ..Default::default()
             }],
             ..Config::default()

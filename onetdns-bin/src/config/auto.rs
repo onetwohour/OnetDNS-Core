@@ -189,6 +189,7 @@ pub(crate) fn gen_token() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn an_existing_config_that_cannot_be_used_stops_the_start() {
@@ -209,11 +210,8 @@ mod tests {
 
     #[test]
     fn an_auto_config_is_created_once_and_then_left_as_it_is() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-auto-config-{}-{:016x}",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::random_array())
-        ));
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("auto-config");
         let path = dir.join(CONFIG_FILE_NAME);
 
         assert_eq!(
@@ -226,7 +224,6 @@ mod tests {
             Some(path.as_path())
         );
         let reopened = std::fs::read(&path).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(created, reopened);
     }

@@ -583,6 +583,7 @@ pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
         KeyPair, KeyUsagePurpose, NameConstraints as RcNameConstraints,
@@ -984,9 +985,9 @@ mod tests {
 
     #[test]
     fn ssl_cert_file_replaces_the_system_store() {
+        let dir = ScratchDir::new();
         let (ca_der, _) = ca_and_leaf("host.example");
-        let path =
-            std::env::temp_dir().join(format!("onetdns-ssl-cert-{}.pem", std::process::id()));
+        let path = dir.join("ssl-cert.pem");
         std::fs::write(&path, rcgen_pem(&ca_der)).unwrap();
         let store = load_system_store(Some(path.clone().into_os_string()));
         std::fs::remove_file(&path).unwrap();

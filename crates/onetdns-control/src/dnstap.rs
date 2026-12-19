@@ -329,6 +329,7 @@ fn encode_dnstap(identity: &[u8], version: &[u8], message: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::io::Read;
     use std::time::{Duration, Instant};
 
@@ -347,11 +348,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_stalled_reader_does_not_hold_up_queries() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns_dnstap_fifo_{}_{:016x}",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("dnstap_fifo");
         let made = std::process::Command::new("mkfifo").arg(&path).status();
         assert!(
             made.is_ok_and(|status| status.success()),
@@ -377,18 +375,14 @@ mod tests {
         let lost = done_rx.recv_timeout(Duration::from_secs(5));
         drop(reader);
         finished(&path);
-        let _ = std::fs::remove_file(&path);
         let lost = lost.expect("읽지 않는 수집기가 질의를 붙잡았습니다");
         assert!(lost > 0, "큐에 들어가지 못한 프레임을 세야 합니다");
     }
 
     #[test]
     fn a_second_writer_for_a_file_joins_its_stream() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns_dnstap_join_{}_{:016x}.fstrm",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("dnstap_join.fstrm");
         {
             let first = DnstapWriter::create(&path, "a").unwrap();
             let second = DnstapWriter::create(&path, "b").unwrap();
@@ -403,7 +397,6 @@ mod tests {
         }
         finished(&path);
         let bytes = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(
             frame_kinds(&bytes),
             vec![CONTROL_START, 0, 0, CONTROL_STOP],
@@ -547,8 +540,8 @@ mod tests {
 
     #[test]
     fn file_has_framestreams_start_and_data() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("onetdns_dnstap_test_{}.fstrm", std::process::id()));
+        let dir = ScratchDir::new();
+        let path = dir.join("dnstap_test.fstrm");
         {
             let w = DnstapWriter::create(&path, "test-id").unwrap();
             w.log_client_response(
@@ -562,7 +555,6 @@ mod tests {
 
         let mut bytes = Vec::new();
         File::open(&path).unwrap().read_to_end(&mut bytes).unwrap();
-        let _ = std::fs::remove_file(&path);
 
         assert_eq!(&bytes[0..4], &[0, 0, 0, 0], "escape");
         let ctrl_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
@@ -610,11 +602,8 @@ mod tests {
     // Opening a second stream on the same file would put the first one's stop frame in the
     // middle of the second, and the collector drops what follows.
     fn identity_change_keeps_one_stream() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns_dnstap_identity_{}.fstrm",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let dir = ScratchDir::new();
+        let path = dir.join("dnstap_identity.fstrm");
         {
             let first = DnstapWriter::create(&path, "a").unwrap();
             let second = first.with_identity("b");
@@ -629,23 +618,18 @@ mod tests {
         finished(&path);
         let mut bytes = Vec::new();
         File::open(&path).unwrap().read_to_end(&mut bytes).unwrap();
-        let _ = std::fs::remove_file(&path);
         assert_eq!(frame_kinds(&bytes), vec![CONTROL_START, 0, CONTROL_STOP]);
     }
 
     #[cfg(windows)]
     #[test]
     fn a_new_dnstap_file_is_readable_only_by_the_owner_on_windows() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns_dnstap_acl_{}_{:016x}.fstrm",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("dnstap_acl.fstrm");
         drop(DnstapWriter::create(&path, "a").unwrap());
         finished(&path);
         let rules = onetdns_core::fs::access_rules(&path).unwrap();
         let expected = onetdns_core::fs::private_rules(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(rules, expected);
     }
 }

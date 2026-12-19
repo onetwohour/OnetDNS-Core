@@ -15,7 +15,7 @@ sha2.workspace = true
 hmac.workspace = true
 
 [dev-dependencies]
-onetdns-core = { workspace = true, features = ["fuzz", "test-sockets"] }
+onetdns-core = { workspace = true, features = ["fuzz", "test-scratch", "test-sockets"] }
 rcgen = "0.13"
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 

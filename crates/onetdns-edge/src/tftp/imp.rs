@@ -770,6 +770,7 @@ fn reap_transfers(transfers: &mut Vec<std::thread::JoinHandle<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn parse_rrq_and_wrq() {
@@ -824,13 +825,10 @@ mod tests {
 
     #[test]
     fn dirfd_pins_root_against_ancestor_replacement() {
+        let dir = ScratchDir::new();
         use std::os::unix::fs::symlink;
 
-        let base = std::env::temp_dir().join(format!(
-            "onetdns-tftp-dirfd-{}-{}",
-            std::process::id(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
+        let base = dir.join("tftp-dirfd");
         let root = base.join("root");
         let pinned = base.join("pinned");
         let outside = base.join("outside");
@@ -860,19 +858,11 @@ mod tests {
             b"pinned"
         );
         assert!(!outside.join("written.bin").exists());
-
-        std::fs::remove_file(&root).unwrap();
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
     fn overwrite_gate_blocks_existing_file_unless_allowed() {
-        let base = std::env::temp_dir().join(format!(
-            "onetdns-tftp-overwrite-{}-{}",
-            std::process::id(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&base).unwrap();
+        let base = ScratchDir::new();
         std::fs::write(base.join("existing.bin"), b"original").unwrap();
 
         let handle = Arc::new(RootHandle::open(&base).unwrap());
@@ -895,18 +885,11 @@ mod tests {
             std::fs::read(base.join("existing.bin")).unwrap(),
             b"replaced"
         );
-
-        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
     fn concurrent_commit_no_overwrite_only_one_wins() {
-        let base = std::env::temp_dir().join(format!(
-            "onetdns-tftp-race-{}-{}",
-            std::process::id(),
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&base).unwrap();
+        let base = ScratchDir::new();
         let handle = Arc::new(RootHandle::open(&base).unwrap());
 
         let mut a = TempUpload::create(handle.clone(), "race.bin", false).unwrap();
@@ -925,8 +908,6 @@ mod tests {
             .err()
             .unwrap_or_else(|| rb.expect_err("성공은 하나뿐이므로 나머지는 반드시 실패"));
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-
-        std::fs::remove_dir_all(&base).unwrap();
     }
 }
 

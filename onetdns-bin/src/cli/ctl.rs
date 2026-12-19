@@ -148,25 +148,13 @@ pub(crate) fn counts((block, allow): (usize, usize)) -> onetdns_control::ListCou
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn config_file(body: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-ctl-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("OnetDNS.toml");
-        std::fs::write(&path, body).unwrap();
-        path
-    }
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn a_config_without_control_listen_reaches_the_default_dashboard() {
-        let path = config_file("control_token = \"config-token\"\n");
+        let dir = ScratchDir::new();
+        let path = dir.join("OnetDNS.toml");
+        std::fs::write(&path, "control_token = \"config-token\"\n").unwrap();
         let ctl = CtlArgs {
             config: Some(path.clone()),
             ..CtlArgs::default()
@@ -181,7 +169,6 @@ mod tests {
             ..CtlArgs::default()
         };
         assert_eq!(resolve_ctl(&typed).unwrap().1, "typed-token");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

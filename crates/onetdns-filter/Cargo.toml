@@ -10,6 +10,9 @@ onetdns-core.workspace = true
 onetdns-proto.workspace = true
 sha2.workspace = true
 
+[dev-dependencies]
+onetdns-core = { workspace = true, features = ["test-scratch"] }
+
 [[bench]]
 name = "verdict"
 harness = false

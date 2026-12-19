@@ -309,21 +309,19 @@ pub(crate) fn query(name: String, qtype: Option<String>, config: Option<PathBuf>
 
 #[cfg(test)]
 mod tests {
+    use onetdns_core::test_scratch::ScratchDir;
 
     use super::*;
 
     #[test]
     /// The defaults are public resolvers, so a query that reaches this upstream read the file.
     fn query_asks_the_upstreams_in_the_config_file() {
+        let dir = ScratchDir::new();
         let upstream = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
         upstream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-query-{}-{:016x}.toml",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::random_array())
-        ));
+        let path = dir.join("query.toml");
         let addr = upstream.local_addr().unwrap();
         std::fs::write(&path, format!("upstream_urls = [\"udp://{addr}\"]\n")).unwrap();
         let asked = std::thread::spawn(move || {
@@ -340,7 +338,6 @@ mod tests {
         });
 
         let result = query("asked.test".to_string(), None, Some(path.clone()));
-        std::fs::remove_file(&path).unwrap();
 
         assert!(result.is_ok(), "질의가 실패했습니다: {result:?}");
         assert_eq!(

@@ -50,9 +50,10 @@ impl AnonymizeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use onetdns_core::MutexExt;
 
-    use crate::metrics::testing::{ask, store_dir, with_store};
+    use crate::metrics::testing::{ask, with_store};
     use crate::metrics::{channel, Action, PersistOpts, RecorderOpts};
 
     #[test]
@@ -109,7 +110,7 @@ mod tests {
     /// Started with anonymization on, the recorder masks what it loads from disk and what a
     /// predecessor hands over, and rewrites what is on disk.
     fn an_anonymizing_recorder_masks_loaded_and_carried_clients() {
-        let dir = store_dir("anonymize");
+        let dir = ScratchDir::new();
         let persist = PersistOpts {
             stats_file: Some(dir.join("stats.json")),
             ..with_store(&dir)
@@ -145,6 +146,5 @@ mod tests {
         let clients: Vec<String> = hits.iter().map(|(_, r)| r.client().to_string()).collect();
         assert_eq!(clients, ["192.0.2.0"], "저장소에 전체 주소가 남았다");
         drop((new, stats));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

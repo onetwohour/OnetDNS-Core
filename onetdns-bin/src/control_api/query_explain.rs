@@ -353,12 +353,14 @@ pub(crate) fn qtype_text(qtype: u16) -> String {
 mod tests {
     use super::*;
     use onetdns_config::Config;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     /// The block rcode follows the configured block mode, and a name in a local zone is answered by
     /// the zone, not forwarded; an explanation that differs would contradict the real response on
     /// the same screen.
     fn explain_matches_block_response_and_local_zone() {
+        let scratch = ScratchDir::new();
         let policy =
             onetdns_policy::PolicyEngine::new(onetdns_policy::RuleEngine::new(vec![]), vec![]);
         let filter = |response| {
@@ -368,7 +370,7 @@ mod tests {
                 response,
             ))
         };
-        let dir = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+        let dir = scratch.to_string_lossy().replace('\\', "/");
         let cfg = |backend: &str| {
             Config::from_toml_str(&format!(
                 "backend = \"{backend}\"\nupstreams = [\"192.0.2.1\"]\nzones_dir = \"{dir}\"\n"

@@ -126,17 +126,12 @@ pub(super) fn mark_secondary_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn secondary_cache_restores_only_with_unexpired_refresh_state() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-secondary-cache-{}-{}.zone",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("secondary-cache.zone");
         let zone = onetdns_authority::parse_zone(
             "$ORIGIN cached-secondary.test.\n@ IN SOA ns admin 7 300 60 120 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
             "cached-secondary.test",
@@ -169,18 +164,14 @@ mod tests {
         );
         mark_secondary_refresh(&path, unix_now().saturating_sub(361)).unwrap();
         assert!(load_secondary_cache(&config, &Config::default(), &origin).is_none());
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(secondary_refresh_state_path(&path));
     }
 
     #[test]
     /// Whatever the text form of a zone, the saved copy holds its records as transferred, and
     /// nothing cut from it or added to it passes as the zone.
     fn a_saved_copy_reads_back_as_the_zone_and_nothing_else() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-secondary-saved-{}.zone",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("secondary-saved.zone");
         let mut text =
             "$ORIGIN saved.test.\n@ IN SOA ns admin 7 300 60 86400 60\n@ IN NS ns\n".to_string();
         text.push_str("ns IN A 192.0.2.1\nmail IN MX 10 ns\nrp IN TYPE17 \\# 4 016D0000\n");
@@ -226,16 +217,13 @@ mod tests {
             std::fs::write(&path, bytes).unwrap();
             assert!(read_saved(&path).is_err(), "{case}을 영역으로 읽었습니다");
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     /// The copy is served as transferred, so a rebuild keeps it instead of reading the file again.
     fn a_rebuild_keeps_the_restored_copy_without_reading_its_file_again() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-secondary-restored-{}.zone",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("secondary-restored.zone");
         let zone = onetdns_authority::parse_zone(
             "$ORIGIN restored.test.\n@ IN SOA ns admin 7 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
             "restored.test",
@@ -265,8 +253,6 @@ mod tests {
                 .0
         };
         let restored = build(None);
-        std::fs::remove_file(&path).unwrap();
-        std::fs::remove_file(secondary_refresh_state_path(&path)).unwrap();
         let origin = onetdns_proto::Name::from_str("restored.test").unwrap();
         assert_eq!(
             build(Some(&restored))

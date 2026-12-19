@@ -192,6 +192,7 @@ pub fn build_from_named(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use onetdns_core::{ClientInfo, FilterEngine, Transport};
     use onetdns_proto::{Name, RecordType};
 
@@ -237,8 +238,8 @@ mod tests {
     /// Whether read from a cache file or from lines in memory; extra rules outside any list have no
     /// source. Otherwise the query log would name the wrong list.
     fn subscription_rules_keep_their_list_as_source() {
-        let path =
-            std::env::temp_dir().join(format!("onetdns-filter-extra-{}.list", std::process::id()));
+        let dir = ScratchDir::new();
+        let path = dir.join("filter-extra.list");
         std::fs::write(&path, "# cache header\n||disk.example^\n").unwrap();
         let lines = vec!["||memory.example^".to_string()];
         let parts = load_parts_with_subscriptions(
@@ -258,7 +259,6 @@ mod tests {
             &[],
         )
         .unwrap();
-        let _ = std::fs::remove_file(&path);
 
         let source_name = |key: &str| {
             parts

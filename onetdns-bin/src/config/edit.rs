@@ -832,6 +832,7 @@ pub(crate) fn toml_string_array<T: AsRef<str>>(values: &[T]) -> String {
 mod tests {
     use super::*;
     use onetdns_config::Config;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn token_ids_are_stable_without_exposing_token_contents() {
@@ -885,11 +886,9 @@ mod tests {
 
     #[test]
     fn persist_subscriptions_rewrites_key_preserving_rest() {
-        let dir = std::env::temp_dir();
+        let dir = ScratchDir::new();
 
-        let stamp = format!("{}-{}", std::process::id(), onetdns_core::unix_now());
-
-        let p = dir.join(format!("onetdns-persist-a-{stamp}.toml"));
+        let p = dir.join("persist-a.toml");
         std::fs::write(
             &p,
             "# my config\nlisten = [\"0.0.0.0:53\"]\nblocklist_urls = [\"https://old/list.txt\"]\nupstreams = [\"1.1.1.1\"]\n\n[[clients]]\nname = \"kid\"\n",
@@ -911,9 +910,8 @@ mod tests {
         assert!(after.contains("[[clients]]") && after.contains("name = \"kid\""));
 
         assert!(onetdns_config::Config::from_toml_str(&after).is_ok());
-        let _ = std::fs::remove_file(&p);
 
-        let p2 = dir.join(format!("onetdns-persist-b-{stamp}.toml"));
+        let p2 = dir.join("persist-b.toml");
         std::fs::write(
             &p2,
             "listen = [\"0.0.0.0:53\"]\n\n[[clients]]\nname = \"x\"\n",
@@ -927,9 +925,8 @@ mod tests {
         let clients_at = after2.find("[[clients]]").unwrap();
         assert!(urls_at < clients_at, "키는 테이블 헤더 앞에 위치");
         assert!(onetdns_config::Config::from_toml_str(&after2).is_ok());
-        let _ = std::fs::remove_file(&p2);
 
-        let p3 = dir.join(format!("onetdns-persist-c-{stamp}.toml"));
+        let p3 = dir.join("persist-c.toml");
         std::fs::write(
             &p3,
             "blocklist_urls = [\n  \"https://a\",\n  \"https://b\"\n]\nupstreams = [\"9.9.9.9\"]\n",
@@ -945,17 +942,12 @@ mod tests {
         );
         assert!(after3.contains("upstreams = [\"9.9.9.9\"]"));
         assert!(onetdns_config::Config::from_toml_str(&after3).is_ok());
-        let _ = std::fs::remove_file(&p3);
     }
 
     #[test]
     fn persist_config_array_does_not_create_missing_config() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-persist-missing-{}-{}.toml",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
-        let _ = std::fs::remove_file(&path);
+        let dir = ScratchDir::new();
+        let path = dir.join("persist-missing.toml");
 
         let result =
             persist_config_string_array(&path, "block_rules", &["blocked.example".to_string()]);
@@ -970,11 +962,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_list_save_that_fails_after_the_rename_puts_the_previous_file_back() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-persist-directory-sync-{}-{}.toml",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("persist-directory-sync.toml");
         std::fs::write(
             &path,
             "block_rules = []
@@ -988,7 +977,6 @@ mod tests {
         onetdns_core::fs::FAIL_DIRECTORY_SYNC.with(|fail| fail.set(false));
 
         let on_disk = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
         assert!(result.is_err());
         assert_eq!(
             on_disk,

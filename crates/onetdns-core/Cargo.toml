@@ -20,6 +20,8 @@ fs-test-faults = []
 fuzz = []
 # 기한을 건 시험용 연결과 수락(test_sockets)을 외부 크레이트 테스트에 노출한다.
 test-sockets = []
+# 시험이 어떻게 끝나든 지워지는 임시 디렉터리(test_scratch)를 외부 크레이트 테스트에 노출한다.
+test-scratch = []
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

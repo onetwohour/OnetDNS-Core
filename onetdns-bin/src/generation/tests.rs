@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -15,11 +16,8 @@ fn run_generations_over(
     dashboard: &JobGroup,
     mut serve: impl FnMut(u16, Option<StartFile>) -> BoxResult<bool>,
 ) -> BoxResult<()> {
-    let path = std::env::temp_dir().join(format!(
-        "onetdns-config-recovery-{}-{:?}.toml",
-        std::process::id(),
-        std::thread::current().id()
-    ));
+    let dir = ScratchDir::new();
+    let path = dir.join("OnetDNS.toml");
     std::fs::write(&path, asked).unwrap();
     let applied: ConfigTextSlot = Arc::new(Mutex::new(last.map(Into::into)));
     let result = run_generations(Some(&path), &applied, failed, dashboard, |cfg, file| {
@@ -30,7 +28,6 @@ fn run_generations_over(
         );
         serve(cfg.listen[0].port(), file)
     });
-    std::fs::remove_file(&path).unwrap();
     result
 }
 
@@ -381,15 +378,7 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
     use onetdns_forward::{AuthorityTransport, Encryption};
     use onetdns_proto::{Message, Name, RData, RecordType};
 
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-adot-zone-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let zone_file = dir.join("adot.test.zone");
     std::fs::write(
         &zone_file,
@@ -471,7 +460,6 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
 
     crate::threads::raise(&stop);
     generation.join().unwrap().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -504,12 +492,7 @@ fn occupied_control_listener_fails_before_readiness() {
 fn occupied_enabled_tftp_listener_fails_before_readiness() {
     let occupied = onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap();
     let occupied_addr = occupied.local_addr().unwrap();
-    let root = std::env::temp_dir().join(format!(
-        "onetdns-tftp-startup-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = ScratchDir::new();
 
     let mut cfg = Config::default();
     cfg.tftp_enable = true;
@@ -533,7 +516,6 @@ fn occupied_enabled_tftp_listener_fails_before_readiness() {
     assert!(result.is_err());
     assert!(!ready.load(std::sync::atomic::Ordering::SeqCst));
     drop(occupied);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -618,12 +600,7 @@ fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> St
 fn failed_hot_apply_leaves_the_running_configuration_alone() {
     let dns = tcp_udp_test_listeners().2;
     let control = tcp_udp_test_listeners().2;
-    let root = std::env::temp_dir().join(format!(
-        "onetdns-hot-apply-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
         "listen = [\"{dns}\"]\n\
@@ -691,7 +668,6 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
 
     crate::threads::raise(&stop);
     server.join().unwrap().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -704,12 +680,7 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     let control = tcp_udp_test_listeners().2;
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let occupied_addr = occupied.local_addr().unwrap();
-    let root = std::env::temp_dir().join(format!(
-        "onetdns-hot-apply-effects-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
         "listen = [\"{dns}\"]\n\
@@ -805,7 +776,6 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     crate::threads::raise(&stop);
     server.join().unwrap().unwrap();
     drop(occupied);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -818,12 +788,7 @@ fn hot_applied_zones_are_notified() {
     secondary
         .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
-    let root = std::env::temp_dir().join(format!(
-        "onetdns-hot-apply-notify-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = ScratchDir::new();
     let zone = |origin: &str| {
         let file = root.join(format!("{origin}.zone"));
         std::fs::write(
@@ -907,7 +872,6 @@ fn hot_applied_zones_are_notified() {
 
     crate::threads::raise(&stop);
     server.join().unwrap().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -917,12 +881,7 @@ fn hot_applied_zones_are_notified() {
 fn hot_applied_chain_keys_reach_the_response_features() {
     let dns = tcp_udp_test_listeners().2;
     let control = tcp_udp_test_listeners().2;
-    let root = std::env::temp_dir().join(format!(
-        "onetdns-hot-apply-features-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
         "listen = [\"{dns}\"]\n\
@@ -1007,7 +966,6 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 
     crate::threads::raise(&stop);
     server.join().unwrap().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1020,12 +978,7 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 fn client_routes_make_chain_changes_announce_a_restart() {
     let dns = tcp_udp_test_listeners().2;
     let control = tcp_udp_test_listeners().2;
-    let root = std::env::temp_dir().join(format!(
-        "onetdns-route-restart-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let text = format!(
         "listen = [\"{dns}\"]\n\
@@ -1150,7 +1103,6 @@ fn client_routes_make_chain_changes_announce_a_restart() {
     server.join().unwrap().unwrap();
     // If the reload came before the stop, the generation left the dashboard to a next one.
     shared.control_jobs.retire_all();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1164,12 +1116,7 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
     let dns = tcp_udp_test_listeners().2;
     let control = tcp_udp_test_listeners().2;
     let upstream = upstream_answering(Ipv4Addr::new(7, 7, 7, 7));
-    let root = std::env::temp_dir().join(format!(
-        "onetdns-view-cache-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = ScratchDir::new();
     let path = root.join("OnetDNS.toml");
     let view = |address: &str| {
         format!(
@@ -1238,7 +1185,6 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
 
     crate::threads::raise(&stop);
     server.join().unwrap().unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1248,27 +1194,13 @@ fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
     use crate::testing::{ask_udp_from, upstream_answering};
     use std::net::Ipv4Addr;
 
-    /// Removes the directory even when an assertion fails.
-    struct RemoveOnDrop(std::path::PathBuf);
-    impl Drop for RemoveOnDrop {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     let upstream = upstream_answering(Ipv4Addr::new(7, 7, 7, 7));
     let view = "views = [{ name = \"lab\", clients = [\"AA-BB-CC-DD-EE-0F\"], \
                 local_a = [[\"printer.test\", \"192.168.1.5\"]] }]\n";
     for (stage, at_start) in [("시작", true), ("핫 적용", false)] {
         let dns = tcp_udp_test_listeners().2;
         let control = tcp_udp_test_listeners().2;
-        let root = std::env::temp_dir().join(format!(
-            "onetdns-view-mac-{}-{}-{at_start}",
-            std::process::id(),
-            onetdns_core::unix_now()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let _remove = RemoveOnDrop(root.clone());
+        let root = ScratchDir::new();
         let path = root.join("OnetDNS.toml");
         let text = format!(
             "listen = [\"{dns}\"]\n\

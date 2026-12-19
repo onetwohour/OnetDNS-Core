@@ -387,6 +387,7 @@ mod tests {
     use crate::config::config_changed_keys;
     use crate::zones::testing::{tiny_zone, tiny_zone_text};
     use crate::zones::{build_zone_store, swap_zone, CatalogSerials, ZoneBuild};
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     /// A change to the SQL URL password alone replaces the watcher, while the identity key holds no
@@ -546,9 +547,7 @@ mod tests {
     /// The zone directory is a source like the others: its watcher removes the first zone file
     /// deleted after startup, and rereading unchanged files leaves the store as it is.
     fn a_zone_dir_watcher_continues_from_the_store_build() {
-        let dir =
-            std::env::temp_dir().join(format!("onetdns-zone-dir-watch-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         for origin in ["kept.test", "gone.test"] {
             std::fs::write(
                 dir.join(format!("{origin}.zone")),
@@ -557,7 +556,7 @@ mod tests {
             .unwrap();
         }
         let config = Config {
-            zones_dir: Some(dir.clone()),
+            zones_dir: Some(dir.to_path_buf()),
             ..Config::default()
         };
         let (store, sources) = build_zone_store(
@@ -612,6 +611,5 @@ mod tests {
             Arc::ptr_eq(&store.load_full(), &after),
             "바뀌지 않은 파일을 다시 읽고 영역을 바꿨다"
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

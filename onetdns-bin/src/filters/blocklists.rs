@@ -228,11 +228,12 @@ pub(crate) fn fetch_blocklists_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn blocklist_cache_restores_title_from_content() {
-        let dir = std::env::temp_dir().join(format!("onetdns-blcache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("blcache");
         let url = "https://example.test/list.txt".to_string();
         let item = SubMeta {
             url: url.clone(),
@@ -255,7 +256,6 @@ mod tests {
         )
         .expect("cache 저장");
         let loaded = load_blocklist_cache(std::slice::from_ref(&url), Some(&dir));
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(loaded.len(), 1);
 
         assert_eq!(loaded[0].title, "예시 차단 목록");
@@ -269,14 +269,13 @@ mod tests {
         )
         .unwrap();
         assert!(load_blocklist_cache(std::slice::from_ref(&url), Some(&dir)).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     /// The validators are what turn an unchanged list into a 304; the list itself must still load.
     fn cached_validators_are_sent_back_and_the_list_still_loads() {
-        let dir = std::env::temp_dir().join(format!("onetdns-validators-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = ScratchDir::new();
+        let dir = scratch.join("validators");
         let url = "https://example.test/list.txt".to_string();
         let validators = Validators {
             etag: Some("W/\"1f\"".to_string()),
@@ -309,6 +308,5 @@ mod tests {
         let refreshed = Validators::read(&path, &format!("{BLOCKLIST_URL_LINE}{url}"));
         assert_eq!(refreshed.etag.as_deref(), Some("W/\"20\""));
         assert_eq!(refreshed.last_modified, validators.last_modified);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

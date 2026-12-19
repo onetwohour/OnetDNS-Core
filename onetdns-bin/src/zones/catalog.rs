@@ -393,6 +393,7 @@ fn catalog_digest(records: &[Record]) -> [u8; 32] {
 mod tests {
     use super::*;
     use crate::zones::testing::{serving, tiny_zone};
+    use onetdns_core::test_scratch::ScratchDir;
 
     fn n(text: &str) -> Name {
         Name::from_str(text).unwrap()
@@ -514,13 +515,12 @@ mod tests {
 
     #[test]
     fn a_restart_continues_from_the_saved_catalog_serial() {
+        let scratch = ScratchDir::new();
         const T: u64 = 1_700_000_000;
-        let dir =
-            std::env::temp_dir().join(format!("onetdns-catalog-serial-{}", std::process::id()));
+        let dir = scratch.join("catalog-serial");
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("OnetDNS.toml");
         let state = dir.join("OnetDNS.toml.catalog.state");
-        let _ = std::fs::remove_file(&state);
         // Each run opens the saved serial afresh, as a restart does.
         let restarted = |store: &onetdns_authority::ZoneStore, now| {
             published_serial(store, &CatalogSerials::beside(Some(&config)), now)
@@ -545,7 +545,6 @@ mod tests {
             T as u32 + 900,
             "읽을 수 없는 상태 파일은 시계를 따라야 합니다"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn publisher(zones: &ZoneState) -> CatalogPublisher {

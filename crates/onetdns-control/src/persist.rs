@@ -576,6 +576,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::sync::atomic::Ordering;
 
     /// The lines of the state a running process hands to its successor.
@@ -784,10 +785,8 @@ mod tests {
     #[test]
     /// A release that keeps longer top lists writes files this one still reads.
     fn top_lists_past_the_cap_load_trimmed() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-past-cap-stats-test-{}.json",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("past-cap-stats-test.json");
         let cap = crate::metrics::TOP_CAP;
         let name = |index: usize| Name::from_str(&format!("d{index}.test.")).unwrap();
         let mut top = TopCounters::default();
@@ -797,7 +796,6 @@ mod tests {
         save_stats(&path, &Metrics::default(), &top).unwrap();
         let mut loaded = TopCounters::default();
         load_stats(&path, &Metrics::default(), &mut loaded);
-        let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.domains.len(), cap, "상한까지만 남아야 합니다");
         assert!(
             loaded.domains.contains_key(&name(cap + 499)),
@@ -811,27 +809,20 @@ mod tests {
 
     #[test]
     fn atomic_write_creates_missing_parent_directories() {
-        let root = std::env::temp_dir().join(format!(
-            "onetdns-persist-dir-test-{}-{}",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
-        ));
+        let scratch = ScratchDir::new();
+        let root = scratch.join("persist-dir-test");
         let path = root.join("nested").join("stats.json");
         atomic_write(&path, b"ok").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"ok");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
     #[test]
     fn atomic_write_tightens_existing_sensitive_file_permissions() {
+        let dir = ScratchDir::new();
         use std::os::unix::fs::PermissionsExt;
 
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-persist-permissions-{}-{:016x}.jsonl",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
-        ));
+        let path = dir.join("persist-permissions.jsonl");
         std::fs::write(&path, b"old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -841,17 +832,13 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn atomic_write_leaves_only_the_owner_acl_on_windows() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-persist-acl-{}-{:016x}.jsonl",
-            std::process::id(),
-            u64::from_le_bytes(onetdns_core::rng::random_array::<8>())
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("persist-acl.jsonl");
         std::fs::write(&path, b"old").unwrap();
 
         atomic_write(&path, b"new").unwrap();
@@ -860,15 +847,14 @@ mod tests {
             onetdns_core::fs::access_rules(&path).unwrap(),
             onetdns_core::fs::private_rules(&path).unwrap()
         );
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     /// Each counter comes back as itself, which catches a row of `COUNTERS` that reads one counter
     /// and fills another, and a counter `Metrics::add_totals` leaves out.
     fn stats_roundtrip() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("onetdns-stats-test-{}.json", std::process::id()));
+        let dir = ScratchDir::new();
+        let path = dir.join("stats-test.json");
         let mut saved = PersistedStatsSnapshot::default();
         for (value, (_, _, field)) in (1..).zip(COUNTERS) {
             *field(&mut saved) = value;
@@ -912,16 +898,12 @@ mod tests {
                 .get(&"10.0.0.1".parse().expect("테스트용 주소")),
             Some(&3)
         );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn stats_larger_than_http_json_limit_roundtrip() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-large-stats-test-{}.json",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("large-stats-test.json");
         let m = Metrics::default();
         let mut top = TopCounters::default();
         for index in 0..8_000 {
@@ -945,18 +927,14 @@ mod tests {
                 .get(&Name::from_str(&key).expect("테스트용 이름")),
             Some(&8_000)
         );
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     /// Query names decide how long the top lists get; a file that does not read back loses the
     /// statistics at the next start.
     fn the_longest_top_lists_read_back() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-longest-stats-test-{}.json",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("longest-stats-test.json");
         let cap = crate::metrics::TOP_CAP;
         let mut top = TopCounters::default();
         for index in 0..cap {
@@ -977,7 +955,6 @@ mod tests {
         let size = std::fs::metadata(&path).unwrap().len();
         let mut loaded = TopCounters::default();
         load_stats(&path, &Metrics::default(), &mut loaded);
-        let _ = std::fs::remove_file(&path);
         assert!(size <= MAX_STATS_LINE as u64, "{size} > {MAX_STATS_LINE}");
         assert_eq!(loaded.domains.len(), cap);
         assert_eq!(loaded.blocked.len(), cap);
@@ -986,10 +963,8 @@ mod tests {
 
     #[test]
     fn stats_roundtrip_preserves_values_above_json_safe_integer() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-large-counter-test-{}.json",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("large-counter-test.json");
         let metrics = Metrics::default();
         let expected = 9_007_199_254_740_993u64;
         metrics.total.store(expected, Ordering::Relaxed);
@@ -998,7 +973,6 @@ mod tests {
         let restored = Metrics::default();
         load_stats(&path, &restored, &mut TopCounters::default());
         assert_eq!(restored.total.load(Ordering::Relaxed), expected);
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1035,10 +1009,8 @@ mod tests {
 
     #[test]
     fn invalid_stats_file_is_not_partially_applied() {
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-invalid-stats-test-{}.json",
-            std::process::id()
-        ));
+        let dir = ScratchDir::new();
+        let path = dir.join("invalid-stats-test.json");
         std::fs::write(
             &path,
             br#"{"metrics":{"total":99,"blocked":-1},"top":{"domains":[["bad.example",4]]}}"#,
@@ -1063,6 +1035,5 @@ mod tests {
         assert!(!top
             .domains
             .contains_key(&Name::from_str("bad.example.").expect("테스트용 이름")));
-        let _ = std::fs::remove_file(path);
     }
 }

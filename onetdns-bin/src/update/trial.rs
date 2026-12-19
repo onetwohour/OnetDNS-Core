@@ -369,7 +369,8 @@ pub(crate) fn revert_after_error(error: &dyn std::fmt::Display) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::scratch::Scratch;
+    use crate::update::scratch::install_in;
+    use onetdns_core::test_scratch::ScratchDir;
 
     /// Startup decisions only look at hashes, so it need not be executable.
     const NEW: &[u8] = b"new executable";
@@ -381,13 +382,13 @@ mod tests {
     }
 
     /// Lives until exit, like the install path chosen at process start.
-    fn installed_in(scratch: &Scratch) -> &'static Install {
-        Box::leak(Box::new(scratch.install()))
+    fn installed_in(scratch: &std::path::Path) -> &'static Install {
+        Box::leak(Box::new(install_in(scratch)))
     }
 
     /// Writes a record in this state into a directory as an update leaves it right after the swap.
     /// Both executables are recorded with this binary's version.
-    fn swapped(scratch: &Scratch, state: State) -> &'static Install {
+    fn swapped(scratch: &std::path::Path, state: State) -> &'static Install {
         let install = installed_in(scratch);
         std::fs::write(install.path(), NEW).expect("설치 경로");
         std::fs::write(install.previous(), OLD).expect(".previous");
@@ -421,11 +422,11 @@ mod tests {
 
     #[test]
     fn nothing_to_process_leaves_the_directory_alone() {
-        let scratch = Scratch::new("trial-none");
+        let scratch = ScratchDir::new();
         let install = installed_in(&scratch);
         std::fs::write(install.path(), NEW).expect("설치 경로");
         assert!(matches!(start(install), Startup::Normal));
-        let names: Vec<_> = std::fs::read_dir(&scratch.0)
+        let names: Vec<_> = std::fs::read_dir(&scratch)
             .expect("디렉터리")
             .map(|entry| entry.expect("항목").file_name())
             .collect();
@@ -437,7 +438,7 @@ mod tests {
 
     #[test]
     fn pending_update_is_tried_out_and_committed() {
-        let scratch = Scratch::new("trial-commit");
+        let scratch = ScratchDir::new();
         let install = swapped(&scratch, State::Pending);
         let Startup::Trial(trial) = start(install) else {
             panic!("시험을 시작해야 합니다");
@@ -465,7 +466,7 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn a_successor_is_tried_out_only_as_the_version_swapped_in() {
-        let scratch = Scratch::new("trial-successor");
+        let scratch = ScratchDir::new();
         let install = swapped(&scratch, State::Pending);
         assert!(successor_trial(install, "999.0.0").is_err());
         assert_eq!(stored_state(install), Some(State::Pending));
@@ -494,7 +495,7 @@ mod tests {
     #[test]
     /// The previous version restarted before the new one ran.
     fn pending_update_waits_while_the_previous_version_runs() {
-        let scratch = Scratch::new("trial-await");
+        let scratch = ScratchDir::new();
         let install = installed_in(&scratch);
         std::fs::write(install.path(), NEW).expect("설치 경로");
         let record = Record {
@@ -512,7 +513,7 @@ mod tests {
 
     #[test]
     fn unfinished_trial_is_reverted_at_the_next_start() {
-        let scratch = Scratch::new("trial-crash");
+        let scratch = ScratchDir::new();
         let install = swapped(&scratch, State::Trial);
         assert!(matches!(start(install), Startup::Reverted));
         assert_eq!(std::fs::read(install.path()).expect("설치 경로"), OLD);
@@ -536,7 +537,7 @@ mod tests {
     /// Not reverted when .previous changed or is missing; keeping the record lets the next start
     /// try again.
     fn trial_that_cannot_be_reverted_keeps_its_record() {
-        let scratch = Scratch::new("trial-stuck");
+        let scratch = ScratchDir::new();
         let install = swapped(&scratch, State::Trial);
         std::fs::write(install.previous(), b"changed by hand").expect(".previous");
         assert!(matches!(start(install), Startup::Normal));
@@ -550,7 +551,7 @@ mod tests {
 
     #[test]
     fn expired_trial_is_reverted_with_the_deadline_as_reason() {
-        let scratch = Scratch::new("trial-expired");
+        let scratch = ScratchDir::new();
         let install = swapped(&scratch, State::Pending);
         let Startup::Trial(trial) = start(install) else {
             panic!("시험을 시작해야 합니다");
@@ -570,7 +571,7 @@ mod tests {
     /// Must be the only test using this process's trial slot; two would run concurrently and take
     /// each other's trials.
     fn error_before_ready_reverts_the_active_trial_once() {
-        let scratch = Scratch::new("trial-error");
+        let scratch = ScratchDir::new();
         let install = swapped(&scratch, State::Pending);
         let Startup::Trial(trial) = start(install) else {
             panic!("시험을 시작해야 합니다");
@@ -590,7 +591,7 @@ mod tests {
     #[test]
     /// A broken record, and a committed record pointing at a hand-replaced executable.
     fn stale_records_and_leftovers_are_removed() {
-        let scratch = Scratch::new("trial-stale");
+        let scratch = ScratchDir::new();
         let install = installed_in(&scratch);
         std::fs::write(install.path(), NEW).expect("설치 경로");
         std::fs::write(install.record_path(), "garbage").expect("깨진 기록");

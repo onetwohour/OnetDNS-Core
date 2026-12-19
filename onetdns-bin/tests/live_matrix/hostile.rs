@@ -6,13 +6,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_proto::{RecordType, ResponseCode};
 
 use super::client::{addresses, http, query, udp_exchange};
 use super::fixtures::{toml_path, Secrets};
 use super::net::{free_port, loopback};
 use super::server::{unexpected_lines, Server};
-use super::{scratch_root, ANSWER_TIMEOUT, READY_TIMEOUT, UPSTREAM_NAME};
+use super::{ANSWER_TIMEOUT, READY_TIMEOUT, UPSTREAM_NAME};
 
 const ZONE: &[(&str, &str)] = &[
     ("a.probe.test", "192.0.2.1"),
@@ -50,13 +51,13 @@ fn zone_records() -> String {
 }
 
 struct Scratch {
-    root: PathBuf,
+    root: ScratchDir,
     trust: PathBuf,
 }
 
 impl Scratch {
-    fn new(label: &str) -> Self {
-        let root = scratch_root(label);
+    fn new() -> Self {
+        let root = ScratchDir::new();
         let trust = root.join("trust.pem");
         std::fs::write(&trust, "").unwrap();
         Self { root, trust }
@@ -82,12 +83,6 @@ local_zones = [{{ name = "probe.test", kind = "static", records = [{records}] }}
         let path = dir.join("onetdns.toml");
         std::fs::write(&path, text).unwrap();
         path
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 
@@ -234,7 +229,7 @@ fn check_regex_verdicts(dns: u16, during: &str) {
 
 #[test]
 fn hostile_regex_rules_are_linear_and_rejected_ones_are_counted() {
-    let scratch = Scratch::new("regex");
+    let scratch = Scratch::new();
     let alternation: Vec<String> = (0..3000).map(|i| format!("alt{i}")).collect();
     let rejected = rejected_regexes();
     let mut list: Vec<String> = SLOW_IF_BACKTRACKING.iter().map(|r| r.to_string()).collect();
@@ -343,7 +338,7 @@ fn write_module(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
 
 #[test]
 fn failing_wasm_policies_get_their_failure_mode_and_the_server_keeps_answering() {
-    let scratch = Scratch::new("wasm");
+    let scratch = Scratch::new();
     let module = write_module(
         &scratch.root,
         "hostile.wasm",
@@ -431,7 +426,7 @@ fn exit_status(server: &mut Server) -> Option<std::process::ExitStatus> {
 
 #[test]
 fn a_wasm_module_that_cannot_load_stops_a_closed_start_and_is_skipped_when_open() {
-    let scratch = Scratch::new("wasm-load");
+    let scratch = Scratch::new();
     let healthy_body = r#"
   (global $next (mut i32) (i32.const 1024))
   (func (export "alloc") (param $len i32) (result i32) (global.get $next))

@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
 fn takes_only_the_matching_role_address_and_kind() {
@@ -362,12 +363,7 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
 fn the_successor_counts_what_the_draining_connections_answer() {
     let _serial = one_at_a_time();
     // Without a statistics file or a management listener nothing is counted.
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-handoff-drain-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let counting = format!(
         "stats_file = \"{}\"\n",
         dir.join("stats.json")
@@ -416,7 +412,6 @@ fn the_successor_counts_what_the_draining_connections_answer() {
 
     crate::threads::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -424,12 +419,7 @@ fn the_successor_counts_what_the_draining_connections_answer() {
 /// counted once, the query log IDs run on in one ascending sequence, and the successor saves the
 /// merged totals.
 fn the_statistics_carry_over_to_the_successor() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-handoff-stats-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let stats_file = dir.join("stats.json");
     let path = |file: &std::path::Path| file.display().to_string().replace('\\', "/");
     let files = format!(
@@ -508,19 +498,13 @@ fn the_statistics_carry_over_to_the_successor() {
     stats
         .reconfigure_persist(onetdns_control::PersistOpts::default())
         .unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 /// The successor starts from the upstream statistics the running generation saved, then adds
 /// what it observed after saving them: every forwarded query is counted once.
 fn the_upstream_statistics_carry_over_to_the_successor() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-handoff-upstreams-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let upstream = crate::testing::upstream_answering(OLD_ANSWER);
     let _serial = one_at_a_time();
     let dns = dns_addr();
@@ -591,7 +575,6 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
 
     crate::threads::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Sends one request to the management API and returns the whole response.
@@ -747,12 +730,7 @@ fn ask_dot(
 /// A DoT client resumes on the successor with a ticket the running generation issued, and the
 /// DNSCrypt certificate the successor serves names the same resolver key.
 fn the_keys_clients_hold_carry_over_to_the_successor() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-handoff-keys-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let _serial = one_at_a_time();
     let [dns, dnscrypt, dot] = distinct_addrs();
     let text = format!(
@@ -802,5 +780,4 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
 
     crate::threads::raise(&new.stop);
     new.thread.join().unwrap().expect("the successor failed");
-    let _ = std::fs::remove_dir_all(dir);
 }

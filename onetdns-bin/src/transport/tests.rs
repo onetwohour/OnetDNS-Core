@@ -1,5 +1,6 @@
 use super::*;
 use onetdns_config::Config;
+use onetdns_core::test_scratch::ScratchDir;
 use std::net::{Ipv4Addr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -227,15 +228,7 @@ fn an_address_this_machine_lacks_points_to_the_wildcard() {
 
 #[test]
 fn replacing_the_certificate_file_swaps_the_live_certificate() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-tls-refresh-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("시험용 디렉터리");
+    let dir = ScratchDir::new();
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
     let write = |host: &str| {
@@ -319,20 +312,13 @@ fn replacing_the_certificate_file_swaps_the_live_certificate() {
             .is_empty(),
         "자체 서명으로 도는 동안에는 파일이 근거가 아닙니다"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 /// Reopened from the sockets it exported, after a handoff or when one fails, a DNSCrypt address
 /// answers with the same resolver key, so clients holding its certificate keep working.
 fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-dnscrypt-handover-{}-{}",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let config_path = Some(dir.join(CONFIG_FILE_NAME));
     let addr = crate::testing::tcp_udp_test_listeners().2;
     let cfg = Config {
@@ -366,20 +352,11 @@ fn a_dnscrypt_address_keeps_its_resolver_key_when_reopened_from_its_export() {
         served
     );
     new.close();
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn dnscrypt_provider_identity_survives_reload() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-dnscrypt-identity-{}-{unique}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = ScratchDir::new();
     let config_path = Some(dir.join(CONFIG_FILE_NAME));
     let cfg = Config::default();
 
@@ -391,24 +368,13 @@ fn dnscrypt_provider_identity_survives_reload() {
 
     let restored = load_or_create_dnscrypt_provider(&cfg, &config_path, 86_400).unwrap();
     assert_eq!(restored.provider_public_key(), public_key);
-
-    std::fs::remove_file(key_path).unwrap();
-    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]
 /// Clients cache the target's config, so the key survives a restart, and a damaged key file
 /// stops the listener instead of quietly becoming a new key.
 fn odoh_target_key_survives_reload_and_is_never_replaced() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-odoh-target-{}-{unique}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);
 
     let Err(no_path) = load_or_create_odoh_target(None) else {
@@ -429,23 +395,12 @@ fn odoh_target_key_survives_reload_and_is_never_replaced() {
     };
     assert!(corrupt.contains("corrupted"), "{corrupt}");
     assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "not hex");
-
-    std::fs::remove_file(key_path).unwrap();
-    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]
 /// The gateway key has its own file, so replacing it leaves the ODoH target key alone.
 fn ohttp_gateway_key_survives_reload_and_is_never_replaced() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-ohttp-gateway-{}-{unique}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);
 
     let Err(no_path) = load_or_create_ohttp_gateway(None) else {
@@ -467,21 +422,11 @@ fn ohttp_gateway_key_survives_reload_and_is_never_replaced() {
     };
     assert!(corrupt.contains("corrupted"), "{corrupt}");
     assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "not hex");
-
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn quic_reset_key_follows_the_private_key() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-quic-reset-{}-{unique}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = ScratchDir::new();
     let kept = dir.join("self-signed.pem");
     let cfg = Config {
         tls_self_signed_host: Some("dns.test".into()),
@@ -497,7 +442,6 @@ fn quic_reset_key_follows_the_private_key() {
     let first = token(Some(&kept));
     assert_eq!(token(Some(&kept)), first, "a restart with the same key");
     assert_ne!(token(None), first, "a new private key");
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -519,15 +463,7 @@ fn a_bad_ohttp_key_on_reload_keeps_the_doh_listener() {
 }
 
 fn bad_key_on_reload_keeps_the_doh_listener(key_file: &str, enable: fn(Config) -> Config) {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-oblivious-reload-{}-{unique}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&dir).unwrap();
+    let dir = ScratchDir::new();
     let config_path = dir.join(CONFIG_FILE_NAME);
     let addr = crate::testing::tcp_udp_test_listeners().2;
     let plain = Config {
@@ -561,5 +497,4 @@ fn bad_key_on_reload_keeps_the_doh_listener(key_file: &str, enable: fn(Config) -
     );
 
     generation.close();
-    let _ = std::fs::remove_dir_all(dir);
 }

@@ -1,6 +1,7 @@
 //! What the query log and dnstap record about each answer.
 
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
 /// The same name under an ordinary block rule must get an answer, which shows the silence comes
@@ -208,14 +209,8 @@ fn a_response_the_transport_cut_is_logged_truncated_without_answers() {
 #[test]
 /// dnstap gets the bytes the client got, not the response before the transport cut it.
 fn dnstap_logs_the_response_as_it_went_out() {
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-dnstap-sent-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("tap.fstrm");
-    let _ = std::fs::remove_file(&path);
     let s = server("||cut.test^$dnsrewrite=192.0.2.7\n");
     update_features(&s, |features| {
         features.dnstap = Some(Arc::new(
@@ -242,7 +237,6 @@ fn dnstap_logs_the_response_as_it_went_out() {
         std::thread::sleep(Duration::from_millis(5));
     };
     drop(s);
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         holds(&logged, &wire.buf),
         "dnstap 에 클라이언트가 받은 응답이 없습니다"

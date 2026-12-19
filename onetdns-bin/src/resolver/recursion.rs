@@ -387,17 +387,16 @@ pub(crate) fn spawn_rfc5011(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
 
     #[test]
     fn configured_trust_anchor_loads_synchronously_and_fails_closed() {
+        let dir = ScratchDir::new();
         let root = onetdns_proto::Name::root();
         let signer = onetdns_dnssec::sign::ZoneSigner::generate(root.clone(), [73; 32]);
         let manager =
             onetdns_dnssec::anchor::AnchorManager::bootstrap(root, vec![signer.dnskey()], 0);
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-static-anchor-test-{}.txt",
-            std::process::id()
-        ));
+        let path = dir.join("static-anchor-test.txt");
         std::fs::write(&path, manager.serialize()).expect("write anchor state");
 
         assert_eq!(
@@ -414,17 +413,14 @@ mod tests {
 
         std::fs::write(&path, "damaged anchor state").expect("damage anchor state");
         assert!(load_configured_trust_anchors(&path).is_err());
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn trust_anchor_file_takes_root_ds_and_dnskey_records() {
+        let dir = ScratchDir::new();
         use onetdns_dnssec::{tsig::b64_encode, Ds};
         let root = onetdns_proto::Name::root();
-        let path = std::env::temp_dir().join(format!(
-            "onetdns-record-anchor-test-{}.txt",
-            std::process::id()
-        ));
+        let path = dir.join("record-anchor-test.txt");
         let load = |text: String| {
             std::fs::write(&path, text).expect("write anchor file");
             load_configured_trust_anchors(&path)
@@ -481,7 +477,6 @@ mod tests {
             "쓸 수 있는 키가 없는 파일"
         );
         assert!(load(String::new()).is_err(), "빈 파일");
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]

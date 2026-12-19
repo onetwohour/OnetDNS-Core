@@ -254,6 +254,7 @@ pub(crate) fn apply_zone_mutation_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onetdns_core::test_scratch::ScratchDir;
     use std::sync::{Arc, Mutex};
 
     use onetdns_core::unix_now;
@@ -263,6 +264,7 @@ mod tests {
     #[test]
     /// Otherwise the file and memory would disagree.
     fn failed_zone_persistence_keeps_store_and_ixfr_journal_unchanged() {
+        let dir = ScratchDir::new();
         let old = onetdns_authority::parse_zone(
             "$ORIGIN atomic.test.\n@ IN SOA ns admin 1 300 60 86400 60\n@ IN NS ns\nns IN A 192.0.2.1\n",
             "atomic.test",
@@ -276,11 +278,7 @@ mod tests {
         let zones = onetdns_authority::ZoneStore::from_iter([old]);
         let store = onetdns_core::SnapshotCell::new(Arc::new(zones));
         let journal = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let missing_parent = std::env::temp_dir().join(format!(
-            "onetdns-no-parent-{}-{}",
-            std::process::id(),
-            unix_now()
-        ));
+        let missing_parent = dir.join("no-parent");
         let path = missing_parent.join("atomic.test.zone");
 
         let result = apply_zone_mutation(
@@ -299,6 +297,7 @@ mod tests {
 
     #[test]
     fn a_change_is_not_saved_to_a_file_its_source_could_not_read_back() {
+        let dir = ScratchDir::new();
         use onetdns_proto::{Name, RData, Record};
 
         let mut records = onetdns_authority::parse_records(
@@ -314,8 +313,7 @@ mod tests {
             records.push(Record::new(name, 60, RData::Txt(strings.clone())));
         }
         let zone = onetdns_authority::Zone::from_records(records).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("onetdns-too-big-{}.zone", std::process::id()));
+        let path = dir.join("too-big.zone");
         let error = persist_zone(&path, None, zone, false).err();
         assert!(
             error
@@ -331,12 +329,7 @@ mod tests {
     /// existing file of the same name is not overwritten either: the watcher may not have read it
     /// yet.
     fn zone_mutation_refuses_to_overwrite_an_externally_edited_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-zone-digest-{}-{}",
-            std::process::id(),
-            unix_now()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let path = dir.join("edit.test.zone");
         std::fs::write(
             &path,
@@ -390,19 +383,12 @@ mod tests {
             std::fs::read_to_string(&unseen).unwrap(),
             "not yet loaded\n"
         );
-
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     /// A mark on a zone this server did not sign would vouch for signatures it never made.
     fn a_zone_change_marks_only_a_zone_this_server_signed() {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-signed-mark-{}-{}",
-            std::process::id(),
-            unix_now()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = ScratchDir::new();
         let journal: ZoneJournals = Arc::default();
         for (origin, signed) in [("plain.test", false), ("signed.test", true)] {
             let name = onetdns_proto::Name::from_str(origin).unwrap();
@@ -429,7 +415,6 @@ mod tests {
             let saved = std::fs::read_to_string(&path).unwrap();
             assert_eq!(SourceDigest::of_marked(&saved).1, signed, "{origin}");
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

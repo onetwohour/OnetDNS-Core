@@ -1,6 +1,7 @@
 use super::*;
 use std::net::IpAddr;
 
+use onetdns_core::test_scratch::ScratchDir;
 use onetdns_core::{BlockResponse, ClientInfo, FilterEngine, Transport};
 use onetdns_proto::{Name, RecordType};
 
@@ -140,30 +141,20 @@ impl ParsedListStore for MemoryStore {
 }
 
 struct ListFiles {
-    dir: std::path::PathBuf,
+    dir: ScratchDir,
 }
 
 impl ListFiles {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "onetdns-filter-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self { dir }
+    fn new() -> Self {
+        Self {
+            dir: ScratchDir::new(),
+        }
     }
 
     fn write(&self, name: &str, text: &str) -> std::path::PathBuf {
         let path = self.dir.join(name);
         std::fs::write(&path, text).unwrap();
         path
-    }
-}
-
-impl Drop for ListFiles {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -343,14 +334,14 @@ fn assert_same(actual: EngineParts, expected: EngineParts) {
 /// Each list is parsed on its own and merged; the result must be what one pass over every list
 /// gives, down to which list each rule is credited to.
 fn lists_parsed_one_by_one_match_a_single_pass() {
-    let files = ListFiles::new("merge");
+    let files = ListFiles::new();
     let parts = load_from_files(&files, LIST_B, None);
     assert_same(parts, reference(&files, LIST_B));
 }
 
 #[test]
 fn stored_lists_build_the_same_engine_as_parsing_them() {
-    let files = ListFiles::new("stored");
+    let files = ListFiles::new();
     let mut store = MemoryStore::default();
     let cold = load_from_files(&files, LIST_B, Some(&mut store));
     assert_eq!((store.hits, store.saves), (0, 4));
@@ -364,7 +355,7 @@ fn stored_lists_build_the_same_engine_as_parsing_them() {
 #[test]
 /// Only the changed list is parsed again, and the engine matches a full rebuild.
 fn changing_one_list_reparses_only_that_list() {
-    let files = ListFiles::new("one-changed");
+    let files = ListFiles::new();
     let mut store = MemoryStore::default();
     load_from_files(&files, LIST_B, Some(&mut store));
     assert_eq!((store.hits, store.saves), (0, 4));
@@ -376,7 +367,7 @@ fn changing_one_list_reparses_only_that_list() {
 
 #[test]
 fn comment_changes_keep_the_stored_list() {
-    let files = ListFiles::new("comments");
+    let files = ListFiles::new();
     let mut store = MemoryStore::default();
     load_from_files(&files, LIST_B, Some(&mut store));
     let commented = format!("! Updated: today\n{LIST_B}\n# trailing note\n   \n");
@@ -394,7 +385,7 @@ fn comment_changes_keep_the_stored_list() {
 
 #[test]
 fn the_same_rules_as_block_and_allow_are_stored_apart() {
-    let files = ListFiles::new("allow-flag");
+    let files = ListFiles::new();
     let mut store = MemoryStore::default();
     let path = files.write("same.txt", "||same.example^\n");
     let empty = &[] as &[std::path::PathBuf];
@@ -429,7 +420,7 @@ fn the_same_rules_as_block_and_allow_are_stored_apart() {
 #[test]
 /// The build that stopped it reads those lists from the store instead of parsing them again.
 fn a_stopped_build_fails_and_keeps_the_lists_it_parsed() {
-    let files = ListFiles::new("stopped");
+    let files = ListFiles::new();
     let mut store = MemoryStore::default();
     let lists = [
         files.write("first.txt", "||first.example^\n"),
@@ -476,7 +467,7 @@ fn a_stopped_build_fails_and_keeps_the_lists_it_parsed() {
 #[test]
 /// A damaged entry is not used; the list is parsed again and the entry replaced.
 fn corrupted_stored_list_falls_back_to_parsing() {
-    let files = ListFiles::new("corrupt");
+    let files = ListFiles::new();
     let mut store = MemoryStore::default();
     load_from_files(&files, LIST_B, Some(&mut store));
     for file in store.files.values_mut() {

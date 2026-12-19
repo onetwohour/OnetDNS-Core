@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 use std::fs;
 use std::io::Write;
 
@@ -10,9 +11,7 @@ use crate::raft::{Config, Msg, Output, TEST_MAX_ENTRY_BYTES};
 
 #[test]
 fn stable_state_roundtrip_and_checksum() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     for _ in 0..20 {
@@ -29,14 +28,11 @@ fn stable_state_roundtrip_and_checksum() {
     bytes[20] ^= 1;
     fs::write(&path, bytes).unwrap();
     assert!(RaftNode::new_persistent(1, vec![1], Config::default(), path).is_err());
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn state_and_log_files_are_readable_only_by_the_owner() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-access-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     for _ in 0..20 {
@@ -57,14 +53,11 @@ fn state_and_log_files_are_readable_only_by_the_owner() {
             assert_eq!(mode & 0o777, 0o600, "{}", file.display());
         }
     }
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn boot_session_is_monotonic_and_survives_restart() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-boot-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     let first = node.next_boot_session().unwrap();
@@ -77,14 +70,11 @@ fn boot_session_is_monotonic_and_survives_restart() {
         second > first,
         "재시작 후 세션 카운터는 반드시 증가: {first} -> {second}"
     );
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn commit_only_progress_is_recovered_from_the_leader_after_restart() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-commit-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node =
         RaftNode::new_persistent(1, vec![1, 2], Config::default(), path.clone()).unwrap();
@@ -135,14 +125,11 @@ fn commit_only_progress_is_recovered_from_the_leader_after_restart() {
     let applied = RaftNode::new_persistent(1, vec![1, 2], Config::default(), path.clone()).unwrap();
     assert_eq!(applied.commit_index(), 1);
     assert_eq!(applied.last_applied(), 1);
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn wal_appends_without_rewriting_base() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-wal-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     for _ in 0..20 {
@@ -163,14 +150,11 @@ fn wal_appends_without_rewriting_base() {
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     assert_eq!(restored.last_index(), 3);
     assert_eq!(restored.commit_index(), 3);
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn wal_replays_conflict_truncation() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-conflict-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node =
         RaftNode::new_persistent(1, vec![1, 2, 3], Config::default(), path.clone()).unwrap();
@@ -215,14 +199,11 @@ fn wal_replays_conflict_truncation() {
     );
     restored.mark_applied(1, 1).unwrap();
     assert!(restored.next_committed().is_empty());
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn wal_compacts_when_over_budget() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-compact-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     for _ in 0..20 {
@@ -241,14 +222,11 @@ fn wal_compacts_when_over_budget() {
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     assert_eq!(restored.last_index(), 26);
     assert_eq!(restored.commit_index(), 26);
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn stale_wal_from_interrupted_compaction_is_discarded() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-stale-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     for _ in 0..20 {
@@ -264,15 +242,12 @@ fn stale_wal_from_interrupted_compaction_is_discarded() {
     let restored = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     assert_eq!(restored.last_index(), 3, "베이스가 상위집합이므로 무손실");
     assert_eq!(restored.commit_index(), 3);
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 /// A crash before the sync leaves the last frame short, or its room in the file unwritten.
 fn torn_wal_tail_is_ignored_and_repaired() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-torn-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     for _ in 0..20 {
@@ -304,14 +279,11 @@ fn torn_wal_tail_is_ignored_and_repaired() {
         let after = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
         assert_eq!(after.last_index(), last_index, "잘라 낸 자리에 이어 쓴다");
     }
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn corrupted_wal_frame_before_a_valid_frame_is_rejected() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-wal-corrupt-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node = RaftNode::new_persistent(1, vec![1], Config::default(), path.clone()).unwrap();
     for _ in 0..20 {
@@ -341,7 +313,6 @@ fn corrupted_wal_frame_before_a_valid_frame_is_rejected() {
         Err(error) => error,
     };
     assert!(error.contains("middle Raft WAL frame"), "{error}");
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -400,9 +371,7 @@ fn later_values_are_skipped_unless_marked_must_understand() {
 #[test]
 /// A node reads back only the entries its own limit admits, from the WAL and from the state file.
 fn stored_entries_over_the_limit_are_refused() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-entry-limit-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let start = |max| RaftNode::new_persistent(1, vec![1], Config::new(max), path.clone());
     let mut node = start(64).unwrap();
@@ -416,7 +385,6 @@ fn stored_entries_over_the_limit_are_refused() {
         panic!("WAL 에 남은 긴 항목을 받아들이면 안 됩니다");
     };
     assert!(error.contains("WAL"), "{error}");
-    let _ = fs::remove_dir_all(dir);
 
     let mut node = RaftNode::new(1, vec![1], Config::new(64));
     node.log = Log::stored(vec![LogEntry {
@@ -436,9 +404,7 @@ fn stored_entries_over_the_limit_are_refused() {
 #[test]
 /// A release reads the files an earlier one wrote.
 fn state_and_wal_files_keep_their_format() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-format-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let mut node =
         RaftNode::new_persistent(1, vec![1, 2], Config::default(), path.clone()).unwrap();
@@ -526,16 +492,13 @@ fn state_and_wal_files_keep_their_format() {
     assert_eq!(restored.boot_counter, 9);
     assert_eq!(restored.snapshot, node.snapshot);
     assert_eq!(*restored.log, *node.log);
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 /// Voters edited in each node's config must change one node at a time, or a majority of the old
 /// set and one of the new need not overlap. A change made while the node was stopped counts too.
 fn voters_more_than_one_node_from_the_last_start_are_refused() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-voters-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let start = |peers: &[NodeId]| {
         RaftNode::new_persistent(1, peers.to_vec(), Config::default(), path.clone()).map(drop)
@@ -555,16 +518,13 @@ fn voters_more_than_one_node_from_the_last_start_are_refused() {
     );
     start(&[2]).unwrap();
     start(&[2, 6]).unwrap();
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 /// A state file written before the list existed has none; its node records the voters it starts
 /// with.
 fn a_state_file_without_voters_records_them_on_start() {
-    let dir = std::env::temp_dir().join(format!("onetdns-raft-unlisted-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let path = dir.join("node.state");
     let state = RaftNode::new(1, vec![2], Config::default())
         .encode_state()
@@ -577,7 +537,6 @@ fn a_state_file_without_voters_records_them_on_start() {
         RaftNode::new_persistent(1, vec![2], Config::default(), path).is_err(),
         "처음 시작할 때 투표 노드를 기록하지 않았습니다"
     );
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]

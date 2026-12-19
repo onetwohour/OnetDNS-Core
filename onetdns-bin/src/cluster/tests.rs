@@ -1,4 +1,5 @@
 use super::*;
+use onetdns_core::test_scratch::ScratchDir;
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
@@ -166,8 +167,9 @@ fn an_entry_whose_state_the_snapshot_cannot_hold_is_refused() {
 #[test]
 /// One that fills the config file and deletes every other shared key is as long as a change gets.
 fn the_longest_change_that_applies_fits_in_an_entry() {
+    let dir = ScratchDir::new();
     use onetdns_core::json::Json;
-    let (file_path, context) = applying_to_file("raft-longest", "");
+    let (_, context) = applying_to_file(&dir, "");
     let change = |rule_len: usize| {
         let mut patch: Vec<_> = onetdns_config::KEYS
             .iter()
@@ -197,7 +199,6 @@ fn the_longest_change_that_applies_fits_in_an_entry() {
         decode_raft_command_patch(&raft_command(Json::Obj(too_many))).is_err(),
         "공유 키보다 많은 키를 댄 항목을 받아들였습니다"
     );
-    std::fs::remove_file(file_path).unwrap();
 }
 
 /// Mixes table arrays and per-node settings; shared by the replication tests.
@@ -318,8 +319,9 @@ fn a_long_array_of_short_values_replicates() {
 /// A key that is not a setting name could end its line in the config file and set a per-node
 /// setting on every node.
 fn only_shared_setting_names_replicate() {
+    let dir = ScratchDir::new();
     use onetdns_core::json::Json;
-    let (file_path, context) = applying_to_file("raft-names", "blocked_response_ttl = 10\n");
+    let (_, context) = applying_to_file(&dir, "blocked_response_ttl = 10\n");
     let listen = Json::Arr(vec![Json::Str("127.0.0.1:5353".to_string())]);
     for key in ["cache_size = 1\nlisten", "Cache_Size", "no_such_setting"] {
         let entry = raft_command(Json::Obj(vec![(key.to_string(), listen.clone())]));
@@ -331,7 +333,6 @@ fn only_shared_setting_names_replicate() {
             "{key:?}"
         );
     }
-    std::fs::remove_file(file_path).unwrap();
 }
 
 #[test]
@@ -438,11 +439,8 @@ fn cluster_proposal_needs_a_patch_object_with_entries() {
 
 #[test]
 fn raft_config_patch_uses_hot_apply_without_restart() {
-    let file_path = std::env::temp_dir().join(format!(
-        "onetdns-raft-hot-{}-{}.toml",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
+    let dir = ScratchDir::new();
+    let file_path = dir.join("raft-hot.toml");
     std::fs::write(&file_path, "blocked_response_ttl = 10\n").unwrap();
     let path = Some(file_path.clone());
     let previous = Arc::new(Mutex::new(None));
@@ -481,17 +479,17 @@ fn raft_config_patch_uses_hot_apply_without_restart() {
         std::fs::read_to_string(&file_path).unwrap(),
         "blocked_response_ttl = 11\n"
     );
-    std::fs::remove_file(file_path).unwrap();
 }
 
 #[test]
 /// Refusing a committed entry would stop Raft on this node, and every restart would stop at the
 /// same entry.
 fn a_committed_change_this_node_cannot_run_is_saved() {
+    let dir = ScratchDir::new();
     let name = format!("{}-{}", std::process::id(), onetdns_core::unix_now());
-    let file_path = std::env::temp_dir().join(format!("onetdns-raft-unrunnable-{name}.toml"));
+    let file_path = dir.join(format!("raft-unrunnable-{name}.toml"));
     // This node's own anchor file is gone, which fails the runtime check for any change.
-    let anchor = std::env::temp_dir().join(format!("onetdns-raft-no-anchor-{name}.txt"));
+    let anchor = dir.join(format!("raft-no-anchor-{name}.txt"));
     let original = format!("dnssec_anchor_file = '{}'\n", anchor.display());
     std::fs::write(&file_path, &original).unwrap();
     let applied = Arc::new(Mutex::new(None));
@@ -509,7 +507,6 @@ fn a_committed_change_this_node_cannot_run_is_saved() {
 
     let result = context.apply_command(br#"{"patch":{"blocked_response_ttl":11}}"#);
     let text = std::fs::read_to_string(&file_path).unwrap();
-    std::fs::remove_file(&file_path).unwrap();
     assert!(
         result.is_ok(),
         "실행하지 못하는 항목도 받아들여야 합니다: {result:?}"
@@ -536,11 +533,8 @@ fn a_committed_change_this_node_cannot_run_is_saved() {
 /// The leader judged the agreed values with its own settings; this node's settings can make them
 /// invalid here, which must not refuse them either.
 fn a_committed_change_that_does_not_fit_this_node_is_saved() {
-    let file_path = std::env::temp_dir().join(format!(
-        "onetdns-raft-misfit-{}-{}.toml",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
+    let dir = ScratchDir::new();
+    let file_path = dir.join("raft-misfit.toml");
     // The agreed upstream below is this node's own listener.
     std::fs::write(&file_path, "listen = [\"127.0.0.1:53\"]\n").unwrap();
     let applied = Arc::new(Mutex::new(None));
@@ -557,7 +551,6 @@ fn a_committed_change_that_does_not_fit_this_node_is_saved() {
 
     let result = context.apply_command(br#"{"patch":{"upstreams":["127.0.0.1"]}}"#);
     let text = std::fs::read_to_string(&file_path).unwrap();
-    std::fs::remove_file(&file_path).unwrap();
     assert!(
         result.is_ok(),
         "맞지 않는 항목도 받아들여야 합니다: {result:?}"
@@ -581,11 +574,8 @@ fn a_committed_change_that_does_not_fit_this_node_is_saved() {
 /// The file still goes back to what the cluster agreed on, and the client hears that the change it
 /// asked for keeps serving here.
 fn a_revert_this_node_cannot_run_is_saved_and_reported() {
-    let file_path = std::env::temp_dir().join(format!(
-        "onetdns-raft-revert-unrunnable-{}-{}.toml",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
+    let dir = ScratchDir::new();
+    let file_path = dir.join("raft-revert-unrunnable.toml");
     std::fs::write(&file_path, "blocked_response_ttl = 20\n").unwrap();
     let context = RaftApplyContext::new(
         Some(file_path.clone()),
@@ -600,7 +590,6 @@ fn a_revert_this_node_cannot_run_is_saved_and_reported() {
 
     let result = context.revert_request("blocked_response_ttl = 10\n", None, None);
     let text = std::fs::read_to_string(&file_path).unwrap();
-    std::fs::remove_file(&file_path).unwrap();
     let error = result.expect_err("실행하지 못한 되돌림을 알려야 합니다");
     assert!(error.contains("keeps serving here"), "{error}");
     assert_eq!(text, "blocked_response_ttl = 10\n");
@@ -608,12 +597,9 @@ fn a_revert_this_node_cannot_run_is_saved_and_reported() {
 
 #[test]
 fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
+    let dir = ScratchDir::new();
     use onetdns_core::json::Json;
-    let file_path = std::env::temp_dir().join(format!(
-        "onetdns-raft-check-{}-{}.toml",
-        std::process::id(),
-        onetdns_core::unix_now()
-    ));
+    let file_path = dir.join("raft-check.toml");
     std::fs::write(&file_path, "blocked_response_ttl = 10\n").unwrap();
     let hot_apply: HotConfigApply = Arc::new(|_, _| panic!("a check applies nothing"));
     let context = |path, state| {
@@ -688,19 +674,12 @@ fn an_entry_that_would_not_apply_here_is_refused_before_it_is_proposed() {
         .config_after(rules_entry(&rule).as_bytes())
         .unwrap_err();
     assert!(error.contains("size limit"), "{error}");
-    std::fs::remove_file(file_path).unwrap();
 }
 
 #[test]
 fn raft_generation_switch_cannot_lose_a_concurrent_restart_change() {
-    let file_path = std::env::temp_dir().join(format!(
-        "onetdns-raft-generation-{}-{}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = ScratchDir::new();
+    let file_path = dir.join("raft-generation.toml");
     const INITIAL: &str = "cache_size = 4096\n";
     std::fs::write(&file_path, INITIAL).unwrap();
     let old_reload = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -740,7 +719,6 @@ fn raft_generation_switch_cannot_lose_a_concurrent_restart_change() {
         std::fs::read_to_string(&file_path).unwrap(),
         "cache_size = 8192\n"
     );
-    std::fs::remove_file(file_path).unwrap();
 }
 
 #[test]
@@ -748,18 +726,12 @@ fn raft_generation_switch_cannot_lose_a_concurrent_restart_change() {
 /// meanwhile stays, and a key both touched goes back to the cluster's value, or this node's file
 /// would no longer hold what the cluster agreed on.
 fn a_revert_undoes_only_the_request() {
+    let dir = ScratchDir::new();
     const BEFORE: &str = "workers = 2\ncache_size = 4096\nblocked_response_ttl = 10\nmin_ttl = 5\n";
     const AFTER: &str = "workers = 4\ncache_size = 4096\nblocked_response_ttl = 20\nmin_ttl = 6\nlist_refresh_secs = 7200\n";
     // Written by another writer once the request was done; only `after` tells it from the request.
     const OTHER: &str = "max_ttl = 100\n";
-    let file_path = std::env::temp_dir().join(format!(
-        "onetdns-raft-revert-{}-{}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let file_path = dir.join("raft-revert.toml");
     let hot_apply: HotConfigApply = Arc::new(|_, changed| Ok((true, changed.to_vec())));
     for after in [Some(AFTER), None] {
         std::fs::write(&file_path, format!("{AFTER}{OTHER}")).unwrap();
@@ -806,7 +778,6 @@ fn a_revert_undoes_only_the_request() {
         }
         assert!(previous.lock().unwrap().is_none());
     }
-    std::fs::remove_file(file_path).unwrap();
 }
 
 #[test]
@@ -814,8 +785,9 @@ fn a_revert_undoes_only_the_request() {
 /// for the apply thread to end. An entry or a snapshot waiting for that lock must give up, or
 /// neither would ever go on.
 fn an_apply_waiting_for_the_config_lock_gives_up_when_raft_stops() {
+    let dir = ScratchDir::new();
     const INITIAL: &str = "cache_size = 4096\n";
-    let (file_path, context) = applying_to_file("raft-stop", INITIAL);
+    let (file_path, context) = applying_to_file(&dir, INITIAL);
     let mut agreed = RaftConfigSnapshot::default();
     agreed.merge(decode_raft_command_patch(br#"{"patch":{"cache_size":2048}}"#).unwrap());
     let snapshot = agreed.encode().unwrap();
@@ -842,17 +814,17 @@ fn an_apply_waiting_for_the_config_lock_gives_up_when_raft_stops() {
     assert_eq!(install.join().unwrap(), Err(ApplyError::Stopping));
     assert_eq!(std::fs::read_to_string(&file_path).unwrap(), INITIAL);
     assert!(context.state.lock().unwrap().values.is_empty());
-    std::fs::remove_file(file_path).unwrap();
 }
 
 #[test]
 /// The same on a running node: stopping it while holding the config write lock, with a committed
 /// entry waiting for that lock, must end.
 fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
+    let dir = ScratchDir::new();
     use onetdns_core::json::Json;
     const INITIAL: &str = "cache_size = 4096\n";
     const SECRET: &[u8] = &[7; 32];
-    let (file_path, context) = applying_to_file("raft-node-stop", INITIAL);
+    let (file_path, context) = applying_to_file(&dir, INITIAL);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let identity = RaftRuntimeIdentity {
         node_id: 1,
@@ -923,7 +895,6 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
         "적용하지 않은 항목을 성공으로 알렸습니다"
     );
     assert_eq!(std::fs::read_to_string(&file_path).unwrap(), INITIAL);
-    std::fs::remove_file(file_path).unwrap();
 }
 
 #[test]
@@ -931,15 +902,7 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
 /// changed identity replaces the node, and a config without Raft stops it.
 fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
     // The node keeps its state and log beside the config file.
-    let dir = std::env::temp_dir().join(format!(
-        "onetdns-raft-kept-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = ScratchDir::new();
     let file_path = dir.join("onetdns.toml");
     let config = |raft: bool, secret: &str| {
         Config::from_toml_str(&format!(
@@ -1017,19 +980,11 @@ fn a_new_generation_keeps_the_running_node_unless_its_identity_changes() {
         running().is_none(),
         "Raft 를 끈 설정에서는 노드를 멈춰야 합니다"
     );
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A config file holding `text`, and a context that applies entries to it.
-fn applying_to_file(name: &str, text: &str) -> (PathBuf, Arc<RaftApplyContext>) {
-    let file_path = std::env::temp_dir().join(format!(
-        "onetdns-{name}-{}-{}.toml",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+fn applying_to_file(dir: &std::path::Path, text: &str) -> (PathBuf, Arc<RaftApplyContext>) {
+    let file_path = dir.join("OnetDNS.toml");
     std::fs::write(&file_path, text).unwrap();
     let context = Arc::new(RaftApplyContext::new(
         Some(file_path.clone()),
