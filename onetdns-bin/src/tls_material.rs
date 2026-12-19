@@ -319,22 +319,8 @@ pub(crate) fn tls_configure(
     use std::path::PathBuf;
     let j = onetdns_core::json::parse(body)
         .map_err(|e| format!("Could not parse the JSON request body: {e}"))?;
-    let onetdns_core::json::Json::Obj(fields) = &j else {
+    if !matches!(j, onetdns_core::json::Json::Obj(_)) {
         return Err("The TLS settings request must be a JSON object".into());
-    };
-    const TLS_FIELDS: [&str; 4] = ["certificate_chain", "private_key", "cert_path", "key_path"];
-    if fields
-        .iter()
-        .any(|(key, _)| !TLS_FIELDS.contains(&key.as_str()))
-        || TLS_FIELDS.iter().any(|key| {
-            fields
-                .iter()
-                .filter(|(candidate, _)| candidate == key)
-                .count()
-                > 1
-        })
-    {
-        return Err("The TLS settings request has an unsupported or duplicate field".into());
     }
     let getstr = |k: &str| {
         j.get(k)

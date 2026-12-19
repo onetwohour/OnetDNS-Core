@@ -1210,7 +1210,7 @@ fn acme_challenge_answers_any_host_but_other_paths_do_not() {
 #[test]
 fn a_signed_profile_reaches_the_client_byte_for_byte() {
     let st = test_state("adm", "ro");
-    let body = "{\"protocol\":\"doh\",\"sign\":true}";
+    let body = "{\"protocol\":\"doh\",\"hostname\":\"signed.example\"}";
     let request = format!(
         "POST /v1/client-setup/apple-profile HTTP/1.1\r\nHost: localhost\r\n\
              Authorization: Bearer adm\r\nContent-Type: application/json\r\n\

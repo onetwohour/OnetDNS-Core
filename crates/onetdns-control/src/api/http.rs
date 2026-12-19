@@ -14,7 +14,7 @@ use super::caller::{control_caller, Caller, HostRejection};
 use super::controls::FilterApply;
 use super::failures::record_control_error;
 use super::login::{handle_auth, handle_login, handle_logout, handle_setup};
-use super::route::route;
+use super::route::{refuse_unlisted_field, route};
 use super::serve::{ConnectionEnd, CONTROL_WRITE_TIMEOUT_SECS};
 use super::websocket::{handle_dashboard_websocket, Handshake};
 use super::AppState;
@@ -491,7 +491,14 @@ impl Request {
             body,
         } = self;
         let auth = head.authorization();
-        match (head.method.as_str(), head.path()) {
+        let (method, path) = (head.method.as_str(), head.path());
+        // Setup and sign-in come before any session, so `route` never sees their bodies.
+        if matches!((method, path), ("POST", "/v1/setup" | "/v1/login")) {
+            if let Some((status, ctype, text)) = refuse_unlisted_field(method, path, body) {
+                return write_simple(stream, status, ctype, "", text.as_bytes());
+            }
+        }
+        match (method, path) {
             ("POST", "/v1/setup") => handle_setup(stream, body, caller, st),
             ("POST", "/v1/login") => handle_login(stream, body, caller, st),
             ("POST", "/v1/logout") => handle_logout(stream, sessions, caller, st),

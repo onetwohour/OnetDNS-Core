@@ -169,7 +169,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
         }),
         client_stamps: Box::new(|_| Ok("{\"stamps\":[]}".to_string())),
         client_apple_profile: Box::new(|body| {
-            if body.contains("\"sign\":true") {
+            if body.contains("signed.example") {
                 Ok(vec![0x30, 0x80, 0xff, 0x00])
             } else if body.contains("\"doh\"") {
                 Ok(b"<plist version=\"1.0\"></plist>".to_vec())

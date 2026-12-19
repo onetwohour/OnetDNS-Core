@@ -9,7 +9,7 @@ use super::audit::{audit_actor, bearer_actor, AuditContext};
 use super::caller::Caller;
 use super::controls::{ChangeError, Controls, ListCounts};
 use super::login::{auth_status_body, refusal_answer};
-use super::openapi::openapi_json;
+use super::openapi::{openapi_json, unlisted_field};
 use super::stats::{
     metrics_only_json, metrics_text, recent_json, stats_history_json, stats_json, top_json,
 };
@@ -235,8 +235,10 @@ pub(super) fn route(
     let _mutation_guard = requires_control_mutation_lock(method, path)
         .then(|| control_mutation_lock().lock_recover());
 
-    // A signed profile is DER, the one body that is not text.
-    let out = if (method, path) == ("POST", "/v1/client-setup/apple-profile") {
+    let out = if let Some((status, ctype, text)) = refuse_unlisted_field(method, path, body) {
+        (status, ctype, text.into_bytes())
+    } else if (method, path) == ("POST", "/v1/client-setup/apple-profile") {
+        // A signed profile is DER, the one body that is not text.
         match (st.controls.client_apple_profile)(body) {
             Ok(profile) => ("200 OK", "application/x-apple-aspen-config", profile),
             Err(error) => {
@@ -679,6 +681,15 @@ pub(super) fn result_resp(r: Result<String, String>) -> ApiResponse {
     answer(r, "400 Bad Request")
 }
 
+/// Refuses a JSON body holding a field its endpoint does not list: whoever sent it expects
+/// something this version does not do.
+pub(super) fn refuse_unlisted_field(method: &str, path: &str, body: &str) -> Option<ApiResponse> {
+    let field = unlisted_field(method, path, body)?;
+    Some(result_resp(Err(format!(
+        "`{field}` is not a field of this request"
+    ))))
+}
+
 /// For a request naming something that may not exist; failures are 404.
 fn lookup_resp(r: Result<String, String>) -> ApiResponse {
     answer(r, "404 Not Found")
@@ -742,15 +753,8 @@ fn update_version(body: &str) -> Result<String, String> {
 fn upstream_field(body: &str) -> Result<String, String> {
     let json =
         json::parse(body).map_err(|error| format!("Could not parse JSON request body: {error}"))?;
-    let json::Json::Obj(fields) = json else {
-        return Err("Upstream DNS request must be an object with a single addr string".into());
-    };
-    if fields.len() != 1 || fields[0].0 != "addr" {
-        return Err("Upstream DNS request must contain only an addr string".into());
-    }
-    fields[0]
-        .1
-        .as_str()
+    json.get("addr")
+        .and_then(json::Json::as_str)
         .map(str::trim)
         .filter(|addr| !addr.is_empty())
         .map(String::from)

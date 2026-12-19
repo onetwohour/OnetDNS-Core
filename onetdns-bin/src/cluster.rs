@@ -874,24 +874,17 @@ fn raft_snapshot_take_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> 
     ))
 }
 
-/// Fails on any other envelope.
+/// The patch of a `/v1/cluster/propose` body, whose other fields the router has refused.
 pub(crate) fn parse_cluster_proposal(body: &str) -> Result<onetdns_core::json::Json, String> {
     let json = onetdns_core::json::parse(body)
         .map_err(|error| format!("Could not parse the JSON request body: {error}"))?;
-    let onetdns_core::json::Json::Obj(fields) = json else {
-        return Err("A Raft configuration change must contain exactly one patch object".into());
-    };
-    if fields.len() != 1 || fields[0].0 != "patch" {
-        return Err("A Raft configuration change must contain exactly one patch object".into());
-    }
-    let patch = fields[0].1.clone();
-    let onetdns_core::json::Json::Obj(entries) = &patch else {
-        return Err("The patch in a Raft configuration change must be an object".into());
+    let Some(patch @ onetdns_core::json::Json::Obj(entries)) = json.get("patch") else {
+        return Err("A Raft configuration change must contain a patch object".into());
     };
     if entries.is_empty() || entries.len() > MAX_RAFT_KEYS {
         return Err("A Raft configuration change has too many or too few entries".into());
     }
-    Ok(patch)
+    Ok(patch.clone())
 }
 
 /// A change names each shared setting at most once: JSON refuses a repeated key and the scope

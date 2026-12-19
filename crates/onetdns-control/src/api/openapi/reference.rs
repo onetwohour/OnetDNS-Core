@@ -6,7 +6,7 @@
 
 use onetdns_core::json::{self, Json};
 
-use super::openapi_json;
+use super::{fields, openapi_json};
 use crate::api::Role;
 
 const BEGIN: &str = "<!-- endpoints:begin -->";
@@ -20,14 +20,6 @@ struct Operation<'a> {
     /// Path template.
     path: &'a str,
     spec: &'a Json,
-}
-
-/// Object fields in written order; empty when missing or not an object.
-fn fields(value: Option<&Json>) -> &[(String, Json)] {
-    match value {
-        Some(Json::Obj(fields)) => fields,
-        _ => &[],
-    }
 }
 
 /// Empty when missing or not an array.
@@ -186,9 +178,6 @@ fn render_body(out: &mut String, body: &Json) {
                 ));
             }
             out.push('\n');
-            if matches!(schema.get("additionalProperties"), Some(Json::Bool(false))) {
-                out.push_str("Other fields are rejected.\n\n");
-            }
         }
         if let Some(example) = schema.get("example") {
             out.push_str(&format!(

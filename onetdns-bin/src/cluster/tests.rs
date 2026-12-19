@@ -418,15 +418,14 @@ fn cluster_status_shows_the_node_public_key_and_peer_entry() {
 }
 
 #[test]
-fn cluster_proposal_accepts_only_the_current_patch_envelope() {
+fn cluster_proposal_needs_a_patch_object_with_entries() {
     let patch = parse_cluster_proposal(r#" { "patch" : { "cache_size" : 4.096e3 } } "#).unwrap();
     assert_eq!(raft_command(patch), br#"{"patch":{"cache_size":4096}}"#);
     for invalid in [
         r#"{"cache_size":4096}"#,
-        r#"{"op":"config_set","patch":{"cache_size":4096}}"#,
         r#"{"patch":{}}"#,
-        r#"{"patch":[],"extra":true}"#,
-        r#"{"patch":{"cache_size":4096},"extra":true}"#,
+        r#"{"patch":[]}"#,
+        "[]",
     ] {
         assert!(parse_cluster_proposal(invalid).is_err(), "{invalid}");
     }
