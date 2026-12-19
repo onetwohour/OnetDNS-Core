@@ -77,11 +77,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
                         .collect::<Vec<_>>()
                         .join(",")
                 };
-                format!(
-                    "{{\"version\":1,\"block\":[{}],\"allow\":[{}]}}",
-                    arr(&g.0),
-                    arr(&g.1)
-                )
+                format!("{{\"block\":[{}],\"allow\":[{}]}}", arr(&g.0), arr(&g.1))
             })
         },
         import: Box::new(move |body: &str| {

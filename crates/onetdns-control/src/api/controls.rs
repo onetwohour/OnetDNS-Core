@@ -308,7 +308,7 @@ impl Controls {
             allow_add: Box::new(move |_| counts()),
             service_set: Box::new(move |_, _, _| counts()),
             safesearch_set: Box::new(|_| Ok(())),
-            export: Box::new(|| "{\"version\":1}".to_string()),
+            export: Box::new(|| "{}".to_string()),
             import: Box::new(move |_| counts()),
             config_validate: Box::new(|_| Ok(())),
             config_diff: Box::new(|_| {

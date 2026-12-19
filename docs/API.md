@@ -460,7 +460,7 @@ Block and allow rules, blocklist subscriptions, blocked services, safe search, r
 
 | Status | Response |
 |---|---|
-| 200 | `{version,block,allow,services,refused_domains,safe_search}` |
+| 200 | `{block,allow,services,refused_domains,safe_search}` |
 
 #### `POST /v1/reload`
 

@@ -133,7 +133,7 @@ impl ControlDeps {
                 .join(",")
         };
         format!(
-            "{{\"version\":1,\"block\":[{}],\"allow\":[{}],\"services\":[{}],\"refused_domains\":[{}],\"safe_search\":{}}}",
+            "{{\"block\":[{}],\"allow\":[{}],\"services\":[{}],\"refused_domains\":[{}],\"safe_search\":{}}}",
             arr(&b),
             arr(&a),
             arr(&svcs),
@@ -482,7 +482,8 @@ impl ControlDeps {
     }
 }
 
-/// Refuses any format other than the current one.
+/// Keys this version does not know are skipped, so a backup from a later release restores what
+/// this one holds.
 fn parse_control_backup(
     body: &str,
 ) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<String>, bool), String> {
@@ -490,21 +491,8 @@ fn parse_control_backup(
 
     let root = onetdns_core::json::parse(body)
         .map_err(|error| format!("Could not parse the backup JSON: {error}"))?;
-    let Json::Obj(fields) = &root else {
+    if !matches!(root, Json::Obj(_)) {
         return Err("The top-level value of the backup JSON must be an object".to_string());
-    };
-    if fields.len() != 6
-        || fields.iter().any(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "version" | "block" | "allow" | "services" | "refused_domains" | "safe_search"
-            )
-        })
-    {
-        return Err("The backup JSON fields do not match the current format".to_string());
-    }
-    if root.get("version").and_then(Json::as_u64) != Some(1) {
-        return Err("The backup JSON version must be 1, the current format".to_string());
     }
     let strings = |key: &str| -> Result<Vec<String>, String> {
         root.get(key)
@@ -536,18 +524,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn control_backup_accepts_only_the_complete_current_format() {
-        let current = r#"{"version":1,"block":["ads.example"],"allow":[],"services":["youtube"],"refused_domains":["internal.example"],"safe_search":true}"#;
+    fn control_backup_reads_the_fields_it_knows() {
+        let current = r#"{"block":["ads.example"],"allow":[],"services":["youtube"],"refused_domains":["internal.example"],"safe_search":true}"#;
         let parsed = parse_control_backup(current).unwrap();
         assert_eq!(parsed.0, ["ads.example"]);
         assert!(parsed.1.is_empty());
         assert_eq!(parsed.2, ["youtube"]);
         assert_eq!(parsed.3, ["internal.example"]);
         assert!(parsed.4);
+        for later in [
+            current.replacen('{', r#"{"version":1,"#, 1),
+            current.replacen('}', r#","rewrites":[{"domain":"a.example"}]}"#, 1),
+        ] {
+            assert_eq!(parse_control_backup(&later), Ok(parsed.clone()), "{later}");
+        }
 
-        assert!(
-            parse_control_backup(&current.replacen("\"version\":1", "\"version\":2", 1)).is_err()
-        );
+        assert!(parse_control_backup("[]").is_err());
         assert!(parse_control_backup(&current.replacen(",\"allow\":[]", "", 1)).is_err());
         assert!(parse_control_backup(&current.replacen(
             ",\"refused_domains\":[\"internal.example\"]",
@@ -561,6 +553,5 @@ mod tests {
             1
         ))
         .is_err());
-        assert!(parse_control_backup(&current.replacen("}", ",\"extra\":0}", 1)).is_err());
     }
 }
