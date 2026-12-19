@@ -721,6 +721,7 @@ impl Generation {
         let controls = control_api::build(self.control_deps(shared, parts, &hot_appliers));
         let state = shared.control_state(
             &self.cfg,
+            self.config_path.as_deref(),
             parts.stats.clone(),
             controls,
             self.readiness.clone(),

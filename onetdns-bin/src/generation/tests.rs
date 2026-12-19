@@ -552,6 +552,38 @@ fn a_generation_that_ends_frees_what_it_built() {
 }
 
 #[test]
+/// The audit log is how an operator finds who changed what; a restart or an update must not erase
+/// it. Each generation gets its own shared state, as a new process would.
+fn the_audit_log_survives_a_restart() {
+    let dir = ScratchDir::new();
+    let path = dir.join("OnetDNS.toml");
+    let control = tcp_udp_test_listeners().2;
+    let text = format!(
+        "listen = [\"{}\"]\nworkers = 1\ncontrol_listen = \"{control}\"\n\
+         control_token = \"hot-apply-test-token-0123456789\"\n",
+        tcp_udp_test_listeners().2
+    );
+    std::fs::write(&path, &text).unwrap();
+    let start = || {
+        let cfg = Config::from_toml_str(&text).unwrap();
+        Running::serving(cfg, None, Some(path.clone()), ServeShared::default())
+    };
+
+    let first = start();
+    let refused = control_request(control, "POST", "/v1/config/apply", "no_such_key = 1\n");
+    assert!(!refused.starts_with("HTTP/1.1 200"), "{refused}");
+    first.stop().unwrap();
+
+    let second = start();
+    let audit = control_request(control, "GET", "/v1/audit", "");
+    second.stop().unwrap();
+    assert!(
+        audit.contains("\"path\":\"/v1/config/apply\""),
+        "다시 시작한 뒤에도 그 전의 변경 요청이 감사 로그에 남아야 합니다: {audit}"
+    );
+}
+
+#[test]
 /// Opening an extra listen address succeeds, then moving the control address to a busy port
 /// fails. A leftover new address would answer for a config not in the file; the original
 /// address must keep answering with the old blocking rules.

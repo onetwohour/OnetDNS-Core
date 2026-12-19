@@ -1,6 +1,9 @@
 //! The audit log of control requests: who did what, and what was denied.
 
+mod disk;
+
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use onetdns_core::{json, unix_now_ms, MutexExt};
@@ -112,6 +115,23 @@ struct AuditEntry {
     status: u16,
 }
 
+impl AuditEntry {
+    fn json(&self) -> String {
+        format!(
+            "{{\"ts_ms\":{},\"actor\":{},\"role\":{},\"method\":{},\"action\":{},\"path\":{},\"peer\":{},\"detail\":{},\"status\":{}}}",
+            self.ts_ms,
+            json::escape(&self.actor),
+            json::escape(self.role),
+            json::escape(&self.method),
+            json::escape(self.action),
+            json::escape(&self.path),
+            json::escape(&self.peer),
+            json::escape(&self.detail),
+            self.status
+        )
+    }
+}
+
 pub(super) struct AuditContext<'a> {
     pub(super) role: &'static str,
     pub(super) actor: &'a str,
@@ -124,15 +144,32 @@ pub(super) struct AuditContext<'a> {
 #[derive(Clone)]
 /// Recent audit entries in a fixed-size ring buffer.
 pub struct AuditLog {
-    inner: Arc<Mutex<VecDeque<AuditEntry>>>,
+    inner: Arc<Mutex<Ring>>,
     cap: usize,
+}
+
+struct Ring {
+    entries: VecDeque<AuditEntry>,
+    /// `None` keeps the entries in memory only.
+    file: Option<disk::AuditFile>,
 }
 
 impl AuditLog {
     pub fn new(cap: usize) -> Self {
+        Self::with(cap.max(1), VecDeque::new(), None)
+    }
+
+    /// Starts from the entries kept at `path` and keeps every new one there too.
+    pub fn open(path: &Path, cap: usize) -> Self {
+        let cap = cap.max(1);
+        let (entries, file) = disk::AuditFile::open(path, cap);
+        Self::with(cap, entries, Some(file))
+    }
+
+    fn with(cap: usize, entries: VecDeque<AuditEntry>, file: Option<disk::AuditFile>) -> Self {
         AuditLog {
-            inner: Arc::new(Mutex::new(VecDeque::new())),
-            cap: cap.max(1),
+            inner: Arc::new(Mutex::new(Ring { entries, file })),
+            cap,
         }
     }
     pub(super) fn record_actor(
@@ -171,11 +208,7 @@ impl AuditLog {
             peer,
             status,
         } = context;
-        let mut q = self.inner.lock_recover();
-        if q.len() >= self.cap {
-            q.pop_front();
-        }
-        q.push_back(AuditEntry {
+        let entry = AuditEntry {
             ts_ms: unix_now_ms(),
             actor: actor.to_string(),
             role,
@@ -185,8 +218,16 @@ impl AuditLog {
             peer: peer.to_string(),
             detail: detail.clone(),
             status,
-        });
-        drop(q);
+        };
+        let mut ring = self.inner.lock_recover();
+        if let Some(file) = &mut ring.file {
+            file.append(&entry, self.cap);
+        }
+        if ring.entries.len() >= self.cap {
+            ring.entries.pop_front();
+        }
+        ring.entries.push_back(entry);
+        drop(ring);
 
         // Diagnostic POSTs change nothing. Logging them as changes would add hundreds of lines per
         // investigation and bury the real changes; the audit log above already has them.
@@ -238,24 +279,8 @@ impl AuditLog {
         }
     }
     pub(super) fn json(&self) -> String {
-        let q = self.inner.lock_recover();
-        let items: Vec<String> = q
-            .iter()
-            .map(|e| {
-                format!(
-                    "{{\"ts_ms\":{},\"actor\":{},\"role\":{},\"method\":{},\"action\":{},\"path\":{},\"peer\":{},\"detail\":{},\"status\":{}}}",
-                    e.ts_ms,
-                    json::escape(&e.actor),
-                    json::escape(e.role),
-                    json::escape(&e.method),
-                    json::escape(e.action),
-                    json::escape(&e.path),
-                    json::escape(&e.peer),
-                    json::escape(&e.detail),
-                    e.status
-                )
-            })
-            .collect();
+        let ring = self.inner.lock_recover();
+        let items: Vec<String> = ring.entries.iter().map(AuditEntry::json).collect();
         format!("{{\"entries\":[{}]}}", items.join(","))
     }
 }

@@ -2,7 +2,7 @@
 //! and tokens they accept, and handing a listener to the next generation.
 
 use std::net::{SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use onetdns_config::Config;
@@ -30,6 +30,16 @@ fn reuse_control_listener(
     same.then(|| slot.take()).flatten()
 }
 
+/// Beside the config file, so a restart or an update keeps the entries; in memory only without
+/// one.
+fn audit_log(config_path: Option<&Path>) -> onetdns_control::AuditLog {
+    const ENTRIES: usize = 1000;
+    match config_path.and_then(Path::parent) {
+        Some(dir) => onetdns_control::AuditLog::open(&dir.join("audit.jsonl"), ENTRIES),
+        None => onetdns_control::AuditLog::new(ENTRIES),
+    }
+}
+
 /// Bumped per generation; a different generation starts a new control listener.
 static CONTROL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -39,6 +49,7 @@ impl ServeShared {
     pub(super) fn control_state(
         &self,
         cfg: &Config,
+        config_path: Option<&Path>,
         stats: onetdns_control::Stats,
         controls: onetdns_control::Controls,
         readiness: Arc<std::sync::atomic::AtomicBool>,
@@ -55,7 +66,7 @@ impl ServeShared {
         let audit = self
             .audit
             .lock_recover()
-            .get_or_insert_with(|| onetdns_control::AuditLog::new(1000))
+            .get_or_insert_with(|| audit_log(config_path))
             .clone();
         Ok(onetdns_control::AppState {
             stats,
