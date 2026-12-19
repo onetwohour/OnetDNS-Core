@@ -23,8 +23,11 @@ pub(crate) const MAX_ENCRYPTED_TCP_CONNECTIONS: usize = 512;
 /// Shared by every encrypted TCP transport.
 pub(crate) const MAX_ENCRYPTED_TCP_CONNECTIONS_PER_IP: usize = 64;
 
-/// Set explicitly so a connection does not reserve the OS default stack.
-pub(crate) const CONNECTION_THREAD_STACK_BYTES: usize = 512 * 1024;
+/// Set explicitly so a connection does not reserve the OS default stack. The handshake verifies
+/// client certificates, and ML-DSA-87 verification alone needs most of this in unoptimized builds;
+/// running out of stack kills the process. Stacks are committed as used, so the reservation costs
+/// address space only.
+pub(crate) const CONNECTION_THREAD_STACK_BYTES: usize = 1024 * 1024;
 
 const ENCRYPTED_PREFIX_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1013,7 +1016,7 @@ mod tests {
 
     #[test]
     fn encrypted_connection_threads_have_an_explicit_stack_bound() {
-        assert_eq!(CONNECTION_THREAD_STACK_BYTES, 512 * 1024);
+        assert_eq!(CONNECTION_THREAD_STACK_BYTES, 1024 * 1024);
         let thread = spawn_bounded_connection_thread("bounded-connection-test", || {
             std::thread::current().name() == Some("bounded-connection-test")
         })

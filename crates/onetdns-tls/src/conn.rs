@@ -435,9 +435,5 @@ impl TlsConnection {
     }
 }
 
-fn scheme_is_ecdsa(scheme: u16) -> bool {
-    scheme == ECDSA_SECP256R1_SHA256 || scheme == ECDSA_SECP384R1_SHA384
-}
-
 #[cfg(test)]
 mod tests;

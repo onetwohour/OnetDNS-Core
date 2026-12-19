@@ -7,9 +7,7 @@ use super::io::{
     PlainHsReader, RecordLayer,
 };
 use super::resume::accept_client_psk;
-use super::{
-    scheme_is_ecdsa, Consecutive, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS12,
-};
+use super::{Consecutive, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS12};
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
 use crate::cert::{
     certificate_message, certificate_request_message, certificate_verify_content,
@@ -35,8 +33,8 @@ use crate::TlsError;
 /// The compression list need only contain null, which RFC 5246 requires and the server picks.
 /// Renegotiation info on a first connection may come as an empty extension or the SCSV (RFC 5746).
 /// A point format list without uncompressed is refused, as RFC 8422 requires. Without extended
-/// master secret or renegotiation info nothing here is acceptable. The client must offer a scheme
-/// this side's certificate can sign with, and ML-DSA is not defined for TLS 1.2.
+/// master secret or renegotiation info nothing here is acceptable. The client must offer the scheme
+/// this side's certificate signs with.
 fn validate_tls12_client_hello(ch: &ClientHello, sign_scheme: u16) -> Result<(), TlsError> {
     if !ch.compression_methods.contains(&0) {
         return Err(TlsError::IllegalParameter);
@@ -71,7 +69,7 @@ fn validate_tls12_client_hello(ch: &ClientHello, sign_scheme: u16) -> Result<(),
     {
         return Err(TlsError::IllegalParameter);
     }
-    if sign_scheme == MLDSA44 || !ch.offers_signature_scheme(sign_scheme) {
+    if !ch.offers_signature_scheme(sign_scheme) {
         return Err(TlsError::HandshakeFailure);
     }
     Ok(())
@@ -470,8 +468,8 @@ fn server_handshake_tls12(
     w: &mut HandshakeWrite,
 ) -> Result<TlsConnection, TlsError> {
     validate_tls12_client_hello(&ch, cfg.sign_scheme)?;
-    let server_ecdsa = scheme_is_ecdsa(cfg.sign_scheme);
-    let suite = tls12::choose_server_suite(&ch.cipher_suites, server_ecdsa)
+    let key_type = tls12::KeyType::of(cfg.sign_scheme).ok_or(TlsError::HandshakeFailure)?;
+    let suite = tls12::choose_server_suite(&ch.cipher_suites, key_type)
         .ok_or(TlsError::HandshakeFailure)?;
     let info = tls12::suite_info(suite).ok_or(TlsError::Internal)?;
 

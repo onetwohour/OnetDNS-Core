@@ -336,8 +336,7 @@ pub fn parse_pem(cert_pem: &str, key_pem: &str) -> Result<(Vec<Vec<u8>>, Vec<u8>
 pub fn verify_key_matches_cert(cert_der: &[u8], key_pkcs8_der: &[u8]) -> Result<(), TlsError> {
     let public_key = onetdns_tls::pkcs8_public_key(key_pkcs8_der).ok_or_else(|| {
         TlsError::NoKey(
-            "Could not parse the PKCS#8 private key; ECDSA P-256 or ML-DSA-44 is required"
-                .to_string(),
+            "Could not parse the PKCS#8 private key; ECDSA P-256 or ML-DSA is required".to_string(),
         )
     })?;
     let x = onetdns_tls::X509::parse(cert_der)

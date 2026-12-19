@@ -32,17 +32,44 @@ pub const EXT_RENEGOTIATION_INFO: u16 = 0xff01;
 /// RFC 5746 treats it as an empty renegotiation_info extension.
 pub const TLS_EMPTY_RENEGOTIATION_INFO_SCSV: u16 = 0x00ff;
 pub const CERT_TYPE_RSA_SIGN: u8 = 1;
-/// RFC 8422 puts ECDSA and EdDSA keys here.
 pub const CERT_TYPE_ECDSA_SIGN: u8 = 64;
 
 const VERIFY_DATA_LEN: usize = 12;
+
+/// The key a TLS 1.2 signature is made with, which both a suite and a client certificate type name.
+/// RFC 8422 counts EdDSA keys as ECDSA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyType {
+    Ecdsa,
+    Rsa,
+}
+
+impl KeyType {
+    /// `None` for a scheme TLS 1.2 does not define, such as ML-DSA.
+    pub fn of(scheme: u16) -> Option<Self> {
+        use crate::msg::consts::*;
+        match scheme {
+            ED25519 | ECDSA_SECP256R1_SHA256 | ECDSA_SECP384R1_SHA384 => Some(Self::Ecdsa),
+            RSA_PKCS1_SHA256 | RSA_PKCS1_SHA384 | RSA_PKCS1_SHA512 | RSA_PSS_RSAE_SHA256
+            | RSA_PSS_RSAE_SHA384 | RSA_PSS_RSAE_SHA512 => Some(Self::Rsa),
+            _ => None,
+        }
+    }
+
+    fn certificate_type(self) -> u8 {
+        match self {
+            Self::Ecdsa => CERT_TYPE_ECDSA_SIGN,
+            Self::Rsa => CERT_TYPE_RSA_SIGN,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Suite12 {
     pub aead: Aead,
     pub hash: Hash,
     pub key_len: usize,
-    pub ecdsa: bool,
+    pub key_type: KeyType,
 }
 
 pub fn suite_info(suite: u16) -> Option<Suite12> {
@@ -52,37 +79,37 @@ pub fn suite_info(suite: u16) -> Option<Suite12> {
             aead: Aead::Aes128Gcm,
             hash: Hash::Sha256,
             key_len: 16,
-            ecdsa: true,
+            key_type: KeyType::Ecdsa,
         },
         ECDHE_RSA_AES128_GCM_SHA256 => Suite12 {
             aead: Aead::Aes128Gcm,
             hash: Hash::Sha256,
             key_len: 16,
-            ecdsa: false,
+            key_type: KeyType::Rsa,
         },
         ECDHE_ECDSA_AES256_GCM_SHA384 => Suite12 {
             aead: Aead::Aes256Gcm,
             hash: Hash::Sha384,
             key_len: 32,
-            ecdsa: true,
+            key_type: KeyType::Ecdsa,
         },
         ECDHE_RSA_AES256_GCM_SHA384 => Suite12 {
             aead: Aead::Aes256Gcm,
             hash: Hash::Sha384,
             key_len: 32,
-            ecdsa: false,
+            key_type: KeyType::Rsa,
         },
         ECDHE_ECDSA_CHACHA20_SHA256 => Suite12 {
             aead: Aead::ChaCha20Poly1305,
             hash: Hash::Sha256,
             key_len: 32,
-            ecdsa: true,
+            key_type: KeyType::Ecdsa,
         },
         ECDHE_RSA_CHACHA20_SHA256 => Suite12 {
             aead: Aead::ChaCha20Poly1305,
             hash: Hash::Sha256,
             key_len: 32,
-            ecdsa: false,
+            key_type: KeyType::Rsa,
         },
         _ => return None,
     })
@@ -101,20 +128,19 @@ pub fn client_suites() -> [u16; 6] {
 }
 
 /// Picks an offered suite the local certificate can serve.
-pub fn choose_server_suite(offered: &[u16], server_ecdsa: bool) -> Option<u16> {
+pub fn choose_server_suite(offered: &[u16], key_type: KeyType) -> Option<u16> {
     use suites::*;
-    let pref = if server_ecdsa {
-        [
+    let pref = match key_type {
+        KeyType::Ecdsa => [
             ECDHE_ECDSA_AES128_GCM_SHA256,
             ECDHE_ECDSA_CHACHA20_SHA256,
             ECDHE_ECDSA_AES256_GCM_SHA384,
-        ]
-    } else {
-        [
+        ],
+        KeyType::Rsa => [
             ECDHE_RSA_AES128_GCM_SHA256,
             ECDHE_RSA_CHACHA20_SHA256,
             ECDHE_RSA_AES256_GCM_SHA384,
-        ]
+        ],
     };
     pref.into_iter().find(|s| offered.contains(s))
 }
@@ -457,17 +483,10 @@ pub struct CertificateRequest12 {
 }
 
 impl CertificateRequest12 {
-    /// Whether a signature with this scheme, and a certificate holding its key, is acceptable. The
-    /// certificate type follows the key type; RFC 8422 puts Ed25519 keys under ecdsa_sign too.
+    /// Whether a signature with this scheme, and a certificate holding its key, is acceptable.
     pub fn accepts(&self, scheme: u16) -> bool {
-        use crate::msg::consts::*;
-        let certificate_type = match scheme {
-            ED25519 | ECDSA_SECP256R1_SHA256 | ECDSA_SECP384R1_SHA384 => CERT_TYPE_ECDSA_SIGN,
-            RSA_PKCS1_SHA256 | RSA_PKCS1_SHA384 | RSA_PKCS1_SHA512 | RSA_PSS_RSAE_SHA256
-            | RSA_PSS_RSAE_SHA384 | RSA_PSS_RSAE_SHA512 => CERT_TYPE_RSA_SIGN,
-            _ => return false,
-        };
-        self.certificate_types.contains(&certificate_type)
+        KeyType::of(scheme)
+            .is_some_and(|key| self.certificate_types.contains(&key.certificate_type()))
             && self.signature_algorithms.contains(&scheme)
     }
 }

@@ -1,7 +1,7 @@
 //! Key and signature algorithms: the AlgorithmIdentifiers this side reads, which TLS
 //! signature schemes each key allows, and the checks on RSA keys and RSASSA-PSS parameters.
 
-use onetdns_core::ml_dsa::{MlDsa44, ParameterSet};
+use onetdns_core::ml_dsa::{self, MlDsa44, MlDsa65, MlDsa87, ParameterSet};
 
 use crate::der::{self, Der};
 use crate::msg::consts;
@@ -31,6 +31,8 @@ const OID_HASH_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
 pub enum PublicKeyAlgorithm {
     Ed25519,
     MlDsa44,
+    MlDsa65,
+    MlDsa87,
     X25519,
     EcP256,
     EcP384,
@@ -44,6 +46,8 @@ impl PublicKeyAlgorithm {
         match self {
             PublicKeyAlgorithm::Ed25519 => scheme == consts::ED25519,
             PublicKeyAlgorithm::MlDsa44 => scheme == consts::MLDSA44,
+            PublicKeyAlgorithm::MlDsa65 => scheme == consts::MLDSA65,
+            PublicKeyAlgorithm::MlDsa87 => scheme == consts::MLDSA87,
             PublicKeyAlgorithm::X25519 => false,
             PublicKeyAlgorithm::EcP256 => scheme == consts::ECDSA_SECP256R1_SHA256,
             PublicKeyAlgorithm::EcP384 => scheme == consts::ECDSA_SECP384R1_SHA384,
@@ -69,6 +73,8 @@ pub(super) fn public_key_algorithm_from_algid(
     let algorithm = match oid {
         x if x == OID_ED25519 => PublicKeyAlgorithm::Ed25519,
         x if x == MlDsa44::OID => PublicKeyAlgorithm::MlDsa44,
+        x if x == MlDsa65::OID => PublicKeyAlgorithm::MlDsa65,
+        x if x == MlDsa87::OID => PublicKeyAlgorithm::MlDsa87,
         x if x == OID_X25519 => PublicKeyAlgorithm::X25519,
         x if x == OID_EC_PUBLIC_KEY => {
             let curve = d.expect(der::OID)?;
@@ -102,7 +108,9 @@ pub(super) fn public_key_algorithm_from_algid(
 pub(super) fn public_key_encoding_valid(algorithm: PublicKeyAlgorithm, key: &[u8]) -> bool {
     match algorithm {
         PublicKeyAlgorithm::Ed25519 | PublicKeyAlgorithm::X25519 => key.len() == 32,
-        PublicKeyAlgorithm::MlDsa44 => key.len() == 1312,
+        PublicKeyAlgorithm::MlDsa44 => key.len() == ml_dsa::public_key_len::<MlDsa44>(),
+        PublicKeyAlgorithm::MlDsa65 => key.len() == ml_dsa::public_key_len::<MlDsa65>(),
+        PublicKeyAlgorithm::MlDsa87 => key.len() == ml_dsa::public_key_len::<MlDsa87>(),
         PublicKeyAlgorithm::EcP256 => p256::PublicKey::from_sec1_bytes(key).is_ok(),
         PublicKeyAlgorithm::EcP384 => p384::PublicKey::from_sec1_bytes(key).is_ok(),
         PublicKeyAlgorithm::RsaEncryption | PublicKeyAlgorithm::RsaPss { .. } => {
@@ -164,6 +172,8 @@ pub fn scheme_from_sig_algid(algid: &[u8]) -> Result<u16, TlsError> {
     let scheme = match oid {
         x if x == OID_ED25519 => consts::ED25519,
         x if x == MlDsa44::OID => consts::MLDSA44,
+        x if x == MlDsa65::OID => consts::MLDSA65,
+        x if x == MlDsa87::OID => consts::MLDSA87,
         x if x == OID_ECDSA_SHA256 => consts::ECDSA_SECP256R1_SHA256,
         x if x == OID_ECDSA_SHA384 => consts::ECDSA_SECP384R1_SHA384,
         x if x == OID_SHA256_RSA => {

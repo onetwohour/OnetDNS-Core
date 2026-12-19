@@ -3,15 +3,16 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
+use onetdns_core::ml_dsa::{MlDsa44, MlDsa65, MlDsa87, ParameterSet};
 use onetdns_core::test_sockets::{deadline_accept, deadline_connect};
 use p256::pkcs8::DecodePrivateKey;
 
-use crate::config::{ClientConfig, InsecureVerifier, ServerConfig};
+use crate::config::{ClientCert, ClientConfig, InsecureVerifier, ServerConfig};
 use crate::conn::io::{EncReader, PlainHsReader, ALERT_USER_CANCELED};
 use crate::conn::testing::{
     client_handshake_force_tls12, encrypted_records, test_peer_crypto, test_tls13_connection, NoIo,
 };
-use crate::testing::{insecure_test_client, ml_dsa_44_cert};
+use crate::testing::{insecure_test_client, ml_dsa_cert};
 
 #[test]
 fn user_canceled_does_not_end_the_read() {
@@ -442,44 +443,71 @@ fn large_certificate_handshake_spans_tls13_records() {
 }
 
 #[test]
-/// ML-DSA-44 signs both the certificates and CertificateVerify, and the client checks each
-/// against an ML-DSA-44 root.
-fn tls13_handshake_with_ml_dsa_44_certificates() {
-    let ca_seed = [0x41; 32];
-    let (ca_der, _) = ml_dsa_44_cert(ca_seed, "ca.test", true, None);
-    let (leaf_der, leaf_key) =
-        ml_dsa_44_cert([0x42; 32], "dns.test", false, Some((ca_seed, "ca.test")));
-    let leaf = X509::parse(&leaf_der).unwrap();
-    assert!(leaf
-        .verify_signed_by(&X509::parse(&ca_der).unwrap())
-        .is_ok());
-    assert_eq!(
-        leaf.verify_signed_by(&leaf),
-        Err(TlsError::BadSignature),
-        "다른 키로는 서명이 맞지 않아야 합니다"
-    );
+/// ML-DSA signs the certificates and CertificateVerify of both sides, and each side checks the
+/// other's chain against an ML-DSA root of the same parameter set. TLS 1.2 defines no ML-DSA, so a
+/// client offering only 1.2 is refused.
+fn ml_dsa_certificates_serve_only_tls13() {
+    fn handshakes<P: ParameterSet>(scheme: u16) {
+        let ca_seed = [0x41; 32];
+        let issuer = Some((ca_seed, "ca.test"));
+        let (ca_der, _) = ml_dsa_cert::<P>(ca_seed, "ca.test", true, None);
+        let (leaf_der, leaf_key) = ml_dsa_cert::<P>([0x42; 32], "dns.test", false, issuer);
+        let (client_der, client_key) = ml_dsa_cert::<P>([0x43; 32], "client.test", false, issuer);
+        let ca = || crate::trust::TrustStore::from_ders([ca_der.as_slice()]);
+        let leaf = X509::parse(&leaf_der).unwrap();
+        assert!(leaf
+            .verify_signed_by(&X509::parse(&ca_der).unwrap())
+            .is_ok());
+        assert_eq!(
+            leaf.verify_signed_by(&leaf),
+            Err(TlsError::BadSignature),
+            "다른 키로는 서명이 맞지 않아야 합니다"
+        );
 
-    let server_cfg = ServerConfig::from_pkcs8(leaf_der, &leaf_key).expect("ML-DSA-44 키");
-    assert_eq!(server_cfg.sign_scheme, MLDSA44);
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = thread::spawn(move || {
-        let mut s = deadline_accept(&listener);
-        let mut conn = server_handshake(&mut s, &server_cfg).unwrap();
-        assert_eq!(conn.read_app(&mut s).unwrap(), b"hi");
-        conn.write_app(&mut s, b"ok").unwrap();
-    });
-    let mut c = deadline_connect(addr);
-    let cfg = ClientConfig {
-        server_name: "dns.test".into(),
-        verify_name: true,
-        roots: Some(crate::trust::TrustStore::from_ders([ca_der.as_slice()])),
-        ..Default::default()
-    };
-    let mut conn = client_handshake(&mut c, &cfg).expect("ML-DSA-44 체인을 받아들여야 합니다");
-    conn.write_app(&mut c, b"hi").unwrap();
-    assert_eq!(conn.read_app(&mut c).unwrap(), b"ok");
-    server.join().unwrap();
+        let server_cfg = ServerConfig::from_pkcs8(leaf_der, &leaf_key).expect("ML-DSA 키");
+        assert_eq!(server_cfg.sign_scheme, scheme);
+        let mtls_cfg = ServerConfig::clone(&server_cfg).with_client_ca(ca());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut s = deadline_accept(&listener);
+            let mut conn = server_handshake(&mut s, &mtls_cfg).unwrap();
+            assert!(
+                conn.client_auth_identity().is_some(),
+                "클라이언트 인증서를 확인해야 합니다"
+            );
+            assert_eq!(conn.read_app(&mut s).unwrap(), b"hi");
+            conn.write_app(&mut s, b"ok").unwrap();
+            server_handshake(&mut deadline_accept(&listener), &server_cfg).err()
+        });
+        let cfg = ClientConfig {
+            server_name: "dns.test".into(),
+            verify_name: true,
+            roots: Some(ca()),
+            client_cert: ClientCert::from_pkcs8(vec![client_der], &client_key),
+            ..Default::default()
+        };
+        assert!(
+            cfg.client_cert.is_some(),
+            "ML-DSA 클라이언트 키를 읽어야 합니다"
+        );
+        let mut c = deadline_connect(addr);
+        let mut conn = client_handshake(&mut c, &cfg).expect("ML-DSA 체인을 받아들여야 합니다");
+        conn.write_app(&mut c, b"hi").unwrap();
+        assert_eq!(conn.read_app(&mut c).unwrap(), b"ok");
+        assert_eq!(
+            client_handshake_force_tls12(&mut deadline_connect(addr), &cfg).err(),
+            Some(TlsError::PeerAlert {
+                level: 2,
+                description: 40,
+            }),
+            "1.2 만 제안한 클라이언트는 거부해야 합니다"
+        );
+        assert_eq!(server.join().unwrap(), Some(TlsError::HandshakeFailure));
+    }
+    handshakes::<MlDsa44>(MLDSA44);
+    handshakes::<MlDsa65>(MLDSA65);
+    handshakes::<MlDsa87>(MLDSA87);
 }
 
 #[test]

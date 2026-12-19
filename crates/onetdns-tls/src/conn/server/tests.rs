@@ -222,20 +222,6 @@ fn mtls_ca_and_leaf(cn: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     )
 }
 
-#[test]
-fn ml_dsa_is_refused_in_tls12() {
-    let (_, mut hello, _) = valid_tls12_hellos();
-    for extension in &mut hello.extensions {
-        if extension.ext_type == EXT_SIGNATURE_ALGORITHMS {
-            *extension = Extension::signature_algorithms(&[MLDSA44]);
-        }
-    }
-    assert_eq!(
-        validate_tls12_client_hello(&hello, MLDSA44),
-        Err(TlsError::HandshakeFailure)
-    );
-}
-
 fn mtls_server_cfg(client_ca: Option<crate::trust::TrustStore>) -> ServerConfig {
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let cert_der = ck.cert.der().as_ref().to_vec();

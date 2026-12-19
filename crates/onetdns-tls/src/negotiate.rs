@@ -52,11 +52,13 @@ impl KeyExchangePolicy {
 
 /// Signature schemes a client accepts from servers. RSA PKCS#1 is listed for certificate
 /// signatures only: RFC 8446 forbids it in CertificateVerify.
-pub const CLIENT_SIGNATURE_SCHEMES: [u16; 7] = [
+pub const CLIENT_SIGNATURE_SCHEMES: [u16; 9] = [
     ED25519,
     ECDSA_SECP256R1_SHA256,
     ECDSA_SECP384R1_SHA384,
     MLDSA44,
+    MLDSA65,
+    MLDSA87,
     RSA_PSS_RSAE_SHA256,
     RSA_PSS_RSAE_SHA384,
     RSA_PKCS1_SHA256,

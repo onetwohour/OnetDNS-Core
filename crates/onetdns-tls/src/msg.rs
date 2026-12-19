@@ -25,6 +25,8 @@ pub mod consts {
 
     pub const ED25519: u16 = 0x0807;
     pub const MLDSA44: u16 = 0x0904;
+    pub const MLDSA65: u16 = 0x0905;
+    pub const MLDSA87: u16 = 0x0906;
     pub const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
     pub const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
     pub const RSA_PSS_RSAE_SHA256: u16 = 0x0804;

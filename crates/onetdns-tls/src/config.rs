@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use onetdns_core::ml_dsa::{self, MlDsa44, ParameterSet};
+use onetdns_core::ml_dsa::{self, MlDsa44, MlDsa65, MlDsa87, ParameterSet};
 
 use crate::cert::certificate_chain_is_valid;
 use crate::keyschedule::suite_params;
@@ -121,7 +121,7 @@ impl ClientCert {
 
 pub(crate) type Signer = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
 
-/// Picks the signer from the key type: ECDSA P-256 or ML-DSA-44.
+/// Picks the signer from the key type: ECDSA P-256 or ML-DSA.
 pub fn signer_from_pkcs8_der(der: &[u8]) -> Option<(u16, Signer)> {
     signing_key_from_pkcs8_der(der).map(|(scheme, sign, _)| (scheme, sign))
 }
@@ -144,18 +144,12 @@ fn signing_key_from_pkcs8_der(der: &[u8]) -> Option<(u16, Signer, Vec<u8>)> {
         };
         return Some((ECDSA_SECP256R1_SHA256, Arc::new(f), public_key));
     }
-    let key = ml_dsa_from_pkcs8::<MlDsa44>(der)?;
-    let public_key = key.public_key().to_vec();
-    Some((
-        MLDSA44,
-        Arc::new(move |content: &[u8]| key.sign(content)),
-        public_key,
-    ))
+    ml_dsa_signing_key(der)
 }
 
-/// A PKCS#8 key of the parameter set `P`; `onetdns_core::ml_dsa` decides which RFC 9881 forms of
-/// the private key load.
-fn ml_dsa_from_pkcs8<P: ParameterSet>(der: &[u8]) -> Option<ml_dsa::SigningKey<P>> {
+/// The algorithm names the parameter set without parameters; `onetdns_core::ml_dsa` decides which
+/// RFC 9881 forms of the private key load.
+fn ml_dsa_signing_key(der: &[u8]) -> Option<(u16, Signer, Vec<u8>)> {
     use crate::der::{self, Der};
     let mut outer = Der::new(der);
     let mut info = Der::new(outer.expect(der::SEQUENCE).ok()?);
@@ -163,10 +157,30 @@ fn ml_dsa_from_pkcs8<P: ParameterSet>(der: &[u8]) -> Option<ml_dsa::SigningKey<P
         return None;
     }
     let mut algorithm = Der::new(info.expect(der::SEQUENCE).ok()?);
-    if algorithm.expect(der::OID).ok()? != P::OID || !algorithm.is_empty() {
+    let oid = algorithm.expect(der::OID).ok()?;
+    if !algorithm.is_empty() {
         return None;
     }
-    ml_dsa::SigningKey::from_private_key(info.expect(der::OCTET_STRING).ok()?)
+    let private_key = info.expect(der::OCTET_STRING).ok()?;
+    match oid {
+        x if x == MlDsa44::OID => ml_dsa_signer::<MlDsa44>(MLDSA44, private_key),
+        x if x == MlDsa65::OID => ml_dsa_signer::<MlDsa65>(MLDSA65, private_key),
+        x if x == MlDsa87::OID => ml_dsa_signer::<MlDsa87>(MLDSA87, private_key),
+        _ => None,
+    }
+}
+
+fn ml_dsa_signer<P: ParameterSet + 'static>(
+    scheme: u16,
+    private_key: &[u8],
+) -> Option<(u16, Signer, Vec<u8>)> {
+    let key = ml_dsa::SigningKey::<P>::from_private_key(private_key)?;
+    let public_key = key.public_key().to_vec();
+    Some((
+        scheme,
+        Arc::new(move |content: &[u8]| key.sign(content)),
+        public_key,
+    ))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -290,7 +304,7 @@ impl ClientConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{der_tlv, ml_dsa_44_cert, ml_dsa_44_pkcs8};
+    use crate::testing::{der_tlv, ml_dsa_cert, ml_dsa_pkcs8};
 
     #[test]
     /// Without anti-replay, 0 is a correctness condition, not a policy.
@@ -357,19 +371,21 @@ mod tests {
     fn ml_dsa_44_keys_load_only_with_a_seed() {
         use crate::der::{OCTET_STRING, SEQUENCE};
         let seed = [0x43; 32];
-        let (cert, seed_form) = ml_dsa_44_cert(seed, "dns.test", false, None);
+        let (cert, seed_form) = ml_dsa_cert::<MlDsa44>(seed, "dns.test", false, None);
         assert!(ServerConfig::from_pkcs8(cert.clone(), &seed_form).is_some());
 
         let expanded = der_tlv(OCTET_STRING, &[0; 2560]);
         let both = [der_tlv(OCTET_STRING, &seed), expanded.clone()].concat();
-        let both = ml_dsa_44_pkcs8(&der_tlv(SEQUENCE, &both));
+        let both = ml_dsa_pkcs8::<MlDsa44>(&der_tlv(SEQUENCE, &both));
         assert!(
             ServerConfig::from_pkcs8(cert.clone(), &both).is_none(),
             "시드와 맞지 않는 확장 키는 거부해야 한다"
         );
-        assert!(ServerConfig::from_pkcs8(cert.clone(), &ml_dsa_44_pkcs8(&expanded)).is_none());
+        assert!(
+            ServerConfig::from_pkcs8(cert.clone(), &ml_dsa_pkcs8::<MlDsa44>(&expanded)).is_none()
+        );
 
-        let (_, other_key) = ml_dsa_44_cert([0x44; 32], "dns.test", false, None);
+        let (_, other_key) = ml_dsa_cert::<MlDsa44>([0x44; 32], "dns.test", false, None);
         assert!(
             ServerConfig::from_pkcs8(cert, &other_key).is_none(),
             "인증서와 다른 키는 거부해야 합니다"

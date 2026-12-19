@@ -8,8 +8,8 @@ use super::io::{
 };
 use super::resume::{encode_client_hello, fresh_client_session};
 use super::{
-    scheme_is_ecdsa, ClientResumption, Consecutive, ReadWrite, Tls13Traffic, TlsConnection,
-    DOWNGRADE_TLS11, DOWNGRADE_TLS12,
+    ClientResumption, Consecutive, ReadWrite, Tls13Traffic, TlsConnection, DOWNGRADE_TLS11,
+    DOWNGRADE_TLS12,
 };
 use crate::aead::{aead_for_suite, Aead, RecordCrypto};
 use crate::cert::{
@@ -662,8 +662,7 @@ pub(super) fn client_handshake_tls12(
             .ext(EXT_SUPPORTED_GROUPS)
             .and_then(Extension::as_supported_groups)
             .is_some_and(|groups| groups.contains(&group))
-        || info.ecdsa != scheme_is_ecdsa(sig_scheme)
-        || sig_scheme == MLDSA44
+        || tls12::KeyType::of(sig_scheme) != Some(info.key_type)
         || !ch
             .ext(EXT_SIGNATURE_ALGORITHMS)
             .and_then(Extension::as_signature_algorithms)
@@ -705,7 +704,7 @@ pub(super) fn client_handshake_tls12(
     let client_cert = certificate_request.as_ref().map(|request| {
         cfg.client_cert
             .as_ref()
-            .filter(|cc| cc.sign_scheme != MLDSA44 && request.accepts(cc.sign_scheme))
+            .filter(|cc| request.accepts(cc.sign_scheme))
     });
     if let Some(client_cert) = client_cert {
         let chain = client_cert.map_or(&[][..], |cc| cc.chain.as_slice());

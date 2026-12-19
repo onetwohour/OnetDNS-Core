@@ -41,6 +41,8 @@ fn tls_name(id: u16) -> &'static str {
         0x11ec => "X25519MLKEM768",
         0x0807 => "ed25519",
         0x0904 => "mldsa44",
+        0x0905 => "mldsa65",
+        0x0906 => "mldsa87",
         0x0403 => "ecdsa_secp256r1_sha256",
         0x0503 => "ecdsa_secp384r1_sha384",
         0x0804 => "rsa_pss_rsae_sha256",

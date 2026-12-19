@@ -48,8 +48,16 @@ pub struct SigningKey<P: ParameterSet> {
 }
 
 impl<P: ParameterSet> SigningKey<P> {
+    /// Expands on a thread of its own with the standard stack: ml-dsa builds the whole key on the
+    /// stack, and in unoptimized builds ML-DSA-87's outgrows the threads that load keys. Panics, as
+    /// `std::thread::spawn` does, when no thread can be started.
     pub fn from_seed(seed: &[u8; SEED_LEN]) -> Self {
         let seed = Zeroizing::new(Seed::from(*seed));
+        std::thread::scope(|scope| scope.spawn(|| Self::expand(seed)).join())
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    fn expand(seed: Zeroizing<Seed>) -> Self {
         let key = Box::new(ExpandedSigningKey::from_seed(&seed));
         let public_key = key.verifying_key().encode().to_vec().into_boxed_slice();
         Self {

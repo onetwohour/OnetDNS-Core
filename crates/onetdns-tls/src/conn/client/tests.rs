@@ -136,6 +136,74 @@ fn tls12_rejects_noncanonical_ccs_finished_and_server_flight_order() {
 }
 
 #[test]
+/// A 1.2 suite names the key its ServerKeyExchange is signed with; RFC 8422 counts Ed25519 as
+/// ECDSA, and TLS 1.2 defines no ML-DSA. A scheme that fits goes on to the certificate, which no
+/// root here signed.
+fn tls12_server_key_exchange_is_signed_with_the_key_its_suite_names() {
+    let leaf = rcgen::generate_simple_self_signed(vec!["dns.example".to_string()])
+        .unwrap()
+        .cert
+        .der()
+        .to_vec();
+    let ecdsa = tls12::suites::ECDHE_ECDSA_AES128_GCM_SHA256;
+    let rsa = tls12::suites::ECDHE_RSA_AES128_GCM_SHA256;
+    for (suite, scheme, fits) in [
+        (ecdsa, ECDSA_SECP256R1_SHA256, true),
+        (ecdsa, ED25519, true),
+        (ecdsa, RSA_PSS_RSAE_SHA256, false),
+        (ecdsa, MLDSA44, false),
+        (rsa, RSA_PSS_RSAE_SHA256, true),
+        (rsa, ED25519, false),
+        (rsa, MLDSA87, false),
+    ] {
+        let expected = if fits {
+            TlsError::UnknownCa
+        } else {
+            TlsError::IllegalParameter
+        };
+        let (cfg, mut ch, mut sh) = valid_tls12_hellos();
+        ch.extensions
+            .retain(|e| e.ext_type != EXT_SIGNATURE_ALGORITHMS);
+        ch.extensions.extend([
+            Extension::signature_algorithms(&[scheme]),
+            Extension::supported_groups(&[X25519]),
+        ]);
+        sh.cipher_suite = suite;
+        let params = tls12::ecdh_params(X25519, &[1; 32]);
+        let flight = [
+            (
+                HandshakeType::Certificate,
+                tls12::certificate(&[leaf.clone()]),
+            ),
+            (
+                HandshakeType::ServerKeyExchange,
+                tls12::server_key_exchange(&params, scheme, &[1]),
+            ),
+            (HandshakeType::ServerHelloDone, Vec::new()),
+        ]
+        .map(|(msg_type, body)| HandshakeMsg::new(msg_type, body).encode())
+        .concat();
+        let ch_bytes = ch.to_handshake().encode();
+        let sh_msg = sh.to_handshake();
+        assert_eq!(
+            client_handshake_tls12(
+                &mut std::io::Cursor::new(TlsRecord::new(ContentType::Handshake, flight).encode()),
+                &cfg,
+                ch,
+                ch_bytes,
+                sh,
+                sh_msg,
+                PlainHsReader::new(false),
+                &mut HandshakeWrite::Plain,
+            )
+            .err(),
+            Some(expected),
+            "스위트 {suite:#06x}, 서명 방식 {scheme:#06x}"
+        );
+    }
+}
+
+#[test]
 /// The client has handshake keys after the ServerHello, so its alert is protected with them and
 /// the server must decrypt it to read bad_certificate.
 fn wrong_hostname_rejected() {

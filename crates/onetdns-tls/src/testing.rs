@@ -1,4 +1,6 @@
-//! A test client, ML-DSA-44 certificates and AEAD output the tests of several modules share.
+//! A test client, ML-DSA certificates and AEAD output the tests of several modules share.
+
+use onetdns_core::ml_dsa::ParameterSet;
 
 use crate::aead::Aead;
 use crate::config::{ClientConfig, InsecureVerifier};
@@ -47,11 +49,10 @@ pub(crate) fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `private_key` is the encoded ML-DSA-44-PrivateKey choice.
-pub(crate) fn ml_dsa_44_pkcs8(private_key: &[u8]) -> Vec<u8> {
+/// `private_key` is the encoded RFC 9881 private key choice.
+pub(crate) fn ml_dsa_pkcs8<P: ParameterSet>(private_key: &[u8]) -> Vec<u8> {
     use crate::der::{INTEGER, OCTET_STRING, OID, SEQUENCE};
-    use onetdns_core::ml_dsa::{MlDsa44, ParameterSet};
-    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, MlDsa44::OID));
+    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, P::OID));
     let content = [
         der_tlv(INTEGER, &[0]),
         algorithm,
@@ -62,16 +63,16 @@ pub(crate) fn ml_dsa_44_pkcs8(private_key: &[u8]) -> Vec<u8> {
 
 /// A certificate for `name` and its key in the seed form. `issuer` is the issuing CA's seed and
 /// name; `None` makes it self-signed.
-pub(crate) fn ml_dsa_44_cert(
+pub(crate) fn ml_dsa_cert<P: ParameterSet>(
     seed: [u8; 32],
     name: &str,
     ca: bool,
     issuer: Option<([u8; 32], &str)>,
 ) -> (Vec<u8>, Vec<u8>) {
     use crate::der::{BIT_STRING, BOOLEAN, INTEGER, OCTET_STRING, OID, SEQUENCE, SET};
-    use onetdns_core::ml_dsa::{MlDsa44, ParameterSet, SigningKey};
-    let key = SigningKey::<MlDsa44>::from_seed(&seed);
-    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, MlDsa44::OID));
+    use onetdns_core::ml_dsa::SigningKey;
+    let key = SigningKey::<P>::from_seed(&seed);
+    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, P::OID));
     let dn = |name: &str| {
         let cn = [
             der_tlv(OID, &[0x55, 0x04, 0x03]),
@@ -118,7 +119,7 @@ pub(crate) fn ml_dsa_44_cert(
         der_tlv(0xa3, &der_tlv(SEQUENCE, &extensions)),
     ];
     let tbs = der_tlv(SEQUENCE, &tbs.concat());
-    let signature = SigningKey::<MlDsa44>::from_seed(&issuer_seed).sign(&tbs);
+    let signature = SigningKey::<P>::from_seed(&issuer_seed).sign(&tbs);
     let cert = der_tlv(SEQUENCE, &[tbs, algorithm, bits(&signature)].concat());
-    (cert, ml_dsa_44_pkcs8(&der_tlv(0x80, &seed)))
+    (cert, ml_dsa_pkcs8::<P>(&der_tlv(0x80, &seed)))
 }

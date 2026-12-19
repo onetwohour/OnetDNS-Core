@@ -96,9 +96,11 @@ pub struct CertificateRequestMsg {
 /// Signature schemes the TLS 1.3 CertificateRequest offers; the client's CertificateVerify must
 /// pick one. RSA PKCS#1 is listed for certificate signatures only: RFC 8446 forbids it in
 /// CertificateVerify.
-pub(crate) const REQUESTED_SIGNATURE_SCHEMES: [u16; 6] = [
+pub(crate) const REQUESTED_SIGNATURE_SCHEMES: [u16; 8] = [
     consts::ED25519,
     consts::MLDSA44,
+    consts::MLDSA65,
+    consts::MLDSA87,
     consts::ECDSA_SECP256R1_SHA256,
     consts::ECDSA_SECP384R1_SHA384,
     consts::RSA_PSS_RSAE_SHA256,
@@ -269,6 +271,8 @@ pub fn verify_signature(
     match scheme {
         consts::ED25519 => verify_ed25519(public_key, content, signature),
         consts::MLDSA44 => verify_ml_dsa::<ml_dsa::MlDsa44>(public_key, content, signature),
+        consts::MLDSA65 => verify_ml_dsa::<ml_dsa::MlDsa65>(public_key, content, signature),
+        consts::MLDSA87 => verify_ml_dsa::<ml_dsa::MlDsa87>(public_key, content, signature),
         consts::ECDSA_SECP256R1_SHA256 => verify_ecdsa_p256(public_key, content, signature),
         consts::ECDSA_SECP384R1_SHA384 => verify_ecdsa_p384(public_key, content, signature),
         consts::RSA_PSS_RSAE_SHA256 => verify_rsa_pss_sha256(public_key, content, signature),

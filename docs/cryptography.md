@@ -13,15 +13,15 @@ DoT, DoH, DoH3, DoQ, the HTTPS dashboard ([`control_listen_https`](reference/adm
 | TLS 1.3 key exchange | `X25519MLKEM768`, `x25519`, `secp256r1` |
 | TLS 1.2 cipher suites | `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256`, `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384`, `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` |
 | TLS 1.2 key exchange | `x25519`, `secp256r1` |
-| Server signatures | `ed25519`, `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `mldsa44`, `rsa_pss_rsae_sha256`, `rsa_pss_rsae_sha384`, `rsa_pkcs1_sha256` |
-| Certificate key ([`tls_key`](reference/access-and-tls.md#tls_key)) | ECDSA P-256 or ML-DSA-44, in PKCS#8 |
+| Server signatures | `ed25519`, `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `mldsa44`, `mldsa65`, `mldsa87`, `rsa_pss_rsae_sha256`, `rsa_pss_rsae_sha384`, `rsa_pkcs1_sha256` |
+| Certificate key ([`tls_key`](reference/access-and-tls.md#tls_key)) | ECDSA P-256, ML-DSA-44, ML-DSA-65 or ML-DSA-87, in PKCS#8 |
 
 - `X25519MLKEM768` is a post-quantum hybrid. OnetDNS sends key shares for it and for `x25519` in its first hello, so a server without the hybrid needs no extra round trip.
 - [`tls_key_exchange`](reference/access-and-tls.md#tls_key_exchange), [`upstream_tls_key_exchange`](reference/upstreams.md#upstream_tls_key_exchange) and [`control_tls_key_exchange`](reference/administration.md#control_tls_key_exchange) set to `require_hybrid` allow only TLS 1.3 with `X25519MLKEM768` and no 0-RTT early data, for the DNS listeners, the upstream connections and the HTTPS dashboard. Redis connections and downloads such as block lists keep the default. So does [opportunistic encryption](reference/upstreams.md#recurse_opportunistic_encryption) to authoritative servers, where refusing a classical key exchange would send the query in plaintext.
 - `rsa_pkcs1_sha256` is accepted only in certificate chains; TLS 1.3 forbids it for the handshake signature.
 - TLS 1.2 has only suites with forward secrecy. The RSA suites are for upstream servers with RSA certificates, since OnetDNS's own key is never RSA.
 - Clients that connect over TLS 1.2 must support the extended master secret (RFC 7627) and secure renegotiation (RFC 5746).
-- The server accepts only TLS 1.3 when its key is ML-DSA-44 or when it verifies client certificates ([`tls_client_ca`](reference/access-and-tls.md#tls_client_ca)).
+- The server accepts only TLS 1.3 when its key is ML-DSA, which TLS 1.2 does not define, or when it verifies client certificates ([`tls_client_ca`](reference/access-and-tls.md#tls_client_ca)).
 - Self-signed certificates ([`tls_self_signed_host`](reference/access-and-tls.md#tls_self_signed_host)) and certificates obtained through ACME use ECDSA P-256 keys.
 
 ## DNSCrypt
