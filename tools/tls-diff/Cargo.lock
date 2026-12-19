@@ -570,6 +570,7 @@ name = "onetdns-core"
 version = "0.1.7"
 dependencies = [
  "libc",
+ "ml-dsa",
  "onetdns-proto",
  "sha2 0.10.9",
  "zeroize",
@@ -588,7 +589,6 @@ dependencies = [
  "ed25519-dalek",
  "hkdf 0.12.4",
  "hmac 0.12.1",
- "ml-dsa",
  "ml-kem",
  "onetdns-core",
  "p256",
