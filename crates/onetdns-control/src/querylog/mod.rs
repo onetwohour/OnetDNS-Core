@@ -8,7 +8,7 @@ pub(crate) mod writer;
 use std::io::Write;
 
 use onetdns_core::ipnet::IpNet;
-use onetdns_core::{canonical_client_id, Transport};
+use onetdns_core::{canonical_client_id, ClientSource, Transport};
 use onetdns_proto::{Name, RecordType};
 
 use crate::metrics::Action;
@@ -24,7 +24,7 @@ use store::Summary;
 /// Results in a search page when `limit` is not given.
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1_000;
-const PARAMS: [&str; 15] = [
+const PARAMS: [&str; 17] = [
     "limit",
     "before",
     "since",
@@ -38,6 +38,8 @@ const PARAMS: [&str; 15] = [
     "qtype",
     "upstream",
     "client_id",
+    "profile",
+    "profile_by",
     "flags",
     "not_flags",
 ];
@@ -64,6 +66,9 @@ pub(crate) struct LogQuery {
     /// Lower case; found in the upstream, ignoring ASCII case.
     pub(crate) upstream: Option<String>,
     pub(crate) client_id: Option<String>,
+    /// The client entry's name, as written.
+    pub(crate) profile: Option<String>,
+    pub(crate) profile_by: Option<ClientSource>,
     pub(crate) flags_set: u16,
     pub(crate) flags_clear: u16,
 }
@@ -125,6 +130,10 @@ impl LogQuery {
                 }
                 "upstream" => query.upstream = Some(lower),
                 "client_id" => query.client_id = Some(canonical_client_id(&value)),
+                "profile" => query.profile = Some(value),
+                "profile_by" => {
+                    query.profile_by = Some(ClientSource::from_name(&lower).ok_or_else(invalid)?);
+                }
                 "flags" => {
                     query.flags_set = bits(&lower, &FLAG_NAMES.map(|(bit, name)| (name, bit)))
                         .ok_or_else(invalid)?
@@ -148,6 +157,8 @@ impl LogQuery {
             && summary.flags & self.flags_set == self.flags_set
             && (self.upstream.is_none() || tag(Tag::Upstream))
             && (self.client_id.is_none() || tag(Tag::ClientId))
+            && (self.profile.is_none() || tag(Tag::Profile))
+            && (self.profile_by.is_none() || tag(Tag::ProfileBy))
     }
 
     /// Hashes every match must have in its block's bloom filter.
@@ -183,6 +194,13 @@ impl LogQuery {
                 .client_id
                 .as_deref()
                 .is_some_and(|id| record.text(Tag::ClientId) != id)
+            || self
+                .profile
+                .as_deref()
+                .is_some_and(|name| record.text(Tag::Profile) != name)
+            || self
+                .profile_by
+                .is_some_and(|by| record.profile_by() != Some(by))
             || self
                 .upstream
                 .as_deref()
@@ -346,6 +364,7 @@ mod tests {
             "qtype=unknown",
             "since=yesterday",
             "q=%zz",
+            "profile_by=lease",
         ] {
             assert!(
                 LogQuery::from_params(params).is_err(),

@@ -62,6 +62,8 @@ const SPEC: &str = r##"{
       { "name": "domain", "in": "query", "description": "This name and names below it", "schema": { "type": "string" } },
       { "name": "client", "in": "query", "description": "Client address or CIDR range", "schema": { "type": "string" } },
       { "name": "client_id", "in": "query", "description": "Client ID, ignoring case; a MAC address may use colons or hyphens", "schema": { "type": "string" } },
+      { "name": "profile", "in": "query", "description": "Name of the client policy the query matched, as written", "schema": { "type": "string" } },
+      { "name": "profile_by", "in": "query", "description": "What matched the client policy: addr (the source address), mtls (a client certificate), or mac (the neighbor table)", "schema": { "type": "string" } },
       { "name": "action", "in": "query", "description": "Comma-separated: resolved, blocked, rewritten, denied, throttled, servfail, refused", "schema": { "type": "string" } },
       { "name": "transport", "in": "query", "description": "Comma-separated: do53-udp, do53-tcp, dot, doh, doh3, doq, dnscrypt", "schema": { "type": "string" } },
       { "name": "rcode", "in": "query", "description": "Response code name, such as NXDOMAIN", "schema": { "type": "string" } },

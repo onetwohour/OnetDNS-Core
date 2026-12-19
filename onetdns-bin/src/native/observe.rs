@@ -41,8 +41,9 @@ impl FilterRuleLabel {
 }
 
 /// What every record of this client carries.
-pub(crate) fn client_diag<'a>(client: &'a ClientInfo, mut diag: EventDiag<'a>) -> EventDiag<'a> {
+pub(crate) fn client_diag<'a>(client: &'a FilterClient, mut diag: EventDiag<'a>) -> EventDiag<'a> {
     diag.client_id = client.client_id.as_deref().unwrap_or("");
+    diag.profile = client.profile();
     if client.authenticated {
         diag.flags |= flag::AUTHENTICATED;
     }

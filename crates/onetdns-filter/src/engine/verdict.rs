@@ -79,7 +79,7 @@ impl FilterClient<'_, '_> {
             return FilterVerdict::Allow;
         };
         self.engine
-            .classify(&key, qtype, self, self.policy, count)
+            .classify(&key, qtype, self, self.policy(), count)
             .0
     }
 
@@ -108,7 +108,9 @@ impl FilterClient<'_, '_> {
         let Some(key) = normalize_into(name, &mut buf) else {
             return allow;
         };
-        let (verdict, stage, matched) = self.engine.classify(&key, qtype, self, self.policy, count);
+        let (verdict, stage, matched) =
+            self.engine
+                .classify(&key, qtype, self, self.policy(), count);
         if matches!(verdict, FilterVerdict::Allow) {
             return FilterExplanation { stage, ..allow };
         }
@@ -131,7 +133,9 @@ impl FilterClient<'_, '_> {
                 source: None,
             };
         };
-        let (verdict, stage, matched) = self.engine.classify(&key, qtype, self, self.policy, false);
+        let (verdict, stage, matched) =
+            self.engine
+                .classify(&key, qtype, self, self.policy(), false);
         FilterExplanation {
             verdict,
             stage,

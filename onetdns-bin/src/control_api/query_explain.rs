@@ -68,7 +68,7 @@ pub(crate) fn simulate_policy(
     };
     let ci = ClientInfo {
         source_ip: client,
-        client_id: client_id.as_deref().map(ClientId::Name),
+        client_id: client_id.as_deref().map(ClientId::Certificate),
         transport: Transport::Do53Udp,
         authenticated: false,
     };
@@ -153,7 +153,7 @@ pub(crate) fn explain_query(
     };
     let ci = ClientInfo {
         source_ip: client,
-        client_id: client_id.as_deref().map(ClientId::Name),
+        client_id: client_id.as_deref().map(ClientId::Certificate),
         transport: Transport::Do53Udp,
         authenticated: false,
     };

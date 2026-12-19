@@ -59,6 +59,7 @@ const RENDER_DATA_LITERALS: &[(&str, &str)] = &[
     ("label", "전송"),
     ("label", "응답 서버"),
     ("label", "클라이언트 ID"),
+    ("label", "클라이언트 정책"),
     ("label", "DNS 플래그"),
     ("label", "응답 크기"),
     ("label", "처리시간"),

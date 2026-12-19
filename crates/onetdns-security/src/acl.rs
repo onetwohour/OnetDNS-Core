@@ -90,7 +90,7 @@ impl AccessControl for IpAcl {
         }
         // Any ID can refuse, but only one the transport verified can allow: anyone on the network
         // can forge a MAC address.
-        let verified = matches!(client.client_id, Some(ClientId::Name(_)));
+        let verified = matches!(client.client_id, Some(ClientId::Certificate(_)));
         if Self::contained(&self.allow, ip) || (verified && self.allow_ids.matches(client)) {
             return AclDecision::Allow;
         }

@@ -170,7 +170,7 @@ class Stream extends Part {
       rcode:String(ev.rcode||''), reason:String(ev.reason||''),
       stage:String(ev.stage||''), detail:String(ev.detail||''),
       answers:String(ev.answers||''), upstream:String(ev.upstream||''), rule:String(ev.rule||''), list:String(ev.list||''),
-      flags:Array.isArray(ev.flags)?ev.flags.map(String):[], clientId:String(ev.client_id||''), responseSize:Number(ev.response_size)||0 }; }
+      flags:Array.isArray(ev.flags)?ev.flags.map(String):[], clientId:String(ev.client_id||''), profile:String(ev.profile||''), profileBy:String(ev.profile_by||''), responseSize:Number(ev.response_size)||0 }; }
   mergeLog(items){
     const seen=new Set(), out=[];
     for(const item of items){

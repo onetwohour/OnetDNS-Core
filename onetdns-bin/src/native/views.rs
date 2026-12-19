@@ -157,7 +157,7 @@ mod tests {
             "앞 뷰가 맡지 않는 클라이언트는 뒤 뷰의 답을 받아야 합니다"
         );
         let kid = ClientInfo {
-            client_id: Some(ClientId::Name("kids")),
+            client_id: Some(ClientId::Certificate("kids")),
             ..from("203.0.113.1")
         };
         assert_eq!(

@@ -81,6 +81,29 @@ impl Resolver for ReloadWhileResolving {
 }
 
 #[test]
+fn a_query_is_logged_with_the_client_entry_it_matched() {
+    let engine = BlockEngine::empty(BlockResponse::NxDomain).with_clients(vec![
+        onetdns_filter::ClientPolicy::new(vec!["127.0.0.1/32".parse().unwrap()], &[], &[], false)
+            .named("Home"),
+    ]);
+    let (recorder, stats) = querylog_recorder();
+    let s = NativeServer::new(
+        Arc::new(SharedFilter::new(Arc::new(engine))),
+        Arc::new(IpAcl::allow_all()),
+        vec![],
+        Arc::new(FixedAnswer),
+        60,
+    )
+    .with_recorder(Some(recorder));
+    s.handle(&q("home.test"), &ctx()).unwrap();
+    let event = wait_for_event(&stats, "home.test.");
+    assert_eq!(
+        event.profile,
+        Some(("Home".into(), onetdns_core::ClientSource::Address))
+    );
+}
+
+#[test]
 /// A reload can land while a query resolves, and the new engine may log the client differently.
 fn a_query_is_logged_as_the_engine_that_judged_it_says() {
     let engine = |ignore_querylog| {

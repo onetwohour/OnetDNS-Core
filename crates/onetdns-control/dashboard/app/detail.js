@@ -49,6 +49,8 @@ class Detail extends Part {
     if(ev.upstream) stages.push({label:'응답 서버',val:this.t(ev.upstream)});
     const flags=ev.flags||[],authenticated=flags.includes('authenticated');
     if(ev.clientId||authenticated) stages.push({label:'클라이언트 ID',val:(ev.clientId||'—')+(authenticated?' ('+this.t('인증됨')+')':'')});
+    const by={addr:'주소',mtls:'인증서',mac:'MAC 주소'}[ev.profileBy];
+    if(ev.profile) stages.push({label:'클라이언트 정책',val:ev.profile+(by?' ('+this.t(by)+')':'')});
     const shown=DNS_FLAGS.filter(([flag])=>flags.includes(flag)).map(([,abbr])=>abbr);
     if(shown.length) stages.push({label:'DNS 플래그',val:shown.join(' ')});
     if(ev.responseSize>0) stages.push({label:'응답 크기',val:ev.responseSize.toLocaleString(this.app.language.locale())+' B'});

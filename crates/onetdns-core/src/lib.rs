@@ -61,7 +61,9 @@ mod winsock;
 
 pub use base32hex::{from_base32hex, from_base32hex_array, to_base32hex};
 pub use bounded_map::BoundedMap;
-pub use client::{canonical_client_id, ClientId, ClientIds, ClientIndex, ClientInfo, Transport};
+pub use client::{
+    canonical_client_id, ClientId, ClientIds, ClientIndex, ClientInfo, ClientSource, Transport,
+};
 pub use hex::{from_hex, from_hex_array, from_lower_hex_array, push_hex, to_hex};
 pub use ipnet::{is_globally_routable, IpNet, NetIndex};
 pub use key_counts::KeyCounts;

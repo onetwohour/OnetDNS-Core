@@ -164,7 +164,7 @@ impl<'e> FilterClient<'e, '_> {
     /// answer and its name servers, and none applies to a client whose filtering is off.
     fn answer_rules_outranked(&self, name: &Name) -> bool {
         let engine = self.engine;
-        self.policy.is_some_and(|policy| policy.disable_filtering)
+        self.policy().is_some_and(|policy| policy.disable_filtering)
             || engine.rpz_client_ip_nets.longest(&self.source_ip).is_some()
             || engine.has_qname_trigger(name)
     }

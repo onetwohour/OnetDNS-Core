@@ -93,7 +93,7 @@ impl ClientInfo<'_> {
         let client_id = match self.client_id {
             None => None,
             Some(ClientId::Mac(mac)) => Some(ClientId::Mac(mac)),
-            Some(ClientId::Name(_)) => return None,
+            Some(ClientId::Certificate(_)) => return None,
         };
         Some(ClientInfo {
             source_ip: self.source_ip,
@@ -104,12 +104,22 @@ impl ClientInfo<'_> {
     }
 }
 
-/// A name the transport verified, borrowed from its connection, or the hardware address the
-/// neighbor table gives for the source address.
 #[derive(Clone, Copy)]
 pub enum ClientId<'a> {
-    Name(&'a str),
+    /// `mtls:` and the SHA-256 of the public key a client certificate proved, borrowed from the
+    /// connection.
+    Certificate(&'a str),
+    /// The hardware address the neighbor table gives for the source address.
     Mac(MacText),
+}
+
+impl ClientId<'_> {
+    pub fn source(&self) -> ClientSource {
+        match self {
+            ClientId::Certificate(_) => ClientSource::Certificate,
+            ClientId::Mac(_) => ClientSource::Neighbor,
+        }
+    }
 }
 
 impl Deref for ClientId<'_> {
@@ -117,7 +127,7 @@ impl Deref for ClientId<'_> {
 
     fn deref(&self) -> &str {
         match self {
-            ClientId::Name(name) => name,
+            ClientId::Certificate(name) => name,
             ClientId::Mac(mac) => mac.as_str(),
         }
     }
@@ -125,7 +135,51 @@ impl Deref for ClientId<'_> {
 
 impl<'a> From<&'a str> for ClientId<'a> {
     fn from(name: &'a str) -> Self {
-        ClientId::Name(name)
+        ClientId::Certificate(name)
+    }
+}
+
+/// What told a client apart when it matched a list entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientSource {
+    /// Its source address, not an ID.
+    Address,
+    Certificate,
+    /// The neighbor table's hardware address for its source address.
+    Neighbor,
+}
+
+impl ClientSource {
+    const ALL: [ClientSource; 3] = [
+        ClientSource::Address,
+        ClientSource::Certificate,
+        ClientSource::Neighbor,
+    ];
+
+    /// What the query log keeps; changing one reads old logs as another source.
+    pub const fn code(self) -> u8 {
+        match self {
+            ClientSource::Address => 1,
+            ClientSource::Certificate => 2,
+            ClientSource::Neighbor => 3,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.code() == code)
+    }
+
+    /// Shown in the query log and searched by.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ClientSource::Address => "addr",
+            ClientSource::Certificate => "mtls",
+            ClientSource::Neighbor => "mac",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.name() == name)
     }
 }
 
@@ -210,12 +264,25 @@ impl ClientIndex {
 
     /// The list position of the first entry `client` matches.
     pub fn first(&self, client: &ClientInfo) -> Option<usize> {
-        let by_address = self.nets.first(&client.source_ip);
-        let by_id = client.client_id.as_deref().and_then(|id| {
-            let at = self.ids.binary_search_by(|(key, _)| (**key).cmp(id)).ok()?;
-            Some(self.ids[at].1)
+        self.matched(client).map(|(at, _)| at)
+    }
+
+    /// [`first`](Self::first), with what matched it. An entry that both the ID and the address
+    /// match is credited to the ID.
+    pub fn matched(&self, client: &ClientInfo) -> Option<(usize, ClientSource)> {
+        let by_id = client.client_id.and_then(|id| {
+            let at = self
+                .ids
+                .binary_search_by(|(key, _)| (**key).cmp(&id))
+                .ok()?;
+            Some((self.ids[at].1, id.source()))
         });
-        by_address.into_iter().chain(by_id).min()
+        let by_address = self.nets.first(&client.source_ip);
+        let by_address = by_address.map(|at| (at, ClientSource::Address));
+        by_id
+            .into_iter()
+            .chain(by_address)
+            .min_by_key(|(at, _)| *at)
     }
 }
 
@@ -254,14 +321,14 @@ mod tests {
             authenticated: false,
         };
         for id in [
-            ClientId::Name("tv"),
-            ClientId::Name("mtls:04ab"),
-            ClientId::Name("laptop"),
+            ClientId::Certificate("tv"),
+            ClientId::Certificate("mtls:04ab"),
+            ClientId::Certificate("laptop"),
             ClientId::Mac(MacText::new([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x0f])),
         ] {
             assert!(ids.matches(&client(Some(id))), "{id:?}");
         }
-        for other in [Some(ClientId::Name("kids")), None] {
+        for other in [Some(ClientId::Certificate("kids")), None] {
             assert!(
                 !ids.matches(&client(other)),
                 "목록에 없는 ID 나 ID 가 없는 질의는 맞지 않아야 합니다: {other:?}"
@@ -294,12 +361,12 @@ mod tests {
             "접두사가 더 긴 네트워크가 뒤에 있어도 앞 항목이 이겨야 합니다"
         );
         assert_eq!(
-            first("198.51.100.1", Some(ClientId::Name("tv"))),
+            first("198.51.100.1", Some(ClientId::Certificate("tv"))),
             Some(1),
             "주소로 맞는 뒤 항목보다 ID 로 맞는 앞 항목이 이겨야 합니다"
         );
         assert_eq!(
-            first("203.0.113.1", Some(ClientId::Name("kids"))),
+            first("203.0.113.1", Some(ClientId::Certificate("kids"))),
             Some(0),
             "여러 항목이 적은 ID 는 그 가운데 앞 항목으로 찾아야 합니다"
         );
@@ -314,8 +381,26 @@ mod tests {
             "하이픈으로 적은 MAC 도 이웃 표가 주는 주소로 찾아야 합니다"
         );
         assert_eq!(first("198.51.100.1", None), Some(3));
+        let matched = |source: &str, client_id| {
+            index.matched(&ClientInfo {
+                source_ip: source.parse().unwrap(),
+                client_id,
+                transport: Transport::DoT,
+                authenticated: false,
+            })
+        };
         assert_eq!(
-            first("203.0.113.1", Some(ClientId::Name("laptop"))),
+            matched("192.0.2.7", Some(ClientId::Certificate("kids"))),
+            Some((0, ClientSource::Certificate)),
+            "주소와 ID 가 같은 항목에 맞으면 ID 로 맞았다고 해야 합니다"
+        );
+        assert_eq!(
+            matched("192.0.2.7", Some(ClientId::Certificate("tv"))),
+            Some((0, ClientSource::Address)),
+            "ID 가 뒤 항목에 맞으면 앞 항목에 맞은 주소를 출처로 해야 합니다"
+        );
+        assert_eq!(
+            first("203.0.113.1", Some(ClientId::Certificate("laptop"))),
             None,
             "주소와 ID 가 모두 목록에 없으면 찾지 않아야 합니다"
         );
@@ -356,7 +441,7 @@ mod tests {
             );
         }
         let named = ClientInfo {
-            client_id: Some(ClientId::Name("laptop")),
+            client_id: Some(ClientId::Certificate("laptop")),
             ..anonymous
         };
         assert!(

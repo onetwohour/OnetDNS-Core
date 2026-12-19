@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use onetdns_core::json;
+use onetdns_core::{json, ClientSource};
 use onetdns_proto::Name;
 
 use crate::querylog::record::{self, flag, RecordView, Tag};
@@ -31,6 +31,8 @@ pub struct QueryEvent {
     /// Bits from [`flag`], without [`flag::STAT`].
     pub flags: u16,
     pub client_id: String,
+    /// The client entry's name and what matched it.
+    pub profile: Option<(String, ClientSource)>,
     /// 0 when unknown.
     pub response_size: u16,
 
@@ -53,7 +55,7 @@ impl QueryEvent {
             }
         }
         format!(
-            "{{\"id\":{},\"ts_ms\":{},\"client\":{},\"name\":{},\"qtype\":{},\"transport\":{},\"action\":{},\"rcode\":{},\"reason\":{},\"stage\":{},\"detail\":{},\"answers\":{},\"upstream\":{},\"rule\":{},\"list\":{},\"latency_us\":{},\"flags\":[{}],\"client_id\":{},\"response_size\":{}}}",
+            "{{\"id\":{},\"ts_ms\":{},\"client\":{},\"name\":{},\"qtype\":{},\"transport\":{},\"action\":{},\"rcode\":{},\"reason\":{},\"stage\":{},\"detail\":{},\"answers\":{},\"upstream\":{},\"rule\":{},\"list\":{},\"latency_us\":{},\"flags\":[{}],\"client_id\":{},\"profile\":{},\"profile_by\":{},\"response_size\":{}}}",
             self.id,
             self.ts_ms,
             json::escape(&self.client.to_string()),
@@ -72,6 +74,8 @@ impl QueryEvent {
             self.latency_us,
             flags,
             json::escape(&self.client_id),
+            json::escape(self.profile.as_ref().map_or("", |(name, _)| name)),
+            json::escape(self.profile.as_ref().map_or("", |(_, by)| by.name())),
             self.response_size,
         )
     }
@@ -112,6 +116,7 @@ impl QueryEvent {
                     rule: &self.rule,
                     list: &self.list,
                     client_id: &self.client_id,
+                    profile: self.profile.as_ref().map(|(name, by)| (name.as_str(), *by)),
                     flags: self.flags,
                     response_size: self.response_size,
                 },
@@ -146,6 +151,9 @@ impl QueryEvent {
             latency_us: u64::from(record.latency_us()),
             flags: record.flags() & !flag::STAT,
             client_id: record.text(Tag::ClientId).to_string(),
+            profile: record
+                .profile_by()
+                .map(|by| (record.text(Tag::Profile).to_string(), by)),
             response_size: record.response_size(),
             log: true,
             stat: record.flags() & flag::STAT != 0,
@@ -182,6 +190,7 @@ mod tests {
             latency_us: 1_234,
             flags: flag::CACHE_HIT | flag::SECURE | flag::DO,
             client_id: "laptop".into(),
+            profile: Some(("Kids".into(), ClientSource::Neighbor)),
             response_size: 512,
             log: true,
             stat: false,

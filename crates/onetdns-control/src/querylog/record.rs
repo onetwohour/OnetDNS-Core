@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use onetdns_core::Transport;
+use onetdns_core::{ClientSource, Transport};
 use onetdns_proto::{Name, RData, Record, RecordType};
 
 use crate::metrics::{Action, AnonymizePrefixes};
@@ -89,10 +89,14 @@ pub(crate) enum Tag {
     ResponseSize = 9,
     /// The answers as text, in records read from a log saved before answers were kept as data.
     AnswersText = 10,
+    /// The name of the client entry the client matched.
+    Profile = 11,
+    /// One byte, the [`ClientSource::code`] of what matched [`Tag::Profile`].
+    ProfileBy = 12,
 }
 
 impl Tag {
-    const TEXT: [Tag; 8] = [
+    const TEXT: [Tag; 9] = [
         Tag::Reason,
         Tag::Stage,
         Tag::Detail,
@@ -101,6 +105,7 @@ impl Tag {
         Tag::List,
         Tag::ClientId,
         Tag::AnswersText,
+        Tag::Profile,
     ];
 
     fn is_text(code: u8) -> bool {
@@ -217,6 +222,8 @@ pub struct EventDiag<'a> {
     pub rule: &'a str,
     pub list: &'a str,
     pub client_id: &'a str,
+    /// The client entry's name and what matched it.
+    pub profile: Option<(&'a str, ClientSource)>,
     /// Bits from [`flag`].
     pub flags: u16,
     /// 0 when unknown.
@@ -279,6 +286,14 @@ pub(crate) fn encode(out: &mut Vec<u8>, entry: &Entry<'_>) {
     put_text(out, start, Tag::Rule, diag.rule);
     put_text(out, start, Tag::List, diag.list);
     put_text(out, start, Tag::ClientId, diag.client_id);
+    if let Some((name, by)) = diag.profile {
+        put_text(out, start, Tag::Profile, name);
+        if room(out, start) >= 4 {
+            out.push(Tag::ProfileBy as u8);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.push(by.code());
+        }
+    }
     if diag.response_size != 0 && room(out, start) >= 5 {
         out.push(Tag::ResponseSize as u8);
         out.extend_from_slice(&2u16.to_le_bytes());
@@ -381,6 +396,13 @@ fn field_span(record: &[u8], tag: Tag) -> Option<std::ops::Range<usize>> {
         at = end;
     }
     None
+}
+
+fn profile_by(value: &[u8]) -> Option<ClientSource> {
+    match value {
+        [code] => ClientSource::from_code(*code),
+        _ => None,
+    }
 }
 
 /// Bytes a field value may still take in the record starting at `start`, after its tag and length.
@@ -797,6 +819,7 @@ impl<'a> Frame<'a> {
             }
             if tag == Tag::ResponseSize as u8 && value.len() != 2
                 || tag == Tag::Answers as u8 && !valid_answers(value)
+                || tag == Tag::ProfileBy as u8 && profile_by(value).is_none()
             {
                 return None;
             }
@@ -937,6 +960,10 @@ impl<'a> RecordView<'a> {
             .unwrap_or("")
     }
 
+    pub(crate) fn profile_by(&self) -> Option<ClientSource> {
+        self.field(Tag::ProfileBy).and_then(profile_by)
+    }
+
     /// 0 when unknown.
     pub(crate) fn response_size(&self) -> u16 {
         self.field(Tag::ResponseSize)
@@ -1028,6 +1055,43 @@ mod tests {
             },
         );
         out
+    }
+
+    #[test]
+    fn a_record_keeps_the_client_entry_it_matched() {
+        let diag = EventDiag {
+            profile: Some(("Kids", ClientSource::Neighbor)),
+            ..diag()
+        };
+        let mut bytes = encode_one("ads.example", &diag);
+        let record = RecordView::parse(&bytes).unwrap();
+        assert_eq!(
+            (record.text(Tag::Profile), record.profile_by()),
+            ("Kids", Some(ClientSource::Neighbor))
+        );
+        let found = |params: &str, record: &RecordView| {
+            let (query, _) = crate::querylog::LogQuery::from_params(params).unwrap();
+            query.matches(record, &mut Vec::new())
+        };
+        assert!(found("profile=Kids&profile_by=mac", &record));
+        assert!(
+            !found("profile=kids", &record),
+            "항목 이름은 적은 그대로 찾아야 합니다"
+        );
+        assert!(!found("profile_by=addr", &record));
+        let unmatched = encode_one("ads.example", &self::diag());
+        assert!(!found(
+            "profile_by=mac",
+            &RecordView::parse(&unmatched).unwrap()
+        ));
+
+        let by = [Tag::ProfileBy as u8, 1, 0, ClientSource::Neighbor.code()];
+        let at = bytes.windows(4).position(|field| field == by).unwrap();
+        bytes[at + 3] = 0;
+        assert!(
+            RecordView::parse(&bytes).is_none(),
+            "모르는 출처를 담은 레코드는 읽지 않아야 합니다"
+        );
     }
 
     #[test]

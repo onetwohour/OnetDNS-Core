@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use onetdns_core::{ClientIndex, ClientInfo, IpNet};
+use onetdns_core::{ClientIndex, ClientInfo, ClientSource, IpNet};
 
 use super::domain_set::DomainSet;
 use super::name::{covers, suffixes};
@@ -135,6 +135,9 @@ impl ClientRule {
 #[derive(Debug)]
 /// Policy for one client group.
 pub struct ClientPolicy {
+    /// The client entry's name, which the query log shows.
+    name: String,
+
     nets: Vec<IpNet>,
 
     ids: Vec<String>,
@@ -186,6 +189,7 @@ impl ClientPolicy {
         }
         a.finalize();
         Self {
+            name: String::new(),
             nets,
             ids,
             tags,
@@ -196,6 +200,11 @@ impl ClientPolicy {
             ignore_querylog: false,
             ignore_stats: false,
         }
+    }
+
+    pub fn named(mut self, name: &str) -> Self {
+        name.clone_into(&mut self.name);
+        self
     }
 
     pub fn with_log_flags(mut self, ignore_querylog: bool, ignore_stats: bool) -> Self {
@@ -236,8 +245,9 @@ impl ClientPolicies {
         }
     }
 
-    pub(super) fn find(&self, client: &ClientInfo) -> Option<&ClientPolicy> {
-        self.list.get(self.index.first(client)?)
+    pub(super) fn find(&self, client: &ClientInfo) -> Option<(&ClientPolicy, ClientSource)> {
+        let (at, source) = self.index.matched(client)?;
+        Some((self.list.get(at)?, source))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -269,7 +279,7 @@ impl ClientPolicies {
 #[derive(Clone, Copy)]
 pub struct FilterClient<'e, 'c> {
     pub(super) engine: &'e BlockEngine,
-    pub(super) policy: Option<&'e ClientPolicy>,
+    matched: Option<(&'e ClientPolicy, ClientSource)>,
     info: ClientInfo<'c>,
 }
 
@@ -277,7 +287,7 @@ impl BlockEngine {
     pub fn client<'c>(&self, info: ClientInfo<'c>) -> FilterClient<'_, 'c> {
         FilterClient {
             engine: self,
-            policy: self.clients.find(&info),
+            matched: self.clients.find(&info),
             info,
         }
     }
@@ -288,14 +298,24 @@ impl<'e> FilterClient<'e, '_> {
         self.engine
     }
 
+    pub(super) fn policy(&self) -> Option<&'e ClientPolicy> {
+        self.matched.map(|(policy, _)| policy)
+    }
+
+    /// The name of the client entry this client matched, and what matched it.
+    pub fn profile(&self) -> Option<(&'e str, ClientSource)> {
+        self.matched
+            .map(|(policy, source)| (policy.name.as_str(), source))
+    }
+
     /// None follows the global setting.
     pub fn safe_search(&self) -> Option<bool> {
-        self.policy.and_then(|policy| policy.safe_search)
+        self.policy().and_then(|policy| policy.safe_search)
     }
 
     /// Whether this client's queries go to the query log and to the stats.
     pub fn log_stat(&self) -> (bool, bool) {
-        self.policy.map_or((true, true), |policy| {
+        self.policy().map_or((true, true), |policy| {
             (!policy.ignore_querylog, !policy.ignore_stats)
         })
     }

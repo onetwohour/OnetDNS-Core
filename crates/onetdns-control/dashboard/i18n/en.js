@@ -456,6 +456,7 @@ I18N.en = {
   "응답 서버": "Upstream server",
   "클라이언트 ID": "Client ID",
   "인증됨": "authenticated",
+  "인증서": "certificate",
   "응답 크기": "Response size",
   "DNS 플래그": "DNS flags",
   "외 {count}개": "and {count} more",

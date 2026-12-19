@@ -31,6 +31,26 @@ fn tag(found: Option<&ClientPolicy>) -> Option<&str> {
 }
 
 #[test]
+/// The query log shows which client entry a query matched and what matched it.
+fn a_match_names_its_entry_and_what_matched_it() {
+    let policies = ClientPolicies::new(vec![
+        policy("kids", nets(&["192.0.2.0/24"]), ids(&["tv"])).named("Kids")
+    ]);
+    let matched = |address: &str, id: Option<&str>| {
+        let (policy, source) = policies.find(&asking(address, id))?;
+        Some((policy.name.clone(), source))
+    };
+    assert_eq!(
+        matched("192.0.2.1", None),
+        Some(("Kids".into(), ClientSource::Address))
+    );
+    assert_eq!(
+        matched("198.51.100.1", Some("tv")),
+        Some(("Kids".into(), ClientSource::Certificate))
+    );
+}
+
+#[test]
 fn the_first_listed_policy_wins_by_address_or_id() {
     let policies = ClientPolicies::new(vec![
         policy("wide", nets(&["10.1.0.0/16"]), ids(&[])),
@@ -41,7 +61,11 @@ fn the_first_listed_policy_wins_by_address_or_id() {
             ids(&["kids", "TV", "AA-BB-CC-DD-EE-0F"]),
         ),
     ]);
-    let found = |address: &str, id: Option<&str>| tag(policies.find(&asking(address, id)));
+    let found = |address: &str, id: Option<&str>| {
+        tag(policies
+            .find(&asking(address, id))
+            .map(|(policy, _)| policy))
+    };
 
     assert_eq!(
         found("10.1.2.3", None),
@@ -113,19 +137,26 @@ impl Picker {
     }
 }
 
-/// The first policy whose networks hold the address or whose IDs name the client, by a scan.
-fn scanned<'a>(list: &'a [ClientPolicy], client: &ClientInfo) -> Option<&'a ClientPolicy> {
-    list.iter().find(|policy| {
-        policy
-            .nets
-            .iter()
-            .any(|net| net.contains(&client.source_ip))
-            || client.client_id.as_deref().is_some_and(|id| {
-                policy
-                    .ids
-                    .iter()
-                    .any(|known| canonical_client_id(known) == id)
-            })
+/// The first policy whose IDs name the client or whose networks hold the address, by a scan.
+fn scanned<'a>(
+    list: &'a [ClientPolicy],
+    client: &ClientInfo,
+) -> Option<(&'a ClientPolicy, ClientSource)> {
+    list.iter().find_map(|policy| {
+        let named = client.client_id.filter(|id| {
+            policy
+                .ids
+                .iter()
+                .any(|known| canonical_client_id(known) == **id)
+        });
+        match named {
+            Some(id) => Some((policy, id.source())),
+            None => policy
+                .nets
+                .iter()
+                .any(|net| net.contains(&client.source_ip))
+                .then_some((policy, ClientSource::Address)),
+        }
     })
 }
 
@@ -146,8 +177,10 @@ fn indexed_lookup_agrees_with_a_scan_of_the_list() {
         let id = (pick.below(2) == 0).then(|| canonical_client_id(&pick.id()));
         let client = asking(&address, id.as_deref());
         assert_eq!(
-            tag(policies.find(&client)),
-            tag(scanned(&policies.list, &client)),
+            policies
+                .find(&client)
+                .map(|(policy, source)| (tag(Some(policy)), source)),
+            scanned(&policies.list, &client).map(|(policy, source)| (tag(Some(policy)), source)),
             "{client:?}"
         );
     }

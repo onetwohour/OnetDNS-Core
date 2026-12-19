@@ -211,6 +211,7 @@ fn reconfigure_trims_recent_log_immediately() {
                     latency_us: 0,
                     flags: 0,
                     client_id: String::new(),
+                    profile: None,
                     response_size: 0,
                     log: true,
                     stat: false,

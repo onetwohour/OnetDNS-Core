@@ -206,6 +206,7 @@ pub(crate) fn build_filter_engine_for_config(
                 client.disable_filtering,
                 client.safe_search,
             )
+            .named(&client.name)
             .with_log_flags(client.ignore_querylog, client.ignore_stats))
         })
         .collect::<Result<Vec<_>, _>>()?;

@@ -11,7 +11,7 @@ class QueryLogView extends View {
   initial(){
     return {
       qlSearch:null,qlWindow:100,
-      forms:{qlText:'',qlAction:'all',qlTransport:'all',qlRcode:'all',qlQtype:'all',qlFlag:'all',qlRange:'all',qlSince:'',qlUntil:'',qlClientId:''}
+      forms:{qlText:'',qlAction:'all',qlTransport:'all',qlRcode:'all',qlQtype:'all',qlFlag:'all',qlRange:'all',qlSince:'',qlUntil:'',qlClientId:'',qlProfile:''}
     };
   }
   updated(prevState){
@@ -32,7 +32,7 @@ class QueryLogView extends View {
   qlFilter(f){
     const p={},put=(k,v)=>{if(v&&v!=='all')p[k]=String(v);};
     put('q',f.qlText.trim());put('action',f.qlAction);put('transport',f.qlTransport);
-    put('rcode',f.qlRcode);put('qtype',f.qlQtype);put('client_id',f.qlClientId.trim());
+    put('rcode',f.qlRcode);put('qtype',f.qlQtype);put('client_id',f.qlClientId.trim());put('profile',f.qlProfile.trim());
     if(f.qlFlag.startsWith('!'))put('not_flags',f.qlFlag.slice(1));else put('flags',f.qlFlag);
     if(f.qlRange==='custom'){put('since',Date.parse(f.qlSince));put('until',Date.parse(f.qlUntil));}
     else put('range',f.qlRange);
@@ -45,7 +45,7 @@ class QueryLogView extends View {
   qlRowFilter(p){
     const since=Number(p.since||0),until=p.until?Number(p.until):Infinity,q=(p.q||'').toLowerCase(),has=s=>s.toLowerCase().includes(q);
     return r=>(!p.action||r.action===p.action)&&(!p.transport||r.transport===p.transport)
-      &&(!p.rcode||r.rcode===p.rcode)&&(!p.qtype||r.qtype===p.qtype)&&(!p.client_id||r.clientId===p.client_id)
+      &&(!p.rcode||r.rcode===p.rcode)&&(!p.qtype||r.qtype===p.qtype)&&(!p.client_id||r.clientId===p.client_id)&&(!p.profile||r.profile===p.profile)
       &&(!p.flags||r.flags.includes(p.flags))&&!(p.not_flags&&r.flags.includes(p.not_flags))
       &&r.tsMs>=since&&r.tsMs<until&&(!q||has(r.name)||has(r.client)||has(r.answers)||has(r.rule));
   }
@@ -88,13 +88,13 @@ class QueryLogView extends View {
           R('span',{style:{fontFamily:'var(--font-mono)',fontSize:12.5,color:'var(--fg)',fontWeight:600,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',flex:1}},r.name),
           R('span',{style:{fontSize:11,fontWeight:700,color:r.actColor,background:r.actBg,padding:'2px 8px',borderRadius:6,flex:'0 0 auto'}},r.actLabel),
           R('button',{onClick:r.onToggleBlock,title:r.blockTitle,'aria-label':r.blockTitle,style:{width:28,height:28,borderRadius:7,border:'1px solid var(--border)',background:'var(--surface)',cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',color:r.domBlocked?'var(--ok)':'var(--block)',flex:'0 0 28px'}},R('svg',{width:13,height:13,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:2.2,strokeLinecap:'round',strokeLinejoin:'round'},R('path',{d:r.domBlocked?'M20 6 9 17l-5-5':'M4.9 4.9 19 19M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z'})))),
-        R('div',{style:{display:'flex',gap:8,marginTop:7,fontSize:11,color:'var(--muted)',flexWrap:'wrap'}},R('span',null,r.ts),R('span',null,r.client),R('span',{style:{fontFamily:'var(--font-mono)'}},r.qtype),R('span',{style:{fontFamily:'var(--font-mono)'}},r.transportLabel),R('span',{style:{fontFamily:'var(--font-mono)',color:r.latColor}},r.latency))
+        R('div',{style:{display:'flex',gap:8,marginTop:7,fontSize:11,color:'var(--muted)',flexWrap:'wrap'}},R('span',null,r.ts),R('span',null,r.who),R('span',{style:{fontFamily:'var(--font-mono)'}},r.qtype),R('span',{style:{fontFamily:'var(--font-mono)'}},r.transportLabel),R('span',{style:{fontFamily:'var(--font-mono)',color:r.latColor}},r.latency))
       ));
     }
     return rows.map(r=>R('div',{key:r.id,onClick:r.onClick,style:{display:'grid',gridTemplateColumns:'84px 1fr 150px 64px 70px 64px 86px 44px',gap:0,padding:'9px 18px',borderBottom:'1px solid var(--border)',cursor:'pointer',alignItems:'center',overflow:'hidden',animation:'odRowGrow .42s cubic-bezier(.4,0,.2,1)'}},
       R('span',{style:{fontFamily:'var(--font-mono)',fontSize:'11px',color:'var(--faint)',fontVariantNumeric:'tabular-nums'}},r.ts),
       R('span',{style:{fontFamily:'var(--font-mono)',fontSize:'12.5px',color:'var(--fg)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',paddingRight:'14px'}},r.name),
-      R('span',{style:{fontSize:'12px',color:'var(--fg2)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',paddingRight:'10px'}},r.client),
+      R('span',{style:{fontSize:'12px',color:'var(--fg2)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',paddingRight:'10px'}},r.who),
       R('span',{style:{fontFamily:'var(--font-mono)',fontSize:'11px',color:'var(--muted)'}},r.qtype),
       R('span',{style:{fontFamily:'var(--font-mono)',fontSize:'11px',color:'var(--muted)'}},r.transportLabel),
       R('span',{style:{fontFamily:'var(--font-mono)',fontSize:'11px',color:r.latColor,textAlign:'right',fontVariantNumeric:'tabular-nums',paddingRight:'12px'}},r.latency),
@@ -108,7 +108,7 @@ class QueryLogView extends View {
     const qlKey=this.qlSearchKey(f),qlSearch=s.qlSearch&&s.qlSearch.key===qlKey?s.qlSearch:null;
     const qlMatched=qlSearch?qlSearch.rows:qlKey?s.log.filter(this.qlRowFilter(this.qlPinned(this.qlFilter(f)))):s.log;
     const QL_WINDOW=this.state.qlWindow||100;
-    const filteredLog=(qlSearch?qlMatched:qlMatched.slice(0,QL_WINDOW)).map(r=>{ const da=this.app.rules.domainAction(r.name,r.action),db=da.lift; return {...r, onClick:()=>this.app.detail.openExplainFor(r),
+    const filteredLog=(qlSearch?qlMatched:qlMatched.slice(0,QL_WINDOW)).map(r=>{ const da=this.app.rules.domainAction(r.name,r.action),db=da.lift; return {...r, who:r.profile?r.profile+' · '+r.client:r.client, onClick:()=>this.app.detail.openExplainFor(r),
       pillStyle:`display:inline-block;font-size:11px;font-weight:700;color:${r.actColor};background:${r.actBg};padding:2px 9px;border-radius:2px`,
       domBlocked:db, notBlocked:!db, onToggleBlock:(e)=>{ if(e&&e.stopPropagation)e.stopPropagation(); this.app.rules.toggleBlockDomain(r.name,r.action)(); },
       blockBtnStyle:`width:26px;height:26px;border-radius:2px;border:1px solid var(--border);background:var(--surface);cursor:pointer;display:flex;align-items:center;justify-content:center;color:${db?'var(--ok)':'var(--block)'};flex:0 0 26px`,
