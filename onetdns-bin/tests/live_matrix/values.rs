@@ -4,8 +4,9 @@
 //! A value is the right-hand side of `key = value` with placeholders the run fills in:
 //! `{dir}` the row's directory, `{p:NAME}` a free port of this row, `{u:NAME}` a port of the
 //! upstream server, `{u:stamp}` its DNSCrypt stamp, `{socks}` the SOCKS5 proxy, and `{tok}`,
-//! `{tok2}`, `{ro}`, `{pwhash}`, `{raftkey}`, `{raftpeer}` test credentials. List downloads refuse
-//! loopback hosts, so list URLs only check that the refusal leaves the server running.
+//! `{tok2}`, `{ro}`, `{pwhash}`, `{raftkey}`, `{raftnext}`, `{raftpeer}` test credentials. List
+//! downloads refuse loopback hosts, so list URLs only check that the refusal leaves the server
+//! running.
 //! An empty value leaves the key out, so the server uses its default.
 
 pub const UNSET: &str = "";
@@ -458,6 +459,7 @@ pub static DOMAINS: &[Domain] = &[
         [UNSET, r#""live-cluster-secret-live-cluster-secret""#]
     ),
     d!("cluster_raft_node_key", [UNSET, r#""{raftkey}""#]),
+    d!("cluster_raft_next_node_key", [UNSET, r#""{raftnext}""#]),
     // policy
     d!(
         "policy",

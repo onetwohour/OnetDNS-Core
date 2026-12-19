@@ -86,6 +86,7 @@ Top-level keys are indexed alphabetically below.
 [`cluster_peers`](cluster.md#cluster_peers)
 [`cluster_raft`](cluster.md#cluster_raft)
 [`cluster_raft_listen`](cluster.md#cluster_raft_listen)
+[`cluster_raft_next_node_key`](cluster.md#cluster_raft_next_node_key)
 [`cluster_raft_node_key`](cluster.md#cluster_raft_node_key)
 [`cluster_raft_peers`](cluster.md#cluster_raft_peers)
 [`cluster_raft_secret`](cluster.md#cluster_raft_secret)

@@ -2825,6 +2825,17 @@ pub(super) static FIELD_COPY: &[FieldCopy] = &[
         description_zh: "本节点用于证明身份的 Ed25519 私钥（64 位十六进制数）。",
     },
     FieldCopy {
+        key: "cluster_raft_next_node_key",
+        label_ko: "이 노드의 다음 Raft 서명 키",
+        label_en: "Next Raft signing key for this node",
+        label_ja: "このノードの次の Raft 署名鍵",
+        label_zh: "本节点的下一个 Raft 签名密钥",
+        description_ko: "키를 바꿀 때 다른 노드가 옮겨 갈 Ed25519 개인 키입니다(64자리 16진수).",
+        description_en: "Ed25519 private key the other nodes move to when this node changes its key (64 hexadecimal digits).",
+        description_ja: "鍵を交換するとき他のノードが移行する Ed25519 秘密鍵です（64 桁の 16 進数）。",
+        description_zh: "更换密钥时其他节点改用的 Ed25519 私钥（64 位十六进制数）。",
+    },
+    FieldCopy {
         key: "policy",
         label_ko: "질의 정책",
         label_en: "Query policy",

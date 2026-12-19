@@ -436,6 +436,7 @@ pub(crate) fn validate_config_patch_values(
         "control_token",
         "cluster_raft_secret",
         "cluster_raft_node_key",
+        "cluster_raft_next_node_key",
         "zones_etcd_password",
         "cachedb_redis_secret",
         "cachedb_redis_password",

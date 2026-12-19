@@ -336,6 +336,7 @@ keys! {
         /// Shared key authenticating cluster nodes.
         cluster_raft_secret: SecretString = SecretString::default();
         cluster_raft_node_key: SecretString = SecretString::default();
+        cluster_raft_next_node_key: SecretString = SecretString::default();
     }
     policy {
         policy: Vec<PolicyRule> = vec![];

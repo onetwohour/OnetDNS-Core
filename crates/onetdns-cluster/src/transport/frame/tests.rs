@@ -8,9 +8,20 @@ const SECRET: [u8; 32] = [7; 32];
 
 const MAX_MESSAGE: usize = 1024;
 
+/// The key node 9 moves to in the key change tests.
+const NEXT_SEED: [u8; 32] = [0x99; 32];
+
 /// The keys of node `id` in the cluster of `members`.
 fn keys(id: NodeId, members: &[NodeId]) -> FrameKeys {
-    FrameKeys::new(id, &SECRET, &seed(id), &others(id, members), MAX_MESSAGE).unwrap()
+    FrameKeys::new(
+        id,
+        &SECRET,
+        &seed(id),
+        None,
+        &others(id, members),
+        MAX_MESSAGE,
+    )
+    .unwrap()
 }
 
 fn others(id: NodeId, members: &[NodeId]) -> HashMap<NodeId, Peer> {
@@ -25,10 +36,10 @@ fn sealer(keys: FrameKeys) -> FrameSealer {
     FrameSealer::new(Arc::new(keys), TEST_VERSION, 77).unwrap()
 }
 
-fn opens(keys: &FrameKeys, mut framed: &[u8]) -> Option<(NodeId, String, Vec<u8>)> {
+fn opens(keys: &FrameKeys, mut framed: &[u8]) -> Result<(NodeId, String, Vec<u8>), Unopened> {
     let mut buffer = Vec::new();
     let frame = keys.read(&mut framed, &mut buffer)?;
-    Some((frame.from, frame.version.into(), frame.message.into()))
+    Ok((frame.from, frame.version.into(), frame.message.into()))
 }
 
 #[test]
@@ -50,9 +61,10 @@ fn raft_frame_encrypts_and_authenticates_payload() {
     assert_eq!(framed[4], RAFT_FRAME_VERSION);
     assert_eq!(framed[5..13], 9u64.to_be_bytes());
     assert_eq!(framed[13..21], 10u64.to_be_bytes());
+    assert_eq!(framed[45], 1, "서명 수");
     assert_eq!(
         opens(&keys(10, &[9, 10]), &framed),
-        Some((9, TEST_VERSION.into(), message))
+        Ok((9, TEST_VERSION.into(), message))
     );
 }
 
@@ -60,65 +72,149 @@ fn raft_frame_encrypts_and_authenticates_payload() {
 fn a_frame_changed_anywhere_is_refused() {
     let framed = sealer(keys(9, &[9, 10])).seal(10, b"message").unwrap();
     let receiver = keys(10, &[9, 10]);
-    assert!(opens(&receiver, &framed).is_some());
+    assert!(opens(&receiver, &framed).is_ok());
     for position in 0..framed.len() {
         let mut changed = framed.clone();
         changed[position] ^= 1;
-        assert_eq!(opens(&receiver, &changed), None, "바이트 {position}");
+        assert!(opens(&receiver, &changed).is_err(), "바이트 {position}");
     }
     for length in 0..framed.len() {
-        assert_eq!(opens(&receiver, &framed[..length]), None, "{length}바이트");
+        assert!(
+            opens(&receiver, &framed[..length]).is_err(),
+            "{length}바이트"
+        );
     }
 }
 
 #[test]
 fn a_frame_is_refused_by_other_nodes_and_clusters() {
     let framed = sealer(keys(9, &[9, 10, 11])).seal(10, b"message").unwrap();
-    assert!(opens(&keys(10, &[9, 10, 11]), &framed).is_some());
-    assert_eq!(opens(&keys(11, &[9, 10, 11]), &framed), None, "받는 노드");
+    assert!(opens(&keys(10, &[9, 10, 11]), &framed).is_ok());
+    assert_eq!(
+        opens(&keys(11, &[9, 10, 11]), &framed),
+        Err(Unopened::Invalid),
+        "받는 노드"
+    );
     assert_eq!(
         opens(&keys(10, &[9, 10, 12]), &framed),
-        None,
+        Err(Unopened::Invalid),
         "비밀이 같아도 구성원이 다른 클러스터"
     );
     let other_secret = FrameKeys::new(
         10,
         &[8; 32],
         &seed(10),
+        None,
         &others(10, &[9, 10, 11]),
         MAX_MESSAGE,
     )
     .unwrap();
-    assert_eq!(opens(&other_secret, &framed), None, "비밀이 다른 클러스터");
+    assert_eq!(
+        opens(&other_secret, &framed),
+        Err(Unopened::Invalid),
+        "비밀이 다른 클러스터"
+    );
 }
 
 #[test]
 /// Holding the cluster secret is not enough to pose as a node.
 fn raft_frame_signature_rejects_impersonation() {
-    let mut attacker = keys(9, &[9, 10]);
-    attacker.signing = SigningKey::from_bytes(&[1; 32]);
-    let framed = sealer(attacker).seal(10, b"message").unwrap();
-    assert_eq!(opens(&keys(10, &[9, 10]), &framed), None);
+    let receiver = keys(10, &[9, 10]);
+    let attacker_key = SigningKey::from_bytes(&[1; 32]);
+    let forged = |key_id: KeyId| {
+        let mut attacker = keys(9, &[9, 10]);
+        attacker.signing = Box::new([(key_id, attacker_key.clone())]);
+        opens(&receiver, &sealer(attacker).seal(10, b"message").unwrap())
+    };
+    let listed = keys(9, &[9, 10]).signing[0].0;
+    assert_eq!(
+        forged(listed),
+        Err(Unopened::Invalid),
+        "노드의 키 ID 를 단 다른 키의 서명"
+    );
+    assert_eq!(
+        forged(key_id(&attacker_key.verifying_key())),
+        Err(Unopened::UnlistedKey(9)),
+        "목록에 없는 키의 서명"
+    );
+}
+
+#[test]
+/// While node 9 moves to its next key, nodes that still list the current one and nodes that list
+/// the next one both take its frames; once it drops the current key, only the latter do.
+fn a_node_changing_its_key_reaches_nodes_that_list_either() {
+    let members = [9, 10];
+    let node_9 = |seed: &[u8; 32], next: Option<&[u8; 32]>| {
+        FrameKeys::new(9, &SECRET, seed, next, &others(9, &members), MAX_MESSAGE).unwrap()
+    };
+    let mut lists_next = others(10, &members);
+    lists_next.insert(
+        9,
+        Peer {
+            address: "127.0.0.1:1".parse().unwrap(),
+            public_key: node_public_key(&NEXT_SEED),
+        },
+    );
+    let lists_next =
+        FrameKeys::new(10, &SECRET, &seed(10), None, &lists_next, MAX_MESSAGE).unwrap();
+    let lists_current = keys(10, &members);
+    let message = Ok((9, TEST_VERSION.into(), b"message".to_vec()));
+
+    let changing = sealer(node_9(&seed(9), Some(&NEXT_SEED)))
+        .seal(10, b"message")
+        .unwrap();
+    assert_eq!(
+        opens(&lists_current, &changing),
+        message,
+        "지금 키를 둔 노드"
+    );
+    assert_eq!(opens(&lists_next, &changing), message, "다음 키를 둔 노드");
+
+    let moved = sealer(node_9(&NEXT_SEED, None))
+        .seal(10, b"message")
+        .unwrap();
+    assert_eq!(opens(&lists_next, &moved), message);
+    assert_eq!(
+        opens(&lists_current, &moved),
+        Err(Unopened::UnlistedKey(9)),
+        "다음 키를 아직 두지 않은 노드"
+    );
 }
 
 #[test]
 fn keys_refuse_a_weak_secret_and_shared_identities() {
-    let refused = |secret: &[u8], peers: &HashMap<NodeId, Peer>| {
-        FrameKeys::new(9, secret, &seed(9), peers, MAX_MESSAGE).is_err()
-    };
     let peers = others(9, &[9, 10]);
-    assert!(!refused(&SECRET, &peers));
-    assert!(refused(&SECRET[..31], &peers), "32바이트보다 짧은 비밀");
+    let refused = |secret: &[u8], next: Option<&[u8; 32]>, peers: &HashMap<NodeId, Peer>| {
+        FrameKeys::new(9, secret, &seed(9), next, peers, MAX_MESSAGE).is_err()
+    };
+    assert!(!refused(&SECRET, None, &peers));
+    assert!(
+        refused(&SECRET[..31], None, &peers),
+        "32바이트보다 짧은 비밀"
+    );
 
     let mut own_id = peers.clone();
     own_id.insert(9, peer(11, "127.0.0.1:1".parse().unwrap()));
-    assert!(refused(&SECRET, &own_id), "자기 노드 번호");
+    assert!(refused(&SECRET, None, &own_id), "자기 노드 번호");
     let mut own_key = peers.clone();
     own_key.insert(11, peer(9, "127.0.0.1:1".parse().unwrap()));
-    assert!(refused(&SECRET, &own_key), "자기 공개 키");
+    assert!(refused(&SECRET, None, &own_key), "자기 공개 키");
     let mut same_key = peers.clone();
     same_key.insert(11, peer(10, "127.0.0.1:1".parse().unwrap()));
-    assert!(refused(&SECRET, &same_key), "다른 노드와 같은 공개 키");
+    assert!(
+        refused(&SECRET, None, &same_key),
+        "다른 노드와 같은 공개 키"
+    );
+
+    assert!(!refused(&SECRET, Some(&NEXT_SEED), &peers));
+    assert!(
+        refused(&SECRET, Some(&seed(9)), &peers),
+        "지금 키와 같은 다음 키"
+    );
+    assert!(
+        refused(&SECRET, Some(&seed(10)), &peers),
+        "다른 노드와 같은 다음 키"
+    );
 }
 
 #[test]
@@ -174,10 +270,10 @@ fn a_frame_over_the_limit_is_neither_sealed_nor_opened() {
     let mut sealer = sealer(keys(9, &[9, 10]));
     let room = sealer.keys.max_frame - MIN_FRAME - 1 - TEST_VERSION.len();
     let framed = sealer.seal(10, &vec![0; room]).unwrap();
-    assert!(opens(&keys(10, &[9, 10]), &framed).is_some());
+    assert!(opens(&keys(10, &[9, 10]), &framed).is_ok());
     assert!(sealer.seal(10, &vec![0; room + 1]).is_none());
 
     let peers = others(10, &[9, 10]);
-    let smaller = FrameKeys::new(10, &SECRET, &seed(10), &peers, MAX_MESSAGE - 1).unwrap();
-    assert_eq!(opens(&smaller, &framed), None);
+    let smaller = FrameKeys::new(10, &SECRET, &seed(10), None, &peers, MAX_MESSAGE - 1).unwrap();
+    assert_eq!(opens(&smaller, &framed), Err(Unopened::Invalid));
 }

@@ -23,6 +23,7 @@ pub struct Secrets {
     pub readonly: String,
     pub password_hash: String,
     pub raft_key: String,
+    pub raft_next: String,
     pub raft_peer: String,
 }
 
@@ -41,6 +42,7 @@ impl Secrets {
             password_hash: onetdns_control::hash_password(&hex(&derive("password")))
                 .expect("비밀번호 해시를 만들지 못했습니다"),
             raft_key: hex(&derive("raft-key")),
+            raft_next: hex(&derive("raft-next")),
             raft_peer: hex(peer.verifying_key().as_bytes()),
         }
     }

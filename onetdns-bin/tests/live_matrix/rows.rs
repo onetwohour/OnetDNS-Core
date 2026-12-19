@@ -143,6 +143,7 @@ fn serverless_var(name: &str, dir: &Path, secrets: &Secrets) -> String {
         "ro" => secrets.readonly.clone(),
         "pwhash" => secrets.password_hash.clone(),
         "raftkey" => secrets.raft_key.clone(),
+        "raftnext" => secrets.raft_next.clone(),
         "raftpeer" => secrets.raft_peer.clone(),
         "src4" => outgoing_source(PUBLIC_V4),
         "src6" => outgoing_source(PUBLIC_V6),

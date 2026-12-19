@@ -815,6 +815,7 @@ static KEYS: &[KeySpec] = &[
     key!(cluster_raft_peers, Hot(Cluster), Node, Lanes::OPEN),
     key!(cluster_raft_secret, Hot(Cluster), Node, Lanes::OPEN),
     key!(cluster_raft_node_key, Hot(Cluster), Node, Lanes::OPEN),
+    key!(cluster_raft_next_node_key, Hot(Cluster), Node, Lanes::OPEN),
     key!(
         policy,
         Hot(Policy),

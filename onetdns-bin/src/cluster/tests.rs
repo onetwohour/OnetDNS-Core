@@ -38,6 +38,7 @@ fn raft_config_patch_rejects_node_local_identity() {
         "cluster_raft_listen",
         "cluster_raft_peers",
         "cluster_raft_node_key",
+        "cluster_raft_next_node_key",
     ] {
         let patch = onetdns_core::json::Json::Obj(vec![(
             key.to_string(),
@@ -351,25 +352,32 @@ fn cluster_follower_rejects_only_shared_config_writes() {
 
 #[test]
 fn cluster_status_shows_the_node_public_key_and_peer_entry() {
+    // RFC 8032 test vectors 1 and 2: seeds and public keys.
+    const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const KEY: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const NEXT_SEED: &str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
+    const NEXT_KEY: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
     let mut config = Config::default();
     config.cluster_node_id = 2;
     config.cluster_raft_listen = Some("10.0.0.2:7100".into());
-    // RFC 8032 test vector 1 seed and public key.
-    config.cluster_raft_node_key =
-        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60".into();
-    let status = with_raft_identity(&standalone_cluster_status_json("forward", 1), &config);
-    let json = onetdns_core::json::parse(&status).unwrap();
-    let identity = json.get("identity").unwrap();
-    let key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
-    assert_eq!(
-        identity.get("public_key").and_then(|v| v.as_str()),
-        Some(key)
-    );
-    assert_eq!(
-        identity.get("peer_entry").and_then(|v| v.as_str()),
-        Some(format!("2@10.0.0.2:7100#{key}").as_str())
-    );
-    assert!(json.get("self").is_some());
+    config.cluster_raft_node_key = SEED.into();
+    let identity = |config: &Config| {
+        let status = with_raft_identity(&standalone_cluster_status_json("forward", 1), config);
+        let json = onetdns_core::json::parse(&status).unwrap();
+        assert!(json.get("self").is_some());
+        let field = |name| {
+            json.get("identity")
+                .and_then(|identity| identity.get(name))
+                .and_then(|value| value.as_str().map(str::to_owned))
+        };
+        (field("public_key"), field("peer_entry"))
+    };
+    let shown = |key: &str| (Some(key.to_owned()), Some(format!("2@10.0.0.2:7100#{key}")));
+    assert_eq!(identity(&config), shown(KEY));
+    config.cluster_raft_next_node_key = NEXT_SEED.into();
+    assert_eq!(identity(&config), shown(NEXT_KEY), "다른 노드가 옮겨 갈 키");
+    config.cluster_raft_node_key = NEXT_SEED.into();
+    assert_eq!(identity(&config), shown(NEXT_KEY), "다음 키로 옮긴 노드");
 
     config.cluster_raft_node_key = "not-hex".into();
     let status = with_raft_identity(&standalone_cluster_status_json("forward", 1), &config);
@@ -823,6 +831,7 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
         listen: listener.local_addr().unwrap(),
         peers: HashMap::new(),
         node_seed: [1; 32],
+        next_node_seed: None,
         secret_digest: Sha256::digest(SECRET).into(),
         state_path: PathBuf::new(),
     };
@@ -838,6 +847,7 @@ fn a_node_stops_under_the_config_lock_while_an_entry_waits_for_it() {
         tick: Duration::from_millis(10),
         secret: SECRET,
         seed: &identity.node_seed,
+        next_seed: None,
     }
     .spawn(ReplicatedConfig {
         context: context.clone(),

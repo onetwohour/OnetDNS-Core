@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use onetdns_cluster::transport::{ApplyError, Peer, RaftHandle, RaftServer, StateMachine};
 use onetdns_config::{Config, RaftPeer};
-use onetdns_core::{from_hex_array, to_hex, MutexExt};
+use onetdns_core::{to_hex, MutexExt};
 use sha2::{Digest, Sha256};
 
 use crate::config::edit::{
@@ -29,6 +29,7 @@ struct RaftRuntimeIdentity {
     peers: HashMap<u64, Peer>,
     /// Must differ per node.
     node_seed: [u8; 32],
+    next_node_seed: Option<[u8; 32]>,
     /// Fingerprint of the cluster secret, for spotting config changes.
     secret_digest: [u8; 32],
     /// Where the consensus state persists.
@@ -301,9 +302,7 @@ fn ensure_raft_runtime(
             },
         );
     }
-    let node_seed = from_hex_array::<32>(cfg.cluster_raft_node_key.trim()).ok_or(
-        "cluster_raft_node_key must be a 32-byte Ed25519 seed written as 64 hexadecimal digits",
-    )?;
+    let (node_seed, next_node_seed) = cfg.raft_node_seeds().map_err(|error| error.to_string())?;
     let state_path = path
         .as_ref()
         .map(|config_path| {
@@ -321,6 +320,7 @@ fn ensure_raft_runtime(
         listen,
         peers: peers.clone(),
         node_seed,
+        next_node_seed,
         secret_digest: Sha256::digest(cfg.cluster_raft_secret.as_bytes()).into(),
         state_path: state_path.clone(),
     };
@@ -385,6 +385,7 @@ fn ensure_raft_runtime(
         tick: Duration::from_millis(50),
         secret: cfg.cluster_raft_secret.as_bytes(),
         seed: &node_seed,
+        next_seed: next_node_seed.as_ref(),
     }
     .spawn(ReplicatedConfig {
         context: context.clone(),
@@ -1011,14 +1012,18 @@ fn apply_raft_patch_locked(
     Ok(())
 }
 
-/// Adds this node's Raft identity to the cluster status JSON: the public key and the ready-to-paste
-/// entry for other nodes' `cluster_raft_peers`. Shown even before Raft is on as long as a signing
-/// key exists, since nodes must know each other's public keys before turning it on. null without a
-/// signing key or with a malformed one.
+/// Adds this node's Raft identity to the cluster status JSON: the public key the other nodes should
+/// list, the next key's during a key change, and the ready-to-paste entry for their
+/// `cluster_raft_peers`. Shown even before Raft is on as long as a signing key exists, since nodes
+/// must know each other's public keys before turning it on. null without a signing key or with a
+/// malformed one.
 pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
     use onetdns_core::json::Json;
-    let public_key = from_hex_array::<32>(config.cluster_raft_node_key.trim())
-        .map(|seed| to_hex(&onetdns_cluster::transport::node_public_key(&seed)));
+    let public_key = config.raft_node_seeds().ok().map(|(seed, next)| {
+        to_hex(&onetdns_cluster::transport::node_public_key(
+            &next.unwrap_or(seed),
+        ))
+    });
     let peer_entry = match (&public_key, &config.cluster_raft_listen) {
         (Some(key), Some(listen)) => {
             Json::Str(format!("{}@{listen}#{key}", config.cluster_node_id))

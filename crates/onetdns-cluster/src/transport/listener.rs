@@ -10,7 +10,7 @@ use onetdns_core::tcp::DeadlineTcp;
 use onetdns_core::MutexExt;
 
 use super::codec::decode_msg;
-use super::frame::FrameKeys;
+use super::frame::{FrameKeys, Unopened};
 use super::replay::ReplayCache;
 use super::Shared;
 use crate::raft::NodeId;
@@ -107,8 +107,10 @@ impl Slot {
         loop {
             stream.set_deadline(Instant::now() + FRAME_TIMEOUT);
             let mut buffer = Vec::new();
-            let Some(frame) = keys.read(&mut stream, &mut buffer) else {
-                return;
+            let frame = match keys.read(&mut stream, &mut buffer) {
+                Ok(frame) => frame,
+                Err(Unopened::UnlistedKey(peer)) => return log_unlisted_key(peer),
+                Err(Unopened::Invalid) => return,
             };
             if !replay.lock_recover().accept(frame.from, frame.nonce) {
                 return log_replay(frame.from);
@@ -135,26 +137,43 @@ impl Drop for Slot {
     }
 }
 
+/// Counts a refusal that can keep coming and returns the count when it is a power of two, the only
+/// counts logged.
+fn thinned(count: &AtomicUsize) -> Option<usize> {
+    let count = count.fetch_add(1, Ordering::Relaxed) + 1;
+    count.is_power_of_two().then_some(count)
+}
+
 /// Connections from non-nodes are a misconfiguration or a port scan; either way the operator should
-/// know. They can keep coming, so only every power-of-two rejection is logged.
+/// know.
 fn log_rejection(ip: IpAddr, reason: &str) {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
+    if let Some(count) = thinned(&COUNT) {
         onetdns_core::warn!(event = "raft.connection_rejected", peer_ip = %ip, reason = reason, count = count, "Did not accept a connection on the cluster port");
     }
 }
 
-/// Thinned out like the rejections.
 fn log_replay(peer: NodeId) {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    if count.is_power_of_two() {
+    if let Some(count) = thinned(&COUNT) {
         onetdns_core::warn!(
             event = "raft.replay_rejected",
             peer,
             count,
             "Rejected a frame in the Raft replay check"
+        );
+    }
+}
+
+/// A node that moved to its next key before this one listed it.
+fn log_unlisted_key(peer: NodeId) {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    if let Some(count) = thinned(&COUNT) {
+        onetdns_core::warn!(
+            event = "raft.peer_key_unlisted",
+            peer,
+            count,
+            "A frame naming a cluster node as its sender is not signed with the key cluster_raft_peers lists for that node"
         );
     }
 }

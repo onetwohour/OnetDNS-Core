@@ -70,6 +70,27 @@ impl Config {
             .collect()
     }
 
+    /// This node's Raft signing seed and, during a key change, the one the other nodes move to. A
+    /// next key equal to the current one leaves nothing pending, so the current key can take its
+    /// value before the next one is removed.
+    pub fn raft_node_seeds(&self) -> Result<([u8; 32], Option<[u8; 32]>), ConfigError> {
+        let Some(seed) = from_hex_array(self.cluster_raft_node_key.trim()) else {
+            return Err(ConfigError::Invalid(
+                "cluster_raft needs a 64-digit hex Ed25519 seed in cluster_raft_node_key".into(),
+            ));
+        };
+        let next = self.cluster_raft_next_node_key.trim();
+        if next.is_empty() {
+            return Ok((seed, None));
+        }
+        let Some(next) = from_hex_array(next) else {
+            return Err(ConfigError::Invalid(
+                "`cluster_raft_next_node_key` must be a 64-digit hex Ed25519 seed".into(),
+            ));
+        };
+        Ok((seed, (next != seed).then_some(next)))
+    }
+
     pub(super) fn check_cluster(&self) -> Result<(), ConfigError> {
         for peer in &self.cluster_peers {
             validate_cluster_peer_url(peer)?;
@@ -87,12 +108,7 @@ impl Config {
                     "With Raft, set `cluster_raft_secret` to at least 32 bytes".into(),
                 ));
             }
-            if from_hex_array::<32>(&self.cluster_raft_node_key).is_none() {
-                return Err(ConfigError::Invalid(
-                    "cluster_raft needs a 64-digit hex Ed25519 seed in cluster_raft_node_key"
-                        .into(),
-                ));
-            }
+            self.raft_node_seeds()?;
             let mut ids = HashSet::new();
             let mut public_keys = HashSet::new();
             for RaftPeer { id, public_key, .. } in self.raft_peers()? {
@@ -229,6 +245,34 @@ mod tests {
             format!("3@127.0.0.1:7003#{}", pubkey.to_uppercase()),
         ];
         assert!(dup_pubkey.validate().is_err(), "중복 peer 공개키는 거부");
+    }
+
+    #[test]
+    /// The current key can take the next one's value before the next one is removed, so the node
+    /// signs with the new key without a moment in which it signs with the old one alone.
+    fn a_next_node_key_equal_to_the_current_one_leaves_nothing_pending() {
+        let mut config = Config {
+            cluster_raft: true,
+            cluster_node_id: 1,
+            cluster_raft_listen: Some("127.0.0.1:7001".into()),
+            cluster_raft_peers: vec![format!("2@127.0.0.1:7002#{}", "b".repeat(64))],
+            cluster_raft_secret: "x".repeat(32).into(),
+            cluster_raft_node_key: "a".repeat(64).into(),
+            ..Config::default()
+        };
+        let seeds = |config: &Config| config.raft_node_seeds().ok();
+        assert_eq!(seeds(&config), Some(([0xaa; 32], None)));
+
+        config.cluster_raft_next_node_key = "c".repeat(64).into();
+        assert!(config.validate().is_ok());
+        assert_eq!(seeds(&config), Some(([0xaa; 32], Some([0xcc; 32]))));
+
+        config.cluster_raft_node_key = "c".repeat(64).into();
+        assert!(config.validate().is_ok());
+        assert_eq!(seeds(&config), Some(([0xcc; 32], None)));
+
+        config.cluster_raft_next_node_key = "c".repeat(63).into();
+        assert!(config.validate().is_err(), "64자리가 아닌 다음 키는 거부");
     }
 
     #[test]

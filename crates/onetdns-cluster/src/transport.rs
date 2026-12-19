@@ -85,6 +85,9 @@ pub struct RaftServer<'a> {
     pub secret: &'a [u8],
     /// Of this node's own signing key.
     pub seed: &'a [u8; 32],
+    /// Of the key this node is moving to. Its frames carry a signature by each key, so the other
+    /// nodes can switch to the new one in any order.
+    pub next_seed: Option<&'a [u8; 32]>,
 }
 
 impl RaftServer<'_> {
@@ -98,6 +101,7 @@ impl RaftServer<'_> {
             tick,
             secret,
             seed,
+            next_seed,
         } = self;
         if tick.is_zero() {
             return Err("The Raft tick cannot be 0".into());
@@ -115,6 +119,7 @@ impl RaftServer<'_> {
             node.id(),
             secret,
             seed,
+            next_seed,
             &peers,
             max_message,
         )?);

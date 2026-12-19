@@ -105,4 +105,26 @@ cluster_raft_node_key = "REPLACE_WITH_NODE_PRIVATE_KEY"
 # Must be valid private key material; the placeholder will not work.
 ```
 
-Ed25519 private key this node uses to prove its identity, written as 64 hexadecimal digits. Must differ on every node.
+Ed25519 private key this node uses to prove its identity, written as 64 hexadecimal digits. Any 32 random bytes work, such as the output of `openssl rand -hex 32`. Must differ on every node.
+
+### `cluster_raft_next_node_key`
+
+**Type:** string  
+**Default:** `""` (empty)
+
+**TOML:**
+
+```toml
+cluster_raft_next_node_key = "REPLACE_WITH_NEXT_NODE_PRIVATE_KEY"
+# Must be valid private key material; the placeholder will not work.
+```
+
+The key this node moves to, written like [`cluster_raft_node_key`](#cluster_raft_node_key). While it is set, the node signs its Raft traffic with both keys, so other nodes accept it whichever of the two they list, and the Cluster screen shows its entry with the new public key.
+
+To change a node's key:
+
+1. Set `cluster_raft_next_node_key` on that node.
+2. On every other node, replace that node's entry in [`cluster_raft_peers`](#cluster_raft_peers) with the entry its Cluster screen now shows.
+3. On that node, set `cluster_raft_node_key` to the new key, then remove `cluster_raft_next_node_key`.
+
+Nodes that still list the old key refuse a node that signs with the new key alone and log `raft.peer_key_unlisted`.

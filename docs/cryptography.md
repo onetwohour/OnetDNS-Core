@@ -59,7 +59,7 @@ Server cookies follow RFC 9018: SipHash-2-4 over the client cookie, a timestamp 
 
 ## Clustering
 
-Raft traffic between nodes is encrypted and authenticated with XChaCha20-Poly1305. The key is the SHA-256 of [`cluster_raft_secret`](reference/cluster.md#cluster_raft_secret). Each node proves its identity with an Ed25519 key ([`cluster_raft_node_key`](reference/cluster.md#cluster_raft_node_key)), whose public half the other nodes list in [`cluster_raft_peers`](reference/cluster.md#cluster_raft_peers).
+Raft traffic between nodes is encrypted and authenticated with XChaCha20-Poly1305. The key is the SHA-256 of [`cluster_raft_secret`](reference/cluster.md#cluster_raft_secret). Each node proves its identity with an Ed25519 key ([`cluster_raft_node_key`](reference/cluster.md#cluster_raft_node_key)), whose public half the other nodes list in [`cluster_raft_peers`](reference/cluster.md#cluster_raft_peers). While a node changes its key ([`cluster_raft_next_node_key`](reference/cluster.md#cluster_raft_next_node_key)), it signs with both keys.
 
 ## Stored secrets and updates
 

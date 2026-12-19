@@ -67,6 +67,7 @@ impl Cluster {
             tick: Duration::from_millis(10),
             secret: &[7; 32],
             seed: &seed(id),
+            next_seed: None,
         }
         .spawn(machine)?;
         self.nodes.insert(id, handle);
