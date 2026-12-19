@@ -37,8 +37,7 @@ pub struct Metrics {
     pub dropped_stat_events: AtomicU64,
     /// Live query log subscribers closed because they fell behind.
     pub dropped_stream_events: AtomicU64,
-    /// Query log records dropped before they could be saved to disk. Not saved with the stats,
-    /// which older versions read by exact keys.
+    /// Query log records dropped before they could be saved to disk.
     pub dropped_store_events: AtomicU64,
     pub persist_failures: AtomicU64,
     /// Written only by the sampler thread.
@@ -137,6 +136,7 @@ impl Metrics {
             (&self.dropped_log_events, saved.dropped_log_events),
             (&self.dropped_stat_events, saved.dropped_stat_events),
             (&self.dropped_stream_events, saved.dropped_stream_events),
+            (&self.dropped_store_events, saved.dropped_store_events),
             (&self.persist_failures, saved.persist_failures),
         ] {
             add_saturating(counter, value);

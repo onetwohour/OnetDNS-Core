@@ -142,7 +142,7 @@ fn a_successor_reads_the_query_log_from_the_store_its_predecessor_closed() {
         .reconfigure_persist(PersistOpts::default())
         .unwrap();
     drop((old, old_stats));
-    let carried = crate::persist::decode_carried(&state, Transport::COUNT).unwrap();
+    let carried = crate::persist::decode_carried(&state).unwrap();
     assert_eq!(
         (carried.recent.len(), carried.recent.next_id()),
         (0, 3),

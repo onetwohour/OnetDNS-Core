@@ -26,7 +26,7 @@ mod totals;
 pub use anonymize::AnonymizePrefixes;
 pub use event::QueryEvent;
 pub use history::MetricPoint;
-pub(crate) use history::{MetricBucket, LONGEST_RANGE_SECS};
+pub(crate) use history::{MetricBucket, LONGEST_RANGE_SECS, MAX_MINUTES, MAX_SECONDS};
 pub use recorder::{PendingResponse, QueryName, Recorder, RecorderOpts, RequestTimer};
 pub use save::PersistOpts;
 pub use stats::Stats;

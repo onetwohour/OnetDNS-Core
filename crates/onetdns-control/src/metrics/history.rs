@@ -6,7 +6,15 @@ use std::collections::VecDeque;
 /// only grow memory and the state handed to the next process.
 pub(crate) const LONGEST_RANGE_SECS: u64 = 7 * 24 * 60 * 60;
 
-#[derive(Debug, Clone, Copy, Default)]
+/// The longest range per-second intervals serve; longer ranges read the per-minute ones.
+const SECOND_RANGE_SECS: u64 = 60 * 60;
+
+/// The most intervals each resolution keeps: one per second, or per minute, of its range, both
+/// ends included.
+pub(crate) const MAX_SECONDS: usize = SECOND_RANGE_SECS as usize + 1;
+pub(crate) const MAX_MINUTES: usize = (LONGEST_RANGE_SECS / 60) as usize + 1;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 /// Totals for one interval, the unit of history.
 pub(crate) struct MetricBucket {
     /// End of the interval.
@@ -140,7 +148,7 @@ impl MetricHistory {
         } else {
             self.retention_secs.clamp(60, LONGEST_RANGE_SECS)
         };
-        let second_cutoff = now_sec.saturating_sub(retention_secs.min(3_600));
+        let second_cutoff = now_sec.saturating_sub(retention_secs.min(SECOND_RANGE_SECS));
         while self
             .seconds
             .front()
@@ -187,7 +195,7 @@ impl MetricHistory {
         // Bins start on multiples of the width, so a later call changes only the current bin.
         let current = now_sec / width;
         let first = current.saturating_sub(point_count as u64 - 1);
-        let source = if range_secs <= 3_600 {
+        let source = if range_secs <= SECOND_RANGE_SECS {
             &self.seconds
         } else {
             &self.minutes
@@ -343,14 +351,18 @@ mod tests {
     }
 
     #[test]
-    /// The next process reads the history in one line, with the statistics line's limit.
+    /// The next process reads the history in one line, with the statistics line's limit, and keeps
+    /// every interval of it.
     fn the_fullest_history_reads_back() {
         let mut history = MetricHistory::default();
-        let start = 1_000_000_000;
+        // On a minute, so the per-minute range holds one interval more.
+        let start = 999_999_960;
         history.reset_baseline(MetricBucket::default(), start);
-        for now in start + 1..=start + LONGEST_RANGE_SECS + 3_600 {
+        for now in start + 1..=start + LONGEST_RANGE_SECS + SECOND_RANGE_SECS {
             history.sample(MetricBucket::default(), now);
         }
+        assert_eq!(history.seconds.len(), MAX_SECONDS);
+        assert_eq!(history.minutes.len(), MAX_MINUTES);
         for intervals in [&mut history.seconds, &mut history.minutes] {
             let count = intervals.len() as u64;
             for (index, bucket) in (0..).zip(intervals.iter_mut()) {
@@ -376,7 +388,7 @@ mod tests {
             &history.minutes,
             usize::MAX,
         );
-        let carried = crate::persist::decode_carried(&state, metrics.by_transport.len())
+        let carried = crate::persist::decode_carried(&state)
             .expect("넘겨줄 기록을 다음 프로세스가 읽어야 합니다");
         assert_eq!(carried.seconds.len(), history.seconds.len());
         assert_eq!(carried.minutes.len(), history.minutes.len());

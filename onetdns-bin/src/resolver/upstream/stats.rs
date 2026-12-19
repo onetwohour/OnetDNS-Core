@@ -56,7 +56,8 @@ pub(crate) fn save_upstream_stats(
     }
 }
 
-/// The file format.
+/// The file format. A reader skips names it does not know and reads a missing one as zero or
+/// empty, so a release adds fields without changing the format.
 pub(crate) fn upstream_stats_json(reports: &[onetdns_forward::UpstreamStatReport]) -> String {
     let items: Vec<String> = reports
         .iter()
@@ -71,77 +72,71 @@ pub(crate) fn upstream_stats_json(reports: &[onetdns_forward::UpstreamStatReport
             )
         })
         .collect();
-    format!("{{\"version\":1,\"reports\":[{}]}}", items.join(","))
+    format!("{{\"reports\":[{}]}}", items.join(","))
 }
 
 pub(crate) enum UpstreamStatsError {
     Json(String),
-    NotObject,
-    Format,
+    /// Names the malformed value.
+    Malformed(String),
 }
 
 impl std::fmt::Display for UpstreamStatsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UpstreamStatsError::Json(error) => write!(f, "not valid JSON: {error}"),
-            UpstreamStatsError::NotObject => f.write_str("not a JSON object"),
-            UpstreamStatsError::Format => f.write_str("does not match the current format"),
+            UpstreamStatsError::Malformed(value) => write!(f, "{value} is malformed"),
         }
     }
 }
 
-/// Rejects the whole text on any deviation from the file format.
+/// Rejects the whole text when a value it knows is malformed.
 pub(crate) fn parse_upstream_stats(
     text: &str,
 ) -> Result<Vec<onetdns_forward::UpstreamStatReport>, UpstreamStatsError> {
+    use onetdns_core::json::Json;
     let json = onetdns_core::json::parse(text).map_err(UpstreamStatsError::Json)?;
-    let onetdns_core::json::Json::Obj(fields) = &json else {
-        return Err(UpstreamStatsError::NotObject);
+    if !matches!(json, Json::Obj(_)) {
+        return Err(UpstreamStatsError::Malformed("the top-level value".into()));
+    }
+    let Some(reports) = json.get("reports") else {
+        return Ok(Vec::new());
     };
-    let reports = (|| {
-        if fields.len() != 2
-            || fields
-                .iter()
-                .any(|(key, _)| !matches!(key.as_str(), "version" | "reports"))
-            || json
-                .get("version")
-                .and_then(onetdns_core::json::Json::as_u64)
-                != Some(1)
-        {
-            return None;
-        }
-        let items = json.get("reports")?.as_array()?;
-        items
-            .iter()
-            .map(|item| {
-                let onetdns_core::json::Json::Obj(fields) = item else {
-                    return None;
-                };
-                if fields.len() != 5
-                    || fields.iter().any(|(key, _)| {
-                        !matches!(
-                            key.as_str(),
-                            "label" | "queries" | "ok" | "fail" | "ewma_ms"
-                        )
-                    })
-                {
-                    return None;
-                }
-                let ewma_ms = item.get("ewma_ms")?.as_num()?;
-                if !ewma_ms.is_finite() || ewma_ms < 0.0 {
-                    return None;
-                }
-                Some(onetdns_forward::UpstreamStatReport {
-                    label: item.get("label")?.as_str()?.to_string(),
-                    queries: item.get("queries")?.as_u64()?,
-                    ok: item.get("ok")?.as_u64()?,
-                    fail: item.get("fail")?.as_u64()?,
-                    ewma_ms,
-                })
+    let reports = reports
+        .as_array()
+        .ok_or_else(|| UpstreamStatsError::Malformed("reports".into()))?;
+    reports
+        .iter()
+        .enumerate()
+        .map(|(index, report)| {
+            if !matches!(report, Json::Obj(_)) {
+                return Err(UpstreamStatsError::Malformed(format!("reports[{index}]")));
+            }
+            let malformed =
+                |key: &str| UpstreamStatsError::Malformed(format!("reports[{index}].{key}"));
+            let count = |key| {
+                report
+                    .get(key)
+                    .map_or(Some(0), Json::as_u64)
+                    .ok_or_else(|| malformed(key))
+            };
+            Ok(onetdns_forward::UpstreamStatReport {
+                label: report
+                    .get("label")
+                    .map_or(Some(""), Json::as_str)
+                    .ok_or_else(|| malformed("label"))?
+                    .to_string(),
+                queries: count("queries")?,
+                ok: count("ok")?,
+                fail: count("fail")?,
+                ewma_ms: report
+                    .get("ewma_ms")
+                    .map_or(Some(0.0), Json::as_num)
+                    .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                    .ok_or_else(|| malformed("ewma_ms"))?,
             })
-            .collect::<Option<Vec<_>>>()
-    })();
-    reports.ok_or(UpstreamStatsError::Format)
+        })
+        .collect()
 }
 
 /// What `now` counted beyond `since`: what a predecessor observed after this process read the saved
@@ -189,19 +184,12 @@ pub(crate) fn load_upstream_stats(
             );
             vec![]
         }
-        Err(UpstreamStatsError::NotObject) => {
+        Err(UpstreamStatsError::Malformed(value)) => {
             onetdns_core::warn!(
                 event = "upstream.stats_format_invalid",
                 path = %path.display(),
-                "Upstream DNS server statistics file does not hold a JSON object; starting fresh"
-            );
-            vec![]
-        }
-        Err(UpstreamStatsError::Format) => {
-            onetdns_core::warn!(
-                event = "upstream.stats_format_invalid",
-                path = %path.display(),
-                "Upstream DNS server statistics file does not match the current format; starting fresh"
+                value,
+                "Upstream DNS server statistics file has a malformed value; starting fresh"
             );
             vec![]
         }
@@ -264,17 +252,50 @@ mod tests {
         assert_eq!(loaded[0].fail, 2);
         assert!((loaded[0].ewma_ms - 12.3).abs() < 0.05);
 
-        let current = std::fs::read_to_string(&path).unwrap();
-        std::fs::write(&path, current.replacen("\"version\":1", "\"version\":2", 1)).unwrap();
-        assert!(load_upstream_stats(&path).is_empty());
-        std::fs::write(
-            &path,
-            r#"{"version":1,"reports":[{"label":"x","queries":1,"ok":1,"fail":0}]}"#,
-        )
-        .unwrap();
-        assert!(load_upstream_stats(&path).is_empty());
-
         assert!(load_upstream_stats(&dir.join("없는파일.json")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    /// What a later release adds and an earlier one lacks: a reader skips names it does not know
+    /// and reads missing ones as zero or empty, and refuses the whole file for a malformed value.
+    fn upstream_stats_read_names_they_do_not_know_and_misses() {
+        let current = r#"{"reports":[{"label":"x","queries":3,"ok":2,"fail":1,"ewma_ms":4.5}]}"#;
+        let read = |text: &str| match parse_upstream_stats(text) {
+            Ok(reports) => reports
+                .into_iter()
+                .map(|r| (r.label, r.queries, r.ok, r.fail, r.ewma_ms))
+                .collect::<Vec<_>>(),
+            Err(error) => panic!("{text}: {error}"),
+        };
+        let full = vec![("x".to_string(), 3, 2, 1, 4.5)];
+        assert_eq!(read(current), full);
+        assert_eq!(
+            read(&current.replace(r#"{"label""#, r#"{"new":[1],"label""#)),
+            full
+        );
+        assert_eq!(
+            read(&current.replace(r#"{"reports""#, r#"{"new":{},"reports""#)),
+            full
+        );
+        assert_eq!(
+            read(&current.replace(r#","ewma_ms":4.5"#, "")),
+            [("x".to_string(), 3, 2, 1, 0.0)]
+        );
+        assert!(read("{}").is_empty());
+
+        for malformed in [
+            "[]".to_string(),
+            current.replace(r#""queries":3"#, r#""queries":"3""#),
+            current.replace(r#""queries":3"#, r#""queries":-3"#),
+            current.replace("4.5", "-4.5"),
+            current.replace(r#""label":"x""#, r#""label":1"#),
+            current.replace("[{", "[1,{"),
+            current
+                .replace(r#""reports":["#, r#""reports":{"a":["#)
+                .replace("}]}", "}]}}"),
+        ] {
+            assert!(parse_upstream_stats(&malformed).is_err(), "{malformed}");
+        }
     }
 }

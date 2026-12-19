@@ -45,8 +45,9 @@ impl Transport {
         }
     }
 
-    /// Log and metric label. It is part of metric names, so changing it breaks dashboards.
-    pub fn name(self) -> &'static str {
+    /// Log and metric label, and the name saved statistics count it under. Changing it breaks
+    /// dashboards and leaves the saved count behind.
+    pub const fn name(self) -> &'static str {
         match self {
             Transport::Do53Udp => "do53-udp",
             Transport::Do53Tcp => "do53-tcp",

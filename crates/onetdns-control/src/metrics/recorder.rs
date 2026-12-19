@@ -320,7 +320,7 @@ impl Recorder {
     /// newest records of the query log directory it closed. The recorder must have started without
     /// saved statistics, or they would be counted twice.
     pub fn merge_state(&self, state: &[u8], persist: &PersistOpts) -> Result<(), String> {
-        let carried = crate::persist::decode_carried(state, Transport::COUNT)?;
+        let carried = crate::persist::decode_carried(state)?;
         self.merge(crate::persist::CarriedStats {
             recent: self.after_saved(persist, carried.recent),
             ..carried
@@ -333,7 +333,7 @@ impl Recorder {
         let totals = persist
             .stats_file
             .as_deref()
-            .and_then(|path| crate::persist::read_stats(path, Transport::COUNT))
+            .and_then(crate::persist::read_stats)
             .unwrap_or_default();
         self.merge(crate::persist::CarriedStats {
             totals,
