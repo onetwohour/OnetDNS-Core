@@ -1008,6 +1008,25 @@
           </sc-if>
           <sc-if value="{{ !hasAudit }}"><div class="od-empty">기록된 관리 작업이 없습니다.</div></sc-if>
         </section>
+        <section class="od-card">
+          <div class="od-head"><span class="od-title">인증 실패 기록</span></div>
+          <sc-if value="{{ hasFailed }}">
+            <div style="overflow:auto;max-height:360px">
+              <div style="display:grid;grid-template-columns:180px 160px 95px 60px minmax(200px,1fr) 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);background:var(--surface);font-size:12px;font-weight:600;color:var(--muted);position:sticky;top:0;z-index:1"><span>시간</span><span>주소</span><span>사용자</span><span>동작</span><span>경로</span><span>상태</span></div>
+              <sc-for list="{{ failedRows }}" as="a" hint-placeholder-count="4">
+                <div style="display:grid;grid-template-columns:180px 160px 95px 60px minmax(200px,1fr) 64px;gap:10px;padding:10px 20px;border-bottom:1px solid var(--border);align-items:center;font-size:12px">
+                  <span style="font-family:var(--font-mono);color:var(--muted);white-space:nowrap">{{ a.time }}</span>
+                  <span title="{{ a.peer }}" style="font-family:var(--font-mono);color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.peer }}</span>
+                  <span title="{{ a.actor }}" style="font-family:var(--font-mono);color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.actor }}</span>
+                  <span title="{{ a.actionLabel }}" style="font-family:var(--font-mono);font-weight:700;color:var(--fg2)">{{ a.method }}</span>
+                  <span title="{{ a.path }}" style="font-family:var(--font-mono);color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ a.path }}</span>
+                  <span style="justify-self:start;font-family:var(--font-mono);font-weight:700;color:{{ a.statusColor }};background:{{ a.statusBg }};padding:2px 8px;border-radius:4px">{{ a.status }}</span>
+                </div>
+              </sc-for>
+            </div>
+          </sc-if>
+          <sc-if value="{{ !hasFailed }}"><div class="od-empty">기록된 인증 실패가 없습니다.</div></sc-if>
+        </section>
       </div>
       </sc-if>
 

@@ -43,7 +43,7 @@ A request without valid credentials gets 401, and a read-only caller gets 403 fr
 - Responses are JSON unless an endpoint lists otherwise. Most endpoints reject a request with a 4xx status and `{"error":"..."}`. Authentication and access failures (401, 403) come back as plain text.
 - Later releases may add fields to a response and new values to a field such as `status`. Ignore the ones you do not know.
 - While the server applies new settings, requests that change anything get 503. Retry once `/readyz` returns 200.
-- Every request that changes something, and every authentication or access failure, goes to the audit log (`GET /v1/audit`). With a configuration file, the log is also kept in `audit.jsonl` beside it, so it survives restarts and updates.
+- Every request that changes something, and every authentication or access failure, goes to the audit log (`GET /v1/audit`). Requests that fail to authenticate are kept apart in `unauthenticated`, so however many there are, they cannot push out `entries`. With a configuration file, the log is also kept in `audit.jsonl` and `audit-unauthenticated.jsonl` beside it, so it survives restarts and updates.
 - A change that rebuilds the filter answers after the rebuild, and a failed rebuild undoes it. Send `Prefer: respond-async` to get the answer once the change is saved; the filter catches up in the background, and `GET /v1/filter/apply` reports when it has. If that rebuild fails, the change stays saved and the previous filter keeps running. The header applies to `POST /v1/services`, `POST /v1/config/set`, `POST` and `DELETE /v1/rewrites`, `PATCH` and `DELETE /v1/filter/subscriptions`, `POST /v1/filter/subscriptions/refresh`, `POST` and `DELETE /v1/filter/rules`, and `POST`, `PATCH`, and `DELETE /v1/clients`. A `/v1/config/set` that changes `blocklists` or `allowlists` still waits, because only a rebuild can check those files.
 
 ## Jobs
@@ -276,7 +276,7 @@ Query statistics, recent queries, the dashboard stream, Prometheus metrics, and 
 
 | Status | Response |
 |---|---|
-| 200 | Recent management actions and access denials |
+| 200 | Recent requests from authenticated callers in entries, and requests that failed to authenticate in unauthenticated |
 
 #### `GET /v1/dashboard/ws`
 

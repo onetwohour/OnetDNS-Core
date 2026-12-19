@@ -8,6 +8,7 @@ use sha1::{Digest, Sha1};
 
 use super::admission::{acquire_stream_slot, SharedTcp};
 use super::audit::audit_actor;
+use super::auth::Role;
 use super::caller::Caller;
 use super::failures::record_control_error;
 use super::http::write_simple;
@@ -109,13 +110,13 @@ pub(super) fn handle_dashboard_websocket(
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0);
     let peer = caller.label();
-    let audit = |role: &'static str, status: u16| {
+    let audit = |role: Option<Role>, status: u16| {
         let actor = audit_actor(&st.auth, token, session);
         st.audit
             .record_actor(role, &actor, "GET", "/v1/dashboard/ws", &peer, status);
     };
     let Some(role) = st.auth.resolve(token, session) else {
-        audit("none", 401);
+        audit(None, 401);
         return write_simple(
             stream,
             "401 Unauthorized",
@@ -125,7 +126,7 @@ pub(super) fn handle_dashboard_websocket(
         );
     };
     let Some(_stream_slot) = acquire_stream_slot() else {
-        audit(role.as_str(), 503);
+        audit(Some(role), 503);
         record_control_error("stream_limit", caller.peer, "Too many live log connections");
         return write_simple(
             stream,
@@ -144,7 +145,7 @@ pub(super) fn handle_dashboard_websocket(
     stream.set_write_deadline(Instant::now() + Duration::from_secs(CONTROL_WRITE_TIMEOUT_SECS));
     stream.write_all(response.as_bytes())?;
     stream.flush()?;
-    audit(role.as_str(), 101);
+    audit(Some(role), 101);
 
     // A full buffer fills one TLS record.
     let mut out = BufWriter::with_capacity(onetdns_tls::MAX_FRAGMENT, &mut stream);

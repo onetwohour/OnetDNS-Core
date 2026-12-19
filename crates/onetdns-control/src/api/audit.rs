@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use onetdns_core::{json, unix_now_ms, MutexExt};
 
-use super::auth::{credential_fingerprint, Auth};
+use super::auth::{credential_fingerprint, Auth, Role};
 use super::failures::{repeated_failure_count, should_log_repeated_failure};
 use super::route::is_state_changing_request;
 
@@ -103,10 +103,15 @@ fn audit_request_detail(method: &str, path: &str, body: &str) -> String {
     parts.join(" ")
 }
 
+fn role_name(role: Option<Role>) -> &'static str {
+    role.map_or("none", Role::as_str)
+}
+
 struct AuditEntry {
     ts_ms: u64,
     actor: String,
-    role: &'static str,
+    /// `None` for a caller that did not authenticate.
+    role: Option<Role>,
     method: String,
     action: &'static str,
     path: String,
@@ -121,7 +126,7 @@ impl AuditEntry {
             "{{\"ts_ms\":{},\"actor\":{},\"role\":{},\"method\":{},\"action\":{},\"path\":{},\"peer\":{},\"detail\":{},\"status\":{}}}",
             self.ts_ms,
             json::escape(&self.actor),
-            json::escape(self.role),
+            json::escape(role_name(self.role)),
             json::escape(&self.method),
             json::escape(self.action),
             json::escape(&self.path),
@@ -133,7 +138,7 @@ impl AuditEntry {
 }
 
 pub(super) struct AuditContext<'a> {
-    pub(super) role: &'static str,
+    pub(super) role: Option<Role>,
     pub(super) actor: &'a str,
     pub(super) method: &'a str,
     pub(super) path: &'a str,
@@ -142,10 +147,16 @@ pub(super) struct AuditContext<'a> {
 }
 
 #[derive(Clone)]
-/// Recent audit entries in a fixed-size ring buffer.
+/// Recent audit entries in fixed-size rings. Callers that did not authenticate get a ring of their
+/// own, so however many of them fail, they cannot push out who changed what.
 pub struct AuditLog {
-    inner: Arc<Mutex<Ring>>,
+    rings: Arc<Rings>,
     cap: usize,
+}
+
+struct Rings {
+    authenticated: Mutex<Ring>,
+    unauthenticated: Mutex<Ring>,
 }
 
 struct Ring {
@@ -154,27 +165,60 @@ struct Ring {
     file: Option<disk::AuditFile>,
 }
 
+impl Ring {
+    fn open(path: &Path, cap: usize) -> Mutex<Self> {
+        let (entries, file) = disk::AuditFile::open(path, cap);
+        Mutex::new(Ring {
+            entries,
+            file: Some(file),
+        })
+    }
+
+    fn push(&mut self, entry: AuditEntry, cap: usize) {
+        if let Some(file) = &mut self.file {
+            file.append(&entry, cap);
+        }
+        if self.entries.len() >= cap {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
+    }
+}
+
 impl AuditLog {
     pub fn new(cap: usize) -> Self {
-        Self::with(cap.max(1), VecDeque::new(), None)
+        let ring = || {
+            Mutex::new(Ring {
+                entries: VecDeque::new(),
+                file: None,
+            })
+        };
+        Self::with(cap.max(1), ring(), ring())
     }
 
-    /// Starts from the entries kept at `path` and keeps every new one there too.
-    pub fn open(path: &Path, cap: usize) -> Self {
+    /// Starts from the entries kept in `dir` and keeps every new one there too.
+    pub fn open(dir: &Path, cap: usize) -> Self {
         let cap = cap.max(1);
-        let (entries, file) = disk::AuditFile::open(path, cap);
-        Self::with(cap, entries, Some(file))
+        Self::with(
+            cap,
+            Ring::open(&dir.join("audit.jsonl"), cap),
+            Ring::open(&dir.join("audit-unauthenticated.jsonl"), cap),
+        )
     }
 
-    fn with(cap: usize, entries: VecDeque<AuditEntry>, file: Option<disk::AuditFile>) -> Self {
+    fn with(cap: usize, authenticated: Mutex<Ring>, unauthenticated: Mutex<Ring>) -> Self {
         AuditLog {
-            inner: Arc::new(Mutex::new(Ring { entries, file })),
+            rings: Arc::new(Rings {
+                authenticated,
+                unauthenticated,
+            }),
             cap,
         }
     }
+
     pub(super) fn record_actor(
         &self,
-        role: &'static str,
+        role: Option<Role>,
         actor: &str,
         method: &str,
         path: &str,
@@ -219,16 +263,13 @@ impl AuditLog {
             detail: detail.clone(),
             status,
         };
-        let mut ring = self.inner.lock_recover();
-        if let Some(file) = &mut ring.file {
-            file.append(&entry, self.cap);
-        }
-        if ring.entries.len() >= self.cap {
-            ring.entries.pop_front();
-        }
-        ring.entries.push_back(entry);
-        drop(ring);
+        let ring = match role {
+            Some(_) => &self.rings.authenticated,
+            None => &self.rings.unauthenticated,
+        };
+        ring.lock_recover().push(entry, self.cap);
 
+        let role = role_name(role);
         // Diagnostic POSTs change nothing. Logging them as changes would add hundreds of lines per
         // investigation and bury the real changes; the audit log above already has them.
         if is_state_changing_request(method, path) || status >= 400 {
@@ -279,9 +320,16 @@ impl AuditLog {
         }
     }
     pub(super) fn json(&self) -> String {
-        let ring = self.inner.lock_recover();
-        let items: Vec<String> = ring.entries.iter().map(AuditEntry::json).collect();
-        format!("{{\"entries\":[{}]}}", items.join(","))
+        let list = |ring: &Mutex<Ring>| {
+            let ring = ring.lock_recover();
+            let items: Vec<String> = ring.entries.iter().map(AuditEntry::json).collect();
+            items.join(",")
+        };
+        format!(
+            "{{\"entries\":[{}],\"unauthenticated\":[{}]}}",
+            list(&self.rings.authenticated),
+            list(&self.rings.unauthenticated)
+        )
     }
 }
 
@@ -327,14 +375,48 @@ mod tests {
         assert!(detail.starts_with("body_bytes="));
     }
 
+    fn shown(log: &AuditLog, list: &str) -> Vec<(String, u64)> {
+        let shown = json::parse(&log.json()).unwrap();
+        let entries = shown.get(list).and_then(json::Json::as_array).unwrap();
+        entries
+            .iter()
+            .map(|entry| {
+                let path = entry.get("path").and_then(json::Json::as_str).unwrap();
+                (
+                    path.to_string(),
+                    entry.get("status").unwrap().as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
     fn audit_records_denials() {
         let st = test_state("adm", "ro");
         call(&st, "GET", "/v1/stats", "badtoken", "");
         call(&st, "POST", "/v1/block", "ro", "{\"domain\":\"x\"}");
+        assert_eq!(shown(&st.audit, "entries"), [("/v1/block".into(), 403)]);
+        assert_eq!(
+            shown(&st.audit, "unauthenticated"),
+            [("/v1/stats".into(), 401)]
+        );
         let (_, audit) = call(&st, "GET", "/v1/audit", "adm", "");
-        assert!(audit.contains("\"status\":401"), "401 기록");
-        assert!(audit.contains("\"role\":\"none\""));
-        assert!(audit.contains("\"status\":403"), "403 기록");
+        assert!(audit.contains("\"role\":\"none\""), "{audit}");
+    }
+
+    #[test]
+    /// Anyone can fail to authenticate as often as they like; the record of who changed what
+    /// must outlast them.
+    fn failed_authentication_does_not_push_out_who_changed_what() {
+        let log = AuditLog::new(2);
+        let record = |role, path: &str, status| {
+            log.record_actor(role, "operator", "POST", path, "192.0.2.1", status);
+        };
+        record(Some(Role::Admin), "/v1/block", 200);
+        for _ in 0..3 {
+            record(None, "/v1/allow", 401);
+        }
+        assert_eq!(shown(&log, "entries"), [("/v1/block".into(), 200)]);
+        assert_eq!(shown(&log, "unauthenticated").len(), 2);
     }
 }

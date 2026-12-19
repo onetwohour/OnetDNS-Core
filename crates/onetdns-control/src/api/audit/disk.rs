@@ -140,14 +140,15 @@ fn read(path: &Path, cap: usize, kept: &mut VecDeque<AuditEntry>) -> (usize, boo
 fn parse(line: &str) -> Option<AuditEntry> {
     let entry = json::parse(line).ok()?;
     let text = |key: &str| entry.get(key)?.as_str().map(str::to_string);
-    let role = entry.get("role")?.as_str()?;
+    let role = match entry.get("role")?.as_str()? {
+        "none" => None,
+        name => Some(Role::from_name(name)?),
+    };
     let method = text("method")?;
     Some(AuditEntry {
         ts_ms: entry.get("ts_ms")?.as_u64()?,
         actor: text("actor")?,
-        role: [Role::Admin.as_str(), Role::ReadOnly.as_str(), "none"]
-            .into_iter()
-            .find(|known| *known == role)?,
+        role,
         action: audit_action(&method),
         method,
         path: text("path")?,
@@ -163,10 +164,10 @@ mod tests {
     use super::*;
     use onetdns_core::test_scratch::ScratchDir;
 
-    fn record(log: &AuditLog, path: &str) {
+    fn record_as(log: &AuditLog, role: Option<Role>, path: &str) {
         log.record_detail(
             AuditContext {
-                role: "admin",
+                role,
                 actor: "operator",
                 method: "POST",
                 path,
@@ -177,27 +178,34 @@ mod tests {
         );
     }
 
-    fn paths(log: &AuditLog) -> Vec<String> {
-        log.inner
-            .lock()
-            .unwrap()
-            .entries
+    fn record(log: &AuditLog, path: &str) {
+        record_as(log, Some(Role::Admin), path);
+    }
+
+    fn paths(ring: &std::sync::Mutex<super::super::Ring>) -> Vec<String> {
+        let ring = ring.lock().unwrap();
+        ring.entries
             .iter()
             .map(|entry| entry.path.clone())
             .collect()
     }
 
+    fn authenticated(log: &AuditLog) -> Vec<String> {
+        paths(&log.rings.authenticated)
+    }
+
     #[test]
     fn a_reopened_log_shows_the_entries_it_kept() {
         let dir = ScratchDir::new();
-        let path = dir.join("audit.jsonl");
-        let log = AuditLog::open(&path, 10);
+        let log = AuditLog::open(&dir, 10);
         record(&log, "/v1/block");
+        record_as(&log, None, "/v1/setup");
         record(&log, "/v1/allow");
         drop(log);
 
-        let log = AuditLog::open(&path, 10);
-        assert_eq!(paths(&log), ["/v1/block", "/v1/allow"]);
+        let log = AuditLog::open(&dir, 10);
+        assert_eq!(authenticated(&log), ["/v1/block", "/v1/allow"]);
+        assert_eq!(paths(&log.rings.unauthenticated), ["/v1/setup"]);
         let shown = log.json();
         assert!(shown.contains("\"actor\":\"operator\""), "{shown}");
         assert!(shown.contains("\"action\":\"create_or_run\""), "{shown}");
@@ -207,8 +215,7 @@ mod tests {
     /// Two files of `cap` lines each hold the last `cap` entries whenever there were that many.
     fn the_files_hold_what_the_ring_shows_and_no_more() {
         let dir = ScratchDir::new();
-        let path = dir.join("audit.jsonl");
-        let log = AuditLog::open(&path, 2);
+        let log = AuditLog::open(&dir, 2);
         for name in ["/v1/a", "/v1/b", "/v1/c", "/v1/d", "/v1/e"] {
             record(&log, name);
         }
@@ -220,29 +227,28 @@ mod tests {
             .collect();
         files.sort();
         assert_eq!(files, ["audit.jsonl", "audit.jsonl.1"]);
-        assert_eq!(paths(&AuditLog::open(&path, 2)), ["/v1/d", "/v1/e"]);
+        assert_eq!(authenticated(&AuditLog::open(&dir, 2)), ["/v1/d", "/v1/e"]);
     }
 
     #[test]
     /// A crash during a write leaves part of a line; the entries around it still load.
     fn a_torn_line_loses_only_itself() {
         let dir = ScratchDir::new();
-        let path = dir.join("audit.jsonl");
-        let log = AuditLog::open(&path, 10);
+        let log = AuditLog::open(&dir, 10);
         record(&log, "/v1/block");
         drop(log);
         let mut file = std::fs::OpenOptions::new()
             .append(true)
-            .open(&path)
+            .open(dir.join("audit.jsonl"))
             .unwrap();
         file.write_all(b"{\"ts_ms\":1,\"actor\":\"oper").unwrap();
         drop(file);
 
-        let log = AuditLog::open(&path, 10);
+        let log = AuditLog::open(&dir, 10);
         record(&log, "/v1/allow");
         drop(log);
         assert_eq!(
-            paths(&AuditLog::open(&path, 10)),
+            authenticated(&AuditLog::open(&dir, 10)),
             ["/v1/block", "/v1/allow"]
         );
     }

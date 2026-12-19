@@ -35,7 +35,7 @@ fn reuse_control_listener(
 fn audit_log(config_path: Option<&Path>) -> onetdns_control::AuditLog {
     const ENTRIES: usize = 1000;
     match config_path.and_then(Path::parent) {
-        Some(dir) => onetdns_control::AuditLog::open(&dir.join("audit.jsonl"), ENTRIES),
+        Some(dir) => onetdns_control::AuditLog::open(dir, ENTRIES),
         None => onetdns_control::AuditLog::new(ENTRIES),
     }
 }

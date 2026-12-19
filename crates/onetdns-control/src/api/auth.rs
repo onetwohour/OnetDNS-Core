@@ -23,7 +23,7 @@ impl Role {
         }
     }
 
-    fn from_name(name: &str) -> Option<Role> {
+    pub(super) fn from_name(name: &str) -> Option<Role> {
         match name {
             "admin" => Some(Role::Admin),
             "readonly" => Some(Role::ReadOnly),

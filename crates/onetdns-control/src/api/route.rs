@@ -202,7 +202,7 @@ pub(super) fn route(
     let actor = audit_actor(&st.auth, token, session);
     let Some(role) = role else {
         st.audit
-            .record_actor("none", &actor, method, path, &peer_s, 401);
+            .record_actor(None, &actor, method, path, &peer_s, 401);
         return (
             "401 Unauthorized",
             "text/plain",
@@ -212,7 +212,7 @@ pub(super) fn route(
 
     if !role.allows(method, path) {
         st.audit
-            .record_actor(role.as_str(), &actor, method, path, &peer_s, 403);
+            .record_actor(Some(role), &actor, method, path, &peer_s, 403);
         return (
             "403 Forbidden",
             "text/plain",
@@ -224,7 +224,7 @@ pub(super) fn route(
         && !st.readiness.load(std::sync::atomic::Ordering::Acquire)
     {
         st.audit
-            .record_actor(role.as_str(), &actor, method, path, &peer_s, 503);
+            .record_actor(Some(role), &actor, method, path, &peer_s, 503);
         return (
             "503 Service Unavailable",
             "text/plain",
@@ -269,7 +269,7 @@ pub(super) fn route(
     if method != "GET" || code >= 400 {
         st.audit.record_request_actor(
             AuditContext {
-                role: role.as_str(),
+                role: Some(role),
                 actor: &actor,
                 method,
                 path,

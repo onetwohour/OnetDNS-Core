@@ -34,7 +34,7 @@ pub(super) fn handle_setup(
 
     if st.auth.has_users() {
         st.audit
-            .record_actor("none", "anonymous", "POST", "/v1/setup", &peer_s, 409);
+            .record_actor(None, "anonymous", "POST", "/v1/setup", &peer_s, 409);
         return refuse(
             stream,
             "409 Conflict",
@@ -57,7 +57,7 @@ pub(super) fn handle_setup(
     // Hashing is expensive, so check the code first.
     if !st.auth.setup_code_matches(&field("code")) {
         st.audit
-            .record_actor("none", "anonymous", "POST", "/v1/setup", &peer_s, 403);
+            .record_actor(None, "anonymous", "POST", "/v1/setup", &peer_s, 403);
         let message = match setup_code_location(st, caller) {
             Some(file) => format!("The setup code does not match. Copy it from {file}"),
             None => "OnetDNS has no setup code to check. Restart OnetDNS; it writes a new code next to its configuration file".to_string(),
@@ -105,7 +105,7 @@ pub(super) fn handle_setup(
         }
         if let Err(error) = (st.controls.user_create)(&name, &hash) {
             st.audit
-                .record_actor("none", "anonymous", "POST", "/v1/setup", &peer_s, 500);
+                .record_actor(None, "anonymous", "POST", "/v1/setup", &peer_s, 500);
             return refuse(stream, "500 Internal Server Error", &error);
         }
         // The config write may already have added the account through hot apply, so a false here is
@@ -115,7 +115,7 @@ pub(super) fn handle_setup(
     }
 
     st.audit.record_actor(
-        Role::Admin.as_str(),
+        Some(Role::Admin),
         &audit_identity(&name, "authenticated-user"),
         "POST",
         "/v1/setup",
@@ -167,7 +167,7 @@ pub(super) fn handle_auth(
     {
         let user = st.auth.session_name(session).unwrap_or_default();
         st.audit.record_actor(
-            role.as_str(),
+            Some(role),
             &audit_identity(&user, "authenticated-user"),
             "GET",
             "/v1/auth",
@@ -184,7 +184,7 @@ pub(super) fn handle_auth(
     if let Some(role) = st.auth.role_for(bearer) {
         let actor = bearer_actor(bearer);
         st.audit
-            .record_actor(role.as_str(), &actor, "GET", "/v1/auth", &peer_s, 200);
+            .record_actor(Some(role), &actor, "GET", "/v1/auth", &peer_s, 200);
         let body = auth_status_body(st, caller, true, role.as_str(), &actor);
         return write_simple(stream, "200 OK", "application/json", "", &body);
     }
@@ -259,7 +259,7 @@ pub(super) fn handle_login(
             ));
             let actor = audit_identity(&user, "anonymous");
             st.audit.record_actor(
-                "none",
+                None,
                 &actor,
                 "POST",
                 "/v1/login",
@@ -272,7 +272,7 @@ pub(super) fn handle_login(
         }
     };
     st.audit.record_actor(
-        role.as_str(),
+        Some(role),
         &audit_identity(&name, "authenticated-user"),
         "POST",
         "/v1/login",

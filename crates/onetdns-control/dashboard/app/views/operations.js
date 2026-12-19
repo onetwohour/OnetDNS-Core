@@ -4,7 +4,7 @@ class OperationsView extends View {
   title(){ return this.t('유지보수'); }
   subtitle(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
   help(){ return this.t('업데이트, 백업, 운영체제, 작업 기록'); }
-  initial(){ return {audit:[],sysAdapters:[],sysPlatform:'',bootService:{supported:false,installed:false,running:false},forms:{restoreFileName:'백업 파일 선택…'}}; }
+  initial(){ return {audit:[],auditFailed:[],sysAdapters:[],sysPlatform:'',bootService:{supported:false,installed:false,running:false},forms:{restoreFileName:'백업 파일 선택…'}}; }
   loadOpen(){ this.loadAudit();this.loadAdapters();this.loadBootService(); }
   opened(){ this.loadOpen();if(!this.app.updates._updateWatch)this.app.updates.loadUpdate(); }
   refresh(){ this.loadAudit(true); }
@@ -35,8 +35,8 @@ class OperationsView extends View {
   }
   async loadAudit(background){
     const r=await this.apiGet('/v1/audit',background);
-    if(!(r.ok&&r.body&&Array.isArray(r.body.entries))){ if(!background&&!r.stale)this.toastMsg('관리 작업 기록 조회 실패: '+this.errorText(r),true); return; }
-    const entries=r.body.entries.slice().reverse().map((e,index)=>({
+    if(!(r.ok&&r.body&&Array.isArray(r.body.entries)&&Array.isArray(r.body.unauthenticated))){ if(!background&&!r.stale)this.toastMsg('관리 작업 기록 조회 실패: '+this.errorText(r),true); return; }
+    const rows=list=>list.slice().reverse().map((e,index)=>({
       id:String(e.ts_ms||0)+'-'+index,
       ts_ms:Number(e.ts_ms)||0,
       time:e.ts_ms?new Date(Number(e.ts_ms)).toLocaleString(this.app.language.locale()):'—',
@@ -56,7 +56,7 @@ class OperationsView extends View {
       statusColor:Number(e.status)>=400?'var(--block)':'var(--ok)',
       statusBg:Number(e.status)>=400?'var(--block-bg)':'var(--ok-bg)'
     }));
-    this.setState({audit:entries});
+    this.setState({audit:rows(r.body.entries),auditFailed:rows(r.body.unauthenticated)});
   }
   flushCache=async()=>{if(!await this.app.confirmDestructive('응답 캐시를 모두 비우시겠습니까?'))return;const r=await this.apiSend('/v1/cache/flush','POST',{});if(r.ok)this.toastMsg(this.tr('캐시 항목 {count}개를 비웠습니다',{count:Number(r.body&&r.body.flushed||0).toLocaleString(this.app.language.locale())}));else this.toastMsg(this.t('캐시 비우기 실패')+': '+this.errorText(r),true);};
   downloadBackup=async()=>{const r=await this.apiGet('/v1/backup');if(!r.ok)return this.toastMsg(this.t('백업 생성 실패')+': '+this.errorText(r),true);try{const blob=new Blob([JSON.stringify(r.body,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='onetdns-backup-'+new Date().toISOString().replace(/[:.]/g,'-')+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);this.toastMsg('백업 파일을 생성했습니다');}catch(e){this.toastMsg('백업 파일을 만들지 못했습니다',true);}};
@@ -83,13 +83,14 @@ class OperationsView extends View {
     const updateView=this.app.updates.updateModel();
     const jobs=s.jobs.map(j=>{const st=jobStatus[j.status]||[j.status||this.t('알 수 없음'),'var(--muted)','var(--surface2)'];return {...j,kindLabel:jobKinds[j.kind]||j.kind,createdLabel:this.app.language.relTime(j.created),stLabel:st[0],stColor:st[1],stBg:st[2]};});
     const auditRows=(s.audit||[]).slice(0,100);
+    const failedRows=(s.auditFailed||[]).slice(0,100);
     return {
       isOperations:true,
       sysAdapters, bootSvc, sysPlatform:String(s.sysPlatform||''), refreshAdapters:()=>{this.loadAdapters();this.loadBootService();}, fwAllowPort:this.fwAllowPort, fwRemovePort:this.fwRemovePort,
       upd:updateView.upd,
       flushCache:this.flushCache, downloadBackup:this.downloadBackup, onRestoreFile:this.onRestoreFile, restoreBackup:this.restoreBackup, restoreReady:!!this._restoreBackup, restoreFileName:this.t(s.forms.restoreFileName),
       jobs,
-      auditRows, hasAudit:auditRows.length>0, refreshAudit:()=>this.loadAudit()
+      auditRows, hasAudit:auditRows.length>0, failedRows, hasFailed:failedRows.length>0, refreshAudit:()=>this.loadAudit()
     };
   }
 }
