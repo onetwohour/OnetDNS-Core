@@ -10,6 +10,17 @@ use crate::frame::Frame;
 /// need not wait for the next PTO, and the overshoot stays bounded.
 const PROBE_PACKETS: u8 = 2;
 
+/// RFC 9002's initial window for 1200-byte datagrams. Also the most this side sends back to back:
+/// RFC 9002 has a sender pace or limit its bursts, and this limit is the one it recommends.
+pub(super) const INITIAL_WINDOW: u64 = 10 * MAX_DATAGRAM as u64;
+
+/// RFC 9002's floor for the window.
+const MINIMUM_WINDOW: u64 = 2 * MAX_DATAGRAM as u64;
+
+/// RFC 9002: losing every packet sent over this many PTOs means the path is congested, and the
+/// window falls to its floor.
+const PERSISTENT_CONGESTION_PTOS: u64 = 3;
+
 impl Connection {
     pub(super) fn track_sent(
         &mut self,
@@ -23,6 +34,9 @@ impl Connection {
             return;
         }
         self.bytes_in_flight += size;
+        // Credit runs out only with bytes in flight, like a full window, and `leave_flight` returns
+        // it wherever the window reopens.
+        self.burst_credit = self.burst_credit.saturating_sub(size);
         self.last_activity_ms = self.now_ms;
         self.spaces[space].last_ack_eliciting_ms = self.now_ms;
         self.spaces[space].sent.push(SentPacket {
@@ -31,6 +45,12 @@ impl Connection {
             size,
             frames,
         });
+    }
+
+    /// Bytes no longer in the network, acknowledged, lost or abandoned, may go out again at once.
+    pub(super) fn leave_flight(&mut self, bytes: u64) {
+        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(bytes);
+        self.burst_credit = (self.burst_credit + bytes).min(INITIAL_WINDOW);
     }
 
     pub(super) fn on_ack(
@@ -82,7 +102,8 @@ impl Connection {
             return Ok(());
         }
         let prior_in_flight = self.bytes_in_flight;
-        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(acked_bytes);
+        let burst_limited = self.burst_credit == 0;
+        self.leave_flight(acked_bytes);
         if let Some(t) = newly_largest_time {
             let ack_delay_ms = if space == APP {
                 self.peer_tp.as_ref().map_or(0, |tp| {
@@ -100,7 +121,7 @@ impl Connection {
         }
         self.pto_count = 0;
         if congestion_acked_bytes > 0 {
-            self.on_cc_ack(congestion_acked_bytes, prior_in_flight);
+            self.on_cc_ack(congestion_acked_bytes, prior_in_flight, burst_limited);
         }
         self.detect_lost(space);
         Ok(())
@@ -116,10 +137,19 @@ impl Connection {
         };
         let now = self.now_ms;
         let loss_delay = (self.srtt_ms.max(self.latest_rtt_ms) * 9 / 8).max(1);
+        let first_sample = self.first_rtt_sample_ms;
+        let persistent_span = self
+            .base_pto_ms()
+            .saturating_mul(PERSISTENT_CONGESTION_PTOS);
         let state = &mut self.spaces[space];
         let rtx = &mut state.rtx;
         let mut lost_bytes = 0u64;
         let mut newest_lost_time: Option<u64> = None;
+        // The last lost packet number of the current run and when the run's first packet went
+        // out. A number missing between two lost packets ends the run: it was acknowledged, or it
+        // is a packet this side does not track, which may have been.
+        let mut run: Option<(u64, u64)> = None;
+        let mut persistent = false;
         state.sent.remove_lost(
             largest_acked,
             |packet| {
@@ -130,6 +160,17 @@ impl Connection {
                 lost_bytes += packet.size;
                 newest_lost_time =
                     Some(newest_lost_time.map_or(packet.time_ms, |t| t.max(packet.time_ms)));
+                // Only packets sent after an RTT sample count, as RFC 9002 has it.
+                if first_sample.is_some_and(|sample| packet.time_ms > sample) {
+                    let start = match run {
+                        Some((pn, start)) if pn + 1 == packet.pn => start,
+                        _ => packet.time_ms,
+                    };
+                    persistent |= packet.time_ms.saturating_sub(start) > persistent_span;
+                    run = Some((packet.pn, start));
+                } else {
+                    run = None;
+                }
                 rtx.extend(packet.frames);
             },
         );
@@ -144,13 +185,17 @@ impl Connection {
         if lost_bytes == 0 {
             return;
         }
-        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(lost_bytes);
+        self.leave_flight(lost_bytes);
         if newest_lost_time.is_some_and(|lost_time| {
             self.recovery_start_ms
                 .is_none_or(|recovery_start| lost_time > recovery_start)
         }) {
             self.on_cc_loss();
             self.recovery_start_ms = Some(now);
+        }
+        if persistent {
+            self.cwnd = MINIMUM_WINDOW;
+            self.recovery_start_ms = None;
         }
     }
 
@@ -321,10 +366,10 @@ impl Connection {
         } else {
             sample
         };
-        if !self.have_rtt {
+        if self.first_rtt_sample_ms.is_none() {
             self.srtt_ms = adjusted;
             self.rttvar_ms = adjusted / 2;
-            self.have_rtt = true;
+            self.first_rtt_sample_ms = Some(self.now_ms);
         } else {
             let var_sample = self.srtt_ms.abs_diff(adjusted);
             self.rttvar_ms = (3 * self.rttvar_ms + var_sample) / 4;
@@ -333,9 +378,10 @@ impl Connection {
     }
 
     /// RFC 9002: an underused window does not grow. `can_send_new` sends until the bytes in flight
-    /// reach the window, so fewer before this acknowledgment means sending was not window-limited.
-    fn on_cc_ack(&mut self, acked: u64, prior_in_flight: u64) {
-        if prior_in_flight < self.cwnd {
+    /// reach the window, so fewer before this acknowledgment means sending was not window-limited,
+    /// unless the burst limit held it back.
+    fn on_cc_ack(&mut self, acked: u64, prior_in_flight: u64, burst_limited: bool) {
+        if prior_in_flight < self.cwnd && !burst_limited {
             return;
         }
         let mss = MAX_DATAGRAM as u64;
@@ -347,13 +393,24 @@ impl Connection {
     }
 
     fn on_cc_loss(&mut self) {
-        let mss = MAX_DATAGRAM as u64;
-        self.ssthresh = (self.cwnd / 2).max(2 * mss);
+        self.ssthresh = (self.cwnd / 2).max(MINIMUM_WINDOW);
         self.cwnd = self.ssthresh;
     }
 
+    /// Time adds to the burst credit at RFC 9002's pacing rate, 5/4 of the window per RTT.
+    pub(super) fn refill_burst_credit(&mut self) {
+        let elapsed = self.now_ms.saturating_sub(self.credit_refilled_ms);
+        let earned = (self.cwnd * 5 / 4).saturating_mul(elapsed) / self.srtt_ms.max(1);
+        // Under a byte, the time stays banked: flushes a millisecond apart on a long path would
+        // otherwise each round it away.
+        if earned > 0 {
+            self.credit_refilled_ms = self.now_ms;
+            self.burst_credit = self.burst_credit.saturating_add(earned).min(INITIAL_WINDOW);
+        }
+    }
+
     pub(super) fn can_send_new(&self) -> bool {
-        self.bytes_in_flight < self.cwnd
+        self.bytes_in_flight < self.cwnd && self.burst_credit > 0
     }
 }
 

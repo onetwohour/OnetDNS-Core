@@ -7,6 +7,7 @@ use super::limits::{
     MAX_CONNECTION_REASSEMBLY, MAX_CONNECTION_SEND_BUFFER, MAX_FLOW_CONTROL, MAX_STREAMS_HARD,
     MAX_STREAM_REASSEMBLY,
 };
+use super::memory::hash_map_entry_bytes;
 use super::pending::{PendingSends, PendingStreamSend};
 use super::reassembly::Reasm;
 use super::{Connection, Role};
@@ -14,7 +15,7 @@ use crate::frame::{self, Frame};
 use crate::varint;
 
 /// A stream's entry in `send_offsets`, against the send limit.
-const OFFSET_ENTRY: usize = std::mem::size_of::<(u64, u64)>();
+const OFFSET_ENTRY: usize = hash_map_entry_bytes::<u64, u64>();
 
 #[derive(Default)]
 pub(super) struct StreamRecv {

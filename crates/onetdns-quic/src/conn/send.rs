@@ -272,6 +272,7 @@ impl Connection {
         if self.closed {
             return;
         }
+        self.refill_burst_credit();
         // Short header, Initial, packet bytes.
         let mut packets: Vec<(bool, bool, Vec<u8>)> = Vec::new();
 

@@ -48,7 +48,7 @@ impl Connection {
         // and 0-RTT keys survive a Retry, so reusing a number would protect different content with
         // the same nonce.
         let abandoned = self.spaces[INITIAL].sent.in_flight() + self.spaces[APP].sent.in_flight();
-        self.bytes_in_flight = self.bytes_in_flight.saturating_sub(abandoned);
+        self.leave_flight(abandoned);
         self.pto_count = 0;
         self.spaces[INITIAL] = SpaceState {
             next_pn: self.spaces[INITIAL].next_pn,
@@ -235,8 +235,7 @@ impl Connection {
             if self.role == Role::Client {
                 if self.early_sent && !early_accepted {
                     let rejected = std::mem::take(&mut self.spaces[APP].sent);
-                    self.bytes_in_flight =
-                        self.bytes_in_flight.saturating_sub(rejected.in_flight());
+                    self.leave_flight(rejected.in_flight());
                     self.spaces[APP].rtx.clear();
                     self.out_frames_early.clear();
                     self.out_frames_app.append(&mut self.early_backup);

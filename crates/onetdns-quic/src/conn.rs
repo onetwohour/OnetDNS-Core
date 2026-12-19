@@ -30,11 +30,12 @@ use crate::params::TransportParams;
 use crate::protect::{PacketKeys, Suite};
 use cid::PeerCid;
 use keys::KeyUpdate;
-use limits::{normalize_local_transport_params, MAX_DATAGRAM};
+use limits::normalize_local_transport_params;
 use pending::PendingSends;
 use queue::{FrameQueue, SentPackets};
 use ranges::StreamRanges;
 use reassembly::Reasm;
+use recovery::INITIAL_WINDOW;
 use streams::StreamRecv;
 
 const INITIAL: usize = 0;
@@ -222,7 +223,8 @@ pub struct Connection {
 
     rttvar_ms: u64,
 
-    have_rtt: bool,
+    /// When the first RTT sample came; until then the RTT fields hold RFC 9002's initial guesses.
+    first_rtt_sample_ms: Option<u64>,
 
     min_rtt_ms: u64,
 
@@ -238,6 +240,12 @@ pub struct Connection {
     ssthresh: u64,
 
     bytes_in_flight: u64,
+
+    /// Bytes this side may still send back to back; `refill_burst_credit` tops it up.
+    burst_credit: u64,
+
+    /// When time last added to `burst_credit`.
+    credit_refilled_ms: u64,
 
     /// Packets sent before it do not shrink the window again.
     recovery_start_ms: Option<u64>,
@@ -349,13 +357,15 @@ impl Connection {
             last_activity_ms: 0,
             srtt_ms: 333,
             rttvar_ms: 166,
-            have_rtt: false,
+            first_rtt_sample_ms: None,
             min_rtt_ms: u64::MAX,
             latest_rtt_ms: 0,
             pto_count: 0,
-            cwnd: 10 * MAX_DATAGRAM as u64,
+            cwnd: INITIAL_WINDOW,
             ssthresh: u64::MAX,
             bytes_in_flight: 0,
+            burst_credit: INITIAL_WINDOW,
+            credit_refilled_ms: 0,
             recovery_start_ms: None,
             suite: Suite::INITIAL,
             auth_failures: 0,
@@ -464,13 +474,15 @@ impl Connection {
             last_activity_ms: 0,
             srtt_ms: 333,
             rttvar_ms: 166,
-            have_rtt: false,
+            first_rtt_sample_ms: None,
             min_rtt_ms: u64::MAX,
             latest_rtt_ms: 0,
             pto_count: 0,
-            cwnd: 10 * MAX_DATAGRAM as u64,
+            cwnd: INITIAL_WINDOW,
             ssthresh: u64::MAX,
             bytes_in_flight: 0,
+            burst_credit: INITIAL_WINDOW,
+            credit_refilled_ms: 0,
             recovery_start_ms: None,
             suite: Suite::INITIAL,
             auth_failures: 0,

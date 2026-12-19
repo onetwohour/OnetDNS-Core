@@ -6,7 +6,9 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::mem::size_of;
 
-use super::memory::{btree_retained_bytes, hash_map_retained_bytes};
+use super::memory::{
+    btree_entry_bytes, btree_retained_bytes, hash_map_entry_bytes, hash_map_retained_bytes,
+};
 use crate::frame::Frame;
 
 /// Where a stream waits for its turn.
@@ -60,8 +62,10 @@ pub(super) struct PendingSends {
     unframed: usize,
 }
 
-/// An entry and its place in the turn queue or the over-limit set.
-const ENTRY: usize = size_of::<(u64, PendingStreamSend)>() + size_of::<u64>();
+/// An entry and its place in the turn queue or the over-limit set, as `retained_bytes` counts them:
+/// the map's room for growth, and the costlier of the two places.
+const ENTRY: usize =
+    hash_map_entry_bytes::<u64, PendingStreamSend>() + btree_entry_bytes(size_of::<u64>());
 
 impl PendingSends {
     /// Against the send limit for a new entry of `len` bytes in a buffer of `capacity`, each byte

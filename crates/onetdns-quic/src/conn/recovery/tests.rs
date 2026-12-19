@@ -238,6 +238,96 @@ fn congestion_window_is_reduced_once_per_recovery_period() {
     assert_eq!(conn.cwnd, once);
 }
 
+/// The window after `sent`, (packet number, send time) pairs, is declared lost by a connection
+/// that took its first RTT sample at `first_sample_ms`, for losses spanning `ptos` PTOs.
+fn window_after_losing(packet_numbers: &[u64], first_sample_ms: u64, ptos: u64) -> u64 {
+    let mut conn = Connection::new_server(
+        server_cfg(vec![b"doq".to_vec()]),
+        b"SERVERID".to_vec(),
+        TransportParams::server_defaults(),
+    );
+    conn.cwnd = 16 * MAX_DATAGRAM as u64;
+    conn.srtt_ms = 10;
+    conn.rttvar_ms = 5;
+    conn.first_rtt_sample_ms = Some(first_sample_ms);
+    let span = ptos * conn.base_pto_ms();
+    let last = packet_numbers.len() as u64 - 1;
+    for (index, &pn) in packet_numbers.iter().enumerate() {
+        let time_ms = 100 + span * index as u64 / last.max(1);
+        conn.spaces[APP].sent.push(SentPacket {
+            pn,
+            time_ms,
+            size: 1000,
+            frames: vec![Frame::Ping],
+        });
+        conn.bytes_in_flight += 1000;
+    }
+    conn.now_ms = 100 + span + 1;
+    // Three later packets acknowledged: the packet threshold declares every one of them lost.
+    conn.spaces[APP].largest_acked = packet_numbers.last().map(|pn| pn + 3);
+    conn.detect_lost(APP);
+    conn.cwnd
+}
+
+#[test]
+/// RFC 9002: a path that lost everything sent over three PTOs has collapsed, and halving the window
+/// once leaves it far too large.
+fn losing_every_packet_over_three_ptos_collapses_the_window() {
+    assert_eq!(window_after_losing(&[0, 1, 2], 0, 4), MINIMUM_WINDOW);
+
+    let halved = 8 * MAX_DATAGRAM as u64;
+    assert_eq!(
+        window_after_losing(&[0, 1, 2], 0, 2),
+        halved,
+        "세 PTO 보다 짧은 손실은 윈도우를 한 번만 줄인다"
+    );
+    assert_eq!(
+        window_after_losing(&[0, 2, 3], 0, 4),
+        halved,
+        "사이에 확인된 패킷이 있으면 경로가 살아 있다"
+    );
+    assert_eq!(
+        window_after_losing(&[0, 1, 2], 200, 4),
+        halved,
+        "첫 RTT 표본 전에 보낸 패킷으로는 판정하지 않는다"
+    );
+}
+
+#[test]
+/// RFC 9002 has a sender pace or limit its bursts. A window grown large still lets out the initial
+/// window at once; time and acknowledgments let out more.
+fn a_large_window_still_sends_at_most_the_initial_window_at_once() {
+    let (mut client, mut server) = established_doq_pair();
+    deliver_query(&mut client, &mut server, 0);
+    server.cwnd = 1 << 30;
+    server.set_now(1_000);
+    server.send_stream(0, &vec![0x5a; 200_000], true).unwrap();
+
+    let in_flight = server.bytes_in_flight;
+    let burst: Vec<Vec<u8>> = std::iter::from_fn(|| server.next_datagram()).collect();
+    let sent = server.bytes_in_flight - in_flight;
+    assert!(
+        sent <= INITIAL_WINDOW + MAX_DATAGRAM as u64,
+        "한 번에 {sent} 바이트를 보냈다"
+    );
+    assert!(sent >= INITIAL_WINDOW - MAX_DATAGRAM as u64);
+
+    server.set_now(1_000 + server.srtt_ms);
+    assert!(
+        server.next_datagram().is_some(),
+        "시간이 지나면 다시 보낸다"
+    );
+    while server.next_datagram().is_some() {}
+
+    for datagram in &burst {
+        client.recv_datagram(datagram).unwrap();
+    }
+    while let Some(ack) = client.next_datagram() {
+        server.recv_datagram(&ack).unwrap();
+    }
+    assert!(server.next_datagram().is_some(), "확인이 오면 다시 보낸다");
+}
+
 #[test]
 /// ACK-only packets are not tracked, so this acknowledgment reports no bytes; skipping loss
 /// detection then would resend lost data only by PTO even while the peer keeps acknowledging.
