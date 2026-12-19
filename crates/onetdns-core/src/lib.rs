@@ -24,6 +24,8 @@ pub mod listen;
 pub mod lock;
 pub mod log;
 pub mod mac;
+/// ML-DSA signing and verification.
+pub mod ml_dsa;
 /// The HTTPS origin the dashboard is published under.
 pub mod origin;
 /// What ACLs, rate limits and blocking must guarantee.

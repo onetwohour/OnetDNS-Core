@@ -73,7 +73,10 @@ impl SignKey {
                 SignKey::Ed25519(Box::new(key))
             }
             SignAlgorithm::MlDsa44 => {
-                SignKey::MlDsa44(MlDsa44Key::from_seed(Zeroizing::new(seed.into())))
+                let seed = Zeroizing::new(seed);
+                SignKey::MlDsa44(MlDsa44Key(onetdns_core::ml_dsa::SigningKey::from_seed(
+                    &seed,
+                )))
             }
         }
     }
@@ -88,7 +91,7 @@ impl SignKey {
                 use ed25519_dalek::Signer as _;
                 key.sign(data).to_bytes().to_vec()
             }
-            SignKey::MlDsa44(key) => key.sign(data),
+            SignKey::MlDsa44(key) => key.0.sign(data),
         }
     }
 
@@ -111,7 +114,7 @@ impl SignKey {
                 pk
             }
             SignKey::Ed25519(key) => key.verifying_key().to_bytes().to_vec(),
-            SignKey::MlDsa44(key) => key.public_key().to_vec(),
+            SignKey::MlDsa44(key) => key.0.public_key().to_vec(),
         }
     }
 

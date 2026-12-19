@@ -294,23 +294,17 @@ fn ml_dsa_44_pkcs8_pem(choice: &[u8], oid: &str, parameters: bool) -> String {
 }
 
 #[test]
-/// RFC 9881 stores a seed, an expanded key, or both. Only the forms with a seed load, an expanded
-/// key beside the seed must be the one the seed expands to, and the key is saved as its seed alone,
-/// the form OpenSSL reads.
-fn ml_dsa_44_keys_load_from_the_forms_with_a_seed() {
+/// The key is saved as the RFC 9881 seed alone, the form OpenSSL reads, in a PKCS#8 wrapper naming
+/// ML-DSA-44 without parameters. Which RFC 9881 forms load is `onetdns_core::ml_dsa`'s to decide.
+fn ml_dsa_44_keys_are_saved_as_their_seed() {
     use p256::pkcs8::SecretDocument;
     const ML_DSA_44: &str = "2.16.840.1.101.3.4.3.17";
     let seed = [43u8; 32];
     let signer = ZoneSigner::generate_with(n("example.com"), seed, SignAlgorithm::MlDsa44);
     let load = |pem: &str| ZoneSigner::from_pkcs8_pem(pem, n("example.com")).map(|s| s.dnskey());
 
-    #[expect(deprecated, reason = "the RFC 9881 forms with an expanded key")]
-    let expanded_key =
-        ::ml_dsa::ExpandedSigningKey::<::ml_dsa::MlDsa44>::from_seed(&seed.into()).to_expanded();
     let alone = [&[0x80, 0x20][..], &seed].concat();
-    let expanded = [&[0x04, 0x82, 0x0a, 0x00][..], expanded_key.as_slice()].concat();
-    let both = [&[0x30, 0x82, 0x0a, 0x26, 0x04, 0x20][..], &seed, &expanded].concat();
-    let mismatched = [&both[..both.len() - 1], &[both[both.len() - 1] ^ 1]].concat();
+    let expanded = [&[0x04, 0x82, 0x0a, 0x00][..], &[0u8; 2560]].concat();
     let saved = signer.to_pkcs8_pem().unwrap();
     assert_eq!(
         SecretDocument::from_pem(&saved).unwrap().1.as_bytes(),
@@ -320,27 +314,18 @@ fn ml_dsa_44_keys_load_from_the_forms_with_a_seed() {
             .as_bytes(),
         "키는 시드만 담은 형식으로 저장해야 합니다"
     );
-    for pem in [
-        saved.to_string(),
-        ml_dsa_44_pkcs8_pem(&both, ML_DSA_44, false),
-    ] {
-        assert_eq!(
-            load(&pem),
-            Some(signer.dnskey()),
-            "시드를 담은 키는 같은 키로 읽어야 합니다"
-        );
-    }
+    assert_eq!(
+        load(&saved),
+        Some(signer.dnskey()),
+        "저장한 키는 같은 키로 읽어야 합니다"
+    );
     for (pem, why) in [
         (
             ml_dsa_44_pkcs8_pem(&expanded, ML_DSA_44, false),
             "시드가 없는 키는 거부해야 합니다",
         ),
         (
-            ml_dsa_44_pkcs8_pem(&mismatched, ML_DSA_44, false),
-            "시드와 맞지 않는 확장 키는 거부해야 합니다",
-        ),
-        (
-            ml_dsa_44_pkcs8_pem(&both[..both.len() - 1], ML_DSA_44, false),
+            ml_dsa_44_pkcs8_pem(&alone[..alone.len() - 1], ML_DSA_44, false),
             "잘린 키는 거부해야 합니다",
         ),
         (

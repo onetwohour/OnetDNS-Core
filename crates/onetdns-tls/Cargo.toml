@@ -18,7 +18,6 @@ p256.workspace = true
 p384.workspace = true
 ed25519-dalek.workspace = true
 ml-kem.workspace = true
-ml-dsa.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

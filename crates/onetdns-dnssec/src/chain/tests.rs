@@ -169,20 +169,21 @@ fn dnskey_set_rejects_unusable_ksk_even_when_the_ds_matches() {
     }
 }
 
-fn ml_dsa_key(seed: u8) -> (ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>, Dnskey) {
-    let seed = ml_dsa::Seed::try_from(&[seed; 32][..]).unwrap();
-    let sk = ml_dsa::ExpandedSigningKey::<ml_dsa::MlDsa44>::from_seed(&seed);
+type MlDsa44Key = onetdns_core::ml_dsa::SigningKey<onetdns_core::ml_dsa::MlDsa44>;
+
+fn ml_dsa_key(seed: u8) -> (MlDsa44Key, Dnskey) {
+    let sk = MlDsa44Key::from_seed(&[seed; 32]);
     let dnskey = Dnskey {
         flags: 257,
         protocol: 3,
         algorithm: 18,
-        public_key: sk.verifying_key().encode().to_vec(),
+        public_key: sk.public_key().to_vec(),
     };
     (sk, dnskey)
 }
 
 fn sign_ml_dsa(
-    sk: &ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>,
+    sk: &MlDsa44Key,
     key: &Dnskey,
     signer: &str,
     type_covered: u16,
@@ -199,11 +200,7 @@ fn sign_ml_dsa(
         signer: Name::from_str(signer).unwrap(),
         signature: vec![],
     };
-    rrsig.signature = sk
-        .sign_deterministic(&signed_data(&rrsig, rrset), &[])
-        .unwrap()
-        .encode()
-        .to_vec();
+    rrsig.signature = sk.sign(&signed_data(&rrsig, rrset));
     rrsig
 }
 

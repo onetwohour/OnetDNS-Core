@@ -4,7 +4,7 @@
 //! Nothing is parsed before the signatures check out, so the parser only ever sees bytes signed by
 //! trusted keys.
 
-use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87};
+use onetdns_core::ml_dsa::{self, MlDsa87};
 
 use super::{decode_sha256, version::Version, CONTRACT};
 use crate::PRODUCT_NAME;
@@ -51,7 +51,7 @@ impl Scheme {
     pub(crate) fn signature_len(self) -> usize {
         match self {
             Scheme::Ed25519 => ed25519_dalek::SIGNATURE_LENGTH,
-            Scheme::MlDsa87 => size_of::<EncodedSignature<MlDsa87>>(),
+            Scheme::MlDsa87 => ml_dsa::signature_len::<MlDsa87>(),
         }
     }
 
@@ -64,7 +64,7 @@ impl Scheme {
                 Some(Box::new(key))
             }
             Scheme::MlDsa87 => {
-                let key: [u8; size_of::<EncodedVerifyingKey<MlDsa87>>()] =
+                let key: [u8; ml_dsa::public_key_len::<MlDsa87>()] =
                     onetdns_core::from_lower_hex_array(hex)?;
                 Some(Box::new(key))
             }
@@ -84,21 +84,7 @@ impl Scheme {
                 ed25519_dalek::VerifyingKey::from_bytes(key)
                     .is_ok_and(|key| key.verify_strict(bytes, &signature).is_ok())
             }
-            Scheme::MlDsa87 => {
-                let (Ok(key), Ok(signature)) = (
-                    EncodedVerifyingKey::<MlDsa87>::try_from(key),
-                    EncodedSignature::<MlDsa87>::try_from(signature),
-                ) else {
-                    return false;
-                };
-                ml_dsa::Signature::decode(&signature).is_some_and(|signature| {
-                    ml_dsa::VerifyingKey::<MlDsa87>::decode(&key).verify_with_context(
-                        bytes,
-                        &[],
-                        &signature,
-                    )
-                })
-            }
+            Scheme::MlDsa87 => ml_dsa::verify::<MlDsa87>(key, bytes, signature).is_ok(),
         }
     }
 }
@@ -382,7 +368,8 @@ fn parse_asset(entry: &onetdns_config::toml::Value, version: &str) -> Result<Ass
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use ml_dsa::ExpandedSigningKey;
+
+    type MlDsa87Key = ml_dsa::SigningKey<MlDsa87>;
 
     /// Unrelated to the release key.
     fn signing_key(seed: u8) -> SigningKey {
@@ -390,8 +377,8 @@ mod tests {
     }
 
     /// Unrelated to the release key.
-    fn ml_dsa_key(seed: u8) -> ExpandedSigningKey<MlDsa87> {
-        ExpandedSigningKey::from_seed(&[seed; 32].into())
+    fn ml_dsa_key(seed: u8) -> MlDsa87Key {
+        MlDsa87Key::from_seed(&[seed; 32])
     }
 
     fn ed25519_line(key: &SigningKey) -> String {
@@ -401,20 +388,16 @@ mod tests {
         )
     }
 
-    fn ml_dsa_line(key: &ExpandedSigningKey<MlDsa87>) -> String {
-        format!(
-            "ML-DSA-87 {}\n",
-            onetdns_core::to_hex(&key.verifying_key().encode())
-        )
+    fn ml_dsa_line(key: &MlDsa87Key) -> String {
+        format!("ML-DSA-87 {}\n", onetdns_core::to_hex(key.public_key()))
     }
 
     fn ed25519_signature(key: &SigningKey, bytes: &[u8]) -> (Scheme, Vec<u8>) {
         (Scheme::Ed25519, key.sign(bytes).to_bytes().to_vec())
     }
 
-    fn ml_dsa_signature(key: &ExpandedSigningKey<MlDsa87>, bytes: &[u8]) -> (Scheme, Vec<u8>) {
-        let signature = key.sign_deterministic(bytes, &[]).expect("ML-DSA-87 서명");
-        (Scheme::MlDsa87, signature.encode().to_vec())
+    fn ml_dsa_signature(key: &MlDsa87Key, bytes: &[u8]) -> (Scheme, Vec<u8>) {
+        (Scheme::MlDsa87, key.sign(bytes))
     }
 
     fn manifest_text(version: &str) -> String {

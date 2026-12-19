@@ -1,13 +1,13 @@
 //! Key and signature algorithms: the AlgorithmIdentifiers this side reads, which TLS
 //! signature schemes each key allows, and the checks on RSA keys and RSASSA-PSS parameters.
 
+use onetdns_core::ml_dsa::{MlDsa44, ParameterSet};
+
 use crate::der::{self, Der};
 use crate::msg::consts;
 use crate::TlsError;
 
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
-/// id-ml-dsa-44 (RFC 9881): the key and the signature algorithm share it.
-pub(crate) const OID_ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
 /// A key exchange key; it cannot sign.
 const OID_X25519: &[u8] = &[0x2b, 0x65, 0x6e];
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
@@ -68,7 +68,7 @@ pub(super) fn public_key_algorithm_from_algid(
     let oid = d.expect(der::OID)?;
     let algorithm = match oid {
         x if x == OID_ED25519 => PublicKeyAlgorithm::Ed25519,
-        x if x == OID_ML_DSA_44 => PublicKeyAlgorithm::MlDsa44,
+        x if x == MlDsa44::OID => PublicKeyAlgorithm::MlDsa44,
         x if x == OID_X25519 => PublicKeyAlgorithm::X25519,
         x if x == OID_EC_PUBLIC_KEY => {
             let curve = d.expect(der::OID)?;
@@ -163,7 +163,7 @@ pub fn scheme_from_sig_algid(algid: &[u8]) -> Result<u16, TlsError> {
     let oid = d.expect(der::OID)?;
     let scheme = match oid {
         x if x == OID_ED25519 => consts::ED25519,
-        x if x == OID_ML_DSA_44 => consts::MLDSA44,
+        x if x == MlDsa44::OID => consts::MLDSA44,
         x if x == OID_ECDSA_SHA256 => consts::ECDSA_SECP256R1_SHA256,
         x if x == OID_ECDSA_SHA384 => consts::ECDSA_SECP384R1_SHA384,
         x if x == OID_SHA256_RSA => {

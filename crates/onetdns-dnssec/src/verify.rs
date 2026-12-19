@@ -87,17 +87,12 @@ fn verify_ed25519(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), DnssecErr
         .map_err(|_| DnssecError::BadSignature)
 }
 
-/// Pure ML-DSA with an empty context.
 fn verify_ml_dsa_44(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), DnssecError> {
-    use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa44, Signature, VerifyingKey};
-    let pk = EncodedVerifyingKey::<MlDsa44>::try_from(pubkey).map_err(|_| DnssecError::BadKey)?;
-    let sig = EncodedSignature::<MlDsa44>::try_from(sig).map_err(|_| DnssecError::BadSignature)?;
-    let sig = Signature::<MlDsa44>::decode(&sig).ok_or(DnssecError::BadSignature)?;
-    if VerifyingKey::<MlDsa44>::decode(&pk).verify_with_context(msg, &[], &sig) {
-        Ok(())
-    } else {
-        Err(DnssecError::BadSignature)
-    }
+    use onetdns_core::ml_dsa::{verify, Invalid, MlDsa44};
+    verify::<MlDsa44>(pubkey, msg, sig).map_err(|invalid| match invalid {
+        Invalid::PublicKey => DnssecError::BadKey,
+        Invalid::Signature => DnssecError::BadSignature,
+    })
 }
 
 fn verify_ecdsa_p256(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), DnssecError> {

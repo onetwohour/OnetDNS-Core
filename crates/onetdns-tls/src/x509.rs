@@ -8,7 +8,7 @@ mod algorithm;
 mod extension;
 mod time;
 
-pub(crate) use algorithm::{rsa_public_key_components, OID_ML_DSA_44};
+pub(crate) use algorithm::rsa_public_key_components;
 pub use algorithm::{scheme_from_sig_algid, PublicKeyAlgorithm};
 pub(crate) use extension::{extensions, Extension};
 #[cfg(test)]

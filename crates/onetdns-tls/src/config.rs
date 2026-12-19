@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use onetdns_core::ml_dsa::{self, MlDsa44, ParameterSet};
+
 use crate::cert::certificate_chain_is_valid;
 use crate::keyschedule::suite_params;
 use crate::msg::consts::*;
@@ -142,50 +144,29 @@ fn signing_key_from_pkcs8_der(der: &[u8]) -> Option<(u16, Signer, Vec<u8>)> {
         };
         return Some((ECDSA_SECP256R1_SHA256, Arc::new(f), public_key));
     }
-    let key = ml_dsa_44_from_pkcs8(der)?;
-    let public_key = key.verifying_key().encode().to_vec();
-    let f = move |content: &[u8]| -> Vec<u8> {
-        key.sign_deterministic(content, &[])
-            .expect("an empty context is always accepted")
-            .encode()
-            .to_vec()
-    };
-    Some((MLDSA44, Arc::new(f), public_key))
+    let key = ml_dsa_from_pkcs8::<MlDsa44>(der)?;
+    let public_key = key.public_key().to_vec();
+    Some((
+        MLDSA44,
+        Arc::new(move |content: &[u8]| key.sign(content)),
+        public_key,
+    ))
 }
 
-/// The seed form of RFC 9881, or the form carrying both seed and expanded key, whose seed is used.
-/// The expanded-only form is refused: ml-dsa reads it only through a deprecated API.
-fn ml_dsa_44_from_pkcs8(der: &[u8]) -> Option<ml_dsa::ExpandedSigningKey<ml_dsa::MlDsa44>> {
+/// A PKCS#8 key of the parameter set `P`; `onetdns_core::ml_dsa` decides which RFC 9881 forms of
+/// the private key load.
+fn ml_dsa_from_pkcs8<P: ParameterSet>(der: &[u8]) -> Option<ml_dsa::SigningKey<P>> {
     use crate::der::{self, Der};
-    const SEED: u8 = 0x80;
     let mut outer = Der::new(der);
     let mut info = Der::new(outer.expect(der::SEQUENCE).ok()?);
     if !outer.is_empty() || !matches!(info.expect(der::INTEGER).ok()?, [0] | [1]) {
         return None;
     }
     let mut algorithm = Der::new(info.expect(der::SEQUENCE).ok()?);
-    if algorithm.expect(der::OID).ok()? != crate::x509::OID_ML_DSA_44 || !algorithm.is_empty() {
+    if algorithm.expect(der::OID).ok()? != P::OID || !algorithm.is_empty() {
         return None;
     }
-    let mut private_key = Der::new(info.expect(der::OCTET_STRING).ok()?);
-    let choice = private_key.next().ok()?;
-    if !private_key.is_empty() {
-        return None;
-    }
-    let seed = match choice.tag {
-        SEED => choice.value,
-        der::SEQUENCE => {
-            let mut both = choice.der();
-            let seed = both.expect(der::OCTET_STRING).ok()?;
-            if both.expect(der::OCTET_STRING).ok()?.len() != 2560 || !both.is_empty() {
-                return None;
-            }
-            seed
-        }
-        _ => return None,
-    };
-    let seed = ml_dsa::Seed::try_from(seed).ok()?;
-    Some(ml_dsa::ExpandedSigningKey::from_seed(&seed))
+    ml_dsa::SigningKey::from_private_key(info.expect(der::OCTET_STRING).ok()?)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -371,7 +352,8 @@ mod tests {
     }
 
     #[test]
-    /// RFC 9881 allows a seed, an expanded key, or both; only forms with a seed are read.
+    /// RFC 9881 allows a seed, an expanded key, or both; only forms with a seed are read, and an
+    /// expanded key beside the seed must be the one the seed expands to.
     fn ml_dsa_44_keys_load_only_with_a_seed() {
         use crate::der::{OCTET_STRING, SEQUENCE};
         let seed = [0x43; 32];
@@ -381,7 +363,10 @@ mod tests {
         let expanded = der_tlv(OCTET_STRING, &[0; 2560]);
         let both = [der_tlv(OCTET_STRING, &seed), expanded.clone()].concat();
         let both = ml_dsa_44_pkcs8(&der_tlv(SEQUENCE, &both));
-        assert!(ServerConfig::from_pkcs8(cert.clone(), &both).is_some());
+        assert!(
+            ServerConfig::from_pkcs8(cert.clone(), &both).is_none(),
+            "시드와 맞지 않는 확장 키는 거부해야 한다"
+        );
         assert!(ServerConfig::from_pkcs8(cert.clone(), &ml_dsa_44_pkcs8(&expanded)).is_none());
 
         let (_, other_key) = ml_dsa_44_cert([0x44; 32], "dns.test", false, None);

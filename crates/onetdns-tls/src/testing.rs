@@ -50,7 +50,8 @@ pub(crate) fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
 /// `private_key` is the encoded ML-DSA-44-PrivateKey choice.
 pub(crate) fn ml_dsa_44_pkcs8(private_key: &[u8]) -> Vec<u8> {
     use crate::der::{INTEGER, OCTET_STRING, OID, SEQUENCE};
-    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, crate::x509::OID_ML_DSA_44));
+    use onetdns_core::ml_dsa::{MlDsa44, ParameterSet};
+    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, MlDsa44::OID));
     let content = [
         der_tlv(INTEGER, &[0]),
         algorithm,
@@ -68,9 +69,9 @@ pub(crate) fn ml_dsa_44_cert(
     issuer: Option<([u8; 32], &str)>,
 ) -> (Vec<u8>, Vec<u8>) {
     use crate::der::{BIT_STRING, BOOLEAN, INTEGER, OCTET_STRING, OID, SEQUENCE, SET};
-    use ml_dsa::{ExpandedSigningKey, MlDsa44};
-    let key = ExpandedSigningKey::<MlDsa44>::from_seed(&seed.into());
-    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, crate::x509::OID_ML_DSA_44));
+    use onetdns_core::ml_dsa::{MlDsa44, ParameterSet, SigningKey};
+    let key = SigningKey::<MlDsa44>::from_seed(&seed);
+    let algorithm = der_tlv(SEQUENCE, &der_tlv(OID, MlDsa44::OID));
     let dn = |name: &str| {
         let cn = [
             der_tlv(OID, &[0x55, 0x04, 0x03]),
@@ -112,15 +113,12 @@ pub(crate) fn ml_dsa_44_cert(
         dn(name),
         der_tlv(
             SEQUENCE,
-            &[algorithm.clone(), bits(&key.verifying_key().encode())].concat(),
+            &[algorithm.clone(), bits(key.public_key())].concat(),
         ),
         der_tlv(0xa3, &der_tlv(SEQUENCE, &extensions)),
     ];
     let tbs = der_tlv(SEQUENCE, &tbs.concat());
-    let signature = ExpandedSigningKey::<MlDsa44>::from_seed(&issuer_seed.into())
-        .sign_deterministic(&tbs, &[])
-        .unwrap()
-        .encode();
+    let signature = SigningKey::<MlDsa44>::from_seed(&issuer_seed).sign(&tbs);
     let cert = der_tlv(SEQUENCE, &[tbs, algorithm, bits(&signature)].concat());
     (cert, ml_dsa_44_pkcs8(&der_tlv(0x80, &seed)))
 }
