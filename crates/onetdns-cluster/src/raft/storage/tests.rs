@@ -356,6 +356,48 @@ fn non_current_state_version_is_rejected() {
 }
 
 #[test]
+/// What a later release adds after the fixed fields.
+fn later_values_are_skipped_unless_marked_must_understand() {
+    let state = RaftNode::new(1, vec![1], Config::default())
+        .encode_state()
+        .unwrap();
+    let frame = [
+        [0; PROGRESS_LEN].as_slice(),
+        &0u64.to_be_bytes(),
+        &0u32.to_be_bytes(),
+    ]
+    .concat();
+    let later = |bytes: &[u8], kind: u64| {
+        let mut bytes = bytes.to_vec();
+        put_u64(&mut bytes, kind);
+        put_bytes(&mut bytes, b"later");
+        bytes
+    };
+    let sealed = |bytes: &[u8]| [bytes, &Sha256::digest(bytes)].concat();
+    let read_state = |bytes: &[u8]| decode_state(&sealed(bytes), TEST_MAX_ENTRY_BYTES);
+    let read_frame =
+        |bytes: &[u8]| apply_wal_frame(&mut StableState::default(), bytes, TEST_MAX_ENTRY_BYTES);
+
+    assert!(read_state(&later(&state, 7)).is_ok());
+    assert!(read_frame(&later(&frame, 7)).is_ok());
+    for (name, error) in [
+        (
+            "상태 파일",
+            read_state(&later(&state, MUST_UNDERSTAND | 7)).err(),
+        ),
+        (
+            "WAL 프레임",
+            read_frame(&later(&frame, MUST_UNDERSTAND | 7)).err(),
+        ),
+    ] {
+        let error = error.unwrap_or_else(|| panic!("{name}: 꼭 알아야 하는 값을 건너뛰었습니다"));
+        assert!(error.contains("later release"), "{name}: {error}");
+    }
+    assert!(read_state(&[&state, [0; 7].as_slice()].concat()).is_err());
+    assert!(read_frame(&[&frame, [0; 7].as_slice()].concat()).is_err());
+}
+
+#[test]
 /// A node reads back only the entries its own limit admits, from the WAL and from the state file.
 fn stored_entries_over_the_limit_are_refused() {
     let dir = std::env::temp_dir().join(format!("onetdns-raft-entry-limit-{}", std::process::id()));
