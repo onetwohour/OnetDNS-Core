@@ -458,6 +458,7 @@ fn state_and_wal_files_keep_their_format() {
         data: b"state".to_vec(),
     });
     node.log = Log::stored(vec![entry(6, b"x")]);
+    node.rewrite_state = true;
     node.persist().unwrap();
     node.log.push(entry(7, b"yz"));
     node.persist().unwrap();
@@ -483,6 +484,10 @@ fn state_and_wal_files_keep_their_format() {
         &6u64.to_be_bytes(),
         &1u32.to_be_bytes(),
         b"x",
+        &1u64.to_be_bytes(),
+        &16u32.to_be_bytes(),
+        &1u64.to_be_bytes(),
+        &2u64.to_be_bytes(),
     ]
     .concat();
     let state_digest = Sha256::digest(&state);
@@ -490,7 +495,7 @@ fn state_and_wal_files_keep_their_format() {
     assert_eq!(fs::read(&path).unwrap(), state);
     assert_eq!(
         state.len(),
-        STATE_OVERHEAD + b"state".len() + encoded_len(&node.log[..1])
+        STATE_OVERHEAD + b"state".len() + encoded_len(&node.log[..1]) + 8 + 4 + 2 * 8
     );
 
     let frame = [
@@ -522,4 +527,74 @@ fn state_and_wal_files_keep_their_format() {
     assert_eq!(restored.snapshot, node.snapshot);
     assert_eq!(*restored.log, *node.log);
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+/// Voters edited in each node's config must change one node at a time, or a majority of the old
+/// set and one of the new need not overlap. A change made while the node was stopped counts too.
+fn voters_more_than_one_node_from_the_last_start_are_refused() {
+    let dir = std::env::temp_dir().join(format!("onetdns-raft-voters-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("node.state");
+    let start = |peers: &[NodeId]| {
+        RaftNode::new_persistent(1, peers.to_vec(), Config::default(), path.clone()).map(drop)
+    };
+
+    start(&[2, 3, 4, 5]).unwrap();
+    let error = start(&[2, 3]).unwrap_err();
+    assert!(
+        error.contains("added: none; removed: 4, 5"),
+        "두 노드를 한꺼번에 뺐습니다: {error}"
+    );
+    start(&[2, 3, 4]).unwrap();
+    start(&[2, 3]).unwrap();
+    assert!(
+        start(&[2, 6]).is_err(),
+        "노드 교체는 빼고 더하는 두 단계입니다"
+    );
+    start(&[2]).unwrap();
+    start(&[2, 6]).unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+/// A state file written before the list existed has none; its node records the voters it starts
+/// with.
+fn a_state_file_without_voters_records_them_on_start() {
+    let dir = std::env::temp_dir().join(format!("onetdns-raft-unlisted-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("node.state");
+    let state = RaftNode::new(1, vec![2], Config::default())
+        .encode_state()
+        .unwrap();
+    let unlisted = &state[..state.len() - (8 + 4 + 2 * 8)];
+    fs::write(&path, [unlisted, &Sha256::digest(unlisted)].concat()).unwrap();
+
+    RaftNode::new_persistent(1, vec![2, 3, 4], Config::default(), path.clone()).unwrap();
+    assert!(
+        RaftNode::new_persistent(1, vec![2], Config::default(), path).is_err(),
+        "처음 시작할 때 투표 노드를 기록하지 않았습니다"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn malformed_voter_lists_are_refused() {
+    let ids = |ids: &[u64]| {
+        ids.iter()
+            .flat_map(|id| id.to_be_bytes())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read_voters(&ids(&[1, 2, 9])), Some(vec![1, 2, 9]));
+    for (bytes, why) in [
+        (ids(&[]), "빈 목록"),
+        (ids(&[0, 1]), "번호 0"),
+        (ids(&[2, 1]), "내림차순"),
+        (ids(&[1, 1]), "중복"),
+        (ids(&[1])[..7].to_vec(), "잘린 번호"),
+    ] {
+        assert_eq!(read_voters(&bytes), None, "{why}");
+    }
 }

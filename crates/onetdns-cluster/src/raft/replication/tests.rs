@@ -485,7 +485,7 @@ fn fill(node: &mut RaftNode, smallest: usize) {
         data: vec![0; TEST_MAX_ENTRY_BYTES],
     };
     while entry.data.len() >= smallest {
-        while node.log.has_room(&entry, TEST_MAX_ENTRY_BYTES) {
+        while node.log_has_room(&entry) {
             node.log.push(entry.clone());
             entry.index += 1;
         }

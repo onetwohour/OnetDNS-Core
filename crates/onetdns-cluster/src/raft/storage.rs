@@ -9,11 +9,14 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::bytes::{put_bytes, put_entries, put_u64, skip_later_values, Reader};
+use super::bytes::{put_bytes, put_entries, put_u64, read_later_values, skip_later_values, Reader};
 use super::{follows, LogEntry, NodeId, RaftNode, Snapshot, MAX_SNAPSHOT_BYTES};
 
 /// The last byte versions the fixed fields.
 const STATE_MAGIC: &[u8; 12] = b"ONETRAFT\0\0\0\x01";
+
+/// The state file's later value that lists the voters, this node included, in ascending order.
+const VOTERS: u64 = 1;
 
 const WAL_MAGIC: &[u8; 12] = b"ONETRAFTWAL1";
 
@@ -50,6 +53,9 @@ pub(super) struct StableState {
     pub(super) boot_counter: u64,
     pub(super) snapshot: Option<Snapshot>,
     pub(super) log: Vec<LogEntry>,
+
+    /// The voters when the state file was written; a file older than the list has none.
+    pub(super) voters: Option<Vec<NodeId>>,
 }
 
 pub(super) struct LoadedState {
@@ -62,6 +68,12 @@ pub(super) struct LoadedState {
 }
 
 impl RaftNode {
+    /// Whether the state file still fits with `entry` in the log, the voters' list included.
+    pub(super) fn log_has_room(&self, entry: &LogEntry) -> bool {
+        let voters = 8 + 4 + 8 * (self.peers.len() + 1);
+        self.log.has_room(entry, self.cfg.max_entry_bytes, voters)
+    }
+
     /// On failure also stops the node: one that cannot keep its state must not take part.
     pub(super) fn persist(&mut self) -> Result<(), String> {
         let Some(path) = self.storage_path.clone() else {
@@ -79,7 +91,7 @@ impl RaftNode {
     /// length.
     fn persist_at(&mut self, path: &Path) -> Result<(), String> {
         let frame = match self.base_digest {
-            Some(_) if !self.snapshot_dirty => Some(self.encode_wal_frame()?),
+            Some(_) if !self.rewrite_state => Some(self.encode_wal_frame()?),
             _ => None,
         };
         let room = (MAX_WAL_BYTES as u64).saturating_sub(self.wal_len);
@@ -91,7 +103,7 @@ impl RaftNode {
                 reset_wal(&wal_path(path), &digest)?;
                 self.wal_len = WAL_HEADER_LEN as u64;
                 self.base_digest = Some(digest);
-                self.snapshot_dirty = false;
+                self.rewrite_state = false;
             }
         }
         self.log.set_durable();
@@ -191,6 +203,13 @@ impl RaftNode {
         put_u64(&mut out, snapshot.map_or(0, |snapshot| snapshot.term));
         put_bytes(&mut out, snapshot.map_or(&[], |snapshot| &snapshot.data));
         put_entries(&mut out, &self.log);
+        put_u64(&mut out, VOTERS);
+        let voters: Vec<u8> = self
+            .voters()
+            .iter()
+            .flat_map(|id| id.to_be_bytes())
+            .collect();
+        put_bytes(&mut out, &voters);
         Ok(out)
     }
 
@@ -291,8 +310,14 @@ fn decode_state(
         body.strip_prefix(STATE_MAGIC)
             .ok_or("Raft state file identifier or version does not match the current format")?,
     );
-    let state = StableState::read(&mut body).ok_or("Malformed Raft state file")?;
-    skip_later_values(body.rest(), "Raft state file")?;
+    let mut state = StableState::read(&mut body).ok_or("Malformed Raft state file")?;
+    read_later_values(body.rest(), "Raft state file", |kind, value| {
+        if kind != VOTERS {
+            return Ok(false);
+        }
+        state.voters = Some(read_voters(value).ok_or("Malformed Raft state file")?);
+        Ok(true)
+    })?;
     if !consistent(
         state.commit_index,
         state.last_applied,
@@ -303,6 +328,18 @@ fn decode_state(
         return Err("Malformed Raft state file".into());
     }
     Ok((state, *digest))
+}
+
+/// What `RaftNode::voters` gives: at least one, ascending, and none zero.
+fn read_voters(bytes: &[u8]) -> Option<Vec<NodeId>> {
+    let mut reader = Reader::new(bytes);
+    let mut voters = Vec::with_capacity(bytes.len() / 8);
+    while !reader.is_empty() {
+        voters.push(reader.u64()?);
+    }
+    (voters.first().is_some_and(|first| *first != 0)
+        && voters.is_sorted_by(|before, after| before < after))
+    .then_some(voters)
 }
 
 fn wal_path(path: &Path) -> PathBuf {
@@ -355,6 +392,7 @@ fn apply_wal_frame(
     *state = StableState {
         snapshot: state.snapshot.take(),
         log,
+        voters: state.voters.take(),
         ..next
     };
     Ok(())

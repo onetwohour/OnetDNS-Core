@@ -376,7 +376,7 @@ pub(super) fn test_state(admin: &str, readonly: &str) -> AppState {
             }
         }),
         cluster_status: Box::new(|| {
-            "{\"self\":{\"id\":null,\"role\":\"standalone\",\"backend\":\"unknown\",\"listeners\":0,\"leader\":null,\"term\":null,\"commit_index\":null,\"last_applied\":null,\"last_index\":null,\"snapshot_index\":null,\"retained_log_entries\":null,\"fatal\":null,\"healthy\":true,\"version\":null},\"peers\":[]}".to_string()
+            crate::api::cluster_status_without_raft("standalone", "unknown", 0, None, "")
         }),
         cluster_propose: Box::new(|body| {
             if body.contains('{') {

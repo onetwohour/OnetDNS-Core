@@ -112,7 +112,7 @@ impl RaftNode {
             index: noop_index,
             data: Vec::new(),
         };
-        if !self.log.has_room(&no_op, self.cfg.max_entry_bytes) {
+        if !self.log_has_room(&no_op) {
             self.fail_stop("The Raft log has no room for the leader no-op entry");
             return Vec::new();
         }

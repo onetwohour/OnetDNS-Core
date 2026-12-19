@@ -65,7 +65,7 @@ impl RaftNode {
             index,
             data,
         };
-        if !self.log.has_room(&entry, max) {
+        if !self.log_has_room(&entry) {
             return Err("The Raft log is full; earlier changes are not applied yet".into());
         }
         self.log.push(entry);
@@ -137,7 +137,7 @@ impl RaftNode {
             }
             if offset == self.log.len() {
                 // The leader keeps offering what does not fit yet.
-                if !self.log.has_room(&entry, self.cfg.max_entry_bytes) {
+                if !self.log_has_room(&entry) {
                     break;
                 }
                 self.log.push(entry);

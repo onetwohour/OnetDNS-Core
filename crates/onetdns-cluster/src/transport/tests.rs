@@ -379,6 +379,34 @@ fn offline_follower_recovers_state_through_authenticated_snapshot_transport() {
         .contains("\"role\":\"leader\""));
     assert!(cluster.view(leader, 3).contains("\"healthy\":false"));
     assert!(cluster.view(follower, 3).contains("\"healthy\":null"));
+    assert!(
+        cluster
+            .view(leader, 3)
+            .contains("\"majority_without\":true"),
+        "멈춘 노드를 빼면 남은 두 노드가 과반이다"
+    );
+    assert!(
+        cluster
+            .view(leader, follower)
+            .contains("\"majority_without\":false"),
+        "돌고 있는 노드를 빼면 리더만 남는다"
+    );
+    assert!(
+        cluster
+            .view(follower, leader)
+            .contains("\"majority_without\":null,"),
+        "팔로워는 다른 노드가 도는지 모른다"
+    );
+    assert!(!cluster
+        .view(leader, follower)
+        .contains("\"match_index\":null"));
+    assert!(cluster
+        .view(follower, leader)
+        .contains("\"match_index\":null"));
+    assert!(cluster
+        .node(follower)
+        .status_json("Native", 1)
+        .contains("\"voters\":[1,2,3],"));
 
     let proposals = propose_together(
         cluster.node(leader),

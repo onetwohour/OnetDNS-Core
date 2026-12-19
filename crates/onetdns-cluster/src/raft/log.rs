@@ -41,14 +41,15 @@ impl Log {
     }
 
     /// Changes leave room for the empty entries of new leaders, as much as the longest entry:
-    /// nothing commits without them.
-    pub(super) fn has_room(&self, entry: &LogEntry, max_entry_bytes: usize) -> bool {
+    /// nothing commits without them. `beside` is what else the state file holds past its fixed
+    /// fields.
+    pub(super) fn has_room(&self, entry: &LogEntry, max_entry_bytes: usize, beside: usize) -> bool {
         let reserved = if entry.data.is_empty() {
             0
         } else {
             max_entry_bytes
         };
-        self.bytes + entry.encoded_len() + reserved <= MAX_LOG_BYTES
+        self.bytes + entry.encoded_len() + reserved + beside <= MAX_LOG_BYTES
     }
 
     pub(super) fn push(&mut self, entry: LogEntry) {

@@ -24,7 +24,9 @@ pub use auth::{
     adopt_credential_key, credential_key, Auth, Role, SessionCheckpoint, SessionStore, UserCred,
 };
 pub use caller::ProxyPolicy;
-pub use controls::{ChangeError, ClusterWrite, Controls, FilterApply, ListCounts};
+pub use controls::{
+    cluster_status_without_raft, ChangeError, ClusterWrite, Controls, FilterApply, ListCounts,
+};
 pub use guesses::PasswordGuesses;
 pub use route::{clear_acme_http01, control_mutation_lock, set_acme_http01};
 pub use serve::{

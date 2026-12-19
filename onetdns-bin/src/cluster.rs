@@ -1037,10 +1037,12 @@ pub(crate) fn with_raft_identity(status: &str, config: &Config) -> String {
 }
 
 pub(crate) fn standalone_cluster_status_json(backend: &str, listeners: usize) -> String {
-    format!(
-        "{{\"self\":{{\"id\":null,\"role\":\"standalone\",\"backend\":{},\"listeners\":{listeners},\"leader\":null,\"term\":null,\"commit_index\":null,\"last_applied\":null,\"last_index\":null,\"snapshot_index\":null,\"retained_log_entries\":null,\"fatal\":null,\"healthy\":true,\"version\":{}}},\"peers\":[]}}",
-        onetdns_core::json::escape(backend),
-        onetdns_core::json::escape(crate::update::VERSION)
+    onetdns_control::cluster_status_without_raft(
+        "standalone",
+        backend,
+        listeners,
+        Some(crate::update::VERSION),
+        "",
     )
 }
 
@@ -1093,16 +1095,17 @@ pub(crate) fn peer_cluster_status_json(
                 _ => "null".to_string(),
             };
             format!(
-                "{{\"id\":null,\"url\":{},\"healthy\":{healthy},\"role\":\"member\",\"rtt_ms\":{rtt},\"version\":null}}",
+                "{{\"id\":null,\"url\":{},\"healthy\":{healthy},\"role\":\"member\",\"rtt_ms\":{rtt},\"match_index\":null,\"majority_without\":null,\"version\":null}}",
                 onetdns_core::json::escape(url)
             )
         })
         .collect();
-    format!(
-        "{{\"self\":{{\"id\":null,\"role\":\"member\",\"backend\":{},\"listeners\":{listeners},\"leader\":null,\"term\":null,\"commit_index\":null,\"last_applied\":null,\"last_index\":null,\"snapshot_index\":null,\"retained_log_entries\":null,\"fatal\":null,\"healthy\":true,\"version\":{}}},\"peers\":[{}]}}",
-        onetdns_core::json::escape(backend),
-        onetdns_core::json::escape(crate::update::VERSION),
-        items.join(",")
+    onetdns_control::cluster_status_without_raft(
+        "member",
+        backend,
+        listeners,
+        Some(crate::update::VERSION),
+        &items.join(","),
     )
 }
 

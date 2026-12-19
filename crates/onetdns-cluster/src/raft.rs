@@ -10,6 +10,7 @@ mod snapshot;
 mod storage;
 #[cfg(test)]
 mod testing;
+mod voters;
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -20,6 +21,7 @@ use snapshot::IncomingSnapshot;
 use storage::{load_state, StableState};
 
 pub use bytes::{skip_later_values, MUST_UNDERSTAND};
+pub(crate) use voters::majority_without;
 
 pub type NodeId = u64;
 
@@ -222,7 +224,9 @@ pub struct RaftNode {
     boot_counter: u64,
     snapshot: Option<Snapshot>,
     incoming_snapshot: Option<IncomingSnapshot>,
-    snapshot_dirty: bool,
+    /// The next persist rewrites the state file: a WAL frame carries neither the snapshot nor the
+    /// voters.
+    rewrite_state: bool,
 
     /// Hash of the current state file, which the WAL names.
     base_digest: Option<[u8; 32]>,
@@ -238,17 +242,28 @@ impl RaftNode {
     }
 
     /// Restores the state file and WAL when present. A damaged tail is cut back to the last
-    /// complete frame: accepting a half-written frame would corrupt the log.
+    /// complete frame: accepting a half-written frame would corrupt the log. Voters that differ
+    /// from the recorded ones are recorded before the node takes part, so a change made while it
+    /// was stopped counts too.
     pub fn new_persistent(
         id: NodeId,
         peers: Vec<NodeId>,
         cfg: Config,
         storage_path: PathBuf,
     ) -> Result<Self, String> {
-        let loaded = load_state(&storage_path, cfg.max_entry_bytes)?;
+        let mut loaded = load_state(&storage_path, cfg.max_entry_bytes)?;
+        let recorded = loaded.state.voters.take();
         let mut node = Self::from_stable(id, peers, cfg, Some(storage_path), loaded.state);
         node.base_digest = loaded.base_digest;
         node.wal_len = loaded.wal_len;
+        let voters = node.voters();
+        if recorded.as_ref() != Some(&voters) {
+            if let Some(recorded) = recorded {
+                voters::check_voter_change(&recorded, &voters)?;
+            }
+            node.rewrite_state = true;
+            node.persist()?;
+        }
         Ok(node)
     }
 
@@ -285,7 +300,7 @@ impl RaftNode {
             boot_counter: stable.boot_counter,
             snapshot: stable.snapshot,
             incoming_snapshot: None,
-            snapshot_dirty: false,
+            rewrite_state: false,
             base_digest: None,
             wal_len: 0,
             wal_file: None,

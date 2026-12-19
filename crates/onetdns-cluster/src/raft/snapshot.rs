@@ -63,7 +63,7 @@ impl RaftNode {
         for peer in &mut self.peers {
             peer.snapshot_offset = 0;
         }
-        self.snapshot_dirty = true;
+        self.rewrite_state = true;
         self.persist()
     }
 
@@ -229,7 +229,7 @@ impl RaftNode {
         self.snapshot = Some(snapshot);
         self.commit_index = self.commit_index.max(index);
         self.last_applied = index;
-        self.snapshot_dirty = true;
+        self.rewrite_state = true;
         self.persist()?;
         let incoming = self
             .incoming_snapshot

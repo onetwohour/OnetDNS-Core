@@ -42,14 +42,24 @@ fn put_len(out: &mut Vec<u8>, len: usize) {
 /// does not know.
 pub const MUST_UNDERSTAND: u64 = 1 << 63;
 
-/// Reads past the values a later release adds after the fixed fields of a format, each a kind and
-/// its bytes. This release writes none. `what` names the format in errors.
+/// Reads past the values a release adds after the fixed fields of a format, each a kind and its
+/// bytes. `what` names the format in errors.
 pub fn skip_later_values(bytes: &[u8], what: &str) -> Result<(), String> {
+    read_later_values(bytes, what, |_, _| Ok(false))
+}
+
+/// Like [`skip_later_values`], but hands each value to `known`, which reads the kinds this release
+/// knows and returns false for the others.
+pub(crate) fn read_later_values<'a>(
+    bytes: &'a [u8],
+    what: &str,
+    mut known: impl FnMut(u64, &'a [u8]) -> Result<bool, String>,
+) -> Result<(), String> {
     let mut values = Reader::new(bytes);
     while !values.is_empty() {
         let kind = values.u64().ok_or_else(|| format!("Malformed {what}"))?;
-        values.bytes().ok_or_else(|| format!("Malformed {what}"))?;
-        if kind & MUST_UNDERSTAND != 0 {
+        let value = values.bytes().ok_or_else(|| format!("Malformed {what}"))?;
+        if !known(kind, value)? && kind & MUST_UNDERSTAND != 0 {
             return Err(format!("{what} needs a later release"));
         }
     }

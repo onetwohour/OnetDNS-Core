@@ -1,5 +1,7 @@
 //! The callbacks through which the API reads and changes the running server.
 
+use onetdns_core::json;
+
 use super::route::result_resp;
 use super::ApiResponse;
 
@@ -19,6 +21,23 @@ pub enum ChangeError {
     Refused(String),
     /// Made but not saved, so it lasts only until a restart.
     Unsaved(String),
+}
+
+/// `/v1/cluster/nodes` for a node without Raft, in the shape of the Raft status. `peers` holds the
+/// peer objects, comma-separated.
+pub fn cluster_status_without_raft(
+    role: &str,
+    backend: &str,
+    listeners: usize,
+    version: Option<&str>,
+    peers: &str,
+) -> String {
+    format!(
+        "{{\"self\":{{\"id\":null,\"role\":{},\"backend\":{},\"listeners\":{listeners},\"leader\":null,\"term\":null,\"commit_index\":null,\"last_applied\":null,\"last_index\":null,\"snapshot_index\":null,\"retained_log_entries\":null,\"voters\":null,\"majority_without\":null,\"fatal\":null,\"healthy\":true,\"version\":{}}},\"peers\":[{peers}]}}",
+        json::escape(role),
+        json::escape(backend),
+        version.map_or_else(|| "null".into(), json::escape),
+    )
 }
 
 impl From<String> for ChangeError {
@@ -405,7 +424,7 @@ impl Controls {
             upstream_remove: Box::new(|_| Err("No config file path".to_string())),
             explain: Box::new(|_| "{\"decision\":\"continue\"}".to_string()),
             cluster_status: Box::new(|| {
-                "{\"self\":{\"id\":null,\"role\":\"standalone\",\"backend\":\"unknown\",\"listeners\":0,\"leader\":null,\"term\":null,\"commit_index\":null,\"last_applied\":null,\"last_index\":null,\"snapshot_index\":null,\"retained_log_entries\":null,\"fatal\":null,\"healthy\":true,\"version\":null},\"peers\":[]}".to_string()
+                cluster_status_without_raft("standalone", "unknown", 0, None, "")
             }),
             cluster_propose: Box::new(|_| {
                 Err("Raft high availability is not configured".to_string())

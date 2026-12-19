@@ -80,6 +80,10 @@ cluster_raft_peers = ["2@192.0.2.20:7002#000000000000000000000000000000000000000
 
 Other nodes taking part in Raft, written as node-number@address:port#public-key. Each node's Cluster screen shows its entry ready to copy.
 
+Add or remove one node at a time. A node refuses to start when its nodes differ by more than one from those it last ran with, so replacing a node takes two changes: remove the old node, then add the new one. Finish each change on every node before the next, and check that `self.voters` in [`GET /v1/cluster/nodes`](../API.md#get-v1clusternodes) is the same on all of them. Otherwise a majority of the old nodes and a majority of the new ones need not share a node, and two leaders could be elected at once.
+
+To add a node, start it with every other node in its list, then add its entry to the other nodes one by one. Before removing a node, check `majority_without` for it on the leader: when it is false, the nodes left cannot agree on changes until a stopped node comes back.
+
 ### `cluster_raft_secret`
 
 **Type:** string  
