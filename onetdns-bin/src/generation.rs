@@ -364,10 +364,9 @@ pub(crate) fn serve(
     prepare_process(&cfg)?;
     let mut generation = Generation::new(cfg, start_file, config_path, &shared, external_stop);
     let parts = generation.start_parts(&shared)?;
-    let (auth, dashboard) = generation.start_control(&shared, &parts)?;
+    let control = generation.start_control(&shared, &parts)?;
     let native_handler = generation.start_native(&parts)?;
-    let mut running =
-        generation.open_listeners(&shared, &parts, auth, dashboard, native_handler)?;
+    let mut running = generation.open_listeners(&shared, &parts, control, native_handler)?;
     running.go_live(&shared, on_ready, parts.blocklist_resolver.clone());
     Ok(running.wait_and_stop(&shared.links))
 }
@@ -449,6 +448,14 @@ struct Slots {
     /// Control-plane auth is built later; the slot is taken now so an accounts-only change can
     /// swap the list without touching DNS.
     console_auth: Arc<Mutex<Option<Arc<onetdns_control::Auth>>>>,
+}
+
+/// What the management API leaves to the listeners and to the running generation.
+struct Control {
+    auth: Arc<onetdns_control::Auth>,
+    /// Served by the DoH listener when it shares the dashboard address.
+    dashboard: doh::DashboardSlot,
+    hot_apply: Arc<hot_apply::HotApplyDeps>,
 }
 
 /// What a generation starts before its management API and query handler.
@@ -706,12 +713,7 @@ impl Generation {
     }
 
     /// Builds hot apply, then the management API and Raft, which apply changes through it.
-    /// Returns the management API's auth and the dashboard slot the DoH listener serves.
-    fn start_control(
-        &mut self,
-        shared: &ServeShared,
-        parts: &Parts,
-    ) -> BoxResult<(Arc<onetdns_control::Auth>, doh::DashboardSlot)> {
+    fn start_control(&mut self, shared: &ServeShared, parts: &Parts) -> BoxResult<Control> {
         let control_proxy = Arc::new(SnapshotCell::from_pointee(control_proxy_policy(&self.cfg)));
         let hot_appliers = hot_apply::build(self.hot_apply_deps(parts, control_proxy.clone()));
         // The control plane is built even without a listen address, so adding one later only opens
@@ -740,7 +742,11 @@ impl Generation {
             .install(&self.restarts.control, control, &self.cfg)
             .map_err(std::io::Error::other)?;
         self.start_raft(shared, hot_appliers.wait)?;
-        Ok((auth, dashboard))
+        Ok(Control {
+            auth,
+            dashboard,
+            hot_apply: hot_appliers.handles,
+        })
     }
 
     fn hot_apply_deps(
@@ -872,10 +878,14 @@ impl Generation {
         self,
         shared: &ServeShared,
         parts: &Parts,
-        auth: Arc<onetdns_control::Auth>,
-        dashboard: doh::DashboardSlot,
+        control: Control,
         native_handler: Arc<native::NativeServer>,
     ) -> BoxResult<Running> {
+        let Control {
+            auth,
+            dashboard,
+            hot_apply,
+        } = control;
         let listeners = Arc::new(ListenerSet::with_dashboard(dashboard));
         let listeners_restart = self.listeners_restart(&listeners, native_handler, parts);
         let handover = handoff::Handoff {
@@ -926,6 +936,7 @@ impl Generation {
             reload: self.reload,
             external_stop: self.external_stop,
             predecessor: self.predecessor,
+            _hot_apply: hot_apply,
         })
     }
 
@@ -975,6 +986,8 @@ struct Running {
     reload: Arc<AtomicBool>,
     external_stop: Option<Arc<AtomicBool>>,
     predecessor: Option<handoff::PredecessorLink>,
+    /// What hot apply swaps lives as long as the generation; see [`hot_apply::HotAppliers`].
+    _hot_apply: Arc<hot_apply::HotApplyDeps>,
 }
 
 impl Running {
@@ -1207,5 +1220,7 @@ pub(crate) fn warn_advisories(advisories: Vec<String>) {
     }
 }
 
+#[cfg(test)]
+mod testing;
 #[cfg(test)]
 mod tests;

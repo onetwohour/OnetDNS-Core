@@ -333,17 +333,27 @@ fn prepare_native(
 pub(crate) struct HotAppliers {
     pub(crate) wait: HotConfigApply,
     pub(crate) background: HotConfigApply,
+    /// The generation holds this for as long as it runs. The appliers reach it only through a weak
+    /// reference: the dashboard and Raft keep them past the generation, and the restart hooks in
+    /// `restarts` keep the dashboard, so a strong one would keep every generation alive.
+    pub(crate) handles: Arc<HotApplyDeps>,
 }
 
 pub(crate) fn build(deps: HotApplyDeps) -> HotAppliers {
-    let deps = Arc::new(deps);
+    let handles = Arc::new(deps);
     let applier = |filter_apply: FilterApply| -> HotConfigApply {
-        let deps = Arc::clone(&deps);
-        Arc::new(move |next: &Config, _requested_changed: &[String]| deps.apply(next, filter_apply))
+        let deps = Arc::downgrade(&handles);
+        Arc::new(move |next: &Config, _requested_changed: &[String]| {
+            let deps = deps.upgrade().ok_or(
+                "The DNS service is restarting; apply the change again once it is running",
+            )?;
+            deps.apply(next, filter_apply)
+        })
     };
     HotAppliers {
         wait: applier(FilterApply::Wait),
         background: applier(FilterApply::Background),
+        handles,
     }
 }
 

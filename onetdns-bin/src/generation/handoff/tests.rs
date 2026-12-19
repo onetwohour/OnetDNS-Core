@@ -1,4 +1,5 @@
 use super::*;
+use crate::generation::testing::Running;
 use onetdns_core::test_scratch::ScratchDir;
 
 #[test]
@@ -85,39 +86,6 @@ fn config(dns: SocketAddr, answer: Ipv4Addr, extra: &str) -> Config {
     .unwrap()
 }
 
-struct Running {
-    thread: std::thread::JoinHandle<crate::error::BoxResult<bool>>,
-    ready: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-}
-
-fn start(
-    cfg: Config,
-    config_path: Option<PathBuf>,
-    shared: crate::generation::ServeShared,
-) -> Running {
-    let ready = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let thread = {
-        let (ready, stop) = (ready.clone(), stop.clone());
-        std::thread::spawn(move || {
-            crate::generation::serve(
-                cfg,
-                None,
-                config_path,
-                shared,
-                Some(stop),
-                Some(Box::new(move || ready.store(true, Ordering::SeqCst))),
-            )
-        })
-    };
-    Running {
-        thread,
-        ready,
-        stop,
-    }
-}
-
 /// Starts a successor of the generation that owns `links`.
 fn start_successor(
     cfg: Config,
@@ -128,7 +96,7 @@ fn start_successor(
     let (successor, predecessor) = link();
     *shared.links.predecessor.lock_recover() = Some(predecessor);
     links.offer(successor);
-    start(cfg, config_path, shared)
+    Running::start(cfg, None, config_path, shared)
 }
 
 /// The pause between the questions of an `AskingConnection`.
@@ -154,23 +122,6 @@ fn distinct_addrs<const N: usize>() -> [SocketAddr; N] {
     std::array::from_fn(|i| held[i].2)
 }
 
-/// Starts a generation and waits until it serves.
-fn start_serving(
-    cfg: Config,
-    config_path: Option<PathBuf>,
-    shared: crate::generation::ServeShared,
-) -> Running {
-    let running = start(cfg, config_path, shared);
-    wait_until("the running generation did not start", || {
-        running.ready.load(Ordering::SeqCst) || running.thread.is_finished()
-    });
-    if running.thread.is_finished() {
-        let ended = running.thread.join().unwrap();
-        panic!("the running generation ended: {:?}", ended.err());
-    }
-    running
-}
-
 #[test]
 /// A successor started in the same process takes over the running generation while clients keep
 /// asking over UDP and TCP. Every query is answered, the successor answers in the end, and the
@@ -180,7 +131,7 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
     let dns = dns_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
-    let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
+    let old = Running::serving(config(dns, OLD_ANSWER, ""), None, None, old_shared);
     let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER]);
 
     let new = start_successor(
@@ -190,18 +141,11 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
         crate::generation::ServeShared::default(),
     );
     wait_until("the running generation did not hand over", || {
-        old.thread.is_finished() || new.thread.is_finished()
+        old.is_finished() || new.is_finished()
     });
-    assert!(!new.thread.is_finished(), "the successor ended");
-    assert!(
-        new.ready.load(Ordering::SeqCst),
-        "the successor is not ready"
-    );
-    let reload = old
-        .thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    assert!(!new.is_finished(), "the successor ended");
+    assert!(new.is_ready(), "the successor is not ready");
+    let reload = old.join().expect("the running generation failed");
     assert!(
         !reload,
         "the running generation asked for a reload instead of ending"
@@ -209,8 +153,7 @@ fn a_successor_takes_over_a_running_generation_without_dropping_queries() {
     load.wait_for_more(NEW_ANSWER, "the successor did not answer");
 
     let unanswered = load.finish();
-    crate::threads::raise(&new.stop);
-    new.thread.join().unwrap().expect("the successor failed");
+    new.stop().expect("the successor failed");
     assert!(
         unanswered.only_refused(),
         "queries went unanswered: {unanswered}"
@@ -226,7 +169,7 @@ fn a_failed_successor_hands_the_service_back() {
     let dns = dns_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
-    let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
+    let old = Running::serving(config(dns, OLD_ANSWER, ""), None, None, old_shared);
     let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER]);
 
     let failing = format!("control_listen = \"{}\"\n", busy.local_addr().unwrap());
@@ -236,17 +179,13 @@ fn a_failed_successor_hands_the_service_back() {
         &old_links,
         crate::generation::ServeShared::default(),
     );
-    wait_until("the successor did not end", || new.thread.is_finished());
-    assert!(new.thread.join().unwrap().is_err(), "the successor started");
-    assert!(!old.thread.is_finished(), "the running generation ended");
+    wait_until("the successor did not end", || new.is_finished());
+    assert!(new.join().is_err(), "the successor started");
+    assert!(!old.is_finished(), "the running generation ended");
     load.wait_for_more(OLD_ANSWER, "the running generation did not serve again");
 
     let unanswered = load.finish();
-    crate::threads::raise(&old.stop);
-    old.thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    old.stop().expect("the running generation failed");
     assert!(
         unanswered.only_refused(),
         "queries went unanswered: {unanswered}"
@@ -319,7 +258,7 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
     let dns = dns_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
-    let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
+    let old = Running::serving(config(dns, OLD_ANSWER, ""), None, None, old_shared);
     let asking = AskingConnection::open(dns);
 
     let new = start_successor(
@@ -333,22 +272,18 @@ fn a_failed_handoff_serves_again_before_its_connections_drain() {
         "새 세대가 소켓을 넘겨받아 답해야 합니다",
         || crate::testing::ask_udp(dns, 1, "q1.handover.test") == Ok(NEW_ANSWER),
     );
-    crate::threads::raise(&new.stop);
+    new.ask_to_stop();
     wait_until(
         "멈추라는 신호를 받은 새 세대는 끝나야 합니다",
-        || new.thread.is_finished(),
+        || new.is_finished(),
     );
     let asked = Instant::now();
     let answer = crate::testing::ask_udp(dns, 2, "q2.handover.test");
     let waited = asked.elapsed();
 
     asking.close();
-    assert!(new.thread.join().unwrap().is_err(), "the successor started");
-    crate::threads::raise(&old.stop);
-    old.thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    assert!(new.join().is_err(), "the successor started");
+    old.stop().expect("the running generation failed");
     assert_eq!(answer, Ok(OLD_ANSWER));
     assert!(
         waited < onetdns_core::tcp::DRAIN_LIMIT / 2,
@@ -374,7 +309,7 @@ fn the_successor_counts_what_the_draining_connections_answer() {
     let dns = dns_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
-    let old = start_serving(config(dns, OLD_ANSWER, &counting), None, old_shared);
+    let old = Running::serving(config(dns, OLD_ANSWER, &counting), None, None, old_shared);
     let asking = AskingConnection::open(dns);
 
     let new_shared = crate::generation::ServeShared::default();
@@ -398,20 +333,16 @@ fn the_successor_counts_what_the_draining_connections_answer() {
     wait_until("실행 중인 세대는 연결을 닫아야 합니다", || asking.ended());
     let answered = asking.close();
     wait_until("통계를 넘긴 세대는 끝나야 합니다", || {
-        old.thread.is_finished()
+        old.is_finished()
     });
-    old.thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    old.join().expect("the running generation failed");
     assert_eq!(
         stats.metrics.snapshot().total,
         answered,
         "인계하는 동안 이미 맺은 연결이 답한 질의도 새 세대가 세어야 합니다"
     );
 
-    crate::threads::raise(&new.stop);
-    new.thread.join().unwrap().expect("the successor failed");
+    new.stop().expect("the successor failed");
 }
 
 #[test]
@@ -431,7 +362,7 @@ fn the_statistics_carry_over_to_the_successor() {
     let dns = dns_addr();
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
-    let old = start_serving(config(dns, OLD_ANSWER, &files), None, old_shared);
+    let old = Running::serving(config(dns, OLD_ANSWER, &files), None, None, old_shared);
     let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER]);
     // A successor that also loaded the saved statistics would count them twice; make sure there
     // are some.
@@ -447,13 +378,10 @@ fn the_statistics_carry_over_to_the_successor() {
         new_shared.clone(),
     );
     wait_until("the running generation did not hand over", || {
-        old.thread.is_finished() || new.thread.is_finished()
+        old.is_finished() || new.is_finished()
     });
-    assert!(!new.thread.is_finished(), "the successor ended");
-    old.thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    assert!(!new.is_finished(), "the successor ended");
+    old.join().expect("the running generation failed");
     load.wait_for_more(NEW_ANSWER, "the successor did not answer");
     let unanswered = load.finish();
     assert!(
@@ -492,8 +420,7 @@ fn the_statistics_carry_over_to_the_successor() {
         "the successor did not save the merged totals"
     );
 
-    crate::threads::raise(&new.stop);
-    new.thread.join().unwrap().expect("the successor failed");
+    new.stop().expect("the successor failed");
     // Windows refuses to delete the store's lock file until the store closes.
     stats
         .reconfigure_persist(onetdns_control::PersistOpts::default())
@@ -519,7 +446,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
 
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
-    let old = start_serving(config(), Some(config_path.clone()), old_shared);
+    let old = Running::serving(config(), None, Some(config_path.clone()), old_shared);
     let mut load = QueryLoad::start(dns, [OLD_ANSWER, NEW_ANSWER]);
     // A successor that added the whole handed-over state on top of its seed would count the
     // saved queries twice; make sure there are some.
@@ -540,13 +467,10 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
         new_shared.clone(),
     );
     wait_until("the running generation did not hand over", || {
-        old.thread.is_finished() || new.thread.is_finished()
+        old.is_finished() || new.is_finished()
     });
-    assert!(!new.thread.is_finished(), "the successor ended");
-    old.thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    assert!(!new.is_finished(), "the successor ended");
+    old.join().expect("the running generation failed");
     // Both forward to the same upstream; only the successor answers from here on.
     load.wait_for_more(OLD_ANSWER, "the successor did not answer");
     let unanswered = load.finish();
@@ -573,8 +497,7 @@ fn the_upstream_statistics_carry_over_to_the_successor() {
         "forwarded queries counted (all, answered, failed)"
     );
 
-    crate::threads::raise(&new.stop);
-    new.thread.join().unwrap().expect("the successor failed");
+    new.stop().expect("the successor failed");
 }
 
 /// Sends one request to the management API and returns the whole response.
@@ -618,7 +541,7 @@ fn a_signed_in_session_carries_over_to_the_successor() {
     );
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
-    let old = start_serving(config(dns, OLD_ANSWER, &account), None, old_shared);
+    let old = Running::serving(config(dns, OLD_ANSWER, &account), None, None, old_shared);
 
     let body = format!("{{\"user\":\"alice\",\"password\":\"{PASSWORD}\"}}");
     let login = format!(
@@ -643,13 +566,10 @@ fn a_signed_in_session_carries_over_to_the_successor() {
         crate::generation::ServeShared::default(),
     );
     wait_until("the running generation did not hand over", || {
-        old.thread.is_finished() || new.thread.is_finished()
+        old.is_finished() || new.is_finished()
     });
-    assert!(!new.thread.is_finished(), "the successor ended");
-    old.thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    assert!(!new.is_finished(), "the successor ended");
+    old.join().expect("the running generation failed");
     let status = stats_status(control, &cookie);
     assert!(
         status.starts_with("HTTP/1.1 200"),
@@ -658,8 +578,7 @@ fn a_signed_in_session_carries_over_to_the_successor() {
     let forged = format!("{cookie}x");
     assert!(stats_status(control, &forged).starts_with("HTTP/1.1 401"));
 
-    crate::threads::raise(&new.stop);
-    new.thread.join().unwrap().expect("the successor failed");
+    new.stop().expect("the successor failed");
 }
 
 #[test]
@@ -670,7 +589,7 @@ fn the_job_list_carries_over_to_the_successor() {
     let dns = dns_addr();
     let old_shared = crate::generation::ServeShared::default();
     let (old_links, old_jobs) = (old_shared.links.clone(), old_shared.jobs.clone());
-    let old = start_serving(config(dns, OLD_ANSWER, ""), None, old_shared);
+    let old = Running::serving(config(dns, OLD_ANSWER, ""), None, None, old_shared);
     let done = old_jobs.create("refresh-lists").unwrap();
     old_jobs.finish(done, true, "block=10".to_string());
     let unfinished = old_jobs.create("update-check").unwrap();
@@ -679,13 +598,10 @@ fn the_job_list_carries_over_to_the_successor() {
     let new_jobs = new_shared.jobs.clone();
     let new = start_successor(config(dns, NEW_ANSWER, ""), None, &old_links, new_shared);
     wait_until("the running generation did not hand over", || {
-        old.thread.is_finished() || new.thread.is_finished()
+        old.is_finished() || new.is_finished()
     });
-    assert!(!new.thread.is_finished(), "the successor ended");
-    old.thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    assert!(!new.is_finished(), "the successor ended");
+    old.join().expect("the running generation failed");
     assert!(new_jobs
         .get_json(done)
         .is_some_and(|job| job.contains("\"status\":\"done\"")));
@@ -693,8 +609,7 @@ fn the_job_list_carries_over_to_the_successor() {
         .get_json(unfinished)
         .is_some_and(|job| job.contains("\"status\":\"failed\"")));
 
-    crate::threads::raise(&new.stop);
-    new.thread.join().unwrap().expect("the successor failed");
+    new.stop().expect("the successor failed");
 }
 
 /// One DoT query, resuming `session` when given. Returns whether it resumed and the tickets the
@@ -746,7 +661,7 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
 
     let old_shared = crate::generation::ServeShared::default();
     let old_links = old_shared.links.clone();
-    let old = start_serving(config(), Some(config_path.clone()), old_shared);
+    let old = Running::serving(config(), None, Some(config_path.clone()), old_shared);
     let (resumed, mut tickets) = ask_dot(dot, None);
     assert!(!resumed);
     let ticket = tickets
@@ -761,13 +676,10 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
         crate::generation::ServeShared::default(),
     );
     wait_until("the running generation did not hand over", || {
-        old.thread.is_finished() || new.thread.is_finished()
+        old.is_finished() || new.is_finished()
     });
-    assert!(!new.thread.is_finished(), "the successor ended");
-    old.thread
-        .join()
-        .unwrap()
-        .expect("the running generation failed");
+    assert!(!new.is_finished(), "the successor ended");
+    old.join().expect("the running generation failed");
     assert!(
         ask_dot(dot, Some(ticket)).0,
         "the successor did not resume the ticket"
@@ -778,6 +690,5 @@ fn the_keys_clients_hold_carry_over_to_the_successor() {
         "the successor serves another resolver key"
     );
 
-    crate::threads::raise(&new.stop);
-    new.thread.join().unwrap().expect("the successor failed");
+    new.stop().expect("the successor failed");
 }

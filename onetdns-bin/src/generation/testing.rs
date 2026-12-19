@@ -1,0 +1,108 @@
+//! A generation serving in its own thread, for tests.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use onetdns_config::Config;
+
+use super::{serve, ServeShared, StartFile};
+use crate::error::BoxResult;
+
+/// Dropping it stops the generation and waits for it, so its files are closed even when an
+/// assertion failed. A generation that reloads leaves its dashboard to the next one; with none
+/// following, dropping retires it, as the generation loop does.
+pub(super) struct Running {
+    shared: ServeShared,
+    ready: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<BoxResult<bool>>>,
+}
+
+impl Running {
+    /// Does not wait for the generation to be ready.
+    pub(super) fn start(
+        cfg: Config,
+        file: Option<StartFile>,
+        path: Option<PathBuf>,
+        shared: ServeShared,
+    ) -> Self {
+        let ready = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (shared, ready, stop) = (shared.clone(), ready.clone(), stop.clone());
+            std::thread::spawn(move || {
+                serve(
+                    cfg,
+                    file,
+                    path,
+                    shared,
+                    Some(stop),
+                    Some(Box::new(move || ready.store(true, Ordering::SeqCst))),
+                )
+            })
+        };
+        Self {
+            shared,
+            ready,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Returns once the generation is ready; panics with its error if it ended first.
+    pub(super) fn serving(
+        cfg: Config,
+        file: Option<StartFile>,
+        path: Option<PathBuf>,
+        shared: ServeShared,
+    ) -> Self {
+        let running = Self::start(cfg, file, path, shared);
+        crate::testing::wait_until("the generation did not start", || {
+            running.is_ready() || running.is_finished()
+        });
+        if !running.is_ready() {
+            panic!(
+                "the generation ended before it was ready: {:?}",
+                running.join().err()
+            );
+        }
+        running
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Asks the generation to stop without waiting for it.
+    pub(super) fn ask_to_stop(&self) {
+        crate::threads::raise(&self.stop);
+    }
+
+    /// Stops the generation and returns what `serve` returned.
+    pub(super) fn stop(self) -> BoxResult<bool> {
+        self.ask_to_stop();
+        self.join()
+    }
+
+    /// Waits for the generation to end and returns what `serve` returned.
+    pub(super) fn join(mut self) -> BoxResult<bool> {
+        let thread = self.thread.take().expect("joined once");
+        thread.join().expect("the generation panicked")
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.ask_to_stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.shared.control_jobs.retire_all();
+    }
+}

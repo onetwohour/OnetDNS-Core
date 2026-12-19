@@ -1,3 +1,4 @@
+use super::testing::Running;
 use super::*;
 use onetdns_core::test_scratch::ScratchDir;
 use std::net::SocketAddr;
@@ -179,33 +180,15 @@ fn a_generation_records_only_the_text_it_runs() {
             text: asked.as_str().into(),
             error: "could not bind".to_string(),
         });
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let server = {
-            let cfg = Config::from_toml_str(&last).unwrap();
-            let file = StartFile {
-                text: asked.as_str().into(),
-                runs,
-            };
-            let (shared, ready, stop) = (shared.clone(), ready.clone(), stop.clone());
-            std::thread::spawn(move || {
-                serve(
-                    cfg,
-                    Some(file),
-                    None,
-                    shared,
-                    Some(stop),
-                    Some(Box::new(move || {
-                        ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                    })),
-                )
-            })
+        let file = StartFile {
+            text: asked.as_str().into(),
+            runs,
         };
-        let server = until_ready(&ready, server);
+        let cfg = Config::from_toml_str(&last).unwrap();
+        let server = Running::serving(cfg, Some(file), None, shared.clone());
         let applied = shared.applied_config_text.lock_recover().clone();
         let failure_kept = shared.start_failure.lock_recover().is_some();
-        crate::threads::raise(&stop);
-        server.join().unwrap().unwrap();
+        server.stop().unwrap();
         assert_eq!(applied.as_deref(), Some(recorded.as_str()), "runs={runs}");
         assert_eq!(failure_kept, !runs, "runs={runs}");
     }
@@ -245,37 +228,7 @@ fn the_management_api_stops_accepting_before_its_group_retires() {
     cfg.listen = vec![tcp_udp_test_listeners().2];
     cfg.workers = 1;
     let shared = ServeShared::default();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let generation = {
-        let (shared, stop, ready) = (shared.clone(), stop.clone(), ready.clone());
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                None,
-                None,
-                shared,
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst)
-                })),
-            )
-        })
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        if generation.is_finished() {
-            panic!(
-                "the generation ended: {:?}",
-                generation.join().unwrap().err()
-            );
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the generation did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let generation = Running::serving(cfg, None, None, shared.clone());
 
     // From here on only the listener's own handle keeps the socket open.
     drop(shared.control_listener.lock_recover().take());
@@ -285,8 +238,7 @@ fn the_management_api_stops_accepting_before_its_group_retires() {
         "the management API still listened after its group retired"
     );
 
-    crate::threads::raise(&stop);
-    generation.join().unwrap().unwrap();
+    generation.stop().unwrap();
 }
 
 #[test]
@@ -304,38 +256,7 @@ fn the_management_api_answers_over_http_and_https_together() {
     cfg.tls_self_signed_host = Some("admin.example.com".to_string());
     cfg.listen = vec![tcp_udp_test_listeners().2];
     cfg.workers = 1;
-    let shared = ServeShared::default();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let generation = {
-        let (shared, stop, ready) = (shared.clone(), stop.clone(), ready.clone());
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                None,
-                None,
-                shared,
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst)
-                })),
-            )
-        })
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        if generation.is_finished() {
-            panic!(
-                "the generation ended: {:?}",
-                generation.join().unwrap().err()
-            );
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the generation did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let generation = Running::serving(cfg, None, None, ServeShared::default());
 
     let mut plain = std::net::TcpStream::connect(control).unwrap();
     plain
@@ -366,9 +287,7 @@ fn the_management_api_answers_over_http_and_https_together() {
     tls.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
 
-    crate::threads::raise(&stop);
-    generation.join().unwrap().unwrap();
-    shared.control_jobs.retire_all();
+    generation.stop().unwrap();
 }
 
 #[test]
@@ -404,37 +323,7 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
         ..Default::default()
     }];
     cfg.workers = 1;
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let generation = {
-        let (stop, ready) = (stop.clone(), ready.clone());
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                None,
-                None,
-                ServeShared::default(),
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst)
-                })),
-            )
-        })
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
-        if generation.is_finished() {
-            panic!(
-                "the generation ended: {:?}",
-                generation.join().unwrap().err()
-            );
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the generation did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let generation = Running::serving(cfg, None, None, ServeShared::default());
 
     let query = Message::query(
         0x5353,
@@ -458,8 +347,7 @@ fn local_zones_answer_opportunistic_dot_and_doq() {
         );
     }
 
-    crate::threads::raise(&stop);
-    generation.join().unwrap().unwrap();
+    generation.stop().unwrap();
 }
 
 #[test]
@@ -553,21 +441,6 @@ fn every_generation_fails_when_privileges_cannot_be_dropped() {
     }
 }
 
-/// Waits until `serve` says it is ready, failing with what it returned if it stopped first.
-fn until_ready<T: std::fmt::Debug>(
-    ready: &std::sync::atomic::AtomicBool,
-    server: std::thread::JoinHandle<T>,
-) -> std::thread::JoinHandle<T> {
-    let is_ready = || ready.load(std::sync::atomic::Ordering::SeqCst);
-    crate::testing::wait_until("server did not start", || {
-        is_ready() || server.is_finished()
-    });
-    if !is_ready() {
-        panic!("server stopped before it was ready: {:?}", server.join());
-    }
-    server
-}
-
 fn control_request(addr: SocketAddr, method: &str, path: &str, body: &str) -> String {
     use std::io::{Read, Write};
     let content_type = if matches!(path, "/v1/config/apply" | "/v1/config/diff") {
@@ -614,29 +487,15 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
     std::fs::write(&path, &text).unwrap();
     let cfg = Config::from_toml_str(&text).unwrap();
 
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let server = {
-        let ready = ready.clone();
-        let stop = stop.clone();
-        let path = path.clone();
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                Some(StartFile {
-                    text: text.into(),
-                    runs: true,
-                }),
-                Some(path),
-                Default::default(),
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                })),
-            )
-        })
-    };
-    let server = until_ready(&ready, server);
+    let server = Running::serving(
+        cfg,
+        Some(StartFile {
+            text: text.into(),
+            runs: true,
+        }),
+        Some(path.clone()),
+        ServeShared::default(),
+    );
     let before = std::fs::read_to_string(&path).unwrap();
 
     let zone = root.join("broken.zone");
@@ -666,8 +525,30 @@ fn failed_hot_apply_leaves_the_running_configuration_alone() {
     assert!(!effective.contains("broken.test"), "{effective}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-    crate::threads::raise(&stop);
-    server.join().unwrap().unwrap();
+    server.stop().unwrap();
+}
+
+#[test]
+/// The restart hooks keep the management API, and the management API keeps hot apply. Were hot
+/// apply to keep the hooks in turn, nothing a generation built would be freed: every reload would
+/// keep the last generation's filters and zones, and its query log stayed open.
+fn a_generation_that_ends_frees_what_it_built() {
+    let mut cfg = Config::default();
+    cfg.control_listen = Some(tcp_udp_test_listeners().2);
+    cfg.listen = vec![tcp_udp_test_listeners().2];
+    cfg.workers = 1;
+    let shared = ServeShared::default();
+    let server = Running::serving(cfg, None, None, shared.clone());
+    let built = {
+        let metrics = shared.metrics.lock_recover();
+        Arc::downgrade(metrics.as_ref().expect("통계를 열어야 합니다").0.metrics())
+    };
+    server.stop().unwrap();
+    drop(shared);
+    assert!(
+        built.upgrade().is_none(),
+        "끝난 세대가 만든 상태는 남지 않아야 합니다"
+    );
 }
 
 #[test]
@@ -695,29 +576,15 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     std::fs::write(&path, &text).unwrap();
     let cfg = Config::from_toml_str(&text).unwrap();
 
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let server = {
-        let ready = ready.clone();
-        let stop = stop.clone();
-        let path = path.clone();
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                Some(StartFile {
-                    text: text.into(),
-                    runs: true,
-                }),
-                Some(path),
-                Default::default(),
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                })),
-            )
-        })
-    };
-    let server = until_ready(&ready, server);
+    let server = Running::serving(
+        cfg,
+        Some(StartFile {
+            text: text.into(),
+            runs: true,
+        }),
+        Some(path.clone()),
+        ServeShared::default(),
+    );
     let before = std::fs::read_to_string(&path).unwrap();
 
     let snippet = format!(
@@ -773,8 +640,7 @@ fn failed_hot_apply_effect_undoes_the_effects_that_already_ran() {
     assert!(!effective.contains(&added.to_string()), "{effective}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
 
-    crate::threads::raise(&stop);
-    server.join().unwrap().unwrap();
+    server.stop().unwrap();
     drop(occupied);
 }
 
@@ -818,29 +684,15 @@ fn hot_applied_zones_are_notified() {
     std::fs::write(&path, &text).unwrap();
     let cfg = Config::from_toml_str(&text).unwrap();
 
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let server = {
-        let ready = ready.clone();
-        let stop = stop.clone();
-        let path = path.clone();
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                Some(StartFile {
-                    text: text.into(),
-                    runs: true,
-                }),
-                Some(path),
-                Default::default(),
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                })),
-            )
-        })
-    };
-    let server = until_ready(&ready, server);
+    let server = Running::serving(
+        cfg,
+        Some(StartFile {
+            text: text.into(),
+            runs: true,
+        }),
+        Some(path.clone()),
+        ServeShared::default(),
+    );
 
     let snippet = format!("{first}{}", zone("added.test"));
     let applied = control_request(control, "POST", "/v1/config/apply", &snippet);
@@ -870,8 +722,7 @@ fn hot_applied_zones_are_notified() {
         }
     }
 
-    crate::threads::raise(&stop);
-    server.join().unwrap().unwrap();
+    server.stop().unwrap();
 }
 
 #[test]
@@ -896,29 +747,15 @@ fn hot_applied_chain_keys_reach_the_response_features() {
     std::fs::write(&path, &text).unwrap();
     let cfg = Config::from_toml_str(&text).unwrap();
 
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let server = {
-        let ready = ready.clone();
-        let stop = stop.clone();
-        let path = path.clone();
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                Some(StartFile {
-                    text: text.into(),
-                    runs: true,
-                }),
-                Some(path),
-                Default::default(),
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                })),
-            )
-        })
-    };
-    let server = until_ready(&ready, server);
+    let server = Running::serving(
+        cfg,
+        Some(StartFile {
+            text: text.into(),
+            runs: true,
+        }),
+        Some(path.clone()),
+        ServeShared::default(),
+    );
 
     // Family 1 (IPv4), source prefix 24, scope prefix 0, address 192.0.2.
     let subnet = vec![0, 1, 24, 0, 192, 0, 2];
@@ -964,8 +801,7 @@ fn hot_applied_chain_keys_reach_the_response_features() {
         "ECS 를 켠 뒤에는 클라이언트가 보낸 옵션을 SCOPE 0 으로 되돌려 줘야 합니다"
     );
 
-    crate::threads::raise(&stop);
-    server.join().unwrap().unwrap();
+    server.stop().unwrap();
 }
 
 #[test]
@@ -974,7 +810,6 @@ fn hot_applied_chain_keys_reach_the_response_features() {
 /// view and `/v1/config/status` when applying the saved file, and labels follow the schema and
 /// status classification. Any of them answering hot applies without asking, so all must match
 /// what applying does.
-#[expect(clippy::too_many_lines)]
 fn client_routes_make_chain_changes_announce_a_restart() {
     let dns = tcp_udp_test_listeners().2;
     let control = tcp_udp_test_listeners().2;
@@ -994,31 +829,12 @@ fn client_routes_make_chain_changes_announce_a_restart() {
     std::fs::write(&path, &text).unwrap();
     let cfg = Config::from_toml_str(&text).unwrap();
 
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let shared = ServeShared::default();
-    let server = {
-        let ready = ready.clone();
-        let stop = stop.clone();
-        let path = path.clone();
-        let shared = shared.clone();
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                Some(StartFile {
-                    text: text.into(),
-                    runs: true,
-                }),
-                Some(path),
-                shared,
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                })),
-            )
-        })
+    let file = StartFile {
+        text: text.into(),
+        runs: true,
     };
-    let server = until_ready(&ready, server);
+    let server = Running::serving(cfg, Some(file), Some(path.clone()), shared.clone());
 
     let keys = |response: &str, name: &str| -> Vec<String> {
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -1099,10 +915,7 @@ fn client_routes_make_chain_changes_announce_a_restart() {
         "{applied}"
     );
 
-    crate::threads::raise(&stop);
-    server.join().unwrap().unwrap();
-    // If the reload came before the stop, the generation left the dashboard to a next one.
-    shared.control_jobs.retire_all();
+    server.stop().unwrap();
 }
 
 #[test]
@@ -1139,29 +952,15 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
     std::fs::write(&path, &text).unwrap();
     let cfg = Config::from_toml_str(&text).unwrap();
 
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let server = {
-        let ready = ready.clone();
-        let stop = stop.clone();
-        let path = path.clone();
-        std::thread::spawn(move || {
-            serve(
-                cfg,
-                Some(StartFile {
-                    text: text.into(),
-                    runs: true,
-                }),
-                Some(path),
-                Default::default(),
-                Some(stop),
-                Some(Box::new(move || {
-                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                })),
-            )
-        })
-    };
-    let server = until_ready(&ready, server);
+    let server = Running::serving(
+        cfg,
+        Some(StartFile {
+            text: text.into(),
+            runs: true,
+        }),
+        Some(path.clone()),
+        ServeShared::default(),
+    );
 
     let check = |stage: &str, view_address: Ipv4Addr, id: u16| {
         let ask = |source: Ipv4Addr, id: u16| {
@@ -1183,8 +982,7 @@ fn a_view_client_gets_the_view_address_for_a_name_another_client_cached() {
     assert!(applied.contains("\"mode\":\"hot_reload\""), "{applied}");
     check("핫 적용", Ipv4Addr::new(192, 168, 1, 6), 3);
 
-    crate::threads::raise(&stop);
-    server.join().unwrap().unwrap();
+    server.stop().unwrap();
 }
 
 #[test]
@@ -1224,29 +1022,15 @@ fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
             ..ServeShared::default()
         };
 
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let server = {
-            let ready = ready.clone();
-            let stop = stop.clone();
-            let path = path.clone();
-            std::thread::spawn(move || {
-                serve(
-                    cfg,
-                    Some(StartFile {
-                        text: text.into(),
-                        runs: true,
-                    }),
-                    Some(path),
-                    shared,
-                    Some(stop),
-                    Some(Box::new(move || {
-                        ready.store(true, std::sync::atomic::Ordering::SeqCst);
-                    })),
-                )
-            })
-        };
-        let server = until_ready(&ready, server);
+        let server = Running::serving(
+            cfg,
+            Some(StartFile {
+                text: text.into(),
+                runs: true,
+            }),
+            Some(path.clone()),
+            shared,
+        );
 
         let ask = |source: Ipv4Addr, id: u16| {
             ask_udp_from(source, dns, id, "printer.test").unwrap_or_else(|error| panic!("{error}"))
@@ -1271,8 +1055,7 @@ fn a_view_finds_its_device_by_mac_from_the_start_and_after_a_hot_apply() {
             "{stage}: 대조군이 무효입니다: 이웃 표에 없는 클라이언트는 업스트림의 답을 받아야 합니다"
         );
 
-        crate::threads::raise(&stop);
-        server.join().unwrap().unwrap();
+        server.stop().unwrap();
     }
 }
 
