@@ -540,10 +540,9 @@ fn server_handshake_tls12(
     }
     let client_pub = tls12::parse_client_key_exchange(&cke.body)?;
     transcript.extend_from_slice(&cke.encode());
-    let shared = Zeroizing::new(
-        kx.shared_secret(&client_pub)
-            .ok_or(TlsError::IllegalParameter)?,
-    );
+    let shared = kx
+        .shared_secret(&client_pub)
+        .ok_or(TlsError::IllegalParameter)?;
 
     let master = Zeroizing::new(if use_ems {
         tls12::extended_master_secret(info.hash, &shared, &info.hash.digest(&transcript))

@@ -523,6 +523,16 @@ fn tls13_server_negotiates_p256_key_exchange() {
         ),
         "하이브리드 키 공유가 있으면 하이브리드를 골라야 한다"
     );
+    for group in [SECP256R1MLKEM768, SECP384R1MLKEM1024] {
+        let hybrid = KeyExchange::from_seed(group, &[0x34; crate::kx::SEED_LEN]).unwrap();
+        assert!(
+            agreed(
+                &hello(vec![share(&hybrid), share(&x25519)], &[group, X25519]),
+                &hybrid
+            ),
+            "{group:#06x} 키 공유가 있으면 그 하이브리드를 골라야 한다"
+        );
+    }
     assert!(
         agreed(
             &hello(vec![share(&x25519)], &[X25519MLKEM768, X25519]),
@@ -616,6 +626,11 @@ fn a_server_requiring_a_hybrid_takes_no_classical_key_exchange_or_tls12() {
         answer(&require, classical_share()),
         Some((true, Some(X25519MLKEM768))),
         "하이브리드를 지원하는 클라이언트에는 하이브리드 키 공유를 다시 요청해야 한다"
+    );
+    assert_eq!(
+        answer(&require, hello(&[&x25519], &[SECP384R1MLKEM1024, X25519])),
+        Some((true, Some(SECP384R1MLKEM1024))),
+        "다른 하이브리드만 지원하는 클라이언트에는 그 하이브리드를 다시 요청해야 한다"
     );
     let classical_only = || hello(&[&x25519], &[X25519, SECP256R1]);
     assert!(answer(&prefer, classical_only()).is_some());

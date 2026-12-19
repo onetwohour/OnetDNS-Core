@@ -59,7 +59,7 @@ It can also be one of the `listen_doh` addresses, so one port (such as 443) serv
 control_tls_key_exchange = "require_hybrid"
 ```
 
-Whether HTTPS dashboard connections must use a post-quantum hybrid key exchange. With `require_hybrid`, browsers without X25519MLKEM768 over TLS 1.3 cannot open the dashboard.
+Whether HTTPS dashboard connections must use a post-quantum hybrid key exchange. With `require_hybrid`, browsers without a [hybrid](../cryptography.md#tls) over TLS 1.3 cannot open the dashboard.
 
 ### `control_public_origins`
 

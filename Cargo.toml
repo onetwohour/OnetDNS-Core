@@ -73,7 +73,7 @@ hkdf = "0.12"
 hmac = "0.12"
 aes-gcm = "0.10"
 p256 = { version = "0.14", features = ["ecdsa", "ecdh", "pem"] }
-p384 = { version = "0.14", features = ["ecdsa"] }
+p384 = { version = "0.14", features = ["ecdsa", "ecdh"] }
 zeroize = "1"
 ml-kem = { version = "0.3", default-features = false, features = ["hazmat", "zeroize"] }
 ml-dsa = { version = "0.1", default-features = false, features = ["zeroize"] }

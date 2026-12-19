@@ -392,7 +392,7 @@ tls_key_exchange = "require_hybrid"
 
 Whether DoT, DoH, DoQ and DoH3 client connections must use a post-quantum hybrid key exchange.
 
-`prefer_hybrid` uses X25519MLKEM768 when the client offers it and accepts a classical key exchange otherwise. `require_hybrid` accepts only TLS 1.3 with X25519MLKEM768 and refuses 0-RTT early data; clients without it cannot connect. Session resumption still works. DNSCrypt does not use TLS and is not affected.
+`prefer_hybrid` uses a [hybrid](../cryptography.md#tls) when the client offers one and accepts a classical key exchange otherwise. `require_hybrid` accepts only TLS 1.3 with a hybrid and refuses 0-RTT early data; clients without one cannot connect. Session resumption still works. DNSCrypt does not use TLS and is not affected.
 
 ### `tls_revocation`
 

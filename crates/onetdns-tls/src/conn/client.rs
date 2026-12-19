@@ -696,10 +696,9 @@ pub(super) fn client_handshake_tls12(
     x.verify_tls_signature(sig_scheme, &signed, &signature)?;
 
     let kx = new_key_exchange(group)?;
-    let shared = Zeroizing::new(
-        kx.shared_secret(&server_pub)
-            .ok_or(TlsError::IllegalParameter)?,
-    );
+    let shared = kx
+        .shared_secret(&server_pub)
+        .ok_or(TlsError::IllegalParameter)?;
 
     let client_cert = certificate_request.as_ref().map(|request| {
         cfg.client_cert

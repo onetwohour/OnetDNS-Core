@@ -866,7 +866,7 @@ fn a_client_requiring_a_hybrid_offers_and_takes_nothing_else() {
         first
             .ext(EXT_SUPPORTED_GROUPS)
             .and_then(Extension::as_supported_groups),
-        Some(vec![X25519MLKEM768])
+        Some(vec![X25519MLKEM768, SECP256R1MLKEM768, SECP384R1MLKEM1024])
     );
     let shared: Vec<u16> = first
         .ext(EXT_KEY_SHARE)

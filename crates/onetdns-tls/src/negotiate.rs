@@ -21,9 +21,15 @@ pub const TLS13_SUITES: [u16; 3] = [
 
 /// TLS 1.3 groups in preference order, post-quantum hybrids first. RFC 8446 makes secp256r1
 /// mandatory.
-pub const TLS13_GROUPS: [u16; 3] = [X25519MLKEM768, X25519, SECP256R1];
+pub const TLS13_GROUPS: [u16; 5] = [
+    X25519MLKEM768,
+    SECP256R1MLKEM768,
+    SECP384R1MLKEM1024,
+    X25519,
+    SECP256R1,
+];
 /// The hybrids that lead `TLS13_GROUPS`.
-const HYBRID_GROUPS: usize = 1;
+const HYBRID_GROUPS: usize = 3;
 
 /// Which key exchanges a handshake may settle on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -102,7 +108,7 @@ pub(crate) fn server_hello(
         cipher_suite: suite,
         extensions,
     };
-    Ok((reply.to_handshake(), Zeroizing::new(secret)))
+    Ok((reply.to_handshake(), secret))
 }
 
 /// Asks the client that sent `hello` for a key share in `group`; the retried hello must echo
@@ -148,8 +154,8 @@ pub(crate) fn check_retried_hello(
     Ok(())
 }
 
-/// The key shares a client's first hello carries: the hybrid, and X25519 for servers without it
-/// when `policy` allows one.
+/// The key shares a client's first hello carries: X25519MLKEM768, and X25519 for servers without
+/// it when `policy` allows one.
 pub(crate) fn client_key_shares(
     send: bool,
     policy: KeyExchangePolicy,
@@ -178,7 +184,6 @@ pub(crate) fn client_shared_secret(
         .iter()
         .find(|kx| kx.group() == group)
         .and_then(|kx| kx.shared_secret(&server_share))
-        .map(Zeroizing::new)
         .ok_or(TlsError::IllegalParameter)
 }
 

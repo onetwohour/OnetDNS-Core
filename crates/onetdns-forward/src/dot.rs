@@ -350,25 +350,22 @@ mod tests {
 
     #[test]
     fn dot_offers_the_groups_the_key_exchange_policy_allows() {
-        use onetdns_tls::msg::consts::{SECP256R1, X25519, X25519MLKEM768};
-
         let (addr, groups) = crate::testing::client_hello_groups_recorder();
         let fwd = Forwarder::with_upstreams(
             vec![Upstream::dot(addr, "dns.test")],
             Duration::from_secs(5),
         );
-        let offered = |policy| {
+        for policy in [
+            KeyExchangePolicy::PreferHybrid,
+            KeyExchangePolicy::RequireHybrid,
+        ] {
             crate::trust::set_key_exchange_policy(policy);
             assert!(fwd.resolve(&q(1, "a.test")).is_err());
             let offered: Vec<Vec<u16>> = groups.try_iter().collect();
             assert!(!offered.is_empty(), "ClientHello 가 오지 않았습니다");
-            offered
-        };
-        for groups in offered(KeyExchangePolicy::PreferHybrid) {
-            assert_eq!(groups, [X25519MLKEM768, X25519, SECP256R1]);
-        }
-        for groups in offered(KeyExchangePolicy::RequireHybrid) {
-            assert_eq!(groups, [X25519MLKEM768]);
+            for groups in offered {
+                assert_eq!(groups, policy.groups(), "{policy:?}");
+            }
         }
     }
 

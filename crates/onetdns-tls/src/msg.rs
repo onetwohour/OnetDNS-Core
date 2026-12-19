@@ -21,7 +21,9 @@ pub mod consts {
     pub const X25519: u16 = 0x001d;
     pub const SECP256R1: u16 = 0x0017;
     pub const SECP384R1: u16 = 0x0018;
+    pub const SECP256R1MLKEM768: u16 = 0x11eb;
     pub const X25519MLKEM768: u16 = 0x11ec;
+    pub const SECP384R1MLKEM1024: u16 = 0x11ed;
 
     pub const ED25519: u16 = 0x0807;
     pub const MLDSA44: u16 = 0x0904;
