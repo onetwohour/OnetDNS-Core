@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use super::channel::CHANNEL_ENV;
 use super::supervise::{Worker, WorkerCommand};
 use crate::error::{BoxResult, Context};
-use crate::generation::handoff::wire::{Frame, Stream};
+use crate::generation::handoff::wire::{Frame, Reader, Stream};
 use crate::generation::handoff::LinkError;
 use crate::tui::ChildConsole;
 
@@ -404,9 +404,10 @@ pub(super) fn with_stream(
 }
 
 pub(super) fn take_stream(mut frame: Frame) -> Result<Stream, LinkError> {
-    if !frame.payload.is_empty() || frame.fds.len() != 1 {
+    if frame.fds.len() != 1 {
         return Err(LinkError::Unreadable);
     }
+    Reader(&frame.payload).skip_later()?;
     Ok(UnixStream::from(frame.fds.remove(0)))
 }
 

@@ -727,7 +727,7 @@ pub(super) fn take_stream(frame: Frame) -> Result<Stream, LinkError> {
     let mut input = Reader(&frame.payload);
     let handle = input.u32()?;
     let peer = input.u32()?;
-    input.finish()?;
+    input.skip_later()?;
     let pipe = owned_pipe(handle as win32::HANDLE).ok_or(LinkError::Unreadable)?;
     pipe.set_peer(peer);
     Ok(pipe)

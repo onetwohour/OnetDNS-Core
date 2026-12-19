@@ -16,8 +16,8 @@ use crate::update::VERSION;
 /// Names the worker's end: a descriptor on Unix, a handle on Windows.
 pub(super) const CHANNEL_ENV: &str = "ONETDNS_SUPERVISOR_CHANNEL";
 
-/// Worker to supervisor. Its layout stays the same in every protocol, so a supervisor can turn
-/// away a worker that speaks another one.
+/// Worker to supervisor. Its fixed fields stay the same in every protocol, so a supervisor can
+/// turn away a worker that speaks another one.
 pub(super) const HELLO: u8 = 0x10;
 pub(super) const READY: u8 = 0x11;
 /// Asks for a successor to take over, after an update was swapped in.
@@ -57,6 +57,8 @@ impl Hello {
         frame
     }
 
+    /// Reads only the fixed fields: what follows them is in the worker's protocol, which may not be
+    /// this one.
     pub(super) fn read(frame: &Frame) -> Result<Self, LinkError> {
         if frame.kind != HELLO || !frame.fds.is_empty() {
             return Err(LinkError::Unreadable);
@@ -65,14 +67,14 @@ impl Hello {
         let protocol = input.u32()?;
         let version =
             String::from_utf8(input.bytes()?.to_vec()).map_err(|_| LinkError::Unreadable)?;
-        input.finish()?;
         Ok(Self { protocol, version })
     }
 }
 
-/// True for a frame of `kind` with nothing in it.
+/// True for a frame of `kind` that holds nothing this version reads: no descriptor, and at most
+/// values a later release adds.
 pub(super) fn is_bare(frame: &Frame, kind: u8) -> bool {
-    frame.kind == kind && frame.payload.is_empty() && frame.fds.is_empty()
+    frame.kind == kind && frame.fds.is_empty() && Reader(&frame.payload).skip_later().is_ok()
 }
 
 pub(super) fn no_successor(reason: &str) -> Frame {
@@ -84,7 +86,7 @@ pub(super) fn no_successor(reason: &str) -> Frame {
 fn read_reason(frame: &Frame) -> Result<String, LinkError> {
     let mut input = Reader(&frame.payload);
     let reason = String::from_utf8(input.bytes()?.to_vec()).map_err(|_| LinkError::Unreadable)?;
-    input.finish()?;
+    input.skip_later()?;
     Ok(reason)
 }
 
@@ -219,8 +221,16 @@ mod tests {
             .extend_from_slice(&[0, 0, 0, 7, 0, 0, 0, 5, b'1', b'.', b'2', b'.', b'3']);
         let hello = Hello::read(&fixed).unwrap();
         assert_eq!((hello.protocol, hello.version.as_str()), (7, "1.2.3"));
-        fixed.payload.push(0);
+        fixed.payload.push(0xff);
+        let later = Hello::read(&fixed).expect("고정 필드 뒤는 읽지 않아야 합니다");
+        assert_eq!((later.protocol, later.version.as_str()), (7, "1.2.3"));
+        fixed.payload.truncate(10);
         assert!(Hello::read(&fixed).is_err());
+        let mut ready = Frame::new(READY);
+        ready.payload.push(0);
+        assert!(is_bare(&ready, READY));
+        ready.payload.push(2);
+        assert!(!is_bare(&ready, READY));
 
         assert_eq!(
             [

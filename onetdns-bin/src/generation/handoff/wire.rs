@@ -32,7 +32,10 @@ pub(crate) use sys::{Passed, Stream};
 /// The handoff protocol: the frames on the supervisor channel and on the link between two workers,
 /// and the messages in them. Each process states its number in its first frame, and both must use
 /// the same; it is separate from the update contract so a change here does not cut off
-/// self-updates. A carried state is not part of it: its reader drops a format it does not know.
+/// self-updates. A release may add values at the end of a message, which older readers skip
+/// (`Reader::skip_later`), and sockets in new roles, which older readers close; the number changes
+/// only for what a reader must not skip. A carried state is not part of it: its reader drops a
+/// format it does not know.
 pub(crate) const PROTOCOL: u32 = 1;
 
 /// Kind, payload length, and socket count.
@@ -244,7 +247,7 @@ pub(crate) fn introduced(
         return Err(LinkError::Unreadable);
     }
     let key = input.key()?;
-    input.finish()?;
+    input.skip_later()?;
     Ok(key)
 }
 
@@ -258,9 +261,10 @@ impl Message for FromSuccessor {
     }
 
     fn decode(frame: Frame) -> Result<Self, LinkError> {
-        if !frame.payload.is_empty() || !frame.fds.is_empty() {
+        if !frame.fds.is_empty() {
             return Err(LinkError::Unreadable);
         }
+        Reader(&frame.payload).skip_later()?;
         match frame.kind {
             REQUEST => Ok(FromSuccessor::Request),
             READING => Ok(FromSuccessor::Reading),
@@ -327,9 +331,12 @@ fn decode_sockets(frame: Frame) -> Result<SocketPool, LinkError> {
     }
     let mut pool = SocketPool::default();
     for fd in frame.fds {
-        let role = SocketRole::from_code(input.u8()?).ok_or(LinkError::Unreadable)?;
+        let role = SocketRole::from_code(input.u8()?);
         let kind = input.u8()?;
         let addr = input.addr()?;
+        let Some(role) = role else {
+            continue;
+        };
         let socket = match (kind, sys::socket_type(&fd)?) {
             (UDP, SocketType::Datagram) => ListeningSocket::Udp(fd.into()),
             (TCP, SocketType::Stream) => ListeningSocket::Tcp(fd.into()),
@@ -347,7 +354,7 @@ fn decode_sockets(frame: Frame) -> Result<SocketPool, LinkError> {
         input.optional_key()?,
         input.optional_key()?,
     ]));
-    input.finish()?;
+    input.skip_later()?;
     Ok(pool)
 }
 
@@ -379,9 +386,7 @@ fn decode_released(payload: &[u8]) -> Result<Carried, LinkError> {
         jobs: input.carried_text()?,
         guesses: input.carried()?,
     };
-    while !input.0.is_empty() {
-        input.optional_bytes()?;
-    }
+    input.skip_later()?;
     Ok(carried)
 }
 
@@ -570,12 +575,15 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub(crate) fn finish(self) -> Result<(), LinkError> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(LinkError::Unreadable)
+    /// Reads past the values a later release adds at the end of a message, each an optional byte
+    /// string.
+    pub(crate) fn skip_later(mut self) -> Result<(), LinkError> {
+        while !self.0.is_empty() {
+            if self.present()? {
+                self.bytes()?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -718,11 +726,50 @@ mod tests {
     }
 
     #[test]
+    /// A release adds values at the end of a message and sockets in new roles, so the number
+    /// changes only for what a reader must not skip.
+    fn a_release_skips_what_a_later_one_adds_to_a_message() {
+        assert_eq!(
+            FromSuccessor::decode(frame(READY, "01 00000001 aa  00", Vec::new())).unwrap(),
+            FromSuccessor::Ready
+        );
+        let later = sockets_bytes()
+            .replacen("00000002", "00000003", 1)
+            .replacen(
+                "00000001 04 c0000201",
+                "07 00 04 7f000001 0036  00000001 04 c0000201",
+                1,
+            )
+            + "  01 00000002 abcd  00";
+        let fds = vec![
+            onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into(),
+            TcpListener::bind("127.0.0.1:0").unwrap().into(),
+            onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into(),
+        ];
+        let Ok(FromPredecessor::Sockets(mut pool)) =
+            FromPredecessor::decode(frame(SOCKETS, &later, fds))
+        else {
+            panic!("이후 릴리스의 소켓 목록을 읽지 못했습니다");
+        };
+        assert_eq!(
+            pool.take_udp(SocketRole::Do53, "127.0.0.1:53".parse().unwrap())
+                .len(),
+            1
+        );
+        let v6 = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8000, 0, 3));
+        assert_eq!(pool.take_tcp(SocketRole::Control, v6).len(), 1);
+        assert!(pool.is_empty(), "모르는 역할의 소켓은 닫아야 합니다");
+        assert!(pool
+            .take_dnscrypt_key("192.0.2.1:3333".parse().unwrap())
+            .is_some());
+    }
+
+    #[test]
     fn messages_off_the_format_are_unreadable() {
         let udp = || -> Passed { onetdns_core::udp::bind(([127, 0, 0, 1], 0)).unwrap().into() };
         let entry = "00000001 00 00 04 7f000001 0035 00000000 00 00 00 00";
         let cases = [
-            ("payload on a step", frame(2, "00", Vec::new())),
+            ("presence on a step not 0 or 1", frame(2, "02", Vec::new())),
             ("unknown kind", frame(9, "", Vec::new())),
             ("short", frame(6, "01 00000002 01", Vec::new())),
             (
@@ -746,10 +793,6 @@ mod tests {
             (
                 "TCP entry on a UDP socket",
                 frame(5, &entry.replacen("00 00 04", "00 01 04", 1), vec![udp()]),
-            ),
-            (
-                "unknown role",
-                frame(5, &entry.replacen("00 00 04", "07 00 04", 1), vec![udp()]),
             ),
             (
                 "unknown family",
