@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use onetdns_proto::{RData, Record, ResponseCode};
 
-use crate::testing::{a_answer, base, spawn_server};
+use crate::testing::{a_answer, base, spawn_server, spawn_tcp_server};
 
 #[test]
 fn recursion_policy_rejection_is_not_reported_as_transport_failure() {
@@ -189,42 +189,6 @@ fn spawn_truncating_server(
     });
 
     spawn_tcp_server(addr, respond)
-}
-
-fn spawn_tcp_server(
-    addr: SocketAddr,
-    respond: impl Fn(&Message) -> Message + Send + Sync + 'static,
-) -> SocketAddr {
-    use std::io::{Read, Write};
-    let respond = std::sync::Arc::new(respond);
-    let listener = std::net::TcpListener::bind(addr).unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
-            let respond = respond.clone();
-            std::thread::spawn(move || {
-                let mut len = [0u8; 2];
-                while stream.read_exact(&mut len).is_ok() {
-                    let want = u16::from_be_bytes(len) as usize;
-                    let mut body = vec![0u8; want];
-                    if stream.read_exact(&mut body).is_err() {
-                        return;
-                    }
-                    let Ok(req) = Message::parse(&body) else {
-                        return;
-                    };
-                    let Ok(wire) = respond(&req).try_encode() else {
-                        return;
-                    };
-                    let framed = (wire.len() as u16).to_be_bytes();
-                    if stream.write_all(&framed).is_err() || stream.write_all(&wire).is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    addr
 }
 
 #[test]

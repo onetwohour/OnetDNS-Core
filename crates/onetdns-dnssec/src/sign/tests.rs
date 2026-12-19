@@ -223,6 +223,140 @@ fn ed25519_signed_zone_validates_and_persists() {
 }
 
 #[test]
+fn ml_dsa_44_signed_zone_validates_and_persists() {
+    let signer = ZoneSigner::generate_with(n("example.com"), [37u8; 32], SignAlgorithm::MlDsa44);
+    let now = 1_700_000_000u64;
+    assert_eq!(signer.dnskey().algorithm, 18);
+    assert_eq!(
+        signer.dnskey().public_key.len(),
+        1312,
+        "ML-DSA-44 공개 키는 1312옥텟입니다"
+    );
+
+    let signed = sign_zone(&zone_records(), &signer, now);
+    for (owner, covered) in [
+        ("www.example.com", RecordType::A),
+        ("example.com", RecordType::DNSKEY),
+    ] {
+        let rrset: Vec<Record> = signed
+            .iter()
+            .filter(|r| r.name.eq_ignore_case(&n(owner)) && r.rtype == covered)
+            .cloned()
+            .collect();
+        let sigs: Vec<Rrsig> = signed
+            .iter()
+            .filter(|r| r.name.eq_ignore_case(&n(owner)) && r.rtype.0 == 46)
+            .filter_map(Rrsig::from_record)
+            .filter(|s| s.type_covered == covered.0)
+            .collect();
+        assert!(sigs
+            .iter()
+            .all(|s| s.algorithm == 18 && s.signature.len() == 2420));
+        crate::validate_rrset(&rrset, &sigs, &[signer.dnskey()], now as u32)
+            .expect("알고리즘 18 서명이 이 서버의 검증기를 통과해야 합니다");
+    }
+    let ds = signer.ds().expect("부모에 올릴 DS가 나와야 합니다");
+    crate::verify_ds(&ds, &signer.dnskey(), &n("example.com")).expect("DS 가 키와 맞아야 합니다");
+
+    let rrset: Vec<Record> = signed
+        .iter()
+        .filter(|r| r.name.eq_ignore_case(&n("www.example.com")) && r.rtype == RecordType::A)
+        .cloned()
+        .collect();
+    assert_ne!(
+        signer.sign_rrset(&rrset, now).unwrap().rdata,
+        signer.sign_rrset(&rrset, now).unwrap().rdata,
+        "같은 데이터의 서명도 매번 새 난수로 만들어야 합니다"
+    );
+
+    let pem = signer.to_pkcs8_pem().expect("ML-DSA-44 PEM 내보내기");
+    let restored = ZoneSigner::from_pkcs8_pem(&pem, n("example.com")).expect("ML-DSA-44 PEM 읽기");
+    assert_eq!(restored.algorithm(), SignAlgorithm::MlDsa44);
+    assert_eq!(restored.dnskey(), signer.dnskey());
+}
+
+/// An ML-DSA-44 private key in one of the RFC 9881 choices.
+fn ml_dsa_44_pkcs8_pem(choice: &[u8], oid: &str, parameters: bool) -> String {
+    use p256::pkcs8::der::asn1::{AnyRef, OctetStringRef};
+    use p256::pkcs8::{
+        AlgorithmIdentifierRef, LineEnding, ObjectIdentifier, PrivateKeyInfoRef, SecretDocument,
+    };
+    let algorithm = AlgorithmIdentifierRef {
+        oid: ObjectIdentifier::new(oid).unwrap(),
+        parameters: parameters.then_some(AnyRef::NULL),
+    };
+    let info = PrivateKeyInfoRef::new(algorithm, OctetStringRef::new(choice).unwrap());
+    SecretDocument::encode_msg(&info)
+        .unwrap()
+        .to_pem("PRIVATE KEY", LineEnding::LF)
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+/// RFC 9881 stores a seed, an expanded key, or both. Only the forms with a seed load, an expanded
+/// key beside the seed must be the one the seed expands to, and the key is saved as its seed alone,
+/// the form OpenSSL reads.
+fn ml_dsa_44_keys_load_from_the_forms_with_a_seed() {
+    use p256::pkcs8::SecretDocument;
+    const ML_DSA_44: &str = "2.16.840.1.101.3.4.3.17";
+    let seed = [43u8; 32];
+    let signer = ZoneSigner::generate_with(n("example.com"), seed, SignAlgorithm::MlDsa44);
+    let load = |pem: &str| ZoneSigner::from_pkcs8_pem(pem, n("example.com")).map(|s| s.dnskey());
+
+    #[expect(deprecated, reason = "the RFC 9881 forms with an expanded key")]
+    let expanded_key =
+        ::ml_dsa::ExpandedSigningKey::<::ml_dsa::MlDsa44>::from_seed(&seed.into()).to_expanded();
+    let alone = [&[0x80, 0x20][..], &seed].concat();
+    let expanded = [&[0x04, 0x82, 0x0a, 0x00][..], expanded_key.as_slice()].concat();
+    let both = [&[0x30, 0x82, 0x0a, 0x26, 0x04, 0x20][..], &seed, &expanded].concat();
+    let mismatched = [&both[..both.len() - 1], &[both[both.len() - 1] ^ 1]].concat();
+    let saved = signer.to_pkcs8_pem().unwrap();
+    assert_eq!(
+        SecretDocument::from_pem(&saved).unwrap().1.as_bytes(),
+        SecretDocument::from_pem(&ml_dsa_44_pkcs8_pem(&alone, ML_DSA_44, false))
+            .unwrap()
+            .1
+            .as_bytes(),
+        "키는 시드만 담은 형식으로 저장해야 합니다"
+    );
+    for pem in [
+        saved.to_string(),
+        ml_dsa_44_pkcs8_pem(&both, ML_DSA_44, false),
+    ] {
+        assert_eq!(
+            load(&pem),
+            Some(signer.dnskey()),
+            "시드를 담은 키는 같은 키로 읽어야 합니다"
+        );
+    }
+    for (pem, why) in [
+        (
+            ml_dsa_44_pkcs8_pem(&expanded, ML_DSA_44, false),
+            "시드가 없는 키는 거부해야 합니다",
+        ),
+        (
+            ml_dsa_44_pkcs8_pem(&mismatched, ML_DSA_44, false),
+            "시드와 맞지 않는 확장 키는 거부해야 합니다",
+        ),
+        (
+            ml_dsa_44_pkcs8_pem(&both[..both.len() - 1], ML_DSA_44, false),
+            "잘린 키는 거부해야 합니다",
+        ),
+        (
+            ml_dsa_44_pkcs8_pem(&alone, ML_DSA_44, true),
+            "매개변수가 붙은 키는 거부해야 합니다",
+        ),
+        (
+            ml_dsa_44_pkcs8_pem(&alone, "2.16.840.1.101.3.4.3.18", false),
+            "다른 매개변수 집합의 키는 거부해야 합니다",
+        ),
+    ] {
+        assert_eq!(load(&pem), None, "{why}");
+    }
+}
+
+#[test]
 #[expect(clippy::too_many_lines)]
 fn resigning_reuses_only_what_is_still_valid_and_unchanged() {
     use std::net::Ipv4Addr;

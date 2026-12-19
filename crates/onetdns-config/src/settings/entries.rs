@@ -304,7 +304,8 @@ pub struct ZoneConfig {
 
     /// Empty means ecdsap256 (algorithm 13). ed25519 (algorithm 15, RFC 8080) signs far cheaper,
     /// but validators that do not know algorithm 15 treat the zone as insecure rather than bogus,
-    /// so the default stays.
+    /// so the default stays. mldsa44 (algorithm 18) resists quantum attack, but its signatures
+    /// move every signed answer to TCP, and few validators know it yet.
     pub dnssec_algorithm: String,
 
     pub dnssec_key: Option<PathBuf>,

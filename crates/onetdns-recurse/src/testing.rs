@@ -39,6 +39,75 @@ pub(crate) fn spawn_server(
     addr
 }
 
+pub(crate) fn spawn_tcp_server(
+    addr: SocketAddr,
+    respond: impl Fn(&Message) -> Message + Send + Sync + 'static,
+) -> SocketAddr {
+    use std::io::{Read, Write};
+    let respond = std::sync::Arc::new(respond);
+    let listener = std::net::TcpListener::bind(addr).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let respond = respond.clone();
+            std::thread::spawn(move || {
+                let mut len = [0u8; 2];
+                while stream.read_exact(&mut len).is_ok() {
+                    let want = u16::from_be_bytes(len) as usize;
+                    let mut body = vec![0u8; want];
+                    if stream.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    let Ok(req) = Message::parse(&body) else {
+                        return;
+                    };
+                    let Ok(wire) = respond(&req).try_encode() else {
+                        return;
+                    };
+                    let framed = (wire.len() as u16).to_be_bytes();
+                    if stream.write_all(&framed).is_err() || stream.write_all(&wire).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Answers as real authorities do: an answer larger than the UDP size the query advertises goes
+/// out over UDP empty with TC set, and whole over TCP.
+pub(crate) fn spawn_authority(
+    bind_ip: &str,
+    port: u16,
+    respond: impl Fn(&Message) -> Message + Send + Sync + 'static,
+) -> SocketAddr {
+    let respond = std::sync::Arc::new(respond);
+    let addr: SocketAddr = format!("{bind_ip}:{port}").parse().unwrap();
+    let sock = onetdns_core::udp::bind(addr).unwrap();
+    let udp = respond.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let Ok(req) = Message::parse(&buf[..n]) else {
+                continue;
+            };
+            let limit = req
+                .opt()
+                .and_then(onetdns_proto::Edns::from_record)
+                .map_or(512, |edns| usize::from(edns.udp_payload).max(512));
+            let mut wire = udp(&req).try_encode().unwrap();
+            if wire.len() > limit {
+                let mut truncated = base(&req);
+                truncated.header.truncated = true;
+                wire = truncated.try_encode().unwrap();
+            }
+            let _ = sock.send_to(&wire, from);
+        }
+    });
+    spawn_tcp_server(addr, move |req| respond(req))
+}
+
 pub(crate) fn referral(req: &Message, zone: &str, ns: &str, glue: Ipv4Addr) -> Message {
     let mut m = base(req);
     m.header.authoritative = false;
@@ -251,12 +320,13 @@ pub(crate) fn spawn_cohosted_zones(
     (SocketAddr::new(IpAddr::V4(root_ip), port), ds_queries)
 }
 
-/// A signed root that delegates `test` to `test_ip`, and the signed zone `test` there holding
-/// `records` besides its SOA and NS. `stripped` records are served without signatures, as an
-/// attacker who strips them would. Returns the root address and the root's DS.
+/// A signed root that delegates `test` to `test_ip`, and the zone `test` there signed with
+/// `algorithm`, holding `records` besides its SOA and NS. `stripped` records are served without
+/// signatures, as an attacker who strips them would. Returns the root address and the root's DS.
 pub(crate) fn spawn_signed_test_zone(
     port: u16,
     [root_ip, test_ip]: [&str; 2],
+    algorithm: onetdns_dnssec::sign::SignAlgorithm,
     records: &[Record],
     stripped: &[Record],
 ) -> (SocketAddr, onetdns_dnssec::Ds) {
@@ -279,7 +349,7 @@ pub(crate) fn spawn_signed_test_zone(
     };
     let now = onetdns_core::unix_now();
     let root = ZoneSigner::generate(Name::root(), [91; 32]);
-    let test = ZoneSigner::generate(name("test"), [92; 32]);
+    let test = ZoneSigner::generate_with(name("test"), [92; 32], algorithm);
     let ns = Record::new(name("test"), 3600, RData::Ns(name("ns.test")));
     let glue = Record::new(name("ns.test"), 3600, RData::A(test_ip.parse().unwrap()));
     let ds = test.ds().unwrap();
@@ -294,7 +364,7 @@ pub(crate) fn spawn_signed_test_zone(
     let mut test_zone = sign_zone(&test_records, &test, now);
     test_zone.extend_from_slice(stripped);
 
-    let root_addr = spawn_server(root_ip, port, move |req| {
+    let root_addr = spawn_authority(root_ip, port, move |req| {
         let q = &req.questions[0];
         let mut m = base(req);
         if q.qtype == RecordType::DNSKEY && q.name.is_root() {
@@ -308,7 +378,7 @@ pub(crate) fn spawn_signed_test_zone(
         }
         m
     });
-    spawn_server(test_ip, port, move |req| {
+    spawn_authority(test_ip, port, move |req| {
         let q = &req.questions[0];
         let mut m = base(req);
         m.header.authoritative = true;

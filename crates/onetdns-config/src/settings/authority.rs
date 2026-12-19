@@ -182,10 +182,13 @@ impl Config {
                 return invalid("Enter the DNS zone name (`origin`) in the `zones` entry".into());
             }
             if !zone.dnssec_algorithm.is_empty()
-                && !matches!(zone.dnssec_algorithm.as_str(), "ecdsap256" | "ed25519")
+                && !matches!(
+                    zone.dnssec_algorithm.as_str(),
+                    "ecdsap256" | "ed25519" | "mldsa44"
+                )
             {
                 return invalid(format!(
-                    "`dnssec_algorithm` for DNS zone '{}' must be `ecdsap256` or `ed25519`; got: {}",
+                    "`dnssec_algorithm` for DNS zone '{}' must be `ecdsap256`, `ed25519` or `mldsa44`; got: {}",
                     zone.origin, zone.dnssec_algorithm
                 ));
             }
@@ -553,6 +556,7 @@ mod tests {
         assert!(Config::from_toml_str(&zone("")).is_ok(), "비우면 기본값");
         assert!(Config::from_toml_str(&zone(", dnssec_algorithm = \"ecdsap256\"")).is_ok());
         assert!(Config::from_toml_str(&zone(", dnssec_algorithm = \"ed25519\"")).is_ok());
+        assert!(Config::from_toml_str(&zone(", dnssec_algorithm = \"mldsa44\"")).is_ok());
         assert!(
             Config::from_toml_str(&zone(", dnssec_algorithm = \"rsasha256\"")).is_err(),
             "지원하지 않는 알고리즘은 거부해야 합니다"

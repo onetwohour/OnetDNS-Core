@@ -45,7 +45,7 @@ A zone whose DS records all use other algorithms or digests, SHA-1 included, is 
 
 If a zone's DS records include an ML-DSA-44 key, the zone must validate through ML-DSA-44; a valid signature in another algorithm alone fails. Otherwise a forged classical signature could stand in for a broken ML-DSA-44 one. This is stricter than RFC 6840, which accepts any one valid algorithm.
 
-Authoritative zones are signed with ECDSA P-256/SHA-256 (13) by default, or Ed25519 (15). The zone's `dnssec_algorithm` field selects it ([zones](reference/structures.md#zones)).
+Authoritative zones are signed with ECDSA P-256/SHA-256 (13) by default, Ed25519 (15), or ML-DSA-44 (18). The zone's `dnssec_algorithm` field selects it ([zones](reference/structures.md#zones)). ML-DSA-44 signatures do not fit in a UDP response, so signed answers go over TCP, and validators that do not support algorithm 18 treat the zone as unsigned. An ML-DSA-44 key file is PKCS#8 holding the seed (RFC 9881); a file that also holds the expanded key, as OpenSSL writes by default, is read if the expanded key matches the seed.
 
 ## TSIG
 

@@ -140,7 +140,7 @@ file = "/etc/OnetDNS/zones/corp.example.zone"
 | `origin` | `"corp.example."` | zone origin, required |
 | `file` | `"/etc/OnetDNS/zones/corp.example.zone"` | zone file path |
 | `dnssec_sign` | `false` | sign zone |
-| `dnssec_algorithm` | `"ed25519"` | signing algorithm, if configured |
+| `dnssec_algorithm` | `"ed25519"` | signing algorithm: `ecdsap256` (default), `ed25519` or `mldsa44` |
 | `dnssec_key` | `"/etc/OnetDNS/zsk.pem"` | zone signing key |
 | `dnssec_ksk` | `"/etc/OnetDNS/ksk.pem"` | separate key signing key |
 | `dnssec_key_next` | `"/etc/OnetDNS/next.pem"` | rollover candidate |

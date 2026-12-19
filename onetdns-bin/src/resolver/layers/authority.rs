@@ -609,6 +609,69 @@ mod tests {
     }
 
     #[test]
+    /// An ML-DSA-44 signature does not fit a UDP answer: the client gets TC and nothing partial,
+    /// and over TCP the whole answer, which validates.
+    fn a_post_quantum_signed_answer_moves_to_tcp() {
+        use onetdns_dnssec::sign::{sign_zone, SignAlgorithm, ZoneSigner};
+
+        let zone_text = "$ORIGIN pq.test.\n$TTL 300\n@ IN SOA ns1 admin 1 300 60 86400 60\n@ IN NS ns1\nns1 IN A 10.0.0.1\nwww IN A 10.0.0.2\n";
+        let unsigned = onetdns_authority::parse_zone(zone_text, "pq.test").unwrap();
+        let signer = ZoneSigner::generate_with(
+            Name::from_str("pq.test").unwrap(),
+            [23u8; 32],
+            SignAlgorithm::MlDsa44,
+        );
+        let now = 1_700_000_000u64;
+        let mut recs = unsigned.axfr_records();
+        recs.pop();
+        let signed = onetdns_authority::Zone::from_records(sign_zone(&recs, &signer, now)).unwrap();
+        let zs = onetdns_authority::ZoneStore::from_iter([signed]);
+        let store = Arc::new(onetdns_core::SnapshotCell::new(Arc::new(zs)));
+        let layer = AuthorityLayer::new(Mock::new(9, 0) as Arc<dyn Resolver>, store);
+
+        for (owner, qtype) in [
+            ("www.pq.test", RecordType::A),
+            ("pq.test", RecordType::DNSKEY),
+        ] {
+            let mut query = Message::query(7, Name::from_str(owner).unwrap(), qtype);
+            query.additionals.push(
+                Edns {
+                    udp_payload: onetdns_proto::UNFRAGMENTED_UDP_PAYLOAD,
+                    dnssec_ok: true,
+                    ..Default::default()
+                }
+                .try_to_record()
+                .unwrap(),
+            );
+            let full = layer.resolve(&query).unwrap();
+
+            let mut writer = onetdns_proto::Writer::with_limit(onetdns_runtime::SERVER_UDP_MAX);
+            let udp = Message::parse(onetdns_runtime::encode_limited(&query, &full, &mut writer))
+                .unwrap();
+            assert!(
+                udp.header.truncated && udp.answers.is_empty(),
+                "{owner}: UDP 는 TC 와 빈 답"
+            );
+
+            let tcp = Message::parse(&full.try_encode().unwrap()).unwrap();
+            let rrset: Vec<Record> = tcp
+                .answers
+                .iter()
+                .filter(|r| r.rtype == qtype)
+                .cloned()
+                .collect();
+            let sigs: Vec<onetdns_dnssec::Rrsig> = tcp
+                .answers
+                .iter()
+                .filter_map(onetdns_dnssec::Rrsig::from_record)
+                .collect();
+            assert!(!sigs.is_empty() && sigs.iter().all(|s| s.algorithm == 18));
+            onetdns_dnssec::validate_rrset(&rrset, &sigs, &[signer.dnskey()], now as u32)
+                .expect("TCP 로 받은 답 검증");
+        }
+    }
+
+    #[test]
     #[expect(clippy::too_many_lines)]
     fn signed_authority_proves_wildcard_and_empty_nonterminal_answers() {
         use onetdns_dnssec::sign::{sign_zone_with, DenialMode, Nsec3Params, ZoneSigner};

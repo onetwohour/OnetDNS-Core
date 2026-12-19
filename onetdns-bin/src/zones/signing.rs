@@ -664,7 +664,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let origin = onetdns_proto::Name::from_str("alg.test").unwrap();
         let zsk = dir.join("alg.test.zone.key");
-        for algorithm in [SignAlgorithm::EcdsaP256, SignAlgorithm::Ed25519] {
+        for algorithm in [
+            SignAlgorithm::EcdsaP256,
+            SignAlgorithm::Ed25519,
+            SignAlgorithm::MlDsa44,
+        ] {
             assert!(apply_roll_transition(
                 &origin,
                 &zsk,
@@ -771,8 +775,9 @@ mod tests {
     fn the_logged_ds_names_the_algorithm_of_the_key() {
         let origin = onetdns_proto::Name::from_str("example.test").unwrap();
         for algorithm in [
-            onetdns_dnssec::sign::SignAlgorithm::EcdsaP256,
-            onetdns_dnssec::sign::SignAlgorithm::Ed25519,
+            SignAlgorithm::EcdsaP256,
+            SignAlgorithm::Ed25519,
+            SignAlgorithm::MlDsa44,
         ] {
             let signer = onetdns_dnssec::sign::ZoneSigner::generate_with(
                 origin.clone(),

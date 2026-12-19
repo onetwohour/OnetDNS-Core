@@ -234,10 +234,10 @@ fn main() {
         .unwrap_or(3);
 
     // Against the comparison engine, the algorithm decides the result.
-    let algorithm = match std::env::var("ONETDNS_SIGN_ALGORITHM").as_deref() {
-        Ok("ed25519") => SignAlgorithm::Ed25519,
-        _ => SignAlgorithm::EcdsaP256,
-    };
+    let algorithm = std::env::var("ONETDNS_SIGN_ALGORITHM")
+        .ok()
+        .and_then(|name| SignAlgorithm::from_str(&name))
+        .unwrap_or_default();
     let signer = ZoneSigner::generate_with(origin.clone(), [7u8; 32], algorithm);
 
     println!("algorithm,{}", signer.algorithm().number());

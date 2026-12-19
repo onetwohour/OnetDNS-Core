@@ -2,6 +2,7 @@
 //! the validator uses, so the two cannot drift apart.
 
 mod denial_chain;
+mod ml_dsa;
 #[cfg(any(test, feature = "denial-test-proofs"))]
 mod proof;
 mod reuse;

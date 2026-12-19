@@ -384,17 +384,26 @@ fn resolve_with_ns_collects_delegation() {
     );
 }
 
-/// What the event-driven lane answers; it must agree with the sync path.
 #[cfg(unix)]
-fn lane_answer(rec: &Recursor, qname: &Name, qtype: RecordType) -> Message {
-    use crate::reactor::{Completion, Reactor, ReactorConfig, SubmitOutcome};
+fn lane_completion(
+    rec: &Recursor,
+    qname: &Name,
+    qtype: RecordType,
+) -> Option<crate::reactor::Completion> {
+    use crate::reactor::{Reactor, ReactorConfig, SubmitOutcome};
     let mut lane = Reactor::new(ReactorConfig::default());
     assert!(matches!(
         lane.submit(rec, qname.clone(), qtype, 1, Instant::now(), false),
         SubmitOutcome::Accepted
     ));
-    match crate::testing::drive_lane(&mut lane, rec) {
-        Some(Completion::Answer(_, msg)) => msg,
+    crate::testing::drive_lane(&mut lane, rec)
+}
+
+/// What the event-driven lane answers; it must agree with the sync path.
+#[cfg(unix)]
+fn lane_answer(rec: &Recursor, qname: &Name, qtype: RecordType) -> Message {
+    match lane_completion(rec, qname, qtype) {
+        Some(crate::reactor::Completion::Answer(_, msg)) => msg,
         _ => panic!("레인이 {} 에 답하지 않았습니다", qname.to_ascii_lower()),
     }
 }
@@ -531,6 +540,7 @@ fn a_signed_chain_keeps_its_proofs() {
     let (root, anchor) = crate::testing::spawn_signed_test_zone(
         5441,
         ["127.0.0.162", "127.0.0.163"],
+        onetdns_dnssec::sign::SignAlgorithm::default(),
         &[
             cname("www.test", "gone.test"),
             a("*.wild.test"),
@@ -603,6 +613,55 @@ fn a_signed_chain_keeps_its_proofs() {
         sentinel("not").rcode,
         ResponseCode::ServFail.0,
         "별칭을 따라간 질의에서 root key sentinel 을 건너뛰었습니다"
+    );
+}
+
+#[test]
+/// An ML-DSA-44 signature does not fit a UDP answer, so the zone validates only if every truncated
+/// answer, its DNSKEY set included, is asked again over TCP. The lane does not speak TCP and hands
+/// such a query to the sync path.
+fn a_post_quantum_zone_validates_over_tcp() {
+    let host = Record::new(
+        Name::from_str("host.test").unwrap(),
+        300,
+        RData::A(Ipv4Addr::new(192, 0, 2, 8)),
+    );
+    let (root, anchor) = crate::testing::spawn_signed_test_zone(
+        5442,
+        ["127.0.0.164", "127.0.0.165"],
+        onetdns_dnssec::sign::SignAlgorithm::MlDsa44,
+        std::slice::from_ref(&host),
+        &[],
+    );
+    let rec = Recursor::new(vec![root], Duration::from_secs(2))
+        .with_port(5442)
+        .with_test_loopback()
+        .with_trust_anchors(vec![anchor]);
+
+    #[cfg(unix)]
+    assert!(
+        matches!(
+            lane_completion(&rec, &host.name, RecordType::A),
+            Some(crate::reactor::Completion::Retry(_))
+        ),
+        "레인이 잘린 답을 동기 경로에 넘기지 않았습니다"
+    );
+    let found = rec.resolve(&host.name, RecordType::A).expect("해석 성공");
+    assert!(
+        found.header.authentic_data,
+        "ML-DSA-44 로 서명한 답을 검증하지 못했습니다"
+    );
+    assert!(found
+        .answers
+        .iter()
+        .any(|record| record.name.eq_ignore_case(&host.name) && record.rdata == host.rdata));
+    let missing = rec
+        .resolve(&Name::from_str("missing.test").unwrap(), RecordType::A)
+        .expect("해석 성공");
+    assert_eq!(missing.header.rcode, ResponseCode::NXDomain.0);
+    assert!(
+        missing.header.authentic_data,
+        "ML-DSA-44 로 서명한 부재 증명을 검증하지 못했습니다"
     );
 }
 

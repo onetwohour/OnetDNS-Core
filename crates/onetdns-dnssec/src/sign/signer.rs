@@ -7,6 +7,7 @@ use p256::ecdsa::SigningKey;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::ml_dsa::MlDsa44Key;
 use crate::{signed_data, Dnskey, Ds, Rrsig};
 
 /// Tolerates clock skew between validators and this server.
@@ -21,6 +22,8 @@ pub enum SignAlgorithm {
     #[default]
     EcdsaP256,
     Ed25519,
+    /// Its signatures do not fit a UDP answer, so signed answers go over TCP.
+    MlDsa44,
 }
 
 impl SignAlgorithm {
@@ -28,6 +31,7 @@ impl SignAlgorithm {
         match self {
             SignAlgorithm::EcdsaP256 => 13,
             SignAlgorithm::Ed25519 => 15,
+            SignAlgorithm::MlDsa44 => 18,
         }
     }
 
@@ -36,6 +40,7 @@ impl SignAlgorithm {
         match raw {
             "ecdsap256" => Some(SignAlgorithm::EcdsaP256),
             "ed25519" => Some(SignAlgorithm::Ed25519),
+            "mldsa44" => Some(SignAlgorithm::MlDsa44),
             _ => None,
         }
     }
@@ -45,6 +50,7 @@ impl SignAlgorithm {
 enum SignKey {
     EcdsaP256(SigningKey),
     Ed25519(Box<ed25519_dalek::SigningKey>),
+    MlDsa44(MlDsa44Key),
 }
 
 impl SignKey {
@@ -52,6 +58,7 @@ impl SignKey {
         match self {
             SignKey::EcdsaP256(_) => SignAlgorithm::EcdsaP256,
             SignKey::Ed25519(_) => SignAlgorithm::Ed25519,
+            SignKey::MlDsa44(_) => SignAlgorithm::MlDsa44,
         }
     }
 
@@ -64,6 +71,9 @@ impl SignKey {
                 let key = ed25519_dalek::SigningKey::from_bytes(&seed);
                 seed.zeroize();
                 SignKey::Ed25519(Box::new(key))
+            }
+            SignAlgorithm::MlDsa44 => {
+                SignKey::MlDsa44(MlDsa44Key::from_seed(Zeroizing::new(seed.into())))
             }
         }
     }
@@ -78,10 +88,11 @@ impl SignKey {
                 use ed25519_dalek::Signer as _;
                 key.sign(data).to_bytes().to_vec()
             }
+            SignKey::MlDsa44(key) => key.sign(data),
         }
     }
 
-    /// x||y for P-256, the 32-byte key for Ed25519.
+    /// x||y for P-256, the 32-byte key for Ed25519, the encoded key for ML-DSA-44.
     fn public_key(&self) -> Vec<u8> {
         match self {
             SignKey::EcdsaP256(key) => {
@@ -100,6 +111,7 @@ impl SignKey {
                 pk
             }
             SignKey::Ed25519(key) => key.verifying_key().to_bytes().to_vec(),
+            SignKey::MlDsa44(key) => key.public_key().to_vec(),
         }
     }
 
@@ -107,17 +119,19 @@ impl SignKey {
         match self {
             SignKey::EcdsaP256(key) => key.to_pkcs8_pem(Default::default()).ok(),
             SignKey::Ed25519(key) => key.to_pkcs8_pem(Default::default()).ok(),
+            SignKey::MlDsa44(key) => key.to_pkcs8_pem(Default::default()).ok(),
         }
     }
 
-    /// The PEM says which algorithm it holds: P-256 is tried first, then Ed25519.
+    /// The PEM says which algorithm it holds.
     fn from_pkcs8_pem(pem: &str) -> Option<Self> {
         if let Ok(key) = SigningKey::from_pkcs8_pem(pem) {
             return Some(SignKey::EcdsaP256(key));
         }
-        ed25519_dalek::SigningKey::from_pkcs8_pem(pem)
-            .ok()
-            .map(|key| SignKey::Ed25519(Box::new(key)))
+        if let Ok(key) = ed25519_dalek::SigningKey::from_pkcs8_pem(pem) {
+            return Some(SignKey::Ed25519(Box::new(key)));
+        }
+        MlDsa44Key::from_pkcs8_pem(pem).ok().map(SignKey::MlDsa44)
     }
 }
 
