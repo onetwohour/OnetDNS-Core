@@ -2,17 +2,37 @@
 
 use std::sync::Arc;
 
-use onetdns_core::{MutexExt, Uptime};
+use onetdns_core::Uptime;
 use onetdns_proto::Message;
 
 use super::entry::{Entry, LocalWireMarker};
 use super::key::{FlightKey, NormalizedRequestKey};
 use super::store::{slot_bytes, CacheEpoch, NativeCache};
+use super::table::Found;
+use super::wire::WireEntry;
 use crate::native::ResolveOutcome;
 
 #[derive(Clone)]
 pub struct CacheHandle {
     pub(super) cache: Arc<NativeCache>,
+}
+
+/// A wire answer found in the cache, readable while this lives. It holds a read of the cache, so
+/// it should cover only the hit's own work: a store on the same thread meanwhile deadlocks.
+pub(crate) struct WireHit<'a> {
+    wire: Found<'a, WireEntry>,
+    elapsed_secs: u32,
+}
+
+impl WireHit<'_> {
+    pub(crate) fn entry(&self) -> &WireEntry {
+        &self.wire
+    }
+
+    /// 0 for an answer whose TTLs never age.
+    pub(crate) fn elapsed_secs(&self) -> u32 {
+        self.elapsed_secs
+    }
 }
 
 pub(crate) struct WirePromotionCandidate {
@@ -50,51 +70,35 @@ impl CacheHandle {
 
     /// Entries from another filter generation are not used: serving the old generation's allowed
     /// answers would delay every new block.
-    pub(crate) fn wire_get(
-        &self,
-        key: &[u8],
-        filter_tag: u64,
-        now: Uptime,
-    ) -> Option<(super::wire::WireEntry, u32)> {
-        let (shard, hash) = self.cache.place(key);
-        let mut shard = shard.lock_recover();
-        let expired = match shard.get_hashed(hash, key)? {
+    pub(crate) fn wire_get(&self, key: &[u8], filter_tag: u64, now: Uptime) -> Option<WireHit<'_>> {
+        let (mut elapsed_secs, mut expired) = (0, false);
+        let wire = self.cache.find(key)?.filter_map(|entry| match entry {
             Entry::Wire(wire) => {
-                let elapsed_secs = wire.elapsed_secs(now);
-                if wire.is_expired_at(elapsed_secs) {
-                    true
-                } else if wire.matches_filter(filter_tag) {
-                    return Some((wire.clone(), elapsed_secs));
-                } else {
-                    false
-                }
+                elapsed_secs = wire.elapsed_secs(now);
+                expired = wire.is_expired_at(elapsed_secs);
+                (!expired && wire.matches_filter(filter_tag)).then_some(wire)
             }
-            Entry::LocalWire(wire) => {
-                if wire.matches_filter(filter_tag) {
-                    return Some((wire.clone(), 0));
-                }
-                false
-            }
-
-            Entry::Structured(_) | Entry::NsRule(_) | Entry::LocalWireMarker(_) => false,
-        };
+            Entry::LocalWire(wire) => wire.matches_filter(filter_tag).then_some(wire),
+            Entry::Structured(_) | Entry::NsRule(_) | Entry::LocalWireMarker(_) => None,
+        });
         if expired {
-            shard.pop(key);
+            self.cache.remove_expired(key, now);
         }
-        None
+        Some(WireHit {
+            wire: wire?,
+            elapsed_secs,
+        })
     }
 
     /// An answer with a name server rule is not promoted: a wire hit skips the response policy
     /// that applies the rule.
     pub(crate) fn wire_candidate(&self, key: &[u8], now: Uptime) -> Option<WirePromotionCandidate> {
-        let (shard, hash) = self.cache.place(key);
-        let mut shard = shard.lock_recover();
-        let entry = shard.get_hashed(hash, key)?.clone();
+        let entry = (*self.cache.find(key)?).clone();
         if matches!(entry, Entry::NsRule(_)) {
             return None;
         }
         let Some(lifetime_secs) = entry.remaining_lifetime(now) else {
-            shard.pop(key);
+            self.cache.remove_expired(key, now);
             return None;
         };
         Some(WirePromotionCandidate {
@@ -115,24 +119,24 @@ impl CacheHandle {
         epoch: CacheEpoch,
         key: &[u8],
         candidate: &WirePromotionCandidate,
-        wire: super::wire::WireEntry,
+        wire: WireEntry,
     ) -> bool {
-        let (shard, hash) = self.cache.place(key);
-        let mut shard = shard.lock_recover();
-        if !self.cache.is_current(epoch) {
-            return false;
-        }
-        shard.replace_hashed(hash, key, |current| {
-            if !current.same_allocation(&candidate.entry) {
-                return None;
+        self.cache.write(key, |shard| {
+            if !self.cache.is_current(epoch) {
+                return false;
             }
-            let entry = if candidate.fixed_local_ttl {
-                Entry::LocalWire(wire)
-            } else {
-                Entry::Wire(wire)
-            };
-            let bytes = slot_bytes(key, &entry);
-            Some((entry, bytes))
+            shard.replace(|current| {
+                if !current.same_allocation(&candidate.entry) {
+                    return None;
+                }
+                let entry = if candidate.fixed_local_ttl {
+                    Entry::LocalWire(wire)
+                } else {
+                    Entry::Wire(wire)
+                };
+                let bytes = slot_bytes(key, &entry);
+                Some((entry, bytes))
+            })
         })
     }
 
@@ -141,46 +145,38 @@ impl CacheHandle {
         let Some(key) = FlightKey::from_request(request) else {
             return;
         };
-        let (shard, hash) = self.cache.place(key.as_slice());
-        let mut shard = shard.lock_recover();
-        if matches!(
-            shard.get_hashed(hash, key.as_slice()),
-            Some(Entry::LocalWire(_) | Entry::LocalWireMarker(_))
-        ) {
-            return;
-        }
-        let marker = Entry::LocalWireMarker(Arc::new(LocalWireMarker));
-        let bytes = slot_bytes(key.as_slice(), &marker);
-        shard.put_weighted(key, marker, bytes);
+        self.cache.write(key.as_slice(), |shard| {
+            if matches!(
+                shard.get(),
+                Some(Entry::LocalWire(_) | Entry::LocalWireMarker(_))
+            ) {
+                return;
+            }
+            let marker = Entry::LocalWireMarker(Arc::new(LocalWireMarker));
+            let bytes = slot_bytes(key.as_slice(), &marker);
+            shard.put(key.clone(), marker, bytes);
+        });
     }
 
     #[cfg(test)]
     /// For tests.
-    pub(crate) fn wire_entry_for(&self, request: &Message) -> Option<super::wire::WireEntry> {
+    pub(crate) fn wire_entry_for(&self, request: &Message) -> Option<WireEntry> {
         let key = NormalizedRequestKey::from_request(request)?;
-        let mut shard = self.cache.place(key.as_slice()).0.lock_recover();
-        match shard.get(key.as_slice())? {
+        match &*self.cache.find(key.as_slice())? {
             Entry::Wire(wire) | Entry::LocalWire(wire) => Some(wire.clone()),
             Entry::Structured(_) | Entry::NsRule(_) | Entry::LocalWireMarker(_) => None,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn install_local_wire_for_test(
-        &self,
-        request: &Message,
-        wire: super::wire::WireEntry,
-    ) -> bool {
+    pub(crate) fn install_local_wire_for_test(&self, request: &Message, wire: WireEntry) -> bool {
         let Some(key) = FlightKey::from_request(request) else {
             return false;
         };
         let entry = Entry::LocalWire(wire);
         let bytes = slot_bytes(key.as_slice(), &entry);
         self.cache
-            .place(key.as_slice())
-            .0
-            .lock_recover()
-            .put_weighted(key, entry, bytes);
+            .write(key.as_slice(), |shard| shard.put(key.clone(), entry, bytes));
         true
     }
 

@@ -6,11 +6,24 @@ use crate::cache::testing::{rec, rrsig, soa};
 /// Moves the stored answer for `request` `secs` seconds into the past.
 fn backdate(cache: &NativeCache, request: &Message, secs: u64) {
     let key = CacheKey::from_request(request).unwrap();
-    let mut shard = cache.place(key.as_slice()).0.lock_recover();
-    let Entry::Structured(entry) = shard.get_mut(&key).unwrap() else {
-        panic!("직접 삽입한 응답은 구조화 항목이어야 합니다");
+    // The read ends before the write, which may wait for every read, this thread's included.
+    let entry = {
+        let found = cache.find(key.as_slice()).unwrap();
+        let Entry::Structured(stored) = &*found else {
+            panic!("직접 삽입한 응답은 구조화 항목이어야 합니다");
+        };
+        Entry::Structured(Arc::new(StructuredEntry {
+            answers: stored.answers.clone(),
+            authorities: stored.authorities.clone(),
+            additionals: stored.additionals.clone(),
+            inserted: Uptime::now() - Duration::from_secs(secs),
+            lifetime_secs: stored.lifetime_secs,
+            rcode: stored.rcode,
+            authentic: stored.authentic,
+        }))
     };
-    Arc::get_mut(entry).unwrap().inserted = Uptime::now() - Duration::from_secs(secs);
+    let bytes = slot_bytes(key.as_slice(), &entry);
+    cache.write(key.as_slice(), |shard| shard.put(key.clone(), entry, bytes));
 }
 
 #[test]
@@ -32,11 +45,7 @@ fn answers_of_thousands_of_records_cannot_grow_the_cache_past_its_budget() {
     let records = vec![rec("modest.weight.test", 300); 40];
     cache.put(&modest, 0, &records, &[], &[], false);
 
-    let held: usize = cache.shards[0]
-        .lock_recover()
-        .iter()
-        .map(|(key, entry)| key.as_slice().len() + entry.footprint())
-        .sum();
+    let held: usize = cache.table.charged()[0].iter().sum();
     assert!(
         held <= 64 * ENTRY_ALLOWANCE,
         "캐시가 예산 {}바이트를 넘어 {held}바이트를 담았습니다",
@@ -93,7 +102,11 @@ fn shard_count_and_total_entries_never_exceed_configured_capacity() {
     }
 
     let tiny = NativeCache::new(3, 16, 0, 86400, 0, 60);
-    assert_eq!(tiny.shards.len(), 2, "shards must shrink below capacity");
+    assert_eq!(
+        tiny.table.shard_count(),
+        2,
+        "shards must shrink below capacity"
+    );
     fill(&tiny, 1_000);
     assert!(
         tiny.len() <= 3,
@@ -101,7 +114,7 @@ fn shard_count_and_total_entries_never_exceed_configured_capacity() {
     );
 
     let uneven = NativeCache::new(17, 16, 0, 86400, 0, 60);
-    assert_eq!(uneven.shards.len(), 16);
+    assert_eq!(uneven.table.shard_count(), 16);
     fill(&uneven, 2_000);
     assert!(
         uneven.len() <= 17,

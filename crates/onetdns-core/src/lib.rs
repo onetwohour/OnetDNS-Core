@@ -34,6 +34,7 @@ pub mod policy;
 pub mod poll;
 #[cfg(unix)]
 mod posix;
+mod readers;
 pub mod rng;
 /// RSA signature verification.
 pub mod rsa;
@@ -67,6 +68,7 @@ pub use policy::{
     AccessControl, AclDecision, BlockResponse, CnameTarget, DropReason, FilterEngine,
     FilterExplanation, FilterVerdict, MatchStage, RateDecision, RateLimiter, RewriteTarget,
 };
+pub use readers::{Readers, Reading};
 pub use rng::{
     ephemeral_random_array, fill_ephemeral_random, fill_random, random_array, try_fill_random,
     try_random_array,
@@ -161,7 +163,13 @@ pub struct Uptime(u64);
 
 impl Uptime {
     pub fn now() -> Self {
-        #[cfg(windows)]
+        // Miri runs no foreign function, so `Instant` stands in, counting from the first call.
+        #[cfg(miri)]
+        let since_boot = {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START.get_or_init(std::time::Instant::now).elapsed()
+        };
+        #[cfg(all(windows, not(miri)))]
         let since_boot = {
             #[link(name = "kernel32")]
             unsafe extern "system" {
@@ -170,7 +178,7 @@ impl Uptime {
             // SAFETY: GetTickCount64 takes no arguments and cannot fail.
             std::time::Duration::from_millis(unsafe { GetTickCount64() })
         };
-        #[cfg(unix)]
+        #[cfg(all(unix, not(miri)))]
         let since_boot = {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;

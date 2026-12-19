@@ -1,18 +1,17 @@
-//! The sharded store of answers and recent failures, and what it takes to be stored.
+//! The store of answers and recent failures, and what it takes to be stored.
 
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use onetdns_core::{BoundedMap, FilterVerdict, MutexExt, Sharded, Uptime};
+use onetdns_core::{BoundedMap, FilterVerdict, Sharded, Uptime};
 use onetdns_proto::alias::answers_question;
 use onetdns_proto::{Message, Record, RecordType, ResponseCode};
 
 use super::answer::{age_records, negative_soa_minimum, reply, servfail};
 use super::entry::{Entry, NsRuleEntry, StructuredEntry};
 use super::key::{CacheKey, FailureKey};
+use super::table::{Found, Table, Writer};
 use super::ttl::cache_dnssec_ttl_cap;
 use crate::native::ResolveOutcome;
 
@@ -41,17 +40,14 @@ struct FailureEntry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct CacheEpoch(u64);
 
-/// Sharded response cache plus recent failures.
+/// The response cache plus recent failures.
 pub(super) struct NativeCache {
-    shards: Vec<Mutex<BoundedMap<CacheKey, Entry>>>,
+    table: Table,
     failures: Sharded<BoundedMap<FailureKey, FailureEntry>>,
     /// Bumped on every clear. `clear` bumps it before emptying anything, and stores recheck it
     /// under the target lock, so an answer from a resolution started before a clear does not
     /// survive it.
     epoch: AtomicU64,
-    mask: usize,
-    /// SipHash, shared with the shard maps: one hash picks the shard and finds the key.
-    hasher: RandomState,
     min_ttl: u32,
     max_ttl: u32,
     neg_min: u32,
@@ -67,29 +63,10 @@ impl NativeCache {
         neg_min: u32,
         neg_max: u32,
     ) -> Self {
-        let capacity = capacity.max(1);
-        let requested = shards.clamp(1, capacity);
-        let max_power = 1usize << (usize::BITS - 1 - capacity.leading_zeros());
-        let nshards = requested
-            .checked_next_power_of_two()
-            .unwrap_or(max_power)
-            .min(max_power);
-        let base = capacity / nshards;
-        let remainder = capacity % nshards;
-        let hasher = RandomState::new();
-        let shards = (0..nshards)
-            .map(|index| {
-                let part = base + usize::from(index < remainder);
-                let budget = part.saturating_mul(ENTRY_ALLOWANCE);
-                Mutex::new(BoundedMap::weighted(part, budget, hasher.clone()))
-            })
-            .collect();
         Self {
-            shards,
+            table: Table::new(capacity, shards, ENTRY_ALLOWANCE),
             failures: Sharded::maps(capacity.clamp(64, 4096)),
             epoch: AtomicU64::new(0),
-            mask: nshards - 1,
-            hasher,
             min_ttl,
             max_ttl,
             neg_min,
@@ -124,26 +101,36 @@ impl NativeCache {
         }
     }
 
-    /// The shard and the hash its map finds the key by. The high half picks the shard; the map
-    /// keys its index by the low half.
-    pub(super) fn place(&self, key: &[u8]) -> (&Mutex<BoundedMap<CacheKey, Entry>>, u64) {
-        let hash = self.hasher.hash_one(key);
-        (&self.shards[(hash >> 32) as usize & self.mask], hash)
+    /// Reads without a lock other threads share. The entry stays readable while the result lives.
+    pub(super) fn find(&self, key: &[u8]) -> Option<Found<'_, Entry>> {
+        self.table.find(key)
+    }
+
+    /// Changes `key`'s entry under its shard's lock. This thread must hold no `Found`.
+    pub(super) fn write<R>(&self, key: &[u8], write: impl FnOnce(&mut Writer<'_>) -> R) -> R {
+        self.table.write(key, write)
+    }
+
+    /// Removes `key`'s entry if it has run out by `now`. A read that finds an expired entry calls
+    /// this once the read has ended, so the entry does not hold its share of the budget until
+    /// eviction reaches it.
+    pub(super) fn remove_expired(&self, key: &[u8], now: Uptime) {
+        self.table.write(key, |shard| {
+            shard.remove_if(|entry| entry.remaining_lifetime(now).is_none());
+        });
     }
 
     /// The stored answer, as a response to `request`, with the name server rule stored with it.
     /// TTLs are aged by the time elapsed, and records that ran out are dropped.
     pub(super) fn answer(&self, key: &[u8], request: &Message) -> Option<ResolveOutcome> {
-        let (shard, hash) = self.place(key);
         let now = Uptime::now();
-        let mut shard = shard.lock_recover();
-        let entry = shard.get_hashed(hash, key)?.clone();
+        let entry = self.table.find(key)?;
         let elapsed_secs = entry.elapsed_secs(now);
         if entry.is_expired_at(elapsed_secs) {
-            shard.pop(key);
+            drop(entry);
+            self.remove_expired(key, now);
             return None;
         }
-        drop(shard);
         let aged = |entry: &StructuredEntry| {
             let aged = |records: &[Record]| {
                 let mut records = records.to_vec();
@@ -157,8 +144,8 @@ impl NativeCache {
             ];
             reply(request, entry.rcode, entry.authentic, sections)
         };
-        Some(match entry {
-            Entry::Structured(entry) => ResolveOutcome::Response(aged(&entry)),
+        Some(match &*entry {
+            Entry::Structured(entry) => ResolveOutcome::Response(aged(entry)),
             Entry::NsRule(entry) => ResolveOutcome::NsRule(aged(&entry.answer), entry.rule.clone()),
             Entry::Wire(wire) | Entry::LocalWire(wire) => {
                 let Message {
@@ -298,16 +285,16 @@ impl NativeCache {
     /// response, clamped to the cache's TTL bounds.
     fn insert(&self, epoch: CacheEpoch, key: &CacheKey, entry: Entry) {
         let bytes = slot_bytes(key.as_slice(), &entry);
-        let mut shard = self.place(key.as_slice()).0.lock_recover();
-        let ruled = |current: &Entry| {
-            matches!(current, Entry::NsRule(_))
-                && current.remaining_lifetime(Uptime::now()).is_some()
-        };
-        let keeps_rule =
-            !matches!(entry, Entry::NsRule(_)) && shard.peek(key.as_slice()).is_some_and(ruled);
-        if self.is_current(epoch) && !keeps_rule {
-            shard.put_weighted(key.clone(), entry, bytes);
-        }
+        self.table.write(key.as_slice(), |shard| {
+            let ruled = |current: &Entry| {
+                matches!(current, Entry::NsRule(_))
+                    && current.remaining_lifetime(Uptime::now()).is_some()
+            };
+            let keeps_rule = !matches!(entry, Entry::NsRule(_)) && shard.peek().is_some_and(ruled);
+            if self.is_current(epoch) && !keeps_rule {
+                shard.put(key.clone(), entry, bytes);
+            }
+        });
     }
 
     /// SERVFAIL for `request` while its last resolution failed recently.
@@ -359,12 +346,7 @@ impl NativeCache {
     /// in the emptied cache.
     pub(super) fn clear(&self) -> usize {
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        let mut n = 0;
-        for s in &self.shards {
-            let mut g = s.lock_recover();
-            n += g.len();
-            g.clear();
-        }
+        let mut n = self.table.clear();
         for mut failures in self.failures.each() {
             n += failures.len();
             failures.clear();
@@ -374,7 +356,7 @@ impl NativeCache {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock_recover().len()).sum()
+        self.table.len()
     }
 }
 

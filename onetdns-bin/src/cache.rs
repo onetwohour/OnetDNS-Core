@@ -1,6 +1,6 @@
 //! Response cache, plus coalescing of identical queries in flight: when the same query arrives
-//! several times at once, one goes upstream and the rest share its result. The cache is sharded to
-//! reduce lock contention.
+//! several times at once, one goes upstream and the rest share its result. A hit takes no lock other
+//! threads share; a store locks one shard.
 //!
 //! The key must hold everything that changes the response: holding less gives one query another's
 //! answer, and holding more makes the cache miss. A response is stored only when what was asked is
@@ -14,6 +14,7 @@ mod layer;
 pub(crate) mod redis;
 mod sharded;
 mod store;
+mod table;
 #[cfg(test)]
 mod testing;
 mod ttl;
@@ -21,6 +22,7 @@ mod ttl;
 pub(crate) mod wire;
 
 pub use handle::CacheHandle;
+pub(crate) use handle::WireHit;
 #[cfg(test)]
 pub(crate) use key::MAX_CACHED_REQUEST_WIRE;
 pub(crate) use key::{FlightKey, NormalizedRequestKey};

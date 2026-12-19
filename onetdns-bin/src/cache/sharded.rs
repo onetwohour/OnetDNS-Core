@@ -287,7 +287,9 @@ impl<V> BoundedReadMostly<V> {
     pub(crate) fn insert(&self, key: &[u8], value: V, bytes: usize) {
         let mut order = self.order.lock(key);
         let map = &self.map;
-        let mut taken = true;
+        let existed = order.contains_key(key);
+        // Pairs with this key that leave: the one an overwrite replaces, then the new one if dropped.
+        let mut left = 0;
         order.put_weighted_with(
             key.into(),
             (),
@@ -297,13 +299,18 @@ impl<V> BoundedReadMostly<V> {
                     .unwrap_or(false)
             },
             |gone, ()| {
-                taken &= *gone != *key;
-                map.remove(&gone);
+                if *gone == *key {
+                    left += 1;
+                } else {
+                    map.remove(&gone);
+                }
             },
         );
-        if taken {
+        if left == usize::from(existed) {
             let used = AtomicBool::new(false);
             map.insert(key, Arc::new(Marked { value, used }));
+        } else {
+            map.remove(key);
         }
     }
 

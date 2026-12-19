@@ -409,7 +409,9 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
 
     /// `put_weighted` for a caller that also keeps the entries elsewhere, such as for reads that
     /// skip its lock. `used` counts the uses that caller sees, as in `evict_with`, and `gone`
-    /// receives every entry that leaves the map, and the new one when it is not stored.
+    /// receives every entry that leaves the map, and the new one when it is not stored. Overwriting
+    /// stores the new key as well, so the entry it replaces leaves with its own key: a key may hold
+    /// what readers of the entry need.
     pub fn put_weighted_with(
         &mut self,
         key: K,
@@ -429,7 +431,7 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
             return;
         };
         if let Some(idx) = existing {
-            self.overwrite(idx, val, weight, used, gone);
+            self.overwrite(idx, key, val, weight, used, gone);
             return;
         }
         // Before evicting, so the eviction this insert causes cannot overwrite the key's own slot.
@@ -474,32 +476,6 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
         self.push_head(idx, main);
     }
 
-    /// Replaces a value in place when `replace`, shown the current value, returns it with the bytes
-    /// it holds, and counts a use; returns whether it did. Mutating a value through `get_mut` keeps
-    /// its charge, so a value that changes size is replaced here or by `put_weighted`.
-    pub fn replace_hashed<Q>(
-        &mut self,
-        hash: u64,
-        key: &Q,
-        replace: impl FnOnce(&V) -> Option<(V, usize)>,
-    ) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Eq + ?Sized,
-    {
-        let Some(idx) = self.find_index_with_hash(hash as Digest, key) else {
-            return false;
-        };
-        let Some((val, bytes)) = replace(&self.node(idx).val) else {
-            return false;
-        };
-        match self.charge(bytes) {
-            Some(weight) => self.overwrite(idx, val, weight, |_, _| false, |_, _| {}),
-            None => drop(self.remove_index(idx, hash as Digest)),
-        }
-        true
-    }
-
     /// The weight of `bytes` of memory, or None for a value too heavy to store.
     fn charge(&self, bytes: usize) -> Option<u16> {
         let units = u16::try_from(bytes.div_ceil(UNIT).max(1)).ok()?;
@@ -511,15 +487,18 @@ impl<K: Hash + Eq, V> BoundedMap<K, V> {
     fn overwrite(
         &mut self,
         idx: NodeIndex,
+        key: K,
         val: V,
         weight: u16,
         mut used: impl FnMut(&K, &V) -> bool,
         mut gone: impl FnMut(K, V),
     ) {
         let node = self.use_node(idx);
-        node.val = val;
+        let old_key = std::mem::replace(&mut node.key, key);
+        let old_val = std::mem::replace(&mut node.val, val);
         let old = std::mem::replace(&mut node.weight, weight);
         let main = node.main;
+        gone(old_key, old_val);
         let queue = self.queue_mut(main);
         queue.weight = queue.weight - usize::from(old) + usize::from(weight);
         while self.units() > self.budget {
@@ -1116,22 +1095,13 @@ mod tests {
                 // Any size within the weight's last unit rounds up to the weight.
                 let bytes = usize::from(weight - 1) * UNIT + 1 + (state >> 16) as usize % UNIT;
                 match state & 15 {
-                    0..=5 => {
+                    0..=6 => {
                         reference.put(key, step, weight, &|key| map.key_hash(&key));
                         if heaviest == 1 {
                             map.put(key, step);
                         } else {
                             map.put_weighted(key, step, bytes);
                         }
-                    }
-                    6 => {
-                        let present = reference.entries.contains_key(&key);
-                        if present {
-                            reference.put(key, step, weight, &|key| map.key_hash(&key));
-                        }
-                        let hash = map.hash_builder.hash_one(key);
-                        let replaced = map.replace_hashed(hash, &key, |_| Some((step, bytes)));
-                        assert_eq!(replaced, present);
                     }
                     7..=10 => {
                         assert_eq!(map.get(&key).copied(), reference.use_key(key));
@@ -1270,19 +1240,55 @@ mod tests {
             let key = ((state >> 32) as u16) & 63;
             // Up to about three times the small queue's share, so some values are refused.
             let bytes = 1 + (state >> 48) as usize % (16 * UNIT);
-            copy.insert(key);
+            copy.insert((key, step));
             map.put_weighted_with(
                 key,
                 step,
                 bytes,
                 |_, _| false,
-                |gone, _| {
-                    copy.remove(&gone);
+                |gone, val| {
+                    copy.remove(&(gone, val));
                 },
             );
-            let held: HashSet<u16> = map.iter().map(|(key, _)| *key).collect();
+            let held: HashSet<(u16, u32)> = map.iter().map(|(key, val)| (*key, *val)).collect();
             assert_eq!(copy, held, "맵을 떠난 항목을 알리지 않았습니다");
         }
+    }
+
+    #[test]
+    /// A key may hold what readers of its entry need, so the replaced entry leaves with its own key.
+    fn overwriting_stores_the_new_key_and_hands_back_the_old_pair() {
+        #[derive(Debug)]
+        struct Tagged(u32, &'static str);
+        impl PartialEq for Tagged {
+            fn eq(&self, other: &Self) -> bool {
+                self.0 == other.0
+            }
+        }
+        impl Eq for Tagged {}
+        impl Hash for Tagged {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
+
+        let mut map = BoundedMap::new(4);
+        map.put(Tagged(1, "old"), 10u32);
+        let mut gone = Vec::new();
+        map.put_weighted_with(
+            Tagged(1, "new"),
+            11,
+            UNIT,
+            |_, _| false,
+            |key, val| gone.push((key.1, val)),
+        );
+        assert_eq!(
+            gone,
+            [("old", 10)],
+            "덮어쓴 옛 키와 값을 함께 넘겨야 합니다"
+        );
+        let held: Vec<_> = map.iter().map(|(key, val)| (key.1, *val)).collect();
+        assert_eq!(held, [("new", 11)], "새 키를 저장해야 합니다");
     }
 
     #[test]

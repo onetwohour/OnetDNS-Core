@@ -62,6 +62,13 @@ impl<T: ?Sized + std::fmt::Debug> std::fmt::Debug for Snapshot<T> {
     }
 }
 
+/// How many per-thread slots a holder keeps: four per core, so the threads besides the workers
+/// rarely share one.
+pub(crate) fn slot_count() -> usize {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    (threads * 4).next_power_of_two().min(256)
+}
+
 /// This thread's index among `len` slots, a power of two. Threads are numbered as they first ask, so
 /// up to `len` threads get slots of their own.
 pub fn thread_slot(len: usize) -> usize {
@@ -89,12 +96,8 @@ impl<T: ?Sized> SnapshotCell<T> {
 
     /// Allocated on first use, so a holder never loaded costs nothing per thread.
     fn slots(&self) -> &[Slot<T>] {
-        self.slots.get_or_init(|| {
-            let threads = std::thread::available_parallelism().map_or(1, usize::from);
-            (0..(threads * 4).next_power_of_two().min(256))
-                .map(|_| Slot(Mutex::new(None)))
-                .collect()
-        })
+        self.slots
+            .get_or_init(|| (0..slot_count()).map(|_| Slot(Mutex::new(None))).collect())
     }
 
     /// The snapshot stays the same for the whole query even if the value is replaced meanwhile.

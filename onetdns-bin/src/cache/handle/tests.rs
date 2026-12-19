@@ -361,11 +361,9 @@ fn a_plain_answer_does_not_replace_a_live_nameserver_rule() {
         rule: FilterVerdict::Drop,
     }));
     let bytes = slot_bytes(key.as_slice(), &expired);
-    native
-        .place(key.as_slice())
-        .0
-        .lock_recover()
-        .put_weighted(key, expired, bytes);
+    native.write(key.as_slice(), |shard| {
+        shard.put(key.clone(), expired, bytes)
+    });
     handle.store(handle.epoch(), &request, &answered(&request));
     assert!(
         native.get(&request).is_some(),

@@ -790,9 +790,11 @@ fn wire_fast_path_uses_the_response_cache_as_its_only_index() {
 
     let filter = server.filter.load();
     let filter_tag = server.features.load().wire_tag(filter.as_arc());
-    let (wire_entry, _) = response_cache
+    let wire_entry = response_cache
         .wire_get(scanned.key(), filter_tag, onetdns_core::Uptime::now())
-        .expect("응답 캐시의 wire 항목");
+        .expect("응답 캐시의 wire 항목")
+        .entry()
+        .clone();
     let response_entry = response_cache
         .wire_entry_for(&request)
         .expect("구조화 항목이 wire 표현으로 승격되어야 합니다");

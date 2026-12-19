@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use onetdns_control::{Action, Answers, EventDiag, PendingResponse, QueryName, Rcode};
 
-use crate::cache::wire::{scan_query, ScannedQuery, WireEntry};
+use crate::cache::wire::{scan_query, ScannedQuery};
+use crate::cache::WireHit;
 use crate::native::observe::{scanned_query_flags, wire_rcode, wire_response_flags, wire_size};
 use onetdns_core::{AclDecision, FilterVerdict, RateDecision, RateLimiter, Snapshot};
 use onetdns_filter::BlockEngine;
@@ -703,7 +704,7 @@ impl NativeServer {
         &self,
         filter: &BlockEngine,
         scanned: &ScannedQuery,
-        (entry, elapsed_secs): (WireEntry, u32),
+        hit: WireHit<'_>,
         ctx: &RequestCtx,
         out: &mut onetdns_proto::Writer,
         now: std::time::Instant,
@@ -730,7 +731,7 @@ impl NativeServer {
         if self.rate_limiters.check(&client) == RateDecision::Throttle {
             return Wire::Fallback;
         }
-        entry.emit_at_age(scanned, elapsed_secs, out);
+        hit.entry().emit_at_age(scanned, hit.elapsed_secs(), out);
         // Stored answers passed the CNAME check when they were stored.
         if let Some(name) = &qname {
             Self::count_fast_answer(&client, name, qtype, &[]);
@@ -748,7 +749,7 @@ impl NativeServer {
                 "",
                 None,
                 EventDiag {
-                    answers: Answers::Encoded(entry.log_answers()),
+                    answers: Answers::Encoded(hit.entry().log_answers()),
                     flags: scanned_query_flags(scanned)
                         | wire_response_flags(&out.buf)
                         | onetdns_control::flag::CACHE_HIT,

@@ -1079,8 +1079,8 @@ mod tests {
         let warmup = 100_000u128;
         for _ in 0..warmup {
             let s = scan_query(&request_wire).unwrap();
-            if let Some((entry, elapsed_secs)) = cache.wire_get(s.key(), 1, now) {
-                entry.emit_at_age(&s, elapsed_secs, &mut out);
+            if let Some(hit) = cache.wire_get(s.key(), 1, now) {
+                hit.entry().emit_at_age(&s, hit.elapsed_secs(), &mut out);
             }
         }
 
@@ -1090,8 +1090,8 @@ mod tests {
         let t = Instant::now();
         for _ in 0..iters {
             let s = scan_query(black_box(&request_wire)).unwrap();
-            if let Some((entry, elapsed_secs)) = cache.wire_get(s.key(), 1, now) {
-                entry.emit_at_age(&s, elapsed_secs, &mut out);
+            if let Some(hit) = cache.wire_get(s.key(), 1, now) {
+                hit.entry().emit_at_age(&s, hit.elapsed_secs(), &mut out);
                 sink = sink.wrapping_add(out.buf.len() as u64);
             }
         }
@@ -1107,8 +1107,8 @@ mod tests {
         let t = Instant::now();
         for _ in 0..iters {
             let s = scan_query(black_box(&request_wire)).unwrap();
-            let (e, _) = cache.wire_get(s.key(), 1, now).unwrap();
-            sink = sink.wrapping_add(black_box(e.log_answers().len()) as u64);
+            let hit = cache.wire_get(s.key(), 1, now).unwrap();
+            sink = sink.wrapping_add(black_box(hit.entry().log_answers().len()) as u64);
         }
         let scan_get = t.elapsed().as_nanos() as f64 / iters as f64;
 
@@ -1126,6 +1126,76 @@ mod tests {
             full - scan_get,
             1000.0 / full,
         );
+    }
+
+    #[test]
+    #[ignore = "마이크로벤치: cargo test -p onetdns --release -- --ignored --nocapture"]
+    fn bench_hits_on_one_name_from_many_threads() {
+        use std::hint::black_box;
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        const ITERS: u32 = 1_000_000;
+        let request = Message::query(
+            0x1234,
+            Name::from_str("www.example.com").unwrap(),
+            RecordType::A,
+        );
+        let request_wire = request.try_encode().unwrap();
+        let scanned = scan_query(&request_wire).unwrap();
+        let response = response_wire(&request, 300);
+        let stored = Message::parse(&response).unwrap();
+        let now = Uptime::now();
+        struct Noop;
+        impl crate::native::Resolver for Noop {
+            fn resolve(&self, _request: &Message) -> Option<Message> {
+                None
+            }
+        }
+        let layer = || crate::cache::CacheLayer::new(Arc::new(Noop), 1024, 8, 0, 3600, 0, 3600);
+        let (wire_layer, structured_layer) = (layer(), layer());
+        let (wire, structured) = (wire_layer.handle(), structured_layer.handle());
+        wire.store(wire.epoch(), &request, &stored);
+        structured.store(structured.epoch(), &request, &stored);
+        let candidate = wire.wire_candidate(scanned.key(), now).unwrap();
+        let entry = WireEntryFactory::new(0, 3600)
+            .prepare(&response, 1, b"answers", now, candidate.lifetime_secs())
+            .unwrap();
+        assert!(wire.promote_wire(wire.epoch(), scanned.key(), &candidate, entry));
+
+        let run = |label: &str, hit: &(dyn Fn(&mut Writer) + Sync)| {
+            for threads in [1, 2, 4, 8, 16] {
+                let barrier = Barrier::new(threads + 1);
+                let started = std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            let mut out = Writer::with_limit(1232);
+                            barrier.wait();
+                            for _ in 0..ITERS {
+                                hit(&mut out);
+                            }
+                        });
+                    }
+                    barrier.wait();
+                    Instant::now()
+                });
+                let per_thread = started.elapsed().as_nanos() as f64 / f64::from(ITERS);
+                println!(
+                    "{label}, {threads:>2} threads: {per_thread:.1}ns per hit in each thread, {:.1} Mhits/s",
+                    threads as f64 * 1000.0 / per_thread
+                );
+            }
+        };
+        run("wire hit", &|out| {
+            let s = scan_query(black_box(&request_wire)).unwrap();
+            let hit = wire.wire_get(s.key(), 1, now).unwrap();
+            hit.entry().emit_at_age(&s, hit.elapsed_secs(), out);
+            black_box(&out.buf);
+        });
+        run("structured hit", &|_| {
+            black_box(structured.lane_response(black_box(&request)).unwrap());
+        });
     }
 
     #[test]
